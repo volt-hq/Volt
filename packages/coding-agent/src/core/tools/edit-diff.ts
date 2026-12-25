@@ -3,6 +3,7 @@
  */
 
 import * as Diff from "diff";
+import { truncateLine } from "./truncate.ts";
 
 export function detectLineEnding(content: string): "\r\n" | "\n" {
 	const crlfIdx = content.indexOf("\r\n");
@@ -239,15 +240,16 @@ interface ClosestMatch {
  * Find the region of content that most closely resembles oldText, so a failed
  * edit can report what the file actually contains. Uses a sliding token-bag
  * window with Dice similarity, which tolerates re-indentation and line wrapping
- * (e.g. a formatter splitting one line across several).
+ * (e.g. a formatter splitting one line across several). fuzzyContent is content
+ * after normalizeForFuzzyMatch, passed in so a batch normalizes the file once.
  */
-export function findClosestMatch(content: string, oldText: string): ClosestMatch | undefined {
+export function findClosestMatch(content: string, fuzzyContent: string, oldText: string): ClosestMatch | undefined {
 	const target = tokenizeWithLines(normalizeForFuzzyMatch(oldText)).tokens;
 	if (target.length === 0) {
 		return undefined;
 	}
 	// Line numbers are stable across fuzzy normalization: it never adds or removes newlines.
-	const { tokens, lines } = tokenizeWithLines(normalizeForFuzzyMatch(content));
+	const { tokens, lines } = tokenizeWithLines(fuzzyContent);
 	if (tokens.length === 0 || tokens.length > CLOSEST_MATCH_MAX_TOKENS) {
 		return undefined;
 	}
@@ -299,7 +301,11 @@ export function findClosestMatch(content: string, oldText: string): ClosestMatch
 		Math.min(lines[bestStart + windowSize - 1] + 1, contentLines.length),
 		startLine + CLOSEST_MATCH_MAX_SNIPPET_LINES - 1,
 	);
-	return { startLine, snippet: contentLines.slice(startLine - 1, endLine).join("\n") };
+	const snippet = contentLines
+		.slice(startLine - 1, endLine)
+		.map((line) => truncateLine(line).text)
+		.join("\n");
+	return { startLine, snippet };
 }
 
 const RE_READ_HINT =
@@ -358,7 +364,9 @@ function getNoChangeError(path: string, totalEdits: number): Error {
  * All edits are matched against the same original content. Replacements are
  * then applied in reverse order so offsets remain stable. Fuzzy matching may
  * tolerate small whitespace/Unicode differences in the targeted text, but only
- * the matched original ranges are replaced.
+ * the matched original ranges are replaced. Nothing is applied unless every edit
+ * is valid; all edits whose oldText is empty, missing or not unique are reported
+ * together in one error.
  */
 export function applyEditsToNormalizedContent(
 	normalizedContent: string,
@@ -370,29 +378,31 @@ export function applyEditsToNormalizedContent(
 		newText: normalizeToLF(edit.newText),
 	}));
 
-	for (let i = 0; i < normalizedEdits.length; i++) {
-		if (normalizedEdits[i].oldText.length === 0) {
-			throw getEmptyOldTextError(path, i, normalizedEdits.length);
-		}
-	}
-
 	const baseContent = normalizedContent;
 	let fuzzyContent: FuzzyNormalizedText | undefined;
 	const matchedEdits: MatchedEdit[] = [];
+	const errors: Error[] = [];
 	for (let i = 0; i < normalizedEdits.length; i++) {
 		const edit = normalizedEdits[i];
+		if (edit.oldText.length === 0) {
+			errors.push(getEmptyOldTextError(path, i, normalizedEdits.length));
+			continue;
+		}
 
 		// Exact matching first: a unique exact match always wins, even when fuzzy
 		// normalization would make additional regions look identical.
 		const exactIndices = findOccurrences(baseContent, edit.oldText);
 		if (exactIndices.length > 1) {
-			throw getDuplicateError(
-				path,
-				i,
-				normalizedEdits.length,
-				exactIndices.length,
-				lineNumbersFor(baseContent, exactIndices),
+			errors.push(
+				getDuplicateError(
+					path,
+					i,
+					normalizedEdits.length,
+					exactIndices.length,
+					lineNumbersFor(baseContent, exactIndices),
+				),
 			);
+			continue;
 		}
 		if (exactIndices.length === 1) {
 			matchedEdits.push({
@@ -409,26 +419,33 @@ export function applyEditsToNormalizedContent(
 		const fuzzyOldText = normalizeForFuzzyMatch(edit.oldText);
 		const fuzzyIndices = fuzzyOldText.length === 0 ? [] : findOccurrences(fuzzyContent.text, fuzzyOldText);
 		if (fuzzyIndices.length === 0) {
-			throw getNotFoundError(path, i, normalizedEdits.length, findClosestMatch(baseContent, edit.oldText));
+			const closest = findClosestMatch(baseContent, fuzzyContent.text, edit.oldText);
+			errors.push(getNotFoundError(path, i, normalizedEdits.length, closest));
+			continue;
 		}
 		if (fuzzyIndices.length > 1) {
 			const originalIndices = fuzzyIndices
 				.map((index) => fuzzyContent!.ranges[index]?.start)
 				.filter((start): start is number => start !== undefined);
-			throw getDuplicateError(
-				path,
-				i,
-				normalizedEdits.length,
-				fuzzyIndices.length,
-				lineNumbersFor(baseContent, originalIndices),
+			errors.push(
+				getDuplicateError(
+					path,
+					i,
+					normalizedEdits.length,
+					fuzzyIndices.length,
+					lineNumbersFor(baseContent, originalIndices),
+				),
 			);
+			continue;
 		}
 
 		const fuzzyIndex = fuzzyIndices[0];
 		const start = fuzzyContent.ranges[fuzzyIndex];
 		const end = fuzzyContent.ranges[fuzzyIndex + fuzzyOldText.length - 1];
 		if (!start || !end) {
-			throw getNotFoundError(path, i, normalizedEdits.length, findClosestMatch(baseContent, edit.oldText));
+			const closest = findClosestMatch(baseContent, fuzzyContent.text, edit.oldText);
+			errors.push(getNotFoundError(path, i, normalizedEdits.length, closest));
+			continue;
 		}
 		matchedEdits.push({
 			editIndex: i,
@@ -436,6 +453,14 @@ export function applyEditsToNormalizedContent(
 			matchLength: end.end - start.start,
 			newText: edit.newText,
 		});
+	}
+
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		const summary = `None of the ${normalizedEdits.length} edits were applied to ${path}: ${errors.length} are invalid.`;
+		throw new Error([summary, ...errors.map((error) => error.message)].join("\n\n"));
 	}
 
 	matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);
@@ -465,139 +490,43 @@ export function applyEditsToNormalizedContent(
 	return { baseContent, newContent };
 }
 
-/** Generate a standard unified patch. */
-export function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines = 4): string {
-	return Diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {
-		context: contextLines,
-		headerOptions: Diff.FILE_HEADERS_ONLY,
-	});
-}
-
 /**
- * Generate a display-oriented diff string with line numbers and context.
- * Returns both the diff string and the first changed line number (in the new file).
+ * What an edit changed, from one comparison of the two texts: a display-oriented
+ * diff with line numbers and context, a standard unified patch, and the first
+ * changed line number (in the new file).
  */
-export function generateDiffString(
+export function generateEditDiff(
+	path: string,
 	oldContent: string,
 	newContent: string,
-	contextLines = 4,
-): { diff: string; firstChangedLine: number | undefined } {
-	const parts = Diff.diffLines(oldContent, newContent);
-	const output: string[] = [];
-
+): { diff: string; patch: string; firstChangedLine: number | undefined } {
+	const structured = Diff.structuredPatch(path, path, oldContent, newContent, undefined, undefined, { context: 4 });
 	const oldLines = oldContent.split("\n");
-	const newLines = newContent.split("\n");
-	const maxLineNum = Math.max(oldLines.length, newLines.length);
-	const lineNumWidth = String(maxLineNum).length;
+	const lineNumWidth = String(Math.max(oldLines.length, newContent.split("\n").length)).length;
+	const skippedLines = ` ${"".padStart(lineNumWidth, " ")} ...`;
+	// The empty piece after a final newline counts for the width, but it is no line of the file.
+	if (oldLines.at(-1) === "") oldLines.pop();
 
+	const output: string[] = [];
 	let oldLineNum = 1;
-	let newLineNum = 1;
-	let lastWasChange = false;
 	let firstChangedLine: number | undefined;
-
-	for (let i = 0; i < parts.length; i++) {
-		const part = parts[i];
-		const raw = part.value.split("\n");
-		if (raw[raw.length - 1] === "") {
-			raw.pop();
-		}
-
-		if (part.added || part.removed) {
-			// Capture the first changed line (in the new file)
-			if (firstChangedLine === undefined) {
-				firstChangedLine = newLineNum;
-			}
-
-			// Show the change
-			for (const line of raw) {
-				if (part.added) {
-					const lineNum = String(newLineNum).padStart(lineNumWidth, " ");
-					output.push(`+${lineNum} ${line}`);
-					newLineNum++;
-				} else {
-					// removed
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(`-${lineNum} ${line}`);
-					oldLineNum++;
-				}
-			}
-			lastWasChange = true;
-		} else {
-			// Context lines - only show a few before/after changes
-			const nextPartIsChange = i < parts.length - 1 && (parts[i + 1].added || parts[i + 1].removed);
-			const hasLeadingChange = lastWasChange;
-			const hasTrailingChange = nextPartIsChange;
-
-			if (hasLeadingChange && hasTrailingChange) {
-				if (raw.length <= contextLines * 2) {
-					for (const line of raw) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-				} else {
-					const leadingLines = raw.slice(0, contextLines);
-					const trailingLines = raw.slice(raw.length - contextLines);
-					const skippedLines = raw.length - leadingLines.length - trailingLines.length;
-
-					for (const line of leadingLines) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-
-					for (const line of trailingLines) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-				}
-			} else if (hasLeadingChange) {
-				const shownLines = raw.slice(0, contextLines);
-				const skippedLines = raw.length - shownLines.length;
-
-				for (const line of shownLines) {
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(` ${lineNum} ${line}`);
-					oldLineNum++;
-					newLineNum++;
-				}
-
-				if (skippedLines > 0) {
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-				}
-			} else if (hasTrailingChange) {
-				const skippedLines = Math.max(0, raw.length - contextLines);
-				if (skippedLines > 0) {
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-				}
-
-				for (const line of raw.slice(skippedLines)) {
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(` ${lineNum} ${line}`);
-					oldLineNum++;
-					newLineNum++;
-				}
-			} else {
-				// Skip these context lines entirely
-				oldLineNum += raw.length;
-				newLineNum += raw.length;
-			}
-
-			lastWasChange = false;
+	for (const hunk of structured.hunks) {
+		if (hunk.oldStart > oldLineNum) output.push(skippedLines);
+		oldLineNum = hunk.oldStart;
+		let newLineNum = hunk.newStart;
+		for (const line of hunk.lines) {
+			const sign = line[0];
+			// The patch's marker of a missing final newline; a line of the file has its sign first.
+			if (sign === "\\") continue;
+			if (sign !== " ") firstChangedLine ??= newLineNum;
+			const lineNum = String(sign === "+" ? newLineNum : oldLineNum).padStart(lineNumWidth, " ");
+			output.push(`${sign}${lineNum} ${line.slice(1)}`);
+			if (sign !== "+") oldLineNum++;
+			if (sign !== "-") newLineNum++;
 		}
 	}
+	if (output.length > 0 && oldLineNum <= oldLines.length) output.push(skippedLines);
 
-	return { diff: output.join("\n"), firstChangedLine };
+	// Formatted last: it changes the start of an empty range in the hunks themselves.
+	return { diff: output.join("\n"), patch: Diff.formatPatch(structured, Diff.FILE_HEADERS_ONLY), firstChangedLine };
 }

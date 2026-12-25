@@ -24,7 +24,12 @@ import {
 } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
-import { type RemoteProfileLimits, remoteProfile } from "../../src/core/protocol/profiles.ts";
+import {
+	localProfile,
+	type RemoteProfileLimits,
+	remoteProfile,
+	terminalProfile,
+} from "../../src/core/protocol/profiles.ts";
 import type { ProtocolConnection } from "../../src/core/protocol/server/connection.ts";
 import { Subscription } from "../../src/core/protocol/server/subscription.ts";
 import type { IrohBiStreamLike } from "../../src/core/protocol/transport/iroh-transport.ts";
@@ -172,6 +177,53 @@ describe("remote profile bounds", () => {
 		await conversation.session.waitForIdle();
 	}
 
+	/** A conversation whose log ends with `messages` user messages. */
+	async function longConversation(
+		messages: number,
+	): Promise<{ harness: HostHarness; conversation: HostedConversation }> {
+		const { harness, conversation } = await setup();
+		const { sessionWriter } = conversation.session;
+		// The host records the starting Git state once it observed it: recorded now, it cannot move the head later.
+		await sessionWriter.recordStartingGitContext(null);
+		for (let index = 1; index <= messages; index++) {
+			await sessionWriter.appendMessage({ role: "user", content: `message ${index}`, timestamp: 0 });
+		}
+		return { harness, conversation };
+	}
+
+	/** A phone that resumed as subscription "r" from `after` in the conversation's log and received its live reset. */
+	async function resume(
+		harness: HostHarness,
+		conversation: HostedConversation,
+		after: number,
+		limits?: RemoteProfileLimits,
+	): Promise<RemotePhone> {
+		const { phone } = serve(harness, conversation, limits === undefined ? {} : { limits });
+		await phone.hello();
+		phone.send({
+			type: "subscribe",
+			subscriptionId: "r",
+			conversation: conversation.id,
+			after,
+			sessionGeneration: conversation.session.sessionManager.getSessionGeneration(),
+		});
+		await phone.waitFor(
+			(frame): frame is Frame<"live"> =>
+				frame.type === "live" && frame.subscriptionId === "r" && frame.reset === true,
+		);
+		return phone;
+	}
+
+	/** Expect that `phone`'s resume was answered with one snapshot at `head`, then the live state, and no replay; returns the snapshot. */
+	function expectSnapshotOnly(phone: RemotePhone, head: number): Frame<"snapshot"> {
+		const [first, second] = phone.frames.filter((frame) => "subscriptionId" in frame && frame.subscriptionId === "r");
+		expect(first).toMatchObject({ type: "snapshot", ordinal: head });
+		expect(second).toMatchObject({ type: "live", reset: true });
+		expect(phone.frames.filter(isFrame("snapshot"))).toHaveLength(1);
+		expect(phone.frames.filter((frame) => frame.type === "entry" || frame.type === "head")).toEqual([]);
+		return snapshotOf(phone);
+	}
+
 	it("snapshots the newest entries of a long conversation and pages the older ones with history", async () => {
 		const { harness, conversation } = await setup();
 		for (const text of ["first", "second", "third"]) await prompt(conversation, text);
@@ -280,25 +332,9 @@ describe("remote profile bounds", () => {
 		for (const text of ["first", "second"]) await prompt(conversation, text);
 		const head = conversation.session.sessionManager.getOrdinal();
 		const sessionGeneration = conversation.session.sessionManager.getSessionGeneration();
+		const limits = { maxReplay: 2 };
 
-		const resume = async (after: number): Promise<RemotePhone> => {
-			const { phone } = serve(harness, conversation, { limits: { maxReplay: 2 } });
-			await phone.hello();
-			phone.send({
-				type: "subscribe",
-				subscriptionId: "r",
-				conversation: conversation.id,
-				after,
-				sessionGeneration,
-			});
-			await phone.waitFor(
-				(frame): frame is Frame<"live"> =>
-					frame.type === "live" && frame.subscriptionId === "r" && frame.reset === true,
-			);
-			return phone;
-		};
-
-		const near = await resume(head - 2);
+		const near = await resume(harness, conversation, head - 2, limits);
 		expect(near.frames.some((frame) => frame.type === "snapshot")).toBe(false);
 		const resent = near.frames.flatMap((frame) =>
 			frame.type === "entry" ? [frame.entry.ordinal] : frame.type === "head" ? [frame.ordinal] : [],
@@ -307,9 +343,71 @@ describe("remote profile bounds", () => {
 		expect(near.position()).toBe(head);
 
 		for (const after of [1, head + 5]) {
-			const far = await resume(after);
+			const far = await resume(harness, conversation, after, limits);
 			expect(snapshotOf(far)).toMatchObject({ ordinal: head, sessionGeneration });
 			expect(far.frames.some((frame) => frame.type === "entry")).toBe(false);
+		}
+	});
+
+	it("replays a gap of 100 ordinals by default and answers a longer one with a snapshot; local profiles replay any gap", async () => {
+		const { harness, conversation } = await longConversation(150);
+		const { sessionManager } = conversation.session;
+		const head = sessionManager.getOrdinal();
+
+		const near = await resume(harness, conversation, head - 100);
+		expect(near.frames.some((frame) => frame.type === "snapshot")).toBe(false);
+		expect(near.frames.filter(isFrame("entry")).map((frame) => frame.entry.ordinal)).toEqual(
+			Array.from({ length: 100 }, (_, index) => head - 99 + index),
+		);
+		expect(near.position()).toBe(head);
+
+		for (const after of [head - 101, head + 1]) {
+			const { state } = expectSnapshotOnly(await resume(harness, conversation, after), head);
+			expect(state.entries).toHaveLength(100);
+			expect(state.earlier).toBe(true);
+		}
+
+		for (const profile of [localProfile, terminalProfile]) {
+			const frames: HostFrame[] = [];
+			const subscription = new Subscription({
+				subscriptionId: "s",
+				liveClientId: "s",
+				conversation,
+				profile,
+				sink: { send: (frame) => frames.push(frame) },
+				live: false,
+				accepts: () => false,
+			});
+			cleanups.push(async () => subscription.dispose());
+			subscription.start({ after: 1, sessionGeneration: sessionManager.getSessionGeneration() });
+			expect(frames.some((frame) => frame.type === "snapshot")).toBe(false);
+			expect(messageTexts(frames.filter(isFrame("entry")).map((frame) => frame.entry))).toHaveLength(150);
+		}
+	});
+
+	it("counts the entries a phone does not see toward the replay bound", async () => {
+		const { harness, conversation } = await longConversation(1);
+		for (let index = 1; index <= 99; index++) {
+			await conversation.session.sessionWriter.appendCustomEntry("hidden", { index });
+		}
+		const head = conversation.session.sessionManager.getOrdinal();
+
+		const near = await resume(harness, conversation, head - 100);
+		expect(near.frames.some((frame) => frame.type === "snapshot")).toBe(false);
+		expect(messageTexts(near.frames.filter(isFrame("entry")).map((frame) => frame.entry))).toEqual(["message 1"]);
+		expect(near.frames.filter(isFrame("head")).map((frame) => frame.ordinal)).toEqual([head]);
+
+		// One entry more, so at most two the phone sees.
+		expectSnapshotOnly(await resume(harness, conversation, head - 101), head);
+	});
+
+	it("charges a resume one read by default, whatever its gap", async () => {
+		const { harness, conversation } = await longConversation(202);
+		const head = conversation.session.sessionManager.getOrdinal();
+		for (const gap of [0, 100, 101, 201]) {
+			const phone = await resume(harness, conversation, head - gap, { readBurst: 1, readRefillMs: 60_000 });
+			phone.send({ type: "subscribe", subscriptionId: "next", conversation: conversation.id, after: "snapshot" });
+			expect(await phone.waitFor(isFrame("fatal"))).toMatchObject({ message: "Too many subscriptions requested" });
 		}
 	});
 

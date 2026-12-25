@@ -1,5 +1,7 @@
 // Core TUI interfaces and classes
 
+// The clock of everything that moves while Volt works
+export { ANIMATION_INTERVAL_MS, onAnimationTick } from "./animation-clock.ts";
 // Autocomplete support
 export {
 	type AutocompleteItem,
@@ -31,7 +33,7 @@ export {
 export { HStack } from "./components/h-stack.ts";
 export { Image, type ImageOptions, type ImageTheme } from "./components/image.ts";
 export { Input } from "./components/input.ts";
-export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
+export { LOADER_FRAMES, LOADER_INTERVAL_MS, Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
 export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/markdown.ts";
 export { type MultiSelectItem, MultiSelectList, type MultiSelectListProps } from "./components/multi-select-list.ts";
 export {
@@ -59,6 +61,7 @@ export {
 } from "./components/select-list.ts";
 export { type SettingItem, SettingsList, type SettingsListTheme } from "./components/settings-list.ts";
 export { Spacer } from "./components/spacer.ts";
+export { PROGRESS_GLYPHS, STATE_GLYPH_WIDTH, STATE_GLYPHS } from "./components/state-glyphs.ts";
 export { Table, type TableColumn, type TableProps } from "./components/table.ts";
 export { type TabItem, Tabs, type TabsProps } from "./components/tabs.ts";
 export { TerminalOutput, type TerminalOutputProps } from "./components/terminal-output.ts";
@@ -181,6 +184,7 @@ export {
 	type RgbColor,
 	type TerminalColorScheme,
 } from "./terminal-colors.ts";
+export { withTerminalContext } from "./terminal-context.ts";
 // Terminal image support
 export {
 	allocateImageId,
@@ -219,6 +223,7 @@ export {
 	type Focusable,
 	isFocusable,
 	isViewportTUI,
+	type MouseEvent,
 	type OverlayAnchor,
 	type OverlayHandle,
 	type OverlayMargin,

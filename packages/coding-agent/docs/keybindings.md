@@ -136,7 +136,7 @@ This routing remains configurable through the ordinary action bindings. For exam
 | `app.debug` | `f12` | Capture diagnostics without interrupting work (`/debug`) |
 | `app.suspend` | `ctrl+z` (none on Windows) | Suspend to background |
 | `app.mode.toggle` | `shift+tab` | Toggle Build and Plan mode |
-| `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and responsive plan pane |
+| `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and the plan panel (fullscreen: the plan pane); in a smaller terminal, open or close the plan's checklist viewer |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`$VISUAL` or `$EDITOR`) |
 | `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows) | Paste image from clipboard |
 
@@ -161,11 +161,17 @@ Use `F12` or `/debug` to capture diagnostics while a response or tool is active.
 
 ### Work
 
-`/work` or Alt+J opens the work inspector (background jobs, subagents, reviews, host actions, extension work), including while the model is waiting. Arrow keys select an item; Enter shows its details, and in the details opens the conversation the work runs in or produced (read-only for a subagent). Arrow keys and PageUp/PageDown scroll output or a conversation; End resumes following. Escape goes back or closes the inspector without cancelling work. Cancel and resume show only when the item's kind allows them.
+In fullscreen mode, open work shows as tabs above the editor, and Alt+J goes from tab to tab: `Main`, each open subagent, job, or other work item and each subagent that ended unseen, then `Main` again. A tab shows a subagent's transcript or the newest output of other work, read-only: Page Up, Page Down, Home, End, the mouse wheel, search, and selection work as in the transcript, Escape or Ctrl+C (`tui.select.cancel`) goes back to `Main` without stopping anything, and other typed text is ignored. In a tab, F holds the view or follows the latest text again, D opens the work in the inspector, and C cancels it: Enter (`tui.select.confirm`) confirms, and Escape (`tui.select.cancel`), or anything else you type, keeps the work and the tab. These are the letters alone, without Shift.
+
+`/work` or Alt+Shift+J opens the work inspector, in both modes. So does Alt+J where it has no tab to go to: in regular mode, while no work has a tab, and while a dialog shows. The inspector lists the conversation's work (background jobs, subagents, reviews, host actions, extension work), also while the model is waiting. Arrow keys select an item; Enter shows its details, and in the details opens the conversation the work runs in or produced (read-only for a subagent). Arrow keys and PageUp/PageDown scroll output or a conversation; End resumes following. Escape goes back or closes the inspector without cancelling work. Cancel and resume show only when the item's kind allows them.
 
 | Keybinding id | Default | Description |
 |--------|---------|-------------|
-| `app.work.open` | `alt+j` | Open or close the work inspector |
+| `app.work.tab.next` | `alt+j` | Switch to the next work tab in fullscreen mode |
+| `app.work.tab.follow` | `f` | Hold the view of a work tab, or follow its latest text again |
+| `app.work.tab.cancel` | `c` | Cancel the work of a work tab, after confirmation |
+| `app.work.tab.detail` | `d` | Open the work of a work tab in the inspector |
+| `app.work.open` | `alt+j`, `alt+shift+j` | Open or close the work inspector |
 | `app.work.cancel` | `ctrl+k` | Cancel the selected work, after confirmation |
 | `app.work.resume` | `ctrl+r` | Resume the selected work suspended since a restart |
 | `app.work.follow` | `end` | Follow the latest output in the inspector |
@@ -292,8 +298,9 @@ As in the example above, `app.model.cycleForward` moves to `alt+m` so `ctrl+p` m
   "tui.editor.cursorRight": ["right", "alt+l"],
   "tui.editor.cursorWordLeft": ["alt+left", "alt+b"],
   "tui.editor.cursorWordRight": ["alt+right", "alt+w"],
+  "app.work.tab.next": [],
   "app.work.open": "alt+i"
 }
 ```
 
-`alt+j` opens the work inspector by default, and volt handles that shortcut before the editor sees the key. The example therefore moves `app.work.open` to `alt+i` so `alt+j` moves the cursor down; `alt+o` stays free for `app.turns.expand`.
+`alt+j` switches work tabs or opens the work inspector by default, and volt handles that shortcut before the editor sees the key. The example therefore unbinds `app.work.tab.next` and moves `app.work.open` to `alt+i` so `alt+j` moves the cursor down; `alt+o` stays free for `app.turns.expand`.

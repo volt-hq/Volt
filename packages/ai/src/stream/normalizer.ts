@@ -15,6 +15,7 @@ import type { AssistantMessageInit, AssistantMessageMetaPatch, AssistantStreamFr
 import {
 	describeUnescapedControlCharacter,
 	findUnescapedControlCharacter,
+	parseToolArguments,
 	type UnescapedControlCharacter,
 } from "./invalid-tool-arguments.ts";
 import { createProviderError } from "./provider-errors.ts";
@@ -523,20 +524,28 @@ export class AssistantStreamNormalizer {
 		let raw = "";
 		try {
 			// Tolerant parsing is only a preview. Only an explicit end may admit
-			// the complete provider payload, never the last repaired object.
+			// the complete provider payload, never the last preview object.
 			raw =
 				argumentsText ??
 				(toolCall ? JSON.stringify(toolCall.arguments) : this.toolArgsText.get(contentIndex)) ??
 				"";
-			const argumentsValue: unknown = JSON.parse(raw);
-			if (argumentsValue === null || typeof argumentsValue !== "object" || Array.isArray(argumentsValue)) {
-				throw new Error("Expected a JSON object");
-			}
+			const { value, repairedCodePoints } = parseToolArguments(raw);
 			finalToolCall = cloneToolCall({
 				...(toolCall ?? block),
-				arguments: argumentsValue as JsonObject,
+				arguments: value,
 				...(thoughtSignature === undefined ? {} : { thoughtSignature }),
 			});
+			if (repairedCodePoints.length > 0) {
+				this.applyMeta({
+					diagnostics: [
+						{
+							type: "repaired_tool_arguments",
+							timestamp: Date.now(),
+							details: { contentIndex, codePoints: repairedCodePoints },
+						},
+					],
+				});
+			}
 		} catch {
 			// Report a content-free cause; never echo the parser message, which may quote arguments.
 			this.rejectToolArguments("invalid_json", contentIndex, findUnescapedControlCharacter(raw));

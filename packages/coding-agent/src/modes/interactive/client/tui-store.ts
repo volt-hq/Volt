@@ -11,9 +11,18 @@
  * moves (`ended{moved}`), the store holds nothing until the target's snapshot
  * resets it: it is moving, and what the TUI sends waits for the target
  * (`settled`). A snapshot of the same
- * conversation (a resync, or a resubscription after a gap) resets it as well.
+ * conversation (a resync, a resubscription after a gap, or a transcript that
+ * starts elsewhere) resets it as well.
  * A subscription that ends otherwise (`ended{lost}`, at shutdown `closed`)
  * ends what the store shows.
+ *
+ * The host sends in full only the entries the transcript shows. Of the ones
+ * before it and on other branches, a snapshot carries what `/tree`, `/fork`,
+ * and `/session` read: no presentation, and only the start of a tool result's
+ * text. Both sides find where the transcript starts with
+ * {@link transcriptStart}. When a compaction or a branch move changes that, the
+ * host sends another snapshot, so the store lets go of what the transcript no
+ * longer shows, and holds in full what it shows again.
  *
  * The store shows a log: a conversation in one log generation. An entry id
  * names the same entry only within its log; a conversation recreated under
@@ -35,6 +44,7 @@ import {
 	type ProjectedEntry,
 } from "@hansjm10/volt-protocol";
 import type { ProtocolClient, ProtocolClientChange } from "../../../client/protocol-client.ts";
+import { transcriptStart } from "../../../core/protocol/projection/transcript-start.ts";
 
 type CatalogName = Extract<HostFrame, { type: "changed" }>["catalog"];
 type PhaseValue = Extract<LiveValue, { kind: "phase" }>;
@@ -42,9 +52,9 @@ type PhaseValue = Extract<LiveValue, { kind: "phase" }>;
 /** What changed in the store. */
 export type TuiStoreChange =
 	/**
-	 * A snapshot replaced what the store holds: of the log it showed (`sameLog`: a resync, or a resubscription after
-	 * a gap), or of another log (the conversation the client moved to or connected on, or one recreated under the
-	 * same id).
+	 * A snapshot replaced what the store holds: of the log it showed (`sameLog`: a resync, a resubscription after a
+	 * gap, or a transcript that starts elsewhere, after which the live state goes on), or of another log (the
+	 * conversation the client moved to or connected on, or one recreated under the same id).
 	 */
 	| { readonly type: "reset"; readonly conversation: string; readonly sameLog: boolean }
 	/** The client moves to `target`: the store holds nothing until the target's snapshot. */
@@ -78,20 +88,11 @@ function isTranscriptEntry(entry: ProjectedEntry): boolean {
  * entry types a transcript shows.
  */
 export function transcriptOf(branch: readonly ProjectedEntry[]): ProjectedEntry[] {
-	let compactionIndex = -1;
-	for (let index = branch.length - 1; index >= 0; index--) {
-		if (branch[index]?.type === "compaction") {
-			compactionIndex = index;
-			break;
-		}
-	}
-	if (compactionIndex === -1) return branch.filter(isTranscriptEntry);
+	const { compaction: compactionIndex, firstKept } = transcriptStart(branch);
 	const compaction = branch[compactionIndex];
-	const firstKeptId = compaction?.type === "compaction" ? compaction.payload?.firstKeptEntryId : undefined;
-	const firstKept = firstKeptId === undefined ? -1 : branch.findIndex((entry) => entry.id === firstKeptId);
-	const keptFrom = firstKept === -1 || firstKept > compactionIndex ? compactionIndex : firstKept;
+	if (compaction === undefined) return branch.filter(isTranscriptEntry);
 	let planningBeforeKept: ProjectedEntry | undefined;
-	for (let index = keptFrom - 1; index >= 0; index--) {
+	for (let index = firstKept - 1; index >= 0; index--) {
 		const entry = branch[index];
 		if (entry?.type === "planning_state_change") {
 			planningBeforeKept = entry;
@@ -99,9 +100,9 @@ export function transcriptOf(branch: readonly ProjectedEntry[]): ProjectedEntry[
 		}
 	}
 	return [
-		...(compaction === undefined ? [] : [compaction]),
+		compaction,
 		...(planningBeforeKept === undefined ? [] : [planningBeforeKept]),
-		...branch.slice(keptFrom, compactionIndex).filter(isTranscriptEntry),
+		...branch.slice(firstKept, compactionIndex).filter(isTranscriptEntry),
 		...branch.slice(compactionIndex + 1).filter(isTranscriptEntry),
 	];
 }

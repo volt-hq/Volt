@@ -41,14 +41,23 @@ import {
 	RpcMcpToolsResponseSchema,
 } from "./mcp.ts";
 import {
+	RpcIssueListRequestSchema,
+	RpcListIssuesResponseSchema,
 	RpcListPullRequestsResponseSchema,
+	RpcListRepositoriesResponseSchema,
 	RpcPrReviewSourceRequestSchema,
 	RpcPullRequestListRequestSchema,
 	RpcResolvePrReviewResponseSchema,
+	RpcReviewRefsRequestSchema,
+	RpcReviewRefsResponseSchema,
 } from "./pr-review.ts";
 import { RpcConversationIdentifierSchema, RpcQueueModeSchema } from "./primitives.ts";
 import { ProjectedEntrySchema } from "./projected.ts";
-import { RpcReviewWorkflowListResponseSchema, RpcReviewWorkflowResultResponseSchema } from "./projections.ts";
+import {
+	RpcReviewFileMetadataSchema,
+	RpcReviewWorkflowListResponseSchema,
+	RpcReviewWorkflowResultResponseSchema,
+} from "./projections.ts";
 import { IrohRemoteSessionIdSchema, IrohRemoteWorkingDirectorySchema } from "./remote-handshake.ts";
 import { ConversationInfoSchema, ResourcesSchema, ToolSummarySchema } from "./resources.ts";
 import {
@@ -244,6 +253,8 @@ export const QUERY_SCHEMAS = {
 			{
 				models: Type.Array(RpcCatalogModelSchema),
 				cycleScope: Type.Array(ScopedModelSchema),
+				/** Why `models.json` could not be read, with its path; reaches local clients only. */
+				error: Type.Optional(Type.String()),
 			},
 			closed,
 		),
@@ -423,10 +434,27 @@ export const QUERY_SCHEMAS = {
 	/** The pull request a review would target: by number, or the one for a checkout's branch. */
 	pr_review: { params: RpcPrReviewSourceRequestSchema, result: RpcResolvePrReviewResponseSchema },
 	/**
-	 * The open pull requests of the repository a numbered `pr_review` would resolve in, newest first, to choose
-	 * one to review; a failure's message is one of `RPC_PULL_REQUEST_LIST_ERROR_CODES`.
+	 * The open pull requests of the repository a numbered `pr_review` would resolve in, newest first, with what
+	 * the code host says of each; a failure's message is one of `RPC_PULL_REQUEST_LIST_ERROR_CODES`.
 	 */
 	pull_requests: { params: RpcPullRequestListRequestSchema, result: RpcListPullRequestsResponseSchema },
+	/**
+	 * The open issues of the repository `pull_requests` lists for the same source, most recently updated first; a
+	 * failure's message is one of `RPC_ISSUE_LIST_ERROR_CODES`.
+	 */
+	issues: { params: RpcIssueListRequestSchema, result: RpcListIssuesResponseSchema },
+	/**
+	 * The workspace's checkouts on a registered code host: its root and its first-level folders, each repository
+	 * once, from Git configuration alone. Each names a `pull_requests` and `issues` source.
+	 */
+	repositories: { params: EmptyInputSchema, result: RpcListRepositoriesResponseSchema },
+	/**
+	 * The base branches and recent commits a `review` in a checkout could name: what the intent's `base` and `ref`
+	 * completions list for a conversation there, without one. `commits` is empty, as the `ref` completions are, for a
+	 * client without `conversation.control.v1` or in a project the host does not trust. `truncated` means more
+	 * branches exist than are listed, and says nothing of commits; any failure's message is `review_refs_failed`.
+	 */
+	review_refs: { params: RpcReviewRefsRequestSchema, result: RpcReviewRefsResponseSchema },
 	/**
 	 * What a new conversation in the workspace (or its worktree checkout `worktreeId`) would load: its
 	 * extensions and the review engines they register, predicted without opening a conversation.
@@ -487,6 +515,11 @@ export const QUERY_SCHEMAS = {
 	},
 	/** The review engines extensions registered that this client may start, with their options. */
 	"review.engines": { params: EmptyInputSchema, result: RpcListReviewEnginesSchema },
+	/** Changed files of the snapshot captured for a running or finished review. */
+	"review.files": {
+		params: Type.Object({ runId }, closed),
+		result: Type.Object({ runId, files: RpcReviewFileMetadataSchema }, closed),
+	},
 	"review.general": {
 		params: Type.Object({ runId }, closed),
 		result: Type.Object(RpcReviewGeneralSchema.properties, {

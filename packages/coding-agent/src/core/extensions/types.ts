@@ -10,6 +10,7 @@
 
 import type {
 	AgentMessage,
+	AgentTool,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
@@ -506,7 +507,11 @@ export interface ExtensionReviewStartOptions {
 	readonly target: ExtensionReviewTarget;
 	/** The engine's id, one of `ctx.reviews.engines()`: the standard review by default. */
 	readonly engine?: string;
-	/** The engine's parameters by name, checked against what it declares. The standard review takes none. */
+	/**
+	 * The engine's parameters by name, checked against what it declares. The standard review's only one is
+	 * `streamlined`, a boolean: its verifier can run a changed function on both revisions to settle a finding. That
+	 * needs a trusted project.
+	 */
 	readonly params?: Readonly<Record<string, string | number | boolean>>;
 	/** What to look at most closely. */
 	readonly focus?: string;
@@ -537,8 +542,9 @@ export interface ExtensionReviewStartOptions {
 	/**
 	 * Tools of the conversation the review may use beside its read-only
 	 * snapshot tools, such as `bash` to run checks and tests, on any engine:
-	 * they run in disposable checkouts of the reviewed head. The workspace file
-	 * tools (read, grep, find, ls, edit, write) are refused.
+	 * they run in disposable checkouts of the reviewed head. A tool a review
+	 * cannot provide is refused by name, such as a workspace file tool (read,
+	 * grep, find, ls, edit, write) or an MCP, subagent, or SDK tool.
 	 */
 	readonly tools?: readonly string[];
 	/**
@@ -620,10 +626,11 @@ export interface ExtensionReviews {
 	engines(): ExtensionReviewEngine[];
 	/**
 	 * Start a review as the conversation's `review` work. Resolves once it
-	 * started; what is reviewed is resolved first, so a target that cannot be
-	 * reviewed rejects. It counts against the conversation's limit of reviews
-	 * at once. Needs the `exec` permission. A finding discussion starts none:
-	 * what a review records there belongs to the source review.
+	 * started, before the review captures what it reviews: a target that cannot
+	 * be reviewed ends it, as `ended` says, `failed` and without a run. It
+	 * counts against the conversation's limit of reviews at once. Needs the
+	 * `exec` permission. A finding discussion starts none: what a review records
+	 * there belongs to the source review.
 	 */
 	start(options: ExtensionReviewStartOptions): Promise<ExtensionReviewRun>;
 	/** A review run of the conversation by id, as clients see it; undefined when the conversation does not hold it. */
@@ -869,9 +876,12 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	 * - "sequential": this tool must execute one at a time with other tool calls.
 	 * - "parallel": this tool can execute concurrently with other tool calls.
 	 *
+	 * A function decides for each call. It receives the arguments as the model sent them, before preparation and
+	 * validation. One that throws counts as "sequential".
+	 *
 	 * If omitted, the default execution mode applies.
 	 */
-	executionMode?: ToolExecutionMode;
+	executionMode?: AgentTool["executionMode"];
 
 	/** Execute the tool. Final details and all streamed updates must contain only JSON-compatible data. */
 	execute(
@@ -2141,8 +2151,8 @@ export interface ProviderModelConfig {
 	input: ("text" | "image")[];
 	/** Prompt-cache behavior for this model. Overrides the provider default. */
 	promptCache?: PromptCacheMetadata;
-	/** Cost per token (for tracking, can be 0). */
-	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	/** Cost per million tokens (for tracking, can be 0), with optional long-context `tiers`. */
+	cost: Model<Api>["cost"];
 	/** Maximum context window size in tokens. */
 	contextWindow: number;
 	/** Maximum output tokens. */

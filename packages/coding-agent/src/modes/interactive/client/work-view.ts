@@ -19,6 +19,7 @@ import {
 	HISTORY_PAGE_MAX_ENTRIES,
 	type LiveFoldState,
 	type LiveValue,
+	liveCommitOf,
 	type ProjectedEntry,
 } from "@hansjm10/volt-protocol";
 import type { ConversationObservation, ProtocolClient } from "../../../client/protocol-client.ts";
@@ -138,32 +139,61 @@ export class ConversationWork implements WorkSource {
 		return this.options.holder.state.work.get(workId);
 	}
 
-	/** Which read of `workId`'s newest output {@link newestOutput} holds: it changes with each read. */
+	/**
+	 * Whether the tool call that started `item` returned after `item` ended, by their ordinals, which hold over a lost
+	 * connection. Not so for a subagent resumed after a restart: its call had returned before it ended.
+	 */
+	callReturned({ toolCallId, finishedOrdinal }: ClientWorkItem): boolean {
+		if (toolCallId === undefined || finishedOrdinal === undefined) return false;
+		const { entries } = this.options.holder.state;
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index]!;
+			if (entry.ordinal < finishedOrdinal) return false;
+			const commit = liveCommitOf(entry);
+			if (commit?.role === "tool" && commit.toolCallId === toolCallId) return true;
+		}
+		return false;
+	}
+
+	/** The last read of `workId`'s newest output that ended: it changes with each, also one that failed or kept the text. */
 	outputVersion(workId: string): number | undefined {
 		return this.outputs.get(workId)?.version;
 	}
 
+	/** Whether a read of `workId`'s newest output is under way: what {@link newestOutput} returns may be older. */
+	readingOutput(workId: string): boolean {
+		return this.outputs.get(workId)?.reading === true;
+	}
+
 	/**
 	 * The newest output of `view` as last read, for a tool call's card; reading
-	 * it again when it may have changed, after which the listeners hear of it.
+	 * it again when it may have changed. The listeners hear of the end of every
+	 * read; one that failed keeps the text held before.
+	 *
+	 * The record of interrupted work holds nothing it printed. So text held of
+	 * such work stays: it is not read again, and a final answer replaces it only
+	 * once the work is known to have ended another way.
 	 */
 	newestOutput(view: WorkItemView): string | undefined {
-		const workId = view.item.workId;
+		const { workId, outcome } = view.item;
 		const key = outputKey(view);
 		const held = this.outputs.get(workId);
 		if (held?.key === key || held?.reading) return held.text;
-		const kept = held?.text === undefined ? {} : { text: held.text, version: held.version };
-		const reading = { key, ...kept, reading: true };
+		if (held?.text !== undefined && outcome === "interrupted") return held.text;
+		const reading = { ...held, key, reading: true };
 		this.outputs.set(workId, reading);
+		const end = (text: string | undefined): void => {
+			if (this.outputs.get(workId) !== reading) return;
+			this.outputs.set(workId, { key, text, version: ++this.outputReads });
+			this.notify();
+		};
 		void this.output(workId).then(
 			(tail) => {
-				if (this.outputs.get(workId) !== reading) return;
-				this.outputs.set(workId, { key, text: tail.text, version: ++this.outputReads });
-				this.notify();
+				const latest = this.item(workId)?.outcome;
+				const keep = tail.final && held?.text !== undefined && (latest === undefined || latest === "interrupted");
+				end(keep ? held.text : tail.text);
 			},
-			() => {
-				if (this.outputs.get(workId) === reading) this.outputs.set(workId, { key, ...kept });
-			},
+			() => end(held?.text),
 		);
 		return held?.text;
 	}

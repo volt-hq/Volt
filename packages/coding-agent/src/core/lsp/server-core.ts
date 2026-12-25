@@ -13,12 +13,18 @@ import type { ChildProcess } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnProcess, spawnProcessSync } from "../../utils/child-process.ts";
+import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { HostActions } from "../session/host-actions.ts";
 import type { WorkExecution } from "../work/registry.ts";
 import { LspClient } from "./client.ts";
 import { type LspLaunchDescriptor, resolveLspLaunch } from "./command-resolver.ts";
-import type { LspInstallRecipe, ResolvedLspConfig, ResolvedLspServerConfig } from "./config.ts";
+import {
+	type LspInstallRecipe,
+	type ResolvedLspConfig,
+	type ResolvedLspServerConfig,
+	TYPESCRIPT_INSTALL_VERSION,
+} from "./config.ts";
 import { isManagedLspObservation } from "./managed-observation.ts";
 import type { LspServerStatus } from "./manager.ts";
 import { LspOperationError, type LspResult, lspErrorResult, lspResult, waitForLsp } from "./outcome.ts";
@@ -255,7 +261,7 @@ export function runDefaultLspInstallCommand(
 		let settled = false;
 		const child = spawnProcess(command[0], [...command.slice(1)], {
 			cwd: options.cwd,
-			env: process.env,
+			env: conversationEnvironment(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 
@@ -446,6 +452,7 @@ export class LspServerCore {
 		const locator = server.usesBuiltInCommand ? toolchainLocatorFor(server.command[0]) : undefined;
 		const launch = resolveLspLaunch(server.command, {
 			projectCwd: this.projectCwd,
+			environment: conversationEnvironment(),
 			...(locator ? { toolchain: { locator: this.cachedToolchainLocator(key, locator), root } } : {}),
 		});
 		this.launches.set(key, launch);
@@ -760,7 +767,7 @@ export class LspServerCore {
 				title: `Install ${server.name} language server?`,
 				message:
 					server.name === "typescript"
-						? `The built-in TypeScript executable is missing or incompatible with native LSP. Install TypeScript 7.0.2? This replaces the global compiler. Alternatively set lsp.servers.typescript.command to an explicit compatible executable. Optional native dependencies are required; lifecycle scripts are disabled.`
+						? `The built-in TypeScript executable is missing or incompatible with native LSP. Install TypeScript ${TYPESCRIPT_INSTALL_VERSION}? This replaces the global compiler. Alternatively set lsp.servers.typescript.command to an explicit compatible executable. Optional native dependencies are required; lifecycle scripts are disabled.`
 						: `Volt tried to use LSP for ${server.name}, but ${recipe.binary} is not installed. Install it now and retry diagnostics?`,
 				confirmLabel: "Install",
 				cancelLabel: "Skip",

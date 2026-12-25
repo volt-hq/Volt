@@ -1,6 +1,8 @@
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import lockfile from "proper-lockfile";
+import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant } from "./access-grant.ts";
 import {
 	type AuthorizeIrohRemoteClientOptions,
@@ -11,12 +13,14 @@ import {
 import type { IrohRemoteHello } from "./handshake.ts";
 import { canonicalizePersistedIrohRemoteAllowTools } from "./protocol.ts";
 import {
+	bindIrohRemoteWorktreeSessionReference,
 	createEmptyIrohRemoteHostState,
 	type IrohRemoteClient,
 	type IrohRemoteHostState,
 	type IrohRemotePairingSecretTombstone,
 	type IrohRemotePendingPairingTicket,
 	type IrohRemotePushTarget,
+	type IrohRemoteReviewFindingsChat,
 	type IrohRemoteRevokedClient,
 	type IrohRemoteWorkspace,
 	type IrohRemoteWorkspaceWorktree,
@@ -25,6 +29,7 @@ import {
 } from "./state.ts";
 import {
 	findIrohRemoteWorkspace,
+	getIrohRemoteWorkspaceAvailabilityStatus,
 	getIrohRemoteWorkspaceNameAlias,
 	getIrohRemoteWorkspaceStatuses,
 	type IrohRemoteWorkspaceAvailabilityClassifier,
@@ -35,8 +40,20 @@ import {
 
 export interface IrohRemoteHostStateStore {
 	read(): IrohRemoteHostState | Promise<IrohRemoteHostState>;
-	/** Resolve only after the supplied snapshot is durably persisted. */
-	write(state: IrohRemoteHostState): void | Promise<void>;
+	/**
+	 * Make the supplied snapshot current. Resolve only after it is durably persisted, unless `mayWait` is true: then
+	 * it may be saved later.
+	 */
+	write(state: IrohRemoteHostState, mayWait: boolean): void | Promise<void>;
+}
+
+/**
+ * Whether an authorization was a paired device's plain reconnect: accepted, with no pairing code used up, as every
+ * pairing does, and no expired ticket retired. It changes no authority, only when the device was last seen and its
+ * label, so its save may wait.
+ */
+export function isPlainIrohRemoteReconnect(result: IrohRemoteClientAuthorizationResult): boolean {
+	return result.ok && !result.pairingSecretConsumed && result.expiredPairingTickets === undefined;
 }
 
 export class IrohRemoteStatePersistenceAmbiguousError extends Error {
@@ -73,6 +90,20 @@ export type IrohRemoteClientAccessUpdateResult =
 			reason: "not_found" | "revision_conflict" | "revision_exhausted";
 			currentRevision?: number;
 	  };
+
+/** Most findings chats a paired device keeps; past it, the oldest are forgotten. */
+export const IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX = 256;
+
+/** A review run as a device's findings chat is keyed: its id and the conversation whose log anchors it. */
+export interface IrohRemoteReviewFindingsChatRun {
+	readonly runId: string;
+	readonly sourceSessionId: string;
+	readonly sourceSessionGeneration: string;
+}
+
+export type IrohRemoteReviewFindingsChatOpenResult =
+	| { ok: true; chat: IrohRemoteReviewFindingsChat }
+	| { ok: false; reason: "authorization_changed" };
 
 export type IrohRemoteAuthorizedSessionSelectionResult =
 	| { ok: true; client: IrohRemoteClient; previousSessionId: string | undefined }
@@ -121,6 +152,22 @@ export class IrohRemoteWorkspaceHasWorktreesError extends Error {
 
 export function isIrohRemoteWorkspaceHasWorktreesError(error: unknown): error is IrohRemoteWorkspaceHasWorktreesError {
 	return error instanceof IrohRemoteWorkspaceHasWorktreesError;
+}
+
+/** An explicit registration asked for the name of a workspace whose folder is another one that may still exist. */
+export class IrohRemoteWorkspaceNameTakenError extends Error {
+	readonly code = "workspace_name_taken";
+
+	constructor(workspace: IrohRemoteWorkspace) {
+		// One shell argument, so that the command can be copied: a name may hold spaces.
+		const nameArgument = /^[\w.-]+$/.test(workspace.name) ? workspace.name : `"${workspace.name}"`;
+		super(
+			`Workspace name ${workspace.name} belongs to ${workspace.path}. ` +
+				'Choose another name with "volt remote workspace add <path> --name <name>", ' +
+				`or first run: volt remote workspace remove ${nameArgument}`,
+		);
+		this.name = "IrohRemoteWorkspaceNameTakenError";
+	}
 }
 
 export class IrohRemoteWorktreeParentWorkspaceNotFoundError extends Error {
@@ -199,14 +246,24 @@ export class IrohRemoteHostStateManager {
 		return this.runExclusive(async () => cloneHostState(await this.loadUnlocked()));
 	}
 
-	async upsertWorkspace(
-		workspace: IrohRemoteWorkspace,
-		allowTools?: string,
-		visibility?: "shared",
-	): Promise<IrohRemoteWorkspace> {
+	/**
+	 * Register or update `workspace`. An explicit registration (`shared`) never
+	 * takes a name from another folder, unless that folder is gone: it throws
+	 * {@link IrohRemoteWorkspaceNameTakenError}. The check is in the state
+	 * change, so that two registrations at once cannot both pass it.
+	 */
+	async upsertWorkspace(workspace: IrohRemoteWorkspace, visibility?: "shared"): Promise<IrohRemoteWorkspace> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
-			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, allowTools, visibility);
+			const holder = visibility === "shared" ? findIrohRemoteWorkspace(state, workspace.name) : undefined;
+			if (
+				holder !== undefined &&
+				holder.path !== workspace.path &&
+				(await getIrohRemoteWorkspaceAvailabilityStatus(holder)) !== "missing"
+			) {
+				throw new IrohRemoteWorkspaceNameTakenError(holder);
+			}
+			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, visibility);
 			await this.saveUnlocked(state);
 			return cloneWorkspace(savedWorkspace);
 		});
@@ -360,16 +417,28 @@ export class IrohRemoteHostStateManager {
 		});
 	}
 
-	async bindWorktreeSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void> {
+	async bindWorktreeSession(
+		workspaceName: string,
+		worktreeId: string,
+		session: string | SessionReference,
+		defaultSessionDir?: string,
+	): Promise<void> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
 			const worktree = state.worktrees.find(
 				(entry) => entry.workspaceName === workspaceName && entry.id === worktreeId,
 			);
-			if (!worktree || worktree.sessionIds.includes(sessionId)) {
-				return;
+			if (!worktree) return;
+			// A reference can qualify an earlier ID-only binding. A bare ID alone
+			// never establishes which store the conversation came from.
+			if (typeof session === "string") {
+				if (worktree.sessionIds.includes(session)) return;
+				worktree.sessionIds.push(session);
+			} else {
+				const bound = bindIrohRemoteWorktreeSessionReference(worktree, session, defaultSessionDir);
+				if (isDeepStrictEqual(bound, worktree)) return;
+				state.worktrees[state.worktrees.indexOf(worktree)] = bound;
 			}
-			worktree.sessionIds = [...worktree.sessionIds, sessionId];
 			await this.saveUnlocked(state);
 		});
 	}
@@ -443,7 +512,7 @@ export class IrohRemoteHostStateManager {
 				workspaceStatuses,
 			});
 			try {
-				await this.saveUnlocked(state);
+				await this.saveUnlocked(state, isPlainIrohRemoteReconnect(result));
 			} catch (error) {
 				await this.restoreAfterFailedPersistence(previousState);
 				throw error;
@@ -531,6 +600,9 @@ export class IrohRemoteHostStateManager {
 			const client = state.clients.find((entry) => entry.nodeId === nodeId);
 			if (!client) {
 				return undefined;
+			}
+			if (client.lastSessionIdByWorkspace?.[workspace] === sessionId) {
+				return cloneClient(client);
 			}
 			const previousState = cloneHostState(state);
 			client.lastSessionIdByWorkspace = {
@@ -627,6 +699,90 @@ export class IrohRemoteHostStateManager {
 			} else {
 				client.lastSessionIdByWorkspace[workspace] = previousSessionId;
 			}
+			try {
+				await this.saveUnlocked(state);
+			} catch (error) {
+				await this.restoreAfterFailedPersistence(previousState);
+				throw error;
+			}
+			return true;
+		});
+	}
+
+	/**
+	 * The authorized device's findings chat of review run `run` in its workspace registration: the one it has, or
+	 * else a reservation of the conversation id `sessionId`, durable before it resolves. A chat linked to the
+	 * conversation `replaces` gives way to such a reservation; a chat linked to another, or only reserved, is
+	 * returned as it is. The device's chats of the workspace's earlier registrations are dropped, and past
+	 * {@link IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX} its oldest are forgotten. Fails when the authorization is no
+	 * longer current, or the device was paired again.
+	 */
+	async openReviewFindingsChat(
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		run: IrohRemoteReviewFindingsChatRun,
+		sessionId: string,
+		replaces?: string,
+		now = Date.now(),
+	): Promise<IrohRemoteReviewFindingsChatOpenResult> {
+		return this.runExclusive(async () => {
+			const state = await this.loadUnlocked();
+			const client = findingsChatClient(state, authorization);
+			if (!client || authorization.workspaceGeneration === undefined) {
+				return { ok: false, reason: "authorization_changed" };
+			}
+			const existing = client.reviewFindingsChats?.find((chat) => isFindingsChatOf(chat, authorization, run));
+			if (existing && (existing.sessionGeneration === undefined || existing.sessionId !== replaces)) {
+				return { ok: true, chat: { ...existing } };
+			}
+			const previousState = cloneHostState(state);
+			const chat: IrohRemoteReviewFindingsChat = {
+				workspace: authorization.workspace.name,
+				workspaceGeneration: authorization.workspaceGeneration,
+				runId: run.runId,
+				sourceSessionId: run.sourceSessionId,
+				sourceSessionGeneration: run.sourceSessionGeneration,
+				sessionId,
+				createdAt: now,
+			};
+			const kept = (client.reviewFindingsChats ?? []).filter(
+				(entry) =>
+					entry !== existing &&
+					state.workspaceGenerations.some(
+						(record) =>
+							record.workspaceName === entry.workspace && record.generation === entry.workspaceGeneration,
+					),
+			);
+			client.reviewFindingsChats = [...kept, chat].slice(-IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX);
+			try {
+				await this.saveUnlocked(state);
+			} catch (error) {
+				await this.restoreAfterFailedPersistence(previousState);
+				throw error;
+			}
+			return { ok: true, chat: { ...chat } };
+		});
+	}
+
+	/**
+	 * Link the authorized device's findings chat of `run`, reserved as `sessionId`, to that conversation's log
+	 * `sessionGeneration`, durably. False, changing nothing, when the authorization is no longer current, or the
+	 * chat is gone or reserved as another conversation; true again for the same link.
+	 */
+	async linkReviewFindingsChat(
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		run: IrohRemoteReviewFindingsChatRun,
+		sessionId: string,
+		sessionGeneration: string,
+	): Promise<boolean> {
+		return this.runExclusive(async () => {
+			const state = await this.loadUnlocked();
+			const chat = findingsChatClient(state, authorization)?.reviewFindingsChats?.find((entry) =>
+				isFindingsChatOf(entry, authorization, run),
+			);
+			if (chat?.sessionId !== sessionId) return false;
+			if (chat.sessionGeneration !== undefined) return chat.sessionGeneration === sessionGeneration;
+			const previousState = cloneHostState(state);
+			chat.sessionGeneration = sessionGeneration;
 			try {
 				await this.saveUnlocked(state);
 			} catch (error) {
@@ -841,11 +997,12 @@ export class IrohRemoteHostStateManager {
 		return this.state;
 	}
 
-	private async saveUnlocked(state: IrohRemoteHostState | undefined): Promise<void> {
+	/** Save `state`, durably before it resolves unless `mayWait` lets a custom store save it later. */
+	private async saveUnlocked(state: IrohRemoteHostState | undefined, mayWait = false): Promise<void> {
 		const stateToSave = state ? cloneHostState(state) : createEmptyIrohRemoteHostState();
 		this.state = stateToSave;
 		if (this.store) {
-			await this.store.write(cloneHostState(stateToSave));
+			await this.store.write(cloneHostState(stateToSave), mayWait);
 			return;
 		}
 		if (this.statePath) {
@@ -858,7 +1015,7 @@ export class IrohRemoteHostStateManager {
 		this.state = restoredState;
 		try {
 			if (this.store) {
-				await this.store.write(cloneHostState(restoredState));
+				await this.store.write(cloneHostState(restoredState), false);
 			} else if (this.statePath) {
 				await writeIrohRemoteHostState(this.statePath, restoredState);
 			}
@@ -895,6 +1052,30 @@ export function getIrohRemoteAuthorizationLoss(
 	return "revoked";
 }
 
+/** The client record an authorization's findings chats are kept on: its pairing's, while the authorization is current. */
+function findingsChatClient(
+	state: IrohRemoteHostState,
+	authorization: IrohRemoteClientAuthorizationSuccess,
+): IrohRemoteClient | undefined {
+	if (!isAuthorizationCurrentInState(state, authorization)) return undefined;
+	const client = state.clients.find((entry) => entry.nodeId === authorization.client.nodeId);
+	return client?.pairedAt === authorization.client.pairedAt ? client : undefined;
+}
+
+function isFindingsChatOf(
+	chat: IrohRemoteReviewFindingsChat,
+	authorization: IrohRemoteClientAuthorizationSuccess,
+	run: IrohRemoteReviewFindingsChatRun,
+): boolean {
+	return (
+		chat.workspace === authorization.workspace.name &&
+		chat.workspaceGeneration === authorization.workspaceGeneration &&
+		chat.runId === run.runId &&
+		chat.sourceSessionId === run.sourceSessionId &&
+		chat.sourceSessionGeneration === run.sourceSessionGeneration
+	);
+}
+
 function isAuthorizationCurrentInState(
 	state: IrohRemoteHostState,
 	authorization: IrohRemoteClientAuthorizationSuccess,
@@ -909,7 +1090,6 @@ function isAuthorizationCurrentInState(
 		client.allowedTools === authorization.client.allowedTools &&
 		isIrohRemoteClientAllowedForWorkspace(client, authorization.workspace.name, state.workspaces) &&
 		workspace?.path === authorization.workspace.path &&
-		workspace.allowedTools === authorization.workspace.allowedTools &&
 		workspaceGeneration === authorization.workspaceGeneration
 	);
 }
@@ -947,6 +1127,9 @@ function cloneClient(client: IrohRemoteClient): IrohRemoteClient {
 		rpcGrant: cloneIrohRemoteRpcGrant(client.rpcGrant),
 		...(client.lastSessionIdByWorkspace ? { lastSessionIdByWorkspace: { ...client.lastSessionIdByWorkspace } } : {}),
 		...(client.pushTargets ? { pushTargets: client.pushTargets.map((target) => clonePushTarget(target)) } : {}),
+		...(client.reviewFindingsChats
+			? { reviewFindingsChats: client.reviewFindingsChats.map((chat) => ({ ...chat })) }
+			: {}),
 	};
 }
 

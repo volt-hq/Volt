@@ -24,15 +24,17 @@
  *   opening (or starting)  -> wait for that same open (concurrent opens share it)
  *   closing, or retiring   -> wait for its release or the worker's exit, then route
  *   nobody hosts it        -> route it into a live worker of the same key and
- *                             compatibility key with room (`worker_open`), else spawn
+ *                             compatibility key with room (`worker_open`), else briefly
+ *                             wait for a matching startup or spawn
  *
  * Retention is per group: a group is attached while any relayed stream of
  * one of its conversations is offered or open, else detached. The retention
  * TTL (`detachedRuntimeTtlMs` in the daemon's state settings) runs only while
  * the group is open, detached, and idle (the worker's last `worker_activity`);
  * when it fires, the worker is asked to close the group and may refuse because
- * it turned active. A worker that hosts nothing after a release retires
- * (`worker_stop`).
+ * it turned active. A worker that neither refuses a close nor finishes it
+ * within `WORKER_CLOSE_TIMEOUT_MS` is stuck, and retires without the option to
+ * refuse. A worker that hosts nothing after a release retires (`worker_stop`).
  * One conversation can be closed without the option to refuse (a revoked
  * client, a removed worktree, a phone's fresh pairing), leaving the worker's
  * other groups serving. A worker a TUI spawned for a conversation without a
@@ -42,14 +44,17 @@
  * client left for `EXCLUSIVE_WORKER_RETENTION_MS` (its client reconnects
  * within it after a move). A fenced workspace closes admission for that
  * workspace and retires its workers without the option to refuse, until
- * their exit is observed. A worker's exit, however it happens, removes its
- * record and fails the opens that waited for its conversations. A worker
- * opening a TUI's conversation may ask the TUI whose open opens it
- * (`worker_host_request`: its project trust prompts, P7-8b); the wait for
- * that conversation's `worker_ready` pauses while the TUI is asked, and
- * starts over once it answered. A TUI's new conversation may be created by
- * its worker once that decided its project trust (#1127): its `worker_ready`
- * reports the log, which the registry keeps as the conversation's.
+ * their exit is observed. Authority lost while a worker retires for another
+ * reason still reaches it, and stops at once the turns it covers: one group's,
+ * or for a fence every one, within the time limit that already runs. A
+ * worker's exit, however it happens, removes its record and fails the opens
+ * that waited for its conversations. A worker opening a TUI's conversation
+ * may ask the TUI whose open opens it (`worker_host_request`: its project
+ * trust prompts, P7-8b); the wait for that conversation's `worker_ready`
+ * pauses while the TUI is asked, and starts over once it answered. A TUI's
+ * new conversation may be created by its worker once that decided its project
+ * trust (#1127): its `worker_ready` reports the log, which the registry keeps
+ * as the conversation's.
  *
  * A TUI's trust preflight spawns a worker of its own that hosts nothing: it
  * is never routed into, asks that TUI as an open would, reports what it
@@ -76,21 +81,28 @@ import {
 	type WorkerSpawnSpec,
 	type WorkerStopReason,
 } from "./control-protocol.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "./process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher } from "./worker-launcher.ts";
-import { type WorkerCompatibility, workerCompatibilityKey } from "./worker-spawn-options.ts";
+import { splitWorkerEnvironment, type WorkerCompatibility, workerCompatibilityKey } from "./worker-spawn-options.ts";
 
-/** How long a forced stop may take before the daemon stops waiting for the worker: its 60 s turn cap, and margin. */
+/** How long a forced stop may take before the daemon kills the worker: its 60 s turn cap, and margin. */
 export const WORKER_FORCED_STOP_TIMEOUT_MS = 75_000;
 
+/** How long the daemon, as it stops, waits for its workers to exit: a forced stop, then the kill of a stuck worker. */
+export const WORKERS_STOP_TIMEOUT_MS = WORKER_FORCED_STOP_TIMEOUT_MS + TREE_SWEEP_TIMEOUT_MS;
+
 /**
- * How long a forced close of one conversation may take before the daemon
- * retires its worker: the 60 s turn cap, the 15 s its head's release waits
- * for the group's pending claims, and margin.
+ * How long a close of one conversation, forced or not, may take before the
+ * daemon retires its worker: a forced close's 60 s turn cap, the 15 s its
+ * head's release waits for the group's pending claims, and margin.
  */
-export const WORKER_FORCED_CLOSE_TIMEOUT_MS = 90_000;
+export const WORKER_CLOSE_TIMEOUT_MS = 90_000;
 
 /** How long a worker may take to open a conversation (a replacement retries a held lock for 75 s). */
 export const WORKER_READY_TIMEOUT_MS = 90_000;
+
+/** Allow a cold extension load under contention, without waiting out another session's 75 s log lock. */
+export const WORKER_SHARE_WAIT_MS = 5_000;
 
 /** The top-level conversations one worker hosts at most (D11 revised). */
 export const MAX_WORKER_CONVERSATIONS = 6;
@@ -102,6 +114,12 @@ export const MAX_WORKER_HOSTED_SESSIONS = 256;
 export const EXCLUSIVE_WORKER_RETENTION_MS = 10_000;
 
 export type WorkerState = "starting" | "live" | "retiring";
+
+/** A hosted session as the `sessions` query reports it (`runtimeState`, `runtimeActivity`). */
+export interface WorkerSessionRuntime {
+	readonly runtimeState: "attached" | "detached";
+	readonly runtimeActivity: "running" | "idle";
+}
 
 /** The registry key of an open. */
 export interface WorkerOpenKey {
@@ -168,7 +186,7 @@ export interface WorkerTrustPreflight {
 
 /** An open failed: the worker could not open its conversation, or it exited first. */
 export class WorkerOpenError extends Error {
-	/** A phone handshake outcome the worker reported, such as conversation_locked. */
+	/** What the worker reported: a phone handshake outcome, such as conversation_locked, or session_exists. */
 	readonly outcome: string | undefined;
 	constructor(message: string, outcome?: string) {
 		super(message);
@@ -176,6 +194,8 @@ export class WorkerOpenError extends Error {
 		this.outcome = outcome;
 	}
 }
+
+class ProcessRequired extends WorkerOpenError {}
 
 export interface WorkerRegistryAuditEvent {
 	readonly type:
@@ -204,12 +224,16 @@ export interface WorkerRegistryOptions {
 	/** The daemon's `detachedRuntimeTtlMs` state setting, read whenever a detached idle group arms its timer. */
 	detachedRuntimeTtlMs(): number;
 	/**
-	 * Whether `sessionId` is a stored session `workspaceName` owns, found in
+	 * The log of `sessionId` when `workspaceName` owns it, found in
 	 * the session directory of the claiming group's top-level conversation (a
 	 * custom store) or the default store: a worker claims only its own
 	 * workspace's sessions.
 	 */
-	sessionInWorkspace(workspaceName: string, sessionId: string, sessionDirectory?: string): Promise<boolean>;
+	sessionInWorkspace(
+		workspaceName: string,
+		sessionId: string,
+		sessionDirectory?: string,
+	): Promise<SessionReference | undefined>;
 	audit(event: WorkerRegistryAuditEvent): void;
 	log?(level: "info" | "warn" | "error", message: string, details?: Record<string, unknown>): void;
 }
@@ -218,6 +242,8 @@ interface HostedSession {
 	/** `conversation`: a top-level conversation, heading its group. */
 	readonly kind: "conversation" | WorkerHostKind;
 	readonly parentSessionId?: string;
+	/** The log verified at claim time, or null for a claim in memory. Top-level sessions use their spec. */
+	readonly claimedRef?: SessionReference | null;
 	/** The top-level conversation whose group it is in (itself for one). */
 	readonly top: string;
 }
@@ -232,6 +258,10 @@ interface CloseRequest {
 
 /** A top-level conversation of a worker, and its group's retention. */
 interface TopLevelConversation {
+	processRequired?: boolean;
+	/** Waiters must let the original opener reserve its one retry after an admission refusal. */
+	admission?: PromiseWithResolvers<void>;
+	handoff?: CloseRequest;
 	state: "opening" | "open" | "closing";
 	/** Whether the worker reported it open. */
 	opened: boolean;
@@ -268,6 +298,8 @@ interface StopRequest {
 }
 
 interface WorkerRecord {
+	/** Retained only for isolated hosts, to move a group without adopting the reconnecting client's environment. */
+	isolatedEnv?: Readonly<Record<string, string>>;
 	readonly workerId: string;
 	readonly token: Buffer;
 	tokenUsed: boolean;
@@ -284,12 +316,19 @@ interface WorkerRecord {
 	/** What it was spawned with (its first conversation's spec). */
 	spec: WorkerSpawnSpec | undefined;
 	readonly compatibilityKey: string;
+	/** Distinct unowned opens waiting for this startup. They cannot be sent until the first ready. */
+	waiters: number;
+	readonly shareUntil: number;
 	/** The only client key whose opens reach this worker (`--no-session`, D15). */
 	readonly exclusiveTo: string | undefined;
 	launched: LaunchedWorker | undefined;
 	connectionId: string | undefined;
-	/** Its key's generation was fenced, or it is being stopped without the option to refuse. */
-	forced: boolean;
+	/**
+	 * Why it is being stopped without the option to refuse, undefined while it
+	 * is not: `authority` once its key's generation was fenced, also when it
+	 * was stopping for another reason already.
+	 */
+	forced: WorkerStopReason | undefined;
 	/** The hosted conversations the worker last reported active. */
 	active: Set<string>;
 	readonly attachments: Map<number, { readonly kind: WorkerClientKind; readonly sessionId: string }>;
@@ -333,6 +372,8 @@ export class WorkerRegistry {
 	private readonly options: WorkerRegistryOptions;
 	/** Registered workers: starting, live, or retiring. */
 	private readonly workers = new Map<string, WorkerRecord>();
+	/** The first opener of an unowned ID gets to choose its placement and answer its questions. */
+	private readonly pending = new Map<string, Promise<void>>();
 	/** Workspaces with a fence in flight: admission closes until its fenced workers exited. */
 	private readonly fences = new Map<string, Promise<void>>();
 	private readonly exitListeners = new Set<(workerId: string, exit: WorkerExit) => void>();
@@ -341,6 +382,7 @@ export class WorkerRegistry {
 	>();
 	private readonly hostsListeners = new Set<(workspaceName: string, sessionId: string, hosted: boolean) => void>();
 	private closed = false;
+	private stopped: Promise<void> | undefined;
 
 	constructor(options: WorkerRegistryOptions) {
 		this.options = options;
@@ -355,7 +397,8 @@ export class WorkerRegistry {
 	 * synchronously with the lookup of the live worker hosting the session, so
 	 * no retention can fire between them. With no host, the open routes into a
 	 * live worker of the same key whose compatibility key is the open's
-	 * (`compatibility` in `env`) and that has room, else spawns one; `prepare`
+	 * (`compatibility` in `env`) and that has room, briefly waiting for a
+	 * compatible startup when necessary, else spawns one. `prepare`
 	 * builds the conversation either way, once. Concurrent opens of the session
 	 * share that open and fail with it. A closing group or a retiring host is
 	 * waited for until it was released or exited. An open of a fenced
@@ -385,12 +428,16 @@ export class WorkerRegistry {
 		if (options.exclusive === true && options.client === undefined) {
 			throw new WorkerOpenError("An exclusive worker needs its client's key", "invalid_conversation_target");
 		}
-		const compatibilityKey = workerCompatibilityKey(options.compatibility, options.env);
+		let compatibility = options.compatibility;
+		let compatibilityKey = workerCompatibilityKey(compatibility, options.env);
+		const deadline = Date.now() + WORKER_SHARE_WAIT_MS;
+		let waited = false;
 		let prepared: Promise<WorkerSpawnInput> | undefined;
 		// A conversation is prepared once (a new one's log is created then), whichever worker opens it.
 		const prepare = (): Promise<WorkerSpawnInput> => {
 			prepared ??= options.prepare();
-			return prepared;
+			const isolated = compatibility.origin === "tui" && compatibility.terminalEnv !== undefined;
+			return prepared.then((input) => (input.origin === "tui" && isolated ? { ...input, terminalEnv: {} } : input));
 		};
 		let reserved: { readonly record: WorkerRecord; readonly outcome: "spawned" | "routed" } | undefined;
 		for (;;) {
@@ -406,7 +453,33 @@ export class WorkerRegistry {
 			}
 			const host = this.hostOf(key.sessionId);
 			if (!host) {
-				const shared = options.exclusive === true ? undefined : this.routable(key, compatibilityKey);
+				const pending = this.pending.get(key.sessionId);
+				if (pending) {
+					await this.waitFor(pending, options.signal);
+					continue;
+				}
+				const placement = options.exclusive
+					? { reason: "exclusive" }
+					: this.placement(key, compatibility, compatibilityKey, deadline);
+				if (placement.starting) {
+					const { starting } = placement;
+					const wake = Promise.withResolvers<void>();
+					this.pending.set(key.sessionId, wake.promise);
+					starting.waiters++;
+					waited = true;
+					const timer = setTimeout(wake.resolve, Math.min(starting.shareUntil, deadline) - Date.now());
+					try {
+						await this.waitFor(Promise.race([starting.changed.promise, wake.promise]), options.signal);
+					} finally {
+						clearTimeout(timer);
+						starting.waiters--;
+						this.pending.delete(key.sessionId);
+						wake.resolve();
+					}
+					// No ownership or capacity was granted. Recheck every admission condition before taking either.
+					continue;
+				}
+				const shared = placement.live;
 				const record =
 					shared ??
 					this.reserve(key, origin, compatibilityKey, options.exclusive === true ? options.client : undefined);
@@ -415,12 +488,21 @@ export class WorkerRegistry {
 					: record.conversations.get(key.sessionId);
 				if (!conversation) throw new Error("A reserved worker has no conversation");
 				conversation.ask = options.ask;
+				if (compatibility.origin === "tui" && compatibility.terminalEnv)
+					conversation.admission = Promise.withResolvers<void>();
 				reserved = { record, outcome: shared ? "routed" : "spawned" };
 				conversation.routing++;
 				try {
-					if (shared) await this.openIn(shared, key.sessionId, conversation, prepare, options.env);
-					else await this.launch(record, prepare, options.env);
+					if (shared) await this.openIn(shared, key.sessionId, conversation, prepare, options.env, waited);
+					else await this.launch(record, prepare, options.env, placement.reason, waited);
+				} catch (error) {
+					if (!(error instanceof ProcessRequired) || compatibility.origin !== "tui" || !compatibility.terminalEnv)
+						throw error;
+					// Only the reserving open retries. Reuse even a prepared fork exactly once.
+					compatibility = { origin: "tui", config: compatibility.config };
+					compatibilityKey = workerCompatibilityKey(compatibility, options.env);
 				} finally {
+					conversation.admission?.resolve();
 					conversation.routing--;
 					// Armed for a later turn; the attach below, in this turn, cancels it again.
 					this.updateRetention(record);
@@ -456,6 +538,9 @@ export class WorkerRegistry {
 			if (conversation) conversation.routing++;
 			try {
 				await this.waitFor(opening ? conversation.ready.promise : host.changed.promise, options.signal);
+			} catch (error) {
+				if (!(error instanceof ProcessRequired)) throw error;
+				if (conversation?.admission) await this.waitFor(conversation.admission.promise, options.signal);
 			} finally {
 				if (conversation) conversation.routing--;
 				this.updateRetention(host);
@@ -488,28 +573,50 @@ export class WorkerRegistry {
 	}
 
 	/**
-	 * A live worker an open of an unhosted session in `key` can be routed
-	 * into: connected, unfenced, not exclusive, of the same workspace and
-	 * generation and compatibility key, with room for another top-level
-	 * conversation. The oldest such worker fills first.
+	 * Prefer the oldest eligible live worker, then a startup with a spare slot.
+	 * Report the closest match for a miss without recording keys or environment values.
 	 */
-	private routable(key: WorkerOpenKey, compatibilityKey: string): WorkerRecord | undefined {
-		for (const record of this.workers.values()) {
-			if (
-				record.state === "live" &&
-				!record.forced &&
-				record.connectionId !== undefined &&
-				record.exclusiveTo === undefined &&
-				record.workspaceName === key.workspaceName &&
-				record.workspaceGeneration === key.workspaceGeneration &&
-				record.compatibilityKey === compatibilityKey &&
-				record.conversations.size < MAX_WORKER_CONVERSATIONS &&
-				record.hosts.size < MAX_WORKER_HOSTED_SESSIONS
-			) {
-				return record;
+	private placement(
+		key: WorkerOpenKey,
+		compatibility: WorkerCompatibility,
+		compatibilityKey: string,
+		deadline: number,
+	): { live?: WorkerRecord; starting?: WorkerRecord; reason: string } {
+		const now = Date.now();
+		let starting: WorkerRecord | undefined;
+		let reason = "first_worker";
+		let score = 0;
+		const miss = (rank: number, why: string) => {
+			if (rank > score) {
+				score = rank;
+				reason = why;
 			}
+		};
+		for (const record of this.workers.values()) {
+			if (record.workspaceName !== key.workspaceName) miss(1, "workspace");
+			else if (record.workspaceGeneration !== key.workspaceGeneration) miss(2, "generation");
+			else if (record.forced || record.state === "retiring") miss(3, "retiring");
+			else if (record.exclusiveTo !== undefined || record.preflight) miss(4, "private_worker");
+			else if (record.origin !== compatibility.origin) miss(5, "origin");
+			else if (record.compatibilityKey !== compatibilityKey) {
+				const envOnly =
+					compatibility.origin === "tui" &&
+					record.spec?.origin === "tui" &&
+					workerCompatibilityKey(compatibility, undefined) === workerCompatibilityKey(record.spec, undefined);
+				miss(envOnly ? 7 : 6, envOnly ? "environment" : "configuration");
+			} else if (
+				record.conversations.size + record.waiters >= MAX_WORKER_CONVERSATIONS ||
+				record.hosts.size + record.waiters >= MAX_WORKER_HOSTED_SESSIONS
+			) {
+				miss(8, "capacity");
+			} else if (record.state === "live" && record.connectionId !== undefined) {
+				return { live: record, reason: "live" };
+			} else if (record.openFailure) miss(9, "startup_failed");
+			else if (record.conversations.get(record.primarySessionId)?.asking) miss(9, "startup_prompt");
+			else if (now >= Math.min(deadline, record.shareUntil)) miss(9, "startup_timeout");
+			else if (record.state === "starting") starting ??= record;
 		}
-		return undefined;
+		return { starting, reason };
 	}
 
 	/** Register a starting worker for `key` synchronously, so concurrent opens of the session wait for it. */
@@ -548,10 +655,12 @@ export class WorkerRegistry {
 			conversations: new Map(),
 			spec: undefined,
 			compatibilityKey,
+			waiters: 0,
+			shareUntil: Date.now() + WORKER_SHARE_WAIT_MS,
 			exclusiveTo,
 			launched: undefined,
 			connectionId: undefined,
-			forced: false,
+			forced: undefined,
 			active: new Set(),
 			attachments: new Map(),
 			stop: undefined,
@@ -611,7 +720,7 @@ export class WorkerRegistry {
 			preflight,
 		);
 		this.workers.set(record.workerId, record);
-		this.start(record, input, options.env);
+		this.start(record, input, options.env, "preflight", false);
 		return preflight.result.promise;
 	}
 
@@ -660,6 +769,8 @@ export class WorkerRegistry {
 		record: WorkerRecord,
 		prepare: () => Promise<WorkerSpawnInput>,
 		env: Readonly<Record<string, string>> | undefined,
+		reason: string,
+		waited: boolean,
 	): Promise<void> {
 		const conversation = record.conversations.get(record.primarySessionId);
 		if (!conversation) throw new Error("A starting worker has no conversation");
@@ -672,8 +783,24 @@ export class WorkerRegistry {
 			this.finish(record, { reason: "failed", error: errorMessage(error) }, error);
 			throw error;
 		}
-		this.start(record, input, env);
+		this.start(record, input, env, reason, waited);
 		await conversation.ready.promise;
+	}
+
+	/** A placement snapshot for the workspace. Never include environment, configuration or keys. */
+	private occupancy(record: WorkerRecord): { workers: number; conversations: number; detachedIdle: number } {
+		let workers = 0;
+		let conversations = 0;
+		let detachedIdle = 0;
+		for (const worker of this.workers.values()) {
+			if (worker.workspaceName !== record.workspaceName) continue;
+			workers++;
+			for (const [top, conversation] of worker.conversations) {
+				conversations++;
+				if (this.detachedIdle(worker, top, conversation)) detachedIdle++;
+			}
+		}
+		return { workers, conversations, detachedIdle };
 	}
 
 	/** Start the worker `record` registered for `input`; throws, having finished the record, when it cannot. */
@@ -681,13 +808,20 @@ export class WorkerRegistry {
 		record: WorkerRecord,
 		input: WorkerSpawnInput,
 		env: Readonly<Record<string, string>> | undefined,
+		reason: string,
+		waited: boolean,
 	): void {
 		if (record.state !== "starting" || record.forced || this.closed) {
 			const error = new WorkerOpenError("Workspace authority changed; reconnect", "workspace_authorization_removed");
 			this.finish(record, { reason: "failed", error: error.message }, error);
 			throw error;
 		}
-		record.spec = { ...input, workerId: record.workerId };
+		const split =
+			input.origin === "tui" && env !== undefined && !record.preflight && record.exclusiveTo === undefined
+				? splitWorkerEnvironment(input.config, env, input.terminalEnv !== undefined)
+				: undefined;
+		if (input.origin === "tui" && input.terminalEnv && split) record.isolatedEnv = split.base;
+		record.spec = { ...input, workerId: record.workerId, ...(split?.terminal && { terminalEnv: split.terminal }) };
 		const conversation = record.conversations.get(record.primarySessionId);
 		if (conversation) conversation.spec = record.spec;
 		this.options.audit({
@@ -699,6 +833,9 @@ export class WorkerRegistry {
 				origin: record.origin,
 				sessionId: record.primarySessionId,
 				workspaceGeneration: record.workspaceGeneration,
+				reason,
+				waited,
+				workspaceOccupancy: this.occupancy(record),
 			},
 		});
 		let launched: LaunchedWorker;
@@ -711,7 +848,7 @@ export class WorkerRegistry {
 				// The workspace, not the first conversation's directory: the process outlives that conversation,
 				// and its directory (a managed worktree) may be removed while others still run here.
 				cwd: input.workspace.path,
-				...(env === undefined ? {} : { env }),
+				...(env === undefined ? {} : { env: split?.base ?? env }),
 			});
 		} catch (error) {
 			this.finish(record, { reason: "failed", error: errorMessage(error) }, error);
@@ -743,6 +880,7 @@ export class WorkerRegistry {
 		conversation: TopLevelConversation,
 		prepare: () => Promise<WorkerSpawnInput>,
 		env: Readonly<Record<string, string>> | undefined,
+		waited: boolean,
 	): Promise<void> {
 		let input: WorkerSpawnInput;
 		try {
@@ -767,7 +905,11 @@ export class WorkerRegistry {
 			this.dropConversation(record, sessionId, conversation, error);
 			throw error;
 		}
-		const spec: WorkerSpawnSpec = { ...input, workerId: record.workerId };
+		const terminal =
+			input.origin === "tui" && env !== undefined
+				? splitWorkerEnvironment(input.config, env, input.terminalEnv !== undefined).terminal
+				: undefined;
+		const spec: WorkerSpawnSpec = { ...input, workerId: record.workerId, ...(terminal && { terminalEnv: terminal }) };
 		conversation.spec = spec;
 		this.options.audit({
 			type: "worker_open",
@@ -779,6 +921,9 @@ export class WorkerRegistry {
 				sessionId,
 				workspaceGeneration: record.workspaceGeneration,
 				conversations: record.conversations.size,
+				reason: waited ? "shared_startup" : "live",
+				waited,
+				workspaceOccupancy: this.occupancy(record),
 			},
 		});
 		if (!this.options.sendTo(connectionId, { type: "worker_open", spec })) {
@@ -839,6 +984,7 @@ export class WorkerRegistry {
 		}
 		const spawning = record.state === "starting" && sessionId === record.primarySessionId;
 		conversation.asking++;
+		if (spawning) this.notifyChanged(record);
 		clearTimeout(spawning ? record.readyTimer : conversation.readyTimer);
 		try {
 			return await ask(request, conversation.questions.signal);
@@ -941,14 +1087,15 @@ export class WorkerRegistry {
 		const spec = record.spec;
 		const connectionId = record.connectionId;
 		if (!spec || connectionId === undefined) throw new Error("A live worker has no spawn or connection");
-		const session = record.conversations.get(sessionId)?.spec?.session;
 		return {
 			workerId: record.workerId,
 			origin: record.origin,
 			workspaceName: record.workspaceName,
 			workspaceGeneration: record.workspaceGeneration,
 			sessionId,
-			sessionRef: session !== undefined && "sessionDirectory" in session ? session : undefined,
+			sessionRef: record.conversations.has(sessionId)
+				? (this.sessionRefOf(record.workerId, sessionId) ?? undefined)
+				: undefined,
 			connectionId,
 			spec,
 			compatibilityKey: record.compatibilityKey,
@@ -1075,6 +1222,7 @@ export class WorkerRegistry {
 						return refuse("invalid_sessions", "the worker reported a conversation it was not spawned for");
 					}
 					record.state = "live";
+					this.notifyChanged(record);
 					clearTimeout(record.readyTimer);
 					this.options.audit({
 						type: "worker_ready",
@@ -1117,13 +1265,16 @@ export class WorkerRegistry {
 			}
 			case "worker_open_failed": {
 				const conversation = record.conversations.get(request.sessionId);
-				const failure = new WorkerOpenError(request.message, request.outcome);
+				const failure = request.requiresProcess
+					? new ProcessRequired(request.message)
+					: new WorkerOpenError(request.message, request.outcome);
 				if (record.state === "starting") {
 					if (request.sessionId !== record.primarySessionId) {
 						return refuse("invalid_sessions", "the worker reported a conversation it was not spawned for");
 					}
 					// The worker exits; its first conversation's opens fail with this once it did.
 					record.openFailure = failure;
+					this.notifyChanged(record);
 					return ok;
 				}
 				if (!conversation || conversation.opened) {
@@ -1141,6 +1292,9 @@ export class WorkerRegistry {
 			}
 			case "worker_activity": {
 				record.active = new Set(request.activeSessionIds.filter((sessionId) => record.hosts.has(sessionId)));
+				for (const [id, conversation] of record.conversations) {
+					conversation.processRequired = request.processRequired?.includes(id) ?? false;
+				}
 				this.updateRetention(record);
 				return ok;
 			}
@@ -1154,21 +1308,22 @@ export class WorkerRegistry {
 				// conversations in its memory, which only its client reaches.
 				const parentTop = this.topOf(record, request.parentSessionId);
 				const session = parentTop?.conversation.spec?.session;
-				const owned =
-					request.inMemory === true
-						? record.exclusiveTo !== undefined
-						: await this.options
-								.sessionInWorkspace(
-									record.workspaceName,
-									request.sessionId,
-									session !== undefined && "sessionDirectory" in session
-										? session.sessionDirectory
-										: undefined,
-								)
-								.catch(() => false);
-				const refused = owned
-					? this.claim(record, request.sessionId, request.kind, request.parentSessionId)
-					: { code: "not_found", message: "no such session in the worker's workspace" };
+				let ref: SessionReference | null | undefined;
+				if (request.inMemory === true) {
+					if (record.exclusiveTo !== undefined) ref = null;
+				} else {
+					ref = await this.options
+						.sessionInWorkspace(
+							record.workspaceName,
+							request.sessionId,
+							session !== undefined && "sessionDirectory" in session ? session.sessionDirectory : undefined,
+						)
+						.catch(() => undefined);
+				}
+				const refused =
+					ref === undefined
+						? { code: "not_found", message: "no such session in the worker's workspace" }
+						: this.claim(record, request.sessionId, request.kind, request.parentSessionId, ref);
 				const repeated = refused !== undefined && record.refusedClaims.has(request.sessionId);
 				if (refused !== undefined && record.refusedClaims.size < MAX_WORKER_HOSTED_SESSIONS) {
 					record.refusedClaims.add(request.sessionId);
@@ -1218,6 +1373,38 @@ export class WorkerRegistry {
 					},
 				});
 				this.removeConversation(record, request.sessionId, conversation);
+				const spec = conversation.spec;
+				if (
+					conversation.handoff &&
+					conversation.close === conversation.handoff &&
+					this.isServing(record.workerId) &&
+					record.isolatedEnv &&
+					spec?.origin === "tui" &&
+					spec.terminalEnv &&
+					"sessionDirectory" in spec.session
+				) {
+					// Reserve synchronously after writer release, before any reconnect can claim the session.
+					// This is a resume, even if the original open created a new log or fork.
+					const { workerId: _worker, sessionStart: _cause, terminalEnv, ...resume } = spec;
+					void this.open(
+						{
+							workspaceName: record.workspaceName,
+							workspaceGeneration: record.workspaceGeneration,
+							sessionId: request.sessionId,
+						},
+						{
+							compatibility: { origin: "tui", config: spec.config },
+							client: spec.clientKey,
+							env: { ...record.isolatedEnv, ...terminalEnv },
+							prepare: async () => resume,
+							attach: () => undefined,
+						},
+					).catch(() =>
+						this.options.log?.("warn", "extension handoff could not reopen conversation", {
+							sessionId: request.sessionId,
+						}),
+					);
+				}
 				this.notifyChanged(record);
 				this.retireIfEmpty(record);
 				return ok;
@@ -1301,6 +1488,7 @@ export class WorkerRegistry {
 		sessionId: string,
 		kind: WorkerHostKind,
 		parentSessionId: string,
+		claimedRef: SessionReference | null,
 	): { code: string; message: string } | undefined {
 		if (record.state !== "live" || record.forced || record.connectionId === undefined) {
 			return { code: "not_live", message: "the worker is not live" };
@@ -1339,7 +1527,7 @@ export class WorkerRegistry {
 		if (record.hosts.size >= MAX_WORKER_HOSTED_SESSIONS) {
 			return { code: "too_many", message: "the worker hosts too many conversations" };
 		}
-		record.hosts.set(sessionId, { kind, parentSessionId, top: parent.id });
+		record.hosts.set(sessionId, { kind, parentSessionId, top: parent.id, claimedRef });
 		this.hostsChanged(record.workspaceName, sessionId, true);
 		return undefined;
 	}
@@ -1395,6 +1583,23 @@ export class WorkerRegistry {
 	/** Arm the retention TTL of every detached idle group of `record`; cancel the others'. */
 	private updateRetention(record: WorkerRecord): void {
 		for (const [top, conversation] of record.conversations) {
+			if (
+				conversation.processRequired &&
+				record.isolatedEnv &&
+				this.isServing(record.workerId) &&
+				conversation.state === "open" &&
+				conversation.routing === 0 &&
+				!conversation.close &&
+				!this.groupActive(record, top) &&
+				this.groupOf(record, top).length === 1 &&
+				![...record.attachments.values()].some((a) => a.sessionId === top && a.kind === "remote")
+			) {
+				// A local TUI reconnects on stream loss. Leave phones, child sessions and active work alone.
+				clearTimeout(conversation.retention);
+				conversation.retention = undefined;
+				conversation.handoff = this.sendClose(record, top, conversation, "retention", false);
+				continue;
+			}
 			if (!this.detachedIdle(record, top, conversation)) {
 				clearTimeout(conversation.retention);
 				conversation.retention = undefined;
@@ -1430,7 +1635,15 @@ export class WorkerRegistry {
 		return true;
 	}
 
-	/** Ask the worker to close the group of `top` (`worker_close`); no open reaches the group meanwhile. */
+	/**
+	 * Ask the worker to close the group of `top` (`worker_close`); no open
+	 * reaches the group meanwhile. A worker that has neither refused the close
+	 * nor released the group by the close timeout is stuck (a `session_shutdown`
+	 * handler that never settles): it retires without the option to refuse, its
+	 * other conversations' turns getting the 60 s cap (never aborted at once for
+	 * this group's lost authority). A close that replaces this one has a timeout
+	 * of its own.
+	 */
 	private sendClose(
 		record: WorkerRecord,
 		top: string,
@@ -1461,6 +1674,23 @@ export class WorkerRegistry {
 				force,
 			});
 		}
+		const timer = setTimeout(() => {
+			if (
+				conversation.close !== close ||
+				record.conversations.get(top) !== conversation ||
+				this.workers.get(record.workerId) !== record
+			) {
+				return;
+			}
+			this.options.log?.("warn", "worker did not close a conversation in time; retiring it", {
+				workerId: record.workerId,
+				sessionId: top,
+				force,
+			});
+			void this.retire(record, "retention");
+		}, WORKER_CLOSE_TIMEOUT_MS);
+		timer.unref?.();
+		void close.done.promise.then(() => clearTimeout(timer));
 		return close;
 	}
 
@@ -1468,11 +1698,8 @@ export class WorkerRegistry {
 	 * Close the group of `top` without the option to refuse: the retire
 	 * listeners hear its sessions first (their relays close), then the worker
 	 * closes it, aborting a turn still running after 60 s (at once for lost
-	 * authority). A worker that has not released it by the forced-close timeout
-	 * is stuck: it retires without the option to refuse, its other
-	 * conversations' turns getting the 60 s cap (never aborted at once for this
-	 * group's lost authority). Resolves once the group's head was released, or
-	 * the worker exited.
+	 * authority). Resolves once the group's head was released, or the worker
+	 * exited, which a stuck one does after the close timeout (`sendClose`).
 	 */
 	private async closeTop(
 		record: WorkerRecord,
@@ -1485,18 +1712,8 @@ export class WorkerRegistry {
 			conversation.retention = undefined;
 			const sessionIds = this.groupOf(record, top);
 			for (const listener of [...this.retireListeners]) listener(record.workerId, reason, sessionIds);
-			const close = this.sendClose(record, top, conversation, reason, true);
+			this.sendClose(record, top, conversation, reason, true);
 			this.notifyChanged(record);
-			const timer = setTimeout(() => {
-				if (record.conversations.get(top) !== conversation || this.workers.get(record.workerId) !== record) return;
-				this.options.log?.("warn", "worker did not close a conversation after a forced close; retiring it", {
-					workerId: record.workerId,
-					sessionId: top,
-				});
-				void this.retire(record, "retention");
-			}, WORKER_FORCED_CLOSE_TIMEOUT_MS);
-			timer.unref?.();
-			void close.done.promise.then(() => clearTimeout(timer));
 		}
 		await Promise.race([conversation.close?.done.promise, record.exited.promise]);
 	}
@@ -1552,12 +1769,15 @@ export class WorkerRegistry {
 	 * (the retire listeners), then it stops, aborting a turn still running
 	 * after 60 s. A worker that has not exited by the forced-stop timeout (its
 	 * event loop is blocked) is killed after the processes descended from it,
-	 * so no fence waits for it forever.
+	 * so no fence waits for it forever. Authority lost while it retires for
+	 * another reason sends one more stop, which aborts its turns at once; the
+	 * forced-stop timeout keeps running from the first. Any other later call
+	 * only waits.
 	 * Resolves once it exited.
 	 */
 	private retire(record: WorkerRecord, reason: WorkerStopReason): Promise<WorkerExit> {
 		if (!record.forced) {
-			record.forced = true;
+			record.forced = reason;
 			this.beginRetiring(record);
 			const sessionIds = [...record.hosts.keys()];
 			for (const listener of [...this.retireListeners]) listener(record.workerId, reason, sessionIds);
@@ -1571,6 +1791,9 @@ export class WorkerRegistry {
 			}, WORKER_FORCED_STOP_TIMEOUT_MS);
 			timer.unref?.();
 			void record.exited.promise.then(() => clearTimeout(timer));
+		} else if (reason === "authority" && record.forced !== "authority") {
+			record.forced = reason;
+			this.sendStop(record, reason, true);
 		}
 		return record.exited.promise;
 	}
@@ -1606,15 +1829,19 @@ export class WorkerRegistry {
 	 * Close the conversation hosting `sessionId` of `workspaceName` without the
 	 * option to refuse (its client lost its authority, its worktree is being
 	 * removed, a phone's fresh pairing replaces it): its group closes in its worker, and the
-	 * worker's other groups keep serving. A worker that is starting, or not
-	 * live, retires instead. Resolves once the group was released or the
-	 * worker exited; at once when no worker hosts it.
+	 * worker's other groups keep serving. A worker already stopping without
+	 * the option to refuse, for another reason than lost authority, is told of
+	 * the close too, and its other groups keep the time that stop left them. A
+	 * worker that is starting, or otherwise not live, retires instead.
+	 * Resolves once the group was released or the worker exited; at once when
+	 * no worker hosts it.
 	 */
 	async closeConversation(workspaceName: string, sessionId: string, reason: WorkerStopReason): Promise<void> {
 		const record = this.hostOf(sessionId);
 		if (!record || record.workspaceName !== workspaceName) return;
 		const top = this.topOf(record, sessionId);
-		if (record.state !== "live" || record.forced || !top) {
+		const closable = record.forced ? record.forced !== "authority" : record.state === "live";
+		if (!closable || !top) {
 			await this.retire(record, reason);
 			return;
 		}
@@ -1627,20 +1854,27 @@ export class WorkerRegistry {
 	}
 
 	/**
-	 * Every session a registered worker of `workspaceName` hosts, and whether
-	 * a client is on it (`sessions[].runtimeState`, D18): `attached` while a
-	 * relayed stream of it is offered or open, or its worker or top-level
-	 * conversation is still starting; `detached` otherwise.
+	 * Every session a registered worker of `workspaceName` hosts, whether a
+	 * client is on it (`sessions[].runtimeState`, D18), and whether it runs
+	 * (`sessions[].runtimeActivity`). `attached` while a relayed stream of it
+	 * is offered or open, or its worker or top-level conversation is still
+	 * starting; `detached` otherwise. `running` while the worker last reported
+	 * it active (`worker_activity`, or a refused close or stop), the set whose
+	 * members keep their group's retention TTL from running; `idle` otherwise,
+	 * including while it starts, before the worker reported it.
 	 */
-	runtimeStates(workspaceName: string): Map<string, "attached" | "detached"> {
-		const states = new Map<string, "attached" | "detached">();
+	runtimeStates(workspaceName: string): Map<string, WorkerSessionRuntime> {
+		const states = new Map<string, WorkerSessionRuntime>();
 		for (const record of this.workers.values()) {
 			if (record.workspaceName !== workspaceName) continue;
 			const streamed = new Set([...record.attachments.values()].map((attachment) => attachment.sessionId));
 			for (const sessionId of record.hosts.keys()) {
 				const starting =
 					record.state === "starting" || this.topOf(record, sessionId)?.conversation.state === "opening";
-				states.set(sessionId, starting || streamed.has(sessionId) ? "attached" : "detached");
+				states.set(sessionId, {
+					runtimeState: starting || streamed.has(sessionId) ? "attached" : "detached",
+					runtimeActivity: record.active.has(sessionId) ? "running" : "idle",
+				});
 			}
 		}
 		return states;
@@ -1667,6 +1901,36 @@ export class WorkerRegistry {
 		return record && hosted && record.workspaceName === workspaceName
 			? { workerId: record.workerId, origin: record.origin, kind: hosted.kind }
 			: undefined;
+	}
+
+	/**
+	 * Every session a registered worker of `workspaceName` hosts: why it hosts
+	 * it, the top-level conversation of its group, and the directory of the
+	 * store it is in, absent for one in memory or whose log is not known yet.
+	 */
+	hostedSessions(workspaceName: string): Array<{
+		readonly sessionId: string;
+		readonly kind: "conversation" | WorkerHostKind;
+		readonly top: string;
+		readonly sessionDirectory?: string;
+	}> {
+		return [...this.workers.values()]
+			.filter((record) => record.workspaceName === workspaceName)
+			.flatMap((record) =>
+				[...record.hosts].map(([sessionId, { kind, top }]) => {
+					const ref = this.sessionRefOf(record.workerId, sessionId);
+					return { sessionId, kind, top, ...(ref ? { sessionDirectory: ref.sessionDirectory } : {}) };
+				}),
+			);
+	}
+
+	/** The hosted conversation's exact log, null for in-memory, undefined when not yet known. */
+	sessionRefOf(workerId: string, sessionId: string): SessionReference | null | undefined {
+		const record = this.workers.get(workerId);
+		const session = record?.conversations.get(sessionId)?.spec?.session;
+		if (session === undefined) return record?.hosts.get(sessionId)?.claimedRef;
+		if ("inMemory" in session) return null;
+		return "sessionDirectory" in session ? session : undefined;
 	}
 
 	/** Whether the worker `workerId` hosts `sessionId`. */
@@ -1702,26 +1966,24 @@ export class WorkerRegistry {
 
 	/**
 	 * The daemon stops: admission closes, and every worker retires without the
-	 * option to refuse. Resolves once each exited, or after the forced-stop
-	 * timeout, by which `retire` killed a worker that had not exited.
+	 * option to refuse. Resolves once each exited, one that `retire` had to
+	 * kill after the forced-stop timeout included, or after
+	 * `WORKERS_STOP_TIMEOUT_MS`, by which that kill is done. A later call
+	 * waits for the first: no worker starts after it.
 	 */
-	async stopAll(): Promise<void> {
+	stopAll(): Promise<void> {
 		this.closed = true;
-		const records = [...this.workers.values()];
-		await Promise.allSettled(
-			records.map(async (record) => {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const timedOut = new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, WORKER_FORCED_STOP_TIMEOUT_MS);
-					timer.unref?.();
-				});
-				try {
-					await Promise.race([this.retire(record, "shutdown"), timedOut]);
-				} finally {
-					clearTimeout(timer);
-				}
-			}),
-		);
+		this.stopped ??= (async () => {
+			const exits = [...this.workers.values()].map((record) => this.retire(record, "shutdown"));
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timedOut = new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, WORKERS_STOP_TIMEOUT_MS);
+				timer.unref?.();
+			});
+			await Promise.race([Promise.allSettled(exits), timedOut]);
+			clearTimeout(timer);
+		})();
+		return this.stopped;
 	}
 
 	/**

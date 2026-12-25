@@ -18,10 +18,10 @@ import type { AgentTool, AgentToolResult, WorkRecord } from "@hansjm10/volt-agen
 import { StringEnum } from "@hansjm10/volt-ai";
 import type { WorkOutcome } from "@hansjm10/volt-protocol";
 import { type Static, Type } from "typebox";
-import { stripAnsi } from "../../utils/ansi.ts";
 import type { BackgroundJobDiagnosticEvent } from "../background-job-diagnostics.ts";
 import { cloneCanonicalData } from "../canonical-data.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { plainOutput } from "../ui/ansi-tokens.ts";
 import {
 	type WorkContext,
 	type WorkExecution,
@@ -170,14 +170,6 @@ function boundedOutput(result: AgentToolResult<unknown>): { text: string; trunca
 	return { text: bounded.content, truncated: upstreamTruncated || byteTruncated || bounded.truncated };
 }
 
-/** Worker text stays literal: no Markdown, hyperlinks, terminal controls or bidi overrides. */
-function jobText(text: string): string {
-	return stripAnsi(text)
-		.replace(/\r\n?/g, "\n")
-		.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, "")
-		.replace(/\t/g, "   ");
-}
-
 /**
  * Report a running job's newest output to its work item, as a snapshot, and
  * its last line as the item's progress: clients see both live and read the
@@ -191,7 +183,8 @@ function report(ctx: WorkContext, run: JobRun, update: AgentToolResult<unknown>)
 		truncated: run.outputTruncated,
 		bytes: total ?? Buffer.byteLength(run.output, "utf-8"),
 	});
-	const last = jobText(run.output)
+	const last = plainOutput(run.output, false)
+		.replace(/\t/g, "   ")
 		.split("\n")
 		.map((line) => line.trim())
 		.filter(Boolean)

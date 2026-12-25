@@ -9,6 +9,7 @@ import type {
 	JsonValue,
 	Message,
 	Model,
+	ModelThinkingLevel,
 	SimpleStreamOptions,
 	TextContent,
 	Tool,
@@ -64,10 +65,14 @@ export type ToolCallOrigin = {
  *
  * Returning `{ block: true }` prevents the tool from executing. The loop emits an error tool result instead.
  * `reason` becomes the text shown in that error result. If omitted, a default blocked message is used.
+ *
+ * Returning `args` runs the tool with them instead of the validated arguments, without another validation.
+ * The assistant message and the tool execution events keep the arguments the model sent.
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
 	reason?: string;
+	args?: JsonObject;
 }
 
 /**
@@ -107,7 +112,7 @@ export interface AfterToolCallContext {
 	assistantMessage: AssistantMessage;
 	/** The raw tool call block from `assistantMessage.content`. */
 	toolCall: AgentToolCall;
-	/** Validated tool arguments for the target tool schema. */
+	/** The arguments the tool ran with: those `beforeToolCall` returned, otherwise the validated ones. */
 	args: JsonObject;
 	/** The executed tool result before any `afterToolCall` overrides are applied. */
 	result: AgentToolResult<unknown>;
@@ -319,6 +324,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Called before a tool is executed, after arguments have been validated.
 	 *
 	 * Return `{ block: true }` to prevent execution. The loop emits an error tool result instead.
+	 * Return `{ args }` to run the tool with other arguments.
 	 * The hook receives the agent abort signal and is responsible for honoring it.
 	 */
 	beforeToolCall?: (context: BeforeToolCallContext, signal?: AbortSignal) => Promise<BeforeToolCallResult | undefined>;
@@ -343,7 +349,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
  * Note: "xhigh" and "max" are only supported by selected model families. Use model thinking-level
  * metadata from @hansjm10/volt-ai to detect support for a concrete model.
  */
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = ModelThinkingLevel;
 
 /**
  * Extensible interface for custom app messages.
@@ -396,6 +402,15 @@ export type AgentToolResult<T = unknown> = {
 			: { /** Concrete details guaranteed by this tool. */ details: T });
 
 /**
+ * The `details` of the error result of a call whose arguments failed
+ * validation. The result's text quotes the call's arguments for the model, so
+ * a client that leaves arguments out must leave that text out too.
+ */
+export interface InvalidArgumentsDetails {
+	invalidArguments: true;
+}
+
+/**
  * Callback used by tools to stream partial execution updates.
  *
  * The callback is scoped to the current `execute()` invocation. Calls made after
@@ -432,9 +447,12 @@ export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = unk
 	 * - "sequential": this tool must execute one at a time with other tool calls.
 	 * - "parallel": this tool can execute concurrently with other tool calls.
 	 *
+	 * A function decides for each call. It receives the arguments as the model sent them, before preparation and
+	 * validation. One that throws counts as "sequential".
+	 *
 	 * If omitted, the default execution mode applies.
 	 */
-	executionMode?: ToolExecutionMode;
+	executionMode?: ToolExecutionMode | ((args: JsonObject) => ToolExecutionMode);
 }
 
 /** Context snapshot passed into the low-level agent loop. */

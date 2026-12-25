@@ -14,8 +14,13 @@ import type { JsonValue } from "@hansjm10/volt-ai";
 import { WORK_TITLE_MAX_CHARS } from "@hansjm10/volt-protocol";
 import { openReviewFindings } from "./host/review-handoff.ts";
 import type { ParsedReview } from "./review-report.ts";
+import {
+	createReviewFileMetadata,
+	type ReviewFileMetadata,
+	type ReviewFileMetadataSource,
+} from "./review-target-metadata.ts";
 import type { SessionManager } from "./session-manager.ts";
-import { WorkError, type WorkKindDefinition } from "./work/registry.ts";
+import { WorkError, type WorkKindDefinition, type WorkRegistry } from "./work/registry.ts";
 
 /** Most reviews running at once in one conversation. */
 export const REVIEW_WORK_MAX_ACTIVE = 3;
@@ -40,6 +45,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The input of review work for `action` on `target`, the target bounded to a title. */
 export function reviewWorkInput(action: string, target: string): JsonValue {
 	return { action, target: target.slice(0, WORK_TITLE_MAX_CHARS) } satisfies ReviewWorkInput;
+}
+
+/** Only the bounded projection survives between reads, owned by the conversation rather than a client or pass. */
+const activeFiles = new WeakMap<WorkRegistry, Map<string, ReviewFileMetadata>>();
+
+/** Publish the changed files of review `workId`, once its snapshot is captured, until it ends; the log gets none. */
+export function publishReviewFiles(
+	work: WorkRegistry,
+	workId: string,
+	changedFiles: readonly ReviewFileMetadataSource[],
+): void {
+	const runs = activeFiles.get(work) ?? new Map<string, ReviewFileMetadata>();
+	activeFiles.set(work, runs);
+	runs.set(workId, createReviewFileMetadata(changedFiles));
+	void work.settled(workId).then(() => runs.delete(workId));
+}
+
+/** The snapshot files while the review is open, once captured. When it finished, the durable record owns the inventory. */
+export function activeReviewFiles(work: WorkRegistry, workId: string): ReviewFileMetadata | undefined {
+	const record = work.get(workId);
+	if (record?.kind !== "review" || record.outcome !== undefined) return undefined;
+	const files = activeFiles.get(work)?.get(workId);
+	return files && structuredClone(files);
 }
 
 /** The result data of completed review work, or undefined for other work. */

@@ -11,6 +11,7 @@ import {
 import { type RpcGitContext, RpcGitContextSchema } from "../src/git-context.ts";
 import { INTENT_SCHEMAS, IntentPresentationSchema } from "../src/intents.ts";
 import { RpcPlanningStateSchema } from "../src/planning.ts";
+import { RpcIssueListItemSchema } from "../src/pr-review.ts";
 import { RpcEpochMillisecondsSchema } from "../src/primitives.ts";
 import {
 	RpcReviewAcknowledgmentResponseSchema,
@@ -24,7 +25,14 @@ import {
 	RpcPromptCacheStatusSchema,
 } from "../src/session.ts";
 import { RpcSubscriptionUsageReportSchema } from "../src/subscription-usage.ts";
-import { RPC_WIRE_MAX_SAFE_INTEGER } from "../src/wire-limits.ts";
+import {
+	RPC_GOAL_ASSUMPTIONS_MAX,
+	RPC_GOAL_ITEM_TEXT_MAX_CHARS,
+	RPC_GOAL_ITEMS_MAX,
+	RPC_GOAL_NOTE_MAX_CHARS,
+	RPC_GOAL_OBJECTIVE_MAX_CHARS,
+	RPC_WIRE_MAX_SAFE_INTEGER,
+} from "../src/wire-limits.ts";
 import { IrohRemoteWorktreeSummarySchema } from "../src/workspace.ts";
 
 function check(schema: TSchema, value: unknown): boolean {
@@ -123,6 +131,24 @@ describe("shared schemas", () => {
 		);
 	});
 
+	test("issue labels require a display name and accept only an optional six-digit RGB color", () => {
+		const issue = { number: 1, title: "Issue", url: "https://github.com/owner/repo/issues/1" };
+		const validator = Compile(RpcIssueListItemSchema);
+		expect(validator.Check({ ...issue, labels: [{ name: "bug", color: "00BfFF" }, { name: "triage" }] })).toBe(true);
+		for (const label of [
+			"bug",
+			{ color: "abcdef" },
+			{ name: "x".repeat(129) },
+			{ name: "bug", description: "extra" },
+			{ name: "bug", color: "#abcdef" },
+			{ name: "bug", color: "abc" },
+			{ name: "bug", color: "abcdeg" },
+			{ name: "bug", color: "abcdef\n" },
+		]) {
+			expect(validator.Check({ ...issue, labels: [label] }), JSON.stringify(label)).toBe(false);
+		}
+	});
+
 	test("planning state is a complete phase-consistent snapshot", () => {
 		const planning = {
 			mode: "build",
@@ -186,6 +212,47 @@ describe("shared schemas", () => {
 		expect(validator.Errors(detailed("Where and how"))).toEqual([]);
 		expect(validator.Check(detailed(""))).toBe(false);
 		expect(validator.Check({ ...planning, unexpected: true })).toBe(false);
+	});
+
+	test("planning state carries an optional bounded goal", () => {
+		const item = { id: "1", text: "The export has tests", status: "done", note: "export.test.ts passes" };
+		const goal = {
+			id: "goal-1",
+			sessionId: "session-1",
+			objective: "Complete the CSV export",
+			status: "active",
+			items: [item, { id: "2", text: "The docs describe it", status: "open" }],
+			assumptions: ["The separator stays a comma"],
+			checks: 1,
+		};
+		const validator = Compile(RpcPlanningStateSchema);
+		const accepts = (fields: Record<string, unknown>) =>
+			validator.Check({ mode: "build", plan: null, goal: { ...goal, ...fields } });
+		expect(validator.Check({ mode: "build", plan: null })).toBe(true);
+		expect(validator.Errors({ mode: "build", plan: null, goal })).toEqual([]);
+		expect(validator.Check({ mode: "build", plan: null, goal: null })).toBe(false);
+		for (const status of ["active", "stopped", "complete", "incomplete"]) expect(accepts({ status })).toBe(true);
+		expect(accepts({ status: "paused" })).toBe(false);
+		expect(accepts({ items: [{ ...item, status: "pending" }] })).toBe(false);
+		expect(accepts({ unexpected: true })).toBe(false);
+		expect(accepts({ items: [{ ...item, unexpected: true }] })).toBe(false);
+
+		const bounded: Array<[limit: number, fields: (size: number) => Record<string, unknown>]> = [
+			[RPC_GOAL_OBJECTIVE_MAX_CHARS, (size) => ({ objective: "x".repeat(size) })],
+			[
+				RPC_GOAL_ITEMS_MAX,
+				(size) => ({ items: Array.from({ length: size }, (_, id) => ({ ...item, id: `${id}` })) }),
+			],
+			[RPC_GOAL_ITEM_TEXT_MAX_CHARS, (size) => ({ items: [{ ...item, text: "x".repeat(size) }] })],
+			[RPC_GOAL_NOTE_MAX_CHARS, (size) => ({ items: [{ ...item, note: "x".repeat(size) }] })],
+			[RPC_GOAL_ASSUMPTIONS_MAX, (size) => ({ assumptions: Array.from({ length: size }, () => "Assumed") })],
+			[RPC_GOAL_NOTE_MAX_CHARS, (size) => ({ assumptions: ["x".repeat(size)] })],
+			[RPC_GOAL_NOTE_MAX_CHARS, (size) => ({ status: "incomplete", reason: "x".repeat(size) })],
+		];
+		for (const [limit, fields] of bounded) {
+			expect(accepts(fields(limit))).toBe(true);
+			expect(accepts(fields(limit + 1))).toBe(false);
+		}
 	});
 
 	test("host-authoritative timestamps are safe non-negative epoch milliseconds", () => {
@@ -295,7 +362,7 @@ describe("shared schemas", () => {
 					clients: [],
 					revokedClients: [],
 					remoteTransport: { state: "ready" },
-					remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+					remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 					keepAwake: { enabled: false, state: "disabled" },
 					workers: [],
 				},

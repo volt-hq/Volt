@@ -27,6 +27,20 @@ function runtimeAbortSources(conversation: { state: { context: { messages: reado
 	});
 }
 
+/** A tool that runs `stop`, which aborts the conversation. */
+function stopTool(stop: () => void): AgentTool {
+	return {
+		name: "stop_tool",
+		label: "Stop",
+		description: "Stops the run",
+		parameters: Type.Object({}),
+		execute: async () => {
+			stop();
+			return { content: [{ type: "text", text: "stopped" }] };
+		},
+	};
+}
+
 const summarizer: ConversationSummarizer = {
 	compact: async ({ state }) => ({
 		summary: "compacted",
@@ -209,6 +223,93 @@ describe("Conversation abort", () => {
 		await conversation.continue();
 		expect(faux.state.callCount).toBe(2);
 		expect(conversation.queue.steer).toEqual([]);
+	});
+
+	it.each(["policy delivery", "steer", "follow-up"] as const)(
+		"accepts abort again once a %s carries the turn past its final message",
+		async (route) => {
+			let continued = false;
+			const { conversation, faux } = await openConversation({
+				policy: {
+					nextAction: (context) => {
+						if (route !== "policy delivery" || continued || context.defaultAction.type !== "stop")
+							return undefined;
+						continued = true;
+						return {
+							type: "request",
+							reason: "delivery",
+							deliveries: [{ messages: [{ role: "user", content: "go on", timestamp: 1 }] }],
+						};
+					},
+				},
+			});
+			conversation.subscribe(async (event) => {
+				if (route === "policy delivery" || continued || event.type !== "turn_end") return;
+				continued = true;
+				await (route === "steer"
+					? conversation.steer({ message: "go on" })
+					: conversation.followUp({ message: "go on" }));
+			});
+			const stops: unknown[] = [];
+			conversation.setTools([stopTool(() => stops.push(conversation.abort("host_action")))]);
+			faux.setResponses([
+				fauxAssistantMessage("first answer"),
+				fauxAssistantMessage(fauxToolCall("stop_tool", {}, { id: "call-1" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("must remain unused"),
+			]);
+
+			await promptAndSettle(conversation, "start");
+
+			expect(userTexts(conversation.state.context.messages)).toEqual(["start", "go on"]);
+			expect(stops).toMatchObject([{ accepted: true, source: "host_action" }]);
+			expect(faux.state.callCount).toBe(2);
+			expect(lastAssistant(conversation)).toMatchObject({ stopReason: "aborted" });
+		},
+	);
+
+	it("accepts abort during the compaction before a turn continues past its final message", async () => {
+		const stops: unknown[] = [];
+		const { conversation, faux, events } = await openConversation({
+			summarizer: {
+				...summarizer,
+				compact: async (request) => {
+					stops.push(conversation.abort("host_action"));
+					return await summarizer.compact(request);
+				},
+			},
+			policy: { compaction: (_usage, _cause, check) => (check.continuing ? {} : undefined) },
+		});
+		let steered = false;
+		conversation.subscribe(async (event) => {
+			if (steered || event.type !== "turn_end") return;
+			steered = true;
+			await conversation.steer({ message: "go on" });
+		});
+		faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("must remain unused")]);
+
+		await promptAndSettle(conversation, "start");
+
+		expect(stops).toMatchObject([{ accepted: true, source: "host_action" }]);
+		expect(events.filter((event) => event.type === "compaction_end")).toMatchObject([
+			{ cause: "threshold", status: "aborted" },
+		]);
+		expect(faux.state.callCount).toBe(1);
+		expect(conversation.queue.steer.map(textOf)).toEqual(["go on"]);
+	});
+
+	it("accepts abort while the tools of a reply that ended with stop run", async () => {
+		const { conversation, faux } = await openConversation();
+		const stops: unknown[] = [];
+		conversation.setTools([stopTool(() => stops.push(conversation.abort("host_action")))]);
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("stop_tool", {}, { id: "call-1" }), { stopReason: "stop" }),
+			fauxAssistantMessage("must remain unused"),
+		]);
+
+		await promptAndSettle(conversation, "start");
+
+		expect(stops).toMatchObject([{ accepted: true, source: "host_action" }]);
+		expect(faux.state.callCount).toBe(1);
 	});
 
 	it("keeps terminal listeners inside waitForIdle and rejects abort once the turn is sealed", async () => {

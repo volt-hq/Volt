@@ -7,7 +7,12 @@
 
 import { REMOTE_CAPABILITIES, type RemoteCapability } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, test } from "vitest";
-import type { IrohRemoteAgentOptionsRpcBackend } from "../src/core/remote/iroh/agent-options.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { ModelRegistry } from "../src/core/model-registry.ts";
+import {
+	createIrohRemoteAgentOptions,
+	type IrohRemoteAgentOptionsRpcBackend,
+} from "../src/core/remote/iroh/agent-options.ts";
 import {
 	createEmptyIrohRemoteHostState,
 	createIrohRemotePresetAccess,
@@ -16,6 +21,7 @@ import {
 	IrohRemoteHostStateManager,
 	serveIrohRemoteConnection,
 } from "../src/core/remote/iroh/index.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { type RemoteIntentHost, remoteIntentServices, remoteStreamAllows } from "../src/daemon/remote-intents.ts";
 import { WorkspaceSessions } from "../src/daemon/workspace-sessions.ts";
 import { createIrohStreamPair } from "./utilities/iroh-stream-pair.ts";
@@ -110,6 +116,28 @@ describe("agent_options workspace discovery", () => {
 		await device.hello();
 		return { device, requested };
 	}
+
+	test.each([
+		{ modelId: "gpt-5.4", defaultFastMode: true, expected: true },
+		{ modelId: "gpt-5.4", defaultFastMode: false, expected: false },
+		{ modelId: "gpt-5.4-pro", defaultFastMode: true, expected: false },
+	])(
+		"advertises Fast for $modelId with defaultFastMode=$defaultFastMode",
+		async ({ modelId, defaultFastMode, expected }) => {
+			const auth = AuthStorage.inMemory();
+			auth.setRuntimeApiKey("openai", "test-key");
+			const { defaultConfig } = await createIrohRemoteAgentOptions("volt", {
+				modelRegistry: ModelRegistry.inMemory(auth),
+				settingsManager: SettingsManager.inMemory({
+					defaultProvider: "openai",
+					defaultModel: modelId,
+					defaultFastMode,
+				}),
+			});
+			expect(defaultConfig.model).toEqual({ provider: "openai", modelId });
+			expect(defaultConfig.fastModeEnabled).toBe(expected);
+		},
+	);
 
 	test("answers for the stream's own workspace and validates its parameters strictly", async () => {
 		const { device, requested } = await phone(backend());

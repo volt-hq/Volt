@@ -2,7 +2,8 @@
  * The TUI's transcript (architecture rewrite §10): the store's transcript as
  * rows in the transcript's row model (user and assistant messages, tool calls, user shell
  * commands, custom messages, summaries, and a divider where a planning change
- * switches between Build and Plan mode), then what streams: the
+ * switches between Build and Plan mode, which further switches update while
+ * no row follows it), then what streams: the
  * assistant message the live lane builds and the tool calls it runs. Rows
  * draw the projected entries' payloads and the presentations the host
  * computed: a committed call's `view.presentation`, a running call's live
@@ -16,7 +17,9 @@
  * A user shell command the live `bash` value shows has a row from when it
  * starts: at the end of the transcript, or below it while a turn holds the
  * conversation (its entry commits once the turn settles). The row stands for
- * the command's `bashExecution` entry once that commits.
+ * the command's `bashExecution` entry once that commits. Its duration is the
+ * `durationMs` of the value or the entry: a result an extension returned has
+ * none.
  *
  * Entries appended to the transcript append rows; any other change of the
  * transcript (a compaction, another branch) draws it afresh. A snapshot of
@@ -266,9 +269,9 @@ interface ShellRow {
 	value: ShellValue;
 }
 
-/** Whether a shell command's live value says how it ended. */
+/** Whether a shell command's live value says it ended. One a signal ended has only its duration. */
 function shellEnded(value: ShellValue): boolean {
-	return value.exitCode !== undefined || value.cancelled === true;
+	return value.exitCode !== undefined || value.cancelled === true || value.durationMs !== undefined;
 }
 
 function textOf(content: string | readonly (TextContent | ImageContent)[]): string {
@@ -339,6 +342,8 @@ export class TranscriptView {
 	private committedShellCommand: string | undefined;
 	/** The agent mode as of the entries drawn; a conversation starts in Build mode. */
 	private agentMode: AgentMode = "build";
+	/** The newest mode divider: while it is the last row, another switch updates it. */
+	private modeDivider: AgentModeDividerComponent | undefined;
 	/** Which log the rows' keys name entries of: each other log drawn takes the next. */
 	private log = 0;
 	/** Assistant message rows, by entry id. */
@@ -565,6 +570,7 @@ export class TranscriptView {
 		this.foldedFor = undefined;
 		this.rendered = [];
 		this.agentMode = "build";
+		this.modeDivider = undefined;
 	}
 
 	/** Every transcript row names what it stands for, so drawing the same log afresh keeps fullscreen's scroll position. */
@@ -636,8 +642,19 @@ export class TranscriptView {
 				const mode = entry.payload?.planning.mode;
 				if (mode === undefined || mode === this.agentMode) return;
 				this.agentMode = mode;
-				if (this.container.children.length > 0) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
-				this.add(new AgentModeDividerComponent(mode), { key: this.entryKey(entry.id, "divider") });
+				const last = this.container.children.at(-1);
+				if (this.modeDivider !== undefined && this.modeDivider === last) {
+					this.modeDivider.setMode(mode);
+					this.container.markDirty(this.modeDivider);
+					return;
+				}
+				if (last !== undefined) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
+				const divider = new AgentModeDividerComponent(mode);
+				this.modeDivider = divider;
+				this.add(divider, {
+					key: this.entryKey(entry.id, "divider"),
+					final: () => this.container.children.at(-1) !== divider,
+				});
 				return;
 			}
 			default:
@@ -713,6 +730,7 @@ export class TranscriptView {
 		const key = this.entryKey(entryId, "assistant");
 		if (live && streaming !== undefined) {
 			this.streaming = undefined;
+			this.dropStreamedCalls(streaming, message);
 			streaming.coalescer.finish(shown);
 			this.container.identify(streaming.component, key);
 			this.assistants.set(entryId, streaming.component);
@@ -765,6 +783,7 @@ export class TranscriptView {
 			message.cancelled,
 			message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 			message.fullOutputPath,
+			message.durationMs,
 		);
 		const key = this.entryKey(entryId, "shell");
 		if (row?.inTranscript === true) {
@@ -811,6 +830,8 @@ export class TranscriptView {
 				shell.exitCode,
 				shell.cancelled === true,
 				shell.truncated === true ? ({ truncated: true } as TruncationResult) : undefined,
+				undefined,
+				shell.durationMs,
 			);
 		}
 		this.container.markDirty(current.component);
@@ -822,8 +843,15 @@ export class TranscriptView {
 		// While a turn holds the conversation, the command's entry commits after the turn's.
 		const inTranscript = this.store.phase?.operation !== "turn";
 		// A running command has no entry to stand for yet: its row is new to the list until `appendShell` identifies it.
-		if (inTranscript) this.container.addChild(component, { final: () => !component.running });
-		else this.host.pendingShellRows.addChild(component);
+		// An ended one waits for its entry, which draws it again, and only then is final. While a turn holds the
+		// conversation, the entry commits after the turn's: the row is final as it ended, and commits whole.
+		if (inTranscript) {
+			this.container.addChild(component, {
+				final: () =>
+					!component.running &&
+					(this.store.phase?.operation === "turn" || !this.shellRows.some((row) => row.component === component)),
+			});
+		} else this.host.pendingShellRows.addChild(component);
 		const row: ShellRow = { command: value.command, component, inTranscript, value };
 		this.shellRows.push(row);
 		this.liveShell = row;
@@ -918,6 +946,7 @@ export class TranscriptView {
 				this.add(component, {
 					key: `${this.log}:stream:${assistant.message.timestamp}`,
 					final: () => this.streaming?.component !== component,
+					settled: (width) => component.settledLines(width),
 				});
 				const coalescer = new StreamingRenderCoalescer<DeepReadonly<AssistantMessage>>((message) => {
 					component.updateContent(message);
@@ -932,6 +961,7 @@ export class TranscriptView {
 			} else {
 				streaming.coalescer.update(assistant.message);
 			}
+			this.dropStreamedCalls(streaming, assistant.message);
 			for (const block of assistant.message.content) {
 				if (block.type !== "toolCall") continue;
 				let row = this.tools.get(block.id);
@@ -964,7 +994,16 @@ export class TranscriptView {
 		if (this.streaming === streaming) this.streaming = undefined;
 		streaming.coalescer.dispose();
 		this.container.removeChild(streaming.component);
+		this.dropStreamedCalls(streaming);
+	}
+
+	/**
+	 * Remove the rows of the calls `streaming` made that `message` does not hold: every one without a message, and
+	 * else the row of a call that has another id now, since a provider can send a call's id after the call started.
+	 */
+	private dropStreamedCalls(streaming: Streaming, message?: DeepReadonly<AssistantMessage>): void {
 		for (const toolCallId of streaming.calls) {
+			if (message?.content.some((block) => block.type === "toolCall" && block.id === toolCallId)) continue;
 			const row = this.tools.get(toolCallId);
 			if (!row || this.committed.has(toolCallId)) continue;
 			row.dispose();

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolResult } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import fc from "fast-check";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { encodeBridgeValue, encodedStringBytes } from "../../src/core/code-mode/codec.ts";
@@ -215,6 +215,21 @@ describe("code mode read and image_gen projections", () => {
 			path: join(cwd, "pixel.png"),
 		});
 		expect(images.refs).toStrictEqual(["img_1"]);
+	});
+
+	it("returns text when a result hook removes the generated image", async () => {
+		const images = new CodeModeImageStore().stage();
+		const value = await projectToolResult(
+			builtin("image_gen"),
+			{ prompt: "a pixel" },
+			{
+				executed: { content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] },
+				reviewed: { content: [{ type: "text", text: "image withheld" }] },
+			},
+			context({ images }),
+		);
+		expect(value).toBe("image withheld");
+		expect(images.refs).toEqual([]);
 	});
 
 	it("resolves with a reference to a generated image and the file it was saved to", async () => {

@@ -9,7 +9,6 @@ import {
 	type Context,
 	createProviderError,
 	EMPTY_RESPONSE_CODE,
-	EventStream,
 	type JsonObject,
 	type ToolResultMessage,
 	validateToolArguments,
@@ -27,10 +26,15 @@ import type {
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
+	InvalidArgumentsDetails,
 	StreamFn,
 	ToolBatchDisposition,
 	ToolCallOrigin,
+	ToolExecutionMode,
 } from "./types.ts";
+
+export const FINAL_RESPONSE_POLICY =
+	"[VOLT FINAL RESPONSE — TRUSTED RUNTIME POLICY]\nProvide one final assistant response summarizing the completed work and verification. Do not call tools or begin additional implementation.";
 
 type PassiveAgentEventSink = (event: AgentEvent) => void;
 type AsyncPassiveAgentEventSink = (event: AgentEvent) => Promise<void>;
@@ -61,76 +65,10 @@ export class AgentDeliverySettlementError extends Error {
 }
 
 /**
- * Start an agent loop with a new prompt message.
- * The prompt is added to the context and events are emitted for it.
+ * Run the agent loop and return the messages it added.
+ * Prompts are added to the context and events are emitted for them. Without
+ * prompts, the loop continues from the context.
  */
-export function agentLoop(
-	prompts: AgentMessage[],
-	context: AgentContext,
-	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
-	streamFn: StreamFn,
-): EventStream<AgentEvent, AgentMessage[]> {
-	const stream = createAgentStream();
-
-	void runAgentLoop(
-		prompts,
-		context,
-		config,
-		async (event) => {
-			stream.push(event);
-		},
-		signal,
-		streamFn,
-	).then(
-		(messages) => {
-			stream.end(messages);
-		},
-		(error: unknown) => {
-			stream.fail(error);
-		},
-	);
-
-	return stream;
-}
-
-/**
- * Continue an agent loop from the current context without an initial delivery.
- * The next-action dispatcher may still attach a user delivery before the first
- * request, including when the retained transcript ends with an assistant.
- */
-export function agentLoopContinue(
-	context: AgentContext,
-	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
-	streamFn: StreamFn,
-): EventStream<AgentEvent, AgentMessage[]> {
-	if (context.messages.length === 0) {
-		throw new Error("Cannot continue: no messages in context");
-	}
-
-	const stream = createAgentStream();
-
-	void runAgentLoopContinue(
-		context,
-		config,
-		async (event) => {
-			stream.push(event);
-		},
-		signal,
-		streamFn,
-	).then(
-		(messages) => {
-			stream.end(messages);
-		},
-		(error: unknown) => {
-			stream.fail(error);
-		},
-	);
-
-	return stream;
-}
-
 export async function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
@@ -150,38 +88,6 @@ export async function runAgentLoop(
 	await emit({ type: "agent_start" });
 	await runDispatchedLoop(currentContext, newMessages, config, initialAction, signal, emit, streamFn);
 	return newMessages;
-}
-
-export async function runAgentLoopContinue(
-	context: AgentContext,
-	config: AgentLoopConfig,
-	emit: AgentEventSink,
-	signal: AbortSignal | undefined,
-	streamFn: StreamFn,
-): Promise<AgentMessage[]> {
-	if (context.messages.length === 0) {
-		throw new Error("Cannot continue: no messages in context");
-	}
-	const newMessages: AgentMessage[] = [];
-	const currentContext: AgentContext = { ...context, messages: [...context.messages] };
-	await emit({ type: "agent_start" });
-	await runDispatchedLoop(
-		currentContext,
-		newMessages,
-		config,
-		{ type: "request", reason: "continuation" },
-		signal,
-		emit,
-		streamFn,
-	);
-	return newMessages;
-}
-
-function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
-	return new EventStream<AgentEvent, AgentMessage[]>(
-		(event: AgentEvent) => event.type === "agent_end",
-		(event: AgentEvent) => (event.type === "agent_end" ? event.messages : []),
-	);
 }
 
 /** Main request state machine shared by prompt and continuation runs. */
@@ -274,7 +180,7 @@ async function runDispatchedLoop(
 			? {
 					...currentContext,
 					tools: [],
-					systemPrompt: `${currentContext.systemPrompt}\n\n[VOLT FINAL RESPONSE — TRUSTED RUNTIME POLICY]\nProvide one final assistant response summarizing the completed work and verification. Do not call tools or begin additional implementation.`,
+					systemPrompt: `${currentContext.systemPrompt}\n\n${FINAL_RESPONSE_POLICY}`,
 				}
 			: currentContext;
 		const message = signal?.aborted
@@ -595,6 +501,22 @@ async function streamAssistantResponse(
 }
 
 /**
+ * The execution mode a tool declares for a call with these arguments, or undefined when it declares none.
+ * A mode function that throws counts as "sequential".
+ */
+export function toolExecutionMode(
+	tool: Pick<AgentTool, "executionMode">,
+	args: JsonObject,
+): ToolExecutionMode | undefined {
+	if (typeof tool.executionMode !== "function") return tool.executionMode;
+	try {
+		return tool.executionMode(args);
+	} catch {
+		return "sequential";
+	}
+}
+
+/**
  * Execute tool calls from an assistant message.
  */
 async function executeToolCalls(
@@ -605,9 +527,10 @@ async function executeToolCalls(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
-	const hasSequentialToolCall = toolCalls.some(
-		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
-	);
+	const hasSequentialToolCall = toolCalls.some((tc) => {
+		const tool = currentContext.tools?.find((t) => t.name === tc.name);
+		return tool !== undefined && toolExecutionMode(tool, tc.arguments) === "sequential";
+	});
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
 	}
@@ -828,13 +751,24 @@ async function prepareToolCall(
 
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		const validatedArgs = validateToolArguments(tool, preparedToolCall) as JsonObject;
+		let args: JsonObject;
+		try {
+			args = validateToolArguments(tool, preparedToolCall) as JsonObject;
+		} catch (error) {
+			return {
+				kind: "immediate",
+				result: createErrorToolResult(error instanceof Error ? error.message : String(error), {
+					invalidArguments: true,
+				}),
+				isError: true,
+			};
+		}
 		if (config.beforeToolCall) {
 			const beforeResult = await config.beforeToolCall(
 				{
 					assistantMessage,
 					toolCall,
-					args: validatedArgs,
+					args,
 					context: currentContext,
 				},
 				signal,
@@ -853,6 +787,7 @@ async function prepareToolCall(
 					isError: true,
 				};
 			}
+			if (beforeResult?.args !== undefined) args = beforeResult.args;
 		}
 		if (signal?.aborted) {
 			return {
@@ -866,7 +801,7 @@ async function prepareToolCall(
 			toolCall,
 			origin: config.toolCallOrigin?.(toolCallIndex),
 			tool,
-			args: validatedArgs,
+			args,
 		};
 	} catch (error) {
 		return {
@@ -970,10 +905,10 @@ async function finalizeExecutedToolCall(
 	};
 }
 
-function createErrorToolResult(message: string): AgentToolResult<any> {
+function createErrorToolResult(message: string, details?: InvalidArgumentsDetails): AgentToolResult<any> {
 	return {
 		content: [{ type: "text", text: message }],
-		details: {},
+		details: details ?? {},
 	};
 }
 

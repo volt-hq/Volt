@@ -30,7 +30,7 @@ See these complete provider examples:
 
 ## Quick Reference
 
-```typescript
+```typescript check
 import type { ExtensionAPI } from "@hansjm10/volt-coding-agent";
 
 export default function (volt: ExtensionAPI) {
@@ -66,7 +66,7 @@ The extension factory can also be `async`. For dynamic model discovery, fetch an
 
 The simplest use case: redirect an existing provider through a proxy.
 
-```typescript
+```typescript check extension
 // All Anthropic requests now go through your proxy
 volt.registerProvider("anthropic", {
   baseUrl: "https://proxy.example.com"
@@ -96,7 +96,7 @@ To add a completely new provider, specify `models` along with the required confi
 
 If the model list comes from a remote endpoint, use an async extension factory:
 
-```typescript
+```typescript check
 import type { ExtensionAPI } from "@hansjm10/volt-coding-agent";
 
 export default async function (volt: ExtensionAPI) {
@@ -129,7 +129,7 @@ export default async function (volt: ExtensionAPI) {
 
 This registers the fetched models before startup finishes.
 
-```typescript
+```typescript check extension
 volt.registerProvider("my-llm", {
   baseUrl: "https://api.my-llm.com/v1",
   apiKey: "$MY_LLM_API_KEY",  // env var reference
@@ -161,7 +161,7 @@ When `models` is provided, it **replaces** all existing models for that provider
 
 Use `volt.unregisterProvider(name)` to remove a provider that was previously registered via `volt.registerProvider(name, ...)`:
 
-```typescript
+```typescript check extension
 // Register
 volt.registerProvider("my-llm", {
   baseUrl: "https://api.my-llm.com/v1",
@@ -206,10 +206,16 @@ The `api` field determines which streaming implementation is used:
 
 Most OpenAI-compatible providers work with `openai-completions`. Use model-level `thinkingLevelMap` for model-specific thinking levels, and `compat` for provider quirks:
 
-```typescript
-models: [{
+```typescript check
+import type { ProviderModelConfig } from "@hansjm10/volt-coding-agent";
+
+const model: ProviderModelConfig = {
   id: "custom-model",
-  // ...
+  name: "Custom Model",
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 128000,
+  maxTokens: 4096,
   reasoning: true,
   thinkingLevelMap: {              // map volt levels to provider values; null hides unsupported levels
     minimal: null,
@@ -227,7 +233,7 @@ models: [{
     thinkingFormat: "qwen",        // top-level enable_thinking: true
     cacheControlFormat: "anthropic" // Anthropic-style cache_control markers
   }
-}]
+};
 ```
 
 Use `openrouter` for OpenRouter-style `reasoning: { effort }` controls. Use `together` for Together-style `reasoning: { enabled }` controls; with `supportsReasoningEffort`, it also sends `reasoning_effort`. Use `qwen-chat-template` instead for local Qwen-compatible servers that read `chat_template_kwargs.enable_thinking`.
@@ -241,92 +247,107 @@ Use `api: "mistral-conversations"` for native Mistral models. If you route a Mis
 
 If your provider expects `Authorization: Bearer <key>` but doesn't use a standard API, set `authHeader: true`:
 
-```typescript
-volt.registerProvider("custom-api", {
-  baseUrl: "https://api.example.com",
-  apiKey: "$MY_API_KEY",
-  authHeader: true,  // adds Authorization: Bearer header
-  api: "openai-completions",
-  models: [...]
-});
+```typescript check extension
+import type { ProviderModelConfig } from "@hansjm10/volt-coding-agent";
+
+function registerCustomApi(models: ProviderModelConfig[]) {
+  volt.registerProvider("custom-api", {
+    baseUrl: "https://api.example.com",
+    apiKey: "$MY_API_KEY",
+    authHeader: true,  // adds Authorization: Bearer header
+    api: "openai-completions",
+    models
+  });
+}
 ```
 
 ## OAuth Support
 
-Add OAuth/SSO authentication that integrates with `/login`:
+Add OAuth/SSO authentication that integrates with `/login`. Here `sso` is your service's client, responsible for the provider-specific exchanges and usage lookup:
 
-```typescript
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@hansjm10/volt-ai";
+```typescript check extension
+import type { OAuthCredentials, OAuthLoginCallbacks, SubscriptionUsageResult } from "@hansjm10/volt-ai";
+import type { ProviderModelConfig } from "@hansjm10/volt-coding-agent";
 
-volt.registerProvider("corporate-ai", {
-  baseUrl: "https://ai.corp.com/v1",
-  api: "openai-responses",
-  models: [...],
-  oauth: {
-    name: "Corporate AI (SSO)",
+interface CorporateSSO {
+  pollDeviceCodeUntilComplete(): Promise<string>;
+  exchangeCodeForTokens(code: string): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }>;
+  refreshAccessToken(refresh: string): Promise<{ accessToken: string; refreshToken?: string; expiresIn: number }>;
+  fetchUsage(access: string, signal?: AbortSignal): Promise<SubscriptionUsageResult>;
+  region(access: string): string;
+}
 
-    async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-      const method = await callbacks.onSelect({
-        message: "Select login method:",
-        options: [
-          { id: "browser", label: "Browser OAuth" },
-          { id: "device", label: "Device code" }
-        ]
-      });
-      if (!method) throw new Error("Login cancelled");
+function registerCorporateAI(models: ProviderModelConfig[], sso: CorporateSSO) {
+  volt.registerProvider("corporate-ai", {
+    baseUrl: "https://ai.corp.com/v1",
+    api: "openai-responses",
+    models,
+    oauth: {
+      name: "Corporate AI (SSO)",
 
-      let code: string;
-      if (method === "device") {
-        callbacks.onDeviceCode({
-          userCode: "ABCD-1234",
-          verificationUri: "https://sso.corp.com/device",
-          intervalSeconds: 5,
-          expiresInSeconds: 900
+      async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
+        const method = await callbacks.onSelect({
+          message: "Select login method:",
+          options: [
+            { id: "browser", label: "Browser OAuth" },
+            { id: "device", label: "Device code" }
+          ]
         });
-        code = await pollDeviceCodeUntilComplete();
-      } else {
-        callbacks.onAuth({ url: "https://sso.corp.com/authorize?..." });
-        code = await callbacks.onPrompt({ message: "Enter SSO code:" });
+        if (!method) throw new Error("Login cancelled");
+
+        let code: string;
+        if (method === "device") {
+          callbacks.onDeviceCode({
+            userCode: "ABCD-1234",
+            verificationUri: "https://sso.corp.com/device",
+            intervalSeconds: 5,
+            expiresInSeconds: 900
+          });
+          code = await sso.pollDeviceCodeUntilComplete();
+        } else {
+          callbacks.onAuth({ url: "https://sso.corp.com/authorize?..." });
+          code = await callbacks.onPrompt({ message: "Enter SSO code:" });
+        }
+
+        // Exchange for tokens (your implementation)
+        const tokens = await sso.exchangeCodeForTokens(code);
+
+        return {
+          refresh: tokens.refreshToken,
+          access: tokens.accessToken,
+          expires: Date.now() + tokens.expiresIn * 1000
+        };
+      },
+
+      async refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
+        const tokens = await sso.refreshAccessToken(credentials.refresh);
+        return {
+          refresh: tokens.refreshToken ?? credentials.refresh,
+          access: tokens.accessToken,
+          expires: Date.now() + tokens.expiresIn * 1000
+        };
+      },
+
+      getApiKey(credentials: OAuthCredentials): string {
+        return credentials.access;
+      },
+
+      // Optional: expose normalized quota windows through /usage
+      async fetchSubscriptionUsage(credentials, options) {
+        return sso.fetchUsage(credentials.access, options?.signal);
+      },
+
+      // Optional: modify models based on user's subscription
+      modifyModels(models, credentials) {
+        const region = sso.region(credentials.access);
+        return models.map(m => ({
+          ...m,
+          baseUrl: `https://${region}.ai.corp.com/v1`
+        }));
       }
-
-      // Exchange for tokens (your implementation)
-      const tokens = await exchangeCodeForTokens(code);
-
-      return {
-        refresh: tokens.refreshToken,
-        access: tokens.accessToken,
-        expires: Date.now() + tokens.expiresIn * 1000
-      };
-    },
-
-    async refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
-      const tokens = await refreshAccessToken(credentials.refresh);
-      return {
-        refresh: tokens.refreshToken ?? credentials.refresh,
-        access: tokens.accessToken,
-        expires: Date.now() + tokens.expiresIn * 1000
-      };
-    },
-
-    getApiKey(credentials: OAuthCredentials): string {
-      return credentials.access;
-    },
-
-    // Optional: expose normalized quota windows through /usage
-    async fetchSubscriptionUsage(credentials, options) {
-      return fetchCorporateUsage(credentials.access, options?.signal);
-    },
-
-    // Optional: modify models based on user's subscription
-    modifyModels(models, credentials) {
-      const region = decodeRegionFromToken(credentials.access);
-      return models.map(m => ({
-        ...m,
-        baseUrl: `https://${region}.ai.corp.com/v1`
-      }));
     }
-  }
-});
+  });
+}
 ```
 
 After registration, users can authenticate via `/login corporate-ai`. If `fetchSubscriptionUsage` is provided, stored OAuth credentials for the provider also appear in `/usage`. The callback must return `SubscriptionUsageResult`: either a provider-neutral snapshot or a safe categorized error. Snapshot percentages are used percentages clamped to 0–100, timestamps are epoch milliseconds, and raw provider payloads or identity fields must not be returned.
@@ -387,9 +408,10 @@ For providers with non-standard APIs, implement `streamSimple`. Study the existi
 
 Custom providers implement only request building and fragment parsing. Pass a `StreamProvider` definition to `createProviderStream`; the shared runner owns the event stream and `AssistantStreamNormalizer` (the only component that builds an `AssistantMessage`), the `onPayload` and `onResponse` hooks, abort mapping, the retry policy, and the terminal `done` or `error` event.
 
-```typescript
+```typescript check
 import {
   type Api,
+  type Context,
   type SimpleStreamOptions,
   type Usage,
   calculateCost,
@@ -397,7 +419,11 @@ import {
   createProviderStream,
 } from "@hansjm10/volt-ai";
 
+interface MyRequestBody { model: string; messages: Context["messages"] }
 interface MyEvent { type: string; text?: string; finish?: string; usage?: { input: number; output: number } }
+
+// Supply your API's streaming decoder.
+declare function parseMyEvents(response: Response): AsyncIterable<MyEvent>;
 
 const streamMyProvider = createProviderStream<
   Api,
@@ -408,7 +434,7 @@ const streamMyProvider = createProviderStream<
   { input: number; output: number } // raw usage
 >({
   buildRequest({ model, context, options }) {
-    const payload = toMyRequestBody(model, context, options);
+    const payload = { model: model.id, messages: context.messages };
     return {
       payload,
       // One attempt. Throw on a rejected request; the runner retries retryable failures.
@@ -429,9 +455,14 @@ const streamMyProvider = createProviderStream<
   },
 
   async parse(events, sink) {
+    let nextContentIndex = 0;
     for await (const event of events) {
       if (event.text) {
-        // Push text/thinking/tool-call fragments as they arrive (see below).
+        // Here each event contains one complete text block.
+        const contentIndex = nextContentIndex++;
+        sink.push({ type: "text_start", contentIndex });
+        sink.push({ type: "text_delta", contentIndex, delta: event.text });
+        sink.push({ type: "text_end", contentIndex });
       }
       if (event.usage) sink.usage(event.usage);
       if (event.finish) sink.stop(event.finish);
@@ -490,18 +521,20 @@ Provider code should retain only protocol bookkeeping such as raw-index-to-dense
 
 Allocate a dense index when the provider announces a block, then forward its deltas:
 
-```typescript
-let nextContentIndex = 0;
-const contentIndex = nextContentIndex++;
+```typescript check
+import type { ProviderFragmentSink } from "@hansjm10/volt-ai";
 
-sink.push({ type: "text_start", contentIndex });
-sink.push({ type: "text_delta", contentIndex, delta });
-sink.push({ type: "text_end", contentIndex });
+function pushText(sink: ProviderFragmentSink, contentIndex: number, delta: string) {
+  sink.push({ type: "text_start", contentIndex });
+  sink.push({ type: "text_delta", contentIndex, delta });
+  sink.push({ type: "text_end", contentIndex });
+}
 ```
 
 If the upstream API has sparse or out-of-order block indexes, map them to dense indexes locally:
 
-```typescript
+```typescript check
+let nextContentIndex = 0;
 const blocksByRawIndex = new Map<number, number>();
 
 function registerBlock(rawIndex: number): number {
@@ -517,51 +550,72 @@ An optional `content` on `text_end` / `thinking_end` is authoritative. Use it wh
 
 The normalizer accumulates and incrementally parses tool argument JSON. Providers only forward raw argument text:
 
-```typescript
-const contentIndex = nextContentIndex++;
+```typescript check
+import type { ProviderFragmentSink } from "@hansjm10/volt-ai";
 
-sink.push({
-  type: "toolcall_start",
-  contentIndex,
-  id: toolCallId,
-  name: toolName,
-});
+function pushToolCall(
+  sink: ProviderFragmentSink, contentIndex: number, toolCallId: string, toolName: string, jsonDelta: string,
+) {
+  sink.push({
+    type: "toolcall_start",
+    contentIndex,
+    id: toolCallId,
+    name: toolName,
+  });
 
-sink.push({
-  type: "toolcall_delta",
-  contentIndex,
-  argsTextDelta: jsonDelta,
-});
+  sink.push({
+    type: "toolcall_delta",
+    contentIndex,
+    argsTextDelta: jsonDelta,
+  });
 
-sink.push({
-  type: "toolcall_end",
-  contentIndex,
-});
+  sink.push({
+    type: "toolcall_end",
+    contentIndex,
+  });
+}
 ```
 
 If a tool call starts with pre-seeded arguments, serialize them and emit that string as the immediate first `toolcall_delta`. If the provider supplies a final argument object that is not guaranteed to be an append of prior deltas, pass a complete authoritative `toolCall` on `toolcall_end`:
 
-```typescript
-sink.push({
-  type: "toolcall_end",
-  contentIndex,
-  toolCall: {
-    type: "toolCall",
-    id: toolCallId,
-    name: toolName,
-    arguments: finalArguments,
-  },
-});
+```typescript check
+import type { JsonObject, ProviderFragmentSink } from "@hansjm10/volt-ai";
+
+function finishToolCall(
+  sink: ProviderFragmentSink, contentIndex: number, toolCallId: string, toolName: string, finalArguments: JsonObject,
+) {
+  sink.push({
+    type: "toolcall_end",
+    contentIndex,
+    toolCall: {
+      type: "toolCall",
+      id: toolCallId,
+      name: toolName,
+      arguments: finalArguments,
+    },
+  });
+}
 ```
 
 When identity arrives late, include the newly known `id` / `name` on the next `toolcall_delta`; the normalizer patches the block without provider-side mutation.
 
+Pass a tool call's `id` as the provider sent it, or leave it out when there is none; do not make one up. Volt keeps an ID that is new in the conversation exactly as sent, and gives the call a fresh one when the ID is missing, empty, or already used by another call. The runner does this for every provider made with `createProviderStream`. A provider that pushes fragments into an `AssistantStreamNormalizer` itself must send IDs that are unique in the conversation.
+
 ### Usage and Cost
 
-Report raw usage with `sink.usage(raw)` whenever the provider sends it. The runner maps it with your `mapUsage` hook and folds the result into subsequent snapshots. `calculateCost` derives a new cost from the token counts and the model's price table, records the table's `priceVersion`, and never modifies its input:
+Report raw usage with `sink.usage(raw)` whenever the provider sends it. The runner maps it with your `mapUsage` hook and folds the result into subsequent snapshots. `calculateCost` derives a new cost from the token counts and the model's price table, records the table's `priceVersion`, and never modifies its input. When the price table has `tiers`, it charges the whole request at the highest tier that the input tokens, cache reads and writes included, are above:
 
-```typescript
-mapUsage: (raw, { model }) => {
+```typescript check
+import { type Api, calculateCost, type Model, type Usage } from "@hansjm10/volt-ai";
+
+interface RawUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+}
+
+function mapUsage(raw: RawUsage, { model }: { model: Model<Api> }): Usage {
   const counts = {
     input: raw.input_tokens,
     output: raw.output_tokens,
@@ -573,7 +627,7 @@ mapUsage: (raw, { model }) => {
     totalTokens: counts.input + counts.output + counts.cacheRead + counts.cacheWrite,
     cost: calculateCost(model, counts),
   };
-},
+}
 ```
 
 ### Context Overflow Errors
@@ -582,13 +636,16 @@ When a request exceeds the model's context window, volt can recover automaticall
 
 The shared classification sets that kind for HTTP 413, for provider codes such as `context_length_exceeded` and `request_too_large`, and for the overflow messages of known OpenAI-compatible backends (see [`packages/ai/src/utils/overflow.ts`](../../ai/src/utils/overflow.ts)). If your provider reports overflow differently, classify it in the provider itself:
 
-```typescript
-mapError(error, ctx) {
+```typescript check
+import { classifyProviderError, createProviderError } from "@hansjm10/volt-ai";
+
+function mapError(error: unknown) {
   const classified = classifyProviderError(error);
-  return MY_PROVIDER_OVERFLOW_CODE === (error as { code?: string }).code
-    ? createProviderError("context_overflow", classified.message, { providerCode: MY_PROVIDER_OVERFLOW_CODE })
-    : classified;
-},
+  if (error && typeof error === "object" && "code" in error && error.code === "MY_PROVIDER_OVERFLOW") {
+    return createProviderError("context_overflow", classified.message, { providerCode: error.code });
+  }
+  return classified;
+}
 ```
 
 or throw `new ProviderStreamError("context_overflow", message)` from `send` or `parse`. With this in place, volt will:
@@ -604,14 +661,18 @@ Classify only your provider's own overflow signal. Rate-limit and throttling fai
 
 Register your stream function:
 
-```typescript
-volt.registerProvider("my-provider", {
-  baseUrl: "https://api.example.com",
-  apiKey: "$MY_API_KEY",
-  api: "my-custom-api",
-  models: [...],
-  streamSimple: streamMyProvider
-});
+```typescript check extension
+import type { ProviderConfig, ProviderModelConfig } from "@hansjm10/volt-coding-agent";
+
+function register(models: ProviderModelConfig[], streamMyProvider: NonNullable<ProviderConfig["streamSimple"]>) {
+  volt.registerProvider("my-provider", {
+    baseUrl: "https://api.example.com",
+    apiKey: "$MY_API_KEY",
+    api: "my-custom-api",
+    models,
+    streamSimple: streamMyProvider
+  });
+}
 ```
 
 ## Testing Your Implementation
@@ -712,6 +773,15 @@ interface ProviderModelConfig {
     output: number;
     cacheRead: number;
     cacheWrite: number;
+    /** Long-context prices for a whole request; a price a tier leaves out is the base price. */
+    tiers?: {
+      /** Applies when input, cache reads, and cache writes together are above this; the highest tier passed wins. */
+      inputTokensAbove: number;
+      input?: number;
+      output?: number;
+      cacheRead?: number;
+      cacheWrite?: number;
+    }[];
   };
 
   /** Maximum context window size in tokens. */

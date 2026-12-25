@@ -43,11 +43,13 @@ export const PROMPT_CACHE_REFRESH_LEAD_MS = 60_000;
  */
 export const PROMPT_CACHE_REFRESH_MIN_MARGIN_MS = PROMPT_CACHE_REFRESH_LEAD_MS / 2;
 
-/** Pricing volume for comparing a refresh with a miss; any size gives the same ratio. */
+/** Pricing volume for comparing a refresh with a miss; at base prices, any size gives the same ratio. */
 const PRICING_TOKENS = 1_000_000;
 
 function price(model: Model<Api>, tokens: Partial<Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "cacheWrite1h">>) {
-	return calculateCost(model, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...tokens }).total;
+	// Without the tiers: the pricing volume is not the prefix's size, so it must not pick a long-context price.
+	const base = { cost: { ...model.cost, tiers: undefined } };
+	return calculateCost(base, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...tokens }).total;
 }
 
 /**

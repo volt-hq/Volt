@@ -73,10 +73,28 @@ const plan: PlanState = {
 	revision: 7,
 	phase,
 	title: "Responsive Two-Pane Plan Lifecycle TUI With Readable Wrapped Content at Every Terminal Width",
-	summary:
-		"Keep canonical planning state, conversation controls, progress, lifecycle actions, and end-to-end verification visible without truncating authored content or changing approval semantics.",
+	summary: [
+		"**Why:** `/plan` output must stay readable at every width, without truncating authored content or changing approval semantics.",
+		"",
+		"**Approach**",
+		"- Keep canonical planning state beside the conversation, so `PlanInspectorComponent` and `PlanDetailsComponent` show the same body.",
+		"- Render **every** lifecycle phase, with `ready` waiting on the user.",
+		"",
+		"## Constraints",
+		"1. Leave approval semantics alone.",
+		"2. See the [layout notes](https://example.com/layout) for the split.",
+		"",
+		"| Mode | Body |",
+		"| --- | --- |",
+		"| regular | `render()` |",
+		"| fullscreen | `getFullscreenLayout()` |",
+		"",
+		"```ts",
+		'const phase: PlanPhase = "ready";',
+		"```",
+	].join("\n"),
 	steps: [
-		{ id: "step-1", text: "Define the responsive width and height contract", status: "completed" },
+		{ id: "step-1", text: "Define the `129x24` width and height contract", status: "completed" },
 		{ id: "step-2", text: "Preserve branch-local planning state outside compaction", status: "completed" },
 		{ id: "step-3", text: "Compose ANSI-safe conversation and inspector lines", status: "completed" },
 		{ id: "step-4", text: "Keep the footer full-width below both panes", status: "completed" },
@@ -93,7 +111,9 @@ const plan: PlanState = {
 				},
 				{
 					id: "step-5-2",
-					text: "Render grouped outcomes and wrapped executable substeps",
+					text: "Render grouped outcomes with `renderPlanBody`",
+					detail:
+						"Wrap substeps under their text in `plan-content.ts`; every `*.test.ts` file of the plan views covers a narrow and a wide width.",
 					status: phase === "completed" || phase === "handed_off" ? "completed" : "in_progress",
 				},
 				{
@@ -228,8 +248,17 @@ editorContainer.addChild(editor);
 const footer = new FixtureFooter();
 const transcriptScroll = new ScrollView(transcript, { follow: "end", primary: true });
 let layout: ResponsivePlanLayoutComponent;
+// Fullscreen Plan Details takes the transcript's place, as in the TUI.
+const showsDetails = process.env.VOLT_PLAN_DETAILS === "1";
+details.setFullscreenActive(fullscreen);
 const fullscreenConversation = new VStack([
-	{ component: transcriptScroll, basis: 0, grow: 1, shrink: 1, minSize: 0 },
+	{
+		component: showsDetails ? details.getFullscreenLayout() : transcriptScroll,
+		basis: 0,
+		grow: 1,
+		shrink: 1,
+		minSize: 0,
+	},
 	{
 		component: statusContainer,
 		shrink: 2,
@@ -241,8 +270,9 @@ const fullscreenConversation = new VStack([
 layout = new ResponsivePlanLayoutComponent({
 	planning,
 	transcript,
-	controlComponents: [editorContainer],
-	compactComponents: [statusContainer, detailsContainer, editorContainer],
+	abovePlan: [],
+	compactPlan: [statusContainer, detailsContainer],
+	belowPlan: [editorContainer],
 	fullscreenConversation,
 	inspector,
 	footer,

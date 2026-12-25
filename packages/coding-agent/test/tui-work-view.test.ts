@@ -166,6 +166,103 @@ describe("the TUI's work from its client", () => {
 		]);
 	});
 
+	it("tells a call that returned after its work ended from one that had returned before", () => {
+		const toolResult = (ordinal: number, toolCallId: string): ProjectedEntry =>
+			({
+				...message(ordinal, `e${ordinal - 1}`, "user", ""),
+				payload: {
+					message: {
+						role: "toolResult",
+						toolCallId,
+						toolName: "subagent",
+						content: [],
+						isError: false,
+						timestamp: 0,
+					},
+				},
+			}) as ProjectedEntry;
+		const finished = item("sa-1", {
+			kind: "subagent",
+			toolCallId: "call-1",
+			outcome: "completed",
+			finishedOrdinal: 5,
+		});
+		const returned = (work: ClientWorkItem, ...entries: ProjectedEntry[]) =>
+			new ConversationWork({
+				client: () => ({}) as ProtocolClient,
+				holder: holder(stateWith([work], entries)),
+			}).callReturned(work);
+		const asked = message(1, null, "user", "delegate");
+		expect(returned(finished, asked)).toBe(false);
+		expect(returned(finished, asked, toolResult(6, "call-2"))).toBe(false);
+		expect(returned(finished, asked, toolResult(6, "call-1"), message(7, "e6", "assistant", "done"))).toBe(true);
+		// Resumed after a restart, which ended its call, it ended later.
+		expect(returned(finished, asked, toolResult(3, "call-1"), message(7, "e3", "user", "go on"))).toBe(false);
+		expect(returned(item("sa-1", { toolCallId: "call-1" }), asked, toolResult(6, "call-1"))).toBe(false);
+		expect(returned({ ...finished, toolCallId: undefined }, asked, toolResult(6, "call-1"))).toBe(false);
+	});
+
+	it.each([
+		["cancelled", "recorded"],
+		["interrupted", "printed"],
+		["completed", "recorded"],
+		["failed", "recorded"],
+	] as const)(
+		"keeps printed output until its work is known to have ended, and once it was interrupted (%s)",
+		async (outcome, shown) => {
+			let state = stateWith([item("w1")]);
+			let answer = { text: "printed", final: false };
+			const query = vi.fn(async () => ({
+				workId: "w1",
+				offset: 0,
+				nextOffset: null,
+				totalScalars: answer.text.length,
+				truncated: false,
+				...answer,
+			}));
+			const options = {
+				client: () => ({ query }) as unknown as ProtocolClient,
+				holder: {
+					get state() {
+						return state;
+					},
+					live: emptyLiveFold(),
+					subscribe: () => () => undefined,
+				},
+			};
+			const work = new ConversationWork(options);
+			const heard = vi.fn();
+			work.subscribe(heard);
+			const newest = (from = work) => from.newestOutput(from.items()[0]!);
+			expect(newest()).toBeUndefined();
+			await vi.waitFor(() => expect(newest()).toBe("printed"));
+
+			// The host's record answers before the fold holds the outcome.
+			state = stateWith([item("w1", { state: "cancelling" })]);
+			answer = { text: "recorded", final: true };
+			const version = work.outputVersion("w1");
+			heard.mockClear();
+			expect(newest()).toBe("printed");
+			expect(work.readingOutput("w1")).toBe(true);
+			await vi.waitFor(() => expect(work.readingOutput("w1")).toBe(false));
+			expect(newest()).toBe("printed");
+			expect(work.outputVersion("w1")).not.toBe(version);
+			expect(heard).toHaveBeenCalledOnce();
+			expect(query).toHaveBeenCalledTimes(2);
+
+			state = stateWith([item("w1", { state: "cancelling", outcome, finishedOrdinal: 5 })]);
+			expect(newest()).toBe("printed");
+			expect(query).toHaveBeenCalledTimes(shown === "printed" ? 2 : 3);
+			await vi.waitFor(() => expect(newest()).toBe(shown));
+			expect(work.readingOutput("w1")).toBe(false);
+
+			// Without printed output, as after reopening the conversation, the record shows.
+			const reopened = new ConversationWork(options);
+			expect(newest(reopened)).toBeUndefined();
+			await vi.waitFor(() => expect(newest(reopened)).toBe("recorded"));
+		},
+	);
+
 	it("opens a linked conversation observed, and pages its older entries when its snapshot is bounded", async () => {
 		const tail = [
 			message(50, "e49", "user", "the newest question"),

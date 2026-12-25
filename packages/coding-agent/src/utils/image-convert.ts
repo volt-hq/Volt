@@ -1,5 +1,3 @@
-import { decodeImageToPng } from "./image-codec.ts";
-
 /**
  * Convert image to PNG format for terminal display.
  * Kitty graphics protocol requires PNG format (f=100).
@@ -15,6 +13,8 @@ export async function convertToPng(
 
 	try {
 		const bytes = new Uint8Array(Buffer.from(base64Data, "base64"));
+		// Load Jimp only for input that actually needs decoding.
+		const { decodeImageToPng } = await import("./image-codec.ts");
 		const pngBuffer = await decodeImageToPng(bytes);
 		if (!pngBuffer) return null;
 		return {

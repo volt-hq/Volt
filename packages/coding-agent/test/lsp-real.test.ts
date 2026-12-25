@@ -12,11 +12,11 @@ const swiftProject = process.env.VOLT_LSP_REAL_SWIFT_PROJECT;
 
 describe("opt-in real language servers", () => {
 	it.skipIf(!typescriptExecutable)(
-		"TypeScript 7.0.2: cross-file navigation, diagnostic repair, rename and code actions",
+		"TypeScript 7.1.2: cross-file navigation, diagnostic repair, rename and code actions",
 		async () => {
 			const executable = realpathSync(typescriptExecutable!);
 			const version = spawnProcessSync(executable, ["--version"], { encoding: "utf8", timeout: 3000 });
-			expect(version.stdout?.trim()).toBe("Version 7.0.2");
+			expect(version.stdout?.trim()).toBe("Version 7.1.2");
 			const root = createRealLspProject("typescript");
 			const value = new LspManager({
 				cwd: root,

@@ -466,6 +466,8 @@ describe("worktree manager (fake git)", () => {
 	it("enforces the per-workspace limit", async () => {
 		const manager = createManager(okGit().runGit, { maxWorktreesPerWorkspace: 1 });
 		expect((await manager.create(workspace, { id: "one" })).ok).toBe(true);
+		// Capacity counts checkouts on disk; the fake git creates none.
+		mkdirSync(getWorktreeCheckoutPath(agentDir, workspaceDir, "one"), { recursive: true });
 		expect(await manager.create(workspace, { id: "two" })).toEqual({ ok: false, error: "worktree_limit_reached" });
 	});
 
@@ -576,7 +578,7 @@ describe("worktree manager (fake git)", () => {
 	});
 
 	it("preserves ignored files during non-force removal", async () => {
-		const git = createFakeGit((args) => (args.includes("status") ? { ok: true, stdout: "!! .env\n" } : { ok: true }));
+		const git = createFakeGit((args) => (args.includes("status") ? { ok: true, stdout: "!! .env\0" } : { ok: true }));
 		const manager = createManager(git.runGit);
 		await manager.create(workspace, { id: "ignored" });
 		const checkout = getWorktreeCheckoutPath(agentDir, workspaceDir, "ignored");
@@ -588,7 +590,7 @@ describe("worktree manager (fake git)", () => {
 			detail: "dirty",
 		});
 		expect(git.calls).toContainEqual({
-			args: ["-C", checkout, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
+			args: ["-C", checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching"],
 			cwd: realpathSync(workspaceDir),
 		});
 		expect(git.calls.some(({ args }) => args[0] === "worktree" && args[1] === "remove")).toBe(false);
@@ -651,7 +653,7 @@ describe("worktree manager (fake git)", () => {
 			if (args.includes("submodule")) return { ok: true, stdout: "" };
 			if (!args.includes("status")) return { ok: true };
 			statusCalls += 1;
-			return { ok: true, stdout: statusCalls === 1 ? "" : "!! .env\n" };
+			return { ok: true, stdout: statusCalls === 1 ? "" : "!! .env\0" };
 		});
 		const manager = createManager(git.runGit);
 		await manager.create(workspace, { id: "raced-ignored" });
@@ -778,7 +780,7 @@ describe("worktree manager (fake git)", () => {
 			if (!args.includes("status")) return { ok: true };
 			statusCalls += 1;
 			// Changes during the first removal, clean again for the retry.
-			return { ok: true, stdout: statusCalls === 2 ? "!! .env\n" : "" };
+			return { ok: true, stdout: statusCalls === 2 ? "!! .env\0" : "" };
 		});
 		const manager = createManager(git.runGit);
 		await manager.create(workspace, { id: "retried" });
@@ -1092,7 +1094,7 @@ describe("worktree manager (fake git)", () => {
 		});
 	});
 
-	it("WorktreeRetentionSweeper removes on TTL expiry and audits skips (§5.3)", async () => {
+	it("WorktreeRetentionSweeper retries a skipped checkout and removes it once clean (§5.3)", async () => {
 		const behaviors = { dirty: false };
 		const git = createFakeGit((args) => {
 			if (args.includes("status")) {
@@ -1100,19 +1102,16 @@ describe("worktree manager (fake git)", () => {
 			}
 			return { ok: true };
 		});
-		const auditEvents: IrohRemoteAuditEvent[] = [];
-		const auditLogger = new IrohRemoteAuditLogger({ sink: { write: (event) => void auditEvents.push(event) } });
-		const manager = createManager(git.runGit, { auditLogger });
+		const manager = createManager(git.runGit);
 		// Isolate timer scheduling from the real-Git archive eligibility regressions.
-		vi.spyOn(manager, "archiveDisposable").mockImplementation((_workspaceName, id) =>
-			manager.removeIfCleanAndMerged(workspace, id),
-		);
+		const archive = vi
+			.spyOn(manager, "archiveDisposable")
+			.mockImplementation((_workspaceName, id) => manager.removeIfCleanAndMerged(workspace, id));
 		const timers: Array<{ callback: () => void; ttlMs: number }> = [];
 		let policy: { enabled: boolean; ttlMs: number } | undefined = { enabled: true, ttlMs: 60_000 };
 		const sweeper = new WorktreeRetentionSweeper({
 			manager,
 			stateManager,
-			auditLogger,
 			getRetentionPolicy: () => policy,
 			setTimer: (callback, ttlMs) => {
 				timers.push({ callback, ttlMs });
@@ -1129,27 +1128,23 @@ describe("worktree manager (fake git)", () => {
 		sweeper.onRuntimeDisposed("repo", "sweep");
 		expect(timers).toHaveLength(0);
 
-		// Dirty at expiry: skip + audit, checkout untouched.
+		// Dirty at expiry: skipped, checkout untouched, and retried after another TTL.
 		policy = { enabled: true, ttlMs: 60_000 };
 		behaviors.dirty = true;
 		sweeper.onRuntimeDisposed("repo", "sweep");
 		expect(timers).toHaveLength(1);
 		expect(timers[0]?.ttlMs).toBe(60_000);
 		timers[0]?.callback();
-		await vi.waitFor(() => {
-			expect(auditEvents.some((event) => event.type === "worktree_retention_skipped_dirty")).toBe(true);
-		});
-		expect(auditEvents.at(-1)?.details).toMatchObject({ worktreeId: "sweep", reason: "dirty" });
+		await vi.waitFor(() => expect(timers).toHaveLength(2));
+		expect(timers[1]?.ttlMs).toBe(60_000);
 		expect(await stateManager.listWorktrees("repo")).toHaveLength(1);
 
-		// Clean + merged at expiry: removed + audit.
+		// Clean + merged when that retry fires: removed, and not scheduled again.
 		behaviors.dirty = false;
-		sweeper.onRuntimeDisposed("repo", "sweep");
-		timers.at(-1)?.callback();
-		await vi.waitFor(() => {
-			expect(auditEvents.some((event) => event.type === "worktree_retention_removed")).toBe(true);
-		});
-		expect(await stateManager.listWorktrees("repo")).toHaveLength(0);
+		timers[1]?.callback();
+		await vi.waitFor(async () => expect(await stateManager.listWorktrees("repo")).toHaveLength(0));
+		expect(await archive.mock.results.at(-1)?.value).toEqual({ removed: true });
+		expect(timers).toHaveLength(2);
 		vi.restoreAllMocks();
 
 		sweeper.dispose();
@@ -1448,6 +1443,86 @@ describe("worktree manager (real git integration)", () => {
 			expect(await manager.removeIfCleanAndMerged(workspace, "merge-me")).toEqual({ removed: true });
 			expect(existsSync(created.worktree.path)).toBe(false);
 			expect(await stateManager.listWorktrees("repo")).toHaveLength(0);
+		} finally {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("lists why cleanup last skipped a checkout until it is archived, removed or replaced under its id", async () => {
+		const agentDir = realpathSync(mkdtempSync(join(tmpdir(), "volt-worktree-git-skip-")));
+		const repoDir = join(agentDir, "repo");
+		mkdirSync(repoDir, { recursive: true });
+		try {
+			const git = (args: string[], cwd: string = repoDir) =>
+				execFileSync("git", args, {
+					cwd,
+					encoding: "utf8",
+					env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+				});
+			git(["init", "--initial-branch=main"]);
+			git(["config", "core.autocrlf", "false"]);
+			git(["config", "core.eol", "lf"]);
+			git(["config", "user.email", "test@example.com"]);
+			git(["config", "user.name", "Test"]);
+			writeFileSync(join(repoDir, "readme.md"), "hello\n");
+			git(["add", "readme.md"]);
+			git(["commit", "-m", "init"]);
+
+			const stateManager = new IrohRemoteHostStateManager({
+				initialState: createIrohRemoteHostStateFixture({ workspaces: [{ name: "repo", path: repoDir }] }),
+			});
+			const workspace: IrohRemoteWorkspace = { name: "repo", path: repoDir };
+			let now = 1_751_900_000_000;
+			const manager = new WorktreeManager({
+				agentDir,
+				stateManager,
+				auditLogger: new IrohRemoteAuditLogger(),
+				reserveSessionsForRemoval: () => () => {},
+				now: () => now,
+			});
+			const listOne = async () => {
+				const listed = await manager.list(workspace);
+				expect(listed).toHaveLength(1);
+				return listed[0];
+			};
+
+			const created = await manager.create(workspace, { id: "reused" });
+			if (!created.ok) throw new Error(created.detail ?? created.error);
+			await manager.bindSession("repo", "reused", "s-1");
+			expect(await listOne()).not.toHaveProperty("cleanupSkipped");
+
+			const scratch = join(created.worktree.path, "scratch.txt");
+			writeFileSync(scratch, "unsaved\n");
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: false, reason: "dirty" });
+			expect(await listOne()).toMatchObject({ available: true, cleanupSkipped: "dirty" });
+
+			// Archived: the record stays listed without a checkout, and trying it again is no skip to report.
+			rmSync(scratch);
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: true });
+			expect(await listOne()).not.toHaveProperty("cleanupSkipped");
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({
+				removed: false,
+				reason: "already_archived",
+			});
+
+			// Restored: the checkout is back, the reason from before the archive is not.
+			expect((await manager.resolveSessionWorktree("repo", "s-1"))?.id).toBe("reused");
+			const restored = await listOne();
+			expect(restored).toMatchObject({ available: true });
+			expect(restored).not.toHaveProperty("cleanupSkipped");
+
+			// Removed by hand after another skip, then created again under the same id.
+			writeFileSync(scratch, "unsaved\n");
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: false, reason: "dirty" });
+			expect(await listOne()).toMatchObject({ cleanupSkipped: "dirty" });
+			expect(await manager.remove(workspace, "reused", { force: true })).toEqual({ ok: true });
+			now += 1;
+			// The removed worktree's branch, volt/reused, outlives it.
+			const recreated = await manager.create(workspace, { id: "reused", branch: "volt/again" });
+			if (!recreated.ok) throw new Error(recreated.detail ?? recreated.error);
+			const replacement = await listOne();
+			expect(replacement).toMatchObject({ branch: "volt/again", available: true });
+			expect(replacement).not.toHaveProperty("cleanupSkipped");
 		} finally {
 			rmSync(agentDir, { recursive: true, force: true });
 		}

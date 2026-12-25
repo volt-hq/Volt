@@ -37,6 +37,9 @@ import type { SessionToolRuntime } from "./tool-runtime.ts";
 
 type PromptDispatchOutcome = "handled" | "queued" | "run";
 
+/** The message that was to start a turn was taken back from the queue before the turn delivered it. */
+export class TurnMessageWithdrawnError extends Error {}
+
 export interface SessionPromptingHost {
 	readonly resourceLoader: ResourceLoader;
 	readonly modelRegistry: ModelRegistry;
@@ -781,66 +784,7 @@ export class SessionPrompting {
 				conversation.queueMessages(options?.deliverAs === "followUp" ? "followUp" : "steer", [appMessage]),
 			);
 		} else if (options?.triggerTurn) {
-			if (
-				(conversation.operation !== undefined || this.activeExtensionCommandHandlers > 0) &&
-				!allowDuringPromptTransaction
-			) {
-				throw new Error("Agent is already processing a prompt transaction");
-			}
-			if (!this.host.model()) throw new Error(formatNoModelSelectedMessage());
-			this.host.admissionGate.assertOpen();
-			const abortGeneration = this.host.abortGeneration();
-			// Claim the idle conversation now, so a caller waiting for idle joins the turn this message starts.
-			const reservation =
-				conversation.operation === undefined && this.host.admissionGate.isOpen ? conversation.reserve() : undefined;
-			let admission: ConversationInputAdmission;
-			try {
-				await this.host.lifecycle().maybeAppendSubagentRecoveryNotice();
-				if (this.host.isDisposed() || abortGeneration !== this.host.abortGeneration()) return;
-				this.host.assertActive();
-				// Queued while the claim is held, the message waits for the turn that takes the claim over.
-				admission = await conversation.queueMessages("steer", [appMessage]);
-			} finally {
-				// Released while the message is pending, the claim passes to the turn that delivers it.
-				reservation?.cancel();
-			}
-			const tracked = clientInputs.createLive(
-				"steer",
-				{ clientMessageId: admission.clientMessageId, message: "" },
-				true,
-			);
-			tracked.operationId = conversation.operation?.id;
-			clientInputs.live.set(admission.clientMessageId, tracked);
-			if (tracked.operationId === undefined) {
-				// No turn could start (admission was suspended meanwhile): nothing will deliver the message.
-				await clientInputs.fail(admission.clientMessageId, new Error("The turn for the message could not start"));
-			}
-			void admission.completion.then(
-				(completion) => {
-					if (completion.state === "completed") tracked.done.resolve();
-					else {
-						const fatalError =
-							tracked.operationId === undefined
-								? undefined
-								: this.host.events().turnFatalError(tracked.operationId);
-						tracked.done.reject(
-							fatalError ?? new Error(completion.state === "failed" ? completion.error : "Withdrawn"),
-						);
-					}
-				},
-				(error: unknown) => {
-					if (this.host.isDisposed()) tracked.done.resolve();
-					else tracked.done.reject(error instanceof Error ? error : new Error(String(error)));
-				},
-			);
-			try {
-				await tracked.done.promise;
-			} finally {
-				if (clientInputs.live.get(admission.clientMessageId) === tracked) {
-					clientInputs.live.delete(admission.clientMessageId);
-				}
-			}
-			await conversation.waitForIdle();
+			await this.startTurn(async () => appMessage, allowDuringPromptTransaction);
 		} else {
 			await this.host
 				.sessionWriter()
@@ -853,6 +797,83 @@ export class SessionPrompting {
 			this.host.emit({ type: "message_start", message: appMessage });
 			this.host.emit({ type: "message_end", message: appMessage });
 		}
+	}
+
+	/**
+	 * Start a turn that delivers the message `prepare` resolves, and wait for it to end. The idle conversation is
+	 * claimed before `prepare` runs, and given back without a turn when it resolves none or a stop came meanwhile.
+	 */
+	async startTurn(
+		prepare: () => Promise<CustomMessage | undefined>,
+		allowDuringPromptTransaction = false,
+	): Promise<void> {
+		const conversation = this.host.conversation();
+		const clientInputs = this.host.clientInputs();
+		if (
+			(conversation.operation !== undefined || this.activeExtensionCommandHandlers > 0) &&
+			!allowDuringPromptTransaction
+		) {
+			throw new Error("Agent is already processing a prompt transaction");
+		}
+		if (!this.host.model()) throw new Error(formatNoModelSelectedMessage());
+		this.host.admissionGate.assertOpen();
+		const abortGeneration = this.host.abortGeneration();
+		// Claim the idle conversation now, so a caller waiting for idle joins the turn this message starts.
+		const reservation =
+			conversation.operation === undefined && this.host.admissionGate.isOpen ? conversation.reserve() : undefined;
+		let admission: ConversationInputAdmission;
+		try {
+			const message = await prepare();
+			if (message === undefined) return;
+			await this.host.lifecycle().maybeAppendSubagentRecoveryNotice();
+			if (this.host.isDisposed() || abortGeneration !== this.host.abortGeneration()) return;
+			this.host.assertActive();
+			// Queued while the claim is held, the message waits for the turn that takes the claim over.
+			admission = await conversation.queueMessages("steer", [message]);
+		} finally {
+			// Released while the message is pending, the claim passes to the turn that delivers it.
+			reservation?.cancel();
+		}
+		const tracked = clientInputs.createLive(
+			"steer",
+			{ clientMessageId: admission.clientMessageId, message: "" },
+			true,
+		);
+		tracked.operationId = conversation.operation?.id;
+		clientInputs.live.set(admission.clientMessageId, tracked);
+		if (tracked.operationId === undefined) {
+			// No turn could start (admission was suspended meanwhile): nothing will deliver the message.
+			await clientInputs.fail(admission.clientMessageId, new Error("The turn for the message could not start"));
+		}
+		void admission.completion.then(
+			(completion) => {
+				if (completion.state === "completed") tracked.done.resolve();
+				else {
+					const fatalError =
+						tracked.operationId === undefined
+							? undefined
+							: this.host.events().turnFatalError(tracked.operationId);
+					tracked.done.reject(
+						fatalError ??
+							(completion.state === "failed"
+								? new Error(completion.error)
+								: new TurnMessageWithdrawnError("Withdrawn")),
+					);
+				}
+			},
+			(error: unknown) => {
+				if (this.host.isDisposed()) tracked.done.resolve();
+				else tracked.done.reject(error instanceof Error ? error : new Error(String(error)));
+			},
+		);
+		try {
+			await tracked.done.promise;
+		} finally {
+			if (clientInputs.live.get(admission.clientMessageId) === tracked) {
+				clientInputs.live.delete(admission.clientMessageId);
+			}
+		}
+		await conversation.waitForIdle();
 	}
 
 	/**

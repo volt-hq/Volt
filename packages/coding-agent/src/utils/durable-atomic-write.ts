@@ -82,6 +82,25 @@ export async function writeDurableAtomicFile(
 	}
 }
 
+const RENAME_ATTEMPTS = 10;
+const RENAME_RETRY_MS = 20;
+const RENAME_REFUSED_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/** Windows refuses to replace a file while another process has it open, such as a reader: try again for a short time. */
+function renameWithRetrySync(rename: DurableAtomicWriteSyncOperations["rename"], from: string, to: string): void {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			rename(from, to);
+			return;
+		} catch (error) {
+			const refused =
+				process.platform === "win32" && RENAME_REFUSED_CODES.has((error as NodeJS.ErrnoException).code ?? "");
+			if (!refused || attempt === RENAME_ATTEMPTS) throw error;
+		}
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_RETRY_MS);
+	}
+}
+
 /**
  * Synchronous counterpart to writeDurableAtomicFile for persistence paths whose
  * public API is synchronous. The replacement is created with owner-only
@@ -110,7 +129,7 @@ export function writeDurableAtomicFileSync(
 		operations.close(tempFd);
 		tempFd = undefined;
 
-		operations.rename(tempPath, path);
+		renameWithRetrySync(operations.rename, tempPath, path);
 		renamed = true;
 
 		if (process.platform !== "win32") {

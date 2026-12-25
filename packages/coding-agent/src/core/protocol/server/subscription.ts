@@ -14,6 +14,12 @@
  * `seq` restarts at 1 with every live reset. When the queued live frames
  * outgrow the profile's bound, they are dropped and the subscription takes a
  * fresh reset from the live state instead; entries are never dropped.
+ *
+ * A terminal's transcript starts elsewhere after a compaction or a branch
+ * move, and its snapshot carried in full only the entries the transcript
+ * showed. So on a `transcriptOnly` profile a snapshot at that position
+ * follows a `compaction` entry, and stands for a `leaf` entry. It covers the
+ * entries written before it and nothing live, so the live lane goes on.
  */
 
 import {
@@ -36,9 +42,11 @@ import {
 	conversationProjectionSource,
 	projectEntry,
 	projectFoldEntry,
+	projectUnshownEntry,
 	sessionProjectionSource,
 } from "../projection/entries.ts";
 import type { ProjectionSource } from "../projection/transcript.ts";
+import { transcriptStart } from "../projection/transcript-start.ts";
 
 /** Where a subscription writes its frames, in order. */
 export interface SubscriptionSink {
@@ -93,10 +101,13 @@ export function projectLog(
 
 /**
  * A snapshot of a log at `ordinal` for `profile`: the fold of its projection,
- * with at most the profile's tail of entries. The fold reads every entry's
- * fold entry; only the entries the snapshot carries are projected in full, so
- * a snapshot costs its tail, not the log. A log read without its runtime
- * presents with the built-in presenters.
+ * with at most the profile's tail of entries. The fold reads an entry's fold
+ * entry; only the entries the snapshot carries are projected in full, and on a
+ * `transcriptOnly` profile only those the transcript shows. A source
+ * with a cache keeps its newest fold, so a later snapshot costs its tail and
+ * the entries committed since, not the log; without one, or at an ordinal
+ * before the kept fold's, every entry is folded. A log read without its
+ * runtime presents with the built-in presenters.
  */
 export function logSnapshot(
 	sessionManager: SessionManager,
@@ -104,18 +115,22 @@ export function logSnapshot(
 	ordinal: number,
 	source: ProjectionSource = sessionProjectionSource(sessionManager),
 ): ClientSnapshot {
-	const folded: FoldEntry[] = [];
-	for (const entry of sessionManager.committedEntriesAfter(0, ordinal)) {
-		const foldEntry = projectFoldEntry(entry, source, profile.projection);
-		if (foldEntry) folded.push(foldEntry);
-	}
-	const state = clientFold(folded);
+	const entriesAfter = (after: number): FoldEntry[] =>
+		sessionManager
+			.committedEntriesAfter(after, ordinal - after)
+			.flatMap((entry) => projectFoldEntry(entry, source, profile.projection) ?? []);
+	const state = source.cache
+		? source.cache.fold(profile.projection, ordinal, entriesAfter)
+		: clientFold(entriesAfter(0));
 	const tail = profile.limits.snapshotTail;
 	const bounded = state.entries.length > tail;
 	const carried = bounded ? clientActiveBranch(state).slice(-tail) : state.entries;
+	const branch = profile.transcriptOnly ? clientActiveBranch(state) : undefined;
+	const shown = branch && new Set(branch.slice(transcriptStart(branch).firstKept).map(({ id }) => id));
 	const entries = carried.map(({ id }) => {
 		const entry = source.entry(id);
-		const projected = entry && projectEntry(entry, source, profile.projection);
+		const project = shown === undefined || shown.has(id) ? projectEntry : projectUnshownEntry;
+		const projected = entry && project(entry, source, profile.projection);
 		if (!projected) throw new Error(`Snapshot entry ${id} does not project from the log`);
 		return projected;
 	});
@@ -205,6 +220,11 @@ export class Subscription {
 			this.writeSnapshot(sessionManager.getOrdinal());
 		} else {
 			this.cursor = position.after;
+			if (this.options.profile.transcriptOnly) {
+				// The connection can end between a compaction's entry and the snapshot after it.
+				const [last] = sessionManager.committedEntriesAfter(position.after - 1, 1);
+				if (last?.type === "compaction") this.writeSnapshot(position.after);
+			}
 		}
 		this.unsubscribeLog = sessionManager.subscribeOrdinal(() => this.pump());
 		if (this.options.live) {
@@ -342,7 +362,10 @@ export class Subscription {
 		this.cursor = ordinal;
 	}
 
-	/** Write the visible entries up to `ordinal`, and `head` when the last of them are hidden. */
+	/**
+	 * Write the visible entries up to `ordinal`, and `head` when the last of them are hidden; on a `transcriptOnly`
+	 * profile, a snapshot wherever the transcript starts elsewhere.
+	 */
 	private writeEntriesThrough(ordinal: number): void {
 		if (ordinal <= this.cursor) return;
 		const entries = this.conversation.session.sessionManager.committedEntriesAfter(
@@ -350,12 +373,20 @@ export class Subscription {
 			ordinal - this.cursor,
 		);
 		if (entries.length === 0) return;
+		const { projection, transcriptOnly } = this.options.profile;
 		let written = this.cursor;
 		for (const entry of entries) {
-			const projected = projectEntry(entry, this.source, this.options.profile.projection);
+			if (transcriptOnly && entry.type === "leaf") {
+				this.writeSnapshot(entry.ordinal);
+				written = entry.ordinal;
+				continue;
+			}
+			const projected = projectEntry(entry, this.source, projection);
 			if (!projected) continue;
 			this.options.sink.send({ type: "entry", subscriptionId: this.id, entry: projected });
 			written = entry.ordinal;
+			// After its entry: the terminal shows the summary once more where the conversation goes on when that arrives.
+			if (transcriptOnly && entry.type === "compaction") this.writeSnapshot(entry.ordinal);
 		}
 		const last = entries[entries.length - 1]!.ordinal;
 		if (written < last) this.options.sink.send({ type: "head", subscriptionId: this.id, ordinal: last });

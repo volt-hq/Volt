@@ -7,12 +7,7 @@ import {
 	type UserMessage,
 } from "@hansjm10/volt-ai";
 import { describe, expect, it } from "vitest";
-import {
-	AgentDeliverySettlementError,
-	agentLoopContinue,
-	runAgentLoop,
-	runAgentLoopContinue,
-} from "../src/agent-loop.ts";
+import { AgentDeliverySettlementError, runAgentLoop } from "../src/agent-loop.ts";
 import type { AgentEvent, AgentLoopConfig, AgentMessage } from "../src/types.ts";
 
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -157,7 +152,8 @@ describe("agent loop next-action protocol", () => {
 		let providerCalls = 0;
 		let providerRoles: Message["role"][] = [];
 		const events: AgentEvent[] = [];
-		const stream = agentLoopContinue(
+		const messages = await runAgentLoop(
+			[],
 			{ systemPrompt: "", messages: [createAssistantMessage("paused")] },
 			{
 				model: createModel(),
@@ -171,6 +167,9 @@ describe("agent loop next-action protocol", () => {
 								deliveries: [{ deliveryId: "resume", messages: [createUserMessage("resume")] }],
 							},
 			},
+			(event) => {
+				events.push(event);
+			},
 			undefined,
 			(_model, context) => {
 				providerCalls++;
@@ -178,11 +177,6 @@ describe("agent loop next-action protocol", () => {
 				return new MockAssistantStream(createAssistantMessage("resumed"));
 			},
 		);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
 
 		expect(providerCalls).toBe(1);
 		expect(providerRoles).toEqual(["assistant", "user"]);
@@ -202,7 +196,8 @@ describe("agent loop next-action protocol", () => {
 			return new MockAssistantStream(createAssistantMessage("unexpected"));
 		};
 		await expect(
-			runAgentLoopContinue(
+			runAgentLoop(
+				[],
 				{ systemPrompt: "", messages: [createAssistantMessage("paused")] },
 				config,
 				() => {},
@@ -210,23 +205,6 @@ describe("agent loop next-action protocol", () => {
 				streamFn,
 			),
 		).rejects.toThrow("Cannot request with an assistant message at the provider transcript tail");
-
-		const stream = agentLoopContinue(
-			{ systemPrompt: "", messages: [createAssistantMessage("paused")] },
-			config,
-			undefined,
-			streamFn,
-		);
-		await expect(
-			(async () => {
-				for await (const _event of stream) {
-					// Drain until the deferred request validation rejects.
-				}
-			})(),
-		).rejects.toThrow("Cannot request with an assistant message at the provider transcript tail");
-		await expect(stream.result()).rejects.toThrow(
-			"Cannot request with an assistant message at the provider transcript tail",
-		);
 		expect(providerCalls).toBe(0);
 	});
 
@@ -877,7 +855,8 @@ describe("agent loop next-action protocol", () => {
 		let actionCalls = 0;
 		let preparationCalls = 0;
 		let providerCalls = 0;
-		const messages = await runAgentLoopContinue(
+		const messages = await runAgentLoop(
+			[],
 			{ systemPrompt: "", messages: [createUserMessage("existing")] },
 			{
 				model: createModel(),

@@ -535,6 +535,7 @@ describe("InteractiveMode plan pane integration", () => {
 			planInspector: inspector,
 			planPaneReturnFocus: undefined,
 			getConversationFocusTarget: () => editor,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		(
@@ -631,10 +632,10 @@ describe("InteractiveMode plan pane integration", () => {
 			(
 				InteractiveMode as unknown as {
 					prototype: {
-						handlePlanSplitChange: (this: typeof fakeThis, split: boolean, preserveScrollback: boolean) => void;
+						handlePlanSplitChange: (this: typeof fakeThis, split: boolean) => void;
 					};
 				}
-			).prototype.handlePlanSplitChange.call(fakeThis, true, false);
+			).prototype.handlePlanSplitChange.call(fakeThis, true);
 			terminal.sendInput("x");
 			await flushTui(ui, terminal);
 			expect(detailsContainer.children).toEqual([]);
@@ -669,6 +670,7 @@ describe("InteractiveMode plan pane integration", () => {
 			planStatus: new TestFocusableComponent("PLAN_STATUS"),
 			planStatusContainer: new Container(),
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		ui.addChild(detailsContainer);
@@ -696,6 +698,33 @@ describe("InteractiveMode plan pane integration", () => {
 		(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
 
 		expect(focusConversation).toHaveBeenCalledTimes(1);
+	});
+
+	test("repaints the main screen alone for every split change", () => {
+		const mainScreen = new TuiMainScreen(new VirtualTerminal(160, 30));
+		const resetViewport = vi.spyOn(mainScreen, "resetViewportOnNextRender");
+		const fullscreen = new TuiAltScreen(new VirtualTerminal(160, 30), false, "/tmp", { mouse: false });
+		for (const [renderer, repaints] of [
+			[mainScreen, 1],
+			[fullscreen, 0],
+		] as const) {
+			for (const split of [true, false]) {
+				resetViewport.mockClear();
+				(InteractiveMode as any).prototype.handlePlanSplitChange.call(
+					{
+						ui: renderer,
+						renderer,
+						fullscreenTranscript: { setPrimary: vi.fn() },
+						planInspector: { setFullscreenActive: vi.fn() },
+						planDetails: undefined,
+						planning: () => ({ mode: "build", plan: { phase: "active" } }),
+						focusConversation: vi.fn(),
+					},
+					split,
+				);
+				expect(resetViewport).toHaveBeenCalledTimes(repaints);
+			}
+		}
 	});
 
 	test("restores search focus to the inspector when a resize replaces compact Plan Details", async () => {
@@ -735,6 +764,7 @@ describe("InteractiveMode plan pane integration", () => {
 			renderer: ui,
 			planning: () => ({ mode: "build", plan: { phase: "active" } }),
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		fakeThis.getConversationFocusTarget = () =>
@@ -752,7 +782,7 @@ describe("InteractiveMode plan pane integration", () => {
 			await terminal.waitForRender();
 			expect(planDetails.focused).toBe(false);
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, true, false);
+			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, true);
 			await flushTui(ui, terminal);
 			expect(detailsContainer.children).toEqual([]);
 			expect(inspector.focused).toBe(false);
@@ -811,6 +841,7 @@ describe("InteractiveMode plan pane integration", () => {
 			renderer: ui,
 			planning: () => planning,
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		fakeThis.getConversationFocusTarget = () =>
@@ -887,7 +918,7 @@ describe("InteractiveMode plan pane integration", () => {
 			await terminal.waitForRender();
 			expect(inspector.focused).toBe(false);
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false, false);
+			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
 			await flushTui(ui, terminal);
 			expect(inspector.selected).toBe(false);
 			expect(showPlanDetails).not.toHaveBeenCalled();
@@ -952,6 +983,7 @@ describe("InteractiveMode plan pane integration", () => {
 			planStatusContainer: new Container(),
 			settingsManager: { getFullscreenScrollbar: () => "auto" },
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		fakeThis.getConversationFocusTarget = () =>
@@ -968,7 +1000,7 @@ describe("InteractiveMode plan pane integration", () => {
 			terminal.sendInput("\x1b[102;6u");
 			await terminal.waitForRender();
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false, false);
+			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
 			await flushTui(ui, terminal);
 			expect(fakeThis.planDetails).toBeDefined();
 			expect(ui.getFocusedComponent()).not.toBe(fakeThis.planDetails);
@@ -1015,7 +1047,7 @@ describe("InteractiveMode plan pane integration", () => {
 				(InteractiveMode as any).prototype.createDedicatedView.call(fakeThis, component),
 			activateView: (view: unknown, focus: Component | null, forceRender?: boolean) =>
 				(InteractiveMode as any).prototype.activateView.call(fakeThis, view, focus, forceRender),
-			dismissWorkInspector: undefined,
+			leaveWorkViews: vi.fn(),
 			editor,
 			editorContainer,
 			fullscreenTranscript: { setPrimary: vi.fn() },

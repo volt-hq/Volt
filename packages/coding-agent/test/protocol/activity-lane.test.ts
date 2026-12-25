@@ -75,4 +75,29 @@ describe("navigate_tree on the activity lane", () => {
 		expect(navigated.result).toMatchObject({ cancelled: false });
 		await vi.waitFor(() => expect(client.state.entries.some((entry) => entry.type === "branch_summary")).toBe(true));
 	});
+
+	it("runs a second navigation sent while the first summarizes, though the first moves the branch", async () => {
+		const harness = await createHostHarness({ responses: ["first reply", "second reply"] });
+		cleanups.push(() => harness.cleanup());
+		const conversation = await harness.openStartup();
+		const client = await createLoopbackClient(harness.host, conversation);
+		cleanups.push(() => client.stop());
+		await client.promptAndWait("first question");
+		await client.promptAndWait("second question");
+		const [first, second] = client.state.entries.filter(
+			(entry) => entry.type === "message" && entry.view?.role === "assistant",
+		);
+		const summary = held("The branch, summarized.");
+		harness.faux.setSimpleResponses([summary.step]);
+		const summarizing = client.intent("navigate_tree", { entryId: first!.id, summarize: true });
+		await summary.started;
+		const following = client.intent("navigate_tree", { entryId: second!.id });
+		summary.release();
+
+		expect((await summarizing).result).toMatchObject({ cancelled: false });
+		expect((await following).result).toMatchObject({ cancelled: false });
+		const { sessionManager } = conversation.session;
+		expect(sessionManager.getEntries().filter((entry) => entry.type === "branch_summary")).toHaveLength(1);
+		expect(sessionManager.getLeafId()).toBe(second!.id);
+	});
 });

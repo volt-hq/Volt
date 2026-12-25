@@ -1,7 +1,7 @@
 /**
- * A working draft shows as it evolves: beside the conversation in the plan
- * pane where the terminal can split, and as its outcomes above the editor
- * where it cannot. Neither takes focus from the composer.
+ * A working draft shows as it evolves: in the plan panel above the editor
+ * where the terminal has room for it, and as its outcomes where it has not.
+ * Neither takes focus from the composer.
  */
 
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
@@ -76,7 +76,7 @@ async function draftTwoOutcomes(session: AgentSession): Promise<void> {
 }
 
 describe("the TUI shows a working draft as it evolves", () => {
-	it("in the plan pane where the terminal can split, leaving focus in the composer", async () => {
+	it("in the plan panel where the terminal has room, leaving focus in the composer", async () => {
 		const { harness, session, control, terminal } = await start(160, 30);
 		expect(await screen(control, terminal)).not.toContain("PLAN · DRAFT");
 
@@ -90,7 +90,7 @@ describe("the TUI shows a working draft as it evolves", () => {
 			});
 			expect(shown).toContain("PLAN · DRAFT");
 			expect(shown).toContain("Live draft");
-			expect(shown).toMatch(/(\[ \]|○) 1 First outcome/);
+			expect(shown).toContain("⢎⡱ 1 First outcome");
 			expect(shown).toContain(`revision ${session.planningState.plan!.revision}`);
 		});
 
@@ -99,14 +99,14 @@ describe("the TUI shows a working draft as it evolves", () => {
 		expect(control.defaultEditor.getText()).toBe("typing along");
 	});
 
-	it("as its outcomes above the editor where the terminal cannot split", async () => {
+	it("as its outcomes above the editor in a smaller terminal", async () => {
 		const { harness, session, control, terminal } = await start(100, 30);
 		await draftDuringRun(harness, session, () => draftTwoOutcomes(session));
 
 		const shown = await screen(control, terminal);
 		expect(shown).toMatch(/PLAN · DRAFT {2}Live draft +2 steps/);
-		expect(shown).toMatch(/(\[ \]|○) 1 First outcome/);
-		expect(shown).toMatch(/(\[ \]|○) 2 Second outcome/);
+		expect(shown).toContain("⢎⡱ 1 First outcome");
+		expect(shown).toContain("⢎⡱ 2 Second outcome");
 		expect(shown).toMatch(/revision \d+ · (alt|option)\+p details/);
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
 	});

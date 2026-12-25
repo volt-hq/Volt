@@ -80,15 +80,18 @@ export async function createIrohRemoteAgentOptions(
 		defaultConfig: {
 			model: { provider: selected.provider, modelId: selected.id },
 			thinkingLevel,
-			fastModeEnabled: false,
+			fastModeEnabled: selected.supportsFastMode && services.settingsManager.getDefaultFastMode(),
 			agentMode: "build",
 		},
 	};
 }
 
 export function toIrohRemoteAgentOptionsCatalogModel(model: Model<Api>): RpcCatalogModel {
+	// The wire schema has the base prices alone, and a spread hides the extra field from the type checker.
+	const { tiers: _tiers, ...cost } = model.cost;
 	return {
 		...model,
+		cost,
 		availableThinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[],
 		supportsFastMode: supportsFastInference(model),
 	};

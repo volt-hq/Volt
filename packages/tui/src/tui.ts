@@ -23,6 +23,7 @@ import {
 	type RgbColor,
 	type TerminalColorScheme,
 } from "./terminal-colors.ts";
+import { terminalEnv } from "./terminal-context.ts";
 import {
 	applyDeviceAttributes,
 	clearSixelImages,
@@ -31,8 +32,25 @@ import {
 	setCellDimensions,
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
+import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
+
+/** A mouse event as a component receives it. Coordinates are terminal cells, counted from 0. */
+export interface MouseEvent {
+	kind: "down" | "up" | "move";
+	/** The button pressed, released, or held during a move. */
+	button: "left" | "middle" | "right" | "none";
+	/** Column within the component. */
+	x: number;
+	/** Line of the component, as `render` returned it; for a `ScrollView` or `VirtualList`, the row of its viewport. */
+	y: number;
+	screenX: number;
+	screenY: number;
+	shift: boolean;
+	ctrl: boolean;
+	alt: boolean;
+}
 
 /**
  * Component interface - all components must implement this
@@ -49,6 +67,22 @@ export interface Component {
 	 * Optional handler for keyboard input when component has focus
 	 */
 	handleInput?(data: string): void;
+
+	/**
+	 * Optional handler for mouse events over the component, in fullscreen mode only. Return true to stop the event;
+	 * otherwise it goes on to the component this one is laid out in.
+	 *
+	 * Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and
+	 * `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList`, and components added with
+	 * `tui.addChild()` get none. While an overlay is visible, no component does.
+	 *
+	 * Act on `down`: `up` goes to whatever is under the pointer by then. A `down` that no component handles starts a
+	 * text selection, which keeps the mouse until the release. Nothing needed may depend on hover: there is no leave
+	 * event, and moves without a button do not arrive under tmux, screen or Zellij.
+	 *
+	 * A handled `down` or `up` renders. After a `move` the component requests a render itself.
+	 */
+	handleMouse?(event: MouseEvent): boolean | undefined;
 
 	/**
 	 * If true, component receives key release events (Kitty protocol).
@@ -271,11 +305,11 @@ export class Container implements Component {
  * TUI - Main class for managing terminal UI with differential rendering
  */
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
-const OSC133_PROMPT_MARK = /\x1b\]133;A(?:\x07|\x1b\\)/;
+const OSC133_PROMPT_MARK = /\x1b\]133;A(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/;
 const PROGRAM_STATUS_CLEAR = programStatusSequence(undefined);
 /** The host, platform, and terminal the reported directories belong to. */
 function workingDirectoryContext(): WorkingDirectoryContext {
-	return { hostname: os.hostname(), platform: process.platform, env: process.env };
+	return { hostname: os.hostname(), platform: process.platform, env: terminalEnv() };
 }
 
 /** Ghostty drops a progress state it has not heard about for about 15 seconds, and asks for an update at least once a second. */
@@ -469,9 +503,16 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 	}
 
+	/** A deferred attempt schedules its own retry and does not complete a frame. */
+	protected shouldDeferRender(): boolean {
+		return false;
+	}
+
 	protected abstract doRender(): void;
 
 	protected resetRenderState(): void {}
+
+	protected invalidateScreenSize(): void {}
 
 	protected beforeTerminalStart(): void {}
 
@@ -509,16 +550,26 @@ export abstract class TuiBase extends Container implements TUI {
 		this.generatedLineCount += count;
 	}
 
-	protected writeRenderBuffer(data: string): void {
+	protected renderStatusSequence(data: string): string | undefined {
 		// A terminal drops working and blocked records at a new prompt (OSC 133 A): restate the status in the same write.
 		if (this.programStatus !== undefined && OSC133_PROMPT_MARK.test(data)) {
-			const sequence = programStatusSequence(this.programStatus);
+			return programStatusSequence(this.programStatus);
+		}
+		return undefined;
+	}
+
+	protected writeRenderBuffer(data: string): void {
+		const sequence = this.renderStatusSequence(data);
+		if (sequence !== undefined) {
 			data += sequence;
 			this.programStatusWritten = sequence;
 		}
 		this.renderWriteCount++;
 		this.renderByteCount += Buffer.byteLength(data);
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		this.terminal.write(data);
+		profile?.wrote(start);
 	}
 
 	getShowHardwareCursor(): boolean {
@@ -878,7 +929,10 @@ export abstract class TuiBase extends Container implements TUI {
 		this.beforeTerminalStart();
 		this.terminal.start(
 			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
+			() => {
+				this.invalidateScreenSize();
+				this.requestRender();
+			},
 		);
 		this.afterTerminalStart();
 		this.terminal.hideCursor();
@@ -895,6 +949,10 @@ export abstract class TuiBase extends Container implements TUI {
 		// Stopping cleared the progress state; show it again.
 		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
+		const { VOLT_TUI_PROFILE } = process.env;
+		if (VOLT_TUI_PROFILE === "1" && !this.stopped && !tuiProfiles.has(this.terminal)) {
+			tuiProfiles.set(this.terminal, new TuiProfile(this, this.logDirectory));
+		}
 		this.requestRender();
 	}
 
@@ -1041,6 +1099,7 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.stopped) return;
 		this.stopped = true;
 		this.terminalStarted = false;
+		tuiProfiles.get(this.terminal)?.stop();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
 		this.cancelRenderTimer();
@@ -1122,9 +1181,11 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.forceRenderRequested) this.resetRenderState();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
+		if (this.shouldDeferRender()) return;
 		this.lastRenderAt = performance.now();
 		this.renderFrameCount++;
 		this.doRender();
+		tuiProfiles.get(this.terminal)?.rendered(this.lastRenderAt);
 		if (this.renderRequested) this.scheduleRequestedRender();
 	}
 
@@ -1242,6 +1303,7 @@ export abstract class TuiBase extends Container implements TUI {
 			if (isKeyRelease(data) && !this.focusedComponent.wantsKeyRelease) {
 				return;
 			}
+			tuiProfiles.get(this.terminal)?.input();
 			this.focusedComponent.handleInput(data);
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
@@ -1515,9 +1577,14 @@ export abstract class TuiBase extends Container implements TUI {
 		return createRenderFrame(result, images);
 	}
 
-	protected applyLineResets(frame: RenderFrame): RenderFrame {
-		const reset = SEGMENT_RESET;
-		return mapRenderFrameLines(frame, (line) => (isImageLine(line) ? line : normalizeTerminalOutput(line) + reset));
+	protected applyLineResets(frame: RenderFrame, maxWidth?: number): RenderFrame {
+		return mapRenderFrameLines(frame, (line) => {
+			if (isImageLine(line)) return line;
+			const text = normalizeTerminalOutput(line);
+			// Clip before closing styles and links: the next row written may be anywhere on screen.
+			const clipped = maxWidth !== undefined && visibleWidth(text) > maxWidth;
+			return (clipped ? sliceByColumn(text, 0, maxWidth, true) : text) + SEGMENT_RESET;
+		});
 	}
 
 	private compositeLineAt(

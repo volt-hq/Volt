@@ -253,6 +253,8 @@ vi.mock("../src/core/review.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/core/review.ts")>();
 	return {
 		...actual,
+		// The id a start gives its work, and the run it ends with.
+		createReviewWorkflowId: () => "review:test",
 		prepareReviewWorkflow: reviewMocks.prepareReviewWorkflow,
 		executeReviewWorkflow: reviewMocks.executeReviewWorkflow,
 	};
@@ -356,13 +358,15 @@ describe("durable review intents over protocol frames", () => {
 
 	/**
 	 * A paired device on the remote profile starts a review of uncommitted
-	 * changes; the review's work reports progress, then waits for `release`.
+	 * changes; the review's work reports progress, then waits for `release` and
+	 * ends as `end` has the pipeline end, by default completed with its record.
 	 */
-	async function startRemoteReview() {
+	async function startRemoteReview(end?: () => ExecuteResult) {
 		const gate = Promise.withResolvers<void>();
 		reviewMocks.executeReviewWorkflow.mockImplementationOnce(async (options: ExecuteOptions) => {
 			options.work?.progress({ text: "Reviewing." });
 			await gate.promise;
+			if (end) return end();
 			const record = durableRecord();
 			if (options.sessionWriter) await appendReviewRun(options.sessionWriter, record);
 			return {
@@ -428,6 +432,33 @@ describe("durable review intents over protocol frames", () => {
 				},
 			}),
 		);
+	});
+
+	const requestFailure =
+		"Review discovery model request failed. The provider refused the sign-in. Sign in again with /login, then retry the review.";
+	test.each<{ ended: string; end: () => ExecuteResult; error: string }>([
+		{
+			ended: "the sanitized reason of a failed review",
+			end: () => ({ status: "failed", errorMessage: requestFailure }),
+			error: requestFailure,
+		},
+		{
+			ended: "nothing of an error the pipeline throws",
+			end: () => {
+				throw new Error("Could not read /home/user/private-provider.json");
+			},
+			error: "The review could not be completed.",
+		},
+	])("tells the device that started a review $ended", async ({ end, error }) => {
+		const { source, phone, release } = await startRemoteReview(end);
+		release();
+		const finished = await phone.waitFor(
+			(frame): frame is Extract<HostFrame, { type: "entry" }> =>
+				frame.type === "entry" && frame.entry.type === "work_finished",
+		);
+		expect(finished.entry.payload).toMatchObject({ workId: "review:test", outcome: "failed", error });
+		expect(source.work.get("review:test")).toMatchObject({ outcome: "failed", error });
+		expect(JSON.stringify(phone.frames)).not.toContain("private-provider.json");
 	});
 
 	test("names the review's work_started entry among the accepted ordinals", async () => {
@@ -556,6 +587,18 @@ describe("durable review intents over protocol frames", () => {
 		expect(seeds).toContain("finding-2");
 		expect(seeds).not.toContain("finding-1");
 		expect(seeds).not.toContain("PRIVATE_LINKED_ISSUE_AND_REVIEW_TEXT");
+		// Verification is a conditional instruction to the fixer, not part of the displayed report or source.
+		expect(seeds).not.toContain("one fresh general subagent");
+		expect(JSON.stringify(convertToLlm(source.session.messages))).not.toContain("one fresh general subagent");
+		const context = JSON.stringify(convertToLlm(target.session.messages));
+		expect(context).toContain("finding-2");
+		expect(context).not.toContain("finding-1");
+		expect(context).toContain("Only when the user asks you to implement a fix");
+		expect(context).toContain("a working case a naive fix could break");
+		expect(context).toContain("one fresh general subagent");
+		expect(context).toContain("write and run temporary regression tests");
+		expect(context).toContain("at most one correction pass");
+		expect(context).toContain("run permitted local checks and disclose the gap");
 		expect(
 			target.session.sessionManager
 				.getBranch()
@@ -575,6 +618,8 @@ describe("durable review intents over protocol frames", () => {
 		const fixAll = JSON.stringify(seedsOf(conversation(all.conversation)));
 		expect(fixAll).toContain("finding-1");
 		expect(fixAll).toContain("finding-2");
+		const allContext = JSON.stringify(convertToLlm(conversation(all.conversation).session.messages));
+		expect(allContext.match(/one fresh general subagent/g)).toHaveLength(1);
 		expect(runOf(conversation(all.conversation))?.acknowledgedAt).toBe(openedAcknowledgedAt);
 	});
 
@@ -588,6 +633,7 @@ describe("durable review intents over protocol frames", () => {
 		expect(seed?.details.summary).toContain("Selected findings: 0 of 1 retained entries");
 		expect(seed?.details.summary).toContain("1 active P0-P2 finding is outside this selection");
 		expect(seed?.content).toContain("No findings were selected for this session");
+		expect(JSON.stringify(convertToLlm(target.session.messages))).not.toContain("one fresh general subagent");
 		expect(seed?.content).not.toContain("no verified issues worth flagging");
 		expect(runOf(target)?.result?.findings).toHaveLength(1);
 	});
@@ -767,13 +813,18 @@ describe("durable review intents over protocol frames", () => {
 		await expect(
 			client.intent("review_rerun", { runId: "review:standard", mode: "incremental" }),
 		).resolves.toMatchObject({ result: { workId: expect.any(String) } });
-		expect(reviewMocks.prepareReviewWorkflow).toHaveBeenCalledWith(
-			expect.objectContaining({ parentRunId: "review:standard" }),
+		await vi.waitFor(() =>
+			expect(reviewMocks.prepareReviewWorkflow).toHaveBeenCalledWith(
+				expect.objectContaining({ parentRunId: "review:standard" }),
+			),
 		);
 	});
 
 	test("starts an extension engine's review from the review intent and reports its run to clients", async () => {
 		const { source, client } = await setup();
+		const actual = await vi.importActual<typeof import("../src/core/review.ts")>("../src/core/review.ts");
+		reviewMocks.prepareReviewWorkflow.mockImplementationOnce(actual.prepareReviewWorkflow as never);
+		reviewMocks.executeReviewWorkflow.mockImplementationOnce(actual.executeReviewWorkflow as never);
 		const git = (...args: string[]): void => {
 			const result = spawnSync("git", args, { cwd: source.cwd, encoding: "utf8" });
 			if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
@@ -782,6 +833,8 @@ describe("durable review intents over protocol frames", () => {
 		git("init", "--initial-branch=main");
 		git("config", "user.email", "review@example.com");
 		git("config", "user.name", "Review Test");
+		// The harness keeps its session database in the working directory, and the review's start writes to it.
+		writeFileSync(join(source.cwd, ".gitignore"), "sessions/\n");
 		writeFileSync(join(source.cwd, "src", "value.ts"), "export const value = 1;\nexport const other = 2;\n");
 		git("add", ".");
 		git("commit", "-m", "initial");
@@ -812,9 +865,11 @@ describe("durable review intents over protocol frames", () => {
 		const started = await client.intent("review", { target: "uncommitted", engine: id });
 		const workId = (started as { result: { workId: string } }).result.workId;
 		await vi.waitFor(() => expect(runOf(source, workId)?.status).toBe("completed"));
-		// The host ran it: neither of the built-in pipeline's stages did.
-		expect(reviewMocks.prepareReviewWorkflow).not.toHaveBeenCalled();
-		expect(reviewMocks.executeReviewWorkflow).not.toHaveBeenCalled();
+		// It takes the path of every review, with its engine.
+		expect(reviewMocks.prepareReviewWorkflow).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ target: { kind: "uncommitted" }, engine: { id, label: "Swarm" } }),
+		);
+		expect(reviewMocks.executeReviewWorkflow).toHaveBeenCalledOnce();
 		const list = await client.query("review.runs", {});
 		expect(list.runs[0]).toMatchObject({ runId: workId, engine: id, completionStatus: "complete" });
 		// The record is written before the work's executor returns.

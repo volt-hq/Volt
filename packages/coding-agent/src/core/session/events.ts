@@ -42,6 +42,7 @@ import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionCompaction } from "./compaction.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
 import type { SessionGitContext } from "./git-context.ts";
+import type { SessionGoal, TurnFailure } from "./goal.ts";
 import type { SessionJobs } from "./jobs.ts";
 import type { SessionPromptCache } from "./prompt-cache.ts";
 import type { SessionPrompting } from "./prompting.ts";
@@ -87,6 +88,7 @@ export interface SessionEventsHost {
 	clientInputs(): SessionClientInputs;
 	prompting(): SessionPrompting;
 	compaction(): SessionCompaction;
+	goal(): SessionGoal;
 	isDisposed(): boolean;
 	/** Whether the session lost its log. */
 	isLost(): boolean;
@@ -110,6 +112,10 @@ export class SessionEvents {
 	private streaming: AgentMessage | undefined;
 	private readonly toolExecutions = new Map<string, PendingToolExecution>();
 	private errorMessage: string | undefined;
+	/** The error the run's last response ended with. Unlike `errorMessage`, an abort sets none. */
+	private failure: TurnFailure | undefined;
+	/** The abort signal of the operation the run belongs to; the next one may hold the conversation as its turn settles. */
+	private operationSignal: AbortSignal | undefined;
 	/** When the active operation's abort source was first observed, for diagnostics. */
 	private abortObserved: { operationId: string; timestamp: number } | undefined;
 	private turnIndex = 0;
@@ -465,6 +471,8 @@ export class SessionEvents {
 		this.host.extensionServices().invalidate();
 		this.settlementRevisionValue += 1;
 		this.emit({ type: "agent_settled" });
+		// An abort also ends a turn that waits to retry, whose last response failed: that turn did not fail.
+		this.host.goal().settled(this.operationSignal?.aborted ? undefined : this.failure);
 	}
 
 	/** A handled command or input hook ran no turn: publish the settlement a turn would have. */
@@ -480,6 +488,8 @@ export class SessionEvents {
 		if (this.host.isDisposed()) return;
 		if (event.type === "agent_start") {
 			this.errorMessage = undefined;
+			this.failure = undefined;
+			this.operationSignal = this.host.conversation().operation?.signal;
 			this.host.retry.runStarted();
 			this.run = { startedAt: Date.now() };
 			this.operation ??= { ...this.run };
@@ -522,8 +532,13 @@ export class SessionEvents {
 		} else if (event.type === "tool_execution_end") {
 			this.toolExecutions.delete(event.toolCallId);
 		} else if (event.type === "turn_end") {
-			if (event.message.role === "assistant" && event.message.error) {
-				this.errorMessage = event.message.error.message;
+			if (event.message.role === "assistant") {
+				const { error, stopReason } = event.message;
+				if (error) this.errorMessage = error.message;
+				this.failure =
+					stopReason === "error"
+						? { kind: error?.kind ?? "unknown", message: error?.message ?? "Unknown error" }
+						: undefined;
 			}
 		} else if (event.type === "agent_end") {
 			this.streaming = undefined;
@@ -545,6 +560,11 @@ export class SessionEvents {
 		if (event.type === "delivery_start") {
 			const userMessage = event.messages.find((message) => message.role === "user");
 			if (userMessage) {
+				// What an extension sends is not the user speaking: it could keep a goal without progress going.
+				const clientMessageId = getClientMessageId(userMessage);
+				if (clientMessageId === undefined || !this.host.prompting().isExtensionInput(clientMessageId)) {
+					this.host.goal().userSpoke();
+				}
 				this.host
 					.sessionInfo()
 					.maybeGenerateName(extractUserMessageText(userMessage.content), this.host.captureGenerationAssertion());

@@ -550,8 +550,12 @@ describe("default model selection", () => {
 		expect(defaultModelPerProvider["ant-ling"]).toBe("Ring-2.6-1T");
 	});
 
-	test("anthropic, bedrock, and cloudflare-ai-gateway defaults track Claude Opus 5.5", () => {
-		expect(defaultModelPerProvider.anthropic).toBe("claude-opus-5-5");
+	test("anthropic defaults to Claude Opus 5.6", () => {
+		expect(defaultModelPerProvider.anthropic).toBe("claude-opus-5-6");
+	});
+
+	// Neither catalog lists Claude Opus 5.6 yet.
+	test("bedrock and cloudflare-ai-gateway defaults track Claude Opus 5.5", () => {
 		expect(defaultModelPerProvider["amazon-bedrock"]).toBe("us.anthropic.claude-opus-5-5");
 		expect(defaultModelPerProvider["cloudflare-ai-gateway"]).toBe("claude-opus-5.5");
 	});

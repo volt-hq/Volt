@@ -2,6 +2,7 @@ import { Markdown, type MarkdownTheme, sanitizeText } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { selectConfig } from "./cli/config-selector.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
+import { managedWindowsPrefix, windowsNpmSetup } from "./cli/windows-npm-shims.ts";
 import {
 	APP_NAME,
 	createGlobalPackageLocator,
@@ -965,10 +966,14 @@ export async function handlePackageCommand(
 					// Reinstalling the service to restart its daemon already rewrites it.
 					const refreshService = daemonRestart?.starter !== "service" && isDaemonServiceInstalled();
 					// Capture before updating: the update can move or remove this package directory.
+					const windowsNpm = process.platform === "win32" && installMethod === "npm";
 					const locatePackage =
-						daemonRestart || refreshService
+						daemonRestart || refreshService || windowsNpm
 							? createGlobalPackageLocator(PACKAGE_NAME, selfUpdateNpmCommand)
 							: undefined;
+					const managedPrefix = windowsNpm
+						? managedWindowsPrefix(getPackageDir(), locatePackage?.(PACKAGE_NAME))
+						: undefined;
 					if (daemonRestart && !(await daemonStop(agentDir))) {
 						console.error(chalk.red(`${APP_NAME} was not updated because voltd did not stop.`));
 						process.exitCode = 1;
@@ -990,6 +995,20 @@ export async function handlePackageCommand(
 					if (quarantinePackageDir !== undefined) {
 						// Best effort: addons that other processes still hold stay until a later update.
 						cleanupSelfUpdateQuarantine(quarantinePackageDir);
+					}
+					if (updated && managedPrefix && selfUpdatePlan.packageName === PACKAGE_NAME) {
+						// npm regenerates stock shims. Use the new package's templates after replacement.
+						try {
+							await runSelfUpdateStep({
+								command: process.execPath,
+								args: [windowsNpmSetup(managedPrefix), "enable", managedPrefix],
+								display: "Windows npm launcher setup",
+							});
+						} catch (error) {
+							console.error(
+								chalk.yellow(`Could not re-enable the Windows npm launchers: ${selfUpdateErrorMessage(error)}`),
+							);
+						}
 					}
 					if (daemonRestart) {
 						// Restart even after a failed update: the previous install may still be intact.

@@ -9,13 +9,17 @@
  * presentation, which changes at most every 100 ms as patches of the one the
  * live state holds (presentation-state.ts); a call whose arguments still
  * stream is presented as they stand, as often. A call's start and end carry
- * the host's time, so clients time it by the host's clock.
+ * the host's time, so clients time it by the host's clock. A streamed piece
+ * that ends in the first half of a surrogate pair keeps that half back for the
+ * block's next piece, so every client receives an emoji split between two
+ * pieces whole; a block's end carries its whole text.
  *
  * The feed also raises the host's own notices (source `host`): a compaction
- * cancelled or failed, retries that gave up, and an Anthropic subscription
- * login on a model the conversation changed to (once per conversation). A
- * `models.json` error names the agent directory, so only the local-only
- * `resources` query reports it.
+ * cancelled or failed, retries that gave up, prompt-cache reads that stay flat
+ * while the context grows (`prompt_cache_flatline`, once per streak), and an
+ * Anthropic subscription login on a model the conversation changed to (once per
+ * conversation). A `models.json` error names the agent directory, so only the
+ * local-only `resources` query reports it.
  */
 
 import type { AssistantMessageEvent, DeepReadonly } from "@hansjm10/volt-ai";
@@ -94,8 +98,7 @@ export function slimAssistantEvent(event: DeepReadonly<AssistantMessageEvent>): 
 }
 
 /**
- * The live tool call id of an MCP server call: MCP calls run inside a tool
- * call, and their progress is a tool item of its own.
+ * The live tool ID of a nested MCP call without its own row (for example, inside run_code).
  */
 function mcpCallId(callId: string): string {
 	return `mcp_call:${callId}`;
@@ -184,6 +187,21 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			// A stream event that does not fit the live lane is dropped; the committed entry follows.
 		}
 	};
+	/** The first half of a surrogate pair each streaming block's last piece ended in, by content index. */
+	const heldHalves = new Map<number, string>();
+	/** `event` with the half its block held in front of its piece, and without a first half that ends it, now held. */
+	const holdHalf = (event: SlimAssistantEvent): SlimAssistantEvent => {
+		const held = heldHalves.get(event.contentIndex) ?? "";
+		heldHalves.delete(event.contentIndex);
+		if (event.type !== "text_delta" && event.type !== "thinking_delta" && event.type !== "toolcall_delta")
+			return event;
+		let piece = held + (event.type === "toolcall_delta" ? event.argsTextDelta : event.delta);
+		if (/[\ud800-\udbff]/.test(piece.slice(-1))) {
+			heldHalves.set(event.contentIndex, piece.slice(-1));
+			piece = piece.slice(0, -1);
+		}
+		return event.type === "toolcall_delta" ? { ...event, argsTextDelta: piece } : { ...event, delta: piece };
+	};
 	const presentations = new ToolPresentationState({
 		presenters: () => session.presenters,
 		cwd: () => session.sessionManager.getCwd(),
@@ -238,6 +256,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			case "message_start":
 				if (event.message.role === "assistant") {
 					argumentPresentations.clear();
+					heldHalves.clear();
 					stream([{ type: "assistant_start", message: event.message }]);
 				}
 				return;
@@ -245,7 +264,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				if (event.message.role !== "assistant") return;
 				const assistantEvent = event.assistantMessageEvent;
 				const slim = slimAssistantEvent(assistantEvent);
-				if (slim) stream([{ type: "assistant_delta", event: slim }]);
+				if (slim) stream([{ type: "assistant_delta", event: holdHalf(slim) }]);
 				if (
 					assistantEvent.type === "toolcall_start" ||
 					assistantEvent.type === "toolcall_delta" ||
@@ -337,6 +356,8 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				}
 				return;
 			case "mcp_call_start": {
+				// The gateway or direct tool that made the call has a row already, which its own result ends.
+				if (event.toolCallId !== undefined) return;
 				const toolCallId = mcpCallId(event.call.id);
 				const args = { server: event.call.server, tool: event.call.tool };
 				stream([
@@ -353,11 +374,12 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				return;
 			}
 			case "mcp_call_update": {
-				const toolCallId = mcpCallId(event.call.id);
-				if (!live.snapshot().tools.has(toolCallId)) return;
+				const toolCallId = event.toolCallId ?? mcpCallId(event.call.id);
+				const row = live.snapshot().tools.get(toolCallId);
+				if (row?.ended !== false) return;
 				const { progress, total, message } = event.progress;
 				const content: LiveToolPartial["content"] = message === undefined ? [] : [{ type: "text", text: message }];
-				stream([{ type: "tool", op: "update", toolCallId, toolName: "mcp", partial: { content } }]);
+				stream([{ type: "tool", op: "update", toolCallId, toolName: row.toolName, partial: { content } }]);
 				presentations.update(toolCallId, {
 					content,
 					details: { progress, ...(total === undefined ? {} : { total }) },
@@ -365,6 +387,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				return;
 			}
 			case "mcp_call_end": {
+				if (event.toolCallId !== undefined) return;
 				const toolCallId = mcpCallId(event.call.id);
 				const ended = live.snapshot().tools.get(toolCallId);
 				endTool(toolCallId, "mcp", { content: ended?.partial?.content ?? [] }, event.call.status !== "completed");
@@ -387,6 +410,18 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			case "prompt_cache_changed":
 				update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: event.promptCache }));
 				return;
+			case "prompt_cache_flatline": {
+				const requests = event.requests.toLocaleString("en-US");
+				const cacheRead = event.cacheRead.toLocaleString("en-US");
+				const uncachedTokens = event.uncachedTokens.toLocaleString("en-US");
+				const continuation =
+					event.continuationReason === undefined ? "" : ` Last Codex continuation: ${event.continuationReason}.`;
+				notice(
+					"warning",
+					`Prompt cache reads have not grown for ${requests} requests while the context did: the last request read ${cacheRead} tokens from the cache, and the ${requests} requests sent ${uncachedTokens} tokens uncached.${continuation}`,
+				);
+				return;
+			}
 			case "thinking_level_changed":
 			case "planning_state_changed":
 			case "fast_mode_changed":

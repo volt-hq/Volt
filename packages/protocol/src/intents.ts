@@ -13,8 +13,8 @@
  * position, and are rejected `stale` once the branch switched after it.
  *
  * Structural intents (`new_session`, `switch_session`, `fork`, `clone`,
- * `import_session`, `review_open_session`, and `open_work` when it moves the
- * client) answer
+ * `import_session`, `review_open_session`, `review_open_findings_chat`, and
+ * `open_work` when it moves the client) answer
  * `accepted{conversation}` when they moved the client, followed by
  * `ended{moved, target}` on its subscription; their result is present only
  * when they were cancelled.
@@ -39,7 +39,12 @@ import { opaque, openStringEnum, stringEnum } from "./helpers.ts";
 import { HostSettingsValuesSchema, ProviderAuthMethodSchema, ScopedModelSchema } from "./host-settings.ts";
 import { RpcMcpAuthResponseSchema, RpcMcpServerResponseSchema } from "./mcp.ts";
 import { RpcAgentModeSchema, RpcPlanExecutionStrategySchema } from "./planning.ts";
-import { RpcPreparePrReviewResponseSchema, RpcPrReviewPrepareRequestSchema } from "./pr-review.ts";
+import {
+	RpcMergePullRequestRequestSchema,
+	RpcMergePullRequestResponseSchema,
+	RpcPreparePrReviewResponseSchema,
+	RpcPrReviewPrepareRequestSchema,
+} from "./pr-review.ts";
 import {
 	RpcClientMessageIdSchema,
 	RpcConversationIdentifierSchema,
@@ -61,7 +66,11 @@ import {
 	RpcRelayAccessClaimSchema,
 	RpcWebSearchStatusSchema,
 } from "./session.ts";
-import { RPC_CONVERSATION_INPUT_MESSAGE_MAX_UTF8_BYTES, RPC_GIT_CONTEXT_REF_MAX_CHARS } from "./wire-limits.ts";
+import {
+	RPC_CONVERSATION_INPUT_MESSAGE_MAX_UTF8_BYTES,
+	RPC_GIT_CONTEXT_REF_MAX_CHARS,
+	RPC_GOAL_OBJECTIVE_MAX_CHARS,
+} from "./wire-limits.ts";
 import { IrohRemoteWorkspaceNameSchema, IrohRemoteWorktreeSummarySchema } from "./workspace.ts";
 
 const closed = { additionalProperties: false } as const;
@@ -110,6 +119,18 @@ export const IntentCancelledSchema = Type.Object(
 	{ ...closed, description: "The intent was cancelled; the client stays where it is." },
 );
 
+/**
+ * The output of `review_open_findings_chat` when the device's findings chat for the review was deleted or is out of
+ * its reach: the client stays where it is. The host replaces the chat only when the device names it in `replaces`.
+ */
+export const ReviewFindingsChatUnavailableSchema = Type.Object(
+	{ unavailable: Type.Literal(true), conversation: LogSessionIdSchema },
+	{
+		...closed,
+		description: "The device's findings chat for the review is unavailable; the client stays where it is.",
+	},
+);
+
 /** The output of an intent that started a review: its `review` work item, whose id is the review's run id. */
 export const ReviewStartedSchema = Type.Object({ workId: LogEntryIdSchema }, closed);
 
@@ -118,7 +139,7 @@ export const RpcBashResultSchema = Type.Object(
 	{
 		/** Combined stdout + stderr output (sanitized, possibly truncated) */
 		output: Type.String(),
-		/** Process exit code (absent if killed/cancelled) */
+		/** Process exit code (absent if cancelled, or if custom operations reported none) */
 		exitCode: Type.Optional(Type.Number()),
 		cancelled: Type.Boolean(),
 		truncated: Type.Boolean(),
@@ -333,7 +354,8 @@ export const INTENT_SCHEMAS = {
 	/**
 	 * Stop the run. With `operation`, only that operation stops: a compaction,
 	 * or a tree navigation's branch summary. With `withdrawQueued`, the queued
-	 * input is taken back first instead of delivered after the stop.
+	 * input is taken back first instead of delivered after the stop. An active
+	 * goal stops too, except with `operation: "navigation"`.
 	 */
 	abort: {
 		input: Type.Object(
@@ -394,7 +416,7 @@ export const INTENT_SCHEMAS = {
 		input: Type.Object({ name: Type.String(), sessionId: Type.Optional(LogSessionIdSchema) }, closed),
 	},
 
-	// Agent mode and plans
+	// Agent mode, plans, and goals
 	set_agent_mode: { input: Type.Object({ mode: RpcAgentModeSchema }, closed) },
 	plan_execute: {
 		input: Type.Object({ ...planRevision, strategy: RpcPlanExecutionStrategySchema }, closed),
@@ -402,6 +424,21 @@ export const INTENT_SCHEMAS = {
 	},
 	plan_change: { input: Type.Object(planRevision, closed) },
 	plan_discard: { input: Type.Object(planRevision, closed) },
+	/** Work on `objective`, turn after turn, until the goal ends or is stopped; without one, resume the last goal. */
+	start_goal: {
+		input: Type.Object(
+			{
+				objective: Type.Optional(
+					Type.String({
+						minLength: 1,
+						maxLength: RPC_GOAL_OBJECTIVE_MAX_CHARS,
+						"x-volt-expected": `have 1 to ${RPC_GOAL_OBJECTIVE_MAX_CHARS} characters`,
+					}),
+				),
+			},
+			closed,
+		),
+	},
 
 	// Structural
 	/**
@@ -604,6 +641,20 @@ export const INTENT_SCHEMAS = {
 		),
 		output: IntentCancelledSchema,
 	},
+	/**
+	 * Open the paired device's one chat with all of a durable review's findings, creating it the first time. Every
+	 * later call, with any intent id and after a host restart, moves the client to that same conversation without
+	 * seeding it again or starting a turn. The chat belongs to the device's pairing, its workspace, and the review's
+	 * canonical run; the run's General and its finding discussions stay apart from it. A chat that was deleted or is
+	 * out of reach answers `{unavailable: true, conversation}`, and is replaced only when the device names it: with
+	 * `replaces: conversation`, the host creates a new chat in its place, if the device's chat is still that one and
+	 * still unavailable. Otherwise `replaces` changes nothing, and the intent opens the chat the device has now. The
+	 * replaced chat is never deleted. Only paired devices have findings chats.
+	 */
+	review_open_findings_chat: {
+		input: Type.Object({ runId, replaces: Type.Optional(LogSessionIdSchema) }, closed),
+		output: Type.Union([IntentCancelledSchema, ReviewFindingsChatUnavailableSchema]),
+	},
 	review_acknowledge: { input: Type.Object({ runId }, closed), output: RpcReviewAcknowledgmentResponseSchema },
 	review_record_finding_outcome: {
 		input: Type.Object(
@@ -659,6 +710,12 @@ export const INTENT_SCHEMAS = {
 				runId,
 				findingIds: Type.Array(RpcConversationIdentifierSchema, { minItems: 1, maxItems: 50, uniqueItems: true }),
 				requestId: RpcConversationIdentifierSchema,
+				/**
+				 * What each discussion is asked. `analysis`, the default, explains the finding in a new
+				 * discussion's first turn and asks nothing of an existing one. `fix` asks for an implemented and
+				 * verified fix: as a new discussion's first turn, or as the next input of an existing one.
+				 */
+				request: Type.Optional(stringEnum(["analysis", "fix"])),
 				discussionConfiguration: Type.Optional(
 					Type.Object(
 						{
@@ -840,7 +897,14 @@ export const INTENT_SCHEMAS = {
 	},
 	"mcp.auth_complete": {
 		input: Type.Object(
-			{ server, redirectUrl: Type.String(), code: Type.String(), state: Type.Optional(Type.String()) },
+			{
+				server,
+				redirectUrl: Type.String(),
+				code: Type.String(),
+				state: Type.Optional(Type.String()),
+				/** The callback's `iss`: the authorization server that answered. Required when that server announces it. */
+				iss: Type.Optional(Type.String()),
+			},
 			closed,
 		),
 		output: RpcMcpAuthResponseSchema,
@@ -891,6 +955,11 @@ export const INTENT_SCHEMAS = {
 	},
 	/** Prepare an isolated worktree session for reviewing a pull request. */
 	prepare_pr_review: { input: RpcPrReviewPrepareRequestSchema, output: RpcPreparePrReviewResponseSchema },
+	/**
+	 * Merge an open pull request through the host's code-host sign-in, only while it is on the head commit the
+	 * client names; a rejection's message is one of `RPC_PULL_REQUEST_MERGE_ERROR_CODES`.
+	 */
+	merge_pull_request: { input: RpcMergePullRequestRequestSchema, output: RpcMergePullRequestResponseSchema },
 } as const satisfies Record<string, IntentSchemas>;
 
 export type BuiltinIntentName = keyof typeof INTENT_SCHEMAS;

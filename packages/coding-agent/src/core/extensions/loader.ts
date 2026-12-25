@@ -22,26 +22,14 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import * as _bundledVoltAgentCore from "@hansjm10/volt-agent-core";
 import type { JsonCompatibleInput } from "@hansjm10/volt-ai";
-import * as _bundledVoltAi from "@hansjm10/volt-ai";
-import * as _bundledVoltAiOauth from "@hansjm10/volt-ai/oauth";
 import type { ExtensionSettingsScope } from "@hansjm10/volt-protocol";
-import * as _bundledVoltProtocol from "@hansjm10/volt-protocol";
 import { EXTENSION_INTENT_NAME_PATTERN, REMOTE_CAPABILITIES, type RemoteCapability } from "@hansjm10/volt-protocol";
 import type { KeyId } from "@hansjm10/volt-tui";
-// Static imports of packages that extensions may use.
-// These MUST be static so the standalone bundler includes them.
-// The virtualModules option then makes them available to extensions.
-import * as _bundledTypebox from "typebox";
 import { type TObject, Type } from "typebox";
-import * as _bundledTypeboxCompile from "typebox/compile";
 import { Compile } from "typebox/compile";
-import * as _bundledTypeboxValue from "typebox/value";
 import { CONFIG_DIR_NAME, getAgentDir, isBundledCli, isStandaloneBinary } from "../../config.ts";
-// NOTE: This import works because loader.ts exports are NOT re-exported from index.ts,
-// avoiding a circular dependency. Extensions can import from @hansjm10/volt-coding-agent.
-import * as _bundledVoltCodingAgent from "../../index.ts";
+import { bindConversationEnvironment, type terminalEnvironment } from "../../utils/conversation-environment.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
@@ -67,6 +55,12 @@ import { ExtensionPermissionError, extensionFingerprint, requirePermission } fro
 import { type ExtensionHandlerFn, ExtensionHandlerRegistry } from "./policy-registration.ts";
 import { ExtensionSettingsRuntime } from "./settings.ts";
 import {
+	retireThreadInstances,
+	startThreadExtension,
+	type ThreadDeclaration,
+	threadDeclaration,
+} from "./thread-host.ts";
+import {
 	EXTENSION_EVENT_NAMES,
 	type Extension,
 	type ExtensionAPI,
@@ -87,21 +81,6 @@ import {
 } from "./types.ts";
 
 const EXTENSION_EVENTS: ReadonlySet<string> = new Set(EXTENSION_EVENT_NAMES);
-
-/** Host module instances served to every extension instead of per-extension copies. */
-const VIRTUAL_MODULES: Record<string, unknown> = {
-	typebox: _bundledTypebox,
-	"typebox/compile": _bundledTypeboxCompile,
-	"typebox/value": _bundledTypeboxValue,
-	"@sinclair/typebox": _bundledTypebox,
-	"@sinclair/typebox/compile": _bundledTypeboxCompile,
-	"@sinclair/typebox/value": _bundledTypeboxValue,
-	"@hansjm10/volt-agent-core": _bundledVoltAgentCore,
-	"@hansjm10/volt-ai": _bundledVoltAi,
-	"@hansjm10/volt-ai/oauth": _bundledVoltAiOauth,
-	"@hansjm10/volt-protocol": _bundledVoltProtocol,
-	"@hansjm10/volt-coding-agent": _bundledVoltCodingAgent,
-};
 
 const moduleUrl: string | undefined = import.meta.url;
 const require = createRequire(moduleUrl || pathToFileURL(process.execPath).href);
@@ -408,6 +387,7 @@ export function createExtensionRuntime(settings = new ExtensionSettingsRuntime()
 		pendingProviderRegistrations: [],
 		assertActive,
 		invalidate: (message) => {
+			retireThreadInstances(runtime);
 			state.staleMessage ??=
 				message ??
 				"This extension ctx is stale after session replacement or reload. Do not use a captured volt or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
@@ -447,6 +427,7 @@ function createExtensionAPI(
 		runtime.assertActive();
 		extension.lifetime.assertRunning();
 	};
+	const execute = bindConversationEnvironment(execCommand);
 	const api = {
 		get settings() {
 			assertActive();
@@ -469,7 +450,7 @@ function createExtensionAPI(
 		registerTool(tool: ToolDefinition): void {
 			assertRunning();
 			if (RESERVED_PLAN_TOOL_NAMES.has(tool.name)) {
-				throw new Error(`Extension tool '${tool.name}' is reserved by native Plan mode`);
+				throw new Error(`Extension tool '${tool.name}' is reserved by Volt`);
 			}
 			extension.tools.set(tool.name, {
 				definition: tool,
@@ -483,7 +464,7 @@ function createExtensionAPI(
 			assertRunning();
 			validateExtensionCommandName(name);
 			if (RESERVED_PLAN_COMMAND_NAMES.has(name)) {
-				throw new Error(`Extension command '/${name}' is reserved by native Plan mode`);
+				throw new Error(`Extension command '/${name}' is reserved by Volt`);
 			}
 			extension.commands.set(name, {
 				...options,
@@ -650,7 +631,7 @@ function createExtensionAPI(
 			if (!extension.manifest.permissions?.includes("exec")) {
 				return Promise.reject(new ExtensionPermissionError(extension.id, "exec", "volt.exec"));
 			}
-			return execCommand(command, args, options?.cwd ?? cwd, options);
+			return execute(command, args, options?.cwd ?? cwd, options);
 		},
 
 		getActiveTools(): string[] {
@@ -733,17 +714,18 @@ function createExtensionAPI(
 
 /** Evaluate a module: its namespace, whose default export is the factory and whose `manifest` is a single file's manifest. */
 async function importModule(modulePath: string): Promise<unknown> {
-	// A literal import() so jiti and the Babel it bundles load with the first extension module, not with every
-	// process (AGENTS.md lists this file among the inline-import exceptions).
-	const { createJiti } = await import("jiti/static");
+	// Creating a runtime or reading a package manifest needs neither Jiti nor the SDK namespace.
+	const { createJiti, virtualModules } = await import("./virtual-modules.ts");
+	const bundled = isStandaloneBinary || isBundledCli;
 	const jiti = createJiti(moduleUrl || pathToFileURL(process.execPath).href, {
 		moduleCache: false,
-		// Serve Volt packages and typebox from the host's loaded instances. Without this, a source
-		// checkout would re-evaluate the coding-agent sources for every extension load.
-		virtualModules: VIRTUAL_MODULES,
+		// Source and modular SDK hosts use their own ESM namespace, including their InteractiveMode class.
+		virtualModules: bundled
+			? virtualModules
+			: { ...virtualModules, "@hansjm10/volt-coding-agent": await import("../../index.ts") },
 		// In a standalone binary: disable tryNative so jiti handles ALL imports (not just the entry point)
 		// In Node.js/dev: aliases resolve package subpaths the virtual module map does not cover
-		...(isStandaloneBinary || isBundledCli ? { tryNative: false } : { alias: getAliases() }),
+		...(bundled ? { tryNative: false } : { alias: getAliases() }),
 	});
 	return jiti.import(modulePath);
 }
@@ -762,6 +744,8 @@ class MissingFactoryError extends Error {}
 
 /** Something to load an extension from, and where it was found. */
 export interface ExtensionSource {
+	/** Captured once by the group's loader, including for rescans initiated outside its scope. */
+	readonly owner?: ReturnType<typeof terminalEnvironment>;
 	/** A module, a directory, or a package root; for an SDK extension, its label (`<inline:1>`). */
 	readonly path: string;
 	/**
@@ -781,7 +765,7 @@ export interface ExtensionSource {
 }
 
 /** An extension whose manifest was read, before its factory runs. */
-interface Candidate {
+type Candidate = {
 	readonly path: string;
 	readonly resolvedPath: string;
 	readonly scope: SourceScope;
@@ -789,9 +773,13 @@ interface Candidate {
 	readonly version: string;
 	readonly baseDir: string | undefined;
 	readonly packageSource: string | undefined;
-	/** The factory; a package's entry module is imported only once the package owns its id. */
-	readonly factory: () => Promise<ExtensionFactory>;
-}
+} & (
+	| { readonly factory: () => Promise<ExtensionFactory> }
+	| {
+			readonly owner: NonNullable<ExtensionSource["owner"]>;
+			readonly declared: ThreadDeclaration;
+	  }
+);
 
 function isDirectory(target: string): boolean {
 	try {
@@ -818,11 +806,22 @@ function definitionCandidate(definition: ExtensionDefinition, label: string, sco
 }
 
 /** Read what `source` declares: a package's manifest without running its code, or a trusted module's export. */
-async function prepareExtension(source: ExtensionSource, cwd: string): Promise<Candidate> {
+async function prepareExtension(source: ExtensionSource, cwd: string, runtime?: ExtensionRuntime): Promise<Candidate> {
 	const scope = source.scope ?? "temporary";
 	if (source.definition !== undefined) return definitionCandidate(source.definition, source.path, scope);
 	const resolvedPath = resolvePath(source.path, cwd, { normalizeUnicodeSpaces: true });
 	const base = { path: source.path, resolvedPath, scope, packageSource: source.packageSource };
+	if (source.owner) {
+		const declared = await threadDeclaration(resolvedPath, source.owner, source.installed, runtime);
+		return {
+			...base,
+			manifest: declared.manifest,
+			version: declared.version,
+			baseDir: declared.source.pkg ? resolvedPath : path.dirname(resolvedPath),
+			owner: source.owner,
+			declared,
+		};
+	}
 	if (isDirectory(resolvedPath) && declaresPackageExtension(resolvedPath)) {
 		const declared = readPackageManifest(resolvedPath);
 		if (declared === undefined) throw new ExtensionManifestError("package.json declares no extension");
@@ -967,11 +966,26 @@ async function runCandidate(
 	runtime: ExtensionRuntime,
 	sourceInfo?: SourceInfo,
 ): Promise<Extension> {
-	const factory = await candidate.factory();
 	const extension = createExtension(candidate);
 	if (sourceInfo !== undefined) extension.sourceInfo = sourceInfo;
 	try {
-		await factory(createExtensionAPI(extension, runtime, cwd, eventBus));
+		if ("owner" in candidate) {
+			const start = bindConversationEnvironment(
+				() =>
+					startThreadExtension(
+						candidate.owner,
+						candidate.declared,
+						extension,
+						createExtensionAPI(extension, runtime, cwd, eventBus),
+						runtime,
+					),
+				candidate.owner,
+			);
+			await start();
+		} else {
+			const factory = await candidate.factory();
+			await factory(createExtensionAPI(extension, runtime, cwd, eventBus));
+		}
 	} catch (error) {
 		retireFailed(extension, runtime);
 		throw error;
@@ -1016,6 +1030,7 @@ function settleIds(
 	const taken = new Map(loaded.map((extension) => [extension.id, extension.path]));
 	const owners = new Map<string, Candidate>();
 	const reject = (candidate: Candidate, ownerPath: string): void => {
+		if ("declared" in candidate) candidate.declared.discard?.();
 		errors.push({
 			path: candidate.path,
 			error: `Extension id "${candidate.manifest.id}" is already used by ${ownerPath}; ${candidate.path} is not loaded`,
@@ -1080,7 +1095,7 @@ export async function loadExtensions(
 	for (const entry of sources) {
 		const source = typeof entry === "string" ? { path: entry } : entry;
 		try {
-			candidates.push(await prepareExtension(source, resolvedCwd));
+			candidates.push(await prepareExtension(source, resolvedCwd, resolvedRuntime));
 		} catch (error) {
 			errors.push({ path: source.path, error: loadError(error) });
 		}
@@ -1127,7 +1142,7 @@ export async function declareExtensions(
 	const candidates: Candidate[] = [];
 	for (const source of sources) {
 		try {
-			candidates.push(await prepareExtension(source, resolvedCwd));
+			candidates.push(await prepareExtension(source, resolvedCwd, runtime));
 		} catch (error) {
 			errors.push({ path: source.path, error: loadError(error) });
 		}

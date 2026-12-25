@@ -1,9 +1,9 @@
 import { Buffer } from "node:buffer";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ENV_AGENT_DIR } from "../src/config.ts";
+import { CONFIG_DIR_NAME, ENV_AGENT_DIR } from "../src/config.ts";
 import type { IrohBiStreamLike } from "../src/core/protocol/transport/iroh-transport.ts";
 import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
 import { DEFAULT_IROH_REMOTE_PUSH_RELAY_URL } from "../src/core/remote/iroh/push.ts";
@@ -27,12 +27,16 @@ import { runVoltDaemon } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import type { IrohManagedRelayCredential } from "../src/daemon/relay-credential.ts";
 import {
+	VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
+	VOLT_CANARY_RELAY_URLS,
+	VOLT_LOCAL_RELAY_URLS,
 	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
 	VOLT_PRODUCTION_RELAY_URLS,
 } from "../src/daemon/relay-deployments.ts";
-import { probeDaemon } from "../src/daemon/spawn.ts";
-import { createEmptyVoltdState, type VoltdStateFileV1 } from "../src/daemon/state.ts";
+import { ensureDaemonRunning, probeDaemon, waitForDaemonExit } from "../src/daemon/spawn.ts";
+import { createEmptyVoltdState, type VoltdStateFileV1, VoltdStateStore } from "../src/daemon/state.ts";
 import { main } from "../src/main.ts";
+import { createRemoteControlBackend } from "../src/modes/interactive/components/remote-control-center.ts";
 
 const HOST = "a".repeat(64);
 const OLD_PHONE = "b".repeat(64);
@@ -89,6 +93,10 @@ function fakeIroh() {
 	const boundTokens: IrohRelayConfigLike[] = [];
 	let removeFailure = false;
 	let binds = 0;
+	let port = 47000;
+	let sockets: string[] = ["192.168.1.7:47000"];
+	let addressChanged: (() => void) | undefined;
+	const stopWatch = vi.fn(async () => {});
 	const module: IrohModuleLike = {
 		bindingCapabilities: () => ({ connectedHomeRelayWatch: true, reconnectRelay: true }),
 		Endpoint: {
@@ -101,11 +109,15 @@ function fakeIroh() {
 					binds++;
 					return {
 						id: () => ({ toString: () => HOST }),
-						boundSockets: () => ["0.0.0.0:47000"],
+						boundSockets: () => [`0.0.0.0:${port}`],
+						watchAddr(callback) {
+							addressChanged = callback;
+							return { stop: stopWatch };
+						},
 						addr: () => ({
 							id: () => ({ toString: () => HOST }),
 							relayUrl: () => null,
-							directAddresses: () => [],
+							directAddresses: () => sockets,
 						}),
 						secretKey: () => ({ toBytes: () => Array<number>(32).fill(7) }),
 						async online() {},
@@ -144,7 +156,11 @@ function fakeIroh() {
 				this.directAddresses = () => addresses;
 			}
 		},
-		EndpointTicket: { fromAddr: () => ({ toString: () => "fake-native-ticket" }) },
+		EndpointTicket: {
+			fromAddr: (addr) => ({
+				toString: () => [addr.id().toString(), addr.relayUrl(), ...addr.directAddresses()].join("|"),
+			}),
+		},
 		RelayMap: {
 			empty: () => ({
 				insert: (config) => {
@@ -159,6 +175,15 @@ function fakeIroh() {
 	};
 	return {
 		module,
+		stopWatch,
+		endAcceptLoop: () => incoming.resolve(undefined),
+		set port(value: number) {
+			port = value;
+		},
+		set sockets(value: string[]) {
+			sockets = value;
+			addressChanged?.();
+		},
 		observeHomeRelays(urls: string[]) {
 			watcher?.(null, urls);
 		},
@@ -238,21 +263,76 @@ function fakeIroh() {
 	};
 }
 
+/** State of a computer with a paired phone, a workspace, and a worktree of a session. */
+function savedHostState() {
+	const state = createEmptyVoltdState();
+	state.workspaces = [{ name: "saved", path: tmpdir() }];
+	state.workspaceGenerationCounter = 1;
+	state.workspaceGenerations = [{ workspaceName: "saved", generation: 1 }];
+	state.worktrees = [
+		{
+			id: "saved-tree",
+			workspaceName: "saved",
+			path: join(tmpdir(), "saved-checkout"),
+			branch: "saved-branch",
+			createdAt: 1,
+			sessionIds: ["saved-session"],
+		},
+	];
+	const access = createIrohRemotePresetAccess("review");
+	state.clients = [
+		{
+			nodeId: OLD_PHONE,
+			label: "Original phone",
+			allowedWorkspaces: ["*"],
+			pairedAt: 1,
+			lastSeenAt: 2,
+			allowedTools: access.allowedTools,
+			rpcGrant: access.rpcGrant,
+		},
+	];
+	return { state, access };
+}
+
+async function storeLocalSession(agentDir: string): Promise<void> {
+	const session = await SessionManager.create(agentDir, getDefaultSessionDir(agentDir), { id: "local-session" });
+	await session.logWriter.appendSessionInfo("Preserved local session");
+	await session.closePersistence();
+}
+
+async function expectLocalSessionPreserved(agentDir: string): Promise<void> {
+	const saved = await SessionManager.findForResume(getDefaultSessionDir(agentDir), "local-session");
+	if (saved === undefined) throw new Error("local session was removed");
+	const reopened = await SessionManager.open(saved);
+	expect(reopened.getSessionName()).toBe("Preserved local session");
+	await reopened.closePersistence();
+}
+
 async function startFixture(
 	options: {
+		/** Start again on the folder of a stopped fixture, which keeps its state. */
+		agentDir?: string;
 		state?: VoltdStateFileV1;
 		config?: IrohDaemonServiceConfig;
 		dependencies?: Omit<IrohDaemonServiceDependencies, "loadIrohModule">;
 		missingNative?: boolean;
+		settings?: object;
 	} = {},
 ) {
-	const agentDir = mkdtempSync(join(tmpdir(), "volt-relay-recovery-"));
+	const agentDir = options.agentDir ?? mkdtempSync(join(tmpdir(), "volt-relay-recovery-"));
 	const paths = getDaemonPaths(agentDir);
-	mkdirSync(paths.daemonDir, { recursive: true });
-	const state = options.state ?? createEmptyVoltdState();
-	state.irohSecretKey = Array<number>(32).fill(7);
-	state.settings.worktreeCleanup = { pruneOnStart: false };
-	writeFileSync(paths.statePath, JSON.stringify(state));
+	if (!existsSync(paths.statePath)) {
+		mkdirSync(paths.daemonDir, { recursive: true });
+		const state = options.state ?? createEmptyVoltdState();
+		state.irohSecretKey = Array<number>(32).fill(7);
+		state.settings.worktreeCleanup = { pruneOnStart: false };
+		writeFileSync(paths.statePath, JSON.stringify(state));
+	}
+	const settingsPath = join(agentDir, "settings.json");
+	const writeSettings = (settings: object) =>
+		// A scratch root of its own: a daemon does not stop before it has swept the root, and the shared one can be large.
+		writeFileSync(settingsPath, JSON.stringify({ scratch: { root: join(agentDir, "scratch") }, ...settings }));
+	if (options.settings !== undefined || !existsSync(settingsPath)) writeSettings(options.settings ?? {});
 	const native = fakeIroh();
 	const daemon = runVoltDaemon({ agentDir, foreground: false }, [
 		createIrohDaemonService(options.config, {
@@ -283,16 +363,22 @@ async function startFixture(
 		client: "tui",
 		reconnect: false,
 	});
+	const stop = async () => {
+		await control.request({ type: "shutdown" });
+		await expect(daemon).resolves.toBe(0);
+		await control.close();
+	};
 	return {
 		agentDir,
 		native,
 		control,
 		events,
 		readState: () => JSON.parse(readFileSync(paths.statePath, "utf8")) as VoltdStateFileV1,
+		writeSettings,
+		/** Shut the daemon down and keep its folder. */
+		stop,
 		async close() {
-			await control.request({ type: "shutdown" });
-			await expect(daemon).resolves.toBe(0);
-			await control.close();
+			await stop();
 			rmSync(agentDir, { recursive: true, force: true });
 		},
 	};
@@ -375,7 +461,156 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
+describe("paired LAN discovery", () => {
+	function advertiser() {
+		vi.stubEnv("VOLT_DISABLE_LAN_DISCOVERY", undefined);
+		const stop = vi.fn(async () => {});
+		const announce = vi.fn(() => ({ ready: Promise.resolve(), stop }));
+		const interfaces = () => ({
+			en0: ["192.168.1.7", "192.168.1.15"].map((address) => ({ address, internal: false })),
+		});
+		return { stop, announce, dependencies: { lanDiscovery: { interfaces, announce } } };
+	}
+
+	function pairedState() {
+		const state = createEmptyVoltdState();
+		const access = createIrohRemotePresetAccess("review");
+		state.clients.push({
+			nodeId: OLD_PHONE,
+			label: "Phone",
+			allowedWorkspaces: ["*"],
+			pairedAt: 1,
+			lastSeenAt: 2,
+			allowedTools: access.allowedTools,
+			rpcGrant: access.rpcGrant,
+		});
+		return state;
+	}
+
+	it.each([{ settings: { remote: { lanDiscovery: false } } }, { missingNative: true }])(
+		"stays silent with %o",
+		async (options) => {
+			const ad = advertiser();
+			const fixture = await startFixture({ ...options, state: pairedState(), dependencies: ad.dependencies });
+			await fixture.close();
+			expect(ad.announce).not.toHaveBeenCalled();
+		},
+	);
+
+	it("only publishes after durable pairing and withdraws after the last revoke", async () => {
+		const ad = advertiser();
+		const fixture = await startFixture({ dependencies: ad.dependencies });
+		try {
+			await registerPairingWorkspace(fixture);
+			for (const [index, phone] of [OLD_PHONE, NEW_PHONE].entries()) {
+				await fixture.control.request({ type: "pair_request", workspaceName: "repo" });
+				const { ticket } = await pairingTicketEvent(fixture.events, index);
+				expect(ad.announce).toHaveBeenCalledTimes(index);
+				expect(await fixture.native.pair(ticket, phone)).toMatchObject({ success: true });
+			}
+			expect(ad.announce).toHaveBeenCalledTimes(1);
+			await fixture.control.request({ type: "client_revoke", clientNodeId: OLD_PHONE });
+			expect(ad.stop).not.toHaveBeenCalled();
+			await fixture.control.request({ type: "client_revoke", clientNodeId: NEW_PHONE });
+			expect(ad.stop).toHaveBeenCalledTimes(1);
+			expect(fixture.native.stopWatch).toHaveBeenCalledTimes(1);
+			fixture.native.sockets = ["192.168.1.15:47000"];
+		} finally {
+			await fixture.close();
+		}
+		expect(ad.announce).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not publish when the first pairing cannot be saved", async () => {
+		const ad = advertiser();
+		const fixture = await startFixture({ dependencies: ad.dependencies });
+		try {
+			await registerPairingWorkspace(fixture);
+			await fixture.control.request({ type: "pair_request", workspaceName: "repo" });
+			const { ticket } = await pairingTicketEvent(fixture.events, 0);
+			vi.spyOn(VoltdStateStore.prototype, "persistHostState").mockRejectedValueOnce(new Error("write failed"));
+			expect(await fixture.native.pair(ticket, NEW_PHONE)).toMatchObject({ success: false });
+			expect(fixture.readState().clients).toHaveLength(0);
+			expect(ad.announce).not.toHaveBeenCalled();
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it("resumes on restart, replaces changed sockets and stops on transport loss", async () => {
+		const ad = advertiser();
+		const fixture = await startFixture({ state: pairedState(), dependencies: ad.dependencies });
+		try {
+			await vi.waitFor(() =>
+				expect(ad.announce).toHaveBeenCalledWith(HOST, { addresses: ["192.168.1.7"], port: 47000 }),
+			);
+			fixture.native.sockets = [];
+			await vi.waitFor(() => expect(ad.stop).toHaveBeenCalledTimes(1));
+			fixture.native.port = 47001;
+			fixture.native.sockets = ["192.168.1.15:47001"];
+			await vi.waitFor(() =>
+				expect(ad.announce).toHaveBeenLastCalledWith(HOST, { addresses: ["192.168.1.15"], port: 47001 }),
+			);
+			fixture.native.endAcceptLoop();
+			await vi.waitFor(() => expect(ad.stop).toHaveBeenCalledTimes(2));
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it("keeps serving after mDNS failure and shuts down even with probing pending", async () => {
+		const ad = advertiser();
+		const probe = deferred<void>();
+		ad.announce
+			.mockImplementationOnce(() => {
+				throw new Error("mDNS unavailable");
+			})
+			.mockReturnValueOnce({ ready: probe.promise, stop: ad.stop });
+		const fixture = await startFixture({ state: pairedState(), dependencies: ad.dependencies });
+		try {
+			await vi.waitFor(() => expect(ad.announce).toHaveBeenCalledTimes(1));
+			expect((await status(fixture.control)).remoteTransport?.state).toBe("ready");
+			fixture.native.sockets = ["192.168.1.15:47000"];
+			await vi.waitFor(() => expect(ad.announce).toHaveBeenCalledTimes(2));
+		} finally {
+			await fixture.close();
+		}
+		probe.resolve();
+		fixture.native.sockets = ["192.168.1.7:47000"];
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(ad.stop).toHaveBeenCalledTimes(1);
+		expect(ad.announce).toHaveBeenCalledTimes(2);
+	});
+});
+
 describe("managed relay credential recovery", () => {
+	it("issues each QR with current sockets after enrollment and an independent one-use secret", async () => {
+		const fixture = await startFixture();
+		try {
+			await registerPairingWorkspace(fixture);
+			const request = { type: "pair_request", workspaceName: "repo" } as const;
+			fixture.native.sockets = ["192.168.1.7:47000"];
+			expect((await fixture.control.request(request)).type).toBe("pair_started");
+			const first = decodeIrohRemoteTicketPayload((await pairingTicketEvent(fixture.events, 0)).ticket);
+			vi.mocked(fetch).mockImplementationOnce(async () => {
+				fixture.native.sockets = ["192.168.1.15:47000", "[fd00::2]:47100"];
+				return jsonResponse({}, 503);
+			});
+			expect((await fixture.control.request(request)).type).toBe("pair_started");
+			const { ticket } = await pairingTicketEvent(fixture.events, 1);
+			const second = decodeIrohRemoteTicketPayload(ticket);
+			const prefix = [HOST, VOLT_PRODUCTION_RELAY_URLS[0]].join("|");
+			expect(first.irohTicket).toBe(`${prefix}|192.168.1.7:47000`);
+			expect(second.irohTicket).toBe(`${prefix}|192.168.1.15:47000|[fd00::2]:47100`);
+			expect(fixture.native.binds).toBe(1);
+			expect(second.secret).not.toBe(first.secret);
+			expect(await fixture.native.pair(ticket, NEW_PHONE)).toMatchObject({ success: true, hostNodeId: HOST });
+			expect(await fixture.native.pair(ticket, OLD_PHONE)).toMatchObject({ success: false });
+		} finally {
+			await fixture.close();
+		}
+	});
+
 	it("validates credential status without requiring it for non-managed relays", () => {
 		const base = {
 			type: "status_result",
@@ -390,7 +625,7 @@ describe("managed relay credential recovery", () => {
 			clients: [],
 			revokedClients: [],
 			remoteTransport: { state: "ready" },
-			remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+			remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 			keepAwake: { enabled: false, state: "disabled" },
 			workers: [],
 		};
@@ -468,34 +703,9 @@ describe("managed relay credential recovery", () => {
 	});
 
 	it("resets an inactive subscription, retries revocation, and bootstraps a different phone without restart", async () => {
-		const state = createEmptyVoltdState();
+		const { state, access } = savedHostState();
 		const original = credential(-1);
 		state.settings.relayCredential = original;
-		state.workspaces = [{ name: "saved", path: tmpdir() }];
-		state.workspaceGenerationCounter = 1;
-		state.workspaceGenerations = [{ workspaceName: "saved", generation: 1 }];
-		state.worktrees = [
-			{
-				id: "saved-tree",
-				workspaceName: "saved",
-				path: join(tmpdir(), "saved-checkout"),
-				branch: "saved-branch",
-				createdAt: 1,
-				sessionIds: ["saved-session"],
-			},
-		];
-		const access = createIrohRemotePresetAccess("review");
-		state.clients = [
-			{
-				nodeId: OLD_PHONE,
-				label: "Original phone",
-				allowedWorkspaces: ["*"],
-				pairedAt: 1,
-				lastSeenAt: 2,
-				allowedTools: access.allowedTools,
-				rpcGrant: access.rpcGrant,
-			},
-		];
 		const oldClients = structuredClone(state.clients);
 		let brokerAvailable = false;
 		let revokeCount = 0;
@@ -533,10 +743,7 @@ describe("managed relay credential recovery", () => {
 			expect(
 				await fixture.control.request({ type: "workspace_register", name: "repo", path: fixture.agentDir }),
 			).toMatchObject({ type: "ok" });
-			const sessionDir = getDefaultSessionDir(fixture.agentDir);
-			const localSession = await SessionManager.create(fixture.agentDir, sessionDir, { id: "local-session" });
-			await localSession.logWriter.appendSessionInfo("Preserved local session");
-			await localSession.closePersistence();
+			await storeLocalSession(fixture.agentDir);
 			const before = await status(fixture.control);
 			const beforeWorktrees = fixture.readState().worktrees;
 			const reset = fixture.control.request({ type: "relay_credential_revoke" });
@@ -566,11 +773,7 @@ describe("managed relay credential recovery", () => {
 			expect(after.workers).toEqual(before.workers);
 			expect(fixture.readState().irohSecretKey).toEqual(state.irohSecretKey);
 			expect(fixture.readState().worktrees).toEqual(beforeWorktrees);
-			const savedSession = await SessionManager.findForResume(sessionDir, "local-session");
-			if (savedSession === undefined) throw new Error("local session was removed");
-			const reopened = await SessionManager.open(savedSession);
-			expect(reopened.getSessionName()).toBe("Preserved local session");
-			await reopened.closePersistence();
+			await expectLocalSessionPreserved(fixture.agentDir);
 			const pair = await fixture.control.request({ type: "pair_request", workspaceName: "repo" });
 			expect(pair.type).toBe("pair_started");
 			expect((await status(fixture.control)).relayCredential?.state).toBe("pairing");
@@ -1341,5 +1544,559 @@ describe("managed relay credential recovery", () => {
 				}
 			},
 		);
+	});
+});
+
+describe("relay environment (#444)", () => {
+	const DEPLOYMENTS = {
+		production: {
+			relayUrls: VOLT_PRODUCTION_RELAY_URLS,
+			serviceUrl: VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
+		},
+		testflight: { relayUrls: VOLT_CANARY_RELAY_URLS, serviceUrl: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL },
+	};
+	type Environment = keyof typeof DEPLOYMENTS;
+
+	function enrolledIn(environment: Environment): IrohManagedRelayCredential {
+		const { relayUrls, serviceUrl } = DEPLOYMENTS[environment];
+		return { ...credential(), relayUrls: [...relayUrls], serviceUrl };
+	}
+
+	const pendingExchange = () => jsonResponse({ status: "pending", retryAfterSeconds: 30 }, 202);
+
+	/**
+	 * A credential service that creates claims; `revokes` says whether it takes a revocation, and `exchange`
+	 * answers whether a phone approved the claim: none did by default.
+	 */
+	function credentialService(revokes: boolean, exchange: () => Response = pendingExchange) {
+		const requests: string[] = [];
+		vi.mocked(fetch).mockImplementation(async (input) => {
+			const url = String(input);
+			requests.push(url);
+			if (url.endsWith("/v1/pairing-claims"))
+				return jsonResponse({ claimId: CLAIM, expiresAt: new Date(Date.now() + 600_000).toISOString() }, 201);
+			if (url.endsWith("/exchange")) return exchange();
+			if (url.endsWith("/v1/grant/revoke")) return new Response(null, { status: revokes ? 204 : 503 });
+			throw new Error(`unexpected request ${url}`);
+		});
+		return { requests, claims: () => requests.filter((url) => url.endsWith("/v1/pairing-claims")) };
+	}
+
+	type Fixture = Awaited<ReturnType<typeof startFixture>>;
+
+	async function pairingTicket(fixture: Fixture, workspaceName: string) {
+		expect(await fixture.control.request({ type: "pair_request", workspaceName })).toMatchObject({
+			type: "pair_started",
+		});
+		return decodeIrohRemoteTicketPayload((await pairingTicketEvent(fixture.events, 0)).ticket);
+	}
+
+	const environment = async (fixture: Fixture) => (await status(fixture.control)).relayEnvironment;
+
+	/** Runs `volt <args>` against the fixture's daemon; `onStdout` sees each text as it is printed. */
+	async function runVolt(fixture: Fixture, args: string[], onStdout?: (text: string) => void) {
+		const originalExitCode = process.exitCode;
+		const originalAgentDir = process.env[ENV_AGENT_DIR];
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const logSpy = vi.spyOn(console, "log").mockImplementation((...values) => {
+			stdout.push(values.join(" "));
+			onStdout?.(values.join(" "));
+		});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation((...values) => {
+			stderr.push(values.join(" "));
+		});
+		vi.stubEnv(ENV_AGENT_DIR, fixture.agentDir);
+		process.exitCode = undefined;
+		try {
+			await main(args);
+			return { exitCode: process.exitCode ?? 0, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+		} finally {
+			process.exitCode = originalExitCode;
+			vi.stubEnv(ENV_AGENT_DIR, originalAgentDir);
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+		}
+	}
+
+	/** What `volt remote status` prints for the fixture's daemon, as text and with `--json`. */
+	async function remoteStatus(fixture: Fixture) {
+		const { stderr: text } = await runVolt(fixture, ["remote", "status"]);
+		const { stdout } = await runVolt(fixture, ["remote", "status", "--json"]);
+		return { text, json: JSON.parse(stdout) as { relayEnvironment?: unknown } };
+	}
+
+	/** Runs `volt remote pair <args>`. `phone` scans the ticket it prints, which ends the command. */
+	const remotePair = (fixture: Fixture, args: string[] = [], phone = NEW_PHONE) =>
+		runVolt(fixture, ["remote", "pair", ...args], (ticket) => void fixture.native.pair(ticket, phone));
+
+	it.each([
+		{ relay: undefined, expected: "production" },
+		{ relay: "production", expected: "production" },
+		{ relay: "testflight", expected: "testflight" },
+	] as const)("a new host with the setting $relay issues $expected tickets", async ({ relay, expected }) => {
+		const service = credentialService(true);
+		const fixture = await startFixture({ settings: { remote: { relay } } });
+		try {
+			await registerPairingWorkspace(fixture);
+			const { relayUrls, serviceUrl } = DEPLOYMENTS[expected];
+			const ticket = await pairingTicket(fixture, "repo");
+			expect(ticket.relayMode).toBe("production");
+			expect(ticket.relayUrls).toEqual(relayUrls);
+			expect(ticket.relayCredentialClaim).toMatchObject({ claimId: CLAIM, serviceUrl });
+			expect(service.claims()).toEqual([`${serviceUrl}/v1/pairing-claims`]);
+			expect(await environment(fixture)).toEqual({
+				inUse: expected,
+				...(relay === undefined ? {} : { setting: relay }),
+			});
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	const claimFor = ({ serviceUrl, relayUrls }: IrohManagedRelayCredential) => ({
+		schemaVersion: 1 as const,
+		serviceUrl,
+		relayUrls,
+		hostNodeId: HOST,
+		claimSecret: `vpc_${"s".repeat(43)}`,
+		bootstrapRefreshToken: `vrr_${"b".repeat(43)}`,
+		claimId: CLAIM,
+		expiresAt: Date.now() + 600_000,
+	});
+
+	it.each(
+		(["relayCredential", "relayCredentialRevocation", "relayCredentialClaim"] as const).flatMap((authority) => [
+			{ authority, enrolled: "production" as const, setting: "testflight" as const },
+			{ authority, enrolled: "testflight" as const, setting: "production" as const },
+		]),
+	)(
+		"a stored $enrolled $authority outlives the setting $setting and restarts, and status says how to move",
+		async ({ authority, enrolled, setting }) => {
+			credentialService(false);
+			const state = createEmptyVoltdState();
+			const stored = enrolledIn(enrolled);
+			if (authority === "relayCredentialClaim") state.settings.relayCredentialClaim = claimFor(stored);
+			else state.settings[authority] = stored;
+			const before = structuredClone(state.settings[authority]);
+			let fixture = await startFixture({ state, settings: { remote: { relay: setting } } });
+			try {
+				await registerPairingWorkspace(fixture);
+				for (const start of ["first", "second"]) {
+					if (start === "second") {
+						await fixture.stop();
+						fixture = await startFixture({ agentDir: fixture.agentDir });
+					}
+					await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+					expect(fixture.readState().settings[authority]).toEqual(before);
+					const expected = { inUse: enrolled, setting, move: "reset" };
+					expect(await environment(fixture)).toEqual(expected);
+					const { text, json } = await remoteStatus(fixture);
+					expect(json.relayEnvironment).toEqual(expected);
+					expect(text).toContain(`relay environment: ${enrolled}\n`);
+					for (const part of [
+						`\`remote.relay\` is \`${setting}\``,
+						`keep \`remote.relay\` at \`${setting}\``,
+						"run `volt remote credential revoke`",
+						"run `volt daemon restart`",
+						"pair again",
+						"Phones that use relay access must scan a new code",
+					]) {
+						expect(text).toContain(part);
+					}
+				}
+				expect((await pairingTicket(fixture, "repo")).relayUrls).toEqual(DEPLOYMENTS[enrolled].relayUrls);
+			} finally {
+				await fixture.close();
+			}
+		},
+	);
+
+	it("tells an enrolled host without the setting nothing about it", async () => {
+		const state = createEmptyVoltdState();
+		state.settings.relayCredential = enrolledIn("testflight");
+		const fixture = await startFixture({ state });
+		try {
+			expect(await environment(fixture)).toEqual({ inUse: "testflight" });
+			const { text } = await remoteStatus(fixture);
+			expect(text).toContain("relay environment: testflight");
+			expect(text).not.toContain("remote.relay");
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it("moves an enrolled host by a reset and a restart, and keeps everything else it stored", async () => {
+		const service = credentialService(true);
+		const { state } = savedHostState();
+		state.settings.relayCredential = enrolledIn("production");
+		let fixture = await startFixture({ state });
+		try {
+			await storeLocalSession(fixture.agentDir);
+			const kept = ({ irohSecretKey, clients, workspaces, workspaceGenerations, worktrees }: VoltdStateFileV1) => ({
+				irohSecretKey,
+				clients,
+				workspaces,
+				workspaceGenerations,
+				worktrees,
+			});
+			const before = kept(fixture.readState());
+			expect(before.clients).toEqual(state.clients);
+			expect(await environment(fixture)).toEqual({ inUse: "production" });
+
+			fixture.writeSettings({ remote: { relay: "testflight" } });
+			const pending = { inUse: "production", setting: "testflight" };
+			expect(await environment(fixture)).toEqual({ ...pending, move: "reset" });
+			expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+			expect(service.requests).toEqual([`${DEPLOYMENTS.production.serviceUrl}/v1/grant/revoke`]);
+			expect(await environment(fixture)).toEqual({ ...pending, move: "restart" });
+			const { text } = await remoteStatus(fixture);
+			expect(text).toContain("the running daemon still uses production. Run `volt daemon restart`");
+			expect(text).not.toContain("volt remote credential revoke");
+
+			await fixture.stop();
+			fixture = await startFixture({ agentDir: fixture.agentDir });
+			expect(await environment(fixture)).toEqual({ inUse: "testflight", setting: "testflight" });
+			const ticket = await pairingTicket(fixture, "saved");
+			expect(ticket.nodeId).toBe(HOST);
+			expect(ticket.relayUrls).toEqual(DEPLOYMENTS.testflight.relayUrls);
+			expect(ticket.relayCredentialClaim?.serviceUrl).toBe(DEPLOYMENTS.testflight.serviceUrl);
+			expect(service.claims()).toEqual([`${DEPLOYMENTS.testflight.serviceUrl}/v1/pairing-claims`]);
+			expect(kept(fixture.readState())).toEqual(before);
+			await expectLocalSessionPreserved(fixture.agentDir);
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	const TESTFLIGHT = { remote: { relay: "testflight" } };
+	const PRODUCTION_URL = VOLT_PRODUCTION_RELAY_URLS[0];
+	it.each<{
+		title: string;
+		env?: Record<string, string>;
+		credential?: Environment;
+		options?: Parameters<typeof startFixture>[0];
+		/** Why the phone transport is unavailable; ready without one. */
+		reasonCode?: string;
+		expected: { inUse: string; setting?: string };
+	}>([
+		{
+			title: "VOLT_IROH_RELAY_URLS over the setting",
+			env: { VOLT_IROH_RELAY_URLS: PRODUCTION_URL },
+			options: { settings: TESTFLIGHT },
+			expected: { inUse: "production", setting: "testflight" },
+		},
+		{
+			title: "the service config over the setting",
+			options: { settings: TESTFLIGHT, config: { relayUrls: [PRODUCTION_URL] } },
+			expected: { inUse: "production", setting: "testflight" },
+		},
+		{
+			title: "the local development relays",
+			env: { VOLT_IROH_RELAY_URLS: VOLT_LOCAL_RELAY_URLS[0] },
+			expected: { inUse: "local development" },
+		},
+		{
+			title: "self-managed relays",
+			env: { VOLT_IROH_RELAY_URLS: "https://self-managed.example.com" },
+			expected: { inUse: "custom" },
+		},
+		{
+			title: "relay mode development, whatever the setting",
+			env: { VOLT_IROH_RELAY_MODE: "development" },
+			options: { settings: TESTFLIGHT },
+			expected: { inUse: "development", setting: "testflight" },
+		},
+		{
+			title: "relay mode disabled, whatever the setting",
+			env: { VOLT_IROH_RELAY_MODE: "disabled" },
+			options: { settings: TESTFLIGHT },
+			expected: { inUse: "disabled", setting: "testflight" },
+		},
+		{
+			title: "the environment without the native binding",
+			options: { settings: TESTFLIGHT, missingNative: true },
+			reasonCode: "native_binding_missing",
+			expected: { inUse: "testflight", setting: "testflight" },
+		},
+		{
+			title: "the environment of an endpoint that failed to start",
+			options: {
+				settings: TESTFLIGHT,
+				dependencies: {
+					decorateEndpoint: () => {
+						throw new Error("injected endpoint failure");
+					},
+				},
+			},
+			reasonCode: "endpoint_start_failed",
+			expected: { inUse: "testflight", setting: "testflight" },
+		},
+		{
+			title: "the relays that conflict with a stored credential",
+			env: { VOLT_IROH_RELAY_URLS: PRODUCTION_URL },
+			credential: "testflight",
+			reasonCode: "endpoint_start_failed",
+			expected: { inUse: "production" },
+		},
+		{
+			title: "a malformed relay URL as custom",
+			env: { VOLT_IROH_RELAY_URLS: "not a url" },
+			options: { settings: TESTFLIGHT },
+			reasonCode: "endpoint_start_failed",
+			expected: { inUse: "custom", setting: "testflight" },
+		},
+	])("names $title", async ({ env = {}, credential: enrolled, options, reasonCode, expected }) => {
+		for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+		const state = createEmptyVoltdState();
+		if (enrolled !== undefined) state.settings.relayCredential = enrolledIn(enrolled);
+		const fixture = await startFixture({ ...options, state });
+		try {
+			await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).not.toBe("starting");
+			expect((await status(fixture.control)).remoteTransport.reasonCode).toBe(reasonCode);
+			expect(await environment(fixture)).toEqual(expected);
+			const { text, json } = await remoteStatus(fixture);
+			expect(json.relayEnvironment).toEqual(expected);
+			expect(text).toContain(`relay environment: ${expected.inUse}`);
+			expect(text).not.toContain("remote.relay");
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it("ignores remote.relay in the active profile and in projects", async () => {
+		let fixture = await startFixture({
+			settings: { defaultProfile: "away", profiles: { away: TESTFLIGHT } },
+		});
+		try {
+			expect(await environment(fixture)).toEqual({ inUse: "production" });
+			const workspace = join(fixture.agentDir, "repo");
+			for (const project of [fixture.agentDir, workspace]) {
+				mkdirSync(join(project, CONFIG_DIR_NAME), { recursive: true });
+				writeFileSync(join(project, CONFIG_DIR_NAME, "settings.json"), JSON.stringify(TESTFLIGHT));
+			}
+			expect(
+				await fixture.control.request({ type: "workspace_register", name: "repo", path: workspace }),
+			).toMatchObject({ type: "ok" });
+			fixture.writeSettings({});
+			await fixture.stop();
+			fixture = await startFixture({ agentDir: fixture.agentDir });
+			expect(await environment(fixture)).toEqual({ inUse: "production" });
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it.each(
+		(["never enrolled", "after a credential revoke"] as const).flatMap((host) => [
+			{ host, from: "production" as const, to: "testflight" as const },
+			{ host, from: "testflight" as const, to: "production" as const },
+		]),
+	)(
+		"volt remote pair waits for the restart that moves a computer from $from to $to, $host (#1720)",
+		async ({ host, from, to }) => {
+			const service = credentialService(true);
+			const state = createEmptyVoltdState();
+			const enrolled = host !== "never enrolled";
+			if (enrolled) state.settings.relayCredential = enrolledIn(from);
+			let fixture = await startFixture({ state, settings: { remote: { relay: from } } });
+			const originalCwd = process.cwd();
+			try {
+				await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+				fixture.writeSettings({ remote: { relay: to } });
+				if (enrolled) {
+					expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+				}
+				const pending = { inUse: from, setting: to, move: "restart" };
+				expect(await environment(fixture)).toEqual(pending);
+				const guidance = `\`remote.relay\` is \`${to}\`, but the running daemon still uses ${from}. Run \`volt daemon restart\`, then pair a phone.`;
+				const refused = { exitCode: 1, stdout: "", stderr: `Error: ${guidance}` };
+
+				const unregistered = join(fixture.agentDir, "unregistered");
+				mkdirSync(unregistered);
+				process.chdir(unregistered);
+				expect(await remotePair(fixture)).toEqual(refused);
+				expect((await status(fixture.control)).workspaces).toEqual([]);
+
+				await registerPairingWorkspace(fixture);
+				expect(await remotePair(fixture, ["--workspace", "repo"])).toEqual(refused);
+				expect(service.claims()).toEqual([]);
+				expect(fixture.readState().settings.relayCredentialClaim).toBeUndefined();
+				expect(await environment(fixture)).toEqual(pending);
+				expect((await remoteStatus(fixture)).text).toContain(guidance);
+
+				await fixture.stop();
+				fixture = await startFixture({ agentDir: fixture.agentDir });
+				await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+				const { exitCode, stdout, stderr } = await remotePair(fixture, ["--workspace", "repo"]);
+				expect({ exitCode, stderr }).toEqual({
+					exitCode: 0,
+					stderr: expect.stringContaining(`paired: ${NEW_PHONE}`),
+				});
+				const { relayUrls, serviceUrl } = DEPLOYMENTS[to];
+				expect(decodeIrohRemoteTicketPayload(stdout).relayUrls).toEqual(relayUrls);
+				expect(service.claims()).toEqual([`${serviceUrl}/v1/pairing-claims`]);
+			} finally {
+				process.chdir(originalCwd);
+				await fixture.close();
+			}
+		},
+	);
+
+	it.each<{
+		title: string;
+		env?: string;
+		enrolled?: boolean;
+		config?: IrohDaemonServiceConfig;
+		/** Written once the daemon runs. */
+		settings?: object;
+		expected: object;
+	}>([
+		{
+			title: "with relay credentials for production and the setting testflight",
+			enrolled: true,
+			settings: TESTFLIGHT,
+			expected: { inUse: "production", setting: "testflight", move: "reset" },
+		},
+		{ title: "without the setting", expected: { inUse: "production" } },
+		{
+			title: "pinned by VOLT_IROH_RELAY_URLS",
+			env: VOLT_PRODUCTION_RELAY_URLS.join(","),
+			settings: TESTFLIGHT,
+			expected: { inUse: "production", setting: "testflight" },
+		},
+		{
+			title: "pinned by the service config",
+			config: { relayUrls: [...VOLT_PRODUCTION_RELAY_URLS] },
+			settings: TESTFLIGHT,
+			expected: { inUse: "production", setting: "testflight" },
+		},
+	])("volt remote pair pairs a computer $title (#1720)", async ({ env, enrolled, config, settings, expected }) => {
+		vi.stubEnv("VOLT_IROH_RELAY_URLS", env);
+		credentialService(true);
+		const state = createEmptyVoltdState();
+		if (enrolled) state.settings.relayCredential = enrolledIn("production");
+		const fixture = await startFixture({ state, config });
+		try {
+			await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+			await registerPairingWorkspace(fixture);
+			if (settings !== undefined) fixture.writeSettings(settings);
+			expect(await environment(fixture)).toEqual(expected);
+			const { exitCode, stdout, stderr } = await remotePair(fixture, ["--workspace", "repo"]);
+			expect({ exitCode, stderr }).toEqual({
+				exitCode: 0,
+				stderr: expect.stringContaining(`paired: ${NEW_PHONE}`),
+			});
+			expect(decodeIrohRemoteTicketPayload(stdout).relayUrls).toEqual(VOLT_PRODUCTION_RELAY_URLS);
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	/** State of a computer with relay access whose paired phone has review access to every workspace. */
+	function pairedHostState() {
+		const { state } = savedHostState();
+		for (const client of state.clients) client.allowedWorkspaces = [];
+		const relayCredential = credential();
+		state.settings.relayCredential = relayCredential;
+		return { state, relayCredential };
+	}
+
+	it.each(
+		[true, false].flatMap((reset) =>
+			[true, false].flatMap((approved) =>
+				(["coding", "review"] as const).map((access) => ({ reset, approved, access })),
+			),
+		),
+	)(
+		"volt remote pair ends when a paired phone scans its code, which then works for no other phone: credential reset $reset, relay approved $approved, --access $access (#1727)",
+		async ({ reset, approved, access }) => {
+			const { state, relayCredential } = pairedHostState();
+			credentialService(true, () => {
+				if (!approved) return pendingExchange();
+				return reset
+					? approvedExchange(OLD_PHONE)
+					: approvedExchange(OLD_PHONE, relayCredential.grantId, relayCredential.endpointId);
+			});
+			let fixture = await startFixture({ state });
+			try {
+				await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+				await registerPairingWorkspace(fixture);
+				if (reset) {
+					expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+				}
+				const phoneAccess = async () => ({
+					grants: await pairedClientGrants(fixture.control),
+					workspaces: fixture.readState().clients.map((client) => client.allowedWorkspaces),
+				});
+				const before = await phoneAccess();
+
+				const { exitCode, stdout, stderr } = await remotePair(
+					fixture,
+					["--workspace", "repo", "--access", access],
+					OLD_PHONE,
+				);
+				expect({ exitCode, stderr }).toEqual({
+					exitCode: 0,
+					stderr: expect.stringContaining(`paired: ${OLD_PHONE}`),
+				});
+				expect(decodeIrohRemoteTicketPayload(stdout).relayCredentialClaim?.claimId).toBe(CLAIM);
+
+				for (const daemon of ["same", "restarted"]) {
+					if (daemon === "restarted") {
+						await fixture.stop();
+						fixture = await startFixture({ agentDir: fixture.agentDir });
+						await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+					}
+					expect(await fixture.native.pair(stdout, NEW_PHONE)).toMatchObject({
+						success: false,
+						outcome: "pairing_secret_consumed",
+					});
+					expect(await fixture.native.pair(stdout, OLD_PHONE)).toMatchObject({
+						success: true,
+						clientNodeId: OLD_PHONE,
+					});
+					expect(await phoneAccess()).toEqual(before);
+					await expect
+						.poll(async () => {
+							const { relayCredentialClaim, relayCredentialAppEndpoints = [] } = fixture.readState().settings;
+							const { relayCredential } = await status(fixture.control);
+							return {
+								state: relayCredential?.state,
+								claim: relayCredentialClaim,
+								endpoints: relayCredentialAppEndpoints.map(({ claimId, nodeId }) => ({ claimId, nodeId })),
+							};
+						})
+						.toEqual({
+							state: reset && !approved ? "unpaired" : "active",
+							claim: undefined,
+							endpoints: approved ? [{ claimId: CLAIM, nodeId: OLD_PHONE }] : [],
+						});
+				}
+			} finally {
+				await fixture.close();
+			}
+		},
+	);
+
+	it("/remote completes a pairing when a paired phone scans its code (#1727)", async () => {
+		credentialService(true);
+		const fixture = await startFixture({ state: pairedHostState().state });
+		const backend = createRemoteControlBackend(
+			{ ensure: ensureDaemonRunning, probe: (agentDir) => probeDaemon(agentDir), waitForExit: waitForDaemonExit },
+			fixture.agentDir,
+		);
+		try {
+			await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+			await registerPairingWorkspace(fixture);
+			const progress: ControlEvent[] = [];
+			await backend.beginPairing("repo", "coding", (event) => progress.push(event));
+			const { ticket } = await pairingTicketEvent(progress, 0);
+			expect(await fixture.native.pair(ticket, OLD_PHONE)).toMatchObject({ success: true });
+			await expect.poll(() => progress.at(-1)).toMatchObject({ phase: "completed", clientNodeId: OLD_PHONE });
+		} finally {
+			await backend.close();
+			await fixture.close();
+		}
 	});
 });

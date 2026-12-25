@@ -1651,7 +1651,9 @@ describe("durable client input idempotency", () => {
 			}),
 			stateManager: new IrohRemoteHostStateManager(),
 		};
-		expect(await listRemoteWorkspaceSessions(remoteHost, createAuthorization(workspaceDir))).toEqual([]);
+		const list = async () =>
+			(await listRemoteWorkspaceSessions(remoteHost, createAuthorization(workspaceDir), { start: 0 })).sessions;
+		expect(await list()).toEqual([]);
 
 		// Enumeration purity does not weaken recovery: an explicit reopen still
 		// sees the terminal receipt and can deterministically replay its outcome.
@@ -1671,7 +1673,7 @@ describe("durable client input idempotency", () => {
 			{ id: manager.getSessionId(), messageCount: 1, firstMessage: "visible later" },
 		]);
 		expect(await SessionManager.listAll(sessionDir)).toHaveLength(1);
-		expect(await listRemoteWorkspaceSessions(remoteHost, createAuthorization(workspaceDir))).toMatchObject([
+		expect(await list()).toMatchObject([
 			{ sessionId: manager.getSessionId(), messageCount: 1, firstMessage: "visible later" },
 		]);
 	});

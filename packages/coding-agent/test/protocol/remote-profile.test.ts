@@ -7,18 +7,30 @@
  */
 
 import { Buffer } from "node:buffer";
-import { join } from "node:path";
-import { fauxAssistantMessage } from "@hansjm10/volt-ai";
-import { type HostFrame, REMOTE_CAPABILITIES, type RemoteCapability, type RemoteGrant } from "@hansjm10/volt-protocol";
+import { join, sep } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import {
+	type HostFrame,
+	type ProjectedEntry,
+	type QueryResult,
+	REMOTE_CAPABILITIES,
+	type RemoteCapability,
+	type RemoteGrant,
+} from "@hansjm10/volt-protocol";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
-import type { ProfileLimits } from "../../src/core/protocol/profiles.ts";
+import { PLAN_EXECUTION_CUSTOM_TYPE } from "../../src/core/planning.ts";
+import { localProfile, type ProfileLimits, remoteProfile } from "../../src/core/protocol/profiles.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../../src/core/protocol/server/connection.ts";
+import { logSnapshot } from "../../src/core/protocol/server/subscription.ts";
 import { createIrohRpcTransport } from "../../src/core/protocol/transport/iroh-transport.ts";
 import type { RpcTransport } from "../../src/core/protocol/transport/transport.ts";
 import { serveIrohRemoteConnection } from "../../src/core/remote/iroh/connection.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../suite/host-harness.ts";
 import { createIrohStreamPair } from "../utilities/iroh-stream-pair.ts";
+import { seedSession } from "../utilities/seed-log.ts";
 
 const ALL: RemoteGrant = { schemaVersion: 1, revision: 1, capabilities: [...REMOTE_CAPABILITIES] };
 
@@ -171,15 +183,137 @@ describe("protocol server on the remote profile", () => {
 		// Message entries carry their transcript view only.
 		for (const entry of messages) expect(entry.payload).toBeUndefined();
 		expect(messages.map((entry) => entry.view?.text)).toEqual([
-			"Read /workspace/README.md",
+			`Read /workspace${sep}README.md`,
 			"Edited /workspace/src/file.ts",
 		]);
 		const wire = JSON.stringify(device.frames);
 		expect(wire).not.toContain(workspace);
 		expect(wire).not.toMatch(/Signature"/);
-		// The prompt started the run; strict app builds do not know the mark, so it stays local.
-		expect(conversation.session.sessionManager.getEntries().some((entry) => "startsRun" in entry)).toBe(true);
-		expect(wire).not.toContain("startsRun");
+		// The prompt started the run; its reply did not.
+		expect(messages.map((entry) => entry.view?.startsRun)).toEqual([true, undefined]);
+	});
+
+	it("marks the first message a device sees of a run a hidden message started", async () => {
+		const { harness, conversation, workspace } = await setup({
+			extension: (volt) => {
+				for (const name of ["submit_work", "look"]) {
+					volt.registerTool({
+						name,
+						label: name,
+						description: name === "look" ? "Looks and goes on" : "Submits the work and stops the run",
+						parameters: Type.Object({}),
+						execute: async () => ({
+							content: [{ type: "text", text: "ok" }],
+							...(name === "look" ? {} : { disposition: "stop" as const }),
+						}),
+					});
+				}
+			},
+		});
+		harness.faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("submit_work", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("look", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Executed."),
+		]);
+		const messagesOf = (entries: readonly ProjectedEntry[]) =>
+			entries.flatMap((entry) => (entry.type === "message" ? [entry] : []));
+		const streamedMessages = (device: Phone) =>
+			messagesOf(device.frames.flatMap((frame) => (frame.type === "entry" ? [frame.entry] : [])));
+		// Each device redacts another root, so each has its own projection and none reads another's cached entry.
+		const streaming = phone(harness, conversation, { workspacePath: join(workspace, "streaming") });
+		await welcomed(streaming);
+		await subscribed(streaming, conversation);
+
+		await conversation.session.prompt("plan the work");
+		await conversation.session.waitForIdle();
+		// As approving a plan does: a message that stays on the host starts the next run.
+		const hiddenText = "TOP SECRET plan instructions";
+		await conversation.session.sendCustomMessage(
+			{ customType: PLAN_EXECUTION_CUSTOM_TYPE, content: hiddenText, display: true },
+			{ triggerTurn: true },
+		);
+		await conversation.session.waitForIdle();
+		await vi.waitFor(() => expect(streamedMessages(streaming)).toHaveLength(6));
+		const streamed = streamedMessages(streaming);
+		expect(streamed.map((entry) => [entry.view?.role, entry.view?.startsRun])).toEqual([
+			["user", true],
+			["assistant", undefined],
+			["tool", undefined],
+			["assistant", true],
+			["tool", undefined],
+			["assistant", undefined],
+		]);
+
+		const manager = conversation.session.sessionManager;
+		const branch = manager.getBranch();
+		const hiddenAt = branch.findIndex(
+			(entry) => entry.type === "custom_message" && entry.customType === PLAN_EXECUTION_CUSTOM_TYPE,
+		);
+		const hidden = branch[hiddenAt];
+		if (!hidden) throw new Error("Expected the hidden message in the log");
+		expect(hidden).toMatchObject({ content: hiddenText, startsRun: true });
+
+		// A snapshot whose oldest entry is the first after the hidden start.
+		const restoring = phone(harness, conversation, {
+			workspacePath: join(workspace, "restoring"),
+			limits: { snapshotTail: branch.length - hiddenAt - 1 },
+		});
+		await welcomed(restoring);
+		await subscribed(restoring, conversation);
+		const snapshot = restoring.frames.find((frame) => frame.type === "snapshot");
+		if (snapshot?.type !== "snapshot") throw new Error("Expected a snapshot");
+		expect(snapshot.state.earlier).toBe(true);
+		expect(snapshot.state.entries[0]?.id).toBe(streamed[3]?.id);
+		expect(messagesOf(snapshot.state.entries)).toEqual(streamed.slice(3));
+
+		const paging = phone(harness, conversation, { workspacePath: join(workspace, "paging") });
+		await welcomed(paging);
+		paging.send({
+			type: "query",
+			queryId: "h-1",
+			query: "history",
+			params: { before: manager.getOrdinal() + 1, limit: 100 },
+		});
+		await vi.waitFor(() => expect(paging.frames.some((frame) => frame.type === "result")).toBe(true));
+		const page = paging.frames.find((frame) => frame.type === "result");
+		if (page?.type !== "result") throw new Error("Expected a history page");
+		expect(messagesOf((page.data as QueryResult<"history">).entries)).toEqual(streamed);
+
+		for (const device of [streaming, restoring, paging]) {
+			const wire = JSON.stringify(device.frames);
+			expect(wire).not.toContain(hidden.id);
+			expect(wire).not.toContain(hiddenText);
+		}
+	});
+
+	it("passes over summaries between a hidden start and the first message shown", async () => {
+		const manager = SessionManager.inMemory("/tmp/volt-1242/workspace");
+		await seedSession(manager, (seed) =>
+			seed
+				.customMessage(PLAN_EXECUTION_CUSTOM_TYPE, "Execute the approved plan.", true, { startsRun: true })
+				.customMessage("private-ext", "Context of the same run.", false)
+				.compaction()
+				.branchSummary("Tried another way first.")
+				.assistant("Working on it.")
+				.user("Mind the tests too.")
+				.assistant("Done."),
+		);
+		const snapshot = (profile: Parameters<typeof logSnapshot>[1]) =>
+			logSnapshot(manager, profile, manager.getOrdinal()).entries;
+		const marks = (entries: readonly ProjectedEntry[]) =>
+			entries.map((entry) => [entry.type, "view" in entry ? entry.view?.startsRun : undefined]);
+
+		expect(marks(snapshot(remoteProfile({ grant: ALL, redaction: { workspacePath: manager.getCwd() } })))).toEqual([
+			["compaction", undefined],
+			["branch_summary", undefined],
+			["message", true],
+			["message", undefined],
+			["message", undefined],
+		]);
+		// The local profile sends the mark where the log holds it, in the starting entry's payload.
+		const local = snapshot(localProfile);
+		expect(marks(local).map(([, mark]) => mark)).toEqual(local.map(() => undefined));
+		expect(local[0]).toMatchObject({ type: "custom_message", payload: { startsRun: true } });
 	});
 
 	it("sends the conversation's work directory, its host path as it is, only to a device whose hello asks for it", async () => {
@@ -498,8 +632,9 @@ describe("protocol server on the remote profile", () => {
 		await vi.waitFor(() => expect(requests(limited).map((value) => value.request.kind)).toEqual(["select"]));
 		const select = requests(limited)[0]!;
 		if (select.request.kind !== "select") throw new Error("Expected a select request");
-		expect(select.request.options).toEqual(["/workspace/a.ts", "other"]);
-		limited.send({ type: "host_response", requestId: select.requestId, response: { value: "/workspace/a.ts" } });
+		const shown = `/workspace${sep}a.ts`;
+		expect(select.request.options).toEqual([shown, "other"]);
+		limited.send({ type: "host_response", requestId: select.requestId, response: { value: shown } });
 		expect(await answer).toMatchObject({ status: "answered", response: { value: option } });
 		await conversation.liveState.close();
 		await approval;

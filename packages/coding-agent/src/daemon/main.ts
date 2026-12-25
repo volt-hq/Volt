@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { join } from "node:path";
@@ -17,24 +17,26 @@ import { IrohRemotePushRelayHttpClient, revokeIrohRemoteClientPushTargets } from
 import {
 	IROH_REMOTE_WORKSPACE_HAS_WORKTREES_ERROR,
 	IrohRemoteHostStateManager,
+	IrohRemoteWorkspaceNameTakenError,
 	isIrohRemoteWorkspaceHasWorktreesError,
 } from "../core/remote/iroh/state-manager.ts";
 import { sweepScratchDirectories } from "../core/session-scratch.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
 import {
+	applyTheme,
 	getCurrentThemeName,
 	getResolvedThemeColors,
-	getThemeByName,
-	initTheme,
+	initThemeSelection,
+	notifyThemeChange,
 	onThemeChange,
-	setTheme,
-} from "../core/theme/runtime.ts";
-import { BRAVE_SEARCH_AUTH_PROVIDER } from "../core/tools/web-search.ts";
+} from "../core/theme/active.ts";
+import { BRAVE_SEARCH_AUTH_PROVIDER } from "../core/tools/web-search-auth.ts";
 import { ChangeAssociationService } from "./change-association.ts";
 import { ChangeStore } from "./changes-store.ts";
 import type {
 	ControlClientStatus,
 	ControlRelayCredentialStatus,
+	ControlRelayEnvironmentStatus,
 	ControlRequest,
 	ControlRevokedClientStatus,
 	ControlWorkspaceStatus,
@@ -68,8 +70,10 @@ import {
 	getWorkerLogDirectory,
 	isWindowsNamedPipePath,
 } from "./paths.ts";
+import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
-import { VoltdStateStore } from "./state.ts";
+import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "./remote-tool-status.ts";
+import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
 import { waitForWorkerGate } from "./worker-gate.ts";
 import type { WorkerLauncher } from "./worker-launcher.ts";
@@ -98,6 +102,12 @@ export interface VoltdConfig {
 	 * lock is held. Omitted (tests) keeps the inherited environment.
 	 */
 	prepareEnvironment?: () => Promise<DaemonEnvironmentResolution>;
+	/**
+	 * Narrow who can open the control pipe, each time one is bound and before
+	 * the pidfile names it. Omitted (tests, and every system but Windows) keeps
+	 * the access the pipe was created with.
+	 */
+	restrictPipeAccess?: (pipePath: string) => Promise<void>;
 	/** How conversation workers start. Without one, the daemon refuses to spawn any (tests of the control plane). */
 	workerLauncher?: WorkerLauncher;
 	/**
@@ -114,43 +124,11 @@ export interface VoltdProcessLifecycle {
 	forceExit(code: number): void;
 }
 
-export interface PidfileContents {
-	pid: number;
-	version: string;
-	startedAtMs: number;
-	socketPath: string;
-	/** Per-daemon instance token. */
-	token: string;
-}
-
-export function readPidfile(pidfilePath: string): PidfileContents | undefined {
-	try {
-		const parsed = JSON.parse(readFileSync(pidfilePath, "utf8")) as Partial<PidfileContents>;
-		if (
-			typeof parsed.pid !== "number" ||
-			typeof parsed.version !== "string" ||
-			typeof parsed.startedAtMs !== "number" ||
-			typeof parsed.socketPath !== "string" ||
-			typeof parsed.token !== "string"
-		) {
-			return undefined;
-		}
-		return {
-			pid: parsed.pid,
-			version: parsed.version,
-			startedAtMs: parsed.startedAtMs,
-			socketPath: parsed.socketPath,
-			token: parsed.token,
-		};
-	} catch {
-		return undefined;
-	}
-}
+export { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED };
 
 export const VOLTD_EXIT_ALREADY_RUNNING = 3;
 export const VOLTD_EXIT_BIND_FAILED = 4;
 export const VOLTD_EXIT_INCOMPATIBLE_RUNNING = 5;
-export const VOLTD_EXIT_STARTUP_CONTENDED = 6;
 /** Workers of a previous daemon did not exit in time; the daemon did not start. */
 export const VOLTD_EXIT_WORKERS_RUNNING = 7;
 
@@ -191,6 +169,14 @@ export interface VoltdRuntimeServices {
 	logger: DaemonLogger;
 	state: VoltdStateStore;
 	stateManager: IrohRemoteHostStateManager;
+	/** Global policy and the last durably saved active client set. */
+	readonly lanDiscoveryActive: boolean;
+	/** What the global settings take away from conversations a phone opens, as read when the daemon started. */
+	readonly remoteToolPolicy: {
+		readonly denyTools: string[];
+		/** Paths of leftover `remote.allowTools` settings; any of them leaves those conversations no tools. */
+		readonly toolsBlockedBy: string[];
+	};
 	changes: ChangeAssociationService;
 	auditLogger: IrohRemoteAuditLogger;
 	controlServer: ControlServer;
@@ -227,11 +213,13 @@ export interface VoltdServiceExtensionInstance {
 	onThemeChanged?(): void;
 	/** Keep-awake status changed (control toggle, phone RPC toggle, or degradation). */
 	onKeepAwakeChanged?(): void;
+	onLanDiscoveryChanged?(): void;
 	statusExtras?(): {
 		phoneConnections?: number;
 		relayCount?: number;
 		remoteTransport?: RemoteTransportHealth;
 		relayCredential?: ControlRelayCredentialStatus;
+		relayEnvironment?: ControlRelayEnvironmentStatus;
 	};
 	/** Redeem a relay hello by its proof of the offer's token on this connection; true when the socket was taken over. */
 	admitRelay?(
@@ -404,42 +392,69 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		if (kind === "warning") log("warn", `${scope} settings: ${error.message}`);
 	}
 	const remoteSettings = settingsManager.getRemoteSettings() as Record<string, unknown>;
-	const configuredAllowTools = remoteSettings.allowTools;
-	if (
-		configuredAllowTools !== undefined &&
-		(!Array.isArray(configuredAllowTools) || configuredAllowTools.some((tool) => typeof tool !== "string"))
-	) {
-		log("error", "invalid remote.allowTools setting: expected an array of tool names");
+	// Not from `remoteSettings`, which merges the active profile: a profile must not lift a denial.
+	const configuredDenyTools = settingsManager.getRemoteDenyTools();
+	const denyTools = configuredDenyTools === undefined ? [] : parseToolNames(configuredDenyTools);
+	if (denyTools === undefined) {
+		log("error", "invalid remote.denyTools setting: expected an array of tool names");
 		return finishBeforeServing(1);
+	}
+	const remoteToolPolicy = { denyTools, toolsBlockedBy: settingsManager.getLeftoverRemoteAllowTools() };
+	for (const path of remoteToolPolicy.toolsBlockedBy) log("warn", describeLeftoverRemoteAllowTools(path));
+	for (const workspace of state.state.workspaces) {
+		if (workspace.toolsBlocked === true) log("warn", describeBlockedWorkspace(workspace.name));
 	}
 	if (remoteSettings.pullRequestDiscovery !== undefined && typeof remoteSettings.pullRequestDiscovery !== "boolean") {
 		log("error", "invalid remote.pullRequestDiscovery setting: expected a boolean");
 		return finishBeforeServing(1);
 	}
-	const allowTools =
-		configuredAllowTools === undefined
-			? null
-			: Array.from(
-					new Set((configuredAllowTools as string[]).map((tool) => tool.trim()).filter((tool) => tool.length > 0)),
-				);
-	state.updateSettings({ allowTools });
+	if (remoteSettings.lanDiscovery !== undefined && typeof remoteSettings.lanDiscovery !== "boolean") {
+		log("error", "invalid remote.lanDiscovery setting: expected a boolean");
+		return finishBeforeServing(1);
+	}
+	try {
+		settingsManager.getRemoteRelay();
+	} catch (error) {
+		log("error", error instanceof Error ? error.message : String(error));
+		return finishBeforeServing(1);
+	}
+	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
+	let paired = state.state.clients.length > 0;
+	// Written back at every start, so a setting the daemon no longer keeps leaves the file.
 	try {
 		await state.flush();
 	} catch (error) {
-		log("error", `failed to persist remote policy: ${error instanceof Error ? error.message : String(error)}`);
+		log("error", `failed to persist state: ${error instanceof Error ? error.message : String(error)}`);
 		return finishBeforeServing(1);
 	}
 
 	// The daemon's theme instance: persisted name from voltd state, no hot-reload
 	// watcher (that is the rendering TUI's job).
-	initTheme(state.state.settings.themeName, false);
+	initThemeSelection(state.state.settings.themeName, "truecolor");
 	const stateManager = new IrohRemoteHostStateManager({
 		store: {
 			read: () => state.getHostState(),
-			write: async (hostState) => {
-				// State-manager mutations are security-sensitive: callers must not
-				// expose tickets or acknowledge pairing/revocation before durability.
+			write: async (hostState, mayWait) => {
+				// Only a paired device's plain reconnect may wait: it changes no
+				// authority and leaves the set of clients as it is.
+				if (mayWait) {
+					state.setHostState(hostState);
+					return;
+				}
+				// Every other state-manager mutation is security-sensitive: callers must
+				// not expose tickets or acknowledge pairing/revocation before durability.
 				await state.persistHostState(hostState);
+				const nowPaired = hostState.clients.length > 0;
+				if (paired !== nowPaired) {
+					paired = nowPaired;
+					for (const extension of extensionInstances) {
+						try {
+							extension.onLanDiscoveryChanged?.();
+						} catch {
+							log("warn", "LAN discovery update failed");
+						}
+					}
+				}
 			},
 		},
 	});
@@ -518,7 +533,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		},
 		detachedRuntimeTtlMs: () => state.state.settings.detachedRuntimeTtlMs,
 		sessionInWorkspace: async (workspaceName, sessionId, sessionDirectory) =>
-			(await workspaceSessions.find(workspaceName, sessionId, sessionDirectory)) !== undefined,
+			(await workspaceSessions.find(workspaceName, sessionId, sessionDirectory))?.ref,
 		audit: (event) => void auditLogger.log(event).catch(() => {}),
 		log: (level, message, details) => logger.log(level, "workers", message, details),
 	});
@@ -558,8 +573,8 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				.catch(() => {});
 			return true;
 		},
-		bindWorktreeSession: (workspaceName, worktreeId, sessionId) =>
-			stateManager.bindWorktreeSession(workspaceName, worktreeId, sessionId),
+		bindWorktreeSession: (workspaceName, worktreeId, ref) =>
+			stateManager.bindWorktreeSession(workspaceName, worktreeId, ref, workspaceSessions.sessionDir),
 		sendTo: (connectionId, event) => controlServer?.sendTo(connectionId, event) ?? false,
 		audit: (event) => void auditLogger.log(event).catch(() => {}),
 	});
@@ -718,6 +733,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			stateManager,
 			auditLogger,
 			flushState: () => state.flush(),
+			getRegenerableIgnoredPatterns: () => resolveWorktreeCleanupPolicy(state.state.settings).regenerableIgnored,
 		});
 		return fallbackWorktreeManager;
 	};
@@ -764,17 +780,11 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					name: workspace.name,
 					path: workspace.path,
 					...(workspace.localOnly === true ? { localOnly: true as const } : {}),
-					...(workspace.allowedTools === undefined
-						? {}
-						: {
-								allowedTools: workspace.allowedTools
-									.split(",")
-									.map((tool) => tool.trim())
-									.filter((tool) => tool.length > 0),
-							}),
+					...(workspace.toolsBlocked === true ? { toolsBlocked: true as const } : {}),
 				}));
 				let phoneConnections = 0;
 				let relayCredential: ControlRelayCredentialStatus | undefined;
+				let relayEnvironment: ControlRelayEnvironmentStatus | undefined;
 				let remoteTransport: RemoteTransportHealth = {
 					state: "unavailable",
 					reasonCode: "extension_missing",
@@ -784,6 +794,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					const extras = extension.statusExtras?.();
 					phoneConnections += extras?.phoneConnections ?? 0;
 					relayCredential = extras?.relayCredential ?? relayCredential;
+					relayEnvironment = extras?.relayEnvironment ?? relayEnvironment;
 					if (extras?.remoteTransport) {
 						remoteTransport = extras.remoteTransport;
 					}
@@ -799,11 +810,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					phoneConnections,
 					remoteTransport,
 					...(relayCredential === undefined ? {} : { relayCredential }),
+					...(relayEnvironment === undefined ? {} : { relayEnvironment }),
 					workspaces,
 					clients: toClientStatuses(),
 					revokedClients: toRevokedClientStatuses(),
 					remotePolicy: {
-						allowTools: state.state.settings.allowTools,
+						...remoteToolPolicy,
 						detachedRuntimeTtlMs: state.state.settings.detachedRuntimeTtlMs,
 					},
 					keepAwake: keepAwake.status,
@@ -842,7 +854,13 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						?.generation;
 				const previousGeneration = generationOf();
 				// An explicit registration shares the workspace, a local-only one included (D17).
-				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, undefined, "shared");
+				try {
+					await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
+				} catch (error) {
+					if (!(error instanceof IrohRemoteWorkspaceNameTakenError)) throw error;
+					connection.send({ type: "error", id: request.id, code: error.code, message: error.message });
+					return;
+				}
 				// A replace fences the old authority: its workers retire before the replace is reported (W4).
 				if (previousGeneration !== undefined && generationOf() !== previousGeneration) {
 					await workers.fenceWorkspace(request.name);
@@ -994,9 +1012,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				return;
 			}
 			case "theme_set": {
-				// Validate before applying: runtime setTheme falls back to dark on
-				// failure, which must not clobber the active theme on a bad request.
-				if (!getThemeByName(request.theme)) {
+				try {
+					applyTheme(request.theme, "truecolor");
+				} catch {
 					connection.send({
 						type: "error",
 						id: request.id,
@@ -1005,16 +1023,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					});
 					return;
 				}
-				const result = setTheme(request.theme, false);
-				if (!result.success) {
-					connection.send({
-						type: "error",
-						id: request.id,
-						code: "invalid_theme",
-						message: result.error ?? `unknown theme: ${request.theme}`,
-					});
-					return;
-				}
+				notifyThemeChange();
 				state.updateSettings({ themeName: request.theme });
 				connection.send({ type: "ok", id: request.id });
 				return;
@@ -1064,6 +1073,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			socketPath: paths.socketPath,
 			version: VERSION,
 			authToken: pidfileToken,
+			restrictPipeAccess: config.restrictPipeAccess,
 			handlers: {
 				onRequest: handleRequest,
 				isShuttingDown: () => shutdownPhase !== "running",
@@ -1237,6 +1247,10 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		logger,
 		state,
 		stateManager,
+		get lanDiscoveryActive() {
+			return lanDiscoveryEnabled && paired;
+		},
+		remoteToolPolicy,
 		changes,
 		auditLogger,
 		controlServer,
@@ -1334,6 +1348,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	await scratchSweep;
 	processLifecycle.removeShutdownSignalHandler(onSignal);
 	return code;
+}
+
+/** The names of a tool list setting, trimmed, without empties or duplicates; undefined unless it is an array of strings. */
+function parseToolNames(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || !value.every((tool): tool is string => typeof tool === "string")) return undefined;
+	return Array.from(new Set(value.map((tool) => tool.trim()).filter((tool) => tool.length > 0)));
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {

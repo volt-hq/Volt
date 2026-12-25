@@ -16,13 +16,13 @@ npm install @hansjm10/volt-agent-core
 - `Conversation` is the kernel. It is bound to one `ConversationLog` for its whole life and owns the agent loop, the delivery queue, the single busy state, and the fold over the log. Hosts add product behavior through a `ConversationPolicy` and an injected summarizer.
 - `ConversationLog` is the storage contract: one ordered, append-only log per conversation. The ordinal of an entry is the only position and fence. `InMemoryConversationLog` is the reference implementation.
 - `fold` turns log entries into `ConversationState`; `buildContext` turns a state into provider messages. There is one fold and one context builder.
-- `agentLoop` and `runAgentLoop` are the stateless loop the kernel runs. Use them directly only when the host owns persistence, queueing, and lifecycle itself.
+- `runAgentLoop` is the stateless loop the kernel runs. Use it directly only when the host owns persistence, queueing, and lifecycle itself.
 
 The design is described in the [architecture rewrite RFC](https://github.com/volt-hq/Volt/blob/main/packages/coding-agent/docs/architecture-rewrite-design.md). Hook contracts are in [Policy](docs/policy.md) and events in [Events](docs/events.md).
 
 ## Quick start
 
-```typescript
+```typescript check agent_tool
 import { Conversation, InMemoryConversationLog } from "@hansjm10/volt-agent-core";
 import { builtInModels, builtInProviders, createAiClient } from "@hansjm10/volt-ai";
 
@@ -129,12 +129,14 @@ Queued input a previous runtime left behind is queued again on open; `continue()
 
 Steering and follow-up queues drain `"one-at-a-time"` by default; change them with `setQueueModes({ steer, followUp })`.
 
+A follow-up is delivered behind prompts and steering input, once the turn would stop. When a turn starts, the last user, assistant, or tool result message decides: a follow-up is in the first request after an assistant message, and waits for the reply after a user message or a tool result. Messages the host added later (custom messages, shell output, summaries) do not count. When a compaction kept none of the three, a follow-up goes first unless a paused continuation still has a request pending.
+
 ## Settings and host entries
 
 Durable settings are log entries:
 
 - `setModel(model)`, `setThinkingLevel(level)`, `setFastMode(enabled)`, `setPlanning(snapshot)`, `setName(name)`, `setLabel(targetId, label?)`;
-- `append(entries)` commits host entries in one batch: registered product types, or core `custom`, `custom_message`, `message`, and `subagent_spawn`;
+- `append(entries)` commits host entries in one batch: registered product types, or core `custom`, `custom_message`, and `message`;
 - `runHostOperation(operation)` runs exclusive host work that may append entries;
 - `beginActivity(kind)` counts non-exclusive host work (`bash`, `extension_command`, `background`) toward `busy` until the returned release runs.
 
@@ -160,24 +162,28 @@ The kernel converts messages with `convertToLlm` unless `ConversationOptions.con
 
 ## Tools
 
-```typescript
+```typescript check
 import { readFile } from "node:fs/promises";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { Type } from "typebox";
+
+const readFileSchema = Type.Object({ path: Type.String() });
 
 const readFileTool = {
   name: "read_file",
   label: "Read file",
   description: "Read a UTF-8 file",
-  parameters: Type.Object({ path: Type.String() }),
+  parameters: readFileSchema,
   executionMode: "sequential",
   async execute(_toolCallId, params, signal, onUpdate) {
     onUpdate?.({ content: [{ type: "text", text: "Reading..." }], details: {} });
     const text = await readFile(params.path, { encoding: "utf8", signal });
     return { content: [{ type: "text", text }], details: { path: params.path } };
   },
-} satisfies AgentTool;
+} satisfies AgentTool<typeof readFileSchema>;
 ```
+
+`executionMode` may also be a function that returns the mode for each call from the arguments as the model sent them, before preparation and validation; one that throws counts as `"sequential"`.
 
 `setTools(tools)` replaces the tool list; names must be unique. Thrown tool errors become failed tool results. Return `isError: true` to keep structured failure details. A result may request `disposition: "stop"` or one tool-free `disposition: "final_response"`.
 
@@ -199,21 +205,22 @@ With `promptCacheRefresh` (an `AiClient` implements it), `refreshPromptCache(sig
 
 ## Low-level loop
 
-```typescript
-import { agentLoop, convertToLlm } from "@hansjm10/volt-agent-core";
+```typescript check agent_loop
+import { convertToLlm, runAgentLoop } from "@hansjm10/volt-agent-core";
 
-const stream = agentLoop(
+const newMessages = await runAgentLoop(
   [{ role: "user", content: "Hello!", timestamp: Date.now() }],
   { systemPrompt: "You are helpful.", messages: [], tools: [readFileTool] },
   { model, convertToLlm },
+  (event) => {
+    console.log(event.type);
+  },
   undefined,
   client.streamSimple,
 );
-for await (const event of stream) console.log(event.type);
-const newMessages = await stream.result();
 ```
 
-`agentLoop(prompts, context, config, signal, streamFn)` and `agentLoopContinue(context, config, signal, streamFn)` return an event stream; `runAgentLoop` and `runAgentLoopContinue` take an event sink instead. The loop keeps nothing: it does not persist messages, queue input, retry, or compact. `config.nextAction` decides at each dispatch boundary, and `beginDelivery` settles each attached delivery before it enters the context.
+`runAgentLoop(prompts, context, config, emit, signal, streamFn)` passes each event to `emit` and returns the new messages. Without prompts (`[]`) it continues the conversation in `context`. The loop keeps nothing: it does not persist messages, queue input, retry, or compact. `config.nextAction` decides at each dispatch boundary, and `beginDelivery` settles each attached delivery before it enters the context.
 
 ## Other exports
 

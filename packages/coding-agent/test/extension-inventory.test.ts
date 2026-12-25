@@ -27,7 +27,14 @@ export default function (volt) {
 		cost: "Slower.",
 		targets: ["pr", "uncommitted"],
 		remoteSafe: true,
-		parameters: { type: "object", properties: { passes: { type: "integer", default: 1 }, exec: { type: "boolean" } } },
+		parameters: {
+			type: "object",
+			properties: {
+				passes: { type: "integer", default: 1 },
+				model: { type: "string", format: "model" },
+				exec: { type: "boolean" },
+			},
+		},
 		localOnly: ["exec"],
 		async run() {},
 	});
@@ -45,7 +52,7 @@ export default function (volt) {
 		remoteSafe: true,
 		parameters: {
 			type: "object",
-			properties: { depth: { type: "integer", minimum: 1 }, workdir: { type: "string" } },
+			properties: { depth: { type: "integer", minimum: 1 }, workdir: { type: "string", format: "model" } },
 			required: ["depth", "workdir"],
 		},
 		localOnly: ["workdir"],
@@ -63,7 +70,14 @@ function engineDeclarations() {
 			description: "A paired device may start it.",
 			targets: ["pr"],
 			remoteSafe: true,
-			parameters: { type: "object", properties: { passes: { type: "integer" }, exec: { type: "boolean" } } },
+			parameters: {
+				type: "object",
+				properties: {
+					passes: { type: "integer" },
+					model: { type: "string", format: "model" },
+					exec: { type: "boolean" },
+				},
+			},
 			localOnly: ["exec"],
 			run,
 		}),
@@ -83,7 +97,7 @@ function engineDeclarations() {
 			remoteSafe: true,
 			parameters: {
 				type: "object",
-				properties: { depth: { type: "integer" }, workdir: { type: "string" } },
+				properties: { depth: { type: "integer" }, workdir: { type: "string", format: "model" } },
 				required: ["depth", "workdir"],
 			},
 			localOnly: ["workdir"],
@@ -98,7 +112,9 @@ describe("extension inventory views", () => {
 		for (const engine of engineDeclarations()) registry.register(engine);
 		const live = await queryRegistry.run(
 			{
-				target: { session: { reviewEngines: registry } } as never,
+				target: {
+					session: { reviewEngines: registry, settingsManager: { isProjectTrusted: () => true } },
+				} as never,
 				services: {},
 				profile: { name: "remote", grant: createIrohRemoteRpcGrant(REMOTE_CAPABILITIES) },
 			},
@@ -108,7 +124,11 @@ describe("extension inventory views", () => {
 		const local = registry.list().map(reviewEngineView);
 		const inventory = remoteExtensionInventoryView({ projectTrusted: true, extensions: [], reviewEngines: local });
 		expect(inventory.reviewEngines).toEqual(live.engines);
+		expect(live.standardReviewParameters?.properties.streamlined).toMatchObject({ type: "boolean", default: false });
 		expect(live.engines.map((engine) => engine.id)).toEqual(["ext:engines/phone", "ext:engines/tuned"]);
+		// The mark of an option that names a model reaches the device from both.
+		expect(live.engines[0]?.parameters?.properties.model).toEqual({ type: "string", format: "model" });
+		expect(inventory.reviewEngines[0]?.parameters?.properties.model).toEqual({ type: "string", format: "model" });
 		// A local-only parameter is not mentioned, in the parameters or beside them.
 		expect(JSON.stringify(live)).not.toContain("exec");
 		expect(JSON.stringify(live)).not.toContain("workdir");
@@ -127,7 +147,7 @@ describe("extension inventory views", () => {
 			extension: "engines",
 			localOnly: ["exec"],
 		});
-		expect(Object.keys(phone?.parameters?.properties ?? {})).toEqual(["passes", "exec"]);
+		expect(Object.keys(phone?.parameters?.properties ?? {})).toEqual(["passes", "model", "exec"]);
 		expect(desk && remoteReviewEngineView(desk)).toBeUndefined();
 		const summary = {
 			id: "engines",
@@ -203,6 +223,8 @@ export default function (volt) {
 
 		const remote = remoteExtensionInventoryView(inventory);
 		expect(remote.reviewEngines.map((engine) => engine.id)).toEqual(["ext:engines/phone", "ext:engines/tuned"]);
+		expect(remote.reviewEngines[0]?.parameters?.properties.model).toEqual({ type: "string", format: "model" });
+		expect(JSON.stringify(remote)).not.toContain("workdir");
 		expect(JSON.stringify(remote)).not.toContain("fingerprint");
 	});
 

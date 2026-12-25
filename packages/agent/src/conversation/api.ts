@@ -187,7 +187,7 @@ export interface ConversationRequestContext {
 export type ConversationCompactionCause = "manual" | "overflow" | "threshold";
 
 export interface ConversationCompactionCheck {
-	/** The assistant message that ended a request, or at a turn's first decision the context's tail. */
+	/** The assistant message that ended a request, or at a turn's first decision the last one in the context. */
 	readonly message: AssistantMessage;
 	readonly model: Model<Api>;
 	readonly state: ConversationState;
@@ -245,7 +245,10 @@ export interface ConversationPreparedDelivery {
  * that turn with an error assistant message.
  */
 export interface ConversationPolicy {
-	/** Rewrites the branch messages before conversion for each request. */
+	/**
+	 * Returns the messages to convert for each request, in place of the branch messages. The array is the
+	 * turn's own and shares its messages with the log: copy what you edit.
+	 */
 	readonly transformContext?: (
 		messages: AgentMessage[],
 		signal?: AbortSignal,
@@ -266,12 +269,26 @@ export interface ConversationPolicy {
 		delivery: ConversationDelivery,
 		signal: AbortSignal,
 	) => ConversationPreparedDelivery | undefined | Promise<ConversationPreparedDelivery | undefined>;
-	/** Overrides the suggested action at each dispatch boundary; return undefined to keep it. */
+	/**
+	 * Overrides the suggested action at each dispatch boundary; return undefined to keep it. The context is the
+	 * turn's own: it shares its messages with the log and changes as the turn goes on. Copy what you edit or keep.
+	 */
 	readonly nextAction?: (
 		context: AgentLoopNextActionContext,
 		signal: AbortSignal,
 	) => AgentLoopNextAction | undefined | Promise<AgentLoopNextAction | undefined>;
-	/** Adds optional request-local messages after the delivered input committed. */
+	/** Host-only projection, after replay and optional inputs. Not used for summaries. */
+	readonly providerPrefix?: (request: {
+		readonly model: Model<Api>;
+		readonly state: ConversationState;
+		readonly context: Context;
+		readonly authority: AgentRequestAuthority;
+		readonly dropEntryId: string | undefined;
+	}) => Context["providerPrefix"];
+	/**
+	 * Adds optional request-local messages after the delivered input committed. The context's messages are the
+	 * ones the request sends: copy them before editing.
+	 */
 	readonly requestBoundary?: (
 		boundary: ConversationRequestBoundary,
 		context: Context,
@@ -279,13 +296,15 @@ export interface ConversationPolicy {
 	) => Promise<ConversationRequestContext | undefined>;
 	/**
 	 * Decides whether a failed request retries: the backoff in milliseconds, or
-	 * undefined to stop. `attempt` counts from 1 within one turn operation.
+	 * undefined to stop. `attempt` counts failures in a row: it starts at 1 again
+	 * after a response that ended with `stop` or `toolUse`.
 	 */
 	readonly retry?: (error: ProviderError, attempt: number, message: AssistantMessage) => number | undefined;
 	/**
 	 * Decides whether to compact inside the turn operation; return undefined to
-	 * skip. Consulted at a turn's first decision when the context ends with an
-	 * assistant message, between requests, and after the turn's final message.
+	 * skip. Consulted at a turn's first decision when the last user, assistant,
+	 * or tool result message is the assistant's, between requests, and after
+	 * the turn's final message.
 	 */
 	readonly compaction?: (
 		usage: Usage,

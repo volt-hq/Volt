@@ -7,7 +7,7 @@
 
 import { type FauxResponseFactory, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createTuiHarness, type TuiHarness, waitForScreen } from "./tui-harness.ts";
+import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
 
 const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
 const ESCAPE = "\x1b";
@@ -27,6 +27,17 @@ function held(text: string): { step: FauxResponseFactory; started: Promise<void>
 	};
 }
 
+/** Let the harness's connector reach the conversation a move leads to only once released. */
+function holdMoves({ connector }: TuiHarness): { release(): void } {
+	const reach = Promise.withResolvers<void>();
+	const open = connector.open.bind(connector);
+	vi.spyOn(connector, "open").mockImplementation(async (target, options) => {
+		if (target.kind === "session") await reach.promise;
+		return open(target, options);
+	});
+	return { release: () => reach.resolve() };
+}
+
 describe("the TUI while its client moves", () => {
 	const harnesses: TuiHarness[] = [];
 
@@ -43,13 +54,7 @@ describe("the TUI while its client moves", () => {
 		await waitForScreen(tui, "first reply");
 		await tui.store.client.waitForIdle();
 		const source = harness.startup;
-		// The connector reaches the conversation a move leads to only once the test lets it.
-		const reach = Promise.withResolvers<void>();
-		const open = harness.connector.open.bind(harness.connector);
-		vi.spyOn(harness.connector, "open").mockImplementation(async (target, options) => {
-			if (target.kind === "session") await reach.promise;
-			return open(target, options);
-		});
+		const moves = holdMoves(harness);
 		const intents = vi.spyOn(tui.store.client, "intent");
 
 		const moving = tui.submit("/clear");
@@ -60,7 +65,7 @@ describe("the TUI while its client moves", () => {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(intents.mock.calls.map(([name]) => name)).toEqual(["new_session"]);
 
-		reach.resolve();
+		moves.release();
 		await moving;
 		await typed;
 		await waitForScreen(tui, "typed while moving", "second reply");
@@ -74,6 +79,61 @@ describe("the TUI while its client moves", () => {
 			return [message.content.map((block) => (block.type === "text" ? block.text : "")).join("")];
 		});
 		expect(userTexts).toEqual(["typed while moving"]);
+	});
+
+	it.each<{
+		how: string;
+		when: "right after choosing it" | "while it opens";
+		ask: (tui: TuiModeFixture) => Promise<void> | void;
+	}>(
+		(["right after choosing it", "while it opens"] as const).flatMap((when) => [
+			{ how: "/plan", when, ask: (tui: TuiModeFixture) => tui.submit("/plan") },
+			{ how: "Shift+Tab", when, ask: (tui: TuiModeFixture) => tui.terminal.sendInput("\x1b[Z") },
+		]),
+	)("applies $how, asked $when, to a conversation whose branch had switched before", async ({ when, ask }) => {
+		const harness = await createTuiHarness({ globalSettings: SETTINGS });
+		harnesses.push(harness);
+		const { session } = harness.startup;
+		await session.sessionWriter.appendCustomEntry("shared");
+		const shared = session.sessionManager.getLeafId()!;
+		// The branch switches later in its log than the conversation the user leaves is long.
+		for (let entry = 0; entry < 20; entry++) await session.sessionWriter.appendCustomEntry("abandoned");
+		await session.navigateTree(shared, { summarize: false });
+		const switched = session.conversationGenerationRevision;
+		const ref = session.sessionManager.getSessionRef()!;
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
+		await tui.submit("/clear");
+		await vi.waitFor(() => expect(harness.startup.closed).toBe(true));
+		expect(tui.store.state.ordinal).toBeLessThan(switched);
+
+		const moves = holdMoves(harness);
+		const { client } = tui.store;
+		const send = client.intent.bind(client);
+		/** Each intent the TUI sent, with where the TUI was moving then. */
+		const sent: Array<[name: string, moving: string | undefined]> = [];
+		const asking: Array<Promise<void> | void> = [];
+		vi.spyOn(client, "intent").mockImplementation((name: string, input?: Record<string, unknown>, options?) => {
+			sent.push([name, tui.store.moving]);
+			const answer = send(name, input, options);
+			if (name === "switch_session" && when === "right after choosing it") asking.push(ask(tui));
+			return answer;
+		});
+		const resuming = tui.resume(ref);
+		await vi.waitFor(() => expect(tui.store.moving).toBe(ref.sessionId));
+		if (when === "while it opens") asking.push(ask(tui));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(tui.store.moving).toBe(ref.sessionId);
+		expect(sent).toEqual([
+			["switch_session", undefined],
+			...(when === "right after choosing it" ? [["set_agent_mode", undefined]] : []),
+		]);
+		moves.release();
+		await Promise.all([resuming, ...asking]);
+
+		const screen = await waitForScreen(tui, "PLAN · READ-ONLY");
+		expect(screen).not.toContain("moved to another branch");
+		expect(harness.connector.conversation.id).toBe(ref.sessionId);
+		expect(harness.connector.conversation.session.planningState).toEqual({ mode: "plan", plan: null });
 	});
 
 	it("shows a session whose queued input it recovers at startup while that input runs", async () => {

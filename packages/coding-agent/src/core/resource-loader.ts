@@ -3,10 +3,12 @@ import { dirname, join, resolve, sep } from "node:path";
 import chalk from "chalk";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
-import { loadThemeFromPath, type Theme } from "./theme/runtime.ts";
+import { loadThemeFromPath, type Theme } from "./theme/state.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
+import { terminalEnvironment } from "../utils/conversation-environment.ts";
+import { extensionPlacement } from "../utils/extension-placement.ts";
 import { canonicalizePath, isLocalPath, resolvePath } from "../utils/paths.ts";
 import { createEventBus, type EventBus } from "./event-bus.ts";
 import {
@@ -16,6 +18,7 @@ import {
 	loadExtensions,
 } from "./extensions/loader.ts";
 import { ExtensionSettingsRuntime } from "./extensions/settings.ts";
+import { requireProcess, threadSource } from "./extensions/thread-host.ts";
 import type {
 	Extension,
 	ExtensionDeclaration,
@@ -54,6 +57,7 @@ export interface ResourceLoaderSubagentsResult {
 }
 
 export interface ResourceLoader {
+	checkExtensionPlacement?(): Promise<void>;
 	getExtensions(): LoadExtensionsResult;
 	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
@@ -196,6 +200,7 @@ export interface DefaultResourceLoaderOptions {
 }
 
 export class DefaultResourceLoader implements ResourceLoader {
+	private readonly owner = terminalEnvironment();
 	private cwd: string;
 	private agentDir: string;
 	private settingsManager: SettingsManager;
@@ -438,7 +443,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
 
 		const extensionsResult = await this.loadFinalExtensionSet(
-			this.extensionSources(cliExtensionPaths.extensions, resolvedPaths.extensions),
+			await this.extensionSources(cliExtensionPaths.extensions, resolvedPaths.extensions),
 			preTrustExtensions,
 		);
 		for (const p of this.additionalExtensionPaths) {
@@ -551,7 +556,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (!metadataByPath.has(resource.path)) metadataByPath.set(resource.path, resource.metadata);
 		}
 		// The same sources a reload loads: a project's only while it is trusted.
-		const sources = this.extensionSources(cliExtensionPaths.extensions, resolvedPaths.extensions);
+		const sources = await this.extensionSources(cliExtensionPaths.extensions, resolvedPaths.extensions);
 		const present = new Set(sources.map((source) => this.resolveExtensionLoadPath(source.path)));
 		const knownPaths = new Set(known.map((extension) => extension.resolvedPath));
 		const { declarations, errors } = await declareExtensions(
@@ -570,8 +575,29 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return { declarations, present, errors };
 	}
 
+	/** Stage discovery without executing code or installing packages, before retiring a generation. */
+	async checkExtensionPlacement(): Promise<void> {
+		if (!this.owner || this.noExtensions) return;
+		this.checkExtensionSettings();
+		const resolved = await this.packageManager.resolve(async () => "skip");
+		await this.extensionSources([], resolved.extensions);
+	}
+
+	private checkExtensionSettings(): void {
+		if (!this.owner || this.noExtensions) return;
+		if (
+			this.additionalExtensionPaths.length ||
+			this.extensionFactories.length ||
+			extensionPlacement(this.agentDir) === "process" ||
+			(this.settingsManager.isProjectTrusted() && extensionPlacement(join(this.cwd, CONFIG_DIR_NAME)) === "process")
+		) {
+			requireProcess(this.owner);
+		}
+	}
+
 	/** The configured packages' resources: missing ones installed, or with `skipMissingPackages` left out. */
 	private resolvePackages(): Promise<ResolvedPaths> {
+		this.checkExtensionSettings();
 		if (!this.skipMissingPackages) return this.packageManager.resolve();
 		return this.packageManager.resolve(async () => "skip");
 	}
@@ -583,7 +609,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 		return loadExtensions(
 			[
-				...this.extensionSources(cliExtensionPaths.extensions, resolvedPaths.extensions),
+				...(await this.extensionSources(cliExtensionPaths.extensions, resolvedPaths.extensions)),
 				...this.inlineExtensionSources(),
 			],
 			this.cwd,
@@ -602,7 +628,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	 * path once. Each keeps its scope, and one installed from npm or git loads
 	 * only through its package manifest.
 	 */
-	private extensionSources(cli: ResolvedResource[], resolved: ResolvedResource[]): ExtensionSource[] {
+	private async extensionSources(cli: ResolvedResource[], resolved: ResolvedResource[]): Promise<ExtensionSource[]> {
 		const sources: ExtensionSource[] = [];
 		const seen = new Set<string>();
 		for (const { path, enabled, metadata } of this.noExtensions ? cli : [...cli, ...resolved]) {
@@ -611,13 +637,17 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const canonicalPath = canonicalizePath(resolvedPath);
 			if (seen.has(canonicalPath)) continue;
 			seen.add(canonicalPath);
+
 			sources.push({
+				...(this.owner && { owner: this.owner }),
 				path: resolvedPath,
 				scope: metadata.scope,
 				installed: metadata.origin === "package" && !isLocalPath(metadata.source),
 				...(metadata.origin === "package" ? { packageSource: metadata.source } : {}),
 			});
 		}
+		const owner = this.owner;
+		if (owner) await Promise.all(sources.map((source) => threadSource(source.path, owner, source.installed)));
 		return sources;
 	}
 

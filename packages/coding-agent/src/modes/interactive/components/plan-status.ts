@@ -6,6 +6,7 @@ import {
 	type RenderFrame,
 	ScrollView,
 	type ScrollViewScrollbar,
+	STATE_GLYPH_WIDTH,
 	truncateToWidth,
 	VStack,
 	visibleWidth,
@@ -20,9 +21,12 @@ import {
 	getPlanExecutionPosition,
 	insetPlanLines,
 	type NumberedPlanLeaf,
+	PlanSummaryView,
+	planBodyRestarts,
 	planSizeText,
 	renderPlanBadge,
 	renderPlanBody,
+	renderPlanCurrentStep,
 	renderPlanMeta,
 	renderPlanProgressBar,
 	renderPlanRule,
@@ -33,8 +37,8 @@ function draftOutcomeRows(rows: number): number {
 	return Math.max(2, Math.min(5, Math.floor(rows / 8)));
 }
 
-/** Columns the status strip indents its rows under its badge. */
-const STRIP_INDENT = 2;
+/** Columns the status strip indents its rows under its badge: past the plan's mark. */
+const STRIP_INDENT = 3;
 
 /** The shortest terminal whose strip shows the items before and after the one execution is on. */
 const STRIP_NEIGHBORS_MIN_ROWS = 24;
@@ -112,7 +116,7 @@ export class PlanStatusComponent implements Component {
 				const under = (leaf: NumberedPlanLeaf): boolean => outcome !== undefined && leaf.outcomeIndex === outcome;
 				const row = (leaf: NumberedPlanLeaf): void => {
 					appendPlanItemLines(lines, leaf, width, {
-						indent: STRIP_INDENT + (under(leaf) ? 2 : 0),
+						indent: STRIP_INDENT + (under(leaf) ? STATE_GLYPH_WIDTH + 1 : 0),
 						singleLine: true,
 					});
 				};
@@ -254,22 +258,25 @@ class PlanDetailsSection implements Component {
 /**
  * Scrollable plan viewer where the plan pane does not fit, laid out as the
  * pane is: a rule carrying the plan's badge, the plan's size or progress,
- * the shared plan body, then its actions and one hint row above a closing
- * rule. Regular mode keeps its bounded native-scrollback rendering;
- * fullscreen mode uses a fixed header/actions layout around one body
+ * the step execution is on, the shared plan body, then its actions and one
+ * hint row above a closing rule. Regular mode keeps its bounded
+ * native-scrollback rendering; fullscreen mode uses a fixed header/actions layout around one body
  * ScrollView while sharing the same plan, action, and scroll state. Its
  * actions are one row of buttons at every width, chosen with the horizontal
  * keys; the vertical keys always scroll.
  */
 export class PlanDetailsComponent implements Component {
 	private static readonly RESERVED_OUTSIDE_ROWS = 7;
+	/** The badge's rule and the plan's size or progress. */
 	private static readonly HEADER_ROWS = 2;
+	private static readonly MIN_BODY_ROWS = 2;
 	private plan: PlanState;
 	private readonly getTerminalRows: () => number;
 	private readonly onAction: (action: PlanDetailsAction) => void;
 	private readonly onClose: () => void;
 	private readonly onTextInput: ((data: string) => void) | undefined;
 	private readonly requestRender: () => void;
+	private readonly summaryView = new PlanSummaryView();
 	private readonly bodyScroll: ScrollView;
 	private readonly fullscreenLayout: VStack;
 	private actionIndex = 0;
@@ -309,7 +316,7 @@ export class PlanDetailsComponent implements Component {
 	}
 
 	setPlan(plan: PlanState): void {
-		if (plan.id !== this.plan.id) this.bodyScroll.scrollToStart();
+		if (planBodyRestarts(this.plan, plan)) this.bodyScroll.scrollToStart();
 		if (plan.id !== this.plan.id || plan.phase !== this.plan.phase) this.actionIndex = 0;
 		this.plan = plan;
 	}
@@ -334,18 +341,18 @@ export class PlanDetailsComponent implements Component {
 		if (width <= 0) return createRenderFrame([]);
 		const bodyContent = this.renderBody(width);
 		const footer = this.renderFooter(width);
-		const headerRows = PlanDetailsComponent.HEADER_ROWS;
-		const targetRows = Math.max(
-			headerRows + footer.length + 2,
-			this.getTerminalRows() - PlanDetailsComponent.RESERVED_OUTSIDE_ROWS,
-		);
-		const pageSize = Math.max(2, targetRows - headerRows - footer.length);
+		const minRows = PlanDetailsComponent.HEADER_ROWS + footer.length + PlanDetailsComponent.MIN_BODY_ROWS;
+		const targetRows = Math.max(minRows, this.getTerminalRows() - PlanDetailsComponent.RESERVED_OUTSIDE_ROWS);
+		// The current step takes a row only where the view has one to spare.
+		const stepRows = targetRows > minRows ? renderPlanCurrentStep(this.plan, width).length : 0;
+		const headerRows = PlanDetailsComponent.HEADER_ROWS + stepRows;
+		const pageSize = targetRows - headerRows - footer.length;
 		this.regularPageSize = pageSize;
 		this.bodyScroll.updateLayout(bodyContent.length, pageSize, this.requestRender);
 		const end = Math.min(bodyContent.length, this.bodyScroll.scrollTop + pageSize);
 
 		return createRenderFrame([
-			...this.renderHeader(width, bodyContent.length, end),
+			...this.renderHeader(width, bodyContent.length, end).slice(0, headerRows),
 			...bodyContent.slice(this.bodyScroll.scrollTop, end),
 			...footer,
 		]);
@@ -392,7 +399,7 @@ export class PlanDetailsComponent implements Component {
 
 	/** The shared plan body, inset, after a blank row below the header. */
 	private renderBody(width: number): string[] {
-		return insetPlanLines(width, (inner) => ["", ...renderPlanBody(this.plan, inner)]);
+		return insetPlanLines(width, (inner) => ["", ...renderPlanBody(this.plan, inner, this.summaryView).lines]);
 	}
 
 	private renderFullscreenHeader(width: number): string[] {
@@ -401,7 +408,7 @@ export class PlanDetailsComponent implements Component {
 		return this.renderHeader(width, bodyLength, end);
 	}
 
-	/** The rule carrying the plan's badge, then its size or progress with the scroll position at its right. */
+	/** The rule carrying the plan's badge, its size or progress with the scroll position at its right, then the current step. */
 	private renderHeader(width: number, bodyLength: number, end: number): string[] {
 		const pageRows = this.fullscreenActive ? this.bodyScroll.viewportHeight : this.regularPageSize;
 		const position =
@@ -412,7 +419,10 @@ export class PlanDetailsComponent implements Component {
 			renderPlanRule(width, renderPlanBadge(this.plan)),
 			...insetPlanLines(width, (inner) => {
 				const metaWidth = Math.max(1, inner - visibleWidth(position) - (position ? 1 : 0));
-				return [fitPlanSides(renderPlanMeta(this.plan, metaWidth), position, inner)];
+				return [
+					fitPlanSides(renderPlanMeta(this.plan, metaWidth), position, inner),
+					...renderPlanCurrentStep(this.plan, inner),
+				];
 			}),
 		];
 	}

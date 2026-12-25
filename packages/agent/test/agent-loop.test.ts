@@ -1,16 +1,25 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
 	EventStream,
+	type JsonObject,
 	type Message,
 	type Model,
 	type UserMessage,
 } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { agentLoop, agentLoopContinue, runAgentLoop } from "../src/agent-loop.ts";
-import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "../src/types.ts";
+import { runAgentLoop } from "../src/agent-loop.ts";
+import type {
+	AgentContext,
+	AgentEvent,
+	AgentLoopConfig,
+	AgentMessage,
+	AgentTool,
+	ToolExecutionMode,
+} from "../src/types.ts";
 
 // Mock stream for testing - mimics MockAssistantStream
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -81,7 +90,7 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 	return messages.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
 }
 
-describe("agentLoop with AgentMessage", () => {
+describe("runAgentLoop with AgentMessage", () => {
 	it("should emit events with AgentMessage types", async () => {
 		const context: AgentContext = {
 			systemPrompt: "You are helpful.",
@@ -106,13 +115,16 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const events: AgentEvent[] = [];
-		const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
+		const messages = await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			streamFn,
+		);
 
 		// Should have user message and assistant message
 		expect(messages.length).toBe(2);
@@ -172,12 +184,7 @@ describe("agentLoop with AgentMessage", () => {
 			return stream;
 		};
 
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
+		await runAgentLoop([userPrompt], context, config, () => {}, undefined, streamFn);
 
 		// The notification should have been filtered out in convertToLlm
 		expect(convertedMessages.length).toBe(1); // Only user message
@@ -225,11 +232,7 @@ describe("agentLoop with AgentMessage", () => {
 			return stream;
 		};
 
-		const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
-
-		for await (const _ of stream) {
-			// consume
-		}
+		await runAgentLoop([userPrompt], context, config, () => {}, undefined, streamFn);
 
 		// transformContext should have been called first, keeping only last 2
 		expect(transformedMessages.length).toBe(2);
@@ -274,16 +277,14 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const prompt = createUserMessage("continue");
-		const stream = agentLoop(
+		await runAgentLoop(
 			[prompt],
 			context,
 			{ model: createModel(), convertToLlm: identityConverter },
+			() => {},
 			undefined,
 			streamFn,
 		);
-		for await (const _ of stream) {
-			// consume
-		}
 
 		expect(providerMessages).toEqual([
 			history[0],
@@ -354,11 +355,16 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const events: AgentEvent[] = [];
-		const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
+		await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			streamFn,
+		);
 
 		// Tool should have been executed
 		expect(executed).toEqual(["hello"]);
@@ -402,11 +408,14 @@ describe("agentLoop with AgentMessage", () => {
 				);
 				return stream;
 			};
-			const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, streamFn);
-			for await (const _event of stream) {
-				// Drain.
-			}
-			return await stream.result();
+			return await runAgentLoop(
+				[createUserMessage("echo something")],
+				context,
+				config,
+				() => {},
+				undefined,
+				streamFn,
+			);
 		};
 		const toolCall = createAssistantMessage(
 			[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
@@ -460,27 +469,31 @@ describe("agentLoop with AgentMessage", () => {
 			},
 		};
 		let callIndex = 0;
-		const stream = agentLoop([createUserMessage("call the protocol")], context, config, undefined, () => {
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				const message =
-					callIndex === 0
-						? createAssistantMessage(
-								[{ type: "toolCall", id: "tool-error", name: "protocol_call", arguments: {} }],
-								"toolUse",
-							)
-						: createAssistantMessage([{ type: "text", text: "done" }]);
-				mockStream.push({ type: "done", seq: 1, reason: callIndex === 0 ? "toolUse" : "stop", message });
-				callIndex += 1;
-			});
-			return mockStream;
-		});
-
 		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
+		const messages = await runAgentLoop(
+			[createUserMessage("call the protocol")],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					const message =
+						callIndex === 0
+							? createAssistantMessage(
+									[{ type: "toolCall", id: "tool-error", name: "protocol_call", arguments: {} }],
+									"toolUse",
+								)
+							: createAssistantMessage([{ type: "text", text: "done" }]);
+					mockStream.push({ type: "done", seq: 1, reason: callIndex === 0 ? "toolUse" : "stop", message });
+					callIndex += 1;
+				});
+				return mockStream;
+			},
+		);
 
 		expect(hookOutcome).toEqual({ isError: true, details: { code: "rejected" } });
 		expect(events.find((event) => event.type === "tool_execution_end")).toMatchObject({
@@ -500,9 +513,10 @@ describe("agentLoop with AgentMessage", () => {
 		});
 	});
 
-	it("should execute mutated beforeToolCall args without revalidation", async () => {
+	it("should execute args returned by beforeToolCall without revalidation and keep the message", async () => {
 		const toolSchema = Type.Object({ value: Type.String() });
 		const executed: Array<string | number> = [];
+		const finalized: unknown[] = [];
 		const tool: AgentTool<typeof toolSchema, { value: string | number }> = {
 			name: "echo",
 			label: "Echo",
@@ -528,9 +542,9 @@ describe("agentLoop with AgentMessage", () => {
 		const config: AgentLoopConfig = {
 			model: createModel(),
 			convertToLlm: identityConverter,
-			beforeToolCall: async ({ args }) => {
-				const mutableArgs = args as { value: string | number };
-				mutableArgs.value = 123;
+			beforeToolCall: async () => ({ args: { value: 123 } }),
+			afterToolCall: async ({ args }) => {
+				finalized.push(args);
 				return undefined;
 			},
 		};
@@ -554,12 +568,13 @@ describe("agentLoop with AgentMessage", () => {
 			return stream;
 		};
 
-		const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
-		for await (const _event of stream) {
-			// consume
-		}
+		const messages = await runAgentLoop([userPrompt], context, config, () => {}, undefined, streamFn);
 
 		expect(executed).toEqual([123]);
+		expect(finalized).toEqual([{ value: 123 }]);
+		expect(messages.find((message) => message.role === "assistant")?.content).toEqual([
+			{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } },
+		]);
 	});
 
 	it("should prepare tool arguments for validation", async () => {
@@ -634,10 +649,7 @@ describe("agentLoop with AgentMessage", () => {
 			return stream;
 		};
 
-		const stream = agentLoop([userPrompt], context, config, undefined, streamFn);
-		for await (const _event of stream) {
-			// consume
-		}
+		await runAgentLoop([userPrompt], context, config, () => {}, undefined, streamFn);
 
 		expect(executed).toEqual([[{ oldText: "before", newText: "after" }]]);
 	});
@@ -685,32 +697,37 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let callIndex = 0;
-		const stream = agentLoop([userPrompt], context, config, undefined, () => {
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-						],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-					setTimeout(() => releaseFirst?.(), 20);
-				} else {
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: "stop", message });
-				}
-				callIndex++;
-			});
-			return mockStream;
-		});
-
 		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
+		await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
+								{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+						setTimeout(() => releaseFirst?.(), 20);
+					} else {
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
+			},
+		);
 
 		const toolExecutionEndIds = events.flatMap((event) => {
 			if (event.type !== "tool_execution_end") {
@@ -781,33 +798,39 @@ describe("agentLoop with AgentMessage", () => {
 			};
 			const config: AgentLoopConfig = { model: createModel(), convertToLlm: identityConverter, toolExecution };
 			let callIndex = 0;
-			const stream = agentLoop([createUserMessage("run")], context, config, undefined, () => {
-				const mockStream = new MockAssistantStream();
-				queueMicrotask(() => {
-					const message =
-						callIndex === 0
-							? createAssistantMessage(
-									[
-										{ type: "toolCall", id: "slow-1", name: "slow", arguments: {} },
-										{ type: "toolCall", id: "fast-1", name: "fast", arguments: {} },
-										{ type: "toolCall", id: "missing-1", name: "missing", arguments: {} },
-									],
-									"toolUse",
-								)
-							: createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: callIndex === 0 ? "toolUse" : "stop", message });
-					callIndex++;
-				});
-				return mockStream;
-			});
 			const found = new Map<string, number | undefined>();
 			const turnResults: (number | undefined)[] = [];
-			for await (const event of stream) {
-				if (event.type === "message_end" && event.message.role === "toolResult") {
-					found.set(event.message.toolCallId, event.message.durationMs);
-				}
-				if (event.type === "turn_end") turnResults.push(...event.toolResults.map((result) => result.durationMs));
-			}
+			await runAgentLoop(
+				[createUserMessage("run")],
+				context,
+				config,
+				(event) => {
+					if (event.type === "message_end" && event.message.role === "toolResult") {
+						found.set(event.message.toolCallId, event.message.durationMs);
+					}
+					if (event.type === "turn_end") turnResults.push(...event.toolResults.map((result) => result.durationMs));
+				},
+				undefined,
+				() => {
+					const mockStream = new MockAssistantStream();
+					queueMicrotask(() => {
+						const message =
+							callIndex === 0
+								? createAssistantMessage(
+										[
+											{ type: "toolCall", id: "slow-1", name: "slow", arguments: {} },
+											{ type: "toolCall", id: "fast-1", name: "fast", arguments: {} },
+											{ type: "toolCall", id: "missing-1", name: "missing", arguments: {} },
+										],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: callIndex === 0 ? "toolUse" : "stop", message });
+						callIndex++;
+					});
+					return mockStream;
+				},
+			);
 			// The turn carries the same results.
 			expect(turnResults).toEqual([...found.values()]);
 			return found;
@@ -884,39 +907,44 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const events: AgentEvent[] = [];
-		const stream = agentLoop([userPrompt], context, config, undefined, (_model, ctx, _options) => {
-			// Check if interrupt message is in context on second call
-			if (callIndex === 1) {
-				sawInterruptInContext = ctx.messages.some(
-					(m) => m.role === "user" && typeof m.content === "string" && m.content === "interrupt",
-				);
-			}
-
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					// First call: return two tool calls
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-						],
-						"toolUse",
+		await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			(_model, ctx, _options) => {
+				// Check if interrupt message is in context on second call
+				if (callIndex === 1) {
+					sawInterruptInContext = ctx.messages.some(
+						(m) => m.role === "user" && typeof m.content === "string" && m.content === "interrupt",
 					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-				} else {
-					// Second call: return final response
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: "stop", message });
 				}
-				callIndex++;
-			});
-			return mockStream;
-		});
 
-		for await (const event of stream) {
-			events.push(event);
-		}
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						// First call: return two tool calls
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
+								{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+					} else {
+						// Second call: return final response
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
+			},
+		);
 
 		// Both tools should execute before steering is injected
 		expect(executed).toEqual(["first", "second"]);
@@ -989,32 +1017,37 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let callIndex = 0;
-		const stream = agentLoop([userPrompt], context, config, undefined, () => {
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "slow", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "slow", arguments: { value: "second" } },
-						],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-					setTimeout(() => releaseFirst?.(), 20);
-				} else {
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: "stop", message });
-				}
-				callIndex++;
-			});
-			return mockStream;
-		});
-
 		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
+		await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "slow", arguments: { value: "first" } },
+								{ type: "toolCall", id: "tool-2", name: "slow", arguments: { value: "second" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+						setTimeout(() => releaseFirst?.(), 20);
+					} else {
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
+			},
+		);
 
 		// With sequential execution, second tool should NOT start before first finishes
 		expect(parallelObserved).toBe(false);
@@ -1083,32 +1116,34 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let callIndex = 0;
-		const stream = agentLoop([userPrompt], context, config, undefined, () => {
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "slow", arguments: { value: "a" } },
-							{ type: "toolCall", id: "tool-2", name: "fast", arguments: { value: "b" } },
-						],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-					setTimeout(() => releaseSlow?.(), 20);
-				} else {
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: "stop", message });
-				}
-				callIndex++;
-			});
-			return mockStream;
-		});
-
-		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
+		await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			() => {},
+			undefined,
+			() => {
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "slow", arguments: { value: "a" } },
+								{ type: "toolCall", id: "tool-2", name: "fast", arguments: { value: "b" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+						setTimeout(() => releaseSlow?.(), 20);
+					} else {
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
+			},
+		);
 
 		// Fast tool should NOT run before slow tool finishes
 		expect(executionOrder[0]).toBe("slow:a");
@@ -1158,35 +1193,134 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let callIndex = 0;
-		const stream = agentLoop([userPrompt], context, config, undefined, () => {
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-						],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-					setTimeout(() => releaseFirst?.(), 20);
-				} else {
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: "stop", message });
-				}
-				callIndex++;
-			});
-			return mockStream;
-		});
-
-		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
+		await runAgentLoop(
+			[userPrompt],
+			context,
+			config,
+			() => {},
+			undefined,
+			() => {
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
+								{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+						setTimeout(() => releaseFirst?.(), 20);
+					} else {
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
+			},
+		);
 
 		// With executionMode=parallel, second tool should start before first finishes
 		expect(parallelObserved).toBe(true);
+	});
+
+	describe("a tool whose executionMode is a function", () => {
+		const parameters = Type.Object({ value: Type.String() });
+
+		/**
+		 * Runs one response that calls the tool with each of `calls`, whose `label` the tool prepares into its `value`
+		 * parameter. Returns when each call started and ended, and the tool results.
+		 */
+		async function runBatch(executionMode: (args: JsonObject) => ToolExecutionMode, calls: JsonObject[]) {
+			const log: string[] = [];
+			const tool: AgentTool<typeof parameters> = {
+				name: "wait",
+				label: "Wait",
+				description: "Wait tool",
+				parameters,
+				prepareArguments: (args) => ({ value: (args as { label: string }).label }),
+				executionMode,
+				async execute(_toolCallId, { value }) {
+					log.push(`start ${value}`);
+					// Every call that runs beside this one has started by the next turn.
+					await nextTurn();
+					log.push(`end ${value}`);
+					return { content: [{ type: "text", text: `waited ${value}` }] };
+				},
+			};
+			const responses = [
+				createAssistantMessage(
+					calls.map((args, index) => ({
+						type: "toolCall",
+						id: `tool-${index + 1}`,
+						name: "wait",
+						arguments: args,
+					})),
+					"toolUse",
+				),
+				createAssistantMessage([{ type: "text", text: "done" }]),
+			];
+			const results: Array<{ id: string; isError: boolean }> = [];
+			await runAgentLoop(
+				[createUserMessage("wait")],
+				{ systemPrompt: "", messages: [], tools: [tool] },
+				{ model: createModel(), convertToLlm: identityConverter },
+				(event) => {
+					if (event.type === "message_end" && event.message.role === "toolResult") {
+						results.push({ id: event.message.toolCallId, isError: event.message.isError });
+					}
+				},
+				undefined,
+				() => {
+					const mockStream = new MockAssistantStream();
+					queueMicrotask(() => {
+						const message = responses.shift()!;
+						const reason = message.stopReason === "toolUse" ? "toolUse" : "stop";
+						mockStream.push({ type: "done", seq: 1, reason, message });
+					});
+					return mockStream;
+				},
+			);
+			return { log, results };
+		}
+
+		const succeededInOrder = [
+			{ id: "tool-1", isError: false },
+			{ id: "tool-2", isError: false },
+		];
+
+		it("decides for each call from the arguments as the model sent them", async () => {
+			const received: JsonObject[] = [];
+			const mode = (args: JsonObject) => {
+				received.push(args);
+				return "alone" in args ? "sequential" : "parallel";
+			};
+			const first = { label: "1" };
+
+			const together = [first, { label: "2" }];
+			expect(await runBatch(mode, together)).toEqual({
+				log: ["start 1", "start 2", "end 1", "end 2"],
+				results: succeededInOrder,
+			});
+			const inOrder = [first, { label: "2", alone: true }];
+			expect(await runBatch(mode, inOrder)).toEqual({
+				log: ["start 1", "end 1", "start 2", "end 2"],
+				results: succeededInOrder,
+			});
+			expect(received).toEqual([...together, ...inOrder]);
+		});
+
+		it("runs the batch in order when the function throws", async () => {
+			const mode = () => {
+				throw new Error("no mode");
+			};
+			expect(await runBatch(mode, [{ label: "1" }, { label: "2" }])).toEqual({
+				log: ["start 1", "end 1", "start 2", "end 2"],
+				results: succeededInOrder,
+			});
+		});
 	});
 
 	it("should use prepareRequest snapshot before continuing", async () => {
@@ -1227,38 +1361,41 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, (_model, ctx) => {
-			llmCalls++;
-			if (llmCalls === 2) {
-				convertedSecondTurnSystemPrompt = ctx.systemPrompt ?? "";
-			}
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (llmCalls === 1) {
-					mockStream.push({
-						type: "done",
-						seq: 1,
-						reason: "toolUse",
-						message: createAssistantMessage(
-							[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-							"toolUse",
-						),
-					});
-				} else {
-					mockStream.push({
-						type: "done",
-						seq: 1,
-						reason: "stop",
-						message: createAssistantMessage([{ type: "text", text: "done" }]),
-					});
+		await runAgentLoop(
+			[createUserMessage("echo something")],
+			context,
+			config,
+			() => {},
+			undefined,
+			(_model, ctx) => {
+				llmCalls++;
+				if (llmCalls === 2) {
+					convertedSecondTurnSystemPrompt = ctx.systemPrompt ?? "";
 				}
-			});
-			return mockStream;
-		});
-
-		for await (const _event of stream) {
-			// consume
-		}
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (llmCalls === 1) {
+						mockStream.push({
+							type: "done",
+							seq: 1,
+							reason: "toolUse",
+							message: createAssistantMessage(
+								[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
+								"toolUse",
+							),
+						});
+					} else {
+						mockStream.push({
+							type: "done",
+							seq: 1,
+							reason: "stop",
+							message: createAssistantMessage([{ type: "text", text: "done" }]),
+						});
+					}
+				});
+				return mockStream;
+			},
+		);
 
 		expect(llmCalls).toBe(2);
 		expect(convertedSecondTurnSystemPrompt).toBe("second prompt");
@@ -1298,26 +1435,29 @@ describe("agentLoop with AgentMessage", () => {
 
 		let llmCalls = 0;
 		let secondTurnSystemPrompt = "";
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, (_model, ctx) => {
-			llmCalls += 1;
-			if (llmCalls === 2) {
-				secondTurnSystemPrompt = ctx.systemPrompt ?? "";
-			}
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				mockStream.push({
-					type: "done",
-					seq: 1,
-					reason: "stop",
-					message: createAssistantMessage([{ type: "text", text: llmCalls === 1 ? "first" : "second" }]),
+		await runAgentLoop(
+			[createUserMessage("start")],
+			context,
+			config,
+			() => {},
+			undefined,
+			(_model, ctx) => {
+				llmCalls += 1;
+				if (llmCalls === 2) {
+					secondTurnSystemPrompt = ctx.systemPrompt ?? "";
+				}
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					mockStream.push({
+						type: "done",
+						seq: 1,
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: llmCalls === 1 ? "first" : "second" }]),
+					});
 				});
-			});
-			return mockStream;
-		});
-
-		for await (const _event of stream) {
-			// consume
-		}
+				return mockStream;
+			},
+		);
 
 		expect(llmCalls).toBe(2);
 		expect(preparedUserMessages).toEqual(["start", "revise the result"]);
@@ -1364,34 +1504,38 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, () => {
-			llmCalls++;
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (llmCalls === 1) {
-					const message = createAssistantMessage(
-						[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-				} else {
-					mockStream.push({
-						type: "done",
-						seq: 1,
-						reason: "stop",
-						message: createAssistantMessage([{ type: "text", text: "should not run" }]),
-					});
-				}
-			});
-			return mockStream;
-		});
-
 		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
+		const messages = await runAgentLoop(
+			[createUserMessage("echo something")],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				llmCalls++;
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (llmCalls === 1) {
+						const message = createAssistantMessage(
+							[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+					} else {
+						mockStream.push({
+							type: "done",
+							seq: 1,
+							reason: "stop",
+							message: createAssistantMessage([{ type: "text", text: "should not run" }]),
+						});
+					}
+				});
+				return mockStream;
+			},
+		);
 
-		const messages = await stream.result();
 		expect(llmCalls).toBe(1);
 		expect(executed).toEqual(["hello"]);
 		expect(callbackToolResultIds).toEqual(["tool-1"]);
@@ -1436,10 +1580,13 @@ describe("agentLoop with AgentMessage", () => {
 		let finalTools: unknown;
 		let finalPrompt = "";
 		const events: AgentEvent[] = [];
-		const stream = agentLoop(
+		const messages = await runAgentLoop(
 			[createUserMessage("finish")],
 			{ systemPrompt: "base", messages: [], tools: [tool] },
 			{ model: createModel(), convertToLlm: identityConverter },
+			(event) => {
+				events.push(event);
+			},
 			undefined,
 			(_model, providerContext) => {
 				providerCalls++;
@@ -1464,8 +1611,6 @@ describe("agentLoop with AgentMessage", () => {
 				return response;
 			},
 		);
-		for await (const event of stream) events.push(event);
-		const messages = await stream.result();
 
 		expect(providerCalls).toBe(2);
 		expect(executions).toBe(1);
@@ -1667,25 +1812,29 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, () => {
-			llmCalls++;
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage(
-					[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-					"toolUse",
-				);
-				mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-			});
-			return mockStream;
-		});
-
 		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
+		const messages = await runAgentLoop(
+			[createUserMessage("echo something")],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			() => {
+				llmCalls++;
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					const message = createAssistantMessage(
+						[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
+						"toolUse",
+					);
+					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+				});
+				return mockStream;
+			},
+		);
 
-		const messages = await stream.result();
 		expect(llmCalls).toBe(1);
 		expect(disposition).toBe("stop");
 		expect(messages.map((message) => message.role)).toEqual(["user", "assistant", "toolResult"]);
@@ -1721,32 +1870,34 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let callIndex = 0;
-		const stream = agentLoop([createUserMessage("echo both")], context, config, undefined, () => {
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-						],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-				} else {
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", seq: 1, reason: "stop", message });
-				}
-				callIndex++;
-			});
-			return mockStream;
-		});
+		const messages = await runAgentLoop(
+			[createUserMessage("echo both")],
+			context,
+			config,
+			() => {},
+			undefined,
+			() => {
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
+								{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+					} else {
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", seq: 1, reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
+			},
+		);
 
-		for await (const _event of stream) {
-			// consume
-		}
-
-		const messages = await stream.result();
 		expect(callIndex).toBe(2);
 		expect(messages.map((message) => message.role)).toEqual([
 			"user",
@@ -1785,45 +1936,31 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, () => {
-			llmCalls++;
-			const mockStream = new MockAssistantStream();
-			queueMicrotask(() => {
-				const message = createAssistantMessage(
-					[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-					"toolUse",
-				);
-				mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
-			});
-			return mockStream;
-		});
-
-		for await (const _event of stream) {
-			// consume
-		}
+		await runAgentLoop(
+			[createUserMessage("echo something")],
+			context,
+			config,
+			() => {},
+			undefined,
+			() => {
+				llmCalls++;
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					const message = createAssistantMessage(
+						[{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
+						"toolUse",
+					);
+					mockStream.push({ type: "done", seq: 1, reason: "toolUse", message });
+				});
+				return mockStream;
+			},
+		);
 
 		expect(llmCalls).toBe(1);
 	});
 });
 
-describe("agentLoopContinue with AgentMessage", () => {
-	it("should throw when context has no messages", () => {
-		const context: AgentContext = {
-			systemPrompt: "You are helpful.",
-			messages: [],
-			tools: [],
-		};
-
-		const config: AgentLoopConfig = {
-			model: createModel(),
-			convertToLlm: identityConverter,
-		};
-
-		expect(() => agentLoopContinue(context, config, undefined, () => new MockAssistantStream())).toThrow(
-			"Cannot continue: no messages in context",
-		);
-	});
-
+describe("runAgentLoop without prompts", () => {
 	it("should continue from existing context without emitting user message events", async () => {
 		const userMessage: AgentMessage = createUserMessage("Hello");
 
@@ -1848,19 +1985,22 @@ describe("agentLoopContinue with AgentMessage", () => {
 		};
 
 		const events: AgentEvent[] = [];
-		const stream = agentLoopContinue(context, config, undefined, streamFn);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
+		const messages = await runAgentLoop(
+			[],
+			context,
+			config,
+			(event) => {
+				events.push(event);
+			},
+			undefined,
+			streamFn,
+		);
 
 		// Should only return the new assistant message (not the existing user message)
 		expect(messages.length).toBe(1);
 		expect(messages[0]?.role).toBe("assistant");
 
-		// Should NOT have user message events (that's the key difference from agentLoop)
+		// Should NOT have user message events (that's the key difference from a run with prompts)
 		const messageEndEvents = events.filter((e) => e.type === "message_end");
 		expect(messageEndEvents.length).toBe(1);
 		expect((messageEndEvents[0] as any).message.role).toBe("assistant");
@@ -1915,14 +2055,8 @@ describe("agentLoopContinue with AgentMessage", () => {
 		};
 
 		// Should not throw - the custom message will be converted to user message
-		const stream = agentLoopContinue(context, config, undefined, streamFn);
+		const messages = await runAgentLoop([], context, config, () => {}, undefined, streamFn);
 
-		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
 		expect(messages.length).toBe(1);
 		expect(messages[0]?.role).toBe("assistant");
 	});

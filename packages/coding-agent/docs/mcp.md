@@ -7,7 +7,7 @@ Implemented today:
 - config loading from `~/.config/mcp/mcp.json`, `~/.volt/agent/mcp.json`, trusted project `.mcp.json`, and trusted project `.volt/mcp.json`
 - one model-visible `mcp` gateway tool for status, server listing, cached search/describe, tool calls, resources, prompts (when enabled), and large-output cache reads
 - server-scoped search with optional selected-tool schemas, paged tool listings, and JSON Pointer/row retrieval from cached structured tool results
-- stdio, Streamable HTTP, and legacy SSE transports through the official TypeScript MCP SDK
+- stdio, Streamable HTTP, and legacy SSE transports through the official TypeScript MCP SDK, with servers of protocol 2026-07-28 and of earlier versions (see [Protocol versions](#protocol-versions))
 - project trust gating, restricted stdio env inheritance, include/exclude tool filters, output truncation/cache, metadata cache with stale refresh on detail/call paths, recent calls, audit logs, and local/RPC server status management
 - `volt mcp` CLI inspection/management commands and lightweight `/mcp` interactive status/actions
 - browser OAuth authorization-code + PKCE and OAuth device-code auth for HTTP/SSE MCP servers, with host-side token storage
@@ -15,7 +15,7 @@ Implemented today:
 - optional direct tool promotion from fresh cached metadata via `directTools`
 - optional per-server `trustedReads` declarations for operation-authorized reads in restricted session profiles
 - MCP lifecycle event streaming (`mcp_events.v1`): the manager emits `mcp_servers_changed`, `mcp_server_status_changed`, `mcp_auth_request`, `mcp_auth_update`, and `mcp_call_start`/`mcp_call_update`/`mcp_call_end` through the AgentSession event stream, so TUI, RPC, daemon, and mobile clients observe MCP state without polling; the iOS app routes these into live server/auth/call state
-- iOS MCP surfaces: a host-approval card for pushed auth requests (mirroring LSP install approvals), live active-call display in the MCP servers view, and chat transcript tool cards that render gateway and direct-tool calls as `mcp <server>.<tool>` with risk, truncation, and cache-id visibility
+- iOS MCP surfaces: a host-approval card for pushed auth requests (mirroring LSP install approvals), live active-call display in the MCP servers view, and chat transcript cards that use the titles and expandable details Volt supplies for gateway and direct-tool calls
 
 Not yet implemented from the roadmap sections below: full-screen `/mcp` TUI manager and direct-tool metadata demotion UI.
 
@@ -32,7 +32,7 @@ Prior art:
 - Claude Code Tool Search defers MCP tools and loads only needed definitions, but relies on provider/model support for `tool_reference`: <https://code.claude.com/docs/en/mcp>
 - Goose Code Mode uses a small set of meta-tools for on-demand discovery and programmatic execution: <https://goose-docs.ai/docs/guides/managing-tools/code-mode/>
 - MCPProxy's retrieve/call routing modes validate the proxy pattern for large tool sets: <https://docs.mcpproxy.app/features/routing-modes/>
-- Official TypeScript SDK v1 provides `Client`, `StdioClientTransport`, `StreamableHTTPClientTransport`, and legacy `SSEClientTransport`: <https://ts.sdk.modelcontextprotocol.io/client>
+- Official TypeScript SDK v2 (`@modelcontextprotocol/client`) provides `Client`, `StdioClientTransport`, `StreamableHTTPClientTransport`, and legacy `SSEClientTransport`: <https://ts.sdk.modelcontextprotocol.io/v2/>
 
 ## Goals
 
@@ -101,10 +101,25 @@ MCP 4 configured / 1 connected / 1 auth
 
 Tool rendering:
 
-- `mcp` calls render as `mcp <server>.<tool>` when the action is a tool call.
+- Gateway calls use readable titles. For example, `read_note` on `docs` shows `Read note` while running, `Read note · docs` on success, or `Failed: Read note` on failure.
 - Search and describe calls render as compact discovery events.
-- Results default to a small summary with expandable details.
-- Truncation and sidecar/cache ids are visible.
+- Collapsed, a finished call shows at most one line about its result, plus a warning when output was truncated. The warning gives the cache id for `read_cache`, if the output could be stored.
+- Expanded, it shows the exact target and the complete result the model received. Terminal colors are removed, and text inside other control sequences, such as window titles, stays visible. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
+
+[Direct tools](#token-budget-strategy) use the same card, titled by the server's tool instead of the `mcp__` name. Expanded, it also shows the start of the call's arguments. In a paired device's transcript, a finished call's card leaves that part out, because arguments can hold a secret; a result or error that quotes them still shows them, except the error of a call whose arguments fail validation, which a fixed line replaces. A result the tool returned keeps its card when the tool is no longer offered, for example after `directTools` changes.
+
+Each part of a finished call comes from one place:
+
+| Part | Source |
+|---|---|
+| Action and target | The call's arguments, or the server tool a direct tool's result records |
+| Success or failure | The final result's `isError` |
+| Counts, a single returned match, warnings, and the collapsed line | `details.summary`, which the gateway or direct tool records and the model does not see |
+| Expanded result | The final result's text |
+
+A search that returns a single match names it in the title. Other tools may match too: a search returns at most `limit` matches.
+
+There is no summary for a call that is blocked, cancelled, or invalid. Volt also removes it when an extension's [`tool_result`](extensions.md#tool_result) or `message_end` hook changes the result's text without setting another summary, because it can quote what the hook removed. The title then uses only the action and target, a failed call shows the first line of its error text (unless that text is JSON), and the expanded result is still complete.
 
 ### Print, JSON, and RPC modes
 
@@ -206,14 +221,15 @@ Common fields:
 - `excludeTools?: string[]`
 - `directTools?: boolean | string[]`
 - `trustedReads?: { resources?: boolean; tools?: string[] }`
-- `connectTimeoutMs?: number`
+- `connectTimeoutMs?: number`: 15 seconds by default. A stdio server that ignores the [version check](#protocol-versions) can take half as long again.
 - `callTimeoutMs?: number`
 - `idleTimeoutMs?: number`
-- `metadataRefreshMs?: number`
+- `metadataRefreshMs?: number`: how long the server's tools, resources, and prompts are used before Volt asks for them again. A lifetime the server gives its own listings (`ttlMs`) does not change this, and `connect` always asks again.
+- `maxConcurrentCalls?: number`: how many calls to the server may run at once, 4 by default. It counts calls through the `mcp` tool and direct tools, calls from [scripts](code-mode.md#mcp-tools), and resource and prompt requests, across every conversation in the process.
 
 Stdio fields:
 
-- `command: string`
+- `command: string`: a program on `PATH`, or a path. On Windows, a bare name is never looked up in the project folder: write a server that lies there as `.\\tool` in JSON, which is `.\tool`, relative to `cwd`.
 - `args?: string[]`
 - `cwd?: string`
 - `env?: Record<string, string>`
@@ -227,6 +243,20 @@ HTTP/SSE fields:
 - OAuth auth also supports `flow?: "browser" | "device" | "auto"`, `scope?: string`, `clientId?: string`, `clientSecret?: string`, `issuer?: string`, `clientMetadataUrl?: string`, `resourceMetadataUrl?: string`, and `tokenEndpointAuthMethod?: "client_secret_basic" | "client_secret_post" | "none"`.
 - A pre-registered `clientId` requires `issuer`, the authorization server URL the client is registered with. Volt presents the client credentials only to that authorization server, even if the MCP server names a different one.
 - Stored OAuth tokens and dynamically registered clients are bound to the authorization server that issued them and are never sent to another one. Credentials stored without that binding, as earlier Volt versions stored them, are discarded; authenticate the affected servers again with `volt mcp auth <server>` or `volt mcp auth-device <server>`.
+- Sign-in is refused when the metadata of the authorization server names a different `issuer` than the URL it was read from (RFC 8414); a trailing `/` makes no difference. The operator of that server has to correct it.
+- A browser sign-in is completed only if the answer carries the state Volt sent and, when it names the authorization server that gave it (`iss`), names the one Volt asked. A server that announces it always names itself is refused when it does not.
+- A call refused for a missing OAuth scope fails with the scope's name. Add it to `scope` and sign in again.
+
+### Protocol versions
+
+On connecting, Volt asks the server for protocol 2026-07-28. A server that does not offer it gets the `initialize` handshake of the versions before it, back to 2024-10-07. There is nothing to configure.
+
+- A stdio server is asked in the process the connection then uses. If it exits or refuses the handshake after the question, Volt starts it once more without asking. If it does not answer within half of `connectTimeoutMs`, Volt goes on with `initialize`. Volt asks such an older server only once per conversation, not on every reconnect.
+- An HTTP server that answers the question with a server error is tried once more with `initialize`. HTTP 401 and 403 are reported as they are.
+- The legacy `sse` transport is older than 2026-07-28 and always uses `initialize`. MCP has deprecated it: use `streamable-http` for a server that offers both.
+- Servers of 2026-07-28 have no sessions, and may leave out their name and version.
+
+Volt reads up to 1000 pages of a server's tools. A server that lists more fails to connect with an error that says so.
 
 ### Merge rules
 
@@ -323,6 +353,7 @@ packages/coding-agent/src/core/mcp/
 `client-factory.ts`
 
 - Creates SDK `Client` and transports.
+- Negotiates the [protocol version](#protocol-versions).
 - Uses `StdioClientTransport` for local commands.
 - Uses `StreamableHTTPClientTransport` for remote HTTP.
 - Uses `SSEClientTransport` only as fallback/compatibility.
@@ -422,6 +453,7 @@ describe
 call
 connect
 disconnect
+set_enabled
 list_tools
 list_resources
 read_resource
@@ -433,7 +465,7 @@ read_cache
 ### Input shape
 
 ```ts
-interface McpGatewayInput {
+interface McpGatewayToolInput {
   action:
     | "status"
     | "list_servers"
@@ -442,6 +474,7 @@ interface McpGatewayInput {
     | "call"
     | "connect"
     | "disconnect"
+    | "set_enabled"
     | "list_tools"
     | "list_resources"
     | "read_resource"
@@ -451,6 +484,7 @@ interface McpGatewayInput {
   server?: string;
   query?: string;
   tool?: string;
+  enabled?: boolean;
   arguments?: Record<string, unknown>;
   argumentsJson?: string;
   resourceUri?: string;
@@ -466,6 +500,14 @@ interface McpGatewayInput {
 ```
 
 `arguments` is preferred. `argumentsJson` exists for provider compatibility if a model struggles with nested arbitrary JSON.
+
+Use the SDK's `McpGatewayToolInput` type when constructing tool inputs. For example, `set_enabled` needs both a server ID and a boolean:
+
+```ts check
+import type { McpGatewayToolInput } from "@hansjm10/volt-coding-agent";
+
+const request = { action: "set_enabled", server: "github", enabled: false } satisfies McpGatewayToolInput;
+```
 
 ### Search result
 
@@ -674,11 +716,14 @@ interface McpServerSummary {
     | "disabled"
     | "untrusted"
     | "cold"
+    | "discovering"
     | "connecting"
     | "connected"
     | "ready"
     | "needs_auth"
+    | "authenticating"
     | "error"
+    | "disconnecting"
     | "disconnected";
   authState: "none" | "required" | "pending" | "authenticated" | "failed";
   toolCounts: { cached: number; live?: number; enabled?: number };
@@ -966,7 +1011,7 @@ Sidecar rules:
 
 ### 1. Dependency and config foundation
 
-- Add pinned `@modelcontextprotocol/sdk` dependency.
+- Add pinned `@modelcontextprotocol/client` dependency.
 - Add MCP config types and loader.
 - Add file discovery for global/shared and project-local MCP config.
 - Add project-trust diagnostics for `.mcp.json` and `.volt/mcp.json`.
@@ -1082,7 +1127,6 @@ Likely files:
 - `packages/protocol/src/mcp.ts`
 - `packages/coding-agent/src/core/protocol/intents/host.ts`
 - `packages/coding-agent/src/core/protocol/queries/definitions.ts`
-- `packages/coding-agent/src/core/remote/iroh/control.ts`
 
 ### 9. Mobile app
 

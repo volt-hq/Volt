@@ -564,11 +564,12 @@ export interface ConversationWriteIntents {
 	/** Append host entries in one batch: a product type, or a core `custom`, `custom_message`, or `message`. */
 	append(
 		entries: readonly { readonly type: string; readonly payload: unknown }[],
+		guard?: () => boolean,
 	): Promise<readonly { readonly id: string }[]>;
 	setModel(provider: string, modelId: string): Promise<void>;
 	setThinkingLevel(thinkingLevel: ThinkingLevelChangeEntry["thinkingLevel"]): Promise<void>;
 	setFastMode(enabled: boolean): Promise<void>;
-	setPlanning(planning: PlanningState): Promise<void>;
+	setPlanning(planning: PlanningState, guard?: () => boolean): Promise<void>;
 	setName(name: string): Promise<void>;
 	setLabel(targetId: string, label: string | undefined): Promise<void>;
 }
@@ -595,9 +596,9 @@ export class ConversationSessionWriter implements SessionWriter {
 	}
 
 	/** Append one admitted host entry; resolves with its id after it commits. */
-	private async append(entry: SessionEntry): Promise<string> {
+	private async append(entry: SessionEntry, guard?: () => boolean): Promise<string> {
 		const draft = toLogEntryDraft(entry);
-		const [committed] = await this.intents.append([{ type: draft.type, payload: draft.payload }]);
+		const [committed] = await this.intents.append([{ type: draft.type, payload: draft.payload }], guard);
 		if (!committed) throw new Error(`Session ${entry.type} entry was not committed`);
 		return committed.id;
 	}
@@ -608,6 +609,18 @@ export class ConversationSessionWriter implements SessionWriter {
 			throw new Error("A client input's message commits only with its delivery");
 		}
 		return this.append(entry);
+	}
+
+	/** Live host writes only: neither extensions nor a pre-session writer can supply a commit guard. */
+	guarded(
+		guard: () => boolean,
+	): Pick<SessionWriter, "appendCustomEntry" | "appendCustomMessageEntry" | "appendPlanningState"> {
+		return {
+			appendCustomEntry: async (type, data) => this.append(customEntry(type, data as JsonValue | undefined), guard),
+			appendCustomMessageEntry: async (type, content, display, details, timestamp) =>
+				this.append(customMessageEntry(type, content, display, details as JsonValue | undefined, timestamp), guard),
+			appendPlanningState: async (planning) => this.intents.setPlanning(planningEntry(planning).planning, guard),
+		};
 	}
 
 	async appendCustomEntry<T = JsonValue>(customType: string, data?: JsonCompatibleInput<T>): Promise<string> {

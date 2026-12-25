@@ -38,6 +38,7 @@ import type { AssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { createAssistantMessageDiagnostic, formatThrownValue } from "../utils/diagnostics.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
+import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { type CodexRequestDispatch, createCodexRequestDiagnostic } from "./openai-codex-request-diagnostics.ts";
 import { getFastInferenceServiceTier } from "./openai-fast-inference.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
@@ -49,9 +50,11 @@ import {
 	processResponsesStream,
 	type ResponsesStop,
 	type ResponsesUsageReport,
+	responsesToolChoice,
 	scaleCost,
 } from "./openai-responses-shared.ts";
 import { resolvePromptCacheRetention } from "./prompt-cache.ts";
+import { rememberRejection, unsupportedControl, usablePrefix } from "./provider-prefix.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 // ============================================================================
@@ -93,11 +96,10 @@ interface RequestBody {
 	model: string;
 	store?: boolean;
 	stream?: boolean;
-	instructions?: string;
 	previous_response_id?: string;
 	input?: ResponseInput;
 	tools?: OpenAITool[];
-	tool_choice?: "auto";
+	tool_choice?: ResponseCreateParamsStreaming["tool_choice"];
 	parallel_tool_calls?: boolean;
 	temperature?: number;
 	reasoning?: { effort?: string; summary?: string };
@@ -166,7 +168,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		ResponsesStop,
 		ResponsesUsageReport
 	>({
-		buildRequest({ model, context, options, fragments }) {
+		async buildRequest({ model, context, options, fragments }) {
 			const apiKey = options.apiKey;
 			if (!apiKey) throw missingApiKeyError(model.provider);
 
@@ -176,43 +178,67 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const cacheSessionId = cacheRetention === "none" ? undefined : transportSessionId;
 			// Cached WebSocket continuation removes only a verified prefix already present in model context.
 			const payload = buildRequestBody(model, context, { ...options, sessionId: cacheSessionId });
-			const websocketRequestId = cacheSessionId || createCodexRequestId();
-			const sseHeaders = buildSSEHeaders(model.headers, options.headers, accountId, apiKey, cacheSessionId);
+			const projected = payload.tool_choice !== "auto";
+			// ChatGPT routes on session-id. Keep the body key, client request ID and socket ownership per conversation.
+			const routeId = cacheSessionId
+				? await codexCacheRoute(model, accountId, options.metadata?.codexCacheWorkspace)
+				: undefined;
+			const sseHeaders = buildSSEHeaders(model.headers, options.headers, accountId, apiKey, cacheSessionId, routeId);
 			const websocketHeaders = buildWebSocketHeaders(
 				model.headers,
 				options.headers,
 				accountId,
 				apiKey,
-				websocketRequestId,
+				cacheSessionId || createCodexRequestId(),
+				routeId,
 			);
 			const idleTimeoutMs = normalizeTimeoutMs(options.timeoutMs);
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options.websocketConnectTimeoutMs);
 			const transport = options.transport || "auto";
 			const diagnosticsEnabled = options.requestDiagnostics === true;
-			const requestDiagnostics: Promise<AssistantMessageDiagnostic | undefined>[] = [];
+			const requestDiagnostics: (AssistantMessageDiagnostic | Promise<AssistantMessageDiagnostic | undefined>)[] =
+				[];
 			let websocketAttempted = false;
+			let transportFailed = false;
 			let cleanupResponseSignal: (() => void) | undefined;
 
 			return {
 				payload,
-				async send(body, { signal }) {
+				prefixRejected(error) {
+					if (transportFailed || !projected) return false;
+					const firstError =
+						error instanceof CodexApiError &&
+						error.payload?.type === "error" &&
+						!error.payload.response_id &&
+						!error.payload.response &&
+						(error.payload.status === undefined ||
+							error.payload.status === 400 ||
+							error.payload.status === 422) &&
+						unsupportedControl(400, error.payload, "responses");
+					if (!firstError && !(error instanceof UnsupportedPrefixError)) return false;
+					rememberRejection(model, options.sessionId);
+					const entry = cacheSessionId && websocketSessionCache.get(cacheSessionId);
+					if (entry) entry.continuation = undefined;
+					return true;
+				},
+				async send(body, { signal, index }) {
 					const bodyJson = JSON.stringify(body);
-					const recordRequest = diagnosticsEnabled
-						? (wireJson: string, dispatch: CodexRequestDispatch): void => {
-								requestDiagnostics.push(
-									createCodexRequestDiagnostic(
+					const recordRequest = (wireJson: string, dispatch: CodexRequestDispatch): void => {
+						requestDiagnostics.push(
+							diagnosticsEnabled
+								? createCodexRequestDiagnostic(
 										bodyJson,
 										wireJson,
 										transport,
 										requestDiagnostics.length + 1,
 										dispatch,
-									).catch(() => undefined),
-								);
-							}
-						: undefined;
+									).catch(() => undefined)
+								: { type: "codex_request", timestamp: Date.now(), details: { ...dispatch } },
+						);
+					};
 
 					// Only the first attempt tries the WebSocket; retries and fallbacks use SSE.
-					if (transport !== "sse" && !websocketAttempted) {
+					if (transport !== "sse" && index === 0 && !websocketAttempted) {
 						websocketAttempted = true;
 						if (isWebSocketSseFallbackActive(transportSessionId)) {
 							recordWebSocketSseFallback(transportSessionId);
@@ -232,6 +258,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								);
 							} catch (error) {
 								if (signal.aborted || isCodexNonTransportError(error)) throw error;
+								transportFailed = true;
 								fragments.push({
 									type: "meta",
 									patch: {
@@ -259,7 +286,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					cleanupResponseSignal = combinedSignal.cleanup;
 					let response: Response;
 					try {
-						recordRequest?.(bodyJson, {
+						recordRequest(bodyJson, {
 							transport: "sse",
 							continuationReason: transport === "sse" ? "sse_requested" : "websocket_fallback",
 						});
@@ -381,20 +408,32 @@ function buildRequestBody(
 	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
 ): RequestBody {
+	const prefix = usablePrefix(model, context, options);
 	const messages = convertResponsesMessages(model, context, CODEX_TOOL_CALL_PROVIDERS, {
+		prefix,
 		includeSystemPrompt: false,
+	});
+	// GPT-6.2+ appends top-level instructions after the cacheable prefix. Keep them
+	// in input so WebSocket continuations also verify and reuse the developer message.
+	messages.unshift({
+		role: "developer",
+		content: [
+			{
+				type: "input_text",
+				text: sanitizeSurrogates(prefix?.systemPrompt || context.systemPrompt || "You are a helpful assistant."),
+			},
+		],
 	});
 
 	const body: RequestBody = {
 		model: model.id,
 		store: false,
 		stream: true,
-		instructions: context.systemPrompt || "You are a helpful assistant.",
 		input: messages,
 		text: { verbosity: options?.textVerbosity || "low" },
 		include: ["reasoning.encrypted_content"],
 		prompt_cache_key: clampOpenAIPromptCacheKey(options?.sessionId),
-		tool_choice: "auto",
+		tool_choice: prefix ? responsesToolChoice(prefix) : "auto",
 		parallel_tool_calls: true,
 	};
 
@@ -406,8 +445,9 @@ function buildRequestBody(
 		body.service_tier = options.serviceTier;
 	}
 
-	if (context.tools && context.tools.length > 0) {
-		body.tools = convertResponsesTools(context.tools, { strict: null });
+	const tools = prefix?.tools ?? context.tools;
+	if (tools?.length) {
+		body.tools = convertResponsesTools(tools, { strict: null });
 	}
 
 	if (options?.reasoningEffort !== undefined) {
@@ -505,10 +545,11 @@ async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): 
 		if (!type) continue;
 
 		if (type === "error") {
-			const code = (event as { code?: string }).code || "";
-			const message = (event as { message?: string }).message || "";
-			throw new CodexApiError(`Codex error: ${message || code || JSON.stringify(event)}`, {
-				code: code || undefined,
+			const top = event as { code?: string; message?: string; error?: CodexErrorBody };
+			const nested = !top.code && !top.message && top.error ? readCodexError(top.error) : undefined;
+			const code = top.code || nested?.code;
+			throw new CodexApiError(nested?.message || `Codex error: ${top.message || code || JSON.stringify(event)}`, {
+				code,
 				payload: event,
 			});
 		}
@@ -633,6 +674,7 @@ interface CachedWebSocketContinuationState {
 
 interface CachedWebSocketConnection {
 	socket: WebSocketLike;
+	routeId: string | null;
 	busy: boolean;
 	idleTimer?: ReturnType<typeof setTimeout>;
 	continuation?: CachedWebSocketContinuationState;
@@ -918,13 +960,15 @@ async function acquireWebSocket(
 		};
 	}
 
+	// Handshake headers cannot change on a live socket. A new route needs a fresh continuation too.
+	const routeId = headers.get("session-id");
 	const cached = websocketSessionCache.get(sessionId);
 	if (cached) {
 		if (cached.idleTimer) {
 			clearTimeout(cached.idleTimer);
 			cached.idleTimer = undefined;
 		}
-		if (!cached.busy && isWebSocketReusable(cached.socket)) {
+		if (!cached.busy && cached.routeId === routeId && isWebSocketReusable(cached.socket)) {
 			cached.busy = true;
 			return {
 				socket: cached.socket,
@@ -951,14 +995,12 @@ async function acquireWebSocket(
 				},
 			};
 		}
-		if (!isWebSocketReusable(cached.socket)) {
-			closeWebSocketSilently(cached.socket);
-			websocketSessionCache.delete(sessionId);
-		}
+		closeWebSocketSilently(cached.socket);
+		websocketSessionCache.delete(sessionId);
 	}
 
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-	const entry: CachedWebSocketConnection = { socket, busy: true };
+	const entry: CachedWebSocketConnection = { socket, routeId, busy: true };
 	websocketSessionCache.set(sessionId, entry);
 	return {
 		socket,
@@ -1237,7 +1279,7 @@ async function openWebSocketStream(
 	cacheSessionId: string | undefined,
 	exchange: Pick<CodexWebSocketExchange, "transportSessionId" | "configuredTransport" | "requestBytes">,
 	options: OpenAICodexResponsesOptions & { signal: AbortSignal },
-	recordRequest?: (wireJson: string, dispatch: CodexRequestDispatch) => void,
+	recordRequest: (wireJson: string, dispatch: CodexRequestDispatch) => void,
 ): Promise<ProviderSendResult<CodexStreamBody>> {
 	const { socket, entry, reused, release } = await acquireWebSocket(
 		url,
@@ -1285,16 +1327,14 @@ async function openWebSocketStream(
 	}
 	try {
 		const wireJson = JSON.stringify({ type: "response.create", ...requestBody });
-		if (recordRequest) {
-			try {
-				recordRequest(wireJson, {
-					transport: "websocket",
-					continuationReason: selection.reason,
-					connectionReused: reused,
-				});
-			} catch {
-				// Diagnostic snapshotting must not change request dispatch or fallback.
-			}
+		try {
+			recordRequest(wireJson, {
+				transport: "websocket",
+				continuationReason: selection.reason,
+				connectionReused: reused,
+			});
+		} catch {
+			// Diagnostic snapshotting must not change request dispatch or fallback.
 		}
 		socket.send(wireJson);
 		const events = mapCodexEvents(parseWebSocket(socket, options.signal, idleTimeoutMs));
@@ -1318,39 +1358,49 @@ async function openWebSocketStream(
 // Error Handling
 // ============================================================================
 
+class UnsupportedPrefixError extends ProviderStreamError {}
+
+/** The `error` object of a refusal, in an HTTP body and in an `error` event alike. */
+interface CodexErrorBody {
+	code?: string;
+	type?: string;
+	message?: string;
+	plan_type?: string;
+	resets_at?: number;
+}
+
+/** The code and message of a refusal. A ChatGPT usage limit gets a friendly message of its own. */
+function readCodexError(err: CodexErrorBody, limited = false): { code?: string; message?: string } {
+	const code = err.code || err.type || undefined;
+	if (!limited && !/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code ?? "")) {
+		return { code, message: err.message };
+	}
+	const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
+	const mins = err.resets_at ? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000)) : undefined;
+	const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
+	return { code, message: `You have hit your ChatGPT usage limit${plan}.${when}` };
+}
+
 /** Classify a failed SSE response, keeping the friendly ChatGPT usage-limit message. */
 async function parseErrorResponse(response: Response): Promise<ProviderStreamError> {
 	const raw = await response.text();
-	let message = raw || response.statusText || "Request failed";
-	let friendlyMessage: string | undefined;
-	let providerCode: string | undefined;
+	let refusal: ReturnType<typeof readCodexError> = {};
+	let unsupported = false;
 
 	try {
-		const parsed = JSON.parse(raw) as {
-			error?: { code?: string; type?: string; message?: string; plan_type?: string; resets_at?: number };
-		};
-		const err = parsed?.error;
-		if (err) {
-			const code = err.code || err.type || "";
-			providerCode = code || undefined;
-			if (/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code) || response.status === 429) {
-				const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
-				const mins = err.resets_at
-					? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
-					: undefined;
-				const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
-				friendlyMessage = `You have hit your ChatGPT usage limit${plan}.${when}`.trim();
-			}
-			message = err.message || friendlyMessage || message;
-		}
+		const parsed = JSON.parse(raw) as { error?: CodexErrorBody };
+		unsupported = unsupportedControl(response.status, parsed, "responses");
+		if (parsed?.error) refusal = readCodexError(parsed.error, response.status === 429);
 	} catch {}
 
-	const error = classifyHttpStatus(response.status, friendlyMessage || message, providerCode);
+	const message = refusal.message || raw || response.statusText || "Request failed";
+	const error = classifyHttpStatus(response.status, message, refusal.code);
 	const retryAfterMs = parseRetryAfterMs(
 		response.headers.get("retry-after-ms") ?? undefined,
 		response.headers.get("retry-after") ?? undefined,
 	);
-	return new ProviderStreamError(error.kind, error.message, {
+	const Failure = unsupported ? UnsupportedPrefixError : ProviderStreamError;
+	return new Failure(error.kind, error.message, {
 		...(error.providerCode === undefined ? {} : { providerCode: error.providerCode }),
 		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
 	});
@@ -1371,6 +1421,31 @@ function extractAccountId(token: string): string {
 	} catch {
 		throw new ProviderStreamError("auth", "Failed to extract accountId from token");
 	}
+}
+
+async function codexCacheRoute(
+	model: Model<"openai-codex-responses">,
+	accountId: string,
+	workspace: unknown,
+): Promise<string | undefined> {
+	if (
+		model.provider !== "openai-codex" ||
+		resolveCodexUrl(model.baseUrl) !== resolveCodexUrl(DEFAULT_CODEX_BASE_URL) ||
+		typeof workspace !== "string" ||
+		!/^[a-f0-9]{64}$/.test(workspace)
+	) {
+		return undefined;
+	}
+
+	// Derive an opaque UUIDv8 from the actual request account, not the stored login or access token.
+	const input = new TextEncoder().encode(`volt:codex:cache:${workspace}:${accountId}`);
+	const digest = await globalThis.crypto?.subtle?.digest("SHA-256", input).catch(() => undefined);
+	if (!digest) return undefined;
+	const bytes = new Uint8Array(digest, 0, 16);
+	bytes[6] = (bytes[6] & 0x0f) | 0x80;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function createCodexRequestId(): string {
@@ -1404,6 +1479,7 @@ function buildSSEHeaders(
 	accountId: string,
 	token: string,
 	sessionId?: string,
+	routeId?: string,
 ): Headers {
 	const headers = buildBaseCodexHeaders(initHeaders, additionalHeaders, accountId, token);
 	headers.set("OpenAI-Beta", "responses=experimental");
@@ -1411,7 +1487,7 @@ function buildSSEHeaders(
 	headers.set("content-type", "application/json");
 
 	if (sessionId) {
-		headers.set("session-id", sessionId);
+		headers.set("session-id", routeId ?? sessionId);
 		headers.set("x-client-request-id", sessionId);
 	}
 
@@ -1424,6 +1500,7 @@ function buildWebSocketHeaders(
 	accountId: string,
 	token: string,
 	requestId: string,
+	routeId?: string,
 ): Headers {
 	const headers = buildBaseCodexHeaders(initHeaders, additionalHeaders, accountId, token);
 	headers.delete("accept");
@@ -1432,6 +1509,6 @@ function buildWebSocketHeaders(
 	headers.delete("openai-beta");
 	headers.set("OpenAI-Beta", OPENAI_BETA_RESPONSES_WEBSOCKETS);
 	headers.set("x-client-request-id", requestId);
-	headers.set("session-id", requestId);
+	headers.set("session-id", routeId ?? requestId);
 	return headers;
 }

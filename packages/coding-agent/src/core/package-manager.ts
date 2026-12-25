@@ -2178,7 +2178,7 @@ export class DefaultPackageManager implements PackageManager {
 		if (code === 0) {
 			return;
 		}
-		const exitStatus = code === null ? `signal ${child.signalCode ?? "unknown"}` : `code ${code}`;
+		const exitStatus = child.signalCode === null ? `code ${code}` : `signal ${child.signalCode}`;
 		throw new Error(`${command} ${args.join(" ")} failed with ${exitStatus}`);
 	}
 }

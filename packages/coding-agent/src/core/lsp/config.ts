@@ -152,6 +152,22 @@ const DEFAULT_LSP_SERVERS: Record<
 	},
 };
 
+/** Native TypeScript handles JSON as well as the source extensions Volt routes by default. */
+export function isNativeTypeScriptExtension(extension: string): boolean {
+	const ext = extension.toLowerCase();
+	return ext === ".json" || DEFAULT_LSP_SERVERS.typescript.fileExtensions.includes(ext);
+}
+
+export const TYPESCRIPT_INSTALL_VERSION = "7.1.2";
+const TYPESCRIPT_INSTALL_COMMAND = [
+	"npm",
+	"install",
+	"-g",
+	`typescript@${TYPESCRIPT_INSTALL_VERSION}`,
+	"--ignore-scripts",
+	"--include=optional",
+];
+
 /**
  * Trusted install recipes keyed by server binary (argv[0]). These are host-owned
  * commands for built-in server binaries. Resolution attaches them only to
@@ -159,10 +175,9 @@ const DEFAULT_LSP_SERVERS: Record<
  */
 const INSTALL_RECIPES: Record<string, Omit<LspInstallRecipe, "binary">> = {
 	tsc: {
-		command: ["npm", "install", "-g", "typescript@7.0.2", "--ignore-scripts", "--include=optional"],
-		displayCommand: "npm install -g typescript@7.0.2 --ignore-scripts --include=optional",
-		installHint:
-			"Install with: npm install -g typescript@7.0.2 --ignore-scripts --include=optional. This replaces the global compiler; alternatively configure lsp.servers.typescript.command with an explicit native TypeScript 7 executable",
+		command: TYPESCRIPT_INSTALL_COMMAND,
+		displayCommand: TYPESCRIPT_INSTALL_COMMAND.join(" "),
+		installHint: `Install with: ${TYPESCRIPT_INSTALL_COMMAND.join(" ")}. This replaces the global compiler; alternatively configure lsp.servers.typescript.command with an explicit native TypeScript 7 executable`,
 	},
 	"pyright-langserver": {
 		command: ["npm", "install", "-g", "pyright"],

@@ -2,7 +2,7 @@
  * #411: the TUI's current-PR choice names the fork's pull request its branch
  * tracks, never the parent's same-numbered one gh infers, and pins it by URL:
  * the `review` intent's `url` completion offers it, and a review started
- * with that URL fails unless the code host resolves the same pull request.
+ * with that URL ends failed unless the code host resolves the same pull request.
  */
 
 import { Buffer } from "node:buffer";
@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient, type LoopbackClient } from "../../../src/client/protocol-client.ts";
 import { type GitHubCliResult, runGitHubCli } from "../../../src/core/code-host/github-cli.ts";
 import { capturePullRequestContextWithGitHubCli } from "../../../src/core/code-host/github-cli-context.ts";
+import type { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
 import { MAX_PULL_REQUEST_NUMBER, resolveReviewTarget } from "../../../src/core/review.ts";
 import { createHostHarness, type HostHarness } from "../host-harness.ts";
 
@@ -21,6 +22,7 @@ const FORK_URL = "https://github.com/contributor/project/pull/42";
 const PARENT_URL = "https://github.com/parent/project/pull/42";
 const HEAD = "b".repeat(40);
 let harness: HostHarness;
+let source: HostedConversation;
 let client: LoopbackClient;
 let candidates: Array<Record<string, unknown>>;
 let metadataUrl: string;
@@ -121,7 +123,8 @@ beforeEach(async () => {
 		}
 		throw new Error(`Unexpected fixture command: ${args.join(" ")}`);
 	});
-	client = await createLoopbackClient(harness.host, await harness.openStartup());
+	source = await harness.openStartup();
+	client = await createLoopbackClient(harness.host, source);
 });
 
 afterEach(async () => {
@@ -178,9 +181,14 @@ describe("#411 current-PR picker identity", () => {
 				error: expect.stringContaining("selected pull request does not match"),
 			});
 			// The review the picker starts pins the same pull request, and fails the same way.
-			await expect(client.intent("review", { target: "pr", url: offered.value })).rejects.toThrow(
-				"selected pull request does not match",
-			);
+			const { result } = await client.intent("review", { target: "pr", url: offered.value });
+			const workId = result!.workId!;
+			await source.work.settled(workId);
+			expect(source.work.get(workId)).toMatchObject({
+				title: "Review PR #42",
+				outcome: "failed",
+				error: expect.stringContaining("selected pull request does not match"),
+			});
 			expect(vi.mocked(runGitHubCli)).not.toHaveBeenCalled();
 		},
 	);

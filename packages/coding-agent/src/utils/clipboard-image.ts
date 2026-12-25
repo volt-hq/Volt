@@ -4,8 +4,8 @@ import { randomUUID } from "crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-
-import { decodeImageToPng } from "./image-codec.ts";
+import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
+import { programPath } from "./find-program.ts";
 
 export type ClipboardImage = {
 	bytes: Uint8Array;
@@ -69,6 +69,8 @@ function isSupportedImageMimeType(mimeType: string): boolean {
  * Returns null if conversion is unavailable or fails.
  */
 async function convertToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
+	// Load Jimp only for input that actually needs decoding.
+	const { decodeImageToPng } = await import("./image-codec.ts");
 	return decodeImageToPng(bytes);
 }
 
@@ -170,8 +172,9 @@ function readClipboardImageViaPowerShell(wsl: boolean): ClipboardImage | null {
 			"if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
 		].join("; ");
 
-		const result = runCommand("powershell.exe", ["-NoProfile", "-Command", psScript], {
+		const result = runCommand(programPath("powershell.exe"), ["-NoProfile", "-Command", psScript], {
 			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
+			env: wsl ? undefined : windowsPowerShellEnvironment(),
 		});
 		if (!result.ok) {
 			return null;

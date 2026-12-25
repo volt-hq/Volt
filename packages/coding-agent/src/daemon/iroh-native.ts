@@ -31,6 +31,7 @@ export interface IrohEndpointLike {
 	insertRelay?(config: IrohRelayConfigLike): Promise<void>;
 	reconnectRelay?(config: IrohRelayConfigLike): Promise<void>;
 	removeRelay?(url: string): Promise<boolean>;
+	watchAddr?(callback: () => void): IrohWatchHandleLike;
 	watchHomeRelay?(callback: IrohHomeRelayWatchCallback): IrohWatchHandleLike;
 	acceptNext(): Promise<IrohIncomingLike | null | undefined>;
 	secretKey(): IrohSecretKeyLike;
@@ -42,9 +43,21 @@ export interface IrohBoundEndpointLike extends IrohEndpointLike {
 	boundSockets(): string[];
 }
 
+/** Where an incoming connection came from. */
+export interface IrohIncomingAddrLike {
+	/** One of "ip" | "relay" | "custom". */
+	kind: string;
+	addr?: string;
+	/** Remote endpoint id (relay only). */
+	endpointId?: string;
+	description?: string;
+}
+
 export interface IrohIncomingLike {
 	accept(): Promise<IrohAcceptingLike>;
 	refuse(): Promise<void>;
+	/** Fails once the incoming was accepted or refused. */
+	remoteAddr?(): Promise<IrohIncomingAddrLike>;
 }
 
 export interface IrohAcceptingLike {
@@ -134,6 +147,35 @@ export function loadIrohModule(): IrohNativeLoadResult {
 		capabilities,
 		...(packageVersion === undefined ? {} : { packageVersion }),
 	};
+}
+
+export type IrohHandshakeErrorClass = "timeout" | "closed" | "alpn" | "tls" | "other";
+
+/**
+ * Classify why `Incoming.accept()`, `Accepting.connect()` or
+ * `Connection.acceptBi()` failed.
+ *
+ * The binding gives no error kind, only a message: the Rust debug text of the
+ * connection error from `accept()` and `acceptBi()`, and its display text from
+ * `connect()`. Both start with the variant and its TLS alert code. A reason the
+ * peer chose can follow, so every expression is anchored and none reads past
+ * the code. The debug text `ApplicationClosed(` was captured from the binding;
+ * `ConnectionClosed(` and `Reset` follow the names of their variants.
+ */
+export function classifyIrohHandshakeError(error: unknown): IrohHandshakeErrorClass {
+	if (!(error instanceof Error)) return "other";
+	// With RUST_BACKTRACE or RUST_ERROR_LOCATION set, connect() puts its call site first.
+	const text = error.message.replace(/^ConnectingError::ConnectionError \([^\n]*\)\nCaused by:\n {4}/, "");
+	if (/^(?:TimedOut|timed out)(?:\n|$)/.test(text)) return "timeout";
+	const alert =
+		/^(?:TransportError\(Error \{ code: Code::crypto\(([0-9a-f]{2})\)|(?:aborted by peer: )?the cryptographic handshake failed: error (\d+))/.exec(
+			text,
+		);
+	// TLS alert 120 is no_application_protocol. The debug text writes it in hex.
+	if (alert !== null) return alert[1] === "78" || alert[2] === "120" ? "alpn" : "tls";
+	const closed =
+		/^(?:(?:aborted|closed) by peer: |(?:Application|Connection)Closed\(|(?:Reset|reset by peer)(?:\n|$))/;
+	return closed.test(text) ? "closed" : "other";
 }
 
 export function formatIrohLoadError(error: unknown): string {

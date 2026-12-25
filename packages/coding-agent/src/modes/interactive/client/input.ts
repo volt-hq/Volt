@@ -276,8 +276,8 @@ export class TuiInput {
 
 	/**
 	 * What the interrupt key stops now: a compaction or a branch summary; a
-	 * retry while it waits; the running turn, or running work when no shell
-	 * command runs; else a shell command.
+	 * retry while it waits; the running turn, or running work or a goal between
+	 * its turns when no shell command runs; else a shell command.
 	 */
 	interruptible(): Interruptible | undefined {
 		const phase = this.store.phase;
@@ -286,8 +286,8 @@ export class TuiInput {
 		const retryAt = phase?.retry?.retryAt;
 		if (retryAt !== undefined && retryAt > Date.now()) return "retry";
 		const bash = this.bashRunning();
-		// A turn comes first; a foreground shell command keeps its priority over background work.
-		if (phase?.operation === "turn" || (!bash && this.workRunning())) return "run";
+		// A turn comes first; a foreground shell command keeps its priority over background work and a waiting goal.
+		if (phase?.operation === "turn" || (!bash && (this.workRunning() || this.goalActive()))) return "run";
 		return bash ? "bash" : undefined;
 	}
 
@@ -335,6 +335,11 @@ export class TuiInput {
 	/** The input queued for the next turn. */
 	queue(): QueueView {
 		return queuedInput(this.store.state);
+	}
+
+	/** Whether a goal is active, also while it waits between its turns. */
+	goalActive(): boolean {
+		return this.store.state.planning?.goal?.status === "active";
 	}
 
 	/** Whether work runs: an executor holds work that does not wait for approval, which its live `work` value shows. */

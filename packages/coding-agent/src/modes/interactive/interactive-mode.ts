@@ -1,3 +1,4 @@
+import { type TerminalView, terminalView } from "./terminal-view.ts";
 /**
  * Interactive mode for the coding agent: the TUI as a protocol client of the
  * host it reaches through its connector (client/conversation-connector.ts;
@@ -22,6 +23,7 @@ import {
 	type ClientState,
 	type ClientWorkItem,
 	type ConversationInfo,
+	emptyClientState,
 	HOST_NOTICE_SOURCE,
 	type HostPromptRequest,
 	type HostRequest,
@@ -47,6 +49,7 @@ import type {
 	AutocompleteProvider,
 	EditorComponent,
 	Keybinding,
+	LoaderIndicatorOptions,
 	MarkdownTheme,
 	OverlayHandle,
 	ProgramResume,
@@ -63,6 +66,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	createRenderFrame,
 	fuzzyFilter,
 	HStack,
 	isKeyRelease,
@@ -97,14 +101,15 @@ import {
 	intentCommandFlagValue,
 	intentCommandForm,
 	intentCommandFormInput,
-	intentCommandUsage,
 	parseIntentCommand,
 	readCommandHints,
 } from "../../client/intent-command.ts";
 import {
 	findReviewEngine,
+	modelFieldOptions,
 	type ReviewEngineStart,
 	reviewEngineInput,
+	reviewEngineModelFields,
 	reviewEngineParameterNames,
 	reviewEngineWord,
 	reviewEngineWords,
@@ -131,12 +136,27 @@ import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanSt
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
-import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review.ts";
-import { planReady, runOutcome } from "../../core/run-outcome.ts";
+import { type GoalEnd, goalEnd, planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
+import {
+	detectTerminalBackgroundTheme,
+	getAvailableThemes,
+	getCurrentThemeName,
+	getEditorTheme,
+	getMarkdownTheme,
+	initTheme,
+	loadThemeFromPath,
+	onThemeChange,
+	setRegisteredThemes,
+	setTheme,
+	stopThemeWatcher,
+	type Theme,
+	theme,
+} from "../../core/theme/runtime.ts";
+import type { ThemeColor } from "../../core/theme/types.ts";
 import { formatDuration } from "../../core/tools/render-utils.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
@@ -145,6 +165,7 @@ import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
+import { programPath } from "../../utils/find-program.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -170,6 +191,8 @@ import { TuiStore, type TuiStoreChange } from "./client/tui-store.ts";
 import { ConversationWork } from "./client/work-view.ts";
 import { readCompactionOutcome } from "./compaction-outcome.ts";
 import { ArminComponent } from "./components/armin.ts";
+import { ComposerBorderAnimator } from "./components/art/composer-border.ts";
+import { createWorkingBoltIndicator } from "./components/art/working-bolt.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CountdownTimer } from "./components/countdown-timer.ts";
@@ -179,16 +202,50 @@ import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import { FittedDialog } from "./components/fitted-dialog.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
+import {
+	editorTopBorderLabelForState,
+	formatKeyText,
+	keyDisplayText,
+	keyHint,
+	keyText,
+	PLAN_MODE_EDITOR_LABEL,
+	rawKeyHint,
+} from "./components/keybinding-hints.ts";
 import { LoadingScreenComponent } from "./components/loading-screen.ts";
+import { LoginDialogComponent } from "./components/login-dialog.ts";
+import { StartupHeaderComponent } from "./components/logo.ts";
+import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
+import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
-import { createRemoteControlBackend, RemoteControlCenterComponent } from "./components/remote-control-center.ts";
+import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
+import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
+import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
+import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
+import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
+import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
+import { TreeSelectorComponent } from "./components/tree-selector.ts";
+import { TrustSelectorComponent } from "./components/trust-selector.ts";
+import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
+import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
+import {
+	semanticWorkGroups,
+	WorkInspector,
+	type WorkItemView,
+	workStateLabel,
+	workToCancel,
+} from "./components/work-inspector.ts";
+import { queuedWorkNoticeLine, workOutcomeLine } from "./components/work-notice.ts";
+import { WorkStatus, WorkTabStatus } from "./components/work-status.ts";
+import { MAIN_WORK_TAB, WorkTabStrip } from "./components/work-tab-strip.ts";
+import { WorkTabBar, WorkTabView } from "./components/work-tab-view.ts";
 import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
@@ -216,52 +273,6 @@ import { PanelFocus, UiPanels } from "./ui-node/panels.ts";
 import { TUI_SEMANTIC_THEME } from "./ui-node/semantic-theme.ts";
 import type { ToolCardWork } from "./ui-node/tool-card.ts";
 import { type DaemonWorktreeControl, openDaemonWorktreeControl } from "./worktree-control.ts";
-
-function isAsciiOnlyTerminal(): boolean {
-	const termProgram = process.env.TERM_PROGRAM ?? "";
-	return process.env.VOLT_ASCII === "1" || process.env.TERM === "linux" || termProgram === "";
-}
-
-import {
-	detectTerminalBackgroundTheme,
-	getAvailableThemes,
-	getCurrentThemeName,
-	getEditorTheme,
-	getMarkdownTheme,
-	initTheme,
-	loadThemeFromPath,
-	onThemeChange,
-	setRegisteredThemes,
-	setTheme,
-	stopThemeWatcher,
-	type Theme,
-	theme,
-} from "../../core/theme/runtime.ts";
-import {
-	editorTopBorderLabelForState,
-	formatKeyText,
-	keyDisplayText,
-	keyHint,
-	keyText,
-	PLAN_MODE_EDITOR_LABEL,
-	rawKeyHint,
-} from "./components/keybinding-hints.ts";
-import { LoginDialogComponent } from "./components/login-dialog.ts";
-import { StartupHeaderComponent } from "./components/logo.ts";
-import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
-import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
-import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
-import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
-import { SettingsSelectorComponent } from "./components/settings-selector.ts";
-import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
-import { TreeSelectorComponent } from "./components/tree-selector.ts";
-import { TrustSelectorComponent } from "./components/trust-selector.ts";
-import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
-import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
-import { WorkInspector } from "./components/work-inspector.ts";
-import { queuedWorkNoticeLine, workOutcomeLine } from "./components/work-notice.ts";
-import { WorkStatus } from "./components/work-status.ts";
 
 /** Interface for components that can be expanded/collapsed */
 interface Expandable {
@@ -352,7 +363,7 @@ const WORK_SUMMARY_IDLE_MS = 60_000;
 const STDOUT_FLUSH_TIMEOUT_MS = 1000;
 /** How long the loading screen shows at least: until the bolt's first snap has joined its halves and rested. */
 const LOADING_MIN_VISIBLE_MS = 1100;
-/** How long "Stop turn and quit" waits for the stopped turn to settle before the TUI quits anyway. */
+/** How long a quit that stops a turn or a goal waits for the running turn to settle before the TUI quits anyway. */
 const STOP_TURN_WAIT_MS = 60_000;
 /**
  * How long the TUI's client waits for an intent's or query's answer: as long
@@ -401,7 +412,7 @@ function quoteIfNeeded(value: string): string {
  * profile `profile`, when its log is stored and stdout is a terminal.
  */
 export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
-	if (!process.stdout.isTTY) return undefined;
+	if (!terminalView() && !process.stdout.isTTY) return undefined;
 	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
 }
 
@@ -523,6 +534,12 @@ export function createInteractiveTuiReference(getTui: () => TUI): TUI {
 	});
 }
 
+/** Show `component` alone in `slot`, over all the height the slot has. */
+function fillSlot(slot: VStack, component: Component): void {
+	slot.clear();
+	slot.addChild(component, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
+}
+
 export class InteractiveMode {
 	/** What the TUI connects its client through: how it reaches the conversations of its host. */
 	private readonly connector: ConversationConnector;
@@ -622,6 +639,8 @@ export class InteractiveMode {
 	private planInspector: PlanInspectorComponent;
 	private mainView: ResponsivePlanLayoutComponent;
 	private planPaneReturnFocus: Component | undefined;
+	/** Whether the editor's border says that the plan panel has no row: until the next key, a row, or the panel closes. */
+	private planHasNoRoom = false;
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
@@ -631,6 +650,7 @@ export class InteractiveMode {
 	private revealedCompletedPlanId: string | undefined;
 	private defaultEditor: CustomEditor;
 	private editor: EditorComponent;
+	private readonly composerBorder: ComposerBorderAnimator;
 	private fdPath: string | undefined;
 	private editorContainer: Container;
 	private footer: FooterComponent;
@@ -670,6 +690,29 @@ export class InteractiveMode {
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
+	/** Fullscreen's tabs of open and unread work, above the editor. */
+	private readonly workTabStrip = new WorkTabStrip({
+		source: () => this.work,
+		activeTab: () => this.workTab?.workId ?? MAIN_WORK_TAB,
+		callReturned: (item) => this.work.callReturned(item),
+		requestRender: () => this.ui.requestRender(),
+		onSelect: (tabId) => this.selectWorkTab(tabId),
+		onDismiss: () => this.pruneWorkTabs(),
+		onOpenInspector: () => this.showWorkInspector(),
+	});
+	/** The work tab shown in place of the transcript, with its bar in place of the editor; undefined on `Main`. */
+	private workTab: WorkTabView | undefined;
+	/** The tabs visited since their pills showed, by work id: a tab returned to shows where it was scrolled to. */
+	private readonly workTabViews = new Map<string, WorkTabView>();
+	private readonly workTabBar = new WorkTabBar({
+		pill: () => this.workTab && this.workPill(this.workTab.workId),
+		following: () => this.workTab?.list.isFollowingEnd === true,
+		cancelId: () => this.workTabCancelId(),
+		onClose: () => this.showMainTab(),
+		onCancel: (workId) => this.cancelWorkInTab(workId),
+		onDetail: () => this.showWorkInspector(this.workTab?.workId),
+		onToggleFollow: () => this.workTab?.toggleFollow(),
+	});
 	private unsubscribeWorkSource: (() => void) | undefined;
 
 	// Tool output expansion state
@@ -695,6 +738,8 @@ export class InteractiveMode {
 	// The compaction and retry indicators.
 	private autoCompactionLoader: Loader | undefined = undefined;
 	private retryLoader: Loader | undefined = undefined;
+	/** The indicator of a branch summary `/tree` runs. */
+	private branchSummaryLoader: Loader | undefined = undefined;
 	private retryCountdown: CountdownTimer | undefined = undefined;
 	/** The attempt start the retry indicator counts down to. */
 	private retryShownFor: number | undefined;
@@ -736,6 +781,8 @@ export class InteractiveMode {
 	// Shutdown state
 	private shutdownRequested = false;
 	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+	/** The goal last active in the shown conversation, until its end was taken account of ({@link followGoal}). */
+	private followedGoal: string | undefined;
 
 	/** The conversation the TUI shows lost its log, and the TUI is exiting. */
 	private endingLostSession = false;
@@ -779,6 +826,7 @@ export class InteractiveMode {
 	// The header (logo + keybinding hints + changelog)
 	private builtInHeader: Component | undefined = undefined;
 
+	private readonly view: TerminalView | undefined = terminalView();
 	private options: InteractiveModeOptions;
 	private readonly onRightClickPaste = (): void => {
 		void this.handleRightClickPaste();
@@ -807,8 +855,8 @@ export class InteractiveMode {
 	 */
 	private hostWait: { open?: string; reconnect?: string } = {};
 	private hostWaitLoader: { loader: Loader; startedAt: number; timer: ReturnType<typeof setInterval> } | undefined;
-	/** The user left the running turn to run on after the TUI quits (D6). */
-	private leftRunning = false;
+	/** What the user left to run on after the TUI quits (D6). */
+	private leftRunning: "turn" | "goal" | undefined;
 
 	constructor(connector: ConversationConnector, options: InteractiveModeOptions = {}) {
 		this.connector = connector;
@@ -820,6 +868,7 @@ export class InteractiveMode {
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
 		this.version = VERSION;
 		this.renderer = createInteractiveTui({
+			terminal: this.view?.terminal,
 			tuiMode,
 			showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
 			logDirectory: getAgentDir(),
@@ -827,8 +876,9 @@ export class InteractiveMode {
 		});
 		const ui = createInteractiveTuiReference(() => this.renderer);
 		const setFocus: TUI["setFocus"] = (component) => {
-			// Host loaders can restore focus without changing views. Never leave their input behind this overlay.
-			if (component !== this.workInspector) this.dismissWorkInspector?.();
+			// Host loaders can restore focus without changing views. Never leave their input behind the work inspector or a
+			// work tab.
+			if (component !== this.workInspector && component !== this.workTabBar) this.leaveWorkViews();
 			ui.setFocus(component);
 		};
 		this.ui = new Proxy(ui, {
@@ -853,6 +903,7 @@ export class InteractiveMode {
 						1,
 						0,
 					).render(width),
+				headerFinal: () => !this.canAnimateStartupHeader(),
 			},
 		);
 		this.pendingMessagesContainer = new Container();
@@ -897,12 +948,15 @@ export class InteractiveMode {
 		});
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
 		const autocompleteMaxVisible = this.settingsManager.getAutocompleteMaxVisible();
+		this.composerBorder = new ComposerBorderAnimator(() => this.ui.requestRender());
 		this.defaultEditor = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
 			topBorderLabel: this.planning().mode === "plan" ? PLAN_MODE_EDITOR_LABEL : "ASK VOLT · BUILD",
 			placeholder: "Type a request or / for commands",
 		});
+		this.defaultEditor.borderSideRenderer = (side, rowIndex, rowCount) =>
+			this.composerBorder.renderSide(side, rowIndex, rowCount);
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
@@ -917,6 +971,15 @@ export class InteractiveMode {
 			onReturnFocus: () => this.focusConversation(),
 			onToggleFocus: () => this.togglePlanPaneFocus(),
 			onTextInput: (data) => this.composeFromPlanChooser(data),
+			onHidden: (hidden) => {
+				if (!hidden) {
+					this.setPlanHasNoRoom(false);
+					return;
+				}
+				// Under an overlay the panel is only where the keys return to, so there is nothing to explain.
+				if (this.planInspector.focused) this.setPlanHasNoRoom(true);
+				this.focusConversation(true);
+			},
 			requestRender: () => this.ui.requestRender(),
 		});
 		this.footer = new FooterComponent(
@@ -924,13 +987,24 @@ export class InteractiveMode {
 			() => this.ui.requestRender(),
 		);
 		this.footerContainer.addChild(this.footer);
-		this.footerContainer.addChild(this.workStatus);
+		const workTabStatus = new WorkTabStatus(
+			() => this.workTabStrip.works(),
+			() => this.nextWorkTab() !== undefined,
+		);
+		this.footerContainer.addChild({
+			render: (width) => {
+				if (this.ui.mode !== "fullscreen") return this.workStatus.render(width);
+				return this.workTab ? createRenderFrame([]) : workTabStatus.render(width);
+			},
+			invalidate: () => undefined,
+		});
 		this.fullscreenTranscript = this.chatContainer.list;
-		this.fullscreenFlexibleSlot = new VStack([
-			{ component: this.fullscreenTranscript, basis: 0, grow: 1, shrink: 1, minSize: 0 },
-		]);
+		this.fullscreenFlexibleSlot = new VStack();
+		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
 		const fullscreenDock = new VStack([
-			{ component: this.pendingMessagesContainer, shrink: 4, minSize: 0 },
+			// A running shell command names the key that cancels it, which a work tab takes.
+			{ component: this.pendingShellRows, shrink: 4, minSize: 0, visible: () => this.workTab === undefined },
+			{ component: this.queueContainer, shrink: 4, minSize: 0 },
 			{ component: this.statusContainer, shrink: 4, minSize: 0 },
 			{ component: this.widgetContainerAbove, shrink: 3, minSize: 0 },
 			{
@@ -939,6 +1013,7 @@ export class InteractiveMode {
 				minSize: 0,
 				visible: () => !this.mainView.isTerminalSplit(),
 			},
+			{ component: this.workTabStrip, shrink: 2, minSize: 0, visible: () => this.offersWorkTabs() },
 			{ component: this.editorContainer, shrink: 1, minSize: 1 },
 			{ component: this.widgetContainerBelow, shrink: 3, minSize: 0 },
 		]);
@@ -965,28 +1040,15 @@ export class InteractiveMode {
 		this.mainView = new ResponsivePlanLayoutComponent({
 			planning: this.planning(),
 			transcript: this.chatContainer,
-			controlComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
-			compactComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.planStatusContainer,
-				this.planDetailsContainer,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
+			abovePlan: [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove],
+			compactPlan: [this.planStatusContainer, this.planDetailsContainer],
+			belowPlan: [this.editorContainer, this.widgetContainerBelow],
 			fullscreenConversation: this.fullscreenConversationRoot,
 			inspector: this.planInspector,
 			footer: this.footerContainer,
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
-			onSplitChange: (split, preserveScrollback) => this.handlePlanSplitChange(split, preserveScrollback),
+			onSplitChange: (split) => this.handlePlanSplitChange(split),
 		});
 		this.conversationView = {
 			regularComponents: [this.mainView],
@@ -1176,12 +1238,14 @@ export class InteractiveMode {
 	async init(): Promise<void> {
 		if (this.isInitialized) return;
 
-		this.registerSignalHandlers();
+		if (!this.view) this.registerSignalHandlers();
 
 		// Ensure fd and rg are available (downloads if missing, adds to PATH via getBinDir)
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands
 		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
-		this.fdPath = fdPath;
+		this.view?.disconnected.throwIfAborted();
+		// The composer starts it with Node's own spawn.
+		this.fdPath = fdPath && programPath(fdPath);
 
 		// The loading screen shows until the conversation does. The editor keeps the keyboard, so what is
 		// typed meanwhile waits in it. The first frame is not forced: it leaves the terminal's scrollback.
@@ -1249,6 +1313,8 @@ export class InteractiveMode {
 				onboarding,
 				expanded: this.getStartupExpansionState(),
 				getTerminalRows: () => this.ui.terminal.rows,
+				requestRender: () => this.ui.requestRender(),
+				shouldAnimate: () => this.activeView === this.conversationView && this.canAnimateStartupHeader(),
 			});
 
 			// Setup UI layout
@@ -1263,21 +1329,36 @@ export class InteractiveMode {
 		this.ui.requestRender();
 
 		await this.connect();
+		if (this.isShuttingDown) return;
 		// Startup ends here. The loading screen leaves once the conversation's host finished starting too (a
 		// daemon brings its phone transport up after it serves the TUI), and its own first snap has shown.
 		const hostStarted = this.connector.started?.({ onStatus: (status) => this.showHostWait({ open: status }) });
 		void (hostStarted ?? Promise.resolve()).then(() => loaded());
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.updateEditorBorderColor();
-			// Scrollback shows the old theme: regular mode redraws it.
-			if (this.renderer instanceof TuiMainScreen) this.renderer.replayScrollback();
-			this.ui.requestRender();
-		});
-
 		this.connector.onThemeSnapshot((themeName) => this.applyDaemonThemeSnapshot(themeName));
+	}
+
+	/**
+	 * The theme changed, wherever from: draw everything in it, the conversation also while another view covers it.
+	 */
+	private themeChanged(): void {
+		this.ui.invalidate();
+		// A covered conversation is not mounted, and the sidebar is not among the main view's children.
+		this.mainView.invalidate();
+		this.panels.sidebar.invalidate();
+		this.composerBorder.invalidate();
+		if (this.loadingAnimation && APP_NAME === "volt") {
+			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+		}
+		this.updateEditorBorderColor();
+		// Scrollback shows the old theme: regular mode redraws it, after /transcript once it is back.
+		if (!(this.renderer instanceof TuiMainScreen)) {
+			this.mainView.requestReplay();
+		} else if (this.loading === undefined || this.chatContainer.hasScrollback) {
+			// Under the startup screen nothing of Volt is in scrollback yet: a replay would clear what the shell left.
+			this.renderer.replayScrollback();
+		}
+		this.ui.requestRender();
 	}
 
 	/**
@@ -1291,6 +1372,8 @@ export class InteractiveMode {
 	 * models its cycle steps through, when scoped.
 	 */
 	private async connect(): Promise<void> {
+		// What the conversation brings with it can change the theme before it shows.
+		onThemeChange(() => this.themeChanged());
 		try {
 			await connectThrough(this.connector, {
 				name: "volt-tui",
@@ -1331,7 +1414,7 @@ export class InteractiveMode {
 			});
 		} catch (error) {
 			if (this.isShuttingDown) return;
-			await this.handleFatalRuntimeError("Volt could not open its conversation", error, {
+			return this.handleFatalRuntimeError("Volt could not open its conversation", error, {
 				unsentDraft: this.editor.getText(),
 			});
 		}
@@ -1425,7 +1508,19 @@ export class InteractiveMode {
 	 */
 	async run(): Promise<void> {
 		try {
-			await this.runInteractiveLoop();
+			const view = this.view;
+			if (!view) return await this.runInteractiveLoop();
+			const disconnect = () => {
+				void this.shutdown({ fromSignal: true }).catch(() => view.finish(1));
+			};
+			view.disconnected.throwIfAborted();
+			view.disconnected.addEventListener("abort", disconnect, { once: true });
+			try {
+				await this.runInteractiveLoop();
+			} finally {
+				view.disconnected.removeEventListener("abort", disconnect);
+				stopThemeWatcher();
+			}
 		} catch (error) {
 			const cleanupErrors: unknown[] = [];
 			try {
@@ -1452,6 +1547,7 @@ export class InteractiveMode {
 
 	private async runInteractiveLoop(): Promise<void> {
 		await this.init();
+		if (this.isShuttingDown) return this.view?.finished;
 
 		// Start version check asynchronously
 		checkForNewVoltVersion(this.version).then((newRelease) => {
@@ -1483,6 +1579,7 @@ export class InteractiveMode {
 			...(initialMessages ?? []).map((text) => ({ text })),
 		]);
 
+		if (this.view) return this.view.finished;
 		// What the user sends goes out from the editor; the TUI runs until it shuts down, which ends the process.
 		await new Promise<never>(() => {});
 	}
@@ -1526,7 +1623,7 @@ export class InteractiveMode {
 
 		const runTmuxShow = (option: string): Promise<string | undefined> => {
 			return new Promise((resolve) => {
-				const proc = spawn("tmux", ["show", "-gv", option], {
+				const proc = spawn(programPath("tmux"), ["show", "-gv", option], {
 					stdio: ["ignore", "pipe", "ignore"],
 				});
 				let stdout = "";
@@ -2102,6 +2199,23 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Ask what opening a conversation waits on, drawn even during a move: a
+	 * move holds rendering until its conversation shows, and a question asked
+	 * meanwhile must be seen.
+	 */
+	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
+		const suspension = this.sessionRenderSuspension;
+		this.sessionRenderSuspension = undefined;
+		suspension?.release();
+		try {
+			return await ask();
+		} finally {
+			// Still moving: rendering waits for the conversation again.
+			if (this.store.moving !== undefined) this.holdRendering();
+		}
+	}
+
+	/**
 	 * The conversation's directory is sensitive and no workspace holds it
 	 * (D17): yes registers it shared with paired devices, no registers it
 	 * local to this host; dismissing it opens nothing.
@@ -2110,9 +2224,11 @@ export class InteractiveMode {
 		const local = "No, register it for this computer only";
 		const shared = "Yes, register it for paired devices too";
 		// The safe answer comes first, so a keystroke meant for the editor cannot share the directory.
-		const answer = await this.showExtensionSelector(
-			`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
-			[local, shared],
+		const answer = await this.drawWhileAsking(() =>
+			this.showExtensionSelector(
+				`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
+				[local, shared],
+			),
 		);
 		return answer === shared ? "shared" : answer === local ? "local" : undefined;
 	}
@@ -2120,23 +2236,15 @@ export class InteractiveMode {
 	/**
 	 * A question the host opening the conversation asks before it is open: its
 	 * project trust prompt, or a `project_trust` hook's dialog (P7-8b). It
-	 * shows even while the TUI waits for the conversation a move leads to
-	 * (which holds rendering until that conversation shows), and it can show
-	 * while the user types, so keys typed as a choice appears do not answer
-	 * its selector: letters do not move the selection, and nothing but
+	 * can show while the user types, so keys typed as a choice appears do not
+	 * answer its selector: letters do not move the selection, and nothing but
 	 * cancelling counts for its first moment (a confirmation puts "No" first,
 	 * and the trust prompt lists its untrusting answers first itself).
 	 */
-	private async askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
-		try {
-			return await answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal);
-		} finally {
-			// Still moving: rendering waits for the conversation again.
-			if (this.store.moving !== undefined) this.holdRendering();
-		}
+	private askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
+		return this.drawWhileAsking(() =>
+			answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal),
+		);
 	}
 
 	/** An extension asked to shut down: at once when the conversation is idle, else once it settles. */
@@ -2185,9 +2293,7 @@ export class InteractiveMode {
 				? requested
 				: this.settingsManager.getTheme();
 		if (themeName === undefined || getCurrentThemeName() === themeName) return;
-		if (!setTheme(themeName, true).success) return;
-		this.ui.invalidate();
-		this.updateEditorBorderColor();
+		setTheme(themeName, true);
 	}
 
 	/** An extension asked the TUI to show a theme (`set_theme`): shown unless the user picked one here. */
@@ -2204,14 +2310,8 @@ export class InteractiveMode {
 	 * picked a theme in this TUI session.
 	 */
 	private applyDaemonThemeSnapshot(themeName: string): void {
-		if (this.localThemeOverride || getCurrentThemeName() === themeName) {
-			return;
-		}
-		const result = setTheme(themeName, true);
-		if (result.success) {
-			this.ui.invalidate();
-			this.ui.requestRender();
-		}
+		if (this.localThemeOverride || getCurrentThemeName() === themeName) return;
+		setTheme(themeName, true);
 	}
 
 	/**
@@ -2223,13 +2323,19 @@ export class InteractiveMode {
 			// Warnings are the host's settings: they show as its catalog holds them.
 			contextWarningTokens:
 				this.catalogs.settings?.warnings?.contextTokens ?? this.settingsManager.getContextWarningTokens(),
-			phoneLabel: (count) => (isAsciiOnlyTerminal() ? `[phone ${count}]` : `📱 ${count}`),
+			phoneLabel: (count) => `📱 ${count}`,
 		});
 	}
 
 	/** The plan state of the conversation the TUI shows, as its client fold holds it. */
 	private planning(): PlanningState {
 		return this.store.state.planning ?? DEFAULT_PLANNING_STATE;
+	}
+
+	/** Whether selecting a mode, which drops any goal, drops one that is not complete. A goal is only ever in Build mode. */
+	private hasGoalToDrop(): boolean {
+		const { goal } = this.planning();
+		return goal !== undefined && goal.status !== "complete";
 	}
 
 	/**
@@ -2249,6 +2355,7 @@ export class InteractiveMode {
 		this.fullscreenTranscript.setScrollbar(mode);
 		this.planInspector.setFullscreenScrollbar(mode);
 		this.planDetails?.setFullscreenScrollbar(mode);
+		for (const view of this.workTabViews.values()) view.list.setScrollbar(mode);
 	}
 
 	/**
@@ -2346,11 +2453,13 @@ export class InteractiveMode {
 			if (!result.success) {
 				this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to dark theme.`);
 			}
+		} else {
+			// The rows name keys, which the reload may have changed; a theme redraws them itself.
+			this.ui.invalidate();
 		}
 		this.applyRuntimeSettings();
 		this.setupAutocompleteProvider();
 		this.updateEditorBorderColor();
-		this.ui.invalidate();
 		this.ui.requestRender();
 	}
 
@@ -2360,6 +2469,8 @@ export class InteractiveMode {
 			case "live":
 				this.liveView.apply(change);
 				if (!this.connected || this.store.conversation === undefined) return;
+				// A lost connection ended what the tab observed; the live state is sent whole once it is back.
+				if (change.reset) this.workTab?.reconnected();
 				if (change.reset || change.items.some((item) => "key" in item && item.key === "work_directory")) {
 					this.updateTerminalTitle();
 					this.syncWorkingDirectory();
@@ -2449,6 +2560,7 @@ export class InteractiveMode {
 		this.clearWorkSummaryTimer();
 		this.clearPromptCacheAlertTimer();
 		this.workSummary = undefined;
+		this.closeWorkTabs();
 		this.applyRuntimeSettings();
 		this.showSessionExtensions();
 		this.followWork();
@@ -2456,6 +2568,8 @@ export class InteractiveMode {
 		// A conversation the TUI moved to is a fresh presentation, so a ready plan is offered again.
 		this.readyPlanFocusKey = undefined;
 		this.revealedCompletedPlanId = undefined;
+		// A goal that ended before this conversation showed, or in the one it was copied from, is no news.
+		this.followedGoal = undefined;
 		this.shownFold = this.store.state;
 		this.refreshPlanningUi();
 		this.syncStatus();
@@ -2475,7 +2589,8 @@ export class InteractiveMode {
 	 */
 	private leaveConversation(): void {
 		this.holdRendering();
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
+		this.closeWorkTabs();
 		this.unsubscribeWorkSource?.();
 		this.unsubscribeWorkSource = undefined;
 		this.stopWorkTicker();
@@ -2584,7 +2699,7 @@ export class InteractiveMode {
 		prefix: string,
 		error: unknown,
 		options?: { unsentDraft?: string },
-	): Promise<never> {
+	): Promise<void> {
 		const message = error instanceof Error ? error.message : String(error);
 		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
@@ -2593,11 +2708,17 @@ export class InteractiveMode {
 		this.stop();
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
-		process.stderr.write(`${prefix}: ${message}\n`);
+		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stderr.write(text));
+		write(`${prefix}: ${message}\n`);
 		const unsentDraft = options?.unsentDraft?.trim();
 		if (unsentDraft) {
 			// The editor dies with the process; hand the draft back for copying.
-			process.stderr.write(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
+			write(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
+		}
+		if (this.view) {
+			this.isShuttingDown = true;
+			await this.disposeRuntimeHost().catch(() => {});
+			return this.view.finish(1);
 		}
 		process.exit(1);
 	}
@@ -2615,6 +2736,7 @@ export class InteractiveMode {
 					? (live?.progress?.text ?? item.progress?.text)
 					: (item.error ?? item.result?.summary);
 			const detail = live?.detail ?? item.detail;
+			// This may start a read, so whether one is under way is asked after it.
 			const output = this.work.newestOutput(view);
 			return {
 				workId: item.workId,
@@ -2626,6 +2748,7 @@ export class InteractiveMode {
 				...(text === undefined ? {} : { text }),
 				...(detail === undefined ? {} : { detail }),
 				...(output ? { output } : {}),
+				...(this.work.readingOutput(item.workId) ? { reading: true } : {}),
 			};
 		});
 	}
@@ -2658,7 +2781,31 @@ export class InteractiveMode {
 		const base = this.defaultWorkingMessage;
 		if (this.turnStartedAt === undefined) return base;
 		const elapsed = formatDuration(Date.now() - this.turnStartedAt, { wholeSeconds: true });
-		return `${base} (${elapsed} · ${keyText("app.interrupt")} to interrupt)`;
+		return `${base} (${elapsed}${this.mainKeyHint(` · ${keyText("app.interrupt")} to interrupt`)})`;
+	}
+
+	/** `hint`, which names a key of the editor, where the editor has the keyboard: a work tab takes or ignores that key. */
+	private mainKeyHint(hint: string): string {
+		return this.workTab ? "" : hint;
+	}
+
+	private compactionMessage(): string {
+		const reason = this.shownPhase?.compaction?.reason;
+		const cancelHint = this.mainKeyHint(` (${keyText("app.interrupt")} to cancel)`);
+		if (reason === "manual") return `Compacting context...${cancelHint}`;
+		return `${reason === "overflow" ? "Context overflow detected, " : ""}Auto-compacting...${cancelHint}`;
+	}
+
+	private branchSummaryMessage(): string {
+		return `Summarizing branch...${this.mainKeyHint(` (${keyText("app.interrupt")} to cancel)`)}`;
+	}
+
+	/** Write what the dock shows again after a work tab opened or closed; a retry's label follows with its next second. */
+	private refreshDockHints(): void {
+		this.loadingAnimation?.setMessage(this.getWorkingLoaderMessage());
+		this.autoCompactionLoader?.setMessage(this.compactionMessage());
+		this.branchSummaryLoader?.setMessage(this.branchSummaryMessage());
+		this.updatePendingMessagesDisplay();
 	}
 
 	private startWorkingElapsedTicker(): void {
@@ -2675,12 +2822,39 @@ export class InteractiveMode {
 		}
 	}
 
+	private activeEditorBorderToken(): ThemeColor {
+		if (this.isBashMode) return "bashMode";
+		if (this.planning().mode === "plan") return "planMode";
+		switch (this.store.state.thinkingLevel || "off") {
+			case "minimal":
+				return "thinkingMinimal";
+			case "low":
+				return "thinkingLow";
+			case "medium":
+				return "thinkingMedium";
+			case "high":
+				return "thinkingHigh";
+			case "xhigh":
+				return "thinkingXhigh";
+			default:
+				return "thinkingOff";
+		}
+	}
+
+	private getWorkingBoltIndicator(): LoaderIndicatorOptions | undefined {
+		if (APP_NAME !== "volt") return undefined;
+		const token = this.activeEditorBorderToken();
+		const modeToken = token === "planMode" || token === "bashMode" ? token : undefined;
+		return createWorkingBoltIndicator({ modeToken });
+	}
+
 	private createWorkingLoader(): Loader {
 		return new Loader(
 			this.ui,
 			(spinner) => theme.fg("accent", spinner),
 			(text) => theme.fg("muted", text),
 			this.getWorkingLoaderMessage(),
+			this.getWorkingBoltIndicator(),
 		);
 	}
 
@@ -2690,13 +2864,16 @@ export class InteractiveMode {
 		this.turnDoneAlertTimer = undefined;
 	}
 
-	/** A run ended: alert once the conversation is idle, unless the run was aborted. */
-	private scheduleTurnDoneAlert(aborted: boolean): void {
+	/**
+	 * A run ended or, as `goal` says, the goal it belonged to: alert once the conversation is idle, unless `silent`,
+	 * when the user stopped it or the goal goes on.
+	 */
+	private scheduleTurnDoneAlert(silent: boolean, goal?: GoalEnd): void {
 		this.clearTurnDoneAlertTimer();
-		if (this.settingsManager.getTurnDoneAlert() === "off" || aborted || this.shutdownRequested) {
+		if (this.settingsManager.getTurnDoneAlert() === "off" || silent || this.shutdownRequested) {
 			return;
 		}
-		this.scheduleTurnDoneAlertTimer(0);
+		this.scheduleTurnDoneAlertTimer(0, goal);
 	}
 
 	private clearPromptCacheAlertTimer(): void {
@@ -2765,7 +2942,7 @@ export class InteractiveMode {
 		}, WORK_SUMMARY_IDLE_MS);
 	}
 
-	private scheduleTurnDoneAlertTimer(delayMs: number): void {
+	private scheduleTurnDoneAlertTimer(delayMs: number, goal: GoalEnd | undefined): void {
 		this.turnDoneAlertTimer = setTimeout(() => {
 			this.turnDoneAlertTimer = undefined;
 			if (this.settingsManager.getTurnDoneAlert() === "off" || this.shutdownRequested || this.isShuttingDown) {
@@ -2773,7 +2950,7 @@ export class InteractiveMode {
 			}
 			const phase = this.store.phase;
 			if (phase?.run !== undefined || phase?.compaction !== undefined || phase?.retry !== undefined) {
-				this.scheduleTurnDoneAlertTimer(TURN_DONE_ALERT_BUSY_RETRY_MS);
+				this.scheduleTurnDoneAlertTimer(TURN_DONE_ALERT_BUSY_RETRY_MS, goal);
 				return;
 			}
 
@@ -2786,7 +2963,12 @@ export class InteractiveMode {
 
 			if (this.settingsManager.getTurnDoneAlert() === "notify") {
 				const dir = path.basename(this.catalogs.conversationInfo?.cwd ?? "");
-				const status = planReady(this.planning()) ? "Plan ready for approval" : "Finished responding";
+				const status =
+					goal !== undefined
+						? `Goal ${goal}`
+						: planReady(this.planning())
+							? "Plan ready for approval"
+							: "Finished responding";
 				this.ui.terminal.notify("Volt", `${status} · ${dir}`);
 			} else {
 				this.ui.terminal.alert();
@@ -2801,7 +2983,7 @@ export class InteractiveMode {
 	 * live state of the conversation the TUI shows.
 	 */
 	private resetExtensionUI(): void {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		this.dismissPendingExtensionDialogs();
 		this.clearTurnDoneAlertTimer();
 		this.clearPromptCacheAlertTimer();
@@ -2984,7 +3166,7 @@ export class InteractiveMode {
 			const dismiss = (): void => settle(undefined);
 			const cancel = (): void => settle({ cancelled: true });
 			options.signal?.addEventListener("abort", dismiss, { once: true });
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			const dialogOptions = { tui: this.ui, ...(options.timeout === undefined ? {} : { timeout: options.timeout }) };
 			component =
 				request.kind === "form"
@@ -2996,7 +3178,12 @@ export class InteractiveMode {
 								onError: (message) => this.showError(message),
 							}),
 						});
-			this.activateView(this.createDedicatedView(component), component);
+			this.activateView(
+				component instanceof HostDialogComponent
+					? this.createQuestionView(component)
+					: this.createDedicatedView(component),
+				component,
+			);
 		});
 	}
 
@@ -3053,11 +3240,12 @@ export class InteractiveMode {
 		else this.showStatus(line.text);
 	}
 
-	/** Follow the work of the conversation the TUI shows: the footer's work line and the queued notices. */
+	/** Follow the work of the conversation the TUI shows: the footer's work line, the work tabs, and the queued notices. */
 	private followWork(): void {
 		this.unsubscribeWorkSource?.();
 		this.unsubscribeWorkSource = this.work.subscribe(() => {
 			this.workStatus.invalidate();
+			this.syncWorkTabs();
 			this.updatePendingMessagesDisplay();
 			this.workRowsCoalescer.update(undefined);
 			this.ui.requestRender();
@@ -3179,7 +3367,7 @@ export class InteractiveMode {
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.extensionSelectorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 			this.extensionSelector = new ExtensionSelectorComponent(
 				title,
@@ -3194,7 +3382,7 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createDedicatedView(this.extensionSelector), this.extensionSelector);
+			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
 		});
 	}
 
@@ -3288,7 +3476,7 @@ export class InteractiveMode {
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.extensionInputRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 			this.extensionInput = new ExtensionInputComponent(
 				title,
@@ -3342,7 +3530,7 @@ export class InteractiveMode {
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.extensionEditorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 			this.extensionEditor = new ExtensionEditorComponent(
 				this.ui,
@@ -3392,7 +3580,7 @@ export class InteractiveMode {
 	 * they are. Rejects when the TUI dismisses its pending dialogs first.
 	 */
 	private mountUserInputDialog(create: UserInputDialogFactory): Promise<UserInputResponse> {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		const previousView = this.activeView;
 		const previousFocus = this.ui.getFocusedComponent();
 		return new Promise((resolve, reject) => {
@@ -3593,6 +3781,13 @@ export class InteractiveMode {
 			) {
 				return { consume: true };
 			}
+			if (this.keybindings.matches(data, "app.work.tab.next")) {
+				const next = this.nextWorkTab();
+				if (next !== undefined) {
+					if (!isKeyRelease(data) && !isKeyRepeat(data)) this.selectWorkTab(next);
+					return { consume: true };
+				}
+			}
 			if (this.keybindings.matches(data, "app.work.open")) {
 				if (!isKeyRelease(data) && !isKeyRepeat(data)) {
 					if (this.workOverlay?.isFocused()) this.workInspector?.handleInput(data);
@@ -3611,6 +3806,7 @@ export class InteractiveMode {
 	private setupPlanPaneInputRouting(): void {
 		this.planPaneInputUnsubscribe?.();
 		this.planPaneInputUnsubscribe = this.ui.addInputListener((data) => {
+			if (this.planHasNoRoom && !isKeyRelease(data)) this.setPlanHasNoRoom(false);
 			if (
 				isKeyRelease(data) ||
 				this.activeView !== this.conversationView ||
@@ -3727,13 +3923,21 @@ export class InteractiveMode {
 				const mode = text === "/plan" ? "plan" : "build";
 				try {
 					await this.clientConnected.promise;
+					await this.store.settled();
 					const unchanged = this.planning().mode === mode;
+					const dropsGoal = this.hasGoalToDrop();
 					// The plan UI follows the mode as the client fold applies it; the transcript marks the switch.
 					await this.store.client.intent("set_agent_mode", { mode });
-					if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
+					if (dropsGoal) this.showStatus(unchanged ? "Goal dropped; already in Build mode" : "Goal dropped");
+					else if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
 				} catch (error: unknown) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}
+				return;
+			}
+			if (/^\/goal(\s|$)/.test(text)) {
+				this.editor.setText("");
+				await this.handleGoalCommand(text);
 				return;
 			}
 			if (text === "/plan-details") {
@@ -4010,8 +4214,9 @@ export class InteractiveMode {
 	/**
 	 * Follow the store in the TUI's status: the working, retry, and compaction
 	 * indicators, the turn-done alert, the work summary, and settlement from
-	 * the run phase; the prompt-cache alert from the live prompt-cache value;
-	 * and the plan, title, and editor border from the client fold.
+	 * the run phase and the goal; the prompt-cache alert from the live
+	 * prompt-cache value; and the plan, title, and editor border from the
+	 * client fold.
 	 * While the store shows no conversation (its client moves), nothing shows.
 	 */
 	private syncStatus(): void {
@@ -4035,7 +4240,9 @@ export class InteractiveMode {
 		const wasRun = previous?.run;
 		if (run !== undefined && run.startedAt !== wasRun?.startedAt) this.runStarted(run.startedAt);
 		if ((phase?.compaction === undefined) !== (previous?.compaction === undefined)) this.compactionChanged();
-		if (run === undefined && wasRun !== undefined) this.runEnded(showing);
+		const goal = showing ? this.followGoal(run !== undefined) : undefined;
+		if (run === undefined && wasRun !== undefined) this.runEnded(showing, goal);
+		else if (goal !== undefined) this.goalEndedBetweenTurns(goal);
 		this.showPhaseIndicator(phase);
 		this.syncProgramStatus();
 		if (showing && previous?.busy === true && phase?.busy !== true) void this.settled();
@@ -4044,11 +4251,12 @@ export class InteractiveMode {
 	/**
 	 * Report the TUI's status to the terminal: blocked while a host request
 	 * waits on the user, else, from the shown conversation, working (a run,
-	 * compaction, or work is active), how its last run or work ended, or
-	 * idle. While none shows (the client moves or reconnects), the last status
-	 * stands. It goes out as OSC 7501 when
-	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
-	 * `terminal.showTerminalProgress` is on; the terminal title marks it either way.
+	 * compaction, work, or a goal is active), how its last run or work ended,
+	 * or idle. A goal counts between its turns too, since `done` is an alert to
+	 * the terminal. While none shows (the client moves or reconnects), the last
+	 * status stands. It goes out as OSC 7501 when `terminal.programStatus` is
+	 * on, and as its OSC 9;4 progress state when `terminal.showTerminalProgress`
+	 * is on; the terminal title marks it either way.
 	 */
 	private syncProgramStatus(): void {
 		if (this.programStatusFinal) return;
@@ -4068,7 +4276,11 @@ export class InteractiveMode {
 			conversation === undefined
 				? undefined
 				: {
-						working: phase?.run !== undefined || phase?.compaction !== undefined || workRunning,
+						working:
+							phase?.run !== undefined ||
+							phase?.compaction !== undefined ||
+							workRunning ||
+							this.input.goalActive(),
 						outcome: this.runOutcome,
 					};
 		if (shown !== undefined) this.heldProgramStatus = programStatus({ blocked: [], shown, held: undefined });
@@ -4158,8 +4370,7 @@ export class InteractiveMode {
 
 	/** A run started: the working indicator times it from its start. */
 	private runStarted(startedAt: number): void {
-		this.quitConfirmation = undefined;
-		this.lastSigintTime = 0;
+		this.resetQuit();
 		this.turnStartedAt = startedAt;
 		this.runOutcome = undefined;
 		this.clearWorkSummaryTimer();
@@ -4168,16 +4379,47 @@ export class InteractiveMode {
 		this.updateEditorBorderColor(true);
 	}
 
-	/** A run ended; `showing`: in the conversation the TUI shows, rather than one it left. */
-	private runEnded(showing: boolean): void {
+	/**
+	 * How the goal that was active ended, told once and only while no run is on: the turn a goal ended in goes on with
+	 * the report. Undefined while the goal is active, and without one.
+	 */
+	private followGoal(running: boolean): GoalEnd | undefined {
+		const planning = this.planning();
+		const ended = running || this.followedGoal === undefined ? undefined : goalEnd(planning, this.followedGoal);
+		if (planning.goal?.status === "active") this.followedGoal = planning.goal.id;
+		else if (!running) this.followedGoal = undefined;
+		return ended;
+	}
+
+	/**
+	 * A goal ended while no run was on whose end would say so. How its last turn ended says nothing about it: an
+	 * extension can abort a turn and leave the goal active.
+	 */
+	private goalEndedBetweenTurns(goal: GoalEnd): void {
+		if (goal === "stopped") {
+			this.runOutcome = undefined;
+			return;
+		}
+		this.runOutcome ??= "done";
+		this.scheduleTurnDoneAlert(false, goal);
+	}
+
+	/**
+	 * A run ended; `showing`: in the conversation the TUI shows, rather than one it left; `goal`: how the goal that was
+	 * active ended meanwhile, if it did.
+	 */
+	private runEnded(showing: boolean, goal: GoalEnd | undefined): void {
 		this.stopWorkingElapsedTicker();
 		this.turnStartedAt = undefined;
 		if (showing) {
 			const stopReason = this.lastAssistantStopReason();
-			this.runOutcome = programStatusOutcome(stopReason);
 			const aborted = runOutcome(stopReason) === "aborted";
 			if (this.workSummary) this.workSummary.aborted = aborted;
-			this.scheduleTurnDoneAlert(aborted);
+			// A stop that ends the wait for a retry leaves a failed response, so the goal says that the user did it.
+			const interrupted = aborted || goal === "stopped";
+			this.runOutcome = interrupted ? undefined : programStatusOutcome(stopReason);
+			// An active goal goes on with another turn: its end alerts.
+			this.scheduleTurnDoneAlert(interrupted || this.input.goalActive(), goal);
 		}
 		this.updateEditorBorderColor(false);
 	}
@@ -4197,15 +4439,13 @@ export class InteractiveMode {
 	private compactionChanged(): void {
 		// A compaction that starts after a run leaves nothing of its outcome unseen: it ends idle.
 		if (this.shownPhase?.compaction !== undefined) this.runOutcome = undefined;
-		this.quitConfirmation = undefined;
-		this.lastSigintTime = 0;
+		this.resetQuit();
 		this.clearWorkSummaryTimer();
 	}
 
 	/** The run settled: a ready plan is offered, the work summary waits, and a requested shutdown runs. */
 	private async settled(): Promise<void> {
-		this.quitConfirmation = undefined;
-		this.lastSigintTime = 0;
+		this.resetQuit();
 		// A plan submitted during the run is offered only now that the run has settled.
 		const plan = this.planning().plan;
 		if (plan?.phase === "ready") this.presentReadyPlan(plan);
@@ -4248,17 +4488,11 @@ export class InteractiveMode {
 				return;
 			case "compaction": {
 				if (this.autoCompactionLoader) return;
-				const reason = phase?.compaction?.reason;
-				const cancelHint = `(${keyText("app.interrupt")} to cancel)`;
-				const label =
-					reason === "manual"
-						? `Compacting context... ${cancelHint}`
-						: `${reason === "overflow" ? "Context overflow detected, " : ""}Auto-compacting... ${cancelHint}`;
 				this.autoCompactionLoader = new Loader(
 					this.ui,
 					(spinner) => theme.fg("accent", spinner),
 					(text) => theme.fg("muted", text),
-					label,
+					this.compactionMessage(),
 				);
 				this.statusContainer.addChild(this.autoCompactionLoader);
 				return;
@@ -4267,7 +4501,7 @@ export class InteractiveMode {
 				if (!waiting || this.retryShownFor === waiting.retryAt) return;
 				this.retryShownFor = waiting.retryAt;
 				const retryMessage = (seconds: number) =>
-					`Retrying (${waiting.attempt}/${waiting.maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`;
+					`Retrying (${waiting.attempt}/${waiting.maxAttempts}) in ${seconds}s...${this.mainKeyHint(` (${keyText("app.interrupt")} to cancel)`)}`;
 				const delayMs = Math.max(0, (waiting.retryAt ?? 0) - Date.now());
 				if (this.retryLoader) {
 					this.retryCountdown?.dispose();
@@ -4377,6 +4611,12 @@ export class InteractiveMode {
 		this.runKeyAction(() => this.requestQuit());
 	}
 
+	/** A run or a compaction began or ended: a quit warns again, unless it warned of a goal, whose turns come and go. */
+	private resetQuit(): void {
+		if (!this.input.goalActive()) this.quitConfirmation = undefined;
+		this.lastSigintTime = 0;
+	}
+
 	private hasQuitConfirmation(now: number): boolean {
 		return (
 			this.quitConfirmation !== undefined &&
@@ -4386,11 +4626,14 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * What the conversation runs, as the store shows it: its operation, the
-	 * run or compaction it started and when, and whether work runs; undefined
-	 * while nothing runs. A quit confirmation holds while this stays the same.
+	 * What the conversation runs, as the store shows it: its active goal, whose
+	 * turns come and go, or its operation, the run or compaction it started and
+	 * when, and whether work runs; undefined while nothing runs. A quit
+	 * confirmation holds while this stays the same.
 	 */
 	private activity(): string | undefined {
+		const { goal } = this.planning();
+		if (goal?.status === "active") return goal.id;
 		const phase = this.store.phase;
 		const working = this.input.workRunning();
 		if (phase?.busy !== true && !working) return undefined;
@@ -4406,19 +4649,24 @@ export class InteractiveMode {
 	 * Every interactive quit path must confirm before disposing active work.
 	 * Phone attachment does not change local runtime ownership or this
 	 * protection. A conversation that keeps running after the TUI quits (a
-	 * daemon worker, D6) asks only while a turn runs: stop it and quit (the
-	 * default), or leave it running in the background; running work alone
-	 * keeps running there.
+	 * daemon worker, D6) asks only while a turn runs or a goal is active, also
+	 * between the goal's turns: stop it and quit (the default), or leave it
+	 * running in the background; running work alone keeps running there.
 	 */
 	private async requestQuit(): Promise<void> {
 		if (this.connector.runsInBackground === true) {
-			if (this.connected && this.store.phase?.operation === "turn") {
-				const stop = "Stop turn and quit";
+			const goal = this.input.goalActive();
+			if (this.connected && (goal || this.store.phase?.operation === "turn")) {
+				const what = goal ? "goal" : "turn";
+				const stop = `Stop ${what} and quit`;
 				const leave = "Leave running in background";
-				const choice = await this.showExtensionSelector("A turn is running", [stop, leave]);
+				const choice = await this.showExtensionSelector(goal ? "A goal is active" : "A turn is running", [
+					stop,
+					leave,
+				]);
 				if (choice === undefined) return;
-				if (choice === stop) await this.stopTurnBeforeQuit();
-				else this.leftRunning = true;
+				if (choice === stop) await this.stopBeforeQuit(what);
+				else this.leftRunning = what;
 			}
 			await this.shutdown();
 			return;
@@ -4436,13 +4684,16 @@ export class InteractiveMode {
 		await this.shutdown();
 	}
 
-	/** Stop the running turn before quitting: `abort`, then wait (at most a minute) for the conversation to settle. */
-	private async stopTurnBeforeQuit(): Promise<void> {
-		this.showStatus("Stopping the turn...");
+	/**
+	 * Stop the running turn or the active goal before quitting: `abort`, which stops both, then wait (at most a minute)
+	 * for the conversation to settle.
+	 */
+	private async stopBeforeQuit(what: "turn" | "goal"): Promise<void> {
+		this.showStatus(`Stopping the ${what}...`);
 		try {
 			await this.store.client.intent("abort");
 		} catch (error) {
-			this.showWarning(`Could not stop the turn: ${errorText(error)}`);
+			this.showWarning(`Could not stop the ${what}: ${errorText(error)}`);
 			return;
 		}
 		await new Promise<void>((resolve) => {
@@ -4500,7 +4751,7 @@ export class InteractiveMode {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		this.connector.stopServing();
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
@@ -4524,6 +4775,7 @@ export class InteractiveMode {
 			await rememberActiveProfile();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
+			if (this.view) return this.view.finish(0);
 			await this.flushStdout();
 			process.exit(0);
 		}
@@ -4547,11 +4799,13 @@ export class InteractiveMode {
 		await rememberActiveProfile();
 
 		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
-		if (this.leftRunning) process.stdout.write(`${chalk.dim("The turn keeps running in the background.")}\n`);
+		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
+		if (this.leftRunning) write(`${chalk.dim(`The ${this.leftRunning} keeps running in the background.`)}\n`);
 		if (resumeCommand) {
-			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
+			write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
+		if (this.view) return this.view.finish(0);
 		await this.flushStdout();
 		process.exit(0);
 	}
@@ -4675,6 +4929,17 @@ export class InteractiveMode {
 			return;
 		}
 
+		if (this.view) {
+			const view = this.view;
+			this.ui.stop({ preserveScreen: this.ui.mode === "fullscreen" });
+			void view.foreground().finally(() => {
+				if (view.disconnected.aborted) return;
+				this.ui.start();
+				this.ui.requestRender(true);
+			});
+			return;
+		}
+
 		// Keep the event loop alive while suspended. Without this, stopping the TUI
 		// can leave Node with no ref'ed handles, causing the process to exit on fg
 		// before the SIGCONT handler gets a chance to restore the terminal.
@@ -4789,14 +5054,16 @@ export class InteractiveMode {
 		}
 	}
 
-	/** The composer's border and label: its mode (shell, Plan, Build), thinking level, and a ready plan's cue. */
+	/** The composer's border and label: its mode (shell, Plan, Build), thinking level, goal, and a ready plan's cue. */
 	private updateEditorBorderColor(streaming = this.runActive()): void {
 		const planning = this.planning();
-		this.editor.borderColor = this.isBashMode
-			? theme.getBashModeBorderColor()
-			: planning.mode === "plan"
-				? theme.getPlanModeBorderColor()
-				: theme.getThinkingBorderColor(this.store.state.thinkingLevel || "off");
+		const previousToken = this.composerBorder.activeToken;
+		const token = this.activeEditorBorderToken();
+		this.composerBorder.setMode(token, streaming);
+		this.editor.borderColor = (text) => this.composerBorder.renderLine(text);
+		if (this.loadingAnimation && token !== previousToken && APP_NAME === "volt") {
+			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+		}
 		const focused = this.ui.getFocusedComponent();
 		this.editor.setTopBorderLabel?.(
 			editorTopBorderLabelForState({
@@ -4806,20 +5073,49 @@ export class InteractiveMode {
 				agentMode: planning.mode,
 				planReady: planning.plan?.phase === "ready",
 				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
+				planHasNoRoom: this.planHasNoRoom,
+				goal: planning.goal,
 			}),
 		);
 		this.ui.requestRender();
 	}
 
+	/** Every frame that shows the plan panel calls this, so an unchanged value must not request another. */
+	private setPlanHasNoRoom(planHasNoRoom: boolean): void {
+		if (this.planHasNoRoom === planHasNoRoom) return;
+		this.planHasNoRoom = planHasNoRoom;
+		this.updateEditorBorderColor();
+	}
+
 	/** Stop what the interrupt key stops now; a stopped run's queued input comes back into the editor. */
 	private async interrupt(target: Interruptible): Promise<void> {
+		const stopsGoal = this.input.goalActive() && target !== "bash" && target !== "navigation";
 		this.putQueuedTextInEditor(await this.input.interrupt(target));
+		// Between turns nothing else shows that it stopped.
+		if (stopsGoal) this.showStatus("Goal stopped; /goal resumes it");
 	}
 
 	private async toggleAgentMode(): Promise<void> {
 		await this.clientConnected.promise;
+		await this.store.settled();
+		const dropsGoal = this.hasGoalToDrop();
 		// The transcript marks the switch once the client fold applies it.
 		await this.input.toggleAgentMode();
+		if (dropsGoal) this.showStatus("Goal dropped");
+	}
+
+	/** `/goal <objective>` starts a goal, and `/goal` alone resumes the last one. The transcript shows its host message. */
+	private async handleGoalCommand(text: string): Promise<void> {
+		const objective = text.slice("/goal".length).trim();
+		try {
+			await this.clientConnected.promise;
+			await this.store.settled();
+			await this.store.client.intent("start_goal", objective ? { objective } : {});
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+			// An objective can be long: a refused one is not lost, unless the user went on typing.
+			if (!this.editor.getText()) this.editor.setText(text);
+		}
 	}
 
 	private handlePlanningStateChanged(planning: PlanningState): void {
@@ -4899,6 +5195,7 @@ export class InteractiveMode {
 			this.focusPlanInspector();
 			return;
 		}
+		this.showMainTab();
 		this.planDetailsContainer.clear();
 		this.planDetails = new PlanDetailsComponent({
 			plan,
@@ -4929,13 +5226,13 @@ export class InteractiveMode {
 	}
 
 	private closePlanDetails(options: { focusConversation?: boolean } = {}): void {
+		this.showMainTab();
 		const closingDetails = this.planDetails;
 		this.planDetailsContainer.clear();
 		this.planDetails = undefined;
 		this.planStatusContainer.clear();
 		this.planStatusContainer.addChild(this.planStatus);
-		this.fullscreenFlexibleSlot.clear();
-		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
+		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
 		if (options.focusConversation !== false && this.activeView === this.conversationView) {
 			this.focusConversation();
 		} else {
@@ -4957,6 +5254,7 @@ export class InteractiveMode {
 		if (this.activeView !== this.conversationView || !this.mainView.isTerminalSplit()) {
 			return false;
 		}
+		this.showMainTab();
 		const focused = this.ui.getFocusedComponent();
 		let focusSource: Component | undefined;
 		let retargeted = false;
@@ -5014,10 +5312,8 @@ export class InteractiveMode {
 		else if (this.planning().plan) this.showPlanDetails();
 	}
 
-	private handlePlanSplitChange(split: boolean, preserveScrollback: boolean): void {
-		if (preserveScrollback && this.renderer instanceof TuiMainScreen) {
-			this.renderer.resetViewportOnNextRender();
-		}
+	private handlePlanSplitChange(split: boolean): void {
+		if (this.renderer instanceof TuiMainScreen) this.renderer.resetViewportOnNextRender();
 		this.planInspector.setFullscreenActive(split && this.ui.mode === "fullscreen");
 		if (split) {
 			const hadPlanDetails = this.planDetails !== undefined;
@@ -5033,6 +5329,7 @@ export class InteractiveMode {
 		}
 		this.fullscreenTranscript.setPrimary(true);
 		this.focusConversation(true);
+		if (this.planHasNoRoom) this.setPlanHasNoRoom(false);
 		if (this.planning().plan?.phase === "ready" && !this.planDetails && this.activeView === this.conversationView) {
 			this.showPlanDetails();
 		}
@@ -5290,9 +5587,10 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.queueContainer.addChild(new TruncatedText(text, 1, 0));
 			}
-			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
-			this.queueContainer.addChild(new TruncatedText(hintText, 1, 0));
+			const dequeueHint = this.mainKeyHint(
+				`↳ ${this.getAppKeyDisplay("app.message.dequeue")} to edit all queued messages`,
+			);
+			if (dequeueHint) this.queueContainer.addChild(new TruncatedText(theme.fg("dim", dequeueHint), 1, 0));
 		}
 	}
 
@@ -5321,6 +5619,18 @@ export class InteractiveMode {
 			regularComponents: [component],
 			fullscreenRoot: new VStack([{ component, grow: 1, shrink: 1, minSize: 0 }]),
 		};
+	}
+
+	/**
+	 * The view of a question. In fullscreen mode one taller than the terminal shows its answers first and scrolls,
+	 * and any key it receives brings the answers back. In regular mode its start is in the terminal's scrollback.
+	 */
+	private createQuestionView(question: ExtensionSelectorComponent | HostDialogComponent): ActiveViewDescriptor {
+		const fullscreenRoot = new QuestionView(
+			question instanceof ExtensionSelectorComponent ? new FittedDialog(question, this.ui) : question,
+		);
+		question.onInput = () => fullscreenRoot.showAnswers();
+		return { regularComponents: [question], fullscreenRoot };
 	}
 
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
@@ -5448,9 +5758,9 @@ export class InteractiveMode {
 	private activateView(view: ActiveViewDescriptor, focus: Component | null, forceRender = true): void {
 		// A dialog that opened over the loading screen returns to the conversation once the load ended.
 		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
-		// A dedicated view must never receive input behind the work overlay.
-		if (focus === this.workInspector) focus = this.editor;
-		this.dismissWorkInspector?.();
+		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
+		if (focus === this.workInspector || focus === this.workTabBar) focus = this.editor;
+		this.leaveWorkViews();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
 		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
 		this.ui.clear();
@@ -5464,7 +5774,25 @@ export class InteractiveMode {
 			this.fullscreenTranscript.setPrimary(focus !== this.planInspector && this.planDetails === undefined);
 		}
 		this.ui.setFocus(focus);
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			if (view === this.conversationView) {
+				this.builtInHeader.startAnimation();
+			} else {
+				this.builtInHeader.stopAnimation();
+			}
+		}
 		this.ui.requestRender(forceRender);
+	}
+
+	/** Whether the Braille startup header is eligible to stay live and animate on an empty session. */
+	private canAnimateStartupHeader(): boolean {
+		return (
+			this.builtInHeader instanceof StartupHeaderComponent &&
+			!this.builtInHeader.isReducedMotion &&
+			!this.toolOutputExpanded &&
+			this.store.transcript().length === 0 &&
+			!this.chatContainer.hasScrollback
+		);
 	}
 
 	// =========================================================================
@@ -5477,7 +5805,7 @@ export class InteractiveMode {
 	 * @param create Factory that receives a `done` callback and returns the component and focus target
 	 */
 	private showSelector(create: SelectorFactory): void {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		const previousView = this.activeView;
 		const previousFocus = this.ui.getFocusedComponent();
 		let component: Component | undefined;
@@ -5500,6 +5828,139 @@ export class InteractiveMode {
 			return;
 		}
 		this.activateView(this.createDedicatedView(component), created.focus);
+	}
+
+	/** Return to the conversation from what shows its work: the inspector closes, and `Main` shows. */
+	private leaveWorkViews(): void {
+		this.dismissWorkInspector?.();
+		this.showMainTab();
+	}
+
+	/** The work of the pill `workId` as it shows it. */
+	private workPill(workId: string): WorkItemView | undefined {
+		return this.workTabStrip.works().find((view) => view.item.workId === workId);
+	}
+
+	/** Whether the strip can show: not while a dialog has the editor's place. */
+	private offersWorkTabs(): boolean {
+		const shown = this.editorContainer.children[0];
+		return shown === this.editor || shown === this.workTabBar;
+	}
+
+	/** The tab `app.work.tab.next` goes to; undefined where it switches none, and the key opens the inspector. */
+	private nextWorkTab(): string | undefined {
+		if (this.ui.mode !== "fullscreen" || this.activeView !== this.conversationView) return undefined;
+		if (this.ui.hasOverlay() || !this.offersWorkTabs()) return undefined;
+		const works = this.workTabStrip.works();
+		if (works.length === 0) return undefined;
+		const tabs = [MAIN_WORK_TAB, ...works.map((view) => view.item.workId)];
+		return tabs[(tabs.indexOf(this.workTab?.workId ?? MAIN_WORK_TAB) + 1) % tabs.length];
+	}
+
+	/** Show a tab in place of the one that shows; only from and to `Main` do the editor and the focus change. */
+	private selectWorkTab(tabId: string): void {
+		if (tabId === MAIN_WORK_TAB) {
+			this.showMainTab();
+			return;
+		}
+		const shown = this.workTab;
+		if (shown?.workId === tabId) return;
+		if (shown === undefined) {
+			if (this.planDetails) this.closePlanDetails();
+			else if (this.planInspector.focused) this.focusConversation();
+		}
+		let view = this.workTabViews.get(tabId);
+		if (view === undefined) {
+			view = new WorkTabView({
+				source: this.work,
+				workId: tabId,
+				pill: () => this.workPill(tabId),
+				scrollbar: this.settingsManager.getFullscreenScrollbar(),
+				requestRender: () => this.ui.requestRender(),
+			});
+			this.workTabViews.set(tabId, view);
+		}
+		shown?.hide();
+		this.workTab = view;
+		this.workTabBar.reset();
+		fillSlot(this.fullscreenFlexibleSlot, view);
+		view.show();
+		this.pruneWorkTabs();
+		this.ui.requestRender();
+		if (shown !== undefined) return;
+		this.editorContainer.clear();
+		this.editorContainer.addChild(this.workTabBar);
+		this.refreshDockHints();
+		this.ui.setFocus(this.workTabBar);
+	}
+
+	/** Show the transcript and the editor again in place of a work tab. */
+	private showMainTab(): void {
+		const shown = this.workTab;
+		if (shown === undefined) return;
+		shown.hide();
+		this.workTab = undefined;
+		this.workTabBar.reset();
+		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
+		this.editorContainer.clear();
+		this.editorContainer.addChild(this.editor as Component);
+		this.refreshDockHints();
+		// An overlay above keeps the focus, and returns it to the editor instead of the bar.
+		this.ui.retargetFocus(this.workTabBar, this.editor as Component);
+		this.pruneWorkTabs();
+		this.ui.requestRender();
+	}
+
+	/** The id of what a cancel in the shown tab cancels; undefined when it is being cancelled or cannot be. */
+	private workTabCancelId(): string | undefined {
+		const target = this.workTab && workToCancel(this.work.items(), this.workTab.workId);
+		return target?.actions.cancel && workStateLabel(target) !== "cancelling" ? target.item.workId : undefined;
+	}
+
+	private cancelWorkInTab(workId: string): void {
+		void this.work.cancel(workId).catch((error: unknown) => {
+			const reason =
+				error instanceof Error && error.message ? error.message : "This work can no longer be cancelled";
+			// The transcript, which shows errors otherwise, is not in view.
+			if (this.renderer instanceof TuiAltScreen) this.renderer.flash(reason, 3000);
+		});
+	}
+
+	/**
+	 * The work changed: a tab opened on a job moves on to the first subagent the job started, and one whose work the
+	 * client no longer holds gives way to `Main`. In fullscreen the strip reads every change, also while something
+	 * covers it: only a subagent it saw open is unread once it ended.
+	 */
+	private syncWorkTabs(): void {
+		// Between two snapshots the client holds nothing.
+		if (this.store.state === emptyClientState()) return;
+		if (this.workTabViews.size === 0 && this.ui.mode !== "fullscreen") return;
+		const shown = this.workTab?.workId;
+		if (shown !== undefined) {
+			const started = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown)
+				?.members[0];
+			if (started) this.selectWorkTab(started.item.workId);
+			else if (this.work.item(shown) === undefined) this.showMainTab();
+		}
+		this.pruneWorkTabs();
+	}
+
+	/** Forget the visited tabs whose pill is gone. */
+	private pruneWorkTabs(): void {
+		const pills = new Set(this.workTabStrip.works().map((view) => view.item.workId));
+		for (const [workId, view] of this.workTabViews) {
+			if (pills.has(workId)) continue;
+			view.dispose();
+			this.workTabViews.delete(workId);
+		}
+	}
+
+	/** Show `Main` and forget every visited tab and what is unread: another log shows, or the TUI stops. */
+	private closeWorkTabs(): void {
+		this.showMainTab();
+		for (const view of this.workTabViews.values()) view.dispose();
+		this.workTabViews.clear();
+		this.workTabStrip.forget();
 	}
 
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
@@ -5557,6 +6018,10 @@ export class InteractiveMode {
 		}
 		await this.clientConnected.promise;
 		const conversation = await this.sessions.info();
+		// QR encoding and the remote administration panel are only used here.
+		const { createRemoteControlBackend, RemoteControlCenterComponent } = await import(
+			"./components/remote-control-center.ts"
+		);
 		this.showSelector((done) => {
 			const center = new RemoteControlCenterComponent(createRemoteControlBackend(daemon, getAgentDir()), {
 				getTerminalRows: () => this.ui.terminal.rows,
@@ -5626,7 +6091,8 @@ export class InteractiveMode {
 					availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
 					reviewModel: hostSettings.reviewModel ?? undefined,
 					availableModels: models.map((candidate) => `${candidate.provider}/${candidate.id}`),
-					currentTheme: settingsManager.getTheme() || "dark",
+					// The one that shows, not the saved one: leaving the list with Escape restores it.
+					currentTheme: getCurrentThemeName() ?? "dark",
 					availableThemes: getAvailableThemes(),
 					hideThinkingBlock: this.hideThinkingBlock,
 					collapseChangelog: settingsManager.getCollapseChangelog(),
@@ -5726,17 +6192,12 @@ export class InteractiveMode {
 						const result = setTheme(themeName, true);
 						settingsManager.setTheme(themeName);
 						this.localThemeOverride = true;
-						this.ui.invalidate();
 						if (!result.success) {
 							this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to dark theme.`);
 						}
 					},
 					onThemePreview: (themeName) => {
-						const result = setTheme(themeName, true);
-						if (result.success) {
-							this.ui.invalidate();
-							this.ui.requestRender();
-						}
+						setTheme(themeName, true);
 					},
 					onHideThinkingBlockChange: (hidden) => {
 						this.hideThinkingBlock = hidden;
@@ -5944,8 +6405,8 @@ export class InteractiveMode {
 
 	/** The models the model selector offers: the conversation's `models` catalog and its model. */
 	private async modelSelectorCatalog(): Promise<ModelSelectorCatalog> {
-		const { models, cycleScope } = await this.store.client.query("models");
-		return { models, scoped: scopedModels(models, cycleScope), current: this.store.state.model };
+		const { models, cycleScope, error } = await this.store.client.query("models");
+		return { models, scoped: scopedModels(models, cycleScope), current: this.store.state.model, error };
 	}
 
 	private async handleModelCommand(searchTerm?: string): Promise<void> {
@@ -6169,7 +6630,7 @@ export class InteractiveMode {
 				},
 				initialSearchInput,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6239,7 +6700,7 @@ export class InteractiveMode {
 					},
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6279,7 +6740,7 @@ export class InteractiveMode {
 				},
 				initialSelectedId,
 			);
-			return { component: selector, focus: selector.getMessageList() };
+			return { component: new FittedDialog(selector, this.ui), focus: selector.getMessageList() };
 		});
 	}
 
@@ -6376,9 +6837,10 @@ export class InteractiveMode {
 							this.ui,
 							(spinner) => theme.fg("accent", spinner),
 							(text) => theme.fg("muted", text),
-							`Summarizing branch... (${keyText("app.interrupt")} to cancel)`,
+							this.branchSummaryMessage(),
 						);
 						this.statusContainer.addChild(summaryLoader);
+						this.branchSummaryLoader = summaryLoader;
 						this.ui.requestRender();
 					}
 
@@ -6399,7 +6861,7 @@ export class InteractiveMode {
 							return;
 						}
 
-						// The transcript drew the branch from its leaf entry.
+						// The transcript drew the branch from the snapshot the host sent for the move.
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
 						}
@@ -6409,6 +6871,7 @@ export class InteractiveMode {
 					} finally {
 						if (summaryLoader) {
 							summaryLoader.stop();
+							if (this.branchSummaryLoader === summaryLoader) this.branchSummaryLoader = undefined;
 							this.statusContainer.clear();
 						}
 					}
@@ -6479,7 +6942,7 @@ export class InteractiveMode {
 				},
 				current,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6576,7 +7039,7 @@ export class InteractiveMode {
 					this.showLoginAuthTypeSelector();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6622,7 +7085,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6716,7 +7179,7 @@ export class InteractiveMode {
 	/** The sign-in dialog, shown in place of the editor until the sign-in ends. */
 	private openSignInView(provider: string): SignInView {
 		if (this.signInView) return this.signInView;
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		const restore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 		const name = this.signIn?.provider === provider ? this.signIn.name : provider;
 		const view: SignInView = {
@@ -6792,7 +7255,7 @@ export class InteractiveMode {
 		await new Promise((resolve) => process.nextTick(resolve));
 
 		const showEditor = async (editor: Component): Promise<void> => {
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.editorContainer.clear();
 			this.editorContainer.addChild(editor);
 			await loaded(editor);
@@ -6947,14 +7410,13 @@ export class InteractiveMode {
 
 	private async handleShareCommand(): Promise<void> {
 		// Check if gh is available and logged in
-		try {
-			const authResult = spawnSync("gh", ["auth", "status"], { encoding: "utf-8" });
-			if (authResult.status !== 0) {
-				this.showError("GitHub CLI is not logged in. Run 'gh auth login' first.");
-				return;
-			}
-		} catch {
+		const authResult = spawnSync(programPath("gh"), ["auth", "status"], { encoding: "utf-8" });
+		if (authResult.error) {
 			this.showError("GitHub CLI (gh) is not installed. Install it from https://cli.github.com/");
+			return;
+		}
+		if (authResult.status !== 0) {
+			this.showError("GitHub CLI is not logged in. Run 'gh auth login' first.");
 			return;
 		}
 
@@ -6978,6 +7440,7 @@ export class InteractiveMode {
 		}
 
 		// Show cancellable loader, replacing the editor
+		this.leaveWorkViews();
 		const loader = new BorderedLoader(this.ui, theme, "Creating gist...");
 		this.editorContainer.clear();
 		this.editorContainer.addChild(loader);
@@ -7006,7 +7469,7 @@ export class InteractiveMode {
 
 		try {
 			const result = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve) => {
-				proc = spawn("gh", ["gist", "create", "--public=false", tmpFile]);
+				proc = spawn(programPath("gh"), ["gist", "create", "--public=false", tmpFile]);
 				let stdout = "";
 				let stderr = "";
 				proc.stdout?.on("data", (data) => {
@@ -7475,7 +7938,11 @@ export class InteractiveMode {
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
+		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
+		const cancelWorkTab = this.getAppKeyDisplay("app.work.tab.cancel");
+		const showWorkTabDetail = this.getAppKeyDisplay("app.work.tab.detail");
+		const followWorkTab = this.getAppKeyDisplay("app.work.tab.follow");
 		const focusPanels = this.getEditorKeyDisplay("tui.focus.next");
 
 		const sections: HotkeySection[] = [
@@ -7491,6 +7958,7 @@ export class InteractiveMode {
 					{ key: toggleAgentMode, action: "Toggle Build / Plan mode" },
 					{ key: togglePlanPane, action: "Switch conversation / plan pane focus" },
 					{ key: cycleThinkingLevel, action: "Cycle thinking level" },
+					{ key: nextWorkTab, action: "Next work tab in fullscreen: Main, subagents, jobs" },
 					{ key: openWork, action: "Inspect work: jobs, subagents, reviews" },
 				],
 			},
@@ -7547,6 +8015,10 @@ export class InteractiveMode {
 					{ key: dequeue, action: "Restore queued messages" },
 					{ key: pasteImage, action: "Paste image from clipboard" },
 					{ key: `${openWork} / /work`, action: "Inspect work without interrupting it" },
+					{ key: cancelWorkTab, action: "In a work tab: cancel its work, after confirmation" },
+					{ key: showWorkTabDetail, action: "In a work tab: show its details in the work inspector" },
+					{ key: followWorkTab, action: "In a work tab: pause or follow the latest text" },
+					{ key: "× / middle click", action: "Dismiss a finished subagent's tab" },
 					{ key: `${focusPanels} (empty editor)`, action: "Focus extension panel actions" },
 					{ key: "/", action: "Slash commands" },
 					{ key: "!", action: "Run bash command" },
@@ -7612,11 +8084,11 @@ export class InteractiveMode {
 		}
 	}
 
-	/** `/clear` and the new-session key: a running turn stops, then the client moves to a new session. */
+	/** `/clear` and the new-session key: a running turn and an active goal stop, then the client moves to a new session. */
 	private async handleClearCommand(): Promise<void> {
 		await this.clientConnected.promise;
-		if (this.store.phase?.operation === "turn") {
-			// Stop the turn before the move, so it is persisted as it stopped.
+		if (this.store.phase?.operation === "turn" || this.input.goalActive()) {
+			// Stop the turn before the move, so it is persisted as it stopped, and the goal, which would go on unseen.
 			await this.store.client.intent("abort");
 		}
 		// The editor keeps the keyboard, as while rendering waits for a move: what is typed meanwhile waits in it.
@@ -7776,6 +8248,25 @@ export class InteractiveMode {
 		}
 	}
 
+	/** Show `message` in the status area while `wait` runs, leaving the transcript's last status line in place. */
+	private async showingReviewWait<T>(message: string, wait: () => Promise<T>): Promise<T> {
+		const loader = new Loader(
+			this.ui,
+			(spinner) => theme.fg("accent", spinner),
+			(text) => theme.fg("muted", text),
+			message,
+		);
+		this.statusContainer.addChild(loader);
+		this.ui.requestRender();
+		try {
+			return await wait();
+		} finally {
+			loader.stop();
+			this.statusContainer.removeChild(loader);
+			this.ui.requestRender();
+		}
+	}
+
 	/** What to review, as the review intent's input: the pickers of the no-argument launcher. */
 	private async promptForReviewTarget(): Promise<IntentCommandInput | undefined> {
 		const branchLabel = "Against base branch";
@@ -7784,7 +8275,9 @@ export class InteractiveMode {
 		const prLabel = "Pull request";
 		const commitLabel = "Specific commit";
 		// The current branch's pull request, pinned by its URL as the picker shows it.
-		const currentPullRequest = (await this.reviewCompletions("url"))[0];
+		const [currentPullRequest] = await this.showingReviewWait("Looking for this branch's pull request...", () =>
+			this.reviewCompletions("url"),
+		);
 		const currentPullRequestLabel = currentPullRequest
 			? `Current PR ${sanitizeText(currentPullRequest.label ?? currentPullRequest.value)}`
 			: undefined;
@@ -7824,20 +8317,18 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The review's options in one form, from the grammar's declaration, starting at the `remembered` values, with
-	 * `extraFields` (such as the review models) after them: the review's input and every value the form answered.
-	 * Undefined when it is cancelled.
+	 * The review's options in one form of `fields`: the review's input, read by the grammar's declaration, and every
+	 * value the form answered. Undefined when it is cancelled.
 	 */
 	private async promptForReviewOptions(
 		command: IntentCommand,
-		remembered: Readonly<Record<string, IntentCommandValue>>,
-		extraFields: readonly UiNodeFormField[] = [],
+		fields: UiNodeFormField[],
 	): Promise<{ input: IntentCommandInput; values: Readonly<Record<string, IntentCommandValue>> } | undefined> {
 		const response = await this.showHostRequestDialog(
 			{
 				kind: "form",
 				title: "Review options (Enter starts the review)",
-				fields: [...intentCommandForm(command, remembered), ...extraFields],
+				fields,
 			},
 			{},
 		);
@@ -7858,19 +8349,12 @@ export class InteractiveMode {
 		} catch {
 			return undefined;
 		}
-		const references = models.map((model) => `${model.provider}/${model.id}`);
 		const current: ReviewModels = {
 			reviewModel: settings.reviewModel ?? null,
 			reviewVerifierModel: settings.reviewVerifierModel ?? null,
 		};
-		const options = (fallback: { value: string; label: string }, selected: string | null) => [
-			fallback,
-			// A setting that names a model the host no longer has stays, so the form does not change it unasked.
-			...(selected !== null && !references.includes(selected)
-				? [{ value: selected, label: `${selected} (unavailable)` }]
-				: []),
-			...references.map((value) => ({ value })),
-		];
+		const options = (fallback: { value: string; label: string }, selected: string | null) =>
+			modelFieldOptions(models, selected === null ? [] : [selected], (value) => `${value} (unavailable)`, fallback);
 		return {
 			current,
 			fields: [
@@ -7895,6 +8379,22 @@ export class InteractiveMode {
 				},
 			],
 		};
+	}
+
+	/**
+	 * `fields` with the options `engine` marks as models listing the host's models, which are read only for such an
+	 * engine. The options stay text when the host cannot say.
+	 */
+	private async withEngineModels(fields: UiNodeFormField[], engine: RpcReviewEngine): Promise<UiNodeFormField[]> {
+		const marked = Object.values(engine.parameters?.properties ?? {}).some(
+			(setting) => "format" in setting && setting.format === "model",
+		);
+		if (!marked) return fields;
+		try {
+			return reviewEngineModelFields(fields, engine, (await this.store.client.query("models")).models);
+		} catch {
+			return fields;
+		}
 	}
 
 	/**
@@ -7968,21 +8468,21 @@ export class InteractiveMode {
 
 	/**
 	 * The auxiliary tools the TUI's reviews may use besides their snapshot
-	 * tools (the `reviewTools` setting), of those the conversation offers
-	 * reviews: not its workspace file tools.
+	 * tools (the `reviewTools` setting), of those the host marks as reviewable;
+	 * a warning names the others.
 	 */
 	private async getReviewToolsForRun(): Promise<string[]> {
 		const configuredTools = this.settingsManager.getReviewTools() ?? [];
 		if (configuredTools.length === 0) return [];
 		const { tools } = await this.store.client.query("tools");
-		const availableToolNames = new Set(
-			tools.map((tool) => tool.name).filter((name) => !MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name)),
-		);
-		const selectedTools = configuredTools.filter((name) => availableToolNames.has(name));
-		if (selectedTools.length !== configuredTools.length) {
-			this.showWarning("Some configured auxiliary review tools are unavailable and were omitted.");
+		const reviewable = new Set(tools.filter((tool) => tool.reviewable).map((tool) => tool.name));
+		const omitted = configuredTools.filter((name) => !reviewable.has(name));
+		if (omitted.length > 0) {
+			this.showWarning(
+				`Not available to reviews, left out: ${omitted.map((name) => sanitizeText(name)).join(", ")}`,
+			);
 		}
-		return [...new Set(selectedTools)];
+		return configuredTools.filter((name) => reviewable.has(name));
 	}
 
 	private async showReviewToolsSelector(options: ReviewToolSelectorOption[]): Promise<string[] | undefined> {
@@ -8010,9 +8510,7 @@ export class InteractiveMode {
 	private async configureReviewTools(): Promise<void> {
 		let tools: QueryResult<"tools">["tools"];
 		try {
-			tools = (await this.store.client.query("tools")).tools.filter(
-				(tool) => !MUTABLE_WORKSPACE_REVIEW_TOOLS.has(tool.name),
-			);
+			tools = (await this.store.client.query("tools")).tools.filter((tool) => tool.reviewable);
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 			return;
@@ -8101,10 +8599,12 @@ export class InteractiveMode {
 			// The form opens with what the launcher last started this engine with; the built-in review adds its models.
 			const engineKey = chosen === STANDARD_ENGINE_WORD ? STANDARD_ENGINE_WORD : chosen.id;
 			const models = chosen === STANDARD_ENGINE_WORD ? await this.reviewModelFields() : undefined;
+			const fields = intentCommandForm(command, this.settingsManager.getReviewLastOptions(engineKey));
 			const answered = await this.promptForReviewOptions(
 				command,
-				this.settingsManager.getReviewLastOptions(engineKey),
-				models?.fields,
+				chosen === STANDARD_ENGINE_WORD
+					? [...fields, ...(models?.fields ?? [])]
+					: await this.withEngineModels(fields, chosen),
 			);
 			if (answered === undefined) {
 				this.showStatus("Review cancelled");
@@ -8135,7 +8635,7 @@ export class InteractiveMode {
 			);
 		}
 
-		await this.runReview(reviewEngineInput(input, engine), intentCommandUsage(command));
+		await this.runReview(reviewEngineInput(input, engine));
 	}
 
 	/**
@@ -8199,18 +8699,17 @@ export class InteractiveMode {
 	/**
 	 * Start a review as the conversation's detached `review` work (every engine runs the same way) and show the
 	 * job list on it: its progress, steps, and detail, and its cancel key. The command returns once the review has
-	 * started, so the conversation stays usable, and the footer's work line follows the review while the list is
-	 * closed. A review that completes while the list still shows it opens its findings in a new conversation
-	 * (`review_open_session`) and moves the client there; otherwise a status line says how it ended, and Open in
-	 * /work opens its findings.
+	 * started, before it captures what it reviews, so the conversation stays usable, and the footer's work line
+	 * follows the review while the list is closed. A review that completes while the list still shows it opens its
+	 * findings in a new conversation (`review_open_session`) and moves the client there; otherwise a status line says
+	 * how it ended, and Open in /work opens its findings.
 	 */
-	private async runReview(start: ReviewEngineStart, usage: string): Promise<void> {
+	private async runReview(start: ReviewEngineStart): Promise<void> {
 		let workId: string;
 		try {
 			workId = await this.startReview(start);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			this.showError(message.includes("git") || message.includes("repository") ? `${message} ${usage}` : message);
+			this.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
 		this.showWorkInspector(workId);
@@ -8232,7 +8731,7 @@ export class InteractiveMode {
 	}
 
 	private async openReviewFindings(workId: string): Promise<void> {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		// The review completed: the terminal keeps showing it done in the conversation of its findings.
 		this.openingRunOutcome = workRunOutcome("completed");
 		try {
@@ -8274,7 +8773,9 @@ export class InteractiveMode {
 			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
 		}
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
+		this.closeWorkTabs();
+		this.workTabStrip.dispose();
 		this.stopWorkTicker();
 		this.workRowsCoalescer.dispose();
 		this.unsubscribeWorkSource?.();
@@ -8291,6 +8792,10 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		this.composerBorder.stop();
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			this.builtInHeader.stopAnimation();
+		}
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = undefined;
 		this.planPaneInputUnsubscribe?.();

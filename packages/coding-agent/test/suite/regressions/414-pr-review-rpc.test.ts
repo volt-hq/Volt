@@ -11,6 +11,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { describeCodeHost, githubCliCodeHostProvider } from "../../../src/core/code-host/index.ts";
 import type { ConversationHost } from "../../../src/core/host/conversation-host.ts";
 import type { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
 import { intentRegistry } from "../../../src/core/protocol/intents/index.ts";
@@ -83,6 +84,8 @@ const listResult = Compile(QUERY_SCHEMAS.pull_requests.result);
 const prepareParams = Compile(INTENT_SCHEMAS.prepare_pr_review.input);
 const prepareResult = Compile(INTENT_SCHEMAS.prepare_pr_review.output);
 
+const codeHost = describeCodeHost(githubCliCodeHostProvider);
+
 function backend() {
 	return {
 		resolvePrReview: vi.fn<IrohRemotePrReviewRpcBackend["resolvePrReview"]>(async (workspaceName) => ({
@@ -92,6 +95,7 @@ function backend() {
 		listPullRequests: vi.fn<IrohRemotePrReviewRpcBackend["listPullRequests"]>(async (workspaceName) => ({
 			workspaceName,
 			provider: pullRequest.provider,
+			codeHost,
 			repository: pullRequest.repository,
 			pullRequests: [
 				{
@@ -104,12 +108,24 @@ function backend() {
 			],
 			truncated: false,
 		})),
+		listIssues: vi.fn<IrohRemotePrReviewRpcBackend["listIssues"]>(),
+		listRepositories: vi.fn<IrohRemotePrReviewRpcBackend["listRepositories"]>(async (workspaceName) => ({
+			workspaceName,
+			repositories: [],
+			truncated: false,
+		})),
 		preparePrReview: vi.fn<IrohRemotePrReviewRpcBackend["preparePrReview"]>(async (workspaceName, request) => ({
 			workspaceName,
 			sessionId: request.sessionId,
 			worktreeId: "pr-414",
 			pullRequest,
 			disposition: "created" as const,
+		})),
+		mergePullRequest: vi.fn<IrohRemotePrReviewRpcBackend["mergePullRequest"]>(async (workspaceName, request) => ({
+			workspaceName,
+			repository: "volt-hq/volt",
+			number: Number(request.number),
+			merged: true as const,
 		})),
 	} satisfies IrohRemotePrReviewRpcBackend;
 }
@@ -377,6 +393,7 @@ describe("#414 PR review utility transport", () => {
 		host.listPullRequests.mockResolvedValue({
 			workspaceName: "volt",
 			provider: "github",
+			codeHost,
 			repository: pullRequest.repository,
 			pullRequests: [
 				{

@@ -6,6 +6,7 @@
  * workers as processes.
  */
 
+import { KeepAwakeController } from "../../src/daemon/keep-awake.ts";
 import type { RunWorkerOptions } from "../../src/daemon/worker/host.ts";
 import { runWorker } from "../../src/daemon/worker/host.ts";
 import type {
@@ -15,12 +16,20 @@ import type {
 	WorkerLaunchRequest,
 } from "../../src/daemon/worker-launcher.ts";
 
-export class InProcessWorkerLauncher implements WorkerLauncher {
-	private readonly options: Pick<RunWorkerOptions, "lockRetryMs">;
+/** A keep-awake controller that starts no process: it does not know the platform. */
+export const inertKeepAwake = (): KeepAwakeController => new KeepAwakeController({ platform: "aix" });
 
-	/** `lockRetryMs`: how long a worker's primary open retries a held lock (75 s by default). */
-	constructor(options: Pick<RunWorkerOptions, "lockRetryMs"> = {}) {
-		this.options = options;
+type InProcessWorkerOptions = Pick<RunWorkerOptions, "lockRetryMs" | "createKeepAwake">;
+
+export class InProcessWorkerLauncher implements WorkerLauncher {
+	private readonly options: InProcessWorkerOptions;
+
+	/**
+	 * `lockRetryMs`: how long a worker's primary open retries a held lock (75 s by default). `createKeepAwake`: what
+	 * keeps the computer awake for a goal; nothing does by default.
+	 */
+	constructor(options: InProcessWorkerOptions = {}) {
+		this.options = { createKeepAwake: inertKeepAwake, ...options };
 	}
 
 	launch(request: WorkerLaunchRequest): LaunchedWorker {

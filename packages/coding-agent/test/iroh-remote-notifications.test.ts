@@ -6,7 +6,7 @@
  */
 
 import { Buffer } from "node:buffer";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { ToolResultMessage } from "@hansjm10/volt-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { HostFrame, ProjectedEntry, RemoteGrant } from "@hansjm10/volt-protocol";
@@ -49,6 +49,7 @@ const reviewMocks = vi.hoisted(() => ({
 		resolution: {
 			description: "uncommitted changes",
 			diffCommand: "git diff HEAD",
+			changedFiles: [],
 			diff: "diff",
 			truncated: false,
 		},
@@ -84,6 +85,8 @@ vi.mock("../src/core/review.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof ReviewModule>();
 	return {
 		...actual,
+		// The id a start gives its work.
+		createReviewWorkflowId: () => "review:test",
 		prepareReviewWorkflow: reviewMocks.prepareReviewWorkflow,
 		executeReviewWorkflow: reviewMocks.executeReviewWorkflow,
 	};
@@ -1012,6 +1015,176 @@ describe("Iroh remote completion notifications", () => {
 		expect(harness.host.list()).toEqual([conversation]);
 		expect(conversation.closed).toBe(false);
 	});
+
+	describe("for goals", () => {
+		const OBJECTIVE = "Complete the Acme export";
+		const FINISHED = "Volt finished in volt-app";
+
+		/** A conversation with two devices, "a" and "b", and a goal turn that runs until it is released. */
+		async function setupGoal() {
+			const { harness, conversation } = await setup();
+			const { session } = conversation;
+			const started = Promise.withResolvers<void>();
+			const released = Promise.withResolvers<void>();
+			cleanups.push(async () => released.resolve());
+			const responses = Array.from({ length: 20 }, () => fauxAssistantMessage("Nothing changed"));
+			harness.faux.setResponses(responses);
+			const device = async (clientNodeId: string) => {
+				const { delivered, deliverNotification } = recordingDelivery();
+				const connected = await connectDevice(harness, conversation, {
+					notifications: {
+						hostNodeId: TEST_HOST_NODE_ID,
+						clientNodeId,
+						workspaceName: "volt-app",
+						delivery: { deliverNotification },
+					},
+				});
+				return { ...connected, delivered, titles: () => delivered.map(({ title }) => title) };
+			};
+			const a = await device("client-a");
+			const b = await device("client-b");
+			return {
+				harness,
+				conversation,
+				a,
+				b,
+				/** Have the next request wait for `release`, or for the turn's abort. */
+				holdTurn(): void {
+					harness.faux.setResponses([
+						async (_context, options) => {
+							started.resolve();
+							options?.signal?.addEventListener("abort", () => released.resolve(), { once: true });
+							await released.promise;
+							return fauxAssistantMessage("The report");
+						},
+						...responses,
+					]);
+				},
+				started: started.promise,
+				release: () => released.resolve(),
+				async start(phone: RemotePhone, input: { objective?: string } = { objective: OBJECTIVE }): Promise<void> {
+					expect(await phone.intent("start_goal", input)).toMatchObject({ type: "accepted" });
+				},
+				/** Commit the goal as complete, as the check of a finishing call does during its turn. */
+				async complete(): Promise<void> {
+					const goal = session.planningState.goal!;
+					await session.sessionWriter.appendPlanningState({
+						mode: "build",
+						plan: null,
+						goal: { ...goal, status: "complete" },
+					});
+				},
+				/** Prompt from both devices once nothing runs: what is pushed for that comes after all the goal had to push. */
+				async promptAfterwards(): Promise<void> {
+					for (const { phone, titles } of [a, b]) {
+						await idle(conversation);
+						await prompt(phone, "Thanks");
+						await vi.waitFor(() => expect(titles()).toContain(FINISHED));
+					}
+				},
+			};
+		}
+
+		test("push once to the device that started one, when it ended between turns, and never say what it was", async () => {
+			const { harness, conversation, a, b, start, promptAfterwards } = await setupGoal();
+			const { sessionId } = conversation.session;
+			await start(a.phone);
+			await vi.waitFor(() => expect(a.delivered).toHaveLength(1));
+			expect(conversation.session.planningState.goal?.status).toBe("incomplete");
+			expect(harness.faux.state.callCount).toBe(5);
+			expect(a.delivered).toEqual([
+				{
+					eventId: expect.stringMatching(new RegExp(`^conversation:${sessionId}:[^:]+:completed$`)),
+					hostNodeId: TEST_HOST_NODE_ID,
+					kind: "conversation_completed",
+					title: "Goal incomplete in volt-app",
+					body: "Open Volt to see what is left.",
+					sessionId,
+					workspaceName: "volt-app",
+				},
+			]);
+
+			await promptAfterwards();
+			expect(a.titles()).toEqual(["Goal incomplete in volt-app", FINISHED]);
+			expect(b.titles()).toEqual([FINISHED]);
+			expect(JSON.stringify([a.delivered, b.delivered])).not.toContain("Acme");
+		});
+
+		test("push after the turn it completed in, and nothing for what devices send meanwhile", async () => {
+			const { conversation, a, b, holdTurn, started, release, start, complete, promptAfterwards } =
+				await setupGoal();
+			holdTurn();
+			await start(a.phone);
+			await started;
+			for (const { phone } of [a, b]) {
+				expect(await phone.intent("steer", { message: "Mind the dates" })).toMatchObject({ type: "accepted" });
+			}
+			await complete();
+			await vi.waitFor(() => expect(conversation.session.planningState.goal?.status).toBe("complete"));
+			expect(conversation.session.operation).toBe("turn");
+			expect(a.delivered).toEqual([]);
+
+			release();
+			await vi.waitFor(() => expect(a.delivered).toHaveLength(1));
+			expect(conversation.session.isBusy).toBe(false);
+			expect(a.delivered[0]).toMatchObject({
+				kind: "conversation_completed",
+				title: "Goal complete in volt-app",
+				body: "Open Volt to read the report.",
+			});
+			await promptAfterwards();
+			expect(a.titles()).toEqual(["Goal complete in volt-app", FINISHED]);
+			expect(b.titles()).toEqual([FINISHED]);
+		});
+
+		test("push nothing for a stopped one, and its next end to the device that resumed it", async () => {
+			const { conversation, a, b, holdTurn, started, start, promptAfterwards } = await setupGoal();
+			holdTurn();
+			await start(a.phone);
+			await started;
+			expect(await a.phone.intent("abort", {})).toMatchObject({ type: "accepted" });
+			await idle(conversation);
+			expect(conversation.session.planningState.goal?.status).toBe("stopped");
+
+			await start(b.phone, {});
+			await vi.waitFor(() => expect(b.titles()).toEqual(["Goal incomplete in volt-app"]));
+			// Resumed once more, the same goal ends once more.
+			await start(b.phone, {});
+			await vi.waitFor(() => expect(b.delivered).toHaveLength(2));
+			await promptAfterwards();
+			expect(a.titles()).toEqual([FINISHED]);
+			expect(b.titles()).toEqual(["Goal incomplete in volt-app", "Goal incomplete in volt-app", FINISHED]);
+		});
+
+		test("push nothing for one the terminal started", async () => {
+			const { conversation, a, b, promptAfterwards } = await setupGoal();
+			await conversation.session.runGoal(OBJECTIVE);
+			await vi.waitFor(() => expect(conversation.session.planningState.goal?.status).toBe("incomplete"));
+			await promptAfterwards();
+			expect([a.titles(), b.titles()]).toEqual([[FINISHED], [FINISHED]]);
+		});
+
+		test("push nothing when the turn it completed in was aborted", async () => {
+			const { a, b, holdTurn, started, start, complete, promptAfterwards } = await setupGoal();
+			holdTurn();
+			await start(a.phone);
+			await started;
+			await complete();
+			expect(await b.phone.intent("abort", {})).toMatchObject({ type: "accepted" });
+			await promptAfterwards();
+			expect([a.titles(), b.titles()]).toEqual([[FINISHED], [FINISHED]]);
+		});
+
+		test("still push after the device's stream ended", async () => {
+			const { a, holdTurn, started, release, start } = await setupGoal();
+			holdTurn();
+			await start(a.phone);
+			await started;
+			await a.connection.close();
+			release();
+			await vi.waitFor(() => expect(a.titles()).toEqual(["Goal incomplete in volt-app"]));
+		});
+	});
 });
 
 describe("Iroh remote transcript views", () => {
@@ -1155,14 +1328,15 @@ describe("Iroh remote transcript views", () => {
 			return "view" in entry ? entry.view : undefined;
 		};
 		// Tool items present the redacted calls: clients render the presentation.
+		const command = `pwd && cat ${["/workspace", "src", "index.ts"].join(sep)}`;
 		const bash = await view(bashId);
 		expect(bash).toMatchObject({
 			role: "tool",
 			toolName: "bash",
 			status: "completed",
-			text: "$ pwd && cat /workspace/src/index.ts (completed)",
+			text: `$ ${command} (completed)`,
 		});
-		expect(JSON.stringify(bash?.presentation)).toContain("pwd && cat /workspace/src/index.ts");
+		expect(JSON.stringify(bash?.presentation)).toContain(JSON.stringify(command).slice(1, -1));
 		const read = await view(readId);
 		expect(read).toMatchObject({
 			role: "tool",

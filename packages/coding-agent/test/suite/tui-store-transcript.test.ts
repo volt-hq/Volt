@@ -14,7 +14,7 @@ import {
 	type Usage,
 } from "@hansjm10/volt-ai";
 import type { ProjectedEntry } from "@hansjm10/volt-protocol";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { type TuiStore, transcriptOf } from "../../src/modes/interactive/client/tui-store.ts";
 import { loseLog } from "../lost-conversation-lock.ts";
@@ -30,7 +30,14 @@ type ModeAccess = {
 	handleFatalRuntimeError(prefix: string, error: unknown, options?: { unsentDraft?: string }): Promise<void>;
 };
 
-const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
+// Faux bash calls give no description, so their cards keep the `$ command` title.
+const SETTINGS = {
+	theme: "dark",
+	quietStartup: true,
+	lsp: { enabled: false },
+	compaction: { enabled: false },
+	requireBashDescription: false,
+};
 
 const USAGE: Usage = {
 	input: 1,
@@ -101,6 +108,14 @@ function occurrences(text: string, part: string): number {
 	return text.split(part).length - 1;
 }
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("the TUI's transcript from its store", () => {
 	it("draws the conversation's log at startup from the snapshot: messages, and calls as the host presented them", async () => {
 		const { tui } = await start({
@@ -128,7 +143,7 @@ describe("the TUI's transcript from its store", () => {
 			},
 		});
 
-		const shown = await waitForScreen(tui, "list the files", "✓ $ ls -la", "file-b", "Two files.");
+		const shown = await waitForScreen(tui, "list the files", "⢾⡷ $ ls -la", "file-b", "Two files.");
 		expect(occurrences(shown, "ls -la")).toBe(1);
 		expect(tui.store.transcript().map((entry) => entry.type)).toEqual(["message", "message", "message", "message"]);
 	});
@@ -149,11 +164,11 @@ describe("the TUI's transcript from its store", () => {
 			]);
 
 			const run = session.prompt("run it");
-			await waitForScreen(tui, "run it", "● $ printf", "first");
+			await waitForScreen(tui, "run it", "⠊⠱ $ printf", "first");
 			await run;
 			await session.waitForIdle();
-			const shown = await waitForScreen(tui, "✓ $ printf", "second", "finished");
-			expect(shown).not.toContain("● $ printf");
+			const shown = await waitForScreen(tui, "⢾⡷ $ printf", "second", "finished");
+			expect(shown).not.toContain("⠊⠱ $ printf");
 			expect(occurrences(shown, "sleep 3")).toBe(1);
 		},
 	);
@@ -181,7 +196,7 @@ describe("the TUI's transcript from its store", () => {
 			},
 		]);
 		const shown = await waitForScreen(tui, "$ make check");
-		expect(shown).toContain("○ $ make check");
+		expect(shown).toContain("⢎⡱ $ make check");
 	});
 
 	it("shows why an aborted turn's calls never ran, and a failed turn's error", async () => {
@@ -197,7 +212,7 @@ describe("the TUI's transcript from its store", () => {
 				{ stopReason: "aborted" },
 			),
 		);
-		await waitForScreen(tui, "Starting.", "✗ read", "Operation aborted");
+		await waitForScreen(tui, "Starting.", "⡱⢎ read", "Operation aborted");
 
 		await session.sessionWriter.appendMessage(
 			assistant(session, [{ type: "text", text: "Partial." }], {
@@ -261,7 +276,9 @@ describe("the TUI's transcript from its store", () => {
 					title: "Mode marks",
 					steps: [{ id: draft.steps[0]!.id, text: "First step" }, { text: "Second step" }],
 				});
+				await session.sessionWriter.appendMessage({ role: "user", content: "planned", timestamp: Date.now() });
 				await session.setAgentMode("build");
+				await session.sessionWriter.appendMessage({ role: "user", content: "built", timestamp: Date.now() });
 			},
 		});
 		const plan = "Plan mode · agent tools are read-only";
@@ -274,6 +291,37 @@ describe("the TUI's transcript from its store", () => {
 		await vi.waitFor(async () => expect(occurrences(await screen(tui), plan)).toBe(2));
 		expect(occurrences(await screen(tui), "Build mode")).toBe(1);
 	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"keeps switches with nothing between them on one divider in %s, from the log at startup and live",
+		async (tuiMode) => {
+			const { tui, session } = await start({
+				tuiMode,
+				before: async (session) => {
+					await session.sessionWriter.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+					for (const mode of ["plan", "build", "plan"] as const) await session.setAgentMode(mode);
+				},
+			});
+			const plan = "Plan mode · agent tools are read-only";
+			const shown = await waitForScreen(tui, "hello", plan);
+			expect(occurrences(shown, plan)).toBe(1);
+			expect(shown).not.toContain("Build mode");
+
+			await session.setAgentMode("build");
+			expect(await waitForScreen(tui, "Build mode")).not.toContain(plan);
+			await session.setAgentMode("plan");
+			const again = await waitForScreen(tui, plan);
+			expect(occurrences(again, plan)).toBe(1);
+			expect(again).not.toContain("Build mode");
+
+			// A row after the divider keeps it: the next switch draws its own.
+			await session.sessionWriter.appendMessage({ role: "user", content: "research", timestamp: Date.now() });
+			await session.setAgentMode("build");
+			const after = await waitForScreen(tui, plan, "research", "Build mode");
+			expect(after.indexOf(plan)).toBeLessThan(after.indexOf("research"));
+			expect(after.indexOf("research")).toBeLessThan(after.indexOf("Build mode"));
+		},
+	);
 
 	it.each([
 		{ tuiMode: "regular", compactedAtStartup: false },
@@ -320,7 +368,7 @@ describe("the TUI's transcript from its store", () => {
 
 			await session.setAgentMode("plan");
 			await vi.waitFor(async () => expect(occurrences(await screen(tui), plan)).toBe(2));
-			expect(occurrences(await screen(tui), "Build mode")).toBe(1);
+			expect(await screen(tui)).not.toContain("Build mode");
 		},
 	);
 

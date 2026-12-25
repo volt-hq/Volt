@@ -271,23 +271,20 @@ describe("a review started in a worktree", () => {
 		const client = await createLoopbackClient(harness.host, source);
 		cleanups.push(() => client.stop());
 
-		const started = await client.intent("review", { target: "uncommitted", engine: LOOK });
-		const workId = (started as { result: { workId: string } }).result.workId;
-		await vi.waitFor(() => expect(getReviewRun(source.session.sessionManager, workId)?.status).toBe("completed"));
+		const record = await completedReview(client, source, { target: "uncommitted", engine: LOOK });
 
 		// The engine saw the worktree's change, not the home checkout's.
 		expect(real(runs[0]!.cwd)).toBe(real(worktree));
 		expect(real(runs[0]!.target.root)).toBe(real(worktree));
 		expect(runs).toHaveLength(1);
-		const record = getReviewRun(source.session.sessionManager, workId)!;
 		expect(record.target.files.map((file) => file.path)).toEqual(["src/feature.ts"]);
 		expect(record.workDirectory).toMatchObject({ managed: false });
 		expect(real(record.workDirectory!.worktreeRoot!)).toBe(real(worktree));
 		// Clients never see the host path.
-		const result = await client.query("review.result", { runId: workId });
+		const result = await client.query("review.result", { runId: record.runId });
 		expect(result).not.toHaveProperty("workDirectory");
 
-		await client.intent("review_open_session", { runId: workId });
+		await client.intent("review_open_session", { runId: record.runId });
 		await vi.waitFor(() => expect(client.conversation).not.toBe(source.id));
 		const fix = harness.host.list().find((conversation) => conversation.id === client.conversation);
 		expect(fix).toBeDefined();
@@ -379,7 +376,13 @@ describe("a review started in a worktree", () => {
 		expect(real(source.session.workDirectory)).toBe(real(source.cwd));
 
 		const discussions = discussionsOf(harness, source);
-		harness.faux.setResponses([fauxAssistantMessage("Discussed.")]);
+		let kickoff = "";
+		harness.faux.setResponses([
+			(context) => {
+				kickoff = JSON.stringify(context.messages);
+				return fauxAssistantMessage("Discussed.");
+			},
+		]);
 		const started = await discussions.start(run.runId, [finding.id], "start");
 		expect(started.results).toMatchObject([{ outcome: "created" }]);
 		const first = started.results[0]!.discussion!;
@@ -387,6 +390,10 @@ describe("a review started in a worktree", () => {
 		expect(real(child.session.workDirectory)).toBe(real(worktree));
 		expect(real(child.cwd)).toBe(real(source.cwd));
 		await child.session.waitForIdle();
+		expect(kickoff).toContain("This kickoff requests analysis only, not implementation");
+		expect(kickoff).toContain("Only when the user asks you to implement a fix");
+		expect(kickoff).toContain("one fresh general subagent");
+		expect(kickoff).toContain("at most one correction pass");
 
 		const reset = await discussions.reset(first.discussionId, first.sessionId, "reset");
 		expect(reset.status).toBe("reset");
@@ -399,12 +406,15 @@ describe("starting a review on the built-in pipeline", () => {
 	/** A session working in `workDirectory` (a worktree of `home` when they differ), recording its holds. */
 	function session(home: string, workDirectory: string) {
 		const holds = { taken: 0, released: 0 };
+		const ended: unknown[] = [];
 		const state =
 			workDirectory === home ? undefined : { path: workDirectory, worktreeRoot: workDirectory, managed: false };
 		const fake = {
 			workDirectory,
 			workDirectoryState: state,
+			model: {},
 			modelRegistry: { authStorage: {} },
+			settingsManager: { getReviewModel: () => undefined, getReviewVerifierModel: () => undefined },
 			holdWorkDirectory: () => {
 				holds.taken++;
 				return () => {
@@ -412,16 +422,17 @@ describe("starting a review on the built-in pipeline", () => {
 				};
 			},
 			work: {
+				settled: async () => {},
 				start: async (
 					_kind: string,
 					_input: unknown,
-					execute: (ctx: { signal: AbortSignal }) => Promise<unknown>,
+					execute: (ctx: { signal: AbortSignal; progress: () => void }) => Promise<unknown>,
 				) => {
-					await execute({ signal: new AbortController().signal });
+					ended.push(await execute({ signal: new AbortController().signal, progress: () => {} }));
 				},
 			},
 		};
-		return { session: fake as unknown as ReviewStartSession, holds };
+		return { session: fake as unknown as ReviewStartSession, holds, ended };
 	}
 
 	/** A pipeline that records the directory each step ran in, and fails its preparation when asked. */
@@ -439,7 +450,7 @@ describe("starting a review on the built-in pipeline", () => {
 				return {
 					workflowId: "review-1",
 					action: "review.uncommitted",
-					resolution: { description: "uncommitted changes", dispose: async () => {} },
+					resolution: { description: "uncommitted changes", changedFiles: [], dispose: async () => {} },
 				};
 			},
 			execute: async (options: { cwd: string }) => {
@@ -470,13 +481,31 @@ describe("starting a review on the built-in pipeline", () => {
 		expect(holds).toEqual(recorded ? { taken: 1, released: 1 } : { taken: 0, released: 0 });
 	});
 
+	it("releases the worktree when the capture fails", async () => {
+		const { session: fake, holds, ended } = session("/repo", "/worktree");
+		const { pipeline: stub, cwds } = pipeline(true);
+
+		await startConversationReview(fake, environment, stub, { kind: "uncommitted" }, { remote: false });
+		expect(ended).toEqual([{ outcome: "failed", error: "No changes to review" }]);
+		expect(cwds.execute).toEqual([]);
+		expect(holds).toEqual({ taken: 1, released: 1 });
+	});
+
 	it("releases the worktree when the review does not start", async () => {
-		const { session: fake, holds } = session("/repo", "/worktree");
-		const { pipeline: stub } = pipeline(true);
+		const { session: fake, holds, ended } = session("/repo", "/worktree");
+		const { pipeline: stub, cwds } = pipeline();
 
 		await expect(
-			startConversationReview(fake, environment, stub, { kind: "uncommitted" }, { remote: false }),
-		).rejects.toThrow("No changes to review");
+			startConversationReview(
+				fake,
+				environment,
+				stub,
+				{ kind: "uncommitted" },
+				{ remote: false, controls: { focus: "x".repeat(4_001) } },
+			),
+		).rejects.toThrow("Review focus must be at most");
+		expect(ended).toEqual([]);
+		expect(cwds.prepare).toEqual([]);
 		expect(holds).toEqual({ taken: 1, released: 1 });
 	});
 });

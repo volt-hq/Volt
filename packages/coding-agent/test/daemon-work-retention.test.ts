@@ -30,7 +30,7 @@ async function liveWorker() {
 		},
 		currentGeneration: () => 1,
 		detachedRuntimeTtlMs: () => TTL_MS,
-		sessionInWorkspace: async () => true,
+		sessionInWorkspace: async () => undefined,
 		audit: () => {},
 	});
 	let requestId = 0;
@@ -108,9 +108,18 @@ describe("daemon running work retention", () => {
 			await vi.advanceTimersByTimeAsync(5 * TTL_MS);
 			expect(closes()).toEqual([]);
 			expect(registry.list()).toMatchObject([{ state: "live", sessionIds: [SESSION_ID] }]);
+			// The session list reports what keeps it: running.
+			expect(registry.runtimeStates("ws").get(SESSION_ID)).toEqual({
+				runtimeState: "detached",
+				runtimeActivity: "running",
+			});
 
 			// Idle again: the full TTL runs from now, not what was left of it.
 			await send({ type: "worker_activity", activeSessionIds: [] });
+			expect(registry.runtimeStates("ws").get(SESSION_ID)).toEqual({
+				runtimeState: "detached",
+				runtimeActivity: "idle",
+			});
 			await vi.advanceTimersByTimeAsync(TTL_MS - 1);
 			expect(closes()).toEqual([]);
 			await vi.advanceTimersByTimeAsync(1);

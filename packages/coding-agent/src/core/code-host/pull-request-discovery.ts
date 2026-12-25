@@ -147,7 +147,7 @@ async function discoverRemoteRepositories(
 	const remoteNames = remotesResult.stdout
 		.split(/\r?\n/)
 		.map((name) => name.trim())
-		.filter((name) => REMOTE_NAME_PATTERN.test(name))
+		.filter((name) => REMOTE_NAME_PATTERN.test(name) && (!request.review || name === request.review.remote))
 		.slice(0, MAX_REMOTES);
 	const repositories: RemoteRepository[] = [];
 	for (const remote of remoteNames) {
@@ -158,6 +158,9 @@ async function discoverRemoteRepositories(
 		}
 		for (const line of urls.stdout.split(/\r?\n/)) {
 			const repository = canonicalize(line);
+			if (request.review && line && repository?.canonicalId !== request.review.repositoryId) {
+				return { state: "unavailable", reason: "repository_ambiguous" };
+			}
 			if (repository) repositories.push({ remote, repository });
 		}
 	}
@@ -286,16 +289,21 @@ export async function discoverPullRequest(
 	const discovered = await discoverRemoteRepositories(normalized, canonicalize);
 	if (!Array.isArray(discovered)) return discovered;
 	if (discovered.length === 0) return { state: "unavailable", reason: "unsupported_repository" };
-	const headTarget = await selectHeadTarget(normalized, discovered, canonicalize);
-	if ("state" in headTarget) return headTarget;
-	const head = headTarget.repository;
-	const provider = providers.find((candidate) => candidate.id === head.providerId);
+	// A review pins the base remote, PR number and head repository. Its generated local
+	// branch has no meaningful upstream, and the fork need not be a local remote.
+	const { review } = request;
+	const target = review
+		? { repository: discovered[0]!.repository, branch }
+		: await selectHeadTarget(normalized, discovered, canonicalize);
+	if ("state" in target) return target;
+	const { repository: source } = target;
+	const provider = providers.find((candidate) => candidate.id === source.providerId);
 	if (!provider?.listPullRequestsForHeadBranch) return { state: "unavailable", reason: "unsupported_repository" };
 
 	// Base candidates: every repository the remotes name on the head's provider and host, such as a fork's parent.
 	const repositories = new Map<string, CanonicalCodeHostRepository>();
 	for (const { repository } of discovered) {
-		if (repository.providerId === head.providerId && repository.host === head.host) {
+		if (repository.providerId === source.providerId && repository.host === source.host) {
 			repositories.set(repository.canonicalId, repository);
 		}
 	}
@@ -307,7 +315,7 @@ export async function discoverPullRequest(
 			const listed = await provider.listPullRequestsForHeadBranch({
 				cwd: request.cwd,
 				repository,
-				branch: headTarget.branch,
+				branch: target.branch,
 				...(request.signal === undefined ? {} : { signal: request.signal }),
 			});
 			if (!listed.ok) return { state: "unavailable", reason: listed.reason };
@@ -329,20 +337,21 @@ export async function discoverPullRequest(
 					return { state: "unavailable", reason: "invalid_response" };
 				}
 				if (
-					pullRequest.headRepository.canonicalId !== head.canonicalId ||
-					pullRequest.headBranch !== headTarget.branch ||
+					(review && pullRequest.number !== review.number) ||
+					pullRequest.headRepository.canonicalId !== (review?.headRepositoryId ?? source.canonicalId) ||
+					pullRequest.headBranch !== target.branch ||
 					pullRequest.headOid.toLowerCase() !== headOid
 				) {
 					continue;
 				}
 				matches.set(`${repository.canonicalId}#${pullRequest.number}`, {
-					providerId: head.providerId,
+					providerId: source.providerId,
 					repository,
-					headRepository: head,
+					headRepository: review ? pullRequest.headRepository : source,
 					number: pullRequest.number,
 					title: pullRequest.title.slice(0, MAX_TITLE_CHARS),
 					status: pullRequest.status,
-					headBranch: headTarget.branch,
+					headBranch: target.branch,
 					matchedHeadOid: headOid,
 				});
 			}

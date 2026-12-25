@@ -1,9 +1,9 @@
 import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanState } from "../src/core/planning.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { initTheme, setTheme } from "../src/core/theme/runtime.ts";
 import {
 	type PlanDetailsAction,
 	PlanDetailsComponent,
@@ -86,10 +86,6 @@ function createDetails(
 	});
 }
 
-afterEach(() => {
-	vi.unstubAllEnvs();
-});
-
 describe("Plan TUI components", () => {
 	it("shows the strip only once there is a plan and bounds it at narrow widths", () => {
 		initTheme("dark");
@@ -101,9 +97,7 @@ describe("Plan TUI components", () => {
 		const rendered = new PlanStatusComponent({ mode: "build", plan: active }).render(80).lines;
 		expect(plain(rendered)).toMatch(/PLAN · EXECUTING {2}Native Plan Mode +\S+ 4\/12\n/);
 		// The item execution is on, numbered as the cards number it, between the one before it and the one after.
-		expect(plain(rendered.slice(1))).toMatch(
-			/^ {2}(\[x\]|✓) 4 Plan step 4\n {2}(\[>\]|●) 5 Plan step 5\n {2}(\[ \]|○) 6 Plan step 6$/,
-		);
+		expect(plain(rendered.slice(1))).toMatch(/^ {3}⢾⡷ 4 Plan step 4\n {3}⠊⠱ 5 Plan step 5\n {3}⢎⡱ 6 Plan step 6$/);
 		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 
 		// The strip keeps to an item's text; its detail is the plan pane's to show.
@@ -142,7 +136,7 @@ describe("Plan TUI components", () => {
 		let rows = 40;
 		const status = new PlanStatusComponent({ mode: "build", plan }, { getTerminalRows: () => rows });
 		const body = (): string[] => plain(status.render(80).lines.slice(1)).split("\n");
-		const [done, on, todo] = ["(?:\\[x\\]|✓)", "(?:\\[>\\]|●)", "(?:\\[ \\]|○)"];
+		const [done, on, todo] = ["⢾⡷", "⠊⠱", "⢎⡱"];
 		const matches = (lines: string[], patterns: string[]): void => {
 			expect(lines).toHaveLength(patterns.length);
 			for (const [index, pattern] of patterns.entries()) expect(lines[index]).toMatch(new RegExp(`^${pattern}$`));
@@ -150,16 +144,16 @@ describe("Plan TUI components", () => {
 
 		// Entering an outcome: the item finished before it, then the outcome with its substeps under it.
 		matches(body(), [
-			`  ${done} 1\\.2 Task a2`,
-			`  ${on} 2 Second outcome {2}0/2 tasks`,
-			`    ${on} 2\\.1 Task b1`,
-			`    ${todo} 2\\.2 Task b2`,
+			`   ${done} 1\\.2 Task a2`,
+			`   ${on} 2 Second outcome {2}0/2 tasks`,
+			`      ${on} 2\\.1 Task b1`,
+			`      ${todo} 2\\.2 Task b2`,
 		]);
 		// A terminal of 24 rows leaves the outcome out; a shorter one keeps to the item execution is on.
 		rows = 24;
-		matches(body(), [`  ${done} 1\\.2 Task a2`, `  ${on} 2\\.1 Task b1`, `  ${todo} 2\\.2 Task b2`]);
+		matches(body(), [`   ${done} 1\\.2 Task a2`, `   ${on} 2\\.1 Task b1`, `   ${todo} 2\\.2 Task b2`]);
 		rows = 23;
-		matches(body(), [`  ${on} 2\\.1 Task b1`]);
+		matches(body(), [`   ${on} 2\\.1 Task b1`]);
 
 		// Within an outcome, the finished substep sits under it too; the item after it may be another outcome's.
 		rows = 40;
@@ -176,10 +170,10 @@ describe("Plan TUI components", () => {
 			},
 		});
 		matches(body(), [
-			`  ${on} 2 Second outcome {2}1/2 tasks`,
-			`    ${done} 2\\.1 Task b1`,
-			`    ${on} 2\\.2 Task b2`,
-			`  ${todo} 3 Flat outcome`,
+			`   ${on} 2 Second outcome {2}1/2 tasks`,
+			`      ${done} 2\\.1 Task b1`,
+			`      ${on} 2\\.2 Task b2`,
+			`   ${todo} 3 Flat outcome`,
 		]);
 		// The last item has nothing after it, and an outcome without substeps has no row of its own.
 		status.setPlanning({
@@ -193,7 +187,7 @@ describe("Plan TUI components", () => {
 				],
 			},
 		});
-		matches(body(), [`  ${done} 2\\.2 Task b2`, `  ${on} 3 Flat outcome`]);
+		matches(body(), [`   ${done} 2\\.2 Task b2`, `   ${on} 3 Flat outcome`]);
 	});
 
 	it("names a ready plan and its size on one row at every width, leaving its keys to the composer", () => {
@@ -211,7 +205,7 @@ describe("Plan TUI components", () => {
 			}
 			// A long title gives way to the size.
 			const long = plain(new PlanStatusComponent({ mode: "plan", plan: longPlan() }).render(60).lines);
-			expect(long).toMatch(/^(◆ )?PLAN · READY {2}A deliberately.*… +3 steps$/);
+			expect(long).toMatch(/^⠭⠭ PLAN · READY {2}A deliberately.*… +3 steps$/);
 		} finally {
 			setKeybindings(new KeybindingsManager());
 		}
@@ -228,10 +222,10 @@ describe("Plan TUI components", () => {
 				const rendered = status.render(width).lines;
 				const text = plain(rendered);
 				expect(text).toMatch(/PLAN · DRAFT {2}Native Plan Mode +12 steps\n/);
-				expect(text).toMatch(/^ {2}(\[x\]|✓) 1 Plan step 1$/m);
-				expect(text).toMatch(/^ {2}(\[>\]|●) 5 Plan step 5$/m);
+				expect(text).toMatch(/^ {3}⢾⡷ 1 Plan step 1$/m);
+				expect(text).toMatch(/^ {3}⠊⠱ 5 Plan step 5$/m);
 				expect(text).not.toContain("Plan step 6");
-				expect(text).toMatch(/^ {2}… 7 more · revision 4 · (alt|option)\+x details$/m);
+				expect(text).toMatch(/^ {3}… 7 more · revision 4 · (alt|option)\+x details$/m);
 				for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 			}
 
@@ -245,7 +239,7 @@ describe("Plan TUI components", () => {
 			const text = plain(small.render(120).lines);
 			expect(text).toContain("2 Plan step 2");
 			expect(text).not.toContain("more");
-			expect(text).toMatch(/^ {2}revision 4 · (alt|option)\+x details$/m);
+			expect(text).toMatch(/^ {3}revision 4 · (alt|option)\+x details$/m);
 		} finally {
 			setKeybindings(new KeybindingsManager());
 		}
@@ -293,7 +287,7 @@ describe("Plan TUI components", () => {
 		const rendered = normalized(createDetails(grouped, 30).render(80).lines);
 		expect(rendered).toContain("1 Implement hierarchy 1/2 tasks");
 		expect(rendered).toContain("1.1 Persist hierarchy");
-		expect(rendered).toMatch(/(↳|->) Stored/);
+		expect(rendered).toContain("↳ Stored");
 		expect(rendered).toContain("1.2 Render hierarchy");
 	});
 
@@ -310,6 +304,212 @@ describe("Plan TUI components", () => {
 			expect(text).toContain("Execute Plan & Clear Context");
 			expect(text).toContain("Change Plan");
 			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+		}
+	});
+
+	it("keeps strip rows and their task counts within the width when items hold code spans", () => {
+		initTheme("dark");
+		const draft: PlanState = {
+			...readyPlan(0),
+			phase: "draft",
+			steps: [
+				{
+					id: "group",
+					text: "Render `renderPlanBody()` and `appendPlanItemLines()` in every view",
+					status: "pending",
+					substeps: [{ id: "task", text: "One task", status: "pending" }],
+				},
+			],
+		};
+		const status = new PlanStatusComponent({ mode: "plan", plan: draft });
+		for (const width of [48, 72, 120]) {
+			const rendered = status.render(width).lines;
+			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			expect(plain(rendered)).toMatch(/1 Render renderPlanBody\(\) and .* {2}0\/1 task$/m);
+		}
+		expect(plain(status.render(48).lines)).toContain("…  0/1 task");
+	});
+
+	it("renders the summary as Markdown and follows its edits in place", () => {
+		initTheme("dark");
+		const plan = readyPlan(30);
+		plan.summary = [
+			"**Why:** `/plan` output is hard to read.",
+			"",
+			"**Approach**",
+			"- Render the summary with the Markdown component that the transcript already uses for the same text",
+			"",
+			"| Mode | Body |",
+			"| --- | --- |",
+			"| regular | `render()` |",
+			"",
+			"```ts",
+			"const ready = true;",
+			"```",
+		].join("\n");
+		const tall = createDetails(plan, 80);
+		for (const width of [48, 72, 120]) {
+			const rendered = tall.render(width).lines;
+			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const text = plain(rendered);
+			expect(text).toContain("Why: /plan output is hard to read.");
+			expect(text).toMatch(/^ Approach *\n - Render the summary/m);
+			expect(text).toMatch(/│ regular │ render\(\) │/);
+			expect(text).toContain("const ready = true;");
+			expect(text).not.toContain("**");
+		}
+		expect(plain(tall.render(48).lines)).toMatch(/^ - Render the summary .*\n {3}\S/m);
+
+		const details = createDetails(plan, 24);
+		details.render(80);
+		details.handleInput("\u001b[B");
+		plan.summary = "Edited in place";
+		details.setPlan(plan);
+		const edited = plain(details.render(80).lines);
+		expect(edited).toContain("rows 2–");
+		expect(edited).toContain("Edited in place");
+		delete plan.summary;
+		details.setPlan(plan);
+		expect(plain(details.render(80).lines)).not.toContain("Edited in place");
+	});
+
+	it("leads with the checklist once a plan is approved, from the top when that reorders it", () => {
+		initTheme("dark");
+		const ready = readyPlan(40);
+		const order = (plan: PlanState): boolean => {
+			const text = plain(createDetails(plan, 80).render(80).lines);
+			expect(text).toContain("Keep planning durable");
+			return text.indexOf("Checklist ·") < text.indexOf("Keep planning durable");
+		};
+		const active: PlanState = { ...ready, phase: "active" };
+		expect([ready, { ...ready, phase: "draft" as const }].map(order)).toEqual([false, false]);
+		expect([active, finishedPlan("completed", 40), finishedPlan("handed_off", 40)].map(order)).toEqual([
+			true,
+			true,
+			true,
+		]);
+
+		const details = createDetails(ready, 24);
+		const rows = (): string | undefined => /rows (\d+)–/.exec(plain(details.render(80).lines))?.[1];
+		const scroll = (): void => {
+			details.render(80);
+			details.handleInput("\u001b[B");
+			expect(rows()).toBe("2");
+		};
+		scroll();
+		details.setPlan(active);
+		expect(rows()).toBe("1");
+		scroll();
+		details.setPlan({ ...active, revision: 5 });
+		expect(rows()).toBe("2");
+		details.setPlan(finishedPlan("completed", 40));
+		expect(rows()).toBe("2");
+		details.setPlan({ ...ready, phase: "draft" });
+		expect(rows()).toBe("1");
+	});
+
+	it("does not follow the running step", () => {
+		initTheme("dark");
+		const running = (step: number): PlanState => ({
+			...readyPlan(40),
+			phase: "active",
+			steps: readyPlan(40).steps.map((item, index) => ({
+				...item,
+				status: index + 1 < step ? "completed" : index + 1 === step ? "in_progress" : "pending",
+			})),
+		});
+		const details = createDetails(running(1), 24);
+		const rows = (): string | undefined => /rows \d+–\d+/.exec(plain(details.render(80).lines))?.[0];
+		const top = rows();
+		expect(top).toMatch(/^rows 1–/);
+		details.setPlan(running(30));
+		expect(rows()).toBe(top);
+		expect(plain(details.render(80).lines).split("\n")[2]).toContain("⠊⠱ 30 Plan step 30");
+
+		details.handleInput("\u001b[B");
+		expect(rows()).toMatch(/^rows 2–/);
+		details.setPlan(running(31));
+		expect(rows()).toMatch(/^rows 2–/);
+	});
+
+	it("keeps an executing plan's current step above the scrolling body where there is a row for it", async () => {
+		initTheme("dark");
+		const active: PlanState = { ...readyPlan(40), phase: "active" };
+		active.steps[4]!.text = "Render `renderPlanBody()` and `appendPlanItemLines()` in every single plan view";
+		const details = createDetails(active, 24);
+		const headerRow = (width = 80): string => plain(details.render(width).lines).split("\n")[2]!.trimEnd();
+		for (const width of [48, 72, 120]) {
+			for (const line of details.render(width).lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			expect(headerRow(width)).toMatch(/^ ⠊⠱ 5 Render renderPlanBody\(\) and /);
+		}
+		details.handleInput("\u001b[6~");
+		expect(headerRow()).toMatch(/^ ⠊⠱ 5 Render/);
+		for (const plan of [readyPlan(40), finishedPlan("completed", 40), finishedPlan("handed_off", 40)]) {
+			details.setPlan(plan);
+			expect(headerRow()).toBe("");
+		}
+
+		// The view is as tall with the step as without it, down to its shortest, which leaves the step out.
+		const paused: PlanState = { ...active, phase: "draft" };
+		for (const rows of [30, 24, 15, 14, 8]) {
+			const lines = createDetails(active, rows).render(80).lines;
+			expect(lines).toHaveLength(createDetails(paused, rows).render(80).lines.length);
+			expect(plain(lines).includes(" ⠊⠱ 5 Render")).toBe(rows >= 15);
+		}
+
+		const terminal = new VirtualTerminal(80, 16);
+		const fullscreen = createDetails(active, 16);
+		fullscreen.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(fullscreen);
+		tui.setLayoutRoot(fullscreen.getFullscreenLayout());
+		tui.setFocus(fullscreen);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			terminal.sendInput("\u001b[6~");
+			await terminal.waitForRender();
+			expect(terminal.getViewport()[1]).toMatch(/rows (?!1–)\d+–/);
+			expect(terminal.getViewport()[2]).toMatch(/^ ⠊⠱ 5 Render/);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("recolors the summary when the theme changes in fullscreen or while the view is hidden", async () => {
+		initTheme("dark");
+		const terminal = new VirtualTerminal(80, 24);
+		const details = createDetails(readyPlan(6), 24);
+		const hidden = createDetails(readyPlan(6), 24);
+		const dark = hidden.render(80).lines;
+		details.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(details);
+		tui.setLayoutRoot(details.getFullscreenLayout());
+		const colorOf = (word: string): number | undefined => {
+			const rows = terminal.getViewport();
+			const row = rows.findIndex((line) => line.includes(word));
+			return terminal.getCellStyle(rows[row]!.indexOf(word), row).foreground;
+		};
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const before = colorOf("Keep planning");
+			expect(before).toBe(colorOf("Plan step 6"));
+
+			setTheme("light");
+			tui.invalidate();
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(colorOf("Keep planning")).not.toBe(before);
+			expect(colorOf("Keep planning")).toBe(colorOf("Plan step 6"));
+
+			const light = hidden.render(80).lines;
+			expect(light).not.toEqual(dark);
+			expect(light).toEqual(createDetails(readyPlan(6), 24).render(80).lines);
+		} finally {
+			tui.stop({ preserveScreen: true });
+			initTheme("dark");
 		}
 	});
 
@@ -399,7 +599,7 @@ describe("Plan TUI components", () => {
 		for (const width of [80, 120]) {
 			const rendered = plain(createDetails(readyPlan(), 36).render(width).lines);
 			// The badge rides the top rule, as the composer's label rides its border.
-			expect(rendered).toMatch(/^(--|──) (◆ )?PLAN · READY (-|─)+$/m);
+			expect(rendered).toMatch(/^── ⠭⠭ PLAN · READY ─+$/m);
 			expect(rendered).toMatch(/^ 12 steps *$/m);
 			expect(rendered).toMatch(/\[ Execute Plan \] +Execute Plan & Clear Context +Change Plan/);
 			expect(rendered).toMatch(
@@ -417,7 +617,7 @@ describe("Plan TUI components", () => {
 
 		const completed = plain(createDetails(finishedPlan("completed"), 36).render(120).lines);
 		expect(completed).toContain("PLAN · COMPLETE");
-		expect(completed).toMatch(/^ (#|█)+ 12\/12/m);
+		expect(completed).toMatch(/^ ⠒+ 12\/12/m);
 		expect(completed).not.toContain("READY");
 	});
 
@@ -528,27 +728,19 @@ describe("Plan TUI components", () => {
 			const lines = completed.render(width).lines;
 			expect(lines).toHaveLength(2);
 			expect(plain(lines)).toMatch(/PLAN · COMPLETE {2}Native Plan Mode +\S+ 12\/12\n/);
-			expect(plain(lines)).toMatch(/^ {2}All steps complete · \/plan-close to close$/m);
+			expect(plain(lines)).toMatch(/^ {3}All steps complete · \/plan-close to close$/m);
 		}
 
 		const handedOff = new PlanStatusComponent({ mode: "build", plan: finishedPlan("handed_off") });
 		expect(plain(handedOff.render(80).lines)).toContain("Executing in session target-session · /plan-close to close");
 	});
 
-	it("renders Unicode markers normally and ASCII markers when requested", () => {
+	it("renders Unicode markers in plan details", () => {
 		initTheme("dark");
-		vi.stubEnv("TERM", "xterm-256color");
-		vi.stubEnv("TERM_PROGRAM", "iTerm.app");
-		vi.stubEnv("VOLT_ASCII", "0");
-		const unicode = plain(createDetails(longPlan(), 60).render(120).lines);
-		expect(unicode).toContain("✓");
-		expect(unicode).toContain("→");
-		expect(unicode).toContain("○");
-
-		vi.stubEnv("VOLT_ASCII", "1");
-		const ascii = plain(createDetails(longPlan(), 60).render(120).lines);
-		expect(ascii).toContain("[x]");
-		expect(ascii).toContain("[>]");
-		expect(ascii).toContain("[ ]");
+		const rendered = plain(createDetails(longPlan(), 60).render(120).lines);
+		expect(rendered).toContain("⢾⡷");
+		expect(rendered).toContain("⠊⠱");
+		expect(rendered).toContain("→");
+		expect(rendered).toContain("⢎⡱");
 	});
 });

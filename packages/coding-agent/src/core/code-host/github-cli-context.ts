@@ -350,7 +350,15 @@ function pullRequestCheckSummary(value: unknown): ReviewPullRequestCheckSummary 
 			unknownCount++;
 		}
 	}
-	const totalCount = value.length;
+	return checkSummaryOf({ passedCount, pendingCount, failedCount, neutralCount, unknownCount });
+}
+
+/** The summary of checks counted by outcome: failing over pending over unknown, and passing only when none is. */
+export function checkSummaryOf(
+	counts: Omit<ReviewPullRequestCheckSummary, "state" | "totalCount">,
+): ReviewPullRequestCheckSummary {
+	const { passedCount, pendingCount, failedCount, neutralCount, unknownCount } = counts;
+	const totalCount = passedCount + pendingCount + failedCount + neutralCount + unknownCount;
 	const state =
 		totalCount === 0
 			? "none"

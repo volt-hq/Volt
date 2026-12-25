@@ -1,8 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, join, sep } from "node:path";
+import { basename, delimiter, join, relative, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -13,7 +23,7 @@ import {
 	parseGitStatusPorcelainV2,
 } from "../src/core/git-context-provider.ts";
 import { GitContextProviderPool } from "../src/core/git-context-provider-pool.ts";
-import { discoverGitWorktree, getGitRepositoryDisplayName } from "../src/core/git-repository.ts";
+import { discoverGitWorktree, getGitRepositoryDisplayName, isGitWorktreeRoot } from "../src/core/git-repository.ts";
 import * as childProcess from "../src/utils/child-process.ts";
 
 const SHA1 = "0123456789abcdef0123456789abcdef01234567";
@@ -177,6 +187,27 @@ describe("Git repository discovery", () => {
 		expect(location?.gitDir).not.toBe(location?.commonGitDir);
 		expect(getGitRepositoryDisplayName(location!)).toBe(basename(repository));
 		expect(getGitRepositoryDisplayName(location!, "managed workspace")).toBe("managed workspace");
+	});
+
+	it("takes a worktree with a relative pointer for a checkout through a linked parent folder", () => {
+		const repository = initRepository();
+		commitFile(repository, "tracked.txt", "base\n");
+		const elsewhere = tempDirectory("elsewhere");
+		git(repository, "worktree", "add", "-b", "linked", join(elsewhere, "linked"));
+		const marker = join(realpathSync.native(elsewhere), "linked", ".git");
+		const gitDir = join(realpathSync.native(repository), ".git", "worktrees", "linked");
+		// Git for Windows hides this file, and a hidden file cannot be overwritten there.
+		rmSync(marker);
+		// As Git writes it with worktree.useRelativePaths.
+		writeFileSync(marker, `gitdir: ${relative(join(marker, ".."), gitDir)}\n`);
+		const deeper = join(tempDirectory("agent"), "deeper");
+		mkdirSync(deeper);
+		const worktrees = join(deeper, "worktrees");
+		symlinkSync(elsewhere, worktrees, process.platform === "win32" ? "junction" : "dir");
+
+		expect(isGitWorktreeRoot(join(worktrees, "linked"))).toBe(true);
+		rmSync(gitDir, { recursive: true });
+		expect(isGitWorktreeRoot(join(worktrees, "linked"))).toBe(false);
 	});
 
 	it("recognizes reftable metadata and operation marker progress", () => {

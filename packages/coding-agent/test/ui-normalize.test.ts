@@ -16,7 +16,12 @@ import {
 } from "@hansjm10/volt-protocol";
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { ansiToStyledLines, ansiToStyledText, stripTerminalControls } from "../src/core/ui/ansi-tokens.ts";
+import {
+	ansiToStyledLines,
+	ansiToStyledText,
+	stripTerminalControls,
+	withoutOpenControlString,
+} from "../src/core/ui/ansi-tokens.ts";
 import {
 	isAllowedUiIntent,
 	normalizeStyledText,
@@ -29,6 +34,21 @@ import {
 } from "../src/core/ui/normalize.ts";
 
 const HOST: UiNormalizeOptions = { policy: { owner: "host" }, maxBytes: PANEL_MAX_SERIALIZED_BYTES };
+
+/** What starts a control string (OSC, DCS, SOS, PM, APC), in ESC and C1 form, and how an unfinished one shows. */
+const STRING_INTRODUCERS = [
+	["\x1b]", "\\u001b]"],
+	["\x1bP", "\\u001bP"],
+	["\x1bX", "\\u001bX"],
+	["\x1b^", "\\u001b^"],
+	["\x1b_", "\\u001b_"],
+	["\x9d", "\\u009d"],
+	["\x90", "\\u0090"],
+	["\x98", "\\u0098"],
+	["\x9e", "\\u009e"],
+	["\x9f", "\\u009f"],
+] as const;
+const STRING_TERMINATORS = ["\x07", "\x1b\\", "\x9c"] as const;
 
 function plainText(text: UiNodeStyledText): string {
 	return typeof text === "string" ? text : text.map((span) => span.text).join("");
@@ -80,9 +100,39 @@ describe("ANSI to tokens", () => {
 			"a\x1b]8;;https://x\x07link\x1b]8;;\x1b\\\x1b[2K\x1b[1Gb\x1b(B\x1b7c\x9b31md\x07\r\n‮E⁦F\x1bPdcs\x1b\\\x00\tG";
 		expect(stripTerminalControls(text)).toBe("alinkbcd\nEF\tG");
 		expect(ansiToStyledText(text)).toEqual([{ text: "alinkbc" }, { text: "d\nEF\tG", token: "error" }]);
-		// Unterminated strings and a lone ESC are dropped.
-		expect(stripTerminalControls("x\x1b]0;title")).toBe("x");
+		// An unfinished string keeps its text, and a lone ESC is dropped.
+		expect(stripTerminalControls("x\x1b]0;title")).toBe("x\\u001b]0;title");
 		expect(stripTerminalControls("x\x1b")).toBe("x");
+	});
+
+	it.each(STRING_INTRODUCERS)("keeps the text after %j when its line does not end it", (introducer, shown) => {
+		for (const terminator of STRING_TERMINATORS) {
+			expect(stripTerminalControls(`a${introducer}0;t${terminator}b`)).toBe("ab");
+			// An end on a later line is too late, and a later string still ends on its own line.
+			const text = `a${introducer}0;\x1b[31mt\nb${terminator}\n${introducer}0;u${terminator}c`;
+			expect(stripTerminalControls(text)).toBe(`a${shown}0;t\nb\nc`);
+			expect(ansiToStyledText(text)).toEqual([{ text: `a${shown}0;` }, { text: "t\nb\nc", token: "error" }]);
+			expect(ansiToStyledLines(text).map(plainText)).toEqual([`a${shown}0;t`, "b", "c"]);
+		}
+	});
+
+	it.each(STRING_INTRODUCERS)("shows every control string that %j starts when asked to", (introducer, shown) => {
+		for (const terminator of STRING_TERMINATORS) {
+			// A finished string with a color and a second start in it, then an unfinished one.
+			const text = `a${introducer}0;\x1b[31mt\x1b[0m${introducer}u${terminator}b\n${introducer}0;v\nc`;
+			expect(stripTerminalControls(text, { showControlStrings: true })).toBe(
+				`a${shown}0;t${shown}ub\n${shown}0;v\nc`,
+			);
+			expect(stripTerminalControls(text)).toBe(`ab\n${shown}0;v\nc`);
+		}
+	});
+
+	it("reads a long line of unfinished control strings in linear time", () => {
+		const count = 200_000;
+		for (const [introducer, shown] of [STRING_INTRODUCERS[0], STRING_INTRODUCERS[5]]) {
+			// Compared outside of `expect`, which would print megabytes.
+			expect(stripTerminalControls(introducer.repeat(count)) === shown.repeat(count)).toBe(true);
+		}
 	});
 
 	it("splits output into lines, carrying styling across line feeds", () => {
@@ -94,24 +144,28 @@ describe("ANSI to tokens", () => {
 		expect(ansiToStyledLines("a\n\nb")).toEqual(["a", "", "b"]);
 	});
 
+	const pieces = fc.oneof(
+		fc.string(),
+		fc.constantFrom(
+			"\x1b[31m",
+			"\x1b[0m",
+			"\x1b[1;2;3;4m",
+			"\x1b[38;5;196m",
+			"\x1b[38;2;1;2;3m",
+			"\x1b]8;;u\x07",
+			"\x1b[2K",
+			"\x9b33m",
+			"\x1b",
+			"\r\n",
+			"\n",
+			"\t",
+			"‮",
+			...STRING_INTRODUCERS.map(([introducer]) => introducer),
+			...STRING_TERMINATORS,
+		),
+	);
+
 	it("keeps the visible text and never emits controls (property)", () => {
-		const pieces = fc.oneof(
-			fc.string(),
-			fc.constantFrom(
-				"\x1b[31m",
-				"\x1b[0m",
-				"\x1b[1;2;3;4m",
-				"\x1b[38;5;196m",
-				"\x1b[38;2;1;2;3m",
-				"\x1b]8;;u\x07",
-				"\x1b[2K",
-				"\x9b33m",
-				"\x1b",
-				"\r\n",
-				"\t",
-				"‮",
-			),
-		);
 		const pattern = new RegExp(UI_NODE_TEXT_PATTERN, "u");
 		fc.assert(
 			fc.property(fc.array(pieces, { maxLength: 12 }), (parts) => {
@@ -121,6 +175,17 @@ describe("ANSI to tokens", () => {
 				expect(plainText(styled)).toBe(stripped);
 				expect(pattern.test(stripped)).toBe(true);
 				expect(ansiToStyledLines(input).map(plainText).join("\n")).toBe(stripped);
+			}),
+		);
+	});
+
+	it("shows of growing output only what stays, without its open control string (property)", () => {
+		const shown = (output: string) => stripTerminalControls(withoutOpenControlString(output));
+		fc.assert(
+			fc.property(fc.array(pieces, { maxLength: 12 }), fc.nat(), (parts, at) => {
+				const output = parts.join("");
+				const earlier = shown(output.slice(0, at % (output.length + 1)));
+				expect(shown(output).slice(0, earlier.length)).toBe(earlier);
 			}),
 		);
 	});
@@ -497,6 +562,8 @@ describe("normalizeStyledText", () => {
 		expect(normalizeStyledText([{ text: "a\x1b[31mb", token: "accent" }], { maxBytes: 1024 })).toEqual([
 			{ text: "ab", token: "accent" },
 		]);
+		// Text after an unfinished control string stays, as it does in a title.
+		expect(normalizeStyledText("Fix \x1b]0;auth", { maxBytes: 1024 })).toBe("Fix \\u001b]0;auth");
 		expect(() => normalizeStyledText(42, { maxBytes: 1024 })).toThrow(UiNormalizeError);
 		expect(() => normalizeStyledText("x".repeat(100), { maxBytes: 16 })).toThrow(UiNormalizeError);
 	});

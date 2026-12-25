@@ -35,6 +35,10 @@ describe("strict tool argument completion", () => {
 		'"text"',
 		"true",
 		"",
+		'{"text":"a\tunfinished',
+		'{"text":"a\tb",}',
+		'{"text":"a\tb\\q"}',
+		'["a\tb"]',
 	])("rejects the final payload %j without promoting its preview", async (raw) => {
 		const { events, result } = await normalize([
 			{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: raw },
@@ -56,15 +60,16 @@ describe("strict tool argument completion", () => {
 	});
 
 	it.each([
-		{ raw: '{"text":"private\tvalue"}', codePoint: 0x09, cause: "an unescaped tab (U+0009)", encoded: "\\t" },
+		{ raw: '{"text":"private\\\tvalue"}', codePoint: 0x09, cause: "an unescaped tab (U+0009)", encoded: "\\t" },
 		{
-			raw: '{"text":"private\\\\\nvalue"}',
+			// The tab before it is repairable, so it is not the cause.
+			raw: '{"text":"\tprivate\\\nvalue"}',
 			codePoint: 0x0a,
 			cause: "an unescaped line feed (U+000A)",
 			encoded: "\\n",
 		},
 		{
-			raw: '{"text":"private\u0001value"}',
+			raw: '{"text":"private\\\u0001value"}',
 			codePoint: 0x01,
 			cause: "an unescaped control character (U+0001)",
 			encoded: "\\u0001",
@@ -92,6 +97,53 @@ describe("strict tool argument completion", () => {
 		expect(`${result.error?.message} ${JSON.stringify(result.diagnostics)}`).not.toContain("private");
 	});
 
+	it.each<{ cause: string; raw: string; args: Record<string, unknown>; codePoints: number[] }>([
+		{ cause: "a tab", raw: '{"text":"private\tvalue"}', args: { text: "private\tvalue" }, codePoints: [0x09] },
+		{ cause: "a line feed", raw: '{"text":"private\nvalue"}', args: { text: "private\nvalue" }, codePoints: [0x0a] },
+		{
+			cause: "a carriage return",
+			raw: '{"text":"private\rvalue"}',
+			args: { text: "private\rvalue" },
+			codePoints: [0x0d],
+		},
+		{
+			cause: "another C0 character",
+			raw: '{"text":"private\u0001value"}',
+			args: { text: "private\u0001value" },
+			codePoints: [0x01],
+		},
+		{ cause: "a tab in a key", raw: '{"private\tkey":1}', args: { "private\tkey": 1 }, codePoints: [0x09] },
+		{
+			cause: "a tab after an escaped backslash",
+			raw: '{"text":"private\\\\\tvalue"}',
+			args: { text: "private\\\tvalue" },
+			codePoints: [0x09],
+		},
+		{
+			cause: "repeated characters, but no whitespace outside strings",
+			raw: '{\r"text":"\n\tprivate\n\tvalue"}',
+			args: { text: "\n\tprivate\n\tvalue" },
+			codePoints: [0x0a, 0x09],
+		},
+	])("admits the exact text of a string with $cause left raw", async ({ raw, args, codePoints }) => {
+		const { result } = await normalize([
+			{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: raw },
+			{ type: "toolcall_end", contentIndex: 0 },
+			{ type: "done", reason: "toolUse" },
+		]);
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.error).toBeUndefined();
+		expect(result.content).toEqual([{ type: "toolCall", id: "call-1", name: "edit", arguments: args }]);
+		expect(result.diagnostics).toEqual([
+			{
+				type: "repaired_tool_arguments",
+				timestamp: expect.any(Number),
+				details: { contentIndex: 0, codePoints },
+			},
+		]);
+		expect(JSON.stringify(result.diagnostics)).not.toContain("private");
+	});
+
 	it("admits escaped tabs inside JSON strings", async () => {
 		const { result } = await normalize([
 			{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: '{"text":"a\\tb"}' },
@@ -100,16 +152,25 @@ describe("strict tool argument completion", () => {
 		]);
 		expect(result.stopReason).toBe("toolUse");
 		expect(result.content[0]).toMatchObject({ arguments: { text: "a\tb" } });
+		expect(result.diagnostics).toBeUndefined();
 	});
 
-	it("rejects a valid JSON preview without explicit completion", async () => {
-		const { result } = await normalize([
-			{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: '{"text":"done"}' },
-			{ type: "done", reason: "toolUse" },
-		]);
-		expect(result.stopReason).toBe("error");
-		expect(result.diagnostics?.[0]?.details?.code).toBe("missing_completion");
-	});
+	it.each(['{"text":"done"}', '{"text":"done\t"}'])(
+		"rejects the complete preview %j without explicit completion",
+		async (raw) => {
+			const { result } = await normalize([
+				{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: raw },
+				{ type: "done", reason: "toolUse" },
+			]);
+			expect(result.stopReason).toBe("error");
+			expect(result.diagnostics).toContainEqual(
+				expect.objectContaining({
+					type: "invalid_tool_arguments",
+					details: { code: "missing_completion", contentIndex: 0 },
+				}),
+			);
+		},
+	);
 
 	it.each([false, true])("preserves provider failures after tool completion=%s", async (completed) => {
 		const diagnostic = {
@@ -157,15 +218,23 @@ describe("strict tool argument completion", () => {
 		);
 	});
 
-	it("rejects a length-limited response even if an earlier call completed", async () => {
-		const { result } = await normalize([
-			{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: '{"text":"done"}' },
-			{ type: "toolcall_end", contentIndex: 0 },
-			{ type: "done", reason: "length" },
-		]);
-		expect(result.stopReason).toBe("error");
-		expect(result.diagnostics?.[0]?.details?.code).toBe("length_limit");
-	});
+	it.each(['{"text":"done"}', '{"text":"done\t"}'])(
+		"rejects a length-limited response even if an earlier call completed with %j",
+		async (raw) => {
+			const { result } = await normalize([
+				{ type: "toolcall_delta", contentIndex: 0, argsTextDelta: raw },
+				{ type: "toolcall_end", contentIndex: 0 },
+				{ type: "done", reason: "length" },
+			]);
+			expect(result.stopReason).toBe("error");
+			expect(result.diagnostics).toContainEqual(
+				expect.objectContaining({
+					type: "invalid_tool_arguments",
+					details: { code: "length_limit", contentIndex: 0 },
+				}),
+			);
+		},
+	);
 
 	it("uses the complete raw final payload instead of a schema-valid preview", async () => {
 		const { result } = await normalize([

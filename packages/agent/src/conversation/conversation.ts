@@ -134,7 +134,6 @@ import { type CustomMessage, convertToLlm as convertRuntimeMessages } from "./me
 import {
 	cloneAgentMessages,
 	cloneNextAction,
-	cloneNextActionContext,
 	cloneStreamOptions,
 	createAbortedAssistantStream,
 	createFailureMessage,
@@ -197,7 +196,7 @@ interface DispatchStart {
 	readonly requestAuthority: AgentRequestAuthority;
 	readonly providerRequestPending: boolean;
 	readonly drainFollowUpsFirst: boolean;
-	/** The turn's first start: an assistant tail is checked for compaction before anything is requested. */
+	/** The turn's first start: a last reply is checked for compaction before anything is requested. */
 	readonly checkTail?: boolean;
 }
 
@@ -260,6 +259,7 @@ interface TurnRun {
 }
 
 interface RecordedRequest {
+	readonly planning: ConversationState["planning"];
 	readonly model: Model<Api>;
 	readonly context: Context;
 	readonly options: SimpleStreamOptions;
@@ -321,6 +321,17 @@ function clientUserMessage(text: string, images: readonly ImageContent[], client
 		timestamp: Date.now(),
 		clientMessageId,
 	};
+}
+
+/**
+ * The last message of the exchange with the model, which decides whether a
+ * reply is owed: one is to a user message or a tool result. Messages the host
+ * added later (custom messages, shell output, summaries) ask for nothing.
+ */
+function lastExchangeMessage(messages: readonly AgentMessage[]): AgentMessage | undefined {
+	return messages.findLast(
+		(message) => message.role === "user" || message.role === "assistant" || message.role === "toolResult",
+	);
 }
 
 /** Input images in their canonical stored form. */
@@ -1237,12 +1248,14 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private continueStart(): DispatchStart {
 		const tail = this.foldState.context.messages.at(-1);
 		const continuation = this.continuation;
+		const last = lastExchangeMessage(this.foldState.context.messages);
 		return {
 			firstDecision: true,
 			requestAuthority: continuation?.requestAuthority ?? "provider",
 			providerRequestPending:
 				continuation?.providerRequestPending ?? (tail !== undefined && tail.role !== "assistant"),
-			drainFollowUpsFirst: tail?.role === "assistant",
+			// A compaction in the middle of a turn may keep none of the exchange: its paused request still goes first.
+			drainFollowUpsFirst: last ? last.role === "assistant" : continuation?.providerRequestPending !== true,
 		};
 	}
 
@@ -1434,7 +1447,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				? {}
 				: {
 						transformContext: async (messages: AgentMessage[], signal?: AbortSignal) =>
-							await transformContext(cloneAgentMessages(messages), signal),
+							await transformContext(messages, signal),
 					}),
 			toolCallOrigin: (toolCallIndex) => {
 				const assistantEntryId = run.lastAssistantEntryId;
@@ -1520,6 +1533,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			{ ...context, requestAuthority, defaultAction },
 			defaultAction,
 		);
+		// The final message sealed the operation. It goes on after all, with a request or a compaction before one.
+		if (action.type === "request" || (midTurn && action.type === "pause")) {
+			this.coordinator.unsealTerminal(run.lease);
+		}
 		if (midTurn && action.type === "pause") {
 			run.pendingCompaction = midTurn;
 			this.continuation = { requestAuthority, providerRequestPending: hasIndependentRequest };
@@ -1587,14 +1604,15 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	}
 
 	/**
-	 * A turn's first decision over a context that ends with an assistant
-	 * message (an earlier turn's overflow, abort, or large response): compact
-	 * before anything is requested when policy asks.
+	 * A turn's first decision over a context whose exchange ends with an
+	 * assistant message (an earlier turn's overflow, abort, or large response),
+	 * also when the host added messages after it: compact before anything is
+	 * requested when policy asks.
 	 */
 	private async shouldCompactTail(run: TurnRun, continuing: boolean): Promise<boolean> {
 		const hook = this.policy.compaction;
 		const state = this.foldState;
-		const message = state.context.messages.at(-1);
+		const message = lastExchangeMessage(state.context.messages);
 		const model = this.resolveModel(state);
 		if (!hook || !this.summarizer || !model || message?.role !== "assistant") return false;
 		const sameModel = message.provider === model.provider && message.model === model.id;
@@ -1621,7 +1639,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		const hook = this.policy.nextAction;
 		if (!hook) return { action: cloneNextAction(suggested), policyOverride: false };
 		// Clone a synchronous result before yielding, so later mutation by the host cannot leak in.
-		const pending = hook(cloneNextActionContext(context, suggested), run.signal);
+		const pending = hook({ ...context, defaultAction: suggested }, run.signal);
 		const result = pending instanceof Promise ? await pending : pending;
 		return result === undefined
 			? { action: cloneNextAction(suggested), policyOverride: false }
@@ -1999,11 +2017,16 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 								attemptId: `conversation-request:${this.createId()}`,
 								basisOrdinal: state.ordinal,
 							},
-							{ ...admitted, messages: structuredClone(admitted.messages) },
+							admitted,
 							signal,
 						);
 						if (signal?.aborted) return createAbortedAssistantStream(admittedModel);
-						if (this.foldState.context !== state.context || epoch !== this.configurationEpoch) continue;
+						if (
+							this.foldState.context !== state.context ||
+							this.foldState.planning !== state.planning ||
+							epoch !== this.configurationEpoch
+						)
+							continue;
 					}
 					const include =
 						optional !== undefined &&
@@ -2018,9 +2041,34 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 								: admitted.messages,
 						),
 					};
+					if (prepared && this.policy.providerPrefix && this.streamOptions.cacheRetention !== "none") {
+						const prefix = this.policy.providerPrefix({
+							model: admittedModel,
+							state,
+							context: admitted,
+							authority: prepared.boundary.requestAuthority,
+							dropEntryId: run.dropEntryId,
+						});
+						if (prefix) admitted.providerPrefix = prefix;
+					}
 					settle(include);
 					const options = this.requestOptions(state, signal, loopOptions);
 					this.recordRequest(admittedModel, admitted, options, state, epoch);
+					if (admitted.providerPrefix) {
+						const recorded = this.lastRequest;
+						options.onProviderPrefixRejected = () => {
+							if (this.lastRequest === recorded) this.lastRequest = undefined;
+							// Optional input was a single-use admission. Do not replay it after settlement.
+							return () =>
+								!include &&
+								!signal?.aborted &&
+								run.request === prepared &&
+								this.foldState.context === state.context &&
+								this.foldState.planning === state.planning &&
+								this.configurationEpoch === epoch &&
+								this.requestBatch === batch;
+						};
+					}
 					return this.baseStream(admittedModel, admitted, options);
 				} finally {
 					settle(false);
@@ -2052,7 +2100,18 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			...(loopOptions?.maxTokens === undefined ? {} : { maxTokens: loopOptions.maxTokens }),
 			...(loopOptions?.temperature === undefined ? {} : { temperature: loopOptions.temperature }),
 			...(signal === undefined ? {} : { signal }),
+			usedToolCallIds: () => this.loggedToolCallIds(),
 		};
+	}
+
+	/** The id of every tool call in the log: on other branches, in failed responses, and before a compaction too. */
+	private *loggedToolCallIds(): Generator<string> {
+		for (const entry of this.foldState.tree.byId.values()) {
+			if (!isCoreLogEntry(entry) || entry.type !== "message") continue;
+			const message = entry.payload.message;
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) if (block.type === "toolCall") yield block.id;
+		}
 	}
 
 	private baseOptions(): SimpleStreamOptions {
@@ -2094,8 +2153,15 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		state: ConversationState,
 		configurationEpoch: number,
 	): void {
-		const { signal: _signal, onPayload: _onPayload, onResponse: _onResponse, ...replayOptions } = options;
+		const {
+			signal: _signal,
+			usedToolCallIds: _usedToolCallIds,
+			onPayload: _onPayload,
+			onResponse: _onResponse,
+			...replayOptions
+		} = options;
 		this.lastRequest = {
+			planning: state.planning,
 			model,
 			context: {
 				...context,
@@ -2135,6 +2201,11 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				if (message.role === "assistant") run.lastAssistantEntryId = entry?.id;
 				run.committedMessages.add(message);
 				run.newMessages.push(message);
+				if (message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "toolUse")) {
+					// Retries and overflow recovery are limited per series of failures, which a successful response ends.
+					run.overflowRecovered = false;
+					if (run.retryAttempt > 0) void this.publishRetryEnd(run, true);
+				}
 				// The loop ends on a response's error stop whatever input is queued, so its retry or
 				// compaction is decided even when queued input would otherwise have continued the turn.
 				// A prompt held behind a retried request runs instead of retrying it again.
@@ -2145,8 +2216,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 					!(run.holdPrompts && this.inbox.hasPending("prompt"));
 				if (message.role === "assistant" && !run.signal.aborted && (run.terminalSettling || errorStop)) {
 					run.followUp = await this.decideFollowUp(run, message);
+					// The loop still runs the tools of a response that did not fail, whatever its stop reason.
+					const runsTools =
+						message.stopReason !== "error" &&
+						message.stopReason !== "aborted" &&
+						message.content.some((content) => content.type === "toolCall");
 					// Input queued meanwhile continues this turn, which stays abortable until it settles.
-					if (!run.followUp && run.terminalSettling && !this.hasWakingInput()) {
+					if (!run.followUp && !runsTools && run.terminalSettling && !this.hasWakingInput()) {
 						this.coordinator.sealTerminal(run.lease);
 					}
 				}
@@ -2495,10 +2571,12 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		);
 	}
 
-	async setPlanning(planning: PlanningSnapshot): Promise<void> {
+	/** Append a planning snapshot. A guard authorizes it on the commit lane, as in {@link append}. */
+	async setPlanning(planning: PlanningSnapshot, guard?: () => boolean): Promise<void> {
 		this.assertActive();
-		await this.commit((drafts) =>
-			drafts.add({ type: "planning_state_change", visibility: "public", payload: { planning } }),
+		await this.commit(
+			(drafts) => drafts.add({ type: "planning_state_change", visibility: "public", payload: { planning } }),
+			guard,
 		);
 	}
 
@@ -2525,15 +2603,19 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Append host entries in one batch: registered product types, or core
 	 * `custom`, `custom_message`, or `message`. Work entries are rejected;
-	 * `work` writes them.
+	 * `work` writes them. A guard must synchronously authorize this batch on
+	 * the commit lane, just before handing it to the log. It cannot undo a write.
 	 */
-	async append(entries: readonly ConversationEntryInput[]): Promise<readonly ConversationLogEntry[]> {
+	async append(
+		entries: readonly ConversationEntryInput[],
+		guard?: () => boolean,
+	): Promise<readonly ConversationLogEntry[]> {
 		this.assertActive();
 		const bodies = entries.map((entry) => this.entryBody(entry, HOST_APPENDABLE_CORE_TYPES));
 		if (bodies.length === 0) return [];
 		return await this.commit((drafts) => {
 			for (const body of bodies) drafts.add(body);
-		});
+		}, guard);
 	}
 
 	/** A host entry checked against its type: one of `coreTypes`, or a registered product type. */
@@ -2784,6 +2866,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		if (!isPrefix(target.messages, context.messages)) return "branch_changed";
 		if (
 			target.configurationEpoch !== this.configurationEpoch ||
+			(target.context.providerPrefix !== undefined && target.planning !== this.foldState.planning) ||
 			target.modelRef !== `${context.model?.provider}/${context.model?.modelId}` ||
 			target.thinkingLevel !== context.thinkingLevel ||
 			target.fastMode !== context.fastMode
@@ -2859,12 +2942,14 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/** Commit one batch built against the current fold, then fold and publish it. */
 	private commit(
 		build: (drafts: EntryDrafts, state: ConversationState) => void,
+		guard?: () => boolean,
 	): Promise<readonly ConversationLogEntry[]> {
-		return this.enqueueLane(() => this.commitInLane(build));
+		return this.enqueueLane(() => this.commitInLane(build, guard));
 	}
 
 	private async commitInLane(
 		build: (drafts: EntryDrafts, state: ConversationState) => void,
+		guard?: () => boolean,
 	): Promise<readonly ConversationLogEntry[]> {
 		if (this.endState) throw new ConversationError("ended", "The conversation has ended", this.endState.error);
 		const state = this.foldState;
@@ -2883,13 +2968,18 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			}
 			throw error;
 		}
+		const batch = {
+			expectedOrdinal: state.ordinal,
+			commitId: `conversation-commit:${this.createId()}`,
+			entries: drafts.drafts,
+		};
+		// A guard failure is not a storage failure. Do not await between authorization and append.
+		if (guard !== undefined && guard() !== true) {
+			throw new ConversationError("commit_rolled_back", "Host append refused by its guard");
+		}
 		let result: Awaited<ReturnType<ConversationLog["append"]>>;
 		try {
-			result = await this.log.append({
-				expectedOrdinal: state.ordinal,
-				commitId: `conversation-commit:${this.createId()}`,
-				entries: drafts.drafts,
-			});
+			result = await this.log.append(batch);
 		} catch (error) {
 			if (error instanceof ConversationLogLostError) {
 				this.handleLoss(error);

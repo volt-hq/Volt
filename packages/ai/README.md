@@ -97,7 +97,7 @@ TypeBox exports are re-exported from `@hansjm10/volt-ai`: `Type`, `Static`, and 
 
 ## Quick Start
 
-```typescript
+```typescript check
 import {
   builtInModels,
   builtInProviders,
@@ -131,7 +131,7 @@ const tools: Tool[] = [{
 // Build a conversation context (easily serializable and transferable between models)
 const context: Context = {
   systemPrompt: 'You are a helpful assistant.',
-  messages: [{ role: 'user', content: 'What time is it?' }],
+  messages: [{ role: 'user', content: 'What time is it?', timestamp: Date.now() }],
   tools
 };
 
@@ -194,7 +194,7 @@ for (const call of toolCalls) {
   // Execute the tool
   const result = call.name === 'get_time'
     ? new Date().toLocaleString('en-US', {
-        timeZone: call.arguments.timezone || 'UTC',
+        timeZone: typeof call.arguments.timezone === 'string' ? call.arguments.timezone : 'UTC',
         dateStyle: 'full',
         timeStyle: 'long'
       })
@@ -270,7 +270,7 @@ Tools enable LLMs to interact with external systems. This library uses TypeBox s
 
 ### Defining Tools
 
-```typescript
+```typescript check
 import { Type, Tool, StringEnum } from '@hansjm10/volt-ai';
 
 // Define tool parameters with TypeBox
@@ -306,7 +306,7 @@ Tool results use content blocks and can include both text and images:
 import { readFileSync } from 'fs';
 
 const context: Context = {
-  messages: [{ role: 'user', content: 'What is the weather in London?' }],
+  messages: [{ role: 'user', content: 'What is the weather in London?', timestamp: Date.now() }],
   tools: [weatherTool]
 };
 
@@ -346,11 +346,23 @@ context.messages.push({
 });
 ```
 
+#### Tool Call IDs
+
+Every tool call has an `id` that no other call of its response or of `context.messages` has. A call keeps the ID the provider sent, exactly as sent. A call whose ID is missing, empty, or taken by another call gets a fresh one of letters and digits instead. An ID can arrive after the call started, so take it from `toolcall_end` or the final message, and use it as the `toolCallId` of the result.
+
+IDs are checked against the context of the request. When the context no longer holds every call of the conversation, such as after a compaction or a failed response you dropped, supply the other IDs with `usedToolCallIds`. It is called at the first tool call of a response:
+
+```typescript
+const stream = client.stream(model, context, {
+  usedToolCallIds: () => droppedCalls.map((call) => call.id)
+});
+```
+
 ### Streaming Tool Calls with Partial JSON
 
 During streaming, tool call arguments are progressively parsed as they arrive. This enables real-time UI updates before the complete arguments are available:
 
-```typescript
+```typescript check ai_request
 const s = client.stream(model, context);
 
 for await (const event of s) {
@@ -366,7 +378,7 @@ for await (const event of s) {
         console.log(`Writing to: ${toolCall.arguments.path}`);
 
         // Content might be partial or missing
-        if (toolCall.arguments.content) {
+        if (typeof toolCall.arguments.content === 'string') {
           console.log(`Content preview: ${toolCall.arguments.content.substring(0, 100)}...`);
         }
       }
@@ -392,12 +404,12 @@ for await (const event of s) {
 
 ### Validating Tool Arguments
 
-When using `agentLoop`, tool arguments are automatically validated against your TypeBox schemas before execution. If validation fails, the error is returned to the model as a tool result, allowing it to retry.
+When using `runAgentLoop`, tool arguments are automatically validated against your TypeBox schemas before execution. If validation fails, the error is returned to the model as a tool result, allowing it to retry.
 
-When implementing your own tool execution loop with `stream()` or `complete()`, use `validateToolCall` to validate arguments before passing them to your tools:
+When implementing your own tool execution loop with `stream()` or `complete()`, find the tool by name and validate its arguments with `validateToolArguments` before passing them to it:
 
 ```typescript
-import { validateToolCall, Tool } from '@hansjm10/volt-ai';
+import { validateToolArguments, Tool } from '@hansjm10/volt-ai';
 
 const tools: Tool[] = [weatherTool, calculatorTool];
 const s = client.stream(model, { messages, tools });
@@ -407,17 +419,20 @@ for await (const event of s) {
     const toolCall = event.toolCall;
 
     try {
+      const tool = tools.find((t) => t.name === toolCall.name);
+      if (!tool) throw new Error(`Tool "${toolCall.name}" not found`);
+
       // Validate arguments against the tool's schema (throws on invalid args)
-      const validatedArgs = validateToolCall(tools, toolCall);
+      const validatedArgs = validateToolArguments(tool, toolCall);
       const result = await executeMyTool(toolCall.name, validatedArgs);
       // ... add tool result to context
     } catch (error) {
-      // Validation failed - return error as tool result so model can retry
+      // Unknown tool or invalid arguments - return error as tool result so model can retry
       context.messages.push({
         role: 'toolResult',
         toolCallId: toolCall.id,
         toolName: toolCall.name,
-        content: [{ type: 'text', text: error.message }],
+        content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
         isError: true,
         timestamp: Date.now()
       });
@@ -453,7 +468,7 @@ A consumer that reads more slowly than the provider produces receives fewer delt
 
 Models with vision capabilities can process images. You can check if a model supports images via the `input` property. If you pass images to a non-vision model, they are silently ignored.
 
-```typescript
+```typescript check ai
 import { readFileSync } from 'fs';
 import { getModel } from '@hansjm10/volt-ai';
 
@@ -473,7 +488,8 @@ const response = await client.complete(model, {
     content: [
       { type: 'text', text: 'What is in this image?' },
       { type: 'image', data: base64Image, mimeType: 'image/png' }
-    ]
+    ],
+    timestamp: Date.now()
   }]
 });
 
@@ -487,13 +503,13 @@ for (const block of response.content) {
 
 ## Image Generation
 
-Image generation uses a separate API surface from text/chat generation. Use `getImageModel()` / `getImageModels()` / `getImageProviders()` to discover image-generation models, and `generateImages()` to get the final result.
+Image generation uses a separate API surface from text/chat generation. Use `getImageModel()` to look up an image-generation model, and `generateImages()` to get the final result.
 
 Do not use `stream()` or `complete()` for image generation. Image generation is a one-shot API: `generateImages()` waits for the provider response and returns the final `AssistantImages` result.
 
 ### Basic Image Generation
 
-```typescript
+```typescript check ai
 import { getImageModel } from '@hansjm10/volt-ai';
 
 const model = getImageModel('openrouter', 'google/gemini-2.5-flash-image');
@@ -516,7 +532,7 @@ for (const block of result.output) {
 
 Some models also support image input:
 
-```typescript
+```typescript check ai_images
 import { readFileSync } from 'fs';
 
 const imageBuffer = readFileSync('input.png');
@@ -532,7 +548,7 @@ const result = await client.generateImages(model, {
 
 Check capabilities on the model metadata:
 
-```typescript
+```typescript check ai_images
 console.log(model.input);   // ['text', 'image']
 console.log(model.output);  // ['image'] or ['image', 'text']
 ```
@@ -555,12 +571,12 @@ Many models support thinking/reasoning capabilities where they can show their in
 
 ### Unified Interface (streamSimple/completeSimple)
 
-```typescript
+```typescript check ai
 import { getModel } from '@hansjm10/volt-ai';
 
 // Many models across providers support thinking/reasoning
-const model = getModel('anthropic', 'claude-sonnet-4-20250514');
-// or getModel('openai', 'gpt-5-mini');
+const model = getModel('anthropic', 'claude-sonnet-4-6');
+// or getModel('openai', 'gpt-5.4-mini');
 // or getModel('google', 'gemini-2.5-flash');
 // or getModel('xai', 'grok-code-fast-1');
 // or getModel('groq', 'openai/gpt-oss-20b');
@@ -574,7 +590,7 @@ if (model.reasoning) {
 
 // Use the simplified reasoning option
 const response = await client.completeSimple(model, {
-  messages: [{ role: 'user', content: 'Solve: 2x + 5 = 13' }]
+  messages: [{ role: 'user', content: 'Solve: 2x + 5 = 13', timestamp: Date.now() }]
 }, {
   reasoning: 'medium'  // 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 });
@@ -593,18 +609,18 @@ for (const block of response.content) {
 
 For fine-grained control, use the provider-specific options:
 
-```typescript
+```typescript check ai_context
 import { getModel } from '@hansjm10/volt-ai';
 
 // OpenAI Reasoning (o1, o3, gpt-5)
-const openaiModel = getModel('openai', 'gpt-5-mini');
+const openaiModel = getModel('openai', 'gpt-5.4-mini');
 await client.complete(openaiModel, context, {
   reasoningEffort: 'medium',
   reasoningSummary: 'detailed'  // OpenAI Responses API only
 });
 
-// Anthropic Thinking (Claude Sonnet 4)
-const anthropicModel = getModel('anthropic', 'claude-sonnet-4-20250514');
+// Anthropic Thinking (Claude Haiku 4.5)
+const anthropicModel = getModel('anthropic', 'claude-haiku-4-5');
 await client.complete(anthropicModel, context, {
   thinkingEnabled: true,
   thinkingBudgetTokens: 8192  // Optional token limit
@@ -624,7 +640,7 @@ await client.complete(googleModel, context, {
 
 When streaming, thinking content is delivered through specific events:
 
-```typescript
+```typescript check ai_request
 const s = client.streamSimple(model, context, { reasoning: 'high' });
 
 for await (const event of s) {
@@ -646,7 +662,7 @@ for await (const event of s) {
 
 `streamSimple()` and `completeSimple()` accept `inferenceSpeed: "standard" | "fast"`. Use `supportsFastInference(model)` to decide whether to expose the control for a selected model.
 
-```typescript
+```typescript check ai_context
 import { getModel, supportsFastInference } from '@hansjm10/volt-ai';
 
 const model = getModel('openai', 'gpt-5.4');
@@ -680,7 +696,9 @@ Every `AssistantMessage` includes a `stopReason` field that indicates how the ge
 
 When a request ends with an error (including aborts and tool call validation errors), the streaming API emits an error event:
 
-```typescript
+```typescript check ai_request
+const stream = client.stream(model, context);
+
 // In streaming
 for await (const event of stream) {
   if (event.type === 'error') {
@@ -705,13 +723,13 @@ Every failed message carries a typed `error`: `{ kind, retryable, providerCode?,
 - `rate_limit`, `overloaded`, `server`, `network`, `timeout` are transient and `retryable`.
 - `quota` (usage, billing, or credit limits), `auth`, `invalid_request`, `refusal`, and `unknown` are not.
 - `context_overflow` means the request exceeds the context window; `isContextOverflow(message)` reports it, together with providers that overflow silently.
-- `invalid_tool_call` means the response's tool calls were rejected before execution; `stream_limit` means a local stream limit or processing failure stopped it; `aborted` means the caller aborted.
+- `invalid_tool_call` means the response's tool calls were rejected before execution. Raw control characters inside JSON strings are escaped instead, and the message records a `repaired_tool_arguments` diagnostic with their code points. `stream_limit` means a local stream limit or processing failure stopped it; `aborted` means the caller aborted.
 
 ### Aborting Requests
 
 The abort signal allows you to cancel in-progress requests. Aborted requests have `stopReason === 'aborted'`:
 
-```typescript
+```typescript check ai
 import { getModel } from '@hansjm10/volt-ai';
 
 const model = getModel('openai', 'gpt-4o-mini');
@@ -721,7 +739,7 @@ const controller = new AbortController();
 setTimeout(() => controller.abort(), 2000);
 
 const s = client.stream(model, {
-  messages: [{ role: 'user', content: 'Write a long story' }]
+  messages: [{ role: 'user', content: 'Write a long story', timestamp: Date.now() }]
 }, {
   signal: controller.signal
 });
@@ -748,12 +766,12 @@ if (response.stopReason === 'aborted') {
 
 Keep aborted messages in your history and continue in subsequent requests. Apply `applyReplayPolicy` to the history before each request: it drops the aborted turn, so the model continues from the last valid state (see [Replaying Conversation History](#replaying-conversation-history)):
 
-```typescript
-import { applyReplayPolicy } from '@hansjm10/volt-ai';
+```typescript check ai_model
+import { applyReplayPolicy, Context } from '@hansjm10/volt-ai';
 
-const context = {
+const context: Context = {
   messages: [
-    { role: 'user', content: 'Explain quantum computing in detail' }
+    { role: 'user', content: 'Explain quantum computing in detail', timestamp: Date.now() }
   ]
 };
 
@@ -765,7 +783,7 @@ const partial = await client.complete(model, context, { signal: controller1.sign
 
 // Add the partial response to context
 context.messages.push(partial);
-context.messages.push({ role: 'user', content: 'Please continue' });
+context.messages.push({ role: 'user', content: 'Please continue', timestamp: Date.now() });
 
 // Continue the conversation
 const continuation = await client.complete(model, { ...context, messages: applyReplayPolicy(context.messages) });
@@ -775,7 +793,7 @@ const continuation = await client.complete(model, { ...context, messages: applyR
 
 Use the `onPayload` callback to inspect the request payload sent to the provider. This is useful for debugging request formatting issues or provider validation errors.
 
-```typescript
+```typescript check ai_request
 const response = await client.complete(model, context, {
   onPayload: (payload) => {
     console.log('Provider payload:', JSON.stringify(payload, null, 2));
@@ -803,8 +821,9 @@ Each client keeps a registry of API implementations. `builtInProviders()` suppli
 
 `createFauxProvider()` creates a scripted in-memory API implementation for tests and demos. It is opt-in and not part of the built-in provider set: register it on a client like any other provider.
 
-```typescript
+```typescript check
 import {
+  Context,
   createAiClient,
   createFauxProvider,
   fauxAssistantMessage,
@@ -819,7 +838,7 @@ const faux = createFauxProvider({
 const client = createAiClient({ providers: [faux], models: faux.models });
 
 const model = faux.getModel();
-const context = {
+const context: Context = {
   messages: [{ role: 'user', content: 'Summarize package.json and then call echo', timestamp: Date.now() }]
 };
 
@@ -896,7 +915,7 @@ A **provider** offers models through a specific API. For example:
 
 ### Querying Providers and Models
 
-```typescript
+```typescript check
 import { getProviders, getModels, getModel } from '@hansjm10/volt-ai';
 
 // Get all available providers
@@ -922,7 +941,7 @@ console.log(`Using ${model.name} via ${model.api} API`);
 
 You can create custom models for local inference servers or custom endpoints:
 
-```typescript
+```typescript check ai_context
 import { Model } from '@hansjm10/volt-ai';
 
 // Example: Ollama using OpenAI-compatible API
@@ -986,7 +1005,9 @@ Use model-level `thinkingLevelMap` to describe model-specific thinking controls.
 
 This commonly applies to Ollama, vLLM, SGLang, and similar OpenAI-compatible servers. You can set `compat` at the provider level or per model.
 
-```typescript
+```typescript check
+import { Model } from '@hansjm10/volt-ai';
+
 const ollamaReasoningModel: Model<'openai-completions'> = {
   id: 'gpt-oss:20b',
   name: 'GPT-OSS 20B (Ollama)',
@@ -1070,11 +1091,11 @@ If `compat` is not set, the library falls back to URL-based detection. If `compa
 
 Models are typed by their API, which keeps the model metadata accurate. Provider-specific option types are enforced when you call the provider functions directly. The generic `stream` and `complete` functions accept `StreamOptions` with additional provider fields.
 
-```typescript
-import { streamAnthropic, type AnthropicOptions } from '@hansjm10/volt-ai';
+```typescript check ai_context
+import { getModel, streamAnthropic, type AnthropicOptions } from '@hansjm10/volt-ai';
 
 // TypeScript knows this is an Anthropic model
-const claude = getModel('anthropic', 'claude-sonnet-4-20250514');
+const claude = getModel('anthropic', 'claude-haiku-4-5');
 
 const options: AnthropicOptions = {
   thinkingEnabled: true,
@@ -1094,7 +1115,7 @@ Providers send the messages they are given. A stored history can hold turns that
 
 The function is pure: it does not mutate its input, returns retained messages by reference, and returns an equal result for an equal input. Applying it to its own output changes nothing. Keep the original history as the record; replay it for each request.
 
-```typescript
+```typescript check ai_request
 import { applyReplayPolicy } from '@hansjm10/volt-ai';
 
 const response = await client.complete(model, { ...context, messages: applyReplayPolicy(context.messages) });
@@ -1117,30 +1138,30 @@ When messages from one provider are sent to a different provider, the library au
 
 ### Example: Multi-Provider Conversation
 
-```typescript
+```typescript check ai
 import { getModel, Context } from '@hansjm10/volt-ai';
 
 // Start with Claude
-const claude = getModel('anthropic', 'claude-sonnet-4-20250514');
+const claude = getModel('anthropic', 'claude-sonnet-4-6');
 const context: Context = {
   messages: []
 };
 
-context.messages.push({ role: 'user', content: 'What is 25 * 18?' });
+context.messages.push({ role: 'user', content: 'What is 25 * 18?', timestamp: Date.now() });
 const claudeResponse = await client.complete(claude, context, {
   thinkingEnabled: true
 });
 context.messages.push(claudeResponse);
 
 // Switch to GPT-5 - it will see Claude's thinking as <thinking> tagged text
-const gpt5 = getModel('openai', 'gpt-5-mini');
-context.messages.push({ role: 'user', content: 'Is that calculation correct?' });
+const gpt5 = getModel('openai', 'gpt-5.4-mini');
+context.messages.push({ role: 'user', content: 'Is that calculation correct?', timestamp: Date.now() });
 const gptResponse = await client.complete(gpt5, context);
 context.messages.push(gptResponse);
 
 // Switch to Gemini
 const gemini = getModel('google', 'gemini-2.5-flash');
-context.messages.push({ role: 'user', content: 'What was the original question?' });
+context.messages.push({ role: 'user', content: 'What was the original question?', timestamp: Date.now() });
 const geminiResponse = await client.complete(gemini, context);
 ```
 
@@ -1162,14 +1183,14 @@ This enables flexible workflows where you can:
 
 The `Context` object can be easily serialized and deserialized using standard JSON methods, making it simple to persist conversations, implement chat history, or transfer contexts between services:
 
-```typescript
+```typescript check ai
 import { Context, getModel } from '@hansjm10/volt-ai';
 
 // Create and use a context
 const context: Context = {
   systemPrompt: 'You are a helpful assistant.',
   messages: [
-    { role: 'user', content: 'What is TypeScript?' }
+    { role: 'user', content: 'What is TypeScript?', timestamp: Date.now() }
   ]
 };
 
@@ -1186,10 +1207,10 @@ localStorage.setItem('conversation', serialized);
 
 // Later: deserialize and continue the conversation
 const restored: Context = JSON.parse(localStorage.getItem('conversation')!);
-restored.messages.push({ role: 'user', content: 'Tell me more about its type system' });
+restored.messages.push({ role: 'user', content: 'Tell me more about its type system', timestamp: Date.now() });
 
 // Continue with any model
-const newModel = getModel('anthropic', 'claude-3-5-haiku-20241022');
+const newModel = getModel('anthropic', 'claude-haiku-4-5');
 const continuation = await client.complete(newModel, restored);
 ```
 
@@ -1212,14 +1233,14 @@ Messages are not modified after they are produced. `usage.cost` is derived from 
 
 The library supports browser environments. Pass the API key in the request options or from your credential source:
 
-```typescript
+```typescript check ai
 import { getModel } from '@hansjm10/volt-ai';
 
 // API key must be passed explicitly in browser
-const model = getModel('anthropic', 'claude-3-5-haiku-20241022');
+const model = getModel('anthropic', 'claude-haiku-4-5');
 
 const response = await client.complete(model, {
-  messages: [{ role: 'user', content: 'Hello!' }]
+  messages: [{ role: 'user', content: 'Hello!', timestamp: Date.now() }]
 }, {
   apiKey: 'your-api-key'
 });
@@ -1238,7 +1259,9 @@ const response = await client.complete(model, {
 
 The library reads no API key environment variables. A request uses the `apiKey` in its options, or the key the client's [credential source](#clients-and-credentials) resolves:
 
-```typescript
+```typescript check ai_context
+import { getModel } from '@hansjm10/volt-ai';
+
 const model = getModel('openai', 'gpt-4o-mini');
 const response = await client.complete(model, context, {
   apiKey: 'sk-...'
@@ -1251,8 +1274,10 @@ Providers still read their own non-secret configuration from the environment in 
 
 Pass `env` in stream options to scope provider configuration to a request. Values in `env` are used before process environment variables for provider configuration such as Cloudflare account IDs, Azure OpenAI settings, Vertex project/location, Bedrock settings, and `HTTP_PROXY`/`HTTPS_PROXY`. The library reads no Volt-specific environment variables; Volt settings such as prompt cache retention are request options (`cacheRetention`).
 
-```typescript
-const model = getModel('cloudflare-ai-gateway', 'workers-ai/@cf/moonshotai/kimi-k2.6');
+```typescript check ai_context
+import { getModel } from '@hansjm10/volt-ai';
+
+const model = getModel('cloudflare-ai-gateway', 'gpt-4o-mini');
 
 const response = await client.complete(model, context, {
   apiKey: '...',
@@ -1297,13 +1322,13 @@ export GOOGLE_CLOUD_LOCATION="us-central1"
 export GOOGLE_APPLICATION_CREDENTIALS="/path/to/service-account.json"
 ```
 
-```typescript
+```typescript check ai
 import { getModel } from '@hansjm10/volt-ai';
 
 (async () => {
-  const model = getModel('google-vertex', 'gemini-2.5-flash');
+  const model = getModel('google-vertex', 'gemini-3.5-flash');
   const response = await client.complete(model, {
-    messages: [{ role: 'user', content: 'Hello from Vertex AI' }]
+    messages: [{ role: 'user', content: 'Hello from Vertex AI', timestamp: Date.now() }]
   }, {
     apiKey: process.env.GOOGLE_CLOUD_API_KEY,
   });
@@ -1320,7 +1345,7 @@ Official docs: [Application Default Credentials](https://cloud.google.com/docs/a
 
 The library provides login and token refresh functions via the `@hansjm10/volt-ai/oauth` entry point. Credential storage is the caller's responsibility.
 
-```typescript
+```typescript check
 import {
   // OAuth implementations: login, refreshToken, getApiKey, and optional fetchSubscriptionUsage
   anthropicOAuthProvider,
@@ -1348,9 +1373,9 @@ import { loginGitHubCopilot } from '@hansjm10/volt-ai/oauth';
 import { writeFileSync } from 'fs';
 
 const credentials = await loginGitHubCopilot({
-  onAuth: (url, instructions) => {
-    console.log(`Open: ${url}`);
-    if (instructions) console.log(instructions);
+  onDeviceCode: (info) => {
+    console.log(`Open: ${info.verificationUri}`);
+    console.log(`Enter code: ${info.userCode}`);
   },
   onPrompt: async (prompt) => {
     return await getUserInput(prompt.message);
@@ -1367,7 +1392,7 @@ writeFileSync('auth.json', JSON.stringify(auth, null, 2));
 
 Refresh expired credentials with the provider's `refreshToken()`, persist them, and convert them to an API key with `getApiKey()`. A credential source can do this per request:
 
-```typescript
+```typescript check
 import { builtInProviders, createAiClient, getModel } from '@hansjm10/volt-ai';
 import { githubCopilotOAuthProvider } from '@hansjm10/volt-ai/oauth';
 import { readFileSync, writeFileSync } from 'fs';
@@ -1390,9 +1415,9 @@ const client = createAiClient({
   },
 });
 
-const model = getModel('github-copilot', 'gpt-4o');
+const model = getModel('github-copilot', 'gpt-5.6-sol');
 const response = await client.complete(model, {
-  messages: [{ role: 'user', content: 'Hello!' }]
+  messages: [{ role: 'user', content: 'Hello!', timestamp: Date.now() }]
 });
 ```
 
@@ -1426,7 +1451,7 @@ The result contains only provider-neutral quota fields. `fetchedAt` and `resetsA
 
 ### Provider Notes
 
-**OpenAI Codex**: Requires a ChatGPT Plus or Pro subscription. Provides access to GPT-5.x Codex models with extended context windows and reasoning capabilities. The library automatically handles session-based prompt caching when `sessionId` is provided in stream options. You can set `transport` in stream options to `"sse"`, `"websocket"`, or `"auto"` for Codex Responses transport selection. When using WebSocket with a `sessionId`, connections are reused per session and expire after 5 minutes of inactivity. Set `requestDiagnostics: true` in stream options to record redacted request fingerprints as `codex_request` diagnostics on the response.
+**OpenAI Codex**: Requires a ChatGPT Plus or Pro subscription. Provides access to GPT-5.x Codex models with extended context windows and reasoning capabilities. The library automatically handles session-based prompt caching when `sessionId` is provided in stream options. You can set `transport` in stream options to `"sse"`, `"websocket"`, or `"auto"` for Codex Responses transport selection. When using WebSocket with a `sessionId`, connections are reused per session and expire after 5 minutes of inactivity. Responses record the `transport`, `continuationReason` and, for WebSocket, `connectionReused` of each request as `codex_request` diagnostics; set `requestDiagnostics: true` in stream options to add redacted request fingerprints.
 
 **Azure OpenAI (Responses)**: Uses the Responses API only. Pass the Azure API key as `apiKey` and set either `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`. `AZURE_OPENAI_BASE_URL` supports both `https://<resource>.openai.azure.com` and `https://<resource>.cognitiveservices.azure.com`; root endpoints are normalized to `.../openai/v1` automatically. Use `AZURE_OPENAI_API_VERSION` (defaults to `v1`) to override the API version if needed. Deployment names are treated as model IDs by default, override with `azureDeploymentName` or `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` using comma-separated `model-id=deployment` pairs (for example `gpt-4o-mini=my-deployment,gpt-4o=prod`). Legacy deployment-based URLs are intentionally unsupported.
 

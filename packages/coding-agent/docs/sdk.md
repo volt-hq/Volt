@@ -15,7 +15,7 @@ See [examples/sdk/](../examples/sdk/) for working examples from minimal to full 
 
 ## Quick Start
 
-```typescript
+```typescript check
 import { AuthStorage, createAgentSession, ModelRegistry, SessionManager } from "@hansjm10/volt-coding-agent";
 
 // Set up credential storage and model registry
@@ -28,13 +28,18 @@ const { session } = await createAgentSession({
   modelRegistry,
 });
 
-session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-    process.stdout.write(event.assistantMessageEvent.delta);
-  }
-});
+try {
+  session.subscribe((event) => {
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      process.stdout.write(event.assistantMessageEvent.delta);
+    }
+  });
 
-await session.prompt("What files are in the current directory?");
+  await session.prompt("What files are in the current directory?");
+} finally {
+  session.dispose();
+  await session.waitForClosed();
+}
 ```
 
 ## Installation
@@ -53,15 +58,18 @@ The main factory function for a single `AgentSession`.
 
 `createAgentSession()` uses a `ResourceLoader` to supply extensions, skills, prompt templates, themes, and context files. If you do not provide one, it uses `DefaultResourceLoader` with standard discovery.
 
-```typescript
+```typescript check
+import { createAgentSession } from "@hansjm10/volt-coding-agent";
+
+const { session } = await createAgentSession();
+```
+
+Or supply options to start a Plan-mode session without persisting its log:
+
+```typescript check
 import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
 
-// Minimal: defaults with DefaultResourceLoader
-const { session } = await createAgentSession();
-
-// Custom: override specific options
 const { session } = await createAgentSession({
-  model: myModel,
   tools: ["read", "bash"],
   agentMode: "plan",
   sessionManager: SessionManager.inMemory(),
@@ -146,15 +154,18 @@ interface AgentSession {
 }
 ```
 
-Always await `setAgentMode()` before reading `planningState`, `agentMode`, or active tools. In particular, a Plan-to-Build transition waits for unrestricted MCP startup and direct-tool restoration before the returned Build state is exposed. Mode and plan-execution transitions are serialized in invocation order: a later `setAgentMode()` applies only after earlier transitions commit.
+Always await `setAgentMode()` before reading `planningState`, `agentMode`, or active tools. In particular, a Plan-to-Build transition waits for unrestricted MCP startup and direct-tool restoration before the returned Build state is exposed. Mode and plan-execution transitions are serialized in invocation order: a later `setAgentMode()` applies only after earlier transitions commit. A mode or plan change is refused with an error, and changes nothing, when the conversation moved to another branch before it applied. Selecting a mode drops the session's goal, also when it is the mode the session is already in.
 
 An `AgentSession` serves one log for its whole life. New-session, resume, fork, clone, and import open another conversation in a `ConversationHost` and move the client that asked there (see below). Approving a ready plan also goes through the host, since a `new_session` execution moves the client:
 
-```typescript
-import { executePlan } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { type ConversationHost, executePlan, type HostClient } from "@hansjm10/volt-coding-agent";
+import type { PlanState } from "@hansjm10/volt-protocol";
 
-await executePlan(host, client, plan.id, plan.revision, "retain_context");
-await executePlan(host, client, plan.id, plan.revision, "new_session");
+// Pass the plan revision the user approved, not a newer one from the host.
+function runApprovedPlan(host: ConversationHost, client: HostClient, plan: PlanState, newSession: boolean) {
+  return executePlan(host, client, plan.id, plan.revision, newSession ? "new_session" : "retain_context");
+}
 ```
 
 All user plan actions are fenced by the exact plan ID and revision. Repeating an already-approved execution request is idempotent.
@@ -167,7 +178,7 @@ A `ConversationHost` holds the conversations one process hosts and the clients a
 
 The host opens every conversation through a `ConversationFactory`. The factory closes over process-global fixed inputs, creates cwd-bound services for the conversation's cwd, resolves session options against those services, and returns the session, the services, and their diagnostics. It borrows cleanup ownership of the session manager from the host until it returns an `AgentSession`; construct and return the session as its final ownership-transferring step.
 
-```typescript
+```typescript check
 import {
   type ConversationFactory,
   ConversationHost,
@@ -246,7 +257,7 @@ The intents `openNewSession()`, `openStoredSession()`, `openStoredSessionById()`
 - They resolve with `{ cancelled: true }` when a source extension cancels (`session_before_switch` or `session_before_fork`), else with `{ cancelled: false, sessionId, seeded }`, where `sessionId` is the conversation the client moved to and `seeded` says whether `withSession` ran (`openFork()` also returns `selectedText` for a fork before a user message).
 - The new conversation opens before the source closes: if it fails to open, the intent throws and the client stays on the source.
 - Lifecycle order: `session_before_switch` or `session_before_fork` on the source, then the new conversation's `session_start`, then the source's `session_shutdown` (reason `new`, `resume`, or `fork`, with `targetSessionRef`) when it closes. A target that a redirect client reconnects to elsewhere starts there; a source that other clients, or `whenUnattached`, keep open closes later.
-- An in-place client, or one that anchors its conversation, may not leave a conversation that is running a turn, a bash command, a session mutation, or a detached review, or that holds queued durable input. The extension command that asks for the move is the exception: its own durable input is settled as completed before the check. A redirect client that does not anchor its conversation may leave it busy while other clients stay on it, and when the target's log is only written for it.
+- An in-place client, or one that anchors its conversation, may not leave a conversation that is running a turn, a bash command, a session mutation, a goal, or a detached review, or that holds queued durable input. The extension command that asks for the move is the exception: its own durable input is settled as completed before the check. A redirect client that does not anchor its conversation may leave it busy while other clients stay on it, and when the target's log is only written for it.
 - One client's intents run one at a time. An intent that waited while the client moved, or while its conversation's branch changed, fails as stale.
 - Inside a subagent's conversation (lifetime `owner`) and a review finding discussion, intents reject.
 - Event subscriptions belong to one `AgentSession`: re-subscribe in `onMoved`.
@@ -259,10 +270,9 @@ The intents `openNewSession()`, `openStoredSession()`, `openStoredSessionById()`
 
 `SubagentManager` starts isolated child conversations through a `ConversationFactory`, in a `ConversationHost` of its own. The manager attaches one client to each child through the host and reads the child's session directly: `handle.onEvent()` delivers its session events, and `handle.conversation` is the child's conversation, which a protocol client subscribes to for its log. Each child conversation has an `owner` lifetime: no client can move away from it, and it closes when its handle is disposed or, with `retainRuntimeOnDispose`, when the owner that retained it closes it. The manager's client answers no host requests, so a child's extension dialogs resolve to their defaults. Named starts use definitions from `ResourceLoader.getSubagents()`; project definitions are present only when project trust is active.
 
-```typescript
+```typescript check
 import {
   type ConversationFactory,
-  createAgentSession,
   createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
@@ -302,8 +312,8 @@ try {
   const done = handle.waitForEnd();
   await handle.prompt("Find the auth entry points");
   const result = await done;
-  const transcript = await handle.getTranscript();
-  console.log(result.status, result.error, result.sessionId, transcript.items.at(-1));
+  const lastMessage = handle.conversation.session.messages.at(-1);
+  console.log(result.status, result.error, result.sessionId, lastMessage);
 } finally {
   await handle.dispose();
 }
@@ -331,47 +341,62 @@ A manager passed to a session as `subagentToolManager` belongs to that conversat
 
 To expose the built-in `subagent` tool in an SDK-created parent session, pass the manager as `subagentToolManager`. It is active by default when no explicit tool allowlist is provided:
 
-```typescript
-const { session } = await createAgentSession({
-  subagentToolManager: subagents,
-});
+```typescript check
+import { createAgentSession, type SubagentManager } from "@hansjm10/volt-coding-agent";
+
+function openParent(subagents: SubagentManager) {
+  return createAgentSession({
+    subagentToolManager: subagents,
+  });
+}
 ```
 
 If you pass `tools`, the allowlist remains strict and must include `subagent` when delegation should stay available:
 
-```typescript
-const { session } = await createAgentSession({
-  tools: ["subagent", "read", "grep", "find", "ls"],
-  subagentToolManager: subagents,
-});
+```typescript check
+import { createAgentSession, type SubagentManager } from "@hansjm10/volt-coding-agent";
+
+function openParent(subagents: SubagentManager) {
+  return createAgentSession({
+    tools: ["subagent", "read", "grep", "find", "ls"],
+    subagentToolManager: subagents,
+  });
+}
 ```
 
 Root sessions retain compatibility support for single `{ agent: string, task: string }`, parallel `{ tasks: Array<{ agent: string, task: string }> }`, chain `{ chain: Array<{ agent: string, task: string }> }`, list `{ list: true, cursor?: number }`, and follow `{ follow: string }` calls on `subagent`. In a runtime whose `SubagentManager` has a `SubagentRuntimeContext`, `subagent` is spawn-only and the child-only `subagent_registry` tool owns list and follow. It remains registered when depth, child-count, or child-name policy leaves no spawnable definitions. List mode returns up to 50 session-wide registry records per page, newest first by immutable registration sequence, within the aggregate output byte limit; when more records remain it reports a `nextCursor` registration-sequence cursor, so pages stay exact while records change state. Follow mode reuses an existing run by id, waits when it is still running, and prefixes the returned output with an untrusted-data notice because followed runs were prompted elsewhere in the tree.
 
 When the built-in `subagent` tool's manager implements the atomic spawn-confirmation methods — including `SubagentManager` — spawn modes are two-phase. The initial request internally lists the live registry and returns a one-time token without starting a child. Repeating the exact normalized request with `confirm: string` set to that token starts it. Reservations live in the shared session registry, so concurrent identical requests across different branches produce only one token; other callers observe the pending or claimed reservation. Tokens expire after five minutes, are request-bound and one-time. Custom `SubagentToolManager` implementations without the atomic methods retain immediate spawn behavior; direct `SubagentManager.startByName()` calls are unchanged.
 
-Custom conversation factories that support nested delegation must construct each child session's manager with the `subagentContext` passed to the `ConversationFactory`. Explicit `tools` and `excludeTools` policies treat `subagent` and `subagent_registry` as separate names; omitting the registry name from an explicit child allowlist disables direct registry calls and its snapshot guidance, but not the spawn tool's internal registry preflight.
+Every child of a `SubagentManager` has these limits, whatever its conversation factory passes on:
+
+- `web_fetch` reads only URLs from the child's own successful `web_search` results. It never reads a URL from the child's task, because the parent's model writes the task and could put data into the URL.
+- The built-in `display_image` and `request_user_input` tools are not offered. An extension's own tool of either name is.
+- LSP diagnostics that arrive once the child is idle start no further turn.
+
+Custom conversation factories that support nested delegation must construct each child session's manager with the `subagentContext` passed to the `ConversationFactory`, and pass that manager as `subagentToolManager`. Two more things depend on it. With the context, a child connects to eager MCP servers only on first use; without it, the child starts every one of them itself. With the context, a child whose new log names no model leaves the user's default Fast mode aside; without it, the child takes that default. When a start supplies no `sessionManager` and the manager has a `parentSessionManager` whose log names a model, the child's new log starts with the parent's current model, thinking level, and Fast mode. A log the start supplies keeps what it names, and without a `parentSessionManager` (as in the example above) the new log names no model, so the child starts with whatever its factory configures for a new conversation. Pass `subagentContext.unlistedModel` as the child's `model` so a model its log names that the registry does not list, such as a custom model id, runs as the parent runs it instead of falling back; the field is set only when the manager starting the child belongs to a conversation (was passed as `subagentToolManager`). Explicit `tools` and `excludeTools` policies treat `subagent` and `subagent_registry` as separate names; omitting the registry name from an explicit child allowlist disables direct registry calls and its snapshot guidance, but not the spawn tool's internal registry preflight.
 
 Parallel mode accepts up to 8 tasks per call with max concurrency 4, rejects exact duplicate agent/task pairs before starting, keeps result ordering stable, and returns mixed-status details for partial failures. Chain mode runs up to 8 steps sequentially, replaces `{previous}` with the prior successful step output, returns the final successful step output on full success, and stops at the first failed step. Recursive delegation is fail-closed unless `allowedSubagents` is explicit, and every descendant shares the root delegation scope's cancellation signal and accounting. Structural spawn safeguards default to depth 5, 100 starts, and 16 active descendants; exhausting one rejects a new spawn without aborting admitted descendants. Each child runtime receives a wrap-up warning after 80 assistant turns and must return a tool-free final report after its turn 120. A child that tries to keep using tools in that report turn is aborted without affecting parallel siblings. Token, cost, and deadline budgets remain unlimited by default. A host can override the per-runtime thresholds through `SubagentManagerOptions.turnLimits` and tree-wide aggregate limits through `SubagentManagerOptions.delegationLimits`; every field accepts `Number.POSITIVE_INFINITY` explicitly, and setting per-runtime `maxTurns` to it without `warnAtTurns` disables both default turn stages. An unset `warnAtTurns` otherwise clamps to `min(80, maxTurns)` so a smaller explicit cap keeps a consistent warning stage, and an explicit `warnAtTurns` above a finite `maxTurns` is rejected instead of silently never firing. Model-visible output is capped at 50 KB per task/step and 100 KB in aggregate for parallel and list modes. Details payloads retain at most 100 task entries per snapshot with one shared aggregate output-text byte budget — omitted entries are counted in `summary.omittedTasks` and full output stays reachable through child sessions and the registry — so details stay well under remote frame limits regardless of future cap changes; tool details also store the final tree-budget snapshot.
 
 For example, an SDK host can customize the staged turn limits and opt into other finite tree-wide consumption budgets:
 
-```typescript
-const budgetedSubagents = new SubagentManager({
-  createRuntime,
-  cwd,
-  agentDir,
-  resourceLoader: parentServices.resourceLoader,
-  turnLimits: {
-    warnAtTurns: 200,
-    maxTurns: 250,
-  },
-  delegationLimits: {
-    maxTotalTokens: 2_000_000,
-    maxTotalCostUsd: 25,
-    maxDurationMs: 30 * 60 * 1000,
-  },
-});
+```typescript check
+import { SubagentManager, type SubagentManagerOptions } from "@hansjm10/volt-coding-agent";
+
+function createBudgetedSubagents(options: SubagentManagerOptions) {
+  return new SubagentManager({
+    ...options,
+    turnLimits: {
+      warnAtTurns: 200,
+      maxTurns: 250,
+    },
+    delegationLimits: {
+      maxTotalTokens: 2_000_000,
+      maxTotalCostUsd: 25,
+      maxDurationMs: 30 * 60 * 1000,
+    },
+  });
+}
 ```
 
 Crossing a configured token, cost, or deadline budget aborts that delegation tree and its active descendants. Each child's turn budget instead requests its final report at `maxTurns`; refusing that report by requesting another tool aborts only that child.
@@ -427,13 +452,18 @@ It fires before `prompt()` resolves. `prompt()` still resolves only after the fu
 
 The `prompt()` method handles prompt templates, extension commands, and message sending:
 
-```typescript
+```typescript check
+import { readFile } from "node:fs/promises";
+import { createAgentSession } from "@hansjm10/volt-coding-agent";
+
+const { session } = await createAgentSession();
+
 // Basic prompt (when not streaming)
 await session.prompt("What files are here?");
 
 // With images
 await session.prompt("What's in this image?", {
-  images: [{ type: "image", source: { type: "base64", mediaType: "image/png", data: "..." } }]
+  images: [{ type: "image", data: await readFile("image.png", "base64"), mimeType: "image/png" }],
 });
 
 // During streaming: must specify how to queue the message
@@ -450,7 +480,7 @@ await session.prompt("After you're done, also check X", { streamingBehavior: "fo
 
 For explicit queueing during streaming:
 
-```typescript
+```typescript check session
 // Queue a steering message for delivery after the current assistant turn finishes its tool calls
 await session.steer("New instruction");
 
@@ -474,7 +504,9 @@ The admission callback finishes before provider dispatch. Observer promises are 
 
 `AgentSession` exposes an owned, read-only runtime snapshot through `session.state`. The model, thinking level, Fast mode, and plan come from the session log: `setModel()`, `setThinkingLevel()`, and `setFastModeEnabled()` commit an entry and resolve after it commits. Read the current values from the session instead of keeping your own copy. Mutate the session only through its explicit methods.
 
-```typescript
+```typescript check session
+import { getModel } from "@hansjm10/volt-ai";
+
 // Access current state
 const state = session.state;
 
@@ -487,7 +519,8 @@ const state = session.state;
 // state.errorMessage?: string - latest assistant error
 
 // Change the model and thinking level; each commits an entry to the session log
-await session.setModel(model);
+const model = getModel("openai", "gpt-5.4");
+if (model) await session.setModel(model);
 await session.setThinkingLevel("high");
 await session.setFastModeEnabled(true);
 
@@ -506,7 +539,7 @@ Subscribe to events to receive streaming output and lifecycle notifications. Vol
 
 The source event is validated and owned even when there are no listeners. Public custom-message inputs, finalized messages, and tool final/update results are validated before acceptance, so invalid producer data fails explicitly instead of silently dropping an event. Accepted event and persisted values are limited to `null`, booleans, strings, finite numbers other than negative zero, dense arrays, and ordinary plain objects with enumerable string-keyed data properties. Omit absent optional properties. `undefined`, cycles, sparse/accessor/symbol-keyed objects, custom prototypes, `Map`, `Set`, `Date`, typed arrays, buffers, `ArrayBuffer`, `SharedArrayBuffer`, and other rich objects are rejected; convert them to plain JSON representations first.
 
-```typescript
+```typescript check session
 session.subscribe((event) => {
   switch (event.type) {
     // Streaming text from assistant
@@ -576,13 +609,12 @@ session.subscribe((event) => {
 
 ### Directories
 
-```typescript
+```typescript check
+import { createAgentSession, getAgentDir } from "@hansjm10/volt-coding-agent";
+
 const { session } = await createAgentSession({
-  // Working directory for DefaultResourceLoader discovery
-  cwd: process.cwd(), // default
-  
-  // Global config directory
-  agentDir: "~/.volt/agent", // default (expands ~)
+  cwd: process.cwd(), // default working directory
+  agentDir: getAgentDir(), // default global config directory
 });
 ```
 
@@ -611,16 +643,17 @@ When you pass a custom `ResourceLoader`, `cwd` and `agentDir` no longer control 
 
 ### Model
 
-```typescript
+```typescript check
 import { getModel } from "@hansjm10/volt-ai";
-import { AuthStorage, ModelRegistry } from "@hansjm10/volt-coding-agent";
+import { AuthStorage, createAgentSession, ModelRegistry } from "@hansjm10/volt-coding-agent";
 
 const authStorage = AuthStorage.create();
 const modelRegistry = ModelRegistry.create(authStorage);
 
 // Find specific built-in model (doesn't check if API key exists)
 const opus = getModel("anthropic", "claude-opus-4-5");
-if (!opus) throw new Error("Model not found");
+const haiku = getModel("anthropic", "claude-haiku-4-5");
+if (!opus || !haiku) throw new Error("Model not found");
 
 // Find any model by provider/id, including custom models from models.json
 // (doesn't check if API key exists)
@@ -661,8 +694,8 @@ API key resolution priority (handled by AuthStorage):
 3. Environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.)
 4. Fallback resolver (for custom provider keys from `models.json`)
 
-```typescript
-import { AuthStorage, ModelRegistry } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { AuthStorage, createAgentSession, ModelRegistry, SessionManager } from "@hansjm10/volt-coding-agent";
 
 // Default: uses ~/.volt/agent/auth.json and ~/.volt/agent/models.json
 const authStorage = AuthStorage.create();
@@ -681,7 +714,7 @@ authStorage.setRuntimeApiKey("anthropic", "sk-my-temp-key");
 const customAuth = AuthStorage.create("/my/app/auth.json");
 const customRegistry = ModelRegistry.create(customAuth, "/my/app/models.json");
 
-const { session } = await createAgentSession({
+const { session: customSession } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
   authStorage: customAuth,
   modelRegistry: customRegistry,
@@ -697,10 +730,12 @@ const simpleRegistry = ModelRegistry.inMemory(authStorage);
 
 Use a `ResourceLoader` to override the system prompt:
 
-```typescript
-import { createAgentSession, DefaultResourceLoader } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, DefaultResourceLoader, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   systemPromptOverride: () => "You are a helpful assistant.",
 });
 await loader.reload();
@@ -714,52 +749,37 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 Specify which built-in tools to enable:
 
-- Built-in tool names: `read`, `bash`, `jobs`, `edit`, `write`, `image_gen`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp`, `subagent`, child-only `subagent_registry`, `mcp`, and `run_code`
-- Default built-ins: `read`, `bash`, `jobs`, `edit`, `write`, `web_search`, `web_fetch`, `lsp` (status remains available when LSP is disabled), `image_gen` when an OpenAI Codex model is selected, `subagent` when spawning is available, `subagent_registry` when the manager belongs to a child runtime, and `run_code` when the [`codeMode.enabled`](settings.md#code-mode) setting is on (pass it in `tools` to enable it without the setting)
+- Built-in tool names: `read`, `bash`, `jobs`, `edit`, `write`, `image_gen`, `display_image`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp`, `subagent`, child-only `subagent_registry`, `mcp`, and `run_code`
+- Default built-ins: `read`, `bash`, `jobs`, `edit`, `write`, `display_image` (not in subagents or the CLI's text print mode), `web_search`, `web_fetch`, `lsp` (status remains available when LSP is disabled), `image_gen` when an OpenAI Codex model is selected, `subagent` when spawning is available, `subagent_registry` when the manager belongs to a child runtime, and `run_code` when the [`codeMode.enabled`](settings.md#code-mode) setting is on (pass it in `tools` to enable it without the setting)
 - `noTools: "all"` disables all tools
 - `noTools: "builtin"` disables default built-ins, including `subagent`, while keeping extension and custom tools enabled
-- `excludeTools` disables specific built-in, extension, or custom tool names after any `tools` allowlist is applied
+- `excludeTools` disables specific built-in, extension, or custom tool names after any `tools` allowlist is applied. The CLI excludes `display_image` this way in text print mode (`volt -p`), where the user sees only the reply's text. `runPrintMode` itself excludes nothing, so do the same in an SDK program that shows only text
 
 The `edit` tool returns `details.diff` for Volt's TUI display and `details.patch` as a standard unified patch for SDK consumers. The Codex-only `image_gen` tool can read and upload local reference images and write generated PNG files; include it in an explicit `tools` allowlist when an SDK session should retain that authority.
 
-```typescript
-import { createAgentSession } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, type CreateAgentSessionOptions } from "@hansjm10/volt-coding-agent";
 
-// Read-only mode
-const { session } = await createAgentSession({
-  tools: ["read", "grep", "find", "ls"],
-});
+// Pick one tool policy for the session.
+const readOnly: CreateAgentSessionOptions = { tools: ["read", "grep", "find", "ls"] };
+const selected: CreateAgentSessionOptions = { tools: ["read", "bash", "grep"] };
+const withoutBash: CreateAgentSessionOptions = { excludeTools: ["bash"] };
 
-// Pick specific tools
-const { session } = await createAgentSession({
-  tools: ["read", "bash", "grep"],
-});
-
-// Disable one tool while keeping the rest available
-const { session } = await createAgentSession({
-  excludeTools: ["ask_question"],
-});
+const { session } = await createAgentSession(readOnly);
 ```
 
 #### Tools with Custom cwd
 
 When you pass a custom `cwd`, `createAgentSession()` builds selected built-in tools for that cwd.
 
-```typescript
+```typescript check
 import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
 
 const cwd = "/path/to/project";
 
-// Use default tools for custom cwd
 const { session } = await createAgentSession({
   cwd,
-  sessionManager: SessionManager.inMemory(cwd),
-});
-
-// Or pick specific tools for custom cwd
-const { session } = await createAgentSession({
-  cwd,
-  tools: ["read", "bash", "grep"],
+  tools: ["read", "bash", "grep"], // Omit to use the default tools
   sessionManager: SessionManager.inMemory(cwd),
 });
 ```
@@ -768,7 +788,7 @@ const { session } = await createAgentSession({
 
 ### Custom Tools
 
-```typescript
+```typescript check
 import { Type } from "typebox";
 import { createAgentSession, defineTool } from "@hansjm10/volt-coding-agent";
 
@@ -808,10 +828,12 @@ If you pass `tools`, include each custom or extension tool name you want enabled
 
 Extensions are loaded by the `ResourceLoader`. `DefaultResourceLoader` discovers extensions from `~/.volt/agent/extensions/`, `.volt/extensions/`, and the `packages` and `extensionPaths` settings; `extensions.<id>.enabled` decides which of them run (see [Settings](settings.md#extensions)).
 
-```typescript
-import { createAgentSession, DefaultResourceLoader, defineManifest } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, DefaultResourceLoader, defineManifest, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   additionalExtensionPaths: ["/path/to/my-extension.ts"],
   extensionFactories: [
     {
@@ -835,11 +857,13 @@ What extensions show (dialogs, notifications, status items, panels, presentation
 
 **Event Bus:** Extensions can communicate via `volt.events`. Pass a shared `eventBus` to `DefaultResourceLoader` if you need to emit or listen from outside:
 
-```typescript
-import { createEventBus, DefaultResourceLoader } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createEventBus, DefaultResourceLoader, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const eventBus = createEventBus();
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   eventBus,
 });
 await loader.reload();
@@ -859,7 +883,9 @@ Tool-policy revisions cover every managed operation, the complete source-validat
 
 Hosts may tighten the default resource ceilings and opt into a bounded first-request preparation wait when constructing a session:
 
-```typescript
+```typescript check
+import { createAgentSession } from "@hansjm10/volt-coding-agent";
+
 const { session } = await createAgentSession({
   extensionServicesLimits: {
     perRuntimeTasks: 2,
@@ -878,10 +904,12 @@ This is a trusted-extension execution convenience, not a sandbox, provider spend
 
 ### Skills
 
-```typescript
+```typescript check
 import {
   createAgentSession,
+  createSyntheticSourceInfo,
   DefaultResourceLoader,
+  getAgentDir,
   type Skill,
 } from "@hansjm10/volt-coding-agent";
 
@@ -890,10 +918,13 @@ const customSkill: Skill = {
   description: "Custom instructions",
   filePath: "/path/to/SKILL.md",
   baseDir: "/path/to",
-  source: "custom",
+  sourceInfo: createSyntheticSourceInfo("/path/to/SKILL.md", { source: "sdk" }),
+  disableModelInvocation: false,
 };
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   skillsOverride: (current) => ({
     skills: [...current.skills, customSkill],
     diagnostics: current.diagnostics,
@@ -908,10 +939,12 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 ### Context Files
 
-```typescript
-import { createAgentSession, DefaultResourceLoader } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, DefaultResourceLoader, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   agentsFilesOverride: (current) => ({
     agentsFiles: [
       ...current.agentsFiles,
@@ -928,21 +961,26 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 ### Slash Commands
 
-```typescript
+```typescript check
 import {
   createAgentSession,
+  createSyntheticSourceInfo,
   DefaultResourceLoader,
+  getAgentDir,
   type PromptTemplate,
 } from "@hansjm10/volt-coding-agent";
 
 const customCommand: PromptTemplate = {
   name: "deploy",
   description: "Deploy the application",
-  source: "(custom)",
+  filePath: "/virtual/prompts/deploy.md",
+  sourceInfo: createSyntheticSourceInfo("/virtual/prompts/deploy.md", { source: "sdk" }),
   content: "# Deploy\n\n1. Build\n2. Test\n3. Deploy",
 };
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   promptsOverride: (current) => ({
     prompts: [...current.prompts, customCommand],
     diagnostics: current.diagnostics,
@@ -970,7 +1008,7 @@ interface SessionReference {
 
 Persisted factories and store queries are asynchronous. JSONL paths are explicit snapshot imports only.
 
-```typescript
+```typescript check
 import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
 
 // In-memory (no persistence)
@@ -978,18 +1016,27 @@ const { session } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
 });
 
+session.dispose();
+await session.waitForClosed();
+
 // New persistent session
 const { session: persisted } = await createAgentSession({
   sessionManager: await SessionManager.create(process.cwd()),
 });
 
-// Continue most recent
+// Release its lock before continuing the most recent session.
+persisted.dispose();
+await persisted.waitForClosed();
+
 const { session: continued, modelFallbackMessage } = await createAgentSession({
   sessionManager: await SessionManager.continueRecent(process.cwd()),
 });
 if (modelFallbackMessage) {
   console.log("Note:", modelFallbackMessage);
 }
+
+continued.dispose();
+await continued.waitForClosed();
 
 // Summary-only listing and deep search return SessionInfo objects with stable refs.
 // list, search, and continueRecent match exactly this canonical cwd; listAll reads the whole store.
@@ -1043,7 +1090,10 @@ An OS lock gives no loss signal, so a writer that is no longer the session's onl
 
 `SessionManager` is the session catalog (the static `create`, `open`, `openReadOnly`, `inMemory`, `continueRecent`, `createBranched`, `forkFrom`, `importFromJsonl`, `list`, `search`, `exportJsonlSnapshot`, and `delete`) and a read view of one session's log. A manager holds one session for its whole life; open another manager for another session.
 
-```typescript
+```typescript check
+import { SessionManager } from "@hansjm10/volt-coding-agent";
+
+const selectedRef = (await SessionManager.list(process.cwd()))[0]?.ref;
 if (!selectedRef) throw new Error("No saved session");
 const sm = await SessionManager.open(selectedRef);
 try {
@@ -1051,6 +1101,8 @@ try {
   const tree = sm.getTree();
   const path = sm.getBranch();
   const leaf = sm.getLeafEntry();
+  const id = sm.getLeafId();
+  if (!id) throw new Error("Empty session");
   const entry = sm.getEntry(id);
   const children = sm.getChildren(id);
   const label = sm.getLabel(id);
@@ -1074,7 +1126,9 @@ Sessions are written through a `SessionWriter`, never through `SessionManager` i
 
 Code that runs in either phase takes the `SessionWriter` interface; its `sessionManager` is the view it writes. Every write resolves after its entries commit, and the view already holds them; read the entry a model, thinking level, Fast mode, plan, name, or label write appended from `getLeafId()`. Writes run one at a time, reads return committed state only, and entry listeners see an entry only after it commits. A write whose commit rolls back rejects with `SessionAtomicAppendError` and leaves the session unchanged and writable.
 
-```typescript
+```typescript check
+import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
+
 const sm = await SessionManager.create(process.cwd());
 await sm.logWriter.appendSessionInfo("Seeded session");
 await sm.logWriter.appendMessage({ role: "user", content: [{ type: "text", text: "Context" }], timestamp: Date.now() });
@@ -1084,7 +1138,12 @@ const branched = await SessionManager.createBranched(sm, sm.getLeafId()!);
 await branched.closePersistence();
 
 const { session } = await createAgentSession({ sessionManager: sm });
-await session.sessionWriter.appendLabelChange(session.sessionManager.getLeafId()!, "checkpoint");
+try {
+  await session.sessionWriter.appendLabelChange(session.sessionManager.getLeafId()!, "checkpoint");
+} finally {
+  session.dispose();
+  await session.waitForClosed();
+}
 ```
 
 Callers that directly own a persisted `SessionManager` must await `closePersistence()` before deleting its session directory or exiting; it waits for writes already called and closes the session's log, which releases its lock. Static list, search, context lookup, export, and delete operations release their scoped store ownership before resolving.
@@ -1093,16 +1152,11 @@ Callers that directly own a persisted `SessionManager` must await `closePersiste
 
 ### Settings Management
 
-```typescript
+```typescript check
 import { createAgentSession, SettingsManager, SessionManager } from "@hansjm10/volt-coding-agent";
 
-// Default: loads from files (global + project merged)
-const { session } = await createAgentSession({
-  settingsManager: SettingsManager.create(),
-});
-
-// With overrides
-const settingsManager = SettingsManager.create();
+// Load global and project settings, then override them for this session.
+const settingsManager = SettingsManager.create(process.cwd());
 settingsManager.applyOverrides({
   compaction: { enabled: false },
   retry: { enabled: true, maxRetries: 5 },
@@ -1110,19 +1164,19 @@ settingsManager.applyOverrides({
 const { session } = await createAgentSession({ settingsManager });
 
 // In-memory (no file I/O, for testing)
-const { session } = await createAgentSession({
+const { session: testSession } = await createAgentSession({
   settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
   sessionManager: SessionManager.inMemory(),
 });
 
 // Custom directories
-const { session } = await createAgentSession({
+const { session: customSession } = await createAgentSession({
   settingsManager: SettingsManager.create("/custom/cwd", "/custom/agent"),
 });
 ```
 
 **Static factories:**
-- `SettingsManager.create(cwd?, agentDir?)` - Load from files
+- `SettingsManager.create(cwd, agentDir?)` - Load from files
 - `SettingsManager.inMemory(settings?)` - No file I/O
 
 **Project-specific settings:**
@@ -1146,14 +1200,14 @@ Project overrides global. Nested objects merge keys. Setters modify global setti
 
 Use `DefaultResourceLoader` to discover extensions, skills, prompts, themes, and context files.
 
-```typescript
+```typescript check
 import {
   DefaultResourceLoader,
   getAgentDir,
 } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
-  cwd,
+  cwd: process.cwd(),
   agentDir: getAgentDir(),
 });
 await loader.reload();
@@ -1191,7 +1245,7 @@ interface LoadExtensionsResult {
 
 ## Complete Example
 
-```typescript
+```typescript check
 import { getModel } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
 import {
@@ -1213,7 +1267,7 @@ if (process.env.MY_KEY) {
 }
 
 // Model registry (no custom models.json)
-const modelRegistry = ModelRegistry.create(authStorage);
+const modelRegistry = ModelRegistry.inMemory(authStorage);
 
 // Inline tool
 const statusTool = defineTool({
@@ -1261,20 +1315,25 @@ const { session } = await createAgentSession({
   settingsManager,
 });
 
-session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-    process.stdout.write(event.assistantMessageEvent.delta);
-  }
-});
+try {
+  session.subscribe((event) => {
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      process.stdout.write(event.assistantMessageEvent.delta);
+    }
+  });
 
-await session.prompt("Get status and list files.");
+  await session.prompt("Get status and list files.");
+} finally {
+  session.dispose();
+  await session.waitForClosed();
+}
 ```
 
 ## Run Modes
 
 The SDK exports run mode utilities for building custom interfaces on top of a `ConversationHost`. Each mode attaches its own client to the conversation it is given and moves in place with that client's session changes. Create the host with the mode's extension mode: `"rpc"` for the interactive TUI and RPC mode, whose clients drive the host, and `"print"` or `"json"` for print runs (`ExtensionMode` is `"rpc" | "json" | "print"`). The examples below share this factory and startup conversation:
 
-```typescript
+```typescript check
 import {
   type ConversationFactory,
   ConversationHost,
@@ -1306,9 +1365,9 @@ const conversation = opened.conversation;
 
 Full TUI interactive mode with editor, chat history, and all built-in commands. The TUI is a protocol client: `new InteractiveMode(connector, options)` connects its client through a `ConversationConnector` (with `connectThrough`) and reaches its conversations only through that client's intents, queries, and subscription.
 
-The `volt` CLI builds it over its own daemon connector: its conversations run in the [daemon's conversation workers](daemon.md#conversation-workers), outlive the TUI, and are shared with other terminals and paired phones. That connector is not exported, and `main(args, { extensionFactories })` refuses to start interactive mode, since extension factories run in the calling process. To run the TUI over conversations of your own process, use `InProcessConnector`: it serves the TUI's client a `ConversationHost` of the same process over a loopback connection on the local profile, with no daemon, no phones, and nothing outliving the host. `/remote` and `/worktree` need the daemon and report that it is unavailable. The client follows its moves by reconnecting: a structural intent (`/clear`, `/resume`, `/fork`, ...) opens the target in the host, ends the client's connection, and the client opens the target through the connector again, subscribing from a snapshot. The conversation the client leaves closes once the target started, and quitting closes the host's conversations.
+The `volt` CLI builds it over its own daemon connector: its conversations run in the [daemon's conversation workers](daemon.md#conversation-workers), outlive the TUI, and are shared with other terminals and paired phones. That connector is not exported, and `main(args, { extensionFactories })` refuses to start interactive mode, since extension factories run in the calling process. To run the TUI over conversations of your own process, use `InProcessConnector`: it serves the TUI's client a `ConversationHost` of the same process over a loopback connection on the local profile, with no daemon, no phones, and nothing outliving the host. Its snapshots carry in full only the entries the TUI's transcript shows, from the newest compaction on: of the others, the views, tool result details, the images of user messages and tool results, and shell output are left out, a tool result keeps the first 200 characters of its text, and another snapshot follows a compaction or a branch move. For every entry whole, use [`createLoopbackClient`](#protocol-clients). `/remote` and `/worktree` need the daemon and report that it is unavailable. The client follows its moves by reconnecting: a structural intent (`/clear`, `/resume`, `/fork`, ...) opens the target in the host, ends the client's connection, and the client opens the target through the connector again, subscribing from a snapshot. The conversation the client leaves closes once the target started, and quitting closes the host's conversations.
 
-```typescript
+```typescript check host
 import { InProcessConnector, InteractiveMode } from "@hansjm10/volt-coding-agent";
 
 const connector = InProcessConnector.start({ host, conversation, modelScopePatterns: ["claude-*"] });
@@ -1326,7 +1385,7 @@ await mode.run();
 ```
 
 - `InProcessConnector.start({host, conversation, modelScopePatterns?})`: `modelScopePatterns` are the `--models` patterns a profile switch keeps. `connector.conversation` is the conversation the client shows.
-- `ConversationConnector` is `{open(target, options?), stopServing(), dispose(options?), daemonWorkspaceName(), onThemeSnapshot(listener)}` plus the optional `runsInBackground` (conversations keep running after the client quits, so quitting during a turn offers to leave it running), `daemon` (the daemon `/remote` and `/worktree` reach), `reconnects`, and `hostRestarting()`. `open({kind: "startup"} | {kind: "session", sessionId, resume?})` resolves `{transport, sessionId, workspaceName?, notices}`, or rejects with `ConversationUnavailableError` when opening again would not help. Its options carry what the open may need from the user: `onStatus` (what it waits for), `askWorkspaceRegistration(directory)` (a sensitive directory no workspace holds: `"shared"`, `"local"`, or undefined to open nothing), and `askHostRequest(request, signal)` (a question the host asks before the conversation is open, such as its project trust prompt).
+- `ConversationConnector` is `{open(target, options?), stopServing(), dispose(options?), daemonWorkspaceName(), onThemeSnapshot(listener)}` plus the optional `runsInBackground` (conversations keep running after the client quits, so quitting during a turn or with an active goal offers to leave it running), `daemon` (the daemon `/remote` and `/worktree` reach), `reconnects`, and `hostRestarting()`. `open({kind: "startup"} | {kind: "session", sessionId, resume?})` resolves `{transport, sessionId, workspaceName?, notices}`, or rejects with `ConversationUnavailableError` when opening again would not help. Its options carry what the open may need from the user: `onStatus` (what it waits for), `askWorkspaceRegistration(directory)` (a sensitive directory no workspace holds: `"shared"`, `"local"`, or undefined to open nothing), and `askHostRequest(request, signal)` (a question the host asks before the conversation is open, such as its project trust prompt).
 - `connectThrough(connector, options)` connects a `ProtocolClient` through it (with `followMoves: "reconnect"`) and follows its moves; the intents and queries the client sends while it moves go out on the new connection, and the connector's host answers an intent the client retries there as it answered it. A connector that `reconnects` (its host runs in another process) also resumes the client after a connection that ended unannounced: the client keeps its state and holds what it sends, and `connectThrough` opens the conversation again with backoff (from 250 ms up to 5 s between attempts), reporting each attempt to `onReconnecting({attempt, reason, error?})` and the resumed connection to `onReconnected()`, until the client is connected or `open` rejects with `ConversationUnavailableError` (then `onStopped(error)`). Queries, input intents (the log keeps each input once), and what the client held go out on the new connection; any other intent that went out and was not answered fails with `ProtocolConnectionLostError`, since it may have run on a host the client no longer reaches. When the host ended the connection shutting down, `hostRestarting()` says whether the host itself restarts (the client resumes) or an extension's `ctx.shutdown()` ended it (the client stops, and `onShutdownRequested` runs).
 - `settingsScope: {cwd, projectTrusted, profile?}` says where the TUI reads its own display settings (theme, editor, alerts, and the other keys [Settings](settings.md#who-reads-a-setting) lists) until its client tells it where the conversation runs; from then on it follows the `conversation_info` and `settings` queries. Without it, the TUI starts with the process's cwd, untrusted, and no profile.
 - Other options: `autoTrustOnReloadCwd`, `initialMessage`, `initialImages`, `initialMessages`, `verbose`, and `tuiMode`.
@@ -1335,7 +1394,7 @@ await mode.run();
 
 Single-shot mode: send prompts, output result, close the conversation it ends on, exit (host `extensionMode: "print"` or `"json"`):
 
-```typescript
+```typescript check host
 import { runPrintMode } from "@hansjm10/volt-coding-agent";
 
 await runPrintMode(host, conversation, {
@@ -1350,7 +1409,7 @@ await runPrintMode(host, conversation, {
 
 RPC mode serves one protocol client on stdio, on the local profile (host `extensionMode: "rpc"`). The client anchors its conversation: the conversation closes when the connection ends, and the mode ends when its conversation loses its log.
 
-```typescript
+```typescript check host
 import { runRpcMode } from "@hansjm10/volt-coding-agent";
 
 await runRpcMode(host, conversation);
@@ -1366,7 +1425,7 @@ See [RPC mode](rpc.md) for the protocol.
 
 For a conversation of an in-process host, `createLoopbackClient` serves the conversation to a new client over an in-memory transport, on the local profile:
 
-```typescript
+```typescript check host
 import { createLoopbackClient } from "@hansjm10/volt-coding-agent";
 
 const client = await createLoopbackClient(host, conversation, { hostRequests: ["confirm"] });
@@ -1377,7 +1436,7 @@ await client.intent("set_model", { provider: models[0]!.provider, modelId: model
 await client.stop(); // also closes the conversation: the client anchors it
 ```
 
-- `client.intent(name, input, { intentId?, conversation?, expectedOrdinal? })` resolves with the `accepted` frame and rejects with `ProtocolRejectedError` (its `reason` has the rejection code).
+- `client.intent(name, input, { intentId?, conversation?, expectedOrdinal? })` resolves with the `accepted` frame and rejects with `ProtocolRejectedError` (its `reason` has the rejection code). An intent that changes the conversation is rejected `stale` when the conversation moved to another branch after `expectedOrdinal` or, without one, after the intent reached the host, so await `navigate_tree` before you send a prompt for the branch it leads to (see "Branch fences" in [RPC](rpc.md#intents)).
 - `client.query(name, params)` resolves with the result and rejects with `ProtocolQueryError`.
 - `client.prompt(message)` sends a prompt intent with a fresh durable `clientMessageId`; `client.waitForIdle()` resolves once no operation runs and no input is pending, and `client.promptAndWait(message)` does both.
 - `client.answer(requestId, response)` answers a host request; `client.onFrame(listener)` sees every host frame and `client.onChange(listener)` every state change.

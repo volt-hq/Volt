@@ -185,7 +185,14 @@ describe("subagent recovery notice", () => {
 		}
 	});
 
-	it("end to end: a reopened conversation offers its suspended work, which stays suspended", async () => {
+	it.each([
+		{ kind: "its suspended work", task: "audit the daemon", preview: "audit the daemon" },
+		{
+			kind: "work whose task is cut inside an emoji",
+			task: `${"audit the daemon ".padEnd(78, "x")}\u{1f600} and report`,
+			preview: `${"audit the daemon ".padEnd(78, "x")}\ud83d…`,
+		},
+	])("end to end: a reopened conversation offers $kind, which stays suspended", async ({ task, preview }) => {
 		const sessionDir = mkdtempSync(join(tmpdir(), "subagent-recovery-e2e-"));
 		const parent = await SessionManager.create(tmpdir(), sessionDir);
 		const child = await SessionManager.create(tmpdir(), sessionDir);
@@ -198,7 +205,7 @@ describe("subagent recovery notice", () => {
 				workId: "sa_e2e",
 				kind: "subagent",
 				title: "researcher: audit the daemon",
-				input: { agent: "researcher", task: "audit the daemon" },
+				input: { agent: "researcher", task },
 				cancellable: true,
 				delivery: "none",
 				resume: true,
@@ -242,7 +249,7 @@ describe("subagent recovery notice", () => {
 			expect(notices).toHaveLength(1);
 			const text = notices[0].content as string;
 			expect(text).toContain("sa_e2e");
-			expect(text).toContain("audit the daemon");
+			expect(text).toContain(`(researcher: ${preview})`);
 			// The notice spent this turn only: the run is still suspended.
 			expect(harness.session.work.get("sa_e2e")?.outcome).toBeUndefined();
 			expect(harness.session.work.running()).toEqual([]);
@@ -250,6 +257,13 @@ describe("subagent recovery notice", () => {
 		} finally {
 			await harness.cleanup();
 			await manager.dispose();
+		}
+
+		const openedAgain = await SessionManager.open(parent.getSessionRef()!);
+		try {
+			expect(noticeEntries({ sessionManager: openedAgain })).toEqual(noticeEntries(harness));
+		} finally {
+			await openedAgain.closePersistence();
 		}
 	});
 

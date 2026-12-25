@@ -13,6 +13,8 @@ Volt supports subscription-based providers via OAuth and API key providers via e
 
 ## Subscriptions
 
+For a walkthrough, see [Sign in, select a model, and check subscription usage](subscriptions.md).
+
 Use `/login` in interactive mode, then select a provider:
 
 - ChatGPT Plus/Pro (Codex)
@@ -52,7 +54,7 @@ For supported direct Anthropic requests using an API key or Claude Pro/Max OAuth
 
 Resume, forks, and compaction reconstruct the retained turns' selections from the session log. The provider ignores inputs that become empty after text sanitization when selecting effort or emitting controls. Effort-only changes preserve earlier turns and the initial effort; actually turning thinking on or off changes the mode and can invalidate the cache.
 
-This uses Anthropic's [per-message effort beta](https://platform.claude.com/docs/en/build-with-claude/effort#change-effort-mid-conversation) on Claude Fable 5.2/5.1, Mythos 5.2/5.1, Opus 5.5/5, Sonnet 5.5, and Haiku 5.5, with adaptive thinking enabled. Other models, non-adaptive thinking, proxies, and cloud endpoints retain request-level effort. A model or thinking-mode switch can still invalidate the cache, and compaction replaces the summarized prefix. No thinking-binding overrides or additional thinking betas are enabled.
+This uses Anthropic's [per-message effort beta](https://platform.claude.com/docs/en/build-with-claude/effort#change-effort-mid-conversation) on Claude Fable 5.2/5.1, Mythos 5.2/5.1, Opus 5.6/5.5/5, Sonnet 5.6/5.5, and Haiku 5.5, with adaptive thinking enabled. Other models, non-adaptive thinking, proxies, and cloud endpoints retain request-level effort. A model or thinking-mode switch can still invalidate the cache, and compaction replaces the summarized prefix. No thinking-binding overrides or additional thinking betas are enabled.
 
 ### GitHub Copilot
 
@@ -102,7 +104,7 @@ volt
 | Xiaomi MiMo Token Plan (Amsterdam) | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` | `xiaomi-token-plan-ams` |
 | Xiaomi MiMo Token Plan (Singapore) | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` | `xiaomi-token-plan-sgp` |
 
-Reference for environment variables and `auth.json` keys: [`const envMap`](../../ai/src/env-api-keys.ts) in [`packages/ai/src/env-api-keys.ts`](../../ai/src/env-api-keys.ts).
+For the environment variables Volt checks for each provider, see [`API_KEY_ENV_VARS`](../src/core/env-api-keys.ts).
 
 #### Auth File
 

@@ -48,16 +48,17 @@ import { DEFAULT_MAX_BYTES } from "./truncate.ts";
  * mode sandbox, whose nested calls go through the session's tool policies, and returns the rendered result.
  */
 
+// Models write arguments in the order declared here: the description first, so it titles the call while the script streams.
 const runCodeSchema = Type.Object({
-	code: Type.String({
-		description: "The script: the body of an async function, in JavaScript or erasable TypeScript",
-	}),
 	description: Type.Optional(
 		Type.String({
 			description:
 				'User-facing label for what the script does, at most 80 characters (e.g. "Find open PRs that touch the remote handshake"). Shown as the call\'s title in place of the code.',
 		}),
 	),
+	code: Type.String({
+		description: "The script: the body of an async function, in JavaScript or erasable TypeScript",
+	}),
 	timeoutMs: Type.Optional(
 		Type.Integer({
 			minimum: 1,
@@ -179,7 +180,8 @@ const SHELL = `Write shell commands with String.raw\`...\` and $VAR instead of \
 const RESULT_SHAPES = new Map([
 	[
 		"bash",
-		"Promise<{ output: string; exitCode: number | null; truncated: boolean; fullOutputPath?: string }>, resolving for any exit code",
+		// A script needs the command's result, so a nested command cannot move to a job (section 5.6).
+		"Promise<{ output: string; exitCode: number | null; truncated: boolean; fullOutputPath?: string }>, resolving for any exit code. A command silent for its stallTimeout is killed and rejects instead of moving to a background job, and background: true is refused; run long or quiet commands with a direct bash call.",
 	],
 	["read", "Promise<string | ImageRef>"],
 	["image_gen", "Promise<ImageRef>"],
@@ -191,6 +193,13 @@ const RESULT_SHAPES = new Map([
  * connected, so connecting a server does not change it.
  */
 export function describeRunCode(sources: CodeModeBindingSources): string {
+	const { lines, shell } = runCodeBindings(sources);
+	const limits = shell ? `${LIMITS} ${shell}` : LIMITS;
+	if (lines.length === 0) return [INTRO, LANGUAGE, NO_TOOLS, OUTPUT, limits, STORE].join("\n\n");
+	return [INTRO, LANGUAGE, `${CALLS}:\n${lines.join("\n")}`, ERRORS, OUTPUT, limits, STORE].join("\n\n");
+}
+
+export function runCodeBindings(sources: CodeModeBindingSources) {
 	const bindings = computeCodeModeBindings({ ...sources, mcpTools: [] });
 	const trusted = new Set(sources.activeTools.flatMap((tool) => (tool.kind === "builtin" ? [tool.name] : [])));
 	const shaped = new Set<string>();
@@ -208,9 +217,7 @@ export function describeRunCode(sources: CodeModeBindingSources): string {
 	if (plain.length > 0)
 		lines.push(`- ${plain.map((name) => codeModeCallExpression([name])).join(", ")}: Promise<string>`);
 	if (codeModeCallsMcpTools(sources)) lines.push(MCP_LINE);
-	const limits = shaped.has("bash") ? `${LIMITS} ${SHELL}` : LIMITS;
-	if (lines.length === 0) return [INTRO, LANGUAGE, NO_TOOLS, OUTPUT, limits, STORE].join("\n\n");
-	return [INTRO, LANGUAGE, `${CALLS}:\n${lines.join("\n")}`, ERRORS, OUTPUT, limits, STORE].join("\n\n");
+	return { lines, shell: shaped.has("bash") ? SHELL : undefined };
 }
 
 /** The description of the registered tool, before a session stages the one that lists its bindings. */
@@ -227,7 +234,7 @@ type PreparedScript =
  * before the script starts. Code the TypeScript parser rejects runs unchanged, so the engine reports genuine
  * JavaScript errors.
  */
-function prepareScript(code: string): PreparedScript {
+export function prepareScript(code: string): PreparedScript {
 	const wrapped = `${SCRIPT_PREFIX}${code}${SCRIPT_SUFFIX}`;
 	let stripped: string;
 	try {
@@ -552,7 +559,7 @@ export function createRunCodeToolDefinition(
 			"Always give run_code a short description of what the script does; the user sees it as the call's title instead of the code.",
 		],
 		parameters: runCodeSchema,
-		// Sibling calls never run during a script, where a sibling MCP call would bypass the per-server limit.
+		// Sibling calls never run during a script.
 		executionMode: "sequential",
 		present: presentRunCode,
 		async execute(toolCallId, params, signal, onUpdate, _ctx, origin) {

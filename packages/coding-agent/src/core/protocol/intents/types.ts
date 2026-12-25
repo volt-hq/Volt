@@ -19,6 +19,8 @@ import type {
 	IntentSlashAlias,
 	IntentStateValue,
 	IrohRemoteWorktreeSummary,
+	IssueListRequest,
+	IssueListResponse,
 	KnownRejectionCode,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
@@ -26,8 +28,12 @@ import type {
 	PrReviewSourceRequest,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	PullRequestMergeRequest,
+	PullRequestMergeResponse,
 	RemoteCapability,
 	RemoteGrant,
+	RepositoryListResponse,
+	ReviewRefsRequest,
 	RpcAgentOptionsSchema,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
@@ -45,6 +51,8 @@ import type { CodeHostLinkedPullRequest } from "../../code-host/types.ts";
 import type { InputSource } from "../../extensions/types.ts";
 import type { ConversationHost } from "../../host/conversation-host.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
+import type { ReviewFindingsChatService } from "../../host/review-handoff.ts";
+import type { SessionPage, SessionPageRange } from "../../host/session-summaries.ts";
 import type { HostClient } from "../../host/targets.ts";
 import type { PlanningState } from "../../planning.ts";
 import type { ReviewRunControls, ReviewTarget, ReviewWorkflowResult } from "../../review.ts";
@@ -85,7 +93,7 @@ export interface IntentReviewOptions {
 	readonly requireConfirmation: boolean;
 	/** The id of the extension engine to review with; none for the built-in pipeline. */
 	readonly engine?: string;
-	/** The engine's parameters as the client supplied them; the engine's run checks them again and fills in defaults. */
+	/** The engine's parameters as the client supplied them; the review's start checks them and fills in defaults. */
 	readonly engineParams?: Readonly<Record<string, string | boolean | number>>;
 	readonly controls?: Partial<ReviewRunControls>;
 	readonly parentRunId?: string;
@@ -137,6 +145,13 @@ export class WorkspaceIntentError extends Error {
 	}
 }
 
+/** Where a conversation opened at a review source would run. The path stays on the host. */
+export interface IntentReviewSource {
+	readonly cwd: string;
+	/** Whether the host trusts the project that conversation would load. */
+	readonly projectTrusted: boolean;
+}
+
 export interface IntentWorktreeRemoval {
 	readonly stoppedRuntimeCount: number;
 	readonly closedStreamCount: number;
@@ -165,12 +180,20 @@ export interface IntentWorkspaceServices {
 	resolvePrReview?(request: PrReviewSourceRequest): Promise<PrReviewResolveResponse>;
 	/** The source repository's open pull requests, to choose one to review. */
 	listPullRequests?(request: PullRequestListRequest): Promise<PullRequestListResponse>;
+	/** The source repository's open issues, to start work from one. */
+	listIssues?(request: IssueListRequest): Promise<IssueListResponse>;
+	/** The workspace's checkouts on a registered code host, each a `listPullRequests` and `listIssues` source. */
+	listRepositories?(): Promise<RepositoryListResponse>;
+	/** Where a conversation opened at the source would run, to list what a review there could name. */
+	reviewSource?(request: ReviewRefsRequest): Promise<IntentReviewSource>;
 	/** What a new conversation in the workspace, or its worktree checkout `worktreeId`, would load. */
 	extensionInventory?(worktreeId: string | undefined): Promise<RpcExtensionInventory>;
 	preparePrReview?(request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
+	/** Merge an open pull request of the source repository, as the account the host is signed in as. */
+	mergePullRequest?(request: PullRequestMergeRequest): Promise<PullRequestMergeResponse>;
 	uploadDeviceLogs?(request: { fileName?: string; content: string }): Promise<{ path: string; byteCount: number }>;
-	/** The workspace's sessions, newest first, as the host lists them to its remote clients. */
-	listSessions?(): Promise<Static<typeof RpcSessionListItemSchema>[]>;
+	/** A page of the workspace's sessions, newest first, as the host lists them to its remote clients. */
+	listSessions?(range: SessionPageRange): Promise<SessionPage<Static<typeof RpcSessionListItemSchema>>>;
 	/** Whether the workspace owns the stored session `sessionId`: one its remote clients' `sessions` query lists. */
 	ownsSession?(sessionId: string): Promise<boolean>;
 }
@@ -199,6 +222,8 @@ export interface IntentServices {
 	 */
 	readonly changePullRequest?: () => Promise<CodeHostLinkedPullRequest | undefined>;
 	readonly reviewDiscussions?: ReviewDiscussionService;
+	/** A paired device's findings chats, which the daemon keeps for its pairing and workspace. */
+	readonly reviewFindingsChats?: ReviewFindingsChatService;
 	readonly subagents?: IntentSubagentServices;
 	readonly subscriptionUsage?: SubscriptionUsageService;
 	readonly keepAwake?: IntentKeepAwakeService;
@@ -243,6 +268,7 @@ export interface IntentContext {
 export interface IntentState {
 	readonly isReviewDiscussion?: boolean;
 	readonly isBusy?: boolean;
+	readonly operation?: AgentSession["operation"];
 	readonly isStreaming: boolean;
 	readonly isCompacting: boolean;
 	readonly model?: Model<Api>;

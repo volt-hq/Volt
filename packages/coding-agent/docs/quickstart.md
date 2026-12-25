@@ -53,7 +53,7 @@ Start volt and run:
 /login
 ```
 
-Then select a provider. Built-in subscription logins include Claude Pro/Max, ChatGPT Plus/Pro (Codex), and GitHub Copilot.
+Then select a provider. Built-in subscription logins include Claude Pro/Max, ChatGPT Plus/Pro (Codex), and GitHub Copilot. See [Use a model subscription in Volt](subscriptions.md) to check billing and select a model after signing in.
 
 ### Option 2: API key
 
@@ -82,7 +82,7 @@ Volt runs with your user account's permissions, not inside a built-in sandbox. U
 
 ## Continue from your iPhone
 
-The Volt iOS companion app connects to the agent on your computer; it does not run the agent or its tools on the phone. Install and authenticate the CLI first, and keep the computer running and reachable.
+The Volt iOS companion app isn’t on the App Store yet. It connects to the agent on your computer; it does not run the agent or its tools on the phone. Install and authenticate the CLI first, and keep the computer running and reachable.
 
 From a shell on that computer:
 
@@ -97,18 +97,20 @@ volt remote pair --workspace my-project
 3. Reconnect using the saved computer next time; ordinary reconnects do not require another QR scan.
 
 <p align="center">
-<img src="images/shared-session-phone.png" alt="Volt iOS app showing the conversation Discuss a Small Todo App in the volt workspace on branch fix/511-stale-default-models. The prompt Tell me about a small todo app, sent from the phone, is followed by the model's reply. The composer shows Build mode and the gpt-6-luna model." width="240">
-<img src="images/shared-session-terminal.png" alt="The same conversation open in the Volt terminal UI on the computer, showing the same prompt and reply. The footer shows the branch, session name, gpt-6-luna, and [phone 1], meaning one phone is attached." width="540">
+<img src="images/shared-session-phone.png" alt="Volt on an iPhone shows three passing slug tests and a follow-up about accented letters in the Accented slugs session." width="169">
+<img src="images/shared-session-terminal.png" alt="The Volt terminal shows the same test results and the question sent from the phone. The footer reads [phone 1]." width="580">
 </p>
-<p align="center"><em>One conversation in the Volt iOS app and in the terminal (Volt 0.2.1). The prompt came from the phone and ran on the computer; <code>[phone 1]</code> in the terminal footer shows the attached phone.</em></p>
+<p align="center"><em>The tests ran on the computer. The follow-up came from the iPhone. The phone count in the terminal footer shows the phone is connected.</em></p>
 
 You can also open `/remote` in the terminal to register the current directory, pair a phone, or revoke a device. Interactive Volt starts the daemon automatically.
 
 Pair only devices you control. Phone prompts can run tools on your computer, and a phone that joins a conversation opened in a terminal uses that conversation's full local tool set. App backgrounding or network loss detaches the phone without cancelling active work; use the app's stop action to cancel. Host shutdown stops in-memory work.
 
-Direct and self-hosted connections are separate from Volt Pro's managed relay and completion-notification services. An endpoint marked ready does not confirm managed relay access; `/remote` reports relay enrollment and subscription status separately. See the [privacy policy](https://volt-cli.dev/privacy) and [terms](https://volt-cli.dev/terms).
+Direct and self-hosted connections are separate from Volt Pro's managed relay and completion-notification services. An endpoint marked ready does not confirm managed relay access; `/remote` reports relay enrollment and subscription status separately. See the [privacy policy](https://volt-cli.dev/privacy/) and [terms](https://volt-cli.dev/terms/).
 
 If the phone cannot connect, run `volt remote status` and inspect `/remote`. It exits successfully only when phone transport is ready and managed relay access is available. See [Background daemon](daemon.md) for transport errors and [Security](security.md#remote-access-over-iroh-preview) for access boundaries.
+
+Before leaving your desk, [test the handoff to your iPhone](iphone.md#check-the-handoff-before-leaving).
 
 ## Give volt project instructions
 
@@ -183,6 +185,7 @@ Use `--mode json` for JSON event output or `--mode rpc` for process integration.
 
 ## Next steps
 
+- [Manage context in a long coding session](manage-context.md) - decide when to compact and what to keep.
 - [Using Volt](usage.md) - interactive mode, slash commands, sessions, context files, and CLI reference.
 - [Providers](providers.md) - authentication and model setup.
 - [Settings](settings.md) - global and project configuration.

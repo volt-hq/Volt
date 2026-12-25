@@ -127,6 +127,7 @@ function observation(
 		cwd: overrides.cwd ?? "/workspace/volt",
 		commonGitDir: overrides.commonGitDir ?? "/workspace/volt/.git",
 		repositoryDisplayName: overrides.repositoryDisplayName ?? "Volt",
+		worktree: { name: "Volt" },
 		branch: overrides.branch ?? "feature/work",
 		headOid: overrides.headOid ?? OID_A,
 		trusted: overrides.trusted ?? true,
@@ -743,11 +744,17 @@ describe("ChangeAssociationService", () => {
 			branch: "feature/work",
 			pullRequest: { number: 42 },
 		});
-		expect(provider.requests).toHaveLength(1);
+		expect(provider.requests.map(({ branch }) => branch)).toEqual(["feature/work", "main"]);
+		expect(service.getCheckoutContext("volt", 1, "session-a")).toMatchObject({ branch: "main", pullRequest: null });
 
 		now++;
 		provider.outcome = resolved(99);
+		provider.outcome.pullRequest.matchedHeadOid = OID_B;
 		await service.observe(observation({ sessionId: "session-reuse", headOid: OID_B }));
+		expect(service.getCheckoutContext("volt", 1, "session-reuse")?.pullRequest).toEqual({
+			number: 99,
+			status: "open",
+		});
 		expect(service.getChangeContext("volt", 1, "session-reuse")).toMatchObject({
 			changeId: initial.changeId,
 			pullRequest: { number: 42 },
@@ -774,11 +781,6 @@ describe("ChangeAssociationService", () => {
 
 		await vi.advanceTimersByTimeAsync(1000);
 		await service.observe(observation({ headOid: OID_B }));
-		expect(provider.requests.map((request) => request.headOid)).toEqual([OID_A]);
-		expect(store.getChange(changeId)).toMatchObject({ headOid: OID_B, checkedAt: initialCheckedAt });
-
-		await vi.advanceTimersByTimeAsync(5 * 60_000 - 1000);
-		await store.flush();
 		expect(provider.requests.map((request) => request.headOid)).toEqual([OID_A, OID_B]);
 		const refreshed = store.getChange(changeId)!;
 		expect(refreshed).toMatchObject({ headOid: OID_B, pullRequest: { matchedHeadOid: OID_B } });
@@ -788,6 +790,235 @@ describe("ChangeAssociationService", () => {
 		await store.flush();
 		expect(provider.requests.map((request) => request.headOid)).toEqual([OID_A, OID_B, OID_B]);
 		expect(store.getChange(changeId)!.checkedAt).toBeGreaterThan(refreshed.checkedAt);
+		await service.close();
+	});
+
+	it("discovers a new PR off the linked branch and clears ambiguous matches without a new observation", async () => {
+		vi.useFakeTimers({ now: 1000 });
+		const { service, discovery } = await statusFixture("current-branch");
+		await service.observe(observation());
+		expect(service.getCheckoutContext("volt", 1, "session-a")?.pullRequest).toEqual({ number: 42, status: "open" });
+		const moved = { ...observation({ branch: "fix/guard" }), worktree: { name: "output-guard", id: "output-guard" } };
+		discovery.outcome = { state: "none" };
+		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
+		const moving = service.observe(moved);
+		expect(checkout()?.pullRequest).toBeNull();
+		await moving;
+		expect(checkout()).toEqual({
+			workspaceName: "volt",
+			repository: "Volt",
+			worktree: moved.worktree,
+			branch: moved.branch,
+			pullRequest: null,
+		});
+		expect(service.getCheckoutContext("volt", 2, "session-a")).toBeUndefined();
+		expect(discovery.requests).toHaveLength(2);
+		discovery.outcome = resolved(1403, "draft");
+		discovery.outcome.pullRequest.headBranch = moved.branch;
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(checkout()?.pullRequest).toEqual({ number: 1403, status: "draft" });
+		await service.observe(moved);
+		expect(checkout()?.pullRequest).toEqual({ number: 1403, status: "draft" });
+		expect(discovery.requests).toHaveLength(3);
+		discovery.outcome = { state: "ambiguous" };
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		expect(checkout()?.pullRequest).toBeNull();
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({ pullRequest: { number: 42 } });
+		await service.retireSession("volt", 1, "session-a");
+		expect(checkout()).toBeUndefined();
+		await service.close();
+	});
+
+	it("keeps an unchanged checkout's PR while a repeat binds, and its refresh when that write fails", async () => {
+		vi.useFakeTimers({ now: 1000 });
+		let writeGate: Promise<void> | undefined;
+		let failWrites = false;
+		const store = new ChangeStore({
+			path: statePath("checkout-repeat"),
+			writeStateFile: async () => {
+				await writeGate;
+				if (failWrites) throw new Error("write failed");
+			},
+		});
+		await store.load();
+		const discovery = new FakeDiscoveryProvider();
+		discovery.outcome = resolved(42);
+		const service = new ChangeAssociationService({ store, discoveryProvider: discovery });
+		// Like the daemon, each observation supersedes the previous one's revision.
+		let revision = 0;
+		const observe = (observed: ReturnType<typeof observation>) => {
+			const current = ++revision;
+			return service.observe(observed, () => revision === current);
+		};
+		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
+		await observe(observation());
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		// A newer observation still being validated does not hide the current one.
+		revision++;
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+
+		const write = createDeferred();
+		writeGate = write.promise;
+		const repeat = observe(observation());
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		write.resolve();
+		await repeat;
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		expect(discovery.requests).toHaveLength(1);
+
+		// A new HEAD on the same branch is another checkout: its old match is gone at once.
+		const advance = createDeferred();
+		writeGate = advance.promise;
+		discovery.outcome = { state: "none" };
+		const advancing = observe(observation({ headOid: OID_B }));
+		expect(checkout()?.pullRequest).toBeNull();
+		advance.resolve();
+		await advancing;
+		expect(checkout()?.pullRequest).toBeNull();
+
+		discovery.outcome = resolved(42);
+		discovery.outcome.pullRequest.matchedHeadOid = OID_B;
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		expect(discovery.requests).toHaveLength(3);
+
+		failWrites = true;
+		await expect(observe(observation({ headOid: OID_B }))).rejects.toThrow("write failed");
+		failWrites = false;
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		discovery.outcome = resolved(42, "draft");
+		discovery.outcome.pullRequest.matchedHeadOid = OID_B;
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		expect(discovery.requests).toHaveLength(4);
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "draft" });
+		await service.close();
+	});
+
+	it("backs off failing discovery for a checkout off its linked change's branch", async () => {
+		vi.useFakeTimers({ now: 1000 });
+		const { service, discovery } = await statusFixture("checkout-backoff");
+		await service.observe(observation());
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({ pullRequest: { number: 42 } });
+		const moved = observation({ branch: "fix/other", headOid: OID_B });
+		discovery.outcome = { state: "unavailable", reason: "provider_error" };
+		await service.observe(moved);
+		expect(discovery.requests).toHaveLength(2);
+		const requestsAfter = async (ms: number): Promise<number> => {
+			await vi.advanceTimersByTimeAsync(ms);
+			return discovery.requests.length;
+		};
+		expect(await requestsAfter(30_000)).toBe(3);
+		expect(await requestsAfter(59_999)).toBe(3);
+		expect(await requestsAfter(1)).toBe(4);
+		// Repeats of the unchanged checkout keep the backoff.
+		await service.observe(moved);
+		expect(await requestsAfter(119_999)).toBe(4);
+		expect(await requestsAfter(1)).toBe(5);
+		expect(await requestsAfter(240_000)).toBe(6);
+
+		// Any answer resets it.
+		discovery.outcome = { state: "none" };
+		expect(await requestsAfter(480_000)).toBe(7);
+		discovery.outcome = { state: "unavailable", reason: "provider_error" };
+		expect(await requestsAfter(60_000)).toBe(8);
+		expect(await requestsAfter(30_000)).toBe(9);
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({ pullRequest: { number: 42 } });
+		await service.close();
+	});
+
+	it("uses only the verified review head on a generated branch and drops the badge when the launch no longer applies", async () => {
+		const { service, discovery } = await statusFixture("checkout-review");
+		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
+		const observed = { ...observation({ branch: "volt/review-123" }), generatedReviewBranch: true };
+		await service.observe(observed);
+		expect(discovery.requests).toHaveLength(0);
+		expect(checkout()?.pullRequest).toBeNull();
+
+		const { pullRequest } = resolved(42);
+		const review = {
+			workspaceName: observed.workspaceName,
+			workspaceGeneration: observed.workspaceGeneration,
+			worktreeId: "review-123",
+			cwd: observed.cwd,
+			sourceCwd: "/source",
+			commonDirectory: observed.commonGitDir,
+			repositoryId: pullRequest.repository.canonicalId,
+			headRepositoryId: pullRequest.headRepository.canonicalId,
+			remote: "parent",
+			pullRequest: {
+				provider: pullRequest.providerId,
+				repository: pullRequest.repository.path,
+				number: pullRequest.number,
+				url: "https://github.com/volt-hq/volt/pull/42",
+				title: pullRequest.title,
+				headRefName: pullRequest.headBranch,
+				headRefOid: OID_A,
+			},
+		};
+		await service.observe({ ...observed, review });
+		expect(discovery.requests).toMatchObject([
+			{
+				branch: "feature/work",
+				headOid: OID_A,
+				review: {
+					number: 42,
+					remote: "parent",
+					repositoryId: review.repositoryId,
+					headRepositoryId: review.headRepositoryId,
+				},
+			},
+		]);
+		expect(checkout()).toMatchObject({ branch: observed.branch, pullRequest: { number: 42, status: "open" } });
+		await service.observe({ ...observed, headOid: OID_B });
+		expect(checkout()?.pullRequest).toBeNull();
+		expect(discovery.requests).toHaveLength(1);
+		await service.close();
+	});
+
+	it("discovers and links a PR on a branch that only shares the generated review prefix", async () => {
+		const { service, discovery } = await statusFixture("checkout-review-prefix");
+		await service.observe(observation({ branch: "volt/review-auth" }));
+		expect(discovery.requests).toMatchObject([{ branch: "volt/review-auth", headOid: OID_A }]);
+		expect(discovery.requests[0]).not.toHaveProperty("review");
+		expect(service.getCheckoutContext("volt", 1, "session-a")).toMatchObject({
+			branch: "volt/review-auth",
+			pullRequest: { number: 42, status: "open" },
+		});
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({
+			branch: "volt/review-auth",
+			pullRequest: { number: 42 },
+		});
+		// The same checkout classified as generated no longer carries the name-based match.
+		await service.observe({ ...observation({ branch: "volt/review-auth" }), generatedReviewBranch: true });
+		expect(service.getCheckoutContext("volt", 1, "session-a")?.pullRequest).toBeNull();
+		expect(discovery.requests).toHaveLength(1);
+		await service.close();
+	});
+
+	it("fences a delayed match when only the worktree changes, including detached and unborn checkouts", async () => {
+		const { service, discovery } = await statusFixture("checkout-fence");
+		const late = Promise.withResolvers<CodeHostPullRequestDiscoveryOutcome>();
+		const started = Promise.withResolvers<void>();
+		discovery.resolver = () => {
+			started.resolve();
+			return late.promise;
+		};
+		const first = service.observe(observation());
+		await started.promise;
+		discovery.resolver = undefined;
+		discovery.outcome = { state: "none" };
+		await service.observe({ ...observation(), worktree: { name: "other" } });
+		late.resolve(resolved());
+		await first;
+		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
+		expect(checkout()).toMatchObject({ worktree: { name: "other" }, pullRequest: null });
+		await service.observe({ ...observation(), branch: null });
+		expect(checkout()).toMatchObject({ branch: null, pullRequest: null });
+		await service.observe({ ...observation(), headOid: null });
+		expect(checkout()).toMatchObject({ branch: "feature/work", pullRequest: null });
+		expect(discovery.requests).toHaveLength(2);
+		await service.retireWorkspace("volt");
+		expect(checkout()).toBeUndefined();
 		await service.close();
 	});
 
@@ -1379,6 +1610,7 @@ describe("ChangeAssociationService background PR status refresh", () => {
 		service.start();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({ pullRequest: { status: "merged" } });
+		expect(service.getCheckoutContext("volt", 1, "session-a")?.pullRequest).toEqual({ number: 42, status: "merged" });
 
 		discovery.outcome = resolved(42, "merged");
 		await vi.advanceTimersByTimeAsync(120_000);

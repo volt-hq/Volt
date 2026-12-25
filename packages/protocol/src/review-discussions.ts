@@ -41,6 +41,8 @@ export const RpcReviewDiscussionSchema = Type.Object(
 			"interrupted",
 			"unavailable",
 		]),
+		/** The current conversation has been asked to fix the finding (`request: "fix"`). */
+		fixRequested: Type.Boolean(),
 	},
 	{ additionalProperties: false },
 );
@@ -63,7 +65,8 @@ export const RpcStartReviewDiscussionsSchema = Type.Object(
 					{
 						findingId: Identifier,
 						outcome: Type.Literal("failed"),
-						errorCode: stringEnum(["unknown_finding", "source_unavailable", "launch_failed"]),
+						/** `busy`: a fix was asked of a discussion whose current conversation is working. */
+						errorCode: stringEnum(["unknown_finding", "source_unavailable", "launch_failed", "busy"]),
 						discussion: Type.Optional(RpcReviewDiscussionSchema),
 					},
 					{ additionalProperties: false },

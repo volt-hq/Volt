@@ -18,17 +18,26 @@ import {
 	SessionManager,
 	type SessionReference,
 } from "../core/session-manager.ts";
-import { SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/index.ts";
+import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
+import { foldWorkDirectory } from "../core/work-directory.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
 import { writeDurableAtomicFile } from "../utils/durable-atomic-write.ts";
 import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
+import { sleep } from "../utils/sleep.ts";
 import type { ControlRequest, ControlWorktreeStatus } from "./control-protocol.ts";
 import { type ControlConnection, retainControlConnectionResource } from "./control-server.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
+import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { resolveWorkspaceDirectory, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import { findStoredSessionLocation, type SessionPlacement, WorkspacePlacementIndex } from "./workspace-sessions.ts";
-import { hasRetainedWorktreeCheckout, WorktreeLifecycle, WorktreeRestorePreflightError } from "./worktree-lifecycle.ts";
+import {
+	checkRegenerableOutput,
+	classifyWorktreeStatus,
+	hasRetainedWorktreeCheckout,
+	WorktreeLifecycle,
+	WorktreeRestorePreflightError,
+} from "./worktree-lifecycle.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 
 /** join(agentDir, "worktrees") — sibling of sessions/, daemon/, trust.json. */
@@ -265,6 +274,12 @@ export interface WorktreeManagerOptions {
 	reserveSessionsForRemoval?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
 	/** Durable-write seam (VoltdStateStore.flush); records must survive a crash the moment they exist. */
 	flushState?: () => Promise<void>;
+	/**
+	 * Gitignore-style patterns for ignored content that does not keep a checkout
+	 * from being archived or removed; read on each use so settings apply live.
+	 * Defaults to the default cleanup policy's patterns.
+	 */
+	getRegenerableIgnoredPatterns?: () => readonly string[];
 	now?: () => number;
 }
 
@@ -275,6 +290,8 @@ export interface WorktreeStatus extends IrohRemoteWorkspaceWorktree {
 	dirty?: boolean;
 	/** Branch commits vs the base ref (`git rev-list --left-right --count`); undefined when unavailable. */
 	aheadBehind?: { ahead: number; behind: number };
+	/** Why automatic cleanup last skipped the checkout since the daemon started; never stored. */
+	cleanupSkipped?: string;
 }
 
 export type WorktreeResult<T> = ({ ok: true } & T) | { ok: false; error: WorktreeError; detail?: string };
@@ -356,6 +373,21 @@ export function isValidGitRefSyntax(ref: string): boolean {
 	return true;
 }
 
+/** Only a miss in the original store confirms deletion. */
+async function worktreeSessionSummary(ref: SessionReference) {
+	if (!existsSync(join(ref.sessionDirectory, SESSION_STORE_DATABASE_FILENAME))) throw new Error("session_directory");
+	// A shared lease can still point to the old database after replacement at this path.
+	const client = await SQLiteSessionStoreClient.open(ref.sessionDirectory);
+	try {
+		if (client.info.storeId !== ref.storeId) throw new Error("session_directory");
+		const summary = await client.findSessionSummaryById(ref.sessionId);
+		if (summary && summary.sessionGeneration !== ref.sessionGeneration) throw new Error("session_directory");
+		return summary;
+	} finally {
+		await client.close();
+	}
+}
+
 export class WorktreeManager {
 	private readonly agentDir: string;
 	private readonly stateManager: IrohRemoteHostStateManager;
@@ -367,6 +399,7 @@ export class WorktreeManager {
 		| ((workspaceName: string, sessionIds: string[]) => (() => void) | undefined)
 		| undefined;
 	private readonly flushState: (() => Promise<void>) | undefined;
+	private readonly getRegenerableIgnoredPatterns: () => readonly string[];
 	private readonly now: () => number;
 	private readonly runtimePreparations = new Map<string, symbol>();
 	private readonly localRuntimeReservations = new Map<string, number>();
@@ -382,6 +415,8 @@ export class WorktreeManager {
 		this.hasActiveRuntimeForSession = options.hasActiveRuntimeForSession;
 		this.reserveSessionsForRemoval = options.reserveSessionsForRemoval;
 		this.flushState = options.flushState;
+		this.getRegenerableIgnoredPatterns =
+			options.getRegenerableIgnoredPatterns ?? (() => resolveWorktreeCleanupPolicy({}).regenerableIgnored);
 		this.now = options.now ?? Date.now;
 		this.lifecycle = new WorktreeLifecycle({
 			agentDir: this.agentDir,
@@ -395,12 +430,34 @@ export class WorktreeManager {
 				this.reviewSourceReservations.has(`${workspaceName}\0${id}`),
 			hasActiveSession: this.hasActiveRuntimeForSession,
 			reserveSessions: this.reserveSessionsForRemoval,
-			storedSessionIds: async (_workspace, record) => {
+			storedSessions: async (_workspace, record) => {
 				const sessionDir = getDefaultSessionDirPath(this.agentDir);
-				if (!existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))) return [];
-				const sessions = await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true });
-				return sessions.map((session) => session.id);
+				const sessions: Array<{ id: string; cwd: string; store: "default" | "custom" }> = (
+					existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))
+						? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
+						: []
+				).map((session) => ({ id: session.id, cwd: session.cwdKey, store: "default" }));
+				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
+				for (const ref of record.customSessionRefs ?? []) {
+					const summary = await worktreeSessionSummary(ref);
+					// A confirmed deletion accounts for the binding but leaves no cwd to protect.
+					located.add(ref.sessionId);
+					if (summary) sessions.push({ id: summary.id, cwd: summary.cwdKey, store: "custom" });
+				}
+				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
+				return sessions;
 			},
+			creatorWorkDirectory: async (ref) => {
+				if (!(await worktreeSessionSummary(ref))) return undefined;
+				const session = await SessionManager.openReadOnly(ref);
+				try {
+					const recorded = foldWorkDirectory(session.getBranch());
+					return recorded?.worktreeRoot ? recorded.path : undefined;
+				} finally {
+					await session.closePersistence();
+				}
+			},
+			regenerableIgnored: this.getRegenerableIgnoredPatterns,
 			now: this.now,
 		});
 	}
@@ -416,20 +473,14 @@ export class WorktreeManager {
 				return result;
 			options.signal?.throwIfAborted();
 			options.assertCurrent?.();
-			if (!(await this.reclaimCapacity(workspace.name, undefined, options.prReviewLaunch?.placement.sourceCwd)))
-				return result;
+			if (!(await this.reclaimCapacity(workspace.name))) return result;
 		}
 	}
 
-	private async reclaimCapacity(workspaceName: string, excludedId?: string, sourceCwd?: string): Promise<boolean> {
+	private async reclaimCapacity(workspaceName: string, excludedId?: string): Promise<boolean> {
 		const records = await this.stateManager.listWorktrees(workspaceName);
 		for (const record of records.sort((a, b) => (a.inactiveAt ?? a.createdAt) - (b.inactiveAt ?? b.createdAt))) {
-			if (
-				record.id === excludedId ||
-				!hasRetainedWorktreeCheckout(record) ||
-				(sourceCwd !== undefined && isPathContained(record.path, sourceCwd))
-			)
-				continue;
+			if (record.id === excludedId || !hasRetainedWorktreeCheckout(record)) continue;
 			if ((await this.lifecycle.archive(workspaceName, record.id)).removed) return true;
 		}
 		return false;
@@ -476,6 +527,7 @@ export class WorktreeManager {
 				)
 					throw new Error(`Worktree ${id} is unavailable for runtime preparation`);
 				if (
+					record.checkoutArchive &&
 					!hasRetainedWorktreeCheckout(record) &&
 					current.worktrees.filter(hasRetainedWorktreeCheckout).length >= this.maxWorktreesPerWorkspace
 				)
@@ -538,6 +590,7 @@ export class WorktreeManager {
 	): Promise<string> {
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
 		ensurePrivateDirectorySync(recoveryRoot);
+		if (realpathSync.native(recoveryRoot) !== recoveryRoot) throw new Error("Invalid worktree recovery directory");
 		// A checkout already under recovery/ only gets a new name there, so it needs no room.
 		const excess = isSamePath(dirname(checkoutPath), recoveryRoot)
 			? 0
@@ -570,7 +623,7 @@ export class WorktreeManager {
 
 	async listRecoveryCheckouts(): Promise<string[]> {
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
-		if (!existsSync(recoveryRoot)) return [];
+		if (!existsSync(recoveryRoot) || realpathSync.native(recoveryRoot) !== recoveryRoot) return [];
 		return (await readdir(recoveryRoot, { withFileTypes: true }))
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => join(recoveryRoot, entry.name))
@@ -614,6 +667,7 @@ export class WorktreeManager {
 			reuseBranch?: boolean;
 			/** The conversation creating the worktree for itself, recorded as its creator. */
 			createdBySessionId?: string;
+			createdBySessionRef?: SessionReference | null;
 		} = {},
 	): Promise<WorktreeResult<{ worktree: IrohRemoteWorkspaceWorktree }>> {
 		const runGit = options.prReviewLaunch ? runPrReviewGit : this.runGit;
@@ -730,6 +784,9 @@ export class WorktreeManager {
 					disposable: true,
 					sessionIds: [],
 					...(options.createdBySessionId === undefined ? {} : { createdBySessionId: options.createdBySessionId }),
+					...(options.createdBySessionRef === undefined
+						? {}
+						: { createdBySessionRef: options.createdBySessionRef }),
 					...(options.prReviewLaunch ? { prReviewLaunches: [structuredClone(options.prReviewLaunch)] } : {}),
 				};
 				return { result: { ok: true, worktree }, worktree };
@@ -1112,11 +1169,13 @@ export class WorktreeManager {
 				dirty = status.ok ? status.stdout.trim().length > 0 : undefined;
 				aheadBehind = await this.computeAheadBehind(sourceRootPath, record);
 			}
+			const cleanupSkipped = this.lifecycle.cleanupSkipReason(record);
 			statuses.push({
 				...record,
 				available,
 				...(dirty === undefined ? {} : { dirty }),
 				...(aheadBehind === undefined ? {} : { aheadBehind }),
+				...(cleanupSkipped === undefined ? {} : { cleanupSkipped }),
 			});
 		}
 		return statuses;
@@ -1147,6 +1206,31 @@ export class WorktreeManager {
 		const knownCheckouts = gitList.ok ? parseWorktreeListCheckouts(gitList.stdout) : undefined;
 		cache.set(key, knownCheckouts);
 		return knownCheckouts;
+	}
+
+	/**
+	 * Whether the source repository still lists the checkout, its list cannot be
+	 * read, or the folder is a checkout of another repository.
+	 */
+	private async mayBeKnownWorktreeCheckout(sourceRootPath: string, checkoutPath: string): Promise<boolean> {
+		// A source without its own .git can lie in another repository, whose list says nothing about this checkout.
+		const prefix = await this.runGit(["rev-parse", "--show-prefix"], sourceRootPath);
+		if (!prefix.ok || prefix.stdout.trim().length > 0) return true;
+		// Nor does the list of the repository now at the source's path, when the checkout belongs to another one.
+		const checkoutCommonGitDir = await this.resolveRepositoryCommonGitDir(checkoutPath);
+		if (checkoutCommonGitDir !== undefined) {
+			const commonGitDir = await this.resolveRepositoryCommonGitDir(sourceRootPath);
+			if (commonGitDir === undefined || !isSamePath(checkoutCommonGitDir, commonGitDir)) return true;
+		}
+		const knownCheckouts = await this.getKnownWorktreeCheckouts(sourceRootPath, new Map());
+		if (knownCheckouts === undefined) return true;
+		// Git can spell the path another way than the record: with symlinks resolved, or in composed Unicode on macOS.
+		const realCheckoutPath = await realpathOrResolve(checkoutPath);
+		for (const known of knownCheckouts) {
+			if (isSamePath(known, checkoutPath) || isSamePath(await realpathOrResolve(known), realCheckoutPath))
+				return true;
+		}
+		return false;
 	}
 
 	private async resolveRecordSourceRootPath(
@@ -1193,6 +1277,29 @@ export class WorktreeManager {
 		return { behind: Number.parseInt(match[1], 10), ahead: Number.parseInt(match[2], 10) };
 	}
 
+	/** Classify the checkout's status for removal without force; undefined when Git cannot report it. */
+	private async classifyCheckoutStatus(
+		checkoutPath: string,
+		sourceRootPath: string,
+	): Promise<ReturnType<typeof classifyWorktreeStatus> | undefined> {
+		const status = await this.runGit(
+			["-C", checkoutPath, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching"],
+			sourceRootPath,
+		);
+		if (!status.ok) return undefined;
+		// Only an ignored entry asks which directories hold tracked files.
+		const tracked =
+			status.stdout.length === 0
+				? undefined
+				: await this.runGit(["-C", checkoutPath, "ls-files", "-z"], sourceRootPath);
+		if (tracked?.ok === false) return undefined;
+		return classifyWorktreeStatus(
+			status.stdout,
+			this.getRegenerableIgnoredPatterns(),
+			tracked?.stdout.split("\0").filter((path) => path.length > 0) ?? [],
+		);
+	}
+
 	private async hasSubmoduleData(
 		checkoutPath: string,
 		sourceRootPath: string,
@@ -1220,7 +1327,14 @@ export class WorktreeManager {
 		return false;
 	}
 
-	/** Refuses dirty/busy unless force; `git worktree remove [--force]`, then drops the record. */
+	/**
+	 * Refuses dirty/busy unless force, then drops the record. Without force the
+	 * checkout moves aside under recovery/. With force `git worktree remove
+	 * --force` deletes it. Git gives the checkout up even when it cannot delete
+	 * every file, such as while a program still writes there. A checkout it no
+	 * longer lists therefore counts as removed, and what is left of it is deleted
+	 * when it is under the worktrees root.
+	 */
 	async remove(
 		workspace: IrohRemoteWorkspace,
 		worktreeId: string,
@@ -1280,13 +1394,10 @@ export class WorktreeManager {
 							};
 						}
 						if (!force) {
-							const status = await this.runGit(
-								["-C", record.path, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
-								sourceRootPath,
-							);
+							const classification = await this.classifyCheckoutStatus(record.path, sourceRootPath);
 							if (
-								!status.ok ||
-								status.stdout.trim().length > 0 ||
+								!classification?.clean ||
+								!(await checkRegenerableOutput(record.path, classification.regenerablePaths)) ||
 								(await this.hasSubmoduleData(record.path, sourceRootPath))
 							) {
 								return { result: { ok: false, error: "worktree_dirty", detail: "dirty" } };
@@ -1295,9 +1406,14 @@ export class WorktreeManager {
 						if (force) {
 							const removed = await this.runGit(["worktree", "remove", "--force", record.path], sourceRootPath);
 							if (!removed.ok) {
-								return {
-									result: this.mapGitFailure(removed.stderr, current.workspace, record.path, [sourceRootPath]),
-								};
+								if (await this.mayBeKnownWorktreeCheckout(sourceRootPath, record.path)) {
+									return {
+										result: this.mapGitFailure(removed.stderr, current.workspace, record.path, [
+											sourceRootPath,
+										]),
+									};
+								}
+								if (isPathUnderWorktreesRoot(this.agentDir, record.path)) await removeLeftovers(record.path);
 							}
 						} else {
 							try {
@@ -1306,14 +1422,13 @@ export class WorktreeManager {
 									record.id,
 									current.allWorktrees,
 								);
-								const finalStatus = await this.runGit(
-									["-C", recoveryPath, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
-									sourceRootPath,
-								);
+								const finalClassification = await this.classifyCheckoutStatus(recoveryPath, sourceRootPath);
 								if (
-									!finalStatus.ok ||
-									finalStatus.stdout.trim().length > 0 ||
-									(await this.hasSubmoduleData(recoveryPath, sourceRootPath))
+									!finalClassification?.clean ||
+									(await this.hasSubmoduleData(recoveryPath, sourceRootPath)) ||
+									!(await checkRegenerableOutput(recoveryPath, finalClassification.regenerablePaths, {
+										remove: true,
+									}))
 								) {
 									preservedRecovery = true;
 									return {
@@ -1711,7 +1826,13 @@ export class WorktreeManager {
 		};
 	}
 
-	async bindSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void> {
+	/** Phone opens and indexed cwd repairs use the default store; an ID-only control request names no store. */
+	async bindSession(
+		workspaceName: string,
+		worktreeId: string,
+		sessionId: string,
+		store: "default" | "unknown" = "default",
+	): Promise<void> {
 		await this.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
 			const record = current.worktrees.find((entry) => entry.id === worktreeId);
 			if (
@@ -1725,6 +1846,9 @@ export class WorktreeManager {
 			}
 			const bound = structuredClone(record);
 			if (!bound.sessionIds.includes(sessionId)) bound.sessionIds.push(sessionId);
+			if (store === "default" && !bound.defaultSessionIds?.includes(sessionId)) {
+				bound.defaultSessionIds = [...(bound.defaultSessionIds ?? []), sessionId];
+			}
 			return { result: undefined, worktree: bound };
 		});
 		await this.flushState?.();
@@ -1799,6 +1923,20 @@ export class WorktreeManager {
 			await this.auditLogger.log(event);
 		} catch {
 			// Audit logging is best-effort.
+		}
+	}
+}
+
+/** Delete what is left of a removed checkout, as far as a program still writing there lets it. */
+async function removeLeftovers(path: string): Promise<void> {
+	// Not rm's own maxRetries: it retries at every directory level, so one blocked file would multiply the
+	// wait by its depth while the workspace's lifecycle lock is held.
+	for (let attempt = 0; attempt < 10; attempt += 1) {
+		try {
+			await rm(path, { recursive: true, force: true });
+			return;
+		} catch {
+			await sleep(20);
 		}
 	}
 }
@@ -1954,7 +2092,6 @@ function sanitizeGitDetail(stderr: string, paths: string[]): string {
 export interface WorktreeRetentionSweeperOptions {
 	manager: WorktreeManager;
 	stateManager: IrohRemoteHostStateManager;
-	auditLogger: IrohRemoteAuditLogger;
 	/** Resolved at sweep time so settings changes apply without a restart. */
 	getRetentionPolicy: () => { enabled: boolean; ttlMs: number } | undefined;
 	now?: () => number;
@@ -2026,25 +2163,11 @@ export class WorktreeRetentionSweeper {
 		}
 		try {
 			if (!this.options.getRetentionPolicy()?.enabled) return;
+			// The result is audited where it is decided, which also covers reclamation at the capacity limit.
 			const result = await this.options.manager.archiveDisposable(workspaceName, worktreeId);
-			if (result.removed) {
-				await this.options.auditLogger.log({
-					type: "worktree_retention_removed",
-					workspace: workspaceName,
-					success: true,
-					details: { worktreeId },
-				});
+			if (result.removed || result.reason === "worktree_not_found" || result.reason === "already_archived") {
 				return;
 			}
-			if (result.reason === "worktree_not_found" || result.reason === "already_archived") {
-				return;
-			}
-			await this.options.auditLogger.log({
-				type: "worktree_retention_skipped_dirty",
-				workspace: workspaceName,
-				success: false,
-				details: { worktreeId, reason: result.reason },
-			});
 		} catch {
 			// Retry transient inspection or persistence failures without losing the deadline.
 		}
@@ -2256,7 +2379,7 @@ export async function handleWorktreeControlRequest(
 			});
 			return;
 		}
-		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId);
+		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId, "unknown");
 		connection.send({ type: "ok", id: request.id });
 		return;
 	}
@@ -2315,7 +2438,7 @@ function resolveRequestWorkspaces(
 
 /** A worktree's status as the local control socket carries it, checkout path included. */
 export function toControlWorktreeStatus(
-	worktree: IrohRemoteWorkspaceWorktree & Partial<Pick<WorktreeStatus, "aheadBehind">>,
+	worktree: IrohRemoteWorkspaceWorktree & Partial<Pick<WorktreeStatus, "aheadBehind" | "cleanupSkipped">>,
 	available?: boolean,
 	dirty?: boolean,
 ): ControlWorktreeStatus {
@@ -2331,5 +2454,6 @@ export function toControlWorktreeStatus(
 		...(available === undefined ? {} : { available }),
 		...(dirty === undefined ? {} : { dirty }),
 		...(worktree.aheadBehind === undefined ? {} : { aheadBehind: worktree.aheadBehind }),
+		...(worktree.cleanupSkipped === undefined ? {} : { cleanupSkipped: worktree.cleanupSkipped }),
 	};
 }

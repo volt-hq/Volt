@@ -1,13 +1,16 @@
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ControlEvent, type ControlResponse, createHelloProof } from "../src/daemon/control-protocol.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "../src/daemon/process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
 import {
 	type LiveWorker,
 	MAX_WORKER_CONVERSATIONS,
-	WORKER_FORCED_CLOSE_TIMEOUT_MS,
+	WORKER_CLOSE_TIMEOUT_MS,
 	WORKER_FORCED_STOP_TIMEOUT_MS,
 	WORKER_READY_TIMEOUT_MS,
+	WORKER_SHARE_WAIT_MS,
+	WORKERS_STOP_TIMEOUT_MS,
 	WorkerOpenError,
 	type WorkerOpenOutcome,
 	WorkerRegistry,
@@ -69,7 +72,7 @@ function setup(options: { ttlMs?: number } = {}) {
 		detachedRuntimeTtlMs: () => options.ttlMs ?? 60_000,
 		// Sessions s1-s9 are the workspace's; "ws2" is registered at the same path, sharing its store.
 		sessionInWorkspace: async (workspaceName, sessionId) =>
-			(workspaceName === "ws" || workspaceName === "ws2") && /^s\d$/.test(sessionId),
+			(workspaceName === "ws" || workspaceName === "ws2") && /^s\d$/.test(sessionId) ? ref(sessionId) : undefined,
 		audit: (event) => audits.push(event),
 	});
 
@@ -228,6 +231,253 @@ describe("a worker's exit", () => {
 });
 
 describe("worker registry", () => {
+	it("retries only admission with the original preparation and terminal environment", async () => {
+		const h = setup();
+		let preparations = 0;
+		const key = { workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" };
+		const config = { trust: false };
+		const pending = h.registry.open(key, {
+			compatibility: { origin: "tui", config, terminalEnv: {} },
+			env: { WT_SESSION: "opener" },
+			client: "owner",
+			prepare: async () => {
+				preparations++;
+				return {
+					origin: "tui",
+					workspace: { name: "ws", path: "/ws", generation: 1 },
+					session: ref("s1"),
+					cwd: "/ws",
+					root: "/ws",
+					projectCwd: "/ws",
+					config,
+					sessionOptions: {},
+					clientKey: "owner",
+				};
+			},
+			attach: (worker) => worker,
+		});
+		await waitUntil(() => h.launched.length === 1);
+		const first = h.launched[0]!;
+		expect(first.request.env).toEqual({});
+		expect(h.hello(first)).toBe(true);
+		expect(await h.spawnOf(first)).toMatchObject({ terminalEnv: { WT_SESSION: "opener" } });
+		const follower = h.open("s1");
+		await h.send(first, {
+			type: "worker_open_failed",
+			sessionId: "s1",
+			requiresProcess: true,
+			message: "needs process",
+		});
+		first.exit({ reason: "failed" });
+		const second = await h.start(1);
+		expect(second.request.env).toEqual({ WT_SESSION: "opener" });
+		expect(await h.spawnOf(second)).not.toHaveProperty("terminalEnv");
+		expect((await pending).workerId).toBe(second.request.workerId);
+		expect((await follower).worker.workerId).toBe(second.request.workerId);
+		expect(preparations).toBe(1);
+		second.exit();
+	});
+
+	it("moves only after idle and writer release, retaining the opener through reconnect", async () => {
+		const h = setup();
+		const config = { trust: false };
+		const pending = h.registry.open(
+			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
+			{
+				compatibility: { origin: "tui", config, terminalEnv: {} },
+				env: { WT_SESSION: "original", PATH: "base" },
+				client: "owner",
+				prepare: async () => ({
+					origin: "tui",
+					workspace: { name: "ws", path: "/ws", generation: 1 },
+					session: { sessionId: "s1", create: true },
+					cwd: "/ws",
+					root: "/ws",
+					projectCwd: "/ws",
+					config,
+					sessionOptions: {},
+					clientKey: "owner",
+				}),
+				attach: (worker) => worker,
+			},
+		);
+		await waitUntil(() => h.launched.length === 1);
+		const first = h.launched[0]!;
+		expect(h.hello(first)).toBe(true);
+		await h.spawnOf(first);
+		await h.send(first, { type: "worker_ready", sessionId: "s1", sessionRef: ref("s1") });
+		const worker = await pending;
+		const leave = worker.attach("remote");
+		const activity = (activeSessionIds: string[]) =>
+			h.send(first, { type: "worker_activity", activeSessionIds, processRequired: ["s1"] });
+		await activity([]);
+		expect(h.closes(first)).toHaveLength(0);
+		await activity(["s1"]);
+		leave();
+		expect(h.closes(first)).toHaveLength(0);
+		await activity([]);
+		expect(h.closes(first)).toMatchObject([{ sessionId: "s1", force: false }]);
+		expect(h.launched).toHaveLength(1);
+		const reconnect = h.open("s1", "local");
+		await h.send(first, { type: "worker_released", sessionId: "s1" });
+		const second = await h.start(1);
+		expect(second.request.env).toEqual({ WT_SESSION: "original", PATH: "base" });
+		expect(await h.spawnOf(second)).toMatchObject({ clientKey: "owner", session: ref("s1") });
+		expect((await reconnect).worker.workerId).toBe(second.request.workerId);
+		expect(JSON.stringify(h.audits)).not.toContain("original");
+		first.exit();
+		second.exit();
+	});
+
+	it("keeps environment values and keys out of placement diagnostics", async () => {
+		const { registry, launched, start, audits } = setup();
+		const request = (id: string, secret: string) => {
+			const config = { noExtensions: true };
+			return registry.open(
+				{ workspaceName: "ws", workspaceGeneration: 1, sessionId: id },
+				{
+					compatibility: { origin: "tui", config },
+					env: { WT_SESSION: "terminal-private-id", CUSTOM: secret },
+					prepare: async () => ({
+						origin: "tui",
+						workspace: { name: "ws", path: "/ws", generation: 1 },
+						session: ref(id),
+						cwd: "/ws",
+						root: "/ws",
+						projectCwd: "/ws",
+						config,
+						sessionOptions: {},
+						clientKey: id,
+					}),
+					attach: (worker) => worker.compatibilityKey,
+				},
+			);
+		};
+		const first = request("s1", "private-value");
+		await start(0);
+		const key = await first;
+		expect(launched[0]!.request.env).toEqual({ CUSTOM: "private-value" });
+		const second = request("s2", "different-value");
+		await start(1);
+		await second;
+		expect(audits.filter((x) => x.type === "worker_spawned")[1]?.details).toMatchObject({
+			reason: "environment",
+			workspaceOccupancy: { workers: 2, conversations: 2, detachedIdle: 1 },
+		});
+		for (const value of ["private-value", "different-value", "terminal-private-id", key])
+			expect(JSON.stringify(audits)).not.toContain(value);
+	});
+
+	it.each([1, 6, 7, 12])("places %i simultaneous distinct opens without overbooking a startup", async (count) => {
+		const { open, registry, start, ready, opensOf, audits } = setup();
+		const requests = Array.from({ length: count }, (_, i) => open(`s${i + 1}`, "local", "ws", "same"));
+		const duplicate = open(`s${count}`, "remote", "ws", "other");
+		const expected = Math.ceil(count / MAX_WORKER_CONVERSATIONS);
+		expect(registry.size).toBe(expected);
+		const workers = await Promise.all(Array.from({ length: expected }, (_, i) => start(i)));
+		await waitUntil(() => workers.flatMap(opensOf).length === count);
+		for (const worker of workers) {
+			expect(opensOf(worker).length).toBeLessThanOrEqual(MAX_WORKER_CONVERSATIONS);
+			for (const spec of opensOf(worker).slice(1)) await ready(worker, spec.session.sessionId);
+		}
+		const results = await Promise.all(requests);
+		expect(new Set(results.map((r) => r.worker.workerId)).size).toBe(expected);
+		expect(await duplicate).toMatchObject({
+			outcome: "attached",
+			worker: { workerId: results.at(-1)?.worker.workerId },
+		});
+		expect(audits.filter((a) => a.type === "worker_spawned").map((a) => a.details.reason)).toEqual(
+			expected === 1 ? ["first_worker"] : ["first_worker", "capacity"],
+		);
+		expect(audits.filter((a) => a.type === "worker_open" && a.details.reason === "shared_startup")).toHaveLength(
+			count - expected,
+		);
+	});
+
+	it("lets a different session retry after a failed startup while same-ID opens fail together", async () => {
+		const { open, launched, start, hello, send } = setup();
+		const first = open("s1", "local", "ws", "same");
+		const duplicate = open("s1", "local", "ws", "same");
+		const next = open("s2", "local", "ws", "same");
+		const failed = Promise.allSettled([first, duplicate]);
+		await waitUntil(() => launched.length === 1);
+		const worker = launched[0]!;
+		expect(hello(worker)).toBe(true);
+		await send(worker, { type: "worker_open_failed", sessionId: "s1", message: "busy" });
+		await start(1);
+		expect((await next).outcome).toBe("spawned");
+		worker.exit({ reason: "failed", error: "busy" });
+		expect((await failed).every((r) => r.status === "rejected")).toBe(true);
+	});
+
+	it("rechecks generation and releases cancelled startup waiters before preparing a log", async () => {
+		const { open, registry, spawnInput, launched, generations } = setup();
+		const first = open("s1", "local", "ws", "same").catch((e: unknown) => e);
+		const controller = new AbortController();
+		const input = spawnInput("s2", 1, "ws", "same");
+		const prepare = vi.fn(async () => input);
+		const second = registry.open(
+			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s2" },
+			{ compatibility: input, signal: controller.signal, prepare, attach: () => undefined },
+		);
+		controller.abort();
+		await expect(second).rejects.toMatchObject({ name: "AbortError" });
+		const retry = open("s2", "local", "ws", "same");
+		generations.set("ws", 2);
+		const fence = registry.fenceWorkspace("ws");
+		launched[0]!.exit();
+		await fence;
+		await expect(retry).rejects.toMatchObject({ outcome: "workspace_authorization_removed" });
+		expect(await first).toBeInstanceOf(WorkerOpenError);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(launched).toHaveLength(1);
+	});
+
+	it("limits the wait for a slow startup to one short budget", async () => {
+		const { open, launched, audits, start } = setup();
+		vi.useFakeTimers();
+		try {
+			const first = open("s1", "local", "ws", "same");
+			const next = open("s2", "local", "ws", "same");
+			await vi.advanceTimersByTimeAsync(WORKER_SHARE_WAIT_MS - 1);
+			expect(launched).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(launched).toHaveLength(2);
+			expect(audits.at(-1)?.details.reason).toBe("startup_timeout");
+			await start(1);
+			await start(0);
+			await Promise.all([first, next]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("releases unrelated opens the moment the first worker asks a question", async () => {
+		const { registry, spawnInput, open, send, hello, start, launched, audits } = setup();
+		const input = spawnInput("s1", 1, "ws", "same");
+		const answer = Promise.withResolvers<undefined>();
+		const first = registry.open(
+			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
+			{ compatibility: input, prepare: async () => input, attach: () => undefined, ask: () => answer.promise },
+		);
+		const next = open("s2", "local", "ws", "same");
+		await waitUntil(() => launched.length === 1);
+		const worker = launched[0]!;
+		hello(worker);
+		const question = send(worker, {
+			type: "worker_host_request",
+			sessionId: "s1",
+			request: { kind: "input", title: "Name?" },
+		});
+		await start(1);
+		expect((await next).outcome).toBe("spawned");
+		expect(audits.filter((x) => x.type === "worker_spawned").at(-1)?.details.reason).toBe("startup_prompt");
+		answer.resolve(undefined);
+		await question;
+		await send(worker, { type: "worker_ready", sessionId: "s1" });
+		await first;
+	});
+
 	it("coalesces concurrent opens into one spawn and attaches both to the live worker", async () => {
 		const { registry, open, launched, start, audits } = setup();
 		const first = open("s1", "remote");
@@ -434,6 +684,57 @@ describe("worker registry", () => {
 		]);
 	});
 
+	it("reports each hosted session's runtime state, and whether it runs as the worker last reported it", async () => {
+		const { registry, open, launched, start, ready, opensOf, send } = setup();
+		const runtimes = () => registry.runtimeStates("ws");
+		const first = open("s1", "remote", "ws", "shared");
+		await waitUntil(() => launched.length === 1);
+		// Its worker starting, nothing reported yet: attached and idle.
+		expect(runtimes()).toEqual(new Map([["s1", { runtimeState: "attached", runtimeActivity: "idle" }]]));
+		const worker = await start(0);
+		const { release } = await first;
+		// A conversation routed into the worker is attached and idle while it opens, detached once open.
+		const second = open("s2", undefined, "ws", "shared");
+		await waitUntil(() => opensOf(worker).length === 2);
+		expect(runtimes().get("s2")).toEqual({ runtimeState: "attached", runtimeActivity: "idle" });
+		await ready(worker, "s2");
+		await second;
+		expect(
+			await send(worker, { type: "worker_hosts", sessionId: "s3", kind: "child", parentSessionId: "s2" }),
+		).toMatchObject({ type: "ok" });
+		expect(runtimes()).toEqual(
+			new Map([
+				["s1", { runtimeState: "attached", runtimeActivity: "idle" }],
+				["s2", { runtimeState: "detached", runtimeActivity: "idle" }],
+				["s3", { runtimeState: "detached", runtimeActivity: "idle" }],
+			]),
+		);
+
+		// Each session reports running exactly while the worker's last report names it.
+		await send(worker, { type: "worker_activity", activeSessionIds: ["s1", "s3"] });
+		expect(runtimes()).toEqual(
+			new Map([
+				["s1", { runtimeState: "attached", runtimeActivity: "running" }],
+				["s2", { runtimeState: "detached", runtimeActivity: "idle" }],
+				["s3", { runtimeState: "detached", runtimeActivity: "running" }],
+			]),
+		);
+		release();
+		await send(worker, { type: "worker_activity", activeSessionIds: ["s2", "s4"] });
+		expect(runtimes()).toEqual(
+			new Map([
+				["s1", { runtimeState: "detached", runtimeActivity: "idle" }],
+				["s2", { runtimeState: "detached", runtimeActivity: "running" }],
+				["s3", { runtimeState: "detached", runtimeActivity: "idle" }],
+			]),
+		);
+		// A session no worker hosts (s4, though the report named it) has no runtime, nor has another workspace.
+		expect(runtimes().has("s4")).toBe(false);
+		expect(registry.runtimeStates("ws2").size).toBe(0);
+		await send(worker, { type: "worker_activity", activeSessionIds: [] });
+		expect([...runtimes().values()].map((runtime) => runtime.runtimeActivity)).toEqual(["idle", "idle", "idle"]);
+	});
+
 	it("waits for a closing conversation's release, and a retiring worker's exit, before opening it again", async () => {
 		const { registry, open, start, send, stops, closes, launched } = setup({ ttlMs: 1 });
 		const opened = open("s1");
@@ -568,6 +869,49 @@ describe("worker registry", () => {
 		expect(registry.size).toBe(0);
 	});
 
+	it("waits on shutdown until a worker it had to kill has exited, however slowly the process list is read (#1616)", async () => {
+		const { registry, open, start, killed } = setup();
+		const opened = open("s1");
+		const worker = await start(0);
+		await opened;
+		vi.useFakeTimers();
+		try {
+			const settled = vi.fn();
+			void registry.stopAll().then(settled);
+			await vi.advanceTimersByTimeAsync(WORKER_FORCED_STOP_TIMEOUT_MS);
+			expect(killed).toEqual([worker.request.workerId]);
+			await vi.advanceTimersByTimeAsync(TREE_SWEEP_TIMEOUT_MS - 1);
+			expect(settled).not.toHaveBeenCalled();
+			worker.exit({ reason: "crashed", error: "signal SIGKILL" });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(settled).toHaveBeenCalled();
+			expect(registry.size).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("gives up on shutdown on a worker the kill did not end, and a second stop does not wait again (#1616)", async () => {
+		const { registry, open, start } = setup();
+		const opened = open("s1");
+		await start(0);
+		await opened;
+		vi.useFakeTimers();
+		try {
+			const settled = vi.fn();
+			void registry.stopAll().then(settled);
+			await vi.advanceTimersByTimeAsync(WORKERS_STOP_TIMEOUT_MS - 1);
+			expect(settled).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toHaveBeenCalledTimes(1);
+			void registry.stopAll().then(settled);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(settled).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("serves an open that waited on a closing conversation once the worker refuses the close", async () => {
 		const { registry, open, start, send, closes, launched } = setup({ ttlMs: 1 });
 		const opened = open("s1");
@@ -645,6 +989,16 @@ describe("worker registry", () => {
 				...(inMemory ? { inMemory: true } : {}),
 			});
 		expect(await claim(exclusive, "m2", true, "m1")).toMatchObject({ type: "ok" });
+		expect(registry.sessionRefOf(opened.worker.workerId, "m2")).toBeNull();
+		expect(await claim(exclusive, "s2", false, "m1")).toMatchObject({ type: "ok" });
+		expect(registry.sessionRefOf(opened.worker.workerId, "s2")).toEqual(ref("s2"));
+		// Each with the head of its group, and a directory only when it is stored.
+		expect(registry.hostedSessions("ws")).toEqual([
+			{ sessionId: "m1", kind: "conversation", top: "m1" },
+			{ sessionId: "m2", kind: "moved", top: "m1" },
+			{ sessionId: "s2", kind: "moved", top: "m1", sessionDirectory: ref("s2").sessionDirectory },
+			{ sessionId: "s9", kind: "conversation", top: "s9", sessionDirectory: ref("s9").sessionDirectory },
+		]);
 		// Only a --no-session worker holds conversations in memory; its stored claims are its workspace's.
 		expect(await claim(other, "m3", true, "s9")).toMatchObject({ code: "not_found" });
 		expect(await claim(exclusive, "other-workspace", false, "m1")).toMatchObject({ code: "not_found" });
@@ -842,7 +1196,7 @@ describe("worker registry", () => {
 		try {
 			void registry.closeConversation("ws", "s2", "authority");
 			expect(closes(worker)).toMatchObject([{ sessionId: "s2", reason: "authority", force: true }]);
-			await vi.advanceTimersByTimeAsync(WORKER_FORCED_CLOSE_TIMEOUT_MS - 1);
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
 			expect(stops(worker)).toEqual([]);
 			await vi.advanceTimersByTimeAsync(1);
 			// Its neighbours get the 60 s turn cap, not the close's immediate abort.
@@ -851,6 +1205,149 @@ describe("worker registry", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	describe("a retention close the worker accepted (#1490)", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		/**
+		 * A worker hosts s1, attached, and s2 with its subagent s3, whose TTL
+		 * passed: it was asked to close s2. From there the clock is fake.
+		 */
+		async function closingAfterTtl() {
+			const ttlMs = 1_000;
+			const h = setup({ ttlMs });
+			const first = h.open("s1", "remote", "ws", "shared");
+			const worker = await h.start(0);
+			await first;
+			const second = h.open("s2", "remote", "ws", "shared");
+			await h.ready(worker, "s2");
+			const { release } = await second;
+			expect(
+				await h.send(worker, { type: "worker_hosts", sessionId: "s3", kind: "child", parentSessionId: "s2" }),
+			).toMatchObject({ type: "ok" });
+			vi.useFakeTimers();
+			release();
+			await vi.advanceTimersByTimeAsync(ttlMs);
+			expect(h.closes(worker)).toMatchObject([{ sessionId: "s2", reason: "retention", force: false }]);
+			const answer = (outcome: "closed" | "refused_active") =>
+				h.send(worker, {
+					type: "worker_close_result",
+					closeId: h.closes(worker).at(-1)!.closeId,
+					outcome,
+				});
+			return { ...h, ttlMs, worker, answer };
+		}
+
+		it("retires a worker that never finishes it, and the waiting open then spawns another", async () => {
+			const { worker, answer, open, start, stops, launched } = await closingAfterTtl();
+			// Accepted, but s3 never closes, so nothing is released.
+			await answer("closed");
+			const reopened = open("s2", "remote", "ws", "shared");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
+			expect(stops(worker)).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			// The reason leaves s1's turn the 60 s cap. The stuck worker still holds the log: nothing spawns yet.
+			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
+			expect(launched).toHaveLength(1);
+
+			vi.useRealTimers();
+			worker.exit();
+			const second = await start(1);
+			expect(await reopened).toMatchObject({
+				outcome: "spawned",
+				worker: { workerId: second.request.workerId },
+			});
+			expect(stops(worker)).toHaveLength(1);
+		});
+
+		it("keeps a worker that refuses it, or finishes it in time", async () => {
+			const { registry, worker, answer, send, closes, stops, ttlMs } = await closingAfterTtl();
+			await answer("refused_active");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS * 2);
+			expect(stops(worker)).toEqual([]);
+			expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1", "s2", "s3"] }]);
+
+			await send(worker, { type: "worker_activity", activeSessionIds: [] });
+			await vi.advanceTimersByTimeAsync(ttlMs);
+			expect(closes(worker)).toHaveLength(2);
+			await answer("closed");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
+			for (const sessionId of ["s3", "s2"]) {
+				expect(await send(worker, { type: "worker_released", sessionId })).toMatchObject({ type: "ok" });
+			}
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS * 2);
+			expect(stops(worker)).toEqual([]);
+			expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1"] }]);
+		});
+
+		it("leaves a forced close that replaces it the whole time limit", async () => {
+			const { registry, worker, answer, closes, stops } = await closingAfterTtl();
+			await answer("closed");
+			await vi.advanceTimersByTimeAsync(50_000);
+			void registry.closeConversation("ws", "s2", "authority");
+			expect(closes(worker)).toMatchObject([{ force: false }, { sessionId: "s2", force: true }]);
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
+			expect(stops(worker)).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
+		});
+
+		/** The worker never finished that close, and has been retiring for it for `sinceMs`. */
+		async function retiringForRetention(sinceMs: number) {
+			const h = await closingAfterTtl();
+			await h.answer("closed");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS);
+			expect(h.stops(h.worker)).toMatchObject([{ reason: "retention", force: true }]);
+			await vi.advanceTimersByTimeAsync(sinceMs);
+			/** The limit runs from the retention stop, whatever the worker was told since. */
+			const expectKilledOnTime = async () => {
+				await vi.advanceTimersByTimeAsync(WORKER_FORCED_STOP_TIMEOUT_MS - sinceMs - 1);
+				expect(h.killed).toEqual([]);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(h.killed).toEqual([h.worker.request.workerId]);
+				await vi.advanceTimersByTimeAsync(WORKER_FORCED_STOP_TIMEOUT_MS);
+				expect(h.killed).toHaveLength(1);
+			};
+			return { ...h, expectKilledOnTime };
+		}
+
+		it("tells the worker retiring for it which conversation lost its authority, once, within the same limit (#1495)", async () => {
+			const { registry, worker, closes, stops, expectKilledOnTime } = await retiringForRetention(30_000);
+			const closing = [
+				registry.closeConversation("ws", "s1", "authority"),
+				registry.closeConversation("ws", "s1", "authority"),
+			];
+			const told = [
+				{ sessionId: "s2", reason: "retention", force: false },
+				{ sessionId: "s1", reason: "authority", force: true },
+			];
+			expect(closes(worker)).toMatchObject(told);
+			await expectKilledOnTime();
+			// No other conversation of the worker is told to stop at once.
+			expect(closes(worker)).toMatchObject(told);
+			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
+			worker.exit({ reason: "crashed", error: "signal SIGKILL" });
+			await Promise.all(closing);
+		});
+
+		it("tells the worker retiring for it that its workspace was fenced, once, within the same limit (#1495)", async () => {
+			const { registry, worker, closes, stops, expectKilledOnTime } = await retiringForRetention(30_000);
+			const fences = [registry.fenceWorkspace("ws", { all: true }), registry.fenceWorkspace("ws", { all: true })];
+			const told = [
+				{ reason: "retention", force: true },
+				{ reason: "authority", force: true },
+			];
+			expect(stops(worker)).toMatchObject(told);
+			await expectKilledOnTime();
+			expect(stops(worker)).toMatchObject(told);
+			expect(closes(worker)).toHaveLength(1);
+			worker.exit({ reason: "crashed", error: "signal SIGKILL" });
+			await Promise.all(fences);
+		});
+	});
+
 	it("asks only the open that opens a conversation, pausing its ready wait until the answer", async () => {
 		const { registry, open, start, send, opensOf, closes, spawnInput } = setup();
 		const first = open("s1", "remote", "ws", "shared");

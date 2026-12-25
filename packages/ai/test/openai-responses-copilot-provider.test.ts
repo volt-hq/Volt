@@ -128,42 +128,47 @@ describe("openai-responses provider defaults", () => {
 		},
 	);
 
-	it.each(["gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-pro", "gpt-5.2-pro", "gpt-5.4-pro", "gpt-5.5-pro"] as const)(
-		"omits reasoning effort for OpenAI %s when off is unsupported",
-		async (modelId) => {
-			const model = getModel("openai", modelId);
-			let capturedPayload: unknown;
+	it.each([
+		"gpt-5.1-codex",
+		"gpt-5.1-codex-max",
+		"gpt-5.3-codex-spark",
+		"gpt-6-astra",
+		"gpt-5.2-pro",
+		"gpt-5.4-pro",
+		"gpt-5.5-pro",
+	] as const)("omits reasoning effort for OpenAI %s when off is unsupported", async (modelId) => {
+		const model = getModel("openai", modelId);
+		let capturedPayload: unknown;
 
-			vi.spyOn(globalThis, "fetch").mockResolvedValue(
-				new Response("data: [DONE]\n\n", {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				}),
-			);
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response("data: [DONE]\n\n", {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			}),
+		);
 
-			const stream = streamOpenAIResponses(
-				model,
-				{
-					systemPrompt: "sys",
-					messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+		const stream = streamOpenAIResponses(
+			model,
+			{
+				systemPrompt: "sys",
+				messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+			},
+			{
+				apiKey: "test-key",
+				onPayload: (payload) => {
+					capturedPayload = payload;
 				},
-				{
-					apiKey: "test-key",
-					onPayload: (payload) => {
-						capturedPayload = payload;
-					},
-				},
-			);
+			},
+		);
 
-			for await (const event of stream) {
-				if (event.type === "done" || event.type === "error") break;
-			}
+		for await (const event of stream) {
+			if (event.type === "done" || event.type === "error") break;
+		}
 
-			expect(capturedPayload).not.toMatchObject({
-				reasoning: expect.anything(),
-			});
-		},
-	);
+		expect(capturedPayload).not.toMatchObject({
+			reasoning: expect.anything(),
+		});
+	});
 
 	it("sets cache-affinity headers for official OpenAI Responses requests with a sessionId", async () => {
 		const captured = await captureOpenAIResponseHeaders({ sessionId: "session-123" });
@@ -257,9 +262,10 @@ describe("openai-responses provider defaults", () => {
 					status: "completed",
 					service_tier: serviceTier,
 					usage: {
-						input_tokens: 1000000,
-						output_tokens: 1000000,
-						total_tokens: 2000000,
+						// Below the models' long-context tier, so that the base prices apply.
+						input_tokens: 100000,
+						output_tokens: 100000,
+						total_tokens: 200000,
 						input_tokens_details: { cached_tokens: 0 },
 					},
 				},
@@ -284,8 +290,8 @@ describe("openai-responses provider defaults", () => {
 
 		const result = await stream.result();
 
-		expect(result.usage.cost.input).toBe(model.cost.input * multiplier);
-		expect(result.usage.cost.output).toBe(model.cost.output * multiplier);
-		expect(result.usage.cost.total).toBe((model.cost.input + model.cost.output) * multiplier);
+		expect(result.usage.cost.input).toBeCloseTo((model.cost.input / 10) * multiplier, 10);
+		expect(result.usage.cost.output).toBeCloseTo((model.cost.output / 10) * multiplier, 10);
+		expect(result.usage.cost.total).toBeCloseTo(((model.cost.input + model.cost.output) / 10) * multiplier, 10);
 	});
 });

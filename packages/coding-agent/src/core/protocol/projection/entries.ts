@@ -9,13 +9,15 @@
  * `parentId`, and a `leaf` entry's target, name the nearest ancestor the
  * projection includes, so a client's tree never points at a hidden entry. A
  * full-fidelity projection sends payloads whole; a transcript projection
- * sends message-like entries as their transcript view only, and work entries
- * without input, locators, output, or result data.
+ * sends message-like entries as their transcript view only, the first one it
+ * shows of a run marked `startsRun`, and work entries without input, locators,
+ * output, or result data.
  *
  * An entry's envelope (its position, parent, type, timestamp, and payload) is
  * projected apart from its view: the client fold reads the envelope and only
  * the view's client id, so a fold entry ({@link projectFoldEntry}) skips
- * presenting the entry.
+ * presenting the entry. So does an entry a terminal's transcript does not show
+ * ({@link projectUnshownEntry}), which leaves out its message's bulk too.
  */
 
 import {
@@ -33,7 +35,7 @@ import {
 	type WorkStartedEntryPayload,
 } from "@hansjm10/volt-protocol";
 import { toLogEntry } from "../../conversation-log/entry-codec.ts";
-import type { CommittedSessionEntry, SessionManager } from "../../session-manager.ts";
+import type { CommittedSessionEntry, SessionManager, SessionMessageEntry } from "../../session-manager.ts";
 import { BUILTIN_PRESENTERS } from "../../tools/presenters.ts";
 import type { PresenterSet } from "../../ui/presentation.ts";
 import { redactedWorkPhase } from "../../work/phase.ts";
@@ -42,6 +44,7 @@ import type { Projection } from "../profiles.ts";
 import type { ProjectionCache } from "./cache.ts";
 import { entryPresenter } from "./presentation.ts";
 import { type ProjectionSource, projectTranscriptItem, transcriptClientMessageId } from "./transcript.ts";
+import { entryTreeText } from "./transcript-start.ts";
 
 export type { ProjectionSource } from "./transcript.ts";
 
@@ -144,6 +147,29 @@ export function visibleAncestor(id: string | null, source: ProjectionSource, pro
 	return null;
 }
 
+/**
+ * Whether `entry` is the first message `projection` shows of its run: the one
+ * that started it, or the next one shown when that one is hidden. Summaries
+ * and state entries in between are passed over. It follows from the entry and
+ * its ancestors alone, so every subscriber reads the same mark; past the
+ * search depth there is none.
+ */
+function isFirstShownOfRun(entry: CommittedSessionEntry, source: ProjectionSource, projection: Projection): boolean {
+	if (entry.type !== "message" && entry.type !== "custom_message") return false;
+	if (entry.startsRun) return true;
+	let current = entry.parentId;
+	for (let depth = 0; current !== null && depth < HIDDEN_ANCESTOR_DEPTH; depth++) {
+		const ancestor = source.entry(current);
+		if (!ancestor) return false;
+		if (ancestor.type === "message" || ancestor.type === "custom_message") {
+			if (projection.includes(ancestor)) return false;
+			if (ancestor.startsRun) return true;
+		}
+		current = ancestor.parentId;
+	}
+	return false;
+}
+
 /** A projected entry without its view. */
 interface ProjectedEnvelope {
 	readonly ordinal: number;
@@ -168,9 +194,12 @@ export function projectEntry(
 		const view: TranscriptItem | undefined = VIEW_ENTRY_TYPES.has(entry.type)
 			? projectTranscriptItem(entry, source, projection)
 			: undefined;
+		// A full projection sends the mark in the starting entry's payload.
+		const marked =
+			view !== undefined && projection.fidelity === "transcript" && isFirstShownOfRun(entry, source, projection);
 		return {
 			...projectEnvelope(entry, source, projection),
-			...(view === undefined ? {} : { view }),
+			...(view === undefined ? {} : { view: marked ? { ...view, startsRun: true } : view }),
 		} as ProjectedEntry;
 	};
 	return source.cache === undefined
@@ -182,6 +211,43 @@ export function projectEntry(
 				entryPresenter(entry, source, projection),
 				project,
 			);
+}
+
+/**
+ * `entry` for a terminal whose transcript does not show it, or none when
+ * `projection` hides it: its projected envelope, without a view, and of a
+ * message what the terminal's `/tree`, `/fork`, and `/session` read. Making it
+ * costs little, so it is not cached.
+ */
+export function projectUnshownEntry(
+	entry: CommittedSessionEntry,
+	source: ProjectionSource,
+	projection: Projection,
+): ProjectedEntry | undefined {
+	if (!projection.includes(entry)) return undefined;
+	const unshown = entry.type === "message" ? { ...entry, message: withoutBulk(entry.message) } : entry;
+	return projectEnvelope(unshown, source, projection) as ProjectedEntry;
+}
+
+/** A message without its tool or shell output and its image data: of a tool result's text, `/tree` searches the start. */
+function withoutBulk(message: SessionMessageEntry["message"]): SessionMessageEntry["message"] {
+	switch (message.role) {
+		case "toolResult": {
+			const { details: _details, ...result } = message;
+			return { ...result, content: [{ type: "text", text: entryTreeText(message.content) }] };
+		}
+		case "bashExecution":
+			return { ...message, output: "" };
+		case "user":
+			return typeof message.content === "string"
+				? message
+				: {
+						...message,
+						content: message.content.map((block) => (block.type === "image" ? { ...block, data: "" } : block)),
+					};
+		default:
+			return message;
+	}
 }
 
 /**

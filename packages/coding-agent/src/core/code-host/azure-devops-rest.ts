@@ -40,6 +40,8 @@ export type AzureDevOpsResponse =
 			failure: AzureDevOpsFailure;
 			/** The reason Azure DevOps gave for refusing a request with a client error, bounded. */
 			message?: string;
+			/** The HTTP status Azure DevOps answered with; absent when it did not answer. */
+			status?: number;
 	  };
 
 export interface AzureDevOpsRequest {
@@ -47,8 +49,10 @@ export interface AzureDevOpsRequest {
 	/** Path under the organization: `/`-prefixed, with its segments already percent-encoded. */
 	path: string;
 	query?: Readonly<Record<string, string>>;
-	/** JSON request body: a request with one is a POST. */
+	/** JSON request body: a request with one is a POST, unless `method` says otherwise. */
 	body?: unknown;
+	/** How a request with a body is sent. */
+	method?: "POST" | "PATCH";
 	apiVersion?: string;
 	signal?: AbortSignal;
 	maxBytes?: number;
@@ -307,7 +311,9 @@ export async function requestAzureDevOps(request: AzureDevOpsRequest): Promise<A
 	const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	const send = (authorization: string, deadline: AbortSignal): Promise<Response> =>
 		fetch(url, {
-			...(request.body === undefined ? {} : { method: "POST", body: JSON.stringify(request.body) }),
+			...(request.body === undefined
+				? {}
+				: { method: request.method ?? "POST", body: JSON.stringify(request.body) }),
 			headers: {
 				Accept: "application/json",
 				Authorization: authorization,
@@ -346,7 +352,7 @@ export async function requestAzureDevOps(request: AzureDevOpsRequest): Promise<A
 					? await errorMessage(response)
 					: undefined;
 			await response.body?.cancel().catch(() => {});
-			return { ok: false, failure, ...(message === undefined ? {} : { message }) };
+			return { ok: false, failure, ...(message === undefined ? {} : { message }), status: response.status };
 		}
 		const body = await readBoundedBody(response, request.maxBytes ?? DEFAULT_RESPONSE_MAX_BYTES);
 		if (!body) return { ok: false, failure: "output-limit" };

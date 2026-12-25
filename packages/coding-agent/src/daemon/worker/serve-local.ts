@@ -2,9 +2,10 @@
  * A local TUI relayed to the worker hosting its conversation (Phase 7 plan
  * §1, "Open and attach"): the daemon admitted the TUI's control connection
  * and its `conversation_open`, and hands the worker the stream with a local
- * preamble. The worker serves it on the local profile as the in-process
- * connector serves its TUI, with the TUI's client key (its retried intents
- * answer as they did, across its connections), its prompts as interactive
+ * preamble. The worker serves it on the terminal profile (the local one, whose
+ * snapshots carry in full only the entries its transcript shows) as the
+ * in-process connector serves its TUI, with the TUI's client key (its retried
+ * intents answer as they did, across its connections), its prompts as interactive
  * input, and its abort as the user's interrupt key. The TUI follows its
  * structural intents by redirect; the moves an extension starts for it open
  * here (D1). Once it attached, an open that found the worker live has its
@@ -18,7 +19,7 @@ import { ClientScope } from "../../core/host/client-scope.ts";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
 import { resolveCliModel } from "../../core/model-resolver.ts";
-import { localProfile } from "../../core/protocol/profiles.ts";
+import { terminalProfile } from "../../core/protocol/profiles.ts";
 import {
 	type ProtocolConnection,
 	type ServeConnectionOptions,
@@ -91,7 +92,7 @@ export function linkedPullRequestService(
 }
 
 /**
- * Serve a relayed TUI from `conversation` on the local profile until its
+ * Serve a relayed TUI from `conversation` on the terminal profile until its
  * stream ends. A preamble for another session is refused.
  */
 export async function serveLocalRelay(options: ServeLocalRelayOptions): Promise<void> {
@@ -106,7 +107,7 @@ export async function serveLocalRelay(options: ServeLocalRelayOptions): Promise<
 	let applied = preamble.apply === undefined;
 	let connection: ProtocolConnection | undefined;
 	try {
-		connection = serveConnection(transport, localProfile, {
+		connection = serveConnection(transport, terminalProfile, {
 			host,
 			conversation,
 			anchor: false,

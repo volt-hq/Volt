@@ -6,7 +6,7 @@
  * {@link reviewEngineInput} splits a parsed line that way.
  */
 
-import type { ExtensionSetting, RpcReviewEngine } from "@hansjm10/volt-protocol";
+import type { ExtensionSetting, RpcCatalogModel, RpcReviewEngine, UiNodeFormField } from "@hansjm10/volt-protocol";
 import type {
 	IntentCommand,
 	IntentCommandField,
@@ -50,7 +50,14 @@ export function reviewEngineWords(engines: readonly RpcReviewEngine[]): string[]
 	return [STANDARD_ENGINE_WORD, ...engines.map((engine) => reviewEngineWord(engine, engines))];
 }
 
-/** `command` with the engines offered after `--engine`: `standard` and each engine, with what it costs. */
+/** Flag only, never remembered by the launcher or sent to an extension engine. */
+const streamlined = parameterField(
+	"streamlined",
+	{ type: "boolean", description: "Try sandboxed JavaScript regression replay during standard verification." },
+	false,
+);
+
+/** `command` with the engines offered after `--engine` and the default engine's flag. */
 export function withReviewEngines(command: IntentCommand, engines: readonly RpcReviewEngine[]): IntentCommand {
 	const field = command.fields.find((candidate) => candidate.name === "engine");
 	if (field === undefined || field.kind !== "string") return command;
@@ -61,7 +68,12 @@ export function withReviewEngines(command: IntentCommand, engines: readonly RpcR
 			description: engine.cost === undefined ? engine.description : `${engine.description} ${engine.cost}`,
 		})),
 	];
-	return replaceField(command, { ...field, suggestions });
+	const offered = replaceField(command, { ...field, suggestions });
+	return {
+		...offered,
+		fields: [...offered.fields, streamlined],
+		flags: new Map(offered.flags).set(streamlined.name, { field: streamlined }),
+	};
 }
 
 function replaceField(command: IntentCommand, replacement: IntentCommandField): IntentCommand {
@@ -120,8 +132,9 @@ export function withReviewEngine(
 	engine: RpcReviewEngine,
 	options: { readonly inForm?: boolean } = {},
 ): IntentCommand {
-	const fields = [...command.fields];
+	const fields = command.fields.filter((field) => field !== streamlined);
 	const flags = new Map(command.flags);
+	if (flags.get(streamlined.name)?.field === streamlined) flags.delete(streamlined.name);
 	for (const [name, setting] of Object.entries(engine.parameters?.properties ?? {})) {
 		const flag = kebab(name);
 		if (flags.has(flag)) continue;
@@ -130,6 +143,65 @@ export function withReviewEngine(
 		flags.set(flag, { field });
 	}
 	return { ...command, fields, flags };
+}
+
+/**
+ * The entries of a form field that lists `models`: `first`, each value of `kept` that is not in the list, so the
+ * form changes nothing unasked, then every model as `provider/id`.
+ */
+export function modelFieldOptions(
+	models: readonly Pick<RpcCatalogModel, "provider" | "id">[],
+	kept: readonly string[],
+	keptLabel: (value: string) => string,
+	first?: { readonly value: string; readonly label: string },
+): { value: string; label?: string }[] {
+	const references = models.map((model) => `${model.provider}/${model.id}`);
+	return [
+		...(first === undefined ? [] : [first]),
+		// One entry a value: the form steps from the first entry that has the selected one.
+		...[...new Set(kept)]
+			.filter((value) => value !== "" && !references.includes(value))
+			.map((value) => ({ value, label: keptLabel(value) })),
+		...references.map((value) => ({ value })),
+	];
+}
+
+/**
+ * `fields`, the options form of `engine`, with each option the engine marks as a model (`format: "model"`) listing
+ * `models`; without any, those options stay text. An option that may be left out starts with an entry that does.
+ */
+export function reviewEngineModelFields(
+	fields: readonly UiNodeFormField[],
+	engine: RpcReviewEngine,
+	models: readonly Pick<RpcCatalogModel, "provider" | "id">[],
+): UiNodeFormField[] {
+	if (models.length === 0) return [...fields];
+	// An engine resolves a bare id too, so a value that is one is available.
+	const names = new Set(
+		models.flatMap((model) => [`${model.provider}/${model.id}`.toLowerCase(), model.id.toLowerCase()]),
+	);
+	return fields.map((field) => {
+		const setting = engine.parameters?.properties[field.id];
+		if (field.kind !== "string" || !setting || !("format" in setting) || setting.format !== "model") return field;
+		const declared = setting.default ?? "";
+		const required = engine.parameters?.required?.includes(field.id) === true;
+		const unset = declared === "" && !required ? { value: "", label: "Default" } : undefined;
+		const start = field.value || declared || unset?.value;
+		// Not marked as required: the host refuses a start without it, and names the option.
+		return {
+			kind: "enum",
+			id: field.id,
+			label: field.label,
+			...(field.description === undefined ? {} : { description: field.description }),
+			options: modelFieldOptions(
+				models,
+				[field.value ?? "", declared],
+				(value) => (names.has(value.toLowerCase()) ? value : `${value} (unavailable)`),
+				unset,
+			),
+			...(start === undefined ? {} : { value: start }),
+		};
+	});
 }
 
 /** A review start split the way the host's `review` intent takes it. */
@@ -146,7 +218,10 @@ export function reviewEngineInput(
 	engine: RpcReviewEngine | typeof STANDARD_ENGINE_WORD | undefined,
 ): ReviewEngineStart {
 	const { engine: _word, ...rest } = input;
-	if (engine === undefined || engine === STANDARD_ENGINE_WORD) return { input: rest };
+	if (engine === undefined || engine === STANDARD_ENGINE_WORD) {
+		const { streamlined, ...input } = rest;
+		return streamlined === true ? { input, engineParams: { streamlined } } : { input };
+	}
 	const names = new Set(reviewEngineParameterNames(engine));
 	const own: IntentCommandInput = {};
 	const engineParams: Record<string, IntentCommandValue> = {};

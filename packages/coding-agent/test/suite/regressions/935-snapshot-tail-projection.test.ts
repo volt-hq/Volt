@@ -9,11 +9,15 @@
  * presentations was kept per profile, so no reconnect reused one. Remote
  * profiles that redact alike now share one projection, and a conversation
  * caches projected entries by it: a second phone's snapshot presents nothing.
+ *
+ * Each snapshot still folded the log from its first entry (#1643). A
+ * conversation now keeps the newest fold of each projection, and a later
+ * snapshot reads only the entries committed since.
  */
 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
 	type ClientSnapshot,
 	clientActiveBranch,
@@ -22,7 +26,7 @@ import {
 	REMOTE_CAPABILITIES,
 	type ToolPresentation,
 } from "@hansjm10/volt-protocol";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	localProfile,
 	type Profile,
@@ -126,6 +130,39 @@ describe("regression #935: snapshots project only the entries they carry", () =>
 		expect(JSON.stringify(second)).toBe(JSON.stringify(first));
 	});
 
+	it.each(PROFILES)(
+		"reads only the entries committed since the last snapshot on the %s profile",
+		async (_name, profile) => {
+			const manager = await longLog();
+			const source = sessionProjectionSource(manager, undefined, new ProjectionCache());
+			const reads = vi.spyOn(manager, "committedEntriesAfter");
+			/** How many entries a snapshot at `ordinal` over the conversation's source reads; it equals an uncached one. */
+			const entriesRead = (ordinal: number): number => {
+				reads.mockClear();
+				const snapshot = logSnapshot(manager, profile, ordinal, source);
+				const read = reads.mock.results.reduce((sum, result) => sum + result.value.length, 0);
+				expect(JSON.stringify(snapshot)).toBe(JSON.stringify(logSnapshot(manager, profile, ordinal)));
+				return read;
+			};
+			const before = manager.getOrdinal();
+			expect(entriesRead(before)).toBe(before);
+			expect(entriesRead(before)).toBe(0);
+
+			await seedSession(manager, (seed) => {
+				seed.user("one more turn").assistant("done");
+				seed.hostRecord("session_start_git_context", { gitContext: null });
+			});
+			const head = manager.getOrdinal();
+			expect(entriesRead(head)).toBe(head - before);
+			// The hidden record at the head was read too, and is not read again.
+			expect(entriesRead(head)).toBe(0);
+
+			// An earlier position is folded from the first entry, and the kept fold stays the head's.
+			expect(entriesRead(before)).toBe(before);
+			expect(entriesRead(head)).toBe(0);
+		},
+	);
+
 	it("shares a projection between remote profiles that redact alike within the same bounds", () => {
 		const base = phone();
 		expect(phone().projection).toBe(base.projection);
@@ -154,7 +191,7 @@ describe("regression #935: snapshots project only the entries they carry", () =>
 			const after = phone({ workspacePath: link });
 			expect(after.projection).not.toBe(before.projection);
 			const moved = join(dir, "b", "file.ts");
-			expect(after.projection.source(moved)).toBe("/workspace/file.ts");
+			expect(after.projection.source(moved)).toBe(`/workspace${sep}file.ts`);
 			expect(before.projection.source(moved)).toBe(moved);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

@@ -1,9 +1,17 @@
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { isRecord } from "../tools/present-utils.ts";
 import { presentMcp } from "../tools/query-presenters.ts";
 import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
 import type { McpManager } from "./manager.ts";
+import {
+	callResultLabel,
+	type McpResultSummary,
+	summarizeMcpError,
+	summarizeMcpResult,
+	withMcpBounds,
+} from "./result-summary.ts";
 import type { McpGatewayExecutionContext, McpGatewayInput } from "./types.ts";
 
 const mcpActionSchema = Type.Union([
@@ -61,7 +69,10 @@ const mcpGatewaySchema = Type.Object({
 export type McpGatewayToolInput = Static<typeof mcpGatewaySchema>;
 
 export interface McpGatewayToolDetails {
+	/** The result as the model got it. */
 	result: unknown;
+	/** What the call's collapsed card says about the result. */
+	summary: McpResultSummary;
 }
 
 export interface McpGatewayToolOptions {
@@ -82,6 +93,20 @@ function isFailedGatewayCall(result: unknown): boolean {
 		result.action === "call" &&
 		(("isError" in result && result.isError === true) || ("status" in result && result.status === "failed"))
 	);
+}
+
+/** `result` as a tool returns it: bounded for the model, with `summary` for the card. */
+export function mcpToolResult(
+	manager: McpManager,
+	action: McpGatewayInput["action"],
+	result: unknown,
+	summary: McpResultSummary,
+): { content: [{ type: "text"; text: string }]; details: McpGatewayToolDetails } {
+	const formatted = manager.formatGatewayResult(action, result);
+	return {
+		content: [{ type: "text", text: formatted.text }],
+		details: { result: formatted.result, summary: withMcpBounds(summary, formatted.result) },
+	};
 }
 
 function createExecutionContext(options: McpGatewayToolOptions): McpGatewayExecutionContext {
@@ -112,36 +137,46 @@ export function createMcpToolDefinition(
 		],
 		parameters: mcpGatewaySchema,
 		present: presentMcp,
-		executionMode: "sequential",
-		async execute(_toolCallId, params, signal) {
+		// These actions change the connection that the response's other calls use.
+		executionMode: ({ action }) =>
+			action === "connect" || action === "disconnect" || action === "set_enabled" ? "sequential" : "parallel",
+		async execute(toolCallId, params, signal) {
 			if (signal?.aborted) {
 				throw new Error("Operation aborted");
 			}
 			let result: unknown;
+			let label: string | undefined;
 			try {
 				result = await options.manager.handleGatewayInput(
 					params as McpGatewayInput,
-					createExecutionContext(options),
+					{
+						...createExecutionContext(options),
+						toolCallId,
+						onCallResult: (raw) => {
+							label = callResultLabel(raw);
+						},
+					},
 					signal,
 				);
 			} catch (error) {
 				if (signal?.aborted) throw new Error("Operation aborted");
-				const failure = options.manager.formatGatewayResult(params.action, {
-					action: params.action,
-					isError: true,
-					content: error instanceof Error ? error.message : String(error),
-				});
+				const message = error instanceof Error ? error.message : String(error);
+				const failure = { action: params.action, isError: true, content: message };
 				return {
-					content: [{ type: "text", text: failure.text }],
-					details: { result: failure.result },
+					...mcpToolResult(options.manager, params.action, failure, summarizeMcpError(message)),
 					isError: true,
 				};
 			}
-			const formatted = options.manager.formatGatewayResult(params.action, result);
+			const summary = { ...summarizeMcpResult(params.action, result), ...(label === undefined ? {} : { label }) };
+			// A close failure is returned, not thrown. The server summary already contains its diagnostic.
+			const closeFailure =
+				params.action === "disconnect" &&
+				isRecord(result) &&
+				isRecord(result.server) &&
+				result.server.status === "error";
 			return {
-				content: [{ type: "text", text: formatted.text }],
-				details: { result: formatted.result },
-				...(isFailedGatewayCall(result) ? { isError: true } : {}),
+				...mcpToolResult(options.manager, params.action, result, summary),
+				...(closeFailure || isFailedGatewayCall(result) ? { isError: true } : {}),
 			};
 		},
 	};

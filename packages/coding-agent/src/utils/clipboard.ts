@@ -1,6 +1,9 @@
 import { execFile, spawn } from "child_process";
 import { platform } from "os";
+import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
+import { terminalView } from "../modes/interactive/terminal-view.ts";
 import { isWaylandSession } from "./clipboard-image.ts";
+import { programPath } from "./find-program.ts";
 
 const CLIPBOARD_COMMAND_TIMEOUT_MS = 5000;
 const MAX_OSC52_ENCODED_LENGTH = 100_000;
@@ -10,10 +13,10 @@ const READ_CLIPBOARD_OPTIONS = {
 	timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
 };
 
-function execClipboardCommand(command: string, args: string[]): Promise<string> {
+function execClipboardCommand(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
 	return new Promise((resolve, reject) => {
 		try {
-			execFile(command, args, READ_CLIPBOARD_OPTIONS, (error, stdout) => {
+			execFile(command, args, { ...READ_CLIPBOARD_OPTIONS, env }, (error, stdout) => {
 				if (error) {
 					reject(error);
 					return;
@@ -26,9 +29,9 @@ function execClipboardCommand(command: string, args: string[]): Promise<string> 
 	});
 }
 
-async function readClipboardCommand(command: string, args: string[]): Promise<string | null> {
+async function readClipboardCommand(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string | null> {
 	try {
-		return (await execClipboardCommand(command, args)) || null;
+		return (await execClipboardCommand(command, args, env)) || null;
 	} catch {
 		return null;
 	}
@@ -104,12 +107,11 @@ export async function readClipboardText(): Promise<string | null> {
 	const currentPlatform = platform();
 	if (currentPlatform === "darwin") return readClipboardCommand("pbpaste", []);
 	if (currentPlatform === "win32") {
-		return readClipboardCommand("powershell.exe", [
-			"-NoProfile",
-			"-NonInteractive",
-			"-Command",
-			"[Console]::Out.Write((Get-Clipboard -Raw))",
-		]);
+		return readClipboardCommand(
+			programPath("powershell.exe"),
+			["-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.Write((Get-Clipboard -Raw))"],
+			windowsPowerShellEnvironment(),
+		);
 	}
 	if (process.env.TERMUX_VERSION) {
 		const text = await readClipboardCommand("termux-clipboard-get", []);
@@ -126,14 +128,15 @@ export async function readClipboardText(): Promise<string | null> {
 
 function emitOsc52(text: string): boolean {
 	// Escape bytes only reach a terminal through a TTY; on a pipe (RPC, print mode) they corrupt the output.
-	if (!process.stdout.isTTY) {
+	const terminal = terminalView()?.terminal;
+	if (!terminal && !process.stdout.isTTY) {
 		return false;
 	}
 	const encoded = Buffer.from(text).toString("base64");
 	if (encoded.length > MAX_OSC52_ENCODED_LENGTH) {
 		return false;
 	}
-	process.stdout.write(`\x1b]52;c;${encoded}\x07`);
+	(terminal ?? process.stdout).write(`\x1b]52;c;${encoded}\x07`);
 	return true;
 }
 
@@ -155,7 +158,7 @@ export async function copyToClipboard(text: string): Promise<void> {
 				await writeClipboardCommand("pbcopy", [], text);
 				copied = true;
 			} else if (p === "win32") {
-				await writeClipboardCommand("clip", [], text);
+				await writeClipboardCommand(programPath("clip"), [], text);
 				copied = true;
 			} else {
 				// Linux. Try Termux, Wayland, or X11 clipboard tools.

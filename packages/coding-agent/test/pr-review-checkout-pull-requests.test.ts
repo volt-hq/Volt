@@ -3,7 +3,6 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { azureDevOpsCodeHostProvider } from "../src/core/code-host/azure-devops-provider.ts";
 import {
 	type CodeHostOpenPullRequestListResult,
 	type CodeHostProvider,
@@ -33,6 +32,11 @@ afterEach(async () => {
 const listed: CodeHostOpenPullRequestListResult = {
 	ok: true,
 	repository: "owner/project",
+	viewer: { login: "octocat", canMerge: true },
+	mergeMethods: [
+		{ id: "squash", label: "Squash and Merge" },
+		{ id: "merge", label: "Create a Merge Commit" },
+	],
 	pullRequests: [
 		{
 			number: 414,
@@ -42,6 +46,12 @@ const listed: CodeHostOpenPullRequestListResult = {
 			isDraft: false,
 			author: "octocat",
 			updatedAt: 1_795_168_800_000,
+			baseRefName: "main",
+			headRefOid: "0123456789abcdef0123456789abcdef01234567",
+			reviewDecision: "approved",
+			mergeState: "ready",
+			viewerIsAuthor: true,
+			viewerReviewRequested: false,
 		},
 	],
 	truncated: true,
@@ -121,11 +131,75 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 		expect(answer).toEqual({
 			workspaceName: "project",
 			provider: "github",
+			codeHost: {
+				name: "GitHub",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "#",
+					open: "Open",
+					check: "Check",
+					checks: "Checks",
+					merge: "Merge",
+					merged: "Merged",
+					issue: "Issue",
+					issues: "Issues",
+					issuePrefix: "#",
+				},
+			},
 			repository: "owner/project",
+			viewer: { login: "octocat", canMerge: true },
+			mergeMethods: listed.ok ? listed.mergeMethods : [],
 			pullRequests: listed.ok ? listed.pullRequests : [],
 			truncated: true,
 		});
 		expect(listing).toHaveBeenCalledExactlyOnceWith({ cwd: f.source, limit: 50, signal: f.authority.signal });
+	});
+
+	it("offers merge methods only for a provider this host can merge through", async () => {
+		const { mergePullRequest: _mergePullRequest, ...listOnly } = listingProvider(async () => listed);
+		const f = fixture(listOnly);
+
+		const answer = await f.manager.listPullRequests(f.workspace, {}, f.authority);
+
+		expect(answer).not.toHaveProperty("mergeMethods");
+		// The head each pull request is on is still what the provider listed.
+		expect(answer.pullRequests[0]?.headRefOid).toBe("0123456789abcdef0123456789abcdef01234567");
+	});
+
+	it("names the code host in the provider's own terms, and leaves out a viewer the provider does not name", async () => {
+		const provider = {
+			...listingProvider(async () => ({ ok: true, repository: "team/app", pullRequests: [], truncated: false })),
+			id: "forge",
+			displayName: "Forge",
+			// A term a client could not show takes the default.
+			terms: { pullRequest: "Merge Request", pullRequests: "Merge Requests", pullRequestPrefix: "!", checks: "" },
+		};
+		const f = fixture(provider);
+
+		expect(await f.manager.listPullRequests(f.workspace, {}, f.authority)).toEqual({
+			workspaceName: "project",
+			provider: "forge",
+			codeHost: {
+				name: "Forge",
+				terms: {
+					pullRequest: "Merge Request",
+					pullRequests: "Merge Requests",
+					pullRequestPrefix: "!",
+					open: "Open",
+					check: "Check",
+					checks: "Checks",
+					merge: "Merge",
+					merged: "Merged",
+					issue: "Issue",
+					issues: "Issues",
+					issuePrefix: "#",
+				},
+			},
+			repository: "team/app",
+			pullRequests: [],
+			truncated: false,
+		});
 	});
 
 	it("answers unsupported when no remote names a repository a provider lists", async () => {
@@ -136,7 +210,8 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 	});
 
 	it("answers unsupported for a provider that cannot list pull requests", async () => {
-		const f = fixture(azureDevOpsCodeHostProvider);
+		const { listOpenPullRequests: _listOpenPullRequests, ...unlisting } = githubCliCodeHostProvider;
+		const f = fixture(unlisting);
 		expect(await failureCode(f.manager.listPullRequests(f.workspace, {}, f.authority))).toBe(
 			"pull_request_list_unsupported",
 		);

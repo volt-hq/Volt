@@ -6,14 +6,17 @@
  * renders only the rows in view.
  *
  * In regular mode, the header is the first row. A row commits to scrollback
- * once it is final and every row above it committed; the last row is never
- * final, so it can still change in place. Rows that no longer fit the screen
- * commit whether or not they are final: whole rows, or the first lines of a
- * row taller than the room left, so the start of a long message is in
- * scrollback while it streams. A committed row is never rendered for
- * scrollback again, except by a replay, which redraws the newest committed
- * rows up to a cap after a resize, a theme change, or a transcript that
- * changed otherwise than by appending.
+ * once it is final and every row above it committed; the last row stays live
+ * while it fits, so it can still change in place. Rows that no longer fit the
+ * screen commit: those above the last one as they stand, final or not, whole
+ * or the first lines of a row taller than the room left. Of the last row,
+ * while it is not final, only the lines it says are settled commit, so the
+ * start of a long message is in scrollback while it streams and no line there
+ * changes later; what neither fits nor is settled waits unseen until it
+ * settles, the row is final, or another row follows. A committed row is never
+ * rendered for scrollback again, except by a replay, which redraws the newest
+ * committed rows up to a cap after a resize, a theme change, or a transcript
+ * that changed otherwise than by appending.
  *
  * The list re-renders the rows in view on every layout, so what fullscreen
  * shows is always current. A row that changes off screen keeps its cached
@@ -58,8 +61,16 @@ export interface TranscriptRowOptions {
 	 * is the same row to the list. A key another row holds is ignored. Without one, the row is new to the list.
 	 */
 	readonly key?: string;
-	/** Whether the row's content is final, so regular mode may commit it to scrollback. Default: always. */
+	/**
+	 * Whether the row's content is final, so regular mode may commit it to scrollback before it no longer fits, and
+	 * all of it as the last row. Default: always.
+	 */
 	readonly final?: () => boolean;
+	/**
+	 * How many of the row's first lines at `width` stay as they are while it is not final: as the last row, only
+	 * these commit to scrollback when it no longer fits. Default: none.
+	 */
+	readonly settled?: (width: number) => number;
 }
 
 export interface TranscriptScrollbackOptions {
@@ -67,20 +78,8 @@ export interface TranscriptScrollbackOptions {
 	readonly replayLines?: () => number;
 	/** What shows above a replay that left older rows out. */
 	readonly replayNotice?: (width: number) => RenderFrame;
-}
-
-export interface TranscriptLiveOptions {
-	/**
-	 * The renderer keeps scrollback through a resize: the row at the commit point is cut afresh at another width
-	 * instead of scrollback replaying.
-	 */
-	readonly keepScrollback?: boolean;
-	/**
-	 * Final rows commit before the budget is filled, so they show as scrollback right above the live frame. Default
-	 * true. A layout that fills the screen below the live frame, as the plan split does, passes false: committed rows
-	 * would land above the viewport, so final rows stay live until they no longer fit.
-	 */
-	readonly commitFinal?: boolean;
+	/** Whether the header (position 0) is final and may commit to scrollback while rows follow it. Default: always. */
+	readonly headerFinal?: () => boolean;
 }
 
 /** Rows fullscreen's list shows as one summary row; regular mode shows them all. */
@@ -105,6 +104,7 @@ interface Row {
 	readonly component: Component;
 	readonly prompt: boolean;
 	readonly final: (() => boolean) | undefined;
+	readonly settled: ((width: number) => number) | undefined;
 }
 
 const HEADER_KEY = "header";
@@ -124,8 +124,8 @@ function imageSafeCut(frame: RenderFrame, cut: number): number {
 	}
 }
 
-/** A virtualized list that takes the transcript's row changes since its last layout before it lays out. */
-class TranscriptList extends VirtualList {
+/** A virtualized list that takes its owner's row changes since its last layout, with `flush`, before it lays out. */
+export class TranscriptList extends VirtualList {
 	private readonly flush: () => void;
 
 	constructor(flush: () => void, options: VirtualListOptions) {
@@ -207,7 +207,13 @@ export class TranscriptRows implements Component {
 		if (identity !== undefined && key === candidate) this.identities.set(identity, key);
 		this.keys.set(component, key);
 		this.used.add(key);
-		this.rows.push({ key, component, prompt: options?.prompt === true, final: options?.final });
+		this.rows.push({
+			key,
+			component,
+			prompt: options?.prompt === true,
+			final: options?.final,
+			settled: options?.settled,
+		});
 		this.components.push(component);
 		this.changed = true;
 		this.commitPointStale = true;
@@ -281,28 +287,22 @@ export class TranscriptRows implements Component {
 	}
 
 	/**
-	 * Regular mode's live rows at `width`, at most `budget` lines unless an image would split: rows that are final
-	 * commit first (unless `commitFinal` is false), then rows above what fits, then the first lines of the row that
-	 * does not fit whole.
+	 * Regular mode's live rows at `width`, the newest lines, at most `budget` unless an image would split: rows that
+	 * are final commit first, then rows above what fits, then the first lines of the row that does not fit whole. Of
+	 * the last row, while it is not final, only settled lines commit; the others above what fits wait unseen.
 	 *
-	 * The lines of the row at the commit point in scrollback hold other content at another width, such as after a
-	 * plan split changed the transcript's width, so scrollback replays at `width`. With `keepScrollback`, as when the
-	 * renderer keeps scrollback through a resize, that row is cut afresh at `width` instead: the start of it in
-	 * scrollback shows again rather than goes missing.
+	 * The lines of the row at the commit point in scrollback hold other content at another width, so scrollback
+	 * replays at `width`.
 	 */
-	renderLive(
-		width: number,
-		budget: number,
-		{ keepScrollback = false, commitFinal = true }: TranscriptLiveOptions = {},
-	): RenderFrame {
+	renderLive(width: number, budget: number): RenderFrame {
 		this.syncImageGeneration();
 		this.syncCommitPoint();
 		if (this.partial !== undefined && this.partial.width !== width) {
 			this.partial = undefined;
-			if (!keepScrollback) this.replaying = true;
+			this.replaying = true;
 		}
 		const count = this.rows.length + 1;
-		if (commitFinal) while (this.commitPoint < count - 1 && this.isFinal(this.commitPoint)) this.commitRow(width);
+		while (this.commitPoint < count - 1 && this.isFinal(this.commitPoint)) this.commitRow(width);
 
 		const limit = Math.max(0, Math.floor(budget));
 		const frames: RenderFrame[] = [];
@@ -329,8 +329,16 @@ export class TranscriptRows implements Component {
 				this.commitRow(width, overflowing);
 			} else {
 				const key = this.keyAt(position);
-				if (!this.replaying) this.pending.push(sliceRenderFrame(overflowing, 0, cut));
-				this.partial = { key, lines: (this.partial?.key === key ? this.partial.lines : 0) + cut, width };
+				const written = this.partial?.key === key ? this.partial.lines : 0;
+				let writing = cut;
+				if (position === count - 1 && !this.isFinal(position)) {
+					const settled = this.rows[position - 1]?.settled?.(width) ?? 0;
+					writing = imageSafeCut(overflowing, Math.min(cut, Math.max(0, settled - written)));
+				}
+				if (writing > 0) {
+					if (!this.replaying) this.pending.push(sliceRenderFrame(overflowing, 0, writing));
+					this.partial = { key, lines: written + writing, width };
+				}
 				frames.push(sliceRenderFrame(overflowing, cut));
 			}
 		}
@@ -442,7 +450,8 @@ export class TranscriptRows implements Component {
 	}
 
 	private isFinal(position: number): boolean {
-		return position === 0 || (this.rows[position - 1]!.final?.() ?? true);
+		if (position === 0) return this.scrollbackOptions.headerFinal?.() ?? true;
+		return this.rows[position - 1]!.final?.() ?? true;
 	}
 
 	/**

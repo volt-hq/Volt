@@ -11,6 +11,7 @@ import { type Static, Type } from "typebox";
 import { RpcGitContextSchema } from "./git-context.ts";
 import { opaque, stringEnum } from "./helpers.ts";
 import { RpcEpochMillisecondsSchema, RpcThinkingLevelSchema } from "./primitives.ts";
+import { IrohRemoteWorktreeIdSchema } from "./remote-handshake.ts";
 import { RpcReviewDiscussionLinkSchema } from "./review-discussions.ts";
 import {
 	RPC_CHANGE_BRANCH_MAX_CHARS,
@@ -19,6 +20,7 @@ import {
 	RPC_CHANGE_PULL_REQUEST_TITLE_MAX_CHARS,
 	RPC_CHANGE_REPOSITORY_MAX_CHARS,
 } from "./wire-limits.ts";
+import { IrohRemoteWorkspaceNameSchema } from "./workspace.ts";
 
 export const RpcSessionChangePullRequestSchema = Type.Object(
 	{
@@ -57,11 +59,71 @@ export const RpcSessionChangeContextSchema = Type.Union([
 ]);
 export type RpcSessionChangeContext = Static<typeof RpcSessionChangeContextSchema>;
 
+/**
+ * The conversation worker hosting a session, as `session_contexts` reports it:
+ * the `runtimeState` and `runtimeActivity` of the session's `sessions` entry.
+ */
+export const RpcSessionRuntimeSchema = Type.Object(
+	{
+		/** `attached` while a client's stream of the session is open or its worker is starting; `detached` otherwise. */
+		state: stringEnum(["attached", "detached"]),
+		/** `running` while the worker last reported the session active; `idle` otherwise, including while it starts. */
+		activity: stringEnum(["running", "idle"]),
+	},
+	{ additionalProperties: false },
+);
+export type RpcSessionRuntime = Static<typeof RpcSessionRuntimeSchema>;
+
+const checkoutName = Type.String({
+	maxLength: RPC_CHANGE_REPOSITORY_MAX_CHARS,
+	pattern: String.raw`^[^/\\\u0000-\u001f\u007f]{1,${RPC_CHANGE_REPOSITORY_MAX_CHARS}}$`,
+});
+
+/** Display name of the checkout root, plus the host's worktree id for managed checkouts. */
+export const RpcSessionWorktreeSchema = Type.Object(
+	{ name: checkoutName, id: Type.Optional(IrohRemoteWorktreeIdSchema) },
+	{ additionalProperties: false },
+);
+
+/** The worker's current checkout, independent of the starting snapshot and historical change. */
+export const RpcSessionCheckoutContextSchema = Type.Object(
+	{
+		workspaceName: IrohRemoteWorkspaceNameSchema,
+		repository: checkoutName,
+		worktree: RpcSessionWorktreeSchema,
+		/** Null for detached HEAD. An unborn branch has a name but cannot match a PR. */
+		branch: Type.Union([
+			Type.String({
+				maxLength: RPC_CHANGE_BRANCH_MAX_CHARS,
+				pattern: String.raw`^(?!/)[^:\\\u0000-\u001f\u007f]{1,${RPC_CHANGE_BRANCH_MAX_CHARS}}$`,
+			}),
+			Type.Null(),
+		]),
+		/** Only a confirmed match for this checkout and HEAD, never a previous association. */
+		pullRequest: Type.Union([
+			Type.Object(
+				{
+					number: RpcSessionChangePullRequestSchema.properties.number,
+					status: RpcSessionChangePullRequestSchema.properties.status,
+				},
+				{ additionalProperties: false },
+			),
+			Type.Null(),
+		]),
+	},
+	{ additionalProperties: false },
+);
+export type RpcSessionCheckoutContext = Static<typeof RpcSessionCheckoutContextSchema>;
+
 export const RpcSessionContextSchema = Type.Object(
 	{
 		sessionId: Type.String({ minLength: 1, maxLength: 128 }),
 		startingGitContext: Type.Union([RpcGitContextSchema, Type.Null()]),
 		changeContext: Type.Union([RpcSessionChangeContextSchema, Type.Null()]),
+		/** Null when no worker currently observes a Git checkout for this session. */
+		checkoutContext: Type.Union([RpcSessionCheckoutContextSchema, Type.Null()]),
+		/** The worker hosting the session (daemon hosts only); null when none hosts it, so nothing runs in it. */
+		runtime: Type.Union([RpcSessionRuntimeSchema, Type.Null()]),
 	},
 	{ additionalProperties: false },
 );
@@ -88,6 +150,15 @@ export const RpcSessionListItemSchema = Type.Object(
 		 * starting, `detached` while it runs with none; absent when no worker hosts it.
 		 */
 		runtimeState: Type.Optional(stringEnum(["attached", "detached"])),
+		/**
+		 * Whether the session runs now (daemon hosts only; present exactly when
+		 * `runtimeState` is): `running` while its worker last reported it active
+		 * (a turn or other operation holds it, work runs, or an operation holds
+		 * it open: the check that stops a detached conversation's retention
+		 * timer), `idle` otherwise, including while its worker or top-level
+		 * conversation is still starting and has not reported it active.
+		 */
+		runtimeActivity: Type.Optional(stringEnum(["running", "idle"])),
 		/** The daemon-managed worktree the session is bound to. */
 		worktreeId: Type.Optional(Type.String()),
 		/** The session's working directory relative to its workspace or worktree root; absent at the root. */
@@ -154,10 +225,14 @@ export const RpcPromptCacheStatusSchema = Type.Union([
 ]);
 export type RpcPromptCacheStatus = Static<typeof RpcPromptCacheStatusSchema>;
 
-/** volt-ai model metadata with `compat` opaque: provider tuning that clients never interpret. */
+/**
+ * volt-ai model metadata with `compat` opaque: provider tuning that clients never interpret. `cost` has the
+ * base prices alone: clients have no use for its long-context tiers.
+ */
 export const RpcModelSchema = Type.Object(
 	{
 		...ModelSchema.properties,
+		cost: Type.Omit(ModelSchema.properties.cost, ["tiers"], { additionalProperties: false }),
 		compat: Type.Optional(
 			opaque<NonNullable<Model<Api>["compat"]>>("provider compatibility tuning; clients never interpret this"),
 		),

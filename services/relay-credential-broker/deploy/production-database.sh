@@ -15,15 +15,15 @@ usage() {
 Usage: deploy/production-database.sh <status|on|off> [--yes]
 
 Controls the production Cloud SQL activation policy without deleting data or
-changing Cloud Run, load-balancer, Cloud Armor, KMS, or relay resources.
+changing Cloud Run, KMS, or relay resources.
 
   status  Show database activation and broker readiness (default)
   on      Start Cloud SQL and wait for broker readiness
   off     Stop Cloud SQL after confirmation; pass --yes for non-interactive use
 
 Stopping Cloud SQL makes pairing, refresh, and revocation unavailable. Already
-issued relay JWTs can remain valid until their short expiry. Storage, backups,
-the load balancer, and Cloud Armor continue to incur charges while SQL is off.
+issued relay JWTs can remain valid until their short expiry. Storage and backups
+continue to incur charges while SQL is off.
 USAGE
 }
 

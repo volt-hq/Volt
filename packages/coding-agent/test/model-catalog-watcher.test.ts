@@ -1,4 +1,4 @@
-import { existsSync, type FSWatcher, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { existsSync, type FSWatcher, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -69,7 +69,7 @@ describe("model catalog watcher", () => {
 		expect(isModelCatalogSourceWatchEvent("change", "settings.json")).toBe(false);
 	});
 
-	test("ignores the lock a reload takes, so a reload does not start the next one", async () => {
+	test("ignores a lock on a file coming and going, which is not a change to the file", async () => {
 		expect(isModelCatalogSourceWatchEvent("rename", "auth.json.lock")).toBe(false);
 		expect(isModelCatalogSourceWatchEvent("change", "auth.json.lock")).toBe(false);
 		expect(isModelCatalogSourceWatchEvent("rename", "models.json.lock")).toBe(false);
@@ -85,11 +85,16 @@ describe("model catalog watcher", () => {
 			debounceMs: 25,
 		});
 		try {
-			// Another process rewrote auth.json: the refresh's own auth.json.lock churn starts no other.
 			saveApiKeyFromAnotherProcess("sk-rotated");
 			await vi.waitFor(() => expect(refreshFromDisk).toHaveBeenCalled(), { timeout: 5000 });
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			const settled = refreshFromDisk.mock.calls.length;
+
+			// Another process locks auth.json and changes nothing.
+			const lockPath = join(agentDir, "auth.json.lock");
+			mkdirSync(lockPath);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			rmSync(lockPath, { recursive: true });
 			await new Promise((resolve) => setTimeout(resolve, 300));
 			expect(refreshFromDisk).toHaveBeenCalledTimes(settled);
 		} finally {

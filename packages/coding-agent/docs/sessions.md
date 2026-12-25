@@ -2,6 +2,8 @@
 
 Volt saves conversations as sessions so you can continue work, branch from earlier turns, and revisit previous paths.
 
+To join a live terminal session from another device, see [Continue a coding session on your iPhone](iphone.md).
+
 ## Session Storage
 
 Volt stores the sessions of every working directory in one SQLite database, `~/.volt/agent/sessions/sessions.sqlite`. When it creates a session, it records the session's directory by its real path, so a session started through a symlink belongs to the link's target. A custom `--session-dir` (or `VOLT_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting) contains its own `sessions.sqlite`. This SQLite database is the live authoritative store; sessions are addressed by stable IDs instead of live files.
@@ -20,6 +22,8 @@ volt --name "my task"    # Set session display name at startup
 volt --session <id|path> # Resume by partial ID, or import a JSONL snapshot by path
 volt --fork <id|path>    # Fork by partial ID, or import a JSONL snapshot as a new session
 ```
+
+`volt -c` continues your most recent session of the directory and not a subagent's, even when the subagent wrote last. If the directory has only subagents' sessions, it starts a new one. Reopen a subagent's session with `volt -r`, `/resume`, or `volt --session <id>`. A copy made with `/fork` or `/clone` in a subagent's session, or imported from a snapshot of one (`/import`, or a path given to `--session` or `--fork`), still counts as a subagent's and is reopened the same way. A copy made with `volt --fork <id>` counts as yours, and `volt -c` continues it.
 
 In interactive Volt, `--session` with the ID of a session from another directory offers to fork it into the current directory.
 
@@ -42,7 +46,7 @@ Quitting the TUI detaches it; its conversation stays open in its worker. If a tu
 - **Stop turn and quit** (the default) stops the turn, waits up to a minute for it to settle, then quits.
 - **Leave running in background** quits and lets the turn finish in the worker.
 
-Other running work, such as background jobs, subagents, and reviews, keeps running in the worker without asking. `volt -c`, `volt -r`, `volt --session <id>`, or `/resume` attach to the conversation again, including while its turn still runs. Stopping the daemon (`volt daemon stop`, or `volt update`) lets each running turn finish for up to a minute, then closes every conversation; see [Background daemon](daemon.md#crashes-restarts-and-stopping).
+With an active [goal](usage.md#goals) it asks the same about the goal, also between the goal's turns. Other running work, such as background jobs, subagents, and reviews, keeps running in the worker without asking. `volt -c`, `volt -r`, `volt --session <id>`, or `/resume` attach to the conversation again, including while its turn still runs. Stopping the daemon (`volt daemon stop`, or `volt update`) lets each running turn finish for up to a minute, then closes every conversation; see [Background daemon](daemon.md#crashes-restarts-and-stopping).
 
 ### Several Terminals and Phones
 
@@ -50,9 +54,9 @@ Any number of terminals, and paired phones, can show the same conversation at on
 
 ### When a Conversation Closes
 
-A worker keeps a conversation open while a client shows it and while it is active: a turn or another operation runs, or work runs (a background job, a subagent, a review, an approved host action, or extension work). Once no client is attached and it is idle, the conversation stays open for 30 minutes by default, so attaching again is quick, then closes and its extensions receive `session_shutdown`; see [Background daemon](daemon.md#retention-and-background). Work suspended since a restart and host actions still waiting for approval do not keep it open.
+A worker keeps a conversation open while a client shows it and while it is active: a turn or another operation runs, a [goal](usage.md#goals) is active, or work runs (a background job, a subagent, a review, an approved host action, or extension work). Once no client is attached and it is idle, the conversation stays open for 30 minutes by default, so attaching again is quick, then closes and its extensions receive `session_shutdown`; see [Background daemon](daemon.md#retention-and-background). Work suspended since a restart and host actions still waiting for approval do not keep it open.
 
-A conversation started with `volt --no-session` exists only in its worker's memory. Only the terminal that started it can attach, it is not listed, and it ends 10 seconds after that terminal leaves it.
+A conversation started with `volt --no-session` exists only in its worker's memory. Only the terminal that started it can attach, it is not listed, and once that terminal has left, it ends when it has been idle for 10 seconds.
 
 If a worker crashes, a turn it was running is lost. The TUI shows `Reconnecting` and opens the conversation again from what was saved.
 
@@ -102,7 +106,7 @@ Extensions observe the stop through the aborted `ctx.signal` of their commands a
 
 ### Work and Switching Sessions
 
-Background jobs, subagents, reviews, host actions, and extension work are work items of the session that started them (see [Session Format](session-format.md#work-entries-host-only)); `/work` lists them. In interactive Volt, `/clear`, `/resume`, `/fork`, `/clone`, and `/import` move the terminal even while work runs: the work keeps running in the session's worker, which keeps the session open until it is idle and then closes it as described in [When a Conversation Closes](#when-a-conversation-closes). `/clear` stops a running turn first; the other commands leave it running. `volt --mode rpc` and SDK hosts refuse to leave a session while work runs, and so does a session change an extension command starts unless another client stays on the session: cancel the work in `/work` or wait for it to finish. Work suspended since a restart, such as a subagent that was running when Volt stopped, does not hold the session; it stays in `/work` until you resume or cancel it.
+Background jobs, subagents, reviews, host actions, and extension work are work items of the session that started them (see [Session Format](session-format.md#work-entries-host-only)); `/work` lists them. In interactive Volt, `/clear`, `/resume`, `/fork`, `/clone`, and `/import` move the terminal even while work runs: the work keeps running in the session's worker, which keeps the session open until it is idle and then closes it as described in [When a Conversation Closes](#when-a-conversation-closes). `/clear` stops a running turn or an active goal first, which also cancels the background jobs running then; the other commands leave them running. `volt --mode rpc` and SDK hosts refuse to leave a session while work runs or a goal is active, and so does a session change an extension command starts unless another client stays on the session: cancel the work in `/work` or wait for it to finish, and stop the goal. Work suspended since a restart, such as a subagent that was running when Volt stopped, does not hold the session; it stays in `/work` until you resume or cancel it.
 
 ## Resuming and Deleting Sessions
 
@@ -141,8 +145,8 @@ Named sessions are easier to find in `/resume` and `volt -r`.
 
 Sessions are stored as trees. Every entry has an `id` and `parentId`, and the current position is the active leaf. `/tree` lets you jump to any previous point and continue from there without creating another session.
 
-<p align="center"><img src="images/tree-view.png" alt="Volt session tree selector. After the first answer the session splits into two branches: the active, highlighted branch adds a separator option, and the other branch, labeled maxLength draft, adds a maxLength option. Each branch lists its user prompt, tool calls, and assistant reply." width="720"></p>
-<p align="center"><em><code>/tree</code> in Volt 0.2.1 after rewriting an earlier prompt. Both branches remain in the same session.</em></p>
+<p align="center"><img src="images/tree-view.png" alt="Two branches in the same Volt session. One explores a custom separator for URL slugs, the other a length limit." width="720"></p>
+<p align="center"><em><code>/tree</code> in Volt 0.9.2. Both follow-up questions branch from the same fix.</em></p>
 
 Example shape:
 

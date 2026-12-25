@@ -4,11 +4,12 @@
  * kind detail with.
  */
 
+import { fauxAssistantMessage, fauxText, fauxToolCall, type ProviderError } from "@hansjm10/volt-ai";
 import type { ClientWorkItem, WorkNoticeDetails } from "@hansjm10/volt-protocol";
 import { getKeybindings, setKeybindings, visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import {
 	conversationLines,
 	type WorkConversation,
@@ -19,7 +20,7 @@ import {
 	type WorkSource,
 } from "../src/modes/interactive/components/work-inspector.ts";
 import { queuedWorkNoticeLine, workOutcomeLine } from "../src/modes/interactive/components/work-notice.ts";
-import { WorkStatus } from "../src/modes/interactive/components/work-status.ts";
+import { WorkStatus, WorkTabStatus } from "../src/modes/interactive/components/work-status.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const previousBindings = getKeybindings();
@@ -139,11 +140,11 @@ describe("work inspector", () => {
 		const { component } = inspector(source);
 		const rendered = text(component);
 		expect(rendered).toContain("1 running · 1 suspended · 1 awaiting approval · 1 completed · 1 failed");
-		expect(rendered).toContain("● running · job");
-		expect(rendered).toContain("‖ suspended · subagent");
+		expect(rendered).toContain("⠊⠱ running · job");
+		expect(rendered).toContain("⡇⢸ suspended · subagent");
 		expect(rendered).toContain("? awaiting approval · host_action");
-		expect(rendered).toContain("✓ completed · review");
-		expect(rendered).toContain("✗ failed · ext:swarm-review/run");
+		expect(rendered).toContain("⢾⡷ completed · review");
+		expect(rendered).toContain("⡱⢎ failed · ext:swarm-review/run");
 		for (const width of [20, 40, 80, 120]) {
 			text(component, width);
 			expect(component.render(width).lines.length).toBeLessThanOrEqual(24);
@@ -195,7 +196,7 @@ describe("work inspector", () => {
 		expect(rendered).toContain("Discovery pass: read");
 		expect(rendered).not.toContain("Checkpointed phase");
 		expect(rendered).toContain("25%");
-		expect(rendered).toContain("✓ Wave 1");
+		expect(rendered).toContain("⢾⡷ Wave 1");
 		expect(rendered).toContain("Requests: 3 (1 pending)");
 		expect(rendered).toContain("Following latest · older output dropped");
 		component.handleInput(PAGE_UP);
@@ -225,7 +226,7 @@ describe("work inspector", () => {
 		source.outputs.set("job-1", { text: "", truncated: false, partial: false, final: true });
 		source.changed();
 		await vi.waitFor(() => expect(text(component)).toContain("No output was produced"));
-		expect(text(component)).toContain("✗ failed");
+		expect(text(component)).toContain("⡱⢎ failed");
 		expect(text(component)).toContain("3 failed");
 		expect(text(component)).toContain("exit 1");
 	});
@@ -317,10 +318,10 @@ describe("work inspector", () => {
 		];
 		for (const listener of listeners) listener();
 		expect(text(component)).toContain("Reading the auth module.");
-		expect(text(component)).toContain("● read  src/auth.ts");
+		expect(text(component)).toContain("⠊⠱ read  src/auth.ts");
 		component.handleInput(ESCAPE);
 		expect(disposed).toHaveBeenCalledOnce();
-		expect(text(component)).toContain("subagent · ● running");
+		expect(text(component)).toContain("subagent · ⠊⠱ running");
 
 		source.open.mockResolvedValueOnce({
 			kind: "view",
@@ -381,8 +382,8 @@ describe("conversation transcript lines", () => {
 			.map(stripAnsi)
 			.join("\n");
 		expect(lines).toContain("› task red");
-		expect(lines).toContain("✓ bash  ls");
-		expect(lines).toContain("✗ read  missing");
+		expect(lines).toContain("⢾⡷ bash  ls");
+		expect(lines).toContain("⡱⢎ read  missing");
 		expect(lines).not.toContain("\x1b");
 	});
 
@@ -416,8 +417,92 @@ describe("conversation transcript lines", () => {
 			.join("\n");
 		expect(lines).not.toContain("echo first");
 		expect(lines).not.toContain("echo second");
-		expect(lines).toContain("✗ bash  echo third");
-		expect(lines).toContain("✓ bash  echo fixed");
+		expect(lines).toContain("⡱⢎ bash  echo third");
+		expect(lines).toContain("⢾⡷ bash  echo fixed");
+	});
+
+	/** Why the provider layer says a response failed. */
+	const because = (message: string): ProviderError => ({ kind: "server", retryable: false, message });
+	const plainLines = (messages: readonly unknown[], width = 60) =>
+		conversationLines(messages, width).map((line) => stripAnsi(line).trimEnd());
+
+	it("says why a response failed below the task, and below what the response said and called", () => {
+		const task = { role: "user", content: "inspect auth" };
+		const failure = { stopReason: "error", error: because("The stream broke off.") } as const;
+		expect(plainLines([task, fauxAssistantMessage([], failure)])).toEqual([
+			"",
+			"› inspect auth",
+			"",
+			"[failure] The stream broke off.",
+		]);
+		expect(
+			plainLines([
+				task,
+				fauxAssistantMessage(
+					[fauxText("Halfway there."), fauxToolCall("read", { path: "README.md" }), fauxToolCall("ls", {})],
+					failure,
+				),
+				fauxAssistantMessage("A retry that worked."),
+			]),
+		).toEqual([
+			"",
+			"› inspect auth",
+			"",
+			"Halfway there.",
+			"⡱⢎ read  README.md",
+			"⡱⢎ ls",
+			"",
+			"[failure] The stream broke off.",
+			"",
+			"A retry that worked.",
+		]);
+	});
+
+	it.each([
+		{ stopReason: "toolUse", unanswered: "⠊⠱" },
+		{ stopReason: "error", unanswered: "⡱⢎" },
+		{ stopReason: "aborted", unanswered: "⡱⢎" },
+	] as const)("marks a call without a result $unanswered in a response that ends with $stopReason", (response) => {
+		const lines = plainLines([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("bash", { command: "ls" }, { id: "answered" }),
+					fauxToolCall("read", { path: "README.md" }, { id: "unanswered" }),
+				],
+				{ stopReason: response.stopReason },
+			),
+			{ role: "toolResult", toolCallId: "answered", isError: false, content: [] },
+		]);
+		expect(lines.slice(0, 2)).toEqual(["⢾⡷ bash  ls", `${response.unanswered} read  README.md`]);
+	});
+
+	it.each([
+		["error", undefined, "[failure] Unknown error"],
+		["error", "", "[failure] Unknown error"],
+		["aborted", undefined, "[aborted] Operation aborted"],
+		["aborted", "Request was aborted", "[aborted] Operation aborted"],
+		["aborted", "The host closed.", "[aborted] The host closed."],
+	] as const)("ends a response that stopped with %s and %j with %s", (stopReason, reason, expected) => {
+		const error = reason === undefined ? undefined : because(reason);
+		expect(plainLines([fauxAssistantMessage([], { stopReason, error })])).toEqual(["", expected]);
+	});
+
+	it("wraps a long reason, keeps its lines, and lets its control codes have no effect", () => {
+		const failed = (message: string) => [fauxAssistantMessage([], { stopReason: "error", error: because(message) })];
+		const second = `Second line: ${"sign in again and retry ".repeat(12).trim()}`;
+		const message = `\x1b[32mKey refused.\x1b[0m\x1b[2J\x07\r\n\x1b[5;1H\x1b]0;title\x07${second}`;
+		for (const width of [22, 40, 80]) {
+			const lines = conversationLines(failed(message), width);
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const shown = lines.map(stripAnsi);
+			expect(shown.slice(0, 2)).toEqual(["", "[failure] Key refused."]);
+			expect(shown.length).toBeGreaterThan(3);
+			expect(shown.slice(2).join(" ").split(/\s+/)).toEqual(second.split(" "));
+			for (const code of ["\x1b[32m", "\x1b[0m", "\x1b[2J", "\x1b[5;1H", "\x1b]0;", "\x07", "\r", "title"]) {
+				expect(lines.join("\n")).not.toContain(code);
+			}
+		}
+		expect(conversationLines(failed("Key refused."), 80)).toEqual(["", theme.fg("error", "[failure] Key refused.")]);
 	});
 });
 
@@ -449,7 +534,7 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source);
 		expect(text(status)).toMatch(
-			/^Work · ● running · job · npm run check · 12s · PASS 12 of 40\s+(?:Alt|Option)\+J$/,
+			/^Work · ⠊⠱ running · job · npm run check · 12s · PASS 12 of 40\s+(?:Alt|Option)\+J$/,
 		);
 		vi.setSystemTime(101_000);
 		expect(text(status)).toContain("npm run check · 13s · PASS 12 of 40");
@@ -465,11 +550,11 @@ describe("work status list", () => {
 				suspended: true,
 			}),
 		];
-		expect(text(status)).toMatch(/^Work · ‖ suspended · subagent · scout · grep auth\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⡇⢸ suspended · subagent · scout · grep auth\s+(?:Alt|Option)\+J$/);
 		expectFits(status, 1);
 	});
 
-	it("shows the work one tool call started as one group: its first item, and its newest progress", () => {
+	it("shows the work one tool call started as one group: its subagent under the job's title, and its newest progress", () => {
 		const source = new FakeSource([
 			view(
 				item("agent-1", {
@@ -484,7 +569,7 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source);
 		const single = text(status);
-		expect(single).toMatch(/^Work · ● running · job · audit · read src\/auth\.ts\s+(?:Alt|Option)\+J$/);
+		expect(single).toMatch(/^Work · ⠊⠱ running · subagent · audit · read src\/auth\.ts\s+(?:Alt|Option)\+J$/);
 		expect(single).not.toContain("· +");
 		expectFits(status, 1);
 		// Past two items, the group says how many more it holds.
@@ -494,7 +579,7 @@ describe("work status list", () => {
 				n === 4 ? {} : live(`agent-${n}`, `step ${n}`),
 			),
 		);
-		expect(text(status)).toMatch(/^Work · ● running · subagent · scout 1 · step 3 · \+3\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⠊⠱ running · subagent · scout 1 · step 3 · \+3\s+(?:Alt|Option)\+J$/);
 		expectFits(status, 1);
 	});
 
@@ -525,21 +610,21 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source, { terminalRows: () => 24 });
 		expect(text(status)).toMatch(
-			/^Work · ● running · subagent · scout 1 · 8s · read a\.ts · \+2\s+(?:Alt|Option)\+J$/,
+			/^Work · ⠊⠱ running · subagent · scout 1 · 8s · read a\.ts · \+2\s+(?:Alt|Option)\+J$/,
 		);
 		// The counts and the rows take the same state.
 		source.views.push(view(item("job-1", { title: "npm test", startedOrdinal: 4 })));
 		expect(text(status).split("\n")).toEqual([
 			expect.stringMatching(/^Work · 2 running\s+(?:Alt|Option)\+J$/),
-			"  ● · subagent · scout 1 · 8s · read a.ts · +2",
-			"  ● · job · npm test",
+			"  ⠊⠱ · subagent · scout 1 · 8s · read a.ts · +2",
+			"  ⠊⠱ · job · npm test",
 		]);
 		// Cancelling only the oldest child leaves the group running.
 		source.views = [child(1, { state: "cancelling" }), child(2)];
-		expect(text(status)).toMatch(/^Work · ● running · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⠊⠱ running · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
 		// Cancelling counts before suspended.
 		source.views = [child(1, {}, { suspended: true }), child(2, { state: "cancelling" })];
-		expect(text(status)).toMatch(/^Work · ◌ cancelling · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⢎⡱ cancelling · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
 	});
 
 	it("shows several groups as counts per state, then one row each", () => {
@@ -567,8 +652,8 @@ describe("work status list", () => {
 		expect(lines[0]).toMatch(/^Work · 2 running · 1 awaiting approval\s+/);
 		expect(lines[0]).toMatch(HINT);
 		expect(lines.slice(1)).toEqual([
-			"  ● · job · sleep 120 · 5s",
-			"  ● · job · audit · grep TODO",
+			"  ⠊⠱ · job · sleep 120 · 5s",
+			"  ⠊⠱ · subagent · audit · grep TODO",
 			"  ? awaiting approval · host_action · Install rust-analyzer",
 		]);
 		expectFits(status, 4);
@@ -583,7 +668,7 @@ describe("work status list", () => {
 		const status = new WorkStatus(() => source, { terminalRows: () => 24 });
 		const lines = text(status).split("\n");
 		expect(lines[0]).toMatch(/^Work · 5 running\s+(?:Alt|Option)\+J$/);
-		expect(lines.slice(1)).toEqual(["  ● · job · job 5", "  ● · job · job 4", "  +3 more"]);
+		expect(lines.slice(1)).toEqual(["  ⠊⠱ · job · job 5", "  ⠊⠱ · job · job 4", "  +3 more"]);
 		expectFits(status, 4);
 	});
 
@@ -601,8 +686,8 @@ describe("work status list", () => {
 		rows = 20;
 		expect(text(status).split("\n")).toEqual([
 			expect.stringMatching(/^Work · 1 running · 1 suspended\s+(?:Alt|Option)\+J$/),
-			"  ● · job · npm test",
-			"  ‖ suspended · subagent · scout",
+			"  ⠊⠱ · job · npm test",
+			"  ⡇⢸ suspended · subagent · scout",
 		]);
 	});
 
@@ -615,6 +700,326 @@ describe("work status list", () => {
 			expect(visibleWidth(rendered)).toBe(width);
 			expect(rendered.endsWith(hint)).toBe(true);
 		}
+	});
+});
+
+describe("fullscreen's footer line on Main", () => {
+	const works = (["subagent", "job", "subagent", "host_action", "ext:swarm-review/run"] as const).map((kind, index) =>
+		view(item(`work-${index}`, { kind })),
+	);
+	const ALT = "(?:Alt|Option)";
+
+	it("counts the open work of each kind, with the keys to the next tab and to the inspector at the right", () => {
+		const line = text(
+			new WorkTabStatus(
+				() => works,
+				() => true,
+			),
+			140,
+		);
+		expect(line).toMatch(
+			new RegExp(
+				`^Viewing Main conversation · 2 subagents, 1 job, 1 action, 1 work item +${ALT}\\+J next tab · ${ALT}\\+Shift\\+J work list$`,
+			),
+		);
+		expect(visibleWidth(line)).toBe(140);
+	});
+
+	it("drops the labels of the keys, then the keys, on a narrower terminal, and always fits", () => {
+		const status = new WorkTabStatus(
+			() => works.slice(0, 2),
+			() => true,
+		);
+		const content = "Viewing Main conversation · 1 subagent, 1 job";
+		const shown = Array.from({ length: 120 }, (_, index) => text(status, index + 1));
+		for (const [index, line] of shown.entries()) expect(visibleWidth(line)).toBeLessThanOrEqual(index + 1);
+		const forms = shown
+			.filter((line) => line.startsWith(content))
+			.map((line) =>
+				line
+					.slice(content.length)
+					.trim()
+					.replace(/Option/g, "Alt"),
+			);
+		expect([...new Set(forms)]).toEqual(["", "Alt+J · Alt+Shift+J", "Alt+J next tab · Alt+Shift+J work list"]);
+	});
+
+	it("names the tab key only while it switches tabs, and /work where no key opens the inspector", () => {
+		const status = new WorkTabStatus(
+			() => works.slice(1, 2),
+			() => false,
+		);
+		expect(text(status)).toMatch(new RegExp(`^Viewing Main conversation · 1 job +${ALT}\\+J work list$`));
+		setKeybindings(new KeybindingsManager({ "app.work.open": [], "app.work.tab.next": "f6" }));
+		expect(text(status)).toMatch(/ \/work$/);
+		expect(
+			text(
+				new WorkTabStatus(
+					() => works.slice(1, 2),
+					() => true,
+				),
+			),
+		).toMatch(/ F6 next tab · \/work$/);
+	});
+
+	it("shows nothing without open work", () => {
+		expect(
+			new WorkTabStatus(
+				() => [],
+				() => false,
+			).render(80).lines,
+		).toEqual([]);
+	});
+});
+
+describe("a background subagent call", () => {
+	const TITLE = "Investigate the scroll";
+
+	/** The job the call runs as. */
+	function job(overrides: Partial<ClientWorkItem> = {}, viewOverrides: Partial<WorkItemView> = {}): WorkItemView {
+		return view(
+			item("job-1", { title: TITLE, toolCallId: "call-1", startedOrdinal: 1, ...overrides }),
+			viewOverrides,
+		);
+	}
+
+	/** The call's subagent `n`, in the order they start. */
+	function agent(
+		n: number,
+		overrides: Partial<ClientWorkItem> = {},
+		viewOverrides: Partial<WorkItemView> = {},
+	): WorkItemView {
+		const workItem = item(`agent-${n}`, {
+			kind: "subagent",
+			title: `general: task ${n}`,
+			toolCallId: "call-1",
+			resume: true,
+			startedOrdinal: n + 1,
+			...overrides,
+		});
+		return view(workItem, {
+			actions: { cancel: workItem.outcome === undefined, resume: false, open: true },
+			...viewOverrides,
+		});
+	}
+
+	const activity = (n: number, progress: string): Partial<WorkItemView> => ({
+		live: { kind: "work", workId: `agent-${n}`, progress: { text: progress } },
+	});
+
+	/** The footer's lines, without the inspector's key. */
+	function footer(source: WorkSource): string[] {
+		return text(new WorkStatus(() => source))
+			.split("\n")
+			.map((line) => line.replace(/\s+(?:Alt|Option)\+J$/, ""));
+	}
+
+	/** The rows of the list the inspector shows. */
+	function rows(component: WorkInspector): string[] {
+		return text(component)
+			.split("\n")
+			.flatMap((line) => /^│\s+(?:→ )?((?:⠊⠱|⢎⡱|⡇⢸|⢾⡷|⡱⢎|⠒⠒|\?) .*?)\s*│$/.exec(line)?.[1] ?? []);
+	}
+
+	const conversation = (work?: WorkSource): WorkConversation => ({
+		title: "general: task 1",
+		live: true,
+		...(work === undefined ? {} : { work }),
+		messages: () => [{ role: "user", content: "task 1" }],
+		subscribe: () => () => undefined,
+		dispose: () => undefined,
+	});
+
+	it("shows a subagent and its job as one subagent row that opens the subagent", () => {
+		const source = new FakeSource([agent(1, {}, activity(1, "read src/auth.ts")), job()]);
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE} · read src/auth.ts`]);
+		const { component } = inspector(source);
+		expect(rows(component)).toEqual([`⠊⠱ running · subagent · ${TITLE}`]);
+		expect(text(component)).toMatch(/│ 1 running\s+│/);
+		component.handleInput(ENTER);
+		expect(text(component)).toContain("subagent · ⠊⠱ running");
+		expect(text(component)).toContain(TITLE);
+		expect(source.output).toHaveBeenLastCalledWith("agent-1");
+		component.handleInput(ENTER);
+		expect(source.open).toHaveBeenCalledExactlyOnceWith("agent-1");
+	});
+
+	it("cancels the job of the row, which ends its subagent with it", () => {
+		const source = new FakeSource([agent(1), job()]);
+		const { component } = inspector(source);
+		text(component);
+		component.handleInput(CTRL_K);
+		expect(text(component)).toContain("Cancel this work?");
+		expect(text(component)).toContain(TITLE);
+		component.handleInput(ENTER);
+		expect(source.cancel).toHaveBeenCalledExactlyOnceWith("job-1");
+	});
+
+	it("shows parallel subagents and their job as a row each, and as one footer line beside a job of its own", () => {
+		const source = new FakeSource([
+			view(item("job-2", { title: "npm test", toolCallId: "call-2", startedOrdinal: 9 })),
+			agent(3),
+			agent(2, {}, activity(2, "grep TODO")),
+			agent(1),
+			job(),
+		]);
+		expect(footer(source)).toEqual([
+			"Work · 2 running",
+			"  ⠊⠱ · job · npm test",
+			`  ⠊⠱ · subagent · ${TITLE} · grep TODO · +2`,
+		]);
+		const { component } = inspector(source);
+		expect(text(component)).toContain("5 running");
+		expect(rows(component)).toEqual([
+			"⠊⠱ running · job · npm test",
+			"⠊⠱ running · subagent · general: task 3",
+			"⠊⠱ running · subagent · general: task 2",
+			"⠊⠱ running · subagent · general: task 1",
+			`⠊⠱ running · job · ${TITLE}`,
+		]);
+		// A subagent's row cancels that subagent alone, the job's row the whole batch.
+		const down = "\x1b[B";
+		component.handleInput(down);
+		component.handleInput(CTRL_K);
+		component.handleInput(ENTER);
+		expect(source.cancel).toHaveBeenLastCalledWith("agent-3");
+		component.handleInput(ESCAPE);
+		for (let index = 0; index < 3; index++) {
+			text(component);
+			component.handleInput(down);
+		}
+		component.handleInput(CTRL_K);
+		component.handleInput(ENTER);
+		expect(source.cancel).toHaveBeenLastCalledWith("job-1");
+		// The footer counts the subagents still open after the first.
+		source.views = [agent(2), agent(1), job(), agent(3, { outcome: "cancelled" })];
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE} · +1`]);
+		source.views = [agent(2), job(), agent(1, { outcome: "completed" }), agent(3, { outcome: "cancelled" })];
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE}`]);
+	});
+
+	it("keeps the count of further subagents on a line too long for the terminal", () => {
+		const source = new FakeSource([agent(3), agent(2), agent(1, {}, activity(1, "read ".repeat(40))), job()]);
+		const line = text(new WorkStatus(() => source));
+		expect(line).toMatch(
+			/^Work · ⠊⠱ running · subagent · Investigate the scroll · read .*\.\.\. · \+2 +(?:Alt|Option)\+J$/,
+		);
+		expect(visibleWidth(line)).toBe(80);
+		source.views.push(view(item("job-2", { title: "npm test", startedOrdinal: 9 })));
+		expect(footer(source)).toEqual([
+			"Work · 2 running",
+			expect.stringMatching(/^ {2}⠊⠱ · subagent · Investigate the scroll · read .*\.\.\. · \+2$/),
+			"  ⠊⠱ · job · npm test",
+		]);
+		// Narrower than the count itself, the lines still fit.
+		for (const width of [1, 4, 10]) text(new WorkStatus(() => source), width);
+	});
+
+	it("shows a job that awaits approval before its suspended subagent", () => {
+		const source = new FakeSource([
+			agent(1, {}, { suspended: true, actions: { cancel: true, resume: true, open: true } }),
+			job({ state: "awaiting_approval" }),
+		]);
+		expect(footer(source)).toEqual([`Work · ? awaiting approval · subagent · ${TITLE}`]);
+		const { component } = inspector(source);
+		expect(rows(component)).toEqual([`? awaiting approval · subagent · ${TITLE}`]);
+		expect(text(component)).toMatch(/│ 1 awaiting approval\s+│/);
+	});
+
+	it("shows a finished pair as the subagent ended, under the job's title, and nothing in the footer", () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(100_000);
+		const source = new FakeSource([
+			job({ outcome: "completed" }, { startedAt: 10_000, finishedAt: 20_000 }),
+			agent(
+				1,
+				{ outcome: "completed", result: { summary: "The scroll follows again." } },
+				{ startedAt: 11_000, finishedAt: 16_500 },
+			),
+		]);
+		expect(footer(source)).toEqual([""]);
+		const { component } = inspector(source);
+		expect(rows(component)).toEqual([`⢾⡷ completed · subagent · 5.5s · ${TITLE}`]);
+		expect(text(component)).toMatch(/│ 1 completed\s+│/);
+		expect(text(component)).toContain("The scroll follows again.");
+		// Cancelled by itself, the subagent fails its job: the row says what happened to the subagent.
+		source.views = [
+			job({ outcome: "failed", error: "Subagent cancelled" }, { startedAt: 10_000, finishedAt: 20_000 }),
+			agent(1, { outcome: "cancelled" }, { startedAt: 11_000, finishedAt: 13_000 }),
+		];
+		expect(rows(component)).toEqual([`⠒⠒ cancelled · subagent · 2.0s · ${TITLE}`]);
+	});
+
+	it("takes the state and the elapsed time from the job while only the job runs", () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(100_000);
+		const source = new FakeSource([
+			job({}, { startedAt: 70_000 }),
+			agent(1, { outcome: "completed" }, { startedAt: 80_000, finishedAt: 90_000 }),
+		]);
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE} · 30s`]);
+		const { component } = inspector(source);
+		expect(rows(component)).toEqual([`⠊⠱ running · subagent · 30s · ${TITLE}`]);
+	});
+
+	it("resumes and cancels the suspended subagent itself once a restart interrupted its job", () => {
+		const source = new FakeSource([
+			agent(1, {}, { suspended: true, actions: { cancel: true, resume: true, open: true } }),
+			job({ outcome: "interrupted" }),
+		]);
+		expect(footer(source)).toEqual([`Work · ⡇⢸ suspended · subagent · ${TITLE}`]);
+		const { component } = inspector(source);
+		expect(rows(component)).toEqual([`⡇⢸ suspended · subagent · ${TITLE}`]);
+		component.handleInput(CTRL_R);
+		expect(source.resume).toHaveBeenCalledExactlyOnceWith("agent-1");
+		component.handleInput(CTRL_K);
+		component.handleInput(ENTER);
+		expect(source.cancel).toHaveBeenCalledExactlyOnceWith("agent-1");
+	});
+
+	it("shows a chain as a subagent in every step and between them", () => {
+		const source = new FakeSource([agent(1), job()]);
+		const { component } = inspector(source);
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE}`]);
+		expect(rows(component)).toEqual([`⠊⠱ running · subagent · ${TITLE}`]);
+		// The first step ended, the second has not started: only the job runs.
+		const first = agent(1, { outcome: "completed" });
+		source.views = [job(), first];
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE}`]);
+		expect(rows(component)).toEqual([`⠊⠱ running · subagent · ${TITLE}`]);
+		source.views = [agent(2), job(), first];
+		expect(footer(source)).toEqual([`Work · ⠊⠱ running · subagent · ${TITLE}`]);
+		expect(rows(component)).toEqual([
+			"⠊⠱ running · subagent · general: task 2",
+			`⠊⠱ running · job · ${TITLE}`,
+			"⢾⡷ completed · subagent · general: task 1",
+		]);
+	});
+
+	it.each(["workId", "show"] as const)("shows the row when it opens on the job's id: %s", async (how) => {
+		const source = new FakeSource([view(item("other")), agent(1), job()]);
+		source.open.mockResolvedValueOnce({ kind: "view", conversation: conversation() });
+		const { component } = inspector(source, 24, how === "workId" ? "job-1" : undefined);
+		if (how === "show") component.show("job-1");
+		// Opened before anything rendered.
+		component.handleInput(ENTER);
+		expect(source.open).toHaveBeenCalledExactlyOnceWith("agent-1");
+		expect(text(component)).toContain("subagent · ⠊⠱ running");
+		expect(text(component)).toContain(TITLE);
+		await vi.waitFor(() => expect(text(component)).toContain("› task 1"));
+		source.changed();
+		expect(text(component)).toContain("read-only");
+	});
+
+	it("counts the row once in an opened conversation's own work", async () => {
+		const source = new FakeSource([agent(1)]);
+		source.open.mockResolvedValueOnce({
+			kind: "view",
+			conversation: conversation(new FakeSource([agent(1), job()])),
+		});
+		const { component } = inspector(source, 24, "agent-1");
+		component.handleInput(ENTER);
+		await vi.waitFor(() => expect(text(component)).toContain("its work (1)"));
 	});
 });
 

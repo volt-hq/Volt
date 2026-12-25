@@ -61,9 +61,14 @@ async function fixture() {
 describe("a managed worktree a conversation created for itself", () => {
 	it("is reclaimed once that conversation is idle, without binding the conversation to it", async () => {
 		const f = await fixture();
-		const created = await f.manager.create(f.workspace, { id: "visited", createdBySessionId: "creator" });
+		const creator = await f.conversation();
+		const created = await f.manager.create(f.workspace, {
+			id: "visited",
+			createdBySessionId: creator.sessionId,
+			createdBySessionRef: creator,
+		});
 		if (!created.ok) throw new Error(created.error);
-		expect(created.worktree).toMatchObject({ createdBySessionId: "creator", sessionIds: [] });
+		expect(created.worktree).toMatchObject({ createdBySessionId: creator.sessionId, sessionIds: [] });
 		// Without a creator, the checkout may still await its first attach and stays.
 		const orphan = await f.manager.create(f.workspace, { id: "orphan" });
 		if (!orphan.ok) throw new Error(orphan.error);
@@ -72,21 +77,21 @@ describe("a managed worktree a conversation created for itself", () => {
 			reason: "pending_launch",
 		});
 
-		f.active.add("creator");
+		f.active.add(creator.sessionId);
 		expect(await f.manager.archiveDisposable(f.workspace.name, "visited")).toEqual({
 			removed: false,
 			reason: "busy",
 		});
 		expect(existsSync(created.worktree.path)).toBe(true);
 
-		f.active.delete("creator");
+		f.active.delete(creator.sessionId);
 		expect(await f.manager.archiveDisposable(f.workspace.name, "visited")).toEqual({ removed: true });
 		expect(existsSync(created.worktree.path)).toBe(false);
 		const archived = (await f.state.listWorktrees()).find((record) => record.id === "visited");
-		expect(archived).toMatchObject({ createdBySessionId: "creator", sessionIds: [] });
+		expect(archived).toMatchObject({ createdBySessionId: creator.sessionId, sessionIds: [] });
 		expect(archived?.checkoutArchive).toBeDefined();
 		// The conversation lives where it started: resuming it does not land in the worktree.
-		expect(await f.state.findWorktreeForSession(f.workspace.name, "creator")).toBeUndefined();
+		expect(await f.state.findWorktreeForSession(f.workspace.name, creator.sessionId)).toBeUndefined();
 	});
 
 	it("is restored for the conversation that created it, and for no other", async () => {
@@ -96,6 +101,7 @@ describe("a managed worktree a conversation created for itself", () => {
 		const created = await f.manager.create(f.workspace, {
 			id: "parked",
 			createdBySessionId: creator.sessionId,
+			createdBySessionRef: creator,
 		});
 		if (!created.ok) throw new Error(created.error);
 		const path = created.worktree.path;

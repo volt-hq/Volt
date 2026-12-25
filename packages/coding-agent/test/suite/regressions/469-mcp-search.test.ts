@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	createEmptyMcpMergedConfig,
@@ -92,6 +92,16 @@ describe("#469 MCP discovery search", () => {
 		expect(search("e\u0301ve\u0301nement")[0]?.tool).toBe("lire_Événement");
 		expect(search("筆記")[0]?.tool).toBe("查找_筆記");
 		expect(search("projec")[0]?.tool).toBe("read_project-note");
+	});
+
+	it("never splits a supplementary character at the search summary limit", async () => {
+		const prefix = "x".repeat(178);
+		const whole = `${prefix}\u{1d11e}`;
+		const { search } = await createFixture({
+			fake: [tool("split", `${whole}a`), tool("fits", whole)],
+		});
+		expect(search("split")[0].summary).toBe(`${prefix}…`);
+		expect(search("fits")[0].summary).toBe(whole);
 	});
 
 	it("ranks exact names first and complete query coverage above partial name matches", async () => {

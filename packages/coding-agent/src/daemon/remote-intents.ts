@@ -16,9 +16,13 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
+	CodeHostDescription,
 	IrohRemoteWorkspaceDiscoveryTarget,
 	IrohRemoteWorkspaceManagementTarget,
 	IrohRemoteWorktreeSummary,
+	IssueListItem,
+	IssueListRequest,
+	IssueListResponse,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
 	PrReviewPullRequest,
@@ -27,6 +31,10 @@ import type {
 	PullRequestListItem,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	PullRequestMergeRequest,
+	PullRequestMergeResponse,
+	RepositoryListResponse,
+	ReviewRefsRequest,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
 	RpcPushDeliveryState,
@@ -37,31 +45,44 @@ import {
 	DYNAMIC_INTENT_PATTERN,
 	type RejectionReason,
 	RpcExtensionInventorySchema,
+	RpcListIssuesResponseSchema,
 	RpcListPullRequestsResponseSchema,
+	RpcListRepositoriesResponseSchema,
+	RpcMergePullRequestResponseSchema,
 	RpcPreparePrReviewResponseSchema,
 	RpcResolvePrReviewResponseSchema,
 } from "@hansjm10/volt-protocol";
 import type { Static } from "typebox";
 import { Compile } from "typebox/compile";
-import { type ExtensionInventory, remoteExtensionInventoryView } from "../core/extensions/inventory.ts";
+import { issueLabel } from "../core/code-host/issue-label.ts";
+import {
+	type ExtensionInventory,
+	remoteExtensionInventoryView,
+	standardReviewOptions,
+} from "../core/extensions/inventory.ts";
+import { cutSessionPage, type SessionPage, type SessionPageRange } from "../core/host/session-summaries.ts";
 import {
 	type IntentHostTheme,
 	type IntentKeepAwakeService,
 	type IntentPushTargetService,
 	type IntentRelayAccessService,
+	type IntentReviewSource,
 	type IntentServices,
 	type IntentWebSearchKeyService,
 	type IntentWorkspaceServices,
 	WorkspaceIntentError,
 } from "../core/protocol/intents/types.ts";
+import { hasIrohRemoteRpcCapability } from "../core/remote/iroh/access-grant.ts";
 import type { IrohRemoteAgentOptionsRpcBackend } from "../core/remote/iroh/agent-options.ts";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../core/remote/iroh/authorization.ts";
 import { uploadIrohRemoteDeviceLog } from "../core/remote/iroh/device-log-rpc.ts";
 import {
 	type IrohRemotePrReviewRpcBackend,
+	IssueListError,
 	PrReviewPreparationError,
 	PullRequestListError,
+	PullRequestMergeError,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import { isIrohRemoteWorkingDirectory } from "../core/remote/iroh/protocol.ts";
 import { createIrohRemoteProjectionSanitizer } from "../core/remote/iroh/sanitizer.ts";
@@ -70,17 +91,18 @@ import {
 	isIrohRemoteSessionContextsAnswer,
 } from "../core/remote/iroh/session-contexts.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
-import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
-import { getReviewDiscussionLink } from "../core/review-discussions.ts";
+import type { IrohRemoteWorktreeRpcBackend, IrohRemoteWorktreeRpcRecord } from "../core/remote/iroh/worktree-rpc.ts";
+import { getReviewDiscussionLink } from "../core/review-discussion-link.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { KeepAwakeStatus } from "./keep-awake.ts";
 import { listWorkspaceDirectories } from "./workspace-directory.ts";
-import type { WorkspaceSessions } from "./workspace-sessions.ts";
+import type { WorkspaceSession, WorkspaceSessions } from "./workspace-sessions.ts";
 import { getRegisteredWorkingDirectoryForWorktree, getWorktreesRootSpellings } from "./worktree-manager.ts";
 
 type SessionListItem = Static<typeof RpcSessionListItemSchema>;
 type SessionChangeContext = Static<typeof RpcSessionChangeContextSchema>;
-export type RemoteSessionRuntimeState = NonNullable<SessionListItem["runtimeState"]>;
+/** Whether a client is on a session a worker hosts, and whether it runs. */
+export type RemoteSessionRuntime = Required<Pick<SessionListItem, "runtimeState" | "runtimeActivity">>;
 
 /** Longest session title a device is sent, in Unicode scalars. */
 const SESSION_TITLE_MAX_SCALARS = 160;
@@ -115,8 +137,16 @@ export interface RemoteIntentHost {
 		worktreeId: string | undefined,
 		signal?: AbortSignal,
 	): Promise<ExtensionInventory>;
-	/** Whether a client is on each session a worker of the workspace hosts. */
-	listRuntimeStates?(workspaceName: string): ReadonlyMap<string, RemoteSessionRuntimeState>;
+	/**
+	 * Where a conversation of the device opened at the source would run, and whether its project is trusted; absent
+	 * when the daemon does not say. A source that is not there throws.
+	 */
+	reviewSource?(
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		request: ReviewRefsRequest,
+	): Promise<IntentReviewSource>;
+	/** Whether a client is on each session a worker of the workspace hosts, and whether it runs. */
+	listRuntimeStates?(workspaceName: string): ReadonlyMap<string, RemoteSessionRuntime>;
 	/** The daemon's change and pull request association of a session. */
 	getChangeContext?(
 		workspaceName: string,
@@ -154,20 +184,22 @@ const PURPOSE_FRAMES: Readonly<Record<string, { intents: readonly string[]; quer
 	list_sessions: { intents: [], queries: ["sessions"] },
 	agent_options: { intents: [], queries: ["agent_options"] },
 	session_contexts: { intents: [], queries: ["session_contexts"] },
-	review: { intents: [], queries: ["pr_review", "pull_requests"] },
+	review: { intents: [], queries: ["pr_review", "pull_requests", "issues", "repositories", "review_refs"] },
 	extensions: { intents: [], queries: ["extension_inventory"] },
 	unregister_workspace: { intents: ["unregister_workspace"], queries: [] },
 	list_workspace_directories: { intents: [], queries: ["workspace_directories"] },
 	manage_worktrees: { intents: ["create_worktree", "remove_worktree", "prepare_pr_review"], queries: ["worktrees"] },
+	code_host: { intents: ["merge_pull_request"], queries: [] },
 };
 
 /** The purposes whose answers can come from a managed worktree checkout, outside the workspace's own root. */
-const WORKTREE_PURPOSES: ReadonlySet<string> = new Set(["manage_worktrees", "extensions"]);
+const WORKTREE_PURPOSES: ReadonlySet<string> = new Set(["manage_worktrees", "extensions", "review"]);
 
 /**
  * The roots a workspace stream of `purpose` redacts from every frame: the workspace's, and for a purpose whose
  * answers can come from a worktree checkout (worktree management; an extension inventory evaluated there, whose
- * load errors name the checkout), the managed worktrees root too, as a conversation in a worktree redacts it.
+ * load errors name the checkout; the review refs read there), the managed worktrees root too, as a conversation in a
+ * worktree redacts it.
  */
 export function workspaceStreamRedaction(
 	purpose: Extract<RemoteStreamScope, { kind: "discovery" | "management" }>["purpose"],
@@ -208,12 +240,13 @@ function projectChangeContext(changeContext: SessionChangeContext): SessionChang
 	return { ...base, resolutionState: "resolved", pullRequest: { provider, number, title, status, stale } };
 }
 
-/** A worktree summary with only the fields a device may see: never a path. */
-function worktreeSummary(worktree: IrohRemoteWorktreeSummary): IrohRemoteWorktreeSummary {
+/** A worktree summary with only the fields a device may see: never a checkout path. */
+function worktreeSummary(worktree: IrohRemoteWorktreeRpcRecord): IrohRemoteWorktreeSummary {
 	return {
 		id: worktree.id,
 		branch: worktree.branch,
 		...(worktree.baseRef === undefined ? {} : { baseRef: worktree.baseRef }),
+		...(worktree.sourceRootRelativePath === undefined ? {} : { repositoryPath: worktree.sourceRootRelativePath }),
 		createdAt: worktree.createdAt,
 		sessionIds: [...worktree.sessionIds],
 		...(worktree.available === undefined ? {} : { available: worktree.available }),
@@ -236,7 +269,43 @@ function pullRequestSummary(pullRequest: PrReviewPullRequest): PrReviewPullReque
 	};
 }
 
-function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
+function codeHostDescription(codeHost: CodeHostDescription): CodeHostDescription {
+	return {
+		name: codeHost.name,
+		terms: {
+			pullRequest: codeHost.terms.pullRequest,
+			pullRequests: codeHost.terms.pullRequests,
+			pullRequestPrefix: codeHost.terms.pullRequestPrefix,
+			open: codeHost.terms.open,
+			check: codeHost.terms.check,
+			checks: codeHost.terms.checks,
+			merge: codeHost.terms.merge,
+			merged: codeHost.terms.merged,
+			issue: codeHost.terms.issue,
+			issues: codeHost.terms.issues,
+			issuePrefix: codeHost.terms.issuePrefix,
+		},
+	};
+}
+
+function issueListItem(item: IssueListItem): IssueListItem {
+	return {
+		number: item.number,
+		title: item.title,
+		url: item.url,
+		...(item.author === undefined ? {} : { author: item.author }),
+		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+		...(item.labels === undefined ? {} : { labels: item.labels.map(({ name, color }) => issueLabel(name, color)) }),
+		...(item.assignees === undefined ? {} : { assignees: [...item.assignees] }),
+		...(item.commentCount === undefined ? {} : { commentCount: item.commentCount }),
+		...(item.viewerIsAuthor === undefined ? {} : { viewerIsAuthor: item.viewerIsAuthor }),
+		...(item.viewerIsAssigned === undefined ? {} : { viewerIsAssigned: item.viewerIsAssigned }),
+	};
+}
+
+/** A listed pull request's display fields; its own merge methods only for a client the list offers methods to. */
+function pullRequestListItem(item: PullRequestListItem, offersMergeMethods: boolean): PullRequestListItem {
+	const checks = item.checks;
 	return {
 		number: item.number,
 		title: item.title,
@@ -245,12 +314,39 @@ function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
 		isDraft: item.isDraft,
 		...(item.author === undefined ? {} : { author: item.author }),
 		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+		...(item.createdAt === undefined ? {} : { createdAt: item.createdAt }),
+		...(item.baseRefName === undefined ? {} : { baseRefName: item.baseRefName }),
+		...(item.headRefOid === undefined ? {} : { headRefOid: item.headRefOid }),
+		...(checks === undefined
+			? {}
+			: {
+					checks: {
+						state: checks.state,
+						totalCount: checks.totalCount,
+						passedCount: checks.passedCount,
+						pendingCount: checks.pendingCount,
+						failedCount: checks.failedCount,
+						neutralCount: checks.neutralCount,
+						unknownCount: checks.unknownCount,
+					},
+				}),
+		...(item.reviewDecision === undefined ? {} : { reviewDecision: item.reviewDecision }),
+		...(item.mergeState === undefined ? {} : { mergeState: item.mergeState }),
+		...(item.mergeBlocker === undefined ? {} : { mergeBlocker: item.mergeBlocker }),
+		...(item.mergeMethods === undefined || !offersMergeMethods
+			? {}
+			: { mergeMethods: item.mergeMethods.map((method) => ({ id: method.id, label: method.label })) }),
+		...(item.viewerIsAuthor === undefined ? {} : { viewerIsAuthor: item.viewerIsAuthor }),
+		...(item.viewerReviewRequested === undefined ? {} : { viewerReviewRequested: item.viewerReviewRequested }),
 	};
 }
 
 const RESOLVE_RESPONSE = Compile(RpcResolvePrReviewResponseSchema);
 const LIST_RESPONSE = Compile(RpcListPullRequestsResponseSchema);
+const ISSUES_RESPONSE = Compile(RpcListIssuesResponseSchema);
+const REPOSITORIES_RESPONSE = Compile(RpcListRepositoriesResponseSchema);
 const PREPARE_RESPONSE = Compile(RpcPreparePrReviewResponseSchema);
+const MERGE_RESPONSE = Compile(RpcMergePullRequestResponseSchema);
 const INVENTORY_RESPONSE = Compile(RpcExtensionInventorySchema);
 
 /** A review preparation failure as its stable code: backend diagnostics, git output, and paths stay on the host. */
@@ -286,11 +382,12 @@ function timestamp(value: string | Date): string {
 }
 
 /**
- * The sessions of the stream's workspace, newest first: the stored sessions
- * it owns, wherever under it or its worktrees they were started
+ * A page of the sessions of the stream's workspace, newest first: the stored
+ * sessions it owns, wherever under it or its worktrees they were started
  * (`currentId` the stream's own), the worktree each is in or bound to,
- * whether a worker hosts it with a client on it, and the daemon's change
- * association.
+ * whether a worker hosts it with a client on it and whether it runs, and the
+ * daemon's change association. What a row shows beyond its stored summary is
+ * looked up for the page alone.
  */
 export async function listRemoteWorkspaceSessions(
 	host: Pick<
@@ -298,8 +395,9 @@ export async function listRemoteWorkspaceSessions(
 		"agentDir" | "workspaceSessions" | "stateManager" | "listRuntimeStates" | "getChangeContext"
 	>,
 	authorization: IrohRemoteClientAuthorizationSuccess,
+	range: SessionPageRange,
 	currentId?: string,
-): Promise<SessionListItem[]> {
+): Promise<SessionPage<SessionListItem>> {
 	const workspace = authorization.workspace;
 	// Titles are redacted before they are cut, so a cut never leaves part of a root.
 	const titles = createIrohRemoteProjectionSanitizer({
@@ -326,7 +424,13 @@ export async function listRemoteWorkspaceSessions(
 			cwd,
 		});
 	};
-	for (const info of await host.workspaceSessions.list(workspace.name)) {
+	// A date that cannot be read counts as the epoch, as `timestamp` shows it.
+	const modified = (info: WorkspaceSession): number => info.modified.getTime() || 0;
+	const stored = (await host.workspaceSessions.list(workspace.name)).sort(
+		(left, right) => modified(right) - modified(left) || left.id.localeCompare(right.id),
+	);
+	const page = cutSessionPage(stored, range);
+	for (const info of page.sessions) {
 		const reviewDiscussion = await getReviewDiscussionLink(info.ref);
 		// Its directory relative to the root it runs in: the workspace, or the worktree checkout it is in.
 		const { root, worktree } = info.placement;
@@ -367,9 +471,11 @@ export async function listRemoteWorkspaceSessions(
 		// Worktree attribution is best-effort; the session list stays authoritative.
 	}
 	try {
-		for (const [sessionId, runtimeState] of host.listRuntimeStates?.(workspace.name) ?? []) {
+		for (const [sessionId, runtime] of host.listRuntimeStates?.(workspace.name) ?? []) {
 			const session = sessions.get(sessionId);
-			if (session) session.item.runtimeState = runtimeState;
+			if (!session) continue;
+			session.item.runtimeState = runtime.runtimeState;
+			session.item.runtimeActivity = runtime.runtimeActivity;
 		}
 	} catch {
 		// Runtime presence is best-effort.
@@ -380,12 +486,7 @@ export async function listRemoteWorkspaceSessions(
 			if (changeContext) item.changeContext = projectChangeContext(changeContext);
 		}
 	}
-	return [...sessions.values()]
-		.map(({ item }) => item)
-		.sort(
-			(left, right) =>
-				Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt) || left.sessionId.localeCompare(right.sessionId),
-		);
+	return { sessions: [...sessions.values()].map(({ item }) => item), hasMore: page.hasMore };
 }
 
 export interface RemoteIntentServicesOptions {
@@ -491,8 +592,8 @@ export function remoteIntentServices(
 		}
 	};
 	const current = scope.kind === "relay" ? scope.sessionId : undefined;
-	const listSessions: IntentWorkspaceServices["listSessions"] = () =>
-		listRemoteWorkspaceSessions(host, authorization, current);
+	const listSessions: IntentWorkspaceServices["listSessions"] = (range) =>
+		listRemoteWorkspaceSessions(host, authorization, range, current);
 	const resolvePrReview: IntentWorkspaceServices["resolvePrReview"] = async (request: PrReviewSourceRequest) => {
 		let resolved: PrReviewResolveResponse;
 		try {
@@ -517,11 +618,27 @@ export function remoteIntentServices(
 		let answer: PullRequestListResponse;
 		try {
 			const listed = await host.prReviews(authorization, options.signal).listPullRequests(workspaceName, request);
+			// A device learns that it may merge from the list: one that may not is offered no method.
+			const offersMergeMethods =
+				listed.mergeMethods !== undefined &&
+				hasIrohRemoteRpcCapability(authorization.client.rpcGrant, "code_host.write.v1");
 			answer = {
 				workspaceName: listed.workspaceName,
 				provider: listed.provider,
+				codeHost: codeHostDescription(listed.codeHost),
 				repository: listed.repository,
-				pullRequests: listed.pullRequests.map(pullRequestListItem),
+				...(listed.viewer === undefined
+					? {}
+					: {
+							viewer: {
+								login: listed.viewer.login,
+								...(listed.viewer.canMerge === undefined ? {} : { canMerge: listed.viewer.canMerge }),
+							},
+						}),
+				...(offersMergeMethods && listed.mergeMethods !== undefined
+					? { mergeMethods: listed.mergeMethods.map((method) => ({ id: method.id, label: method.label })) }
+					: {}),
+				pullRequests: listed.pullRequests.map((item) => pullRequestListItem(item, offersMergeMethods)),
 				truncated: listed.truncated,
 			};
 		} catch (error) {
@@ -532,6 +649,63 @@ export function remoteIntentServices(
 		}
 		if (!LIST_RESPONSE.Check(answer) || answer.workspaceName !== workspaceName) {
 			throw new WorkspaceIntentError("pull_request_list_failed");
+		}
+		return answer;
+	};
+	const listIssues: IntentWorkspaceServices["listIssues"] = async (request: IssueListRequest) => {
+		let answer: IssueListResponse;
+		try {
+			const listed = await host.prReviews(authorization, options.signal).listIssues(workspaceName, request);
+			answer = {
+				workspaceName: listed.workspaceName,
+				provider: listed.provider,
+				codeHost: codeHostDescription(listed.codeHost),
+				repository: listed.repository,
+				...(listed.viewer === undefined ? {} : { viewer: { login: listed.viewer.login } }),
+				issues: listed.issues.map(issueListItem),
+				truncated: listed.truncated,
+				...(listed.openCount === undefined ? {} : { openCount: listed.openCount }),
+			};
+		} catch (error) {
+			// The device sees a stable code; what failed stays on the host.
+			throw new WorkspaceIntentError(error instanceof IssueListError ? error.code : "issue_list_failed");
+		}
+		if (!ISSUES_RESPONSE.Check(answer) || answer.workspaceName !== workspaceName) {
+			throw new WorkspaceIntentError("issue_list_failed");
+		}
+		return answer;
+	};
+	const listRepositories: IntentWorkspaceServices["listRepositories"] = async () => {
+		let answer: RepositoryListResponse;
+		try {
+			const listed = await host.prReviews(authorization, options.signal).listRepositories(workspaceName);
+			answer = {
+				workspaceName: listed.workspaceName,
+				repositories: listed.repositories.map((repository) => ({
+					...(repository.workingDirectory === undefined ? {} : { workingDirectory: repository.workingDirectory }),
+					provider: repository.provider,
+					codeHost: codeHostDescription(repository.codeHost),
+					repository: repository.repository,
+					capabilities: {
+						pullRequests: repository.capabilities.pullRequests,
+						issues: repository.capabilities.issues,
+					},
+				})),
+				truncated: listed.truncated,
+			};
+		} catch {
+			// The device sees a stable code; what failed stays on the host.
+			throw new WorkspaceIntentError("request_failed");
+		}
+		if (
+			!REPOSITORIES_RESPONSE.Check(answer) ||
+			answer.workspaceName !== workspaceName ||
+			answer.repositories.some(
+				(repository) =>
+					repository.workingDirectory !== undefined && !isIrohRemoteWorkingDirectory(repository.workingDirectory),
+			)
+		) {
+			throw new WorkspaceIntentError("request_failed");
 		}
 		return answer;
 	};
@@ -563,6 +737,43 @@ export function remoteIntentServices(
 		}
 		return answer;
 	};
+	const mergePullRequest: IntentWorkspaceServices["mergePullRequest"] = async (request: PullRequestMergeRequest) => {
+		// What was asked is recorded whatever comes of it; the code host's own words stay on the host.
+		const details = {
+			number: Number(request.number),
+			method: request.method,
+			headRefOid: request.headRefOid,
+			source,
+		};
+		let merged: PullRequestMergeResponse;
+		try {
+			merged = await host.prReviews(authorization, options.signal).mergePullRequest(workspaceName, request);
+		} catch (error) {
+			const code = error instanceof PullRequestMergeError ? error.code : "pull_request_merge_failed";
+			await audit({ type: "pull_request_merged", success: false, error: code, details });
+			throw new WorkspaceIntentError(code);
+		}
+		await audit({
+			type: "pull_request_merged",
+			success: true,
+			details: { ...details, repository: merged.repository },
+		});
+		const answer: PullRequestMergeResponse = {
+			workspaceName: merged.workspaceName,
+			repository: merged.repository,
+			number: merged.number,
+			merged: true,
+		};
+		if (
+			!MERGE_RESPONSE.Check(answer) ||
+			answer.workspaceName !== workspaceName ||
+			answer.number !== Number(request.number)
+		) {
+			// It merged; only the answer cannot be given.
+			throw new WorkspaceIntentError("pull_request_merge_failed");
+		}
+		return answer;
+	};
 	const inventoryOf = host.extensionInventory?.bind(host);
 	const extensionInventory: IntentWorkspaceServices["extensionInventory"] =
 		inventoryOf === undefined
@@ -584,10 +795,12 @@ export function remoteIntentServices(
 						projectTrusted: remote.projectTrusted,
 						extensions: [...remote.extensions],
 						reviewEngines: [...remote.reviewEngines],
+						...standardReviewOptions(remote.projectTrusted),
 					};
 					if (!INVENTORY_RESPONSE.Check(answer)) throw new WorkspaceIntentError("extension_inventory_failed");
 					return answer;
 				};
+	const reviewSource = host.reviewSource?.bind(host);
 	const listDirectories: IntentWorkspaceServices["listDirectories"] = async (path) => {
 		const listed = await listWorkspaceDirectories(authorization.workspace.path, path);
 		if (!listed.ok) throw new WorkspaceIntentError(listed.error);
@@ -635,6 +848,11 @@ export function remoteIntentServices(
 					},
 					resolvePrReview,
 					listPullRequests,
+					listIssues,
+					listRepositories,
+					...(reviewSource === undefined
+						? {}
+						: { reviewSource: (request) => reviewSource(authorization, request) }),
 					...(extensionInventory === undefined ? {} : { extensionInventory }),
 				},
 			};
@@ -648,6 +866,7 @@ export function remoteIntentServices(
 					listWorktrees,
 					removeWorktree,
 					preparePrReview,
+					mergePullRequest,
 				},
 			};
 	}
@@ -665,9 +884,11 @@ const WORK_INTENTS: ReadonlySet<string> = new Set([
 	"fork",
 	"clone",
 	"plan_execute",
+	"start_goal",
 	"review",
 	"review_rerun",
 	"review_open_session",
+	"review_open_findings_chat",
 	"review_start_discussions",
 	"review_reset_discussion",
 	"open_work",

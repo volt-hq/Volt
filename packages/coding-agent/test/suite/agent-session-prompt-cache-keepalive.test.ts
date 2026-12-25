@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
@@ -13,10 +13,10 @@ import {
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
-import { PROMPT_CACHE_AUDIT_DIRECTORY } from "../../src/core/prompt-cache-audit.ts";
 import { PROMPT_CACHE_REFRESH_ENTRY_TYPE } from "../../src/core/prompt-cache-keepalive.ts";
 import type { PromptCacheStatus } from "../../src/core/prompt-cache-status.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
+import { readRecords } from "../utilities/prompt-cache-audit.ts";
 import { createHarness, type Harness, type HarnessOptions } from "./harness.ts";
 
 const MINUTE = 60_000;
@@ -170,16 +170,30 @@ describe("AgentSession prompt-cache keepalive", () => {
 
 		harnesses.splice(harnesses.indexOf(harness), 1);
 		await harness.cleanup();
-		const auditDirectory = join(agentDir, PROMPT_CACHE_AUDIT_DIRECTORY);
-		const records = readdirSync(auditDirectory).flatMap((name) =>
-			readFileSync(join(auditDirectory, name), "utf8")
-				.trim()
-				.split("\n")
-				.map((line) => JSON.parse(line) as { kind: string; reason?: string; outcome?: string }),
-		);
+		const records = readRecords(agentDir);
 		expect(records.map((record) => record.kind)).toEqual(["request", "refresh", "refresh", "keepalive_stop"]);
 		expect(records.at(-1)).toMatchObject({ reason: "idle_window_elapsed" });
 		expect(records[0]).toMatchObject({ keepAlive: { refreshBudget: 24 } });
+	});
+
+	it("does not count a refresh in a cache-read flatline", async () => {
+		const harness = await create({ refresh: refreshed });
+		const request = async (input: number): Promise<void> => {
+			const usage: Usage = { ...noUsage, input, cacheRead: 9_728, totalTokens: input + 9_728 };
+			harness.setResponses([() => fauxAssistantMessage("ok", { usage })]);
+			await harness.session.prompt("next");
+			await harness.session.waitForIdle();
+		};
+		for (const input of [1_000, 8_000, 9_000, 10_000, 11_000]) await request(input);
+
+		await vi.advanceTimersByTimeAsync(4 * MINUTE + 1_000);
+		expect(harness.faux.state.refreshCount).toBe(1);
+		expect(harness.eventsOfType("prompt_cache_flatline")).toEqual([]);
+
+		await request(12_000);
+		expect(harness.eventsOfType("prompt_cache_flatline")).toEqual([
+			{ type: "prompt_cache_flatline", requests: 5, uncachedTokens: 50_000, cacheRead: 9_728 },
+		]);
 	});
 
 	it("does not refresh when the model has no prices to bound refresh spend", async () => {

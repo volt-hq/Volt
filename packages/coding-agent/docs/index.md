@@ -30,10 +30,16 @@ Authenticate with `/login` for subscription providers, or set an API key such as
 
 For the full first-run flow, see [Quickstart](quickstart.md).
 
+## How-to guides
+
+- [Continue a coding session on your iPhone](iphone.md) without starting a new conversation.
+- [Use an existing ChatGPT, Claude, or Copilot subscription](subscriptions.md) and check usage.
+- [Manage context in a long coding session](manage-context.md) and decide when to compact.
+- [Run Volt directly on Android with Termux](termux.md) instead of connecting to another computer.
+
 ## Start here
 
 - [Quickstart](quickstart.md) - install, authenticate, and run a first session.
-- [Continue from your iPhone](quickstart.md#continue-from-your-iphone) - connect the companion app to your computer.
 - [Using Volt](usage.md) - interactive mode, slash commands, context files, and CLI reference.
 - [Providers](providers.md) - subscription and API-key setup for built-in providers.
 - [Security](security.md) - project trust, sandbox boundaries, remote access warnings, and vulnerability reporting.

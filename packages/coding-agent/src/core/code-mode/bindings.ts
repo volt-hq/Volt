@@ -24,6 +24,8 @@ const BUILTIN_TOOL_ELIGIBILITY = {
 	write: "bindable",
 	bash: "bindable",
 	image_gen: "bindable",
+	// Scripts show images with image(ref).
+	display_image: "never",
 	// Questions for the user belong in the conversation.
 	request_user_input: "never",
 	// Background jobs belong to model turns and their completion wake-ups.
@@ -39,6 +41,10 @@ const BUILTIN_TOOL_ELIGIBILITY = {
 	worktree: "never",
 } as const satisfies Record<ToolName, "bindable" | "never">;
 
+export type BindableBuiltinToolName = {
+	[Name in ToolName]: (typeof BUILTIN_TOOL_ELIGIBILITY)[Name] extends "bindable" ? Name : never;
+}[ToolName];
+
 /** Built-in tools scripts may call. Any other built-in is not bindable. */
 export const BINDABLE_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set(
 	Object.entries(BUILTIN_TOOL_ELIGIBILITY)
@@ -51,11 +57,12 @@ export const NEVER_BINDABLE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	...Object.entries(BUILTIN_TOOL_ELIGIBILITY)
 		.filter(([, eligibility]) => eligibility === "never")
 		.map(([name]) => name),
-	// The planning tools control the session.
+	// The planning tools and update_goal control the session.
 	"update_plan",
 	"submit_plan",
 	"update_plan_progress",
 	"request_replan",
+	"update_goal",
 ]);
 
 /** An active tool, as the model could call it directly. */

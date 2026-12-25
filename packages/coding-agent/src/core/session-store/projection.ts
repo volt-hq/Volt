@@ -223,14 +223,19 @@ function isMessageWithContent(message: AgentMessage): message is Message {
 	return typeof (message as Message).role === "string" && "content" in message;
 }
 
+/**
+ * The text of `content` as a text column of the store holds it: SQLite turns
+ * half an emoji into U+FFFD there, while the entry's JSON keeps the half.
+ */
 function extractTextContentFromContent(content: string | Array<{ type: string; text?: string }>): string {
-	if (typeof content === "string") return content;
+	if (typeof content === "string") return content.toWellFormed();
 	return content
 		.filter(
 			(block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string",
 		)
 		.map((block) => block.text)
-		.join(" ");
+		.join(" ")
+		.toWellFormed();
 }
 
 function extractTextContent(message: Message): string {
@@ -567,7 +572,7 @@ export function sessionStoreProjection(state: SessionDerivedState): SessionStore
 		updatedAt,
 		startingGitContextRecorded: state.startingGitContext !== undefined,
 		startingGitContext: cloneStartingGitContext(state.startingGitContext) ?? null,
-		name: state.name ?? null,
+		name: state.name?.toWellFormed() ?? null,
 		visible: summary.messageCount > 0 || state.hasPlanningState || state.hasWork,
 		leafId: state.leafId,
 		messageCount: summary.messageCount,
@@ -609,7 +614,7 @@ function clientInputWrite(record: ClientInputRecord): SessionStoreClientInputWri
 		queuedEntryId: record.queuedEntryId ?? null,
 		queuedInput: (record.queuedInput ?? null) as unknown as SessionStoreJsonValue | null,
 		state: record.state,
-		error: record.error ?? null,
+		error: record.error?.toWellFormed() ?? null,
 		canonicalEntryId: record.canonicalEntryId ?? null,
 	};
 }

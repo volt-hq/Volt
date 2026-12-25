@@ -1,23 +1,180 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat, readlink, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import ignore from "ignore";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
+import { SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/types.ts";
+import { WorkspaceRoot } from "../core/workspace-fs/index.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../utils/pr-review-git-paths.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
+import { DEFAULT_REGENERABLE_IGNORED } from "./state.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 import type { WorktreeGitRunner } from "./worktree-manager.ts";
 
+/**
+ * Whether the record holds a checkout on disk, the unit of worktree capacity.
+ * A checkout deleted out of band no longer counts; prune drops its record.
+ */
 export function hasRetainedWorktreeCheckout(record: IrohRemoteWorkspaceWorktree): boolean {
+	if (!record.checkoutArchive) return existsSync(record.path);
 	return (
-		!record.checkoutArchive ||
 		record.checkoutArchive.restoring === true ||
 		existsSync(record.path) ||
 		existsSync(record.checkoutArchive.quarantinePath)
 	);
+}
+
+/**
+ * Classify `git status --porcelain=v1 -z --ignored=matching` output: clean when
+ * every entry is ignored content a regenerable pattern covers. A pattern covers
+ * a path it matches itself, or a path inside a directory it matches that holds
+ * none of `trackedPaths`: a tracked folder named like build output covers
+ * nothing. Matching is case-sensitive. Any other entry, a rename's source path
+ * included, blocks. `regenerablePaths` are the covered repository-relative
+ * paths, directories with a trailing slash.
+ */
+export function classifyWorktreeStatus(
+	statusOutput: string,
+	regenerablePatterns: readonly string[],
+	trackedPaths: readonly string[],
+): { clean: boolean; regenerablePaths: string[] } {
+	// Git can collapse an ignored directory into one entry, hiding exceptions
+	// below it. Fail closed on negation and on syntax `ignore` interprets
+	// differently from Git (notably [!x], escapes and trailing whitespace).
+	if (!statusOutput) return { clean: true, regenerablePaths: [] };
+	for (const pattern of regenerablePatterns) {
+		if (
+			pattern.startsWith("!") ||
+			pattern.includes("[") ||
+			pattern.includes("//") ||
+			pattern.includes(" /") ||
+			pattern.replace(/^\\[!#]/, "").includes("\\") ||
+			/[^\S ]|\0/.test(pattern)
+		)
+			return { clean: false, regenerablePaths: [] };
+	}
+	// Git's `?` consumes one byte, not a JavaScript UTF-16 code unit.
+	const singleByteWildcard = regenerablePatterns.some((pattern) => pattern.includes("?"));
+	// `ignore` judges a path through its ancestors first; the trailing `!*/`
+	// re-includes every directory so only the tested path's own match counts.
+	// A directory is tested in file form against patterns without their
+	// directory-only slash, or `!*/` would re-include it too.
+	const files = ignore({ ignoreCase: false }).add([...regenerablePatterns, "!*/"]);
+	const directories = ignore({ ignoreCase: false }).add([
+		...regenerablePatterns.map((pattern) => pattern.replace(/\/\s*$/, "")),
+		"!*/",
+	]);
+	const matches = (path: string) =>
+		path.endsWith("/") ? directories.ignores(path.slice(0, -1)) : files.ignores(path);
+	// Compared without case: on a case-insensitive filesystem the folder on disk
+	// can differ in case from the index. A false match only refuses.
+	let trackedDirectories: Set<string> | undefined;
+	const holdsTrackedFiles = (directory: string) => {
+		if (!trackedDirectories) {
+			trackedDirectories = new Set();
+			for (const tracked of trackedPaths)
+				for (let end = tracked.indexOf("/"); end !== -1; end = tracked.indexOf("/", end + 1))
+					trackedDirectories.add(tracked.slice(0, end + 1).toLowerCase());
+		}
+		return trackedDirectories.has(directory.toLowerCase());
+	};
+	const covered = (path: string) => {
+		if (path.endsWith("/") && holdsTrackedFiles(path)) return false;
+		if (matches(path)) return true;
+		for (let end = path.lastIndexOf("/", path.length - 2); end > 0; end = path.lastIndexOf("/", end - 1)) {
+			const directory = path.slice(0, end + 1);
+			if (holdsTrackedFiles(directory)) return false;
+			if (matches(directory)) return true;
+		}
+		return false;
+	};
+	const regenerablePaths: string[] = [];
+	for (const entry of statusOutput.split("\0")) {
+		if (entry.length === 0) continue;
+		const path = entry.startsWith("!! ") ? entry.slice(3) : undefined;
+		let regenerable = false;
+		try {
+			// Git reports raw path bytes and the runner decodes them as UTF-8: a
+			// replacement character may stand for bytes naming a different file.
+			regenerable =
+				path !== undefined &&
+				!path.includes("\uFFFD") &&
+				(!singleByteWildcard || Buffer.byteLength(path) === path.length) &&
+				covered(path);
+		} catch {
+			// A path the matcher cannot judge (absolute, `..`) is never regenerable.
+		}
+		if (!regenerable || path === undefined) return { clean: false, regenerablePaths: [] };
+		regenerablePaths.push(path);
+	}
+	return { clean: true, regenerablePaths };
+}
+
+/** Inspect the entire checkout, not just the ignored output Git happened to report. */
+export async function checkRegenerableOutput(
+	checkoutPath: string,
+	paths: readonly string[],
+	options: { remove?: boolean } = {},
+): Promise<boolean> {
+	let root: WorkspaceRoot | undefined;
+	try {
+		const original = lstatSync(checkoutPath, { bigint: true });
+		if (!original.isDirectory() || realpathSync.native(checkoutPath) !== checkoutPath) return false;
+		// Keep inspection and deletion relative to the same directory handle.
+		// Even a parent swapped after lstat cannot route removal outside it.
+		root = new WorkspaceRoot(checkoutPath);
+		const current = lstatSync(checkoutPath, { bigint: true });
+		if (current.dev !== original.dev || current.ino !== original.ino || !current.isDirectory()) return false;
+		const targets: string[] = [];
+		const parents = new Set<string>();
+		for (const path of paths) {
+			const target = path.replace(/\/$/, "");
+			if (target.split("/").some((part) => part.toLowerCase() === ".git")) return false;
+			if (posix.basename(target).toLowerCase() === SESSION_STORE_DATABASE_FILENAME) return false;
+			// A reported path must not cross a link, even one inside the checkout.
+			for (let end = target.indexOf("/"); end !== -1; end = target.indexOf("/", end + 1)) {
+				const parent = target.slice(0, end);
+				if (parents.has(parent)) continue;
+				if ((await root.lstat(parent)).type !== "directory") return false;
+				parents.add(parent);
+			}
+			const { type } = await root.lstat(target);
+			if (path.endsWith("/") !== (type === "directory")) return false;
+			targets.push(target);
+		}
+		// Even a status-clean tracked directory can hide independent local history.
+		// Only the outer worktree's .git file is expected. Never follow links.
+		const directories = ["."];
+		const checkout = root;
+		while (directories.length) {
+			// Bound concurrent native reads without serializing a whole dependency tree.
+			const batch = directories.splice(-8);
+			const listings = await Promise.all(batch.map((directory) => checkout.readDirectory(directory)));
+			for (const [index, entries] of listings.entries()) {
+				const directory = batch[index];
+				for (const entry of entries) {
+					if (directory === "." && entry.name === ".git" && entry.type === "file") continue;
+					const name = entry.name.toLowerCase();
+					if (name === ".git" || name === SESSION_STORE_DATABASE_FILENAME) return false;
+					if (entry.type === "directory") directories.push(posix.join(directory, entry.name));
+				}
+			}
+		}
+		// Validate the entire set before stripping anything from recovery.
+		if (options.remove) {
+			for (const target of targets) await root.remove(target, { recursive: true });
+		}
+		return true;
+	} catch {
+		// Unreadable, non-portable or raced paths must keep the checkout.
+		return false;
+	} finally {
+		root?.close();
+	}
 }
 
 export interface WorktreeLifecycleOptions {
@@ -29,8 +186,21 @@ export interface WorktreeLifecycleOptions {
 	isPreparing(workspaceName: string, id: string): boolean;
 	hasActiveSession?: (workspaceName: string, sessionId: string) => boolean;
 	reserveSessions?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
-	storedSessionIds(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): Promise<string[]>;
+	/**
+	 * Stored sessions whose working directory is in the checkout, with that
+	 * directory's real path and the store that holds them.
+	 */
+	storedSessions(
+		workspace: IrohRemoteWorkspace,
+		record: IrohRemoteWorkspaceWorktree,
+	): Promise<Array<{ id: string; cwd: string; store: "default" | "custom" }>>;
+	/** The named path on the creator's active branch, even when the session is bound elsewhere. */
+	creatorWorkDirectory?: (
+		ref: NonNullable<IrohRemoteWorkspaceWorktree["createdBySessionRef"]>,
+	) => Promise<string | undefined>;
 	runGit?: WorktreeGitRunner;
+	/** Ignored content that does not keep a checkout from being archived (default {@link DEFAULT_REGENERABLE_IGNORED}). */
+	regenerableIgnored?: () => readonly string[];
 	now?: () => number;
 }
 
@@ -42,6 +212,8 @@ export class WorktreeLifecycle {
 	private readonly options: WorktreeLifecycleOptions;
 	private readonly runGit: WorktreeGitRunner;
 	private readonly now: () => number;
+	/** The last skipped cleanup of each checkout since the daemon started, by workspace and worktree id. */
+	private readonly skippedCleanups = new Map<string, { reason: string; at: number }>();
 
 	constructor(options: WorktreeLifecycleOptions) {
 		this.options = options;
@@ -55,12 +227,29 @@ export class WorktreeLifecycle {
 		return result.stdout;
 	}
 
-	private quarantinePath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string {
+	/**
+	 * The record's checkout path when the daemon manages it: today's layout, or
+	 * an older per-workspace folder name, `<worktrees root>/<folder>/<id>`;
+	 * undefined when the daemon does not own that path.
+	 */
+	private ownedCheckoutPath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string | undefined {
 		const expected = this.options.checkoutPath(workspace, record.id);
+		if (record.path === expected) return expected;
+		const folder = dirname(record.path);
+		return basename(record.path) === record.id &&
+			dirname(folder) === dirname(dirname(expected)) &&
+			basename(folder) !== "recovery"
+			? record.path
+			: undefined;
+	}
+
+	private quarantinePath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string {
+		const owned = this.ownedCheckoutPath(workspace, record);
 		const path = record.checkoutArchive?.quarantinePath;
 		if (
+			!owned ||
 			!path ||
-			dirname(path) !== dirname(expected) ||
+			dirname(path) !== dirname(owned) ||
 			!basename(path).startsWith(`.${record.id}.reclaim-`) ||
 			!/^[0-9a-f-]{36}$/.test(basename(path).slice(`.${record.id}.reclaim-`.length))
 		)
@@ -69,10 +258,10 @@ export class WorktreeLifecycle {
 	}
 
 	private async identity(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree, path = record.path) {
-		const expected = this.options.checkoutPath(workspace, record.id);
+		const owned = this.ownedCheckoutPath(workspace, record);
 		if (
-			record.path !== expected ||
-			(path !== expected && path !== this.quarantinePath(workspace, record)) ||
+			!owned ||
+			(path !== owned && path !== this.quarantinePath(workspace, record)) ||
 			(await realpath(path)) !== path
 		)
 			throw new Error("ownership_changed");
@@ -103,27 +292,39 @@ export class WorktreeLifecycle {
 		return { source, commonDirectory, head };
 	}
 
-	private async clean(path: string): Promise<void> {
-		// Explicit flags defeat status.showUntrackedFiles and ignored-file hiding.
-		if (
-			await this.git(
-				[
-					"status",
-					"--porcelain=v1",
-					"-z",
-					"--untracked-files=all",
-					"--ignored=matching",
-					"--ignore-submodules=all",
-				],
-				path,
-			)
-		)
-			throw new Error("dirty");
-		// Conservatively retain sparse/assume-unchanged files and all submodules.
+	/** Throws unless only regenerable ignored content would be lost; returns the tracked paths. */
+	private async clean(path: string, unknownCreator = false): Promise<string[]> {
+		// Explicit flags defeat status.showUntrackedFiles and ignored-file hiding;
+		// only ignored content matching a regenerable pattern may remain.
+		const status = await this.git(
+			["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all"],
+			path,
+		);
 		const flags = await this.git(["ls-files", "-v", "-z"], path);
+		const tracked = flags
+			.split("\0")
+			.filter((entry) => entry.length > 0)
+			.map((entry) => entry.slice(2));
+		const regenerable = this.options.regenerableIgnored?.() ?? DEFAULT_REGENERABLE_IGNORED;
+		const classification = classifyWorktreeStatus(status, regenerable, tracked);
+		if (!classification.clean) throw new Error("dirty");
+		// Conservatively retain sparse/assume-unchanged files and all submodules.
 		if (flags.split("\0").some((entry) => entry && !entry.startsWith("H "))) throw new Error("index_flags");
 		const index = await this.git(["ls-files", "--stage", "-z"], path);
 		if (index.split("\0").some((entry) => entry.startsWith("160000 "))) throw new Error("submodule");
+		if (!(await checkRegenerableOutput(path, classification.regenerablePaths))) throw new Error("dirty");
+		if (unknownCreator) {
+			// An ID alone cannot locate the creator's cwd. Git must restore every directory
+			// and link, including ignored ones. --directory also reports empty directories.
+			const others = await this.git(["ls-files", "--others", "--directory", "-z"], path);
+			const output = new Set(classification.regenerablePaths);
+			for (const entry of others.split("\0")) {
+				if (!entry) continue;
+				if (entry.endsWith("/") || !output.has(entry) || !(await lstat(join(path, entry))).isFile())
+					throw new Error("session_directory");
+			}
+		}
+		return tracked;
 	}
 
 	async archive(workspaceName: string, id: string): Promise<{ removed: true } | { removed: false; reason: string }> {
@@ -147,22 +348,15 @@ export class WorktreeLifecycle {
 					)
 				)
 					throw new Error("not_disposable");
-				if (
-					this.options.isPreparing(workspaceName, id) ||
-					record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined) ||
-					current.allWorktrees.some((entry) =>
-						entry.prReviewLaunches?.some((launch) => {
-							// Pending and bound reviews still validate and resolve the PR from this source,
-							// even when their own checkout is archived for later resume.
-							const source = relative(record.path, launch.placement.sourceCwd);
-							return source !== ".." && !source.startsWith(`..${sep}`) && !isAbsolute(source);
-						}),
-					)
-				)
-					throw new Error("busy");
-				const sessionIds = [
-					...new Set([...record.sessionIds, ...(await this.options.storedSessionIds(current.workspace, record))]),
-				];
+				if (this.options.isPreparing(workspaceName, id)) throw new Error("busy");
+				const storedSessions = await this.options.storedSessions(current.workspace, record);
+				const sessionIds = [...new Set([...record.sessionIds, ...storedSessions.map((session) => session.id)])];
+				// The archived record binds the default store's unbound sessions here. Record that
+				// store, as binding there would, so deleting one later still accounts for it.
+				// An existing ID-only binding keeps its unknown store.
+				const adopted = storedSessions
+					.filter((session) => session.store === "default" && !record.sessionIds.includes(session.id))
+					.map((session) => session.id);
 				// The conversation that created the checkout from elsewhere counts as one of its sessions,
 				// but is no binding: its cwd lives elsewhere, so the archived record does not bind it.
 				const holders =
@@ -171,8 +365,12 @@ export class WorktreeLifecycle {
 						: [...sessionIds, record.createdBySessionId];
 				if (holders.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)))
 					throw new Error("busy");
-				// An unbound checkout can still be awaiting its first agent attach.
-				if (holders.length === 0) throw new Error("pending_launch");
+				// An unbound checkout can still be awaiting its first agent attach, and a reused one its review.
+				if (
+					holders.length === 0 ||
+					record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined)
+				)
+					throw new Error("pending_launch");
 				release = this.options.reserveSessions?.(workspaceName, holders);
 				if (!release) throw new Error("busy");
 				if (
@@ -188,21 +386,44 @@ export class WorktreeLifecycle {
 				removalLock = tryAcquireWorktreeLock(this.options.agentDir, record.path, false);
 				if (!removalLock) throw new Error("busy");
 				const identity = await this.identity(current.workspace, record);
-				await this.clean(record.path);
-				const snapshot = record.prReviewLaunches?.some(
-					(launch) =>
-						launch.placement.cwd === record.path &&
-						launch.placement.commonDirectory === identity.commonDirectory &&
-						launch.placement.pullRequest.headRefOid === identity.head,
-				);
-				if (!snapshot) {
-					if (!record.baseRef) throw new Error("unmerged");
-					const merged = await this.runGit(
-						["merge-base", "--is-ancestor", identity.head, record.baseRef],
-						identity.source,
-					);
-					if (!merged.ok) throw new Error("unmerged");
+				const ref = record.createdBySessionRef;
+				const unknownCreator = record.createdBySessionId !== undefined && ref === undefined;
+				const tracked = await this.clean(record.path, unknownCreator);
+				// Restore recreates only directories that hold tracked files. Keep a checkout
+				// rather than lose an existing directory a session works in.
+				const directories = new Set(storedSessions.map((session) => session.cwd));
+				if (ref) {
+					if (ref.sessionId !== record.createdBySessionId || !this.options.creatorWorkDirectory)
+						throw new Error("session_directory");
+					const cwd = await this.options.creatorWorkDirectory(ref);
+					if (cwd && existsSync(cwd)) {
+						// Resume needs the link it entered as well as its target. A Windows
+						// case-only spelling is the same path; check its on-disk casing once.
+						const target = await realpath(cwd);
+						directories.add(target);
+						if (relative(cwd, target) !== "") directories.add(cwd);
+					}
 				}
+				for (const cwd of directories) {
+					const directory = relative(record.path, cwd).split(sep).join("/");
+					if (
+						!directory ||
+						directory === ".." ||
+						directory.startsWith("../") ||
+						isAbsolute(directory) ||
+						!existsSync(cwd)
+					)
+						continue;
+					if (tracked.some((path) => path.startsWith(`${directory}/`))) continue;
+					// Git also recreates tracked directory symlinks. Check each hop so
+					// a tracked link through an ignored link does not hide a lost path.
+					const link = tracked.find((path) => path === directory || directory.startsWith(`${path}/`));
+					if (!link) throw new Error("session_directory");
+					const path = join(record.path, link);
+					directories.add(resolve(dirname(path), await readlink(path), directory.slice(link.length + 1)));
+				}
+				// Merge state does not matter: the branch and this ref keep the exact commit,
+				// and resume restores the checkout at it.
 				await this.git(
 					[
 						"update-ref",
@@ -215,6 +436,9 @@ export class WorktreeLifecycle {
 				const archived = {
 					...record,
 					sessionIds,
+					...(adopted.length === 0
+						? {}
+						: { defaultSessionIds: [...new Set([...(record.defaultSessionIds ?? []), ...adopted])] }),
 					checkoutArchive: {
 						head: identity.head,
 						commonDirectory: identity.commonDirectory,
@@ -237,7 +461,7 @@ export class WorktreeLifecycle {
 								final.source !== identity.source
 							)
 								throw new Error("ownership_changed");
-							await this.clean(quarantinePath);
+							await this.clean(quarantinePath, unknownCreator);
 							await this.git(["worktree", "remove", quarantinePath], identity.source);
 						} catch {
 							// Keep the intent even if Git lost its exit status or a raced edit
@@ -269,7 +493,7 @@ export class WorktreeLifecycle {
 				"dirty",
 				"index_flags",
 				"submodule",
-				"unmerged",
+				"session_directory",
 				"git_failed",
 			]);
 			const reason = error instanceof Error && allowed.has(error.message) ? error.message : "inspection_failed";
@@ -294,10 +518,11 @@ export class WorktreeLifecycle {
 		let source: string;
 		let quarantinePath: string;
 		try {
-			const expected = this.options.checkoutPath(workspace, record.id);
+			const owned = this.ownedCheckoutPath(workspace, record);
+			if (!owned) throw new Error("Archived worktree ownership changed; inspect the checkout before resuming.");
 			quarantinePath = this.quarantinePath(workspace, record);
 			const selectedSource = await this.options.sourcePath(workspace, record);
-			if (!selectedSource || record.path !== expected || (await realpath(dirname(expected))) !== dirname(expected))
+			if (!selectedSource || (await realpath(dirname(owned))) !== dirname(owned))
 				throw new Error("Archived worktree ownership changed; inspect the checkout before resuming.");
 			source = selectedSource;
 			const paths = await readPrReviewRepositoryPaths((args) => this.git(args, source));
@@ -359,10 +584,26 @@ export class WorktreeLifecycle {
 		return restored;
 	}
 
+	/**
+	 * Why cleanup last skipped the record's checkout; undefined once the checkout
+	 * is gone, and for a skip of an earlier worktree with the same id.
+	 */
+	cleanupSkipReason(record: IrohRemoteWorkspaceWorktree): string | undefined {
+		const skipped = this.skippedCleanups.get(`${record.workspaceName}\0${record.id}`);
+		return skipped !== undefined && skipped.at >= record.createdAt && hasRetainedWorktreeCheckout(record)
+			? skipped.reason
+			: undefined;
+	}
+
 	private async audit(workspace: string, worktreeId: string, success: boolean, reason?: string): Promise<void> {
+		// Before the log write, so that a skip in the log is already in the list.
+		const key = `${workspace}\0${worktreeId}`;
+		if (reason === undefined || reason === "already_archived" || reason === "worktree_not_found")
+			this.skippedCleanups.delete(key);
+		else this.skippedCleanups.set(key, { reason, at: this.now() });
 		await this.options.auditLogger
 			.log({
-				type: success ? "worktree_retention_removed" : "worktree_retention_skipped_dirty",
+				type: success ? "worktree_retention_removed" : "worktree_retention_skipped",
 				workspace,
 				success,
 				details: { worktreeId, ...(reason ? { reason } : {}) },

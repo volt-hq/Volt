@@ -7,9 +7,9 @@
  * `models.json` reloads its credentials and models, and tells its clients
  * when the available models changed, so a `/login` in one worker reaches the
  * others. A directory that cannot be watched is not, and its file is still
- * read on the next reload. Reloading a file takes its lock (`settings.json.lock`,
- * `auth.json.lock`), which the watch sees come and go: those events are not
- * changes, or every reload would start the next.
+ * read on the next reload. A process that saves settings takes their lock
+ * (`settings.json.lock`), which the watch sees come and go: those events are
+ * not changes.
  *
  * A project trusted when the conversation opened because it held nothing
  * that needs trust is not trusted for what was written into it since: while

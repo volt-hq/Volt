@@ -1,10 +1,11 @@
 /**
  * The session's background jobs (tools/jobs.ts). Native bash and subagent
  * tools run as jobs in the session's job tool context: a job's settled
- * result passes the session's tool-result policy, unless the job outlived
- * its branch or extension generation, and extension hooks observe the job's
- * signal. Jobs run under the tool grant that started them: a running job
- * whose tool or the jobs tool is no longer granted is cancelled.
+ * result, a cancelled job's too, passes the session's tool-result policy, and
+ * extension hooks observe the job's signal. A job whose conversation closed,
+ * or that outlived its branch or extension generation, keeps the reason
+ * instead of its output. Jobs run under the tool grant that started them: a
+ * running job whose tool or the jobs tool is no longer granted is cancelled.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -86,10 +87,11 @@ export class SessionJobs {
 
 	/**
 	 * A native bash or subagent tool that can run as a background job. It runs
-	 * in the session's job tool context; a job's settled result passes the
-	 * session's tool-result policy, unless the job outlived its branch or
-	 * extension generation. `hold`, when given, keeps what the job runs in
-	 * (its worktree) from its start until it finishes; it returns the release.
+	 * in the session's job tool context; a job's settled result, a cancelled
+	 * job's too, passes the session's tool-result policy, unless the
+	 * conversation closed or the job outlived its branch or extension
+	 * generation. `hold`, when given, keeps what the job runs in (its worktree)
+	 * from its start until it finishes; it returns the release.
 	 */
 	wrapNativeTool(name: JobToolName, definition: ToolDef, hold?: () => () => void): ToolDef {
 		const wrapped = withBackgroundJobs(definition, {
@@ -117,7 +119,7 @@ export class SessionJobs {
 				}
 			},
 			finalize: async (toolName, toolCallId, input, result, signal) => {
-				this.assertToolContextCurrent(signal);
+				this.assertToolContextCurrent();
 				const context = this.toolContext.getStore()!;
 				const owned = cloneCanonicalData(result, `Background ${toolName} result`);
 				const replacement = await this.toolContext.run({ ...context, signal }, () =>
@@ -133,7 +135,7 @@ export class SessionJobs {
 						{ signal, backgroundCompletion: true },
 					),
 				);
-				this.assertToolContextCurrent(signal);
+				this.assertToolContextCurrent();
 				return cloneCanonicalData({ ...owned, ...replacement }, `Background ${toolName} final result`);
 			},
 		});
@@ -157,15 +159,18 @@ export class SessionJobs {
 		} as ToolDef;
 	}
 
-	private assertToolContextCurrent(signal: AbortSignal): void {
+	/**
+	 * Refuse a job's result that the session's tool-result policy can no longer
+	 * process. The job records the message as its output.
+	 */
+	private assertToolContextCurrent(): void {
 		const context = this.toolContext.getStore();
-		this.host.assertActive();
-		if (
-			signal.aborted ||
-			context?.generation !== this.host.generation() ||
-			context.runner !== this.host.extensionRunner()
-		) {
-			throw new Error("Background tool completion was cancelled or belongs to a stale session generation");
-		}
+		let reason: string;
+		// Asks the work, not the session: a closing host stops the work first, while extensions still run.
+		if (this.host.work().isClosed) reason = "the conversation closed";
+		else if (context?.generation !== this.host.generation()) reason = "the conversation's branch changed";
+		else if (context.runner !== this.host.extensionRunner()) reason = "the conversation's extensions were replaced";
+		else return;
+		throw new Error(`The output was not kept: ${reason} before it could be processed.`);
 	}
 }

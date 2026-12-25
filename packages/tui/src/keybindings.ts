@@ -1,4 +1,5 @@
 import { type KeyId, matchesKey } from "./keys.ts";
+import { terminalLocal } from "./terminal-context.ts";
 
 /**
  * Global keybinding registry.
@@ -370,15 +371,14 @@ export class KeybindingsManager {
 	}
 }
 
-let globalKeybindings: KeybindingsManager | null = null;
+const bindings = terminalLocal<{ current?: KeybindingsManager }>(() => ({}));
 
 export function setKeybindings(keybindings: KeybindingsManager): void {
-	globalKeybindings = keybindings;
+	bindings().current = keybindings;
 }
 
 export function getKeybindings(): KeybindingsManager {
-	if (!globalKeybindings) {
-		globalKeybindings = new KeybindingsManager(TUI_KEYBINDINGS);
-	}
-	return globalKeybindings;
+	const state = bindings();
+	state.current ??= new KeybindingsManager(TUI_KEYBINDINGS);
+	return state.current;
 }

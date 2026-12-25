@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 
 const ignoredDirectories = new Set([".git", "coverage", "dist", "node_modules"]);
 const files = [];
@@ -31,19 +32,13 @@ function isRelativeJavaScriptSpecifier(specifier) {
 
 function getImportTypeSpecifier(node) {
 	if (!ts.isLiteralTypeNode(node.argument)) return undefined;
-	if (!ts.isStringLiteralLike(node.argument.literal)) return undefined;
+	if (!ts.isStringLiteralLikeNode(node.argument.literal)) return undefined;
 	return node.argument.literal;
 }
 
 const failures = [];
 
-collectTypescriptFiles(".");
-
-for (const file of files.sort()) {
-	const sourceText = readFileSync(file, "utf8");
-	if (!candidateSpecifierPattern.test(sourceText)) continue;
-	const sourceFile = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true);
-
+function checkFile(file, sourceFile) {
 	function checkSpecifier(node) {
 		if (!isRelativeJavaScriptSpecifier(node.text)) return;
 		const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
@@ -51,15 +46,15 @@ for (const file of files.sort()) {
 	}
 
 	function visit(node) {
-		if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+		if (ts.isImportDeclaration(node) && ts.isStringLiteralLikeNode(node.moduleSpecifier)) {
 			checkSpecifier(node.moduleSpecifier);
-		} else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+		} else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLikeNode(node.moduleSpecifier)) {
 			checkSpecifier(node.moduleSpecifier);
 		} else if (
 			ts.isCallExpression(node) &&
 			node.expression.kind === ts.SyntaxKind.ImportKeyword &&
 			node.arguments[0] &&
-			ts.isStringLiteralLike(node.arguments[0])
+			ts.isStringLiteralLikeNode(node.arguments[0])
 		) {
 			checkSpecifier(node.arguments[0]);
 		} else if (ts.isImportTypeNode(node)) {
@@ -67,10 +62,24 @@ for (const file of files.sort()) {
 			if (specifier) checkSpecifier(specifier);
 		}
 
-		ts.forEachChild(node, visit);
+		node.forEachChild(visit);
 	}
 
 	visit(sourceFile);
+}
+
+collectTypescriptFiles(".");
+const api = new API();
+try {
+	for (const file of files.sort()) {
+		const sourceText = readFileSync(file, "utf8");
+		if (!candidateSpecifierPattern.test(sourceText)) continue;
+		const lease = api.createSourceFile(file, sourceText);
+		checkFile(file, lease.sourceFile);
+		lease.dispose();
+	}
+} finally {
+	api.close();
 }
 
 if (failures.length > 0) {

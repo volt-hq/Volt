@@ -18,7 +18,7 @@
  */
 
 import { type Static, type TSchema, type TString, Type } from "typebox";
-import { LogSessionIdSchema, SessionReferenceSchema } from "./entries.ts";
+import { LogEntryIdSchema, LogSessionIdSchema, SessionReferenceSchema } from "./entries.ts";
 import { AcceptedFrameSchema, QueryErrorFrameSchema, RejectedFrameSchema, ResultFrameSchema } from "./frames.ts";
 import { openStringEnum, stringEnum } from "./helpers.ts";
 import { type BuiltinIntentName, INTENT_FRAME_SCHEMAS, type IntentFrameEnvelope, type IntentInput } from "./intents.ts";
@@ -33,6 +33,7 @@ import {
 	IrohRemoteHelloSchema,
 	IrohRemoteRelayModeSchema,
 } from "./remote-handshake.ts";
+import { RpcSessionCheckoutContextSchema, RpcSessionWorktreeSchema } from "./session.ts";
 import { RPC_GIT_CONTEXT_OID_PATTERN, RPC_WIRE_MAX_SAFE_INTEGER } from "./wire-limits.ts";
 import { IrohRemoteWorkspaceMetadataSnapshotSchema } from "./workspace.ts";
 
@@ -91,8 +92,8 @@ export const ControlWorkspaceStatusSchema = Type.Object(
 	{
 		name: Type.String(),
 		path: Type.String(),
-		/** Workspace-specific headless tool grant, when configured. */
-		allowedTools: Type.Optional(Type.Array(Type.String())),
+		/** Conversations phones open here get no tools: the stored workspace still had a tool list of its own. */
+		toolsBlocked: Type.Optional(Type.Literal(true)),
 		/** Local to this host: paired devices neither see nor reach it unless their grant names it (D17). */
 		localOnly: Type.Optional(Type.Literal(true)),
 	},
@@ -118,6 +119,8 @@ export const ControlWorktreeStatusSchema = Type.Object(
 		aheadBehind: Type.Optional(
 			Type.Object({ ahead: NonNegativeIntegerSchema, behind: NonNegativeIntegerSchema }, closed),
 		),
+		/** Why automatic cleanup last skipped the checkout since the daemon started. */
+		cleanupSkipped: Type.Optional(Type.String()),
 	},
 	closed,
 );
@@ -129,7 +132,7 @@ export const ControlClientStatusSchema = Type.Object(
 		label: Type.Optional(Type.String()),
 		pairedAtMs: RpcEpochMillisecondsSchema,
 		lastSeenAtMs: Type.Optional(RpcEpochMillisecondsSchema),
-		/** Resolved device grant, before workspace and daemon ceilings apply. */
+		/** Resolved device grant, before the daemon's remote policy and a workspace's blocked tools apply. */
 		allowedTools: Type.Array(Type.String()),
 		/** True when the device has no customized grant and tracks the daemon's current default. */
 		usesDefaultTools: Type.Boolean(),
@@ -156,8 +159,10 @@ export type ControlRevokedClientStatus = Static<typeof ControlRevokedClientStatu
 
 export const DaemonRemotePolicyStatusSchema = Type.Object(
 	{
-		/** Daemon-wide override; null delegates to workspace and device grants. */
-		allowTools: Type.Union([Type.Array(Type.String()), Type.Null()]),
+		/** Tool names taken away from conversations phones open, as `remote.denyTools` lists them. */
+		denyTools: Type.Array(Type.String()),
+		/** Setting paths of leftover `remote.allowTools`; any of them leaves conversations phones open no tools. */
+		toolsBlockedBy: Type.Array(Type.String()),
 		/** Retention window for idle, detached daemon-owned runtimes. */
 		detachedRuntimeTtlMs: Type.Number(),
 	},
@@ -189,6 +194,23 @@ export const ControlRelayCredentialStatusSchema = Type.Object(
 	closed,
 );
 export type ControlRelayCredentialStatus = Static<typeof ControlRelayCredentialStatusSchema>;
+
+/** The relay environment the daemon uses, beside the one the user's `remote.relay` setting names. */
+export const ControlRelayEnvironmentStatusSchema = Type.Object(
+	{
+		/** A Volt-operated deployment, `custom` relays, or the relay mode where that is not `production`. */
+		inUse: stringEnum(["production", "testflight", "local development", "custom", "development", "disabled"]),
+		/** `remote.relay` as the user's settings hold it now; absent when it is not set. */
+		setting: Type.Optional(stringEnum(["production", "testflight"])),
+		/**
+		 * What brings the daemon to `setting` from another environment: `reset` its stored relay
+		 * credentials and restart, or only `restart`. Absent when nothing would, or nothing has to.
+		 */
+		move: Type.Optional(stringEnum(["reset", "restart"])),
+	},
+	closed,
+);
+export type ControlRelayEnvironmentStatus = Static<typeof ControlRelayEnvironmentStatusSchema>;
 
 export const REMOTE_TRANSPORT_REASON_CODES = [
 	"extension_missing",
@@ -495,7 +517,7 @@ const workerSpawnSpecCommon = {
  * policy; the worker only opens the log (stored, or for a TUI's `--no-session`
  * in memory) and holds its lock. A phone's open fixes the worker's tool
  * policy; a TUI's carries its spawn-only and session-level options (its
- * environment is the worker process's own). Every top-level conversation of
+ * process environment is shared, terminal session IDs can be scoped to the conversation). Every top-level conversation of
  * one worker has the same compatibility key: the same opener kind and tool
  * policy, trust, and profile (a phone's), or environment and spawn-only
  * options (a TUI's).
@@ -509,7 +531,12 @@ export const WorkerSpawnSpecSchema = Type.Union([
 			session: SessionReferenceSchema,
 			/** Fixed for the worker's lifetime (D9). */
 			toolPolicy: Type.Object(
-				{ tools: Type.Array(Type.String()), allowUnlistedExtensionTools: Type.Boolean() },
+				{
+					tools: Type.Array(Type.String()),
+					allowUnlistedExtensionTools: Type.Boolean(),
+					/** Names taken away even where the wildcard would let an extension's tool through. */
+					denyTools: Type.Optional(Type.Array(Type.String())),
+				},
 				closed,
 			),
 			projectTrusted: Type.Boolean(),
@@ -539,6 +566,17 @@ export const WorkerSpawnSpecSchema = Type.Union([
 			]),
 			/** A decision the opener's `project_trust_preflight` made: it applies to the opener's conversations of that project. */
 			projectTrust: Type.Optional(ProjectTrustDecisionSchema),
+			/** Only on the local daemon-to-worker socket. Never forward a general environment or log these values. */
+			terminalEnv: Type.Optional(
+				Type.Object(
+					{
+						WT_SESSION: Type.Optional(codePoints(1, 256, SINGLE_LINE)),
+						TERM_SESSION_ID: Type.Optional(codePoints(1, 256, SINGLE_LINE)),
+						ITERM_SESSION_ID: Type.Optional(codePoints(1, 256, SINGLE_LINE)),
+					},
+					closed,
+				),
+			),
 			config: WorkerAgentConfigSchema,
 			sessionOptions: WorkerSessionOptionsSchema,
 			modelScopePatterns: Type.Optional(Type.Array(Type.String())),
@@ -853,8 +891,10 @@ export const CONTROL_REQUEST_SCHEMAS = {
 			Type.Object(
 				{
 					repository: codePoints(1, 256, SINGLE_LINE),
-					branch: codePoints(1, 1024, SINGLE_LINE),
-					headOid: Type.String({ pattern: RPC_GIT_CONTEXT_OID_PATTERN }),
+					/** Present only while working away from the session's starting directory. */
+					worktree: Type.Optional(RpcSessionWorktreeSchema),
+					branch: RpcSessionCheckoutContextSchema.properties.branch,
+					headOid: Type.Union([Type.String({ pattern: RPC_GIT_CONTEXT_OID_PATTERN }), Type.Null()]),
 					baseRef: Type.Optional(codePoints(0, 1024, SINGLE_LINE)),
 				},
 				closed,
@@ -1008,13 +1048,20 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	 * waiting for it fail with this outcome. A worker whose first one failed exits.
 	 */
 	worker_open_failed: withId("worker_open_failed", {
+		/** Admission refused before opening a log, executing extensions or asking the opener. */
+		requiresProcess: Type.Optional(Type.Literal(true)),
 		sessionId: LogSessionIdSchema,
-		/** A phone handshake outcome, such as conversation_locked or session_unavailable. */
-		outcome: Type.Optional(stringEnum(IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES)),
+		/**
+		 * A phone handshake outcome, such as conversation_locked or session_unavailable; or session_exists, which no
+		 * phone is sent: the store has the id of the conversation the worker was to create.
+		 */
+		outcome: Type.Optional(stringEnum([...IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES, "session_exists"])),
 		message: codePoints(0, 1024),
 	}),
 	/** Worker: the conversations it hosts that are active now (a turn, running work, or a hold). */
 	worker_activity: withId("worker_activity", {
+		/** Top-level groups waiting for an idle handoff to their opener's process environment. */
+		processRequired: Type.Optional(Type.Array(LogSessionIdSchema, { maxItems: 256 })),
 		activeSessionIds: Type.Array(LogSessionIdSchema, { maxItems: 256 }),
 	}),
 	/** Worker: claim a conversation before opening it. Refused (`claimed`) when another worker hosts it. */
@@ -1057,6 +1104,29 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	worker_session_owned: withId("worker_session_owned", { relayId: Type.String(), sessionId: LogSessionIdSchema }),
 	/** Worker: whether a relay's client still holds the authority it was relayed with (before each frame acts). */
 	worker_authority: withId("worker_authority", { relayId: Type.String() }),
+	/**
+	 * Worker: open a relayed phone's findings chat for review run `runId`, whose canonical source is the
+	 * conversation `source`: the chat the daemon linked for the phone's pairing and workspace, or a reservation of
+	 * the conversation id the worker creates the chat as. The reservation is the worker's until
+	 * `worker_findings_chat_commit`, `worker_findings_chat_release`, or the end of its connection, and outlives
+	 * them all: a later open takes it over. Refused `busy` while another open holds it. With
+	 * `replaces`, a chat the worker found unavailable, the daemon swaps the link for a new reservation, only while
+	 * it still names exactly that conversation; any other link or reservation is answered as without it. Answered
+	 * by `worker_findings_chat`.
+	 */
+	worker_findings_chat_open: withId("worker_findings_chat_open", {
+		relayId: Type.String(),
+		runId: codePoints(1, 256),
+		source: Type.Object({ sessionId: LogSessionIdSchema, sessionGeneration: LogEntryIdSchema }, closed),
+		replaces: Type.Optional(LogSessionIdSchema),
+	}),
+	/** Worker: the chat a reservation named was created as log `sessionGeneration`: link it, and end the reservation. */
+	worker_findings_chat_commit: withId("worker_findings_chat_commit", {
+		leaseId: Type.String({ maxLength: 64 }),
+		sessionGeneration: LogEntryIdSchema,
+	}),
+	/** Worker: give up a reservation without linking it; a later open takes it over. */
+	worker_findings_chat_release: withId("worker_findings_chat_release", { leaseId: Type.String({ maxLength: 64 }) }),
 	/**
 	 * Worker: the pull request the daemon linked a conversation it hosts to, while the conversation is on that
 	 * change's own repository and branch. Answered by `worker_change_pull_request_result`.
@@ -1147,6 +1217,9 @@ export const WORKER_REQUEST_TYPES = [
 	"worker_last_session",
 	"worker_session_owned",
 	"worker_authority",
+	"worker_findings_chat_open",
+	"worker_findings_chat_commit",
+	"worker_findings_chat_release",
 	"worker_change_pull_request",
 	"worker_stop_result",
 	"worker_close_result",
@@ -1199,6 +1272,9 @@ export const ControlRequestSchema = Type.Union([
 	CONTROL_REQUEST_SCHEMAS.worker_last_session,
 	CONTROL_REQUEST_SCHEMAS.worker_session_owned,
 	CONTROL_REQUEST_SCHEMAS.worker_authority,
+	CONTROL_REQUEST_SCHEMAS.worker_findings_chat_open,
+	CONTROL_REQUEST_SCHEMAS.worker_findings_chat_commit,
+	CONTROL_REQUEST_SCHEMAS.worker_findings_chat_release,
 	CONTROL_REQUEST_SCHEMAS.worker_change_pull_request,
 	CONTROL_REQUEST_SCHEMAS.worker_stop_result,
 	CONTROL_REQUEST_SCHEMAS.worker_close_result,
@@ -1233,6 +1309,8 @@ export const CONTROL_RESPONSE_SCHEMAS = {
 		remoteTransport: RemoteTransportHealthSchema,
 		/** Omitted for non-managed relay setups. */
 		relayCredential: Type.Optional(ControlRelayCredentialStatusSchema),
+		/** Omitted by a daemon without the Iroh service. */
+		relayEnvironment: Type.Optional(ControlRelayEnvironmentStatusSchema),
 		remotePolicy: DaemonRemotePolicyStatusSchema,
 		keepAwake: ControlKeepAwakeStatusSchema,
 		/** Conversation workers the daemon supervises. */
@@ -1313,6 +1391,26 @@ export const CONTROL_RESPONSE_SCHEMAS = {
 	worker_host_response: withId("worker_host_response", { response: Type.Optional(HostResponseSchema) }),
 	worker_forward_result: withId("worker_forward_result", { frame: ControlRelayOutcomeSchema }),
 	worker_authority_result: withId("worker_authority_result", { authority: WorkerRelayAuthoritySchema }),
+	/**
+	 * A relayed phone's findings chat for a review run: `linked` to the chat's exact log, or `reserved` for the
+	 * worker, which creates the chat as `sessionId` and commits or releases `leaseId`.
+	 */
+	worker_findings_chat: withId("worker_findings_chat", {
+		chat: Type.Union([
+			Type.Object(
+				{ state: Type.Literal("linked"), sessionId: LogSessionIdSchema, sessionGeneration: LogEntryIdSchema },
+				closed,
+			),
+			Type.Object(
+				{
+					state: Type.Literal("reserved"),
+					sessionId: LogSessionIdSchema,
+					leaseId: Type.String({ maxLength: 64 }),
+				},
+				closed,
+			),
+		]),
+	}),
 	/** The conversation's linked pull request; none when it has none, or is not on that change's branch. */
 	worker_change_pull_request_result: withId("worker_change_pull_request_result", {
 		pullRequest: Type.Optional(
@@ -1365,6 +1463,7 @@ export const ControlResponseSchema = Type.Union([
 	CONTROL_RESPONSE_SCHEMAS.worker_host_response,
 	CONTROL_RESPONSE_SCHEMAS.worker_forward_result,
 	CONTROL_RESPONSE_SCHEMAS.worker_authority_result,
+	CONTROL_RESPONSE_SCHEMAS.worker_findings_chat,
 	CONTROL_RESPONSE_SCHEMAS.worker_change_pull_request_result,
 	CONTROL_RESPONSE_SCHEMAS.worker_exit_result,
 	CONTROL_RESPONSE_SCHEMAS.worker_worktree_pinned,

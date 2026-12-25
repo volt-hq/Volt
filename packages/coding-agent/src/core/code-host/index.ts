@@ -3,6 +3,7 @@ export {
 	listPullRequestsForHeadBranchWithGitHubCli,
 } from "./github-cli-discovery.ts";
 export { githubCliCodeHostProvider } from "./github-cli-provider.ts";
+export { DEFAULT_CODE_HOST_TERMS, describeCodeHost } from "./identity.ts";
 export {
 	codeHostPullRequestDiscoveryProvider,
 	findCodeHostProvider,
@@ -12,6 +13,7 @@ export {
 	type ResolveCodeHostProviderResult,
 	registerCodeHostProvider,
 	resolveCodeHostProvider,
+	supportsPinnedReviewGit,
 } from "./registry.ts";
 export type {
 	CanonicalCodeHostRepository,
@@ -20,6 +22,9 @@ export type {
 	CodeHostHeadPullRequestListRequest,
 	CodeHostHeadPullRequestListResult,
 	CodeHostLinkedPullRequest,
+	CodeHostOpenIssue,
+	CodeHostOpenIssueListRequest,
+	CodeHostOpenIssueListResult,
 	CodeHostOpenPullRequest,
 	CodeHostOpenPullRequestListRequest,
 	CodeHostOpenPullRequestListResult,
@@ -29,8 +34,16 @@ export type {
 	CodeHostPullRequestDiscoveryProvider,
 	CodeHostPullRequestDiscoveryRequest,
 	CodeHostPullRequestDiscoveryUnavailableReason,
+	CodeHostPullRequestMergeBlocker,
+	CodeHostPullRequestMergeFailure,
+	CodeHostPullRequestMergeMethod,
+	CodeHostPullRequestMergeRequest,
+	CodeHostPullRequestMergeResult,
+	CodeHostPullRequestReviewDecision,
 	CodeHostPullRequestStatus,
 	CodeHostPullRequestSummary,
+	CodeHostTerms,
+	CodeHostViewer,
 	PullRequestFetchPlan,
 	PullRequestFetchRef,
 	ResolvedPullRequestCheckout,

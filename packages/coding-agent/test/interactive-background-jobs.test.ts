@@ -37,6 +37,7 @@ import {
 	jobResult,
 } from "../src/core/tools/jobs.ts";
 import { presentToolCall } from "../src/core/ui/presentation.ts";
+import type { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import type { TranscriptView } from "../src/modes/interactive/client/transcript-view.ts";
 import { TuiStore, type TuiStoreChange } from "../src/modes/interactive/client/tui-store.ts";
 import type { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
@@ -362,6 +363,68 @@ function toolRows(access: InteractiveTestAccess): ToolCallRow[] {
 	return access.chatContainer.children.filter((child): child is ToolCallRow => child instanceof ToolCallRow);
 }
 
+/**
+ * The launch card in regular mode, showing its job's live output, above two rows: the last row never goes to
+ * scrollback, so the one before it shows whether the card holds back what follows.
+ */
+async function launchAboveRows(outcome: "completed" | "failed" = "completed") {
+	const fixture = await createFixture("regular", 80, false, outcome);
+	const { access, terminal } = fixture;
+	let scrollback: string[] = [];
+	const rows = access.chatContainer as unknown as TranscriptRows;
+	const takeCommitted = rows.takeCommitted.bind(rows);
+	vi.spyOn(rows, "takeCommitted").mockImplementation((width) => {
+		const commit = takeCommitted(width);
+		const lines = commit.frames.flatMap((frame) => frame.lines.map((line) => stripAnsi(line).trim()));
+		scrollback = commit.replay ? lines : [...scrollback, ...lines];
+		return commit;
+	});
+	const card = await acknowledgeLaunch(fixture);
+	access.chatContainer.addChild(new Text("ROW BELOW THE CARD", 0, 0));
+	access.chatContainer.addChild(new Text("LAST ROW", 0, 0));
+	const draw = async (): Promise<void> => {
+		access.workRowsCoalescer.flush();
+		access.ui.requestRender();
+		await terminal.waitForRender();
+	};
+	await vi.waitFor(async () => {
+		await draw();
+		expect(stripAnsi(card.render(80).lines.join("\n"))).toContain("first live output");
+	});
+	const client = access.store.client;
+	const read = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+	const query = vi.spyOn(client, "query");
+	return {
+		...fixture,
+		draw,
+		query,
+		/** What went to scrollback, without empty lines. */
+		scrollback: () => scrollback.filter((line) => line !== ""),
+		/** Hold the answer to every read from now on until it is released; `answer` is what it says then. */
+		hold(answer: (...args: unknown[]) => Promise<unknown> = read) {
+			const gate = Promise.withResolvers<void>();
+			query.mockImplementation((async (...args: unknown[]) => {
+				await gate.promise;
+				return await answer(...args);
+			}) as typeof client.query);
+			return gate;
+		},
+	};
+}
+
+/** The card, with `output` as its last line, went to scrollback once, and then the row below it. */
+function expectCommitted(lines: readonly string[], status: string, output?: string): void {
+	const card = lines.findIndex((line) => line.startsWith(`${status} · Run focused integration checks`));
+	expect(card).toBeGreaterThan(0);
+	expect(lines.slice(card - 1)).toEqual([
+		"⢾⡷ $ Run focused integration checks",
+		lines[card],
+		...(output === undefined ? [] : [output]),
+		"ROW BELOW THE CARD",
+	]);
+	expect(lines.filter((line) => line.includes("Run focused integration checks"))).toHaveLength(2);
+}
+
 describe("interactive background jobs", () => {
 	it("registers /work, and no longer /jobs or /subagents, as a built-in local command", () => {
 		expect(BUILTIN_SLASH_COMMANDS.find((command) => command.name === "work")?.description).toContain("jobs");
@@ -461,22 +524,33 @@ describe("interactive background jobs", () => {
 			);
 			await terminal.waitForRender();
 			const viewport = terminal.getViewport();
-			const statusRow = viewport.findIndex((line) => line.includes("Work · ● running"));
+			const status = tuiMode === "regular" ? "Work · ⠊⠱ running" : "Viewing Main conversation · 1 job";
+			const statusRow = viewport.findIndex((line) => line.includes(status));
 			const editorRow = viewport.findIndex((line) => line.includes("ASK VOLT"));
 			expect(statusRow).toBeGreaterThanOrEqual(0);
 			expect(statusRow).toBeGreaterThan(editorRow);
 			expect(viewport.join("\n")).toContain("Keep the plan visible");
-			expect(viewport.filter((line) => line.includes("Work · ● running"))).toHaveLength(1);
-			expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+s · )?first live output/);
+			expect(viewport.filter((line) => line.includes(status))).toHaveLength(1);
 			// The output shows only as the work line's progress: not in the transcript or the plan pane.
-			expect(viewport.filter((line) => line.includes("first live output"))).toEqual([viewport[statusRow]]);
+			const progress = viewport.filter((line) => line.includes("first live output"));
+			if (tuiMode === "regular") {
+				expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+s · )?first live output/);
+				expect(progress).toEqual([viewport[statusRow]]);
+			} else {
+				expect(viewport[editorRow - 1]).toMatch(
+					/^\[ Main \] \[ . Job: Run focused integration checks (?:\d+s )?\]/,
+				);
+				expect(progress).toEqual([]);
+			}
 			expect(access.workStatus.render(80).lines).toHaveLength(1);
 
 			access.ui.setFocus(access.editor);
-			terminal.sendInput("\x1bj");
+			// Alt+J switches tabs in fullscreen while work is open; Alt+Shift+J opens the inspector everywhere.
+			const inspectorKey = tuiMode === "regular" ? "\x1bj" : "\x1bJ";
+			terminal.sendInput(inspectorKey);
 			await terminal.waitForRender();
 			expect(access.ui.getFocusedComponent()).toBeInstanceOf(WorkInspector);
-			terminal.sendInput("\x1bj");
+			terminal.sendInput(inspectorKey);
 			await terminal.waitForRender();
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
 		},
@@ -486,20 +560,24 @@ describe("interactive background jobs", () => {
 		"removes the work line once the job finished and keeps it in the inspector (%s)",
 		async (tuiMode) => {
 			const { access, terminal, jobs, job, finish } = await createFixture(tuiMode);
-			expect(terminal.getViewport().join("\n")).toContain("Work · ● running");
+			const status = tuiMode === "regular" ? "Work · " : "Viewing Main conversation · ";
+			expect(terminal.getViewport().join("\n")).toContain(
+				`${status}${tuiMode === "regular" ? "⠊⠱ running" : "1 job"}`,
+			);
 			expect(terminal.getViewport().join("\n")).not.toContain("first live output");
 			finish();
 			await jobs.wait([job.id]);
 			access.workRowsCoalescer.flush();
 			await terminal.waitForRender();
 			const settled = terminal.getViewport().join("\n");
-			expect(settled).not.toContain("Work · ");
+			expect(settled).not.toContain(status);
+			expect(settled).not.toContain("[ Main ]");
 			expect(settled).not.toContain("final output");
 			expect(access.workStatus.render(80).lines).toEqual([]);
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
 			await access.defaultEditor.onSubmit?.("/work");
 			await terminal.waitForRender();
-			expect(terminal.getViewport().join("\n")).toContain("✓ completed");
+			expect(terminal.getViewport().join("\n")).toContain("⢾⡷ completed");
 			terminal.sendInput("\r");
 			await vi.waitFor(async () => {
 				await terminal.waitForRender();
@@ -972,6 +1050,117 @@ describe("interactive background jobs", () => {
 		},
 	);
 
+	it.each([
+		["completed", "Completed"],
+		["failed", "Failed"],
+	] as const)("writes the card of a %s job to scrollback once it shows its final output", async (outcome, status) => {
+		const { terminal, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows(outcome);
+		const answers = hold();
+		finish();
+		await jobs.wait([job.id]);
+		await draw();
+		expect(terminal.getViewport().join("\n")).toContain(`${status} · Run focused integration checks`);
+		expect(terminal.getViewport().join("\n")).toContain("first live output");
+		expect(scrollback()).toEqual([]);
+
+		answers.resolve();
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), status, "final output");
+		});
+	});
+
+	it("writes the card of a cancelled job to scrollback once it shows its recorded output", async () => {
+		const { terminal, jobs, job, finish, draw, query, hold, scrollback } = await launchAboveRows();
+		const answers = hold();
+		await jobs.cancel(job.id);
+		await draw();
+		expect(query).toHaveBeenCalled();
+		finish();
+		await jobs.wait([job.id]);
+		await draw();
+		expect(terminal.getViewport().join("\n")).toContain("Cancelled · Run focused integration checks");
+		expect(terminal.getViewport().join("\n")).toContain("first live output");
+		expect(scrollback()).toEqual([]);
+
+		answers.resolve();
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Cancelled", "final output");
+		});
+	});
+
+	it("writes the card of an interrupted job to scrollback with what it printed, without reading its record", async () => {
+		const { runtime, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();
+		// No answer comes from here on.
+		hold();
+		const closing = runtime.close();
+		finish();
+		await closing;
+		expect(jobs.get(job.id).status).toBe("interrupted");
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Interrupted", "first live output");
+		});
+	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"shows the recorded output of a cancelled job on its card, also once drawn afresh (%s)",
+		async (tuiMode) => {
+			const fixture = await createFixture(tuiMode);
+			const { access, terminal, jobs, job, finish } = fixture;
+			await acknowledgeLaunch(fixture);
+			await jobs.cancel(job.id);
+			finish();
+			await jobs.wait([job.id]);
+			const expectCard = () =>
+				vi.waitFor(async () => {
+					access.workRowsCoalescer.flush();
+					await terminal.waitForRender();
+					expect(terminal.getViewport().join("\n")).toContain("Cancelled · Run focused integration checks");
+					expect(terminal.getViewport().join("\n")).toContain("final output");
+				});
+			await expectCard();
+			access.transcript.rebuild();
+			await expectCard();
+		},
+	);
+
+	it("writes the card to scrollback with what it last had when its output cannot be read", async () => {
+		const { terminal, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();
+		const answers = hold();
+		finish();
+		await jobs.wait([job.id]);
+		await draw();
+		expect(terminal.getViewport().join("\n")).toContain("Completed · Run focused integration checks");
+		expect(scrollback()).toEqual([]);
+
+		answers.reject(new Error("The host did not answer"));
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Completed", "first live output");
+		});
+	});
+
+	it("writes the card of a job without output to scrollback once the job ended", async () => {
+		const { jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();
+		hold(async () => ({
+			workId: job.id,
+			text: "",
+			offset: 0,
+			nextOffset: null,
+			totalScalars: 0,
+			truncated: false,
+			final: true,
+		})).resolve();
+		finish();
+		await jobs.wait([job.id]);
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Completed");
+		});
+	});
+
 	it("replays a settled launch's recorded outcome once its job left the jobs list", async () => {
 		const fixture = await createFixture("regular");
 		const { access, jobs, job, finish } = fixture;
@@ -1012,7 +1201,7 @@ describe("interactive background jobs", () => {
 			access.ui.requestRender();
 			await terminal.waitForRender();
 			expect(terminal.getViewport().join("\n")).toContain("X".repeat(80));
-			terminal.sendInput("\x1bj");
+			terminal.sendInput("\x1bJ");
 			await terminal.waitForRender();
 			expect(terminal.getViewport().slice(1, -1).join("\n")).not.toContain("X");
 			expect(access.ui.getFocusedComponent()).toBeInstanceOf(WorkInspector);

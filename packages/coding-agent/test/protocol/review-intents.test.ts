@@ -11,6 +11,7 @@ import { createIrohRemoteRpcGrant } from "../../src/core/remote/iroh/access-gran
 import type { ReviewWorkflowResult } from "../../src/core/review.ts";
 import { type ReviewEngineDeclaration, ReviewEngineRegistry } from "../../src/core/review-engine.ts";
 import type { ParsedReview } from "../../src/core/review-report.ts";
+import { checkReviewStart, type ReviewStartSession } from "../../src/core/review-start.ts";
 import {
 	acknowledgeReviewRun,
 	appendReviewRun,
@@ -170,9 +171,10 @@ describe("durable review lifecycle intents", () => {
 			const opened = await intentRegistry.invoke(ctx, "review_open_session", { runId: "review:test" });
 			expect(opened.conversation).toBe(replacementManager.getSessionId());
 			const seedMessages = replacementManager.getBranch().filter((entry) => entry.type === "custom_message");
-			expect(seedMessages).toHaveLength(1);
-			const seedMessage = seedMessages[0] as { details?: { findings?: Array<{ id: string }> } };
-			expect(seedMessage.details?.findings?.map((finding) => finding.id)).toEqual(["finding-1", "finding-2"]);
+			expect(seedMessages).toMatchObject([
+				{ customType: "review", display: true, details: { findings: [{ id: "finding-1" }, { id: "finding-2" }] } },
+				{ customType: "review-fix-context", display: false },
+			]);
 			const sourceAcknowledgedAt = getReviewRun(manager, "review:test")?.acknowledgedAt;
 			expect(sourceAcknowledgedAt).toEqual(expect.any(Number));
 			if (testCase.acknowledgedAt !== undefined) expect(sourceAcknowledgedAt).toBe(testCase.acknowledgedAt);
@@ -221,7 +223,7 @@ describe("review intent with an engine", () => {
 		};
 	}
 
-	function setup(engine = swarm(), remote = false) {
+	function setup(engine = swarm(), remote = false, trusted = true) {
 		const manager = SessionManager.inMemory("/workspace");
 		const reviewEngines = new ReviewEngineRegistry();
 		reviewEngines.register(engine);
@@ -229,8 +231,23 @@ describe("review intent with an engine", () => {
 			status: "accepted",
 			workId: "review:engine",
 		}));
+		const session = {
+			reviewEngines,
+			settingsManager: { isProjectTrusted: () => trusted },
+			reviewableToolNames: () => ["bash"],
+		};
 		const ctx = {
-			...contextOf(manager, { runReview }, { reviewEngines, getAllTools: () => [{ name: "bash" }] }),
+			...contextOf(
+				manager,
+				{
+					// As the host's service does: the start checks what was asked for before anything runs.
+					runReview: async (target, options) => {
+						checkReviewStart(session as unknown as ReviewStartSession, target, options);
+						return await runReview(target, options);
+					},
+				},
+				session,
+			),
 			...(remote
 				? { profile: { name: "remote" as const, grant: createIrohRemoteRpcGrant(["conversation.control.v1"]) } }
 				: {}),
@@ -244,6 +261,46 @@ describe("review intent with an engine", () => {
 		await intentRegistry.invoke(ctx, "review", { target: "uncommitted", engine: "standard" });
 		expect(runReview).toHaveBeenCalledTimes(2);
 		for (const call of runReview.mock.calls) expect(call[1]).not.toHaveProperty("engine");
+	});
+
+	test("permits trusted streamlined verification without granting remote tools or changing controls", async () => {
+		const local = setup();
+		const input = { target: "pr", number: "42", engineParams: { streamlined: true } } as const;
+		await intentRegistry.invoke(local.ctx, "review", input);
+		expect(local.runReview).toHaveBeenCalledWith(
+			{ kind: "pr", number: "42" },
+			{
+				remote: false,
+				requireConfirmation: false,
+				controls: {},
+				engineParams: { streamlined: true },
+			},
+		);
+		const invalid: Record<string, string | boolean>[] = [
+			{ streamlined: "false" },
+			{ streamlined: true, extra: true },
+		];
+		for (const engineParams of invalid) {
+			await expect(intentRegistry.invoke(local.ctx, "review", { ...input, engineParams })).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+		}
+		expect(local.runReview).toHaveBeenCalledTimes(1);
+		const remote = setup(swarm(), true);
+		await intentRegistry.invoke(remote.ctx, "review", { ...input, engine: "standard" });
+		expect(remote.runReview).toHaveBeenCalledWith(
+			{ kind: "pr", number: "42" },
+			{ remote: true, requireConfirmation: true, controls: {}, engineParams: { streamlined: true } },
+		);
+		await expect(intentRegistry.invoke(remote.ctx, "review", { ...input, tools: ["bash"] })).rejects.toMatchObject({
+			code: "not_allowed",
+		});
+		expect(remote.runReview).toHaveBeenCalledTimes(1);
+		const untrusted = setup(swarm(), true, false);
+		await expect(intentRegistry.invoke(untrusted.ctx, "review", input)).rejects.toMatchObject({
+			code: "not_allowed",
+		});
+		expect(untrusted.runReview).not.toHaveBeenCalled();
 	});
 
 	test("hands the engine's id to the host that runs it", async () => {
@@ -273,6 +330,7 @@ describe("review intent with an engine", () => {
 			{ engine: SWARM, tools: ["python"] },
 			"Not available to reviews: python",
 		],
+		["a workspace file tool", { tools: ["read"] }, "Not available to reviews: read"],
 	])("refuses %s before anything starts", async (_name, input, message) => {
 		const { ctx, runReview } = setup();
 		await expect(
@@ -363,7 +421,7 @@ describe("review intent with an engine", () => {
 		});
 		expect(remote.runReview).toHaveBeenCalledWith(
 			{ kind: "uncommitted" },
-			// The run checks them again against the engine it runs, and fills in the defaults.
+			// The start fills in the defaults.
 			expect.objectContaining({ engineParams: { workers: 4 } }),
 		);
 		remote.runReview.mockClear();

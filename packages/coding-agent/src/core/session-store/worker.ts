@@ -664,7 +664,7 @@ function findContinuationSession(cwd: string | null): SessionStoreSessionSummary
 					LIMIT 1
 				) AS pendingInputAt
 			FROM sessions
-			WHERE ${filter.sql}
+			WHERE ${filter.sql} AND origin IS NULL
 		)
 		SELECT ${SUMMARY_RESULT_COLUMNS}
 		FROM continuation_candidates

@@ -1,16 +1,20 @@
 /**
  * The work inspector (RFC §7.3, §10): every work item of the conversation in
- * one list, whatever its kind. An item's detail shows its state, progress,
- * kind detail (`UiNode`), result summary or error, and its output's newest
- * text, read with `work_output` again whenever its live value changes; the
- * actions are the ones its kind allows:
- * cancel, resume suspended work, and open the conversation it runs in or
- * produced. A conversation the work runs in opens as a read-only view, which
- * loads its older entries as it scrolls up when it has them, and lists its
- * own work, whose conversations open the same way at any depth.
+ * one list, whatever its kind. A background job that runs one subagent shares
+ * a row with it: the subagent under the job's title, cancelled through the
+ * job. Every other item has a row of its own. The groups a tool call's items
+ * form ({@link semanticWorkGroups}) are the footer's work list's too. An
+ * item's detail shows its state, progress, kind detail (`UiNode`), result
+ * summary or error, and its output's newest text, read with `work_output`
+ * again whenever its live value changes; the actions are the ones its kind
+ * allows: cancel, resume suspended work, and open the conversation it runs in
+ * or produced. A conversation the work runs in opens as a read-only view,
+ * which loads its older entries as it scrolls up when it has them, and lists
+ * its own work, whose conversations open the same way at any depth.
  * Inspecting never starts inference or stops work by itself.
  */
 
+import type { AssistantMessage } from "@hansjm10/volt-ai";
 import type { ClientWorkItem, LiveValue, UiNode } from "@hansjm10/volt-protocol";
 import {
 	type Component,
@@ -20,6 +24,7 @@ import {
 	Markdown,
 	type RenderFrame,
 	SelectList,
+	STATE_GLYPHS,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
@@ -29,6 +34,7 @@ import { isCorrectableRejection } from "../../../core/tool-rejection.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
+import { assistantFailureText } from "./assistant-message.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 
 /** A live `work/<workId>` value: present while this host's executor runs the work. */
@@ -108,7 +114,7 @@ export interface WorkInspectorOptions {
 	title?: string;
 }
 
-const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 
 /** Work text stays literal: no terminal controls or bidi overrides; tabs become spaces. */
 export function workDisplayText(text: string): string {
@@ -125,18 +131,18 @@ export function workStateLabel(view: Pick<WorkItemView, "item" | "live" | "suspe
 }
 
 const STATE_STYLES: Record<string, { glyph: string; color: "accent" | "warning" | "success" | "error" | "muted" }> = {
-	running: { glyph: "●", color: "accent" },
-	cancelling: { glyph: "◌", color: "warning" },
+	running: { glyph: STATE_GLYPHS.active, color: "accent" },
+	cancelling: { glyph: STATE_GLYPHS.pending, color: "warning" },
 	"awaiting approval": { glyph: "?", color: "warning" },
-	suspended: { glyph: "‖", color: "warning" },
-	completed: { glyph: "✓", color: "success" },
-	failed: { glyph: "✗", color: "error" },
-	cancelled: { glyph: "○", color: "muted" },
-	interrupted: { glyph: "○", color: "muted" },
+	suspended: { glyph: "⡇⢸", color: "warning" },
+	completed: { glyph: STATE_GLYPHS.done, color: "success" },
+	failed: { glyph: STATE_GLYPHS.failed, color: "error" },
+	cancelled: { glyph: STATE_GLYPHS.skipped, color: "muted" },
+	interrupted: { glyph: STATE_GLYPHS.skipped, color: "muted" },
 };
 
 function stateStyle(label: string): { glyph: string; color: "accent" | "warning" | "success" | "error" | "muted" } {
-	return STATE_STYLES[label] ?? { glyph: "●", color: "muted" };
+	return STATE_STYLES[label] ?? { glyph: STATE_GLYPHS.active, color: "muted" };
 }
 
 /** An item's state, styled, with its glyph. */
@@ -146,10 +152,11 @@ export function styledWorkState(view: Pick<WorkItemView, "item" | "live" | "susp
 	return theme.fg(style.color, `${style.glyph} ${label}`);
 }
 
-/** An item's state as its glyph alone, styled. */
-export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "suspended">): string {
-	const style = stateStyle(workStateLabel(view));
-	return theme.fg(style.color, style.glyph);
+/** An item's state as its glyph alone, styled; running work shows `spinner` in its place, when given. */
+export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "suspended">, spinner?: string): string {
+	const label = workStateLabel(view);
+	const style = stateStyle(label);
+	return theme.fg(style.color, label === "running" && spinner !== undefined ? spinner : style.glyph);
 }
 
 /** How long an item ran or runs (in whole seconds while it runs); empty for suspended work, and when the log has no start time. */
@@ -166,6 +173,116 @@ export function workTiming(
 /** The title on one line. */
 export function workTitle(item: Pick<ClientWorkItem, "title">): string {
 	return workDisplayText(item.title).replace(/\s+/g, " ").trim() || "(untitled)";
+}
+
+/** An item's progress text on one line: its live value's while it runs here, else its latest checkpoint's. */
+export function progressText(view: WorkItemView): string | undefined {
+	const text = (view.live?.progress ?? view.item.progress)?.text;
+	const line = text === undefined ? "" : workDisplayText(text).replace(/\s+/g, " ").trim();
+	return line || undefined;
+}
+
+/** Open states from most to least active: a group shows its most active item's. */
+const OPEN_STATE_ORDER = ["running", "cancelling", "awaiting approval", "suspended"];
+
+function activityRank(view: WorkItemView): number {
+	const rank = OPEN_STATE_ORDER.indexOf(workStateLabel(view));
+	return rank === -1 ? OPEN_STATE_ORDER.length : rank;
+}
+
+/** The work one tool call started, or one item no tool call started. */
+export interface SemanticWorkGroup {
+	/** The group as one item. */
+	readonly view: WorkItemView;
+	/** What the call works on, first-started first: every item, or, with a `job`, the subagents and items that open. */
+	readonly members: readonly WorkItemView[];
+	/** The background job that runs the members. */
+	readonly job?: WorkItemView;
+}
+
+/**
+ * A group as one item: the first member of a `job` under the job's title, else the first-started open item. Its state
+ * and times are its most active open item's, first-started among equals, and its progress is the newest one an open
+ * item reports. Once every item ended, all but the job's title is the first member's.
+ */
+function groupView(
+	byStart: readonly WorkItemView[],
+	members: readonly WorkItemView[],
+	job: WorkItemView | undefined,
+): WorkItemView {
+	const open = byStart.filter((view) => view.item.outcome === undefined);
+	const lead = (job ? members[0] : (open[0] ?? byStart[0]))!;
+	const active = open.length === 0 ? lead : open.reduce((a, b) => (activityRank(b) < activityRank(a) ? b : a));
+	const reporting = open.findLast((view) => progressText(view) !== undefined) ?? lead;
+	return {
+		item: {
+			...lead.item,
+			title: (job ?? lead).item.title,
+			state: active.item.state,
+			outcome: active.item.outcome,
+			progress: reporting.item.progress,
+			detail: reporting.item.detail,
+		},
+		live: reporting.live,
+		suspended: active.suspended,
+		startedAt: active.startedAt,
+		finishedAt: active.finishedAt,
+		actions: { ...lead.actions, cancel: lead.actions.cancel || job?.actions.cancel === true },
+	};
+}
+
+/**
+ * `items` grouped by the tool call that started them, in source order by each group's first item. A job whose call also
+ * started a subagent, or an item that opens, only runs it: the group shows as that work, not as a job.
+ */
+export function semanticWorkGroups(items: readonly WorkItemView[]): SemanticWorkGroup[] {
+	const groups = new Map<string | WorkItemView, WorkItemView[]>();
+	for (const view of items) {
+		const key = view.item.toolCallId ?? view;
+		const group = groups.get(key);
+		if (group) group.push(view);
+		else groups.set(key, [view]);
+	}
+	return [...groups.values()].map((group) => {
+		const byStart = group.sort((left, right) => left.item.startedOrdinal - right.item.startedOrdinal);
+		const job = byStart.find((view) => view.item.kind === "job");
+		const wrapped = job
+			? byStart.filter((view) => view !== job && (view.item.kind === "subagent" || view.actions.open))
+			: [];
+		if (!job || wrapped.length === 0) return { view: groupView(byStart, byStart, undefined), members: byStart };
+		return { view: groupView(byStart, wrapped, job), members: wrapped, job };
+	});
+}
+
+/** A row of the inspector: an item, or a background job's only subagent together with the `job`. */
+interface WorkRow extends WorkItemView {
+	readonly job?: WorkItemView;
+}
+
+/** The inspector's rows, in source order; a job and its only member share the place of the one that comes first. */
+function workRows(items: readonly WorkItemView[]): WorkRow[] {
+	const shared = new Map<WorkItemView, WorkRow>();
+	for (const { view, members, job } of semanticWorkGroups(items)) {
+		if (!job || members.length !== 1) continue;
+		const row = { ...view, job };
+		shared.set(job, row);
+		shared.set(members[0]!, row);
+	}
+	return [...new Set(items.map((view) => shared.get(view) ?? view))];
+}
+
+/** The row of the item `workId`, or of the job that shares it. */
+function workRow(rows: readonly WorkRow[], workId: string | undefined): WorkRow | undefined {
+	return rows.find((row) => row.item.workId === workId) ?? rows.find((row) => row.job?.item.workId === workId);
+}
+
+/**
+ * What a cancel of `workId` cancels: the job for its only subagent, since a job cancelled ends its subagent with it and
+ * a subagent cancelled alone fails its job; otherwise the item itself.
+ */
+export function workToCancel(items: readonly WorkItemView[], workId: string): WorkItemView | undefined {
+	const row = workRow(workRows(items), workId);
+	return row?.job?.actions.cancel ? row.job : row;
 }
 
 /** The progress an item reports: its live value's while it runs here, else its latest checkpoint's. */
@@ -209,7 +326,7 @@ export function workProgressNodes(view: WorkItemView): UiNode[] {
 	return nodes;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -236,8 +353,9 @@ function toolSummary(args: unknown): string {
 }
 
 /**
- * A conversation's messages as transcript lines: user and assistant text, tool calls with their outcome. A call the
- * tool rejected for the agent to correct is left out, as the transcript leaves it out (`isCorrectableRejection`).
+ * A conversation's messages as transcript lines: user and assistant text, tool calls with their outcome, and why a
+ * response failed or was stopped, which also ends its calls without a result. A call the tool rejected for the agent
+ * to correct is left out, as the transcript leaves it out (`isCorrectableRejection`).
  */
 export function conversationLines(messages: readonly unknown[], width: number): string[] {
 	const lines: string[] = [];
@@ -263,6 +381,7 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 			continue;
 		}
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+		const failure = assistantFailureText(message as Pick<AssistantMessage, "stopReason" | "error">);
 		for (const block of message.content) {
 			if (!isRecord(block)) continue;
 			if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
@@ -275,11 +394,13 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 				typeof block.name === "string" &&
 				!corrected.has(block.id)
 			) {
-				const glyph = failed.has(block.id)
-					? theme.fg("error", "✗")
-					: settled.has(block.id)
-						? theme.fg("success", "✓")
-						: theme.fg("accent", "●");
+				const unanswered = !settled.has(block.id);
+				const glyph =
+					failed.has(block.id) || (unanswered && failure !== undefined)
+						? theme.fg("error", STATE_GLYPHS.failed)
+						: unanswered
+							? theme.fg("accent", STATE_GLYPHS.active)
+							: theme.fg("success", STATE_GLYPHS.done);
 				const summary = toolSummary(block.arguments);
 				lines.push(
 					truncateToWidth(
@@ -289,10 +410,9 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 				);
 			}
 		}
-		if (typeof message.errorMessage === "string" && message.errorMessage) {
-			for (const line of wrapTextWithAnsi(theme.fg("error", workDisplayText(message.errorMessage)), width)) {
-				lines.push(line);
-			}
+		if (failure !== undefined) {
+			lines.push("");
+			for (const line of wrapTextWithAnsi(theme.fg("error", workDisplayText(failure)), width)) lines.push(line);
 		}
 	}
 	return lines;
@@ -380,15 +500,11 @@ export class WorkInspector implements Component {
 		this.options.onClose();
 	}
 
-	private selected(): WorkItemView | undefined {
-		return this.source.items().find((view) => view.item.workId === this.selectedId);
-	}
-
-	/** In the list, keep an item selected: the first one once the selected one is gone. */
-	private ensureSelection(items: readonly WorkItemView[]): void {
-		if (this.mode === "list" && !items.some((view) => view.item.workId === this.selectedId)) {
-			this.selectedId = items[0]?.item.workId;
-		}
+	/** Select the selected row by its own id; in the list, the first row once the selected one is gone. */
+	private ensureSelection(rows: readonly WorkRow[]): WorkRow | undefined {
+		const row = workRow(rows, this.selectedId) ?? (this.mode === "list" ? rows[0] : undefined);
+		if (row || this.mode === "list") this.selectedId = row?.item.workId;
+		return row;
 	}
 
 	handleInput(data: string): void {
@@ -402,13 +518,13 @@ export class WorkInspector implements Component {
 			this.nested.handleInput(data);
 			return;
 		}
-		this.ensureSelection(this.source.items());
-		const view = this.selected();
+		const view = this.ensureSelection(workRows(this.source.items()));
 		switch (this.mode) {
 			case "confirm":
 				if (keys.matches(data, "tui.select.confirm") && view) {
 					this.mode = "detail";
-					this.act(() => this.source.cancel(view.item.workId), "This work can no longer be cancelled");
+					const { workId } = (workToCancel(this.source.items(), view.item.workId) ?? view).item;
+					this.act(() => this.source.cancel(workId), "This work can no longer be cancelled");
 				} else if (keys.matches(data, "tui.select.cancel")) {
 					this.mode = "detail";
 				}
@@ -450,7 +566,7 @@ export class WorkInspector implements Component {
 	}
 
 	/** Cancel or resume `view` when `data` asks to and its kind allows it. */
-	private action(data: string, view: WorkItemView | undefined): boolean {
+	private action(data: string, view: WorkRow | undefined): boolean {
 		const keys = getKeybindings();
 		if (!view) return false;
 		if (keys.matches(data, "app.work.cancel")) {
@@ -610,7 +726,7 @@ export class WorkInspector implements Component {
 	 */
 	private syncOutput(): void {
 		if (this.mode === "list" || this.selectedId === undefined) return;
-		const view = this.selected();
+		const view = workRow(workRows(this.source.items()), this.selectedId);
 		if (!view) return;
 		const workId = view.item.workId;
 		const { detail: _detail, ...live } = view.live ?? { kind: "work", workId };
@@ -636,9 +752,8 @@ export class WorkInspector implements Component {
 		if (this.nested) return this.nested.render(width);
 		const height = Math.max(1, this.options.getHeight());
 		const innerWidth = Math.max(1, width - 4);
-		const items = this.source.items();
-		this.ensureSelection(items);
-		const view = this.selected();
+		const rows = workRows(this.source.items());
+		const view = this.ensureSelection(rows);
 		if (this.mode !== "list" && !view) this.mode = "list";
 		let lines: string[];
 		let footer: string[];
@@ -653,7 +768,7 @@ export class WorkInspector implements Component {
 				({ lines, footer } = this.renderDetail(view!, innerWidth, height));
 				break;
 			default:
-				({ lines, footer } = this.renderList(items, view, innerWidth, height));
+				({ lines, footer } = this.renderList(rows, view, innerWidth, height));
 		}
 		if (this.notice) {
 			for (const line of wrapTextWithAnsi(theme.fg("warning", this.notice), innerWidth)) lines.push(line);
@@ -841,7 +956,7 @@ export class WorkInspector implements Component {
 
 	private renderConversation(width: number, height: number): { lines: string[]; footer: string[] } {
 		const conversation = this.conversation?.view;
-		const work = conversation?.work?.items().length ?? 0;
+		const work = workRows(conversation?.work?.items() ?? []).length;
 		const footer = this.hints(
 			[
 				[["tui.select.up", "tui.select.down"], "scroll"],

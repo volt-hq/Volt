@@ -47,6 +47,12 @@ export interface SessionWorktreeDaemon {
 	list?(cwd: string): Promise<ControlWorktreeStatus[]>;
 	/** Remove the worktree `id`, keeping its branch; refused while it is dirty or busy. */
 	remove?(cwd: string, id: string): Promise<void>;
+	/**
+	 * Close the finished subagents of the conversation `sessionId` in the worktree at `root`, which they keep
+	 * busy while they are open. Resolves within a bounded time with how many keep it: `open` ones still run, or
+	 * a client is viewing them, and then none closes; `closing` ones have not finished closing yet.
+	 */
+	closeSubagents?(sessionId: string, root: string): Promise<{ open: number; closing: number }>;
 }
 
 interface LocalWorktreeOwnership {

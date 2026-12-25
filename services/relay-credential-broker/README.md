@@ -30,7 +30,7 @@ PostgreSQL is the broker's only state store. Embedded, checksummed migrations cr
 
 Remaining production blockers:
 
-- Canary and production now use separate Cloud Run, Cloud SQL, Secret Manager, KMS, issuer, audience, JWKS, and relay authority. Production uses a Cloud Armor-protected external HTTPS load balancer, private-ingress Cloud Run, regional-HA PostgreSQL with point-in-time recovery, and a successful pre-admission restore drill. Production alert policies, secret-free operator dashboards, and administrative runbooks remain outstanding.
+- Canary and production now use separate Cloud Run, Cloud SQL, Secret Manager, KMS, issuer, audience, JWKS, and relay authority. Production is reached directly at Cloud Run and uses single-zone PostgreSQL with point-in-time recovery; a restore drill passed before admission. Its load balancer, Cloud Armor policy and database standby were removed on 2026-12-08 to save cost (see [Production topology](#production-topology-since-2026-12-08)). Production alert policies, secret-free operator dashboards, and administrative runbooks remain outstanding.
 - Both managed relays now run the published strict-expiry artifact with SHA-256 `e7dff08edd35abc7d66244682d3136e2cb4c3288ac455a2b424435646fe3e1ca`, a 900-second maximum token lifetime, and 30-second clock skew. The pinned relay tests cover idle and sustained established connections plus blocked writes at expiry. Relay rejection metrics and crash, replay, key-rotation, and log-redaction drills remain outstanding.
 - Bounded daemon re-registration after relay restart is implemented behind a native-version safety gate, but remains blocked until `@hansjm10/volt-iroh` publishes the watcher runtime fix merged in [iroh-ffi #281](https://github.com/n0-computer/iroh-ffi/pull/281). Unsafe 1.0.0/1.1.0 watcher APIs are never called.
 
@@ -249,7 +249,7 @@ Cloud Run is private by default. The deployed canary uses `VOLT_CREDENTIAL_CANAR
 
 Build and deploy from a clean checkout of the merged commit: the image tag is the checkout's `HEAD`, so building from a branch ships a pre-merge image. `deploy` replaces every environment variable, so it needs the `VOLT_APP_STORE_CANARY_*` identifiers and `VOLT_CREDENTIAL_CANARY_PUBLIC=1` for the public canary; copy the current values from the live revision. After `gcloud run deploy`, the script routes all traffic to the latest revision, overriding any pin to a named revision. A revision that fails startup fails the deploy and never takes traffic. To roll back, run `gcloud run services update-traffic relay-credential-broker-canary --region us-central1 --project volt-3fae7 --to-revisions <revision>=100`; the next deploy clears that pin. A binary that predates migrations a newer revision applied cannot start against that database.
 
-`credentials-canary.volt-cli.dev` maps to the canary Cloud Run service. Authoritative DNS for `credentials.volt-cli.dev` points to the separate production HTTPS load balancer. Cloud Run retains a dormant production-hostname mapping to the canary service as rollback metadata, but it is not in the authoritative DNS path. Each broker revision still has one scalar `VOLT_CREDENTIAL_ISSUER` and one scalar `VOLT_CREDENTIAL_AUDIENCE`; request hostname does not select claims, and dual issuer/audience operation is unsupported.
+`credentials-canary.volt-cli.dev` maps to the canary Cloud Run service. `credentials.volt-cli.dev` maps to the separate production Cloud Run service. Each broker revision still has one scalar `VOLT_CREDENTIAL_ISSUER` and one scalar `VOLT_CREDENTIAL_AUDIENCE`; request hostname does not select claims, and dual issuer/audience operation is unsupported.
 
 The canary authority cutover completed on 2026-08-23:
 
@@ -263,7 +263,7 @@ A canary token-authority rollback still requires both sides of the authority pai
 
 ### Production authority cutover
 
-The production authority cutover completed on 2026-08-23:
+The production authority cutover completed on 2026-08-23. The load balancer and the regional database it describes were changed later (see [Production topology](#production-topology-since-2026-12-08)):
 
 - Cloud Run revision `relay-credential-broker-production-prod-20260823044141` runs pinned image digest `sha256:c2914acca78db7adf5e92f081a7bb5b23f40b5a7e5a8c45e6852f72dac5380fe` with exact issuer `https://credentials.volt-cli.dev`, audience `volt-iroh-relay`, KMS version `relay-production/signing/1`, and numeric database secret version `1`.
 - Cloud SQL instance `volt-relay-credentials-production` is regional HA with point-in-time recovery, 14 retained backups, seven transaction-log days, and deletion protection. A point-in-time restore drill passed before admission; post-acceptance backup `1787464174160` completed with zero active grants and endpoints.
@@ -272,6 +272,14 @@ The production authority cutover completed on 2026-08-23:
 - Fresh simulator enrollment passed explicit identity confirmation, temporary App Check debug-token approval and revocation, broker approval/exchange, independently verified node-bound 900-second EdDSA JWT claims, explicit refresh, cold app relaunch with fresh authenticated RPC connections, app endpoint revocation, host grant revocation, revoked-refresh denial, and local authority cleanup.
 
 Production rollback must retain the production database and key authority. DNS rollback to the canary service or restoring the pre-strict relay binary is invalid after production grants exist.
+
+### Production topology since 2026-12-08
+
+To save cost, production runs without the edge and the standby it was admitted with:
+
+- `credentials.volt-cli.dev` is a CNAME to a Cloud Run domain mapping for `relay-credential-broker-production`, with a Google-managed certificate. The external HTTPS load balancer, its address and the Cloud Armor policy `relay-credential-broker-production-v1` were deleted.
+- The service's ingress is `all`, so it also answers at its `run.app` URLs. Nothing in front of it limits requests by address, host, route or method: the broker's own limits below are the only ones. Its per-minute budgets are kept by each instance, and production runs at most two.
+- Cloud SQL instance `volt-relay-credentials-production` is a zonal `db-f1-micro` without a standby. Backups, point-in-time recovery and deletion protection are unchanged.
 
 ### Production deploys
 
@@ -287,11 +295,21 @@ There is no production deploy script. Deploy the exact image digest accepted on 
      --revision-suffix prod-<commit> --no-traffic
    ```
 
-3. Confirm the revision is Ready (startup runs migrations and fails on any mismatch) and that its issuer, audience, and KMS key version are unchanged.
-4. Move traffic: `gcloud run services update-traffic relay-credential-broker-production --region us-central1 --project volt-3fae7 --to-revisions relay-credential-broker-production-prod-<commit>=100`.
+3. Confirm the revision is Ready and that its issuer, audience, and KMS key version are unchanged. Ready does not mean that it has started: Cloud Run starts no instance of a revision without traffic.
+4. Give it a tenth of the traffic: `gcloud run services update-traffic relay-credential-broker-production --region us-central1 --project volt-3fae7 --to-revisions relay-credential-broker-production-prod-<commit>=10,<current revision>=90`. Request `/readyz` a few times, and wait for `relay credential service listening` in the new revision's log. It is written only after startup has run the migrations and signed a test message with the KMS key. Then move all traffic with `--to-revisions relay-credential-broker-production-prod-<commit>=100`.
 5. Through `https://credentials.volt-cli.dev`, confirm `/readyz` and `/.well-known/jwks.json` return 200 with the production key and an unknown route returns 404.
 
-Revision `relay-credential-broker-production-prod-28d599d5a` (2026-12-04, migrations 0006 and 0007) followed this procedure after on-demand backup `1796392932543`.
+Revision `relay-credential-broker-production-prod-28d599d5a` (2026-12-04, migrations 0006 and 0007) followed this procedure after on-demand backup `1796392932543`. Revision `relay-credential-broker-production-prod-dbba29948` (2026-12-22, no migrations) runs image digest `sha256:f2985328d5fcf2584581c2ff475633670fc1e69d1e10d94c196cb2757121a573`, built with Go 1.27.5 and accepted on canary revision `relay-credential-broker-canary-00029-r7q`. Revision `relay-credential-broker-production-prod-5c545e5b5` (2026-12-22, no migrations) adds the App Store notification budget. It runs image digest `sha256:d1c003796357e6c7770ac25ce83c999d7ac9098711cad22ec3e564ccc378117e`, accepted on canary revision `relay-credential-broker-canary-00030-zbs`, where the budget was seen to refuse requests and reset.
+
+Later deploys are not recorded here. A revision is named after the commit it was built from, and this lists the latest with their images:
+
+```sh
+gcloud run revisions list --service relay-credential-broker-production \
+  --region us-central1 --project volt-3fae7 --limit 5 \
+  --format 'table(metadata.name,metadata.creationTimestamp,spec.containers[0].image)'
+```
+
+To roll back, move all traffic to the revision before the live one, unless migrations came in between (step 1).
 
 ### Production cost suspension
 
@@ -304,7 +322,7 @@ cd services/relay-credential-broker
 ./deploy/production-database.sh on
 ```
 
-`off` requires an exact interactive confirmation; automation must pass `--yes`. It changes only the production instance's activation policy and never deletes data or changes Cloud Run, load-balancer, Cloud Armor, KMS, relay, or DNS resources. Pairing, token refresh, and revocation are unavailable while SQL is stopped, and already issued relay JWTs remain valid until their short expiry. Storage, backups, the load balancer, and Cloud Armor continue to incur charges.
+`off` requires an exact interactive confirmation; automation must pass `--yes`. It changes only the production instance's activation policy and never deletes data or changes Cloud Run, KMS, relay, or DNS resources. Pairing, token refresh, and revocation are unavailable while SQL is stopped, and already issued relay JWTs remain valid until their short expiry. Storage and backups continue to incur charges.
 
 ### Canary monitoring
 
@@ -357,3 +375,4 @@ The dashboard covers pairing outcomes and logs, broker status and latency, Cloud
 | `VOLT_CREDENTIAL_MAX_BOOTSTRAP_REQUESTS_PER_MINUTE` | `60` | Process-wide unauthenticated bootstrap budget; canary runs one broker instance so direct Cloud Run traffic cannot bypass it. |
 | `VOLT_CREDENTIAL_MAX_APPROVAL_REQUESTS_PER_MINUTE` | `120` | Process-wide App Check approval budget applied before verification and database work. |
 | `VOLT_CREDENTIAL_MAX_EXCHANGE_REQUESTS_PER_MINUTE` | `600` | Process-wide claim exchange budget applied before database work. |
+| `VOLT_CREDENTIAL_MAX_NOTIFICATION_REQUESTS_PER_MINUTE` | `120` | Process-wide App Store notification budget applied before the body is read and Apple's signature is verified. |

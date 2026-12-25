@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 import { spawnProcess, spawnProcessSync } from "../../utils/child-process.ts";
 import { CollectionGate } from "./collection-gate.ts";
 import type { LspLaunchSource } from "./command-resolver.ts";
-import { languageIdForExtension } from "./config.ts";
+import { isNativeTypeScriptExtension, languageIdForExtension } from "./config.ts";
 import { isManagedLspObservation } from "./managed-observation.ts";
 import { LspOperationError, type LspResult, lspErrorResult, lspResult, waitForLsp } from "./outcome.ts";
 import type { LspTracer } from "./trace.ts";
@@ -106,8 +106,7 @@ interface PublishedDiagnostics {
 }
 
 interface PublishWaiter {
-	uri: string;
-	sinceSeq: number;
+	keys: readonly string[];
 	resolve: () => void;
 }
 
@@ -288,6 +287,17 @@ function normalizeUri(uri: string): string {
 	return process.platform === "win32" ? decoded.toLowerCase() : decoded;
 }
 
+function validRange(range: LspRange | undefined): boolean {
+	return [range?.start, range?.end].every(
+		(position) =>
+			position &&
+			Number.isInteger(position.line) &&
+			position.line >= 0 &&
+			Number.isInteger(position.character) &&
+			position.character >= 0,
+	);
+}
+
 function validDiagnostics(value: unknown): value is LspDiagnostic[] {
 	return (
 		Array.isArray(value) &&
@@ -296,14 +306,7 @@ function validDiagnostics(value: unknown): value is LspDiagnostic[] {
 			const diagnostic = item as Partial<LspDiagnostic>;
 			return (
 				typeof diagnostic.message === "string" &&
-				[diagnostic.range?.start, diagnostic.range?.end].every(
-					(position) =>
-						position &&
-						Number.isInteger(position.line) &&
-						position.line >= 0 &&
-						Number.isInteger(position.character) &&
-						position.character >= 0,
-				) &&
+				validRange(diagnostic.range) &&
 				(diagnostic.severity === undefined || [1, 2, 3, 4].includes(diagnostic.severity))
 			);
 		})
@@ -665,6 +668,89 @@ export class LspClient {
 		}
 	}
 
+	/** Only the native TypeScript server has this behavior, not other servers routed to the same extensions. */
+	private needsContentMapper(absolutePath: string): boolean {
+		return this.serverInfo?.name === "typescript" && !isNativeTypeScriptExtension(extname(absolutePath));
+	}
+
+	/** TS 7.1 returns a full [] even for files outside the project or with a broken mapper. */
+	private async checkContentMapper(uri: string, deadline: number, signal?: AbortSignal): Promise<boolean> {
+		// A symbol mapped back to the document is positive evidence. Both a failed mapper and a
+		// working mapper with no declarations can return [], so don't assume either in that case.
+		if (this.supportsMethod("textDocument/documentSymbol") && performance.now() < deadline) {
+			try {
+				const symbols = await this.request(
+					"textDocument/documentSymbol",
+					{ textDocument: { uri } },
+					signal,
+					deadline - performance.now(),
+				);
+				if (
+					Array.isArray(symbols) &&
+					symbols.some(
+						(symbol) =>
+							typeof symbol?.name === "string" &&
+							(symbol.location
+								? symbol.location.uri === uri && validRange(symbol.location.range)
+								: validRange(symbol.range)),
+					)
+				)
+					return true;
+			} catch (error) {
+				// An unsupported evidence request isn't a rejected diagnostic pull. Don't retry the pull.
+				if (!(error instanceof LspResponseError)) throw error;
+			}
+		}
+		// The first unversioned config publication can follow the file response. Give it the
+		// usual grace period for context only; neither silence nor an empty config proves coverage.
+		const remaining = Math.min(UNVERSIONED_REPUBLISH_GRACE_MS, deadline - performance.now());
+		if (remaining > 0) await this.waitForPublish(this.mapperConfigKeys(), 0, remaining, signal);
+		if (signal?.aborted) throw new LspOperationError("cancelled", "aborted", "Diagnostics collection aborted");
+		if (!this.isAlive)
+			throw new LspOperationError("unavailable", "server-exit", "Language server exited during diagnostics");
+		return false;
+	}
+
+	private mapperConfigKeys(): string[] {
+		return ["tsconfig.json", "jsconfig.json"].map((name) =>
+			normalizeUri(pathToFileURL(join(this.rootDir, name)).toString()),
+		);
+	}
+
+	private mapperUnavailable(source: LspResult["source"], enabled: boolean): LspDiagnosticResult {
+		const unavailable = (reason: string, text: string): LspDiagnosticResult => ({
+			...lspResult("unavailable", text, { source, reason }),
+			diagnostics: [],
+		});
+		const trust = "Only enable initializationOptions.runExternalCode for projects and mappers you trust";
+		for (const key of this.mapperConfigKeys()) {
+			// Project errors (extension, opt-in, repeated failure, resolution, manifest, startup)
+			// give context, not findings on the file. Don't match localized diagnostic prose.
+			const problem = this.published
+				.get(key)
+				?.diagnostics.find(
+					(item) => item.source === "ts" && [18066, 18068, 18070, 18075, 18077, 18099].includes(Number(item.code)),
+				);
+			if (!problem) continue;
+			const config = `${basename(key)} (TS${problem.code})`;
+			if (Number(problem.code) === 18068)
+				return unavailable(
+					"content-mapper-disabled",
+					`TypeScript content mappers are disabled in ${config}. ${trust}`,
+				);
+			const message = problem.message.split("\n", 1)[0].slice(0, 300).trimEnd().replace(/\.$/, "");
+			return unavailable(
+				"content-mapper-error",
+				`TypeScript last reported a content mapper error in ${config}: ${message}`,
+			);
+		}
+		if (!enabled) return unavailable("content-mapper-disabled", `TypeScript content mappers are disabled. ${trust}`);
+		return unavailable(
+			"content-mapper-unverified",
+			"TypeScript could not verify content mapper coverage. Check the mapper and file inclusion in the active tsconfig.json or jsconfig.json",
+		);
+	}
+
 	private async collectDiagnostics(
 		absolutePath: string,
 		content: string,
@@ -687,12 +773,23 @@ export class LspClient {
 		const isCurrentDocument = (): boolean =>
 			this.documents.get(key) === document && document?.version === version && document?.content === content;
 		let pullFailure: LspResult | undefined;
-		const collected = (diagnostics: LspDiagnostic[], evidence: Partial<LspResult>): LspDiagnosticResult => ({
-			...lspResult(diagnostics.length ? "success" : "empty", "", evidence),
-			diagnostics,
-			epoch: this.diagnosticEpoch,
-			diagnosticCount: diagnostics.length,
-		});
+		const needsMapper = this.needsContentMapper(absolutePath);
+		const mapperEnabled =
+			needsMapper && lookupConfigSection(this.options.initializationOptions, "runExternalCode") === true;
+		const collected = (
+			diagnostics: LspDiagnostic[],
+			evidence: Partial<LspResult>,
+			mapped = false,
+		): LspDiagnosticResult => {
+			if (needsMapper && !diagnostics.length && !mapped)
+				return this.mapperUnavailable(evidence.source ?? "none", mapperEnabled);
+			return {
+				...lspResult(diagnostics.length ? "success" : "empty", "", evidence),
+				diagnostics,
+				epoch: this.diagnosticEpoch,
+				diagnosticCount: diagnostics.length,
+			};
+		};
 		if (this.supportsPullDiagnostics) {
 			// A dependency sync can supersede even a request-ordered pull. Retry
 			// against the latest epoch, sharing the original two-request time budget.
@@ -715,9 +812,23 @@ export class LspClient {
 						});
 						break;
 					}
+					const mapped =
+						mapperEnabled &&
+						!result.items.length &&
+						pullEpoch === this.diagnosticEpoch &&
+						isCurrentDocument() &&
+						(await this.checkContentMapper(
+							uri,
+							Math.min(pullDeadline, performance.now() + requestTimeoutMs),
+							signal,
+						));
 					if (pullEpoch === this.diagnosticEpoch && isCurrentDocument()) {
 						this.everPublished = true;
-						return collected(result.items, { source: "pull", freshness: "fresh", reason: "current-pull" });
+						return collected(
+							result.items,
+							{ source: "pull", freshness: "fresh", reason: "current-pull" },
+							mapped,
+						);
 					}
 					pullFailure = lspResult("timeout", "Pull diagnostics superseded by document synchronization", {
 						reason: "superseded-pull",
@@ -763,7 +874,7 @@ export class LspClient {
 		let entry: PublishedDiagnostics | undefined;
 		while (true) {
 			const collectionEpoch = this.diagnosticEpoch;
-			await this.waitForPublish(key, waitSinceSeq, Math.max(0, deadline - performance.now()), signal);
+			await this.waitForPublish([key], waitSinceSeq, Math.max(0, deadline - performance.now()), signal);
 			entry = this.published.get(key);
 			// Unversioned publications may race a document or dependency sync.
 			// Apply the same grace window after recovery as after our own sync,
@@ -781,7 +892,7 @@ export class LspClient {
 					? deadline - performance.now()
 					: Math.min(deadline - performance.now(), UNVERSIONED_REPUBLISH_GRACE_MS);
 				if (remainingMs > 0) {
-					await this.waitForPublish(key, entry.seq, remainingMs, signal);
+					await this.waitForPublish([key], entry.seq, remainingMs, signal);
 					entry = this.published.get(key) ?? entry;
 				}
 			}
@@ -976,6 +1087,7 @@ export class LspClient {
 		const document = this.documents.get(key);
 		if (!this.isAlive || !entry || document?.content !== content) return undefined;
 		if (entry.epoch !== this.diagnosticEpoch && entry.version !== document.version) return undefined;
+		if (!entry.diagnostics.length && this.needsContentMapper(absolutePath)) return undefined;
 		return {
 			diagnostics: entry.diagnostics,
 			freshness: entry.version === undefined ? "unverified" : "fresh",
@@ -988,6 +1100,7 @@ export class LspClient {
 		const key = normalizeUri(pathToFileURL(absolutePath).toString());
 		const entry = this.published.get(key);
 		if (!this.isAlive || !this.documents.has(key) || entry?.epoch !== this.diagnosticEpoch) return undefined;
+		if (!entry.diagnostics.length && this.needsContentMapper(absolutePath)) return undefined;
 		return {
 			diagnostics: entry.diagnostics,
 			freshness: entry.version === undefined ? "unverified" : "fresh",
@@ -1182,9 +1295,13 @@ export class LspClient {
 		return { uri, changed: true };
 	}
 
-	private waitForPublish(key: string, sinceSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<void> {
-		const existing = this.published.get(key);
-		if ((existing && existing.seq > sinceSeq) || !this.isAlive || signal?.aborted) {
+	private waitForPublish(
+		keys: readonly string[],
+		sinceSeq: number,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		if (keys.some((key) => (this.published.get(key)?.seq ?? 0) > sinceSeq) || !this.isAlive || signal?.aborted) {
 			return Promise.resolve();
 		}
 		return new Promise((resolve) => {
@@ -1202,7 +1319,7 @@ export class LspClient {
 			};
 			const timer = setTimeout(finish, timeoutMs);
 			timer.unref();
-			const waiter: PublishWaiter = { uri: key, sinceSeq, resolve: finish };
+			const waiter: PublishWaiter = { keys, resolve: finish };
 			this.publishWaiters.push(waiter);
 			signal?.addEventListener("abort", finish, { once: true });
 		});
@@ -1395,7 +1512,7 @@ export class LspClient {
 					version: params.version,
 				});
 				for (const waiter of [...this.publishWaiters]) {
-					if (waiter.uri === key) {
+					if (waiter.keys.includes(key)) {
 						waiter.resolve();
 					}
 				}

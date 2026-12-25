@@ -2,6 +2,10 @@ import { Buffer } from "node:buffer";
 
 import type {
 	AgentMode,
+	GoalItem,
+	GoalItemStatus,
+	GoalState,
+	GoalStatus,
 	PlanExecution,
 	PlanExecutionStrategy,
 	PlanItem,
@@ -12,6 +16,14 @@ import type {
 	PlanStepStatus,
 	PlanSubstep,
 } from "@hansjm10/volt-protocol";
+import {
+	RPC_GOAL_ASSUMPTIONS_MAX,
+	RPC_GOAL_ITEM_TEXT_MAX_CHARS,
+	RPC_GOAL_ITEMS_MAX,
+	RPC_GOAL_NOTE_MAX_CHARS,
+	RPC_GOAL_OBJECTIVE_MAX_CHARS,
+} from "@hansjm10/volt-protocol/wire-limits";
+import { cloneGoalState, formatGoalCheckpoint, formatGoalPolicy } from "./goal.ts";
 import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type {
@@ -29,9 +41,14 @@ export type {
 
 export const DEFAULT_PLANNING_STATE: PlanningState = Object.freeze({ mode: "build", plan: null });
 export const PLAN_MAX_SERIALIZED_BYTES = 128 * 1024;
+/**
+ * Room a growing goal leaves below PLAN_MAX_SERIALIZED_BYTES, so that ending it always commits: a reason of
+ * RPC_GOAL_NOTE_MAX_CHARS characters takes up to six bytes for each, as JSON escapes it.
+ */
+const GOAL_END_RESERVE_BYTES = 8 * 1024;
 /** Longest text update_plan accepts for an outcome or substep, in characters: one checklist line. */
 export const PLAN_ITEM_TEXT_MAX_CHARS = 64;
-export const RESERVED_PLAN_COMMAND_NAMES: ReadonlySet<string> = new Set(["plan", "build"]);
+export const RESERVED_PLAN_COMMAND_NAMES: ReadonlySet<string> = new Set(["plan", "build", "goal"]);
 export const PLAN_CHECKPOINT_CUSTOM_TYPE = "volt-plan-checkpoint";
 export const PLAN_EXECUTION_CUSTOM_TYPE = "volt-plan-execution";
 export const RESERVED_PLAN_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -39,12 +56,24 @@ export const RESERVED_PLAN_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"submit_plan",
 	"update_plan_progress",
 	"request_replan",
+	"update_goal",
 ]);
+
+/** What a planning state makes of a request: the tools it offers and the policy it runs under. */
+export type ProviderMode = "build" | "plan" | "approved" | "goal";
+
+export function providerMode(state: PlanningState): ProviderMode {
+	if (state.mode === "plan") return "plan";
+	if (state.goal?.status === "active") return "goal";
+	return state.plan?.phase === "active" ? "approved" : "build";
+}
 
 const AGENT_MODES = new Set<AgentMode>(["build", "plan"]);
 const PLAN_PHASES = new Set<PlanPhase>(["draft", "ready", "active", "completed", "handed_off"]);
 const PLAN_STEP_STATUSES = new Set<PlanStepStatus>(["pending", "in_progress", "completed"]);
 const PLAN_EXECUTION_STRATEGIES = new Set<PlanExecutionStrategy>(["retain_context", "new_session"]);
+const GOAL_STATUSES = new Set<GoalStatus>(["active", "stopped", "complete", "incomplete"]);
+const GOAL_ITEM_STATUSES = new Set<GoalItemStatus>(["open", "done", "unfinished"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -203,11 +232,90 @@ function parsePlanState(value: unknown): PlanState {
 	};
 }
 
+/** Refuse text over `max` characters, counted as code points. */
+function requireMaxChars(text: string, max: number, field: string): string {
+	if ([...text].length > max) throw new Error(`${field} must have at most ${max} characters`);
+	return text;
+}
+
+function parseGoalNote(value: unknown, field: string): string {
+	return requireMaxChars(requireString(value, field, { nonempty: true }).trim(), RPC_GOAL_NOTE_MAX_CHARS, field);
+}
+
+function requireGoalList(value: unknown, max: number, field: string): unknown[] {
+	if (!Array.isArray(value) || value.length > max) {
+		throw new Error(`${field} must be an array of at most ${max} entries`);
+	}
+	return value;
+}
+
+function parseGoalItem(value: unknown, index: number): GoalItem {
+	const field = `planning.goal.items[${index}]`;
+	if (!isRecord(value)) {
+		throw new Error(`${field} must be an object`);
+	}
+	assertExactKeys(value, new Set(["id", "text", "status", "note"]), field);
+	const status = requireString(value.status, `${field}.status`);
+	if (!GOAL_ITEM_STATUSES.has(status as GoalItemStatus)) {
+		throw new Error(`${field}.status is invalid`);
+	}
+	return {
+		id: requireString(value.id, `${field}.id`, { nonempty: true }),
+		text: requireMaxChars(
+			requireString(value.text, `${field}.text`, { nonempty: true }).trim(),
+			RPC_GOAL_ITEM_TEXT_MAX_CHARS,
+			`${field}.text`,
+		),
+		status: status as GoalItemStatus,
+		...(value.note === undefined ? {} : { note: parseGoalNote(value.note, `${field}.note`) }),
+	};
+}
+
+function parseGoalState(value: unknown): GoalState {
+	if (!isRecord(value)) {
+		throw new Error("planning.goal must be an object");
+	}
+	assertExactKeys(
+		value,
+		new Set(["id", "sessionId", "objective", "status", "items", "assumptions", "checks", "reason"]),
+		"planning.goal",
+	);
+	const status = requireString(value.status, "planning.goal.status");
+	if (!GOAL_STATUSES.has(status as GoalStatus)) {
+		throw new Error("planning.goal.status is invalid");
+	}
+	const items = requireGoalList(value.items, RPC_GOAL_ITEMS_MAX, "planning.goal.items").map(parseGoalItem);
+	const itemIds = new Set<string>();
+	for (const { id } of items) {
+		if (itemIds.has(id)) {
+			throw new Error(`Goal item id is duplicated: ${id}`);
+		}
+		itemIds.add(id);
+	}
+	return {
+		id: requireString(value.id, "planning.goal.id", { nonempty: true }),
+		sessionId: requireString(value.sessionId, "planning.goal.sessionId", { nonempty: true }),
+		// The user's own words, so never trimmed.
+		objective: requireMaxChars(
+			requireString(value.objective, "planning.goal.objective", { nonempty: true }),
+			RPC_GOAL_OBJECTIVE_MAX_CHARS,
+			"planning.goal.objective",
+		),
+		status: status as GoalStatus,
+		items,
+		assumptions: requireGoalList(value.assumptions, RPC_GOAL_ASSUMPTIONS_MAX, "planning.goal.assumptions").map(
+			(assumption, index) => parseGoalNote(assumption, `planning.goal.assumptions[${index}]`),
+		),
+		checks: requireSafeRevision(value.checks, "planning.goal.checks"),
+		...(value.reason === undefined ? {} : { reason: parseGoalNote(value.reason, "planning.goal.reason") }),
+	};
+}
+
 export function parsePlanningState(value: unknown): PlanningState {
 	if (!isRecord(value)) {
 		throw new Error("planning state must be an object");
 	}
-	assertExactKeys(value, new Set(["mode", "plan"]), "planning state");
+	assertExactKeys(value, new Set(["mode", "plan", "goal"]), "planning state");
 	const mode = requireString(value.mode, "planning.mode");
 	if (!AGENT_MODES.has(mode as AgentMode)) {
 		throw new Error("planning.mode is invalid");
@@ -215,7 +323,11 @@ export function parsePlanningState(value: unknown): PlanningState {
 	const parsed: PlanningState = {
 		mode: mode as AgentMode,
 		plan: value.plan === null ? null : parsePlanState(value.plan),
+		...(value.goal === undefined ? {} : { goal: parseGoalState(value.goal) }),
 	};
+	if (parsed.goal && (parsed.mode !== "build" || parsed.plan !== null)) {
+		throw new Error("A goal requires Build mode without a plan");
+	}
 	assertPlanningStateWithinBounds(parsed);
 	return parsed;
 }
@@ -236,7 +348,11 @@ export function clonePlanState(plan: PlanState): PlanState {
 }
 
 export function clonePlanningState(state: PlanningState): PlanningState {
-	return { mode: state.mode, plan: state.plan === null ? null : clonePlanState(state.plan) };
+	return {
+		mode: state.mode,
+		plan: state.plan === null ? null : clonePlanState(state.plan),
+		...(state.goal === undefined ? {} : { goal: cloneGoalState(state.goal) }),
+	};
 }
 
 /** A copy of a branch's latest Plan mode snapshot, or Build mode without a plan when it has none. */
@@ -261,19 +377,49 @@ export function assertSequentialPlanExecution(plan: PlanState): void {
 	}
 }
 
+function serializedBytes(state: PlanningState): number {
+	return Buffer.byteLength(JSON.stringify(state), "utf8");
+}
+
 export function assertPlanningStateWithinBounds(state: PlanningState): void {
-	const serialized = JSON.stringify(state);
-	if (Buffer.byteLength(serialized, "utf8") > PLAN_MAX_SERIALIZED_BYTES) {
+	if (serializedBytes(state) > PLAN_MAX_SERIALIZED_BYTES) {
 		throw new ToolRejectionError(`Planning state exceeds the ${PLAN_MAX_SERIALIZED_BYTES}-byte limit`);
 	}
 }
 
-export class StalePlanRevisionError extends ToolRejectionError {
-	readonly code = "stale_plan_revision";
+/** Refuse a goal's change from `current` to `next` that grows it into the room its ending needs. */
+export function assertGoalLeavesRoomToEnd(current: PlanningState, next: PlanningState): void {
+	const bytes = serializedBytes(next);
+	const limit = PLAN_MAX_SERIALIZED_BYTES - GOAL_END_RESERVE_BYTES;
+	if (bytes > limit && bytes > serializedBytes(current)) {
+		throw new ToolRejectionError(
+			`the goal would take ${bytes} bytes of at most ${limit}; shorten what the call adds, or replace a long note with a shorter one first`,
+		);
+	}
+}
 
-	constructor() {
-		super("Plan changed; apply the latest planning state and retry");
-		this.name = "StalePlanRevisionError";
+/**
+ * A call that names another plan, or another revision, than the current one. The model sees only the message, so it
+ * carries what the retry needs.
+ */
+export class PlanConflictError extends ToolRejectionError {
+	readonly code: "plan_id_mismatch" | "stale_revision";
+	/** The plan the call was checked against, or null when there was none. */
+	readonly current: { planId: string; revision: number; phase: PlanPhase } | null;
+
+	constructor(code: PlanConflictError["code"], plan: Pick<PlanState, "id" | "revision" | "phase"> | null) {
+		const outcome = `(${code}); nothing was changed.`;
+		const state = plan && `Current plan: planId ${plan.id}, revision ${plan.revision}, phase ${plan.phase}.`;
+		super(
+			state === null
+				? `There is no current plan ${outcome} Create a plan first.`
+				: code === "plan_id_mismatch"
+					? `That planId is not the current plan's ${outcome} ${state} Copy that planId exactly and retry.`
+					: `The plan is at another revision ${outcome} ${state} Apply the latest planning state and retry with its revision.`,
+		);
+		this.name = "PlanConflictError";
+		this.code = code;
+		this.current = plan && { planId: plan.id, revision: plan.revision, phase: plan.phase };
 	}
 }
 
@@ -282,16 +428,17 @@ export function assertPlanRevision(
 	planId: string,
 	expectedRevision: number,
 ): asserts state is PlanningState & { plan: PlanState } {
-	if (!state.plan || state.plan.id !== planId || state.plan.revision !== expectedRevision) {
-		throw new StalePlanRevisionError();
-	}
+	const { plan } = state;
+	if (plan?.id !== planId) throw new PlanConflictError("plan_id_mismatch", plan);
+	if (plan.revision !== expectedRevision) throw new PlanConflictError("stale_revision", plan);
 }
 
 /**
- * The trusted policy text for the mode and plan phase. `scratchWrites` says whether Plan mode offers `write` and `edit`
- * inside the session scratch directory.
+ * The trusted policy text of the mode's requests, empty for Build. `scratchWrites` says whether Plan mode offers
+ * `write` and `edit` inside the session scratch directory.
  */
-export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrites = false): string {
+export function formatPlanPolicy(mode: ProviderMode, scratchWrites = false): string {
+	if (mode === "goal") return formatGoalPolicy();
 	if (mode === "plan") {
 		const capabilities = scratchWrites
 			? "The host-enforced research capability profile permits workspace/network reads, vetted Git/GitHub inspection, explicitly trusted integration reads, and write/edit of files inside the session scratch directory only, for notes and drafts such as plan, pull request, or issue text. Arbitrary process execution, any other file mutation, untrusted integrations, custom tools, and delegation are blocked."
@@ -311,7 +458,7 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 			`Preserve canonical ids only for unchanged outcomes and substeps. Finish by calling submit_plan. ${capabilities}`,
 		].join("\n");
 	}
-	if (phase === "active") {
+	if (mode === "approved") {
 		return [
 			"[VOLT APPROVED PLAN — TRUSTED HOST POLICY]",
 			"Execute the exact approved checklist. Its title, summary, outcome and substep text and detail, ordering, hierarchy, and scope are immutable during execution.",
@@ -327,7 +474,16 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 	return "";
 }
 
+/** Whether the model needs the state's checkpoint in its context: for a draft or active plan, or an active goal. */
+export function planningStateNeedsCheckpoint(state: PlanningState): boolean {
+	return (
+		state.goal?.status === "active" ||
+		(state.plan !== null && (state.mode === "plan" || state.plan.phase === "active"))
+	);
+}
+
 export function formatPlanCheckpoint(state: PlanningState): string {
+	if (state.goal) return formatGoalCheckpoint(state.goal);
 	if (!state.plan) return "";
 	const marker = (status: PlanStepStatus): string =>
 		status === "completed" ? "[x]" : status === "in_progress" ? "[>]" : "[ ]";

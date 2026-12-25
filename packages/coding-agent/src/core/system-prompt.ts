@@ -14,7 +14,7 @@ const SCOPE_AND_FAILURE_CONTAINMENT_POLICY = `- Treat the active user objective 
 - After compaction, resume from the retained objective, accepted changes, constraints, completed work, and next steps. Do not restart or repeat completed work without a reason. Recover missing decision-critical details from available history or files; ask if a required decision or authorization cannot be established.
 - Do not ask again for authorization that is already established and still applies to the same action and scope. New constraints, revoked authorization, and required host or project approval gates still apply. When input is missing, ask only for what blocks progress and continue independent authorized work if possible. Never treat silence or elapsed time as approval.
 - When an applicable project or skill instruction blocks progress, name the source file and summarize the relevant rule. Distinguish an explicit requirement from your interpretation. For hidden instructions or host restrictions, explain the practical blocker without quoting confidential text.
-- Make the smallest coherent change that satisfies the objective. Include supporting work only when it is directly required for that outcome or to correct a regression caused by your changes.
+- Limit changes to the requested outcome, directly required supporting work, and corrections for regressions you introduce.
 - Do not fix, refactor, clean up, upgrade, or redesign unrelated code. Report relevant out-of-scope findings without acting on them.
 - Before materially expanding into unrequested packages or subsystems, changing architecture, adding or upgrading dependencies, altering public APIs or protocols, or removing intentional functionality, pause and obtain user approval.
 - Classify validation failures before acting: caused by your changes; directly blocking the requested outcome; or unrelated, pre-existing, environmental, or from another session. Fix failures caused by your changes. For a direct blocker, take only the minimal in-scope action; ask before material expansion. Report other failures without fixing them.
@@ -37,7 +37,7 @@ export interface BuildSystemPromptOptions {
 	appendSystemPrompt?: string;
 	/** Working directory. */
 	cwd: string;
-	/** The session's scratch directory for temporary files, also `$VOLT_SCRATCH_DIR` in bash. */
+	/** When present, advertise the session's stable scratch alias, not its physical path. */
 	scratchDirectory?: string;
 	/** Pre-loaded context files. */
 	contextFiles?: Array<{ path: string; content: string }>;
@@ -45,14 +45,77 @@ export interface BuildSystemPromptOptions {
 	skills?: Skill[];
 }
 
+export function toolGuidance({ selectedTools, toolSnippets, promptGuidelines }: BuildSystemPromptOptions) {
+	// Build tools list based on selected tools.
+	// A tool appears in Available tools only when the caller provides a one-line snippet.
+	const tools = selectedTools || ["read", "bash", "edit", "write", "web_search", "web_fetch"];
+	const visibleTools = tools.filter((name) => !!toolSnippets?.[name]);
+	const toolsList =
+		visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets![name]}`).join("\n") : "(none)";
+
+	// Build guidelines based on which tools are actually available
+	const guidelinesList: string[] = [];
+	const guidelinesSet = new Set<string>();
+	const addGuideline = (guideline: string): void => {
+		if (guidelinesSet.has(guideline)) {
+			return;
+		}
+		guidelinesSet.add(guideline);
+		guidelinesList.push(guideline);
+	};
+
+	const hasBash = tools.includes("bash");
+	const hasGrep = tools.includes("grep");
+	const hasFind = tools.includes("find");
+	const hasLs = tools.includes("ls");
+
+	// File exploration guidelines
+	if (hasBash && !hasGrep && !hasFind && !hasLs) {
+		addGuideline("Use bash for file operations like ls, rg, find");
+	}
+
+	for (const guideline of promptGuidelines ?? []) {
+		const normalized = guideline.trim();
+		if (normalized.length > 0) {
+			addGuideline(normalized);
+		}
+	}
+
+	// Always include these
+	addGuideline(
+		'Write tests against observable behavior and public contracts, not implementation text; avoid source-content assertions like file.contains("SomeView(...)") unless the feature is a textual artifact.',
+	);
+	addGuideline("Be concise in your responses");
+	addGuideline("Show file paths clearly when working with files");
+
+	const guidelines = guidelinesList.map((g) => `- ${g}`).join("\n");
+
+	return {
+		available: `<available_tools>
+Available tools:
+${toolsList}
+</available_tools>`,
+		guidelines: `<active_tool_guidelines>
+Guidelines:
+${guidelines}
+</active_tool_guidelines>`,
+	};
+}
+
 /** Build the system prompt with tools, guidelines, and context */
 export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
+	return renderSystemPrompt(options, false);
+}
+
+export function invariantSystemPrompt(options: BuildSystemPromptOptions): string {
+	return renderSystemPrompt(options, true);
+}
+
+function renderSystemPrompt(options: BuildSystemPromptOptions, separateTools: boolean): string {
 	const {
 		customPrompt,
 		personality,
 		selectedTools,
-		toolSnippets,
-		promptGuidelines,
 		appendSystemPrompt,
 		cwd,
 		scratchDirectory,
@@ -72,7 +135,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const scratchLine =
 		scratchDirectory === undefined
 			? ""
-			: `\nScratch directory: ${scratchDirectory.replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash). Put temporary files there, not in /tmp.`;
+			: '\nFor temporary files use $VOLT_SCRATCH_DIR/file in built-in read, write and edit paths, and "$VOLT_SCRATCH_DIR/file" in bash, not /tmp.';
 
 	const contextFiles = providedContextFiles ?? [];
 	const skills = providedSkills ?? [];
@@ -113,50 +176,8 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const docsPath = getDocsPath();
 	const examplesPath = getExamplesPath();
 
-	// Build tools list based on selected tools.
-	// A tool appears in Available tools only when the caller provides a one-line snippet.
-	const tools = selectedTools || ["read", "bash", "edit", "write", "web_search", "web_fetch"];
-	const visibleTools = tools.filter((name) => !!toolSnippets?.[name]);
-	const toolsList =
-		visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets![name]}`).join("\n") : "(none)";
-
-	// Build guidelines based on which tools are actually available
-	const guidelinesList: string[] = [];
-	const guidelinesSet = new Set<string>();
-	const addGuideline = (guideline: string): void => {
-		if (guidelinesSet.has(guideline)) {
-			return;
-		}
-		guidelinesSet.add(guideline);
-		guidelinesList.push(guideline);
-	};
-
-	const hasBash = tools.includes("bash");
-	const hasGrep = tools.includes("grep");
-	const hasFind = tools.includes("find");
-	const hasLs = tools.includes("ls");
-	const hasRead = tools.includes("read");
-
-	// File exploration guidelines
-	if (hasBash && !hasGrep && !hasFind && !hasLs) {
-		addGuideline("Use bash for file operations like ls, rg, find");
-	}
-
-	for (const guideline of promptGuidelines ?? []) {
-		const normalized = guideline.trim();
-		if (normalized.length > 0) {
-			addGuideline(normalized);
-		}
-	}
-
-	// Always include these
-	addGuideline(
-		'Write tests against observable behavior and public contracts, not implementation text; avoid source-content assertions like file.contains("SomeView(...)") unless the feature is a textual artifact.',
-	);
-	addGuideline("Be concise in your responses");
-	addGuideline("Show file paths clearly when working with files");
-
-	const guidelines = guidelinesList.map((g) => `- ${g}`).join("\n");
+	const hasRead = !selectedTools || selectedTools.includes("read");
+	const guidance = separateTools ? undefined : toolGuidance(options);
 
 	let prompt = `You are Volt, an expert coding assistant operating inside a coding-agent harness. You help users understand, modify, test, and maintain software using the tools available in this session.
 
@@ -180,27 +201,26 @@ ${getPersonalityPrompt(personality)}
 ${SCOPE_AND_FAILURE_CONTAINMENT_POLICY}
 </scope_and_failure_containment>
 
-<available_tools>
-Available tools:
-${toolsList}
-</available_tools>
+${
+	guidance
+		? `${guidance.available}
 
-In addition to the tools above, you may have access to other custom tools depending on the project. Use only tools that are actually available in this session, and use each tool according to its schema and guidance.
+In addition to the tools above, you may have access to other custom tools depending on the project. Use only tools that are actually available in this session, and use each tool according to its schema and guidance.`
+		: "Tool definitions describe capabilities, not grants. Follow the latest host mode and tool selection."
+}
 
 <workflow>
 - ${ACTIONABLE_REQUEST_POLICY}
 - Understand the request and inspect relevant files before making non-trivial changes.
 - For small, obvious tasks, act directly; for larger or risky tasks, state a brief plan before editing.
 - Keep changes focused. Avoid unrelated refactors, formatting churn, dependency changes, or generated-file updates unless needed.
-- Prefer precise edits over full rewrites. Preserve existing style, names, architecture, and public behavior.
+- For fixes, choose the simplest maintainable solution that addresses the underlying cause. If the design itself is the problem, explain why and propose a correction rather than adding another workaround.
+- Preserve existing style, names, and public behavior unless the task requires changing them.
 - Validate with the narrowest useful tests, builds, type checks, or linters when feasible. Do not claim validation passed unless you ran it or have explicit evidence.
 - Report what changed, where, and what was verified. Keep final answers concise.
 </workflow>
 
-<active_tool_guidelines>
-Guidelines:
-${guidelines}
-</active_tool_guidelines>
+${guidance?.guidelines ?? ""}
 
 <tool_use>
 - Read before editing. Use code intelligence when available for definitions, references, diagnostics, renames, and quick fixes.
@@ -214,7 +234,7 @@ ${guidelines}
 <subagent_delegation>
 Work locally by default. Do not spawn a subagent merely because a request asks for depth, thoroughness, research, investigation, review, or touches multiple files.
 
-- Delegate only when the user or applicable project instructions explicitly request it, or when a concrete, self-contained task can be completed independently in an isolated context and the benefit from specialization or isolation materially outweighs the startup, latency, and coordination cost.
+- Delegate only when the user or applicable project instructions explicitly request it, or when a concrete, self-contained task can be completed independently in an isolated context and the benefit from specialization or isolation materially outweighs the startup, latency, and coordination cost. The independent test pass in a review fix qualifies: a fresh verifier can challenge the implementer's assumptions.
 - Keep immediate blockers, tightly coupled steps, simple exploration, and work already underway with the root agent.
 - Before proactively spawning, identify the specific required output and why the subagent's specialization or isolated context is worth that cost. If that benefit is not clear, do the task yourself.
 - Start one child by default. Use multiple children only for genuinely independent, non-overlapping scopes; parallel coding assignments must have disjoint write scopes.

@@ -1,9 +1,11 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, type JsonObject } from "@hansjm10/volt-ai";
-import { afterEach, describe, expect, it } from "vitest";
-import { createPlanExecutionMessage, getPlanLeafSteps } from "../../src/core/planning.ts";
-import { createHarness, getUserTexts, type Harness } from "./harness.ts";
+import { fauxAssistantMessage, fauxToolCall, type JsonObject, type ToolCall } from "@hansjm10/volt-ai";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createPlanExecutionMessage, getPlanLeafSteps, type PlanState } from "../../src/core/planning.ts";
+import { HeldMcpServer } from "../utilities/held-mcp-server.ts";
+import { createHarness, getMessageText, getUserTexts, type Harness, type HarnessOptions } from "./harness.ts";
 
 function toolResponse(name: string, input: JsonObject) {
 	return fauxAssistantMessage(fauxToolCall(name, input), { stopReason: "toolUse" });
@@ -11,13 +13,27 @@ function toolResponse(name: string, input: JsonObject) {
 
 describe("automatic read-only plan revision", () => {
 	const harnesses: Harness[] = [];
+	let server: HeldMcpServer;
+	let mcpDir: string;
 
-	afterEach(async () => {
-		for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
+	beforeEach(() => {
+		server = new HeldMcpServer();
+		mcpDir = mkdtempSync(join(tmpdir(), "volt-replan-mcp-"));
 	});
 
-	async function approved() {
-		const harness = await createHarness({ log: "memory", initialActiveToolNames: ["read", "write"] });
+	afterEach(async () => {
+		server.releaseAll();
+		for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
+		rmSync(mcpDir, { recursive: true, force: true });
+	});
+
+	async function approved(options: Pick<HarnessOptions, "initialActiveToolNames" | "mcpManager"> = {}) {
+		const harness = await createHarness({
+			api: "openai-responses",
+			log: "memory",
+			initialActiveToolNames: ["read", "write"],
+			...options,
+		});
 		harnesses.push(harness);
 		const { session } = harness;
 		const evidence = join(harness.tempDir, "evidence.txt");
@@ -66,6 +82,33 @@ describe("automatic read-only plan revision", () => {
 		return { harness, session, active, evidence };
 	}
 
+	/** Prompts for one response that makes these calls, and returns their results in the order of the messages. */
+	async function resultsOf({ harness, session }: Awaited<ReturnType<typeof approved>>, calls: ToolCall[]) {
+		harness.setResponses([fauxAssistantMessage(calls, { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+		await session.prompt("Execute the approved plan");
+		const ids = new Set(calls.map((call) => call.id));
+		return session.messages.flatMap((message) =>
+			message.role === "toolResult" && ids.has(message.toolCallId)
+				? [{ id: message.toolCallId, isError: message.isError, text: getMessageText(message) }]
+				: [],
+		);
+	}
+
+	const replanCall = (plan: PlanState, expectedRevision = plan.revision) =>
+		fauxToolCall(
+			"request_replan",
+			{ planId: plan.id, expectedRevision, reason: "An additional verification step is needed." },
+			{ id: "replan" },
+		);
+
+	const gatewayCall = (label: string) =>
+		fauxToolCall("mcp", { action: "call", server: "fake", tool: "wait", arguments: { label } }, { id: label });
+
+	const succeeded = (id: string, output = "") => ({ id, isError: false, text: expect.stringContaining(output) });
+	const failed = (id: string, error: string) => ({ id, isError: true, text: expect.stringContaining(error) });
+	/** Plan mode refused the call. */
+	const refused = (id: string) => failed(id, "capability profile");
+
 	it("revises and submits in the same run, then implements only after explicit reapproval", async () => {
 		const { harness, session, active, evidence } = await approved();
 		const output = join(harness.tempDir, "implementation.txt");
@@ -75,6 +118,7 @@ describe("automatic read-only plan revision", () => {
 		const summary = `${reason} Preserve the verified contract and add a separate verification step.`;
 		harness.setResponses([
 			(context) => {
+				expect(context.providerPrefix?.controls.at(-1)?.active).toContain("request_replan");
 				expect(context.systemPrompt).toContain("Approval authorizes all remaining checklist items");
 				expect(context.systemPrompt).toContain("without asking for per-item confirmation");
 				expect(context.systemPrompt).toContain("required project/host approval gates");
@@ -95,6 +139,8 @@ describe("automatic read-only plan revision", () => {
 					{ ...first!, status: "completed" },
 					{ ...second!, status: "pending" },
 				]);
+				expect(context.providerPrefix?.controls.at(-2)?.active).toContain("request_replan");
+				expect(context.providerPrefix?.controls.at(-1)?.active).toEqual(session.getActiveToolNames());
 				expect(context.systemPrompt).toContain("[VOLT PLAN MODE — TRUSTED HOST POLICY]");
 				expect(context.systemPrompt).toContain("without waiting for a user continuation message");
 				expect(context.systemPrompt).not.toContain("[VOLT APPROVED PLAN — TRUSTED HOST POLICY]");
@@ -177,7 +223,7 @@ describe("automatic read-only plan revision", () => {
 		).toMatchObject({ content: [{ type: "text", text: expect.stringContaining("successful read") }] });
 		await expect(
 			session.activatePlan(ready.id, active.execution!.approvedRevision, active.execution!),
-		).rejects.toThrow("Plan changed");
+		).rejects.toMatchObject({ code: "stale_revision" });
 		expect(existsSync(output)).toBe(false);
 
 		await session.activatePlan(ready.id, ready.revision, {
@@ -288,5 +334,97 @@ describe("automatic read-only plan revision", () => {
 		await session.waitForIdle();
 		expect(session.planningState.plan).toEqual(active);
 		expect(harness.getPendingResponseCount()).toBe(1);
+	});
+
+	describe("in one response with other calls", () => {
+		const draftState = { mode: "plan", plan: { phase: "draft" } };
+
+		it("holds the calls after it to Plan mode, and keeps the results in call order", async () => {
+			const run = await approved({ initialActiveToolNames: ["read", "write", "bash"] });
+
+			const results = await resultsOf(run, [
+				replanCall(run.active),
+				fauxToolCall("bash", { command: "echo ran > after.txt" }, { id: "bash" }),
+				fauxToolCall("read", { path: run.evidence }, { id: "read" }),
+			]);
+
+			expect(results).toEqual([
+				succeeded("replan"),
+				refused("bash"),
+				succeeded("read", "The implementation needs an additional verification step."),
+			]);
+			expect(existsSync(join(run.harness.tempDir, "after.txt"))).toBe(false);
+			expect(run.session.planningState).toMatchObject(draftState);
+		});
+
+		it.each([
+			[
+				"a background command",
+				fauxToolCall("bash", { command: "echo ran > after.txt", background: true }, { id: "background" }),
+			],
+			["an MCP call through the gateway", gatewayCall("gateway")],
+			["a direct MCP call", fauxToolCall("mcp__fake__wait", { label: "direct" }, { id: "direct" })],
+		])("does not run %s after it", async (_name, call) => {
+			const run = await approved({
+				initialActiveToolNames: ["read", "bash", "jobs", "mcp", "mcp__fake__wait"],
+				mcpManager: await server.connectManager(mcpDir),
+			});
+			// A call that wrongly reaches the server fails an assertion instead of holding the turn.
+			server.releaseAll();
+
+			const results = await resultsOf(run, [replanCall(run.active), call]);
+
+			expect(results).toEqual([succeeded("replan"), refused(call.id)]);
+			expect(run.session.jobs.list()).toEqual([]);
+			expect(existsSync(join(run.harness.tempDir, "after.txt"))).toBe(false);
+			expect(server.arrivals).toEqual([]);
+			expect(run.session.planningState).toMatchObject(draftState);
+		});
+
+		it("waits for the MCP call before it, and the one after it never reaches the server", async () => {
+			const run = await approved({
+				initialActiveToolNames: ["read", "mcp"],
+				mcpManager: await server.connectManager(mcpDir, { maxConcurrentCalls: 1 }),
+			});
+
+			const turn = resultsOf(run, [gatewayCall("first"), replanCall(run.active), gatewayCall("second")]);
+			await server.expectArrivals(["first"]);
+			const modeWhileHeld = run.session.planningState.mode;
+			server.releaseAll();
+
+			expect(await turn).toEqual([succeeded("first", "first done"), succeeded("replan"), refused("second")]);
+			expect(server.arrivals).toEqual(["first"]);
+			expect(modeWhileHeld).toBe("build");
+			expect(run.session.planningState).toMatchObject(draftState);
+		});
+
+		it.each([
+			["write", { path: "project.txt", content: "new content" }],
+			["edit", { path: "project.txt", edits: [{ oldText: "old", newText: "new" }] }],
+		] satisfies [string, JsonObject][])("lets %s calls before it finish under the approval", async (tool, input) => {
+			const run = await approved({ initialActiveToolNames: ["read", "write", "edit"] });
+			const project = join(run.harness.tempDir, "project.txt");
+			writeFileSync(project, "old content");
+
+			const results = await resultsOf(run, [fauxToolCall(tool, input, { id: "before" }), replanCall(run.active)]);
+
+			expect(results).toEqual([succeeded("before"), succeeded("replan")]);
+			expect(readFileSync(project, "utf8")).toBe("new content");
+			expect(run.session.planningState).toMatchObject(draftState);
+		});
+
+		it("lets the calls after it run when it fails", async () => {
+			const run = await approved({ initialActiveToolNames: ["read", "write", "bash"] });
+			const before = run.session.planningState;
+
+			const results = await resultsOf(run, [
+				replanCall(run.active, run.active.revision - 1),
+				fauxToolCall("bash", { command: "echo ran > after.txt" }, { id: "bash" }),
+			]);
+
+			expect(results).toEqual([failed("replan", "revision"), succeeded("bash")]);
+			expect(existsSync(join(run.harness.tempDir, "after.txt"))).toBe(true);
+			expect(run.session.planningState).toEqual(before);
+		});
 	});
 });

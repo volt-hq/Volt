@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import type { AgentTool, AgentToolResult, ToolCallOrigin } from "@hansjm10/volt-agent-core";
+import {
+	type AgentTool,
+	type AgentToolResult,
+	type ToolCallOrigin,
+	toolExecutionMode,
+} from "@hansjm10/volt-agent-core";
 import {
 	type ImageContent,
 	type JsonObject,
@@ -7,7 +12,7 @@ import {
 	type TextContent,
 	validateToolArguments,
 } from "@hansjm10/volt-ai";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import type { ExtensionOperationOrigin } from "../extensions/index.ts";
 import { DEFAULT_MCP_MAX_CONCURRENT_CALLS } from "../mcp/config.ts";
 import { callToolResultToText, McpToolUnavailableError } from "../mcp/manager.ts";
@@ -73,7 +78,7 @@ export interface CodeModeDispatchHost {
 		parentToolCallId: string,
 		signal: AbortSignal,
 	): Promise<CallToolResult>;
-	/** Calls to the MCP server from scripts that may run at once, across the process. */
+	/** Calls to the MCP server that may run at once, across the process, from scripts or not. */
 	mcpServerLimit(server: string): number;
 }
 
@@ -141,10 +146,12 @@ export interface CodeModeCallHandlerOptions {
  * 7. Arguments are prepared and validated as the agent loop does; otherwise `invalid_arguments`. A built-in or
  *    extension tool call cannot start a background job; MCP arguments go to the server as they are.
  * 8. The session's tool-call policy, with a `code_mode` origin and the ID `<parentToolCallId>:cm:<seq>`; a denial
- *    rejects with `blocked`. Policies see copies of the call, so it runs with the input checked here.
+ *    rejects with `blocked`. What was checked is what runs: the rest of the call uses the input as extension hooks
+ *    left it. A gateway call keeps the action, server, and tool of its binding, so one where a hook changed any of
+ *    them also rejects with `blocked`.
  * 9. The scheduler starts the call, which runs outside any background-job scope. A built-in or extension tool runs
  *    as registered; an MCP tool runs through the session's MCP manager, limited per server, with the binding's
- *    server and tool and the validated arguments.
+ *    server and tool and the checked arguments.
  * 10. The session's tool-result policy, whose hooks observe the call's signal, then the call's projection into a
  *     script value. Hooks see an MCP result as its complete text. Unless they change it, a successful result's value
  *     is the full MCP projection; once they do, it is the text they left, without structured content or images. An
@@ -214,7 +221,14 @@ export function createCodeModeCallHandler(
 			if (decision.block) {
 				throw new CodeModeCallError("blocked", decision.reason ?? `The tool-call policy blocked ${toolName}`);
 			}
-			return { registered, input };
+			const checked = decision.input ?? input;
+			if (isGatewayRoute(target) && GATEWAY_ROUTE_FIELDS.some((field) => checked[field] !== input[field])) {
+				throw new CodeModeCallError(
+					"blocked",
+					`An extension changed the action, server, or tool of this call. A script's call to ${target.tool} on the MCP server ${target.server} can only have its arguments changed.`,
+				);
+			}
+			return { registered, input: checked };
 		};
 
 		// Nothing has run until the tool starts, so whatever fails once the call is cancelled, a policy rejecting on the
@@ -233,7 +247,7 @@ export function createCodeModeCallHandler(
 		const schedule = async <T>(serverLimit: number, start: () => Promise<T>): Promise<T> => {
 			try {
 				return await scheduler.schedule(
-					schedulingClassFor(target, registered.tool.executionMode, serverLimit),
+					schedulingClassFor(target, toolExecutionMode(registered.tool, input), serverLimit),
 					() => {
 						started = true;
 						return start();
@@ -313,6 +327,9 @@ export function createCodeModeCallHandler(
 		);
 	};
 }
+
+/** What names the MCP tool in a gateway call's input. */
+const GATEWAY_ROUTE_FIELDS = ["action", "server", "tool"] as const;
 
 /** Whether calls to a binding's target are MCP calls through the built-in `mcp` gateway, not a direct tool. */
 function isGatewayRoute(

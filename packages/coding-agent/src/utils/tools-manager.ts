@@ -6,7 +6,9 @@ import { join } from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
 import { APP_NAME, getBinDir } from "../config.ts";
+import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
 import { spawnProcessSync } from "./child-process.ts";
+import { conversationEnvironment } from "./conversation-environment.ts";
 
 const TOOLS_DIR = getBinDir();
 const NETWORK_TIMEOUT_MS = 10_000;
@@ -180,8 +182,8 @@ function formatSpawnFailure(result: SpawnSyncReturns<string>): string {
 	return `exit status ${result.status ?? "unknown"}`;
 }
 
-function runExtractionCommand(command: string, args: string[]): string | null {
-	const result = spawnProcessSync(command, args, { encoding: "utf8", stdio: "pipe" });
+function runExtractionCommand(command: string, args: string[], env?: NodeJS.ProcessEnv): string | null {
+	const result = spawnProcessSync(command, args, { env, encoding: "utf8", stdio: "pipe" });
 	if (!result.error && result.status === 0) {
 		return null;
 	}
@@ -218,17 +220,21 @@ function extractZipArchive(archivePath: string, extractDir: string, assetName: s
 
 		const script =
 			"& { param($archive, $destination) $ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force }";
-		const powershellFailure = runExtractionCommand("powershell.exe", [
-			"-NoLogo",
-			"-NoProfile",
-			"-NonInteractive",
-			"-ExecutionPolicy",
-			"Bypass",
-			"-Command",
-			script,
-			archivePath,
-			extractDir,
-		]);
+		const powershellFailure = runExtractionCommand(
+			"powershell.exe",
+			[
+				"-NoLogo",
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				script,
+				archivePath,
+				extractDir,
+			],
+			windowsPowerShellEnvironment(conversationEnvironment()),
+		);
 		if (!powershellFailure) return;
 		failures.push(powershellFailure);
 	} else {

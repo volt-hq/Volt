@@ -12,8 +12,10 @@ import type {
 	ImageContent,
 	JsonCompatibleInput,
 	JsonValue,
+	Message,
 	ModelThinkingLevel,
 	TextContent,
+	TSchema,
 	UserMessage,
 } from "@hansjm10/volt-ai";
 
@@ -44,6 +46,8 @@ export interface BashExecutionMessage {
 	truncated: boolean;
 	fullOutputPath?: string;
 	timestamp: number;
+	/** How long the command ran, in milliseconds, when the host ran it. */
+	durationMs?: number;
 	/** If true, this message is excluded from LLM context (!! prefix) */
 	excludeFromContext?: boolean;
 }
@@ -256,4 +260,30 @@ export function convertToLlm(messages: (AgentMessage & { thinkingLevel?: ModelTh
 			}
 		})
 		.filter((m) => m !== undefined);
+}
+
+/**
+ * Put the arguments of each tool call in the order its tool's schema declares them, with undeclared ones last.
+ * The session store sorts them by name, and a model copies the order of its earlier calls over the schema's.
+ * The messages are the log's own, so a call out of order is copied and never changed.
+ */
+export function orderToolCallArguments(
+	messages: readonly Message[],
+	parametersOf: (toolName: string) => TSchema | undefined,
+): Message[] {
+	return messages.map((message) => {
+		if (message.role !== "assistant") return message;
+		let reordered = false;
+		const content = message.content.map((block) => {
+			if (block.type !== "toolCall") return block;
+			const schema = parametersOf(block.name) as { properties?: Record<string, unknown> } | undefined;
+			const declared = Object.keys(schema?.properties ?? {});
+			const written = Object.keys(block.arguments);
+			const ordered = [...new Set([...declared.filter((name) => Object.hasOwn(block.arguments, name)), ...written])];
+			if (ordered.every((name, index) => name === written[index])) return block;
+			reordered = true;
+			return { ...block, arguments: Object.fromEntries(ordered.map((name) => [name, block.arguments[name]])) };
+		});
+		return reordered ? { ...message, content } : message;
+	});
 }

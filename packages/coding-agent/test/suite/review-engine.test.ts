@@ -2,10 +2,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { type AssistantMessage, fauxAssistantMessage, fauxToolCall, type Usage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createExtensionRuntime, loadExtensions } from "../../src/core/extensions/loader.ts";
+import { closeExtensionGroup } from "../../src/core/extensions/thread-host.ts";
 import * as review from "../../src/core/review.ts";
-import { REMOTE_REVIEW_FAILURE_MESSAGE, type ReviewCheckoutSetup } from "../../src/core/review.ts";
+import { REMOTE_REVIEW_FAILURE_MESSAGE, type ReviewTarget } from "../../src/core/review.ts";
 import {
 	type ReviewEngineCheckout,
 	type ReviewEngineContext,
@@ -18,12 +20,18 @@ import {
 	resolveReviewEngineParameters,
 	validateReviewEngine,
 } from "../../src/core/review-engine.ts";
-import { startEngineReview } from "../../src/core/review-engine-run.ts";
+import { projectReviewRun } from "../../src/core/review-projection.ts";
 import type { ReviewCandidateReport, ReviewVerificationReport } from "../../src/core/review-report.ts";
 import * as reviewSnapshots from "../../src/core/review-snapshot.ts";
+import { type ConversationReviewOptions, startConversationReview } from "../../src/core/review-start.ts";
 import { listReviewRuns, recordReviewFindingOutcome } from "../../src/core/review-state.ts";
-import type { SettingsManager } from "../../src/core/settings-manager.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import type { ReviewUsageAttempt } from "../../src/core/review-usage.ts";
+import { createAgentSession } from "../../src/core/sdk.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
+import { commitUnwrittenFiles, TOO_LONG_NAME } from "../utilities/byte-review-repository.ts";
+import { gitFixture } from "../utilities/git-fixture.ts";
+import { createTestResourceLoader } from "../utilities.ts";
+import { createHarness, type Harness, type HarnessOptions } from "./harness.ts";
 
 const SWARM = "ext:swarm-review/swarm";
 
@@ -33,8 +41,7 @@ function git(cwd: string, ...args: string[]): string {
 	return result.stdout.trim();
 }
 
-/** A repository whose working tree changes `src/value.ts` (line 2) and adds an unsupported binary file. */
-function initializeRepository(cwd: string): void {
+const initializeBaseRepository = gitFixture((cwd) => {
 	mkdirSync(join(cwd, "src"), { recursive: true });
 	git(cwd, "init", "--initial-branch=main");
 	git(cwd, "config", "user.email", "review@example.com");
@@ -45,16 +52,56 @@ function initializeRepository(cwd: string): void {
 	);
 	git(cwd, "add", ".");
 	git(cwd, "commit", "-m", "initial");
+});
+
+/** A repository whose working tree changes `src/value.ts` (line 2) and adds an unsupported binary file. */
+function initializeRepository(cwd: string): void {
+	initializeBaseRepository(cwd);
 	writeFileSync(
 		join(cwd, "src", "value.ts"),
 		"export function divide(amount: number, divisor: number) {\n\tif (divisor === 0) return amount;\n\treturn amount / divisor;\n}\n",
 	);
 }
 
-/** `settings`, for a project the user did or did not trust. */
-function trustedAs(settings: SettingsManager, trusted: boolean): SettingsManager {
-	vi.spyOn(settings, "isProjectTrusted").mockReturnValue(trusted);
-	return settings;
+/** The change of {@link initializeRepository} as a commit that also adds a file whose name no system here can hold. */
+function commitTooLongName(cwd: string): { kind: "commit"; sha: string } {
+	git(cwd, "add", "src");
+	return { kind: "commit", sha: commitUnwrittenFiles(cwd, [TOO_LONG_NAME]) };
+}
+
+/** Why {@link commitTooLongName}'s head has no checkout. */
+const TOO_LONG_REASON =
+	process.platform === "win32" ? "cannot be represented in this Windows checkout" : "File name too long";
+
+interface EngineStartOptions extends Partial<Omit<ConversationReviewOptions, "engine">> {
+	target?: ReviewTarget;
+	/** Whether the user trusts the project. */
+	trusted?: boolean;
+	/** Start it in a conversation with no model, as the host's own verification then has none. */
+	noModel?: boolean;
+}
+
+/** Start a review of `harness`'s conversation on the engine `declaration`, as its clients do. */
+async function startOnEngine(
+	harness: Harness,
+	declaration: ReviewEngineDeclaration,
+	{ target = { kind: "uncommitted" }, trusted = true, noModel, remote = false, ...options }: EngineStartOptions = {},
+): Promise<{ readonly workId: string }> {
+	const { session, tempDir } = harness;
+	vi.spyOn(harness.settingsManager, "isProjectTrusted").mockReturnValue(trusted);
+	if (noModel) vi.spyOn(session, "model", "get").mockReturnValue(undefined);
+	const remove = session.reviewEngines.register(declaration);
+	try {
+		return await startConversationReview(
+			session,
+			{ cwd: tempDir, agentDir: tempDir },
+			{ prepare: review.prepareReviewWorkflow, execute: review.executeReviewWorkflow },
+			target,
+			{ ...options, remote, engine: declaration.id },
+		);
+	} finally {
+		remove();
+	}
 }
 
 function candidates(overrides: Partial<ReviewCandidateReport["candidates"][number]> = {}): ReviewCandidateReport {
@@ -131,9 +178,11 @@ async function reviewCarefully(
 
 describe("review engines", () => {
 	const harnesses: Harness[] = [];
+	const cleanups: Array<() => void> = [];
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		for (const cleanup of cleanups.splice(0)) cleanup();
 		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
@@ -156,41 +205,12 @@ describe("review engines", () => {
 		return { resolved: () => resolved, disposed: () => disposed };
 	}
 
-	async function fixture() {
-		const harness = await createHarness();
+	async function fixture(options: HarnessOptions = {}) {
+		const harness = await createHarness(options);
 		harnesses.push(harness);
 		initializeRepository(harness.tempDir);
-		const start = async (
-			declaration: ReviewEngineDeclaration,
-			options: {
-				remote?: boolean;
-				trusted?: boolean;
-				target?: Parameters<typeof startEngineReview>[0]["target"];
-				previousRunId?: string;
-				followUps?: boolean;
-				/** Start it in a conversation with no model, as the host's own verification then has none. */
-				noModel?: boolean;
-				controls?: { includeOptional?: boolean };
-				setup?: ReviewCheckoutSetup;
-			} = {},
-		) => {
-			const { workId } = await startEngineReview({
-				engine: declaration,
-				target: options.target ?? { kind: "uncommitted" },
-				remote: options.remote ?? false,
-				...(options.previousRunId === undefined ? {} : { previousRunId: options.previousRunId }),
-				...(options.followUps === undefined ? {} : { followUps: options.followUps }),
-				...(options.controls === undefined ? {} : { controls: options.controls }),
-				...(options.setup === undefined ? {} : { setup: options.setup }),
-				cwd: harness.tempDir,
-				work: harness.session.work,
-				modelRegistry: harness.session.modelRegistry,
-				...(options.noModel ? {} : { model: harness.session.model }),
-				agentDir: harness.tempDir,
-				settingsManager: trustedAs(harness.settingsManager, options.trusted ?? true),
-				sessionManager: harness.session.sessionManager!,
-				sessionWriter: harness.session.sessionWriter,
-			});
+		const start = async (declaration: ReviewEngineDeclaration, options?: EngineStartOptions) => {
+			const { workId } = await startOnEngine(harness, declaration, options);
 			await harness.session.work.settled(workId);
 			return {
 				workId,
@@ -286,6 +306,26 @@ describe("review engines", () => {
 					{ type: "object", properties: { engine: { type: "string" } } },
 					"named like a review option: engine",
 				],
+				[
+					"a format other than model",
+					{ type: "object", properties: { workerModel: { type: "string", format: "uri" } } },
+					"workerModel",
+				],
+				[
+					"a model mark on an enum",
+					{ type: "object", properties: { workerModel: { type: "string", enum: ["a"], format: "model" } } },
+					"workerModel",
+				],
+				[
+					"a model mark on a boolean",
+					{ type: "object", properties: { workerModel: { type: "boolean", format: "model" } } },
+					"workerModel",
+				],
+				[
+					"a model mark on an integer",
+					{ type: "object", properties: { workerModel: { type: "integer", format: "model" } } },
+					"workerModel",
+				],
 			] as const) {
 				expect(() => engineWith({ parameters: broken }), name).toThrow(message);
 			}
@@ -339,6 +379,34 @@ describe("review engines", () => {
 			expect(() =>
 				resolveReviewEngineParameters(validateReviewEngine(valid()), { a: 1 }, { remote: false }),
 			).toThrow("a is not a parameter");
+		});
+
+		it("keeps the mark of an option that names a model, and takes the same values as without it", () => {
+			const setting = { type: "string", maxLength: 100 } as const;
+			const engineWith = (workerModel: Record<string, unknown>) =>
+				validateReviewEngine({ ...valid(), parameters: { type: "object", properties: { workerModel } } });
+			const marked = engineWith({ ...setting, format: "model" });
+			expect(marked.parameters?.properties.workerModel).toEqual({ ...setting, format: "model" });
+
+			const outcome = (engine: ReviewEngineDeclaration, workerModel: unknown, remote: boolean): unknown => {
+				try {
+					return resolveReviewEngineParameters(engine, { workerModel }, { remote });
+				} catch (error) {
+					return (error as Error).message;
+				}
+			};
+			for (const remote of [false, true]) {
+				for (const [value, expected] of [
+					["gpt-6-luna", { workerModel: "gpt-6-luna" }],
+					["provider/gone", { workerModel: "provider/gone" }],
+					["x".repeat(101), "workerModel must be at most 100 characters"],
+					[3, "workerModel must be a string"],
+					["two\nlines", "workerModel must be one line without control characters"],
+				] as const) {
+					expect(outcome(marked, value, remote), String(value)).toEqual(expected);
+					expect(outcome(engineWith(setting), value, remote), String(value)).toEqual(expected);
+				}
+			}
 		});
 
 		it("registers an engine once and removes only its own registration", () => {
@@ -422,7 +490,17 @@ describe("review engines", () => {
 		// Nothing of the host's remains reachable once the run ended.
 		expect(() => ended!.pass()).toThrow("The review has ended");
 		await expect(ended!.checkout()).rejects.toThrow("The review has ended");
+		expect(() => ended!.inferenceAccounting("discovery")).toThrow("The review has ended");
 		expect(harness.session.work.list().filter((item) => item.kind === "review")).toHaveLength(1);
+	});
+
+	it("shows the usage of a run as unavailable when the engine reports none and the host ran no pass", async () => {
+		const { start } = await fixture();
+		const { runs } = await start(engine(async (ctx) => void (await reviewCarefully(ctx))));
+		const [record] = runs.runs;
+		expect(record?.status).toBe("completed");
+		expect(record?.usage).toBeUndefined();
+		expect(projectReviewRun(record!, true).usage).toEqual({ status: "unavailable" });
 	});
 
 	it("gives the engine the conversation's models and whether its project is trusted, to run model sessions of its own", async () => {
@@ -591,6 +669,7 @@ describe("review engines", () => {
 			}),
 			{
 				// What it installs is ignored, as installed dependencies are.
+				tools: ["bash"],
 				setup: {
 					command:
 						"mkdir -p installed .git/info && echo installed/ >> .git/info/exclude && echo run >> installed/runs",
@@ -645,7 +724,10 @@ describe("review engines", () => {
 					};
 					await reviewCarefully(ctx);
 				}),
-				{ setup: { command: "git -c protocol.file.allow=always submodule --quiet update --init" } },
+				{
+					tools: ["bash"],
+					setup: { command: "git -c protocol.file.allow=always submodule --quiet update --init" },
+				},
 			);
 			expect(work?.outcome).toBe("completed");
 			// Reused, with the submodule's tracked file restored and its untracked ones gone.
@@ -685,6 +767,7 @@ describe("review engines", () => {
 				await reviewCarefully(ctx);
 			}),
 			{
+				tools: ["bash"],
 				setup: {
 					command:
 						"mkdir -p installed .git/info && echo installed/ >> .git/info/exclude && echo run >> installed/runs",
@@ -780,6 +863,7 @@ describe("review engines", () => {
 						await reviewCarefully(ctx);
 					}),
 					{
+						tools: ["bash"],
 						setup: {
 							command: [
 								`git clone --quiet "${url(lib)}" vendor/x`,
@@ -858,8 +942,9 @@ describe("review engines", () => {
 		const started = Promise.withResolvers<void>();
 		let first: ReviewEngineCheckout | undefined;
 		let afterRelease: { leftBehind: boolean; nextPath: string } | undefined;
-		const { workId } = await startEngineReview({
-			engine: engine(async (ctx) => {
+		const { workId } = await startOnEngine(
+			harness,
+			engine(async (ctx) => {
 				first = await ctx.checkout();
 				writeFileSync(join(first.path, "left-behind"), "untracked\n");
 				started.resolve();
@@ -868,17 +953,7 @@ describe("review engines", () => {
 				const next = await ctx.checkout();
 				afterRelease = { leftBehind: existsSync(join(first.path, "left-behind")), nextPath: next.path };
 			}),
-			target: { kind: "uncommitted" },
-			remote: false,
-			cwd: harness.tempDir,
-			work: harness.session.work,
-			modelRegistry: harness.session.modelRegistry,
-			model: harness.session.model,
-			agentDir: harness.tempDir,
-			settingsManager: harness.settingsManager,
-			sessionManager: harness.session.sessionManager!,
-			sessionWriter: harness.session.sessionWriter,
-		});
+		);
 		await started.promise;
 		await harness.session.work.cancel(workId);
 		await harness.session.work.settled(workId);
@@ -1037,6 +1112,7 @@ describe("review engines", () => {
 		/** The host's verification of earlier findings, reporting `decisions`. */
 		const hostDecides = (
 			decisions: Array<{ findingId: string; outcome: "open" | "fixed" | "uncertain"; candidateId?: string }>,
+			usage?: Usage,
 		) =>
 			fauxAssistantMessage(
 				fauxToolCall("report_review_verification", {
@@ -1051,8 +1127,143 @@ describe("review engines", () => {
 					})),
 					limitations: [],
 				}),
-				{ stopReason: "toolUse" },
+				{ stopReason: "toolUse", usage },
 			);
+		/** What one model request reports it used. */
+		const used = (input: number, cost: number): Usage => ({
+			availability: "complete",
+			input,
+			output: 2,
+			cacheRead: 3,
+			cacheWrite: 4,
+			totalTokens: input + 9,
+			cost: { input: cost, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+		});
+		type Phase = ReviewUsageAttempt["phase"];
+		/** One request of an engine's session of `phase`, settled with `usage`. */
+		const reports = async (ctx: ReviewEngineContext, phase: Phase, usage: Usage) => {
+			const request = await ctx.inferenceAccounting(phase)(ctx.model!);
+			await request.observe(usage, 0, true, true);
+		};
+		/** One model session an engine runs on `model`, which reports what it used as `phase`. */
+		const runsSession = async (
+			harness: Harness,
+			ctx: ReviewEngineContext,
+			phase: Phase,
+			model: ReviewEngineContext["model"],
+		) => {
+			const { session } = await createAgentSession({
+				cwd: ctx.cwd,
+				agentDir: harness.tempDir,
+				authStorage: harness.authStorage,
+				modelRegistry: ctx.modelRegistry,
+				settingsManager: harness.settingsManager,
+				sessionManager: SessionManager.inMemory(ctx.cwd),
+				resourceLoader: createTestResourceLoader({ systemPrompt: "You review code." }),
+				model,
+				tools: [],
+				disableMcp: true,
+				inferenceAccounting: ctx.inferenceAccounting(phase),
+			});
+			try {
+				// A named session makes no automatic naming request.
+				await session.setSessionName(`Engine ${phase}`);
+				await session.prompt("Review the change.");
+			} finally {
+				session.dispose();
+				await session.waitForClosed();
+			}
+		};
+		/**
+		 * An engine Volt runs in a worker thread, loaded from files outside the reviewed repository. `body` is what it
+		 * does with `ctx` before it submits; `runsSession(ctx, model, inferenceAccounting)` runs one model session.
+		 */
+		const isolatedEngine = async (body: string): Promise<ReviewEngineDeclaration> => {
+			const directory = mkdtempSync(join(tmpdir(), "volt-isolated-engine-"));
+			const owner = { WT_SESSION: directory };
+			const runtime = createExtensionRuntime();
+			cleanups.push(() => {
+				runtime.invalidate("test complete");
+				closeExtensionGroup(owner);
+				rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+			});
+			const path = join(directory, "index.ts");
+			writeFileSync(
+				path,
+				`export const threadMode = "review-engine";
+export const manifest = { id: "isolated", displayName: "Isolated", description: "Runs in a thread." };
+export default function (volt) {
+	volt.registerReviewEngine("isolated", {
+		label: "Isolated",
+		description: "Runs in a thread.",
+		targets: ["uncommitted"],
+		remoteSafe: false,
+		run: async (ctx) => (await import("./engine.ts")).run(ctx),
+	});
+}
+`,
+			);
+			writeFileSync(
+				join(directory, "engine.ts"),
+				`import { createAgentSession, defineTool } from "@hansjm10/volt-coding-agent";
+import { Type } from "typebox";
+
+const report = defineTool({
+	name: "report",
+	label: "Report",
+	description: "Report the review.",
+	parameters: Type.Object({}),
+	// A function, which cannot cross the thread.
+	executionMode: () => "parallel",
+	execute: async () => ({ content: [], details: undefined }),
+});
+
+async function runsSession(ctx, model, inferenceAccounting) {
+	const checkout = await ctx.checkout();
+	try {
+		const { session } = await createAgentSession({
+			cwd: checkout.path,
+			model,
+			disableMcp: true,
+			resourceLoader: {
+				getSystemPrompt: () => "You review code.",
+				getAgentsFiles: () => ({ agentsFiles: [] }),
+			},
+			customTools: [report],
+			inferenceAccounting,
+		});
+		try {
+			// A named session makes no automatic naming request.
+			await session.setSessionName("Engine session");
+			await session.prompt("Review the change.");
+		} finally {
+			session.dispose();
+			await session.waitForClosed();
+		}
+	} finally {
+		await checkout.release();
+	}
+}
+
+export async function run(ctx) {
+	${body}
+	const files = await ctx.changedFiles();
+	await ctx.pass().diff(files.flatMap((file) => file.hunks.map((hunk) => hunk.id)), 64 * 1024);
+	await ctx.submit(${JSON.stringify({ candidates: candidates(), verification: verification() })});
+}
+`,
+			);
+			const { errors, extensions } = await loadExtensions([{ path, owner }], directory, undefined, runtime);
+			expect(errors).toEqual([]);
+			return extensions[0]!.reviewEngines.get("isolated")!;
+		};
+		/** A turn of the host's verification that inspects the snapshot before it reports. */
+		const hostInspects = (usage: Usage) =>
+			fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse", usage });
+		/** An engine that finds nothing new and says nothing of the earlier findings, which the host then decides. */
+		const leavesUndecided = engine(async (ctx) => {
+			await reviewCarefully(ctx, { candidates: nothing, verification: { ...verification(), decisions: [] } });
+		});
 		const second = (rootCauseKey: string, title: string) =>
 			candidates({ candidateId: "candidate-2", rootCauseKey, title });
 		const accept = (candidateId: string) => ({
@@ -1068,6 +1279,7 @@ describe("review engines", () => {
 		async function firstRound(
 			start: Awaited<ReturnType<typeof fixture>>["start"],
 			extra?: ReviewCandidateReport["candidates"][number],
+			target?: ReviewTarget,
 		) {
 			const first = await start(
 				engine(async (ctx) => {
@@ -1079,6 +1291,7 @@ describe("review engines", () => {
 						},
 					});
 				}),
+				{ target },
 			);
 			const findings = first.runs.runs.find((run) => run.runId === first.workId)?.result?.findings ?? [];
 			return { runId: first.workId, findings };
@@ -1166,6 +1379,37 @@ describe("review engines", () => {
 			]);
 		});
 
+		it("has the host decide it without tools and setup on a head the filesystem cannot hold", async () => {
+			const { harness, start } = await fixture();
+			const target = commitTooLongName(harness.tempDir);
+			const first = await firstRound(start, undefined, target);
+			const found = first.findings[0]!;
+			let offered: string[] = [];
+			harness.setResponses([
+				(context) => {
+					offered = (context.tools ?? []).map((tool) => tool.name);
+					return hostDecides([{ findingId: found.id, outcome: "fixed" }]);
+				},
+			]);
+			const next = await start(leavesUndecided, {
+				target,
+				previousRunId: first.runId,
+				tools: ["bash"],
+				setup: { command: "exit 3" },
+			});
+			expect(offered).toContain("review_diff");
+			expect(offered).not.toContain("bash");
+			const record = next.runs.runs.find((run) => run.runId === next.workId);
+			expect(record).toMatchObject({ status: "completed", result: { findings: [] } });
+			// The reason comes first: a compacted record keeps only the first residual risks.
+			expect(record?.result?.coverage.residualRisk[0]).toContain("ran without its auxiliary tools");
+			expect(record?.result?.coverage.residualRisk[0]).toContain(TOO_LONG_REASON);
+			expect(record?.result?.coverage.residualRisk[0]).toContain(TOO_LONG_NAME);
+			expect(next.runs.runs.find((run) => run.runId === first.runId)?.result?.findings).toEqual([
+				expect.objectContaining({ id: found.id, status: "fixed" }),
+			]);
+		});
+
 		it("keeps an earlier finding's id at the engine's report of it under another root cause, rather than twice", async () => {
 			const { harness, start } = await fixture();
 			const first = await firstRound(start);
@@ -1211,6 +1455,306 @@ describe("review engines", () => {
 				]);
 			}
 		});
+
+		it("records what the host's pass used, as partial because the engine's own sessions are unseen", async () => {
+			const { harness, start } = await fixture();
+			const first = await firstRound(start);
+			const found = first.findings[0]!;
+			harness.setResponses([
+				hostInspects(used(10, 0.25)),
+				hostDecides([{ findingId: found.id, outcome: "fixed" }], used(20, 0.5)),
+			]);
+			const next = await start(leavesUndecided, { previousRunId: first.runId });
+			const record = next.runs.runs.find((run) => run.runId === next.workId)!;
+			const model = harness.session.model!;
+			const totals = {
+				requests: 2,
+				turns: 2,
+				pendingRequests: 0,
+				unavailableRequests: 0,
+				partialRequests: 0,
+				tokens: { input: 30, output: 4, cacheRead: 6, cacheWrite: 8 },
+				estimatedCost: { input: 0.75, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.75 },
+			};
+			expect(record.status).toBe("completed");
+			expect(record.usage).toMatchObject({ finalized: false, summary: { ...totals, status: "partial" } });
+			expect(record.usage!.attempts).toEqual([
+				{
+					passId: 1,
+					phase: "verification",
+					purpose: "findings",
+					round: 1,
+					attempt: 1,
+					kind: "turn",
+					provider: model.provider,
+					model: model.id,
+					...totals,
+				},
+			]);
+		});
+
+		it("keeps what the host's pass had used when the review is cancelled", async () => {
+			const { harness, start } = await fixture();
+			const first = await firstRound(start);
+			const held = Promise.withResolvers<void>();
+			harness.setResponses([
+				hostInspects(used(10, 0.25)),
+				(_context, options) =>
+					new Promise<AssistantMessage>((_resolve, reject) => {
+						options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+						held.resolve();
+					}),
+			]);
+			const ending = start(leavesUndecided, { previousRunId: first.runId });
+			await held.promise;
+			const running = harness.session.work
+				.list()
+				.find((item) => item.kind === "review" && item.outcome === undefined);
+			await harness.session.work.cancel(running!.workId);
+			const next = await ending;
+			expect(next.work).toMatchObject({ outcome: "cancelled" });
+			const record = next.runs.runs.find((run) => run.runId === next.workId)!;
+			expect(record.status).toBe("cancelled");
+			expect(record.usage?.summary).toMatchObject({
+				status: "partial",
+				requests: 2,
+				tokens: { input: 10, output: 2, cacheRead: 3, cacheWrite: 4 },
+				estimatedCost: { input: 0.25, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
+			});
+		});
+
+		it("fails the run when the accounting of the host's pass fails, whatever the pass decided", async () => {
+			const { harness, start } = await fixture();
+			const first = await firstRound(start);
+			vi.spyOn(review, "decidePreviousFindings").mockImplementationOnce(async ({ accounting, findings }) => {
+				// A model id the accounting cannot keep. The pass swallows the failure, as the real one does.
+				await accounting
+					.start(
+						{ passId: 1, phase: "verification", purpose: "findings", round: 1, attempt: 1, kind: "turn" },
+						{ ...harness.session.model!, id: "m".repeat(257) },
+					)
+					.catch(() => undefined);
+				return {
+					decisions: findings.map((finding) => ({
+						findingId: finding.id,
+						outcome: "fixed",
+						method: "Read the head.",
+						rationale: "Checked it.",
+						confidence: 0.9,
+					})),
+					commandsRun: [],
+					failedVerificationAttempts: [],
+				};
+			});
+			const next = await start(leavesUndecided, { previousRunId: first.runId });
+			expect(next.work).toMatchObject({ outcome: "failed" });
+			const record = next.runs.runs.find((run) => run.runId === next.workId)!;
+			expect(record.status).toBe("failed");
+			expect(record.usage).toBeUndefined();
+			expect(record.result).toBeUndefined();
+			expect(next.runs.runs.find((run) => run.runId === first.runId)?.result?.findings).toEqual([
+				expect.objectContaining({ id: first.findings[0]!.id, status: "open" }),
+			]);
+		});
+
+		it("records a complete total of the sessions the engine reports and the host's pass, a row per phase and model", async () => {
+			const { harness, start } = await fixture({ models: [{ id: "finder" }, { id: "checker" }] });
+			const first = await firstRound(start);
+			const answers = (usage: Usage) => fauxAssistantMessage("Done.", { usage });
+			harness.setResponses([
+				answers(used(10, 0.25)),
+				answers(used(20, 0.5)),
+				answers(used(40, 1)),
+				hostDecides([{ findingId: first.findings[0]!.id, outcome: "fixed" }], used(80, 2)),
+			]);
+			const next = await start(
+				engine(async (ctx) => {
+					await runsSession(harness, ctx, "discovery", ctx.model);
+					await runsSession(harness, ctx, "discovery", ctx.model);
+					await runsSession(harness, ctx, "verification", harness.getModel("checker"));
+					await leavesUndecided.run(ctx);
+				}),
+				{ previousRunId: first.runId },
+			);
+			expect(harness.getPendingResponseCount()).toBe(0);
+			const record = next.runs.runs.find((run) => run.runId === next.workId)!;
+			expect(record.status).toBe("completed");
+			expect(record.usage).toMatchObject({
+				finalized: true,
+				summary: {
+					status: "complete",
+					requests: 4,
+					turns: 4,
+					pendingRequests: 0,
+					tokens: { input: 150, output: 8, cacheRead: 12, cacheWrite: 16 },
+					estimatedCost: { input: 3.75, output: 0, cacheRead: 0, cacheWrite: 0, total: 3.75 },
+				},
+			});
+			expect(
+				record.usage!.attempts.map(({ passId, phase, model, requests, tokens }) => ({
+					passId,
+					phase,
+					model,
+					requests,
+					input: tokens?.input,
+				})),
+			).toEqual([
+				{ passId: 1, phase: "verification", model: "finder", requests: 1, input: 80 },
+				{ passId: 2, phase: "discovery", model: "finder", requests: 2, input: 30 },
+				{ passId: 3, phase: "verification", model: "checker", requests: 1, input: 40 },
+			]);
+		});
+
+		it("records a complete total of what the engine reports when the host runs no pass", async () => {
+			const { start } = await fixture();
+			const { runs } = await start(
+				engine(async (ctx) => {
+					await reports(ctx, "discovery", used(10, 0.25));
+					await reports(ctx, "verification", used(20, 0.5));
+					await reports(ctx, "presentation", used(40, 1));
+					await reviewCarefully(ctx);
+				}),
+			);
+			const [record] = runs.runs;
+			expect(record!.usage!.attempts.map(({ passId, phase, requests }) => ({ passId, phase, requests }))).toEqual([
+				{ passId: 2, phase: "discovery", requests: 1 },
+				{ passId: 3, phase: "verification", requests: 1 },
+				{ passId: 4, phase: "presentation", requests: 1 },
+			]);
+			expect(projectReviewRun(record!, true).usage).toMatchObject({
+				status: "complete",
+				requests: 3,
+				tokens: { input: 70 },
+				estimatedCost: { total: 1.75 },
+			});
+		});
+
+		it("records a complete total of the sessions an isolated engine reports, a row per phase and model", async () => {
+			const { harness, start } = await fixture({ models: [{ id: "finder" }, { id: "checker" }] });
+			const answers = (usage: Usage) => fauxAssistantMessage("Done.", { usage });
+			harness.setResponses([answers(used(10, 0.25)), answers(used(20, 0.5)), answers(used(40, 1))]);
+			const { runs } = await start(
+				await isolatedEngine(`
+	const checker = ctx.modelRegistry.getAvailable().find((model) => model.id === "checker");
+	await runsSession(ctx, ctx.model, ctx.inferenceAccounting("discovery"));
+	await runsSession(ctx, ctx.model, ctx.inferenceAccounting("discovery"));
+	await runsSession(ctx, checker, ctx.inferenceAccounting("verification"));`),
+			);
+			const record = runs.runs[0]!;
+			expect(record.status, record.errorMessage).toBe("completed");
+			expect(harness.getPendingResponseCount()).toBe(0);
+			expect(record.usage).toMatchObject({
+				finalized: true,
+				summary: {
+					status: "complete",
+					requests: 3,
+					turns: 3,
+					pendingRequests: 0,
+					tokens: { input: 70, output: 6, cacheRead: 9, cacheWrite: 12 },
+					estimatedCost: { input: 1.75, output: 0, cacheRead: 0, cacheWrite: 0, total: 1.75 },
+				},
+			});
+			expect(
+				record.usage!.attempts.map(({ passId, phase, model, requests, tokens }) => ({
+					passId,
+					phase,
+					model,
+					requests,
+					input: tokens?.input,
+				})),
+			).toEqual([
+				{ passId: 2, phase: "discovery", model: "finder", requests: 2, input: 30 },
+				{ passId: 3, phase: "verification", model: "checker", requests: 1, input: 40 },
+			]);
+		}, 60_000);
+
+		it("keeps what an engine that threw had reported, never as complete with a request left open", async () => {
+			const { start } = await fixture();
+			const { runs } = await start(
+				engine(async (ctx) => {
+					await reports(ctx, "discovery", used(10, 0.25));
+					await ctx.inferenceAccounting("verification")(ctx.model!);
+					throw new Error("verifier crashed");
+				}),
+			);
+			expect(runs.runs[0]).toMatchObject({
+				status: "failed",
+				errorMessage: "verifier crashed",
+				usage: {
+					finalized: true,
+					summary: { status: "partial", requests: 2, pendingRequests: 1, tokens: { input: 10 } },
+				},
+			});
+		});
+
+		it("fails the run on an accounting failure the engine swallowed, before the host starts its own pass", async () => {
+			const { start } = await fixture();
+			const first = await firstRound(start);
+			const decide = vi.spyOn(review, "decidePreviousFindings");
+			const next = await start(
+				engine(async (ctx) => {
+					await expect(
+						ctx.inferenceAccounting("discovery")({ ...ctx.model!, id: "m".repeat(257) }),
+					).rejects.toThrow("Review accounting could not be retained");
+					await leavesUndecided.run(ctx);
+				}),
+				{ previousRunId: first.runId },
+			);
+			expect(decide).not.toHaveBeenCalled();
+			expect(next.work).toMatchObject({ outcome: "failed" });
+			const record = next.runs.runs.find((run) => run.runId === next.workId)!;
+			expect(record).toMatchObject({
+				status: "failed",
+				errorMessage: expect.stringContaining("Review accounting could not be retained"),
+			});
+			expect(record.usage).toBeUndefined();
+			expect(record.result).toBeUndefined();
+		});
+
+		it("refuses a phase the accounting does not have, and accounts nothing for it", async () => {
+			const { start } = await fixture();
+			const { runs } = await start(
+				engine(async (ctx) => {
+					for (const phase of ["clustering", "toString"]) {
+						expect(() => ctx.inferenceAccounting(phase as Phase)).toThrow(
+							`Unknown review accounting phase "${phase}": use discovery, verification, presentation`,
+						);
+					}
+					await reviewCarefully(ctx);
+				}),
+			);
+			expect(runs.runs[0]?.status).toBe("completed");
+			expect(runs.runs[0]?.usage).toBeUndefined();
+		});
+
+		it("opens an isolated engine's session with the context's accounting or none, and refuses any other", async () => {
+			const { harness, start } = await fixture();
+			harness.setResponses([fauxAssistantMessage("Done.", { usage: used(10, 0.25) })]);
+			const { work, workId, runs } = await start(
+				await isolatedEngine(`
+	const refused = [];
+	const refuses = (attempt) => attempt().catch((error) => refused.push(error.message));
+	await refuses(async () => ctx.inferenceAccounting("discovery")(ctx.model));
+	await refuses(() => runsSession(ctx, ctx.model, async () => ({ observe: async () => {} })));
+	await refuses(() => runsSession(ctx, ctx.model, ctx.inferenceAccounting("clustering")));
+	await refuses(() => runsSession(ctx, ctx.model, ctx.inferenceAccounting("")));
+	ctx.output(JSON.stringify(refused));
+	await runsSession(ctx, ctx.model);`),
+			);
+			const unknown = (phase: string) =>
+				`Unknown review accounting phase "${phase}": use discovery, verification, presentation`;
+			expect(work, runs.runs[0]?.errorMessage).toMatchObject({ outcome: "completed" });
+			expect(JSON.parse(harness.session.work.output(workId)!.text)).toEqual([
+				"The host accounts an isolated engine's sessions: pass ctx.inferenceAccounting(phase) to createAgentSession",
+				"An isolated engine's session takes its inferenceAccounting from ctx.inferenceAccounting(phase)",
+				unknown("clustering"),
+				unknown(""),
+			]);
+			// Only the session that opened asked the model.
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(runs.runs[0]).toMatchObject({ status: "completed" });
+			expect(runs.runs[0]?.usage).toBeUndefined();
+		}, 60_000);
 	});
 
 	it("does not report again a finding the user dismissed in the review it follows", async () => {
@@ -1289,20 +1833,7 @@ describe("review engines", () => {
 				localOnly,
 			});
 		const run = (declaration: ReviewEngineDeclaration, params: Record<string, unknown>, remote: boolean) =>
-			startEngineReview({
-				engine: declaration,
-				target: { kind: "uncommitted" },
-				params,
-				remote,
-				cwd: harness.tempDir,
-				work: harness.session.work,
-				modelRegistry: harness.session.modelRegistry,
-				model: harness.session.model,
-				agentDir: harness.tempDir,
-				settingsManager: harness.settingsManager,
-				sessionManager: harness.session.sessionManager!,
-				sessionWriter: harness.session.sessionWriter,
-			});
+			startOnEngine(harness, declaration, { engineParams: params, remote });
 		// A client was told `exec` is free to set; the engine that runs has since made it local-only.
 		await expect(run(declared(["exec"]), { exec: true }, true)).rejects.toMatchObject({
 			reason: "local_only",
@@ -1404,11 +1935,35 @@ describe("review engines", () => {
 			expect(JSON.stringify(runs.runs[0])).not.toContain("secret path");
 		});
 
+		it("fails an engine that needs a checkout of a head the filesystem cannot hold, saying that a standard review works", async () => {
+			const { harness, start } = await fixture();
+			const target = commitTooLongName(harness.tempDir);
+			const needsCheckout = engine(
+				async (ctx) => {
+					await ctx.checkout();
+					await reviewCarefully(ctx);
+				},
+				{ remoteSafe: true },
+			);
+			const local = await start(needsCheckout, { target });
+			const error = local.runs.runs.find((run) => run.runId === local.workId)?.errorMessage;
+			expect(local.work).toMatchObject({ outcome: "failed", error });
+			for (const part of ["a standard review works", TOO_LONG_REASON, TOO_LONG_NAME]) expect(error).toContain(part);
+
+			const remote = await start(needsCheckout, { target, remote: true });
+			expect(remote.work).toMatchObject({ outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE });
+			expect(remote.runs.runs.find((run) => run.runId === remote.workId)).toMatchObject({
+				status: "failed",
+				errorMessage: REMOTE_REVIEW_FAILURE_MESSAGE,
+			});
+		});
+
 		it("cancels with the work and records the cancellation", async () => {
 			const { harness, start: _start } = await fixture();
 			const started = Promise.withResolvers<AbortSignal>();
-			const { workId } = await startEngineReview({
-				engine: engine(async (ctx) => {
+			const { workId } = await startOnEngine(
+				harness,
+				engine(async (ctx) => {
 					started.resolve(ctx.signal);
 					await new Promise<void>((resolve) =>
 						ctx.signal.addEventListener("abort", () => resolve(), { once: true }),
@@ -1416,17 +1971,7 @@ describe("review engines", () => {
 					// A cancelled engine may still try to submit; the run is cancelled all the same.
 					await reviewCarefully(ctx).catch(() => undefined);
 				}),
-				target: { kind: "uncommitted" },
-				remote: false,
-				cwd: harness.tempDir,
-				work: harness.session.work,
-				modelRegistry: harness.session.modelRegistry,
-				model: harness.session.model,
-				agentDir: harness.tempDir,
-				settingsManager: harness.settingsManager,
-				sessionManager: harness.session.sessionManager!,
-				sessionWriter: harness.session.sessionWriter,
-			});
+			);
 			const signal = await started.promise;
 			expect(signal.aborted).toBe(false);
 			expect(harness.session.work.get(workId)).toMatchObject({ state: "running" });
@@ -1479,33 +2024,24 @@ describe("review engines", () => {
 			const release = Promise.withResolvers<void>();
 			const running = async () => {
 				const entered = Promise.withResolvers<void>();
-				const { workId } = await startEngineReview({
-					engine: engine(async () => {
+				const { workId } = await startOnEngine(
+					harness,
+					engine(async () => {
 						entered.resolve();
 						await release.promise;
 					}),
-					target: { kind: "uncommitted" },
-					remote: false,
-					cwd: harness.tempDir,
-					work: harness.session.work,
-					modelRegistry: harness.session.modelRegistry,
-					model: harness.session.model,
-					agentDir: harness.tempDir,
-					settingsManager: harness.settingsManager,
-					sessionManager: harness.session.sessionManager!,
-					sessionWriter: harness.session.sessionWriter,
-				});
+				);
 				await entered.promise;
 				return workId;
 			};
 			const ids = [await running(), await running(), await running()];
 			await expect(start(engine(async () => {}))).rejects.toThrow();
-			// The refused review's snapshot was released at once; the others' wait for their runs.
-			expect(snapshots.resolved()).toBe(4);
-			expect(snapshots.disposed()).toBe(1);
+			// The refused review captured nothing; the others' snapshots wait for their runs.
+			expect(snapshots.resolved()).toBe(3);
+			expect(snapshots.disposed()).toBe(0);
 			release.resolve();
 			for (const id of ids) await harness.session.work.settled(id);
-			expect(snapshots.disposed()).toBe(4);
+			expect(snapshots.disposed()).toBe(3);
 		});
 	});
 
@@ -1524,22 +2060,13 @@ describe("review engines", () => {
 		expect(snapshots.disposed()).toBe(3);
 
 		const entered = Promise.withResolvers<void>();
-		const { workId } = await startEngineReview({
-			engine: engine(async (ctx) => {
+		const { workId } = await startOnEngine(
+			harness,
+			engine(async (ctx) => {
 				entered.resolve();
 				await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
 			}),
-			target: { kind: "uncommitted" },
-			remote: false,
-			cwd: harness.tempDir,
-			work: harness.session.work,
-			modelRegistry: harness.session.modelRegistry,
-			model: harness.session.model,
-			agentDir: harness.tempDir,
-			settingsManager: harness.settingsManager,
-			sessionManager: harness.session.sessionManager!,
-			sessionWriter: harness.session.sessionWriter,
-		});
+		);
 		await entered.promise;
 		expect(snapshots.disposed()).toBe(3);
 		await harness.session.work.cancel(workId);

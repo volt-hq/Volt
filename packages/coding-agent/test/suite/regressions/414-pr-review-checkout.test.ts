@@ -8,14 +8,17 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubCliCodeHostProvider, type ResolvedPullRequestCheckout } from "../../../src/core/code-host/index.ts";
 import {
@@ -40,6 +43,7 @@ import {
 } from "../../../src/daemon/worktree-manager.ts";
 import * as checkoutCleanliness from "../../../src/utils/pr-review-clean-checkout.ts";
 import * as gitPaths from "../../../src/utils/pr-review-git-paths.ts";
+import { gitFixture } from "../../utilities/git-fixture.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
 
@@ -148,7 +152,8 @@ async function fixture(nested = false, fileBacked = true, workspaceName = "proje
 	cleanups.push(async () => {
 		for (const session of sessions) await session.closePersistence();
 		await audit.flush();
-		rmSync(root, { recursive: true, force: true });
+		// Asynchronously, so handles Windows closes on the event loop (a conversation's watchers) are released.
+		await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	});
 	return {
 		root,
@@ -175,11 +180,8 @@ async function fixture(nested = false, fileBacked = true, workspaceName = "proje
 	};
 }
 
-async function submoduleFixture(nested = false) {
-	const f = await fixture();
-	isolateGitHome(f.root);
-	const leaf = join(f.root, "leaf");
-	mkdirSync(leaf);
+// Only the detached leaf is relocatable. Clone, register and prepare submodules in each fixture.
+const initializeLeaf = gitFixture((leaf) => {
 	git(leaf, "init");
 	git(leaf, "config", "user.name", "Test");
 	git(leaf, "config", "user.email", "test@example.test");
@@ -192,6 +194,14 @@ async function submoduleFixture(nested = false) {
 	git(leaf, "commit", "--allow-empty", "-m", "submodule next");
 	const nextHead = git(leaf, "rev-parse", "HEAD");
 	git(leaf, "checkout", "--detach", leafHead);
+	return nextHead;
+});
+
+async function submoduleFixture(nested = false) {
+	const f = await fixture();
+	isolateGitHome(f.root);
+	const leaf = join(f.root, "leaf");
+	const nextHead = initializeLeaf(leaf);
 	let remote = leaf;
 	if (nested) {
 		remote = join(f.root, "middle");
@@ -295,6 +305,33 @@ describe("#414 prepared PR checkouts", () => {
 				f.authority,
 			),
 		).rejects.toMatchObject({ code: "review_preparation_conflict" });
+	});
+
+	it("identifies a branch it created by its head ref, after removal and from any workspace", async () => {
+		const f = await fixture();
+		expect((await f.manager.prepare(f.workspace, f.request, f.authority)).disposition).toBe("created");
+		const [record] = await f.state.listWorktrees();
+		const commonDirectory = realpathSync(join(f.source, ".git"));
+		// With no records, as for another workspace on the same repository.
+		const unrelated = new PrReviewCheckoutManager({
+			...f.options,
+			stateManager: new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() }),
+		});
+		for (const manager of [f.manager, unrelated]) {
+			expect(await manager.isGeneratedBranch(commonDirectory, record.branch)).toBe(true);
+		}
+		expect((await f.worktrees.remove(f.workspace, record.id, { force: true })).ok).toBe(true);
+		expect(await f.state.listWorktrees()).toEqual([]);
+		expect(git(f.source, "branch", "--list", record.branch)).toContain(record.branch);
+		expect(await f.manager.isGeneratedBranch(commonDirectory, record.branch)).toBe(true);
+		expect(await f.manager.isGeneratedBranch(join(f.root, "missing"), record.branch)).toBe(false);
+
+		// User branches share the prefix, one even the generated shape, but have no head ref.
+		const shaped = `volt/review-${"0".repeat(24)}`;
+		for (const branch of ["volt/review-auth", shaped]) git(f.source, "branch", branch);
+		for (const branch of ["volt/review-auth", shaped, "main", null]) {
+			expect(await f.manager.isGeneratedBranch(commonDirectory, branch)).toBe(false);
+		}
 	});
 
 	it.each(["before", "during"] as const)(
@@ -635,10 +672,11 @@ describe("#414 prepared PR checkouts", () => {
 			const fifo = join(f.root, "git-running");
 			const started = join(f.root, "git-started");
 			mkdirSync(bin);
+			mkdirSync(started);
 			execFileSync("mkfifo", [fifo]);
 			writeFileSync(
 				join(bin, "git"),
-				`#!/bin/sh\nsh -c 'exec 3<>"${fifo}"; : > "${started}"; exec sleep 30' &\nwait\n`,
+				`#!/bin/sh\nsh -c 'exec 3<>"${fifo}"; : > "${started}/$$"; exec sleep 30' &\nwait\n`,
 				{ mode: 0o755 },
 			);
 			vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
@@ -658,7 +696,8 @@ describe("#414 prepared PR checkouts", () => {
 				record.path,
 				controller.signal,
 			);
-			await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 10_000 });
+			// A child started while Volt reads the process list would be missed, so all four must run before the cancel.
+			await vi.waitFor(() => expect(readdirSync(started)).toHaveLength(4), { timeout: 10_000 });
 			expect(gitRunning()).toBe(true);
 			controller.abort();
 			await expect(validation).rejects.toThrow(PR_CHECKOUT_UNAVAILABLE);
@@ -684,6 +723,50 @@ describe("#414 prepared PR checkouts", () => {
 		expect((await f.manager.prepare(f.workspace, f.request, f.authority)).disposition).toBe("created");
 		expect(await f.state.listWorktrees()).toHaveLength(2);
 	});
+
+	// https://github.com/volt-hq/Volt/issues/1458
+	it.each([true, false])(
+		"does not reuse a worktree a conversation moved into until it closes (its creator: %s)",
+		async (creator) => {
+			const f = await fixture();
+			const harness = await createHarness({
+				cwd: f.source,
+				agentDir: f.options.agentDir,
+				settings: { lsp: { enabled: false } },
+			});
+			cleanups.push(harness.cleanup);
+			const created = await f.worktrees.create(f.workspace, {
+				id: "own",
+				branch: "topic",
+				reuseBranch: true,
+				...(creator ? { createdBySessionId: harness.sessionManager.getSessionId() } : {}),
+			});
+			if (!created.ok) throw new Error(created.error);
+			const { path } = created.worktree;
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("moved"),
+			]);
+			await harness.session.prompt("work in the PR's worktree");
+			expect(harness.session.workDirectory).toBe(path);
+			const before = await f.state.listWorktrees();
+
+			const review = await f.manager.prepare(f.workspace, f.request, f.authority);
+			expect(review.disposition).toBe("created");
+			expect(review.worktreeId).not.toBe("own");
+			const own = (await f.state.listWorktrees()).filter((record) => record.id === "own");
+			expect(own).toEqual(before);
+			expect(own[0].prReviewLaunches).toBeUndefined();
+			expect(git(path, "branch", "--show-current")).toBe("topic");
+			expect(git(path, "rev-parse", "HEAD")).toBe(f.head);
+
+			harness.session.dispose();
+			await harness.session.waitForClosed();
+			expect(
+				await f.manager.prepare(f.workspace, { ...f.request, sessionId: "next-review" }, f.authority),
+			).toMatchObject({ disposition: "reused", worktreeId: "own" });
+		},
+	);
 
 	it("rejects moved heads and revoked preparation without creating a checkout or session", async () => {
 		const f = await fixture();

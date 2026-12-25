@@ -23,9 +23,20 @@ import {
 	capturePullRequestIdentityWithGitHubCli,
 } from "../src/core/code-host/github-cli-context.ts";
 import * as githubDiscovery from "../src/core/code-host/github-cli-discovery.ts";
-import { normalizeReviewPath, type ReviewSnapshot, resolveReviewSnapshot } from "../src/core/review-snapshot.ts";
+import {
+	normalizeReviewPath,
+	ReviewHeadUnrepresentableError,
+	type ReviewSnapshot,
+	resolveReviewSnapshot,
+} from "../src/core/review-snapshot.ts";
 import { createReviewSnapshotTools, ReviewCoverageTracker } from "../src/core/review-tools.ts";
-import { createByteReviewRepository, BYTE_REVIEW_PATHS as P } from "./utilities/byte-review-repository.ts";
+import {
+	commitUnwrittenFiles,
+	createByteReviewRepository,
+	BYTE_REVIEW_PATHS as P,
+	TOO_LONG_NAME,
+} from "./utilities/byte-review-repository.ts";
+import { installNodeCommandShim } from "./utilities/node-command-shim.ts";
 
 const OPTIONS = { maxCommitRefBytes: 1_024, maxPullRequestNumber: 2_147_483_647 };
 
@@ -48,21 +59,6 @@ function processIsAlive(pidPath: string): boolean {
 	} catch {
 		return false;
 	}
-}
-
-function installNodeCommandShim(directory: string, command: string, source: string): void {
-	const fixture = join(directory, `fake-${command}.mjs`);
-	writeFileSync(fixture, source);
-	if (process.platform === "win32") {
-		writeFileSync(
-			join(directory, `${command}.cmd`),
-			`@echo off\r\n"${process.execPath}" "${fixture}" %*\r\nexit /b %errorlevel%\r\n`,
-		);
-		return;
-	}
-	const executable = join(directory, command);
-	writeFileSync(executable, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`);
-	chmodSync(executable, 0o755);
 }
 
 interface GitHubShimConfig {
@@ -229,6 +225,7 @@ describe("review snapshots", () => {
 		git(unborn, "config", "user.email", "review@example.com");
 		git(unborn, "config", "user.name", "Review Test");
 		git(unborn, "config", "commit.gpgsign", "false");
+		git(unborn, "config", "maintenance.auto", "false");
 
 		const committed = join(repositorySeedRoot, "committed");
 		cpSync(unborn, committed, { recursive: true, force: false, errorOnExist: true });
@@ -279,18 +276,31 @@ describe("review snapshots", () => {
 		return directory;
 	}
 
-	function createStaleBranchFixture(remoteName: string): {
-		repository: string;
-		remote: string;
-		staleBase: string;
-		authoritativeBase: string;
-		headCommit: string;
-	} {
-		const repository = createRepository();
-		const remote = join(tmpdir(), `volt-review-branch-remote-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		mkdirSync(remote, { recursive: true });
+	let staleOrigin: ReturnType<typeof initializeStaleBranch> | undefined;
+	function createStaleBranchFixture(remoteName: string) {
+		const repository = mkdtempSync(join(tmpdir(), "volt-review-snapshot-test-"));
+		tempDirectories.push(repository);
+		const remote = mkdtempSync(join(tmpdir(), "volt-review-branch-remote-"));
 		tempDirectories.push(remote);
+		if (remoteName !== "origin") return initializeStaleBranch(repository, remote, remoteName);
+
+		staleOrigin ??= initializeStaleBranch(
+			join(repositorySeedRoot, "stale"),
+			join(repositorySeedRoot, "origin"),
+			remoteName,
+		);
+		// Both sides are mutable: tests move the remote, push new refs and rewrite URLs.
+		cpSync(staleOrigin.repository, repository, { recursive: true, force: false, errorOnExist: true });
+		cpSync(staleOrigin.remote, remote, { recursive: true, force: false, errorOnExist: true });
+		git(repository, "remote", "set-url", remoteName, remote);
+		return { ...staleOrigin, repository, remote };
+	}
+
+	function initializeStaleBranch(repository: string, remote: string, remoteName: string) {
+		cpSync(join(repositorySeedRoot, "committed"), repository, { recursive: true, force: false, errorOnExist: true });
+		mkdirSync(remote, { recursive: true });
 		git(remote, "init", "--bare", "--initial-branch=main");
+		git(remote, "config", "maintenance.auto", "false");
 		git(repository, "remote", "add", remoteName, remote);
 		git(repository, "push", "-u", remoteName, "main");
 		if (remoteName === "origin") git(repository, "remote", "set-head", "origin", "main");
@@ -399,6 +409,25 @@ describe("review snapshots", () => {
 		const headCommit = git(repository, "rev-parse", "HEAD");
 		const localObjects = git(repository, "rev-parse", "--path-format=absolute", "--git-path", "objects");
 		return { repository, baseCommit, headCommit, omittedParent, localObjects };
+	}
+
+	function createMaskedMergeBaseFixture() {
+		// R→B→H and R→F, merged as M(F,H). Cutting H still leaves a path from M to R through F.
+		const repository = createRepository();
+		const root = git(repository, "rev-parse", "HEAD");
+		const tracked = join(repository, "tracked.txt");
+		writeFileSync(tracked, "base\n");
+		git(repository, "commit", "-am", "base");
+		const base = git(repository, "rev-parse", "HEAD");
+		git(repository, "checkout", "-b", "side");
+		writeFileSync(tracked, "side\n");
+		git(repository, "commit", "-am", "side");
+		const side = git(repository, "rev-parse", "HEAD");
+		git(repository, "checkout", "-b", "topic", root);
+		writeFileSync(tracked, "fork\n");
+		git(repository, "commit", "-am", "fork");
+		git(repository, "merge", "-s", "ours", "side", "-m", "merge");
+		return { repository, root, base, side, shallow: join(repository, ".git", "shallow") };
 	}
 
 	function createBloblessPartialCloneFixture(pullRequestNumber: number): {
@@ -557,6 +586,7 @@ describe("review snapshots", () => {
 		const third = createRepository(withCommit);
 		for (const other of [second, third]) {
 			expect(git(other, "config", "user.name")).toBe("Review Test");
+			expect(git(other, "config", "maintenance.auto")).toBe("false");
 			expect(git(other, "symbolic-ref", "--short", "HEAD")).toBe("main");
 			expect(git(other, "status", "--porcelain")).toBe("");
 			expect(git(other, "branch", "--list", "fixture-only")).toBe("");
@@ -658,6 +688,7 @@ describe("review snapshots", () => {
 			expect((await readAvailableFile(snapshot, "head", upperPath)).content.toString()).toBe("fixture\n");
 			expect((await readAvailableFile(snapshot, "head", lowerPath)).content.toString()).toBe("fixture\n");
 			await expect(snapshot.materializeHead()).rejects.toThrow(/cannot represent distinct snapshot paths/);
+			await expect(snapshot.materializeHead()).rejects.toThrow(ReviewHeadUnrepresentableError);
 		},
 	);
 
@@ -867,7 +898,11 @@ if (!args.includes("--numstat")) {
 
 		const result = await resolveReviewSnapshot({ kind: "commit", sha: "HEAD" }, repository, OPTIONS);
 		if (!("error" in result)) snapshots.push(result);
-		expect(result).toEqual({ error: "git diff --numstat is missing a changed-file entry." });
+		// Nothing expected this failure, so a phone gets a sentence of the host's own.
+		expect(result).toEqual({
+			error: "git diff --numstat is missing a changed-file entry.",
+			remoteError: "Could not capture the review snapshot.",
+		});
 	});
 
 	it("retains explicit zero line counts for a mode-only change", async () => {
@@ -1298,6 +1333,94 @@ if (!args.includes("--numstat")) {
 		expect(git(repository, "rev-parse", "upstream/main")).toBe(staleBase);
 	});
 
+	it.each(["branch", "branch_uncommitted"] as const)("rejects an older shallow merge base for %s", async (kind) => {
+		const { repository, root, base, side, shallow } = createMaskedMergeBaseFixture();
+		const target = { kind, base: "refs/heads/main" };
+		const full = await resolve(target, repository);
+		expect(full.identity.mergeBaseCommit).toBe(base);
+		expect((await readAvailableFile(full, "base", "tracked.txt")).content.toString()).toBe("base\n");
+
+		if (kind === "branch") writeFileSync(shallow, `${side}\n`);
+		const result = await resolveReviewSnapshot(target, repository, {
+			...OPTIONS,
+			onProgress(message) {
+				if (kind === "branch_uncommitted" && message.startsWith("Resolving branch history")) {
+					writeFileSync(shallow, `${side}\n`);
+				}
+			},
+		});
+		if (!("error" in result)) snapshots.push(result);
+		expect(git(repository, "merge-base", "main", "HEAD")).toBe(root);
+		const error =
+			"Could not resolve the branch merge base from the available shallow history. Deepen or unshallow the repository and retry.";
+		expect(result).toMatchObject({ error, remoteError: error });
+	});
+
+	it("keeps the shallow boundary when it disappears just after merge-base", async () => {
+		const { repository, side, shallow } = createMaskedMergeBaseFixture();
+		writeFileSync(shallow, `${side}\n`);
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		const bin = join(repository, ".git", "bin");
+		mkdirSync(bin);
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+if (result.status === 0 && args.includes("merge-base")) rmSync(${JSON.stringify(shallow)});
+process.exitCode = result.status ?? 1;
+`,
+		);
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+		const result = await resolveReviewSnapshot({ kind: "branch", base: "refs/heads/main" }, repository, OPTIONS);
+		if (!("error" in result)) snapshots.push(result);
+		expect(existsSync(shallow)).toBe(false);
+		expect(result).toMatchObject({ error: expect.stringContaining("Deepen or unshallow") });
+	});
+
+	it("bounds the effective shallow file before trusting a merge base", async () => {
+		const { repository, side } = createMaskedMergeBaseFixture();
+		const override = join(".git", "custom-shallow");
+		writeFileSync(join(repository, override), `${side}\n`.repeat(32));
+		vi.stubEnv("GIT_SHALLOW_FILE", override);
+		try {
+			const result = await resolveReviewSnapshot({ kind: "branch", base: "refs/heads/main" }, repository, {
+				...OPTIONS,
+				limits: { maxMetadataBytes: 1_024 },
+			});
+			expect(result).toMatchObject({
+				error: expect.stringMatching(/shallow history exceeded the 1 KiB capture limit/i),
+				remoteError: "Could not resolve the branch merge base.",
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("accepts divergent branches with a shallow boundary at their common base", async () => {
+		const { repository, base, shallow } = createMaskedMergeBaseFixture();
+		git(repository, "checkout", "-b", "peer", base);
+		writeFileSync(join(repository, "tracked.txt"), "peer\n");
+		git(repository, "commit", "-am", "peer");
+		writeFileSync(shallow, `${base}\n${git(repository, "rev-parse", "topic^1")}\n`);
+		const snapshot = await resolve({ kind: "branch", base: "refs/heads/side" }, repository);
+		expect(snapshot.identity.mergeBaseCommit).toBe(base);
+		expect((await readAvailableFile(snapshot, "base", "tracked.txt")).content.toString()).toBe("base\n");
+	});
+
+	it("reviews workspace edits when the refreshed shallow base is HEAD", async () => {
+		const { repository, headCommit } = createShallowBranchFixture(1, false);
+		writeFileSync(join(repository, "tracked.txt"), "edited\n");
+		const snapshot = await resolve({ kind: "branch_uncommitted", base: "origin/feature" }, repository);
+		expect(snapshot.identity.mergeBaseCommit).toBe(headCommit);
+		expect((await readAvailableFile(snapshot, "head", "tracked.txt")).content.toString()).toBe("edited\n");
+	});
+
 	it("preserves shallow boundaries while refreshing remote branch bases", async () => {
 		const { repository, baseCommit, headCommit, omittedParent, localObjects } = createShallowBranchFixture(2, true);
 		expect(git(repository, "rev-parse", "--is-shallow-repository")).toBe("true");
@@ -1373,6 +1496,47 @@ if (!args.includes("--numstat")) {
 		expect(existsSync(repository)).toBe(false);
 	});
 
+	it("recognizes a branch missing from the remote when Git is translated", async () => {
+		const { repository } = createStaleBranchFixture("origin");
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		if (!realGit) throw new Error("Unable to locate git executable");
+		const bin = join(repository, "translated-git-bin");
+		mkdirSync(bin);
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const gitDir = args.find((arg) => arg.startsWith("--git-dir="))?.slice("--git-dir=".length);
+if (args.includes("fetch") && gitDir?.includes("volt-review-branch-")) {
+  process.stderr.write(
+    process.env.LC_ALL === "C"
+      ? "fatal: couldn't find remote ref refs/heads/main\\n"
+      : "Schwerwiegend: Konnte Remote-Referenz refs/heads/main nicht finden.\\n",
+  );
+  process.exit(128);
+}
+const result = spawnSync(${JSON.stringify(realGit)}, args, { cwd: process.cwd(), env: process.env, stdio: "inherit" });
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;
+`,
+		);
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+		vi.stubEnv("LC_ALL", "de_DE.UTF-8");
+		try {
+			const message = 'origin has no branch "main". To review against this checkout\'s copy, use refs/heads/main.';
+			expect(await resolveReviewSnapshot({ kind: "branch", base: "main" }, repository, OPTIONS)).toEqual({
+				error: message,
+				remoteError: message,
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("cancels a remote base fetch and removes the temporary source", async () => {
 		const { repository } = createStaleBranchFixture("origin");
 		const realGit =
@@ -1426,11 +1590,19 @@ if (!args.includes("--numstat")) {
 		}
 	});
 
+	it("rejects a shallow non-root commit whose first parent is missing", async () => {
+		const { repository, baseCommit } = createShallowBranchFixture(1, false);
+		expect(spawnSync("git", ["cat-file", "-e", `${baseCommit}^{commit}`], { cwd: repository }).status).not.toBe(0);
+		const result = await resolveReviewSnapshot({ kind: "commit", sha: "HEAD" }, repository, OPTIONS);
+		if (!("error" in result)) snapshots.push(result);
+		expect(result).toMatchObject({ error: expect.stringMatching(/first parent.*deepen or unshallow/i) });
+	});
+
 	it("reviews root commits against an empty tree and merge commits against first parent", async () => {
 		const rootRepository = createRepository(false);
 		writeFileSync(join(rootRepository, "root.txt"), "root\n");
 		git(rootRepository, "add", "root.txt");
-		git(rootRepository, "commit", "-m", "root");
+		git(rootRepository, "commit", "-m", "root", "-m", `parent ${"a".repeat(40)}`);
 		const rootSnapshot = await resolve({ kind: "commit", sha: "HEAD" }, rootRepository);
 		expect(rootSnapshot.changedFiles[0]).toMatchObject({ path: "root.txt", status: "added" });
 
@@ -2563,9 +2735,160 @@ if (!args.includes("--numstat")) {
 			const sha = createByteReviewRepository(repository);
 			const snapshot = await resolve({ kind: "commit", sha }, repository);
 			await expect(snapshot.materializeHead()).rejects.toThrow(/not valid UTF-8|cannot be represented/);
+			await expect(snapshot.materializeHead()).rejects.toThrow(ReviewHeadUnrepresentableError);
 			expect((await readAvailableFile(snapshot, "head", P.ff)).content.toString()).toContain("head needle ff");
 		},
 	);
+
+	it("says that the filesystem cannot hold a head with a file name over its length limit, and which", async () => {
+		const repository = createRepository();
+		const sha = commitUnwrittenFiles(repository, [TOO_LONG_NAME]);
+		const snapshot = await resolve({ kind: "commit", sha }, repository);
+		const refused = await snapshot.materializeHead().catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(ReviewHeadUnrepresentableError);
+		expect(refused).toMatchObject({
+			message:
+				process.platform === "win32"
+					? `Snapshot path "${TOO_LONG_NAME}" cannot be represented in this Windows checkout.`
+					: `File name too long: unable to create file ${TOO_LONG_NAME}`,
+		});
+		expect((await readAvailableFile(snapshot, "head", TOO_LONG_NAME)).content.toString()).toBe("unwritten\n");
+	});
+
+	it.each([
+		{ names: ["aux.c"], message: 'Snapshot path "aux.c" cannot be represented in this Windows checkout.' },
+		{
+			names: [TOO_LONG_NAME],
+			message: `Snapshot path "${TOO_LONG_NAME}" cannot be represented in this Windows checkout.`,
+		},
+		{
+			names: ["Value.txt", "value.txt"],
+			message: expect.stringMatching(/cannot represent distinct snapshot paths at "[Vv]alue\.txt"/),
+		},
+	])("says which name a Windows checkout cannot hold (case %#)", async ({ names, message }) => {
+		const repository = createRepository();
+		const sha = commitUnwrittenFiles(repository, names);
+		const snapshot = await resolve({ kind: "commit", sha }, repository);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let refused: unknown;
+		// The names are checked before any process starts, so nothing else sees the platform.
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			refused = await snapshot.materializeHead().catch((error: unknown) => error);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+		expect(refused).toBeInstanceOf(ReviewHeadUnrepresentableError);
+		expect(refused).toMatchObject({ message });
+	});
+
+	it.each([
+		{
+			failure: "an invalid path",
+			stderr: "error: invalid path 'docs/aux.c'\nfatal: Could not reset index file to revision 'x'.\n",
+			unrepresentable: "invalid path 'docs/aux.c'",
+		},
+		{
+			failure: "a byte the filesystem refuses",
+			stderr: "error: unable to create file docs/bad-\ufffd.txt: Illegal byte sequence\n",
+			unrepresentable: "Illegal byte sequence: unable to create file docs/bad-\ufffd.txt",
+		},
+		{
+			failure: "a byte the filesystem refuses, as glibc words it",
+			stderr: "error: unable to create file bad.txt: Invalid or incomplete multibyte or wide character\n",
+			unrepresentable: "Invalid or incomplete multibyte or wide character: unable to create file bad.txt",
+		},
+		{
+			// Git prints a line for each name: past the limit on what other commands may print.
+			failure: "many names that are too long, after another line",
+			stderr: `warning: something else\n${"error: unable to create file docs/long.txt: File name too long\n".repeat(2_000)}`,
+			unrepresentable: "File name too long: unable to create file docs/long.txt",
+		},
+		{
+			failure: "a directory name that is too long, as Windows words it",
+			stderr: "fatal: cannot create directory at 'long': Filename too long\n",
+			unrepresentable: "Filename too long: cannot create directory at 'long'",
+		},
+		{
+			failure: "a full disk",
+			stderr: "error: unable to create file tracked.txt: No space left on device\n",
+			unrepresentable: undefined,
+		},
+	])("tells a head the filesystem cannot hold from another failed reset: $failure", async (testCase) => {
+		const repository = createRepository();
+		const snapshot = await resolve({ kind: "commit", sha: "HEAD" }, repository);
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		if (!realGit) throw new Error("Unable to locate git executable");
+		const bin = join(repository, "refused-reset-bin");
+		mkdirSync(bin);
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+if (args[0] === "reset") {
+  // As Git does once a checkout takes a while: its error then ends a line of progress.
+  if (!args.includes("--quiet")) process.stderr.write("Updating files:  50% (1/2)   \\r");
+  process.stderr.write(process.env.LC_ALL === "C" ? ${JSON.stringify(testCase.stderr)} : "Fehler: Datei kann nicht erstellt werden\\n");
+  process.exitCode = 128;
+} else {
+  const result = spawnSync(${JSON.stringify(realGit)}, args, { cwd: process.cwd(), env: process.env, stdio: "inherit" });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
+}
+`,
+		);
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+		const failed = await snapshot.materializeHead().catch((error: unknown) => error);
+		if (testCase.unrepresentable === undefined) {
+			expect(failed).toBeInstanceOf(Error);
+			expect(failed).not.toBeInstanceOf(ReviewHeadUnrepresentableError);
+			expect(failed).toMatchObject({
+				message: `Could not materialize review checkout: ${testCase.stderr.trim()}`,
+			});
+		} else {
+			expect(failed).toBeInstanceOf(ReviewHeadUnrepresentableError);
+			expect(failed).toMatchObject({ message: testCase.unrepresentable });
+		}
+	});
+
+	it("captures a working tree that does not change in one attempt, leaving the user's index alone", async () => {
+		const repository = createRepository();
+		writeFileSync(join(repository, "tracked.txt"), "after\n");
+		writeFileSync(join(repository, "staged.txt"), "staged\n");
+		git(repository, "add", "staged.txt");
+		writeFileSync(join(repository, "untracked.txt"), "untracked\n");
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		if (!realGit) throw new Error("Unable to locate git executable");
+		// Outside the repository, where they would be untracked files of the review.
+		const bin = mkdtempSync(join(tmpdir(), "volt-review-logged-git-"));
+		tempDirectories.push(bin);
+		const logPath = join(bin, "commands.log");
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { appendFileSync } from "node:fs";\nimport { spawnSync } from "node:child_process";\nconst args = process.argv.slice(2);\nappendFileSync(${JSON.stringify(logPath)}, args[0] + "\\n");\nconst result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });\nif (result.error) throw result.error;\nprocess.exitCode = result.status ?? 1;\n`,
+		);
+		const index = readFileSync(join(repository, ".git", "index"));
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+
+		const snapshot = await resolve({ kind: "uncommitted" }, repository);
+		expect(snapshot.changedFiles.map(({ path, status }) => ({ path, status }))).toEqual([
+			{ path: "staged.txt", status: "added" },
+			{ path: "tracked.txt", status: "modified" },
+			{ path: "untracked.txt", status: "added" },
+		]);
+		// An attempt stages the working tree twice, to see that it held still.
+		const commands = readFileSync(logPath, "utf8").split("\n");
+		expect(commands.filter((command) => command === "add")).toHaveLength(2);
+		expect(readFileSync(join(repository, ".git", "index")).equals(index)).toBe(true);
+	});
 
 	it("fails closed when uncommitted state changes throughout capture", async () => {
 		const repository = createRepository();

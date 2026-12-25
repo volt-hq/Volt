@@ -1,7 +1,7 @@
 {
 	"name": "@hansjm10/volt-agent-core",
-	"version": "0.9.2",
-	"description": "General-purpose agent with transport abstraction, state management, and attachment support",
+	"version": "0.9.5",
+	"description": "Product-agnostic conversation kernel over an append-only log, and the stateless agent loop it runs",
 	"type": "module",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -28,8 +28,8 @@
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {
-		"@hansjm10/volt-ai": "^0.9.2",
-		"@hansjm10/volt-protocol": "^0.9.2",
+		"@hansjm10/volt-ai": "^0.9.5",
+		"@hansjm10/volt-protocol": "^0.9.5",
 		"typebox": "1.1.38"
 	},
 	"keywords": [
@@ -59,7 +59,6 @@
 	"devDependencies": {
 		"@types/node": "24.12.4",
 		"fast-check": "4.9.0",
-		"typescript": "npm:@typescript/typescript6@6.0.2",
 		"vitest": "5.0.5"
 	}
 }

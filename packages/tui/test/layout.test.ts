@@ -6,7 +6,7 @@ import { Image } from "../src/components/image.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
-import { getScrollersAt, renderLayoutFrame } from "../src/layout.ts";
+import { getScrollersAt, hitTestBox, type LayoutBox, type LayoutRect, renderLayoutFrame } from "../src/layout.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import {
 	encodeKitty,
@@ -732,6 +732,77 @@ describe("viewport layout", () => {
 		assert.strictEqual(inner.overscroll, "contain");
 		assert.strictEqual(primary.overscroll, "chain");
 		assert.strictEqual(inner.scrollBy(-1), -1);
+	});
+
+	it("hit-tests nested stacks deepest first", () => {
+		const left = new Text("left", 0, 0);
+		const right = new Text("right", 0, 0);
+		const row = new HStack(
+			[
+				{ component: left, basis: 4, shrink: 0 },
+				{ component: right, basis: 6, shrink: 0 },
+			],
+			{ gap: 2 },
+		);
+		const root = new VStack([
+			{ component: new Text("header", 0, 0), basis: 1, shrink: 0 },
+			{ component: row, basis: 2, shrink: 0 },
+		]);
+		const { root: box } = renderLayoutFrame(root, 12, 4, () => {});
+		const componentsAt = (x: number, y: number) => hitTestBox(box, x, y).map((hit) => hit.component);
+
+		assert.deepStrictEqual(componentsAt(3, 1), [left, row, root]);
+		assert.deepStrictEqual(componentsAt(6, 2), [right, row, root]);
+		assert.deepStrictEqual(componentsAt(4, 1), [row, root]);
+		assert.deepStrictEqual(componentsAt(0, 3), [root]);
+		for (const [x, y] of [
+			[-1, 0],
+			[12, 0],
+			[0, -1],
+			[0, 4],
+		] as const) {
+			assert.deepStrictEqual(componentsAt(x, y), []);
+		}
+	});
+
+	it("hit-tests only the visible part of scrolled content", () => {
+		const items = Array.from({ length: 6 }, (_, index) => new Text(`item ${index}`, 0, 0));
+		const content = new VStack(items);
+		const scrollView = new ScrollView(content);
+		const dock = new Text("dock", 0, 0);
+		const root = new VStack([
+			{ component: scrollView, basis: 0, grow: 1 },
+			{ component: dock, basis: 1, shrink: 0 },
+		]);
+		const componentsAt = (y: number) =>
+			hitTestBox(renderLayoutFrame(root, 10, 4, () => {}).root, 0, y).map((hit) => hit.component);
+
+		assert.deepStrictEqual(componentsAt(0), [items[0], content, scrollView, root]);
+		// The fourth item is laid out on the dock's row, but the scroll view clips it there.
+		assert.deepStrictEqual(componentsAt(3), [dock, root]);
+
+		scrollView.scrollTo(2);
+		assert.deepStrictEqual(componentsAt(0), [items[2], content, scrollView, root]);
+		assert.deepStrictEqual(componentsAt(3), [dock, root]);
+	});
+
+	it("hit-tests a box where its clip is, and a higher layer before a deeper box", () => {
+		const box = (rect: LayoutRect, layer: number, children: LayoutBox[] = []): LayoutBox => ({
+			component: new Text("", 0, 0),
+			rect,
+			clip: rect,
+			children,
+			layer,
+		});
+		const deep = box({ x: 0, y: 0, width: 4, height: 2 }, 0);
+		const parent = box({ x: 0, y: 0, width: 6, height: 2 }, 0, [deep]);
+		const raised = { ...box({ x: 2, y: 0, width: 6, height: 2 }, 1), clip: { x: 2, y: 0, width: 3, height: 2 } };
+		const root = box({ x: 0, y: 0, width: 10, height: 2 }, 0, [parent, raised]);
+
+		const boxesAt = (x: number) => hitTestBox(root, x, 0).map((hit) => [deep, parent, raised, root].indexOf(hit));
+		assert.deepStrictEqual(boxesAt(3), [2, 0, 1, 3]);
+		assert.deepStrictEqual(boxesAt(1), [0, 1, 3]);
+		assert.deepStrictEqual(boxesAt(6), [3]);
 	});
 
 	it("updates the primary scroll view when pane focus changes", () => {

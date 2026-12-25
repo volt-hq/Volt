@@ -13,6 +13,8 @@ import type { Duplex } from "node:stream";
 import type { ControlRelayFrame, ControlRelayOutcome } from "@hansjm10/volt-protocol";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
+import type { ReviewFindingsChatRun, ReviewFindingsChatSlot } from "../../core/host/review-handoff.ts";
+import { IntentRejectedError } from "../../core/protocol/intents/types.ts";
 import type {
 	AuthorityLoss,
 	ProtocolConnection,
@@ -34,6 +36,7 @@ import {
 } from "../handshake-responses.ts";
 import { adaptRelaySocketToIrohStream } from "../relay-stream.ts";
 import { getWorktreesRootSpellings } from "../worktree-manager.ts";
+import { WorkerRequestError } from "./daemon-client.ts";
 import { linkedPullRequestService, type ServeLocalRelayOptions } from "./serve-local.ts";
 
 /** Rehydrate the daemon-authorized relay snapshot without recomputing its workspace scope. */
@@ -83,6 +86,14 @@ export function getRelaySanitizerOptions(
 	};
 }
 
+/** The rejection a phone's findings chat open gets when the daemon refused it. */
+function findingsChatRefusal(error: unknown): unknown {
+	if (!(error instanceof WorkerRequestError)) return error;
+	return error.code === "revoked"
+		? new IntentRejectedError("not_allowed", "The device's access changed; reconnect")
+		: new IntentRejectedError("unavailable", "The host cannot keep this device's findings chat now");
+}
+
 /** What a relayed phone gets from the daemon through the host serving it. */
 export interface RelayedPhoneDaemon {
 	/** Run a daemon-backed intent or query with the relay's grant; undefined when the daemon is unavailable. */
@@ -94,6 +105,11 @@ export interface RelayedPhoneDaemon {
 	revalidate?(): Promise<boolean>;
 	/** Whether the relay's workspace owns the stored session `sessionId`, as the phone's `sessions` query lists it. */
 	ownsSession?(sessionId: string): Promise<boolean>;
+	/**
+	 * The phone's findings chat for a review run, which the daemon keeps for its pairing and workspace; reserved anew
+	 * while it is linked to the conversation `replaces`.
+	 */
+	openFindingsChat?(run: ReviewFindingsChatRun, replaces?: string): Promise<ReviewFindingsChatSlot>;
 	/** The phone's accepted `unregister_workspace` was answered and its stream ended. */
 	unregistered?(): Promise<void>;
 }
@@ -159,6 +175,7 @@ export async function servePhoneRelay(options: ServePhoneRelayOptions): Promise<
 	let unregistered = false;
 	const revalidate = daemon.revalidate;
 	const ownsSession = daemon.ownsSession;
+	const openFindingsChat = daemon.openFindingsChat;
 	try {
 		// The serving host writes the handshake success response itself.
 		const handshakeResponse = createIntegratedConversationHandshakeResponse(
@@ -195,6 +212,16 @@ export async function servePhoneRelay(options: ServePhoneRelayOptions): Promise<
 						: { ownsSession: (sessionId: string) => ownsSession.call(daemon, sessionId) }),
 				},
 				...(options.reviewDiscussions === undefined ? {} : { reviewDiscussions: options.reviewDiscussions }),
+				...(openFindingsChat === undefined
+					? {}
+					: {
+							reviewFindingsChats: {
+								open: (run: ReviewFindingsChatRun, replaces?: string) =>
+									openFindingsChat.call(daemon, run, replaces).catch((error: unknown) => {
+										throw findingsChatRefusal(error);
+									}),
+							},
+						}),
 				...linkedPullRequestService(served, options.changePullRequest),
 			}),
 			relay: async (frame) => {

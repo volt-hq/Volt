@@ -204,8 +204,11 @@ export function normalizeMcpDirectToolSegment(value: string): string {
 	return normalized || "tool";
 }
 
+/** What the name of every tool `directTools` offers starts with. */
+export const MCP_DIRECT_TOOL_PREFIX = "mcp__";
+
 export function getMcpDirectToolName(serverId: string, toolName: string): string {
-	return `mcp__${normalizeMcpDirectToolSegment(serverId)}__${normalizeMcpDirectToolSegment(toolName)}`;
+	return `${MCP_DIRECT_TOOL_PREFIX}${normalizeMcpDirectToolSegment(serverId)}__${normalizeMcpDirectToolSegment(toolName)}`;
 }
 
 export function sourceForMcpConfigPath(

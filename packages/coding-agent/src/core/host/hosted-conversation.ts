@@ -5,6 +5,7 @@
  * queued input, and its managed-worktree pin are fixed until it closes.
  */
 
+import type { Api, Model } from "@hansjm10/volt-ai";
 import { releaseLocalSessionWorktree } from "../../daemon/session-worktree.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { AgentSessionDiagnostic, AgentSessionServices } from "../agent-session-services.ts";
@@ -22,6 +23,8 @@ import type { LiveState } from "./live-state.ts";
 import {
 	listSessionSummaries,
 	type SessionListingOptions,
+	type SessionPage,
+	type SessionPageRange,
 	summarizeOpenSession,
 	type WorkspaceSessionSummary,
 } from "./session-summaries.ts";
@@ -49,6 +52,12 @@ export interface SubagentRuntimeContext {
 	maxChildAgents?: number;
 	/** The parent conversation's scratch directory: the child's nests under it. */
 	scratchParent?: SessionScratchLocation;
+	/**
+	 * The model the child's log names, as its parent runs it, when the parent's registry does not list it,
+	 * such as a custom `--model` id. The factory passes it as the child's configured model, so the child runs
+	 * it instead of falling back; the child's own registry resolves every other model its log names.
+	 */
+	unlistedModel?: Model<Api>;
 }
 
 /**
@@ -174,6 +183,8 @@ export class HostedConversation {
 		this.lifetime = options.lifetime;
 		this.openedAs = options.openedAs;
 		this.localOnly = options.localOnly === true;
+		// The factory may not have passed the context on, so the session learns it here, before its first turn.
+		if (options.subagentContext) this.session.markSubagent();
 		this.liveFeed = feedLiveState(this.session);
 		void this.session.lost.then((error) => {
 			if (this.closePromise) return;
@@ -250,19 +261,21 @@ export class HostedConversation {
 	/**
 	 * Whether the conversation is active (RFC §7.3): an operation holds it (a
 	 * turn, compaction, navigation, reload, or a `!` or extension command),
-	 * work runs (open with a live executor, not awaiting approval), or an
-	 * operation holds it open (`whileOpen`). Suspended work and work awaiting
-	 * approval keep nothing alive. Daemon retention keeps an active
-	 * conversation open; a client may not leave one ({@link assertCanLeave}).
+	 * its session keeps a goal going (also between the goal's turns), work runs
+	 * (open with a live executor, not awaiting approval), or an operation holds
+	 * it open (`whileOpen`). Suspended work and work awaiting approval keep
+	 * nothing alive. Daemon retention keeps an active conversation open; a
+	 * client may not leave one ({@link assertCanLeave}).
 	 */
 	isActive(): boolean {
-		return this.session.isBusy || this.work.busy() || this.holds.size > 0;
+		return this.session.isBusy || this.session.runsGoal || this.work.busy() || this.holds.size > 0;
 	}
 
 	/**
-	 * Resolves once what made the conversation active settled: its operation,
-	 * its running work, and its holds. It may be active again by then; callers
-	 * check {@link isActive} again.
+	 * Resolves once what the conversation runs settled: its operation, its
+	 * running work, and its holds. A goal is not waited for: it can go on for
+	 * hours, and whoever waits here fences its next turn. The conversation may
+	 * be active again by then; callers check {@link isActive} again.
 	 */
 	async waitForIdle(): Promise<void> {
 		await Promise.all([this.session.waitForNotBusy(), this.work.waitForNotBusy(), this.waitForHolds()]);
@@ -274,12 +287,15 @@ export class HostedConversation {
 	}
 
 	/**
-	 * The stored sessions of the conversation's workspace, or of every session
-	 * directory with `scope: "all"`, possibly searched, with this
+	 * A page of the stored sessions of the conversation's workspace, or of every
+	 * session directory with `scope: "all"`, possibly searched, with this
 	 * conversation's live summary.
 	 */
-	listSessions(options?: SessionListingOptions): Promise<WorkspaceSessionSummary[]> {
-		return listSessionSummaries(this.session, this.cwd, options);
+	listSessions(
+		range: SessionPageRange,
+		options?: SessionListingOptions,
+	): Promise<SessionPage<WorkspaceSessionSummary>> {
+		return listSessionSummaries(this.session, this.cwd, range, options);
 	}
 
 	/**
@@ -352,6 +368,9 @@ export class HostedConversation {
 		this.assertNotBusy();
 		if (this.work.busy() || this.holds.size > 0) {
 			throw new Error("Cannot change sessions while work runs; cancel it or wait for it to finish");
+		}
+		if (this.session.runsGoal) {
+			throw new Error("Cannot change sessions while a goal is active; stop it first");
 		}
 		const recovery = wakingInputRecovery(this.session.sessionManager.getConversationState());
 		if (recovery.kind === "blocked") {

@@ -1,11 +1,11 @@
 /**
  * The session's Plan/Build state machine ({@link SessionPlanning}): the plan
- * state the runtime follows (each committed planning snapshot), transitions
- * run one at a time, the plan checkpoint a draft or active plan delivers to
- * the model, and the ready-plan step a user delivery takes: the first
- * user-bearing delivery while a plan is ready returns it to draft in the
- * delivery's own batch. Also the runtime-only Plan research evidence the
- * `submit_plan` gate reads.
+ * state the runtime follows (each committed planning snapshot, with its plan
+ * or goal), transitions run one at a time, the plan checkpoint a draft or
+ * active plan delivers to the model, and the ready-plan step a user delivery
+ * takes: the first user-bearing delivery while a plan is ready returns it to
+ * draft in the delivery's own batch. Also the runtime-only Plan research
+ * evidence the `submit_plan` gate reads.
  */
 
 import { randomUUID } from "node:crypto";
@@ -16,11 +16,26 @@ import type {
 	ConversationDelivery,
 	ConversationPreparedDelivery,
 } from "@hansjm10/volt-agent-core";
+import { RPC_GOAL_NOTE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import type { AgentSessionEvent } from "../agent-session.ts";
+import {
+	assertFinishable,
+	checkedGoal,
+	createGoal,
+	type GoalGap,
+	type GoalState,
+	type GoalUpdate,
+	incompleteGoal,
+	resumedGoal,
+	stoppedGoal,
+	updatedGoal,
+} from "../goal.ts";
+import type { GoalCheck } from "../goal-check.ts";
 import type { CustomMessage } from "../messages.ts";
 import { type OperationGrantProfile, RESEARCH_OPERATION_GRANT_PROFILE } from "../operation-authorization.ts";
 import {
 	type AgentMode,
+	assertGoalLeavesRoomToEnd,
 	assertPlanRevision,
 	assertSequentialPlanExecution,
 	branchPlanningState,
@@ -36,11 +51,14 @@ import {
 	type PlanState,
 	type PlanStepStatus,
 	parsePlanningState,
+	planningStateNeedsCheckpoint,
 } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
-import type { SessionWriter } from "../session-writer.ts";
+import type { SessionUsageTotals } from "../session-usage.ts";
+import type { ConversationSessionWriter } from "../session-writer.ts";
 import { ToolRejectionError } from "../tool-rejection.ts";
 import { canonicalizePlanSteps, type PlanStepInput, planStepsSemanticallyEqual } from "../tools/planning.ts";
+import { ellipsize } from "../tools/present-utils.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
 
@@ -49,7 +67,7 @@ export interface SessionPlanningHost {
 	/** Whether a background job runs. */
 	hasRunningJobs(): boolean;
 	conversation(): Conversation<AgentTool>;
-	sessionWriter(): SessionWriter;
+	sessionWriter(): ConversationSessionWriter;
 	tools(): SessionToolRuntime;
 	clientInputs(): SessionClientInputs;
 	isDisposed(): boolean;
@@ -63,16 +81,24 @@ export interface SessionPlanningHost {
 	generation(): number;
 	/** Whether the session is a review finding discussion. */
 	isReviewDiscussion(): boolean;
+	/** Check a goal the model says is finished. `validate` throws for gaps the goal cannot take. */
+	checkGoal(goal: GoalState, validate: (gaps: readonly GoalGap[]) => void, signal?: AbortSignal): Promise<GoalCheck>;
 	/** Track work that must settle before the session's resources close. */
 	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
+	/** The plan state the runtime follows changed. */
+	planningChanged(): void;
 	emit(event: AgentSessionEvent): void;
 }
+
+/** How `finishGoal` ended: with the goal as the check left it, or with why the check does not count. */
+export type GoalFinish = { usage: SessionUsageTotals } & ({ goal: GoalState } | { failure: string });
 
 export class SessionPlanning {
 	private readonly host: SessionPlanningHost;
 	private state: PlanningState;
 	private transitionQueue: Promise<void> = Promise.resolve();
-	private transitionInFlight = false;
+	/** The branch generation the running transition was asked for; undefined while none runs. */
+	private transitionGeneration: number | undefined;
 	/** Conversation generation whose successful read currently satisfies the Plan research gate. */
 	private researchGeneration: number | undefined;
 	/** The ready plan a delivery claimed for its transition to draft, and the input that owns the claim. */
@@ -127,6 +153,7 @@ export class SessionPlanning {
 		this.state = branchPlanningState(this.host.sessionManager.getConversationState().planning);
 		this.host.tools().syncPlanningRuntime();
 		if (JSON.stringify(previousPlanningState) !== JSON.stringify(this.state)) {
+			this.host.planningChanged();
 			this.host.emit({ type: "planning_state_changed", planning: this.planningState });
 		}
 	}
@@ -172,16 +199,13 @@ export class SessionPlanning {
 		}
 		this.state = clonePlanningState(planning);
 		this.host.tools().syncPlanningRuntime();
+		this.host.planningChanged();
 		this.host.emit({ type: "planning_state_changed", planning: clonePlanningState(this.state) });
 	}
 
-	private needsCheckpoint(state: PlanningState): boolean {
-		return state.plan !== null && (state.mode === "plan" || state.plan.phase === "active");
-	}
-
-	/** The plan checkpoint the model sees for a planning state, or undefined when it needs none. */
+	/** The plan or goal checkpoint the model sees for a planning state, or undefined when it needs none. */
 	createCheckpointMessage(state: PlanningState): CustomMessage | undefined {
-		if (!this.needsCheckpoint(state)) return undefined;
+		if (!planningStateNeedsCheckpoint(state)) return undefined;
 		const content = formatPlanCheckpoint(state);
 		if (!content) return undefined;
 		return {
@@ -208,9 +232,11 @@ export class SessionPlanning {
 	}
 
 	/**
-	 * Commit a Plan mode snapshot. Runs inside a planning transition; the
-	 * committed snapshot becomes the runtime's plan state and is published as
-	 * it commits.
+	 * Commit a Plan mode snapshot. Runs inside a planning transition, and
+	 * refuses one asked for on another branch than the active one, compared on
+	 * the commit lane just before the write, so a move being written counts;
+	 * the committed snapshot becomes the runtime's plan state and is published
+	 * as it commits.
 	 */
 	private async commit(next: PlanningState): Promise<PlanningState> {
 		this.host.assertActive();
@@ -218,7 +244,13 @@ export class SessionPlanning {
 		if (parsed.mode === "plan" && this.host.hasRunningJobs()) {
 			throw new Error("Cannot enter Plan mode while background jobs are active; abort or wait for them to finish");
 		}
-		await this.host.sessionWriter().appendPlanningState(parsed);
+		const onAskedBranch = (): boolean => {
+			if (this.host.generation() !== this.transitionGeneration) {
+				throw new Error("The conversation moved to another branch before this change applied; nothing was changed");
+			}
+			return true;
+		};
+		await this.host.sessionWriter().guarded(onAskedBranch).appendPlanningState(parsed);
 		this.host.assertActive();
 		return clonePlanningState(this.state);
 	}
@@ -248,16 +280,19 @@ export class SessionPlanning {
 	 * restoration, the planning commit) while the event loop keeps running, so
 	 * they re-validate planning state after every await before committing, and
 	 * a plan mutation called while one is suspended mid-flight is refused.
+	 * Each belongs to the branch that is active when it is asked for, not when
+	 * it runs: `commit` refuses it once the conversation moved to another.
 	 */
 	private enqueue<T>(transition: () => Promise<T>): Promise<T> {
 		this.host.assertActive();
+		const generation = this.host.generation();
 		const result = this.transitionQueue.then(async () => {
 			this.host.assertActive();
-			this.transitionInFlight = true;
+			this.transitionGeneration = generation;
 			try {
 				return await transition();
 			} finally {
-				this.transitionInFlight = false;
+				this.transitionGeneration = undefined;
 			}
 		});
 		const tracked = this.host.trackAncillaryWork(result);
@@ -270,7 +305,7 @@ export class SessionPlanning {
 
 	private assertNoTransitionInFlight(action: string): void {
 		this.host.assertActive();
-		if (this.transitionInFlight) {
+		if (this.transitionGeneration !== undefined) {
 			throw new ToolRejectionError(
 				`${action} is unavailable while a planning transition is in progress; retry once it settles`,
 			);
@@ -285,7 +320,8 @@ export class SessionPlanning {
 		if (mode === "build" && this.state.mode === "plan") {
 			await this.host.tools().prepareUnrestrictedMcpForBuild();
 		}
-		if (mode === this.state.mode) {
+		// Selecting a mode drops the goal, also the mode the session is in.
+		if (mode === this.state.mode && !this.state.goal) {
 			return this.planningState;
 		}
 		const plan = this.state.plan;
@@ -300,11 +336,118 @@ export class SessionPlanning {
 		if (mode === "plan" && (plan?.phase === "completed" || plan?.phase === "handed_off")) {
 			return this.commit({ mode, plan: null });
 		}
-		const next = await this.commit({ ...clonePlanningState(this.state), mode });
+		const next = await this.commit({ mode, plan });
 		if (mode === "plan" && next.plan?.phase === "draft") {
 			await this.deliverCheckpoint(next);
 		}
 		return next;
+	}
+
+	/** Make `objective` the session's active goal, in Build mode, in place of an earlier goal or a finished plan. */
+	startGoal(objective: string): Promise<PlanningState> {
+		return this.enqueue(async () => {
+			if (this.host.isReviewDiscussion()) {
+				throw new Error("Finding discussions cannot run a goal; start it in another conversation");
+			}
+			const goal = createGoal(objective, this.host.sessionManager.getSessionId());
+			this.assertNoOpenPlan();
+			if (this.state.mode === "plan") {
+				await this.host.tools().prepareUnrestrictedMcpForBuild();
+				this.assertNoOpenPlan();
+			}
+			return this.commitGoal(goal);
+		});
+	}
+
+	private assertNoOpenPlan(): void {
+		const phase = this.state.plan?.phase;
+		if (phase === "draft" || phase === "ready" || phase === "active") {
+			throw new Error(`Finish or discard the ${phase} plan before starting a goal`);
+		}
+	}
+
+	/** Make a stopped or incomplete goal active again in this session, with its list and no checks counted. */
+	resumeGoal(): Promise<PlanningState> {
+		return this.enqueue(async () =>
+			this.commitGoal(resumedGoal(this.state.goal, this.host.sessionManager.getSessionId())),
+		);
+	}
+
+	/** Stop the active goal, only when it is `goalId` if given. Any other goal stays as it is. */
+	stopGoal(goalId?: string): Promise<PlanningState> {
+		return this.enqueue(async () => this.commitGoal(stoppedGoal(this.state.goal, goalId)));
+	}
+
+	/** End the active goal as incomplete; a reason over the limit is cut. A goal that is not active stays as it is. */
+	endGoalIncomplete(reason: string): Promise<PlanningState> {
+		return this.enqueue(async () =>
+			this.commitGoal(incompleteGoal(this.state.goal, ellipsize(reason.trim(), RPC_GOAL_NOTE_MAX_CHARS))),
+		);
+	}
+
+	/**
+	 * Commit an update of the active goal's list, or refuse the whole call; resolves after the goal commits. Nothing
+	 * commits when a finishing call changes nothing.
+	 */
+	async updateGoal(change: GoalUpdate): Promise<GoalState> {
+		this.assertNoTransitionInFlight("update_goal");
+		return this.enqueue(async () => {
+			const goal = this.goalAfter(change);
+			if (!isDeepStrictEqual(goal, this.state.goal)) await this.commitGoal(goal);
+			return goal;
+		});
+	}
+
+	/**
+	 * Have `goal` checked and commit what the check decided, once it did. The check holds no transition back, so its
+	 * result counts only if the same goal is still active.
+	 */
+	async finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
+		const check = await this.host.checkGoal(goal, (gaps) => void this.parsedGoal(checkedGoal(goal, gaps)), signal);
+		if ("failure" in check) return check;
+		const { usage, gaps } = check;
+		return this.enqueue(async () => {
+			const current = this.state.goal;
+			if (current?.id !== goal.id || current.status !== "active") {
+				return { usage, failure: "the goal is no longer active, so the check does not count" };
+			}
+			const checked = this.parsedGoal(checkedGoal(current, gaps));
+			await this.commitGoal(checked);
+			return { usage, goal: checked };
+		});
+	}
+
+	/**
+	 * The active goal after `change`, checked in full. A change it refuses is a rejection, and so is one that changes
+	 * nothing, unless it finishes the goal.
+	 */
+	private goalAfter(change: GoalUpdate): GoalState {
+		const { goal } = this.state;
+		if (goal?.status !== "active") {
+			throw new ToolRejectionError("update_goal is available only while a goal is active");
+		}
+		try {
+			const parsed = this.parsedGoal(updatedGoal(goal, change));
+			if (change.finish) assertFinishable(parsed);
+			else if (isDeepStrictEqual(parsed, goal)) {
+				throw new ToolRejectionError("the goal already holds everything in this call");
+			}
+			return parsed;
+		} catch (error) {
+			throw new ToolRejectionError(`Nothing was changed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	/** `goal` as it commits, held to the parser's limits and, while it goes on, to the room its ending needs. */
+	private parsedGoal(goal: GoalState): GoalState {
+		const next: PlanningState = { mode: "build", plan: null, goal };
+		if (goal.status === "active") assertGoalLeavesRoomToEnd(this.state, next);
+		return parsePlanningState(next).goal!;
+	}
+
+	/** Commit `goal`, or nothing when its transition does not apply. */
+	private async commitGoal(goal: GoalState | undefined): Promise<PlanningState> {
+		return goal ? this.commit({ mode: "build", plan: null, goal }) : this.planningState;
 	}
 
 	/** Commit a draft plan update; resolves after the new revision commits. */

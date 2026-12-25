@@ -1,0 +1,18 @@
+{
+	"extends": "./tsconfig.json",
+	"files": [
+		"packages/agent/README.md",
+		"packages/ai/README.md",
+		"packages/coding-agent/docs/code-mode.md",
+		"packages/coding-agent/docs/compaction.md",
+		"packages/coding-agent/docs/custom-provider.md",
+		"packages/coding-agent/docs/extensions.md",
+		"packages/coding-agent/docs/mcp.md",
+		"packages/coding-agent/docs/rpc.md",
+		"packages/coding-agent/docs/sdk.md",
+		"packages/coding-agent/docs/session-format.md",
+		"packages/tui/README.md"
+	],
+	"include": ["packages/coding-agent/src/**/*.d.ts", "packages/coding-agent/test/code-mode/scripts/**/*.voltcode"],
+	"contentMappers": [{ "package": "./scripts/docs-content-mapper" }]
+}

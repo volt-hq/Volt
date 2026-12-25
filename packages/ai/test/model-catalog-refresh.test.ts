@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { clampThinkingLevel, getModel, getModels, getProviders, getSupportedThinkingLevels } from "../src/models.ts";
+import {
+	builtInModels,
+	calculateCost,
+	clampThinkingLevel,
+	getModel,
+	getModels,
+	getProviders,
+	getSupportedThinkingLevels,
+} from "../src/models.ts";
 import type { Api, Model, SimpleStreamOptions } from "../src/types.ts";
 import { streamSimple } from "./test-client.ts";
 
@@ -116,6 +124,77 @@ describe("Claude Sonnet 5.5 catalog", () => {
 			const payload = await capturePayload(model);
 			expect(payload.thinking).toBeUndefined();
 			expect(payload.additionalModelRequestFields?.thinking).toBeUndefined();
+		}
+	});
+});
+
+// https://platform.claude.com/docs/en/models/opus-5-6/overview
+// https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6
+// https://platform.claude.com/docs/en/build-with-claude/effort
+// Verified 2026-12-21. Both always think and reject disabled thinking. These tests never send provider requests.
+describe("Claude Opus 5.6 and Sonnet 5.6 catalog", () => {
+	const anthropicModels = [getModel("anthropic", "claude-opus-5-6"), getModel("anthropic", "claude-sonnet-5-6")];
+
+	it("exposes documented limits, pricing, and native prompt caching", () => {
+		const costs = {
+			"claude-opus-5-6": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+			"claude-sonnet-5-6": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+		};
+		for (const model of anthropicModels) {
+			expect(model, model.id).toMatchObject({
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				cost: costs[model.id as keyof typeof costs],
+				compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+				promptCache: {
+					modes: ["explicit"],
+					retention: { short: { ttlSeconds: 300 }, long: { ttlSeconds: 3_600 } },
+				},
+			});
+		}
+	});
+
+	it("exposes low through max, without advertising disabled thinking, across catalog routes", () => {
+		const models = getProviders()
+			.flatMap((provider) => getModels(provider) as Model<Api>[])
+			.filter((model) => /(?:opus|sonnet)[-.]5[-.]6/.test(model.id));
+		expect(models.map((model) => `${model.provider}/${model.id}`)).toEqual(
+			expect.arrayContaining([
+				"anthropic/claude-opus-5-6",
+				"anthropic/claude-sonnet-5-6",
+				"openrouter/anthropic/claude-opus-5.6",
+				"openrouter/anthropic/claude-sonnet-5.6",
+				"vercel-ai-gateway/anthropic/claude-opus-5.6",
+				"vercel-ai-gateway/anthropic/claude-sonnet-5.6",
+			]),
+		);
+		for (const model of models) {
+			const label = `${model.provider}/${model.id}`;
+			expect(getSupportedThinkingLevels(model), label).toEqual(["low", "medium", "high", "xhigh", "max"]);
+			expect(clampThinkingLevel(model, "off"), label).toBe("low");
+			if (model.api === "anthropic-messages") {
+				expect(model.compat, label).toMatchObject({ forceAdaptiveThinking: true, supportsTemperature: false });
+			}
+		}
+	});
+
+	it.each(["low", "medium", "high", "xhigh", "max"] as const)(
+		"sends adaptive thinking at %s effort",
+		async (reasoning) => {
+			for (const model of anthropicModels) {
+				const payload = await capturePayload(model, reasoning);
+				expect(payload.thinking, model.id).toEqual({ type: "adaptive", display: "summarized" });
+				expect(payload.output_config, model.id).toEqual({ effort: reasoning });
+			}
+		},
+	);
+
+	it("does not send rejected disabled thinking when no effort is requested", async () => {
+		for (const model of anthropicModels) {
+			const payload = await capturePayload(model);
+			expect(payload.thinking, model.id).toBeUndefined();
 		}
 	});
 });
@@ -267,6 +346,65 @@ describe("OpenAI Codex catalog", () => {
 			expect(getModel("openai-codex", id).contextWindow).toBe(272_000);
 		},
 	);
+});
+
+// https://developers.openai.com/api/docs/pricing
+// https://developers.openai.com/api/docs/models/gpt-5.5
+// Verified 2026-12-23: above 272,000 input tokens, cached ones included, a request pays the long-context rates.
+describe("long-context price tiers", () => {
+	it.each([
+		"gpt-5.4",
+		"gpt-5.4-pro",
+		"gpt-5.5",
+		"gpt-5.5-pro",
+		"gpt-5.6",
+		"gpt-5.6-sol",
+		"gpt-5.6-terra",
+		"gpt-5.6-luna",
+		"gpt-6-astra",
+		"gpt-6-sol",
+		"gpt-6-luna",
+		"gpt-6.1-sol",
+		"gpt-6.1-terra",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.3-astra",
+	] as const)("prices %s above 272,000 input tokens on OpenAI and Azure", (id) => {
+		const { tiers } = getModel("openai", id).cost;
+		expect(tiers?.map((tier) => tier.inputTokensAbove)).toEqual([272_000]);
+		expect(getModel("azure-openai-responses", id).cost.tiers).toEqual(tiers);
+	});
+
+	it("charges gpt-5.5 its base prices up to the threshold and its tier prices above it", () => {
+		const model = getModel("openai", "gpt-5.5");
+		expect(model.cost).toEqual({
+			input: 5,
+			output: 30,
+			cacheRead: 0.5,
+			cacheWrite: 0,
+			tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1 }],
+		});
+
+		const usage = { input: 172_000, output: 10_000, cacheRead: 100_000, cacheWrite: 0 };
+		expect(calculateCost(model, usage).total).toBeCloseTo(0.86 + 0.3 + 0.05, 10);
+		expect(calculateCost(model, { ...usage, input: 172_001 }).total).toBeCloseTo(1.72001 + 0.45 + 0.1, 10);
+	});
+
+	it("gives no Codex model tiers, since ChatGPT sign-in has no long-context surcharge", () => {
+		const models = getModels("openai-codex");
+		expect(models).not.toHaveLength(0);
+		expect(models.filter((model) => "tiers" in model.cost)).toEqual([]);
+	});
+
+	it("lists tiers in ascending order, and leaves the field out of a model without any", () => {
+		const tiered = builtInModels().filter((model) => "tiers" in model.cost);
+		expect(tiered).not.toHaveLength(0);
+		for (const model of tiered) {
+			const thresholds = model.cost.tiers?.map((tier) => tier.inputTokensAbove) ?? [];
+			expect(thresholds, `${model.provider}/${model.id}`).not.toHaveLength(0);
+			expect(thresholds, `${model.provider}/${model.id}`).toEqual([...new Set(thresholds)].sort((a, b) => a - b));
+		}
+	});
 });
 
 // https://api-docs.deepseek.com/api/list-models/

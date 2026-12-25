@@ -4,7 +4,8 @@
  * records its lifecycle events.
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxProvider, type FauxProvider, fauxAssistantMessage } from "@hansjm10/volt-ai";
@@ -20,6 +21,7 @@ import type {
 	SessionBeforeSwitchEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
+	ToolDefinition,
 } from "../../src/core/extensions/index.ts";
 import { ConversationHost, type OpenForResult, type WhenUnattached } from "../../src/core/host/conversation-host.ts";
 import type { ConversationFactory, HostedConversation } from "../../src/core/host/hosted-conversation.ts";
@@ -54,6 +56,8 @@ export interface HostHarnessOptions {
 	responses?: string[];
 	/** Give each session a subagent manager over these definitions; children open through the same factory. */
 	subagents?: readonly SubagentDefinition[];
+	/** SDK tools every session gets. */
+	customTools?: ToolDefinition[];
 	/** Permissions the recording extension declares besides `providers`, which it registers the faux provider with. */
 	permissions?: ExtensionPermission[];
 	/** The settings the recording extension declares. */
@@ -170,6 +174,7 @@ export async function createHostHarness(options: HostHarnessOptions = {}): Promi
 				sessionManager,
 				sessionStartEvent,
 				...(subagentToolManager === undefined ? {} : { subagentToolManager }),
+				...(options.customTools === undefined ? {} : { customTools: options.customTools }),
 				model: faux.getModel(),
 			})),
 			services,
@@ -213,7 +218,9 @@ export async function createHostHarness(options: HostHarnessOptions = {}): Promi
 		},
 		async cleanup() {
 			await host.dispose().catch(() => undefined);
-			if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });
+			// Windows keeps the folder busy for a moment after a Git that ran in it was stopped. Only the async rm
+			// retries EBUSY on a directory; rmSync throws it at once.
+			await rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 		},
 	};
 }

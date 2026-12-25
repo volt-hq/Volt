@@ -4,18 +4,18 @@ import { createInterface } from "node:readline";
 import { getAgentDir, VERSION } from "../config.ts";
 import { createDaemonClient } from "./control-client.ts";
 import type { ControlKeepAwakeStatus, ControlResponse, RemoteTransportHealth } from "./control-protocol.ts";
-import { createIrohDaemonService } from "./iroh-service.ts";
-import {
-	type DaemonEnvironmentBase,
-	type DaemonEnvironmentStatus,
-	resolveDaemonEnvironment,
-} from "./login-environment.ts";
-import { DAEMON_IDLE_EXIT_MS, type PidfileContents, readPidfile, runVoltDaemon } from "./main.ts";
+import type { DaemonEnvironmentBase, DaemonEnvironmentStatus } from "./login-environment.ts";
 import { getDaemonPaths } from "./paths.ts";
+import { type PidfileContents, readPidfile } from "./pidfile.ts";
 import { runDaemonPrintEnv } from "./print-env.ts";
 import { verifyPidfileProcess } from "./process-identity.ts";
 import { endOwnDescendants } from "./process-tree.ts";
 import { formatRelayAccessStatus, isPhoneTransportAbsent, isRemoteAccessReady } from "./relay-access-status.ts";
+import {
+	describeBlockedWorkspace,
+	describeLeftoverRemoteAllowTools,
+	formatDeniedPhoneTools,
+} from "./remote-tool-status.ts";
 import { installDaemonService, refreshDaemonService, uninstallDaemonService } from "./service-install.ts";
 import {
 	classifyPublishedDaemonGeneration,
@@ -24,16 +24,23 @@ import {
 	describeDaemonAccessDenied,
 	ensureDaemonRunning,
 	probeDaemon,
+	spawnDaemonProcess,
 	waitForDaemonExit,
 } from "./spawn.ts";
 import { inspectVoltdStateFiles, regenerateInvalidVoltdState } from "./state.ts";
-import { runExtensionInventoryProcess } from "./worker/extension-inventory-process.ts";
-import { runWorkerProcess } from "./worker/process.ts";
-import { ProcessWorkerLauncher } from "./worker-launcher.ts";
+import { runWindowsDaemonLauncher } from "./windows-daemon-start.ts";
 
-const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS; // 60s drain cap + margin
+const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS;
 const STOP_SIGNAL_GRACE_TIMEOUT_MS = 5_000;
 const DEFAULT_LOG_TAIL_LINES = 200;
+const COMMANDS_WITHOUT_ARGUMENTS: ReadonlySet<string> = new Set([
+	"start",
+	"stop",
+	"restart",
+	"regenerate-state",
+	"install-service",
+	"uninstall-service",
+]);
 
 type StatusResult = ControlResponse & { type: "status_result" };
 
@@ -384,9 +391,13 @@ async function daemonStatus(agentDir: string, json: boolean): Promise<void> {
 	if (status.remoteTransport.relayConnection)
 		console.error(`relay connection: ${status.remoteTransport.relayConnection}`);
 	console.error(`phone connections: ${status.phoneConnections}`);
+	const { denyTools, toolsBlockedBy } = status.remotePolicy;
+	if (denyTools.length > 0) console.error(`denied phone tools: ${formatDeniedPhoneTools(denyTools)}`);
+	for (const path of toolsBlockedBy) console.error(describeLeftoverRemoteAllowTools(path));
 	console.error(`workspaces: ${status.workspaces.length}`);
 	for (const workspace of status.workspaces) {
 		console.error(`  ${workspace.name} -> ${workspace.path}${workspace.localOnly ? " (local only)" : ""}`);
+		if (workspace.toolsBlocked) console.error(`    ${describeBlockedWorkspace(workspace.name)}`);
 	}
 	console.error(`paired clients: ${status.clients.length}`);
 	for (const client of status.clients) {
@@ -574,12 +585,19 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 		return false;
 	}
 	const command = args[1];
-	if (command === undefined || command === "--help" || command === "-h") {
+	if (command === undefined || args.includes("--help") || args.includes("-h")) {
 		printDaemonUsage();
 		return true;
 	}
 	const agentDir = options.agentDir ?? getAgentDir();
 	const rest = args.slice(2);
+	// `main.ts` applies `--offline` to every command and leaves it in the arguments.
+	const unknown = COMMANDS_WITHOUT_ARGUMENTS.has(command) ? rest.find((arg) => arg !== "--offline") : undefined;
+	if (unknown !== undefined) {
+		console.error(`Error: Unknown argument for volt daemon ${command}: ${unknown}`);
+		process.exitCode = 1;
+		return true;
+	}
 
 	switch (command) {
 		case "start":
@@ -643,18 +661,9 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 				process.exitCode = 1;
 				return true;
 			}
-			const serviceStart = rest.includes("--service");
-			const code = await runVoltDaemon(
-				{
-					agentDir,
-					foreground: true,
-					prepareEnvironment: () => resolveDaemonEnvironment({ serviceStart }),
-					workerLauncher: new ProcessWorkerLauncher(),
-					// The login service keeps its daemon; one started on demand exits once nothing needs it (D8).
-					...(serviceStart ? {} : { idleExitMs: DAEMON_IDLE_EXIT_MS }),
-				},
-				[createIrohDaemonService()],
-			);
+			// Control commands and inventory probes never host the daemon.
+			const { runForegroundDaemon } = await import("./foreground.ts");
+			const code = await runForegroundDaemon(agentDir, rest.includes("--service"));
 			// The run loop resolves after durable quiescing and bounded native disposal, but
 			// the native iroh handle can keep the event loop alive afterwards (notably
 			// on Windows), leaving a zombie that clients still probe as "draining".
@@ -662,23 +671,25 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 			process.exit(code);
 			return true;
 		}
+		case "launch": {
+			// Internal and unlisted: on Windows a terminal has WMI run it, outside the terminal's job.
+			const [pipePath, program, ...programArgs] = rest;
+			if (pipePath === undefined || program === undefined) {
+				console.error("Error: volt daemon launch is internal to how the daemon is started on Windows");
+				process.exitCode = 1;
+				return true;
+			}
+			await runWindowsDaemonLauncher(pipePath, () => spawnDaemonProcess(agentDir, [program, ...programArgs]));
+			return true;
+		}
 		case "print-env":
 			// Internal and unlisted: voltd runs it in the user's login shell from a standalone binary. `cli.ts`
 			// answers the exact command before loading the app; this serves it with other arguments.
 			runDaemonPrintEnv();
 			return true;
-		case "worker": {
-			// Internal and unlisted: the daemon starts one per conversation worker.
-			const code = await runWorkerProcess(agentDir);
-			// Its conversations are closed, and the daemon ended its descendants (`worker_exit`) unless it could not.
-			// Whatever is still descended from it (language servers, pools, what tools and extensions started) ends
-			// with it (RFC §5.3, worker process tree): what started since the daemon's sweep, or everything without one.
-			await endOwnDescendants();
-			process.exit(code);
-			return true;
-		}
 		case "extension-inventory": {
 			// Internal and unlisted: the daemon starts one per extension inventory it evaluates.
+			const { runExtensionInventoryProcess } = await import("./worker/extension-inventory-process.ts");
 			const code = await runExtensionInventoryProcess(agentDir);
 			// Answered and stopped, or failed: whatever is still descended from it ends with it; extension factories
 			// may leave handles open.

@@ -15,18 +15,28 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	type AssistantMessage,
+	createFauxProvider,
 	fauxAssistantMessage,
 	fauxToolCall,
 	type OAuthCredentials,
 	type OAuthLoginCallbacks,
 } from "@hansjm10/volt-ai";
-import type { IntentDescriptor, QueryResult } from "@hansjm10/volt-protocol";
+import type {
+	ExtensionSettings,
+	GoalStatus,
+	IntentDescriptor,
+	PlanningState,
+	QueryResult,
+} from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/index.ts";
 import { theme } from "../../src/core/theme/runtime.ts";
 import type { CustomEditor } from "../../src/modes/interactive/components/custom-editor.ts";
 import { workOutcomeLine } from "../../src/modes/interactive/components/work-notice.ts";
 import { openBrowser } from "../../src/utils/open-browser.ts";
+import { holdGit } from "../utilities/node-command-shim.ts";
+import { holdBuildPreparation } from "./harness.ts";
 import {
 	choose,
 	createTuiHarness,
@@ -82,25 +92,30 @@ function settingsFile(harness: TuiHarness): Record<string, unknown> {
 
 const MODEL_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-/** A Fast-mode capable model provider: no request ever reaches it. */
-const fastProvider: ExtensionFactory = (volt: ExtensionAPI) => {
-	volt.registerProvider("openai-codex", {
-		baseUrl: "https://chatgpt.com/backend-api",
-		apiKey: "codex-key",
-		api: "openai-codex-responses",
-		models: [
-			{
-				id: "gpt-5.6-sol",
-				name: "GPT-5.6 Sol",
-				reasoning: true,
-				input: ["text"],
-				cost: MODEL_COST,
-				contextWindow: 128_000,
-				maxTokens: 16_384,
-			},
-		],
-	});
-};
+/** A Fast-capable model whose requests go only to the faux provider. */
+function fastProvider() {
+	const faux = createFauxProvider({ provider: "openai-codex", api: "openai-codex-responses" });
+	const extension: ExtensionFactory = (volt: ExtensionAPI) => {
+		volt.registerProvider("openai-codex", {
+			baseUrl: "https://chatgpt.com/backend-api",
+			apiKey: "codex-key",
+			api: faux.api,
+			streamSimple: faux.streamSimple,
+			models: [
+				{
+					id: "gpt-5.6-sol",
+					name: "GPT-5.6 Sol",
+					reasoning: true,
+					input: ["text"],
+					cost: MODEL_COST,
+					contextWindow: 128_000,
+					maxTokens: 16_384,
+				},
+			],
+		});
+	};
+	return { extension, faux };
+}
 
 /**
  * Stop the reviews that run the way the job list does (cancel the work), and close the list a started review
@@ -166,28 +181,64 @@ describe("TUI model, mode, and settings commands", () => {
 	it.each(["regular", "fullscreen"] as const)(
 		"switches Fast mode through the host and shows its reasons (%s)",
 		async (tuiMode) => {
-			const { tui } = await start({ tuiMode, extension: fastProvider });
+			const { harness, tui } = await start({ tuiMode, extension: fastProvider().extension });
 
 			await tui.submit("/fast toggle");
 			await waitForScreen(tui, "Usage: /fast [on|off]");
 			// The faux model has no Fast mode: the host says so.
 			await tui.submit("/fast on");
 			await waitForScreen(tui, "Fast mode is not supported for the current provider and model");
+			expect(settingsFile(harness)).not.toHaveProperty("defaultFastMode");
 			await tui.submit("/fast off");
 			await waitForScreen(tui, "Fast mode already disabled");
 
 			await tui.submit("/model openai-codex/gpt-5.6-sol");
 			await waitForScreen(tui, "Model: gpt-5.6-sol");
 			await tui.submit("/fast");
-			await waitForScreen(tui, "Fast mode enabled. Priority processing may cost more.");
+			await waitForScreen(tui, "Fast mode enabled. Priority processing may cost more. Saved for new sessions.");
+			expect(settingsFile(harness).defaultFastMode).toBe(true);
 			await vi.waitFor(() => expect(tui.store.state.fastMode).toBe(true));
 			await tui.submit("/fast on");
 			await waitForScreen(tui, "Fast mode already enabled. Priority processing may cost more.");
 			await tui.submit("/fast");
 			await waitForScreen(tui, "Fast mode disabled");
+			expect(settingsFile(harness).defaultFastMode).toBe(false);
 			await vi.waitFor(() => expect(tui.store.state.fastMode).toBe(false));
 		},
 	);
+
+	it("applies /fast to the next tool-loop request without interrupting the current one", async () => {
+		const { extension, faux } = fastProvider();
+		const stream = vi.spyOn(faux, "streamSimple");
+		const { harness, tui } = await start({
+			extension,
+			globalSettings: { defaultProfile: "work", profiles: { work: {} } },
+		});
+		await tui.submit("/model openai-codex/gpt-5.6-sol");
+		await waitForScreen(tui, "Model: gpt-5.6-sol");
+		const release = Promise.withResolvers<void>();
+		faux.setResponses([
+			async () => {
+				await release.promise;
+				return fauxAssistantMessage(fauxToolCall("read", { path: "settings.json" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("Finished reading"),
+		]);
+		await tui.submit("Read the settings");
+		try {
+			await vi.waitFor(() => expect(faux.state.callCount).toBe(1));
+			await tui.submit("/fast on");
+			await vi.waitFor(() => expect(tui.store.state.fastMode).toBe(true));
+			expect(tui.store.phase?.operation).toBe("turn");
+			expect(settingsFile(harness)).toMatchObject({ profiles: { work: { defaultFastMode: true } } });
+			expect(settingsFile(harness)).not.toHaveProperty("defaultFastMode");
+		} finally {
+			release.resolve();
+		}
+		await waitForScreen(tui, "Finished reading");
+		const requests = stream.mock.calls.filter(([, context]) => context.tools !== undefined);
+		expect(requests.map(([, , options]) => options?.inferenceSpeed)).toEqual(["standard", "fast"]);
+	});
 
 	it("switches Build and Plan mode through the host, showing a refusal's reason", async () => {
 		const { harness, tui } = await start();
@@ -203,9 +254,8 @@ describe("TUI model, mode, and settings commands", () => {
 		await waitForScreen(tui, "Build mode");
 		await vi.waitFor(() => expect(tui.store.state.planning?.mode).toBe("build"));
 		await vi.waitFor(() => expect(editor.borderColor("─")).not.toBe(planBorder));
-		// The transcript keeps a divider at each switch, in order.
-		const screen = tui.screen();
-		expect(screen.indexOf("Plan mode · agent tools are read-only")).toBeLessThan(screen.indexOf("Build mode"));
+		// Nothing followed the first switch, so its divider shows the second one.
+		expect(tui.screen()).not.toContain("Plan mode · agent tools are read-only");
 		await tui.submit("/build");
 		await waitForScreen(tui, "Already in Build mode");
 
@@ -217,9 +267,452 @@ describe("TUI model, mode, and settings commands", () => {
 		expect(tui.store.state.planning?.mode).toBe("build");
 	});
 
+	const goalState = (status: GoalStatus): PlanningState => ({
+		mode: "build",
+		plan: null,
+		goal: {
+			id: "goal-1",
+			sessionId: "any-session",
+			objective: "Complete the CSV export",
+			status,
+			items: [],
+			assumptions: [],
+			checks: 0,
+			...(status === "incomplete" ? { reason: "no progress" } : {}),
+		},
+	});
+
+	const PLAN_MODE: PlanningState = { mode: "plan", plan: null };
+	const BUILD_MODE: PlanningState = { mode: "build", plan: null };
+	const READY_PLAN: PlanningState = {
+		mode: "plan",
+		plan: {
+			id: "plan-1",
+			revision: 2,
+			phase: "ready",
+			title: "Export",
+			summary: "Write the export.",
+			steps: [{ id: "step-1", text: "Write it", status: "pending" }],
+		},
+	};
+
+	/** What the composer of a branch in `state` shows. */
+	const composerLabel = ({ mode, plan, goal }: PlanningState): string => {
+		if (plan) return "PLAN READY";
+		if (goal) return `GOAL · ${goal.status} · /goal resumes`;
+		return mode === "plan" ? "PLAN · READ-ONLY" : "ASK VOLT · BUILD";
+	};
+
+	/** What a change could alter of the branch the session is on. */
+	const onBranch = ({ sessionManager, planningState }: AgentSession) => ({
+		leaf: sessionManager.getLeafId(),
+		planning: planningState,
+		entries: sessionManager.getEntries().filter((entry) => entry.type === "planning_state_change").length,
+	});
+
+	/**
+	 * Submit /build on a branch in state `from` and then `next`, move to a sibling branch in state `to` before the
+	 * wait for MCP servers ends, and end it: the branch stays as it was, and the TUI shows `refusals` and its mode.
+	 * The host tells the branch each was asked for on: the TUI sends no position.
+	 */
+	async function expectBranchKept(
+		scenario: { from: PlanningState; to: PlanningState; refusals: number },
+		next?: (tui: TuiModeFixture) => Promise<void> | void,
+	): Promise<void> {
+		const { harness, tui } = await start();
+		const { session } = harness.startup;
+		await session.sessionWriter.appendCustomEntry("shared");
+		const shared = session.sessionManager.getLeafId()!;
+		await session.sessionWriter.appendPlanningState(scenario.to);
+		const target = session.sessionManager.getLeafId()!;
+		await session.navigateTree(shared, { summarize: false });
+		await session.sessionWriter.appendPlanningState(scenario.from);
+		await waitForScreen(tui, composerLabel(scenario.from));
+
+		const preparation = holdBuildPreparation(session);
+		const intent = vi.spyOn(tui.store.client, "intent");
+		const building = tui.submit("/build");
+		await preparation.reached;
+		const following = next?.(tui);
+		const asked = next === undefined ? 1 : 2;
+		await vi.waitFor(() => expect(intent).toHaveBeenCalledTimes(asked));
+		const settled = Promise.allSettled(intent.mock.results.map((result) => result.value));
+		await tui.store.client.intent("navigate_tree", { entryId: target });
+		await vi.waitFor(() => expect(tui.store.state.leafId).toBe(target));
+		const before = onBranch(session);
+		expect(before).toMatchObject({ leaf: target, planning: scenario.to });
+		preparation.release();
+		await Promise.all([building, following, settled]);
+		const screen = await waitForScreen(tui, "moved to another branch", composerLabel(scenario.to));
+		expect(screen.split("moved to another branch")).toHaveLength(scenario.refusals + 1);
+		expect(tui.store.state.planning).toEqual(scenario.to);
+		expect(onBranch(session)).toEqual(before);
+		expect(intent.mock.calls.filter(([, , options]) => options?.expectedOrdinal !== undefined)).toEqual([]);
+	}
+
+	it.each([
+		{ branch: "a Plan branch", to: PLAN_MODE },
+		{ branch: "a branch with a stopped goal", to: goalState("stopped") },
+	])("shows that /build was refused after a move to $branch, and the mode of that branch", async ({ to }) => {
+		await expectBranchKept({ from: PLAN_MODE, to, refusals: 1 });
+	});
+
+	it.each<{
+		next: string;
+		ask: (tui: TuiModeFixture) => Promise<void> | void;
+		branch: string;
+		from: PlanningState;
+		to: PlanningState;
+		refusals: number;
+	}>([
+		...[
+			{ next: "/plan", text: "/plan" },
+			{ next: "/build", text: "/build" },
+			{ next: "/goal", text: "/goal Fix the import" },
+			{ next: "a message", text: "typed before the move" },
+		].flatMap(({ next, text }) => {
+			const typed = { next, ask: (tui: TuiModeFixture) => tui.submit(text), from: PLAN_MODE };
+			return [
+				{ ...typed, branch: "a Plan branch", to: PLAN_MODE, refusals: 2 },
+				// The branch is in Build mode already, so the waiting /build has nothing to change there.
+				{ ...typed, branch: "a Build branch", to: BUILD_MODE, refusals: 1 },
+				{ ...typed, branch: "a branch with a stopped goal", to: goalState("stopped"), refusals: 2 },
+			];
+		}),
+		{
+			next: "Shift+Tab",
+			ask: (tui) => tui.terminal.sendInput("\x1b[Z"),
+			branch: "a Plan branch",
+			from: PLAN_MODE,
+			to: PLAN_MODE,
+			refusals: 2,
+		},
+		{
+			next: "Execute Plan",
+			ask: (tui) => tui.terminal.sendInput("\r"),
+			branch: "a branch with the same ready plan",
+			from: READY_PLAN,
+			to: READY_PLAN,
+			refusals: 2,
+		},
+		{
+			next: "Change Plan",
+			ask: (tui) => {
+				for (const key of ["\x1b[C", "\x1b[C", "\r"]) tui.terminal.sendInput(key);
+			},
+			branch: "a branch with the same ready plan",
+			from: READY_PLAN,
+			to: READY_PLAN,
+			refusals: 2,
+		},
+	])("shows that $next, asked for while /build waits, was refused after a move to $branch", async (scenario) => {
+		await expectBranchKept(scenario, scenario.ask);
+	});
+
+	/** Submit a mode command, or press the mode key, until the host answered it. */
+	async function selectMode(tui: TuiModeFixture, how: "/build" | "/plan" | "Shift+Tab"): Promise<void> {
+		if (how !== "Shift+Tab") return await tui.submit(how);
+		const intent = vi.spyOn(tui.store.client, "intent");
+		tui.terminal.sendInput("\x1b[Z");
+		await vi.waitFor(() => expect(intent).toHaveBeenCalledExactlyOnceWith("set_agent_mode", { mode: "plan" }));
+		await intent.mock.results[0]!.value;
+	}
+
+	/** The mode status the TUI shows, if any. */
+	const modeStatus = (screen: string): string | undefined =>
+		screen
+			.split("\n")
+			.map((line) => line.trim())
+			.find((line) => /^(Goal dropped|Already in)/.test(line));
+
+	it.each<{ how: "/build" | "/plan" | "Shift+Tab"; goal: GoalStatus | undefined; status: string | undefined }>([
+		...(["active", "stopped", "incomplete"] as const).flatMap((goal) => [
+			{ how: "/build" as const, goal, status: "Goal dropped; already in Build mode" },
+			{ how: "/plan" as const, goal, status: "Goal dropped" },
+			{ how: "Shift+Tab" as const, goal, status: "Goal dropped" },
+		]),
+		...(["complete", undefined] as const).flatMap((goal) => [
+			{ how: "/build" as const, goal, status: "Already in Build mode" },
+			{ how: "/plan" as const, goal, status: undefined },
+			{ how: "Shift+Tab" as const, goal, status: undefined },
+		]),
+	])("answers $how in Build mode, with a goal that is $goal, with the status: $status", async (scenario) => {
+		const { harness, tui } = await start();
+		const { session } = harness.startup;
+		if (scenario.goal !== undefined) {
+			await session.sessionWriter.appendPlanningState(goalState(scenario.goal));
+			await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe(scenario.goal));
+		}
+		await selectMode(tui, scenario.how);
+		const mode = scenario.how === "/build" ? "build" : "plan";
+		await waitForScreen(tui, mode === "build" ? "ASK VOLT · BUILD" : "PLAN · READ-ONLY");
+		if (scenario.status !== undefined) await waitForScreen(tui, scenario.status);
+		expect(modeStatus(await renderedScreen(tui))).toBe(scenario.status);
+		expect(session.planningState).toEqual({ mode, plan: null });
+		// No goal is left to drop.
+		await tui.submit(`/${mode}`);
+		await waitForScreen(tui, mode === "build" ? "Already in Build mode" : "Already in Plan mode");
+	});
+
+	const GOAL_STOPPED = "Goal stopped; /goal resumes it";
+
+	/** A conversation with a goal in `status`, and no turn that runs. */
+	async function withGoal(status: GoalStatus, options: Parameters<typeof start>[0] = {}) {
+		const started = await start(options);
+		const { session } = started.harness.startup;
+		await session.sessionWriter.appendPlanningState(goalState(status));
+		await vi.waitFor(() => expect(started.tui.store.state.planning?.goal?.status).toBe(status));
+		return { ...started, session, intent: vi.spyOn(started.tui.store.client, "intent") };
+	}
+
+	it.each([
+		["/goal Complete the CSV export", "Complete the CSV export"],
+		["/goal\nComplete the CSV export,\nwith tests", "Complete the CSV export,\nwith tests"],
+	])("starts a goal with %j, and resumes it with /goal", async (command, objective) => {
+		const { harness, tui, access } = await start();
+		const { session } = harness.startup;
+		const intent = vi.spyOn(tui.store.client, "intent");
+		const turn = heldTurn("Never");
+		harness.faux.setResponses([turn.response]);
+		await tui.submit(command);
+		await turn.started;
+		// The host, and not the terminal, knows which branch it was asked for on.
+		expect(intent.mock.calls).toEqual([["start_goal", { objective }]]);
+		const shown = await waitForScreen(tui, ...objective.split("\n"), "─ GOAL ─");
+		// The message is the model's checkpoint; the user sees the goal it carries.
+		expect(shown).not.toContain("VOLT GOAL CHECKPOINT");
+		expect(shown).not.toContain("No outcomes yet");
+		expect(session.planningState.goal).toMatchObject({ objective, status: "active" });
+		expect(access.defaultEditor.getText()).toBe("");
+		access.defaultEditor.setText("Also");
+		await waitForScreen(tui, "─ STEER · ");
+		access.defaultEditor.setText("");
+		await waitForScreen(tui, "─ GOAL ─");
+
+		tui.terminal.sendInput(ESC);
+		await waitForScreen(tui, GOAL_STOPPED, "─ GOAL · stopped · /goal resumes ─");
+		expect(session.planningState.goal?.status).toBe("stopped");
+		intent.mockClear();
+		const resumed = heldTurn("Never");
+		harness.faux.setResponses([resumed.response]);
+		await tui.submit("/goal");
+		await resumed.started;
+		expect(intent.mock.calls).toEqual([["start_goal", {}]]);
+		expect(session.planningState.goal).toMatchObject({ objective, status: "active" });
+		await waitForScreen(tui, "─ GOAL ─");
+		await tui.store.client.intent("abort", {});
+	});
+
+	it("shows why a goal cannot start, and puts its text back unless the user typed on", async () => {
+		const { tui, access, session } = await withGoal("active");
+		await tui.submit("/goal Fix the import");
+		await waitForScreen(tui, "A goal is already active");
+		expect(access.defaultEditor.getText()).toBe("/goal Fix the import");
+
+		const refused = tui.submit(`/goal ${"x".repeat(8_001)}`);
+		access.defaultEditor.setText("a draft");
+		await refused;
+		await waitForWrappedText(tui, '"objective" must have 1 to 8000 characters');
+		expect(access.defaultEditor.getText()).toBe("a draft");
+		expect(session.planningState).toEqual(goalState("active"));
+
+		await tui.store.client.intent("set_agent_mode", { mode: "build" });
+		access.defaultEditor.setText("");
+		await tui.submit("/goal");
+		await waitForScreen(tui, "There is no goal to resume");
+		expect(access.defaultEditor.getText()).toBe("/goal");
+	});
+
+	it("stops a goal between its turns with Escape, but a shell command first", async () => {
+		const { tui, session, intent } = await withGoal("active");
+		await waitForScreen(tui, "─ GOAL · waiting · Escape stop ─");
+		void tui.submit("!sleep 5");
+		await vi.waitFor(() => expect(tui.store.value("bash")).toMatchObject({ command: "sleep 5" }));
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(() => expect(session.isBashRunning).toBe(false));
+		await vi.waitFor(() => expect(tui.store.phase?.busy).toBe(false));
+		await vi.waitFor(() => expect(tui.store.value("bash")).toBeUndefined());
+		expect(intent.mock.calls.slice(1)).toEqual([["abort_bash"]]);
+		expect(session.planningState.goal?.status).toBe("active");
+		expect(await renderedScreen(tui)).not.toContain(GOAL_STOPPED);
+
+		tui.terminal.sendInput(ESC);
+		expect(intent.mock.calls.slice(2)).toEqual([["abort", { withdrawQueued: true }]]);
+		await waitForScreen(tui, GOAL_STOPPED);
+		expect(session.planningState.goal?.status).toBe("stopped");
+
+		// Nothing is left to stop.
+		tui.terminal.sendInput(ESC);
+		expect(intent).toHaveBeenCalledTimes(3);
+	});
+
+	it("stops a goal with Escape while its request waits to be retried", async () => {
+		const { harness, tui } = await start({
+			globalSettings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 30_000 } },
+		});
+		harness.faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "overloaded", retryable: true, message: "overloaded_error" },
+			}),
+		]);
+		await tui.submit("/goal Complete the CSV export");
+		await waitForScreen(tui, "Retrying (1/3) in");
+		const intent = vi.spyOn(tui.store.client, "intent");
+		tui.terminal.sendInput(ESC);
+		await waitForScreen(tui, GOAL_STOPPED);
+		expect(intent.mock.calls).toEqual([["abort_retry"]]);
+		expect(harness.startup.session.planningState.goal?.status).toBe("stopped");
+		expect(harness.faux.state.callCount).toBe(1);
+	});
+
+	it("stops a goal with Escape during a compaction", async () => {
+		const { harness, tui, session, intent } = await withGoal("active", {
+			responses: ["first reply", "second reply"],
+		});
+		await session.prompt("first prompt");
+		await session.prompt("second prompt");
+		const summary = heldTurn("Never");
+		harness.faux.setResponses([summary.response]);
+		const compacting = tui.submit("/compact");
+		await summary.started;
+		await waitForScreen(tui, "Compacting context...");
+		tui.terminal.sendInput(ESC);
+		await waitForScreen(tui, GOAL_STOPPED);
+		await compacting;
+		expect(intent.mock.calls.slice(1)).toEqual([["abort", { operation: "compaction" }]]);
+		expect(session.planningState.goal?.status).toBe("stopped");
+	});
+
+	it.each<{ goal: GoalStatus | undefined; running?: true; sent: string[] }>([
+		{ goal: "active", sent: ["abort", "new_session"] },
+		{ goal: "active", running: true, sent: ["abort", "new_session"] },
+		{ goal: "stopped", sent: ["new_session"] },
+		{ goal: undefined, sent: ["new_session"] },
+	])("sends $sent for /clear, with a goal that is $goal, its turn running: $running", async (scenario) => {
+		const { harness, tui } = await start();
+		const { session } = harness.startup;
+		if (scenario.running) {
+			const turn = heldTurn("Never");
+			harness.faux.setResponses([turn.response]);
+			await tui.submit("/goal Complete the CSV export");
+			await turn.started;
+		} else if (scenario.goal !== undefined) {
+			await session.sessionWriter.appendPlanningState(goalState(scenario.goal));
+		}
+		await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe(scenario.goal));
+		const left = tui.store.conversation;
+		let goal = scenario.goal;
+		session.subscribe((event) => {
+			if (event.type === "planning_state_changed") goal = event.planning.goal?.status;
+		});
+		const intent = vi.spyOn(tui.store.client, "intent");
+		await tui.submit("/clear");
+		await waitForScreen(tui, "New session started");
+		expect(tui.store.conversation).not.toBe(left);
+		expect(intent.mock.calls.map(([name]) => name)).toEqual(scenario.sent);
+		expect(goal).toBe(scenario.goal === undefined ? undefined : "stopped");
+		expect(harness.faux.state.callCount).toBe(scenario.running ? 1 : 0);
+	});
+
+	describe("quitting", () => {
+		type Quitting = { shutdown(): Promise<void> };
+		const GOAL_CHOICES = ["A goal is active", "Stop goal and quit", "Leave running in background"];
+
+		/**
+		 * A TUI that quits without ending the test's process; with `inBackground`, its conversation goes on without it, as
+		 * one in a daemon worker does. `goal` is active and waits between its turns.
+		 */
+		async function quittable({ goal, inBackground }: { goal: boolean; inBackground: boolean }) {
+			const harness = await createTuiHarness({ globalSettings: SETTINGS });
+			harnesses.push(harness);
+			const connector = Object.assign(harness.connector, inBackground ? { runsInBackground: true } : {});
+			const tui = await harness.startMode({ connector, columns: 110, rows: 40 });
+			const { session } = harness.startup;
+			if (goal) {
+				await session.sessionWriter.appendPlanningState(goalState("active"));
+				await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe("active"));
+			}
+			const shutdown = vi.spyOn(tui.mode as unknown as Quitting, "shutdown").mockResolvedValue();
+			return { harness, tui, session, shutdown, intent: vi.spyOn(tui.store.client, "intent") };
+		}
+
+		/** Have a turn run that ends only as it is stopped. */
+		async function runTurn({ harness, tui, session }: Awaited<ReturnType<typeof quittable>>): Promise<void> {
+			const turn = heldTurn("Never");
+			harness.faux.setResponses([turn.response]);
+			void session.prompt("Go on");
+			await turn.started;
+			await vi.waitFor(() => expect(tui.store.phase?.operation).toBe("turn"));
+		}
+
+		it.each([
+			{ turn: false, when: "between a goal's turns" },
+			{ turn: true, when: "during a goal's turn" },
+		])("asks whether to stop the goal or leave it running, $when", async ({ turn }) => {
+			const quitting = await quittable({ goal: true, inBackground: true });
+			const { tui, session, shutdown, intent } = quitting;
+			if (turn) await runTurn(quitting);
+
+			const dismissed = tui.submit("/quit");
+			await waitForScreen(tui, ...GOAL_CHOICES);
+			tui.terminal.sendInput(ESC);
+			await dismissed;
+			expect(shutdown).not.toHaveBeenCalled();
+
+			const left = tui.submit("/quit");
+			await choose(tui, "Leave running in background");
+			await left;
+			expect(shutdown).toHaveBeenCalledTimes(1);
+			expect(intent).not.toHaveBeenCalled();
+			expect(session.planningState.goal?.status).toBe("active");
+
+			shutdown.mockImplementationOnce(async () => {
+				expect(session.planningState.goal?.status).toBe("stopped");
+				expect(session.isBusy).toBe(false);
+			});
+			const stopped = tui.submit("/quit");
+			await choose(tui, "Stop goal and quit");
+			await stopped;
+			expect(intent.mock.calls).toEqual([["abort"]]);
+			expect(shutdown).toHaveBeenCalledTimes(2);
+		});
+
+		it("asks about the turn without a goal, and nothing when neither runs", async () => {
+			const quitting = await quittable({ goal: false, inBackground: true });
+			const { tui, shutdown } = quitting;
+			await tui.submit("/quit");
+			expect(shutdown).toHaveBeenCalledTimes(1);
+			await runTurn(quitting);
+			const asked = tui.submit("/quit");
+			await waitForScreen(tui, "A turn is running", "Stop turn and quit", "Leave running in background");
+			await choose(tui, "Stop turn and quit");
+			await asked;
+			expect(shutdown).toHaveBeenCalledTimes(2);
+		});
+
+		it("warns once that a goal is active where the conversation ends with the TUI", async () => {
+			const quitting = await quittable({ goal: true, inBackground: false });
+			const { tui, shutdown } = quitting;
+			// Both quits come in the same moment, however long the turn takes to start between them.
+			const now = Date.now();
+			const quit = async () => {
+				const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+				await tui.submit("/quit");
+				clock.mockRestore();
+			};
+			await quit();
+			await waitForScreen(tui, "Work is active; quitting will interrupt it.");
+			expect(shutdown).not.toHaveBeenCalled();
+			await runTurn(quitting);
+			await quit();
+			expect(shutdown).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	it("selects a model by reference or in the selector, keeping it as the default", async () => {
 		const { harness, tui } = await start({
-			extension: fastProvider,
+			extension: fastProvider().extension,
 			models: [
 				{ id: "faux-1", reasoning: false },
 				{ id: "faux-2", reasoning: true },
@@ -614,10 +1107,28 @@ function reviewRepository(cwd: string): void {
 	git(cwd, "config", "user.email", "review@example.com");
 	git(cwd, "config", "user.name", "Review Test");
 	git(cwd, "config", "commit.gpgsign", "false");
+	// The harness keeps its session database here, and a review's start writes to it.
+	writeFileSync(join(cwd, ".gitignore"), "sessions/\n");
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 1;\n");
 	git(cwd, "add", ".");
 	git(cwd, "commit", "-m", "Add the value");
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 2;\n");
+}
+
+/** Hold the TUI's requests to its host that `matches` picks until they are released. */
+function holdRequests(
+	tui: TuiModeFixture,
+	method: "intent" | "query",
+	matches: (name: unknown, input: unknown) => boolean,
+): { release: () => void } {
+	const client = tui.store.client;
+	const released = Promise.withResolvers<void>();
+	const send = client[method].bind(client) as (...args: unknown[]) => Promise<unknown>;
+	vi.spyOn(client, method).mockImplementation((async (...args: unknown[]) => {
+		if (matches(args[0], args[1])) await released.promise;
+		return await send(...args);
+	}) as never);
+	return { release: () => released.resolve() };
 }
 
 /** The review's discovery and verification passes, reporting nothing. */
@@ -667,6 +1178,64 @@ describe("TUI reviews", () => {
 		},
 	);
 
+	it("shows the review in the job list while it captures what it reviews, and cancels it there", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		const capture = holdGit("add");
+
+		await tui.submit("/review uncommitted");
+		await waitForScreen(tui, "Review uncommitted changes", "Capturing uncommitted changes…");
+		await capture.held();
+		expect(tui.screen()).not.toContain("Preparing review...");
+		// Ctrl+K asks, and Enter confirms.
+		tui.terminal.sendInput("\x0b");
+		await waitForScreen(tui, "Cancel this work?");
+		tui.terminal.sendInput("\r");
+		await vi.waitFor(() => {
+			const work = [...tui.store.state.work.values()].find((item) => item.kind === "review");
+			expect(work).toMatchObject({ outcome: "cancelled" });
+		});
+		await closeJobList(tui);
+		await waitForScreen(tui, "Review uncommitted changes cancelled");
+		expect(harness.faux.state.callCount).toBe(0);
+	});
+
+	it("shows why a review captured nothing, in the job list and in the status line", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		git(harness.tempDir, "commit", "-am", "Commit everything");
+
+		await tui.submit("/review uncommitted");
+		await waitForScreen(tui, "Review uncommitted changes", "No uncommitted changes to review.");
+		await closeJobList(tui);
+		await waitForScreen(tui, "Review uncommitted changes failed: No uncommitted changes to review.");
+	});
+
+	it("says what the launcher waits for, keeping the equivalent command on screen", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		const discovery = heldTurn("never");
+		harness.faux.setResponses([discovery.response]);
+		const lookup = holdRequests(
+			tui,
+			"query",
+			(name, input) => name === "intent_completions" && (input as { field?: string }).field === "url",
+		);
+
+		const review = tui.submit("/review");
+		await waitForScreen(tui, "Looking for this branch's pull request...");
+		expect(tui.screen()).not.toContain("Review what?");
+		lookup.release();
+		await choose(tui, "Uncommitted changes");
+		await waitForScreen(tui, "Review options");
+		expect(tui.screen()).not.toContain("Looking for this branch's pull request...");
+		tui.terminal.sendInput("\r");
+		await review;
+		await closeJobList(tui);
+		await waitForScreen(tui, "Equivalent command: /review uncommitted");
+		await stopReviews(tui);
+	});
+
 	it("reports working to the terminal while /review runs, and done in the conversation of its findings", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
@@ -714,7 +1283,7 @@ describe("TUI reviews", () => {
 		await waitForScreen(tui, "Discovery pass");
 		// Close the list: the conversation is the user's again, and the footer's work line follows the review.
 		access.dismissWorkInspector?.();
-		await waitForScreen(tui, "Work · ● running · review");
+		await waitForScreen(tui, "Work · ⠊⠱ running · review");
 		access.defaultEditor.setText("typing while it runs");
 		await waitForScreen(tui, "typing while it runs");
 		discovery.resolve();
@@ -1059,7 +1628,16 @@ describe("TUI reviews", () => {
 		const ENGINE = "ext:test-extension/swarm";
 
 		/** What each run of the extension's engine was given, and a way to hold it until it is told to finish. */
-		function swarmExtension() {
+		function swarmExtension(
+			parameters: ExtensionSettings = {
+				type: "object",
+				properties: {
+					workers: { type: "integer", minimum: 1, maximum: 32, default: 30 },
+					waveSize: { type: "integer", minimum: 1, maximum: 32 },
+					thinking: { type: "string", enum: ["low", "high"], default: "high" },
+				},
+			},
+		) {
 			const runs: Array<{ params: Readonly<Record<string, unknown>>; workId: string; tools: readonly string[] }> =
 				[];
 			const entered = Promise.withResolvers<void>();
@@ -1069,14 +1647,7 @@ describe("TUI reviews", () => {
 					description: "Many reviewers.",
 					cost: "Much slower than standard.",
 					targets: ["uncommitted", "branch"],
-					parameters: {
-						type: "object",
-						properties: {
-							workers: { type: "integer", minimum: 1, maximum: 32, default: 30 },
-							waveSize: { type: "integer", minimum: 1, maximum: 32 },
-							thinking: { type: "string", enum: ["low", "high"], default: "high" },
-						},
-					},
+					parameters,
 					async run(ctx) {
 						runs.push({ params: ctx.params, workId: ctx.workId, tools: ctx.tools });
 						entered.resolve();
@@ -1158,6 +1729,158 @@ describe("TUI reviews", () => {
 			});
 			await stopReviews(tui);
 			await review;
+		});
+
+		describe("with options marked as models", () => {
+			const UP = "\x1b[A";
+			const DOWN = "\x1b[B";
+			const LEFT = "\x1b[D";
+			const models = [
+				{ id: "faux-1", reasoning: false },
+				{ id: "faux-2", reasoning: false },
+			];
+			const parameters: ExtensionSettings = {
+				type: "object",
+				properties: {
+					workerModel: { type: "string", format: "model" },
+					verifierModel: { type: "string", format: "model" },
+				},
+			};
+
+			/** Open the launcher's form for the engine, with the focus on its first option, workerModel. */
+			async function openForm(tui: TuiModeFixture): Promise<{ review: Promise<void> }> {
+				const review = tui.submit("/review");
+				await choose(tui, "Uncommitted changes");
+				await choose(tui, "Swarm: Many reviewers.");
+				await waitForScreen(tui, "Review options", "workerModel");
+				for (let field = 0; field < 5; field++) tui.terminal.sendInput(DOWN);
+				return { review };
+			}
+
+			/** Wait until the form's row of option `name` shows exactly `value`. */
+			async function waitForRow(tui: TuiModeFixture, name: string, value: string): Promise<void> {
+				await vi.waitFor(
+					async () => {
+						const row = (await renderedScreen(tui)).split("\n").find((line) => line.includes(name));
+						expect(row?.slice(row.indexOf(name) + name.length).trim()).toBe(value);
+					},
+					{ timeout: 5_000 },
+				);
+			}
+
+			it("lists the host's models for them, starts with the picked one, and remembers it until Default", async () => {
+				const swarm = swarmExtension(parameters);
+				const { harness, tui } = await start({ extension: swarm.extension, models });
+				reviewRepository(harness.tempDir);
+				const intent = vi.spyOn(tui.store.client, "intent");
+
+				// Submitted as it opened: Default leaves the option out.
+				let { review } = await openForm(tui);
+				await waitForRow(tui, "workerModel", "‹ Default ›");
+				await waitForRow(tui, "verifierModel", "Default");
+				tui.terminal.sendInput("\r");
+				await vi.waitFor(() => expect(swarm.runs).toHaveLength(1), { timeout: 15_000 });
+				expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE }]);
+				expect(settingsFile(harness).reviewLastOptions ?? {}).not.toHaveProperty([ENGINE]);
+				await stopReviews(tui);
+				await review;
+
+				// Typing searches the list.
+				({ review } = await openForm(tui));
+				tui.terminal.sendInput("faux-2");
+				await waitForRow(tui, "workerModel", "‹ faux/faux-2 ›  faux-2 · 1 match");
+				tui.terminal.sendInput("\r");
+				await vi.waitFor(() => expect(swarm.runs).toHaveLength(2), { timeout: 15_000 });
+				await closeJobList(tui);
+				await waitForWrappedText(
+					tui,
+					"Equivalent command: /review uncommitted --engine swarm --worker-model faux/faux-2",
+				);
+				expect(reviewInputs(intent).at(-1)).toEqual({
+					target: "uncommitted",
+					engine: ENGINE,
+					engineParams: { workerModel: "faux/faux-2" },
+				});
+				await vi.waitFor(() =>
+					expect(settingsFile(harness).reviewLastOptions).toEqual({ [ENGINE]: { workerModel: "faux/faux-2" } }),
+				);
+				await stopReviews(tui);
+				await review;
+
+				// The next launch starts at it; stepping back to Default leaves it out and forgets it.
+				({ review } = await openForm(tui));
+				await waitForRow(tui, "workerModel", "‹ faux/faux-2 ›");
+				tui.terminal.sendInput(LEFT);
+				await waitForRow(tui, "workerModel", "‹ faux/faux-1 ›");
+				tui.terminal.sendInput(LEFT);
+				await waitForRow(tui, "workerModel", "‹ Default ›");
+				tui.terminal.sendInput("\r");
+				await vi.waitFor(() => expect(swarm.runs).toHaveLength(3), { timeout: 15_000 });
+				expect(reviewInputs(intent).at(-1)).toEqual({ target: "uncommitted", engine: ENGINE });
+				await vi.waitFor(() => expect(settingsFile(harness).reviewLastOptions ?? {}).not.toHaveProperty([ENGINE]));
+				await stopReviews(tui);
+				await review;
+			});
+
+			it("keeps a remembered bare id, and one the host no longer has, as they are", async () => {
+				const swarm = swarmExtension(parameters);
+				const remembered = { workerModel: "faux-1", verifierModel: "gone/model" };
+				const { harness, tui } = await start({
+					extension: swarm.extension,
+					models,
+					globalSettings: { reviewLastOptions: { [ENGINE]: remembered } },
+				});
+				reviewRepository(harness.tempDir);
+				const intent = vi.spyOn(tui.store.client, "intent");
+
+				const { review } = await openForm(tui);
+				await waitForRow(tui, "workerModel", "‹ faux-1 ›");
+				await waitForRow(tui, "verifierModel", "gone/model (unavailable)");
+				tui.terminal.sendInput("\r");
+				await swarm.entered;
+				expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE, engineParams: remembered }]);
+				await stopReviews(tui);
+				await review;
+			});
+
+			it("starts a required one empty, and shows the host's refusal when nothing is chosen", async () => {
+				const swarm = swarmExtension({ ...parameters, required: ["workerModel"] });
+				const { harness, tui } = await start({ extension: swarm.extension, models });
+				reviewRepository(harness.tempDir);
+
+				const { review } = await openForm(tui);
+				await waitForRow(tui, "workerModel", "‹ — ›");
+				tui.terminal.sendInput("\r");
+				await review;
+				await waitForScreen(tui, "workerModel is required");
+				expect(swarm.runs).toEqual([]);
+			});
+
+			it.each([
+				["cannot be read", () => Promise.reject(new Error("no models today"))],
+				["are none", () => Promise.resolve({ models: [], cycleScope: [] })],
+			])("stays a text field when the models %s", async (_name, answer) => {
+				const swarm = swarmExtension(parameters);
+				const { harness, tui } = await start({ extension: swarm.extension, models });
+				reviewRepository(harness.tempDir);
+				const client = tui.store.client;
+				const intent = vi.spyOn(client, "intent");
+				const query = client.query.bind(client);
+				vi.spyOn(client, "query").mockImplementation(((name: string, params?: unknown) =>
+					name === "models" ? answer() : query(name as "models", params as undefined)) as typeof client.query);
+
+				const { review } = await openForm(tui);
+				tui.terminal.sendInput("some-model");
+				tui.terminal.sendInput(UP);
+				await waitForRow(tui, "workerModel", "some-model");
+				tui.terminal.sendInput("\r");
+				await swarm.entered;
+				expect(reviewInputs(intent)).toEqual([
+					{ target: "uncommitted", engine: ENGINE, engineParams: { workerModel: "some-model" } },
+				]);
+				await stopReviews(tui);
+				await review;
+			});
 		});
 
 		it("offers only the engines that review the chosen target, and no row when none does", async () => {
@@ -1390,7 +2113,7 @@ describe("TUI reviews", () => {
 		const review = tui.submit("/review uncommitted");
 		await discovery.started;
 		await closeJobList(tui);
-		await waitForScreen(tui, "Some configured auxiliary review tools are unavailable and were omitted.");
+		await waitForScreen(tui, "Not available to reviews, left out: missing-tool");
 		expect(intent).toHaveBeenCalledWith(
 			"review",
 			expect.objectContaining({ target: "uncommitted", tools: ["bash"] }),

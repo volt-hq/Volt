@@ -76,6 +76,11 @@ export interface MarkdownTheme {
 export interface MarkdownOptions {
 	/** Preserve source list markers instead of normalizing them. */
 	preserveOrderedListMarkers?: boolean;
+	/**
+	 * Set headings as compact section labels: without `#` markers or an added blank row below. Bold text that
+	 * labels a section, alone on its line or ending in a colon at the start of one, takes the heading style too.
+	 */
+	compactHeadings?: boolean;
 }
 
 interface InlineStyleContext {
@@ -83,11 +88,37 @@ interface InlineStyleContext {
 	stylePrefix: string;
 }
 
+/** Whether the bold run at `index` labels a section: it starts a source line, and fills it or ends in a colon. */
+function isSectionLabel(tokens: readonly Token[], index: number): boolean {
+	const source = (part: readonly Token[]): string => part.map((token) => token.raw).join("");
+	if (!/(?:^|\n) *$/.test(source(tokens.slice(0, index)))) return false;
+	const after = source(tokens.slice(index + 1));
+	const label = tokens[index];
+	return /^ *(?:\n|$)/.test(after) || after.startsWith(":") || (label?.type === "strong" && /: *$/.test(label.text));
+}
+
 /** The finished lines of one top-level block, for the block type that followed it. */
 interface RenderedBlock {
 	readonly type: string;
 	readonly nextType: string | undefined;
 	readonly lines: readonly string[];
+	/** How many of the first lines stay as they are while the block, the last one, grows: only code has any. */
+	readonly settledLines: number;
+}
+
+/**
+ * A last line that may still join its block to those before: `3` after a list becomes its next item with a `.`, and a
+ * `#`, `***`, or half a table delimiter row under a paragraph becomes its text with another character.
+ */
+const JOINING_LINE_REGEX = /(?:^|\n)[ \d#*_|:.)+-]*$/;
+
+/**
+ * Whether an `===` line further down can make one heading of the block and those next to it, when no blank line parts
+ * them: of text, rules, and HTML, and of a list that starts with a bare marker.
+ */
+function canJoinHeading(token: Token | undefined): boolean {
+	if (token?.type === "list") return /^ *\S+(?:\n|$)/.test(token.raw);
+	return token?.type === "paragraph" || token?.type === "hr" || token?.type === "html";
 }
 
 function findRenderedBlock(
@@ -111,6 +142,7 @@ export class Markdown implements Component {
 	private cachedText: string | undefined;
 	private cachedWidth: number | undefined;
 	private cachedLines: string[] | undefined;
+	private cachedSettledLines = 0;
 	/**
 	 * The blocks of the last render by their source text. A streamed message grows at its end, so
 	 * the next render reuses every block whose source, following block type, and context are unchanged.
@@ -141,6 +173,7 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.cachedSettledLines = 0;
 	}
 
 	/** Forget everything rendered: the theme or the default style may render differently now. */
@@ -148,8 +181,19 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.cachedSettledLines = 0;
 		this.renderedBlocks = undefined;
 		this.renderedBlocksContext = undefined;
+	}
+
+	/**
+	 * How many of the first lines of `render(width)` stay as they are when text is added at the end: every block
+	 * before the last one, and of a code block at the end all but its last code line and its closing line. A link
+	 * definition that arrives later can still change them.
+	 */
+	settledLines(width: number): number {
+		this.render(width);
+		return this.cachedSettledLines;
 	}
 
 	render(width: number): RenderFrame {
@@ -168,6 +212,7 @@ export class Markdown implements Component {
 			this.cachedText = this.text;
 			this.cachedWidth = width;
 			this.cachedLines = result;
+			this.cachedSettledLines = 0;
 			return createRenderFrame(result);
 		}
 
@@ -184,6 +229,15 @@ export class Markdown implements Component {
 		const blocks = new Map<string, RenderedBlock[]>();
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const contentLines: string[] = [];
+		/**
+		 * The last block, blank lines aside, and where in `contentLines` it starts. Blocks that can still become one
+		 * heading count as one.
+		 */
+		let lastBlock: RenderedBlock | undefined;
+		let lastStart = 0;
+		/** Where the blocks since the last blank line start, and those since the one before it. */
+		let runStart = 0;
+		let previousRunStart = 0;
 
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
@@ -194,11 +248,20 @@ export class Markdown implements Component {
 				block = findRenderedBlock(previousBlocks, token, nextType) ?? {
 					type: token.type,
 					nextType,
-					lines: this.renderBlock(token, contentWidth, width, nextType),
+					...this.renderBlock(token, contentWidth, width, nextType),
 				};
 				const sameSource = blocks.get(token.raw);
 				if (sameSource) sameSource.push(block);
 				else blocks.set(token.raw, [block]);
+			}
+			if (token.type !== "space") {
+				lastBlock = block;
+				const above = tokens[i - 1];
+				if (above === undefined || above.type === "space") {
+					previousRunStart = runStart;
+					runStart = contentLines.length;
+				}
+				if (!canJoinHeading(token) || !canJoinHeading(above)) lastStart = contentLines.length;
 			}
 			for (const line of block.lines) {
 				contentLines.push(line);
@@ -223,15 +286,30 @@ export class Markdown implements Component {
 		this.cachedText = this.text;
 		this.cachedWidth = width;
 		this.cachedLines = result;
+		const joining = lastBlock?.type !== "code" && JOINING_LINE_REGEX.test(normalizedText);
+		this.cachedSettledLines =
+			emptyLines.length + (joining ? previousRunStart : lastStart + (lastBlock?.settledLines ?? 0));
 
 		return createRenderFrame(result.length > 0 ? result : [""]);
 	}
 
 	/** One top-level block as finished output lines: styled, wrapped, and padded to `width`. */
-	private renderBlock(token: Token, contentWidth: number, width: number, nextTokenType?: string): string[] {
+	private renderBlock(
+		token: Token,
+		contentWidth: number,
+		width: number,
+		nextTokenType?: string,
+	): Pick<RenderedBlock, "lines" | "settledLines"> {
 		// Wrap lines (NO padding, NO background yet)
 		const wrappedLines: string[] = [];
-		for (const line of this.renderToken(token, contentWidth, nextTokenType)) {
+		const sectionLabels = this.options.compactHeadings === true;
+		const blockLines = this.renderToken(token, contentWidth, nextTokenType, undefined, sectionLabels);
+		// Code at the end of the text: its last code line stands above the closing line. The language on the opening
+		// line can still grow until that line ends.
+		const lastCodeLine = token.type === "code" && token.raw.includes("\n") ? blockLines.length - 2 : 0;
+		let settledLines = 0;
+		for (const [index, line] of blockLines.entries()) {
+			if (index === lastCodeLine) settledLines = wrappedLines.length;
 			if (isImageLine(line)) {
 				wrappedLines.push(line);
 			} else {
@@ -264,7 +342,7 @@ export class Markdown implements Component {
 				contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
 			}
 		}
-		return contentLines;
+		return { lines: contentLines, settledLines };
 	}
 
 	/**
@@ -350,11 +428,22 @@ export class Markdown implements Component {
 		};
 	}
 
+	/** Inline styles of a heading, which text after nested inline tokens returns to. */
+	private getHeadingStyleContext(level: number): InlineStyleContext {
+		const applyText =
+			level === 1
+				? (text: string) => this.theme.heading(this.theme.bold(this.theme.underline(text)))
+				: (text: string) => this.theme.heading(this.theme.bold(text));
+		return { applyText, stylePrefix: this.getStylePrefix(applyText) };
+	}
+
+	/** `sectionLabels` sets a paragraph's section labels as headings; only top-level blocks have them. */
 	private renderToken(
 		token: Token,
 		width: number,
 		nextTokenType?: string,
 		styleContext?: InlineStyleContext,
+		sectionLabels = false,
 	): string[] {
 		const lines: string[] = [];
 
@@ -362,33 +451,24 @@ export class Markdown implements Component {
 			case "heading": {
 				const headingLevel = token.depth;
 				const headingPrefix = `${"#".repeat(headingLevel)} `;
+				const compact = this.options.compactHeadings === true;
 
 				// Build a heading-specific style context so inline tokens (codespan, bold, etc.)
 				// restore heading styling after their own ANSI resets instead of falling back to
 				// the default text style.
-				let headingStyleFn: (text: string) => string;
-				if (headingLevel === 1) {
-					headingStyleFn = (text: string) => this.theme.heading(this.theme.bold(this.theme.underline(text)));
-				} else {
-					headingStyleFn = (text: string) => this.theme.heading(this.theme.bold(text));
-				}
-
-				const headingStyleContext: InlineStyleContext = {
-					applyText: headingStyleFn,
-					stylePrefix: this.getStylePrefix(headingStyleFn),
-				};
-
+				const headingStyleContext = this.getHeadingStyleContext(headingLevel);
 				const headingText = this.renderInlineTokens(token.tokens || [], headingStyleContext);
-				const styledHeading = headingLevel >= 3 ? headingStyleFn(headingPrefix) + headingText : headingText;
+				const styledHeading =
+					headingLevel >= 3 && !compact ? headingStyleContext.applyText(headingPrefix) + headingText : headingText;
 				lines.push(styledHeading);
-				if (nextTokenType && nextTokenType !== "space") {
+				if (nextTokenType && nextTokenType !== "space" && !compact) {
 					lines.push(""); // Add spacing after headings (unless space token follows)
 				}
 				break;
 			}
 
 			case "paragraph": {
-				const paragraphText = this.renderInlineTokens(token.tokens || [], styleContext);
+				const paragraphText = this.renderInlineTokens(token.tokens || [], styleContext, sectionLabels);
 				lines.push(paragraphText);
 				// Don't add spacing if next token is space or list
 				if (nextTokenType && nextTokenType !== "list" && nextTokenType !== "space") {
@@ -521,7 +601,7 @@ export class Markdown implements Component {
 		return lines;
 	}
 
-	private renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext): string {
+	private renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext, sectionLabels = false): string {
 		let result = "";
 		const resolvedStyleContext = styleContext ?? this.getDefaultInlineStyleContext();
 		const { applyText, stylePrefix } = resolvedStyleContext;
@@ -530,7 +610,7 @@ export class Markdown implements Component {
 			return segments.map((segment: string) => applyText(segment)).join("\n");
 		};
 
-		for (const token of tokens) {
+		for (const [index, token] of tokens.entries()) {
 			switch (token.type) {
 				case "text":
 					// Text tokens in list items can have nested tokens for inline formatting
@@ -547,6 +627,10 @@ export class Markdown implements Component {
 					break;
 
 				case "strong": {
+					if (sectionLabels && isSectionLabel(tokens, index)) {
+						result += this.renderInlineTokens(token.tokens || [], this.getHeadingStyleContext(2)) + stylePrefix;
+						break;
+					}
 					const boldContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					result += this.theme.bold(boldContent) + stylePrefix;
 					break;

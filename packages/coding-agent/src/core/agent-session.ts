@@ -51,13 +51,22 @@ import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import {
+	createGoalMessage,
+	formatGoalEnd,
+	GOAL_CUSTOM_TYPE,
+	type GoalGap,
+	type GoalState,
+	type GoalUpdate,
+} from "./goal.ts";
+import { checkGoal, GOAL_CHECK_TOOL_NAMES, type GoalCheck, goalCommands } from "./goal-check.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import type { McpManager } from "./mcp/manager.ts";
 import type { McpManagerEvent } from "./mcp/types.ts";
-import { type CustomMessageInput, withoutClientMessageId } from "./messages.ts";
+import { type CustomMessageInput, orderToolCallArguments, withoutClientMessageId } from "./messages.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { Personality } from "./personality.ts";
 import type { AgentMode, PlanExecution, PlanningState, PlanState, PlanStepStatus } from "./planning.ts";
@@ -70,8 +79,14 @@ import { ExtensionReviewEngines } from "./review-engine-extensions.ts";
 import { ReviewPasses } from "./review-passes.ts";
 import { startConversationReview } from "./review-start.ts";
 import { reviewWorkKind } from "./review-work.ts";
+import type { createAgentSession } from "./sdk.ts";
 import { SessionBash } from "./session/bash.ts";
-import { type AmbiguousClientInput, SessionClientInputs, type WithdrawnInput } from "./session/client-inputs.ts";
+import {
+	type AmbiguousClientInput,
+	SessionClientInputs,
+	type WithdrawnInput,
+	wakingInputRecovery,
+} from "./session/client-inputs.ts";
 import { SessionCompaction } from "./session/compaction.ts";
 import { SessionEvents } from "./session/events.ts";
 import {
@@ -81,12 +96,13 @@ import {
 } from "./session/extension-binding.ts";
 import { SessionExtensionServices } from "./session/extension-services.ts";
 import { SessionGitContext } from "./session/git-context.ts";
+import { SessionGoal } from "./session/goal.ts";
 import { HOST_ACTION_WORK_KIND, type HostActions, SessionHostActions } from "./session/host-actions.ts";
 import { SessionJobs } from "./session/jobs.ts";
 import { SessionLifecycle } from "./session/lifecycle.ts";
 import { type DefaultPersistenceOptions, type ModelSelectOptions, ModelSettings } from "./session/model-settings.ts";
 import { type NavigateTreeOptions, type NavigateTreeResult, SessionNavigation } from "./session/navigation.ts";
-import { SessionPlanning } from "./session/planning.ts";
+import { type GoalFinish, SessionPlanning } from "./session/planning.ts";
 import { SessionPresenters } from "./session/presenters.ts";
 import { SessionPromptCache } from "./session/prompt-cache.ts";
 import { SessionPrompting } from "./session/prompting.ts";
@@ -203,6 +219,18 @@ export type AgentSessionEvent =
 	 */
 	| { type: "work_directory_changed"; path: string; worktreeRoot?: string; worktreeId?: string }
 	| { type: "prompt_cache_changed"; promptCache: PromptCacheStatus | null }
+	| {
+			/**
+			 * The last `requests` requests read no more from the prompt cache while the context grew, and sent
+			 * `uncachedTokens` uncached. Emitted once per streak; `cacheRead` is the latest request's.
+			 */
+			type: "prompt_cache_flatline";
+			requests: number;
+			uncachedTokens: number;
+			cacheRead: number;
+			/** The latest request's continuation reason, on OpenAI Codex. */
+			continuationReason?: string;
+	  }
 	| { type: "fast_mode_changed"; enabled: boolean }
 	| {
 			type: "compaction_end";
@@ -306,6 +334,8 @@ export interface AgentSessionConfig {
 	lspServerPool?: LspServerPool;
 	/** The daemon's managed worktrees, which a daemon-hosted session's extensions create and list. */
 	worktreeDaemon?: SessionWorktreeDaemon;
+	/** Opens the separate session that checks a finished goal. Without it, no goal can be finished. */
+	createSession?: typeof createAgentSession;
 }
 
 /** AgentSession runtime projection. A model is optional until one is selected. */
@@ -412,7 +442,7 @@ export class AgentSession {
 	/** The log the conversation writes, held from `takeLog` until the conversation closes it. */
 	private _log: ConversationLog | undefined;
 	/** Writes of this session's log through its conversation. */
-	private _sessionWriter!: SessionWriter;
+	private _sessionWriter!: ConversationSessionWriter;
 	private readonly _streamFn: StreamFn;
 	private readonly _toolProgressDiagnostics: ToolProgressDiagnostics;
 	private readonly _diagnostics: BackgroundJobDiagnostics;
@@ -431,6 +461,7 @@ export class AgentSession {
 	private readonly _clientInputs: SessionClientInputs;
 	private readonly _prompting: SessionPrompting;
 	private readonly _planning: SessionPlanning;
+	private readonly _goal: SessionGoal;
 	private readonly _compaction: SessionCompaction;
 	private readonly _navigation: SessionNavigation;
 
@@ -576,7 +607,12 @@ export class AgentSession {
 			resolvePath(config.agentDir ?? getAgentDir()),
 			() => this.sessionId,
 		);
-		this._convertToLlm = config.convertToLlm;
+		// Every registered tool, active or not: the order of earlier calls must not change with the mode.
+		this._convertToLlm = async (messages) =>
+			orderToolCallArguments(
+				await config.convertToLlm(messages),
+				(name) => this._tools.registeredTool(name)?.parameters,
+			);
 		this.settingsManager = config.settingsManager;
 		const ownsGitContextProvider = config.gitContextProvider === undefined;
 		const gitContextProvider = config.gitContextProvider ?? new GitContextProvider(config.cwd);
@@ -626,7 +662,9 @@ export class AgentSession {
 			turnActive: () => this._turnActive,
 			generation: () => this._generation(),
 			isReviewDiscussion: () => this.isReviewDiscussion,
+			checkGoal: (goal, validate, signal) => this._checkGoal(config.createSession, goal, validate, signal),
 			trackAncillaryWork: (work) => this._trackAdmittedAncillaryWork(work),
+			planningChanged: () => this._goal.planningChanged(),
 			emit: (event) => this._events.emit(event),
 		});
 		this._modelSettings = new ModelSettings(
@@ -857,6 +895,8 @@ export class AgentSession {
 			allowedTools: () => this._tools.subagentAllowedTools(),
 			workDirectory: () => this.workDirectory,
 			scratch: () => this._scratch,
+			unlistedModel: (provider, modelId) =>
+				this.modelRegistry.find(provider, modelId) ? undefined : this._modelSettings.findModel(provider, modelId),
 		});
 		if (subagentKind) this._work.register(subagentKind);
 		this._events = new SessionEvents({
@@ -878,6 +918,7 @@ export class AgentSession {
 			clientInputs: () => this._clientInputs,
 			prompting: () => this._prompting,
 			compaction: () => this._compaction,
+			goal: () => this._goal,
 			isDisposed: () => this._disposed,
 			isLost: () => this._lostError !== undefined,
 			assertActive: () => this._assertActive(),
@@ -929,6 +970,19 @@ export class AgentSession {
 			prompt: (text, options) => this.prompt(text, options),
 			emit: (event) => this._events.emit(event),
 		});
+		this._goal = new SessionGoal({
+			admissionGate: this._admissionGate,
+			conversation: () => this._conversation,
+			planning: () => this._planning,
+			prompting: () => this._prompting,
+			clientInputs: () => this._clientInputs,
+			hasRunningJobs: () => this._jobs.runtime.hasRunning,
+			isClosed: () => this._disposed || this._lostError !== undefined,
+			hasSessionOperationBarrier: () => this._hasSessionOperationBarrier,
+			model: () => this.model,
+			captureGenerationAssertion: () => this._captureConversationGenerationAssertion(),
+			activityChanged: () => this._activityChanged(),
+		});
 		this._compaction = new SessionCompaction({
 			sessionManager: this.sessionManager,
 			settingsManager: this.settingsManager,
@@ -947,6 +1001,7 @@ export class AgentSession {
 			thinkingLevel: () => this.thinkingLevel,
 			fastModeEnabled: () => this.fastModeEnabled,
 			systemPrompt: () => this.systemPrompt,
+			tools: () => this._tools,
 			messages: () => this.messages,
 			captureGenerationAssertion: (assertExternalAuthorityCurrent) =>
 				this._captureConversationGenerationAssertion(assertExternalAuthorityCurrent),
@@ -962,6 +1017,7 @@ export class AgentSession {
 			extensionRunner: () => this.extensionRunner,
 			extensionServices: () => this._extensionServices,
 			planning: () => this._planning,
+			stopGoal: (goalId) => this._goal.stop(goalId),
 			restoreWorkDirectory: () => this._restoreWorkDirectory(),
 			turnActive: () => this._turnActive,
 			isBashRunning: () => this.isBashRunning,
@@ -1073,6 +1129,7 @@ export class AgentSession {
 			await this._clientInputs.readmitRecovered();
 			this._clientInputs.fenceRecovered();
 			this._clientInputs.publishAmbiguous();
+			await this._reopenGoal();
 		} catch (error) {
 			this._disposed = true;
 			this._scratch?.release();
@@ -1131,7 +1188,7 @@ export class AgentSession {
 	}
 
 	/** The session's writer while it is open: each write is a conversation intent. */
-	private _createSessionWriter(): SessionWriter {
+	private _createSessionWriter(): ConversationSessionWriter {
 		const conversation = this._conversation;
 		// Writes end with the session, and a write after the log is lost reports the loss. The
 		// session's own teardown writes go to the conversation.
@@ -1141,7 +1198,7 @@ export class AgentSession {
 			return conversation;
 		};
 		return new ConversationSessionWriter(this.sessionManager, {
-			append: async (entries) => await active().append(entries),
+			append: async (entries, guard) => await active().append(entries, guard),
 			setModel: async (provider, modelId) => {
 				const model = this._modelSettings.findModel(provider, modelId);
 				if (!model) throw new Error(`Model ${provider}/${modelId} is not available`);
@@ -1149,7 +1206,7 @@ export class AgentSession {
 			},
 			setThinkingLevel: async (thinkingLevel) => await active().setThinkingLevel(thinkingLevel),
 			setFastMode: async (enabled) => await active().setFastMode(enabled),
-			setPlanning: async (planning) => await active().setPlanning(planning),
+			setPlanning: async (planning, guard) => await active().setPlanning(planning, guard),
 			setName: async (name) => await active().setName(name),
 			setLabel: async (targetId, label) => await active().setLabel(targetId, label),
 		});
@@ -1269,6 +1326,33 @@ export class AgentSession {
 			true,
 			{ path: target.path, home: this._cwd },
 		);
+	}
+
+	/**
+	 * Take up a goal the log left active. The session's own goal goes on once {@link resumeRecoveredClientInputs}
+	 * settled the recovered input, with a message of its own: one queued for it earlier starts no turn any more. A goal
+	 * copied from another session stops here, and the conversation says so.
+	 */
+	private async _reopenGoal(): Promise<void> {
+		const { inputs, queued } = this._conversation.state.clientInputs;
+		for (const clientMessageId of [...queued]) {
+			const messages = inputs.get(clientMessageId)?.queuedInput?.messages ?? [];
+			if (messages.some((message) => message.role === "custom" && message.customType === GOAL_CUSTOM_TYPE)) {
+				await this._conversation.settleClientInput(clientMessageId, { state: "withdrawn" });
+			}
+		}
+		const { goal } = this._planning.current;
+		if (goal?.status !== "active") return;
+		if (goal.sessionId === this.sessionId) {
+			this._goal.reopen(goal.id);
+			return;
+		}
+		const { goal: stopped } = await this._planning.stopGoal();
+		const { customType, content, display, details } = createGoalMessage(
+			formatGoalEnd("The goal is stopped here, because this conversation is a copy of another one."),
+			stopped,
+		);
+		await this._sessionWriter.appendCustomMessageEntry(customType, content, display, details);
 	}
 
 	/**
@@ -1567,6 +1651,7 @@ export class AgentSession {
 				this._disposed = true;
 				this._extensionServices.invalidate();
 				this._events.endOperation();
+				this._goal.dispose();
 				this._promptCache.dispose();
 				this._lifetimeAbort.abort(new Error("AgentSession is disposed"));
 				// Teardown never releases its hold, even if an overlapping abort finishes.
@@ -1734,14 +1819,22 @@ export class AgentSession {
 		return this._conversation.busy;
 	}
 
+	/**
+	 * Whether this session keeps an active goal going, also while the goal waits between its turns. A goal that the
+	 * log holds as active and this session does not work on, such as before input recovery, does not count.
+	 */
+	get runsGoal(): boolean {
+		return this._goal.running;
+	}
+
 	/** The exclusive operation that holds the conversation, if any. */
 	get operation(): ConversationOperationKind | null {
 		return this._conversation?.operation?.kind ?? null;
 	}
 
 	/**
-	 * Observe changes of what `isBusy` and `operation` read, and of the work
-	 * this runtime runs. Listeners run synchronously; their failures are ignored.
+	 * Observe changes of what `isBusy`, `operation`, and `runsGoal` read, and of
+	 * the work this runtime runs. Listeners run synchronously; their failures are ignored.
 	 */
 	subscribeActivity(listener: () => void): () => void {
 		this._activityListeners.add(listener);
@@ -1751,8 +1844,8 @@ export class AgentSession {
 	}
 
 	/**
-	 * An `isBusy` input changed, or work started or stopped running. Prompt-cache keepalive measures its idle
-	 * window from these transitions.
+	 * An `isBusy` input changed, work started or stopped running, or a goal began or ended. Prompt-cache keepalive
+	 * measures its idle window from these transitions.
 	 */
 	private _activityChanged(): void {
 		this._promptCache.activityChanged();
@@ -1794,6 +1887,14 @@ export class AgentSession {
 	appendSystemPromptContext(context: string): void {
 		this._assertActive();
 		this._tools.appendSystemPromptContext(context);
+	}
+
+	/**
+	 * Hold this session to a subagent's limits, whatever its factory passed on.
+	 * The host calls it on a conversation it opens as a subagent, before the first turn.
+	 */
+	markSubagent(): void {
+		this._tools.markSubagent();
 	}
 
 	/** Current retry attempt (0 if not retrying) */
@@ -1847,6 +1948,11 @@ export class AgentSession {
 		return this._tools.getAllTools();
 	}
 
+	/** The names of the tools `getAllTools` lists that a review of this conversation can be given. */
+	reviewableToolNames(): string[] {
+		return this._tools.reviewableToolNames();
+	}
+
 	getToolDefinition(name: string): ToolDefinition<any, any> | undefined {
 		return this._tools.getToolDefinition(name);
 	}
@@ -1863,6 +1969,79 @@ export class AgentSession {
 
 	setAgentMode(mode: AgentMode): Promise<PlanningState> {
 		return this._planning.setAgentMode(mode);
+	}
+
+	/**
+	 * Start a goal in place of an earlier one, or resume the last one without an `objective`, and work on it turn after
+	 * turn until it ends or is stopped. Resolves once it committed, with its first turn claimed; rejects, with an
+	 * earlier goal as it was, while a run is going, without a model, or while a goal is active.
+	 */
+	runGoal(objective?: string): Promise<PlanningState> {
+		return this._goal.start(objective);
+	}
+
+	/** Start a goal in place of an earlier one, in Build mode; resolves after it commits. It starts no turn. */
+	startGoal(objective: string): Promise<PlanningState> {
+		return this._planning.startGoal(objective);
+	}
+
+	/** Resume a stopped or incomplete goal with its list; resolves after it commits. It starts no turn. */
+	resumeGoal(): Promise<PlanningState> {
+		return this._planning.resumeGoal();
+	}
+
+	/**
+	 * Stop the active goal, only when it is `goalId` if given; resolves with the state then current. No settlement
+	 * starts another turn of it from the call on, and the turn that runs goes on.
+	 */
+	stopGoal(goalId?: string): Promise<PlanningState> {
+		return this._goal.stop(goalId);
+	}
+
+	/** End the active goal as incomplete; resolves with the state then current. */
+	endGoalIncomplete(reason: string): Promise<PlanningState> {
+		return this._planning.endGoalIncomplete(reason);
+	}
+
+	/** Change the active goal's list; resolves with the goal once it commits. */
+	updateGoal(change: GoalUpdate): Promise<GoalState> {
+		return this._planning.updateGoal(change);
+	}
+
+	/** Have `goal` checked in a separate session; resolves once what the check decided commits, or it failed. */
+	finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
+		return this._planning.finishGoal(goal, signal);
+	}
+
+	private async _checkGoal(
+		createSession: AgentSessionConfig["createSession"],
+		goal: GoalState,
+		validate: (gaps: readonly GoalGap[]) => void,
+		signal: AbortSignal | undefined,
+	): Promise<GoalCheck> {
+		const { model } = this;
+		if (createSession === undefined) throw new Error("this session cannot open the one that checks a goal");
+		if (model === undefined) throw new Error("the final check needs a model, and none is selected");
+		const mayUse = (name: string) => this._tools.isToolActive(name) && this._tools.isTrustedBuiltin(name);
+		return checkGoal({
+			goal,
+			commands: goalCommands(
+				this.sessionManager.getBranch(),
+				this.sessionManager.getConversationState().work,
+				goal.id,
+			),
+			validate,
+			...(signal === undefined ? {} : { signal }),
+			createSession,
+			cwd: this.workDirectory,
+			agentDir: this._agentDir,
+			modelRegistry: this._modelRegistry,
+			settingsManager: this.settingsManager,
+			model,
+			thinkingLevel: this.thinkingLevel,
+			// A shell reads whatever these tools do.
+			tools: mayUse("bash") ? GOAL_CHECK_TOOL_NAMES : GOAL_CHECK_TOOL_NAMES.filter(mayUse),
+		});
 	}
 
 	/** Commit a draft plan update; resolves after the new revision commits. */
@@ -1988,10 +2167,16 @@ export class AgentSession {
 	 * one turn delivers the recovered steering input, then the follow-ups, in
 	 * their admission order. Interrupted provider/tool work is never resumed. A
 	 * started input without an outcome blocks the replay as ambiguous. Finding
-	 * discussions never replay: their interrupted inputs fail.
+	 * discussions never replay: their interrupted inputs fail. Once no recovered
+	 * input is left, also when one failed, the session goes on with a goal of its
+	 * own that the log left active.
 	 */
-	resumeRecoveredClientInputs(): Promise<void> {
-		return this._clientInputs.resumeRecovered();
+	async resumeRecoveredClientInputs(): Promise<void> {
+		try {
+			await this._clientInputs.resumeRecovered();
+		} finally {
+			if (wakingInputRecovery(this._conversation.state).kind === "idle") this._goal.goOn();
+		}
 	}
 
 	/**

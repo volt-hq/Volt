@@ -1,42 +1,15 @@
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ENV_AGENT_DIR } from "../src/config.ts";
 import { SessionManager, type SessionReference } from "../src/core/session-manager.ts";
+import { createCliDirs, runCli } from "./cli-process.ts";
 import { createSessionManagerTestOwner } from "./session-manager-owner.ts";
 
-const cliPath = resolve(__dirname, "source-cli-runner.mjs");
-const CLI_TIMEOUT_MS = 30_000;
-const tempDirs: string[] = [];
 const managerOwner = createSessionManagerTestOwner();
 
 beforeEach(() => managerOwner.start());
 
-afterEach(async () => {
-	await managerOwner.drain();
-	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
-
-function createTempDir(): string {
-	const dir = mkdtempSync(join(tmpdir(), "volt-startup-session-name-"));
-	tempDirs.push(dir);
-	return dir;
-}
-
-interface CliDirs {
-	agentDir: string;
-	projectDir: string;
-	sessionDir: string;
-	sessionRef: SessionReference;
-}
-
-interface CliResult {
-	code: number | null;
-	signal: NodeJS.Signals | null;
-	stderr: string;
-}
+afterEach(() => managerOwner.drain());
 
 async function readSessionInfoNames(sessionRef: SessionReference): Promise<string[]> {
 	const manager = await SessionManager.openReadOnly(sessionRef);
@@ -46,56 +19,43 @@ async function readSessionInfoNames(sessionRef: SessionReference): Promise<strin
 		.map((entry) => entry.name ?? "");
 }
 
-async function runCli(args: string[], dirs: CliDirs): Promise<CliResult> {
-	let stderr = "";
-	const child = spawn(process.execPath, [cliPath, ...args], {
-		cwd: dirs.projectDir,
-		env: {
-			...process.env,
-			[ENV_AGENT_DIR]: dirs.agentDir,
-			VOLT_OFFLINE: "1",
-			TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json"),
-		},
-		stdio: ["ignore", "ignore", "pipe"],
-	});
-	child.stderr.on("data", (chunk) => {
-		stderr += chunk.toString();
-	});
-
-	return new Promise((resolvePromise, reject) => {
-		const timeout = setTimeout(() => {
-			child.kill("SIGKILL");
-		}, CLI_TIMEOUT_MS);
-		child.on("error", (error) => {
-			clearTimeout(timeout);
-			reject(error);
-		});
-		child.on("close", (code, signal) => {
-			clearTimeout(timeout);
-			resolvePromise({ code, signal, stderr });
-		});
-	});
-}
-
-async function setup(): Promise<CliDirs> {
-	const tempRoot = createTempDir();
-	const agentDir = join(tempRoot, "agent");
-	const projectDirPath = join(tempRoot, "project");
-	const sessionDir = join(tempRoot, "sessions");
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(projectDirPath, { recursive: true });
-	const projectDir = realpathSync(projectDirPath);
-	const manager = await SessionManager.create(projectDir, sessionDir, { id: "existing-session" });
+async function setup() {
+	const dirs = createCliDirs();
+	const manager = await SessionManager.create(dirs.projectDir, dirs.sessionDir, { id: "existing-session" });
 	await manager.logWriter.appendMessage({ role: "user", content: "existing session", timestamp: 1 });
 	await manager.logWriter.appendCustomMessageEntry("test.persist", "persist existing session", false);
 	const sessionRef = manager.getSessionRef();
 	if (!sessionRef) throw new Error("expected persisted startup session reference");
 	// The CLI process under test opens the session for writing.
 	await manager.closePersistence();
-	return { agentDir, projectDir, sessionDir, sessionRef };
+	return { ...dirs, sessionRef };
 }
 
 describe("startup session name", () => {
+	it.each([
+		{ id: "new-session", expectedFast: [true] },
+		{ id: "existing-session", expectedFast: [] },
+	])("applies the Fast default only to a new session with --name ($id)", async ({ id, expectedFast }) => {
+		const dirs = await setup();
+		writeFileSync(join(dirs.agentDir, "settings.json"), JSON.stringify({ defaultFastMode: true }));
+		// No prompt: inspect the startup policy without sending a model request.
+		const result = await runCli(
+			["-p", "--session-dir", dirs.sessionDir, "--session-id", id, "--name", "demo", "--model", "openai/gpt-5.4"],
+			{ dirs },
+		);
+		expect(result.code, result.stderr).toBe(0);
+		const ref = await SessionManager.findForResume(dirs.sessionDir, id);
+		if (!ref) throw new Error(`Missing session ${id}`);
+		const manager = await SessionManager.openReadOnly(ref);
+		expect(manager.getSessionName()).toBe("demo");
+		expect(
+			manager
+				.getEntries()
+				.filter((entry) => entry.type === "fast_mode_change")
+				.map((entry) => entry.enabled),
+		).toEqual(expectedFast);
+	});
+
 	it("sets --name on the selected session before runtime model validation", async () => {
 		const dirs = await setup();
 		const result = await runCli(
@@ -111,7 +71,7 @@ describe("startup session name", () => {
 				"-p",
 				"hi",
 			],
-			dirs,
+			{ dirs, timeoutMs: 30_000 },
 		);
 
 		expect(result.code).toBe(1);
@@ -134,7 +94,7 @@ describe("startup session name", () => {
 				"-p",
 				"hi",
 			],
-			dirs,
+			{ dirs, timeoutMs: 30_000 },
 		);
 
 		expect(result.code).toBe(1);

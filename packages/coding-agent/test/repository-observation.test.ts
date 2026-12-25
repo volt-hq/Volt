@@ -60,6 +60,9 @@ function matchEvent(path: string, line: number, text: string): string {
 	return `${JSON.stringify({ type: "match", data: { path: { text: path }, line_number: line, lines: { text } } })}\n`;
 }
 
+/** What ripgrep writes last when a search ran to its end. */
+const SUMMARY_EVENT = `${JSON.stringify({ type: "summary", data: {} })}\n`;
+
 async function expectPending(promise: Promise<unknown>) {
 	const settled = vi.fn();
 	void promise.then(settled, settled);
@@ -373,6 +376,118 @@ describe("private repository observations", () => {
 		const limited = await withRepositoryObservation(() => tool.execute("find", { pattern: "*", limit: 1 }));
 		expect(limited.observation).toMatchObject({ truncated: true });
 		expect(limited.result.details?.resultLimitReached).toBe(1);
+		expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).toEqual(expect.arrayContaining(["--max-results", "1"]));
+	});
+
+	it("stops fd at the path match after the limit and settles once it closed", async () => {
+		const started = prepareProcess();
+		const pending = withRepositoryObservation(() =>
+			createFindTool(cwd).execute("find", { pattern: "src/**/index.ts", limit: 2 }),
+		);
+		const child = await started;
+		expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).not.toContain("--max-results");
+		const a = join(cwd, "src", "a", "index.ts");
+		const b = join(cwd, "src", "b", "index.ts");
+		child.stdout.write(`${join(cwd, "index.ts")}\n${a}\n${join(cwd, "lib", "index.ts")}\n${b}\n`);
+		child.stdout.write(`${join(cwd, "test", "index.ts")}\n`);
+		expect(child.kill).not.toHaveBeenCalled();
+		child.stdout.write(`${join(cwd, "src", "c", "index.ts")}\n`);
+		expect(child.kill).toHaveBeenCalledOnce();
+		child.stdout.write(`${join(cwd, "src", "d", "index.ts")}\n${join(cwd, "src", "e", "index.ts")}\n`);
+		await expectPending(pending);
+		child.close(null);
+		const { result, observation } = await pending;
+		expect(child.kill).toHaveBeenCalledOnce();
+		expect(result).toEqual({
+			content: [
+				{
+					type: "text",
+					text: "src/a/index.ts\nsrc/b/index.ts\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]",
+				},
+			],
+			details: { resultLimitReached: 2 },
+		});
+		expect(observation).toEqual({ kind: "find", paths: [a, b], truncated: true });
+	});
+
+	it("gives no notice for exactly as many path matches as the limit", async () => {
+		const started = prepareProcess();
+		const pending = withRepositoryObservation(() =>
+			createFindTool(cwd).execute("find", { pattern: "src/**/index.ts", limit: 2 }),
+		);
+		const child = await started;
+		const a = join(cwd, "src", "a", "index.ts");
+		const b = join(cwd, "src", "b", "index.ts");
+		child.stdout.write(`${a}\n${b}\n${join(cwd, "lib", "index.ts")}\n`);
+		child.close();
+		const { result, observation } = await pending;
+		expect(child.kill).not.toHaveBeenCalled();
+		expect(result).toEqual({ content: [{ type: "text", text: "src/a/index.ts\nsrc/b/index.ts" }] });
+		expect(observation).toEqual({ kind: "find", paths: [a, b], truncated: false });
+	});
+
+	it("rejects a failing fd only when it printed nothing", async () => {
+		let printed = `${join(cwd, "lib", "index.ts")}\n`;
+		prepareProcess((child) => {
+			if (printed) child.stdout.write(printed);
+			child.stderr.write("fd: broken search\n");
+			child.close(1);
+		});
+		const find = () =>
+			withRepositoryObservation(() => createFindTool(cwd).execute("find", { pattern: "src/**/index.ts" }));
+		expect(await find()).toEqual({
+			result: { content: [{ type: "text", text: "No files found matching pattern" }] },
+			observation: { kind: "find", paths: [], truncated: true },
+		});
+		printed = "";
+		await expect(find()).rejects.toThrow("fd: broken search");
+	});
+
+	it.each(["a match", "no match"] as const)("preserves partial ripgrep coverage with %s", async (found) => {
+		prepareProcess((child) => {
+			if (found === "a match") child.stdout.write(matchEvent(join(cwd, "a.txt"), 1, "needle\n"));
+			child.stdout.write(SUMMARY_EVENT);
+			child.stderr.write("rg: gone.txt: No such file or directory (os error 2)\n");
+			child.close(2);
+		});
+		const { result, observation } = await withRepositoryObservation(() =>
+			createGrepTool(cwd).execute("grep", { pattern: "needle" }),
+		);
+		expect(result).toEqual({
+			content: [
+				{
+					type: "text",
+					text: `${found === "a match" ? "a.txt:1: needle" : "No matches found"}\n\n[Not everything could be searched: rg: gone.txt: No such file or directory (os error 2)]`,
+				},
+			],
+			details: { searchIncomplete: true },
+		});
+		expect(observation).toEqual({
+			kind: "grep",
+			matches: found === "a match" ? [{ path: join(cwd, "a.txt"), line: 1, text: "needle" }] : [],
+			truncated: true,
+		});
+	});
+
+	it("says that a ripgrep search was partial when ripgrep gave no message", async () => {
+		prepareProcess((child) => {
+			child.stdout.write(matchEvent(join(cwd, "a.txt"), 1, "needle\n"));
+			child.stdout.write(SUMMARY_EVENT);
+			child.close(2);
+		});
+		const result = await createGrepTool(cwd).execute("grep", { pattern: "needle" });
+		expect(result.content).toEqual([{ type: "text", text: "a.txt:1: needle\n\n[Not everything could be searched]" }]);
+	});
+
+	it("rejects a ripgrep search that failed before its summary, also after a match", async () => {
+		prepareProcess((child) => {
+			child.stdout.write(matchEvent(join(cwd, "a.txt"), 1, "needle\n"));
+			child.stderr.write("rg: broken search\n");
+			child.close(2);
+		});
+		await expect(
+			withRepositoryObservation(() => createGrepTool(cwd).execute("grep", { pattern: "needle" })),
+		).rejects.toThrow("rg: broken search");
 	});
 
 	it("captures ripgrep JSON producers, not rendered path/line-looking text", async () => {

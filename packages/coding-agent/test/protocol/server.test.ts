@@ -5,13 +5,17 @@
  * and catalog changes.
  */
 
+import { join } from "node:path";
+import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient, ProtocolClient, ProtocolRejectedError } from "../../src/client/protocol-client.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
-import { localProfile } from "../../src/core/protocol/profiles.ts";
+import { localProfile, remoteProfile } from "../../src/core/protocol/profiles.ts";
 import { serveConnection } from "../../src/core/protocol/server/connection.ts";
 import { createLoopbackRpcTransportPair, type RpcTransport } from "../../src/core/protocol/transport/index.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
+import { getMessageText, holdBuildPreparation } from "../suite/harness.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../suite/host-harness.ts";
 
 /** A raw client end that records every frame the host writes. */
@@ -164,6 +168,77 @@ describe("protocol server on the local profile", () => {
 		// The committed entry ended the stream; the live state holds no streaming message.
 		expect(client.live.assistant).toBeUndefined();
 		expect(client.live.values.get("usage")).toMatchObject({ kind: "usage" });
+	});
+
+	it("lets a client on the remote profile start, stop, and resume a goal, and tells its host of each accepted start", async () => {
+		const { harness, conversation } = await setup({ whenUnattached: "keep" });
+		const { session } = conversation;
+		const status = () => session.planningState.goal?.status;
+		const answer = Promise.withResolvers<void>();
+		cleanups.push(async () => answer.resolve());
+		harness.faux.setResponses(
+			Array.from({ length: 5 }, () => async () => {
+				await answer.promise;
+				return fauxAssistantMessage("Done.");
+			}),
+		);
+		const onInputAccepted = vi.fn();
+		const pair = createLoopbackRpcTransportPair();
+		const connection = serveConnection(
+			pair.server,
+			remoteProfile({
+				grant: {
+					schemaVersion: 1,
+					revision: 1,
+					capabilities: ["conversation.observe.v1", "conversation.control.v1"],
+				},
+				redaction: { workspacePath: conversation.cwd },
+				bound: conversation.id,
+			}),
+			{ host: harness.host, conversation, onInputAccepted },
+		);
+		const client = new ProtocolClient();
+		await client.connect(pair.client);
+		cleanups.push(async () => {
+			await client.stop();
+			await connection.closed.catch(() => undefined);
+		});
+		const here = () => ({ expectedOrdinal: session.sessionManager.getOrdinal() });
+		const objective = "Complete the CSV export";
+
+		await expect(client.intent("start_goal", { objective })).rejects.toMatchObject({
+			reason: { code: "invalid_input" },
+		});
+		await expect(client.intent("start_goal", {}, here())).rejects.toThrow("no goal to resume");
+		const outdated = here();
+		await session.sessionWriter.appendCustomEntry("first branch");
+		const target = session.sessionManager.getLeafId()!;
+		await session.sessionWriter.appendCustomEntry("further on");
+		await session.navigateTree(target, { summarize: false });
+		await expect(client.intent("start_goal", { objective }, outdated)).rejects.toMatchObject({
+			reason: { code: "stale" },
+		});
+		expect(status()).toBeUndefined();
+		expect(onInputAccepted).not.toHaveBeenCalled();
+
+		await client.intent("start_goal", { objective }, here());
+		expect(status()).toBe("active");
+		expect(onInputAccepted.mock.calls).toEqual([[conversation, true]]);
+		await expect(client.intent("start_goal", { objective }, here())).rejects.toThrow("already active");
+		await client.intent("abort", {}, here());
+		expect(status()).toBe("stopped");
+		expect(onInputAccepted).toHaveBeenCalledTimes(1);
+		await client.intent("start_goal", {}, here());
+		expect(status()).toBe("active");
+		await client.intent("abort", {}, here());
+		await client.intent("prompt", { message: "Hello" }, here());
+		// A goal is told apart from other input, resumed or new.
+		expect(onInputAccepted.mock.calls).toEqual([
+			[conversation, true],
+			[conversation, true],
+			[conversation, false],
+		]);
+		await client.intent("abort", {}, here());
 	});
 
 	it("rejects unknown intents and invalid input, and answers a retried intent id with the same outcome", async () => {
@@ -401,6 +476,92 @@ describe("protocol server on the local profile", () => {
 			reason: { code: "stale", ordinal: session.conversationGenerationRevision },
 		});
 		expect(setModel).not.toHaveBeenCalled();
+	});
+
+	it("checks a prompt without a position against the branch active when it arrived behind another intent", async () => {
+		const { harness, conversation } = await setup({ responses: ["one", "two", "three"] });
+		const { client } = await connect(harness, conversation);
+		const { session } = conversation;
+		await client.promptAndWait("first");
+		const firstAnswer = session.sessionManager.getLeafId()!;
+		await client.promptAndWait("second");
+		await client.intent("set_agent_mode", { mode: "plan" });
+		const preparation = holdBuildPreparation(session);
+		const building = client.intent("set_agent_mode", { mode: "build" });
+		await preparation.reached;
+
+		const before = client.prompt("sent before the move").catch((error: unknown) => error);
+		await client.intent("navigate_tree", { entryId: firstAnswer });
+		const after = client.prompt("sent after the move");
+		preparation.release();
+		await building;
+		const rejected = await before;
+		expect(rejected).toBeInstanceOf(ProtocolRejectedError);
+		expect(rejected).toMatchObject({
+			reason: { code: "stale", ordinal: session.conversationGenerationRevision },
+		});
+		await expect(after).resolves.toMatchObject({ type: "accepted" });
+		await client.waitForIdle(10_000);
+		const asked = session.messages.filter((message) => message.role === "user").map(getMessageText);
+		expect(asked).toEqual(["first", "sent after the move"]);
+	});
+
+	it("does not refuse a stop for a branch move, as it does the ordinary intent that arrived with it", async () => {
+		const { harness, conversation } = await setup();
+		const { session } = conversation;
+		await session.sessionWriter.appendCustomEntry("shared");
+		const shared = session.sessionManager.getLeafId()!;
+		await session.sessionWriter.appendCustomEntry("abandoned");
+		const serving = Promise.withResolvers<void>();
+		const pair = createLoopbackRpcTransportPair();
+		const connection = serveConnection(pair.server, localProfile, {
+			host: harness.host,
+			conversation,
+			beforeServing: () => serving.promise,
+		});
+		const raw = rawClient(pair.client);
+		cleanups.push(async () => {
+			await pair.client.close();
+			await connection.closed.catch(() => undefined);
+		});
+		raw.send(HELLO);
+		raw.send({ type: "abort", intentId: "stop" });
+		raw.send({ type: "set_agent_mode", intentId: "mode", input: { mode: "plan" } });
+		await connection.ready;
+		await session.navigateTree(shared, { summarize: false });
+		expect(raw.frames.map((frame) => frame.type)).toEqual(["welcome"]);
+		serving.resolve();
+
+		const outcome = (intentId: string) =>
+			raw.frames.find((frame) => "intentId" in frame && frame.intentId === intentId);
+		await vi.waitFor(() => expect([outcome("stop"), outcome("mode")]).not.toContain(undefined));
+		expect(outcome("stop")).toMatchObject({ type: "accepted" });
+		expect(outcome("mode")).toMatchObject({
+			type: "rejected",
+			reason: { code: "stale", ordinal: session.conversationGenerationRevision },
+		});
+		expect(session.agentMode).toBe("build");
+	});
+
+	it("does not check an intent sent behind a move against the conversation the client left", async () => {
+		const { harness, conversation } = await setup();
+		const stored = await SessionManager.create(harness.tempDir, join(harness.tempDir, "sessions"));
+		const shared = await stored.logWriter.appendCustomEntry("shared");
+		await stored.logWriter.appendCustomEntry("abandoned");
+		await stored.logWriter.branch(shared);
+		const target = stored.getSessionId();
+		await stored.closePersistence();
+		const { client } = await connect(harness, conversation);
+
+		const switching = client.intent("switch_session", { sessionId: target });
+		const planning = client.intent("set_agent_mode", { mode: "plan" });
+		await expect(switching).resolves.toMatchObject({ type: "accepted", conversation: target });
+		await expect(planning).resolves.toMatchObject({ type: "accepted" });
+		const { session } = harness.host.get(target)!;
+		expect(session.conversationGenerationRevision).toBeGreaterThan(
+			conversation.session.conversationGenerationRevision,
+		);
+		expect(session.agentMode).toBe("plan");
 	});
 
 	it("tells the client to refetch settings after a settings intent", async () => {

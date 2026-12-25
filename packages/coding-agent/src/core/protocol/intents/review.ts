@@ -6,15 +6,20 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import type { IntentOption } from "@hansjm10/volt-protocol";
+import {
+	type IntentOption,
+	REVIEW_REFS_BASE_BRANCH_MAX_ITEMS,
+	REVIEW_REFS_COMMIT_MAX_ITEMS,
+	type ReviewRefsResponse,
+} from "@hansjm10/volt-protocol";
 import { parseCodeHostPullRequestUrl } from "../../code-host/identity.ts";
-import { openReviewFindings } from "../../host/review-handoff.ts";
+import { findGitMarker } from "../../git-repository.ts";
+import { openReviewFindings, openReviewFindingsChat } from "../../host/review-handoff.ts";
 import {
 	type CurrentBranchPullRequest,
 	linkedCurrentBranchPullRequest,
 	listBaseBranches,
 	listRecentCommits,
-	MUTABLE_WORKSPACE_REVIEW_TOOLS,
 	probeCurrentBranchPullRequest,
 	type ReviewTarget,
 	reviewTargetForRerun,
@@ -24,7 +29,7 @@ import {
 	ReviewDiscussionRequestConflictError,
 	type ReviewDiscussionService,
 } from "../../review-discussions.ts";
-import { ReviewEngineParametersError, resolveReviewEngineParameters } from "../../review-engine.ts";
+import { ReviewStartError } from "../../review-engine.ts";
 import { ReviewSourceUnavailableError } from "../../review-links.ts";
 import { publishReviewRun } from "../../review-publish.ts";
 import {
@@ -45,8 +50,10 @@ import {
 	INTENT_ENABLED,
 	type IntentAvailability,
 	type IntentContext,
+	type IntentProfile,
 	IntentRejectedError,
 	type IntentReviewOptions,
+	type IntentReviewSource,
 	type IntentView,
 	missingCapability,
 } from "./types.ts";
@@ -114,87 +121,18 @@ function reviewStartAvailability(view: IntentView, input?: ReviewControlsInput):
 }
 
 /**
- * The auxiliary tools a local client named for a review: tools of the
- * conversation besides its workspace file tools (read, grep, find, ls, edit,
- * write), as the TUI's review tools are. With any, the passes run in a
- * disposable checkout of the reviewed head; a command-capable tool such as
- * `bash` is otherwise unrestricted, and sees what the review's prompts carry
- * (a pull request's text included). The immutable snapshot tools are always on.
+ * What the client asked for, which the review's start checks (`checkReviewStart`). Remote reviews confirm before they
+ * start, require project trust, get no tools and so no setup, and sanitize failures.
  */
-function reviewTools(ctx: IntentContext, tools: readonly string[] | undefined): readonly string[] | undefined {
-	if (tools === undefined) return undefined;
-	const available = new Set(
-		targetOf(ctx)
-			.session.getAllTools()
-			.map((tool) => tool.name),
-	);
-	const refused = tools.filter((name) => !available.has(name) || MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name));
-	if (refused.length > 0) {
-		throw new IntentRejectedError("invalid_input", `Not available to reviews: ${refused.join(", ")}`);
-	}
-	return tools;
-}
-
-/**
- * The extension engine a review start names, or none for the built-in pipeline. The conversation must have the
- * engine, it must review the target, and a remote device may start only an engine that allows it. Auxiliary tools
- * reach an engine as they do the built-in pipeline.
- */
-function reviewEngineOf(
-	ctx: IntentContext,
-	input: ReviewControlsInput,
-	target: ReviewTarget,
-): { id: string; params: Readonly<Record<string, string | boolean | number>> | undefined } | undefined {
-	if (input.engine === undefined || input.engine === STANDARD_REVIEW_ENGINE) {
-		if (input.engineParams !== undefined) {
-			throw new IntentRejectedError("invalid_input", "Engine options need an engine other than standard");
-		}
-		return undefined;
-	}
-	const engine = targetOf(ctx).session.reviewEngines.get(input.engine);
-	if (!engine) throw new IntentRejectedError("invalid_input", `Unknown review engine: ${input.engine}`);
-	if (!engine.targets.includes(target.kind)) {
-		throw new IntentRejectedError(
-			"invalid_input",
-			`The ${engine.label} engine does not review a ${target.kind} target`,
-		);
-	}
-	if (ctx.profile.name === "remote" && !engine.remoteSafe) {
-		throw new IntentRejectedError("not_allowed", `The ${engine.label} engine is not available to remote clients`);
-	}
-	try {
-		// Checked here to refuse early and by name; the run checks them again against the engine it runs.
-		resolveReviewEngineParameters(engine, input.engineParams, { remote: ctx.profile.name === "remote" });
-		return { id: engine.id, params: input.engineParams };
-	} catch (error) {
-		if (error instanceof ReviewEngineParametersError) {
-			throw new IntentRejectedError(error.reason === "local_only" ? "not_allowed" : "invalid_input", error.message);
-		}
-		throw error;
-	}
-}
-
-/** Remote reviews confirm before they start, require project trust, and sanitize failures. */
-function reviewOptions(
-	ctx: IntentContext,
-	input: ReviewControlsInput,
-	engine?: { id: string; params: Readonly<Record<string, string | boolean | number>> | undefined },
-): IntentReviewOptions {
+function reviewOptions(ctx: IntentContext, input: ReviewControlsInput): IntentReviewOptions {
 	const remote = ctx.profile.name === "remote";
-	const tools = remote ? undefined : reviewTools(ctx, input.tools);
+	const tools = remote ? undefined : input.tools;
 	const setup = remote ? undefined : input.setup;
-	// A setup prepares the checkout auxiliary tools run in: without them there is none.
-	if (setup !== undefined && (tools === undefined || tools.length === 0)) {
-		throw new IntentRejectedError(
-			"invalid_input",
-			"A review's setup applies with auxiliary tools: name them in tools",
-		);
-	}
 	return {
 		remote,
 		requireConfirmation: remote,
-		...(engine === undefined ? {} : { engine: engine.id }),
-		...(engine?.params === undefined ? {} : { engineParams: engine.params }),
+		...(input.engine === undefined || input.engine === STANDARD_REVIEW_ENGINE ? {} : { engine: input.engine }),
+		...(input.engineParams === undefined ? {} : { engineParams: input.engineParams }),
 		...(tools === undefined ? {} : { tools }),
 		...(setup === undefined ? {} : { setup }),
 		controls: {
@@ -214,11 +152,16 @@ function reviewOptions(
 	};
 }
 
-function runReview(ctx: IntentContext, target: ReviewTarget, options: IntentReviewOptions) {
+async function runReview(ctx: IntentContext, target: ReviewTarget, options: IntentReviewOptions) {
 	targetOf(ctx);
 	const run = ctx.services.runReview;
 	if (!run) throw new Error("Review actions are not available in this host");
-	return run(target, options);
+	try {
+		return await run(target, options);
+	} catch (error) {
+		if (error instanceof ReviewStartError) throw new IntentRejectedError(error.code, error.message);
+		throw error;
+	}
 }
 
 /** A started review answers its work id; a review a host runs to completion answers nothing. */
@@ -240,23 +183,48 @@ const reviewStart = {
 } as const;
 
 /**
- * Logical base branches from the workspace (the same collapsed local and
- * upstream set as the TUI picker), prefix-filtered and bounded. Not a git
- * repository: no candidates.
+ * Logical base branches of the checkout at `cwd` (the same collapsed local
+ * and upstream set as the TUI picker), or Git's error, which may name host
+ * paths.
  */
+async function readBaseBranches(cwd: string): Promise<string[] | { error: string }> {
+	const branches = await listBaseBranches(cwd);
+	if (!Array.isArray(branches)) return branches;
+	// Keep only names that survive display bounding unchanged: a truncated or
+	// redacted one would name no branch.
+	return branches.filter((branch) => boundedDisplayString(branch, MAX_INTENT_LABEL_LENGTH) === branch);
+}
+
+/** The workspace's base branches, prefix-filtered and bounded. Not a git repository: no candidates. */
 async function completeBaseBranches(ctx: IntentContext, prefix: string): Promise<IntentOption[]> {
-	const branches = await listBaseBranches(targetOf(ctx).session.sessionManager.getCwd());
+	const branches = await readBaseBranches(targetOf(ctx).session.sessionManager.getCwd());
 	if (!Array.isArray(branches)) return [];
 	const normalizedPrefix = prefix.toLowerCase();
-	return (
-		branches
-			.filter((branch) => branch.toLowerCase().startsWith(normalizedPrefix))
-			// Keep only values that survive display bounding unchanged: a truncated or
-			// redacted name would be an invalid completion value.
-			.filter((branch) => boundedDisplayString(branch, MAX_INTENT_LABEL_LENGTH) === branch)
-			.slice(0, MAX_INTENT_COMPLETIONS)
-			.map((branch) => ({ value: branch }))
-	);
+	return branches
+		.filter((branch) => branch.toLowerCase().startsWith(normalizedPrefix))
+		.slice(0, MAX_INTENT_COMPLETIONS)
+		.map((branch) => ({ value: branch }));
+}
+
+/**
+ * What the `base` and `ref` completions offer `profile` in a conversation at
+ * `source`, without one. Only a folder outside Git has no branches to read: a
+ * repository Git cannot read throws.
+ */
+export async function listReviewRefs(
+	source: IntentReviewSource,
+	profile: IntentProfile,
+): Promise<Omit<ReviewRefsResponse, "workspaceName">> {
+	const branches = await readBaseBranches(source.cwd);
+	if (!Array.isArray(branches)) {
+		if (findGitMarker(source.cwd) === null) return { baseBranches: [], commits: [], truncated: false };
+		throw new Error(branches.error);
+	}
+	return {
+		baseBranches: branches.slice(0, REVIEW_REFS_BASE_BRANCH_MAX_ITEMS),
+		commits: mayReadWorkspace(profile, () => source.projectTrusted) ? await readRecentCommits(source.cwd) : [],
+		truncated: branches.length > REVIEW_REFS_BASE_BRANCH_MAX_ITEMS,
+	};
 }
 
 /**
@@ -284,7 +252,30 @@ function readsPerCwd<T>(ttlMs: number, read: (cwd: string) => Promise<T>): (cwd:
 	return (cwd) => reads(cwd, () => read(cwd));
 }
 
-const recentCommits = readsPerCwd(5_000, (cwd) => listRecentCommits(cwd).catch(() => ({ error: "git log failed" })));
+const recentCommits = readsPerCwd(5_000, (cwd) =>
+	listRecentCommits(cwd, REVIEW_REFS_COMMIT_MAX_ITEMS).catch(() => ({ error: "git log failed" })),
+);
+
+/**
+ * Recent commits of the checkout at `cwd` (the TUI picker's list), newest
+ * first, bounded for display. None when Git lists none: outside a repository,
+ * or before its first commit.
+ */
+async function readRecentCommits(cwd: string): Promise<ReviewRefsResponse["commits"]> {
+	const commits = await recentCommits(cwd);
+	if (!Array.isArray(commits)) return [];
+	// Git also prints a commit's signature check, with `log.showSignature`: those lines name no commit.
+	const listed = commits.filter((commit) => /^[0-9a-f]+$/.test(commit.sha));
+	return listed.map((commit) => {
+		const subject = boundedDisplayString(commit.subject, MAX_INTENT_LABEL_LENGTH);
+		const date = boundedDisplayString(commit.date, MAX_INTENT_LABEL_LENGTH);
+		return {
+			sha: commit.sha,
+			...(subject === undefined ? {} : { subject }),
+			...(date === undefined ? {} : { date }),
+		};
+	});
+}
 
 /** The current branch's pull request, probed through the code host at most every 30 seconds. */
 const currentPullRequest = readsPerCwd(30_000, (cwd) => probeCurrentBranchPullRequest(cwd).catch(() => undefined));
@@ -312,39 +303,33 @@ async function currentBranchPullRequest(ctx: IntentContext): Promise<CurrentBran
 }
 
 /**
- * Whether completing may read the workspace's Git history or code host for
- * the client: a remote client only with the capabilities a review start
- * needs, in a trusted project, as a remote review requires.
+ * Whether the workspace's Git history or code host may be read for a client:
+ * for a remote one only with the capabilities a review start needs, in a
+ * trusted project, as a remote review requires.
  */
-function readsWorkspace(ctx: IntentContext): boolean {
-	if (ctx.profile.name === "local") return true;
-	return (
-		missingCapability(ctx.profile.grant, control) === undefined &&
-		targetOf(ctx).session.settingsManager.isProjectTrusted()
-	);
+function mayReadWorkspace(profile: IntentProfile, isProjectTrusted: () => boolean): boolean {
+	if (profile.name === "local") return true;
+	return missingCapability(profile.grant, control) === undefined && isProjectTrusted();
 }
 
-/**
- * Recent commits of the workspace (the TUI picker's list), newest first, by
- * abbreviated hash prefix, bounded. Not a git repository: no candidates.
- */
+/** Whether completing may read the conversation's workspace for the client. */
+function readsWorkspace(ctx: IntentContext): boolean {
+	return mayReadWorkspace(ctx.profile, () => targetOf(ctx).session.settingsManager.isProjectTrusted());
+}
+
+/** The workspace's recent commits, by abbreviated hash prefix. */
 async function completeCommits(ctx: IntentContext, prefix: string): Promise<IntentOption[]> {
 	if (!readsWorkspace(ctx)) return [];
-	const commits = await recentCommits(targetOf(ctx).session.sessionManager.getCwd());
-	if (!Array.isArray(commits)) return [];
+	const commits = await readRecentCommits(targetOf(ctx).session.sessionManager.getCwd());
 	const normalizedPrefix = prefix.toLowerCase();
 	return commits
-		.filter((commit) => /^[0-9a-f]+$/i.test(commit.sha) && commit.sha.toLowerCase().startsWith(normalizedPrefix))
+		.filter((commit) => commit.sha.startsWith(normalizedPrefix))
 		.slice(0, MAX_INTENT_COMPLETIONS)
-		.map((commit) => {
-			const label = boundedDisplayString(commit.subject, MAX_INTENT_LABEL_LENGTH);
-			const description = boundedDisplayString(commit.date, MAX_INTENT_LABEL_LENGTH);
-			return {
-				value: commit.sha,
-				...(label === undefined ? {} : { label }),
-				...(description === undefined ? {} : { description }),
-			};
-		});
+		.map(({ sha, subject, date }) => ({
+			value: sha,
+			...(subject === undefined ? {} : { label: subject }),
+			...(date === undefined ? {} : { description: date }),
+		}));
 }
 
 /** The current branch's pull request (the TUI picker's first choice), when its number starts with `prefix`. */
@@ -443,10 +428,7 @@ export const reviewIntent = defineIntent({
 				return [];
 		}
 	},
-	run: (ctx, input) => {
-		const target = reviewTargetOf(input);
-		return runReview(ctx, target, reviewOptions(ctx, input, reviewEngineOf(ctx, input, target)));
-	},
+	run: (ctx, input) => runReview(ctx, reviewTargetOf(input), reviewOptions(ctx, input)),
 });
 
 async function durableReviewRun(ctx: IntentContext, runId: string) {
@@ -512,6 +494,44 @@ export const reviewOpenSessionIntent = defineIntent({
 	},
 	accept: (opened) =>
 		opened.cancelled ? { result: { cancelled: true as const } } : { conversation: opened.sessionId },
+});
+
+export const reviewOpenFindingsChatIntent = defineIntent({
+	name: "review_open_findings_chat",
+	label: "Discuss all findings",
+	description:
+		"Open this device's chat with every finding of a durable review, creating it the first time; later opens return to the same chat.",
+	category: "review",
+	scope: "conversation",
+	fence: "branch",
+	remote: "safe",
+	requires: control,
+	whileBusy: "reject",
+	presentation: { kind: "detail", group: "Review", priority: 65 },
+	// The run's General and its finding discussions stay apart from the findings chat.
+	sourceOwned: true,
+	available: (view) =>
+		view.services.reviewFindingsChats
+			? INTENT_ENABLED
+			: { enabled: false, reason: "Findings chats belong to paired devices", code: "unavailable" },
+	async run(ctx, input) {
+		const { host, client, session } = targetOf(ctx);
+		const chats = ctx.services.reviewFindingsChats;
+		if (!chats) throw new IntentRejectedError("unavailable", "Findings chats belong to paired devices");
+		return await openReviewFindingsChat(
+			{ host, client, sessionManager: session.sessionManager },
+			input.runId,
+			input.replaces,
+			chats,
+			ctx.assertCurrent,
+		);
+	},
+	accept: (opened) =>
+		opened.kind === "cancelled"
+			? { result: { cancelled: true as const } }
+			: opened.kind === "unavailable"
+				? { result: { unavailable: true as const, conversation: opened.sessionId } }
+				: { conversation: opened.sessionId },
 });
 
 export const reviewAcknowledgeIntent = defineIntent({
@@ -662,7 +682,7 @@ export async function runReviewDiscussion<T>(
 export const reviewStartDiscussionsIntent = defineIntent({
 	name: "review_start_discussions",
 	label: "Discuss findings",
-	description: "Start discussion sessions for selected review findings",
+	description: "Start discussion sessions for selected review findings, or ask them for a fix",
 	category: "review",
 	scope: "conversation",
 	fence: "branch",
@@ -671,7 +691,7 @@ export const reviewStartDiscussionsIntent = defineIntent({
 	whileBusy: "run",
 	run: (ctx, input) =>
 		runReviewDiscussion(ctx, (service) =>
-			service.start(input.runId, input.findingIds, input.requestId, input.discussionConfiguration),
+			service.start(input.runId, input.findingIds, input.requestId, input.discussionConfiguration, input.request),
 		),
 	accept: (result) => ({ result }),
 });

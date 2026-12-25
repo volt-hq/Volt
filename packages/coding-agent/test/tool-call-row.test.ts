@@ -2,7 +2,7 @@ import { join } from "node:path";
 import type { JsonValue } from "@hansjm10/volt-ai";
 import { type MessagePresentation, PRESENTATION_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import { resetCapabilitiesCache, setCapabilities, setCellDimensions, type TUI, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CustomMessage } from "../src/core/messages.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import { presentBackground, presentBash, presentRead, presentWrite } from "../src/core/tools/presenters.ts";
@@ -19,6 +19,7 @@ import { stripAnsi } from "../src/utils/ansi.ts";
 import * as imageConvert from "../src/utils/image-convert.ts";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
 
 /** Supply one complete host presentation snapshot; the helper owns no call lifecycle or clock. */
 function update(
@@ -74,6 +75,14 @@ afterEach(() => {
 	resetCapabilitiesCache();
 });
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("host-presented tool rows", () => {
 	it("labels a growing write preview as generation until execution begins", () => {
 		const args = { path: "story.txt", content: "First line\nSecond line" };
@@ -81,10 +90,10 @@ describe("host-presented tool rows", () => {
 		try {
 			const preview = text(component);
 			expect(preview).toContain("2 lines");
-			expect(preview).toContain("○ write story.txt Generating content");
+			expect(preview).toContain("⢎⡱ write story.txt Generating content");
 			for (const phase of [
-				{ status: "○ write story.txt Waiting to run", state: "pending" },
-				{ status: "● write story.txt Writing file", state: "running" },
+				{ status: "⢎⡱ write story.txt Waiting to run", state: "pending" },
+				{ status: "⠊⠱ write story.txt Writing file", state: "running" },
 			] as const) {
 				update(component, presentWrite, { args, argsComplete: true, state: phase.state });
 				for (const width of [20, 32, 80, 140]) {
@@ -317,7 +326,7 @@ describe("host-presented tool rows", () => {
 			result: { content: [], isError: false, partial: false },
 		});
 		component.update({ presentation: component.presentation, state: "done", durationMs: 400 });
-		expect(text(component)).toContain("✓ $ true");
+		expect(text(component)).toContain("⢾⡷ $ true");
 		expect(text(component)).not.toContain("0.4s");
 		component.dispose();
 	});
@@ -330,7 +339,7 @@ describe("host-presented tool rows", () => {
 			state: "done",
 			result: { content: [{ type: "text", text: "Stopped" }], isError: true, partial: false },
 		});
-		expect(text(component)).toContain("✗ preview");
+		expect(text(component)).toContain("⡱⢎ preview");
 		expect(text(component)).toContain("Stopped");
 		component.dispose();
 	});
@@ -358,6 +367,30 @@ describe("host-presented tool rows", () => {
 		} finally {
 			component.dispose();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("describes an image it cannot convert where the terminal places PNG only", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		const { component } = row("custom_tool", undefined, {
+			args: {},
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [
+					{ type: "image", mimeType: "image/png", data: PNG },
+					{ type: "image", mimeType: "image/webp", data: WEBP },
+				],
+				isError: false,
+				partial: false,
+			},
+		});
+		try {
+			await vi.waitFor(() => expect(component.settled).toBe(true));
+			expect(component.render(80).images).toHaveLength(1);
+			expect(text(component)).toContain("[Image: [image/webp] 1x1]");
+		} finally {
+			component.dispose();
 		}
 	});
 

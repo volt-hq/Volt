@@ -12,10 +12,11 @@
 
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@hansjm10/volt-agent-core";
-import type { ImageContent, JsonValue, Model } from "@hansjm10/volt-ai";
+import type { ApiProvider, ImageContent, JsonValue, Model } from "@hansjm10/volt-ai";
 import { EXTENSION_ID_PATTERN } from "@hansjm10/volt-protocol";
 import { CanonicalDataError, cloneCanonicalData } from "../canonical-data.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
+import { withOwnMessages } from "../extension-provider.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { DeclaredReviewEngine } from "../review-engine-extensions.ts";
 import type { ReadonlySessionManager, SessionManager, SessionReference } from "../session-manager.ts";
@@ -428,7 +429,8 @@ function wrapMembers<T extends object>(target: T, wrap: (key: string, value: unk
 /**
  * `registry` as `extension` holds it, recording the providers it registers by
  * name and what it registers on the AI client directly, so they are undone
- * when it stops. A stopped instance registers nothing more.
+ * when it stops. An API provider it registers there gets messages of its own.
+ * A stopped instance registers nothing more.
  */
 function recordingProviders(registry: ModelRegistry, extension: Extension): ModelRegistry {
 	let client: { readonly source: object; readonly recording: object } | undefined;
@@ -441,7 +443,8 @@ function recordingProviders(registry: ModelRegistry, extension: Extension): Mode
 					if (record === undefined || typeof method !== "function") return method;
 					return (...args: unknown[]) => {
 						extension.lifetime.assertRunning();
-						const result: unknown = Reflect.apply(method, source, args);
+						const registered = member === "registerProvider" ? [withOwnMessages(args[0] as ApiProvider)] : args;
+						const result: unknown = Reflect.apply(method, source, registered);
 						const registration = record(args);
 						if (registration !== undefined) extension.clientRegistrations.add(registration);
 						return result;
@@ -1884,10 +1887,9 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
+	/** Run the `context` handlers on one copy of `messages`, which are the session's; without a handler, return them as they are. */
 	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
-		if (this.isInert) {
-			return messages;
-		}
+		if (!this.hasHandlers("context")) return messages;
 		let currentMessages = structuredClone(messages);
 
 		for (const ext of this.extensions) {

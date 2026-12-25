@@ -81,6 +81,8 @@ export interface ProviderRequest<TPayload, TBody> {
 	 * body is parsed. Throw on rejection; the runner retries retryable failures.
 	 */
 	send(payload: TPayload, attempt: ProviderSendAttempt): Promise<ProviderSendResult<TBody>>;
+	/** Only for a request actually carrying native prefix controls. */
+	prefixRejected?(error: unknown): boolean;
 	/** Runs once before the terminal fragment, after success or failure. */
 	finish?(): Promise<void>;
 }
@@ -162,11 +164,12 @@ async function runProviderStream<TApi extends Api, TOptions extends StreamOption
 		started = true;
 		normalizer.push({ type: "start", init });
 	};
+	const withToolCallId = createToolCallIdRule(context, options);
 	const fragments: ProviderFragmentSink = {
 		push(fragment) {
 			if (fragment.type === "start") started = true;
 			else ensureStarted();
-			normalizer.push(fragment);
+			normalizer.push(withToolCallId(fragment));
 		},
 		checkToolArgumentsText: (contentIndex, text) => normalizer.checkToolArgumentsText(contentIndex, text),
 		checkToolArgumentsObject: (contentIndex, value) => normalizer.checkToolArgumentsObject(contentIndex, value),
@@ -201,12 +204,25 @@ async function runProviderStream<TApi extends Api, TOptions extends StreamOption
 		await pending?.();
 	};
 	try {
-		const request = await provider.buildRequest(ctx);
-		finish = request.finish?.bind(request);
-		let payload = request.payload;
-		const replacement = payload === undefined ? undefined : await options.onPayload?.(payload, model);
-		if (replacement !== undefined) payload = replacement as TPayload;
-		const sent = await sendWithRetry(request, payload, options, describeFailure);
+		const prepare = async (input: Context) => {
+			const request = await provider.buildRequest({ ...ctx, context: input });
+			finish = request.finish?.bind(request);
+			let payload = request.payload;
+			const replacement = payload === undefined ? undefined : await options.onPayload?.(payload, model);
+			if (replacement !== undefined) payload = replacement as TPayload;
+			return { request, payload };
+		};
+		const { request, payload } = await prepare(context);
+		const sent = await sendWithRetry(request, payload, options, describeFailure, async (error) => {
+			const current = options.onProviderPrefixRejected?.();
+			if (signal.aborted || (current && !current()) || (options.maxRetries ?? 1) < 1) throw error;
+			await runFinish();
+			const { providerPrefix: _prefix, ...active } = context;
+			const fallback = await prepare(active);
+			if (signal.aborted || (current && !current())) throw error;
+			// Deliberately outside the retry loop. Neither this send nor an accepted response can downgrade again.
+			return fallback.request.send(fallback.payload, { index: 1, signal });
+		});
 		if (sent.response) await options.onResponse?.(sent.response, model);
 		// Parse even after an abort: the provider observes the signal and releases what `send` acquired.
 		await provider.parse(sent.body, sink, ctx);
@@ -242,6 +258,63 @@ async function runProviderStream<TApi extends Api, TOptions extends StreamOption
 	}
 }
 
+/**
+ * The one rule for tool call ids: a call keeps the id its provider sends, exactly as sent, unless it is empty or
+ * another call of the conversation has it; then the call gets a fresh one. An id can arrive with any fragment of its
+ * call, and a usable one replaces a fresh one.
+ */
+function createToolCallIdRule(
+	context: Context,
+	options: StreamOptions,
+): (fragment: ProviderContentFragment) => ProviderContentFragment {
+	/** The ids of this response's calls, by content index. */
+	const ids = new Map<number, string>();
+	/** Every id of the conversation, read once the response makes its first call. */
+	let taken: Set<string> | undefined;
+	const resolve = (contentIndex: number, sent: string | undefined): string => {
+		taken ??= new Set([
+			...context.messages.flatMap((message) =>
+				message.role === "assistant"
+					? message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []))
+					: [],
+			),
+			...(options.usedToolCallIds?.() ?? []),
+		]);
+		const current = ids.get(contentIndex);
+		let id = sent;
+		if (!id || taken.has(id)) {
+			if (current !== undefined) return current;
+			// Mistral accepts only ids of nine letters or digits, and a replay to the same model sends them as they are.
+			do id = globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 9);
+			while (taken.has(id));
+		}
+		if (current !== undefined) taken.delete(current);
+		taken.add(id);
+		ids.set(contentIndex, id);
+		return id;
+	};
+	return (fragment) => {
+		switch (fragment.type) {
+			case "toolcall_start":
+				return { ...fragment, id: resolve(fragment.contentIndex, fragment.id) };
+			case "toolcall_delta":
+				// A delta that names no id says nothing new about a call that has one.
+				return fragment.id === undefined && ids.has(fragment.contentIndex)
+					? fragment
+					: { ...fragment, id: resolve(fragment.contentIndex, fragment.id) };
+			case "toolcall_end":
+				return fragment.toolCall === undefined
+					? fragment
+					: {
+							...fragment,
+							toolCall: { ...fragment.toolCall, id: resolve(fragment.contentIndex, fragment.toolCall.id) },
+						};
+			default:
+				return fragment;
+		}
+	};
+}
+
 /** A throwing `mapError` must not cost the stream its terminal; fall back to the shared classification. */
 function mapProviderError<TApi extends Api, TOptions extends StreamOptions, TPayload, TBody, TStop, TUsage>(
 	provider: StreamProvider<TApi, TOptions, TPayload, TBody, TStop, TUsage>,
@@ -261,6 +334,7 @@ async function sendWithRetry<TPayload, TBody>(
 	payload: TPayload,
 	options: StreamOptions & { signal: AbortSignal },
 	describeFailure: (error: unknown) => ProviderFailure,
+	recover: (error: unknown) => Promise<ProviderSendResult<TBody>>,
 ): Promise<ProviderSendResult<TBody>> {
 	const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
 	const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
@@ -269,6 +343,7 @@ async function sendWithRetry<TPayload, TBody>(
 		try {
 			return await request.send(payload, { index: attempt, signal: options.signal });
 		} catch (error) {
+			if (!options.signal.aborted && attempt === 0 && request.prefixRejected?.(error)) return recover(error);
 			if (options.signal.aborted || attempt >= maxRetries) throw error;
 			const failure = describeFailure(error);
 			if (!failure.error.retryable) throw error;

@@ -8,7 +8,7 @@ import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getShellConfig,
 	getShellEnv,
-	terminateProcessTree,
+	stopChildProcess,
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
@@ -22,7 +22,10 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
 
 /**
- * Seconds of silence after which a command is presumed hung and killed.
+ * Seconds of silence after which a command the call waits for is presumed hung.
+ * The call stops waiting then: the command moves to a background job when one
+ * can take it, or is killed. A command a job already runs is never stopped for
+ * silence; its timeout bounds it.
  *
  * A wall-clock limit is a poor hang detector: it has to be set higher than the
  * command's legitimate runtime, so the gap between "hung" and "killed" is pure
@@ -40,38 +43,71 @@ const DEFAULT_STALL_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 3600;
 
 /**
- * Moves a foreground command that went silent for its stall deadline into a
- * background job, where it keeps running. Resolves whether it moved; a command
- * that did not move is killed as hung.
+ * Called when a command went silent for its stall deadline, with its wall-clock
+ * timeout in seconds, if any. Resolves whether a background job runs it from
+ * then on: a foreground command moves into one, and a job's command stays. A
+ * command that no job runs is killed as hung.
  */
-export type BashStallMove = (silentSeconds: number) => Promise<boolean>;
+export type BashStallMove = (silentSeconds: number, timeoutSeconds: number | undefined) => Promise<boolean>;
 
 const stallMoveContext = new AsyncLocalStorage<BashStallMove>();
 
-/** Run a bash execution whose stall deadline moves it to the background instead of killing it. */
+/** Run a bash execution whose stall deadline asks `move` whether a job keeps it, instead of killing it. */
 export function withBashStallMove<T>(move: BashStallMove, execute: () => Promise<T>): Promise<T> {
 	return stallMoveContext.run(move, execute);
 }
 
+/** What the bash tool runs and returns, shared by its description with and without background jobs. */
+const BASH_OUTPUT_DESCRIPTION = `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent.`;
+
+/** The bash description when a silent foreground command can move to a background job; the jobs wrapper uses it instead of the tool's own. */
+export const BASH_JOBS_DESCRIPTION = `${BASH_OUTPUT_DESCRIPTION} When a command the call waits for produces no output for its stallTimeout (${DEFAULT_STALL_TIMEOUT_SECONDS}s by default), the call stops waiting: the command keeps running as a background job and the result names it, or, when no job can take it, it is killed as hung. Silence never stops a command running as a job, whether it moved there or started with background: true; only its timeout, a cancellation, or the end of the session does, so give a command that could hang without output a timeout.`;
+
+/** The bash `timeout` parameter when a command can run as a background job; the jobs wrapper uses it instead of the tool's own. */
+export const bashJobsTimeoutParameter = Type.Optional(
+	Type.Number({
+		description: `Overall wall-clock limit in seconds (max ${MAX_TIMEOUT_SECONDS}); the command is killed when it passes. The call does not need it to stop waiting on a hang, since silence ends the wait (see stallTimeout), but it is the only automatic limit on a command running as a background job, including one that moved there after going silent.`,
+	}),
+);
+
+/** What the `description` parameter is for, whether or not every call must give one. */
+const DESCRIPTION_PARAMETER_TEXT =
+	'User-facing description of what the command does, in at most 10 words (e.g. "Check daemon status and the installed volt version"). Shown as the call\'s one-line title above the command.';
+
+// Models write arguments in the order declared here: the description first, so it titles the call while the command streams.
 const bashSchema = Type.Object({
+	description: Type.Optional(
+		Type.String({
+			description: `${DESCRIPTION_PARAMETER_TEXT} Omit it for commands whose purpose is obvious, such as ls or cat.`,
+		}),
+	),
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(
 		Type.Number({
-			description: `Overall wall-clock limit in seconds (max ${MAX_TIMEOUT_SECONDS}); the command is killed when it passes. Usually unnecessary: silence is detected separately (see stallTimeout), so there is no need to set this to protect against hangs.`,
+			description: `Overall wall-clock limit in seconds (max ${MAX_TIMEOUT_SECONDS}); the command is killed when it passes. A call that waits for the command does not need it to protect against hangs: silence is detected separately (see stallTimeout).`,
 		}),
 	),
 	stallTimeout: Type.Optional(
 		Type.Number({
-			description: `Seconds without output before the command is presumed hung (default ${DEFAULT_STALL_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}, 0 disables). Raise this only for commands that are legitimately silent for long stretches.`,
-		}),
-	),
-	description: Type.Optional(
-		Type.String({
-			description:
-				'User-facing description of what the command does, in at most 10 words (e.g. "Check daemon status and the installed volt version"). Shown as the call\'s one-line title above the command. Omit it for commands whose purpose is obvious, such as ls or cat.',
+			description: `Seconds without output before a command the call waits for is presumed hung (default ${DEFAULT_STALL_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}, 0 disables). Raise this only for commands that are legitimately silent for long stretches.`,
 		}),
 	),
 });
+
+/**
+ * The bash parameters when every call must say what it does: the same
+ * properties, with a JSON Schema that requires `description`. Arguments keep
+ * the optional type, which a validated call only narrows.
+ */
+const bashSchemaRequiringDescription: typeof bashSchema = {
+	...bashSchema,
+	properties: {
+		...bashSchema.properties,
+		description: Type.Optional(Type.String({ description: DESCRIPTION_PARAMETER_TEXT })),
+	},
+	// The type lists the keys its properties require; the schema requires one more.
+	required: ["description", ...bashSchema.required] as unknown as typeof bashSchema.required,
+};
 
 export type BashToolInput = Static<typeof bashSchema>;
 
@@ -99,8 +135,9 @@ export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
 	/**
-	 * The exit code of a command that ran to completion, or null when a signal ended it. Absent when the command
-	 * was aborted, timed out, or killed as hung.
+	 * The exit code of a command that ran to completion, or 128 plus the signal's number when a signal ended it.
+	 * Null only when custom operations report no code. Absent when the command was aborted, timed out, or killed
+	 * as hung.
 	 */
 	exitCode?: number | null;
 	/** Set for a command that ran to completion without output; its text shows `BASH_NO_OUTPUT_TEXT` instead. */
@@ -125,7 +162,8 @@ export interface BashOperations {
 	 * @param command The command to execute
 	 * @param cwd Working directory
 	 * @param options Execution options
-	 * @returns Promise resolving to exit code (null if killed)
+	 * @returns Promise resolving to the exit code, or 128 plus the signal's number when a signal ended the command
+	 * (null only from custom operations that have no code to report)
 	 */
 	exec: (
 		command: string,
@@ -177,19 +215,13 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 			const backgroundCleanup = createBackgroundCleanupReceipt();
 			let timedOut = false;
 			let timeoutHandle: NodeJS.Timeout | undefined;
-			// Lets the teardown skip its SIGKILL escalation once the shell is gone,
-			// so a recycled pid is never signalled.
-			let exited = false;
-			child.once("exit", () => {
-				exited = true;
-			});
 			// The wall timeout and an abort can both fire; without this guard each
 			// would run its own process-table sweep and signal rounds.
 			let tornDown = false;
 			const teardown = () => {
-				if (tornDown || exited || !child.pid) return;
+				if (tornDown) return;
 				tornDown = true;
-				const termination = terminateProcessTree(child.pid, () => exited);
+				const termination = stopChildProcess(child);
 				if (backgroundCleanup) backgroundCleanup.track(termination);
 				else void termination;
 			};
@@ -290,13 +322,19 @@ export interface BashToolOptions {
 	spawnHook?: BashSpawnHook;
 	/** The session's scratch directories; without them commands keep the system temp directory. */
 	scratch?: BashScratchDirectories;
+	/** Whether every call must give a `description`, which titles its card. Default: true */
+	requireDescription?: boolean;
 }
 
 const BASH_UPDATE_THROTTLE_MS = 100;
 
-const BASH_GUIDELINES = [
-	"Give bash a short description when the command's purpose is not obvious from the command alone (pipelines, multi-line scripts, builds, tests, git operations); the user sees it as the call's title above the command.",
-];
+/** How bash asks for a description: of every call, or of calls whose command does not say what they do. */
+const BASH_DESCRIPTION_GUIDELINES = {
+	required:
+		"Give every bash call a short description of what the command does; the user sees it as the call's title above the command.",
+	optional:
+		"Give bash a short description when the command's purpose is not obvious from the command alone (pipelines, multi-line scripts, builds, tests, git operations); the user sees it as the call's title above the command.",
+};
 
 /** For an MSYS shell, which silently rewrites a remote path such as `/tmp/x` into a local Windows path. */
 const MSYS_PATH_CONVERSION_GUIDELINE =
@@ -310,15 +348,17 @@ export function createBashToolDefinition(
 	const commandPrefix = options?.commandPrefix;
 	const spawnHook = options?.spawnHook;
 	const scratch = options?.scratch;
+	const requireDescription = options?.requireDescription ?? true;
+	const guidelines = [BASH_DESCRIPTION_GUIDELINES[requireDescription ? "required" : "optional"]];
 	// Only the local shell's kind is known; probing it runs only on Windows, once per shell path and process.
 	const msysShell = options?.operations === undefined && getShellPathMapping(options?.shellPath)?.kind === "msys";
 	return {
 		name: "bash",
 		label: "bash",
-		description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent. A command that produces no output for ${DEFAULT_STALL_TIMEOUT_SECONDS}s is killed as hung, so long-running commands do not need a large timeout to be safe.`,
+		description: `${BASH_OUTPUT_DESCRIPTION} A command the call waits for is killed as hung after ${DEFAULT_STALL_TIMEOUT_SECONDS}s without output, so it does not need a large timeout to be safe.`,
 		promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
-		promptGuidelines: msysShell ? [...BASH_GUIDELINES, MSYS_PATH_CONVERSION_GUIDELINE] : [...BASH_GUIDELINES],
-		parameters: bashSchema,
+		promptGuidelines: msysShell ? [...guidelines, MSYS_PATH_CONVERSION_GUIDELINE] : guidelines,
+		parameters: requireDescription ? bashSchemaRequiringDescription : bashSchema,
 		async execute(
 			_toolCallId,
 			{ command, timeout, stallTimeout }: { command: string; timeout?: number; stallTimeout?: number },
@@ -390,7 +430,7 @@ export function createBashToolDefinition(
 				abortCause ??= "caller";
 			};
 			let stallTimer: NodeJS.Timeout | undefined;
-			// Moved to a background job: silence no longer ends the command.
+			// A background job runs the command: silence no longer ends it.
 			let moved = false;
 			// A move is being decided: output meanwhile does not re-arm the deadline.
 			let moving = false;
@@ -413,11 +453,11 @@ export function createBashToolDefinition(
 				}, stallSeconds * 1000);
 			};
 
-			// The deadline passed: the command moves to the background when the caller can take it, else it dies as hung.
+			// The deadline passed: the command keeps running when a background job takes or has it, else it dies as hung.
 			const stalled = async () => {
 				if (moveOnStall) {
 					moving = true;
-					moved = await moveOnStall(stallSeconds).catch(() => false);
+					moved = await moveOnStall(stallSeconds, wallTimeout).catch(() => false);
 					moving = false;
 					if (moved) return;
 				}

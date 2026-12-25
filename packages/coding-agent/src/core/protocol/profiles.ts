@@ -13,6 +13,13 @@
  * intent and query, every host request the client accepts, and unbounded
  * snapshots and replay.
  *
+ * The terminal profile (the TUI, in process or relayed to a worker) is the
+ * local profile with one difference (`transcriptOnly`): a snapshot carries in
+ * full only the entries the terminal's transcript shows, from its newest
+ * compaction on (projection/transcript-start.ts), and of the others what the
+ * terminal still reads of them. When a compaction or a branch move has the
+ * transcript start elsewhere, the subscription sends another snapshot.
+ *
  * The remote profile (paired devices over Iroh, directly or relayed through a
  * TUI) has transcript fidelity: message-like entries carry their transcript
  * view only, state entries their payloads, and custom and product entries
@@ -59,7 +66,7 @@ export interface ProfileLimits {
 	 * replays, and a closed child's log a read per this many entries it holds.
 	 */
 	readonly entriesPerRead: number;
-	/** Most entries a resume replays before it is answered with a snapshot instead. */
+	/** Most ordinals a resume may be behind, hidden entries included, before it is answered with a snapshot instead. */
 	readonly maxReplay: number;
 	/** Queued live bytes past which a subscription drops its queued live frames and resets. */
 	readonly liveQueueBytes: number;
@@ -110,8 +117,9 @@ export interface Projection extends ProjectionBounds {
 	 */
 	source<T>(value: T): T;
 	/**
-	 * `source` for text the host cut to a bound, ending in "…": the remote
-	 * projection also drops the start of a root the cut left behind.
+	 * `source` for text that holds values the host cut to a bound, each cut
+	 * marked "…", anywhere in the text: the remote projection also drops the
+	 * start of a root a cut left behind.
 	 */
 	sourceCut(text: string): string;
 }
@@ -126,6 +134,11 @@ export interface Profile {
 	readonly name: "local" | "remote";
 	/** What the profile's subscriptions and log reads project. */
 	readonly projection: Projection;
+	/**
+	 * Whether snapshots carry in full only the entries the client's transcript
+	 * shows, and the subscription sends another one when it starts elsewhere.
+	 */
+	readonly transcriptOnly?: true;
 	/** A redactor for one connection: every frame passes through it at the connection's send. */
 	redactor(options?: RedactorOptions): FrameRedactor;
 	readonly limits: ProfileLimits;
@@ -200,6 +213,9 @@ export const localProfile: Profile = Object.freeze({
 	intents: LOCAL_INTENT_PROFILE,
 	conversations: () => true,
 });
+
+/** The local profile of a terminal, which holds in full only the entries its transcript shows. */
+export const terminalProfile: Profile = Object.freeze({ ...localProfile, transcriptOnly: true });
 
 /**
  * State entries a remote client folds: their payloads, redacted, reach it.
@@ -280,11 +296,17 @@ function hostRequestCapability(kind: HostRequestKind): RemoteCapability | undefi
 	}
 }
 
+/**
+ * The remote profile's snapshot tail, and its replay bound: over a longer gap
+ * of visible entries a replay sends all that a snapshot sends, and more.
+ */
+const REMOTE_SNAPSHOT_TAIL = 100;
+
 /** The remote profile's bounds. */
 export const REMOTE_PROFILE_LIMITS: ProfileLimits = Object.freeze({
-	snapshotTail: 100,
+	snapshotTail: REMOTE_SNAPSHOT_TAIL,
 	entriesPerRead: HISTORY_PAGE_MAX_ENTRIES,
-	maxReplay: 1_000,
+	maxReplay: REMOTE_SNAPSHOT_TAIL,
 	liveQueueBytes: DEFAULT_CONVERSATION_PROJECTION_MAX_QUEUED_BYTES,
 	assistantSnapshotBytes: DEFAULT_CONVERSATION_PROJECTION_MAX_ASSISTANT_SNAPSHOT_SERIALIZED_BYTES,
 	frameBytes: DEFAULT_IROH_RPC_MAX_LINE_BYTES,

@@ -175,6 +175,7 @@ describe("per-model compaction thresholds", () => {
 			let failWrite = false;
 			const first = SettingsManager.fromStorage(
 				{
+					readCurrent: (scope) => storage.readCurrent(scope),
 					withLock: (scope, update) => {
 						storage.withLock(scope, (current) => {
 							const next = update(current);

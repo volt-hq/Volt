@@ -389,9 +389,9 @@ export class SessionExtensionBinding {
 			sessionWriter: () => host.sessionWriter(),
 			work: () => host.work(),
 			reviewEngines: () => host.reviewEngines(),
-			toolNames: () => host.session.getAllTools().map((tool) => tool.name),
 			ownsKindWork: (owner, workId) => host.extensionKinds().owns(owner, workId),
 			startReview: (target, review) => host.startReview(target, review),
+			trackAncillaryWork: (work) => host.trackAncillaryWork(work),
 		});
 		this.registry = new ExtensionRegistry(this.createRegistryHost());
 	}
@@ -1351,6 +1351,8 @@ export class SessionExtensionBinding {
 	}
 
 	private async reloadRuntime(): Promise<void> {
+		await this.host.resourceLoader.checkExtensionPlacement?.();
+		this.host.assertActive();
 		// The dialogs the extensions asked end with them; the reloaded extensions ask again.
 		for (const request of this.extensionRequests.keys()) request.abort();
 		this.host.extensionServices().invalidate();

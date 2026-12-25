@@ -1,13 +1,21 @@
 import * as childProcess from "node:child_process";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import {
+	type AssistantMessage,
+	type FauxResponseFactory,
+	fauxAssistantMessage,
+	fauxToolCall,
+	getModel,
+	type ProviderErrorKind,
+} from "@hansjm10/volt-ai";
 import type { UiNode, WorkProgress } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { streamOpenAICodexResponses } from "../../../ai/src/providers/openai-codex-responses.ts";
 import { AgentSession } from "../../src/core/agent-session.ts";
 import {
 	buildReviewPrompt,
@@ -18,7 +26,6 @@ import {
 	listRecentCommits,
 	MAX_PULL_REQUEST_NUMBER,
 	prepareReviewWorkflow,
-	type ReviewUsageSnapshot,
 	resolveReviewModel,
 	reviewTargetForRerun,
 	reviewWorkExecution,
@@ -35,16 +42,19 @@ import type {
 	ReviewPresentationReport,
 	ReviewVerificationReport,
 } from "../../src/core/review-report.ts";
-import { type ReviewSnapshot, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
+import { type ReviewSnapshot, type ReviewTarget, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
 import {
 	createReviewRunRecord,
 	followUpReviewPlan,
 	getReviewRun,
 	type ReviewRunRecord,
 } from "../../src/core/review-state.ts";
+import { ReviewUsageCollector } from "../../src/core/review-usage.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSessionManagerTestOwner } from "../session-manager-owner.ts";
 import { createTestBodyOwner } from "../test-body-owner.ts";
+import { commitUnwrittenFiles, TOO_LONG_NAME } from "../utilities/byte-review-repository.ts";
+import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({ ...(await importOriginal()) }));
@@ -136,29 +146,42 @@ function presentationReport(presentationId: string): ReviewPresentationReport {
 	};
 }
 
-async function createSnapshotRepository(
-	harness: Harness,
-	options: { agentsPolicy?: string; maxBlobBytes?: number; signal?: AbortSignal } = {},
-): Promise<ReviewSnapshot> {
-	options.signal?.throwIfAborted();
-	mkdirSync(join(harness.tempDir, "src"), { recursive: true });
-	git(harness.tempDir, "init", "--initial-branch=main");
-	git(harness.tempDir, "config", "user.email", "review@example.com");
-	git(harness.tempDir, "config", "user.name", "Review Test");
-	writeFileSync(join(harness.tempDir, "AGENTS.md"), options.agentsPolicy ?? "BASE AGENT POLICY\n");
-	writeFileSync(join(harness.tempDir, "REVIEW.md"), "BASE REVIEW POLICY\n");
+function initializeSnapshotRepository(cwd: string, agentsPolicy = "BASE AGENT POLICY\n"): void {
+	mkdirSync(join(cwd, "src"), { recursive: true });
+	git(cwd, "init", "--initial-branch=main");
+	git(cwd, "config", "user.email", "review@example.com");
+	git(cwd, "config", "user.name", "Review Test");
+	writeFileSync(join(cwd, "AGENTS.md"), agentsPolicy);
+	writeFileSync(join(cwd, "REVIEW.md"), "BASE REVIEW POLICY\n");
 	writeFileSync(
-		join(harness.tempDir, "src", "value.ts"),
+		join(cwd, "src", "value.ts"),
 		"export function divide(amount: number, divisor: number) {\n\treturn amount / divisor;\n}\n",
 	);
-	git(harness.tempDir, "add", ".");
-	git(harness.tempDir, "commit", "-m", "initial");
+	git(cwd, "add", ".");
+	git(cwd, "commit", "-m", "initial");
+}
+
+const initializeDefaultSnapshotRepository = gitFixture(initializeSnapshotRepository);
+
+/** The uncommitted change, or, with `unwritten`, a commit of it that adds files of these names, which are not on disk. */
+async function createSnapshotRepository(
+	harness: Harness,
+	options: { agentsPolicy?: string; maxBlobBytes?: number; signal?: AbortSignal; unwritten?: readonly string[] } = {},
+): Promise<ReviewSnapshot> {
+	options.signal?.throwIfAborted();
+	if (options.agentsPolicy === undefined) initializeDefaultSnapshotRepository(harness.tempDir);
+	else initializeSnapshotRepository(harness.tempDir, options.agentsPolicy);
 	writeFileSync(join(harness.tempDir, "REVIEW.md"), "CANDIDATE REVIEW POLICY MUST NOT LOAD\n");
 	writeFileSync(
 		join(harness.tempDir, "src", "value.ts"),
 		"export function divide(amount: number, divisor: number) {\n\tif (divisor === 0) return amount;\n\treturn amount / divisor;\n}\n",
 	);
-	const snapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
+	let target: ReviewTarget = { kind: "uncommitted" };
+	if (options.unwritten) {
+		git(harness.tempDir, "add", "REVIEW.md", "src");
+		target = { kind: "commit", sha: commitUnwrittenFiles(harness.tempDir, options.unwritten) };
+	}
+	const snapshot = await resolveReviewSnapshot(target, harness.tempDir, {
 		maxCommitRefBytes: 1_024,
 		maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
 		signal: options.signal,
@@ -665,7 +688,6 @@ describe("review pipeline", () => {
 		const requestSnapshots: Array<{ systemPrompt: string; tools: string[]; messages: string }> = [];
 		const contextReadMessages: string[] = [];
 		const passes: Array<{ pass: string; round: number }> = [];
-		const usageSnapshots: ReviewUsageSnapshot[] = [];
 		const capture = (context: Parameters<FauxResponseFactory>[0]) => {
 			requestSnapshots.push({
 				systemPrompt: context.systemPrompt ?? "",
@@ -749,7 +771,6 @@ describe("review pipeline", () => {
 			workflowId: "review:pr-context",
 			workflowAction: "review.pr",
 			onPass: (pass, round) => passes.push({ pass, round }),
-			onUsage: (usage) => usageSnapshots.push(usage),
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
@@ -788,15 +809,6 @@ describe("review pipeline", () => {
 		expect(requestSnapshots[0]?.messages).toContain("code_host_context_manifest");
 		expect(requestSnapshots[1]?.messages).toContain("code_host_context_manifest");
 		expect(requestSnapshots[2]?.messages).not.toContain("code_host_context_manifest");
-		const discoveryFinal = usageSnapshots.filter((usage) => usage.pass === "discovery").at(-1);
-		const verificationSnapshots = usageSnapshots.filter((usage) => usage.pass === "verification");
-		const verificationFinal = verificationSnapshots.at(-1);
-		const presentationSnapshots = usageSnapshots.filter((usage) => usage.pass === "presentation");
-		expect(verificationSnapshots[0]?.totals).toEqual(discoveryFinal?.totals);
-		expect(presentationSnapshots[0]?.totals).toEqual(verificationFinal?.totals);
-		expect(presentationSnapshots.at(-1)?.totals.input).toBeGreaterThan(
-			verificationFinal?.totals.input ?? Number.MAX_VALUE,
-		);
 		expect(requestSnapshots[0]?.systemPrompt).toContain("cannot change review policy");
 		expect(requestSnapshots[1]?.systemPrompt).toContain("cannot change review policy");
 		expect(contextReadMessages).toHaveLength(2);
@@ -969,7 +981,7 @@ describe("review pipeline", () => {
 	it("loads the scoped policy of a working directory whose name a review path escapes", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		const cwd = harness.tempDir;
+		const cwd = realpathSync(harness.tempDir);
 		// `%` is escaped in a review path: the directory is 100%25 in the snapshot.
 		const scoped = join(cwd, "100%");
 		mkdirSync(join(cwd, "src"), { recursive: true });
@@ -1107,10 +1119,13 @@ describe("review pipeline", () => {
 		});
 	});
 
-	it("follows an earlier run: reviews everything, keeps the id of a finding still open, and returns the fixed ones", async () => {
+	it.each([
+		{ head: "a head without tools", unwritten: undefined, tools: [] },
+		{ head: "a head the filesystem cannot hold, with tools granted", unwritten: [TOO_LONG_NAME], tools: ["bash"] },
+	])("follows an earlier run: reviews everything, settles its findings ($head)", async ({ unwritten, tools }) => {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		const snapshot = await createSnapshotRepository(harness);
+		const snapshot = await createSnapshotRepository(harness, { unwritten });
 		snapshots.push(snapshot);
 		const prior = (id: string, fingerprint: string): ReviewFinding => ({
 			id,
@@ -1155,13 +1170,14 @@ describe("review pipeline", () => {
 			},
 		});
 		const prompts: string[] = [];
-		const pageDiffs = [
-			fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("review_diff", { path: "REVIEW.md" }), { stopReason: "toolUse" }),
-		];
+		const offered: string[] = [];
+		const pageDiffs = ["src/value.ts", "REVIEW.md", ...(unwritten ?? [])].map((path) =>
+			fauxAssistantMessage(fauxToolCall("review_diff", { path }), { stopReason: "toolUse" }),
+		);
 		// Each pass pages the changed files first, and its prompt is recorded.
 		const recordPrompt: FauxResponseFactory = (context) => {
 			prompts.push(JSON.stringify(context.messages));
+			offered.push(...(context.tools ?? []).map((tool) => tool.name));
 			return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
 		};
 		harness.setResponses([
@@ -1208,6 +1224,7 @@ describe("review pipeline", () => {
 			resolved: snapshot,
 			controls: { scopeMode: "full" },
 			incrementalPlan: followUpReviewPlan(previousRun, snapshot, []),
+			tools,
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
@@ -1226,15 +1243,25 @@ describe("review pipeline", () => {
 		]);
 		expect(run.fixedPriorFindings).toEqual([expect.objectContaining({ findingId: "was-fixed", outcome: "fixed" })]);
 		expect(run.parsed).toMatchObject({ completionStatus: "complete", overallCorrectness: "incorrect" });
+		expect(offered).toContain("review_diff");
+		expect(offered).not.toContain("bash");
+		expect(run.parsed?.coverage.residualRisk.filter((risk) => risk.includes(TOO_LONG_NAME))).toHaveLength(
+			unwritten ? 1 : 0,
+		);
 	});
 
 	describe("the checkout of a review that runs commands", () => {
-		async function reviewWithSetup(setup: { command: string; timeoutMs?: number }, responses: FauxResponseFactory[]) {
+		async function reviewWithSetup(
+			setup: { command: string; timeoutMs?: number },
+			responses: FauxResponseFactory[],
+			unwritten?: readonly string[],
+		) {
 			const harness = await createHarness();
 			harnesses.push(harness);
-			const snapshot = await createSnapshotRepository(harness);
+			const snapshot = await createSnapshotRepository(harness, { unwritten });
 			snapshots.push(snapshot);
 			harness.setResponses(responses);
+			const onSetup = vi.fn();
 			const run = await runReview({
 				cwd: harness.tempDir,
 				agentDir: harness.tempDir,
@@ -1244,13 +1271,111 @@ describe("review pipeline", () => {
 				modelRegistry: harness.session.modelRegistry,
 				settingsManager: harness.settingsManager,
 				resolved: snapshot,
-				controls: { scopeMode: "full", scope: ["src/**"] },
+				controls: { scopeMode: "full", scope: ["src/**", ...(unwritten ?? [])] },
 				tools: ["bash"],
 				setup,
+				onSetup,
 			});
 			snapshots.splice(snapshots.indexOf(snapshot), 1);
-			return { run, workspace: harness.tempDir };
+			return { run, workspace: harness.tempDir, onSetup };
 		}
+
+		/** A review with `bash` and a setup that would fail it, of a head with files `names`: it runs neither. */
+		async function expectReviewWithoutCheckout(names: readonly string[], reason: string) {
+			const passes: Array<{ prompt: string; tools: string[] }> = [];
+			const startPass: FauxResponseFactory = (context) => {
+				passes.push({
+					prompt: JSON.stringify(context.messages),
+					tools: (context.tools ?? []).map((tool) => tool.name),
+				});
+				return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
+			};
+			const pageDiffs = ["src/value.ts", ...names].map(
+				(path) => () => fauxAssistantMessage(fauxToolCall("review_diff", { path }), { stopReason: "toolUse" }),
+			);
+			const { run, onSetup } = await reviewWithSetup(
+				{ command: "exit 3" },
+				[
+					startPass,
+					...pageDiffs,
+					() =>
+						fauxAssistantMessage(
+							fauxToolCall("report_review_candidates", { summary: "Nothing.", candidates: [], limitations: [] }),
+							{ stopReason: "toolUse" },
+						),
+					startPass,
+					...pageDiffs,
+					() =>
+						fauxAssistantMessage(
+							fauxToolCall("report_review_verification", {
+								summary: "Nothing omitted.",
+								assessment: "complete",
+								decisions: [],
+								priorFindingDecisions: [],
+								limitations: [],
+							}),
+							{ stopReason: "toolUse" },
+						),
+				],
+				names,
+			);
+			expect(run.errorMessage).toBeUndefined();
+			expect(onSetup).not.toHaveBeenCalled();
+			expect(passes).toHaveLength(2);
+			for (const pass of passes) {
+				expect(pass.tools).toContain("review_diff");
+				expect(pass.tools).not.toContain("bash");
+				expect(pass.prompt).toContain("No command-capable tool is available");
+			}
+			expect(run.parsed).toMatchObject({ completionStatus: "complete", overallCorrectness: "correct" });
+			expect(run.parsed?.coverage.commandsRun).toEqual([]);
+			// The reason comes first: a compacted record keeps only the first residual risks.
+			expect(run.parsed?.coverage.residualRisk).toEqual([
+				expect.stringContaining("ran without its auxiliary tools"),
+				STATIC_REVIEW_LIMITATION,
+			]);
+			expect(run.parsed?.coverage.residualRisk[0]).toContain(reason);
+			expect(names.some((name) => run.parsed?.coverage.residualRisk[0]?.includes(name))).toBe(true);
+		}
+
+		it("is left out, with the tools and the setup, when no system can hold a file name of the head", async () => {
+			await expectReviewWithoutCheckout(
+				[TOO_LONG_NAME],
+				process.platform === "win32" ? "cannot be represented in this Windows checkout" : "File name too long",
+			);
+		});
+
+		it.runIf(process.platform === "win32")(
+			"is left out, with the tools and the setup, when Windows cannot hold a file name of the head",
+			async () => {
+				await expectReviewWithoutCheckout(["aux.c"], "cannot be represented in this Windows checkout");
+				await expectReviewWithoutCheckout(["Value.txt", "value.txt"], "cannot represent distinct snapshot paths");
+			},
+		);
+
+		it("fails the review when it cannot be made for another reason", async () => {
+			const harness = await createHarness();
+			harnesses.push(harness);
+			const snapshot = await createSnapshotRepository(harness);
+			snapshots.push(snapshot);
+			// From here on `git init` fails, on a head any filesystem can hold.
+			vi.stubEnv("GIT_DEFAULT_HASH", "no-such-hash");
+			const run = await runReview({
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				model: harness.getModel(),
+				authStorage: harness.authStorage,
+				modelRegistry: harness.session.modelRegistry,
+				settingsManager: harness.settingsManager,
+				resolved: snapshot,
+				controls: { scopeMode: "full" },
+				tools: ["bash"],
+			});
+			snapshots.splice(snapshots.indexOf(snapshot), 1);
+			expect(run.errorMessage).toMatch(/^Could not initialize review checkout: /);
+			expect(run.parsed).toBeUndefined();
+			expect(harness.faux.state.callCount).toBe(0);
+		});
 
 		it("is set up before the first pass, so the passes' commands find what the setup made", async () => {
 			const seen: string[] = [];
@@ -1563,7 +1688,7 @@ describe("review pipeline", () => {
 		});
 	});
 
-	it("projects active-pass context and cumulative usage across both isolated sessions", async () => {
+	it("accounts each of its isolated sessions by its phase and model", async () => {
 		const harness = await createHarness({
 			models: [
 				{ id: "review-discovery", contextWindow: 100_000 },
@@ -1596,7 +1721,7 @@ describe("review pipeline", () => {
 				{ stopReason: "toolUse" },
 			),
 		]);
-		const usageSnapshots: ReviewUsageSnapshot[] = [];
+		const accounting = new ReviewUsageCollector();
 
 		const run = await runReview({
 			cwd: harness.tempDir,
@@ -1608,26 +1733,20 @@ describe("review pipeline", () => {
 			settingsManager: harness.settingsManager,
 			resolved: snapshot,
 			controls: { scopeMode: "full" },
-			onUsage: (usage) => usageSnapshots.push(usage),
+			accounting,
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
 
-		const discoveryFinal = usageSnapshots.filter((usage) => usage.pass === "discovery").at(-1);
-		const verificationSnapshots = usageSnapshots.filter((usage) => usage.pass === "verification");
-		expect(discoveryFinal).toMatchObject({
-			model: { id: "review-discovery" },
-			contextUsage: { contextWindow: 100_000 },
-		});
-		expect(discoveryFinal?.totals.input).toBeGreaterThan(0);
-		expect(verificationSnapshots[0]?.totals).toEqual(discoveryFinal?.totals);
-		const verificationFinal = verificationSnapshots.at(-1);
-		expect(verificationFinal?.totals.input).toBeGreaterThan(discoveryFinal?.totals.input ?? Number.MAX_VALUE);
-		expect(verificationFinal).toMatchObject({
-			pass: "verification",
-			model: { id: "review-verification" },
-			contextUsage: { contextWindow: 200_000 },
-		});
+		const { attempts, summary } = await accounting.finish();
+		expect(attempts).toMatchObject([
+			{ phase: "discovery", model: "review-discovery", requests: 1 },
+			{ phase: "verification", model: "review-verification", requests: 1 },
+		]);
+		const [discovery, verification] = attempts.map((attempt) => attempt.tokens?.input ?? 0);
+		expect(discovery).toBeGreaterThan(0);
+		expect(verification).toBeGreaterThan(0);
+		expect(summary).toMatchObject({ status: "complete", tokens: { input: discovery! + verification! } });
 	});
 
 	it("repairs candidates anchored outside the explicit path scope", async () => {
@@ -1806,97 +1925,212 @@ describe("review pipeline", () => {
 		);
 	});
 
+	describe("failed model requests", () => {
+		const quotaAdvice =
+			"The model's usage limit or credit is used up. Run /usage to see when it resets, or use another review model.";
+		const authAdvice = "The provider refused the sign-in. Sign in again with /login, then retry the review.";
+		const busyAdvice = "The provider is busy or cannot be reached. Retry the review in a few minutes.";
+		const otherAdvice = "Check provider availability and authentication, then retry the review.";
+		const providerText = "You have hit your ChatGPT usage limit. Try again in ~37 min.";
+
+		/** A review whose discovery, or else verification, gets `failure` for an answer; it is never retried. */
+		async function reviewFailingIn(pass: "discovery" | "verification", failure: AssistantMessage) {
+			const harness = await createHarness({
+				settings: { retry: { enabled: false }, compaction: { enabled: false } },
+			});
+			harnesses.push(harness);
+			const snapshot = await createSnapshotRepository(harness);
+			snapshots.push(snapshot);
+			const noCandidates = fauxToolCall("report_review_candidates", {
+				summary: "No defect.",
+				candidates: [],
+				limitations: [],
+			});
+			harness.setResponses([
+				...(pass === "verification" ? [fauxAssistantMessage(noCandidates, { stopReason: "toolUse" })] : []),
+				failure,
+			]);
+			const run = await runReview({
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				model: harness.getModel(),
+				authStorage: harness.authStorage,
+				modelRegistry: harness.session.modelRegistry,
+				settingsManager: harness.settingsManager,
+				resolved: snapshot,
+				controls: { scopeMode: "full" },
+			});
+			return { run, calls: harness.faux.state.callCount };
+		}
+
+		it.each<{ kind: ProviderErrorKind; pass: "discovery" | "verification"; advice: string }>([
+			{ kind: "quota", pass: "discovery", advice: quotaAdvice },
+			{ kind: "quota", pass: "verification", advice: quotaAdvice },
+			{ kind: "auth", pass: "discovery", advice: authAdvice },
+			{ kind: "auth", pass: "verification", advice: authAdvice },
+			{ kind: "overloaded", pass: "discovery", advice: busyAdvice },
+			{ kind: "overloaded", pass: "verification", advice: busyAdvice },
+			{ kind: "rate_limit", pass: "discovery", advice: busyAdvice },
+			{ kind: "server", pass: "discovery", advice: busyAdvice },
+			{ kind: "network", pass: "discovery", advice: busyAdvice },
+			{ kind: "timeout", pass: "discovery", advice: busyAdvice },
+			{ kind: "invalid_request", pass: "discovery", advice: otherAdvice },
+			{ kind: "context_overflow", pass: "discovery", advice: otherAdvice },
+			{ kind: "refusal", pass: "discovery", advice: otherAdvice },
+			{ kind: "invalid_tool_call", pass: "discovery", advice: otherAdvice },
+			{ kind: "stream_limit", pass: "discovery", advice: otherAdvice },
+			{ kind: "aborted", pass: "discovery", advice: otherAdvice },
+			{ kind: "unknown", pass: "discovery", advice: otherAdvice },
+		])("says what to do when $pass fails with $kind, then what the provider said", async ({ kind, pass, advice }) => {
+			const { run, calls } = await reviewFailingIn(
+				pass,
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind, retryable: false, message: providerText },
+				}),
+			);
+			const reason = `Review ${pass} model request failed. ${advice}`;
+			expect(run.publicErrorMessage).toBe(reason);
+			expect(run.errorMessage).toBe(`${reason} ${providerText}`);
+			expect(calls).toBe(pass === "discovery" ? 1 : 2);
+		});
+
+		it("says that the limit is used up when the Codex backend refuses with an error event", async () => {
+			// As received in https://github.com/volt-hq/Volt/issues/1729, which leaves out what the headers held.
+			const event = {
+				type: "error",
+				error: {
+					type: "usage_limit_reached",
+					message: "The usage limit has been reached",
+					plan_type: "pro",
+					resets_at: 1798322348,
+					limit_window_minutes: 10080,
+					resets_in_seconds: 173940,
+				},
+				status_code: 429,
+				headers: {},
+			};
+			vi.stubGlobal("fetch", async () => new Response(`data: ${JSON.stringify(event)}\n\n`));
+			onTestFinished(() => {
+				vi.unstubAllGlobals();
+			});
+			const account = btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }));
+			const failure = await streamOpenAICodexResponses(
+				getModel("openai-codex", "gpt-6.3-astra"),
+				{ messages: [{ role: "user", content: "Say ok", timestamp: 0 }] },
+				{ apiKey: `aaa.${account}.bbb`, transport: "sse" },
+			).result();
+			const sentence = failure.error?.message;
+			expect(sentence).toMatch(/^You have hit your ChatGPT usage limit \(pro plan\)\. Try again in ~\d+ min\.$/);
+
+			const { run } = await reviewFailingIn("discovery", failure);
+
+			const reason = `Review discovery model request failed. ${quotaAdvice}`;
+			expect(run.publicErrorMessage).toBe(reason);
+			expect(run.errorMessage).toBe(`${reason} ${sentence}`);
+		});
+
+		it("keeps the general advice for a failure the provider did not classify", async () => {
+			const reason = `Review discovery model request failed. ${otherAdvice}`;
+			const unexplained = await reviewFailingIn("discovery", fauxAssistantMessage("", { stopReason: "error" }));
+			expect(unexplained.run.publicErrorMessage).toBe(reason);
+			// The request never reached the provider: there is neither a kind nor a provider's text.
+			vi.spyOn(AgentSession.prototype, "prompt").mockRejectedValueOnce(new Error("private-prompt-failure"));
+			const thrown = await reviewFailingIn("discovery", fauxAssistantMessage("Not asked."));
+			expect(thrown.run.publicErrorMessage).toBe(reason);
+			expect(thrown.run.errorMessage).toBe(reason);
+		});
+	});
+
 	it("sanitizes remote provider failures before returning or persisting them", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: false } } });
 		harnesses.push(harness);
-		const remoteSnapshot = await createSnapshotRepository(harness);
-		snapshots.push(remoteSnapshot);
-		const localSnapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
-			maxCommitRefBytes: 1_024,
-			maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
-		});
-		if ("error" in localSnapshot) throw new Error(localSnapshot.error);
+		const localSnapshot = await createSnapshotRepository(harness);
 		snapshots.push(localSnapshot);
+		const resolveAgain = async (): Promise<ReviewSnapshot> => {
+			const snapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
+				maxCommitRefBytes: 1_024,
+				maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
+			});
+			if ("error" in snapshot) throw new Error(snapshot.error);
+			snapshots.push(snapshot);
+			return snapshot;
+		};
+		const remoteSnapshot = await resolveAgain();
+		const pullRequestSnapshot = await resolveAgain();
+		attachGitHubContext(pullRequestSnapshot, "A comment on the pull request.");
 		const privateDiagnostic =
 			"Provider request to https://private-llm.internal/v1 failed while reading C:\\Users\\reviewer\\private-provider.json";
-		harness.setResponses([
-			fauxAssistantMessage("", {
-				stopReason: "error",
-				error: { kind: "unknown", retryable: false, message: privateDiagnostic },
-			}),
-			fauxAssistantMessage("", {
-				stopReason: "error",
-				error: { kind: "unknown", retryable: false, message: privateDiagnostic },
-			}),
-		]);
 		const sessionManager = await SessionManager.create(harness.tempDir, join(harness.tempDir, "remote-sessions"));
-		const remoteOutcome = await executeReviewWorkflow({
-			prepared: {
-				workflowId: "review:remote-provider-failure",
-				action: "review.uncommitted",
-				target: { kind: "uncommitted" },
-				controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
-				resolution: remoteSnapshot,
-				model: harness.getModel(),
-				verifierModel: harness.getModel(),
-				startedAt: 1,
-				incrementalPlan: {
-					mode: "full",
-					changedPaths: remoteSnapshot.changedFiles.map((file) => file.path),
-					priorOpenFindings: [],
-					suppressedDismissedFingerprints: [],
+		const failingReview = async (
+			workflowId: string,
+			target: ReviewTarget,
+			resolution: ReviewSnapshot,
+			sanitizeRemoteErrors: boolean,
+		) => {
+			harness.setResponses([
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind: "unknown", retryable: false, message: privateDiagnostic },
+				}),
+			]);
+			const outcome = await executeReviewWorkflow({
+				prepared: {
+					workflowId,
+					action: `review.${target.kind}`,
+					target,
+					controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
+					resolution,
+					model: harness.getModel(),
+					verifierModel: harness.getModel(),
+					startedAt: 1,
+					incrementalPlan: {
+						mode: "full",
+						changedPaths: resolution.changedFiles.map((file) => file.path),
+						priorOpenFindings: [],
+						suppressedDismissedFingerprints: [],
+					},
 				},
-			},
-			cwd: harness.tempDir,
-			agentDir: harness.tempDir,
-			authStorage: harness.authStorage,
-			modelRegistry: harness.session.modelRegistry,
-			settingsManager: harness.settingsManager,
-			sessionWriter: sessionManager.logWriter,
-			sanitizeRemoteErrors: true,
-		});
-		snapshots.splice(snapshots.indexOf(remoteSnapshot), 1);
-		expect(remoteOutcome).toMatchObject({
-			status: "failed",
-			errorMessage: expect.stringContaining("Review discovery model request failed"),
-			record: { errorMessage: expect.stringContaining("Review discovery model request failed") },
-		});
-		expect(JSON.stringify(remoteOutcome)).not.toContain(privateDiagnostic);
-		const reopened = await SessionManager.openReadOnly(sessionManager.getSessionRef()!);
-		expect(getReviewRun(reopened, "review:remote-provider-failure")).toMatchObject({
-			status: "failed",
-			errorMessage: expect.stringContaining("Review discovery model request failed"),
-		});
-		expect(JSON.stringify(getReviewRun(reopened, "review:remote-provider-failure"))).not.toContain(privateDiagnostic);
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				authStorage: harness.authStorage,
+				modelRegistry: harness.session.modelRegistry,
+				settingsManager: harness.settingsManager,
+				sessionWriter: sessionManager.logWriter,
+				sanitizeRemoteErrors,
+			});
+			snapshots.splice(snapshots.indexOf(resolution), 1);
+			return outcome;
+		};
+		const uncommitted = { kind: "uncommitted" } as const;
+		const remote = await failingReview("review:remote-provider-failure", uncommitted, remoteSnapshot, true);
+		const pullRequest = await failingReview(
+			"review:pull-request-provider-failure",
+			{ kind: "pr", number: "274" },
+			pullRequestSnapshot,
+			false,
+		);
+		const local = await failingReview("review:local-provider-failure", uncommitted, localSnapshot, false);
 
-		const localOutcome = await executeReviewWorkflow({
-			prepared: {
-				workflowId: "review:local-provider-failure",
-				action: "review.uncommitted",
-				target: { kind: "uncommitted" },
-				controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
-				resolution: localSnapshot,
-				model: harness.getModel(),
-				verifierModel: harness.getModel(),
-				startedAt: 1,
-				incrementalPlan: {
-					mode: "full",
-					changedPaths: localSnapshot.changedFiles.map((file) => file.path),
-					priorOpenFindings: [],
-					suppressedDismissedFingerprints: [],
-				},
-			},
-			cwd: harness.tempDir,
-			agentDir: harness.tempDir,
-			authStorage: harness.authStorage,
-			modelRegistry: harness.session.modelRegistry,
-			settingsManager: harness.settingsManager,
-		});
-		snapshots.splice(snapshots.indexOf(localSnapshot), 1);
-		expect(localOutcome).toMatchObject({
-			status: "failed",
-			errorMessage: expect.stringContaining("Review discovery model request failed"),
-		});
+		const reason =
+			"Review discovery model request failed. Check provider availability and authentication, then retry the review.";
+		// Checked apart: JSON escapes the path's separators, so the whole text would never be found.
+		const privateParts = ["private-llm.internal", "private-provider.json"];
+		for (const outcome of [remote, pullRequest]) {
+			expect(outcome).toMatchObject({ status: "failed", errorMessage: reason });
+			for (const part of privateParts) expect(JSON.stringify(outcome)).not.toContain(part);
+		}
+		expect(local).toMatchObject({ status: "failed", errorMessage: `${reason} ${privateDiagnostic}` });
+		const reopened = await SessionManager.openReadOnly(sessionManager.getSessionRef()!);
+		for (const runId of [
+			"review:remote-provider-failure",
+			"review:pull-request-provider-failure",
+			"review:local-provider-failure",
+		]) {
+			const record = getReviewRun(reopened, runId);
+			expect(record).toMatchObject({ status: "failed", errorMessage: reason });
+			for (const part of privateParts) expect(JSON.stringify(record)).not.toContain(part);
+		}
 	});
 
 	it("credits discovery's coverage to the run when the verifier reads no diff", async () => {

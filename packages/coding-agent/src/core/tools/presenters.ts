@@ -14,10 +14,20 @@ import type { UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-proto
 import * as Diff from "diff";
 import { getReadmePath } from "../../config.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.ts";
+import { MCP_DIRECT_TOOL_PREFIX } from "../mcp/config.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 import type { UiStyledLine } from "../ui/ansi-tokens.ts";
 import { BUILTIN_MESSAGE_PRESENTERS } from "../ui/message-presenters.ts";
-import { HOST_UI_POLICY, outputLines, type PresenterSet, resultText, type ToolPresenter } from "../ui/presentation.ts";
+import {
+	HOST_UI_POLICY,
+	type HostToolPresenter,
+	outputLines,
+	type PresenterSet,
+	resultText,
+	type ToolPresenter,
+} from "../ui/presentation.ts";
+import { presentGoalUpdate } from "./goal-presenters.ts";
+import { presentMcpTool } from "./mcp-presenter.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { presentPlanning } from "./planning-presenters.ts";
 import {
@@ -31,6 +41,7 @@ import {
 	moreLines,
 	oneLine,
 	plainText,
+	presentationOf,
 	stringArg,
 	TITLE_TEXT_MAX_CHARS,
 	textNode,
@@ -364,6 +375,39 @@ export const presentRead: ToolPresenter = (input) => {
 };
 
 // ============================================================================
+// display_image
+// ============================================================================
+
+/**
+ * display_image: one image's path in the title, or how many images and a list
+ * of their paths, then the caption. Clients draw the images themselves with
+ * the result.
+ */
+export const presentDisplayImage: ToolPresenter = (input) => {
+	const { paths: rawPaths } = input.args;
+	const paths = Array.isArray(rawPaths) ? rawPaths.filter((path) => typeof path === "string") : [];
+	const title = titleOf("display_image", paths.length > 1 ? `${paths.length} images` : paths[0]);
+	if (isFailed(input)) return presentationOf(title, { summary: errorNode(input) });
+	const caption = stringArg(input.args, "caption")?.trim();
+	const activity = activityOf(input, "Choosing images", "Loading images");
+	return presentationOf(title, {
+		...(activity === undefined ? {} : { activity }),
+		summary: [
+			...(paths.length > 1
+				? [
+						{
+							type: "list" as const,
+							key: "paths",
+							items: paths.map((path, index) => textNode(`path:${index}`, path, "accent")),
+						},
+					]
+				: []),
+			...(caption ? [textNode("caption", caption)] : []),
+		],
+	});
+};
+
+// ============================================================================
 // write
 // ============================================================================
 
@@ -626,6 +670,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["read", presentRead],
 	["write", presentWrite],
 	["edit", presentEdit],
+	["display_image", presentDisplayImage],
 	["grep", presentGrep],
 	["find", presentFind],
 	["ls", presentLs],
@@ -644,13 +689,28 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["submit_plan", presentPlanning("submit_plan")],
 	["update_plan_progress", presentPlanning("update_plan_progress")],
 	["request_replan", presentPlanning("request_replan")],
+	["update_goal", presentGoalUpdate],
 ]);
+
+const presentUnregisteredMcpTool = presentMcpTool();
+
+/**
+ * The presenter of calls of `toolName`, a tool of the host's or one no longer registered, without a presenter of its
+ * own: a built-in tool's, or that of an MCP direct tool, which leaves the registry with its server's metadata while its
+ * results stay in the log.
+ */
+export function builtinToolPresenter(toolName: string): HostToolPresenter | undefined {
+	return (
+		BUILTIN_TOOL_PRESENTERS.get(toolName) ??
+		(toolName.startsWith(MCP_DIRECT_TOOL_PREFIX) ? presentUnregisteredMcpTool : undefined)
+	);
+}
 
 /** The presenters of a log read without a runtime: the built-in tools' and the host's message types'. */
 export const BUILTIN_PRESENTERS: PresenterSet = Object.freeze({
 	generation: 0,
 	tool: (toolName: string) => {
-		const present = BUILTIN_TOOL_PRESENTERS.get(toolName);
+		const present = builtinToolPresenter(toolName);
 		return present === undefined ? undefined : { present, policy: HOST_UI_POLICY };
 	},
 	message: (customType: string) => {

@@ -817,10 +817,10 @@ describe("SettingsManager", () => {
 	});
 
 	describe("error tracking", () => {
-		it("should reject a failed write watermark while allowing a later settings write", async () => {
-			let globalSettings: string | undefined;
+		function failFirstWriteStorage(globalSettings?: string): SettingsStorage {
 			let failNextWrite = true;
-			const storage: SettingsStorage = {
+			return {
+				readCurrent: (scope) => (scope === "global" ? globalSettings : undefined),
 				withLock(scope, update) {
 					const current = scope === "global" ? globalSettings : undefined;
 					const next = update(current);
@@ -832,6 +832,10 @@ describe("SettingsManager", () => {
 					if (scope === "global") globalSettings = next;
 				},
 			};
+		}
+
+		it("should reject a failed write watermark while allowing a later settings write", async () => {
+			const storage = failFirstWriteStorage();
 			const manager = SettingsManager.fromStorage(storage);
 
 			manager.setTheme("first");
@@ -843,7 +847,51 @@ describe("SettingsManager", () => {
 
 			manager.setTheme("second");
 			await expect(manager.flush()).resolves.toBeUndefined();
-			expect(JSON.parse(globalSettings ?? "{}")).toMatchObject({ theme: "second" });
+			expect(SettingsManager.fromStorage(storage).getTheme()).toBe("second");
+		});
+
+		it.each([
+			{ profile: undefined, queued: false },
+			{ profile: "work", queued: false },
+			{ profile: "work", queued: true },
+		])(
+			"does not retry a failed Fast default on a steering save ($profile, queued: $queued)",
+			async ({ profile, queued }) => {
+				const storage = failFirstWriteStorage(JSON.stringify({ profiles: { work: {} } }));
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				manager.setDefaultFastMode(true);
+				const fastWrite = manager.flush();
+				if (queued) manager.setSteeringMode("all");
+				await expect(fastWrite).rejects.toThrow("injected settings write failure");
+				if (!queued) manager.setSteeringMode("all");
+				await manager.flush();
+
+				const saved = SettingsManager.fromStorage(storage, { profile });
+				expect(saved.getSteeringMode()).toBe("all");
+				expect(saved.getGlobalEffectiveSettings()).not.toHaveProperty("defaultFastMode");
+				expect(manager.getDefaultFastMode()).toBe(false);
+
+				manager.setDefaultFastMode(true);
+				await manager.flush();
+				expect(manager.getDefaultFastMode()).toBe(true);
+				expect(SettingsManager.fromStorage(storage, { profile }).getDefaultFastMode()).toBe(true);
+			},
+		);
+
+		it("publishes a queued Fast change only after saving it in the original profile", async () => {
+			const manager = SettingsManager.inMemory(
+				{ defaultFastMode: true, profiles: { work: {} } },
+				{ profile: "work" },
+			);
+			manager.setDefaultFastMode(false);
+			expect(manager.getDefaultFastMode()).toBe(true);
+			manager.setSteeringMode("all");
+			manager.setActiveProfile(undefined);
+			await manager.flush();
+			expect(manager.getDefaultFastMode()).toBe(true);
+			expect(manager.getGlobalSettings().profiles?.work).toEqual({ defaultFastMode: false, steeringMode: "all" });
+			await manager.reload();
+			expect(manager.getGlobalSettings().profiles?.work).toEqual({ defaultFastMode: false, steeringMode: "all" });
 		});
 
 		it.each(["global", "project"] as const)("rejects blocked %s saves until repair and reload", async (scope) => {

@@ -10,7 +10,9 @@
     "dev": "astro dev",
     "prebuild": "node scripts/sync-docs.mjs",
     "build": "astro build",
-    "postbuild": "node --test test/spacing.test.mjs",
+    "postbuild": "node --test test/spacing.test.mjs test/docs-links.test.mjs",
+    "precheck": "node scripts/sync-docs.mjs",
+    "check": "astro sync && tsc --noEmit --runExternalCode",
     "preview": "astro preview",
     "deploy": "wrangler deploy"
   },
@@ -21,6 +23,8 @@
     "sharp": "0.35.5"
   },
   "devDependencies": {
+    "@astrojs/ts-content-mapper": "0.2.1",
+    "typescript": "7.1.2",
     "wrangler": "4.142.0"
   },
   "overrides": {
@@ -28,6 +32,10 @@
       "undici": "7.30.1",
       "sharp": "0.35.5",
       "ws": "8.23.1"
+    },
+    "svgo": {
+      "css-select": "7.0.0",
+      "css-what": "8.1.0"
     }
   }
 }

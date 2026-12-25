@@ -82,7 +82,7 @@ Files and their directory are owner-only on Unix. On Windows the existing ACL-aw
 
 ## Interactive mode: client and host
 
-The TUI is a protocol client of the host that runs its conversations ([architecture rewrite](architecture-rewrite-design.md) §10). It reaches them through a connector (`src/client/conversation-connector.ts`, `ConversationConnector`): `open` hands it a transport to a conversation, and `connectThrough` connects its `ProtocolClient`, follows each move by reconnecting (the client's `followMoves: "reconnect"`), and resumes the client on a new connection, with backoff, when a connector whose host runs elsewhere loses one. The `volt` CLI's connector is `DaemonConnector` (`src/modes/interactive/daemon-connector.ts`): it starts the daemon when none runs, refuses or restarts a daemon of another version, and opens each conversation in a daemon conversation worker with `conversation_open`, carrying the TUI's environment, working directory, CLI options, and one client key across its connections; the TUI's end of the daemon's relay is the client's transport. The worker (`src/daemon/worker/`) serves the TUI on the local profile (`serve-local.ts`) and phones on the remote profile (`serve-phone.ts`). `src/client/in-process-connector.ts` holds `InProcessConnector`, for SDK embedders and tests: it serves the TUI's client from a host in the same process as a redirect client that anchors its conversation, with one client key across its connections, and no daemon. `src/modes/interactive/` splits along the same seam:
+The TUI is a protocol client of the host that runs its conversations ([architecture rewrite](architecture-rewrite-design.md) §10). It reaches them through a connector (`src/client/conversation-connector.ts`, `ConversationConnector`): `open` hands it a transport to a conversation, and `connectThrough` connects its `ProtocolClient`, follows each move by reconnecting (the client's `followMoves: "reconnect"`), and resumes the client on a new connection, with backoff, when a connector whose host runs elsewhere loses one. The `volt` CLI's connector is `DaemonConnector` (`src/modes/interactive/daemon-connector.ts`): it starts the daemon when none runs, refuses or restarts a daemon of another version, and opens each conversation in a daemon conversation worker with `conversation_open`, carrying the TUI's environment, working directory, CLI options, and one client key across its connections; the TUI's end of the daemon's relay is the client's transport. The worker (`src/daemon/worker/`) serves the TUI on the terminal profile (`serve-local.ts`) and phones on the remote profile (`serve-phone.ts`). The terminal profile is the local one, except that a snapshot carries in full only the entries the TUI's transcript shows, and the host sends another snapshot when a compaction or a branch move has the transcript start elsewhere (`src/core/protocol/profiles.ts`). `src/client/in-process-connector.ts` holds `InProcessConnector`, for SDK embedders and tests: it serves the TUI's client from a host in the same process as a redirect client that anchors its conversation, with one client key across its connections, and no daemon. `src/modes/interactive/` splits along the same seam:
 
 - `daemon-connector.ts` and `worktree-control.ts`: the CLI's connector, and the daemon requests of `/worktree` and the workspace lookup.
 - `client/`: the TUI's view of its conversation through its `ProtocolClient`. `tui-store.ts` holds the client fold and live lane of the conversation the client shows and follows its moves (`moving` until the target's snapshot; what the TUI sends meanwhile waits for it); `transcript-view.ts`, `work-view.ts`, `review-view.ts`, and `footer-model.ts` draw from it; `input.ts` and `session-commands.ts` turn the editor, keys, and commands into intents and queries; `tui-catalogs.ts` keeps the catalogs the status reads.
@@ -126,6 +126,47 @@ node ../../node_modules/vitest/dist/cli.js --run test/skills.test.ts
 ```
 
 Only run the full non-e2e suite with root `./test.sh` when explicitly requested. Do not run an unfiltered Vitest command: provider e2e tests can activate when credentials or endpoint settings are present. See [CONTRIBUTING.md](../../../CONTRIBUTING.md) for the validation policy and worker limits.
+
+### Type-checking Markdown examples
+
+Run `npm run check:docs` to type-check the marked examples against the workspace exports. `npm run check` runs it too. Add new Markdown files to [tsconfig.docs.json](../../../tsconfig.docs.json). Each listed file needs at least one checked example.
+
+Start a standalone block with ` ```typescript check ` (or ` ```ts check `). Each block is a separate module: include its imports and don't rely on variables from another example. Leave reference shapes, export lists, and pseudocode unmarked.
+
+For a fragment, append one [context](../../../scripts/docs-content-mapper/contexts.mjs) to the opening fence, for example ` ```ts check command `. The mapper supplies only the indicated bindings, typed from the SDK, `@hansjm10/volt-ai`, `@hansjm10/volt-tui`, `@hansjm10/volt-agent-core`, or the internal script API:
+
+| Context | Names available in the example |
+| --- | --- |
+| `extension` | `volt: ExtensionAPI` |
+| `context` | `volt: ExtensionAPI`, `ctx: ExtensionContext` |
+| `command` | `volt: ExtensionAPI`, `ctx: ExtensionCommandContext` |
+| `session` | `session: AgentSession` |
+| `host` | `host: ConversationHost`, `conversation: HostedConversation` |
+| `run_code` | `tools`, `console`, `text`, `image`, `store`, `load`, `ToolCallError` |
+| `ai` | `client: AiClient` |
+| `ai_model` | `client: AiClient`, `model: Model<Api>` |
+| `ai_context` | `client: AiClient`, `context: Context` |
+| `ai_request` | `client: AiClient`, `model: Model<Api>`, `context: Context` |
+| `ai_images` | `client: AiClient`, `model: ImagesModel<ImagesApi>` |
+| `tui_editor` | `tui: TUI`, `editor: Editor` |
+| `agent_tool` | `readFileTool: AgentTool` |
+| `agent_loop` | `readFileTool: AgentTool`, `client: AiClient`, `model: Model<Api>` |
+
+Use ` ```ts check run_code ` for a [Code Mode](code-mode.md) script body. The mapper wraps it in an async function so `await` and `return` work. The [script types](../src/core/code-mode/script-api.ts) cover bindable built-ins and the common MCP result shape, not a session's active tools, permissions, or a server's schemas. The docs compiler is not a sandbox: Node globals in its type environment are not available in Code Mode.
+
+The `ai` contexts are for fragments in the [`@hansjm10/volt-ai` README](../../ai/README.md), which reuse the `client`, `model`, and `context` of its Quick Start. Use the one that binds only the names the fragment does not declare itself.
+
+The `tui_editor` context is for fragments in the [`@hansjm10/volt-tui` README](../../tui/README.md), which reuse the `tui` and `editor` of its Quick Start.
+
+The `agent` contexts are for fragments in the [`@hansjm10/volt-agent-core` README](../../agent/README.md), which reuse the `readFileTool` of its Tools section and the `client` and `model` of its Quick start.
+
+Only the docs compiler and its integration tests pass `--runExternalCode` to start the repository's [content mapper](../../../scripts/docs-content-mapper/server.mjs). TypeScript reports errors at the original source lines without running the examples.
+
+### Code Mode test fixtures
+
+Put standalone `run_code` bodies in [test/code-mode/scripts/](../test/code-mode/scripts/) with a `.voltcode` extension. Write the script as the model would submit it, without a fence, imports or a function wrapper. `npm run check:docs` picks up these files automatically and checks them with the same `run_code` context as the guide.
+
+In [test/suite/run-code.test.ts](../test/suite/run-code.test.ts), `runFixture("combine-files")` sends the contents of `combine-files.voltcode` unchanged through the session harness. Keep intentionally invalid scripts and cases that interpolate test-specific values inline.
 
 ## Session discovery benchmark
 

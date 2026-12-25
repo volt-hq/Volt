@@ -8,15 +8,23 @@
  * startup terminal answers it (test/startup-terminal.test.ts).
  */
 
+import { join } from "node:path";
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OPEN_QUESTION_TYPING_GUARD_MS } from "../../src/modes/interactive/interactive-mode.ts";
 import { HOST_PROMPT_CASES } from "../utilities/host-prompt-cases.ts";
-import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
+import {
+	createTuiHarness,
+	renderedScreen,
+	type TuiHarness,
+	type TuiModeFixture,
+	waitForScreen,
+} from "./tui-harness.ts";
 
 const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
 const ENTER = "\r";
 const DOWN = "\x1b[B";
+const ESCAPE = "\x1b";
 
 /** Wait out the typing guard of the question `title` once it shows. */
 async function shown(tui: TuiModeFixture, title: string): Promise<void> {
@@ -157,4 +165,71 @@ describe("questions the host asks as it opens the TUI's conversation", () => {
 		await vi.waitFor(() => expect(tui.store.moving).toBeUndefined());
 		expect(answers).toEqual([{ value: "Trust" }]);
 	}, 30_000);
+
+	it.each(
+		["/resume", "/import"].flatMap((command) => [
+			{ command, pressed: "Enter", keys: [ENTER], answer: "local" },
+			{ command, pressed: "Down and Enter", keys: [DOWN, ENTER], answer: "shared" },
+			{ command, pressed: "Escape", keys: [ESCAPE], answer: undefined },
+		]),
+	)(
+		"shows the question about a sensitive folder during $command: $pressed answers $answer",
+		async (row) => {
+			const harness = await createTuiHarness({ globalSettings: SETTINGS });
+			harnesses.push(harness);
+			// Wide enough for the question to stay on one line.
+			const tui = await harness.startMode({ columns: 120, rows: 30 });
+			const question =
+				"Register /home as a Volt workspace? Paired devices with access to all workspaces could read files there";
+			const local = "→ No, register it for this computer only";
+			const shared = "Yes, register it for paired devices too";
+			const answers: Array<{ target: string; answer: string | undefined }> = [];
+			const opening = Promise.withResolvers<void>();
+			const open = harness.connector.open.bind(harness.connector);
+			// Asks as the daemon connector does, then takes as long to open the target as the test wants.
+			vi.spyOn(harness.connector, "open").mockImplementation(async (target, options) => {
+				const ask = options?.askWorkspaceRegistration;
+				if (target.kind === "session" && ask !== undefined) {
+					answers.push({ target: target.sessionId, answer: await ask("/home") });
+					await opening.promise;
+				}
+				return open(target, options);
+			});
+
+			let moving: Promise<unknown>;
+			if (row.command === "/resume") {
+				moving = tui.resume(await harness.storeSession());
+			} else {
+				const snapshot = join(harness.tempDir, "snapshot.jsonl");
+				await tui.store.client.intent("export_jsonl", { outputPath: snapshot });
+				moving = tui.submit(`/import "${snapshot}"`);
+				await waitForScreen(tui, "Import session");
+				tui.terminal.sendInput(ENTER);
+			}
+
+			// The question shows before any key, with the safe answer first and selected.
+			const asked = await waitForScreen(tui, question, local, shared);
+			expect(asked.indexOf(local)).toBeLessThan(asked.indexOf(shared));
+			expect(answers).toEqual([]);
+			for (const key of row.keys) tui.terminal.sendInput(key);
+			await vi.waitFor(() => expect(answers).toHaveLength(1));
+			expect(answers[0]?.answer).toBe(row.answer);
+
+			// Answered: rendering waits for the conversation again, so what the editor takes is not drawn yet.
+			tui.terminal.sendInput("typed meanwhile");
+			const { editor } = tui.mode as unknown as { editor: { getText(): string } };
+			await vi.waitFor(() => expect(editor.getText()).toBe("typed meanwhile"));
+			expect(await renderedScreen(tui)).not.toContain("typed meanwhile");
+			opening.resolve();
+			await moving;
+			// `/import` empties the editor once it is done.
+			await waitForScreen(
+				tui,
+				...(row.command === "/resume" ? ["Resumed session", "typed meanwhile"] : ["Session imported from:"]),
+			);
+			expect(tui.store.conversation).toBe(answers[0]?.target);
+			expect(tui.store.conversation).not.toBe(harness.startup.id);
+		},
+		30_000,
+	);
 });

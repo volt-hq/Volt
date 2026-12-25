@@ -10,10 +10,18 @@
 
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import type { ToolPresentation } from "@hansjm10/volt-protocol";
-import { type Component, createRenderFrame, getCapabilities, type RenderFrame, type TUI } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	createRenderFrame,
+	getCapabilities,
+	onAnimationTick,
+	type RenderFrame,
+	type TUI,
+} from "@hansjm10/volt-tui";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import type { UiIntentSink } from "../ui-node/intents.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
+import { runningOrbitAnimates } from "./art/running-orbit.ts";
 
 export interface ToolCallRowOptions {
 	readonly showImages?: boolean;
@@ -57,9 +65,14 @@ export class ToolCallRow implements Component {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private card: ToolCard;
-	/** PNG versions of the result's other images, for terminals that place PNG only, by source data. */
+	/**
+	 * What terminals that place PNG only show of the result's other images, by source data: the PNG version, or the
+	 * image itself, which the card then describes in a line, when it does not convert, as WebP does not.
+	 */
 	private readonly converted = new Map<string, ToolCardImage>();
 	private ticker: ReturnType<typeof setInterval> | undefined;
+	/** Ends the redraws of the running call's mark as it orbits. */
+	private endOrbit: (() => void) | undefined;
 	/** Image conversions still running: the row shows their images once they finish. */
 	private conversions = 0;
 	private disposed = false;
@@ -83,11 +96,15 @@ export class ToolCallRow implements Component {
 		return this.current.presentation;
 	}
 
-	/** Whether the row no longer changes on its own: the call is done, its images converted, and its work ended. */
+	/**
+	 * Whether the row no longer changes on its own: the call is done, its images converted, and its work ended with
+	 * its last output shown. It judges the work the card draws, not the work as it is now: what changed since is not
+	 * in the card yet.
+	 */
 	get settled(): boolean {
 		if (this.disposed) return true;
 		if (this.current.state !== "done" || this.conversions > 0) return false;
-		return (this.options.work?.() ?? []).every((work) => ENDED_WORK_STATUSES.has(work.status));
+		return this.card.work.every((work) => ENDED_WORK_STATUSES.has(work.status) && work.reading !== true);
 	}
 
 	/** Expanding shows more of the call: its presentation has a body. */
@@ -108,6 +125,14 @@ export class ToolCallRow implements Component {
 				this.ui.requestRender();
 			}, 1000);
 			this.ticker.unref?.();
+		}
+		if (update.state !== "running" || !runningOrbitAnimates()) {
+			this.stopOrbit();
+		} else {
+			this.endOrbit ??= onAnimationTick(() => {
+				this.options.onChange?.();
+				this.ui.requestRender();
+			});
 		}
 		if (update.state === "done") this.convertImages();
 		this.sync();
@@ -148,6 +173,7 @@ export class ToolCallRow implements Component {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.stopTicker();
+		this.stopOrbit();
 		this.card.dispose();
 		this.converted.clear();
 	}
@@ -160,6 +186,11 @@ export class ToolCallRow implements Component {
 	private stopTicker(): void {
 		if (this.ticker !== undefined) clearInterval(this.ticker);
 		this.ticker = undefined;
+	}
+
+	private stopOrbit(): void {
+		this.endOrbit?.();
+		this.endOrbit = undefined;
 	}
 
 	private createCard(): ToolCard {
@@ -209,7 +240,7 @@ export class ToolCallRow implements Component {
 		return state === "running" ? Math.max(0, Date.now() - startedAt) : undefined;
 	}
 
-	/** The result's images the terminal can show: other formats as PNG where it places PNG only. */
+	/** The result's images: where the terminal places PNG only, the other formats once their conversion ended. */
 	private images(): ToolCardImage[] {
 		if (this.current.state !== "done") return [];
 		const pngOnly = getCapabilities().images === "kitty" || getCapabilities().images === "sixel";
@@ -218,8 +249,8 @@ export class ToolCallRow implements Component {
 			if (!pngOnly || block.mimeType === "image/png") {
 				return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
 			}
-			const png = this.converted.get(block.data);
-			return png === undefined ? [] : [png];
+			const converted = this.converted.get(block.data);
+			return converted === undefined ? [] : [converted];
 		});
 	}
 
@@ -233,8 +264,9 @@ export class ToolCallRow implements Component {
 			this.conversions++;
 			void convertToPng(source, block.mimeType)
 				.then((converted) => {
-					if (!converted || this.disposed || converted.mimeType !== "image/png") return;
-					this.converted.set(source, { data: converted.data, mimeType: "image/png" });
+					if (this.disposed) return;
+					const { data, mimeType } = converted ?? block;
+					this.converted.set(source, { data, mimeType: mimeType as ToolCardImage["mimeType"] });
 					this.sync();
 				})
 				.catch(() => {})

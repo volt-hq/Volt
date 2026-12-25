@@ -24,14 +24,21 @@ import {
 	type Usage,
 } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionFactory } from "../../src/core/extensions/types.ts";
 import { createTuiHarness, type TuiHarness, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = { renderer: { readonly mode: "regular" | "fullscreen" } };
 
-const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
+// Faux bash calls give no description, so their cards keep the `$ command` title.
+const SETTINGS = {
+	theme: "dark",
+	quietStartup: true,
+	lsp: { enabled: false },
+	compaction: { enabled: false },
+	requireBashDescription: false,
+};
 const ESC = "\x1b";
 const EXPAND_TURNS = "\x1bo";
 
@@ -197,6 +204,14 @@ function occurrences(text: string, part: string): number {
 	return text.split(part).length - 1;
 }
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("finished turns in fullscreen", () => {
 	it("keeps a running turn expanded and folds it once the run ends in a reply", async () => {
 		const { harness, tui, session } = await start();
@@ -211,7 +226,7 @@ describe("finished turns in fullscreen", () => {
 		]);
 
 		const run = session.prompt("do the work");
-		const running = await waitForScreen(tui, "do the work", "$ echo one", "● $ sleep 2; echo two");
+		const running = await waitForScreen(tui, "do the work", "$ echo one", "⠊⠱ $ sleep 2; echo two");
 		expect(running).toContain("planning the work");
 		expect(running).not.toContain("Worked for");
 		await run;
@@ -360,7 +375,7 @@ describe("finished turns in fullscreen", () => {
 			{ triggerTurn: true },
 		);
 		// While the next run goes on, the run the tool stopped is folded on its own.
-		const running = await waitForScreen(tui, "2 tool calls", "● $ sleep 2; echo exec");
+		const running = await waitForScreen(tui, "2 tool calls", "⠊⠱ $ sleep 2; echo exec");
 		expect(running).not.toContain("$ echo plan");
 		expect(running).not.toContain("planning the work");
 		await run;

@@ -3,7 +3,7 @@ import { describe, expect, test } from "vitest";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
-import { buildSystemPrompt } from "../src/core/system-prompt.ts";
+import { buildSystemPrompt, invariantSystemPrompt } from "../src/core/system-prompt.ts";
 
 function createTestSkill(): Skill {
 	const filePath = "/tmp/test-skill/SKILL.md";
@@ -339,20 +339,18 @@ describe("buildSystemPrompt", () => {
 			expect(prompt.endsWith(`Current working directory: ${cwd}`)).toBe(true);
 		});
 
-		test("names the session's scratch directory after the working directory", () => {
-			const scratchDirectory = join(process.cwd(), "scratch-root", "session", "scratch");
-			const line = `\nScratch directory: ${scratchDirectory.replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash). Put temporary files there, not in /tmp.`;
-
-			for (const customPrompt of [undefined, "CUSTOM PROMPT"]) {
-				const prompt = buildSystemPrompt({
-					...(customPrompt === undefined ? {} : { customPrompt }),
-					cwd: process.cwd(),
-					scratchDirectory,
-				});
-				expect(prompt.endsWith(line)).toBe(true);
-				expectBefore(prompt, "Current working directory:", "Scratch directory:");
+		test("keeps scratch guidance stable across sessions in both prompt layouts", () => {
+			const cwd = process.cwd();
+			for (const render of [buildSystemPrompt, invariantSystemPrompt]) {
+				for (const customPrompt of [undefined, "CUSTOM PROMPT"]) {
+					const prompt = render({ cwd, customPrompt, scratchDirectory: join(cwd, "session-a", "scratch") });
+					expect(
+						prompt === render({ cwd, customPrompt, scratchDirectory: join(cwd, "session-b", "scratch") }),
+					).toBe(true);
+					expectBefore(prompt, "Current working directory:", "$VOLT_SCRATCH_DIR/");
+				}
+				expect(render({ cwd })).not.toContain("$VOLT_SCRATCH_DIR");
 			}
-			expect(buildSystemPrompt({ cwd: process.cwd() })).not.toContain("Scratch directory:");
 		});
 
 		test("omits skills when read is unavailable", () => {

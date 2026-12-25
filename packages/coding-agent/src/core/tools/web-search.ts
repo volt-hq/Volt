@@ -10,14 +10,13 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
 import { cleanProviderContent, FALLBACK_MAX_LINES, parseProviderContent } from "./web-search-extract.ts";
 
+export { BRAVE_SEARCH_AUTH_PROVIDER } from "./web-search-auth.ts";
+
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 10;
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_DOMAINS = 10;
 const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
-
-/** auth.json provider slot for a stored Brave Search API key. */
-export const BRAVE_SEARCH_AUTH_PROVIDER = "brave-search";
 const JWT_CLAIM_PATH = "https://api.openai.com/auth";
 
 const webSearchSchema = Type.Object({

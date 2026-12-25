@@ -83,7 +83,7 @@ Every action except `status` requires `path`. The symbol is located by name: Vol
 
 ## Built-in Servers
 
-The matching server must be installed on the exact inherited `PATH`, or be reported by its own toolchain as described below. Volt does not implicitly execute `node_modules/.bin`. Bare commands are searched in PATH order; relative PATH entries are based at the canonical project workspace. On Windows, commands with an explicit filename extension are probed as named before any `PATHEXT`-derived fallback, while extensionless commands use `PATHEXT` order for PATH, project-relative, and absolute launch forms. Commands containing `/` or `\\` resolve from the project workspace. All remaining command entries are passed as literal argv through Volt's cross-platform spawn wrapper, without shell joining.
+The matching server must be installed on the exact inherited `PATH`, or be reported by its own toolchain as described below. Volt does not implicitly execute `node_modules/.bin`. Bare commands are searched in PATH order; relative PATH entries are based at the canonical project workspace, and an empty one is skipped on Windows. On Windows, commands with an explicit filename extension are probed as named before any `PATHEXT`-derived fallback, while extensionless commands use `PATHEXT` order for PATH, project-relative, and absolute launch forms. Commands containing `/` or `\\` resolve from the project workspace. All remaining command entries are passed as literal argv through Volt's cross-platform spawn wrapper, without shell joining.
 
 For unchanged built-in bare commands only, Volt asks the language's toolchain where its server lives. PATH stays the first lookup, and custom commands and explicit paths are never located. `/lsp` shows the launch source `toolchain` for these servers.
 
@@ -102,10 +102,35 @@ The built-in `tsc --lsp --stdio` command requires TypeScript >=7 and does not us
 For a missing built-in compiler or a confirmed pre-7 compiler, an eligible host may ask permission for exactly:
 
 ```bash
-npm install -g typescript@7.0.2 --ignore-scripts --include=optional
+npm install -g typescript@7.1.2 --ignore-scripts --include=optional
 ```
 
 This replaces the global TypeScript compiler. Lifecycle scripts are disabled; optional native dependencies are required. To avoid a global replacement, install a compatible native compiler yourself and set `lsp.servers.typescript.command` to its explicit executable path plus `--lsp`, `--stdio`. Custom and explicit commands are not automatically repaired.
+
+#### Content-mapped files
+
+TypeScript 7.1 [content mappers](https://www.typescriptlang.org/docs/handbook/content-mappers/introduction.html) let the compiler check files that embed TypeScript, such as `.vue`, `.astro`, `.svelte`, `.mdx`, or Markdown examples. The built-in server does not receive those files by default. For diagnostics and navigation in them, route their extensions to the server and allow it to start the mappers:
+
+```json
+{
+  "lsp": {
+    "servers": {
+      "typescript": {
+        "fileExtensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"],
+        "initializationOptions": { "runExternalCode": true }
+      }
+    }
+  }
+}
+```
+
+- `fileExtensions` replaces the default list: repeat the defaults and add each mapped extension.
+- `runExternalCode` is the language server's counterpart of `tsc --runExternalCode`, as accepted by TypeScript 7.1.2. A content mapper is an executable that the project's `tsconfig.json` names, and the server runs it with your permissions. Set it in global settings, or in the `.volt/settings.json` of a project you trust.
+- The mapper must be registered in the `tsconfig.json` or `jsconfig.json` the server loads for the file. A mapper registered only in another config, such as a `tsconfig.docs.json` that a separate `tsc -p` run uses, is not applied.
+
+TypeScript can return an empty report even when it skipped a file. For non-native extensions, Volt reports `unavailable` with freshness `unknown` unless the server returns findings or, with `runExternalCode` enabled, returns a document symbol confirming the mapping. A valid file with no symbols can therefore remain unverified. Use the project's check to confirm it.
+
+Volt never enables mapper execution automatically. If the server publishes a recognized mapper error on the root config (such as TS18068 for disabled execution), Volt can include it as context, not as a finding on the edited file. An unavailable check does not fail a successful `edit` or `write`.
 
 ### Swift
 
@@ -130,7 +155,7 @@ SourceKit may finish `initialize` before loading the SwiftPM manifest. Early nav
 
 | Name | Command | Extensions | Root markers | Install |
 |------|---------|------------|--------------|---------|
-| `typescript` | `tsc --lsp --stdio` | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` | `tsconfig.json`, `jsconfig.json`, `package.json` | `npm install -g typescript@7.0.2 --ignore-scripts --include=optional` |
+| `typescript` | `tsc --lsp --stdio` | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` | `tsconfig.json`, `jsconfig.json`, `package.json` | `npm install -g typescript@7.1.2 --ignore-scripts --include=optional` |
 | `swift` | `sourcekit-lsp` | `.swift` | `buildServer.json`, `Package.swift` | Install Swift/Xcode manually |
 | `python` | `pyright-langserver --stdio` | `.py` `.pyi` | `pyrightconfig.json`, `pyproject.toml`, `setup.py`, `requirements.txt` | `npm install -g pyright` |
 | `go` | `gopls` | `.go` | `go.mod`, `go.work` | `go install golang.org/x/tools/gopls@latest` |

@@ -1,0 +1,30 @@
+{
+	"channel": "VRH1 fd 5, Volt to helper",
+	"vectors": [
+		{
+			"name": "heartbeat",
+			"hex": "2e",
+			"decoded": "heartbeat"
+		},
+		{
+			"name": "empty input",
+			"hex": "",
+			"error": "truncated"
+		},
+		{
+			"name": "byte after a heartbeat",
+			"hex": "2e2e",
+			"error": "trailing"
+		},
+		{
+			"name": "0x2F",
+			"hex": "2f",
+			"error": "field"
+		},
+		{
+			"name": "0x00",
+			"hex": "00",
+			"error": "field"
+		}
+	]
+}

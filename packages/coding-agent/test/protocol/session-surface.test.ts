@@ -18,6 +18,7 @@ import {
 	type LiveItem,
 	REMOTE_CAPABILITIES,
 	type RemoteGrant,
+	type RpcSessionListItem,
 } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -36,8 +37,10 @@ import { createLoopbackRpcTransportPair } from "../../src/core/protocol/transpor
 import { serveIrohRemoteConnection } from "../../src/core/remote/iroh/connection.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
+import { SQLiteSessionStoreClient } from "../../src/core/session-store/index.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../suite/host-harness.ts";
 import { createIrohStreamPair } from "../utilities/iroh-stream-pair.ts";
+import { seedSession } from "../utilities/seed-log.ts";
 
 const EXTENSION = "test-extension";
 
@@ -277,6 +280,61 @@ describe("the session surface on the local profile", () => {
 
 		await client.intent("delete_session", { sessionId: deletedId });
 		expect(existsSync(scratchDirectory)).toBe(false);
+	});
+
+	it("pages every listing as the whole one, with the open session in its place and review links for the page alone", async () => {
+		const { harness, conversation } = await setup();
+		const { client } = await connect(harness, conversation);
+		const now = Date.now();
+		const elsewhere = join(harness.tempDir, "elsewhere");
+		mkdirSync(elsewhere);
+		for (const [id, cwd, hours] of [
+			["s-older", conversation.cwd, -2],
+			["s-newer", conversation.cwd, 2],
+			["s-newest", conversation.cwd, 3],
+			["s-elsewhere", elsewhere, 4],
+		] as const) {
+			const manager = await SessionManager.create(cwd, join(harness.tempDir, "sessions"), { id });
+			await seedSession(manager, (seed) => seed.user(`needle in ${id}`).assistant("done"), {
+				at: now + hours * 60 * 60 * 1000,
+			});
+			await manager.closePersistence();
+		}
+		const reviewLookups = vi.spyOn(SQLiteSessionStoreClient.prototype, "findReviewDiscussionChild");
+		cleanups.push(async () => reviewLookups.mockRestore());
+
+		/** The ids of the whole listing, which its pages of two, each from the last one's cursor, add up to. */
+		const listed = async (params: { scope?: "all"; search?: string }): Promise<string[]> => {
+			const paged: RpcSessionListItem[] = [];
+			for (let cursor: string | null | undefined; cursor !== null; ) {
+				reviewLookups.mockClear();
+				const page = await client.query("sessions", {
+					...params,
+					limit: 2,
+					...(cursor === undefined ? {} : { cursor }),
+				});
+				const lookedUp = Object.keys(params).length > 0 ? [] : page.sessions.filter((session) => !session.current);
+				expect(reviewLookups.mock.calls.map(([child]) => child.sessionId)).toEqual(
+					lookedUp.map((session) => session.sessionId),
+				);
+				expect(page.hasMore).toBe(page.nextCursor !== null);
+				paged.push(...page.sessions);
+				cursor = page.nextCursor;
+			}
+			expect(paged).toEqual((await client.query("sessions", params)).sessions);
+			expect(paged.filter((session) => session.current).map((session) => session.sessionId)).toEqual([
+				conversation.id,
+			]);
+			return paged.map((session) => session.sessionId);
+		};
+
+		// Without a message the open session is not stored as listed: it comes first.
+		expect(await listed({})).toEqual([conversation.id, "s-newest", "s-newer", "s-older"]);
+		await client.promptAndWait("needle in the open session");
+		const workspace = ["s-newest", "s-newer", conversation.id, "s-older"];
+		expect(await listed({})).toEqual(workspace);
+		expect(await listed({ scope: "all" })).toEqual(["s-elsewhere", ...workspace]);
+		expect((await listed({ search: "needle" })).sort()).toEqual([...workspace].sort());
 	});
 
 	it("lists sessions by scope and search, with each one's cwd and parent, and renames another session", async () => {

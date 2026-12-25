@@ -23,7 +23,7 @@ const model: Model<"mistral-conversations"> = {
 	maxTokens: 4000,
 };
 
-function chunk(index: number, args: JsonObject) {
+function chunk(index: number, args: JsonObject, id: string | undefined = `call-${index}`) {
 	return {
 		data: {
 			choices: [
@@ -33,7 +33,7 @@ function chunk(index: number, args: JsonObject) {
 						toolCalls: [
 							{
 								index,
-								id: `call-${index}`,
+								id,
 								function: { name: "edit", arguments: args },
 							},
 						],
@@ -115,5 +115,26 @@ describe("Mistral native argument replacement limits", () => {
 		).result();
 		expect(result.stopReason).toBe("toolUse");
 		expect(result.content[0]).toMatchObject({ arguments: { a: 1 } });
+	});
+});
+
+describe("Mistral tool call ids", () => {
+	// The SDK fills in the text "null" for an id the response does not hold.
+	it.each(["null", ""])("gives calls sent with the id %j distinct ids Mistral accepts", async (id) => {
+		mock.stream.mockImplementation(async () =>
+			(async function* () {
+				yield chunk(0, { a: 1 }, id);
+				yield chunk(1, { b: 2 }, id);
+				yield { data: { choices: [{ index: 0, delta: {}, finishReason: "tool_calls" }] } };
+			})(),
+		);
+		const respond = async () => {
+			const { content } = await streamMistral(model, { messages: [] }, { apiKey: "test" }).result();
+			expect(content).toMatchObject([{ arguments: { a: 1 } }, { arguments: { b: 2 } }]);
+			return content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []));
+		};
+		const ids = [...(await respond()), ...(await respond())];
+		expect(new Set(ids).size).toBe(4);
+		for (const callId of ids) expect(callId).toMatch(/^[A-Za-z0-9]{9}$/);
 	});
 });

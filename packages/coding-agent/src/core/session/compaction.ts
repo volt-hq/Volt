@@ -54,7 +54,7 @@ import {
 } from "../compaction/index.ts";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensions/index.ts";
 import { withoutExtensionServices } from "../extensions/services-runtime.ts";
-import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type CustomMessage } from "../messages.ts";
+import { COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, type CustomMessage, convertToLlm } from "../messages.ts";
 import { PLAN_CHECKPOINT_CUSTOM_TYPE } from "../planning.ts";
 import { getLatestCompactionEntry, type SessionEntry, type SessionManager } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
@@ -63,6 +63,8 @@ import { checkResponseCompaction, latestCompactionTime, shouldCompactBeforeConti
 import type { SessionExtensionBinding } from "./extension-binding.ts";
 import type { ModelSettings } from "./model-settings.ts";
 import type { SessionPlanning } from "./planning.ts";
+import { prefixOverhead, projectProviderPrefix } from "./provider-policy.ts";
+import type { SessionToolRuntime } from "./tool-runtime.ts";
 
 const MAX_COMPACTION_SUMMARY_RETRIES = 2;
 const MAX_COMPACTION_RETRY_DELAY_MS = 30_000;
@@ -146,6 +148,7 @@ export interface SessionCompactionHost {
 	thinkingLevel(): ThinkingLevel;
 	fastModeEnabled(): boolean;
 	systemPrompt(): string;
+	tools(): SessionToolRuntime;
 	/** The active branch's messages. */
 	messages(): AgentMessage[];
 	/** A branch-local mutation lease, optionally layered over transport authority. */
@@ -455,6 +458,25 @@ export class SessionCompaction {
 		const contextWindow = model.contextWindow;
 		const tools = this.host.conversation().activeTools;
 		const systemPrompt = this.host.systemPrompt();
+		// Reserve room for the next turn, not for the summary request (which stays active-only).
+		const context = {
+			systemPrompt,
+			tools: [...tools],
+			messages: applyReplayPolicy(convertToLlm([...branchMessages])),
+		};
+		const prefix = projectProviderPrefix(
+			this.host.tools(),
+			{
+				model,
+				state: this.host.conversation().state,
+				context,
+				authority: "provider",
+				dropEntryId: undefined,
+			},
+			true,
+		);
+		// Start with the current policy; earlier controls only survive if their turns do.
+		const overhead = prefixOverhead(context, prefix && { ...prefix, controls: prefix.controls.slice(-1) });
 		const baseTokens = Math.ceil(systemPrompt.length / 4) + estimateToolDefinitionTokens(tools);
 		const plannedCheckpoint = this.host.planning().createCheckpointMessage(this.host.planning().current);
 		const planTokensBefore = plannedCheckpoint ? estimateTokens(plannedCheckpoint) : 0;
@@ -469,21 +491,42 @@ export class SessionCompaction {
 		const fixedTokens =
 			Math.ceil(systemPrompt.length / 4) +
 			planTokensBefore +
+			overhead +
 			maxInstalledCheckpointTokens(contextWindow) +
 			(triggerReserve - settings.reserveTokens);
 		const footprint = (firstKeptEntryId: string): CompactionFootprint => {
 			const retainedCount = retainedMessageCount(pathEntries, firstKeptEntryId);
+			const retained = branchMessages.slice(Math.max(0, branchMessages.length - retainedCount));
+			const retainedTokens = estimateMessagesTokens(retained);
+			let extra = 0;
+			if (prefix) {
+				const first = retained.find(
+					(m) => m.role === "assistant" && m.stopReason !== "aborted" && m.stopReason !== "error",
+				);
+				const start = first?.role === "assistant" ? context.messages.indexOf(first) : context.messages.length;
+				const anchor = prefix.controls.findLastIndex((control) => control.before <= start);
+				extra = prefixOverhead(context, { ...prefix, controls: prefix.controls.slice(Math.max(0, anchor)) });
+				// Optional prefix data must never block a compaction that fits active-only.
+				if (
+					baseTokens +
+						extra +
+						retainedTokens +
+						planTokensBefore +
+						triggerReserve +
+						maxInstalledCheckpointTokens(contextWindow) >
+					contextWindow
+				)
+					extra = 0;
+			}
 			return {
 				contextWindow,
 				reserveTokens: compactionResponseReserve(contextWindow, settings.reserveTokens),
 				retainedCount,
-				retainedTokens: estimateMessagesTokens(
-					branchMessages.slice(Math.max(0, branchMessages.length - retainedCount)),
-				),
+				retainedTokens,
 				triggerTokens: contextWindow - triggerReserve,
 				systemPrompt,
 				tools,
-				baseTokens,
+				baseTokens: baseTokens + extra,
 			};
 		};
 		// A branch of settings entries alone (its model selection) has nothing to compact.

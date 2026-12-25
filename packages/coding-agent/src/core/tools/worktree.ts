@@ -6,6 +6,7 @@ import { type Static, Type } from "typebox";
 import type { ControlWorktreeStatus } from "../../daemon/control-protocol.ts";
 import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
 import { isPathInside } from "../../daemon/workspace-directory.ts";
+import { isWorktreeLocked } from "../../daemon/worktree-lock.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { canonicalizePath } from "../../utils/paths.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
@@ -138,7 +139,14 @@ function workPathIn(worktreeRoot: string, home: GitWorktreeLocation, homeDirecto
 	return isDirectory(counterpart) ? counterpart : worktreeRoot;
 }
 
-function enterResult(details: Extract<WorktreeToolDetails, { action: "enter" }>): AgentToolResult<WorktreeToolDetails> {
+/**
+ * The result of an `enter` call. When another conversation uses the worktree
+ * too, `createAnother` says how this one can create a worktree of its own.
+ */
+function enterResult(
+	details: Extract<WorktreeToolDetails, { action: "enter" }>,
+	createAnother?: string,
+): AgentToolResult<WorktreeToolDetails> {
 	const where = `${details.path}${details.branch ? ` (branch ${details.branch})` : ""}`;
 	const lines = details.unchanged
 		? [`This conversation already works in ${where}.`]
@@ -147,6 +155,11 @@ function enterResult(details: Extract<WorktreeToolDetails, { action: "enter" }>)
 				"Relative paths in read, edit, write, grep, find, and ls, and bash commands, now resolve there, and so do the Git status and language servers. Do not prefix commands with cd to reach it.",
 				"Project instructions (AGENTS.md), settings, permissions, extensions, and trust stay with the directory the conversation started in; this worktree's own copies are not loaded.",
 				"Use worktree exit to move back when the work here is done.",
+				...(createAnother === undefined
+					? []
+					: [
+							`Another conversation, for example a pull request review, is using this worktree too: its edits and yours share one checkout. Create a new worktree instead (${createAnother}) unless sharing is meant.`,
+						]),
 			];
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
@@ -214,6 +227,12 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 		// One spelling of the path, as the worktrees root resolves the agent directory (Windows short names included).
 		const managed = isPathUnderWorktreesRoot(host.agentDir, canonicalizePath(location.worktreeRoot));
 		const record = managed ? await managedRecord(host, homeDirectory, location.worktreeRoot) : undefined;
+		// Before the move, which takes the conversation's own lock. While it works there already, or its commands,
+		// jobs, or reviews run there, it holds the lock itself, so the lock tells nothing of another conversation.
+		const shared =
+			(current?.worktreeRoot === undefined || !samePath(current.worktreeRoot, location.worktreeRoot)) &&
+			host.holders(location.worktreeRoot) === 0 &&
+			isWorktreeLocked(host.agentDir, location.worktreeRoot);
 		await host.move({
 			path,
 			worktreeRoot: location.worktreeRoot,
@@ -221,7 +240,15 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 			...(record?.id === undefined ? {} : { worktreeId: record.id }),
 			...(record?.baseRef === undefined ? {} : { baseRef: record.baseRef }),
 		});
-		return enterResult({ action: "enter", ...base, created: false, managed });
+		const details = { action: "enter" as const, ...base, created: false, managed };
+		if (!shared) return enterResult(details);
+		// Without a daemon that creates worktrees, enter without path fails.
+		return enterResult(
+			details,
+			host.daemon()?.create === undefined
+				? "git worktree add, then worktree enter with path"
+				: "worktree enter without path",
+		);
 	}
 
 	const daemon = host.daemon();
@@ -307,7 +334,24 @@ async function cleanUp(
 	}
 	const daemon = host.daemon();
 	if (daemon?.remove === undefined) return { removed: false, kept: "the volt daemon is not reachable to remove it" };
+	const sessionId = host.sessionId();
 	try {
+		// A finished subagent stays open for clients to view, and keeps its worktree busy until it closes.
+		const subagents = sessionId === undefined ? undefined : await daemon.closeSubagents?.(sessionId, worktreeRoot);
+		if (subagents !== undefined && subagents.open > 0) {
+			const kept =
+				subagents.open === 1
+					? "a subagent of this conversation is running there, or a client is viewing it"
+					: `${subagents.open} subagents of this conversation are running there, or a client is viewing them`;
+			return { removed: false, kept };
+		}
+		if (subagents !== undefined && subagents.closing > 0) {
+			const kept =
+				subagents.closing === 1
+					? "a subagent of this conversation has not finished closing"
+					: `${subagents.closing} subagents of this conversation have not finished closing`;
+			return { removed: false, kept };
+		}
 		await daemon.remove(host.homeDirectory(), worktree.id);
 	} catch (error) {
 		return { removed: false, kept: `the daemon refused to remove it (${daemonError(error)})` };

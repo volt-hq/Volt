@@ -138,7 +138,11 @@ export type ReviewCodeHostIdentityCaptureResult =
 
 export interface ReviewCodeHostContextCaptureOptions {
 	cwd: string;
+	/** Host-pinned executable for every local Git lookup in a potentially probe-eligible capture. */
+	probeGit?: string;
 	number?: string;
+	/** For numbered lookups only: the remote a prepared review recorded. Without it, the checkout selects one. */
+	remote?: string;
 	/** Selected PR identity to verify against workspace resolution, never a repository override. */
 	expectedUrl?: string;
 	maxPullRequestNumber: number;
@@ -195,7 +199,7 @@ export interface ResolvedPullRequestCheckout {
 
 export type ResolvePullRequestCheckoutOptions = Pick<
 	ReviewCodeHostContextCaptureOptions,
-	"cwd" | "number" | "expectedUrl" | "maxPullRequestNumber" | "signal"
+	"cwd" | "number" | "remote" | "expectedUrl" | "maxPullRequestNumber" | "signal"
 >;
 
 export type ResolvePullRequestCheckoutResult =
@@ -238,6 +242,8 @@ export interface CodeHostPullRequestDiscoveryRequest {
 	cwd: string;
 	branch: string;
 	headOid: string;
+	/** Prepared review: the recorded PR's head branch is not the local branch, and its fork may have no remote. */
+	review?: { remote: string; repositoryId: string; headRepositoryId: string; number: number };
 	signal?: AbortSignal;
 }
 
@@ -273,7 +279,22 @@ export type CodeHostHeadPullRequestListResult =
 	| { ok: true; pullRequests: CodeHostHeadPullRequest[] }
 	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
 
-/** An open pull request of a base repository, as its provider lists it to choose one to review. */
+export type CodeHostPullRequestReviewDecision = "approved" | "changes_requested" | "review_required";
+
+/** What a code host names as blocking a merge. */
+export type CodeHostPullRequestMergeBlocker =
+	| "draft"
+	| "conflicts"
+	| "behind"
+	| "checks_failing"
+	| "checks_pending"
+	| "changes_requested"
+	| "review_required";
+
+/**
+ * An open pull request of a base repository, as its provider lists it. Everything past `isDraft` is optional: a
+ * provider leaves out what it cannot say.
+ */
 export interface CodeHostOpenPullRequest {
 	number: number;
 	title: string;
@@ -285,6 +306,35 @@ export interface CodeHostOpenPullRequest {
 	author?: string;
 	/** Epoch milliseconds of the pull request's last update. */
 	updatedAt?: number;
+	/** Epoch milliseconds of when it was opened: what a code host that keeps no last update answers instead. */
+	createdAt?: number;
+	/** The branch it merges into. */
+	baseRefName?: string;
+	/** Its head commit, lowercase: what a merge names so that a head that moved since is not merged. */
+	headRefOid?: string;
+	checks?: ReviewPullRequestCheckSummary;
+	/** Where the code host's reviews of it stand; absent when no review is required or given. */
+	reviewDecision?: CodeHostPullRequestReviewDecision;
+	/** Whether the code host would merge it now; absent when the code host has not said. */
+	mergeState?: "ready" | "blocked";
+	/** What blocks a `blocked` merge, when the code host names it. */
+	mergeBlocker?: CodeHostPullRequestMergeBlocker;
+	/**
+	 * The ways this pull request may merge, its default first, where its branch allows fewer than the list's
+	 * `mergeMethods`; absent when the list's apply.
+	 */
+	mergeMethods?: CodeHostPullRequestMergeMethod[];
+	/** The viewer wrote it. */
+	viewerIsAuthor?: boolean;
+	/** The viewer's own review is requested. */
+	viewerReviewRequested?: boolean;
+}
+
+/** The account a provider's credentials on the host act as. */
+export interface CodeHostViewer {
+	login: string;
+	/** The account may merge pull requests in the listed repository; absent when the code host does not say. */
+	canMerge?: boolean;
 }
 
 export interface CodeHostOpenPullRequestListRequest {
@@ -300,11 +350,103 @@ export type CodeHostOpenPullRequestListResult =
 			ok: true;
 			/** The base repository, in the display format of `ResolvedPullRequestCheckout.pullRequest.repository`. */
 			repository: string;
+			viewer?: CodeHostViewer;
+			/** The ways the repository merges a pull request, its default first; absent when the code host did not say. */
+			mergeMethods?: CodeHostPullRequestMergeMethod[];
 			/** Newest first. */
 			pullRequests: CodeHostOpenPullRequest[];
 			truncated: boolean;
 	  }
 	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
+
+export interface CodeHostIssueLabel {
+	name: string;
+	/** The repository's RGB color as six hex digits without `#`. */
+	color?: string;
+}
+
+/**
+ * An open issue of a repository, as its provider lists it. Everything past `url` is optional: a provider leaves
+ * out what it cannot say. Neither the issue's text nor its comments are part of a listing.
+ */
+export interface CodeHostOpenIssue {
+	number: number;
+	title: string;
+	/** The issue's web URL. */
+	url: string;
+	/** The author's login. */
+	author?: string;
+	/** Epoch milliseconds of the issue's last update. */
+	updatedAt?: number;
+	/** Its labels, as the code host orders them. */
+	labels?: CodeHostIssueLabel[];
+	/** The logins it is assigned to. */
+	assignees?: string[];
+	commentCount?: number;
+	/** The viewer wrote it. */
+	viewerIsAuthor?: boolean;
+	/** It is assigned to the viewer. */
+	viewerIsAssigned?: boolean;
+}
+
+export interface CodeHostOpenIssueListRequest {
+	/** The source checkout whose review remote names the repository, as for `listOpenPullRequests`. */
+	cwd: string;
+	/** Most issues to return; more are reported as `truncated`. */
+	limit: number;
+	signal?: AbortSignal;
+}
+
+export type CodeHostOpenIssueListResult =
+	| {
+			ok: true;
+			/** The repository, in the display format of `listOpenPullRequests`. */
+			repository: string;
+			viewer?: CodeHostViewer;
+			/** Most recently updated first. */
+			issues: CodeHostOpenIssue[];
+			truncated: boolean;
+			/** How many issues the repository has open, when the code host counts them. */
+			openCount?: number;
+	  }
+	/** `issues_disabled`: the repository has issues turned off. */
+	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason | "issues_disabled" };
+
+/** One way a repository merges a pull request: a stable id, and the code host's label for it in title case. */
+export interface CodeHostPullRequestMergeMethod {
+	id: string;
+	label: string;
+}
+
+export interface CodeHostPullRequestMergeRequest {
+	/** The source checkout whose review remote names the base repository, as for `listOpenPullRequests`. */
+	cwd: string;
+	number: number;
+	/** The `id` of a method `listOpenPullRequests` answered. */
+	method: string;
+	/** The head commit the caller saw, lowercase: a pull request on any other head is not merged. */
+	headRefOid: string;
+	signal?: AbortSignal;
+}
+
+/**
+ * Why a pull request was not merged. `failed` is the only reason after which it may have merged: the code host
+ * was asked and its answer was not understood.
+ */
+export type CodeHostPullRequestMergeFailure =
+	| "head_moved"
+	| "not_open"
+	| "blocked"
+	| "method_not_allowed"
+	| "not_permitted"
+	| "not_authenticated"
+	| "unsupported_repository"
+	| "cancelled"
+	| "failed";
+
+export type CodeHostPullRequestMergeResult =
+	/** `repository` is the base repository, in the display format of `listOpenPullRequests`. */
+	{ ok: true; repository: string } | { ok: false; reason: CodeHostPullRequestMergeFailure };
 
 /** One already-associated pull request, identified by its base repository and number. */
 export interface CodeHostPullRequestStatusTarget {
@@ -379,10 +521,35 @@ export interface ReviewCodeHostPublishResult {
 	url?: string;
 }
 
+/**
+ * What a code host calls its things, in title case, for a client that labels them as the provider does. A term
+ * left out takes its value in `DEFAULT_CODE_HOST_TERMS`.
+ */
+export interface CodeHostTerms {
+	pullRequest: string;
+	pullRequests: string;
+	/** Written directly before a pull request number, such as `#`. */
+	pullRequestPrefix: string;
+	/** What a pull request still awaiting its outcome is, such as `Open`. */
+	open: string;
+	check: string;
+	checks: string;
+	/** The verb for landing a pull request, such as `Merge`. */
+	merge: string;
+	/** What a pull request that landed is, such as `Merged`. */
+	merged: string;
+	/** What it tracks work to be done as, such as `Issue`. */
+	issue: string;
+	issues: string;
+	/** Written directly before an issue number, such as `#`. */
+	issuePrefix: string;
+}
+
 /** Pure identity rules for persisted pull request data; must not load provider CLIs or transports. */
 export interface CodeHostIdentity {
 	readonly id: string;
 	readonly displayName: string;
+	readonly terms?: Readonly<Partial<CodeHostTerms>>;
 	/** Hosts trusted to serve pull request author avatars in addition to the pull request host. */
 	readonly avatarHosts?: readonly string[];
 	/** The pull request a web URL of this provider names, with the URL normalized; undefined for any other URL. */
@@ -427,10 +594,21 @@ export interface CodeHostProvider extends CodeHostIdentity {
 		request: CodeHostHeadPullRequestListRequest,
 	): Promise<CodeHostHeadPullRequestListResult>;
 	/**
-	 * Remote review selection: the open pull requests of the repository a numbered `resolvePullRequestCheckout` in
-	 * the same checkout resolves in, so every listed number resolves there.
+	 * The open pull requests of the repository a numbered `resolvePullRequestCheckout` in the same checkout
+	 * resolves in, so every listed number resolves there, with what the code host says of each.
 	 */
 	listOpenPullRequests?(request: CodeHostOpenPullRequestListRequest): Promise<CodeHostOpenPullRequestListResult>;
+	/**
+	 * Merge an open pull request of the repository `listOpenPullRequests` lists in the same checkout, as the
+	 * account the host is signed in as. It merges only a pull request that is still on the named head and that
+	 * the code host itself reports ready: credentials that could override a branch's rules do not.
+	 */
+	mergePullRequest?(request: CodeHostPullRequestMergeRequest): Promise<CodeHostPullRequestMergeResult>;
+	/**
+	 * The open issues of the repository `listOpenPullRequests` lists in the same checkout, most recently updated
+	 * first. A listing names each issue; it does not carry what the issue says.
+	 */
+	listOpenIssues?(request: CodeHostOpenIssueListRequest): Promise<CodeHostOpenIssueListResult>;
 	/** Daemon change status refresh for pull requests this provider associated. */
 	refreshPullRequestStatuses?(request: CodeHostPullRequestStatusRequest): Promise<CodeHostPullRequestStatusOutcome[]>;
 }

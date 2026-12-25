@@ -22,9 +22,9 @@ import { createTestResourceLoader } from "./utilities.ts";
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
 
-function codexToken(): string {
+function codexToken(accountId = "account-123"): string {
 	const payload = Buffer.from(
-		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "account-123" } }),
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
 	).toString("base64url");
 	return `header.${payload}.signature`;
 }
@@ -272,6 +272,58 @@ describe("createAgentSession session manager defaults", () => {
 		closePersistence.mockRestore();
 	});
 
+	it("shares only Codex subscription routing within a project and account over SSE", async () => {
+		const requests: { headers: Headers; key: unknown }[] = [];
+		vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+			requests.push({ headers: new Headers(init.headers), key: JSON.parse(String(init.body)).prompt_cache_key });
+			const event = { type: "response.completed", response: { id: "mock-response", status: "completed" } };
+			return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		const other = join(tempDir, "other");
+		mkdirSync(other);
+		async function send(directory: string, projectCwd: string, accountId: string, oauth = true) {
+			const access = codexToken(accountId);
+			const authStorage = AuthStorage.inMemory({
+				"openai-codex": oauth
+					? { type: "oauth", accountId, access, refresh: "mock", expires: Date.now() + 3600000 }
+					: { type: "api_key", key: access },
+			});
+			const { session } = await createAgentSession({
+				cwd: directory,
+				projectCwd,
+				agentDir,
+				model: getModel("openai-codex", "gpt-6.3-astra")!,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				settingsManager: SettingsManager.inMemory({ transport: "sse", retry: { enabled: false } }),
+				resourceLoader: createTestResourceLoader(),
+				sessionManager: SessionManager.inMemory(directory),
+				disableMcp: true,
+			});
+			sessions.push(session);
+			// An unnamed session titles itself with a second request. That one ignores the SSE setting, so it
+			// tries a real WebSocket first and reaches this fetch only if the connection fails in time.
+			await session.setSessionName("routing");
+			await session.prompt("hello");
+			expect(requests).toHaveLength(1);
+			const { headers, key } = requests.pop()!;
+			expect(key).toBe(session.sessionId);
+			expect(headers.get("x-client-request-id")).toBe(session.sessionId);
+			const route = headers.get("session-id");
+			if (oauth) expect(route).not.toBe(session.sessionId);
+			else expect(route).toBe(session.sessionId);
+			return route;
+		}
+		const route = await send(cwd, cwd, "first-account");
+		expect(route).toMatch(/^[a-f0-9-]{36}$/);
+		expect(await send(other, realpathSync(cwd), "first-account")).toBe(route);
+		expect(await send(cwd, other, "first-account")).not.toBe(route);
+		expect(await send(cwd, cwd, "second-account")).not.toBe(route);
+		await send(cwd, cwd, "first-account", false);
+	});
+
 	it("uses agentDir and session identity for generated image artifacts", async () => {
 		const token = codexToken();
 		const authStorage = AuthStorage.inMemory();
@@ -347,6 +399,57 @@ describe("createAgentSession session manager defaults", () => {
 
 		session.dispose();
 		await session.waitForClosed();
+	});
+
+	it("starts supported sessions with the saved Fast default without changing existing branches", async () => {
+		const model = getModel("openai", "gpt-5.4")!;
+		const open = async (sessionManager?: SessionManager) => {
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				model,
+				sessionManager,
+				agentMode: "plan",
+				resourceLoader: createTestResourceLoader(),
+				disableMcp: true,
+			});
+			sessions.push(session);
+			return session;
+		};
+		const original = await open();
+		const ref = original.sessionRef!;
+		expect(original.fastModeEnabled).toBe(false);
+		original.dispose();
+		await original.waitForClosed();
+
+		const settings = SettingsManager.create(cwd, agentDir);
+		settings.setDefaultFastMode(true);
+		await settings.flush();
+		const fresh = await open();
+		expect(fresh.fastModeEnabled).toBe(true);
+		expect(fresh.sessionManager.getBranch().filter((entry) => entry.type === "fast_mode_change")).toHaveLength(1);
+		expect((await open(await SessionManager.open(ref))).fastModeEnabled).toBe(false);
+
+		const seeded = SessionManager.inMemory(cwd);
+		await seeded.logWriter.appendFastModeChange(false);
+		expect((await open(seeded)).fastModeEnabled).toBe(false);
+		settings.setDefaultFastMode(false);
+		await settings.flush();
+		expect((await open()).fastModeEnabled).toBe(false);
+		expect(fresh.fastModeEnabled).toBe(true);
+	});
+
+	it("does not enable Fast on an unsupported startup model", async () => {
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: getModel("anthropic", "claude-haiku-4-5")!,
+			settingsManager: SettingsManager.inMemory({ defaultFastMode: true }),
+			resourceLoader: createTestResourceLoader(),
+			disableMcp: true,
+		});
+		sessions.push(session);
+		expect(session.fastModeEnabled).toBe(false);
 	});
 
 	it("persists a model policy when Fast mode is pre-seeded for a new session", async () => {
@@ -464,6 +567,47 @@ describe("createAgentSession session manager defaults", () => {
 			.filter((entry) => entry.type === "model_change")
 			.map((entry) => `${entry.provider}/${entry.modelId}`);
 		expect(modelChanges).toEqual([`${staleModel.provider}/${staleModel.id}`, `${fallback.provider}/${fallback.id}`]);
+	});
+
+	it("records a configured startup model only when the branch does not already name it", async () => {
+		const faux = createFauxProvider({ models: [{ id: "configured-model" }, { id: "other-model" }] });
+		const configured = faux.getModel("configured-model")!;
+		const other = faux.getModel("other-model")!;
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey(configured.provider, "faux-key");
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		modelRegistry.registerProvider(configured.provider, {
+			baseUrl: configured.baseUrl,
+			apiKey: "faux-key",
+			api: faux.api,
+			models: faux.models,
+		});
+		const modelChangesAfterStart = async (logged: typeof configured | undefined) => {
+			const sessionManager = SessionManager.inMemory(cwd);
+			if (logged) await sessionManager.logWriter.appendModelChange(logged.provider, logged.id);
+			await sessionManager.logWriter.appendMessage({ role: "user", content: "earlier work", timestamp: Date.now() });
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				authStorage,
+				modelRegistry,
+				model: configured,
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: createTestResourceLoader(),
+				sessionManager,
+				disableMcp: true,
+				noTools: "all",
+			});
+			sessions.push(session);
+			return session.sessionManager
+				.getBranch()
+				.filter((entry) => entry.type === "model_change")
+				.map((entry) => entry.modelId);
+		};
+
+		expect(await modelChangesAfterStart(configured)).toEqual([configured.id]);
+		expect(await modelChangesAfterStart(other)).toEqual([other.id, configured.id]);
+		expect(await modelChangesAfterStart(undefined)).toEqual([configured.id]);
 	});
 
 	it("uses scoped-model bootstrap when Fast mode is pre-seeded for a new session", async () => {

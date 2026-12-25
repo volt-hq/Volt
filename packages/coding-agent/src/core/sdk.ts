@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { AgentMessage, ConversationStreamOptions, StreamFn, ThinkingLevel } from "@hansjm10/volt-agent-core";
 import {
@@ -5,6 +6,7 @@ import {
 	type Message,
 	type Model,
 	type PromptCacheRefresher,
+	supportsFastInference,
 	type ToolArgumentLimits,
 } from "@hansjm10/volt-ai";
 import { getAgentDir } from "../config.ts";
@@ -18,6 +20,7 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import { formatGoalList, GOAL_CUSTOM_TYPE, isCheckpointOfObjective, isGoalCheckpoint } from "./goal.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -38,6 +41,7 @@ import {
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
 	type PlanningState,
+	planningStateNeedsCheckpoint,
 } from "./planning.ts";
 import { mergeProviderAttributionHeaders } from "./provider-attribution.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -73,7 +77,34 @@ function hasCanonicalPlanningMessage(
 	planning: PlanningState,
 	checkpoint: string,
 ): boolean {
-	const plan = planning.plan;
+	const { plan, goal } = planning;
+	if (goal) {
+		// A goal has no revision, and its list may go back to an earlier state, so only the newest message with a list
+		// counts: a checkpoint, which the message that starts or resumes a goal is too, or the result of an update_goal
+		// call that was not refused.
+		const newestCheckpoint = messages.findLast(
+			(message) =>
+				message.role === "custom" &&
+				(message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE ||
+					(message.customType === GOAL_CUSTOM_TYPE &&
+						typeof message.content === "string" &&
+						isGoalCheckpoint(message.content))),
+		);
+		const given = newestCheckpoint?.role === "custom" ? newestCheckpoint.content : undefined;
+		if (typeof given !== "string") return false;
+		const newest = messages.findLast(
+			(message) =>
+				message === newestCheckpoint ||
+				(message.role === "toolResult" && message.toolName === "update_goal" && !message.isError),
+		);
+		if (newest?.role !== "toolResult") return given === checkpoint;
+		// The result starts with the list, and the objective has to be in the checkpoint before it.
+		return (
+			newest.content[0]?.type === "text" &&
+			newest.content[0].text === formatGoalList(goal) &&
+			isCheckpointOfObjective(given, goal.objective)
+		);
+	}
 	if (!plan) return true;
 	return messages.some((message) => {
 		if (
@@ -86,10 +117,6 @@ function hasCanonicalPlanningMessage(
 		const details = message.details as { plan?: { id?: unknown; revision?: unknown } } | undefined;
 		return details?.plan?.id === plan.id && details.plan.revision === plan.revision;
 	});
-}
-
-function planningStateNeedsCheckpoint(planning: PlanningState): boolean {
-	return planning.plan !== null && (planning.mode === "plan" || planning.plan.phase === "active");
 }
 
 export interface CreateAgentSessionOptions {
@@ -445,10 +472,13 @@ async function createAgentSessionWithTrackedResources(
 		}
 	}
 
-	// Check if session has existing branch state to restore, including message-free durable policy.
+	// Check before startup options (such as Plan mode) add entries. A resumed branch or a
+	// seeded handoff owns its Fast policy, even when off is implicit in the log.
+	const freshSession = sessionManager.getOrdinal() === 0;
 	let planning = branchPlanningState(sessionManager.getConversationState().planning);
-	if (options.agentMode !== undefined && planning.mode !== options.agentMode) {
-		await sessionManager.logWriter.appendPlanningState({ ...planning, mode: options.agentMode });
+	if (options.agentMode !== undefined && (planning.mode !== options.agentMode || planning.goal)) {
+		// Selecting a mode drops the goal, as `setAgentMode` does.
+		await sessionManager.logWriter.appendPlanningState({ mode: options.agentMode, plan: planning.plan });
 		planning = branchPlanningState(sessionManager.getConversationState().planning);
 	}
 	if (options.sessionStartEvent?.reason !== "new" && planningStateNeedsCheckpoint(planning)) {
@@ -649,6 +679,11 @@ async function createAgentSessionWithTrackedResources(
 		model: Parameters<StreamFn>[0],
 		options: Parameters<StreamFn>[2],
 	): NonNullable<Parameters<StreamFn>[2]> => {
+		// Give Codex an opaque project scope, not a path or a replacement conversation ID.
+		const useWorkspaceCache =
+			model.provider === "openai-codex" &&
+			model.api === "openai-codex-responses" &&
+			modelRegistry.isUsingOAuth(model);
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		// SDKs treat timeout=0 as 0ms (immediate timeout), not "no timeout".
@@ -663,6 +698,14 @@ async function createAgentSessionWithTrackedResources(
 			maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
 			maxRetryDelayMs: options?.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
 			headers: providerRequestHeaders(model, options),
+			...(useWorkspaceCache
+				? {
+						metadata: {
+							...options?.metadata,
+							codexCacheWorkspace: createHash("sha256").update(projectCwd).digest("hex"),
+						},
+					}
+				: {}),
 			requestDiagnostics: options?.requestDiagnostics ?? requestDiagnostics,
 		};
 	};
@@ -693,11 +736,25 @@ async function createAgentSessionWithTrackedResources(
 	};
 	// Persist explicit startup overrides and fill any policy dimensions that were
 	// absent from setup-only sessions (for example a pre-seeded Fast policy).
-	if (model && (options.model !== undefined || existingSession.model === null)) {
+	// A model the branch already names needs no second entry.
+	if (
+		model &&
+		(options.model !== undefined || existingSession.model === null) &&
+		(existingSession.model?.provider !== model.provider || existingSession.model.modelId !== model.id)
+	) {
 		await sessionManager.logWriter.appendModelChange(model.provider, model.id);
 	}
 	if (options.thinkingLevel !== undefined || !hasThinkingEntry) {
 		await sessionManager.logWriter.appendThinkingLevelChange(thinkingLevel);
+	}
+	if (
+		freshSession &&
+		!isSubagentRuntime &&
+		settingsManager.getDefaultFastMode() &&
+		model &&
+		supportsFastInference(model)
+	) {
+		await sessionManager.logWriter.appendFastModeChange(true);
 	}
 
 	const gitContextProvider = options.gitContextProvider ?? new GitContextProvider(cwd);
@@ -741,6 +798,7 @@ async function createAgentSessionWithTrackedResources(
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
 		mcpManager,
 		mcpManagerFactory: options.disableMcp || suppliedMcpManager ? undefined : createDefaultMcpManager,
+		createSession: createAgentSession,
 	});
 	untransferredFinalizers.length = 0;
 	return {

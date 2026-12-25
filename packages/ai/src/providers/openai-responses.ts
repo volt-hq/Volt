@@ -27,9 +27,11 @@ import {
 	processResponsesStream,
 	type ResponsesStop,
 	type ResponsesUsageReport,
+	responsesToolChoice,
 	scaleCost,
 } from "./openai-responses-shared.ts";
 import { resolvePromptCacheRetention, supportsPromptCacheMode } from "./prompt-cache.ts";
+import { rememberRejection, unsupportedControl, usablePrefix } from "./provider-prefix.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -86,8 +88,19 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 		const cacheSessionId = cacheRetention === "none" ? undefined : options.sessionId;
 		const client = createClient(model, context, apiKey, options.headers, cacheSessionId, options.env);
 		const payload = buildParams(model, context, options);
+		const projected = payload.tool_choice !== undefined;
 		return {
 			payload,
+			prefixRejected(error) {
+				if (
+					!projected ||
+					!(error instanceof OpenAI.APIError) ||
+					!unsupportedControl(error.status, error.error, "responses")
+				)
+					return false;
+				rememberRejection(model, options.sessionId);
+				return true;
+			},
 			async send(params, { signal }) {
 				const { data, response } = await client.responses
 					.create(params, {
@@ -189,13 +202,15 @@ function createClient(
 }
 
 function buildParams(model: Model<"openai-responses">, context: Context, options: OpenAIResponsesOptions | undefined) {
-	const messages = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS);
+	const prefix = usablePrefix(model, context, options);
+	const messages = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS, { prefix });
 
 	const cacheRetention = resolvePromptCacheRetention(model, options?.cacheRetention);
 	const disableImplicitPromptCache = cacheRetention === "none" && supportsPromptCacheMode(model, "explicit");
 	const params: ResponseCreateParamsStreaming & { prompt_cache_options?: { mode: "explicit" } } = {
 		model: model.id,
 		input: messages,
+		...(prefix && { tool_choice: responsesToolChoice(prefix) }),
 		stream: true,
 		prompt_cache_key: cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId),
 		prompt_cache_retention: getPromptCacheRetention(cacheRetention),
@@ -215,8 +230,9 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 		params.service_tier = options.serviceTier;
 	}
 
-	if (context.tools && context.tools.length > 0) {
-		params.tools = convertResponsesTools(context.tools);
+	const tools = prefix?.tools ?? context.tools;
+	if (tools?.length) {
+		params.tools = convertResponsesTools(tools);
 	}
 
 	if (model.reasoning) {

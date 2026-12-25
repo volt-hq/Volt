@@ -32,6 +32,7 @@ import {
 	settingValueProblem,
 } from "./extensions/settings.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
+import type { InferenceAccounting } from "./inference-accounting.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { formatSchemaError } from "./protocol/schema-errors.ts";
 import {
@@ -66,7 +67,12 @@ import {
 	validateReviewFollowUps,
 	validateReviewVerification,
 } from "./review-report.ts";
-import type { ReviewChangedFileStatus, ReviewSnapshot, ReviewSnapshotIdentity } from "./review-snapshot.ts";
+import {
+	type ReviewChangedFileStatus,
+	ReviewHeadUnrepresentableError,
+	type ReviewSnapshot,
+	type ReviewSnapshotIdentity,
+} from "./review-snapshot.ts";
 import { isExtensionReviewEngine, settlePreviousFindings } from "./review-state.ts";
 import {
 	createReviewSnapshotTools,
@@ -76,6 +82,7 @@ import {
 	type ReviewObservedCoverage,
 	ReviewRunCoverage,
 } from "./review-tools.ts";
+import type { ReviewUsageAttempt, ReviewUsageCollector } from "./review-usage.ts";
 
 /** An engine's name within its extension. */
 export const REVIEW_ENGINE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -85,6 +92,17 @@ export const EXTENSION_REVIEW_ENGINES_MAX = 8;
 
 /** Most characters of an engine's label, description, and cost note. */
 const ENGINE_TEXT_MAX_CHARS = 500;
+
+/**
+ * The accounting pass each phase of an engine's own sessions is recorded as. Pass 1 is the host's own, over the
+ * earlier findings the engine left. The sessions of one phase share a pass, so however many an engine runs, the
+ * record keeps one row per phase, model, and service tier, far below the 1,024 it can hold.
+ */
+const ENGINE_PASS_IDS: Readonly<Record<ReviewUsageAttempt["phase"], number>> = {
+	discovery: 2,
+	verification: 3,
+	presentation: 4,
+};
 
 const TARGET_KINDS: readonly ReviewTarget["kind"][] = ["uncommitted", "branch", "branch_uncommitted", "pr", "commit"];
 
@@ -247,12 +265,26 @@ function deepFreeze<T>(value: T): T {
 	return value;
 }
 
+/**
+ * A review that cannot start as it was asked for: something to correct (`invalid_input`), or what this client or
+ * project may not do (`not_allowed`). The message says what is wrong, for whoever started it.
+ */
+export class ReviewStartError extends Error {
+	readonly code: "invalid_input" | "not_allowed";
+
+	constructor(code: "invalid_input" | "not_allowed", message: string) {
+		super(message);
+		this.name = "ReviewStartError";
+		this.code = code;
+	}
+}
+
 /** Parameters that cannot be used; `localOnly` says a remote client set one only a local client may. */
-export class ReviewEngineParametersError extends Error {
+export class ReviewEngineParametersError extends ReviewStartError {
 	readonly reason: "invalid" | "local_only";
 
 	constructor(reason: "invalid" | "local_only", message: string) {
-		super(message);
+		super(reason === "local_only" ? "not_allowed" : "invalid_input", message);
 		this.name = "ReviewEngineParametersError";
 		this.reason = reason;
 	}
@@ -467,6 +499,15 @@ export interface ReviewEngineContext {
 	readonly modelRegistry: ModelRegistry;
 	/** The conversation's current model when the review started, if it has one: an engine may prefer its provider. */
 	readonly model: Model<Api> | undefined;
+	/**
+	 * Where a model session the engine starts reports what it used: pass it to
+	 * `createAgentSession({ inferenceAccounting })`. `phase` is `discovery` for reviewers and for clustering their
+	 * claims, `verification` for verifiers, and `presentation` for a session that only words the result; another one
+	 * throws. Reporting every session is the engine's duty: the host cannot see one it is not told of, and once any
+	 * reported, the run's record gives their sum, with the host's own pass, as the review's complete total. Every
+	 * request counts as a turn, a session's compactions included.
+	 */
+	inferenceAccounting(phase: ReviewUsageAttempt["phase"]): InferenceAccounting;
 	/** Whether the project is trusted, so project-local settings apply. */
 	isProjectTrusted(): boolean;
 	/** Fine-grained progress and detail (UI data), which clients see live. */
@@ -508,8 +549,9 @@ export interface ReviewEngineContext {
 	 * one. When the review was started with a setup (such as installing dependencies), it has run there once, when the
 	 * checkout was made, so commands find what a working copy has; a setup that fails rejects with its output. Release
 	 * a checkout once done with it, so a later call reuses it instead of setting up another. Every checkout is removed
-	 * when the review ends. A platform that cannot represent snapshot filenames rejects checkout access; use
-	 * the pass's snapshot tools instead, without decoding their path references.
+	 * when the review ends. Rejects with the reason, and the path where it is known, when the filesystem cannot hold a
+	 * name of the head. Leave that error uncaught when your engine needs a checkout: it tells the user that a standard
+	 * review works. Otherwise use the pass's snapshot tools instead, without decoding their path references.
 	 */
 	checkout(): Promise<ReviewEngineCheckout>;
 }
@@ -559,6 +601,8 @@ export interface ReviewEngineRunOptions {
 	target: ReviewTarget;
 	controls: ReviewRunControls;
 	cwd: string;
+	/** The run's accounting, which the engine's own sessions report to. */
+	accounting: ReviewUsageCollector;
 	/** The findings the earlier run this review follows left open. */
 	previousFindings?: readonly ReviewFinding[];
 	/** The fingerprints of the findings that run dismissed: they are not reported again. */
@@ -626,6 +670,7 @@ export class ReviewEngineRun {
 	private readonly target: ReviewTarget;
 	private readonly controls: ReviewRunControls;
 	private readonly cwd: string;
+	private readonly accounting: ReviewUsageCollector;
 	private readonly previousFindings: readonly ReviewFinding[];
 	private readonly suppressedFingerprints: ReadonlySet<string>;
 	private readonly followUps: boolean;
@@ -647,6 +692,7 @@ export class ReviewEngineRun {
 		this.target = options.target;
 		this.controls = controlsWithDefaults(options.controls);
 		this.cwd = options.cwd;
+		this.accounting = options.accounting;
 		this.previousFindings = structuredClone(options.previousFindings ?? []);
 		this.suppressedFingerprints = new Set(options.suppressedFingerprints);
 		this.followUps = options.followUps === true;
@@ -712,6 +758,7 @@ export class ReviewEngineRun {
 		if (host.commandsRun.length > 0) {
 			coverage.residualRisk = coverage.residualRisk.filter((risk) => risk !== STATIC_REVIEW_LIMITATION);
 		}
+		if (host.limitation !== undefined) coverage.residualRisk.unshift(host.limitation);
 	}
 
 	/** The run is over: its context refuses further calls. */
@@ -760,6 +807,7 @@ export class ReviewEngineRun {
 					includeOptional: controls.includeOptional,
 				},
 			}),
+			inferenceAccounting: (phase) => this.inferenceAccounting(phase),
 			changedFiles: () => this.changedFiles(),
 			pass: () => this.pass(),
 			hasTextFile: async (path, side) => {
@@ -776,10 +824,22 @@ export class ReviewEngineRun {
 		return Object.freeze(context);
 	}
 
+	private inferenceAccounting(phase: ReviewUsageAttempt["phase"]): InferenceAccounting {
+		this.assertLive();
+		if (!Object.hasOwn(ENGINE_PASS_IDS, phase)) {
+			throw new Error(
+				`Unknown review accounting phase ${JSON.stringify(phase)}: use ${Object.keys(ENGINE_PASS_IDS).join(", ")}`,
+			);
+		}
+		const passId = ENGINE_PASS_IDS[phase];
+		return (model) =>
+			this.accounting.start({ passId, phase, purpose: "findings", round: 1, attempt: 1, kind: "turn" }, model);
+	}
+
 	private async checkout(signal: AbortSignal): Promise<ReviewEngineCheckout> {
 		this.assertLive();
 		const reused = this.idleCheckouts.pop();
-		const path = reused ?? (await this.snapshot.materializeHead());
+		const path = reused ?? (await this.materializeHead());
 		if (reused === undefined && this.setup) await setUpReviewCheckout(path, this.setup, this.shellPath, signal);
 		let released = false;
 		return Object.freeze({
@@ -799,6 +859,18 @@ export class ReviewEngineRun {
 				if (!this.ended) this.idleCheckouts.push(path);
 			},
 		});
+	}
+
+	private async materializeHead(): Promise<string> {
+		try {
+			return await this.snapshot.materializeHead();
+		} catch (error) {
+			if (!(error instanceof ReviewHeadUnrepresentableError)) throw error;
+			throw new Error(
+				`This engine needs a checkout of the reviewed head, and none can be made here; a standard review works without one. ${error.message}`,
+				{ cause: error },
+			);
+		}
 	}
 
 	private changedFiles(): ReviewEngineChangedFile[] {

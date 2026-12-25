@@ -6,13 +6,16 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { createLoopbackClient, type LoopbackClient } from "../../src/client/protocol-client.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
 import { queryRegistry } from "../../src/core/protocol/queries/index.ts";
 import { createIrohRemoteRpcGrant } from "../../src/core/remote/iroh/access-grant.ts";
+import { executeReviewWorkflow, prepareReviewWorkflow } from "../../src/core/review.ts";
 import type { ReviewEngineContext } from "../../src/core/review-engine.ts";
+import { startConversationReview } from "../../src/core/review-start.ts";
 import { getReviewRun } from "../../src/core/review-state.ts";
 import { createHostHarness, type HostHarness } from "./host-harness.ts";
 
@@ -194,6 +197,75 @@ describe("a review engine an extension registers", () => {
 		expect(runs[1]!.params).toEqual({ workers: 30, thinking: "high", exec: false });
 	});
 
+	test.each(["local", "remote"])(
+		"%s streamlined verification stays on standard, never grants a shell, and requires project trust",
+		async (mode) => {
+			const { source, client, runs, harness } = await setup();
+			// The harness's agent directory also holds the audit logs written by the first review.
+			const target = { target: "uncommitted", scope: "src/**" } as const;
+			const input = { ...target, engineParams: { streamlined: true } };
+			const remoteStart = (streamlined: boolean) =>
+				startConversationReview(
+					source.session,
+					{ cwd: source.cwd, agentDir: source.services.agentDir },
+					{ prepare: prepareReviewWorkflow, execute: executeReviewWorkflow },
+					{ kind: "uncommitted" },
+					{
+						remote: true,
+						...(streamlined ? { engineParams: input.engineParams } : {}),
+						controls: { scope: [target.scope] },
+					},
+				);
+			source.session.settingsManager.setProjectTrusted(false);
+			expect((await client.query("review.engines", {})).standardReviewParameters).toBeUndefined();
+			await expect(mode === "remote" ? remoteStart(true) : client.intent("review", input)).rejects.toThrow(
+				/trusted project/,
+			);
+			source.session.settingsManager.setProjectTrusted(true);
+			let previous: string | undefined;
+			for (const streamlined of [true, false]) {
+				let tools: string[] = [];
+				harness.faux.setResponses([
+					fauxAssistantMessage(
+						fauxToolCall("report_review_candidates", { summary: "None", candidates: [], limitations: [] }),
+						{ stopReason: "toolUse" },
+					),
+					(context) => {
+						tools = context.tools?.map((tool) => tool.name) ?? [];
+						return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
+					},
+					fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
+					fauxAssistantMessage(
+						fauxToolCall("report_review_verification", {
+							summary: "Done",
+							assessment: "complete",
+							decisions: [],
+							priorFindingDecisions: [],
+							limitations: [],
+						}),
+						{ stopReason: "toolUse" },
+					),
+				]);
+				const started =
+					mode === "remote"
+						? { result: await remoteStart(streamlined) }
+						: await client.intent("review", streamlined ? input : target);
+				const runId = (started as { result: { workId: string } }).result.workId;
+				// Wait for the review itself, not waitFor's 1 s default: the first review in a worker is the slowest.
+				await source.session.work.settled(runId);
+				const run = getReviewRun(source.session.sessionManager, runId);
+				expect(run?.status).toBe("completed");
+				expect(run?.parentRunId).toBe(previous);
+				previous = runId;
+				expect(tools.includes("replay_regression")).toBe(streamlined);
+				expect(tools).not.toContain("bash");
+				expect(tools).not.toContain("run_code");
+				expect(await client.query("review.result", { runId })).toMatchObject({ engine: "standard" });
+			}
+			expect(runs).toEqual([]);
+		},
+	);
+
 	test.each([
 		[
 			"a parameter the engine does not declare",
@@ -203,14 +275,14 @@ describe("a review engine an extension registers", () => {
 		["a value out of bounds", { engineParams: { workers: 99 } }, "workers must be at most 32"],
 		["a value of the wrong type", { engineParams: { workers: "many" } }, "workers must be an integer"],
 		[
-			"options for the built-in pipeline",
+			"extension options for the built-in pipeline",
 			{ engine: "standard", engineParams: { workers: 4 } },
-			"Engine options need an engine other than standard",
+			"Unknown standard review option; expected streamlined",
 		],
 		[
-			"options with no engine",
+			"extension options with no engine",
 			{ engine: undefined, engineParams: { workers: 4 } },
-			"Engine options need an engine other than standard",
+			"Unknown standard review option; expected streamlined",
 		],
 	])("refuses %s before anything starts", async (_name, input, message) => {
 		const { client, runs, source } = await setup();

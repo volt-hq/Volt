@@ -137,8 +137,9 @@ export interface StreamOptions {
 	 */
 	cacheRetention?: CacheRetention;
 	/**
-	 * Record redacted diagnostics of each request sent, for providers that support them
-	 * (OpenAI Codex). Providers that do not support this option ignore it. Default: false.
+	 * Add redacted fingerprints to the diagnostic record of each request sent, for providers
+	 * that support them (OpenAI Codex). OpenAI Codex records the transport and continuation
+	 * reason without it. Providers that do not support this option ignore it. Default: false.
 	 */
 	requestDiagnostics?: boolean;
 	/**
@@ -152,6 +153,14 @@ export interface StreamOptions {
 	 * Return undefined to keep the payload unchanged.
 	 */
 	onPayload?: (payload: unknown, model: Model<Api>) => unknown | undefined | Promise<unknown | undefined>;
+	/**
+	 * Tool call ids the conversation used that the context's messages no longer hold, such as those of failed
+	 * responses and of messages before a compaction. Read at the first tool call of a response: a call whose id is
+	 * empty, in the context, or among these gets a fresh one.
+	 */
+	usedToolCallIds?: () => Iterable<string>;
+	/** Discard the rejected snapshot and supply a current-authority check for active-only recovery. */
+	onProviderPrefixRejected?: () => () => boolean;
 	/**
 	 * Optional callback invoked after an HTTP response is received and before
 	 * its body stream is consumed.
@@ -179,7 +188,8 @@ export interface StreamOptions {
 	/**
 	 * Maximum retries of a request the provider rejected before streaming any of its response.
 	 * Only retryable failures (rate limits, overload, server, network, and timeout errors) retry.
-	 * Default: 0.
+	 * Default: 0 ordinary retries. An explicit prefix validation rejection allows one rebuilt
+	 * active-only send unless this limit is explicitly zero. That send consumes a retry.
 	 */
 	maxRetries?: number;
 	/**
@@ -500,7 +510,20 @@ export type ContextMessage =
 	| AssistantMessage
 	| ToolResultMessage;
 
+/** A wire-only alternative to the active prompt and tools. Never used for execution. */
+export interface ProviderPrefix {
+	readonly systemPrompt: string;
+	readonly tools: Tool[];
+	readonly controls: readonly {
+		/** Index of a retained assistant in Context.messages, or messages.length. */
+		readonly before: number;
+		readonly instructions: string;
+		readonly active: readonly string[];
+	}[];
+}
+
 export interface Context {
+	providerPrefix?: ProviderPrefix;
 	systemPrompt?: string;
 	messages: ContextMessage[];
 	tools?: Tool[];
@@ -825,6 +848,18 @@ export interface Model<TApi extends Api> {
 		output: number; // $/million tokens
 		cacheRead: number; // $/million tokens
 		cacheWrite: number; // $/million tokens
+		/**
+		 * Long-context prices. A request whose whole input (input plus cache reads and writes) is strictly above
+		 * `inputTokensAbove` pays the tier's prices for all of its tokens, output included. The highest tier passed
+		 * applies, and a price it leaves out is the base price.
+		 */
+		tiers?: {
+			inputTokensAbove: number;
+			input?: number;
+			output?: number;
+			cacheRead?: number;
+			cacheWrite?: number;
+		}[];
 	};
 	contextWindow: number;
 	maxTokens: number;

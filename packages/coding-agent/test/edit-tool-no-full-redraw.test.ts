@@ -8,7 +8,7 @@ import { initTheme } from "../src/core/theme/runtime.ts";
 import {
 	applyEditsToNormalizedContent,
 	type Edit,
-	generateDiffString,
+	generateEditDiff,
 	normalizeToLF,
 } from "../src/core/tools/edit-diff.ts";
 import { presentEdit } from "../src/core/tools/presenters.ts";
@@ -19,7 +19,7 @@ import { ToolCallRow, type ToolCallRowUpdate } from "../src/modes/interactive/co
 async function diffForEdits(filePath: string, edits: Edit[]) {
 	const content = normalizeToLF(await readFile(filePath, "utf8"));
 	const { baseContent, newContent } = applyEditsToNormalizedContent(content, edits, filePath);
-	return generateDiffString(baseContent, newContent);
+	return generateEditDiff(filePath, baseContent, newContent);
 }
 
 function editSnapshot(input: ToolPresentInput): ToolCallRowUpdate {

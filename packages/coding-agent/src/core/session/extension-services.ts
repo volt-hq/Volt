@@ -191,6 +191,7 @@ export class SessionExtensionServices {
 		boundary: ConversationRequestBoundary,
 		context: Context,
 		signal?: AbortSignal,
+		prefixOverhead = 0,
 	): Promise<ConversationRequestContext | undefined> {
 		if (!this.host.isCurrent() || signal?.aborted) return undefined;
 		const batch = boundary.batch;
@@ -248,6 +249,7 @@ export class SessionExtensionServices {
 		}
 		const reserve = this.host.settingsManager.getCompactionSettings(model).reserveTokens;
 		const mandatory =
+			prefixOverhead +
 			estimateMessagesTokens(context.messages) +
 			estimateToolDefinitionTokens(context.tools) +
 			Math.ceil((context.systemPrompt?.length ?? 0) / 4);
@@ -383,12 +385,11 @@ export class SessionExtensionServices {
 			if (failure) return failure;
 			for (const { policy, callback } of policies) {
 				const result = await withoutExtensionServices(() =>
-					callback?.call(policy, { ...event, input }, request.signal),
+					callback?.call(policy, { ...event, input: structuredClone(input) }, request.signal),
 				);
 				failure = check(input);
 				if (failure) return failure;
 				if (result?.block) return { status: "denied", reason: "host_gate" };
-				input = validate(input);
 			}
 			failure = check(input);
 			if (failure) return failure;

@@ -20,13 +20,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Compile } from "typebox/compile";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ExtensionInventoryProbeOutputSchema } from "../src/daemon/extension-inventory.ts";
 import { getWorkerLogDirectory } from "../src/daemon/paths.ts";
 import { ProcessWorkerLauncher } from "../src/daemon/worker-launcher.ts";
+import { useBundledDaemonCli } from "./utilities/bundled-daemon-cli.ts";
 import { type SleeperStart, spawnerExtension, writeSleeper } from "./utilities/process-tree.ts";
 
-/** The process starts from source here: compiling it can take a while on a cold cache. */
+beforeAll(useBundledDaemonCli);
+
 const PROCESS_TEST_TIMEOUT_MS = 180_000;
 
 const tempDirs: string[] = [];

@@ -1,8 +1,9 @@
 /**
  * The host's own custom message types and their presenters (RFC §8.3): a
  * finished work item's notice (`work_notice`), a review's result (`review`),
- * and an approved plan's execution (`volt-plan-execution`, presented with the
- * planning tools' presenters) present as `UiNode` data on every client, as an extension's
+ * an approved plan's execution (`volt-plan-execution`, presented with the
+ * planning tools' presenters), and a goal's start, resume, or end (`volt-goal`,
+ * with the presenter of `update_goal`) present as `UiNode` data on every client, as an extension's
  * message presenter would. The host's types are its own: an extension cannot
  * register a presenter for one, so no extension restyles what the host says.
  * Host messages without a presenter here show as their text.
@@ -10,8 +11,10 @@
 
 import type { JsonValue } from "@hansjm10/volt-ai";
 import { type UiNode, WORK_NOTICE_CUSTOM_TYPE, type WorkNoticeDetails } from "@hansjm10/volt-protocol";
+import { GOAL_CUSTOM_TYPE } from "../goal.ts";
 import { PLAN_CHECKPOINT_CUSTOM_TYPE, PLAN_EXECUTION_CUSTOM_TYPE } from "../planning.ts";
 import { formatReviewUsage } from "../review-presentation.ts";
+import { presentGoalMessage } from "../tools/goal-presenters.ts";
 import { presentPlanExecution } from "../tools/planning-presenters.ts";
 import type { MessagePresenter, MessagePresentInput } from "./presentation.ts";
 
@@ -29,6 +32,7 @@ export const HOST_CUSTOM_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 	SUBAGENT_RECOVERY_NOTICE_CUSTOM_TYPE,
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
+	GOAL_CUSTOM_TYPE,
 	LSP_DIAGNOSTICS_CUSTOM_TYPE,
 ]);
 
@@ -137,4 +141,5 @@ export const BUILTIN_MESSAGE_PRESENTERS: ReadonlyMap<string, MessagePresenter> =
 	[WORK_NOTICE_CUSTOM_TYPE, presentWorkNotice],
 	[REVIEW_CUSTOM_TYPE, presentReview],
 	[PLAN_EXECUTION_CUSTOM_TYPE, presentPlanExecution],
+	[GOAL_CUSTOM_TYPE, presentGoalMessage],
 ]);

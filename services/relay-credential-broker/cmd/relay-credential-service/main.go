@@ -32,44 +32,45 @@ const (
 )
 
 type config struct {
-	ListenAddress              string
-	Issuer                     string
-	Audience                   string
-	SigningMode                string
-	SigningKeyPath             string
-	KMSActiveKeyVersion        string
-	KMSRetiringKeyVersions     []string
-	DatabaseURL                string
-	AppCheckMode               string
-	DevAppCheck                string
-	FirebaseProjectNumber      string
-	AllowedFirebaseAppIDs      []string
-	AppAttestAppID             string
-	AppAttestEnvironment       string
-	AppAttestCategories        []uint32
-	AppStoreMode               string
-	DevelopmentAppStoreProof   string
-	AppStoreRootCertificates   []*x509.Certificate
-	AppStorePrivateKey         string
-	AppStoreKeyID              string
-	AppStoreIssuerID           string
-	AppStoreBundleID           string
-	AppStoreAppAppleID         int64
-	AppStoreSubscriptionGroup  string
-	AppStoreProductIDs         []string
-	AppStoreEnvironments       []string
-	AppStoreReconcileInterval  time.Duration
-	ClaimTTL                   time.Duration
-	AccessTTL                  time.Duration
-	RefreshInactivityTTL       time.Duration
-	RefreshMinInterval         time.Duration
-	MaxClaims                  int
-	MaxEndpoints               int
-	MaxAppEndpointsPerGrant    int
-	MaxConcurrentRequests      int
-	MaxBootstrapRequestsPerMin int
-	MaxApprovalRequestsPerMin  int
-	MaxExchangeRequestsPerMin  int
+	ListenAddress                 string
+	Issuer                        string
+	Audience                      string
+	SigningMode                   string
+	SigningKeyPath                string
+	KMSActiveKeyVersion           string
+	KMSRetiringKeyVersions        []string
+	DatabaseURL                   string
+	AppCheckMode                  string
+	DevAppCheck                   string
+	FirebaseProjectNumber         string
+	AllowedFirebaseAppIDs         []string
+	AppAttestAppID                string
+	AppAttestEnvironment          string
+	AppAttestCategories           []uint32
+	AppStoreMode                  string
+	DevelopmentAppStoreProof      string
+	AppStoreRootCertificates      []*x509.Certificate
+	AppStorePrivateKey            string
+	AppStoreKeyID                 string
+	AppStoreIssuerID              string
+	AppStoreBundleID              string
+	AppStoreAppAppleID            int64
+	AppStoreSubscriptionGroup     string
+	AppStoreProductIDs            []string
+	AppStoreEnvironments          []string
+	AppStoreReconcileInterval     time.Duration
+	ClaimTTL                      time.Duration
+	AccessTTL                     time.Duration
+	RefreshInactivityTTL          time.Duration
+	RefreshMinInterval            time.Duration
+	MaxClaims                     int
+	MaxEndpoints                  int
+	MaxAppEndpointsPerGrant       int
+	MaxConcurrentRequests         int
+	MaxBootstrapRequestsPerMin    int
+	MaxApprovalRequestsPerMin     int
+	MaxExchangeRequestsPerMin     int
+	MaxNotificationRequestsPerMin int
 }
 
 func main() {
@@ -205,14 +206,15 @@ func main() {
 		os.Exit(2)
 	}
 	handler, err := httpapi.NewServer(brokerService, signer, appCheck, appStoreVerifier, httpapi.Config{
-		CredentialIssuer:              configuration.Issuer,
-		MaxConcurrentRequests:         configuration.MaxConcurrentRequests,
-		RefreshMinInterval:            configuration.RefreshMinInterval,
-		EntitlementReconcileInterval:  configuration.AppStoreReconcileInterval,
-		MaxBootstrapRequestsPerMinute: configuration.MaxBootstrapRequestsPerMin,
-		MaxApprovalRequestsPerMinute:  configuration.MaxApprovalRequestsPerMin,
-		MaxExchangeRequestsPerMinute:  configuration.MaxExchangeRequestsPerMin,
-		ReadinessCheck:                pool.Ping,
+		CredentialIssuer:                 configuration.Issuer,
+		MaxConcurrentRequests:            configuration.MaxConcurrentRequests,
+		RefreshMinInterval:               configuration.RefreshMinInterval,
+		EntitlementReconcileInterval:     configuration.AppStoreReconcileInterval,
+		MaxBootstrapRequestsPerMinute:    configuration.MaxBootstrapRequestsPerMin,
+		MaxApprovalRequestsPerMinute:     configuration.MaxApprovalRequestsPerMin,
+		MaxExchangeRequestsPerMinute:     configuration.MaxExchangeRequestsPerMin,
+		MaxNotificationRequestsPerMinute: configuration.MaxNotificationRequestsPerMin,
+		ReadinessCheck:                   pool.Ping,
 	}, logger)
 	if err != nil {
 		logger.Error("configure HTTP server", "error", err)
@@ -313,6 +315,10 @@ func loadConfig() (config, error) {
 		return config{}, err
 	}
 	maxExchangeRequestsPerMin, err := positiveIntEnv("VOLT_CREDENTIAL_MAX_EXCHANGE_REQUESTS_PER_MINUTE", 600)
+	if err != nil {
+		return config{}, err
+	}
+	maxNotificationRequestsPerMin, err := positiveIntEnv("VOLT_CREDENTIAL_MAX_NOTIFICATION_REQUESTS_PER_MINUTE", 120)
 	if err != nil {
 		return config{}, err
 	}
@@ -445,44 +451,45 @@ func loadConfig() (config, error) {
 	}
 
 	return config{
-		ListenAddress:              stringEnv("VOLT_CREDENTIAL_LISTEN", defaultListenAddress),
-		Issuer:                     credentialIssuer,
-		Audience:                   stringEnv("VOLT_CREDENTIAL_AUDIENCE", defaultAudience),
-		SigningMode:                signingMode,
-		SigningKeyPath:             signingKeyPath,
-		KMSActiveKeyVersion:        kmsActiveKeyVersion,
-		KMSRetiringKeyVersions:     kmsRetiringKeyVersions,
-		DatabaseURL:                databaseURL,
-		AppCheckMode:               appCheckMode,
-		DevAppCheck:                devAppCheck,
-		FirebaseProjectNumber:      firebaseProjectNumber,
-		AllowedFirebaseAppIDs:      allowedFirebaseAppIDs,
-		AppAttestAppID:             appAttestAppID,
-		AppAttestEnvironment:       appAttestEnvironment,
-		AppAttestCategories:        appAttestCategories,
-		AppStoreMode:               appStoreMode,
-		DevelopmentAppStoreProof:   developmentAppStoreProof,
-		AppStoreRootCertificates:   appStoreRootCertificates,
-		AppStorePrivateKey:         appStorePrivateKey,
-		AppStoreKeyID:              appStoreKeyID,
-		AppStoreIssuerID:           appStoreIssuerID,
-		AppStoreBundleID:           appStoreBundleID,
-		AppStoreAppAppleID:         appStoreAppAppleID,
-		AppStoreSubscriptionGroup:  appStoreSubscriptionGroup,
-		AppStoreProductIDs:         appStoreProductIDs,
-		AppStoreEnvironments:       appStoreEnvironments,
-		AppStoreReconcileInterval:  appStoreReconcileInterval,
-		ClaimTTL:                   claimTTL,
-		AccessTTL:                  accessTTL,
-		RefreshInactivityTTL:       refreshInactivityTTL,
-		RefreshMinInterval:         refreshMinInterval,
-		MaxClaims:                  maxClaims,
-		MaxEndpoints:               maxEndpoints,
-		MaxAppEndpointsPerGrant:    maxAppEndpointsPerGrant,
-		MaxConcurrentRequests:      maxConcurrentRequests,
-		MaxBootstrapRequestsPerMin: maxBootstrapRequestsPerMin,
-		MaxApprovalRequestsPerMin:  maxApprovalRequestsPerMin,
-		MaxExchangeRequestsPerMin:  maxExchangeRequestsPerMin,
+		ListenAddress:                 stringEnv("VOLT_CREDENTIAL_LISTEN", defaultListenAddress),
+		Issuer:                        credentialIssuer,
+		Audience:                      stringEnv("VOLT_CREDENTIAL_AUDIENCE", defaultAudience),
+		SigningMode:                   signingMode,
+		SigningKeyPath:                signingKeyPath,
+		KMSActiveKeyVersion:           kmsActiveKeyVersion,
+		KMSRetiringKeyVersions:        kmsRetiringKeyVersions,
+		DatabaseURL:                   databaseURL,
+		AppCheckMode:                  appCheckMode,
+		DevAppCheck:                   devAppCheck,
+		FirebaseProjectNumber:         firebaseProjectNumber,
+		AllowedFirebaseAppIDs:         allowedFirebaseAppIDs,
+		AppAttestAppID:                appAttestAppID,
+		AppAttestEnvironment:          appAttestEnvironment,
+		AppAttestCategories:           appAttestCategories,
+		AppStoreMode:                  appStoreMode,
+		DevelopmentAppStoreProof:      developmentAppStoreProof,
+		AppStoreRootCertificates:      appStoreRootCertificates,
+		AppStorePrivateKey:            appStorePrivateKey,
+		AppStoreKeyID:                 appStoreKeyID,
+		AppStoreIssuerID:              appStoreIssuerID,
+		AppStoreBundleID:              appStoreBundleID,
+		AppStoreAppAppleID:            appStoreAppAppleID,
+		AppStoreSubscriptionGroup:     appStoreSubscriptionGroup,
+		AppStoreProductIDs:            appStoreProductIDs,
+		AppStoreEnvironments:          appStoreEnvironments,
+		AppStoreReconcileInterval:     appStoreReconcileInterval,
+		ClaimTTL:                      claimTTL,
+		AccessTTL:                     accessTTL,
+		RefreshInactivityTTL:          refreshInactivityTTL,
+		RefreshMinInterval:            refreshMinInterval,
+		MaxClaims:                     maxClaims,
+		MaxEndpoints:                  maxEndpoints,
+		MaxAppEndpointsPerGrant:       maxAppEndpointsPerGrant,
+		MaxConcurrentRequests:         maxConcurrentRequests,
+		MaxBootstrapRequestsPerMin:    maxBootstrapRequestsPerMin,
+		MaxApprovalRequestsPerMin:     maxApprovalRequestsPerMin,
+		MaxExchangeRequestsPerMin:     maxExchangeRequestsPerMin,
+		MaxNotificationRequestsPerMin: maxNotificationRequestsPerMin,
 	}, nil
 }
 

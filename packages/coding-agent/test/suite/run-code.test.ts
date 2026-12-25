@@ -20,6 +20,10 @@ function runCode(code: string) {
 	return toolResponse("run_code", { code });
 }
 
+function runFixture(name: string) {
+	return runCode(readFileSync(new URL(`../code-mode/scripts/${name}.voltcode`, import.meta.url), "utf8"));
+}
+
 /** The binding lines of the `run_code` description the model was offered in `context`. */
 function offeredBindings(context: Context): string[] {
 	const description = context.tools?.find((tool) => tool.name === "run_code")?.description ?? "";
@@ -135,12 +139,7 @@ describe("run_code in a session", () => {
 		});
 		writeFileSync(join(harness.tempDir, "a.txt"), "alpha");
 		writeFileSync(join(harness.tempDir, "b.txt"), "beta");
-		harness.setResponses([
-			runCode(
-				"const a: string = await tools.read({ path: 'a.txt' });\nconst b = await tools.read({ path: 'b.txt' });\nreturn a + '+' + b;",
-			),
-			fauxAssistantMessage("done"),
-		]);
+		harness.setResponses([runFixture("combine-files"), fauxAssistantMessage("done")]);
 		await harness.session.prompt("combine the files");
 
 		const [result] = toolResults(harness, "run_code");
@@ -199,9 +198,7 @@ describe("run_code in a session", () => {
 		harness.setResponses([
 			runCode("store('cursor', { page: 2, id: 2n ** 70n + 1n }); return 'saved';"),
 			fauxAssistantMessage("saved"),
-			runCode(
-				"const cursor = load('cursor'); store('cursor', { ...cursor, page: cursor.page + 1 }); return cursor.page;",
-			),
+			runFixture("advance-cursor"),
 			fauxAssistantMessage("advanced"),
 		]);
 		await harness.session.prompt("save");
@@ -259,13 +256,7 @@ describe("run_code in a session", () => {
 		const harness = await setup({ settings: { ...CODE_MODE.settings, compaction: { keepRecentTokens: 1 } } });
 		writeFileSync(join(harness.tempDir, "notes.txt"), "a = 2");
 		writeFileSync(join(harness.tempDir, "src.ts"), "const a = 1;\n");
-		harness.setResponses([
-			runCode(
-				"const notes = await tools.read({ path: 'notes.txt' });\nawait tools.edit({ path: 'src.ts', edits: [{ oldText: 'a = 1', newText: notes }] });",
-			),
-			fauxAssistantMessage("edited"),
-			fauxAssistantMessage("next"),
-		]);
+		harness.setResponses([runFixture("apply-notes"), fauxAssistantMessage("edited"), fauxAssistantMessage("next")]);
 		await harness.session.prompt("apply the notes");
 		await harness.session.prompt("continue");
 		expect(readFileSync(join(harness.tempDir, "src.ts"), "utf8")).toBe("const a = 2;\n");
@@ -319,7 +310,7 @@ describe("run_code in a session", () => {
 			),
 			// A scratch write is not research.
 			submit(),
-			runCode("return (await tools.read({ path: 'notes.txt' })).length;"),
+			runFixture("read-evidence"),
 			submit(),
 			fauxAssistantMessage("submitted"),
 		]);

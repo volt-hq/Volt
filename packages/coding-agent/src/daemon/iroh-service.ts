@@ -1,24 +1,25 @@
 import { Buffer } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
 import type { Socket } from "node:net";
-import { join, relative, sep } from "node:path";
-import type { ControlRelayFrame, ControlRelayOutcome, RpcRelayAccessClaim } from "@hansjm10/volt-protocol";
+import { join } from "node:path";
+import type {
+	ControlRelayFrame,
+	ControlRelayOutcome,
+	ReviewRefsRequest,
+	RpcRelayAccessClaim,
+} from "@hansjm10/volt-protocol";
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
-import { discoverGitWorktree } from "../core/git-repository.ts";
-import { ModelRegistry } from "../core/model-registry.ts";
-import { intentRegistry } from "../core/protocol/intents/index.ts";
-import { type IntentContext, IntentRejectedError, WorkspaceIntentError } from "../core/protocol/intents/types.ts";
-import { queryRegistry } from "../core/protocol/queries/index.ts";
+import { isGitWorktreeRoot } from "../core/git-repository.ts";
 import {
-	type AuthorityLoss,
-	type ProtocolConnection,
-	queryErrorReason,
-	rejectionReason,
-} from "../core/protocol/server/connection.ts";
+	type IntentContext,
+	IntentRejectedError,
+	type IntentReviewSource,
+	WorkspaceIntentError,
+} from "../core/protocol/intents/types.ts";
+import type { AuthorityLoss, ProtocolConnection } from "../core/protocol/server/connection.ts";
 import type { IrohBiStreamLike } from "../core/protocol/transport/iroh-transport.ts";
 import {
 	createIrohRemoteExplicitAccess,
@@ -30,14 +31,9 @@ import {
 } from "../core/remote/iroh/access-grant.ts";
 import type { IrohRemoteActiveStreamEntry } from "../core/remote/iroh/active-stream-registry.ts";
 import { IrohRemoteActiveStreamRegistry } from "../core/remote/iroh/active-stream-registry.ts";
-import {
-	createIrohRemoteAgentOptions,
-	type IrohRemoteAgentOptions,
-	type IrohRemoteAgentOptionsRpcBackend,
-} from "../core/remote/iroh/agent-options.ts";
+import type { IrohRemoteAgentOptions, IrohRemoteAgentOptionsRpcBackend } from "../core/remote/iroh/agent-options.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../core/remote/iroh/authorization.ts";
 import { hashIrohRemotePairingSecret } from "../core/remote/iroh/authorization.ts";
-import { serveIrohRemoteConnection } from "../core/remote/iroh/connection.ts";
 import {
 	DEFAULT_IROH_REMOTE_PAIRING_TICKET_TTL_MS,
 	IrohRemoteHostEngine,
@@ -57,11 +53,14 @@ import {
 import { resolveIrohRemoteWorkspaceProjectTrusted } from "../core/remote/iroh/host-policy.ts";
 import {
 	type IrohRemotePrReviewRpcBackend,
+	IssueListError,
 	PrReviewPreparationError,
 	PullRequestListError,
+	PullRequestMergeError,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import {
 	IROH_REMOTE_ALPN,
+	isIrohRemoteHostHandshakeFailureOutcome,
 	isIrohRemoteHostStorageFullError,
 	isIrohRemoteRuntimeToolPolicyWithin,
 	normalizeIrohRemoteAllowTools,
@@ -85,17 +84,23 @@ import {
 	IROH_REMOTE_WORKSPACE_HAS_WORKTREES_ERROR,
 	type IrohRemoteHostStateManager,
 	isIrohRemoteWorkspaceHasWorktreesError,
+	isPlainIrohRemoteReconnect,
 } from "../core/remote/iroh/state-manager.ts";
 import {
 	getIrohRemoteWorkspaceAvailabilityStatus,
 	isIrohRemoteClientAllowedForWorkspace,
 } from "../core/remote/iroh/workspace.ts";
 import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
-import { SettingsManager } from "../core/settings-manager.ts";
-import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/runtime.ts";
+import { type RemoteSettings, SettingsManager } from "../core/settings-manager.ts";
+import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/active.ts";
+import { oneLine } from "../core/tools/present-utils.ts";
+import { formatDuration } from "../core/tools/render-utils.ts";
 import { ProjectTrustStore } from "../core/trust-manager.ts";
+import { stripTerminalControls } from "../core/ui/ansi-tokens.ts";
+import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {
 	type ControlRelayCredentialStatus,
+	type ControlRelayEnvironmentStatus,
 	type ControlRequest,
 	createControlClientStatus,
 	type HelloBinding,
@@ -118,7 +123,9 @@ import type { IntegratedConversationSessionSelection } from "./handshake-respons
 import { getHostDisplayName } from "./host-display-name.ts";
 import { IrohConnectionSupervisor } from "./iroh-connection-supervisor.ts";
 import { createIrohEndpointTicket } from "./iroh-endpoint-ticket.ts";
+import { IrohLanDiscovery, type LanDiscoveryDependencies } from "./iroh-lan-discovery.ts";
 import {
+	classifyIrohHandshakeError,
 	formatIrohLoadError,
 	type IrohBoundEndpointLike,
 	type IrohConnectionLike,
@@ -183,6 +190,7 @@ import {
 	toRemoteKeepAwakeStatus,
 	workspaceStreamRedaction,
 } from "./remote-intents.ts";
+import { ReviewFindingsChats } from "./review-findings-chats.ts";
 import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { sanitizeHostThemeTokens } from "./theme-push.ts";
 import {
@@ -191,7 +199,7 @@ import {
 	WorkerOpenError,
 	type WorkerRegistry,
 } from "./worker-registry.ts";
-import { isPathInside, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
+import type { WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import type { SessionPlacement, WorkspaceSession } from "./workspace-sessions.ts";
 import {
 	getConversationProject,
@@ -212,6 +220,8 @@ const WORKER_RELAY_AUTHORITY_CLOSE_MS = 2_000;
 export const WORKSPACE_UNREGISTERED_CLOSE_REASON = "workspace_unregistered";
 const ACTIVE_REPLACE_CLOSE_REASON = "replaced";
 const DUPLICATE_CONVERSATION_RETRY_AFTER_MS = 500;
+/** Longest conversation title a refused worktree removal shows whole. */
+const WORKTREE_HOLDER_TITLE_MAX_CHARS = 60;
 const RELAY_OFFER_RETRY_AFTER_MS = 1000;
 const WORKSPACE_DISCOVERY_STREAM_SESSION_ID = "$workspace-discovery";
 const WORKSPACE_MANAGEMENT_STREAM_SESSION_ID = "$workspace-management";
@@ -336,6 +346,7 @@ export interface IrohDaemonServiceConfig {
 }
 
 export interface IrohDaemonServiceDependencies {
+	lanDiscovery?: LanDiscoveryDependencies;
 	/** Override native module loading for deterministic missing-binding tests. */
 	loadIrohModule?: typeof loadIrohModule;
 	/** Decorate a freshly bound endpoint (used to exercise native lifecycle failures). */
@@ -362,7 +373,7 @@ export interface IrohDaemonServiceDependencies {
 	/** Override pinned direct-port bind attempts and their retry spacing before the unpinned fallback (test-only). */
 	directPortBindAttempts?: number;
 	directPortRetryDelayMs?: number;
-	/** Override the connection authentication, first-stream accept, and stream handshake deadlines (test-only). */
+	/** Override the connection authentication and stream handshake deadlines (test-only). */
 	handshakeTimeoutMs?: number;
 }
 
@@ -375,12 +386,14 @@ export interface ResolvedIrohRelayConfig {
 /**
  * Resolves the effective relay configuration. Precedence: explicit service
  * config, then VOLT_IROH_RELAY_MODE / VOLT_IROH_RELAY_URLS, then origins from
- * persisted managed authority, then the Volt production relay fleet.
+ * persisted managed authority, then the `remote.relay` setting, then the Volt
+ * production relay fleet. The setting counts only in relay mode `production`.
  */
 export function resolveIrohRelayConfig(
 	config: Pick<IrohDaemonServiceConfig, "relayMode" | "relayUrls">,
 	env: Record<string, string | undefined> = process.env,
 	persistedRelayUrls?: string[],
+	relaySetting?: RemoteSettings["relay"],
 ): ResolvedIrohRelayConfig {
 	const envUrls = parseRelayUrlsEnv(env.VOLT_IROH_RELAY_URLS);
 	const envModeValue = env.VOLT_IROH_RELAY_MODE?.trim();
@@ -395,9 +408,33 @@ export function resolveIrohRelayConfig(
 	}
 	const relayMode = config.relayMode ?? envMode ?? "production";
 	const configuredUrls = config.relayUrls ?? envUrls ?? persistedRelayUrls;
-	const relayUrls =
-		relayMode === "production" ? (configuredUrls ?? VOLT_PRODUCTION_RELAY_URLS) : (configuredUrls ?? []);
+	const defaultUrls = relaySetting === "testflight" ? VOLT_CANARY_RELAY_URLS : VOLT_PRODUCTION_RELAY_URLS;
+	const relayUrls = configuredUrls ?? (relayMode === "production" ? defaultUrls : []);
 	return { relayMode, relayUrls, ...(warning === undefined ? {} : { warning }) };
+}
+
+/** The Volt-operated deployment whose relays are exactly `relayUrls`, under the name of its environment. */
+function findRelayDeployment(relayUrls: string[]) {
+	const normalized = relayUrls.map((value) => new URL(value).origin).sort();
+	return (
+		[
+			{
+				environment: "production",
+				relayUrls: VOLT_PRODUCTION_RELAY_URLS,
+				serviceUrl: VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
+			},
+			{
+				environment: "testflight",
+				relayUrls: VOLT_CANARY_RELAY_URLS,
+				serviceUrl: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
+			},
+			{
+				environment: "local development",
+				relayUrls: VOLT_LOCAL_RELAY_URLS,
+				serviceUrl: VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+			},
+		] as const
+	).find((candidate) => sameStringSet(normalized, [...candidate.relayUrls].sort()));
 }
 
 export function resolveIrohRelayCredentialServiceUrl(
@@ -406,30 +443,59 @@ export function resolveIrohRelayCredentialServiceUrl(
 	explicitServiceUrl?: string,
 ): string | undefined {
 	if (relayMode !== "production") return undefined;
-	const normalized = relayUrls.map((value) => new URL(value).origin).sort();
-	const deployment = [
-		{
-			name: "production",
-			relayUrls: VOLT_PRODUCTION_RELAY_URLS,
-			serviceUrl: VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
-		},
-		{ name: "canary", relayUrls: VOLT_CANARY_RELAY_URLS, serviceUrl: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL },
-		{
-			name: "local development",
-			relayUrls: VOLT_LOCAL_RELAY_URLS,
-			serviceUrl: VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
-		},
-	].find((candidate) => sameStringSet(normalized, [...candidate.relayUrls].sort()));
+	const deployment = findRelayDeployment(relayUrls);
 	if (deployment === undefined) return undefined;
 	if (
 		explicitServiceUrl !== undefined &&
 		normalizeIrohCredentialServiceUrl(explicitServiceUrl) !== deployment.serviceUrl
 	) {
 		throw new Error(
-			`explicit managed relay credential service URL conflicts with the ${deployment.name} relay deployment`,
+			`explicit managed relay credential service URL conflicts with the ${deployment.environment} relay deployment`,
 		);
 	}
 	return deployment.serviceUrl;
+}
+
+function relayEnvironmentName({
+	relayMode,
+	relayUrls,
+}: Pick<ResolvedIrohRelayConfig, "relayMode" | "relayUrls">): ControlRelayEnvironmentStatus["inUse"] {
+	if (relayMode !== "production") return relayMode;
+	try {
+		return findRelayDeployment(relayUrls)?.environment ?? "custom";
+	} catch {
+		// A malformed relay URL; endpoint initialization reports it.
+		return "custom";
+	}
+}
+
+/** `remote.relay` as the user's settings hold it now; undefined while they cannot be read. */
+function readRelaySetting(agentDir: string): RemoteSettings["relay"] {
+	try {
+		return SettingsManager.create(agentDir, agentDir, { projectTrusted: false }).getRemoteRelay();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The relay environment in use beside the one `remote.relay` names. The setting is read afresh: the user
+ * changes it while the daemon runs. A move is reported only when a restart without the stored authority would
+ * lead to the setting, so never to a host that the service config or the environment variables pin.
+ */
+function relayEnvironmentStatus(
+	relay: Pick<ResolvedIrohRelayConfig, "relayMode" | "relayUrls">,
+	config: IrohDaemonServiceConfig,
+	services: VoltdRuntimeServices,
+): ControlRelayEnvironmentStatus {
+	const inUse = relayEnvironmentName(relay);
+	const setting = readRelaySetting(services.agentDir);
+	if (setting === undefined) return { inUse };
+	const next = resolveIrohRelayConfig(config, process.env, config.relayCredential?.relayUrls, setting);
+	if (setting === inUse || relayEnvironmentName(next) !== setting) return { inUse, setting };
+	const { relayCredential, relayCredentialClaim, relayCredentialRevocation } = services.state.state.settings;
+	const enrolled = (relayCredential ?? relayCredentialClaim ?? relayCredentialRevocation) !== undefined;
+	return { inUse, setting, move: enrolled ? "reset" : "restart" };
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
@@ -447,7 +513,19 @@ function parseRelayUrlsEnv(value: string | undefined): string[] | undefined {
 	return urls.length > 0 ? urls : undefined;
 }
 
+/** The managed relay authority whose origins a starting service keeps. */
+function initialRelayAuthority(config: IrohDaemonServiceConfig, services: VoltdRuntimeServices) {
+	const settings = services.state.state.settings;
+	return (
+		settings.relayCredentialRevocation ??
+		config.relayCredential ??
+		settings.relayCredential ??
+		settings.relayCredentialClaim
+	);
+}
+
 function initialRelayCredentialStatus(
+	relay: ResolvedIrohRelayConfig,
 	config: IrohDaemonServiceConfig,
 	services: VoltdRuntimeServices,
 ): ControlRelayCredentialStatus | undefined {
@@ -455,12 +533,10 @@ function initialRelayCredentialStatus(
 	const credential = config.relayCredential ?? settings.relayCredential;
 	const claim = settings.relayCredentialClaim;
 	const revocation = settings.relayCredentialRevocation;
-	const authority = revocation ?? credential ?? claim;
-	const relay = resolveIrohRelayConfig(config, process.env, authority?.relayUrls);
 	const staticToken =
 		config.relayAuthToken ?? process.env.VOLT_IROH_RELAY_AUTH_TOKEN?.trim() ?? settings.relayAuthToken;
 	if (relay.relayMode !== "production") return undefined;
-	if (authority === undefined) {
+	if (initialRelayAuthority(config, services) === undefined) {
 		if (staticToken) return undefined;
 		try {
 			if (resolveIrohRelayCredentialServiceUrl(relay.relayMode, relay.relayUrls) === undefined) return undefined;
@@ -878,6 +954,12 @@ export function createIrohDaemonService(
 						...(loaded.packageVersion === undefined ? {} : { wrapperVersion: loaded.packageVersion }),
 					}
 				: bindingMissingTransport(loaded.packageVersion);
+			const relay = resolveIrohRelayConfig(
+				config,
+				process.env,
+				initialRelayAuthority(config, services)?.relayUrls,
+				readRelaySetting(services.agentDir),
+			);
 			return {
 				async handleRequest(connection, request) {
 					if (request.type !== "pair_request" && request.type !== "relay_credential_check") return false;
@@ -892,11 +974,10 @@ export function createIrohDaemonService(
 				statusExtras: () => ({
 					remoteTransport: {
 						...remoteTransport,
-						...(resolveIrohRelayConfig(config).relayMode === "production"
-							? { relayConnection: "unknown" as const }
-							: {}),
+						...(relay.relayMode === "production" ? { relayConnection: "unknown" as const } : {}),
 					},
-					relayCredential: initialRelayCredentialStatus(config, services),
+					relayCredential: initialRelayCredentialStatus(relay, config, services),
+					relayEnvironment: relayEnvironmentStatus(relay, config, services),
 				}),
 			};
 		}
@@ -906,6 +987,7 @@ export function createIrohDaemonService(
 			onConnectionClosed: (connection) => service.onControlConnectionClosed(connection),
 			onThemeChanged: () => service.onThemeChanged(),
 			onKeepAwakeChanged: () => service.onKeepAwakeChanged(),
+			onLanDiscoveryChanged: () => service.onLanDiscoveryChanged(),
 			statusExtras: () => service.statusExtras(),
 			admitRelay: (relayId, proof, binding, socket, bufferedRemainder) =>
 				service.admitRelay(relayId, proof, binding, socket, bufferedRemainder),
@@ -919,7 +1001,9 @@ class IrohDaemonService {
 	/** The Iroh binding; absent where it did not load, and the service then runs without an endpoint. */
 	private readonly iroh: IrohModuleLike | undefined;
 	private readonly services: VoltdRuntimeServices;
+	private readonly config: IrohDaemonServiceConfig;
 	private readonly dependencies: IrohDaemonServiceDependencies;
+	private lanDiscovery?: IrohLanDiscovery;
 	private readonly relayMode: IrohRelayMode;
 	private readonly relayUrls: string[];
 	private readonly relayWatchApiSafe: boolean;
@@ -1000,6 +1084,8 @@ class IrohDaemonService {
 	>();
 	/** Sessions of worktrees being removed or reclaimed, by `conversationKey`: no phone opens them meanwhile. */
 	private readonly worktreeRemovalReservations = new Set<string>();
+	/** The paired devices' findings chats, whose reservations workers lease while they create them. */
+	private readonly findingsChats: ReviewFindingsChats;
 	private readonly tuiChangeAuthorities = new Map<string, TuiChangeAuthorityClaim>();
 	private readonly tuiChangeRetirementTasks = new Set<Promise<void>>();
 	private tuiChangeReceiptRevision = 0n;
@@ -1010,7 +1096,6 @@ class IrohDaemonService {
 	private endpoint: IrohEndpointLike | undefined;
 	private engine: IrohRemoteHostEngine | undefined;
 	private hostNodeId: string | undefined;
-	private endpointTicket: string | undefined;
 	private readonly ready: { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void };
 
 	constructor(
@@ -1024,6 +1109,7 @@ class IrohDaemonService {
 	) {
 		this.iroh = iroh;
 		this.services = services;
+		this.config = config;
 		this.dependencies = dependencies;
 		this.wrapperVersion = wrapperVersion;
 		this.remoteTransport =
@@ -1048,7 +1134,12 @@ class IrohDaemonService {
 			managedRelayCredential?.relayUrls ??
 			this.managedRelayCredentialRevocation?.relayUrls ??
 			this.managedRelayCredentialClaim?.relayUrls;
-		const relayConfig = resolveIrohRelayConfig(config, process.env, persistedRelayUrls);
+		const relayConfig = resolveIrohRelayConfig(
+			config,
+			process.env,
+			persistedRelayUrls,
+			readRelaySetting(services.agentDir),
+		);
 		this.relayMode = relayConfig.relayMode;
 		const managedPushRelay = usesManagedPushRelay(config);
 		this.managedPushRelay = managedPushRelay;
@@ -1146,6 +1237,7 @@ class IrohDaemonService {
 		}
 		this.log = services.logger.child("iroh");
 		this.stateManager = services.stateManager;
+		this.findingsChats = new ReviewFindingsChats(services.stateManager);
 		this.trustStore = new ProjectTrustStore(services.agentDir);
 		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.relayCredentialState.active?.accessToken);
 		this.workers = services.workers;
@@ -1205,6 +1297,8 @@ class IrohDaemonService {
 			reserveSessionsForRemoval: (workspaceName, sessionIds) =>
 				this.reserveSessionsForWorktreeRemoval(workspaceName, sessionIds),
 			flushState: () => services.state.flush(),
+			getRegenerableIgnoredPatterns: () =>
+				resolveWorktreeCleanupPolicy(services.state.state.settings).regenerableIgnored,
 		});
 		this.prReviewCheckouts = new PrReviewCheckoutManager({
 			agentDir: services.agentDir,
@@ -1215,7 +1309,6 @@ class IrohDaemonService {
 		this.worktreeRetention = new WorktreeRetentionSweeper({
 			manager: this.worktrees,
 			stateManager: this.stateManager,
-			auditLogger: services.auditLogger,
 			getRetentionPolicy: () => resolveWorktreeCleanupPolicy(services.state.state.settings).retention,
 		});
 		let readyResolve: () => void = () => {};
@@ -1353,6 +1446,24 @@ class IrohDaemonService {
 		}
 		const key = this.tuiChangeKey(request.workspaceName, request.sessionId);
 		const claim = this.claimTuiChangeAuthority(request.workspaceName, request.sessionId, connection.connectionId);
+		try {
+			await this.settleChangeObservation(connection, request, key, claim, assertHosted, notHosted);
+		} catch (error) {
+			// Failing like a request that yields no checkout, it retires the previous one.
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
+			throw error;
+		}
+	}
+
+	/** Validate a claimed observation, then observe it or retire the previous one. */
+	private async settleChangeObservation(
+		connection: ControlConnection,
+		request: Extract<ControlRequest, { type: "change_observe" }>,
+		key: string,
+		claim: TuiChangeAuthorityClaim,
+		assertHosted: () => boolean,
+		notHosted: () => void,
+	): Promise<void> {
 		const isCurrentRevision = (): boolean => this.isCurrentTuiChangeAuthority(key, claim);
 		const initialRetirement =
 			request.gitContext === null
@@ -1373,7 +1484,9 @@ class IrohDaemonService {
 		const workspaceGeneration = state.workspaceGenerations.find(
 			(candidate) => candidate.workspaceName === request.workspaceName,
 		)?.generation;
+		// A newer observation that yields no checkout retires the previous one: it stays shown until then.
 		if (!workspace || workspaceGeneration === undefined) {
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "not_found", message: "workspace not found" });
 			return;
 		}
@@ -1400,30 +1513,16 @@ class IrohDaemonService {
 		}
 		if (await finishIfSuperseded()) return;
 		if (stored === undefined) {
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "not_found", message: "session not found" });
 			return;
 		}
-		const sessionCwd = stored.cwd;
-		// The worktree it is bound to, else the one its directory is in.
-		const worktree =
-			state.worktrees.find(
-				(candidate) =>
-					candidate.workspaceName === request.workspaceName && candidate.sessionIds.includes(request.sessionId),
-			) ?? stored.placement.worktree;
-		let runtimeDirectory: WorkspaceDirectoryResolution;
+		let checkout: CheckoutPlacement | null;
 		try {
-			const rootPath = await realpath(worktree?.path ?? workspace.path);
-			const absolutePath = await realpath(sessionCwd);
-			if (!isPathInside(rootPath, absolutePath) || !(await stat(absolutePath)).isDirectory()) {
-				throw new Error("session working directory escaped its workspace");
-			}
-			const relativePath = relative(rootPath, absolutePath).split(sep).join("/");
-			runtimeDirectory = {
-				absolutePath,
-				...(relativePath.length === 0 ? {} : { relativePath }),
-			};
+			checkout = await resolveCheckoutPlacement(stored, request.gitContext.worktree, state.worktrees);
 		} catch {
 			if (await finishIfSuperseded()) return;
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({
 				type: "error",
 				id: request.id,
@@ -1433,11 +1532,15 @@ class IrohDaemonService {
 			return;
 		}
 		if (await finishIfSuperseded()) return;
-		const location = discoverGitWorktree(runtimeDirectory.absolutePath);
-		if (!location) {
+		if (!checkout) {
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "not_git", message: "session is not in Git" });
 			return;
 		}
+		const generatedReviewBranch = await this.prReviewCheckouts.isGeneratedBranch(
+			checkout.commonGitDir,
+			request.gitContext.branch,
+		);
 		const currentState = await this.stateManager.getState();
 		if (await finishIfSuperseded()) return;
 		const currentWorkspace = currentState.workspaces.find(
@@ -1446,28 +1549,41 @@ class IrohDaemonService {
 		const currentGeneration = currentState.workspaceGenerations.find(
 			(candidate) => candidate.workspaceName === request.workspaceName,
 		)?.generation;
-		if (!assertHosted() || !currentWorkspace || currentGeneration !== workspaceGeneration) {
+		const currentWorktree = currentState.worktrees.find(
+			(record) =>
+				record.workspaceName === request.workspaceName &&
+				record.id === checkout.worktree.id &&
+				record.path === checkout.managedPath,
+		);
+		if (
+			!assertHosted() ||
+			!currentWorkspace ||
+			currentGeneration !== workspaceGeneration ||
+			(checkout.worktree.id !== undefined && !currentWorktree)
+		) {
 			await this.retireTuiChangeAuthorityClaim(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "authority_changed", message: "authority changed" });
 			return;
 		}
+		const home = stored.placement.worktree;
+		const review = currentCheckoutReview(stored, workspaceGeneration, currentWorktree, checkout, request.gitContext);
 		void this.services.changes
 			.observe(
 				{
 					workspaceName: request.workspaceName,
 					workspaceGeneration,
 					sessionId: request.sessionId,
-					cwd: runtimeDirectory.absolutePath,
-					commonGitDir: location.commonGitDir,
-					repositoryDisplayName: request.gitContext.repository,
+					cwd: checkout.cwd,
+					commonGitDir: checkout.commonGitDir,
+					repositoryDisplayName: checkout.repositoryDisplayName,
+					worktree: checkout.worktree,
+					...(review === undefined ? {} : { review }),
+					generatedReviewBranch,
 					branch: request.gitContext.branch,
 					headOid: request.gitContext.headOid,
 					trusted: resolveIrohRemoteWorkspaceProjectTrusted(currentWorkspace, {
-						resourcesRoot: getConversationProject(
-							currentWorkspace,
-							worktree,
-							worktree?.path ?? currentWorkspace.path,
-						).projectCwd,
+						resourcesRoot: getConversationProject(currentWorkspace, home, home?.path ?? currentWorkspace.path)
+							.projectCwd,
 						trustStore: this.trustStore,
 					}),
 					...(request.gitContext.baseRef === undefined ? {} : { baseBranches: [request.gitContext.baseRef] }),
@@ -1604,6 +1720,7 @@ class IrohDaemonService {
 							signal?: AbortSignal,
 						) => this.getExtensionInventory(authorization, worktreeId, signal),
 					}),
+			reviewSource: (authorization, request) => this.getReviewSource(authorization.workspace, request),
 			listRuntimeStates: (workspaceName) => this.workers.runtimeStates(workspaceName),
 			getChangeContext: (workspaceName, workspaceGeneration, sessionId) =>
 				this.services.changes.getChangeContext(workspaceName, workspaceGeneration, sessionId),
@@ -2752,7 +2869,7 @@ class IrohDaemonService {
 			if (pinnedBindFailed) {
 				this.log(
 					"warn",
-					"could not reuse the saved Iroh direct port; relay-disabled phone pairings made before this start must pair again",
+					"could not reuse the saved Iroh direct port; if LAN discovery and other routes are unavailable, use a fresh pairing code",
 					{
 						savedPort: savedBindPort,
 						...(directPort === undefined ? {} : { directPort }),
@@ -2831,12 +2948,12 @@ class IrohDaemonService {
 				return;
 			}
 			// Everything after this boundary is native/publication work. Quiesce may
-			// now close core state without waiting for bind/online transport tails;
-			// dispose owns and bounds those tasks instead.
+			// now close core state without waiting for native transport tails: dispose
+			// owns and bounds the bind and close work. Nothing waits for online(), which
+			// may never settle, even after the endpoint closes.
 			releaseStartupAdmission();
 			if (this.relayMode !== "disabled" && !isManagedRelayEndpoint) {
 				const onlineTask = Promise.resolve(endpoint.online());
-				this.trackNativeLifecycleTask(onlineTask);
 				const online = await waitUntilAdmissionCancelled(
 					onlineTask.then(() => true),
 					startupAdmission.signal,
@@ -2858,11 +2975,6 @@ class IrohDaemonService {
 				this.ready.reject(new Error("iroh service shut down during endpoint startup"));
 				return;
 			}
-			const endpointTicket = createIrohEndpointTicket(
-				iroh,
-				endpoint.addr(),
-				this.relayMode === "production" ? this.relayUrls : [],
-			);
 			const engine = new IrohRemoteHostEngine({
 				auditLogger: this.services.auditLogger,
 				authorizeRelayCredentialPairing: (claimId, remoteNodeId) =>
@@ -2880,27 +2992,21 @@ class IrohDaemonService {
 			this.endpoint = endpoint;
 			this.startupEndpoint = undefined;
 			this.hostNodeId = hostNodeId;
-			this.endpointTicket = endpointTicket;
 			this.engine = engine;
 			this.ensureRelayRecoveryMonitor();
 			this.startManagedRelayCredentialExchange();
 			this.scheduleManagedRelayCredentialRefresh();
-			if (this.relayMode !== "disabled" && isManagedRelayEndpoint) {
-				const publishedEndpoint = endpoint;
-				const onlineTask = Promise.resolve().then(() => publishedEndpoint.online());
-				this.trackNativeLifecycleTask(
-					onlineTask.catch((error: unknown) => {
-						if (!this.admission.isOpen) return;
-						this.log("warn", "Iroh endpoint initial online wait failed before managed relay activation", {
-							error: error instanceof Error ? error.message : String(error),
-						});
-					}),
-				);
-			}
 			this.remoteTransport = {
 				state: "ready",
 				...(this.wrapperVersion === undefined ? {} : { wrapperVersion: this.wrapperVersion }),
 			};
+			this.lanDiscovery = new IrohLanDiscovery(
+				boundEndpoint,
+				() => ipv4PortFromBoundSockets(boundEndpoint.boundSockets()),
+				this.dependencies.lanDiscovery ?? {},
+				() => this.log("warn", "LAN discovery unavailable; existing routes are unchanged"),
+			);
+			this.onLanDiscoveryChanged();
 			this.ready.resolve();
 			this.log("info", `iroh endpoint online`, {
 				hostNodeId: this.hostNodeId,
@@ -2909,6 +3015,7 @@ class IrohDaemonService {
 				...(this.relayMode === "production" ? { relayUrls: this.relayUrls } : {}),
 			});
 			this.acceptLoopTask = this.acceptLoop(endpoint).catch((error) => {
+				this.stopLanDiscovery();
 				this.remoteTransport = {
 					state: "unavailable",
 					reasonCode: "endpoint_start_failed",
@@ -2919,6 +3026,7 @@ class IrohDaemonService {
 			});
 			endpoint = undefined;
 		} catch (error) {
+			this.stopLanDiscovery();
 			if (endpoint) {
 				this.retireEndpoint(endpoint, "iroh endpoint disposal after startup failure failed");
 			}
@@ -3043,7 +3151,19 @@ class IrohDaemonService {
 			ReturnType<IrohRemoteResourceGuard["tryAcquireUnauthenticatedConnection"]>,
 			{ ok: true }
 		>;
+		// The relay's word for who is calling. No handshake has authenticated it, so
+		// the audit log must not name it as a clientNodeId.
+		let relayEndpointId: string | undefined;
 		try {
+			try {
+				// Accepting consumes the incoming, and its address with it.
+				const remoteAddr = await runLifecycleFencedPhysicalOperation(
+					() => incoming.remoteAddr?.(),
+					admission.signal,
+					(task) => this.trackNativeLifecycleTask(task),
+				);
+				if (remoteAddr?.kind === "relay") relayEndpointId = remoteAddr.endpointId;
+			} catch {}
 			try {
 				const accepting = await runLifecycleFencedPhysicalOperation(
 					() => incoming.accept(),
@@ -3061,7 +3181,11 @@ class IrohDaemonService {
 						type: "iroh_security_transport_rejected",
 						success: false,
 						error: "incoming transport handshake failed",
-						details: { phase: "transport_connect" },
+						details: {
+							phase: "transport_connect",
+							errorClass: classifyIrohHandshakeError(error),
+							...(relayEndpointId === undefined ? {} : { relayEndpointId }),
+						},
 					});
 				}
 				return;
@@ -3148,7 +3272,6 @@ class IrohDaemonService {
 		let authenticated = false;
 		const unauthenticatedTimeoutMs =
 			this.dependencies.handshakeTimeoutMs ?? IROH_UNAUTHENTICATED_CONNECTION_TIMEOUT_MS;
-		const handshakeTimeoutMs = this.dependencies.handshakeTimeoutMs ?? DEFAULT_IROH_REMOTE_HANDSHAKE_TIMEOUT_MS;
 		const unauthenticatedTimer = setTimeout(() => {
 			if (authenticated || supervisor.isClosing) return;
 			supervisor.requestClose("handshake_timeout", "immediate");
@@ -3180,13 +3303,11 @@ class IrohDaemonService {
 
 		try {
 			while (!supervisor.isClosing) {
-				// Bound only the wait for the first stream. The first stream authenticates
-				// asynchronously, and the unauthenticated timer already closes a connection
-				// that never authenticates; a sibling-accept deadline would tear down a
-				// single authenticated stream still serving a slow request.
-				const stream = await (acceptedStreamCount === 0
-					? withTimeout(connection.acceptBi(), handshakeTimeoutMs, "handshake timed out")
-					: connection.acceptBi());
+				// No accept has a deadline of its own. The unauthenticated timer closes a
+				// connection that opens no stream or never authenticates; a sibling-accept
+				// deadline would tear down a single authenticated stream still serving a
+				// slow request (#461).
+				const stream = await connection.acceptBi();
 				acceptedStreamCount++;
 				if (!this.admission.isOpen) {
 					closeIrohRemoteStream(stream, "host_shutdown");
@@ -3255,13 +3376,35 @@ class IrohDaemonService {
 				throw error;
 			}
 			if (acceptedStreamCount === 0 && !supervisor.isClosing) {
-				await this.logAudit({
-					type: "iroh_security_handshake_timeout",
-					clientNodeId: remoteId,
-					success: false,
-					error: "connection closed or timed out before opening a handshake stream",
-					details: { connectionId, timeoutMs: handshakeTimeoutMs },
-				});
+				// The deadline must not add a second event while this one is written.
+				clearTimeout(unauthenticatedTimer);
+				const errorClass = classifyIrohHandshakeError(error);
+				if (errorClass === "closed") {
+					await this.logAudit({
+						type: "iroh_security_closed_before_stream",
+						clientNodeId: remoteId,
+						success: false,
+						error: "connection closed by the peer before opening a handshake stream",
+						details: { connectionId },
+					});
+				} else if (errorClass === "timeout") {
+					// The transport gave up, not Volt's deadline, so there is no timeoutMs.
+					await this.logAudit({
+						type: "iroh_security_handshake_timeout",
+						clientNodeId: remoteId,
+						success: false,
+						error: "connection timed out before opening a handshake stream",
+						details: { connectionId },
+					});
+				} else {
+					await this.logAudit({
+						type: "iroh_security_transport_rejected",
+						clientNodeId: remoteId,
+						success: false,
+						error: "connection failed before opening a handshake stream",
+						details: { connectionId, phase: "first_stream", errorClass },
+					});
+				}
 			}
 		} finally {
 			clearTimeout(unauthenticatedTimer);
@@ -3362,7 +3505,8 @@ class IrohDaemonService {
 			await this.writeTerminalHandshakeResponse(stream, handshake.response);
 			return;
 		}
-		this.clearStorageCapacityDegradation();
+		// A plain reconnect is accepted before its save, so it does not show that the disk takes writes again.
+		if (!isPlainIrohRemoteReconnect(handshake.authorization)) this.clearStorageCapacityDegradation();
 		if (!(await markAuthenticated())) {
 			await owner.close("handshake_timeout").catch(() => {});
 			return;
@@ -3515,6 +3659,8 @@ class IrohDaemonService {
 	): Promise<void> {
 		const authorization = handshake.authorization;
 		await writeIrohRemoteHandshakeResponse(stream.send, handshake.response);
+		// Only workspace streams need the protocol server here. Load it before rechecking authority.
+		const { serveIrohRemoteConnection } = await import("../core/remote/iroh/connection.ts");
 		await this.dependencies.beforeAuthorizedStreamPublication?.(
 			scope.kind === "discovery"
 				? "workspace_discovery"
@@ -3587,6 +3733,21 @@ class IrohDaemonService {
 							authorization.workspaceGeneration,
 							sessionId,
 						),
+			getCheckoutContext: (sessionId) =>
+				authorization.workspaceGeneration === undefined
+					? undefined
+					: this.services.changes.getCheckoutContext(
+							authorization.workspace.name,
+							authorization.workspaceGeneration,
+							sessionId,
+						),
+			listRuntimes: () =>
+				new Map(
+					[...this.workers.runtimeStates(authorization.workspace.name)].map(([sessionId, runtime]) => [
+						sessionId,
+						{ state: runtime.runtimeState, activity: runtime.runtimeActivity },
+					]),
+				),
 		});
 		return {
 			getSessionContexts: async (workspaceName, sessionIds) => {
@@ -3619,6 +3780,12 @@ class IrohDaemonService {
 		workspace: IrohRemoteWorkspace,
 		signal?: AbortSignal,
 	): Promise<IrohRemoteAgentOptions> {
+		// Only agent-options requests need model discovery and provider configuration.
+		const [{ ModelRegistry }, { createIrohRemoteAgentOptions }] = await Promise.all([
+			import("../core/model-registry.ts"),
+			import("../core/remote/iroh/agent-options.ts"),
+		]);
+		signal?.throwIfAborted();
 		const projectTrusted = resolveIrohRemoteWorkspaceProjectTrusted(workspace, { trustStore: this.trustStore });
 		const settingsManager = SettingsManager.create(workspace.path, this.services.agentDir, {
 			profile: this.profile,
@@ -3628,6 +3795,24 @@ class IrohDaemonService {
 		const authStorage = AuthStorage.create(join(this.services.agentDir, "auth.json"));
 		const modelRegistry = ModelRegistry.create(authStorage, join(this.services.agentDir, "models.json"));
 		return createIrohRemoteAgentOptions(workspace.name, { modelRegistry, settingsManager }, signal);
+	}
+
+	/**
+	 * The project a phone conversation in the workspace, or its checkout `worktree`, would load: the root its
+	 * resources come from, whichever folder it runs in, and whether they are trusted.
+	 */
+	private phoneConversationProject(
+		workspace: IrohRemoteWorkspace,
+		worktree: IrohRemoteWorkspaceWorktree | undefined,
+	): { readonly root: string; readonly projectTrusted: boolean } {
+		const root = getConversationProject(workspace, worktree, worktree?.path ?? workspace.path).projectCwd;
+		return {
+			root,
+			projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
+				resourcesRoot: root,
+				trustStore: this.trustStore,
+			}),
+		};
 	}
 
 	/**
@@ -3646,25 +3831,53 @@ class IrohDaemonService {
 		if (!admission) throw new Error("host is shutting down");
 		try {
 			const workspace = authorization.workspace;
-			let root = workspace.path;
-			if (worktreeId !== undefined) {
-				const worktree = await this.worktrees.findWorktree(workspace.name, worktreeId);
-				if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
-				root = getConversationProject(workspace, worktree, worktree.path).projectCwd;
-			}
+			const worktree =
+				worktreeId === undefined ? undefined : await this.requireWorktreeCheckout(workspace.name, worktreeId);
 			return await inventories.get(
 				{
 					workspaceName: workspace.name,
 					workspaceGeneration: authorization.workspaceGeneration ?? 0,
-					root,
-					projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
-						resourcesRoot: root,
-						trustStore: this.trustStore,
-					}),
+					...this.phoneConversationProject(workspace, worktree),
 					...(this.profile === undefined ? {} : { profile: this.profile }),
 				},
 				signal === undefined ? admission.signal : AbortSignal.any([admission.signal, signal]),
 			);
+		} finally {
+			admission.release();
+		}
+	}
+
+	/** A managed worktree of the workspace whose folder is a Git checkout; `worktree_not_found` otherwise. */
+	private async requireWorktreeCheckout(
+		workspaceName: string,
+		worktreeId: string,
+	): Promise<IrohRemoteWorkspaceWorktree> {
+		const worktree = await this.worktrees.findWorktree(workspaceName, worktreeId);
+		if (!worktree || !isGitWorktreeRoot(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
+		return worktree;
+	}
+
+	/**
+	 * The directory a phone conversation opened at the source (the workspace, a folder of it, or a worktree) runs in,
+	 * and whether the project it would load is trusted.
+	 */
+	private async getReviewSource(
+		workspace: IrohRemoteWorkspace,
+		request: ReviewRefsRequest,
+	): Promise<IntentReviewSource> {
+		const admission = this.admission.tryAcquire();
+		if (!admission) throw new Error("host is shutting down");
+		try {
+			if (request.sourceWorktreeId !== undefined) {
+				const worktree = await this.requireWorktreeCheckout(workspace.name, request.sourceWorktreeId);
+				const { projectTrusted } = this.phoneConversationProject(workspace, worktree);
+				return { cwd: worktree.path, projectTrusted };
+			}
+			// The root is validated too: a workspace whose folder is gone fails instead of reading as outside Git.
+			const resolved = await this.worktrees.validateWorkingDirectory(workspace, request.workingDirectory);
+			if (!resolved.ok) throw new WorkspaceIntentError(resolved.error);
+			const { projectTrusted } = this.phoneConversationProject(workspace, undefined);
+			return { cwd: resolved.directory.absolutePath, projectTrusted };
 		} finally {
 			admission.release();
 		}
@@ -3691,7 +3904,6 @@ class IrohDaemonService {
 					!isIrohRemoteClientAllowedForWorkspace(client, authorization.workspace.name, state.workspaces) ||
 					client.allowedTools !== authorization.client.allowedTools ||
 					workspace?.path !== authorization.workspace.path ||
-					workspace.allowedTools !== authorization.workspace.allowedTools ||
 					generation !== authorization.workspaceGeneration
 				) {
 					throw new PrReviewPreparationError("review_preparation_failed");
@@ -3731,6 +3943,18 @@ class IrohDaemonService {
 				run(
 					(authority) => this.prReviewCheckouts.listPullRequests(authorization.workspace, request, authority),
 					(error) => (error instanceof PullRequestListError ? error : new PullRequestListError()),
+				),
+			listIssues: (_workspaceName, request) =>
+				run(
+					(authority) => this.prReviewCheckouts.listIssues(authorization.workspace, request, authority),
+					(error) => (error instanceof IssueListError ? error : new IssueListError()),
+				),
+			listRepositories: () =>
+				run((authority) => this.prReviewCheckouts.listRepositories(authorization.workspace, authority)),
+			mergePullRequest: (_workspaceName, request) =>
+				run(
+					(authority) => this.prReviewCheckouts.mergePullRequest(authorization.workspace, request, authority),
+					(error) => (error instanceof PullRequestMergeError ? error : new PullRequestMergeError()),
 				),
 			preparePrReview: (_workspaceName, request) =>
 				run((authority) => this.prReviewCheckouts.prepare(authorization.workspace, request, authority)),
@@ -3773,7 +3997,8 @@ class IrohDaemonService {
 		// The worktree's conversations close in their workers; the workers' other conversations serve on.
 		const bound = record.sessionIds.filter((sessionId) => this.workers.hosts(workspace.name, sessionId));
 		if (bound.length > 0 && !force) {
-			return { ok: false, error: "worktree_busy" };
+			const detail = await this.describeWorktreeHolders(workspace.name, worktreeId);
+			return { ok: false, error: "worktree_busy", detail };
 		}
 		const closedStreamCount = [...this.workerRelays.values()].filter(
 			(entry) => entry.relay.workspaceName === workspace.name && bound.includes(entry.relay.sessionId),
@@ -3784,17 +4009,90 @@ class IrohDaemonService {
 		const stoppedRuntimeCount = bound.length;
 		const removed = await this.worktrees.remove(workspace, worktreeId, { force });
 		if (!removed.ok) {
-			return removed;
+			return removed.error === "worktree_busy"
+				? { ...removed, detail: await this.describeWorktreeHolders(workspace.name, worktreeId) }
+				: removed;
 		}
 		return { ok: true, stoppedRuntimeCount, closedStreamCount };
 	}
 
 	/**
+	 * What holds a worktree whose removal was refused as busy, and how long a
+	 * review or conversation there stays open. A process that only holds the
+	 * checkout's lock, such as a print run, is unknown to the daemon. The text
+	 * reaches other conversations and their phones, whose lists hold only the
+	 * default store: one stored elsewhere is not named.
+	 */
+	private async describeWorktreeHolders(workspaceName: string, worktreeId: string): Promise<string> {
+		const hosted = this.workers.hostedSessions(workspaceName);
+		// Read again: a review may have been prepared there since the removal was asked for.
+		const record = await this.worktrees.findWorktree(workspaceName, worktreeId);
+		const launches = record?.prReviewLaunches ?? [];
+		const stored = new Map(
+			await Promise.all(
+				hosted.map(
+					async ({ sessionId, sessionDirectory }) =>
+						[
+							sessionId,
+							await this.services.workspaceSessions
+								.find(workspaceName, sessionId, sessionDirectory)
+								.catch(() => undefined),
+						] as const,
+				),
+			),
+		);
+		const generation = this.services.state
+			.getHostState()
+			.workspaceGenerations.find((candidate) => candidate.workspaceName === workspaceName)?.generation;
+		const holders = hosted.filter(
+			({ sessionId }) =>
+				record?.sessionIds.includes(sessionId) ||
+				stored.get(sessionId)?.placement.worktree?.id === worktreeId ||
+				// One that moved in with its `worktree` tool: its stored directory is still where it started.
+				(generation !== undefined &&
+					this.services.changes.getCheckoutContext(workspaceName, generation, sessionId)?.worktree.id ===
+						worktreeId),
+		);
+		const conversation = (sessionId: string): string => {
+			const session = stored.get(sessionId);
+			if (session !== undefined && session.ref.sessionDirectory !== this.services.workspaceSessions.sessionDir) {
+				return "a conversation in another session directory";
+			}
+			const text = session === undefined ? "" : stripTerminalControls(session.name ?? session.firstMessage);
+			return `the conversation "${oneLine(text, WORKTREE_HOLDER_TITLE_MAX_CHARS) || sessionId}"`;
+		};
+		const parts = new Set(
+			holders.map(({ sessionId, kind, top }) => {
+				const review = launches.find((launch) => launch.sessionId === sessionId);
+				if (review) return `a review of PR #${review.placement.pullRequest.number} is open there`;
+				return kind === "child"
+					? `a subagent of ${conversation(top)} is open there until that conversation closes`
+					: `${conversation(sessionId)} is open there`;
+			}),
+		);
+		for (const launch of launches) {
+			if (launch.sessionGeneration !== undefined) continue;
+			if (holders.some(({ sessionId }) => sessionId === launch.sessionId)) continue;
+			parts.add(`a review of PR #${launch.placement.pullRequest.number} was prepared there and has not opened`);
+		}
+		if (parts.size === 0) {
+			return "a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation";
+		}
+		if (holders.length > 0) {
+			const retention = formatDuration(this.services.state.state.settings.detachedRuntimeTtlMs);
+			parts.add(
+				`a review or conversation closes by itself once it is idle and no client has been on it for ${retention}`,
+			);
+		}
+		return [...parts].join("; ");
+	}
+
+	/**
 	 * Worktree resolution for conversation opens: explicit worktreeId on "new"
-	 * (must exist AND be on disk), persisted binding on resume (missing checkout
-	 * fails with session_unavailable). Availability is an open-time failure, not
-	 * an authorization failure. `placement`, read from the target session's
-	 * summary, stands in for the binding when there is none.
+	 * (must exist AND its folder be a Git checkout), persisted binding on resume
+	 * (no checkout there fails with session_unavailable). Availability is an
+	 * open-time failure, not an authorization failure. `placement`, read from
+	 * the target session's summary, stands in for the binding when there is none.
 	 */
 	private async resolveConversationWorktree(
 		workspaceName: string,
@@ -3820,7 +4118,7 @@ class IrohDaemonService {
 			}
 			if (requestedWorktreeId === undefined) return undefined;
 			const worktree = boundWorktree ?? (await this.worktrees.findWorktree(workspaceName, requestedWorktreeId));
-			if (!worktree || !existsSync(worktree.path)) {
+			if (!worktree || !isGitWorktreeRoot(worktree.path)) {
 				throw createConversationOpenError("invalid_conversation_target", "unknown or unavailable worktree", {
 					workspace: workspaceName,
 				});
@@ -3834,7 +4132,7 @@ class IrohDaemonService {
 		if (worktree === undefined) {
 			return undefined;
 		}
-		if (!existsSync(worktree.path)) {
+		if (!isGitWorktreeRoot(worktree.path)) {
 			throw createConversationOpenError("session_unavailable", "worktree checkout is unavailable", {
 				workspace: workspaceName,
 				sessionId: targetSessionId,
@@ -3943,7 +4241,8 @@ class IrohDaemonService {
 		// stringify to "[object Object]".
 		const message =
 			error instanceof Error ? error.message : typeof record.message === "string" ? record.message : String(error);
-		const outcome = typeof record.outcome === "string" ? record.outcome : undefined;
+		// A worker's session_exists answers a TUI's open; a phone waiting on that open knows no such outcome.
+		const outcome = isIrohRemoteHostHandshakeFailureOutcome(record.outcome) ? record.outcome : undefined;
 		const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
 		const sessionId = typeof record.sessionId === "string" ? record.sessionId : undefined;
 		const retryAfterMs = typeof record.retryAfterMs === "number" ? record.retryAfterMs : undefined;
@@ -3951,7 +4250,7 @@ class IrohDaemonService {
 			stream,
 			createIrohRemoteHandshakeFailure(message, {
 				hostNodeId: this.hostNodeId,
-				...(outcome === undefined ? {} : { outcome: outcome as never }),
+				...(outcome === undefined ? {} : { outcome }),
 				...(workspace === undefined ? {} : { workspace }),
 				...(sessionId === undefined ? {} : { sessionId }),
 				...(retryAfterMs === undefined ? {} : { retryAfterMs }),
@@ -4081,8 +4380,10 @@ class IrohDaemonService {
 			toolPolicy: (authorization) =>
 				resolveIrohRemoteRuntimeToolPolicy({
 					clientAllowTools: authorization.allowTools,
-					workspaceAllowTools: authorization.workspace.allowedTools,
-					daemonAllowTools: this.services.state.state.settings.allowTools,
+					denyAll:
+						this.services.remoteToolPolicy.toolsBlockedBy.length > 0 ||
+						authorization.workspace.toolsBlocked === true,
+					denyTools: this.services.remoteToolPolicy.denyTools,
 				}),
 			projectTrusted: (workspace, root) =>
 				resolveIrohRemoteWorkspaceProjectTrusted(workspace, { resourcesRoot: root, trustStore: this.trustStore }),
@@ -4796,7 +5097,8 @@ class IrohDaemonService {
 		}
 		const engine = this.requireEngine();
 		const endpoint = this.endpoint;
-		if (!endpoint || !this.endpointTicket || !isRemoteTransportPairingAvailable(this.remoteTransport)) {
+		const iroh = this.iroh;
+		if (!endpoint || !iroh || !isRemoteTransportPairingAvailable(this.remoteTransport)) {
 			connection.send({
 				type: "error",
 				id: request.id,
@@ -4852,6 +5154,14 @@ class IrohDaemonService {
 			if (relayAccessUnavailable !== undefined) {
 				this.log("warn", "pairing ticket issued without managed relay access", { reason: relayAccessUnavailable });
 			}
+			// Enrollment can outlive a network change or endpoint retirement.
+			if (
+				!this.admission.isOpen ||
+				this.endpoint !== endpoint ||
+				!isRemoteTransportPairingAvailable(this.remoteTransport)
+			) {
+				throw new Error("Phone transport changed during pairing. Retry pairing.");
+			}
 			const pairing = await engine.pair({
 				allowTools: access.allowedTools,
 				...(relayCredentialClaim?.expiresAt === undefined
@@ -4863,7 +5173,11 @@ class IrohDaemonService {
 							),
 						}),
 				rpcGrant: access.rpcGrant,
-				irohTicket: this.endpointTicket,
+				irohTicket: createIrohEndpointTicket(
+					iroh,
+					endpoint.addr(),
+					this.relayMode === "production" ? this.relayUrls : [],
+				),
 				nodeId: this.hostNodeId,
 				relayMode: this.relayMode,
 				...(this.relayMode === "production" ? { relayUrls: this.relayUrls } : {}),
@@ -4969,6 +5283,9 @@ class IrohDaemonService {
 			case "worker_last_session":
 			case "worker_session_owned":
 			case "worker_authority":
+			case "worker_findings_chat_open":
+			case "worker_findings_chat_commit":
+			case "worker_findings_chat_release":
 			case "worker_change_pull_request":
 			case "worker_worktree_restore":
 			case "worker_worktree_release":
@@ -5284,6 +5601,8 @@ class IrohDaemonService {
 	): Promise<{ ok: true; frame: ControlRelayOutcome } | { ok: false; code: string; message: string }> {
 		// The daemon's own relays are phones'; a TUI's local relays forward nothing.
 		if (relay.preamble.kind !== "phone") return { ok: false, code: "not_found", message: "not a phone's relay" };
+		// Load the intent and query registries before reading the phone's current grant.
+		const { dispatchRelayFrame } = await import("./relay-frame.ts");
 		const metadata = relay.preamble.authorization;
 		const current = await this.currentRelayAuthorization({
 			clientNodeId: relay.clientNodeId,
@@ -5304,31 +5623,7 @@ class IrohDaemonService {
 			),
 			profile: { name: "remote", grant: parseIrohRemoteRpcGrant(authorization.client.rpcGrant, "client rpcGrant") },
 		};
-		if (frame.type === "query") {
-			try {
-				const data = await queryRegistry.runFrame(ctx, frame.query, frame.params);
-				return { ok: true, frame: { type: "result", queryId: frame.queryId, data } };
-			} catch (error) {
-				return {
-					ok: true,
-					frame: { type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) },
-				};
-			}
-		}
-		try {
-			const invocation = await intentRegistry.invokeFrame(ctx, frame.type, frame.input);
-			return {
-				ok: true,
-				frame: {
-					type: "accepted",
-					intentId: frame.intentId,
-					ordinals: invocation.ordinals,
-					...(invocation.result === undefined ? {} : { result: invocation.result }),
-				},
-			};
-		} catch (error) {
-			return { ok: true, frame: { type: "rejected", intentId: frame.intentId, reason: rejectionReason(error) } };
-		}
+		return { ok: true, frame: await dispatchRelayFrame(ctx, frame) };
 	}
 
 	/**
@@ -5364,6 +5659,9 @@ class IrohDaemonService {
 					| "worker_last_session"
 					| "worker_session_owned"
 					| "worker_authority"
+					| "worker_findings_chat_open"
+					| "worker_findings_chat_commit"
+					| "worker_findings_chat_release"
 					| "worker_change_pull_request"
 					| "worker_worktree_restore"
 					| "worker_worktree_release"
@@ -5471,6 +5769,57 @@ class IrohDaemonService {
 					success: true,
 					details: { reason: "conversation_moved", previousSessionId, sessionId: request.sessionId },
 				});
+				connection.send({ type: "ok", id: request.id });
+				return;
+			}
+			case "worker_findings_chat_open": {
+				const relay = this.workerRelayOf(connection, request.relayId);
+				if (!relay.ok) return refuse(relay.code, relay.message);
+				const authorization = relay.entry.authorization;
+				if (getIrohRemoteAuthorizationLoss(this.services.state.getHostState(), authorization)) {
+					return refuse("revoked", "the relay's authority changed");
+				}
+				// Only a source of the relay's workspace: the chat is keyed by it.
+				if (!(await this.isStoredSession(relay.entry.relay.workspaceName, request.source.sessionId))) {
+					return refuse("invalid_session", "not a stored session of the relay's workspace");
+				}
+				let opened: Awaited<ReturnType<ReviewFindingsChats["open"]>>;
+				try {
+					opened = await this.findingsChats.open(
+						connection.connectionId,
+						authorization,
+						{
+							runId: request.runId,
+							sourceSessionId: request.source.sessionId,
+							sourceSessionGeneration: request.source.sessionGeneration,
+						},
+						request.replaces,
+					);
+				} catch {
+					return refuse("failed", "the findings chat could not be recorded");
+				}
+				if (!opened.ok) return refuse(opened.code, `the findings chat is ${opened.code}`);
+				connection.send({ type: "worker_findings_chat", id: request.id, chat: opened.value });
+				return;
+			}
+			case "worker_findings_chat_commit": {
+				let committed: Awaited<ReturnType<ReviewFindingsChats["commit"]>>;
+				try {
+					committed = await this.findingsChats.commit(
+						connection.connectionId,
+						request.leaseId,
+						request.sessionGeneration,
+					);
+				} catch {
+					return refuse("failed", "the findings chat could not be linked");
+				}
+				if (!committed.ok) return refuse(committed.code, `the findings chat is ${committed.code}`);
+				connection.send({ type: "ok", id: request.id });
+				return;
+			}
+			case "worker_findings_chat_release": {
+				const released = this.findingsChats.release(connection.connectionId, request.leaseId);
+				if (!released.ok) return refuse(released.code, "the worker holds no such lease");
 				connection.send({ type: "ok", id: request.id });
 				return;
 			}
@@ -5637,7 +5986,12 @@ class IrohDaemonService {
 					...(request.branch === undefined ? {} : { branch: request.branch }),
 					...(request.baseRef === undefined ? {} : { baseRef: request.baseRef }),
 					...(request.reuseBranch === true ? { reuseBranch: true } : {}),
-					...(request.sessionId === undefined ? {} : { createdBySessionId: request.sessionId }),
+					...(request.sessionId === undefined
+						? {}
+						: {
+								createdBySessionId: request.sessionId,
+								createdBySessionRef: this.workers.sessionRefOf(workerId, request.sessionId),
+							}),
 				});
 				if (!created.ok) return refuse(created.error, created.detail ?? created.error);
 				connection.send({
@@ -5707,6 +6061,7 @@ class IrohDaemonService {
 	}
 
 	onControlConnectionClosed(connection: ControlConnection): void {
+		this.findingsChats.releaseOwner(connection.connectionId);
 		for (const [pinId, pin] of this.workerWorktreePins) {
 			if (pin.connectionId !== connection.connectionId) continue;
 			this.workerWorktreePins.delete(pinId);
@@ -5759,6 +6114,7 @@ class IrohDaemonService {
 		relayCount: number;
 		remoteTransport: RemoteTransportHealth;
 		relayCredential?: ControlRelayCredentialStatus;
+		relayEnvironment: ControlRelayEnvironmentStatus;
 	} {
 		return {
 			phoneConnections: this.clientConnections.size,
@@ -5780,7 +6136,22 @@ class IrohDaemonService {
 							this.relayCredentialNextRefreshAt,
 						),
 					}),
+			relayEnvironment: relayEnvironmentStatus(
+				{ relayMode: this.relayMode, relayUrls: this.relayUrls },
+				this.config,
+				this.services,
+			),
 		};
+	}
+
+	onLanDiscoveryChanged(): void {
+		this.lanDiscovery?.setEnabled(this.services.lanDiscoveryActive);
+	}
+
+	private stopLanDiscovery(): void {
+		if (!this.lanDiscovery) return;
+		this.trackNativeLifecycleTask(this.lanDiscovery.stop());
+		this.lanDiscovery = undefined;
 	}
 
 	async quiesce(): Promise<void> {
@@ -5788,6 +6159,7 @@ class IrohDaemonService {
 		// ownership commits, relay offers, and turn-starting commands now fail
 		// closed against the same state.
 		this.admission.close();
+		this.stopLanDiscovery();
 		const changeRetirements: Promise<void>[] = [];
 		for (const [key, claim] of this.tuiChangeAuthorities) {
 			const separator = key.indexOf("\0");
@@ -5890,6 +6262,7 @@ class IrohDaemonService {
 	}
 
 	async dispose(): Promise<void> {
+		this.stopLanDiscovery();
 		await this.stopRelayRecoveryMonitor();
 		const endpoints = new Set(
 			[this.endpoint, this.startupEndpoint].filter(

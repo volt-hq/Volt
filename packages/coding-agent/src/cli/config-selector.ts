@@ -60,7 +60,7 @@ export async function selectConfig(options: ConfigSelectorOptions): Promise<void
 	const { settingsManager } = options;
 
 	return new Promise((resolve) => {
-		const ui = new TuiMainScreen(new ProcessTerminal());
+		const ui = new TuiMainScreen(new ProcessTerminal(), undefined, options.agentDir);
 		let resolved = false;
 
 		const selector: ConfigSelectorComponent = new ConfigSelectorComponent(

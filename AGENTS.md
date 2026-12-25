@@ -23,9 +23,23 @@
 - Inline single-line helpers that have only one call site.
 - Check node_modules for external API types; don't guess.
 - **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only. Exceptions, each a literal specifier with a comment saying why, so esbuild keeps it a lazy initializer in the standalone binary and a chunk in the npm bundle:
-  - `packages/coding-agent/src/cli.ts` loads the app with one `import()` so `--version`, `daemon print-env`, and the compile cache run before the app evaluates.
+  - `packages/coding-agent/src/cli.ts` selects the application, npm terminal adapter or the native terminal launcher after the version, daemon environment and compile cache paths.
+  - `packages/coding-agent/src/cli/terminal-launcher.ts` loads the renderer only inside the detached UI host.
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts` loads the remote control center and its QR encoder when opened.
+  - `packages/coding-agent/src/utils/{clipboard-image,image-convert,image-resize-core}.ts` load the image codecs when decoding is required.
+  - `packages/coding-agent/src/utils/syntax-highlight.ts` and `core/http-dispatcher.ts` use a bundled literal `require` in standalone and `createRequire` in npm for synchronous grammar and dispatcher initialization. The CLI bundlers use the same pattern for the generated model catalog.
+  - `packages/coding-agent/src/main.ts` loads the selected CLI command, conversation worker, interactive terminal, or in-process runtime so each process initializes only its own entry point.
+  - `packages/coding-agent/src/cli/startup.ts` loads file processing and image codecs only for file arguments.
+  - `packages/coding-agent/src/daemon/cli.ts` loads the foreground daemon or the extension inventory process only for its own command.
+  - `packages/coding-agent/src/daemon/iroh-service.ts` loads workspace protocol handling, forwarded frame dispatch, and agent model discovery on their first respective requests.
+  - `packages/coding-agent/src/client/protocol-client.ts` loads the loopback server only when an SDK client opens an in-process connection.
   - `packages/coding-agent/src/sea/register-bedrock.ts` loads the Bedrock provider (the AWS SDK) on its first request.
-  - `packages/coding-agent/src/core/extensions/loader.ts` loads jiti (and the Babel it bundles) with the first extension module.
+  - `packages/coding-agent/src/core/review.ts` loads the SDK when a review pass starts and replay only for streamlined reviews so phone streams can share the review definitions without initializing either.
+  - `packages/coding-agent/src/core/extensions/loader.ts` loads Jiti, Babel and the host module map with the first extension file. Source and unbundled SDK hosts also load their public SDK namespace there.
+  - `packages/coding-agent/src/core/extensions/thread-worker.ts` loads TypeBox only for TypeScript extensions that import schema builders and the review worker only during a review.
+  - `packages/coding-agent/src/core/extensions/thread-host.ts` loads the review pass service only when an isolated engine starts.
+  - `.volt/extensions/swarm-review/index.ts` loads the engine implementation only when its registered review runs.
+  - `packages/coding-agent/src/core/extensions/virtual-modules.ts` resolves `InteractiveMode` synchronously on first access for extensions using either imports or `require()`. The standalone build uses a literal bundled `require` and the npm build uses `createRequire` on its sibling entry.
 
   Adding another exception needs the maintainer's approval.
 - Never remove or downgrade code to mask type errors from outdated dependencies. If the requested work requires a dependency upgrade, report it and ask before changing dependency metadata unless dependency updates are already in scope.
@@ -57,7 +71,7 @@
 - Hydrate/update locally with `npm install --ignore-scripts`; clean/CI-style with `npm ci --ignore-scripts`. Don't run lifecycle scripts unless the user asks.
 - If dep metadata changes, refresh `package-lock.json` with `npm install --package-lock-only --ignore-scripts`.
 - If `packages/coding-agent/npm-shrinkwrap.json` needs regen, run `node scripts/generate-coding-agent-shrinkwrap.mjs` (verify with `--check` or `npm run check`). New deps with lifecycle scripts require review and an explicit allowlist entry in that script; never add one silently.
-- Pre-commit blocks lockfile commits unless `VOLT_ALLOW_LOCKFILE_CHANGE=1`. Don't bypass unless the user wants the lockfile change committed.
+- Pre-commit blocks lockfile commits unless `VOLT_ALLOW_LOCKFILE_CHANGE=1`, or a merge brings the lockfile exactly as `main` has it. Don't bypass unless the user wants the lockfile change committed.
 
 ## Git
 
@@ -68,6 +82,7 @@ GitHub identity:
 - Where the `volt-agent` wrapper is installed, agents act on GitHub as `volt-agent[bot]`, a GitHub App installed on every `volt-hq` repository. Run every command that commits or talks to GitHub through it, for example `volt-agent git commit ...`, `volt-agent git push ...`, and `volt-agent gh pr create ...`. It supplies a short-lived token and the bot's commit identity.
 - Do not use the maintainer's personal `gh` or git credentials for agent work while the wrapper is available.
 - The bot cannot change repository settings, rulesets, secrets, environments, or releases. If a task needs one of those, ask the maintainer.
+- GitHub lets no pull request that touches a path in `.github/CODEOWNERS` merge without the maintainer's approval, and a later push that changes the diff withdraws it. Say what needs approving and why, and wait. Do not split or move a change to avoid it.
 
 Committing and pushing:
 

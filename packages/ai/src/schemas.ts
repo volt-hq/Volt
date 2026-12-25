@@ -30,7 +30,7 @@ import type { JsonObject } from "./utils/json-value.ts";
 import { StringEnum } from "./utils/typebox-helpers.ts";
 
 /** Version of the schemas in this module. Bump it whenever any of them changes shape. */
-export const AI_SCHEMA_VERSION = 2;
+export const AI_SCHEMA_VERSION = 3;
 
 const KNOWN_APIS = [
 	"openai-completions",
@@ -302,6 +302,20 @@ export const ModelSchema = Type.Object(
 				output: Type.Number(),
 				cacheRead: Type.Number(),
 				cacheWrite: Type.Number(),
+				tiers: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								inputTokensAbove: Type.Number(),
+								input: Type.Optional(Type.Number()),
+								output: Type.Optional(Type.Number()),
+								cacheRead: Type.Optional(Type.Number()),
+								cacheWrite: Type.Optional(Type.Number()),
+							},
+							{ additionalProperties: false },
+						),
+					),
+				),
 			},
 			{ additionalProperties: false },
 		),

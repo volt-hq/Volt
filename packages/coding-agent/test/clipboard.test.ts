@@ -46,6 +46,11 @@ const mockedExecFile = vi.mocked(execFile);
 const mockedSpawn = vi.mocked(spawn);
 const mockedPlatform = vi.mocked(platform);
 
+/** `name` as it is started: on Windows by the full path of `file`, never by a name the current folder could answer to. */
+function started(name: string, file: RegExp): unknown {
+	return process.platform === "win32" ? expect.stringMatching(file) : name;
+}
+
 let originalWrite: typeof process.stdout.write;
 let originalIsTTY: PropertyDescriptor | undefined;
 let stdoutWrites: string[];
@@ -153,12 +158,13 @@ describe("readClipboardText", () => {
 		complete?.(null, "abc", "");
 		await expect(read).resolves.toBe("abc");
 		expect(mockedExecFile).toHaveBeenCalledWith(
-			"powershell.exe",
+			started("powershell.exe", /^[A-Z]:\\.*\\powershell\.exe$/i),
 			["-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.Write((Get-Clipboard -Raw))"],
 			{
 				encoding: "utf8",
 				maxBuffer: 50 * 1024 * 1024,
 				timeout: 5000,
+				env: expect.any(Object),
 			},
 			expect.any(Function),
 		);
@@ -216,7 +222,7 @@ describe("copyToClipboard", () => {
 
 		await copyToClipboard("hello");
 
-		expect(mockedSpawn.mock.calls.map(([command]) => command)).toEqual(["clip"]);
+		expect(mockedSpawn.mock.calls.map(([command]) => command)).toEqual([started("clip", /^[A-Z]:\\.*\\clip\.exe$/i)]);
 		expect(spawnedProcesses[0]?.input()).toBe("hello");
 		expect(osc52Writes()).toEqual([osc52Write("hello")]);
 	});

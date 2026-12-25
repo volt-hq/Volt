@@ -629,9 +629,6 @@ export interface GoogleUsageReport {
 	hasFinishReason: boolean;
 }
 
-// Counter for generating unique tool call IDs
-let toolCallCounter = 0;
-
 /** Parse a Gemini or Vertex content stream into fragments. */
 export async function parseGoogleStream(
 	googleStream: AsyncIterable<GenerateContentResponse>,
@@ -640,7 +637,6 @@ export async function parseGoogleStream(
 	let responseId: string | undefined;
 	let nextContentIndex = 0;
 	let currentBlock: { type: "text" | "thinking"; contentIndex: number; signature?: string } | undefined;
-	const toolCallIds = new Set<string>();
 	let hasToolCalls = false;
 	let finishReason: FinishReason | undefined;
 
@@ -693,19 +689,12 @@ export async function parseGoogleStream(
 				if (part.functionCall) {
 					closeCurrentBlock();
 
-					// Generate unique ID if not provided or if it's a duplicate
-					const providedId = part.functionCall.id;
-					const needsNewId = !providedId || toolCallIds.has(providedId);
-					const toolCallId = needsNewId
-						? `${part.functionCall.name}_${Date.now()}_${++toolCallCounter}`
-						: providedId;
-					toolCallIds.add(toolCallId);
 					hasToolCalls = true;
 					const contentIndex = nextContentIndex++;
 					const args = (part.functionCall.args === undefined ? {} : part.functionCall.args) as JsonObject;
 					const toolCall: ToolCall = {
 						type: "toolCall",
-						id: toolCallId,
+						id: part.functionCall.id ?? "",
 						name: part.functionCall.name || "",
 						arguments: args,
 						...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),

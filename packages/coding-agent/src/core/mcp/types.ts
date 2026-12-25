@@ -8,7 +8,7 @@ import type {
 	ReadResourceResult,
 	Resource,
 	Tool as SdkTool,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/client";
 
 export type McpTransportKind = "stdio" | "streamable-http" | "sse";
 export type McpLifecycle = "lazy" | "eager" | "keep-alive";
@@ -82,8 +82,8 @@ export interface McpServerConfig {
 	idleTimeoutMs?: number;
 	metadataRefreshMs?: number;
 	/**
-	 * Calls from code mode scripts to this server that may run at once, counted across the process. Unset means
-	 * `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
+	 * Tool calls and resource and prompt requests of this server that may run at once, counted across the process.
+	 * Unset means `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
 	 */
 	maxConcurrentCalls?: number;
 	command?: string;
@@ -251,7 +251,8 @@ export interface McpAuthRequestDetails {
 /**
  * Lifecycle events emitted by the MCP manager. These flow through
  * AgentSession's event stream so TUI, RPC, daemon, and mobile clients
- * observe MCP state changes without polling.
+ * observe MCP state changes without polling. A call's events carry the
+ * `toolCallId` of its execution context when it has one.
  */
 export type McpManagerEvent =
 	| { type: "mcp_servers_changed"; servers: McpServerSummary[] }
@@ -265,13 +266,14 @@ export type McpManagerEvent =
 			message?: string;
 			server?: McpServerSummary;
 	  }
-	| { type: "mcp_call_start"; call: McpRecentCallSummary }
+	| { type: "mcp_call_start"; toolCallId?: string; call: McpRecentCallSummary }
 	| {
 			type: "mcp_call_update";
+			toolCallId?: string;
 			call: Pick<McpRecentCallSummary, "id" | "server" | "tool">;
 			progress: McpCallProgress;
 	  }
-	| { type: "mcp_call_end"; call: McpRecentCallSummary; cacheId?: string };
+	| { type: "mcp_call_end"; toolCallId?: string; call: McpRecentCallSummary; cacheId?: string };
 
 export type McpManagerEventListener = (event: McpManagerEvent) => void;
 
@@ -303,6 +305,7 @@ export interface McpGatewayInput {
 	redirectUrl?: string;
 	code?: string;
 	state?: string;
+	iss?: string;
 	arguments?: Record<string, unknown>;
 	argumentsJson?: string;
 	resourceUri?: string;
@@ -355,10 +358,26 @@ export interface McpGatewayCallResult {
 	cacheUnavailable?: boolean;
 }
 
+/** Most pages Volt reads of one server's tools, resources, or prompts. */
+export const MAX_MCP_LIST_PAGES = 1000;
+
+/** A server that lists more of a category than Volt reads, or never ends the listing. */
+export class McpCatalogTooLargeError extends Error {
+	constructor(server: string, category: McpMetadataCategory) {
+		super(
+			`MCP server ${server} lists its ${category} on more than ${MAX_MCP_LIST_PAGES} pages, the most Volt reads. The server may be repeating pages; otherwise it has to list fewer ${category} or put more on a page.`,
+		);
+		this.name = "McpCatalogTooLargeError";
+	}
+}
+
 export interface McpClientConnection {
-	listTools(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListToolsResult>;
+	/** Every page of the server's tools. */
+	listTools(options: McpRequestOptions): Promise<ListToolsResult>;
+	/** One page, the first without a cursor. */
 	listResources(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListResourcesResult>;
 	readResource(params: { uri: string }, options: McpRequestOptions): Promise<ReadResourceResult>;
+	/** One page, the first without a cursor. */
 	listPrompts(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListPromptsResult>;
 	getPrompt(
 		params: { name: string; arguments?: Record<string, unknown> },
@@ -368,6 +387,7 @@ export interface McpClientConnection {
 		params: { name: string; arguments?: Record<string, unknown> },
 		options: McpRequestOptions,
 	): Promise<CallToolResult>;
+	/** The server's own name and version. A 2026-07-28 server may leave them out. */
 	getServerVersion(): { name: string; version: string } | undefined;
 	close(): Promise<void>;
 }
@@ -389,6 +409,10 @@ export interface McpGatewayExecutionContext {
 	restrictedTrustedRead?: boolean;
 	/** Host-owned resolver for model-facing discovery hints, only for tools the active `run_code` can call. */
 	codeModeBinding?: (server: string, tool: string) => string | undefined;
+	/** Host-owned observer of a `call` action's result as the server sent it, before it becomes one bounded text. */
+	onCallResult?: (result: CallToolResult) => void;
+	/** The gateway or direct tool call that made the server call; unset for a script's, which has `parentToolCallId`. */
+	toolCallId?: string;
 	/** The `run_code` call whose script made the call; set only for a code mode script's nested call. */
 	parentToolCallId?: string;
 }

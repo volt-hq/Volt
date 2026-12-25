@@ -26,5 +26,5 @@ Apple processes Volt Pro payments; we do not receive your payment details and ca
 
 - [Quickstart](/docs/quickstart/): install Volt and [connect the iOS app](/docs/quickstart/#continue-from-your-iphone).
 - [Background daemon troubleshooting](/docs/daemon/#troubleshooting): connection and pairing problems.
-- [Privacy Policy](/privacy)
-- [Terms of Use](/terms)
+- [Privacy Policy](/privacy/)
+- [Terms of Use](/terms/)

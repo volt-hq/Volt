@@ -6,7 +6,7 @@ import { cloneCanonicalData } from "../canonical-data.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { ToolPresenter } from "../ui/presentation.ts";
 import { withBackgroundCleanup, withMovableCleanup } from "./background-cleanup.ts";
-import { withBashStallMove } from "./bash.ts";
+import { BASH_JOBS_DESCRIPTION, bashJobsTimeoutParameter, withBashStallMove } from "./bash.ts";
 import { type JobStart, type JobSummary, type JobToolName, jobResult } from "./jobs.ts";
 import { presentBackground } from "./presenters.ts";
 
@@ -50,8 +50,16 @@ function labelOf(description: string | undefined, input: Record<string, unknown>
 }
 
 /** A foreground Bash call's move acknowledgement, without output that has not passed its result policy. */
-function movedResult(job: JobSummary, silentSeconds: number): AgentToolResult<unknown> {
-	const status = `Command produced no output for ${silentSeconds} seconds and is still running as background job ${job.id}. Use jobs wait to collect its result, jobs read for its latest output, or jobs cancel if it is hung.`;
+function movedResult(
+	job: JobSummary,
+	silentSeconds: number,
+	timeoutSeconds: number | undefined,
+): AgentToolResult<unknown> {
+	const limit =
+		timeoutSeconds === undefined
+			? "Silence no longer stops it, and it has no timeout, so it runs until it exits or is cancelled."
+			: `Silence no longer stops it; its ${timeoutSeconds}-second timeout, counted from its start, still does.`;
+	const status = `Command produced no output for ${silentSeconds} seconds and is still running as background job ${job.id}. ${limit} Use jobs wait to collect its result, jobs read for its latest output, or jobs cancel if it is hung.`;
 	return {
 		content: [{ type: "text", text: status }],
 		// As with explicit background starts, only the settled job result passes the tool's result policy.
@@ -81,10 +89,14 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 	const toolName = definition.name;
 	type OriginalArgs = Static<TObject<T>>;
 	// A tool that declares its own description (bash) keeps it; it labels the job as well.
+	// Bash's timeout bounds a command running as a job, so its job version says so.
 	const parameters = {
 		...definition.parameters,
 		properties: {
 			...definition.parameters.properties,
+			...(toolName === "bash" && "timeout" in definition.parameters.properties
+				? { timeout: bashJobsTimeoutParameter }
+				: {}),
 			background: backgroundParameter,
 			...("description" in definition.parameters.properties ? {} : { description: descriptionParameter }),
 		},
@@ -94,7 +106,8 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 	return {
 		...base,
 		parameters,
-		description: `${definition.description}${toolName === "bash" ? " With jobs active, a foreground command that goes silent for its stallTimeout is not killed: it keeps running as a background job, and the result names the job to wait for." : ""} Set background: true (with a short description) to return a job ID and continue independent work; use jobs to read, wait, or cancel. Subagent confirmation preflight still returns directly. Background jobs are cancelled on session abort; a job running when the runtime stops ends interrupted.`,
+		// Bash states its silence rule for jobs in place of the tool's own, which kills a silent command.
+		description: `${toolName === "bash" ? BASH_JOBS_DESCRIPTION : definition.description} Set background: true (with a short description) to return a job ID and continue independent work; use jobs to read, wait, or cancel. Subagent confirmation preflight still returns directly. Background jobs are cancelled on session abort; a job running when the runtime stops ends interrupted.`,
 		promptGuidelines: [
 			...(definition.promptGuidelines ?? []),
 			`Use ${toolName} with background: true only for independent work, and give it a short description the user sees instead of the raw ${toolName === "bash" ? "command" : "task"}. Use jobs to collect the result before relying on it or reporting success.`,
@@ -193,7 +206,7 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 				const answered = new Promise<AgentToolResult<unknown>>((resolve) => {
 					answer = resolve;
 				});
-				const move = async (silentSeconds: number): Promise<boolean> => {
+				const move = async (silentSeconds: number, timeoutSeconds: number | undefined): Promise<boolean> => {
 					if (signal?.aborted) return false;
 					moving = true;
 					try {
@@ -216,7 +229,7 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 								);
 							},
 						});
-						answer(movedResult(job, silentSeconds));
+						answer(movedResult(job, silentSeconds, timeoutSeconds));
 						return true;
 					} catch {
 						// No job can take it: the command is killed as hung, and the call returns that.
@@ -242,11 +255,18 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 				tool: toolName,
 				toolCallId,
 				label: labelOf(description, input),
-				run: (jobSignal, update) =>
-					settleJob(
-						() => withBackgroundCleanup(() => execute(jobSignal, update, { ...ctx, signal: jobSignal })),
+				run: (jobSignal, update) => {
+					const run = () => execute(jobSignal, update, { ...ctx, signal: jobSignal });
+					return settleJob(
+						// A job holds no turn, and commands run as one often send their output elsewhere, so silence
+						// does not end a bash job: at its stall deadline it stays, as a moved foreground command does.
+						() =>
+							withBackgroundCleanup(() =>
+								toolName === "bash" ? withBashStallMove(() => Promise.resolve(true), run) : run(),
+							),
 						jobSignal,
-					),
+					);
+				},
 			});
 			return jobResult(job);
 		},

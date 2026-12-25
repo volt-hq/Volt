@@ -21,6 +21,7 @@ import { encodeIrohRemoteTicketPayload } from "../src/core/remote/iroh/ticket.ts
 import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import type { ControlEvent, ControlRelayCredentialStatus, ControlResponse } from "../src/daemon/control-protocol.ts";
+import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "../src/daemon/remote-tool-status.ts";
 import {
 	type RemoteControlBackend,
 	RemoteControlCenterComponent,
@@ -86,7 +87,7 @@ function status(overrides: Partial<RemoteStatus> = {}): RemoteStatus {
 			},
 		],
 		remoteTransport: { state: "ready", wrapperVersion: "1.1.1-volt.2" },
-		workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read", "bash"] }],
+		workspaces: [{ name: "volt", path: "/tmp/volt" }],
 		clients: [
 			{
 				clientNodeId: "phone-node-1234567890",
@@ -99,7 +100,7 @@ function status(overrides: Partial<RemoteStatus> = {}): RemoteStatus {
 			},
 		],
 		revokedClients: [],
-		remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 30 * 60 * 1000 },
+		remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 30 * 60 * 1000 },
 		keepAwake: { enabled: false, state: "disabled" },
 		...overrides,
 	};
@@ -392,6 +393,106 @@ describe("RemoteControlCenterComponent", () => {
 		expect(text).toContain("/tmp/volt");
 	});
 
+	describe("headless tool policy", () => {
+		const BLOCKED: RemoteStatus["workspaces"] = [{ name: "volt", path: "/tmp/volt", toolsBlocked: true }];
+
+		function withPolicy(
+			policy: Partial<RemoteStatus["remotePolicy"]>,
+			workspaces: RemoteStatus["workspaces"] = status().workspaces,
+		): FakeBackend {
+			const remotePolicy = { ...status().remotePolicy, ...policy };
+			return new FakeBackend({ kind: "online", status: status({ remotePolicy, workspaces }) });
+		}
+
+		/** The rendered lines under HEADLESS POLICY and under WORKSPACES, at width 80. */
+		async function sections(
+			backend: FakeBackend,
+		): Promise<{ policy: readonly string[]; workspaces: readonly string[] }> {
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			const { lines } = component.render(80);
+			const row = (text: string) => lines.findIndex((line) => stripAnsi(line).trim() === text);
+			return {
+				policy: lines.slice(row("HEADLESS POLICY") + 1, row("PAIRED DEVICES")),
+				workspaces: lines.slice(row("WORKSPACES") + 1, row("WORKERS")),
+			};
+		}
+
+		const text = (lines: readonly string[]) => lines.map((line) => stripAnsi(line).trim());
+
+		function expectWarnings(lines: readonly string[], warnings: readonly string[]): void {
+			expect(text(lines).join(" ")).toBe(warnings.join(" "));
+			const warningTone = theme.fg("warning", "\0").split("\0")[0]!;
+			for (const line of lines) expect(line.startsWith(warningTone)).toBe(true);
+		}
+
+		it("shows the phone's grant as the only source, and denied names only when there are any", async () => {
+			const ordinary = await sections(withPolicy({}));
+			expect(text(ordinary.policy)).toEqual(["Tools: per-device grant", "Detached runtime retention: 30m"]);
+			expect(text(ordinary.workspaces)).toEqual(["Current · volt · /tmp/volt"]);
+			expect(text((await sections(withPolicy({ denyTools: ["bash", "deploy"] }))).policy)).toEqual([
+				"Tools: per-device grant",
+				"Denied: bash, deploy (not a built-in tool)",
+				"Detached runtime retention: 30m",
+			]);
+		});
+
+		it("shows no tools in a blocked current workspace, and the whole warning under it", async () => {
+			const other = { name: "other", path: "/tmp/other" };
+			const { policy, workspaces } = await sections(withPolicy({}, [...BLOCKED, other]));
+			expect(text(policy)).toEqual(["Tools: none", "Detached runtime retention: 30m"]);
+			expect(text(workspaces)[0]).toBe("Current · volt · /tmp/volt");
+			expectWarnings(workspaces.slice(1, -1), [describeBlockedWorkspace("volt")]);
+			expect(text(workspaces).at(-1)).toBe("other · /tmp/other");
+		});
+
+		it("names a blocked workspace beside the current one, whose tools it does not take", async () => {
+			const old = { name: "old", path: "/tmp/old", toolsBlocked: true as const };
+			const { policy, workspaces } = await sections(withPolicy({}, [...status().workspaces, old]));
+			expect(text(policy)[0]).toBe("Tools: per-device grant");
+			expect(text(workspaces).slice(0, 2)).toEqual(["Current · volt · /tmp/volt", "old · /tmp/old"]);
+			expectWarnings(workspaces.slice(2), [describeBlockedWorkspace("old")]);
+		});
+
+		it("shows no tools and a whole warning for each leftover remote.allowTools", async () => {
+			const toolsBlockedBy = ["remote.allowTools", "profiles.away.remote.allowTools"];
+			const { policy } = await sections(withPolicy({ toolsBlockedBy }));
+			expect(text(policy)[0]).toBe("Tools: none");
+			expectWarnings(policy.slice(1, -1), toolsBlockedBy.map(describeLeftoverRemoteAllowTools));
+		});
+
+		it("stays within small viewports on every page", async () => {
+			for (const [width, rows] of [
+				[24, 12],
+				[80, 24],
+				[120, 36],
+			] as const) {
+				const { component } = createComponent(
+					withPolicy(
+						{
+							denyTools: ["bash", "deploy"],
+							toolsBlockedBy: ["remote.allowTools", "profiles.away.remote.allowTools"],
+						},
+						BLOCKED,
+					),
+					rows,
+				);
+				await component.start();
+				const seen: string[] = [];
+				for (let page = 0; page < 20; page++) {
+					const lines = component.render(width).lines;
+					expect(lines).toHaveLength(rows);
+					for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+					seen.push(...text(lines));
+					component.handleInput("\x1b[6~");
+				}
+				expect(seen).toContain("Tools: none");
+				// The pages reach what follows the blocked workspace's warning.
+				expect(seen).toContain("WORKERS");
+			}
+		});
+	});
+
 	it("allows pairing retries while storage-full degradation is recoverable", async () => {
 		const backend = new FakeBackend({
 			kind: "online",
@@ -468,6 +569,95 @@ describe("RemoteControlCenterComponent", () => {
 			expect(text.replace(/\s+/g, " ")).toContain("phones still connect directly");
 			expect(text).not.toContain("Restart voltd");
 		}
+	});
+
+	describe("relay environment", () => {
+		const STAYS = { inUse: "production", setting: "testflight", move: "reset" } as const;
+		const RESTART = { inUse: "production", setting: "testflight", move: "restart" } as const;
+		/** The screen as one line, so that wrapped guidance reads as a sentence. */
+		const screen = (component: RemoteControlCenterComponent) =>
+			component
+				.render(120)
+				.lines.map((line) => stripAnsi(line).trim())
+				.join(" ");
+
+		it.each([
+			{ remoteTransport: { state: "ready" } },
+			{ remoteTransport: { state: "unavailable", reasonCode: "endpoint_start_failed" } },
+		] as const)("names it without a disagreement: $remoteTransport.state", async ({ remoteTransport }) => {
+			const backend = new FakeBackend({
+				kind: "online",
+				status: status({ remoteTransport, relayEnvironment: { inUse: "testflight" } }),
+			});
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			expect(screen(component)).toContain("Relay environment: testflight");
+			expect(screen(component)).not.toContain("remote.relay");
+		});
+
+		it("shows an enrolled computer how to move and still pairs in the environment it uses", async () => {
+			const backend = new FakeBackend({
+				kind: "online",
+				status: status({ relayCredential: { state: "active" }, relayEnvironment: STAYS }),
+			});
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			for (const text of [
+				"Relay environment: production",
+				"`remote.relay` is `testflight`, but this computer has relay credentials for production",
+				"keep `remote.relay` at `testflight`, run `volt remote credential revoke`, run `volt daemon restart`, and pair again",
+				"Phones that use relay access must scan a new code",
+			]) {
+				expect(screen(component)).toContain(text);
+			}
+			selectAction(component, "Pair a phone");
+			expect(screen(component)).toContain("PAIR A PHONE · ACCESS");
+		});
+
+		it("asks for the restart after a reset, and pairs no phone until the daemon has restarted", async () => {
+			const backend = new FakeBackend({
+				kind: "online",
+				status: status({ relayCredential: { state: "active" }, relayEnvironment: STAYS }),
+			});
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			selectAction(component, "Reset credentials and pair again…");
+			expect(screen(component)).toContain(
+				"a daemon restart is needed to move to testflight: run `volt daemon restart`",
+			);
+			expect(screen(component)).not.toContain("No daemon restart is needed");
+			expect(screen(component)).not.toContain("and pair again");
+			backend.nextSnapshot = {
+				kind: "online",
+				status: status({ relayCredential: { state: "unpaired" }, relayEnvironment: RESTART }),
+			};
+			selectAction(component, "Reset credentials");
+			await settle();
+
+			expect(backend.resetCalls).toBe(1);
+			for (const text of [
+				"Relay credentials reset. Restart the daemon, then pair a phone.",
+				"CONNECTION",
+				"Relay environment: production",
+				"the running daemon still uses production. Run `volt daemon restart`, then pair a phone.",
+				"Pairing is disabled until the daemon restarts.",
+			]) {
+				expect(screen(component)).toContain(text);
+			}
+			expect(screen(component)).not.toMatch(/Pair a phone|PAIR A PHONE/);
+			expect(backend.pairWorkspace).toBeUndefined();
+
+			backend.nextSnapshot = {
+				kind: "online",
+				status: status({ relayEnvironment: { inUse: "testflight", setting: "testflight" } }),
+			};
+			selectAction(component, "Refresh status");
+			await settle();
+			expect(screen(component)).toContain("Relay environment: testflight");
+			expect(screen(component)).not.toContain("remote.relay");
+			selectAction(component, "Pair a phone");
+			expect(screen(component)).toContain("PAIR A PHONE · ACCESS");
+		});
 	});
 
 	it("defaults reset confirmation to Cancel and leaves credentials untouched", async () => {

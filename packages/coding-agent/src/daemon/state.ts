@@ -46,8 +46,6 @@ export interface VoltdStateFileV1 {
 	settings: {
 		/** Detached headless runtime retention TTL. */
 		detachedRuntimeTtlMs: number;
-		/** Tool allowlist applied ONLY to daemon-owned headless runtimes. */
-		allowTools: string[] | null;
 		/** Active daemon theme (theme_set); undefined falls back to the default theme. */
 		themeName?: string;
 		/** Push sanitized resolved theme tokens to capable phones (§9.5); OFF by default. */
@@ -79,14 +77,55 @@ export interface WorktreeCleanupSettings {
 	retention?: { enabled: boolean; ttlMs: number };
 	/** Reconcile worktree records/checkouts during daemon startup (default true). */
 	pruneOnStart?: boolean;
+	/**
+	 * Gitignore-style patterns for ignored content that can be regenerated, so
+	 * it does not keep a checkout from being reclaimed or removed. Replaces
+	 * {@link DEFAULT_REGENERABLE_IGNORED} when set; an invalid list parses as empty.
+	 */
+	regenerableIgnored?: string[];
 }
+
+/**
+ * Ignored dependency and build output that a checkout can regenerate. Never
+ * list secrets (`.env`), credentials, or editor and user state here.
+ */
+export const DEFAULT_REGENERABLE_IGNORED: readonly string[] = [
+	"node_modules/",
+	"dist/",
+	"build/",
+	"coverage/",
+	".vitest/",
+	".turbo/",
+	".next/",
+	".nuxt/",
+	".svelte-kit/",
+	".astro/",
+	".parcel-cache/",
+	"*.tsbuildinfo",
+	"target/",
+	"__pycache__/",
+	".pytest_cache/",
+	".mypy_cache/",
+	".ruff_cache/",
+	".build/",
+	"DerivedData/",
+	"/.volt/npm/",
+	"/.volt/git/",
+	// Hook shims husky writes when it installs Git hooks.
+	"**/.husky/_/",
+	".DS_Store",
+];
+
+const MAX_REGENERABLE_IGNORED_PATTERNS = 100;
+const MAX_REGENERABLE_IGNORED_PATTERN_LENGTH = 256;
 
 export interface ResolvedWorktreeCleanupPolicy {
 	retention: { enabled: boolean; ttlMs: number } | undefined;
 	pruneOnStart: boolean;
+	regenerableIgnored: readonly string[];
 }
 
-/** Apply defaults: one-hour retention and startup reconciliation. */
+/** Apply defaults: one-hour retention, startup reconciliation, and the default regenerable patterns. */
 export function resolveWorktreeCleanupPolicy(
 	settings: Pick<VoltdStateFileV1["settings"], "worktreeCleanup">,
 ): ResolvedWorktreeCleanupPolicy {
@@ -98,7 +137,11 @@ export function resolveWorktreeCleanupPolicy(
 					enabled: true,
 					ttlMs: cleanup?.retention?.ttlMs && cleanup.retention.ttlMs > 0 ? cleanup.retention.ttlMs : 3_600_000,
 				};
-	return { retention, pruneOnStart: cleanup?.pruneOnStart !== false };
+	return {
+		retention,
+		pruneOnStart: cleanup?.pruneOnStart !== false,
+		regenerableIgnored: cleanup?.regenerableIgnored ?? DEFAULT_REGENERABLE_IGNORED,
+	};
 }
 
 function parseRelayCredentialAppEndpoints(value: unknown): IrohManagedRelayAppEndpoint[] | undefined {
@@ -127,12 +170,28 @@ function parseWorktreeCleanupSettings(value: unknown): WorktreeCleanupSettings |
 			? { enabled: retentionRecord.enabled, ttlMs: retentionRecord.ttlMs }
 			: undefined;
 	const pruneOnStart = typeof record.pruneOnStart === "boolean" ? record.pruneOnStart : undefined;
-	if (retention === undefined && pruneOnStart === undefined) {
+	// An invalid replacement list protects every ignored file; falling back to
+	// the default list would widen what cleanup deletes.
+	const regenerableIgnored =
+		record.regenerableIgnored === undefined
+			? undefined
+			: Array.isArray(record.regenerableIgnored) &&
+					record.regenerableIgnored.length <= MAX_REGENERABLE_IGNORED_PATTERNS &&
+					record.regenerableIgnored.every(
+						(pattern): pattern is string =>
+							typeof pattern === "string" &&
+							pattern.trim().length > 0 &&
+							pattern.length <= MAX_REGENERABLE_IGNORED_PATTERN_LENGTH,
+					)
+				? [...record.regenerableIgnored]
+				: [];
+	if (retention === undefined && pruneOnStart === undefined && regenerableIgnored === undefined) {
 		return undefined;
 	}
 	return {
 		...(retention === undefined ? {} : { retention }),
 		...(pruneOnStart === undefined ? {} : { pruneOnStart }),
+		...(regenerableIgnored === undefined ? {} : { regenerableIgnored }),
 	};
 }
 
@@ -150,7 +209,6 @@ export function createEmptyVoltdState(): VoltdStateFileV1 {
 		pairingSecretTombstones: [],
 		settings: {
 			detachedRuntimeTtlMs: DEFAULT_DETACHED_RUNTIME_TTL_MS,
-			allowTools: null,
 		},
 	};
 }
@@ -208,9 +266,6 @@ export function parseVoltdState(value: unknown): VoltdStateFileV1 {
 		settingsRecord.detachedRuntimeTtlMs > 0
 			? settingsRecord.detachedRuntimeTtlMs
 			: DEFAULT_DETACHED_RUNTIME_TTL_MS;
-	const allowTools = Array.isArray(settingsRecord.allowTools)
-		? settingsRecord.allowTools.filter((tool): tool is string => typeof tool === "string")
-		: null;
 	const themeName = typeof settingsRecord.themeName === "string" ? settingsRecord.themeName : undefined;
 	const themeTokenPush = settingsRecord.themeTokenPush === true;
 	const keepAwakeEnabled = settingsRecord.keepAwakeEnabled === true;
@@ -241,7 +296,6 @@ export function parseVoltdState(value: unknown): VoltdStateFileV1 {
 			: undefined;
 	return hostStateToVoltdState(hostState, {
 		detachedRuntimeTtlMs,
-		allowTools,
 		...(themeName === undefined ? {} : { themeName }),
 		...(themeTokenPush ? { themeTokenPush } : {}),
 		...(keepAwakeEnabled ? { keepAwakeEnabled } : {}),

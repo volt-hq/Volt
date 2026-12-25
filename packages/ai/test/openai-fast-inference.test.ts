@@ -129,7 +129,7 @@ describe("OpenAI Responses fast inference", () => {
 	});
 
 	it("sends priority and applies the published direct OpenAI rates", async () => {
-		const model = getModel("openai", "gpt-5-mini");
+		const model = getModel("openai", "gpt-5.4-mini");
 		let payload: { service_tier?: string } | undefined;
 		mockSSE("priority");
 
@@ -144,17 +144,17 @@ describe("OpenAI Responses fast inference", () => {
 		expect(payload?.service_tier).toBe("priority");
 		expect(result.usage.serviceTier).toEqual({ requested: "priority", effective: "priority" });
 		expect(result.usage.cost).toEqual({
-			input: 0.45,
-			output: 3.6,
-			cacheRead: 0.045,
+			input: 1.5,
+			output: 9,
+			cacheRead: 0.15,
 			cacheWrite: 0,
-			total: 4.095,
-			priceVersion: getPriceVersion({ input: 0.45, output: 3.6, cacheRead: 0.045, cacheWrite: 0 }),
+			total: 10.65,
+			priceVersion: getPriceVersion({ input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0 }),
 		});
 	});
 
 	it("records a priority request downgrade and charges the effective default tier", async () => {
-		const model = getModel("openai", "gpt-5-mini");
+		const model = getModel("openai", "gpt-5.4-mini");
 		mockSSE("default");
 
 		const result = await streamSimpleOpenAIResponses(model, context, {

@@ -146,9 +146,27 @@ describe("moving a silent foreground command to a background job", () => {
 		expect(text(result)).toContain(
 			`Command produced no output for 1 seconds and is still running as background job ${job.id}.`,
 		);
+		expect(text(result)).toContain("it has no timeout");
 		const [final] = (await jobs.wait([job.id])).results;
 		expect(final.status).toBe("completed");
 		expect(final.output).toContain("started\ndone");
+	}, 20000);
+
+	test("a moved command still ends at its wall-clock timeout, and the handoff says so", async () => {
+		const { jobs, tool } = await jobCapableBash();
+		const result = await tool.execute(
+			"move-timeout",
+			{ command: "sleep 30", stallTimeout: 1, timeout: 3 },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const job = jobOfDetails(result.details);
+		if (!job) throw new Error("Expected the call to name a job");
+		expect(text(result)).toContain("3-second timeout");
+		const [final] = (await jobs.wait([job.id])).results;
+		expect(final.status).toBe("failed");
+		expect(final.output).toBe("Command timed out after 3 seconds");
 	}, 20000);
 
 	test("the job, not the call, controls a moved command", async () => {
@@ -181,6 +199,39 @@ describe("moving a silent foreground command to a background job", () => {
 		).toMatch(/produced no output for 1 seconds and was killed as hung/);
 		expect(jobs.list()).toEqual([]);
 	}, 15000);
+
+	test("does not kill a command started as a background job for silence", async () => {
+		const { jobs, tool } = await jobCapableBash();
+		// Silent past its stall deadline, as a watcher that sends its output to a log file is.
+		const result = await tool.execute(
+			"background-1",
+			{ command: "sleep 3; printf 'done\\n'", stallTimeout: 1, background: true },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const job = jobOfDetails(result.details);
+		if (!job) throw new Error("Expected the call to name a job");
+		const [final] = (await jobs.wait([job.id])).results;
+		expect(final.status).toBe("completed");
+		expect(final.output).toBe("done\n");
+	}, 20000);
+
+	test("ends a silent background job at its wall-clock timeout", async () => {
+		const { jobs, tool } = await jobCapableBash();
+		const result = await tool.execute(
+			"background-2",
+			{ command: "sleep 30", stallTimeout: 1, timeout: 2, background: true },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const job = jobOfDetails(result.details);
+		if (!job) throw new Error("Expected the call to name a job");
+		const [final] = (await jobs.wait([job.id])).results;
+		expect(final.status).toBe("failed");
+		expect(final.output).toBe("Command timed out after 2 seconds");
+	}, 20000);
 
 	test("a call that finishes or is aborted before its deadline does not move", async () => {
 		const { jobs, tool } = await jobCapableBash();

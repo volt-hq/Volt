@@ -32,7 +32,7 @@ import type {
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
 import { outputLines, resultText, type ToolPresenter, type ToolPresentInput } from "../ui/presentation.ts";
 import type { JobStatus, JobSummary } from "./jobs.ts";
-import { type Args, isRecord, moreLines, oneLine, textNode } from "./present-utils.ts";
+import { type Args, compactCount, isRecord, moreLines, oneLine, textNode } from "./present-utils.ts";
 import { formatDuration } from "./render-utils.ts";
 import type {
 	SubagentToolDetails,
@@ -630,12 +630,6 @@ function rosterCounts(children: readonly Child[]): Exclude<UiNodeStyledText, str
 		...(counts.failed ? [{ text: `${counts.failed} failed`, token: "error" as const }] : []),
 		...(counts.stopped ? [{ text: `${counts.stopped} stopped`, token: "warning" as const }] : []),
 	];
-}
-
-function compactCount(value: number): string {
-	if (value < 1_000) return String(value);
-	if (value < 1_000_000) return `${(value / 1_000).toFixed(value < 100_000 ? 1 : 0).replace(/\.0$/, "")}k`;
-	return `${(value / 1_000_000).toFixed(value < 100_000_000 ? 1 : 0).replace(/\.0$/, "")}m`;
 }
 
 /** The start and end of a timed step, in epoch milliseconds, as the steps schema takes them. */

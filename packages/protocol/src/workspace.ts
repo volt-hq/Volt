@@ -47,6 +47,11 @@ export const IrohRemoteWorktreeSummarySchema = Type.Object(
 		id: Type.String(),
 		branch: Type.String(),
 		baseRef: Type.Optional(Type.String()),
+		/**
+		 * The workspace-relative POSIX folder of the repository the worktree was made from, as `repositories` names it
+		 * in `workingDirectory`. Absent for the workspace root.
+		 */
+		repositoryPath: Type.Optional(Type.String()),
 		createdAt: RpcEpochMillisecondsSchema,
 		sessionIds: Type.Array(Type.String()),
 		available: Type.Optional(Type.Boolean()),

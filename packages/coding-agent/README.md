@@ -1,6 +1,6 @@
 # Volt Coding Agent
 
-Volt is a coding agent for terminal and phone workflows. The agent runtime, provider credentials, and tools stay on your computer; the iOS companion app connects to the same live conversations through Volt's background daemon.
+Volt is an open-source AI coding agent for your terminal. The agent, provider credentials, and tools stay on your computer. The iPhone companion app connects to the same live sessions through Volt’s background daemon. It isn’t on the App Store yet.
 
 Native Plan mode, code review, subagents, background jobs, LSP, and MCP are built in. Adapt project-specific workflows with TypeScript [Extensions](#extensions), [Skills](#skills), [Prompt Templates](#prompt-templates), and [Themes](#themes), and share them through [Volt Packages](#volt-packages).
 
@@ -119,15 +119,15 @@ See [docs/providers.md](docs/providers.md) for detailed setup instructions.
 
 ## Interactive Mode
 
-<p align="center"><img src="docs/images/interactive-mode.png" alt="Volt terminal session in a sample project. Below the startup header, the user asks Volt to make a failing slugify test pass. Volt reads src/slugify.js, runs npm test and sees the failure, edits the file with an inline diff, reruns npm test successfully, and summarizes the fix. The editor and footer show the project path, git branch, session name, model, and context usage." width="720"></p>
-<p align="center"><em>Volt 0.2.1 fixing a failing test in a sample project.</em></p>
+<p align="center"><img src="docs/images/interactive-mode.png" alt="Volt runs node check.js, fixes how slug.js handles accented letters, and reruns the tests. All three pass." width="720"></p>
+<p align="center"><em>Volt 0.9.2 fixing a failing test in a sample project. A scripted demo provider drives the session.</em></p>
 
 The interface from top to bottom:
 
 - **Startup header** - Shows shortcuts (`/hotkeys` for all), loaded AGENTS.md files, prompt templates, skills, and extensions
 - **Messages** - Your messages, assistant responses, tool calls and results, notifications, errors, and extension UI
+- **Plan panel** - At 129x24 and larger, a plan shows in a full-width panel directly above the editor from its first working draft through review and execution (fullscreen: in a 48–72-column right pane); smaller terminals list a working draft's outcomes in a compact status there instead
 - **Editor** - Where you type; border color indicates thinking level
-- **Plan inspector** - At 129x24 and larger, a plan opens a persistent 48–72-column right pane from its first working draft through review and execution; smaller terminals list a working draft's outcomes in a compact status above the editor
 - **Footer** - Full-width working directory, session name, total token/cache usage (`↑` input, `↓` output, `R` cache read, `W` cache write, `CH` latest cache hit rate), cost, context usage, current model, active Fast mode
 
 The editor can be temporarily replaced by other UI, like built-in `/settings` or an extension's dialogs and forms (e.g., a questionnaire tool that lets the user answer model questions in a structured form). [Extensions](#extensions) can also add status items to the footer, panels above or below the editor, and their own look for tool calls and messages.
@@ -163,14 +163,14 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 |---------|-------------|
 | `/login`, `/logout` | OAuth authentication |
 | `/model` | Switch models |
-| `/fast [on\|off]` | Toggle or explicitly set Fast mode for the current session |
+| `/fast [on\|off]` | Toggle Fast mode or set it on or off, and remember the choice for new sessions |
 | `/profile` | Show, switch, or create the active settings profile |
 | `/scoped-models` | Enable/disable models for Ctrl+P cycling |
 | `/settings` | Thinking level, theme, message delivery, transport |
 | `/plan` | Enter read-only Plan mode |
 | `/build` | Return to Build mode without activating a ready plan |
-| `/plan-details` | Focus the wide plan inspector, or open the compact checklist viewer |
-| `/plan-close` | Close a completed or handed-off plan and return to the full-width conversation |
+| `/plan-details` | Focus the plan panel (fullscreen: the plan pane), or open the checklist viewer in a smaller terminal |
+| `/plan-close` | Close a completed or handed-off plan |
 | `/resume` | Pick from previous sessions |
 | `/clear` | Start a new session |
 | `/name <name>` | Set session display name |
@@ -198,7 +198,9 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 
 `/usage` fetches quota status on demand for stored Anthropic Claude and OpenAI ChatGPT/Codex subscription logins. It ignores API keys, shows the active subscription provider first, and keeps successful provider results visible if another provider is unavailable. Results are cached briefly; Volt does not poll in the background.
 
-Fast mode requests premium low-latency inference capacity on supported OpenAI and OpenAI Codex models. Enabling it may cost more. It is session-scoped and independent of the thinking level; the footer shows `fast` while it is active. Review workflows inherit the current Fast setting for review inference and carry it into the fresh findings session.
+Fast mode requests priority processing on supported OpenAI and OpenAI Codex models and may cost more. You can use `/fast` while the agent runs. It takes effect on the next model request, even within the same turn, without interrupting the current response or changing the thinking level. The footer shows `fast` while it is on.
+
+Volt saves your choice in global settings or the active global profile. New sessions on supported models use that default. Resuming a session or switching branches restores that branch’s own setting. Review workflows inherit the current Fast setting for review inference and carry it into the fresh findings session.
 
 ### Keyboard Shortcuts
 
@@ -215,11 +217,12 @@ See `/hotkeys` for the full list. Customize via `~/.volt/agent/keybindings.json`
 | Ctrl+L | Open model selector |
 | Ctrl+P / Shift+Ctrl+P | Cycle scoped models forward/backward |
 | Shift+Tab | Toggle Build / Plan mode |
-| Alt+P | Switch focus between the conversation and wide plan inspector |
+| Alt+P | Switch focus between the conversation and the plan panel (fullscreen: the plan pane), or open and close the checklist viewer in a smaller terminal |
 | Ctrl+Shift+T | Cycle thinking level |
 | Ctrl+O | Collapse/expand tool output |
 | Ctrl+T | Collapse/expand thinking blocks |
-| Alt+J | Open the work inspector (`/work`) |
+| Alt+J | Fullscreen with work tabs: switch to the next tab (`Main`, subagents, jobs). Otherwise open the work inspector |
+| Alt+Shift+J | Open the work inspector (`/work`) |
 
 ### Message Queue
 
@@ -240,7 +243,9 @@ Configure delivery in [settings](docs/settings.md): `steeringMode` and `followUp
 
 Plan mode makes the agent research the workspace with authorized read operations before it can submit a structured implementation checklist. Checklist outcomes can contain one level of executable substeps, with no arbitrary item target: the agent uses as many as the task requires while keeping unrelated work separate. Each outcome and substep has a text of at most 64 characters, which names it on one line wherever a checklist shows it, and an optional detail saying what must change and how it is verified. After an initial orientation pass, the agent creates a working draft early and maintains it as a compact, self-contained handoff artifact, explicitly naming the objective or review target, decision-driving findings, assumptions, and verification intent while refining the candidate implementation path whenever material evidence changes its understanding. Submitted titles, summaries, outcomes, and substeps must be sufficient for an executor that receives none of the planning transcript or prior discussion. Its research surface includes file and web inspection, non-mutating LSP queries, structured Git/GitHub inspection, and explicitly trusted MCP reads. The agent can also create and edit files inside the session's own [scratch directory](docs/settings.md#scratch-directories) with `write` and `edit`, for notes and drafts such as plan, pull request, or issue text; any other write is blocked, and scratch writes do not count as research. LSP rename/fix actions, unrestricted Bash, extension/custom tools, and unresolved operations remain blocked. Start it with `volt --plan`, `/plan`, or Shift+Tab. In Plan mode the editor's border takes the theme's `planMode` color and its label reads `PLAN · READ-ONLY`, and the transcript marks each switch between Build and Plan mode. Drafts and ready plans are stored on the active session branch and survive compaction, reconnects, and branch switching. When user feedback returns a researched ready plan to draft in the same conversation generation, including feedback queued during submission, the agent can revise and resubmit it without a redundant read; fresh Plan-mode entry, execution replanning, tree navigation, and restored drafts still require new research evidence.
 
-At 129 columns by 24 rows and larger, a visible plan splits both regular and fullscreen interactive views into an 80-column-or-wider conversation pane, a divider that takes the theme's `planMode` color while the pane is focused, and a 48–72-column plan inspector capped at 40% of terminal width. The pane opens when the agent creates its first working draft, so you can follow the plan as research revises it, and it never takes focus from the editor while the draft evolves; research before the first draft keeps the conversation full width. The full-width footer remains below both panes. The inspector shows only modeled lifecycle state: title, summary, progress, steps, notes, ready actions, and handoff target, with checklist items drawn as the planning tools' transcript cards draw them and each unfinished item's detail under its text; a draft or ready plan shows its whole hierarchy. Use Alt+P to switch focus; fullscreen paging and search follow the focused pane, and resize recovery returns focus safely. Smaller terminals show a compact status above the editor instead: a working draft lists its title and as many outcomes as the terminal's height allows, with its revision, and Alt+P or `/plan-details` opens the full plan. During execution the status shows where the checklist is: the item being worked on, between the one finished before it and the one that follows, under the outcome it belongs to. A terminal shorter than 32 rows leaves the outcome out, and one shorter than 24 rows shows only the current item.
+At 129 columns by 24 rows and larger, regular mode shows a visible plan in a full-width panel directly above the editor, and the conversation keeps the terminal's full width. The panel opens when the agent creates its first working draft, so you can follow the plan as research revises it, and it never takes focus from the editor while the draft evolves; research before the first draft shows no panel. It takes at most 12 rows and at most a third of the terminal, less for a short plan, and gives up its rows first, down to none, when the editor and extension panels need them; Alt+P then leaves the keys with the editor, whose border says there is no room to show the plan. Use Alt+P to focus it: Up, Down, Page Up, and Page Down then scroll the plan, and Escape or Alt+P returns to the editor. While a plan executes, the panel follows the step being worked on. Scrolling it holds your place until the next step starts or, if you are still in the panel then, until you leave it. The fullscreen pane does not follow.
+
+Fullscreen shows the plan beside the conversation instead, in a 48–72-column pane behind a divider that takes the theme's `planMode` color while the pane is focused, with the full-width footer below both; paging and search follow the focused pane. Panel and pane show only modeled lifecycle state: title, summary, progress, steps, notes, ready actions, and handoff target, with checklist items drawn as the planning tools' transcript cards draw them and each unfinished item's detail under its text; a draft or ready plan shows its whole hierarchy. A draft or ready plan leads with its summary, for review; once approved, the plan leads with its checklist and the summary follows, so approval and replanning return panel and pane to the top. During execution their header also names the current step, which stays in sight while the plan scrolls. When a resize closes the panel or pane, focus returns to the editor, or moves to the checklist viewer when the plan is ready. Smaller terminals show a compact status above the editor instead: a working draft lists its title and as many outcomes as the terminal's height allows, with its revision, and Alt+P or `/plan-details` opens the full plan, laid out as in the panel. During execution the status shows where the checklist is: the item being worked on, between the one finished before it and the one that follows, under the outcome it belongs to. A terminal shorter than 32 rows leaves the outcome out, and one shorter than 24 rows shows only the current item.
 
 Repository inspection uses the native `inspect` tool, which executes fixed read operations directly without a shell. Supported operations cover `git status`, log/show/diff/blame, branches/tags/refs, plus `gh issue`, `gh pr`, and `gh search` reads. For example, the model can request `git.log` with literal arguments such as `["--oneline", "-20"]` or `gh.pr.view` with `["123", "--comments"]`. Each Git operation has a positive option grammar; unknown, negated, mutating, helper-enabling, pager, and output-file flags fail closed, while repository-configured fsmonitor, diff/textconv, hook, pager, and signature helpers are disabled. GitHub operations require the `gh` CLI and its normal host authentication, such as `gh auth login` performed by the user outside the agent tool call.
 
@@ -254,9 +259,9 @@ When the agent submits a plan, Volt offers exactly:
 
 A ready plan is an approval checkpoint: nothing proceeds until you choose. Volt opens the chooser once the planning run settles, unless the editor already holds a draft, and keeps the plan's `◆ PLAN · READY` badge and the editor border's cue (Alt+P to choose the next step, Enter to send feedback) until you act. Alt+P opens the chooser again; its actions are a row of buttons chosen with Left and Right, while Up and Down scroll the plan. Text typed or pasted while the chooser is focused goes to the editor, and submitting it sends feedback that returns the plan to draft.
 
-Approval freezes the plan title, summary, outcome and substep text and detail, ordering, hierarchy, and scope, and the transcript shows an **execute plan** card with the approved checklist where execution starts. Approval covers all remaining checklist items: the agent continues after each verified item without asking for per-item confirmation, including routine implementation choices and debugging within the current unfinished outcome's scope. User pauses, genuine blockers, and required project or host approval gates still apply. During execution, the agent can update only executable leaf status and evidence with `update_plan_progress`; group outcome status is derived from its substeps. Volt enforces checklist order: only the earliest unfinished leaf may start, only one leaf may be active, and its `in_progress` start must commit before it can be completed. Completing that item and starting the next may share one update, but skipping items or completing several together is rejected. Evidence can still be edited or cleared on any leaf, and returning the current active leaf to `pending` pauses it without advancing. The inspector expands the active group while collapsing inactive execution groups, while ready-plan review shows the full hierarchy.
+Approval freezes the plan title, summary, outcome and substep text and detail, ordering, hierarchy, and scope, and the transcript shows an **execute plan** card with the approved checklist where execution starts. Approval covers all remaining checklist items: the agent continues after each verified item without asking for per-item confirmation, including routine implementation choices and debugging within the current unfinished outcome's scope. User pauses, genuine blockers, and required project or host approval gates still apply. During execution, the agent can update only executable leaf status and evidence with `update_plan_progress`; group outcome status is derived from its substeps. Volt enforces checklist order: only the earliest unfinished leaf may start, only one leaf may be active, and its `in_progress` start must commit before it can be completed. Completing that item and starting the next may share one update, but skipping items or completing several together is rejected. Evidence can still be edited or cleared on any leaf, and returning the current active leaf to `pending` pauses it without advancing. The plan view expands the active group while collapsing inactive execution groups, while ready-plan review shows the full hierarchy.
 
-If implementation reveals that the scope must change, `request_replan` pauses implementation and returns the plan to a read-only draft without its approval metadata. The current run continues so the agent can gather fresh research, revise the plan, explain the reason and proposed changes in its summary, and submit it without a manual "go ahead" message. The ready-plan chooser then offers the same approval actions; implementation resumes only after you explicitly approve the submitted revision. Cancelling stops the run without automatically restarting planning. Replanning is also required to revisit completed work; completed leaves cannot be reopened through progress updates. Returning an active or ready plan to draft preserves completed work and evidence and resets active leaves to `pending`; after reapproval, execution resumes at the earliest unfinished item. Historical snapshots remain readable, but an inconsistent current execution must be replanned; an inconsistent ready plan must go through **Change Plan** or feedback before reapproval. Switching to Build by itself never approves a ready plan, and explicit `!` shell commands remain available because Plan mode constrains agent tools rather than the host shell. When execution completes, Volt posts a notice and closes the plan view, returning focus to the composer if the plan had it. Alt+P or `/plan-details` reopens the completed checklist. Handed-off plans stay visible. Use **Close Plan** in the plan view or `/plan-close` to clear a completed or handed-off plan without removing it from session history.
+If implementation reveals that the scope must change, `request_replan` pauses implementation and returns the plan to a read-only draft without its approval metadata. Calls before it in the same response finish under the approval, and calls after it are held to Plan mode. The current run continues so the agent can gather fresh research, revise the plan, explain the reason and proposed changes in its summary, and submit it without a manual "go ahead" message. The ready-plan chooser then offers the same approval actions; implementation resumes only after you explicitly approve the submitted revision. Cancelling stops the run without automatically restarting planning. Replanning is also required to revisit completed work; completed leaves cannot be reopened through progress updates. Returning an active or ready plan to draft preserves completed work and evidence and resets active leaves to `pending`; after reapproval, execution resumes at the earliest unfinished item. Historical snapshots remain readable, but an inconsistent current execution must be replanned; an inconsistent ready plan must go through **Change Plan** or feedback before reapproval. Switching to Build by itself never approves a ready plan, and explicit `!` shell commands remain available because Plan mode constrains agent tools rather than the host shell. When execution completes, Volt posts a notice and closes the plan view, returning focus to the composer if the plan had it. Alt+P or `/plan-details` reopens the completed checklist. Handed-off plans stay visible. Use **Close Plan** in the plan view or `/plan-close` to clear a completed or handed-off plan without removing it from session history.
 
 ---
 
@@ -285,8 +290,8 @@ Use `/session` in interactive mode to see the current store directory and sessio
 
 **`/tree`** - Navigate the session tree in-place. Select any previous point, continue from there, and switch between branches. All history remains under the same session ID.
 
-<p align="center"><img src="docs/images/tree-view.png" alt="Volt session tree selector. After the first answer the session splits into two branches: the active, highlighted branch adds a separator option, and the other branch, labeled maxLength draft, adds a maxLength option. Each branch lists its user prompt, tool calls, and assistant reply." width="720"></p>
-<p align="center"><em><code>/tree</code> in Volt 0.2.1 after rewriting an earlier prompt. Both branches remain in the same session.</em></p>
+<p align="center"><img src="docs/images/tree-view.png" alt="Two branches in the same Volt session. One explores a custom separator for URL slugs, the other a length limit." width="720"></p>
+<p align="center"><em><code>/tree</code> in Volt 0.9.2. Both follow-up questions branch from the same fix.</em></p>
 
 - Search by typing, fold/unfold and jump between branches with Ctrl+←/Ctrl+→ or Alt+←/Alt+→, page with ←/→
 - Filter modes (Ctrl+O): default → no-tools → user-only → labeled-only → all
@@ -606,11 +611,7 @@ See [Continue from your iPhone](docs/quickstart.md#continue-from-your-iphone) fo
 
 Interactive Volt runs every conversation in one of the daemon's conversation workers, starting the daemon when none runs, so a paired phone can join a conversation that is open in the terminal. Quitting the TUI leaves its conversations in their worker: idle ones stay open for 30 minutes by default, and quitting while a turn runs asks whether to stop the turn or leave it running in the background. `volt -c` or `volt -r` attaches to them again. See [Conversation workers](docs/daemon.md#conversation-workers).
 
-<p align="center">
-<img src="docs/images/shared-session-phone.png" alt="Volt iOS app showing the conversation Discuss a Small Todo App in the volt workspace on branch fix/511-stale-default-models. The prompt Tell me about a small todo app, sent from the phone, is followed by the model's reply. The composer shows Build mode and the gpt-6-luna model." width="240">
-<img src="docs/images/shared-session-terminal.png" alt="The same conversation open in the Volt terminal UI on the computer, showing the same prompt and reply. The footer shows the branch, session name, gpt-6-luna, and [phone 1], meaning one phone is attached." width="540">
-</p>
-<p align="center"><em>One conversation in the Volt iOS app and in the terminal (Volt 0.2.1). The prompt came from the phone and ran on the computer; <code>[phone 1]</code> in the terminal footer shows the attached phone.</em></p>
+See [the same session on an iPhone and in the terminal](docs/quickstart.md#continue-from-your-iphone).
 
 Use `/remote` for interactive management, including registering Volt's current directory, QR pairing, confirmed device revocation, and explicit approval before a revoked identity can re-pair. Equivalent shell commands are:
 
@@ -625,7 +626,7 @@ volt remote workspace remove volt
 
 Security defaults and limitations:
 
-- The default remote tool grant enables built-in `read,bash,edit,write,image_gen,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree` plus active tools registered by loaded extensions; `run_code` is active only while [`codeMode.enabled`](docs/code-mode.md#enabling-code-mode) is on, and `worktree` lets the agent move a phone-opened conversation into a Git worktree and back. The `coding` and `full` remote RPC presets use this default, so `image_gen` is enabled automatically when an OpenAI Codex model is selected. A custom `remote.allowTools` list restricts the conversations phones open; a phone that joins a conversation opened in the terminal uses that conversation's full local tool set.
+- The default remote tool grant enables built-in `read,bash,edit,write,image_gen,display_image,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree` plus active tools registered by loaded extensions; `run_code` is active only while [`codeMode.enabled`](docs/code-mode.md#enabling-code-mode) is on, and `worktree` lets the agent move a phone-opened conversation into a Git worktree and back. The `coding` and `full` remote RPC presets use this default, so `image_gen` is enabled automatically when an OpenAI Codex model is selected. The global setting `remote.denyTools` takes named tools away from the conversations phones open; a phone that joins a conversation opened in the terminal uses that conversation's full local tool set.
 - Granting `bash`, `edit`, `write`, or `image_gen` can modify the host; `image_gen` can read and upload local reference images and write generated PNG files. Extension tools run code installed on the host and may do the same. Pair only devices you control.
 - Pairing tickets are short-lived, one-time credentials. `volt remote pair` talks to the running daemon; it does not generate offline tickets from persisted state.
 - Remote workspaces are selected by saved name, not arbitrary client-provided paths.
@@ -676,7 +677,7 @@ cat README.md | volt -p "Summarize this text"
 | `--no-builtin-tools`, `-nbt` | Disable built-in tools by default but keep extension/custom tools enabled |
 | `--no-tools`, `-nt` | Disable all tools by default |
 
-Available built-in tools: `request_user_input` (while a client that answers it is attached; not in subagents), `read`, `bash`, `jobs`, `edit`, `write`, `image_gen` (when an OpenAI Codex model is selected), `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp` (status remains available when disabled), `subagent` (when available), child-only `subagent_registry`, and `mcp` (when MCP servers are configured)
+Available built-in tools: `request_user_input` (while a client that answers it is attached; not in subagents), `read`, `bash`, `jobs`, `edit`, `write`, `image_gen` (when an OpenAI Codex model is selected), `display_image` (not in subagents or text print mode, `volt -p`), `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp` (status remains available when disabled), `subagent` (when available), child-only `subagent_registry`, and `mcp` (when MCP servers are configured)
 
 ### Resource Options
 

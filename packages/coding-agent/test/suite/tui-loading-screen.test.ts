@@ -10,10 +10,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import type { ConversationConnector } from "../../src/client/conversation-connector.ts";
 import { KeybindingsManager } from "../../src/core/keybindings.ts";
-import { stopThemeWatcher } from "../../src/core/theme/runtime.ts";
+import { getCurrentThemeName, stopThemeWatcher } from "../../src/core/theme/runtime.ts";
 import { createInteractiveTui, InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
 import type * as ToolsManager from "../../src/utils/tools-manager.ts";
-import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
+import {
+	createTuiHarness,
+	type TuiHarness,
+	type TuiHarnessOptions,
+	type TuiModeFixture,
+	waitForScreen,
+} from "./tui-harness.ts";
 
 // Startup looks for fd and rg, and downloads them where they are missing.
 vi.mock("../../src/utils/tools-manager.ts", async (importOriginal) => ({
@@ -35,7 +41,7 @@ const SETTINGS = {
 	retry: { enabled: false },
 };
 const EDITOR_PLACEHOLDER = "Type a request or / for commands";
-const BOLT = /[▀▄█]/;
+const BOLT = /[\u2801-\u28ff]/;
 
 const harnesses: TuiHarness[] = [];
 /** The modes a test started itself, through `init` as the volt CLI starts one. */
@@ -59,14 +65,17 @@ async function start(tuiMode: "regular" | "fullscreen"): Promise<{ harness: TuiH
 }
 
 /** A mode over the harness's connector that starts through `init`, as the volt CLI starts the TUI. */
-async function startup(tuiMode: "regular" | "fullscreen"): Promise<{
+async function startup(
+	tuiMode: "regular" | "fullscreen",
+	options: TuiHarnessOptions = {},
+): Promise<{
 	harness: TuiHarness;
 	mode: InteractiveMode;
 	terminal: VirtualTerminal;
 	/** The terminal's visible rows once it rendered. */
 	shown(): Promise<string>;
 }> {
-	const harness = await createTuiHarness({ globalSettings: SETTINGS });
+	const harness = await createTuiHarness({ globalSettings: SETTINGS, ...options });
 	harnesses.push(harness);
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.tempDir);
 	const mode = new InteractiveMode(harness.connector, {
@@ -145,6 +154,33 @@ describe("the TUI's loading screen", () => {
 			expect(conversation).not.toContain("Starting the Volt daemon's phone transport");
 			expect(conversation).not.toMatch(BOLT);
 		});
+	});
+
+	it.each<{ cause: string; options: TuiHarnessOptions; shows: string }>([
+		{
+			cause: "an extension sets a theme as the session starts",
+			options: { extension: (volt) => volt.on("session_start", (_event, ctx) => void ctx.ui.setTheme("light")) },
+			shows: "light",
+		},
+		{
+			cause: "the theme in the settings cannot be loaded",
+			options: { globalSettings: { ...SETTINGS, theme: "no-such-theme" } },
+			shows: "dark",
+		},
+	])("leaves what the shell printed in the terminal's scrollback when $cause", async ({ options, shows }) => {
+		const { harness, mode, terminal, shown } = await startup("regular", options);
+		terminal.write("printed by the shell\r\n");
+		// The loading screen shows before a daemon has opened the conversation.
+		const open = harness.connector.open.bind(harness.connector);
+		vi.spyOn(harness.connector, "open").mockImplementation(async (...opening) => {
+			await vi.waitFor(async () => expect(await shown()).toContain("Starting Volt"));
+			return open(...opening);
+		});
+
+		await mode.init();
+		await vi.waitFor(async () => expect(await shown()).toContain(EDITOR_PLACEHOLDER), { timeout: 5_000 });
+		expect(terminal.getScrollBuffer().filter((row) => row === "printed by the shell")).toHaveLength(1);
+		expect(getCurrentThemeName()).toBe(shows);
 	});
 
 	it.each(["regular", "fullscreen"] as const)(

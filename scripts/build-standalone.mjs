@@ -25,6 +25,8 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import esbuild from "esbuild";
 import postject from "postject";
+import { buildTerminalAdapter } from "./terminal-adapter.mjs";
+import { cliModelCatalog } from "./cli-model-catalog.mjs";
 import { smokeCodeMode } from "./code-mode-smoke.mjs";
 import { readPeCertificateTable, stripPeCertificateTable } from "./pe-certificate.mjs";
 import { brandWindowsExecutable, readWindowsVersionStrings } from "./windows-executable-branding.mjs";
@@ -555,7 +557,8 @@ function assertStagedBinarySidecars(stageDirectory, target) {
 				if (entry.name.endsWith(".node")) nativeSidecars.push(stagedPath);
 				if (entry.name.endsWith(".wasm")) wasmFiles.push(stagedPath);
 				if (/\.(?:a|class|dylib|jar|lib|o|so|zip)$/i.test(entry.name)) unexpectedBinaryFiles.push(stagedPath);
-				if (entry.name.endsWith(".dll") || (entry.name.endsWith(".exe") && stagedPath !== "volt.exe")) {
+				const windowsExecutable = target.startsWith("windows-") && ["volt.exe", "volt-runtime.exe"].includes(stagedPath);
+				if (/\.dll$/i.test(entry.name) || (/\.exe$/i.test(entry.name) && !windowsExecutable)) {
 					unexpectedBinaryFiles.push(stagedPath);
 				}
 			}
@@ -583,7 +586,7 @@ function normalizedArchiveFileMode(stagedPath, statMode) {
 	// writer makes the shipped executable 0755 and all other files 0644.
 	// Record the normalized archive mode so the manifest describes the bytes
 	// and metadata testers actually extract on every platform.
-	return stagedPath === "volt.exe" || (statMode & 0o111) !== 0 ? "0755" : "0644";
+	return stagedPath === "volt.exe" || stagedPath === "volt-runtime.exe" || (statMode & 0o111) !== 0 ? "0755" : "0644";
 }
 
 function writeStagedFileManifest(stageDirectory) {
@@ -619,11 +622,14 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 	assertRequiredFile(entryPoint);
 	const bundlePath = join(scratchDirectory, "volt.cjs");
 	const result = await esbuild.build({
+		plugins: [cliModelCatalog(true)],
 		absWorkingDir: repoRoot,
 		entryPoints: {
 			volt: entryPoint,
 			"image-resize-worker": join(codingAgentRoot, "src", "utils", "image-resize-worker.ts"),
 			"session-store-worker": join(codingAgentRoot, "src", "core", "session-store", "worker.ts"),
+			"extension-worker": join(codingAgentRoot, "src", "core", "extensions", "thread-worker.ts"),
+			"extension-compiler": join(codingAgentRoot, "src", "core", "extensions", "thread-compiler.ts"),
 			"code-mode-worker": join(codingAgentRoot, "src", "core", "code-mode", "worker.ts"),
 		},
 		outdir: scratchDirectory,
@@ -648,10 +654,27 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 	});
 	assertExternalImports(result.metafile);
 
+	// V8 retains the entire SEA script. A single wide character in a dependency
+	// comment otherwise doubles its storage. Keep line and column offsets, and
+	// ask esbuild to prove that only comments changed before generating the cache.
+	const source = readFileSync(bundlePath, "utf8");
+	const narrow = source.replace(/[^\x00-\xff]/g, " ");
+	if (source !== narrow) {
+		const code = async (text) => (await esbuild.transform(text, {
+			target: "node22", legalComments: "none", minifyWhitespace: true, charset: "utf8",
+		})).code;
+		if ((await code(source)) !== (await code(narrow))) {
+			throw new Error("Wide characters in executable SEA code. Escape the literals at their source.");
+		}
+		writeFileSync(bundlePath, narrow);
+	}
+
 	const metafilePath = join(stageDirectory, "binary-metafile.json");
 	writeFileSync(metafilePath, `${JSON.stringify(result.metafile, null, 2)}\n`, { mode: 0o644 });
 	copyFileSync(join(scratchDirectory, "image-resize-worker.cjs"), join(stageDirectory, "image-resize-worker.cjs"));
 	copyFileSync(join(scratchDirectory, "session-store-worker.cjs"), join(stageDirectory, "session-store-worker.cjs"));
+	copyFileSync(join(scratchDirectory, "extension-worker.cjs"), join(stageDirectory, "extension-worker.cjs"));
+	copyFileSync(join(scratchDirectory, "extension-compiler.cjs"), join(stageDirectory, "extension-compiler.cjs"));
 	copyFileSync(join(scratchDirectory, "code-mode-worker.cjs"), join(stageDirectory, "code-mode-worker.cjs"));
 
 	const licenseDirectory = join(stageDirectory, "LICENSES");
@@ -789,12 +812,14 @@ async function build() {
 
 		const packageJson = JSON.parse(readFileSync(join(codingAgentRoot, "package.json"), "utf8"));
 		const standaloneExecutable = join(stageDirectory, target.startsWith("windows-") ? "volt.exe" : "volt");
-		copyFileSync(nodeExecutable, standaloneExecutable);
-		if (!target.startsWith("windows-")) chmodSync(standaloneExecutable, statSync(standaloneExecutable).mode | 0o111);
-		if (target.startsWith("darwin-")) run("codesign", ["--remove-signature", standaloneExecutable]);
+		buildTerminalAdapter(standaloneExecutable, join(licensesDirectory, "terminal"));
+		const runtimeExecutable = join(stageDirectory, target.startsWith("windows-") ? "volt-runtime.exe" : "volt-runtime");
+		copyFileSync(nodeExecutable, runtimeExecutable);
+		if (!target.startsWith("windows-")) chmodSync(runtimeExecutable, statSync(runtimeExecutable).mode | 0o111);
+		if (target.startsWith("darwin-")) run("codesign", ["--remove-signature", runtimeExecutable]);
 		let windowsVersionStrings;
 		if (target.startsWith("windows-")) {
-			const removed = stripPeCertificateTable(standaloneExecutable);
+			const removed = stripPeCertificateTable(runtimeExecutable);
 			console.log(
 				removed
 					? `Removed inherited Node.js certificate table (${removed.size} bytes at offset ${removed.offset})`
@@ -803,11 +828,13 @@ async function build() {
 			const licenseLines = readFileSync(join(codingAgentRoot, "LICENSE"), "utf8").split(/\r?\n/).map((line) => line.trim());
 			const copyrightLines = licenseLines.filter((line) => line.startsWith("Copyright "));
 			if (copyrightLines.length === 0) throw new Error("packages/coding-agent/LICENSE has no copyright line");
-			windowsVersionStrings = brandWindowsExecutable(standaloneExecutable, {
+			const branding = {
 				version: packageJson.version,
 				copyright: `${copyrightLines.join("; ")}. ${licenseLines[0]}`,
 				iconPng: readFileSync(WINDOWS_ICON_PATH),
-			});
+			};
+			brandWindowsExecutable(standaloneExecutable, branding);
+			windowsVersionStrings = brandWindowsExecutable(runtimeExecutable, branding);
 			console.log("Replaced the inherited Node.js version information and icon with Volt's");
 		}
 
@@ -832,21 +859,22 @@ async function build() {
 			{ mode: 0o644 },
 		);
 		run(nodeExecutable, ["--experimental-sea-config", basename(seaConfigPath)], { cwd: scratchDirectory });
-		await postject.inject(standaloneExecutable, "NODE_SEA_BLOB", readFileSync(seaBlobPath), {
+		await postject.inject(runtimeExecutable, "NODE_SEA_BLOB", readFileSync(seaBlobPath), {
 			sentinelFuse: SEA_SENTINEL_FUSE,
 			machoSegmentName: "NODE_SEA",
 		});
 		if (target.startsWith("darwin-")) {
-			run("codesign", ["--sign", "-", "--force", "--timestamp=none", standaloneExecutable]);
+			run("codesign", ["--sign", "-", "--force", "--timestamp=none", runtimeExecutable]);
 		}
 		if (target.startsWith("windows-")) {
-			const certificateTable = readPeCertificateTable(readFileSync(standaloneExecutable));
+			if (readPeCertificateTable(readFileSync(standaloneExecutable)).size !== 0) throw new Error("Expected an unsigned Windows launcher");
+			const certificateTable = readPeCertificateTable(readFileSync(runtimeExecutable));
 			if (certificateTable.size !== 0) {
 				throw new Error(
 					`Unsigned Windows executable must have no certificate table; found ${certificateTable.size} bytes at offset ${certificateTable.offset}`,
 				);
 			}
-			const injectedVersionStrings = readWindowsVersionStrings(readFileSync(standaloneExecutable));
+			const injectedVersionStrings = readWindowsVersionStrings(readFileSync(runtimeExecutable));
 			if (!isDeepStrictEqual(injectedVersionStrings, windowsVersionStrings)) {
 				throw new Error(
 					`SEA injection changed the Windows version information: ${JSON.stringify(injectedVersionStrings)}`,
@@ -865,6 +893,7 @@ async function build() {
 			target,
 			sourceCommit,
 			sourceTreeClean,
+			terminal: { sha256: createHash("sha256").update(readFileSync(standaloneExecutable)).digest("hex") },
 			runtime: {
 				name: runtime.runtime,
 				version: runtime.version,

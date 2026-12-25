@@ -237,6 +237,21 @@ const REQUESTS: ByType<ControlRequest> = {
 	worker_last_session: { type: "worker_last_session", id: "38", relayId: "rl-1", sessionId: "s-2" },
 	worker_session_owned: { type: "worker_session_owned", id: "45", relayId: "rl-1", sessionId: "s-2" },
 	worker_authority: { type: "worker_authority", id: "39", relayId: "rl-1" },
+	worker_findings_chat_open: {
+		type: "worker_findings_chat_open",
+		id: "46",
+		relayId: "rl-1",
+		runId: "review:one",
+		source: { sessionId: "s-1", sessionGeneration: "gen-1" },
+		replaces: "s-2",
+	},
+	worker_findings_chat_commit: {
+		type: "worker_findings_chat_commit",
+		id: "47",
+		leaseId: "lease-1",
+		sessionGeneration: "gen-2",
+	},
+	worker_findings_chat_release: { type: "worker_findings_chat_release", id: "48", leaseId: "lease-1" },
 	worker_change_pull_request: { type: "worker_change_pull_request", id: "40", sessionId: "s-1" },
 };
 
@@ -389,6 +404,16 @@ const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, u
 	],
 	worker_moved: [{ to: undefined }],
 	worker_last_session: [{ sessionId: undefined }],
+	worker_findings_chat_open: [
+		{ runId: "" },
+		{ runId: "r".repeat(257) },
+		{ source: { sessionId: "s-1" } },
+		{ source: { sessionId: "s 1", sessionGeneration: "gen-1" } },
+		{ replaces: "s 1" },
+		{ relayId: undefined },
+	],
+	worker_findings_chat_commit: [{ leaseId: "l".repeat(65) }, { sessionGeneration: "" }],
+	worker_findings_chat_release: [{ leaseId: undefined }],
 	worker_session_owned: [{ sessionId: undefined }, { relayId: undefined }],
 	worker_authority: [{ relayId: undefined }],
 	worker_change_pull_request: [
@@ -409,7 +434,11 @@ const STATUS_RESULT: Extract<ControlResponse, { type: "status_result" }> = {
 	phoneConnections: 1,
 	remoteTransport: { state: "ready", wrapperVersion: "1.1.1-volt.2" },
 	relayCredential: { state: "subscription_inactive", expiresAt: 2_000, nextRefreshAt: 3_000 },
-	workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read", "bash"] }],
+	relayEnvironment: { inUse: "local development", setting: "testflight", move: "reset" },
+	workspaces: [
+		{ name: "volt", path: "/tmp/volt" },
+		{ name: "blocked", path: "/tmp/blocked", toolsBlocked: true },
+	],
 	clients: [
 		{
 			clientNodeId: "n-1",
@@ -424,7 +453,11 @@ const STATUS_RESULT: Extract<ControlResponse, { type: "status_result" }> = {
 	revokedClients: [
 		{ clientNodeId: "n-2", label: "old phone", pairedAtMs: 1, lastSeenAtMs: 2, revokedAtMs: 3, rpcGrant: RPC_GRANT },
 	],
-	remotePolicy: { allowTools: ["read", "bash"], detachedRuntimeTtlMs: 1_800_000 },
+	remotePolicy: {
+		denyTools: ["bash", "deploy"],
+		toolsBlockedBy: ["profiles.away.remote.allowTools"],
+		detachedRuntimeTtlMs: 1_800_000,
+	},
 	keepAwake: { enabled: true, state: "active", method: "caffeinate" },
 	workers: [
 		{
@@ -449,6 +482,7 @@ const WORKTREE = {
 	available: true,
 	dirty: false,
 	aheadBehind: { ahead: 1, behind: 0 },
+	cleanupSkipped: "dirty",
 };
 
 const RESPONSES: ByType<ControlResponse> = {
@@ -520,6 +554,11 @@ const RESPONSES: ByType<ControlResponse> = {
 		frame: { type: "accepted", intentId: "i-2", ordinals: [], result: { registered: true } },
 	},
 	worker_authority_result: { type: "worker_authority_result", id: "18", authority: "current" },
+	worker_findings_chat: {
+		type: "worker_findings_chat",
+		id: "23",
+		chat: { state: "reserved", sessionId: "s-3", leaseId: "lease-1" },
+	},
 	worker_change_pull_request_result: {
 		type: "worker_change_pull_request_result",
 		id: "22",
@@ -545,7 +584,12 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 		{ remoteTransport: { state: "unavailable", reasonCode: "secret" } },
 		{ keepAwake: undefined },
 		{ revokedClients: undefined },
+		{ workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read"] }] },
+		{ workspaces: [{ name: "volt", path: "/tmp/volt", toolsBlocked: false }] },
 		{ remotePolicy: undefined },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, allowTools: ["read"] } },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, denyTools: undefined } },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, toolsBlockedBy: undefined } },
 		{ capabilities: ["pair_cancel"] },
 		{ environment: { source: "magic" } },
 		{ leases: [] },
@@ -555,6 +599,10 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 			relayCredential: { state: "subscription_inactive", nextRefreshAt },
 		})),
 		{ relayCredential: { state: "expired", expiresAt: -1 } },
+		{ relayEnvironment: { setting: "testflight" } },
+		{ relayEnvironment: { inUse: "canary" } },
+		{ relayEnvironment: { inUse: "production", setting: "custom" } },
+		{ relayEnvironment: { inUse: "production", setting: "testflight", move: "revoke" } },
 		{ clients: [{ clientNodeId: "n-1", pairedAtMs: 5, rpcGrant: { ...RPC_GRANT, revision: 0 } }] },
 		{ clients: [{ clientNodeId: "n-1", pairedAtMs: 5, allowedTools: [], usesDefaultTools: true }] },
 		{ revokedClients: [{ clientNodeId: "n-2", pairedAtMs: 1, revokedAtMs: 3 }] },
@@ -597,6 +645,11 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 	],
 	worker_exit_result: [{ descendantsEnded: "yes" }, { descendantsEnded: undefined }],
 	worker_worktree_pinned: [{ pinId: undefined }],
+	worker_findings_chat: [
+		{ chat: { state: "reserved", sessionId: "s-3" } },
+		{ chat: { state: "linked", sessionId: "s-3", leaseId: "lease-1" } },
+		{ chat: { state: "pending", sessionId: "s-3", sessionGeneration: "gen-3" } },
+	],
 };
 
 const EVENTS: ByType<ControlEvent> = {
@@ -716,6 +769,23 @@ describe("daemon control contract", () => {
 
 	it("accepts every event type and rejects mutated events", () => {
 		checkFamily(EVENTS, INVALID_EVENTS, (value) => ControlValidators.event.Check(value), { correlated: false });
+	});
+
+	it("spawns a phone's worker with the tool names its policy denies, however many", () => {
+		const { spec } = EVENTS.worker_open;
+		if (spec.origin !== "phone") throw new Error("expected a phone's spawn");
+		const denying = (denyTools: unknown) => ({
+			type: "worker_open",
+			spec: { ...spec, toolPolicy: { ...spec.toolPolicy, denyTools } },
+		});
+		for (const denyTools of [[], ["deploy", "publish"], Array.from({ length: 300 }, (_, i) => `tool-${i}`)]) {
+			const decoded = roundTrip(denying(denyTools));
+			expect(decoded).toEqual(denying(denyTools));
+			expect(ControlValidators.event.Check(decoded), `${denyTools.length} names`).toBe(true);
+		}
+		for (const denyTools of ["deploy", ["deploy", 1]]) {
+			expect(ControlValidators.event.Check(roundTrip(denying(denyTools))), JSON.stringify(denyTools)).toBe(false);
+		}
 	});
 
 	it("offers a worker a TUI's stream without a phone's identity, and spawns a TUI's worker with its options", () => {
@@ -1166,7 +1236,9 @@ describe("Iroh remote hello admission", () => {
 			return result.error instanceof IrohRemoteHandshakeError ? result.error.outcome : undefined;
 		};
 		expect(outcomeOf({ ...base, type: "wrong", conversation: { target: "last" } })).toBeUndefined();
-		expect(outcomeOf({ ...base, protocol: "volt-rpc/0", conversation: { target: "last" } })).toBeUndefined();
+		expect(outcomeOf({ ...base, protocol: "volt-rpc/0", conversation: { target: "last" } })).toBe(
+			"protocol_mismatch",
+		);
 		expect(outcomeOf({ ...base, workspace: "bad\nworkspace", conversation: { target: "last" } })).toBe(
 			"invalid_workspace",
 		);

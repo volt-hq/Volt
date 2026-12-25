@@ -26,11 +26,12 @@ import {
 	type PromptCacheRefreshCheck,
 } from "@hansjm10/volt-ai";
 import { expect } from "vitest";
-import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-session.ts";
+import { AgentSession, type AgentSessionConfig, type AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { SqliteConversationLog } from "../../src/core/conversation-log/sqlite-conversation-log.ts";
 import type { ExtensionRunner } from "../../src/core/extensions/index.ts";
 import type { LspServerPool } from "../../src/core/lsp/server-pool.ts";
+import type { McpManager } from "../../src/core/mcp/manager.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { ModelRegistry } from "../../src/core/model-registry.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -83,6 +84,8 @@ export interface HarnessOptions {
 	agentDir?: string;
 	/** Provider identity for tests of provider-specific runtime policy; requests still use faux. */
 	provider?: string;
+	/** Exercise an adapter-specific request path with a scripted faux transport. */
+	api?: string;
 	/** Optional faux streaming pace for tests that interrupt an unfinished provider response. */
 	tokensPerSecond?: number;
 	models?: FauxModelDefinition[];
@@ -117,12 +120,16 @@ export interface HarnessOptions {
 	projectCwd?: string;
 	/** Share language servers with other sessions using the same pool. */
 	lspServerPool?: LspServerPool;
+	/** The session's MCP servers, whose tools it offers unless `tools` replaces them. The session disposes it. */
+	mcpManager?: McpManager;
 	/** The daemon's managed worktrees, as a daemon-hosted session reaches them. */
 	worktreeDaemon?: SessionWorktreeDaemon;
 	/** Give the faux provider a prompt-cache refresh and wire the session to it. */
 	refreshPromptCache?: true | FauxPromptCacheRefresh;
 	/** Which request options the faux refresh supports; omitted means all of them. */
 	canRefreshPromptCache?: PromptCacheRefreshCheck;
+	/** What opens the session that checks a finished goal; its requests take the harness's responses in turn. */
+	createSession?: AgentSessionConfig["createSession"];
 }
 
 export interface Harness {
@@ -189,6 +196,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const scratchRoot = mkdtempSync(join(tmpdir(), "volt-scratch-"));
 	const fauxProvider = createFauxProvider({
 		provider: options.provider,
+		api: options.api,
 		models: options.models,
 		tokensPerSecond: options.tokensPerSecond,
 		...(options.refreshPromptCache === undefined ? {} : { refreshPromptCache: options.refreshPromptCache }),
@@ -205,7 +213,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			? await openLogSession(options, tempDir, model)
 			: undefined;
 	const sessionManager = fromLog?.sessionManager ?? options.sessionManager ?? SessionManager.inMemory();
-	const settingsManager = SettingsManager.inMemory({ scratch: { root: scratchRoot }, ...options.settings });
+	// Faux bash calls name only what the test needs, so a description is optional unless a test requires one.
+	const settingsManager = SettingsManager.inMemory({
+		scratch: { root: scratchRoot },
+		requireBashDescription: false,
+		...options.settings,
+	});
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {
@@ -262,7 +275,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		excludedToolNames: options.excludedToolNames,
 		subagentToolManager: options.subagentToolManager,
 		...(options.lspServerPool === undefined ? {} : { lspServerPool: options.lspServerPool }),
+		...(options.mcpManager === undefined ? {} : { mcpManager: options.mcpManager }),
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+		...(options.createSession === undefined ? {} : { createSession: options.createSession }),
 		extensionRunnerRef,
 	});
 	const control = createAgentSessionTestControl(session);
@@ -310,6 +325,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		},
 	};
 	return harness;
+}
+
+/** Hold the MCP preparation that a session's switch out of Plan mode awaits. */
+export function holdBuildPreparation(session: AgentSession): { reached: Promise<void>; release: () => void } {
+	const tools = (session as unknown as { _tools: { prepareUnrestrictedMcpForBuild(): Promise<void> } })._tools;
+	const reached = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	tools.prepareUnrestrictedMcpForBuild = async () => {
+		reached.resolve();
+		await released.promise;
+	};
+	return { reached: reached.promise, release: released.resolve };
 }
 
 /** Whether the harness session still serves its log: not disposed, not lost, and quiescent. */

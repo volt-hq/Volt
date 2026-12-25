@@ -5,9 +5,11 @@ import {
 	type UiNode,
 } from "@hansjm10/volt-protocol";
 import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	createPlanExecutionMessage,
+	derivePlanStepStatus,
+	getPlanLeafSteps,
 	PLAN_ITEM_TEXT_MAX_CHARS,
 	type PlanningState,
 	type PlanPhase,
@@ -24,6 +26,7 @@ import { BUILTIN_PRESENTERS } from "../src/core/tools/presenters.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import {
 	HOST_UI_POLICY,
+	presentCustomMessage,
 	presentToolCall,
 	resultText,
 	serializedBytes,
@@ -33,6 +36,7 @@ import {
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import { ToolCallRow } from "../src/modes/interactive/components/tool-call-row.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { builtinSessionPresenters } from "./utilities/test-presenters.ts";
 
 function createPlan(phase: PlanPhase = "draft"): PlanState {
 	return {
@@ -168,6 +172,131 @@ function presented(name: PlanningToolName, input: ToolPresentInput, maxBytes = P
 	return presentation;
 }
 
+/** A plan item's id, as long as the UUIDs the host gives. */
+function longId(name: string): string {
+	return name.padEnd(36, "-");
+}
+
+/** Plans whose checklists no card holds whole: long texts in few groups, and short ones in many. */
+const LARGE_PLANS = {
+	wide: { outcomes: 100, substeps: 2, text: "語".repeat(64), title: "題".repeat(300), summary: "要".repeat(2_000) },
+	many: { outcomes: 200, substeps: 1, text: "Short", title: "Large plan", summary: "A one-line summary." },
+};
+type LargePlanShape = keyof typeof LARGE_PLANS;
+
+function largePlan(shape: LargePlanShape, revision: number, phase: PlanPhase): PlanState {
+	const { outcomes, substeps, text, title, summary } = LARGE_PLANS[shape];
+	return {
+		id: longId("plan"),
+		revision,
+		phase,
+		title,
+		summary,
+		steps: Array.from({ length: outcomes }, (_, index) => ({
+			id: longId(`outcome-${index}`),
+			text,
+			status: "pending" as const,
+			substeps: Array.from({ length: substeps }, (_, subindex) => ({
+				id: longId(`substep-${index}-${subindex}`),
+				text,
+				status: "pending" as const,
+			})),
+		})),
+		...(phase === "active" ? { execution: EXECUTION } : {}),
+	};
+}
+
+/**
+ * A progress update that left the first `completed` leaves of a large plan
+ * done and the next one started. It moved the leaves from `from` to `to`,
+ * each with `note`.
+ */
+function largeProgress(
+	shape: LargePlanShape,
+	{ completed, from, to, note }: { completed: number; from: number; to: number; note: string },
+): ToolPresentInput {
+	const plan = largePlan(shape, 40, "active");
+	const moved = getPlanLeafSteps(plan).slice(0, completed + 1);
+	for (const [index, leaf] of moved.entries()) {
+		leaf.status = index < completed ? "completed" : "in_progress";
+		if (index >= from && index <= to) leaf.note = note;
+	}
+	for (const outcome of plan.steps) outcome.status = derivePlanStepStatus(outcome.substeps ?? []);
+	const updates = moved.slice(from, to + 1).map(({ id, status }) => ({ id, status, note }));
+	return done({ mode: "build", plan } satisfies PlanningState, progressArgs(updates));
+}
+
+/** Every planning card, of a plan too large for it and with a maximal summary; a replan's reason in Latin and CJK text. */
+const LARGE_CARDS: ReadonlyArray<{
+	readonly card: string;
+	present(shape: LargePlanShape, maxBytes: number): Partial<ToolPresentation> | undefined;
+}> = [
+	{
+		card: "new draft",
+		present: (shape, maxBytes) =>
+			presented("update_plan", done({ mode: "plan", plan: largePlan(shape, 1, "draft") }), maxBytes),
+	},
+	{
+		card: "draft update",
+		present: (shape, maxBytes) => {
+			const plan = largePlan(shape, 2, "draft");
+			// Without their ids, all of the outcomes are new.
+			const steps = plan.steps.map(({ text }) => ({ text }));
+			return presented("update_plan", done({ mode: "plan", plan }, { steps }), maxBytes);
+		},
+	},
+	{
+		card: "submit_plan",
+		present: (shape, maxBytes) => {
+			const plan = largePlan(shape, 3, "ready");
+			const args = { title: plan.title, summary: plan.summary };
+			return presented("submit_plan", done({ mode: "plan", plan }, args), maxBytes);
+		},
+	},
+	{
+		card: "progress of one item",
+		present: (shape, maxBytes) =>
+			presented(
+				"update_plan_progress",
+				largeProgress(shape, { completed: 2, from: 1, to: 1, note: "語".repeat(1_000) }),
+				maxBytes,
+			),
+	},
+	{
+		card: "progress of two items across outcomes",
+		present: (shape, maxBytes) =>
+			presented(
+				"update_plan_progress",
+				largeProgress(shape, { completed: 2, from: 1, to: 2, note: "語".repeat(1_000) }),
+				maxBytes,
+			),
+	},
+	{
+		card: "progress of a batch",
+		present: (shape, maxBytes) =>
+			presented(
+				"update_plan_progress",
+				largeProgress(shape, { completed: 18, from: 0, to: 17, note: "語".repeat(300) }),
+				maxBytes,
+			),
+	},
+	...["r", "語"].map((char) => ({
+		card: `request_replan with a reason of ${char}`,
+		present: (shape: LargePlanShape, maxBytes: number) => {
+			const plan = largePlan(shape, 41, "draft");
+			return presented("request_replan", done({ mode: "plan", plan }, { reason: char.repeat(2_000) }), maxBytes);
+		},
+	})),
+	{
+		card: "execution message",
+		present: (shape, maxBytes) => {
+			// As the log holds the host's message: JSON data.
+			const message = JSON.parse(JSON.stringify(createPlanExecutionMessage(largePlan(shape, 4, "active"))));
+			return presentCustomMessage(builtinSessionPresenters().message(message.customType), message, maxBytes);
+		},
+	},
+];
+
 function nodeText(nodes: readonly UiNode[] | undefined): string {
 	return JSON.stringify(nodes ?? []);
 }
@@ -206,14 +335,8 @@ function rendered(component: ToolCallRow, width = 120): string {
 
 describe("planning tool presenters", () => {
 	beforeAll(() => initTheme("dark"));
-	afterEach(() => {
-		vi.unstubAllEnvs();
-	});
 
 	it("draws a checklist in the plan pane exactly as the plan's card draws it in the transcript", () => {
-		vi.stubEnv("TERM", "xterm-256color");
-		vi.stubEnv("TERM_PROGRAM", "iTerm.app");
-		vi.stubEnv("VOLT_ASCII", "0");
 		const plan = createPlan("active");
 		// A card puts a note beside its item; the pane, below it.
 		delete plan.steps[0]!.note;
@@ -232,15 +355,16 @@ describe("planning tool presenters", () => {
 			requestRender: () => undefined,
 		});
 		pane.setViewportRows(30);
-		const paneLines = pane
-			.render(160)
-			.lines.map((line) => stripAnsi(line).trim())
-			.filter((line) => /^([✓●○] \d|Checklist ·)/.test(line));
+		const rows = pane.render(160).lines.map((line) => stripAnsi(line).trim());
+		// The pane's header names the current step above the checklist.
+		const paneLines = rows
+			.slice(rows.findIndex((line) => line.startsWith("Checklist ·")))
+			.filter((line) => /^((?:⢾⡷|⠊⠱|⢎⡱) \d|Checklist ·)/.test(line));
 		expect(paneLines).toEqual([
 			"Checklist · 1/3 complete",
-			"✓ 1 Render the first long planning step without losing EXPANDED_STEP_TAIL",
-			"● 2 Render the active planning step",
-			"○ 3 Render the final pending planning step",
+			"⢾⡷ 1 Render the first long planning step without losing EXPANDED_STEP_TAIL",
+			"⠊⠱ 2 Render the active planning step",
+			"⢎⡱ 3 Render the final pending planning step",
 		]);
 		for (const line of paneLines) expect(cardLines).toContain(line);
 	});
@@ -256,7 +380,7 @@ describe("planning tool presenters", () => {
 		);
 
 		const collapsed = rendered(component);
-		expect(collapsed).toContain("✓ update plan · 3 steps");
+		expect(collapsed).toContain("⢾⡷ update plan · 3 steps");
 		expect(collapsed).not.toContain("new");
 		expect(collapsed).not.toContain("revision");
 		expect(collapsed).not.toContain("DRAFT");
@@ -315,7 +439,7 @@ describe("planning tool presenters", () => {
 		expect(plainTitle(presentation)).toBe(expected);
 		expect(presentation.summary).toBeUndefined();
 		expect(presentation.body).toBeUndefined();
-		expect(rendered(row(name, input))).toContain(`○ ${expected}`);
+		expect(rendered(row(name, input))).toContain(`⢎⡱ ${expected}`);
 	});
 
 	it("titles streaming arguments that are incomplete or of the wrong type", () => {
@@ -394,7 +518,7 @@ describe("planning tool presenters", () => {
 
 		const component = row("update_plan", input);
 		const text = rendered(component);
-		expect(text).toContain("✗ update plan");
+		expect(text).toContain("⡱⢎ update plan");
 		expect(text).toContain("Plan changed; apply the latest planning state and retry");
 		expect(text).not.toContain("planId");
 	});
@@ -522,7 +646,7 @@ describe("planning tool presenters", () => {
 		card.setExpanded(true);
 		const expanded = rendered(card, 60);
 		expect(expanded).toMatch(
-			/^( +)○ 2\.2 Retry transient errors\n\1 {2}Retry idempotent requests on 502, 503, and 504 with\n\1 {2}capped backoff; the fetch tests cover each\.$/m,
+			/^( +)⢎⡱ 2\.2 Retry transient errors\n\1 {3}Retry idempotent requests on 502, 503, and 504 with\n\1 {3}capped backoff; the fetch tests cover each\.$/m,
 		);
 		expect(expanded).toMatch(/^( +)2 Fetch client \(1\/3\)\n\1Retries are bounded and observable\.$/m);
 		expect(expanded).not.toMatch(/FINISHED_DETAIL|FINISHED_LEAF_DETAIL/);
@@ -622,6 +746,18 @@ describe("planning tool presenters", () => {
 				"### Readable planning tools\n\nReplace serialized state with semantic rendering and retain the complete expanded summary.",
 		});
 		expect(texts(replan.body)).toContain("Checklist · 1/3 complete");
+	});
+
+	it.each([
+		{ script: "Latin", reason: "r".repeat(2_000), shown: "r".repeat(2_000) },
+		// 3 KiB of UTF-8: 1,023 characters of three bytes, and the three of the ellipsis.
+		{ script: "CJK", reason: "語".repeat(2_000), shown: `${"語".repeat(1_023)}…` },
+	])("shows a replan's longest $script reason up to its byte limit, cut at a character", ({ reason, shown }) => {
+		const input = done({ mode: "plan", plan: createPlan("draft") }, { reason });
+		const replan = presented("request_replan", input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		const node = { type: "text", key: "reason", text: shown };
+		expect(replan.summary).toEqual([node]);
+		expect(replan.body?.[0]).toEqual(node);
 	});
 
 	it("shows a draft's title and summary as Markdown only for a submitted or replanned plan", () => {
@@ -765,8 +901,8 @@ describe("planning tool presenters", () => {
 
 		const component = row("update_plan_progress", done(planning, args));
 		const collapsed = rendered(component, 80);
-		expect(collapsed).toContain("✓ plan progress · done 2.2 · 3/6");
-		expect(collapsed).toMatch(/^ +✓ 2\.2 Retry transient errors$/m);
+		expect(collapsed).toContain("⢾⡷ plan progress · done 2.2 · 3/6");
+		expect(collapsed).toMatch(/^ +⢾⡷ 2\.2 Retry transient errors$/m);
 		expect(collapsed).toContain("backoff capped at 8s");
 		expect(collapsed).not.toMatch(/EXECUTING|revision|Checklist/);
 	});
@@ -879,8 +1015,8 @@ describe("planning tool presenters", () => {
 		// At 80 columns nothing is cut: an item's text is at most one row long.
 		const collapsed = rendered(row("update_plan_progress", done({ mode: "build", plan: moved }, args)), 80);
 		expect(collapsed).not.toContain("…");
-		expect(collapsed).toContain(`✓ 2.3 ${longest}`);
-		expect(collapsed).toMatch(/^ +● 3\.1 Update README$/m);
+		expect(collapsed).toContain(`⢾⡷ 2.3 ${longest}`);
+		expect(collapsed).toMatch(/^ +⠊⠱ 3\.1 Update README$/m);
 	});
 
 	it("calls out an outcome once, after both rows, when the two moved items both finished it", () => {
@@ -1069,6 +1205,68 @@ describe("planning tool presenters", () => {
 		expect(texts(remote.body)).toContain("Checklist · 3/400 complete");
 	});
 
+	it.each(
+		LARGE_CARDS.flatMap(({ card, present }) =>
+			(["wide", "many"] as const).map((shape) => ({ card, shape, present })),
+		),
+	)(
+		"holds every planning card within the remote bound with maximal summaries: $card, $shape",
+		({ shape, present }) => {
+			const remote = present(shape, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+			const local = present(shape, PRESENTATION_MAX_SERIALIZED_BYTES);
+			// A card over the bound gets the generic presentation, and a message none.
+			expect(serializedBytes(local)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+			expect(remote).toEqual(local);
+			expect(local?.summary).toBeDefined();
+			expect(texts(local?.body).at(-1)).toMatch(/^… \d+ more items$/);
+			expect(local?.body?.at(-1)?.key).toBe("more");
+		},
+	);
+
+	it.each([
+		{
+			card: "submit_plan with a long summary",
+			name: "submit_plan" as const,
+			summary: "要".repeat(2_000),
+			args: { title: "Large plan" },
+			phase: "ready" as const,
+		},
+		{
+			card: "a noted progress update",
+			name: "update_plan_progress" as const,
+			summary: "A one-line summary.",
+			args: progressArgs([{ id: longId("step-0"), status: "in_progress", note: EXECUTION_NOTE }]),
+			phase: "active" as const,
+		},
+	])("fills the card with the checklist: $card", ({ name, summary, args, phase }) => {
+		const plan: PlanState = {
+			id: longId("plan"),
+			revision: 7,
+			phase,
+			title: "Large plan",
+			summary,
+			steps: Array.from({ length: 250 }, (_, index) => ({
+				id: longId(`step-${index}`),
+				text: `Step ${index + 1}`,
+				status: "pending" as const,
+			})),
+		};
+		if (phase === "active") {
+			plan.execution = EXECUTION;
+			plan.steps[0] = { ...plan.steps[0]!, status: "in_progress", note: EXECUTION_NOTE };
+		}
+		const input = done({ mode: phase === "active" ? "build" : "plan", plan } satisfies PlanningState, args);
+		const card = presented(name, input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		expect(serializedBytes(card)).toBeGreaterThanOrEqual(14 * 1024);
+		expect(serializedBytes(card)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		const body = card.body ?? [];
+		const listed = body
+			.slice(body.findIndex((node) => node.key === "checklist"))
+			.flatMap((node) => (node.type === "progress" && node.kind === "steps" ? node.steps : []));
+		const omitted = Number(/^… (\d+) more items$/.exec(texts(body).at(-1) ?? "")?.[1]);
+		expect(listed.length + omitted).toBe(250);
+	});
+
 	it("titles a new draft with its size and lists its title and outcomes", () => {
 		const plan: PlanState = { ...createDraftPlan(), revision: 1 };
 		const presentation = presented("update_plan", done({ mode: "plan", plan }, { steps: [] }));
@@ -1141,7 +1339,7 @@ describe("planning tool presenters", () => {
 			],
 		};
 		const collapsed = rendered(row("update_plan", done({ mode: "plan", plan: long }, args)), 80);
-		expect(collapsed).toContain(`○ 3.2 ${longest}`);
+		expect(collapsed).toContain(`⢎⡱ 3.2 ${longest}`);
 		expect(collapsed).not.toContain("…");
 	});
 

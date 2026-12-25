@@ -87,7 +87,9 @@ describe.runIf(isPosix && hasPerl)("bash stall detection end to end", () => {
 		// itself into a new process group — the shape that survived for hours.
 		const hangingCommand = `perl -e '$SIG{TERM}="IGNORE"; setpgrp(0,0); exec("sleep","${MARKER}")' & sleep 120`;
 		faux.setResponses([
-			fauxAssistantMessage([fauxToolCall("bash", { command: hangingCommand, stallTimeout: 1 })]),
+			fauxAssistantMessage([
+				fauxToolCall("bash", { command: hangingCommand, stallTimeout: 1, description: "Run a command that hangs" }),
+			]),
 			fauxAssistantMessage("finished"),
 		]);
 

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool, AgentToolResult } from "@hansjm10/volt-agent-core";
 import type { ImageContent, JsonObject, JsonValue, TextContent } from "@hansjm10/volt-ai";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import { Type } from "typebox";
 import { afterAll, describe, expect, it } from "vitest";
 import type { CodeModeBindingSpec } from "../../src/core/code-mode/bindings.ts";
@@ -13,7 +13,7 @@ import { type CodeModeCall, CodeModeCallError } from "../../src/core/code-mode/r
 import { CodeModeCallScheduler, CodeModeServerLimiter } from "../../src/core/code-mode/scheduler.ts";
 import type { ExtensionOperationOrigin } from "../../src/core/extensions/index.ts";
 import { callToolResultToText, McpToolUnavailableError } from "../../src/core/mcp/manager.ts";
-import type { ToolCallDecision, TurnToolCall } from "../../src/core/session/turn-policy.ts";
+import type { ToolCallPolicyResult, TurnToolCall } from "../../src/core/session/turn-policy.ts";
 
 const cwd = mkdtempSync(join(tmpdir(), "volt-code-mode-dispatch-"));
 afterAll(() => rmSync(cwd, { recursive: true, force: true }));
@@ -41,7 +41,7 @@ interface FakeHostOptions {
 	decide?: (
 		call: TurnToolCall,
 		signal: AbortSignal,
-	) => ToolCallDecision | undefined | Promise<ToolCallDecision | undefined>;
+	) => ToolCallPolicyResult<TurnToolCall> | undefined | Promise<ToolCallPolicyResult<TurnToolCall> | undefined>;
 	patchResult?: (event: ResultCall) => ToolResultPatch | undefined;
 	/** The session's MCP manager; without it, MCP calls fail as unavailable. */
 	mcp?: (server: string, tool: string, args: JsonObject, signal: AbortSignal) => Promise<CallToolResult>;
@@ -296,6 +296,23 @@ describe("code mode call dispatch", () => {
 		expect(executed).toBe(false);
 	});
 
+	it("schedules and runs a call with the input the policy returned, which the tool-result policy sees", async () => {
+		const scheduled: unknown[] = [];
+		const read = tool("read", async (_id, args) => text(`read ${String(args.path)}`), {
+			executionMode: ({ path }) => {
+				scheduled.push(path);
+				return "parallel";
+			},
+		});
+		const { host, resultCalls } = fakeHost({
+			tools: [read],
+			decide: ({ input }) => ({ input: { ...input, path: "changed.ts" } }),
+		});
+		expect(await handlerFor(host, [binding("read")])(call(1, "read", { path: "a.ts" }))).toBe("read changed.ts");
+		expect(scheduled).toStrictEqual(["changed.ts"]);
+		expect(resultCalls.map(({ input }) => input)).toStrictEqual([{ path: "changed.ts" }]);
+	});
+
 	it("passes a tool's failure through the tool-result policy and rejects with it", async () => {
 		const { host, resultCalls } = fakeHost({
 			tools: [
@@ -385,6 +402,36 @@ describe("code mode call dispatch", () => {
 		finish();
 		expect(await running).toBe("deployed");
 		expect(executions).toBe(1);
+	});
+
+	it("runs a call alone when the tool's executionMode function returns sequential for its arguments", async () => {
+		const started: string[] = [];
+		const finish = new Map<string, () => void>();
+		const deploy = tool(
+			"deploy",
+			async (_id, args) => {
+				const path = String(args.path);
+				started.push(path);
+				await new Promise<void>((resolve) => finish.set(path, resolve));
+				return text(path);
+			},
+			{ executionMode: ({ path }) => (path === "alone" ? "sequential" : "parallel") },
+		);
+		const { host } = fakeHost({ tools: [deploy] });
+		const handle = handlerFor(host, [binding("deploy")]);
+		const [alone, second, third] = ["alone", "second", "third"].map((path, index) =>
+			handle(call(index + 1, "deploy", { path })),
+		);
+		await settle();
+		expect(started).toStrictEqual(["alone"]);
+		finish.get("alone")?.();
+		expect(await alone).toBe("alone");
+		await settle();
+		// The other two run together.
+		expect(started).toStrictEqual(["alone", "second", "third"]);
+		finish.get("second")?.();
+		finish.get("third")?.();
+		expect(await Promise.all([second, third])).toStrictEqual(["second", "third"]);
 	});
 
 	it("rejects a call cancelled while a policy is pending, which rejects on the abort, as cancelled before it ran", async () => {
@@ -601,6 +648,45 @@ describe("code mode call dispatch", () => {
 			{ server: "github", tool: "search", args: { query: "bug" }, parentToolCallId: "parent" },
 			{ server: "github", tool: "search", args: { query: "bug" }, parentToolCallId: "parent" },
 		]);
+	});
+
+	it("sends the arguments the policy returned to the binding's MCP tool, on either route", async () => {
+		const { host, mcpCalls, resultCalls } = fakeHost({
+			tools: [gateway(), directTool()],
+			decide: ({ toolName, input }) => {
+				const changed: JsonObject = { query: "changed" };
+				return { input: toolName === "mcp" ? { ...input, arguments: changed } : changed };
+			},
+			mcp: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		});
+		for (const toolName of ["mcp", "mcp__github__search"]) {
+			await handlerFor(host, [mcpBinding("github", "search", toolName)])(
+				mcpCall(1, "github", "search", { query: "bug" }),
+			);
+		}
+		const sent = { server: "github", tool: "search", args: { query: "changed" }, parentToolCallId: "parent" };
+		expect(mcpCalls).toStrictEqual([sent, sent]);
+		expect(resultCalls.map(({ input }) => input)).toStrictEqual([
+			{ action: "call", server: "github", tool: "search", arguments: { query: "changed" } },
+			{ query: "changed" },
+		]);
+	});
+
+	it("blocks a gateway call whose action, server, or tool the policy changed, before anything is scheduled", async () => {
+		const changes = [{ action: "describe" }, { server: "other" }, { tool: "delete_repository" }] as JsonObject[];
+		const { host, mcpCalls, resultCalls, limitRequests } = fakeHost({
+			tools: [gateway()],
+			decide: ({ input }) => ({ input: { ...input, ...changes.shift() } }),
+			mcp: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		});
+		const handle = handlerFor(host, [mcpBinding("github", "search", "mcp")]);
+		for (const seq of [1, 2, 3]) {
+			const error = await rejection(handle(mcpCall(seq, "github", "search", { query: "bug" })));
+			expect(error.kind).toBe("blocked");
+			expect(error.message).toContain("search on the MCP server github");
+		}
+		expect(changes).toStrictEqual([]);
+		expect([mcpCalls, resultCalls, limitRequests]).toStrictEqual([[], [], []]);
 	});
 
 	it("passes background through to an MCP tool and rejects BigInt arguments", async () => {

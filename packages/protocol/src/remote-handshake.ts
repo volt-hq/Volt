@@ -13,7 +13,11 @@ import { type Static, Type } from "typebox";
 import { stringEnum } from "./helpers.ts";
 import { IrohRemoteWorkspaceNameSchema, IrohRemoteWorkspaceStatusSchema } from "./workspace.ts";
 
-/** The ALPN of protocol 1 streams: after the handshake line, a stream carries protocol 1 frames. */
+/**
+ * The one ALPN every protocol version dials, later ones included: a host accepts no other, so a client that
+ * dialed another would fail before any message could reach it. The hello's `protocol` names the version; this is
+ * also the value that names protocol 1.
+ */
 export const IROH_REMOTE_ALPN = "volt/1";
 export const IROH_REMOTE_HELLO_TYPE = "volt_iroh_hello";
 export const IROH_REMOTE_HANDSHAKE_TYPE = "volt_iroh_handshake";
@@ -21,6 +25,7 @@ export const IROH_REMOTE_HANDSHAKE_TYPE = "volt_iroh_handshake";
 export const IROH_REMOTE_OUTCOMES = [
 	"host_unreachable",
 	"host_storage_full",
+	"protocol_mismatch",
 	"invalid_workspace",
 	"invalid_conversation_target",
 	"conversation_streams_unsupported",
@@ -44,6 +49,7 @@ export const IROH_REMOTE_OUTCOMES = [
 /** The outcomes a host itself reports in a failed handshake; the rest are client-side. */
 export const IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES = [
 	"host_storage_full",
+	"protocol_mismatch",
 	"invalid_workspace",
 	"invalid_conversation_target",
 	"conversation_streams_unsupported",
@@ -167,7 +173,7 @@ export type IrohRemoteWorkspaceDiscoveryTarget = Static<typeof IrohRemoteWorkspa
 
 export const IrohRemoteWorkspaceManagementTargetSchema = Type.Object(
 	{
-		purpose: stringEnum(["unregister_workspace", "manage_worktrees", "list_workspace_directories"], {
+		purpose: stringEnum(["unregister_workspace", "manage_worktrees", "list_workspace_directories", "code_host"], {
 			"x-volt-expected": "be a supported workspaceManagement purpose",
 		}),
 	},
@@ -325,6 +331,16 @@ export const IrohRemoteHandshakeFailureSchema = Type.Object(
 		workspace: Type.Optional(NonEmptyStringSchema),
 		sessionId: Type.Optional(IrohRemoteSessionIdSchema),
 		retryAfterMs: Type.Optional(Type.Number({ "x-volt-expected": "be a finite number" })),
+		/**
+		 * The hello `protocol` values the host accepts. Sent only with `protocol_mismatch`; plain strings, so a
+		 * client can read the list of a later host.
+		 */
+		supportedProtocols: Type.Optional(
+			Type.Array(NonEmptyStringSchema, {
+				minItems: 1,
+				"x-volt-expected": "be a non-empty array of protocol versions",
+			}),
+		),
 		error: NonEmptyStringSchema,
 	},
 	{ additionalProperties: true },

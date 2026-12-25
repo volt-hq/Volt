@@ -7,7 +7,6 @@ import {
 	Container,
 	createRenderFrame,
 	Loader,
-	prefixRenderFrame,
 	type RenderFrame,
 	Spacer,
 	Text,
@@ -23,13 +22,14 @@ import {
 } from "../../../core/tools/truncate.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
-import { railPrefix } from "./rail.ts";
+import { markPrompt } from "./prompt-mark.ts";
 import { truncateToVisualLines } from "./visual-truncate.ts";
 
 // Preview line limit when not expanded (matches tool execution behavior)
 const PREVIEW_LINES = 20;
 
-class BashOutputRail implements Component {
+/** A shell command the user ran, marked as a prompt is in the command's color, with its output under it. */
+class BashPrompt implements Component {
 	private component: Component;
 	private colorKey: "bashMode" | "dim";
 
@@ -40,7 +40,8 @@ class BashOutputRail implements Component {
 
 	render(width: number): RenderFrame {
 		if (width <= 2) return this.component.render(width);
-		return prefixRenderFrame(this.component.render(width - 2), railPrefix(this.colorKey));
+		// The content pads itself by a column, which parts it from the mark.
+		return markPrompt(this.component.render(width - 1), this.colorKey, 1);
 	}
 
 	invalidate(): void {
@@ -60,7 +61,6 @@ export class BashExecutionComponent extends Container {
 	private displayDirty = true;
 	private contentContainer: Container;
 	private colorKey: "bashMode" | "dim";
-	private startedAt = Date.now();
 	private durationMs?: number;
 
 	constructor(command: string, ui: TUI, excludeFromContext = false) {
@@ -71,7 +71,7 @@ export class BashExecutionComponent extends Container {
 		this.addChild(new Spacer(1));
 
 		this.contentContainer = new Container();
-		this.addChild(new BashOutputRail(this.contentContainer, this.colorKey));
+		this.addChild(new BashPrompt(this.contentContainer, this.colorKey));
 
 		this.loader = new Loader(
 			ui,
@@ -131,11 +131,13 @@ export class BashExecutionComponent extends Container {
 		this.appendOutput(output);
 	}
 
+	/** The command ended; `durationMs` is how long it ran, when the host timed it. */
 	setComplete(
 		exitCode: number | undefined,
 		cancelled: boolean,
 		truncationResult?: TruncationResult,
 		fullOutputPath?: string,
+		durationMs?: number,
 	): void {
 		this.exitCode = exitCode;
 		this.status = cancelled
@@ -145,7 +147,7 @@ export class BashExecutionComponent extends Container {
 				: "complete";
 		this.truncationResult = truncationResult;
 		this.fullOutputPath = fullOutputPath;
-		this.durationMs ??= Date.now() - this.startedAt;
+		this.durationMs = durationMs;
 
 		// Stop loader
 		this.loader.stop();

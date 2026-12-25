@@ -1,6 +1,6 @@
 /**
  * Conversation intents: input, run control, the conversation's own settings
- * (entries on its branch), agent mode and plans, and structural moves.
+ * (entries on its branch), agent mode, plans, and goals, and structural moves.
  */
 
 import { statSync } from "node:fs";
@@ -21,6 +21,7 @@ import {
 	ambiguousInputAvailability,
 	ambiguousInputPreview,
 	ambiguousInputState,
+	FAST_MODE_COST_WARNING,
 	fastModeAvailability,
 	fastModeState,
 } from "./state.ts";
@@ -213,7 +214,9 @@ export const followUpIntent = defineIntent({
 /**
  * With `operation`, only a compaction or a tree navigation's branch summary
  * stops. With `withdrawQueued` (local clients), the queued input is taken
- * back before the stop, which then has none to deliver.
+ * back before the stop, which then has none to deliver. The conversation's
+ * goal stops too, except for a navigation: that begins first, so the run that
+ * ends starts no other, and the run ends without waiting for it to commit.
  */
 export const abortIntent = defineIntent({
 	name: "abort",
@@ -231,10 +234,15 @@ export const abortIntent = defineIntent({
 		const { session } = targetOf(ctx);
 		const abortRun = ctx.services.abortRun;
 		if (input.operation === undefined && !abortRun) throw new Error("Cancelling a run is not available in this host");
-		const withdrawn = input.withdrawQueued === true ? { messages: await withdrawQueuedInput(session) } : undefined;
-		if (input.operation === "compaction") session.abortCompaction();
-		else if (input.operation === "navigation") session.abortBranchSummary();
-		else await abortRun?.(session);
+		const goalStopped = input.operation === "navigation" ? undefined : session.stopGoal();
+		const abort = async () => {
+			const withdrawn = input.withdrawQueued === true ? { messages: await withdrawQueuedInput(session) } : undefined;
+			if (input.operation === "compaction") session.abortCompaction();
+			else if (input.operation === "navigation") session.abortBranchSummary();
+			else await abortRun?.(session);
+			return withdrawn;
+		};
+		const [withdrawn] = await Promise.all([abort(), goalStopped]);
 		return withdrawn;
 	},
 	accept: (withdrawn) => (withdrawn === undefined ? {} : { result: withdrawn }),
@@ -301,7 +309,11 @@ export const abortRetryIntent = defineIntent({
 	requires: control,
 	whileBusy: "run",
 	async run(ctx) {
-		targetOf(ctx).session.abortRetry();
+		const { session } = targetOf(ctx);
+		// Begun before the turn ends, as in `abort`.
+		const goalStopped = session.stopGoal();
+		session.abortRetry();
+		await goalStopped;
 	},
 });
 
@@ -419,13 +431,13 @@ export const setThinkingLevelIntent = defineIntent({
 export const setFastModeIntent = defineIntent({
 	name: "set_fast_mode",
 	label: "Fast mode",
-	description: "Request premium low-latency inference capacity for the current session.",
+	description: "Use priority processing starting with the next model request. This may cost more.",
 	category: "model",
 	scope: "conversation",
 	fence: "branch",
 	remote: "safe",
 	requires: control,
-	whileBusy: "reject",
+	whileBusy: "run",
 	presentation: { kind: "toggle", group: "Model", priority: 100 },
 	slash: { name: "fast", example: "/fast [on|off]" },
 	state: fastModeState,
@@ -434,6 +446,18 @@ export const setFastModeIntent = defineIntent({
 		const { session } = targetOf(ctx);
 		const wasEnabled = session.fastModeEnabled === true;
 		await session.setFastModeEnabled(input.enabled);
+		// Only /fast remembers a default. RPC and paired devices control this branch alone.
+		if (ctx.profile.name === "local" && ctx.inputSource === "interactive") {
+			ctx.assertCurrent?.();
+			try {
+				session.settingsManager.setDefaultFastMode(input.enabled);
+				await session.settingsManager.flush();
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				const status = input.enabled ? `Fast mode is on here. ${FAST_MODE_COST_WARNING}` : "Fast mode is off here.";
+				throw new Error(`${status} Could not save the default: ${reason}`);
+			}
+		}
 		return { requested: input.enabled, wasEnabled, enabled: session.fastModeEnabled === true };
 	},
 });
@@ -478,7 +502,7 @@ export const setSessionNameIntent = defineIntent({
 });
 
 // ============================================================================
-// Agent mode and plans
+// Agent mode, plans, and goals
 // ============================================================================
 
 export const setAgentModeIntent = defineIntent({
@@ -562,6 +586,23 @@ export const planDiscardIntent = defineIntent({
 	run(ctx, input) {
 		ctx.assertCurrent?.();
 		return targetOf(ctx).session.discardPlan(input.planId, input.expectedRevision);
+	},
+});
+
+/** Answers once the goal committed and its first turn holds the conversation. The session refuses what cannot start. */
+export const startGoalIntent = defineIntent({
+	name: "start_goal",
+	label: "Start goal",
+	description: "Work on an objective without further input until it is met; without one, resume the last goal",
+	category: "session",
+	scope: "conversation",
+	fence: "branch",
+	remote: "safe",
+	requires: control,
+	whileBusy: "reject",
+	run(ctx, input) {
+		ctx.assertCurrent?.();
+		return targetOf(ctx).session.runGoal(input.objective);
 	},
 });
 

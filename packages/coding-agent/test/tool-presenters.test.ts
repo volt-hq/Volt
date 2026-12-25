@@ -11,6 +11,7 @@ import {
 	parseEditDiff,
 	presentBackground,
 	presentBash,
+	presentDisplayImage,
 	presentEdit,
 	presentRead,
 	presentWrite,
@@ -651,6 +652,60 @@ describe("edit presenter", () => {
 	});
 });
 
+describe("display_image presenter", () => {
+	it("titles one image by its path and shows the caption", () => {
+		const args = { paths: ["out/shot.png"], caption: "The login screen" };
+		const presented = present(presentDisplayImage, input(args, "done", { text: "out/shot.png (2x2)" }));
+		expect(title(presented)).toBe("display_image out/shot.png");
+		expect(plain(presented.summary)).toBe("The login screen");
+		expect(presented.body).toBeUndefined();
+	});
+
+	it("lists several images as the call spells them, then the caption, without the images' data", () => {
+		const paths = ["first.png", "$VOLT_SCRATCH_DIR/second.jpg"];
+		const presented = present(presentDisplayImage, {
+			...input({ paths, caption: "Before and after" }, "done"),
+			result: {
+				content: [
+					{ type: "text", text: "first.png (2x2)\nsecond.jpg (4x4)" },
+					{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+					{ type: "image", data: "aW1hZ2U=", mimeType: "image/jpeg" },
+				],
+				isError: false,
+				partial: false,
+			},
+		});
+		expect(title(presented)).toBe("display_image 2 images");
+		expect(presented.summary).toEqual([
+			{
+				type: "list",
+				key: "paths",
+				items: paths.map((text, index) => ({ type: "text", key: `path:${index}`, text, token: "accent" })),
+			},
+			{ type: "text", key: "caption", text: "Before and after" },
+		]);
+		expect(JSON.stringify(presented)).not.toContain("aW1hZ2U=");
+	});
+
+	it("shows why a call failed", () => {
+		const text = "Cannot show missing.png: ENOENT: no such file or directory";
+		const args = { paths: ["first.png", "missing.png"], caption: "Before and after" };
+		const presented = present(presentDisplayImage, input(args, "done", { text, isError: true }));
+		expect(title(presented)).toBe("display_image 2 images");
+		expect(presented.summary).toEqual([{ type: "text", key: "error", text, token: "error" }]);
+	});
+
+	it.each([{}, { paths: "shot.png" }, { paths: [] }, { paths: [null, 3] }, { paths: null, caption: 7 }])(
+		"presents arguments that are incomplete or of the wrong type: %j",
+		(args) => {
+			const presented = present(presentDisplayImage, input(args, "pending"));
+			expect(title(presented)).toBe("display_image …");
+			expect(presented.activity).toBe("Choosing images");
+			expect(presented.summary).toBeUndefined();
+		},
+	);
+});
+
 describe("background calls", () => {
 	const background = presentBackground(presentBash);
 
@@ -794,6 +849,7 @@ describe("presenting calls", () => {
 			"read",
 			"write",
 			"edit",
+			"display_image",
 			"grep",
 			"find",
 			"ls",
@@ -814,6 +870,8 @@ describe("presenting calls", () => {
 			expect(BUILTIN_PRESENTERS.tool(tool), tool).toBeDefined();
 		}
 		expect(BUILTIN_PRESENTERS.tool("image_gen")).toBeUndefined();
+		// A direct MCP tool is gone from the registry with its server; its results stay in the log.
+		expect(BUILTIN_PRESENTERS.tool("mcp__docs__read_note")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("work_notice")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("review")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("anything")).toBeUndefined();

@@ -67,7 +67,7 @@ Core types are defined by `@hansjm10/volt-protocol` and folded by the conversati
 | `model_change` | public | core | Model selection |
 | `thinking_level_change` | public | core | Thinking level |
 | `fast_mode_change` | public | core | Fast mode |
-| `planning_state_change` | public | core | Plan mode snapshot |
+| `planning_state_change` | public | core | Plan mode and goal snapshot |
 | `compaction` | public | core | Summary of earlier context |
 | `branch_summary` | public | core | Summary of a branch left behind |
 | `custom` | public | core | Extension or host state outside model context |
@@ -126,13 +126,28 @@ The model of a branch is its latest `model_change` or assistant message. Before 
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `planning` | object | A complete Plan mode snapshot `{mode, plan}`: `mode` is `build` or `plan`, and `plan` is the plan state or `null`. Stored in canonical form. |
+| `planning` | object | A complete snapshot `{mode, plan, goal?}`: `mode` is `build` or `plan`, `plan` is the plan state or `null`, and `goal` is the [goal](#goal), omitted when there is none. Stored in canonical form. |
 
 The latest snapshot on the branch is the session's plan state. A session with a plan state is listed even before its first message.
 
 ```json
 {"type":"planning_state_change","id":"e5f6a7b8","parentId":"c3d4e5f6","timestamp":"2026-10-06T12:00:05.000Z","ordinal":5,"planning":{"mode":"plan","plan":null}}
 ```
+
+#### Goal
+
+A goal is an objective the agent works on over several turns. It exists only in Build mode without a plan (`mode` is `build` and `plan` is `null`); a snapshot that says otherwise is rejected.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | string | Identifies the goal. |
+| `sessionId` | session ID | The session that runs the goal. A forked session's copy keeps the source's ID. |
+| `objective` | string | The user's words, exactly as given; at most 8,000 characters. |
+| `status` | string | `active`, `stopped`, `complete`, or `incomplete`. |
+| `items` | object array | At most 40 outcomes `{id, text, status, note?}` with distinct IDs. `text` has at most 200 characters, `status` is `open`, `done`, or `unfinished`, and `note` has at most 1,000 characters. |
+| `assumptions` | string array | At most 40 decisions the agent made instead of asking, of at most 1,000 characters each. |
+| `checks` | integer, at least 0 | Final checks that found gaps. |
+| `reason` | string, optional | Why an `incomplete` goal ended; at most 1,000 characters. |
 
 ### compaction
 
@@ -410,7 +425,7 @@ Extensions and the host keep their own data in two core entry types, identified 
 {"type":"custom_message","id":"a3b4c5d6","parentId":"f2a3b4c5","timestamp":"2026-10-06T12:25:00.000Z","ordinal":13,"customType":"my-extension","content":"Injected context...","display":true}
 ```
 
-Both are public entries, so forks, clones, and snapshots copy them. The custom message types the host presents as its own are reserved: extensions cannot send `work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, or `volt-plan-execution` messages, or write them through the writer a `ctx.newSession({ setup })` callback gets. Volt itself writes `custom` entries of these types: `volt.review.run`, `volt.review.acknowledgment`, `volt.review.finding-transition`, and `volt.review.publication` (see [Review Runs](#review-runs)), and `prompt_cache_refresh`. The `volt.review.` entry types are reserved too: `volt.appendEntry()` and the writer a `ctx.newSession({ setup })` callback gets reject them, since later reviews, publishing, and the findings handoff trust those records. Forks, clones, and imports still copy them.
+Both are public entries, so forks, clones, and snapshots copy them. The custom message types the host presents as its own are reserved: extensions cannot send `work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, `volt-plan-execution`, or `volt-goal` messages, or write them through the writer a `ctx.newSession({ setup })` callback gets. Volt itself writes `custom` entries of these types: `volt.review.run`, `volt.review.acknowledgment`, `volt.review.finding-transition`, and `volt.review.publication` (see [Review Runs](#review-runs)), and `prompt_cache_refresh`. The `volt.review.` entry types are reserved too: `volt.appendEntry()` and the writer a `ctx.newSession({ setup })` callback gets reject them, since later reviews, publishing, and the findings handoff trust those records. Forks, clones, and imports still copy them.
 
 ## Product Entries
 
@@ -432,7 +447,7 @@ Session listings and state responses expose the value as optional `startingGitCo
 
 ### PR Review Binding
 
-`pr_review_binding` records the immutable PR checkout a review session is bound to. Its one field, `placement`, names the workspace and its generation, the worktree, the session `cwd` (which must be the session's), the source checkout and repository directory, the GitHub pull request (URL, number, title, repository, head ref and commit), and the canonical repository identities and remote. A log holds at most one: recording the same placement again is a no-op, and a different one is refused.
+`pr_review_binding` records the immutable PR checkout a review session is bound to. Its one field, `placement`, names the workspace and its generation, the worktree, the session `cwd` (which must be the session's), the source checkout (the repository in the workspace, never a managed worktree) and repository directory, the GitHub pull request (URL, number, title, repository, head ref and commit), and the canonical repository identities and remote. A log holds at most one: recording the same placement again is a no-op, and a different one is refused.
 
 ### Review Runs
 
@@ -568,20 +583,19 @@ The imported session gets a new ID unless `options.id` (`--session-id` with `--f
 
 Parse JSONL only when consuming an explicitly exported snapshot. Do not read `sessions.sqlite` directly or treat arbitrary JSONL as session state.
 
-```typescript
+```typescript check
 import { readFileSync } from "node:fs";
+import { assertCurrentSessionSnapshot, parseSessionEntries } from "@hansjm10/volt-coding-agent";
 
-const lines = readFileSync("session-snapshot.jsonl", "utf8").trim().split("\n");
+// parseSessionEntries skips malformed lines. Use SessionManager.importFromJsonl for strict import.
+const entries = parseSessionEntries(readFileSync("session-snapshot.jsonl", "utf8"));
+const header = assertCurrentSessionSnapshot(entries);
+console.log(`Session v${header.version}, snapshot v${header.snapshotVersion}: ${header.id}`);
 
-for (const line of lines) {
-  const entry = JSON.parse(line);
-
+for (const entry of entries) {
   switch (entry.type) {
-    case "session":
-      console.log(`Session v${entry.version}, snapshot v${entry.snapshotVersion}: ${entry.id}`);
-      break;
     case "message":
-      console.log(`[${entry.ordinal}] ${entry.message.role}: ${JSON.stringify(entry.message.content)}`);
+      console.log(`[${entry.ordinal}] ${entry.message.role}: ${JSON.stringify(entry.message)}`);
       break;
     case "compaction":
       console.log(`[${entry.ordinal}] Compaction: ${entry.tokensBefore} tokens summarized`);
@@ -728,6 +742,7 @@ interface BashExecutionMessage {
   fullOutputPath?: string;
   excludeFromContext?: boolean;  // true for !! prefix commands
   timestamp: number;
+  durationMs?: number;           // How long the command ran, in milliseconds; absent when an extension returned its result
 }
 
 interface CustomMessage {
@@ -791,7 +806,7 @@ Persisted factories and store queries are asynchronous. `inMemory()` remains syn
 - `await SessionManager.create(cwd, sessionDir?, options?)` - Create and durably reserve a persisted session. `options` takes `id`, `parentSession` (a `SessionReference`), and `origin`.
 - `await SessionManager.open(ref, cwdOverride?)` - Open a session for writing. Takes the session's lock; throws `ConversationLockedError` (`code: "conversation_locked"`) while another host has it open.
 - `await SessionManager.openReadOnly(ref, cwdOverride?)` - Open a session to read it. Takes no lock, so it works while the session is open elsewhere; every write throws.
-- `await SessionManager.continueRecent(cwd, sessionDir?)` - Open the most recent visible or pending-input session, or create one.
+- `await SessionManager.continueRecent(cwd, sessionDir?)` - Open the most recent visible or pending-input session that is not a subagent's, or create one.
 - `await SessionManager.findContinuation(cwd, sessionDir?)` - Find that session's reference without opening it.
 - `SessionManager.inMemory(cwd?, options?)` - Create a session without persistence.
 - `await SessionManager.openInMemory(log, cwd?)` - Open an in-memory session over an existing `ConversationLog`.

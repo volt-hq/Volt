@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@hansjm10/volt-ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { computeCodeModeBindings } from "../../src/core/code-mode/bindings.ts";
@@ -18,7 +18,7 @@ import {
 import { McpManager } from "../../src/core/mcp/manager.ts";
 import { McpMetadataCache } from "../../src/core/mcp/metadata-cache.ts";
 import { McpOutputStore } from "../../src/core/mcp/output-store.ts";
-import type { McpClientConnection } from "../../src/core/mcp/types.ts";
+import type { McpClientConnection, McpClientFactory } from "../../src/core/mcp/types.ts";
 import type { AgentMode } from "../../src/core/planning.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
@@ -26,6 +26,7 @@ import type { SessionToolRuntime } from "../../src/core/session/tool-runtime.ts"
 import type { SessionTurnPolicy } from "../../src/core/session/turn-policy.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import { HeldMcpServer } from "../utilities/held-mcp-server.ts";
 import { testExtension } from "../utilities.ts";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
@@ -50,6 +51,7 @@ describe("code mode MCP dispatch in a session", () => {
 	const sessions: AgentSession[] = [];
 	let seen: SeenEvent[];
 	let serverCalls: Array<{ name: string; arguments: unknown }>;
+	let heldServer: HeldMcpServer;
 
 	beforeEach(() => {
 		tempDir = join(tmpdir(), `volt-code-mode-mcp-dispatch-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -57,9 +59,11 @@ describe("code mode MCP dispatch in a session", () => {
 		mkdirSync(agentDir, { recursive: true });
 		seen = [];
 		serverCalls = [];
+		heldServer = new HeldMcpServer();
 	});
 
 	afterEach(async () => {
+		heldServer.releaseAll();
 		for (const session of sessions.splice(0)) {
 			session.dispose();
 			await session.waitForClosed();
@@ -69,9 +73,10 @@ describe("code mode MCP dispatch in a session", () => {
 
 	/**
 	 * An MCP manager, with an audit log, connected to the server `fake`. `read_note` is a trusted read promoted to a
-	 * direct tool and returns text, an image, and structured content; `write_note` is not a read.
+	 * direct tool and returns text, an image, and structured content; `write_note` is not a read. With `heldLimit`,
+	 * the server is `heldServer` instead, limited to that many calls at once.
 	 */
-	async function createManager(): Promise<McpManager> {
+	async function createManager(heldLimit?: number): Promise<McpManager> {
 		const source = sourceForMcpConfigPath(join(agentDir, "mcp.json"), {
 			scope: "user",
 			label: "test",
@@ -83,7 +88,12 @@ describe("code mode MCP dispatch in a session", () => {
 			merged,
 			{
 				servers: {
-					fake: { command: "fake-mcp", trustedReads: { tools: ["read_note"] }, directTools: ["read_note"] },
+					fake: {
+						command: "fake-mcp",
+						trustedReads: { tools: ["read_note"] },
+						directTools: ["read_note"],
+						...(heldLimit === undefined ? {} : { maxConcurrentCalls: heldLimit }),
+					},
 				},
 			},
 			source,
@@ -94,30 +104,31 @@ describe("code mode MCP dispatch in a session", () => {
 			inputSchema: { type: "object", properties: { id: { type: "number" } } },
 			annotations: { readOnlyHint: readOnly },
 		});
+		const noteServer: McpClientFactory = {
+			connect: async () =>
+				({
+					getServerVersion: () => ({ name: "fake", version: "1.0.0" }),
+					listTools: async () => ({ tools: [tool("read_note", true), tool("write_note", false)] }),
+					listResources: async () => ({ resources: [] }),
+					readResource: async () => ({ contents: [] }),
+					listPrompts: async () => ({ prompts: [] }),
+					getPrompt: async () => ({ messages: [] }),
+					callTool: async (params) => {
+						serverCalls.push({ name: params.name, arguments: params.arguments });
+						return {
+							content: [
+								{ type: "text", text: "note body" },
+								{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+							],
+							structuredContent: { id: 1, title: "Note" },
+						};
+					},
+					close: async () => undefined,
+				}) as McpClientConnection,
+		};
 		const manager = new McpManager({
 			config: finalizeMcpConfig(merged),
-			clientFactory: {
-				connect: async () =>
-					({
-						getServerVersion: () => ({ name: "fake", version: "1.0.0" }),
-						listTools: async () => ({ tools: [tool("read_note", true), tool("write_note", false)] }),
-						listResources: async () => ({ resources: [] }),
-						readResource: async () => ({ contents: [] }),
-						listPrompts: async () => ({ prompts: [] }),
-						getPrompt: async () => ({ messages: [] }),
-						callTool: async (params) => {
-							serverCalls.push({ name: params.name, arguments: params.arguments });
-							return {
-								content: [
-									{ type: "text", text: "note body" },
-									{ type: "image", data: PNG_1X1, mimeType: "image/png" },
-								],
-								structuredContent: { id: 1, title: "Note" },
-							};
-						},
-						close: async () => undefined,
-					}) as McpClientConnection,
-			},
+			clientFactory: heldLimit === undefined ? noteServer : heldServer.clientFactory,
 			metadataCache: new McpMetadataCache({ agentDir }),
 			outputStore: new McpOutputStore({ agentDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
 			auditLogger: new McpAuditLogger(agentDir),
@@ -131,6 +142,8 @@ describe("code mode MCP dispatch in a session", () => {
 		agentMode: AgentMode;
 		excludeTools?: string[];
 		codeMode?: boolean;
+		/** Connects the session's manager to `heldServer` with this limit; see `createManager`. */
+		heldLimit?: number;
 	}): Promise<AgentSession> {
 		if (options.codeMode)
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ codeMode: { enabled: true } }));
@@ -176,7 +189,7 @@ describe("code mode MCP dispatch in a session", () => {
 			sessionManager: SessionManager.inMemory(tempDir),
 			resourceLoader,
 			agentMode: options.agentMode,
-			mcpManager: await createManager(),
+			mcpManager: await createManager(options.heldLimit),
 			...(options.excludeTools ? { excludeTools: options.excludeTools } : {}),
 		});
 		sessions.push(session);
@@ -271,6 +284,48 @@ describe("code mode MCP dispatch in a session", () => {
 			["tool_result", "mcp"],
 		]);
 		expect(internals._planning.hasResearch()).toBe(true);
+	});
+
+	it("finishes a script that calls a server with the limit 1 twice at once", async () => {
+		const call = scriptCalls(await createSession({ agentMode: "build", heldLimit: 1 }));
+		const both = Promise.all([
+			call(["mcp", "fake", "wait"], { label: "first" }),
+			call(["mcp", "fake", "wait"], { label: "second" }),
+		]);
+		await heldServer.expectArrivals(["first"]);
+		heldServer.release("first");
+		await heldServer.expectArrivals(["first", "second"]);
+		heldServer.release("second");
+		expect(await both).toMatchObject([{ text: "first done" }, { text: "second done" }]);
+		expect(heldServer.peak).toBe(1);
+	});
+
+	it("counts a script's calls and the model's own toward the same limit", async () => {
+		const session = await createSession({ agentMode: "build", heldLimit: 1 });
+		const call = scriptCalls(session);
+		const gateway = (session as unknown as SessionInternals)._tools.registeredTool("mcp");
+		if (!gateway) throw new Error("the session has no mcp gateway");
+		const modelCall = (label: string) =>
+			gateway.execute(label, { action: "call", server: "fake", tool: "wait", arguments: { label } });
+
+		const model = modelCall("model");
+		await heldServer.expectArrivals(["model"]);
+		const script = call(["mcp", "fake", "wait"], { label: "script" });
+		// The script's call has passed its hook, so only the limit holds it back.
+		await vi.waitFor(() => expect(seen.map((event) => event.type)).toEqual(["tool_call"]));
+		await heldServer.expectArrivals(["model"]);
+		heldServer.release("model");
+		await heldServer.expectArrivals(["model", "script"]);
+
+		const nextModel = modelCall("next model");
+		await heldServer.expectArrivals(["model", "script"]);
+		heldServer.release("script");
+		await heldServer.expectArrivals(["model", "script", "next model"]);
+		heldServer.release("next model");
+
+		expect(await script).toMatchObject({ text: "script done" });
+		for (const result of [await model, await nextModel]) expect(result.isError).not.toBe(true);
+		expect(heldServer.peak).toBe(1);
 	});
 
 	/** What the session's gateway tells the model about a tool through either schema-discovery path. */

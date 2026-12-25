@@ -6,6 +6,9 @@ import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
+import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
+import { hashIrohRemotePairingSecret } from "../src/core/remote/iroh/authorization.ts";
+import { getDefaultSessionDir, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
 import type { WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
@@ -52,6 +55,16 @@ async function attach(
 	await phone.hello();
 	await phone.subscribe(sessionId);
 	return { stream, phone };
+}
+
+/** A stored session of the harness's workspace with a prompt in it, so the `sessions` query lists it. */
+async function listedSession(harness: DaemonHarness, cwd = harness.workspacePath): Promise<SessionReference> {
+	const manager = await SessionManager.create(cwd, getDefaultSessionDir(harness.agentDir));
+	await manager.logWriter.appendMessage({ role: "user", content: "listed", timestamp: Date.now() });
+	const ref = manager.getSessionRef();
+	await manager.closePersistence();
+	if (!ref) throw new Error("The session was not stored");
+	return ref;
 }
 
 function assistantText(frames: readonly HostFrame[]): string[] {
@@ -160,10 +173,135 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		});
 		await opened.close();
 		await expect.poll(async () => (await harness.status()).workers[0]?.clients.remote).toBe(0);
-		// Its worker keeps it open, detached, until the retention TTL.
-		expect(harness.services.workers.runtimeStates(harness.workspaceName)).toEqual(
-			new Map([[ref.sessionId, "detached"]]),
-		);
+		// Its worker keeps it open, detached, until the retention TTL; idle once the worker reported its turn over.
+		await expect
+			.poll(() => harness.services.workers.runtimeStates(harness.workspaceName))
+			.toEqual(new Map([[ref.sessionId, { runtimeState: "detached", runtimeActivity: "idle" }]]));
+	}, 60_000);
+
+	it("keeps a phone's open conversation in its worker when the phone scans a new pairing code (#1727)", async () => {
+		const harness = await startHarness();
+		const { stateManager } = harness.services;
+		const { sessionId } = await harness.createSession();
+		const paired = await pair(harness);
+		await attach(paired, sessionId);
+		const [worker] = (await harness.status()).workers;
+		if (!worker) throw new Error("No worker");
+		await stateManager.addPendingPairingTicket({
+			secretHash: hashIrohRemotePairingSecret("scanned-code"),
+			workspace: harness.workspaceName,
+			rpcGrant: createIrohRemotePresetAccess("coding").rpcGrant,
+			createdAt: Date.now(),
+			expiresAt: Date.now() + 600_000,
+		});
+
+		const scanned = await paired.openConversation({ target: "session", sessionId }, { secret: "scanned-code" });
+		expect(scanned.handshake).toMatchObject({ success: true, sessionId });
+		expect((await stateManager.getState()).pendingPairingTickets).toEqual([]);
+		expect((await harness.status()).workers).toEqual([
+			expect.objectContaining({ workerId: worker.workerId, state: "live", sessionIds: [sessionId] }),
+		]);
+	}, 60_000);
+
+	it("reports the worker's checkout while attached and in the background, then clears it when hosting ends", async () => {
+		const harness = await startHarness();
+		// An unborn repository nested in the registered workspace: no remote or provider is needed.
+		const root = join(harness.workspacePath, "project");
+		mkdirSync(join(root, ".git", "objects"), { recursive: true });
+		mkdirSync(join(root, ".git", "refs", "heads"), { recursive: true });
+		writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/first-branch\n");
+		mkdirSync(join(root, "src"));
+		const { sessionId } = await listedSession(harness, join(root, "src"));
+		const paired = await pair(harness);
+		const { stream } = await attach(paired, sessionId);
+		const discovery = await paired.openWorkspace("workspaceDiscovery", "session_contexts");
+		const phone = discovery.phone!;
+		await phone.hello();
+		const query = () => phone.query("session_contexts", { sessionIds: [sessionId] });
+		const checkoutContext = {
+			workspaceName: harness.workspaceName,
+			repository: "project",
+			worktree: { name: "project" },
+			branch: "first-branch",
+			pullRequest: null,
+		};
+		await expect.poll(query, { timeout: 10_000 }).toMatchObject({
+			type: "result",
+			data: { contexts: [{ sessionId, checkoutContext, runtime: { state: "attached" } }] },
+		});
+		await stream.close();
+		await expect.poll(query, { timeout: 10_000 }).toMatchObject({
+			type: "result",
+			data: { contexts: [{ sessionId, checkoutContext, runtime: { state: "detached" } }] },
+		});
+		await harness.workers.closeConversation(harness.workspaceName, sessionId, "authority");
+		expect(await query()).toMatchObject({
+			type: "result",
+			data: { contexts: [{ sessionId, checkoutContext: null, runtime: null }] },
+		});
+	}, 60_000);
+
+	it("lists whether each session a worker hosts runs, as its worker last reported it", async () => {
+		const launcher = new TestWorkerLauncher();
+		const harness = await startHarness({ workerLauncher: launcher });
+		const hosted = await listedSession(harness);
+		const unhosted = await listedSession(harness);
+		let worker: Promise<DaemonClient> | undefined;
+		launcher.script((request) => {
+			const scripted = scriptedWorker(request);
+			worker = scripted.client;
+			return scripted.worker;
+		});
+		await harness.openWorker(hosted);
+		if (!worker) throw new Error("The scripted worker did not launch");
+		const client = await worker;
+		const paired = await pair(harness);
+		const discovery = await paired.openWorkspace("workspaceDiscovery", "list_sessions");
+		const phone = discovery.phone!;
+		await phone.hello();
+		const listed = async (): Promise<Map<string, object>> => {
+			const answer = await phone.query("sessions");
+			if (answer.type !== "result") throw new Error(`sessions failed: ${JSON.stringify(answer)}`);
+			const { sessions } = answer.data as { sessions: Array<{ sessionId: string }> };
+			return new Map(sessions.map((session) => [session.sessionId, session]));
+		};
+
+		let sessions = await listed();
+		expect(sessions.get(hosted.sessionId)).toMatchObject({ runtimeState: "detached", runtimeActivity: "idle" });
+		// No worker hosts it: neither field.
+		expect(sessions.get(unhosted.sessionId)).toBeDefined();
+		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeState");
+		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeActivity");
+
+		// The list follows the worker's reports.
+		expect(await client.request({ type: "worker_activity", activeSessionIds: [hosted.sessionId] })).toMatchObject({
+			type: "ok",
+		});
+		sessions = await listed();
+		expect(sessions.get(hosted.sessionId)).toMatchObject({ runtimeState: "detached", runtimeActivity: "running" });
+		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeActivity");
+
+		// `session_contexts` answers the same for exactly the sessions asked about.
+		const contexts = await paired.openWorkspace("workspaceDiscovery", "session_contexts");
+		const contextsPhone = contexts.phone!;
+		await contextsPhone.hello();
+		expect(
+			await contextsPhone.query("session_contexts", { sessionIds: [hosted.sessionId, unhosted.sessionId] }),
+		).toMatchObject({
+			type: "result",
+			data: {
+				contexts: [
+					{ sessionId: hosted.sessionId, runtime: { state: "detached", activity: "running" } },
+					{ sessionId: unhosted.sessionId, runtime: null },
+				],
+			},
+		});
+
+		expect(await client.request({ type: "worker_activity", activeSessionIds: [] })).toMatchObject({ type: "ok" });
+		expect((await listed()).get(hosted.sessionId)).toMatchObject({
+			runtimeState: "detached",
+			runtimeActivity: "idle",
+		});
 	}, 60_000);
 
 	it("relays a phone into the worker a TUI opened, beside the TUI, with that worker's tools", async () => {
@@ -225,7 +363,7 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		expect(JSON.stringify(shared.handshake.remoteHost)).not.toContain(localName);
 		const refused = await paired.openConversation(
 			{ target: "session", sessionId: local.opened.sessionId },
-			localName,
+			{ workspace: localName },
 		);
 		// It reads as unregistered: the phone does not learn the workspace exists.
 		expect(refused.handshake).toMatchObject({ success: false, outcome: "workspace_unregistered" });
@@ -644,7 +782,23 @@ describe("change observation from workers", () => {
 		// The workspace is a Git checkout: its conversations' observations associate with it.
 		mkdirSync(join(harness.workspacePath, ".git"), { recursive: true });
 		writeFileSync(join(harness.workspacePath, ".git", "HEAD"), "ref: refs/heads/main\n");
+		// Keep discovery offline via project trust, including after a managed move.
+		writeFileSync(join(harness.workspacePath, ".mcp.json"), "{}");
 		const ref = await harness.createSession();
+		// The session created this checkout; until it moves, its stored directory is still home.
+		const path = join(harness.workspacePath, "linked");
+		mkdirSync(join(path, ".git"), { recursive: true });
+		writeFileSync(join(path, ".git", "HEAD"), "ref: refs/heads/feature/replacement\n");
+		writeFileSync(join(path, ".git", "commondir"), "../../.git\n");
+		await harness.services.stateManager.upsertWorktree({
+			workspaceName: harness.workspaceName,
+			id: "topic",
+			path,
+			branch: "feature/replacement",
+			createdAt: Date.now(),
+			createdBySessionId: ref.sessionId,
+			sessionIds: [ref.sessionId],
+		});
 		const changes = harness.services.changes;
 		let retirementCount = 0;
 		const retireSession = changes.retireSession.bind(changes);
@@ -654,6 +808,7 @@ describe("change observation from workers", () => {
 		};
 		const branch = (): string | undefined =>
 			changes.getChangeContext(harness.workspaceName, harness.generation(), ref.sessionId)?.branch;
+		const checkout = () => changes.getCheckoutContext(harness.workspaceName, harness.generation(), ref.sessionId);
 
 		let worker: Promise<DaemonClient> | undefined;
 		let launched: LaunchedWorker | undefined;
@@ -666,7 +821,9 @@ describe("change observation from workers", () => {
 		await harness.openWorker(ref);
 		if (!worker) throw new Error("The scripted worker did not launch");
 		const client = await worker;
-		const observe = (gitContext: { branch: string; headOid: string } | null) =>
+		const observe = (
+			gitContext: { branch: string; headOid: string; worktree?: { id: string; name: string } } | null,
+		) =>
 			client.request({
 				type: "change_observe",
 				workspaceName: harness.workspaceName,
@@ -682,22 +839,122 @@ describe("change observation from workers", () => {
 		oldPositiveGate.resolve();
 		await expect(oldPositive).resolves.toMatchObject({ type: "ok" });
 		await expect.poll(branch).toBe("feature/new");
+		await expect.poll(checkout).toEqual({
+			workspaceName: harness.workspaceName,
+			repository: "ws",
+			worktree: { name: "ws" },
+			branch: "feature/new",
+			pullRequest: null,
+		});
 
 		const oldNull = observe(null);
 		void oldNull.catch(() => {});
 		await expect.poll(() => oldNullStarted).toBe(true);
+		expect(checkout()).toBeUndefined();
 		expect(retirementCount).toBe(1);
-		expect(await observe({ branch: "feature/replacement", headOid: "a".repeat(40) })).toMatchObject({ type: "ok" });
+		expect(
+			await observe({
+				branch: "feature/replacement",
+				headOid: "a".repeat(40),
+				worktree: { id: "topic", name: "linked" },
+			}),
+		).toMatchObject({ type: "ok" });
 		await expect.poll(branch).toBe("feature/replacement");
 		oldNullGate.resolve();
 		await expect(oldNull).resolves.toMatchObject({ type: "ok" });
 		expect(retirementCount).toBe(1);
+		await expect.poll(checkout).toMatchObject({
+			branch: "feature/replacement",
+			worktree: { id: "topic", name: "linked" },
+		});
 
 		// The worker exits, its connection with it: its claim retires, and the association stays.
 		await client.close();
 		launched?.kill();
 		await expect.poll(() => retirementCount).toBe(2);
+		expect(checkout()).toBeUndefined();
 		expect(branch()).toBe("feature/replacement");
 		await vi.waitFor(async () => expect((await harness.status()).workers).toEqual([]));
+	}, 60_000);
+
+	it("keeps a checkout shown while a newer observation validates, and retires it when that one fails", async () => {
+		const repeatGate = Promise.withResolvers<void>();
+		let failValidation = false;
+		let holdRepeat = false;
+		let repeatStarted = false;
+		const launcher = new TestWorkerLauncher();
+		const harness = await createDaemonHarness({
+			workerLauncher: launcher,
+			extensions: [
+				createIrohDaemonService(
+					{ relayMode: "disabled" },
+					{
+						beforeTuiChangeObservationValidation: async () => {
+							if (failValidation) throw new Error("validation failed");
+							if (!holdRepeat) return;
+							repeatStarted = true;
+							await repeatGate.promise;
+						},
+					},
+				),
+			],
+		});
+		cleanups.push(() => harness.dispose());
+		cleanups.push(async () => repeatGate.resolve());
+		mkdirSync(join(harness.workspacePath, ".git"), { recursive: true });
+		writeFileSync(join(harness.workspacePath, ".git", "HEAD"), "ref: refs/heads/main\n");
+		// Keep discovery offline via project trust.
+		writeFileSync(join(harness.workspacePath, ".mcp.json"), "{}");
+		const ref = await harness.createSession();
+		const checkout = () =>
+			harness.services.changes.getCheckoutContext(harness.workspaceName, harness.generation(), ref.sessionId);
+
+		let worker: Promise<DaemonClient> | undefined;
+		launcher.script((request) => {
+			const scripted = scriptedWorker(request);
+			worker = scripted.client;
+			return scripted.worker;
+		});
+		await harness.openWorker(ref);
+		if (!worker) throw new Error("The scripted worker did not launch");
+		const client = await worker;
+		const observe = () =>
+			client.request({
+				type: "change_observe",
+				workspaceName: harness.workspaceName,
+				sessionId: ref.sessionId,
+				gitContext: { repository: "Volt", branch: "feature/work", headOid: "a".repeat(40) },
+			});
+		const shown = {
+			workspaceName: harness.workspaceName,
+			repository: "ws",
+			worktree: { name: "ws" },
+			branch: "feature/work",
+			pullRequest: null,
+		};
+		expect(await observe()).toMatchObject({ type: "ok" });
+		await expect.poll(checkout).toEqual(shown);
+
+		holdRepeat = true;
+		const repeat = observe();
+		await expect.poll(() => repeatStarted).toBe(true);
+		expect(checkout()).toEqual(shown);
+		holdRepeat = false;
+		repeatGate.resolve();
+		expect(await repeat).toMatchObject({ type: "ok" });
+		expect(checkout()).toEqual(shown);
+
+		const sessions = harness.services.workspaceSessions;
+		const find = sessions.find.bind(sessions);
+		sessions.find = async () => undefined;
+		expect(await observe()).toMatchObject({ type: "error", code: "not_found" });
+		sessions.find = find;
+		expect(checkout()).toBeUndefined();
+
+		expect(await observe()).toMatchObject({ type: "ok" });
+		await expect.poll(checkout).toEqual(shown);
+		failValidation = true;
+		expect(await observe()).toMatchObject({ type: "error" });
+		expect(checkout()).toBeUndefined();
 	}, 60_000);
 });

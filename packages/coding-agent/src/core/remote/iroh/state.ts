@@ -1,18 +1,25 @@
 import { readFile } from "node:fs/promises";
 import { writeDurableAtomicFile } from "../../../utils/durable-atomic-write.ts";
 import { type PrReviewLaunch, parsePrReviewLaunches } from "../../pr-review-placement.ts";
+import { parseSessionReference } from "../../session-entry-codec.ts";
+import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant, parseIrohRemoteRpcGrant } from "./access-grant.ts";
 import {
 	canonicalizePersistedIrohRemoteAllowTools,
 	isIrohRemoteWorkingDirectory,
 	isIrohRemoteWorktreeId,
-	normalizeIrohRemoteAllowTools,
 } from "./protocol.ts";
 
 export interface IrohRemoteWorkspace {
 	name: string;
 	path: string;
-	allowedTools?: string;
+	/**
+	 * Conversations phones open in this workspace get no tools. Only a stored
+	 * record that still had a tool list of its own sets it, so that dropping
+	 * the list never widens access; only removing the workspace and adding it
+	 * again clears it.
+	 */
+	toolsBlocked?: true;
 	/**
 	 * Local to this host (D17): a sensitive directory a TUI registered without
 	 * sharing it. Paired devices neither see nor reach it unless their grant
@@ -52,12 +59,18 @@ export interface IrohRemoteWorkspaceWorktree {
 	};
 	/** Sessions bound to this worktree (usually exactly one): their stored cwd is in its checkout. */
 	sessionIds: string[];
+	/** Bindings known to use the default store, including sessions since deleted there. */
+	defaultSessionIds?: string[];
+	/** Host-only bindings outside the default session index. IDs alone cannot locate their cwds. */
+	customSessionRefs?: SessionReference[];
 	/**
 	 * The conversation that created the worktree from elsewhere (its `worktree`
 	 * tool) and may work in it. Not a binding: the session's cwd stays where it
 	 * is. Reclamation and restoration treat it as one of the worktree's sessions.
 	 */
 	createdBySessionId?: string;
+	/** The creator's log, null for an in-memory conversation, absent when its store is unknown. */
+	createdBySessionRef?: SessionReference | null;
 	/** Host-only PR preparation receipts; at most 64 per checkout. */
 	prReviewLaunches?: PrReviewLaunch[];
 }
@@ -77,6 +90,25 @@ export interface IrohRemotePushTarget {
 	updatedAt: number;
 }
 
+/**
+ * A paired device's chat with all of a review run's findings, in one workspace registration: reserved as the
+ * conversation id it is created as, then linked to that conversation's exact log. Kept on the device's client
+ * record, so it ends with the pairing.
+ */
+export interface IrohRemoteReviewFindingsChat {
+	workspace: string;
+	workspaceGeneration: number;
+	runId: string;
+	/** The conversation whose log anchors the run. */
+	sourceSessionId: string;
+	sourceSessionGeneration: string;
+	/** The chat's conversation id. */
+	sessionId: string;
+	/** The chat's log, once it was created and linked; absent while it is only reserved. */
+	sessionGeneration?: string;
+	createdAt: number;
+}
+
 export interface IrohRemoteClient {
 	nodeId: string;
 	label: string;
@@ -88,6 +120,8 @@ export interface IrohRemoteClient {
 	lastSeenAt: number;
 	lastSessionIdByWorkspace?: Record<string, string>;
 	pushTargets?: IrohRemotePushTarget[];
+	/** The device's findings chats, oldest first. */
+	reviewFindingsChats?: IrohRemoteReviewFindingsChat[];
 }
 
 export interface IrohRemoteRevokedClient {
@@ -240,6 +274,9 @@ function serializeIrohRemoteHostState(state: IrohRemoteHostState): IrohRemoteHos
 				? { lastSessionIdByWorkspace: { ...client.lastSessionIdByWorkspace } }
 				: {}),
 			...(client.pushTargets ? { pushTargets: client.pushTargets.map((target) => ({ ...target })) } : {}),
+			...(client.reviewFindingsChats
+				? { reviewFindingsChats: client.reviewFindingsChats.map((chat) => ({ ...chat })) }
+				: {}),
 		})),
 		revokedClients: state.revokedClients.map((client) => ({
 			...client,
@@ -297,13 +334,15 @@ function parseIrohRemoteWorkspaceGeneration(value: unknown): IrohRemoteWorkspace
 
 export function parseIrohRemoteWorkspace(value: unknown): IrohRemoteWorkspace {
 	const workspace = expectRecord(value, "Iroh remote workspace");
-	const allowedTools = expectOptionalAllowTools(workspace.allowedTools, "workspace allowedTools");
+	const toolsBlocked =
+		workspace.toolsBlocked === undefined ? false : expectBoolean(workspace.toolsBlocked, "workspace toolsBlocked");
 	const localOnly =
 		workspace.localOnly === undefined ? false : expectBoolean(workspace.localOnly, "workspace localOnly");
 	return {
 		name: expectString(workspace.name, "workspace name"),
 		path: expectString(workspace.path, "workspace path"),
-		allowedTools: allowedTools === undefined ? undefined : normalizeIrohRemoteAllowTools(allowedTools),
+		// A list that is still there blocks, whatever its value: dropping it must not widen access.
+		...(toolsBlocked || workspace.allowedTools !== undefined ? { toolsBlocked: true } : {}),
 		...(localOnly ? { localOnly: true } : {}),
 	};
 }
@@ -351,10 +390,70 @@ export function parseIrohRemoteWorkspaceWorktree(value: unknown): IrohRemoteWork
 		sessionIds: parseArray(worktree.sessionIds, "worktree sessionIds", (entry) =>
 			expectString(entry, "worktree session id"),
 		),
+		...(worktree.defaultSessionIds === undefined
+			? {}
+			: {
+					defaultSessionIds: parseArray(worktree.defaultSessionIds, "worktree default sessions", (id) =>
+						expectString(id, "default session id"),
+					),
+				}),
+		...(worktree.customSessionRefs === undefined
+			? {}
+			: {
+					customSessionRefs: parseArray(
+						worktree.customSessionRefs,
+						"worktree custom session references",
+						parseSessionReference,
+					),
+				}),
+		...(worktree.createdBySessionRef === undefined
+			? {}
+			: {
+					createdBySessionRef:
+						worktree.createdBySessionRef === null ? null : parseSessionReference(worktree.createdBySessionRef),
+				}),
 		...(worktree.createdBySessionId === undefined
 			? {}
 			: { createdBySessionId: expectString(worktree.createdBySessionId, "worktree creator session id") }),
 	};
+}
+
+/**
+ * `worktree` with `session` bound and qualified by the store that holds it, so
+ * the binding stays accounted for once that store deletes the conversation.
+ */
+export function bindIrohRemoteWorktreeSessionReference(
+	worktree: IrohRemoteWorkspaceWorktree,
+	session: SessionReference,
+	defaultSessionDir: string | undefined,
+): IrohRemoteWorkspaceWorktree {
+	const { sessionId } = session;
+	const bound = {
+		...worktree,
+		sessionIds: worktree.sessionIds.includes(sessionId)
+			? [...worktree.sessionIds]
+			: [...worktree.sessionIds, sessionId],
+	};
+	if (session.sessionDirectory === defaultSessionDir) {
+		if (!worktree.defaultSessionIds?.includes(sessionId))
+			bound.defaultSessionIds = [...(worktree.defaultSessionIds ?? []), sessionId];
+	} else if (
+		!worktree.customSessionRefs?.some(
+			(ref) =>
+				ref.sessionId === sessionId &&
+				ref.storeId === session.storeId &&
+				ref.sessionGeneration === session.sessionGeneration &&
+				ref.sessionDirectory === session.sessionDirectory,
+		)
+	) {
+		bound.customSessionRefs = [
+			...(worktree.customSessionRefs ?? []).filter(
+				(ref) => ref.sessionId !== sessionId || ref.storeId !== session.storeId,
+			),
+			session,
+		];
+	}
+	return bound;
 }
 
 function expectWorktreeId(value: unknown): string {
@@ -397,6 +496,36 @@ export function parseIrohRemoteClient(value: unknown, options?: IrohRemoteStateP
 			"client last session id",
 		),
 		...parseOptionalPushTargetsProperty(client.pushTargets, "client pushTargets"),
+		...(client.reviewFindingsChats === undefined
+			? {}
+			: {
+					reviewFindingsChats: parseArray(
+						client.reviewFindingsChats,
+						"client reviewFindingsChats",
+						parseIrohRemoteReviewFindingsChat,
+					),
+				}),
+	};
+}
+
+function parseIrohRemoteReviewFindingsChat(value: unknown): IrohRemoteReviewFindingsChat {
+	const chat = expectRecord(value, "review findings chat");
+	const sessionGeneration = expectOptionalString(chat.sessionGeneration, "review findings chat sessionGeneration");
+	return {
+		workspace: expectString(chat.workspace, "review findings chat workspace"),
+		workspaceGeneration: expectPositiveSafeInteger(
+			chat.workspaceGeneration,
+			"review findings chat workspaceGeneration",
+		),
+		runId: expectString(chat.runId, "review findings chat runId"),
+		sourceSessionId: expectString(chat.sourceSessionId, "review findings chat sourceSessionId"),
+		sourceSessionGeneration: expectString(
+			chat.sourceSessionGeneration,
+			"review findings chat sourceSessionGeneration",
+		),
+		sessionId: expectString(chat.sessionId, "review findings chat sessionId"),
+		...(sessionGeneration === undefined ? {} : { sessionGeneration }),
+		createdAt: expectNonNegativeSafeInteger(chat.createdAt, "review findings chat createdAt"),
 	};
 }
 

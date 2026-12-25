@@ -59,6 +59,11 @@ export class ReviewCoverageTracker {
 	private readonly diffCoverage = new Map<string, DiffCoverageState>();
 	private searchesRunValue = 0;
 	private treePagesReadValue = 0;
+	readonly #boundSnapshot?: ReviewSnapshot;
+
+	constructor(boundSnapshot?: ReviewSnapshot) {
+		this.#boundSnapshot = boundSnapshot;
+	}
 
 	recordChangedFilePage(complete: boolean): void {
 		if (complete) this.changedFileInventoryCompleteValue = true;
@@ -82,7 +87,15 @@ export class ReviewCoverageTracker {
 		this.filesReadValue.add(normalizeReviewPath(path));
 	}
 
-	recordDiffPage(path: string, start: number, end: number, totalBytes: number, hunkIds: string[]): void {
+	recordDiffPage(
+		path: string,
+		start: number,
+		end: number,
+		totalBytes: number,
+		hunkIds: string[],
+		snapshot?: ReviewSnapshot,
+	): void {
+		if (this.#boundSnapshot && this.#boundSnapshot !== snapshot) throw new Error("Wrong review snapshot.");
 		path = normalizeReviewPath(path);
 		const current = this.diffCoverage.get(path) ?? { totalBytes, intervals: [], hunkIds };
 		current.totalBytes = totalBytes;
@@ -560,7 +573,7 @@ export function createReviewSnapshotTools(
 					? undefined
 					: cursors.encode("diff", { offset: page.nextOffset, path: requestedPath });
 			const hunkIds = file.hunks.map((hunk) => hunk.id);
-			tracker.recordDiffPage(file.path, page.startByte, page.endByte, page.totalBytes, hunkIds);
+			tracker.recordDiffPage(file.path, page.startByte, page.endByte, page.totalBytes, hunkIds, snapshot);
 			const details: DiffDetails = {
 				kind: "diff",
 				path: file.path,
@@ -763,7 +776,12 @@ export function createReviewSnapshotTools(
 	] satisfies ToolDefinition[];
 }
 
-export function reviewSnapshotToolGuidelines(commandCapable: boolean, contextRequired: boolean): string[] {
+export function reviewSnapshotToolGuidelines(
+	commandCapable: boolean,
+	contextRequired: boolean,
+	replay = false,
+	probe = false,
+): string[] {
 	return [
 		...(contextRequired
 			? [
@@ -776,6 +794,10 @@ export function reviewSnapshotToolGuidelines(commandCapable: boolean, contextReq
 		"Every review path is a canonical byte-preserving reference. Copy path/previousPath values from the snapshot tools into other tools and finding anchors without decoding %HH escapes. Display labels are not paths. Run-scope globs match these references. Checkout filenames belong to a different boundary.",
 		commandCapable
 			? "Optional command tools run in a disposable checkout of the captured head tree; report command failures rather than assuming the user's live dependencies are present."
-			: "No command-capable tool is available. Verify statically and state runtime checks as residual risk; do not ask for or claim test execution.",
+			: probe
+				? "No shell is available. replay_regression runs isolated JS or erasable TS functions, and probe_regression runs only the host-approved native probes listed in <native_probes>, as advisory evidence. State remaining runtime limits."
+				: replay
+					? "No shell is available. Only replay_regression can run isolated functions. State remaining runtime limits."
+					: "No command-capable tool is available. Verify statically and state runtime checks as residual risk; do not ask for or claim test execution.",
 	];
 }

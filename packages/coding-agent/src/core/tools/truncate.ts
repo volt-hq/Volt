@@ -263,7 +263,7 @@ function truncateStringToBytesFromEnd(str: string, maxBytes: number): string {
 
 /**
  * Truncate a single line to max characters, adding [truncated] suffix.
- * Used for grep match lines.
+ * Used for grep match lines and the edit tool's closest-match snippet.
  */
 export function truncateLine(
 	line: string,

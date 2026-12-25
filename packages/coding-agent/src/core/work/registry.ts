@@ -812,6 +812,11 @@ export class WorkRegistry {
 		return [...this.active.keys()].flatMap((workId) => this.get(workId) ?? []);
 	}
 
+	/** Whether the conversation closed: true before the closing aborts any executor. */
+	get isClosed(): boolean {
+		return this.closed;
+	}
+
 	/**
 	 * Whether work runs here: an executor attached to work that does not await
 	 * approval. Work awaiting approval and suspended work keep nothing alive.
@@ -869,6 +874,18 @@ export class WorkRegistry {
 	/** The signal of work this runtime runs, awaiting approval included: aborted once it is cancelled or the conversation closes. */
 	signal(workId: string): AbortSignal | undefined {
 		return this.active.get(workId)?.controller.signal;
+	}
+
+	/** A cancelled executor can still account for its work. An abandoned or closing one cannot write. */
+	isAttached(workId: string, signal: AbortSignal): boolean {
+		const active = this.active.get(workId);
+		return (
+			!this.closed &&
+			active !== undefined &&
+			!active.closing &&
+			!active.detached &&
+			active.controller.signal === signal
+		);
 	}
 
 	/**

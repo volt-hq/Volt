@@ -10,6 +10,7 @@ import {
 	prepareSixelRaster,
 	resizeRgbaRaster,
 } from "./sixel.ts";
+import { terminalEnv, terminalLocal } from "./terminal-context.ts";
 
 export type ImageProtocol = "kitty" | "iterm2" | "sixel" | null;
 
@@ -39,24 +40,30 @@ export interface ImageRenderOptions {
 	moveCursor?: boolean;
 }
 
-let cachedCapabilities: TerminalCapabilities | null = null;
-let imageRenderGeneration = 0;
-
-// Default cell dimensions - updated by TUI when terminal responds to query
-let cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 };
+const images = terminalLocal(() => ({
+	cachedCapabilities: null as TerminalCapabilities | null,
+	imageRenderGeneration: 0,
+	cellDimensions: { widthPx: 9, heightPx: 18 },
+	sixelImageMetadata: new Map<number, RegisteredSixelImage>(),
+	registeredSixelBytes: 0,
+	cachedSixelCropBytes: 0,
+	cachedSixelCropCount: 0,
+	kittyImageMetadata: new Map<number, RegisteredKittyImageMetadata>(),
+	kittyTransmissionGeneration: 0,
+}));
 
 export function getImageRenderGeneration(): number {
-	return imageRenderGeneration;
+	return images().imageRenderGeneration;
 }
 
 export function getCellDimensions(): CellDimensions {
-	return cellDimensions;
+	return images().cellDimensions;
 }
 
 export function setCellDimensions(dims: CellDimensions): void {
-	if (cellDimensions.widthPx === dims.widthPx && cellDimensions.heightPx === dims.heightPx) return;
-	cellDimensions = dims;
-	imageRenderGeneration++;
+	if (images().cellDimensions.widthPx === dims.widthPx && images().cellDimensions.heightPx === dims.heightPx) return;
+	images().cellDimensions = dims;
+	images().imageRenderGeneration++;
 }
 
 /**
@@ -70,6 +77,8 @@ function probeTmuxHyperlinks(): boolean {
 			encoding: "utf8",
 			timeout: 250,
 			stdio: ["ignore", "pipe", "ignore"],
+			// Without it cmd.exe would start a `tmux` of the current folder before the one on PATH.
+			...(process.platform === "win32" && { env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" } }),
 		});
 		return termfeatures
 			.split(",")
@@ -81,16 +90,16 @@ function probeTmuxHyperlinks(): boolean {
 }
 
 export function detectCapabilities(tmuxForwardsHyperlink: () => boolean = probeTmuxHyperlinks): TerminalCapabilities {
-	const termProgram = process.env["TERM_PROGRAM"]?.toLowerCase() || "";
-	const terminalEmulator = process.env["TERMINAL_EMULATOR"]?.toLowerCase() || "";
-	const term = process.env["TERM"]?.toLowerCase() || "";
-	const colorTerm = process.env["COLORTERM"]?.toLowerCase() || "";
+	const termProgram = terminalEnv()["TERM_PROGRAM"]?.toLowerCase() || "";
+	const terminalEmulator = terminalEnv()["TERMINAL_EMULATOR"]?.toLowerCase() || "";
+	const term = terminalEnv()["TERM"]?.toLowerCase() || "";
+	const colorTerm = terminalEnv()["COLORTERM"]?.toLowerCase() || "";
 	const hasTrueColorHint = colorTerm === "truecolor" || colorTerm === "24bit";
 	const isWindowsConsole = process.platform === "win32";
 
 	// Emit OSC 8 hyperlinks only when tmux confirms it forwards.
 	// Image protocols are unreliable under tmux, so leave `images: null`.
-	if (process.env["TMUX"] || term.startsWith("tmux")) {
+	if (terminalEnv()["TMUX"] || term.startsWith("tmux")) {
 		return { images: null, trueColor: hasTrueColorHint, hyperlinks: tmuxForwardsHyperlink() };
 	}
 
@@ -99,28 +108,32 @@ export function detectCapabilities(tmuxForwardsHyperlink: () => boolean = probeT
 		return { images: null, trueColor: hasTrueColorHint, hyperlinks: false };
 	}
 
-	if (process.env["KITTY_WINDOW_ID"] || termProgram === "kitty") {
+	if (terminalEnv()["KITTY_WINDOW_ID"] || termProgram === "kitty") {
 		return { images: "kitty", trueColor: true, hyperlinks: true };
 	}
 
-	if (termProgram === "ghostty" || term.includes("ghostty") || process.env["GHOSTTY_RESOURCES_DIR"]) {
+	if (termProgram === "ghostty" || term.includes("ghostty") || terminalEnv()["GHOSTTY_RESOURCES_DIR"]) {
 		return { images: "kitty", trueColor: true, hyperlinks: true };
 	}
 
-	if (process.env["WEZTERM_PANE"] || termProgram === "wezterm") {
+	if (terminalEnv()["WEZTERM_PANE"] || termProgram === "wezterm") {
 		return { images: "kitty", trueColor: true, hyperlinks: true };
 	}
 
 	// Warp supports the Kitty graphics protocol and OSC 8 hyperlinks.
-	if (termProgram === "warpterminal" || process.env["WARP_SESSION_ID"] || process.env["WARP_TERMINAL_SESSION_UUID"]) {
+	if (
+		termProgram === "warpterminal" ||
+		terminalEnv()["WARP_SESSION_ID"] ||
+		terminalEnv()["WARP_TERMINAL_SESSION_UUID"]
+	) {
 		return { images: "kitty", trueColor: true, hyperlinks: true };
 	}
 
-	if (process.env["ITERM_SESSION_ID"] || termProgram === "iterm.app") {
+	if (terminalEnv()["ITERM_SESSION_ID"] || termProgram === "iterm.app") {
 		return { images: "iterm2", trueColor: true, hyperlinks: true };
 	}
 
-	if (process.env["WT_SESSION"]) {
+	if (terminalEnv()["WT_SESSION"]) {
 		return { images: null, trueColor: true, hyperlinks: true };
 	}
 
@@ -151,21 +164,21 @@ export function detectCapabilities(tmuxForwardsHyperlink: () => boolean = probeT
 }
 
 export function getCapabilities(): TerminalCapabilities {
-	if (!cachedCapabilities) {
-		cachedCapabilities = detectCapabilities();
-	}
-	return cachedCapabilities;
+	const state = images();
+	state.cachedCapabilities ??= detectCapabilities();
+	return state.cachedCapabilities;
 }
 
 export function resetCapabilitiesCache(): void {
-	if (cachedCapabilities?.images === "sixel") clearSixelImages();
-	cachedCapabilities = null;
-	imageRenderGeneration++;
+	if (images().cachedCapabilities?.images === "sixel") clearSixelImages();
+	images().cachedCapabilities = null;
+	images().imageRenderGeneration++;
 }
 
 /** Override the cached capabilities. Useful in tests to exercise both code paths. */
 export function setCapabilities(caps: TerminalCapabilities): void {
-	if (cachedCapabilities?.images === "sixel" && caps.images !== "sixel") clearSixelImages();
+	const { cachedCapabilities } = images();
+	if (images().cachedCapabilities?.images === "sixel" && caps.images !== "sixel") clearSixelImages();
 	if (
 		cachedCapabilities?.images === caps.images &&
 		cachedCapabilities.trueColor === caps.trueColor &&
@@ -173,12 +186,12 @@ export function setCapabilities(caps: TerminalCapabilities): void {
 	) {
 		return;
 	}
-	cachedCapabilities = caps;
-	imageRenderGeneration++;
+	images().cachedCapabilities = caps;
+	images().imageRenderGeneration++;
 }
 
 /** Enable negotiated Sixel support when Windows Terminal reports DA1 attribute 4. */
-export function applyDeviceAttributes(attributes: readonly number[], env: NodeJS.ProcessEnv = process.env): boolean {
+export function applyDeviceAttributes(attributes: readonly number[], env: NodeJS.ProcessEnv = terminalEnv()): boolean {
 	const term = env["TERM"]?.toLowerCase() ?? "";
 	if (
 		(!env["WT_SESSION"] && process.platform !== "win32") ||
@@ -339,24 +352,20 @@ interface RegisteredSixelImage {
 	cropStreams: Map<string, string>;
 }
 
-const sixelImageMetadata = new Map<number, RegisteredSixelImage>();
-let registeredSixelBytes = 0;
-let cachedSixelCropBytes = 0;
-let cachedSixelCropCount = 0;
 const MAX_REGISTERED_SIXEL_IMAGES = 64;
 const MAX_REGISTERED_SIXEL_BYTES = 64 * 1024 * 1024;
 const MAX_CACHED_SIXEL_CROPS = 128;
 const MAX_CACHED_SIXEL_CROP_BYTES = 8 * 1024 * 1024;
 
 function removeRegisteredSixelImage(imageId: number): void {
-	const existing = sixelImageMetadata.get(imageId);
+	const existing = images().sixelImageMetadata.get(imageId);
 	if (!existing) return;
-	registeredSixelBytes -= existing.preparedBytes;
+	images().registeredSixelBytes -= existing.preparedBytes;
 	for (const stream of existing.cropStreams.values()) {
-		cachedSixelCropBytes -= Buffer.byteLength(stream);
-		cachedSixelCropCount--;
+		images().cachedSixelCropBytes -= Buffer.byteLength(stream);
+		images().cachedSixelCropCount--;
 	}
-	sixelImageMetadata.delete(imageId);
+	images().sixelImageMetadata.delete(imageId);
 }
 
 export function releaseSixelImage(imageId: number): void {
@@ -364,11 +373,11 @@ export function releaseSixelImage(imageId: number): void {
 }
 
 export function clearSixelImages(): void {
-	sixelImageMetadata.clear();
-	registeredSixelBytes = 0;
-	cachedSixelCropBytes = 0;
-	cachedSixelCropCount = 0;
-	imageRenderGeneration++;
+	images().sixelImageMetadata.clear();
+	images().registeredSixelBytes = 0;
+	images().cachedSixelCropBytes = 0;
+	images().cachedSixelCropCount = 0;
+	images().imageRenderGeneration++;
 }
 
 export function getSixelRegistryStats(): {
@@ -378,40 +387,46 @@ export function getSixelRegistryStats(): {
 	cropStreamBytes: number;
 } {
 	return {
-		images: sixelImageMetadata.size,
-		preparedBytes: registeredSixelBytes,
-		cropStreams: cachedSixelCropCount,
-		cropStreamBytes: cachedSixelCropBytes,
+		images: images().sixelImageMetadata.size,
+		preparedBytes: images().registeredSixelBytes,
+		cropStreams: images().cachedSixelCropCount,
+		cropStreamBytes: images().cachedSixelCropBytes,
 	};
 }
 
 function registerSixelImage(imageId: number, prepared: IndexedSixelRaster): void {
 	removeRegisteredSixelImage(imageId);
 	const preparedBytes = prepared.indexes.byteLength + prepared.colors.length * 3;
-	sixelImageMetadata.set(imageId, { prepared, preparedBytes, cropStreams: new Map() });
-	registeredSixelBytes += preparedBytes;
-	while (sixelImageMetadata.size > MAX_REGISTERED_SIXEL_IMAGES || registeredSixelBytes > MAX_REGISTERED_SIXEL_BYTES) {
-		const oldestImageId = sixelImageMetadata.keys().next().value;
+	images().sixelImageMetadata.set(imageId, { prepared, preparedBytes, cropStreams: new Map() });
+	images().registeredSixelBytes += preparedBytes;
+	while (
+		images().sixelImageMetadata.size > MAX_REGISTERED_SIXEL_IMAGES ||
+		images().registeredSixelBytes > MAX_REGISTERED_SIXEL_BYTES
+	) {
+		const oldestImageId = images().sixelImageMetadata.keys().next().value;
 		if (oldestImageId === undefined) break;
 		removeRegisteredSixelImage(oldestImageId);
 	}
 }
 
 function cacheSixelCrop(imageId: number, key: string, stream: string): void {
-	const registered = sixelImageMetadata.get(imageId);
+	const registered = images().sixelImageMetadata.get(imageId);
 	if (!registered || Buffer.byteLength(stream) > MAX_CACHED_SIXEL_CROP_BYTES) return;
 	registered.cropStreams.set(key, stream);
-	cachedSixelCropCount++;
-	cachedSixelCropBytes += Buffer.byteLength(stream);
-	while (cachedSixelCropCount > MAX_CACHED_SIXEL_CROPS || cachedSixelCropBytes > MAX_CACHED_SIXEL_CROP_BYTES) {
+	images().cachedSixelCropCount++;
+	images().cachedSixelCropBytes += Buffer.byteLength(stream);
+	while (
+		images().cachedSixelCropCount > MAX_CACHED_SIXEL_CROPS ||
+		images().cachedSixelCropBytes > MAX_CACHED_SIXEL_CROP_BYTES
+	) {
 		let removed = false;
-		for (const entry of sixelImageMetadata.values()) {
+		for (const entry of images().sixelImageMetadata.values()) {
 			const oldestKey = entry.cropStreams.keys().next().value;
 			if (oldestKey === undefined) continue;
 			const oldestStream = entry.cropStreams.get(oldestKey);
 			entry.cropStreams.delete(oldestKey);
-			if (oldestStream !== undefined) cachedSixelCropBytes -= Buffer.byteLength(oldestStream);
-			cachedSixelCropCount--;
+			if (oldestStream !== undefined) images().cachedSixelCropBytes -= Buffer.byteLength(oldestStream);
+			images().cachedSixelCropCount--;
 			removed = true;
 			break;
 		}
@@ -446,16 +461,16 @@ export interface KittyImagePlacement {
 	replacementLine: string;
 }
 
-const kittyImageMetadata = new Map<number, RegisteredKittyImageMetadata>();
-let kittyTransmissionGeneration = 0;
-
 export function registerKittyImageMetadata(metadata: KittyImageMetadata): void {
-	kittyTransmissionGeneration += 1;
-	kittyImageMetadata.delete(metadata.imageId);
-	kittyImageMetadata.set(metadata.imageId, { ...metadata, transmissionGeneration: kittyTransmissionGeneration });
-	if (kittyImageMetadata.size > 1000) {
-		const oldestImageId = kittyImageMetadata.keys().next().value;
-		if (oldestImageId !== undefined) kittyImageMetadata.delete(oldestImageId);
+	images().kittyTransmissionGeneration += 1;
+	images().kittyImageMetadata.delete(metadata.imageId);
+	images().kittyImageMetadata.set(metadata.imageId, {
+		...metadata,
+		transmissionGeneration: images().kittyTransmissionGeneration,
+	});
+	if (images().kittyImageMetadata.size > 1000) {
+		const oldestImageId = images().kittyImageMetadata.keys().next().value;
+		if (oldestImageId !== undefined) images().kittyImageMetadata.delete(oldestImageId);
 	}
 }
 
@@ -463,7 +478,7 @@ function getRegisteredKittyImageMetadata(line: string): RegisteredKittyImageMeta
 	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
 	if (!controls) return undefined;
 	const imageId = /(?:^|,)i=(\d+)(?:,|$)/.exec(controls)?.[1];
-	return imageId === undefined ? undefined : kittyImageMetadata.get(Number.parseInt(imageId, 10));
+	return imageId === undefined ? undefined : images().kittyImageMetadata.get(Number.parseInt(imageId, 10));
 }
 
 export function getKittyImageMetadata(line: string): KittyImageMetadata | undefined {
@@ -568,11 +583,11 @@ export function cropSixelImageLine(line: string, hiddenRows: number, visibleRows
 	}
 	const croppedRows = Math.min(visibleRows, metadata.rows - hiddenRows);
 	if (hiddenRows === 0 && croppedRows === metadata.rows) return line;
-	const registered = sixelImageMetadata.get(metadata.imageId);
+	const registered = images().sixelImageMetadata.get(metadata.imageId);
 	if (!registered) return removeSixelImage(line, markerIndex);
 	// Refresh registry recency so actively cropped transcript images are not evicted.
-	sixelImageMetadata.delete(metadata.imageId);
-	sixelImageMetadata.set(metadata.imageId, registered);
+	images().sixelImageMetadata.delete(metadata.imageId);
+	images().sixelImageMetadata.set(metadata.imageId, registered);
 
 	const sourceY = metadata.sourceY + Math.floor((metadata.sourceHeight * hiddenRows) / metadata.rows);
 	const sourceEnd = metadata.sourceY + Math.ceil((metadata.sourceHeight * (hiddenRows + croppedRows)) / metadata.rows);

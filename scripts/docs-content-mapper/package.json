@@ -1,0 +1,11 @@
+{
+	"name": "volt-docs-content-mapper",
+	"private": true,
+	"typescript": {
+		"contentMapper": {
+			"exec": ["node", "server.mjs"],
+			"extensions": [".md", ".voltcode"],
+			"compilerOptions": []
+		}
+	}
+}

@@ -9,6 +9,7 @@ import {
 } from "./render-frame.ts";
 import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { tuiProfiles } from "./tui-profile.ts";
 import { visibleWidth } from "./utils.ts";
 
 function isTermuxSession(): boolean {
@@ -272,7 +273,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 * Hold renders while the terminal resizes, until its size settled: each scrollback replay clears the screen and
 	 * redraws the newest rows, so one replays per resize, not per resize event.
 	 */
-	private deferForResize(width: number, height: number): boolean {
+	protected override shouldDeferRender(): boolean {
+		if (!this.scrollback) return false;
+		const { columns: width, rows: height } = this.terminal;
 		const resized =
 			this.previousWidth > 0 &&
 			(width !== this.previousWidth || (height !== this.previousHeight && !isTermuxSession()));
@@ -327,12 +330,16 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const source = this.scrollback;
-		if (source && this.deferForResize(width, height)) return;
 		const firstRender = this.previousWidth === 0;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
 		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
-		const previousBufferLength = this.previousHeight > 0 ? this.previousViewportTop + this.previousHeight : height;
-		let prevViewportTop = heightChanged ? Math.max(0, previousBufferLength - height) : this.previousViewportTop;
+		let prevViewportTop = this.previousViewportTop;
+		if (height < this.previousHeight) {
+			// A shrinking terminal drops the blank rows below a short frame before it scrolls any of the frame away.
+			prevViewportTop = Math.max(prevViewportTop, this.previousLines.length - height);
+		} else if (heightChanged) {
+			prevViewportTop = Math.max(0, prevViewportTop + this.previousHeight - height);
+		}
 		let viewportTop = prevViewportTop;
 		let hardwareCursorRow = this.hardwareCursorRow;
 		const computeLineDiff = (targetRow: number): number => {
@@ -472,7 +479,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		const resetViewport = this.preserveScrollbackOnNextRender;
 		this.preserveScrollbackOnNextRender = false;
-		const repaint = this.repaintRequested;
+		const repaint = this.repaintRequested || (source !== undefined && heightChanged);
 		this.repaintRequested = false;
 
 		if (replay) {
@@ -550,9 +557,18 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			// Repaint every row from the viewport top: the screen, not the scrollback above it, which keeps what it
 			// shows. An image block the viewport top cuts keeps its rows as they are.
 			const repaintStart = this.getRepaintStart(prevViewportTop, newImages);
-			if (repaintStart >= newLines.length) {
-				logRedraw(`repaint above the viewport (${newLines.length} <= ${repaintStart})`);
-				fullRender(true);
+			// A live frame that got shorter, as when a dialog taller than the terminal closes or the rows shrink with it,
+			// can start above the viewport top: redraw the screen to show all of it. When only committed lines are above,
+			// the repaint shows the whole live frame without repeating them. An overlay covers committed lines too, so the
+			// screen is redrawn while one shows.
+			const committedLines = this.hasOverlayEntries ? 0 : this.committedFrame.lines.length;
+			const startsAbove = prevViewportTop > Math.max(committedLines, newLines.length - height);
+			// The last render trimmed every committed line above the viewport top, so any above it now are new, such as rows
+			// that became final while the dialog showed: a repaint from the viewport top would never write them.
+			const skipsCommitted = !heightChanged && prevViewportTop > 0 && this.committedFrame.lines.length > 0;
+			if (startsAbove || skipsCommitted || repaintStart >= newLines.length) {
+				logRedraw("repaint above the viewport");
+				fullRender(true, heightChanged);
 				return;
 			}
 			firstChanged = repaintStart;
@@ -820,7 +836,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 */
 	private positionHardwareCursor(cursorPos: { row: number; col: number } | null, totalLines: number): void {
 		if (totalLines <= 0) {
-			this.terminal.hideCursor();
+			this.writeCursorVisibility(false);
 			return;
 		}
 
@@ -835,7 +851,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		if (buffer) this.writeRenderBuffer(buffer);
 		this.hardwareCursorRow = targetRow;
-		if (cursorPos && this.getShowHardwareCursor()) this.terminal.showCursor();
+		this.writeCursorVisibility(cursorPos !== null && this.getShowHardwareCursor());
+	}
+
+	private writeCursorVisibility(visible: boolean): void {
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
+		if (visible) this.terminal.showCursor();
 		else this.terminal.hideCursor();
+		profile?.wrote(start);
 	}
 }

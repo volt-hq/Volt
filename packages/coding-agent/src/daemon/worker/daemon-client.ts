@@ -9,7 +9,7 @@ import type { Duplex } from "node:stream";
 import type { ControlRelayFrame, ControlRelayOutcome, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { VERSION } from "../../config.ts";
 import type { CodeHostLinkedPullRequest } from "../../core/code-host/types.ts";
-import type { IrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
+import type { ReviewFindingsChatRun, ReviewFindingsChatSlot } from "../../core/host/review-handoff.ts";
 import type {
 	IrohRemotePushNotificationDeliveryStatus,
 	IrohRemotePushNotificationIntent,
@@ -51,6 +51,9 @@ export interface WorkerCloseEvent {
 	readonly reason: WorkerStopReason;
 	readonly force: boolean;
 }
+
+/** Why a conversation could not open, when the daemon tells it apart from other failures. */
+export type WorkerOpenFailureOutcome = NonNullable<Extract<ControlRequest, { type: "worker_open_failed" }>["outcome"]>;
 
 /** A relay the daemon offered the worker for a client of a conversation it hosts. */
 export type WorkerRelayOffer = Extract<ControlEvent, { type: "relay_offer" }>;
@@ -179,10 +182,12 @@ export class WorkerDaemonClient {
 	openFailed(
 		sessionId: string,
 		message: string,
-		outcome?: IrohRemoteHostHandshakeFailureOutcome,
+		outcome?: WorkerOpenFailureOutcome,
+		requiresProcess = false,
 	): Promise<ControlResponse> {
 		return this.request({
 			type: "worker_open_failed",
+			...(requiresProcess && { requiresProcess: true as const }),
 			sessionId,
 			message: Array.from(message).slice(0, 1024).join(""),
 			...(outcome === undefined ? {} : { outcome }),
@@ -190,8 +195,12 @@ export class WorkerDaemonClient {
 	}
 
 	/** The hosted conversations that are active now. */
-	activity(activeSessionIds: readonly string[]): Promise<ControlResponse> {
-		return this.request({ type: "worker_activity", activeSessionIds: [...activeSessionIds] });
+	activity(activeSessionIds: readonly string[], processRequired: readonly string[] = []): Promise<ControlResponse> {
+		return this.request({
+			type: "worker_activity",
+			activeSessionIds: [...activeSessionIds],
+			...(processRequired.length && { processRequired: [...processRequired] }),
+		});
 	}
 
 	/**
@@ -324,6 +333,50 @@ export class WorkerDaemonClient {
 		}
 	}
 
+	/**
+	 * The relay's phone's findings chat for review run `run`: the chat the daemon linked, a reservation this
+	 * worker creates the chat under and commits or releases, or `busy` while another open holds the reservation. A
+	 * chat linked to the conversation `replaces` is reserved anew.
+	 */
+	async openFindingsChat(
+		relayId: string,
+		run: ReviewFindingsChatRun,
+		replaces?: string,
+	): Promise<ReviewFindingsChatSlot> {
+		let response: ControlResponse;
+		try {
+			response = await this.request({
+				type: "worker_findings_chat_open",
+				relayId,
+				runId: run.runId,
+				source: { sessionId: run.source.sessionId, sessionGeneration: run.source.sessionGeneration },
+				...(replaces === undefined ? {} : { replaces }),
+			});
+		} catch (error) {
+			if (error instanceof WorkerRequestError && error.code === "busy") return { state: "busy" };
+			throw error;
+		}
+		if (response.type !== "worker_findings_chat") throw new Error(`Unexpected ${response.type}`);
+		const chat = response.chat;
+		if (chat.state === "linked") {
+			return {
+				state: "linked",
+				chat: { sessionId: chat.sessionId, sessionGeneration: chat.sessionGeneration },
+			};
+		}
+		const leaseId = chat.leaseId;
+		return {
+			state: "reserved",
+			sessionId: chat.sessionId,
+			commit: async (sessionGeneration) => {
+				await this.request({ type: "worker_findings_chat_commit", leaseId, sessionGeneration });
+			},
+			release: async () => {
+				await this.request({ type: "worker_findings_chat_release", leaseId });
+			},
+		};
+	}
+
 	/** The pull request the daemon linked `sessionId` to while it is on that change's branch; none when it cannot say. */
 	async changePullRequest(sessionId: string): Promise<CodeHostLinkedPullRequest | undefined> {
 		try {
@@ -351,11 +404,11 @@ export class WorkerDaemonClient {
 		}
 	}
 
-	/** Report a hosted conversation's branch Git state (null: none to associate). */
+	/** Report a hosted conversation's checkout (null: stop observing the previous checkout). */
 	changeObserve(
 		workspaceName: string,
 		sessionId: string,
-		gitContext: { repository: string; branch: string; headOid: string; baseRef?: string } | null,
+		gitContext: Extract<ControlRequest, { type: "change_observe" }>["gitContext"],
 	): Promise<ControlResponse> {
 		return this.request({ type: "change_observe", workspaceName, sessionId, gitContext });
 	}

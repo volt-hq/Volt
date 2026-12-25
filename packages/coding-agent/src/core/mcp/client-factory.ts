@@ -1,24 +1,37 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type {
-	CallToolResult,
-	GetPromptResult,
-	ListPromptsResult,
-	ListResourcesResult,
-	ListToolsResult,
-	ReadResourceResult,
-} from "@modelcontextprotocol/sdk/types.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+	type CallToolResult,
+	Client,
+	type GetPromptResult,
+	type ListPromptsResult,
+	type ListResourcesResult,
+	type ListToolsResult,
+	ProtocolError,
+	type ReadResourceResult,
+	SdkError,
+	SdkErrorCode,
+	SSEClientTransport,
+	StreamableHTTPClientTransport,
+	type Transport,
+} from "@modelcontextprotocol/client";
+import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { VERSION } from "../../config.ts";
+import { programNotFoundError, windowsLaunch } from "../../utils/child-process.ts";
+import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { buildMcpAuthorizationHeaders, resolveMcpStringRecordTemplates } from "./auth.ts";
+import { hashMcpServerConfig } from "./config.ts";
 import { createSafeMcpOAuthFetch } from "./oauth-flow.ts";
 import { VoltMcpOAuthProvider } from "./oauth-provider.ts";
 import type { McpOAuthStore } from "./oauth-store.ts";
-import type { McpClientConnection, McpClientFactory, McpRequestOptions, McpResolvedServerConfig } from "./types.ts";
+import { mcpSdkLogger } from "./safety.ts";
+import {
+	MAX_MCP_LIST_PAGES,
+	McpCatalogTooLargeError,
+	type McpClientConnection,
+	type McpClientFactory,
+	type McpRequestOptions,
+	type McpResolvedServerConfig,
+} from "./types.ts";
 
 type McpSdkTransport = Transport & {
 	terminateSession?: () => Promise<void>;
@@ -32,36 +45,60 @@ export interface DefaultMcpClientFactoryOptions {
 	oauthStore?: McpOAuthStore;
 }
 
-function isCallToolResult(value: unknown): value is CallToolResult {
-	return typeof value === "object" && value !== null && Array.isArray((value as { content?: unknown }).content);
-}
+/**
+ * Starts a server's process once. For its own stdio transport the SDK checks the protocol version on a second copy of
+ * the server, started and stopped before the real one on every connect; it checks a subclass in place.
+ */
+class SingleProcessStdioTransport extends StdioClientTransport {}
 
+/**
+ * Volt's metadata cache decides when a server is asked again, so nothing here is answered from the SDK's own cache of
+ * list and read results, which 2026-07-28 servers can set lifetimes for.
+ */
 class SdkMcpClientConnection implements McpClientConnection {
+	private server: string;
 	private client: Client;
 	private transport: McpSdkTransport;
 
-	constructor(client: Client, transport: McpSdkTransport) {
+	constructor(server: string, client: Client, transport: McpSdkTransport) {
+		this.server = server;
 		this.client = client;
 		this.transport = transport;
 	}
 
-	async listTools(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListToolsResult> {
-		return this.client.listTools(params, options);
+	async listTools(options: McpRequestOptions): Promise<ListToolsResult> {
+		try {
+			// Stored by the SDK too: `callTool` reads output schemas and `Mcp-Param-*` headers from the listing.
+			return await this.client.listTools(undefined, { ...options, cacheMode: "refresh" });
+		} catch (error) {
+			if (error instanceof SdkError && error.code === SdkErrorCode.ListPaginationExceeded) {
+				throw new McpCatalogTooLargeError(this.server, "tools");
+			}
+			throw error;
+		}
 	}
 
 	async listResources(
 		params: { cursor?: string } | undefined,
 		options: McpRequestOptions,
 	): Promise<ListResourcesResult> {
-		return this.client.listResources(params, options);
+		if (!this.client.getServerCapabilities()?.resources) {
+			return { resources: [] };
+		}
+		// `Client.listResources` without a cursor reads every page; callers here ask for one.
+		return this.client.request({ method: "resources/list", params }, options);
 	}
 
 	async readResource(params: { uri: string }, options: McpRequestOptions): Promise<ReadResourceResult> {
-		return this.client.readResource(params, options);
+		return this.client.readResource(params, { ...options, cacheMode: "bypass" });
 	}
 
 	async listPrompts(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListPromptsResult> {
-		return this.client.listPrompts(params, options);
+		if (!this.client.getServerCapabilities()?.prompts) {
+			return { prompts: [] };
+		}
+		// One page, as for resources.
+		return this.client.request({ method: "prompts/list", params }, options);
 	}
 
 	async getPrompt(
@@ -79,7 +116,7 @@ class SdkMcpClientConnection implements McpClientConnection {
 		options: McpRequestOptions,
 	): Promise<CallToolResult> {
 		const { onProgress, ...sdkOptions } = options;
-		const result = await this.client.callTool(params, CallToolResultSchema, {
+		return this.client.callTool(params, {
 			...sdkOptions,
 			...(onProgress
 				? {
@@ -92,10 +129,11 @@ class SdkMcpClientConnection implements McpClientConnection {
 					}
 				: {}),
 		});
-		if (isCallToolResult(result)) {
-			return result;
-		}
-		throw new Error("MCP server returned a compatibility tool result without content");
+	}
+
+	/** Whether the connection uses the `initialize` handshake of protocol versions before 2026-07-28. */
+	get usesInitialize(): boolean {
+		return this.client.getProtocolEra() === "legacy";
 	}
 
 	getServerVersion(): { name: string; version: string } | undefined {
@@ -104,6 +142,7 @@ class SdkMcpClientConnection implements McpClientConnection {
 
 	async close(): Promise<void> {
 		try {
+			// Does nothing without a session: a 2026-07-28 connection has none.
 			await this.transport.terminateSession?.();
 		} catch {
 			// Some servers reject session termination; close the transport regardless.
@@ -191,24 +230,91 @@ export class DefaultMcpClientFactory implements McpClientFactory {
 	private clientVersion: string;
 	private env: NodeJS.ProcessEnv;
 	private oauthStore: McpOAuthStore | undefined;
+	/** Config hashes of the stdio servers that needed the `initialize` handshake; a reconnect skips the version check. */
+	private initializeOnlyServers = new Set<string>();
 
 	constructor(options: DefaultMcpClientFactoryOptions) {
 		this.cwd = resolvePath(options.cwd);
 		this.clientName = options.clientName ?? "volt";
 		this.clientVersion = options.clientVersion ?? VERSION;
-		this.env = options.env ?? process.env;
+		this.env = options.env ?? conversationEnvironment();
 		this.oauthStore = options.oauthStore;
 	}
 
+	/**
+	 * Asks the server for protocol 2026-07-28 and uses the `initialize` handshake of earlier versions with a server that
+	 * does not offer it. Legacy SSE predates 2026-07-28, so it always uses that handshake.
+	 */
 	async connect(server: McpResolvedServerConfig, options: McpRequestOptions): Promise<McpClientConnection> {
-		const client = new Client({ name: this.clientName, version: this.clientVersion }, { capabilities: {} });
-		const transport = this.createTransport(server);
+		if (server.transport === "sse") {
+			return this.open(server, options, "initialize");
+		}
+		const configHash = hashMcpServerConfig(server);
+		if (this.initializeOnlyServers.has(configHash)) {
+			try {
+				return await this.open(server, options, "initialize");
+			} catch (error) {
+				this.initializeOnlyServers.delete(configHash);
+				throw error;
+			}
+		}
+		let connection: SdkMcpClientConnection;
 		try {
-			await client.connect(transport, options);
-			return new SdkMcpClientConnection(client, transport);
+			connection = await this.open(server, options, "negotiate");
+		} catch (error) {
+			// A server from before 2026-07-28 may exit, answer with a server error, or refuse the handshake after a
+			// request it does not know. Connected without that request, it either works or fails for its own reason.
+			const mayBeInitializeOnly =
+				error instanceof ProtocolError ||
+				(error instanceof SdkError && error.code === SdkErrorCode.EraNegotiationFailed);
+			if (!mayBeInitializeOnly) {
+				throw error;
+			}
+			connection = await this.open(server, options, "initialize");
+		}
+		if (server.transport === "stdio" && connection.usesInitialize) {
+			this.initializeOnlyServers.add(configHash);
+		}
+		return connection;
+	}
+
+	private async open(
+		server: McpResolvedServerConfig,
+		options: McpRequestOptions,
+		handshake: "negotiate" | "initialize",
+	): Promise<SdkMcpClientConnection> {
+		const { signal, timeout } = options;
+		signal?.throwIfAborted();
+		const client = new Client(
+			{ name: this.clientName, version: this.clientVersion },
+			{
+				capabilities: {},
+				listMaxPages: MAX_MCP_LIST_PAGES,
+				logger: mcpSdkLogger,
+				versionNegotiation: {
+					mode: "auto",
+					// A stdio server that ignores the question is taken for an older one when the time is up. Half the
+					// connect timeout leaves a slow start time to answer without spending twice the timeout.
+					...(server.transport === "stdio" && timeout !== undefined ? { probe: { timeoutMs: timeout / 2 } } : {}),
+				},
+			},
+		);
+		const transport = this.createTransport(server);
+		// The SDK's version check does not watch the signal. Closing the transport ends it.
+		const close = () => void transport.close().catch(() => undefined);
+		signal?.addEventListener("abort", close, { once: true });
+		try {
+			await client.connect(transport, {
+				...options,
+				...(handshake === "initialize" ? { prior: { kind: "legacy" } } : {}),
+			});
+			return new SdkMcpClientConnection(server.id, client, transport);
 		} catch (error) {
 			await transport.close().catch(() => undefined);
+			signal?.throwIfAborted();
 			throw error;
+		} finally {
+			signal?.removeEventListener("abort", close);
 		}
 	}
 
@@ -217,13 +323,15 @@ export class DefaultMcpClientFactory implements McpClientFactory {
 			if (!server.command) {
 				throw new Error(`MCP stdio server ${server.id} is missing command`);
 			}
-			return new StdioClientTransport({
-				command: server.command,
-				args: server.args,
-				cwd: resolvePath(server.cwd ?? this.cwd, this.cwd),
-				env: buildStdioEnvironment(server, this.env),
-				stderr: "ignore",
-			});
+			const cwd = resolvePath(server.cwd ?? this.cwd, this.cwd);
+			const env = buildStdioEnvironment(server, this.env);
+			// The SDK starts it with cross-spawn, which on Windows would take a file of `cwd` for a bare name.
+			const program =
+				process.platform === "win32"
+					? windowsLaunch(server.command, server.args, { cwd, env })
+					: { command: server.command, args: server.args };
+			if (!program) throw programNotFoundError(server.command, server.args, "spawn");
+			return new SingleProcessStdioTransport({ ...program, cwd, env, stderr: "ignore" });
 		}
 		if (!server.url) {
 			throw new Error(`MCP HTTP server ${server.id} is missing URL`);
@@ -254,6 +362,9 @@ export class DefaultMcpClientFactory implements McpClientFactory {
 		return new StreamableHTTPClientTransport(url, {
 			requestInit: transportRequestInit,
 			authProvider,
+			// A connection cannot open a browser, so it reports the missing scope instead of starting a sign-in there,
+			// which would replace the state of one the user has open.
+			onInsufficientScope: "throw",
 			...(scopedFetch ? { fetch: scopedFetch } : {}),
 		});
 	}

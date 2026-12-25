@@ -2,7 +2,9 @@
  * Utilities for formatting keybinding hints in the UI.
  */
 
+import type { GoalState } from "@hansjm10/volt-protocol";
 import { getKeybindings, type Keybinding, type KeyId } from "@hansjm10/volt-tui";
+import { goalProgress } from "../../../core/goal.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 
 export interface KeyTextFormatOptions {
@@ -14,14 +16,17 @@ function formatKeyPart(part: string, options: KeyTextFormatOptions): string {
 	return options.capitalize ? displayPart.charAt(0).toUpperCase() + displayPart.slice(1) : displayPart;
 }
 
+/** Keys as text; a letter bound on its own stays in lower case, since its capital is another key. */
 export function formatKeyText(key: string, options: KeyTextFormatOptions = {}): string {
 	return key
 		.split("/")
 		.map((k) =>
-			k
-				.split("+")
-				.map((part) => formatKeyPart(part, options))
-				.join("+"),
+			k.length === 1
+				? k
+				: k
+						.split("+")
+						.map((part) => formatKeyPart(part, options))
+						.join("+"),
 		)
 		.join("/");
 }
@@ -40,8 +45,8 @@ export function keyDisplayText(keybinding: Keybinding): string {
 }
 
 /** The first key bound to `keybinding`, for hint rows with no room to name every alternative. */
-export function primaryKeyText(keybinding: Keybinding): string {
-	return formatKeys(getKeybindings().getKeys(keybinding).slice(0, 1));
+export function primaryKeyText(keybinding: Keybinding, options: KeyTextFormatOptions = {}): string {
+	return formatKeys(getKeybindings().getKeys(keybinding).slice(0, 1), options);
 }
 
 export function editorTopBorderLabel(mode: "ask" | "steer" | "shell"): string {
@@ -53,15 +58,29 @@ export function editorTopBorderLabel(mode: "ask" | "steer" | "shell"): string {
 /** The composer's label in Plan mode; its border takes the theme's `planMode` color. */
 export const PLAN_MODE_EDITOR_LABEL = "PLAN · READ-ONLY";
 
+/** The composer's label with a goal that is not complete: its progress, and what it waits for or how it goes on. */
+function goalEditorLabel(goal: Pick<GoalState, "status" | "items">, running: boolean): string {
+	const progress = goalProgress(goal);
+	const label = progress === undefined ? "GOAL" : `GOAL · ${progress}`;
+	if (goal.status !== "active") return `${label} · ${goal.status} · /goal resumes`;
+	return running ? label : `${label} · waiting · ${keyDisplayText("app.interrupt")} stop`;
+}
+
 export function editorTopBorderLabelForState(state: {
 	bashMode: boolean;
+	/** A run is on: from its start until it settles. */
 	streaming: boolean;
 	hasText: boolean;
 	agentMode: "build" | "plan";
 	planReady: boolean;
 	/** The ready-plan chooser (plan pane or Plan Details) holds focus; typing there still reaches the composer. */
 	planChooserFocused?: boolean;
+	/** The plan panel was asked for, or had the focus, on a screen without a row for it. */
+	planHasNoRoom?: boolean;
+	goal?: Pick<GoalState, "status" | "items">;
 }): string {
+	// This answers the user's last key, and goes with the next one.
+	if (state.planHasNoRoom) return "No room to show the plan · enlarge the terminal";
 	if (state.bashMode) return editorTopBorderLabel("shell");
 	// A ready plan blocks on the user in either mode, so its cue outranks the mode label.
 	if (state.planReady && !state.streaming) {
@@ -70,6 +89,7 @@ export function editorTopBorderLabelForState(state: {
 	}
 	if (state.agentMode === "plan") return PLAN_MODE_EDITOR_LABEL;
 	if (state.streaming && state.hasText) return editorTopBorderLabel("steer");
+	if (state.goal && state.goal.status !== "complete") return goalEditorLabel(state.goal, state.streaming);
 	return "ASK VOLT · BUILD";
 }
 

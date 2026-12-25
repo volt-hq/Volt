@@ -11,13 +11,14 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
 	type ControlRelayFrame,
 	type ControlRelayOutcome,
 	type HostFrame,
 	type PrReviewPrepareResponse,
 	type PrReviewResolveResponse,
+	REMOTE_ACCESS_PRESET_CAPABILITIES,
 	REMOTE_CAPABILITIES,
 	type RemoteGrant,
 } from "@hansjm10/volt-protocol";
@@ -37,9 +38,14 @@ import type { IrohRemoteClientAuthorizationSuccess } from "../src/core/remote/ir
 import { serveIrohRemoteConnection } from "../src/core/remote/iroh/connection.ts";
 import {
 	type IrohRemotePrReviewRpcBackend,
+	IssueListError,
+	type IssueListResponse,
 	PrReviewPreparationError,
 	PullRequestListError,
 	type PullRequestListResponse,
+	PullRequestMergeError,
+	type PullRequestMergeResponse,
+	type RepositoryListResponse,
 } from "../src/core/remote/iroh/pr-review-rpc.ts";
 import type {
 	IrohRemoteSessionContext,
@@ -49,13 +55,14 @@ import type { IrohRemoteWorkspaceWorktree } from "../src/core/remote/iroh/state.
 import { IrohRemoteHostStateManager } from "../src/core/remote/iroh/state-manager.ts";
 import type { IrohRemoteWorktreeRpcBackend, IrohRemoteWorktreeSummary } from "../src/core/remote/iroh/worktree-rpc.ts";
 import { getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
+import { SQLiteSessionStoreClient } from "../src/core/session-store/index.ts";
 import type { KeepAwakeStatus } from "../src/daemon/keep-awake.ts";
 import {
 	admitRemoteIntent,
 	listRemoteWorkspaceSessions,
 	type RemoteIntentHost,
 	type RemoteIntentServicesOptions,
-	type RemoteSessionRuntimeState,
+	type RemoteSessionRuntime,
 	type RemoteStreamScope,
 	remoteIntentServices,
 	remoteStreamAllows,
@@ -130,7 +137,7 @@ function fakeHost(agentDir: string, overrides: HostOverrides = {}): FakeHost {
 
 function authorizationFor(
 	workspacePath: string,
-	options: { workspaceGeneration?: number } = {},
+	options: { workspaceGeneration?: number; grant?: RemoteGrant } = {},
 ): IrohRemoteClientAuthorizationSuccess {
 	return {
 		ok: true,
@@ -140,7 +147,7 @@ function authorizationFor(
 			label: "phone",
 			allowedWorkspaces: ["ws"],
 			allowedTools: "read",
-			rpcGrant: GRANT,
+			rpcGrant: options.grant ?? GRANT,
 			pairedAt: 1,
 			lastSeenAt: 2,
 		},
@@ -275,8 +282,19 @@ describe("listRemoteWorkspaceSessions", () => {
 		rmSync(root, { recursive: true, force: true });
 	});
 
+	/** The whole listing, as one page. */
+	async function listAll(
+		host: Parameters<typeof listRemoteWorkspaceSessions>[0],
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		currentId?: string,
+	) {
+		const { sessions, hasMore } = await listRemoteWorkspaceSessions(host, authorization, { start: 0 }, currentId);
+		expect(hasMore).toBe(false);
+		return sessions;
+	}
+
 	it("lists the workspace's stored sessions newest first, with working directories relative to the workspace", async () => {
-		const sessions = await listRemoteWorkspaceSessions(
+		const sessions = await listAll(
 			{
 				agentDir,
 				workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
@@ -324,7 +342,7 @@ describe("listRemoteWorkspaceSessions", () => {
 		await stateManager.bindWorktreeSession("ws", "fix-login", "s-unlisted");
 
 		const sessionsById = byId(
-			await listRemoteWorkspaceSessions(
+			await listAll(
 				{
 					agentDir,
 					workspaceSessions: workspaceSessionsFor(agentDir, workspacePath, () => stateManager.listWorktrees()),
@@ -344,12 +362,12 @@ describe("listRemoteWorkspaceSessions", () => {
 		expect(JSON.stringify([...sessionsById.values()])).not.toContain(agentDir);
 	});
 
-	it("joins the daemon's runtime state and its work association for the stream's workspace generation", async () => {
-		const runtimeStates = new Map<string, RemoteSessionRuntimeState>([
-			["s-root", "attached"],
-			["s-sub", "detached"],
-			["s-subagent", "attached"],
-			["s-gone", "attached"],
+	it("joins the daemon's runtime state and activity and its work association for the stream's workspace generation", async () => {
+		const runtimeStates = new Map<string, RemoteSessionRuntime>([
+			["s-root", { runtimeState: "attached", runtimeActivity: "idle" }],
+			["s-sub", { runtimeState: "detached", runtimeActivity: "running" }],
+			["s-subagent", { runtimeState: "detached", runtimeActivity: "idle" }],
+			["s-gone", { runtimeState: "attached", runtimeActivity: "running" }],
 		]);
 		const listRuntimeStates = vi.fn(() => runtimeStates);
 		const getChangeContext = vi.fn((_workspaceName: string, _generation: number, sessionId: string) =>
@@ -380,18 +398,16 @@ describe("listRemoteWorkspaceSessions", () => {
 			getChangeContext,
 		};
 
-		const sessions = await listRemoteWorkspaceSessions(
-			host,
-			authorizationFor(workspacePath, { workspaceGeneration: 7 }),
-		);
+		const sessions = await listAll(host, authorizationFor(workspacePath, { workspaceGeneration: 7 }));
 		const sessionsById = byId(sessions);
 
 		expect(listRuntimeStates).toHaveBeenCalledWith("ws");
-		expect(sessionsById.get("s-root")?.runtimeState).toBe("attached");
-		expect(sessionsById.get("s-sub")?.runtimeState).toBe("detached");
-		expect(sessionsById.get("s-subagent")?.runtimeState).toBe("attached");
-		// No worker hosts it: no runtime state.
+		expect(sessionsById.get("s-root")).toMatchObject({ runtimeState: "attached", runtimeActivity: "idle" });
+		expect(sessionsById.get("s-sub")).toMatchObject({ runtimeState: "detached", runtimeActivity: "running" });
+		expect(sessionsById.get("s-subagent")).toMatchObject({ runtimeState: "detached", runtimeActivity: "idle" });
+		// No worker hosts it: neither runtime state nor activity.
 		expect(sessionsById.get("s-long")).not.toHaveProperty("runtimeState");
+		expect(sessionsById.get("s-long")).not.toHaveProperty("runtimeActivity");
 		expect(sessionsById.has("s-gone")).toBe(false);
 
 		expect(getChangeContext).toHaveBeenCalledTimes(sessions.length);
@@ -407,14 +423,50 @@ describe("listRemoteWorkspaceSessions", () => {
 
 		// Without the workspace's registration generation, no work association is looked up.
 		getChangeContext.mockClear();
-		const withoutGeneration = await listRemoteWorkspaceSessions(host, authorizationFor(workspacePath));
+		const withoutGeneration = await listAll(host, authorizationFor(workspacePath));
 		expect(getChangeContext).not.toHaveBeenCalled();
 		expect(withoutGeneration.some((session) => session.changeContext !== undefined)).toBe(false);
 	});
 
+	it("cuts a page of the ordered sessions, and looks up review links and work associations for its rows alone", async () => {
+		const reviewLookups = vi.spyOn(SQLiteSessionStoreClient.prototype, "findReviewDiscussionChild");
+		const getChangeContext = vi.fn((_workspaceName: string, _generation: number, _sessionId: string) => undefined);
+		const host = {
+			agentDir,
+			workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
+			stateManager: new IrohRemoteHostStateManager(),
+			getChangeContext,
+		};
+		try {
+			for (const [range, ids, hasMore] of [
+				[{ start: 0, limit: 1 }, ["s-long"], true],
+				[{ start: 1, limit: 2 }, ["s-subagent", "s-sub"], true],
+				[{ start: 2, limit: 2 }, ["s-sub", "s-root"], false],
+				[{ start: 3, limit: 2 }, ["s-root"], false],
+				[{ start: 1 }, ["s-subagent", "s-sub", "s-root"], false],
+				[{ start: 9, limit: 2 }, [], false],
+				[{ start: 9 }, [], false],
+			] as const) {
+				reviewLookups.mockClear();
+				getChangeContext.mockClear();
+				const page = await listRemoteWorkspaceSessions(
+					host,
+					authorizationFor(workspacePath, { workspaceGeneration: 7 }),
+					range,
+				);
+				expect(page.sessions.map((session) => session.sessionId)).toEqual(ids);
+				expect(page.hasMore).toBe(hasMore);
+				expect(reviewLookups.mock.calls.map(([child]) => child.sessionId)).toEqual(ids);
+				expect(getChangeContext.mock.calls.map(([, , sessionId]) => sessionId)).toEqual(ids);
+			}
+		} finally {
+			reviewLookups.mockRestore();
+		}
+	});
+
 	it("bounds session titles and first messages to 160 Unicode scalars", async () => {
 		const sessionsById = byId(
-			await listRemoteWorkspaceSessions(
+			await listAll(
 				{
 					agentDir,
 					workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
@@ -443,7 +495,7 @@ describe("listRemoteWorkspaceSessions", () => {
 			firstMessage: `${"x".repeat(160 - Math.floor(cutWorkspace.length / 2) - 1)} ${cutWorkspace}/src/index.ts`,
 			name: `${"y".repeat(160 - Math.floor(checkout.length / 2) - 1)} ${checkout}/src/index.ts`,
 		});
-		const [cut] = await listRemoteWorkspaceSessions(
+		const [cut] = await listAll(
 			{
 				agentDir: cutAgentDir,
 				workspaceSessions: workspaceSessionsFor(cutAgentDir, cutWorkspace),
@@ -452,16 +504,44 @@ describe("listRemoteWorkspaceSessions", () => {
 			authorizationFor(cutWorkspace),
 		);
 		expect(cut?.firstMessage).toContain(" /workspace/");
-		expect(cut?.sessionName).toContain(" /workspace/");
+		expect(cut?.sessionName).toContain(` /workspace${sep}`);
 		// Without redaction first, the cut would have left the first half of each root.
 		expect(JSON.stringify(cut)).not.toContain(cutWorkspace.slice(0, Math.floor(cutWorkspace.length / 2)));
 		expect(JSON.stringify(cut)).not.toContain(checkout.slice(0, Math.floor(checkout.length / 2)));
 	});
 
+	it("redacts the titles of every page's rows", async () => {
+		// Under the suite's root, removed once the session store drained.
+		const pagedWorkspace = join(root, "paged", "repo");
+		const pagedAgentDir = join(root, "paged", "agent");
+		mkdirSync(pagedWorkspace, { recursive: true });
+		for (const [index, id] of ["s-first", "s-second"].entries()) {
+			await storeSession(getDefaultSessionDir(pagedAgentDir), {
+				id,
+				cwd: pagedWorkspace,
+				at: T0 - index * MINUTE,
+				firstMessage: `read ${pagedWorkspace}/${id}.ts`,
+				name: `${id} in ${pagedWorkspace}`,
+			});
+		}
+		const host = {
+			agentDir: pagedAgentDir,
+			workspaceSessions: workspaceSessionsFor(pagedAgentDir, pagedWorkspace),
+			stateManager: new IrohRemoteHostStateManager(),
+		};
+		for (const [start, id] of ["s-first", "s-second"].entries()) {
+			const page = await listRemoteWorkspaceSessions(host, authorizationFor(pagedWorkspace), { start, limit: 1 });
+			expect(page).toMatchObject({
+				sessions: [{ sessionId: id, firstMessage: `read /workspace/${id}.ts`, sessionName: `${id} in /workspace` }],
+				hasMore: start === 0,
+			});
+		}
+	});
+
 	it("keeps the listing when worktree attribution or runtime presence fails", async () => {
 		const stateManager = new IrohRemoteHostStateManager();
 		vi.spyOn(stateManager, "listWorktrees").mockRejectedValue(new Error("state unavailable"));
-		const sessions = await listRemoteWorkspaceSessions(
+		const sessions = await listAll(
 			{
 				agentDir,
 				workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
@@ -473,9 +553,14 @@ describe("listRemoteWorkspaceSessions", () => {
 			authorizationFor(workspacePath),
 		);
 		expect(sessions).toHaveLength(4);
-		expect(sessions.some((session) => session.worktreeId !== undefined || session.runtimeState !== undefined)).toBe(
-			false,
-		);
+		expect(
+			sessions.some(
+				(session) =>
+					session.worktreeId !== undefined ||
+					session.runtimeState !== undefined ||
+					session.runtimeActivity !== undefined,
+			),
+		).toBe(false);
 	});
 });
 
@@ -587,10 +672,8 @@ describe("remote intent services over protocol frames", () => {
 		await storeSession(getDefaultSessionDir(agentDir), { id: "s-root", cwd: workspacePath, at: T0 });
 		await conversation.session.prompt("hello from the phone");
 
-		const phone = await conversationStream(
-			setup,
-			fakeHost(agentDir, { workspaceSessions: workspaceSessionsFor(agentDir, workspacePath) }),
-		);
+		const workspaceSessions = workspaceSessionsFor(agentDir, workspacePath);
+		const phone = await conversationStream(setup, fakeHost(agentDir, { workspaceSessions }));
 		const first = await phone.query("sessions", { limit: 1 });
 		expect(first).toMatchObject({
 			type: "result",
@@ -616,10 +699,13 @@ describe("remote intent services over protocol frames", () => {
 		const all = (await phone.query("sessions")) as Frame<"result">;
 		const listed = (all.data as { sessions: Array<{ sessionId: string }> }).sessions.map((item) => item.sessionId);
 		expect(listed).toEqual([conversation.id, "s-root"]);
+		// An unknown cursor is refused before anything is listed.
+		const list = vi.spyOn(workspaceSessions, "list");
 		expect(await phone.query("sessions", { cursor: "later" })).toMatchObject({
 			type: "query_error",
 			reason: { code: "invalid_input" },
 		});
+		expect(list).not.toHaveBeenCalled();
 		expect(JSON.stringify(phone.frames)).not.toContain(setup.harness.tempDir);
 	});
 
@@ -944,11 +1030,18 @@ describe("remote intent services over protocol frames", () => {
 			sessionIds: ["s-1"],
 			disposable: true,
 		};
-		const listed = { ...record, available: true, dirty: false, aheadBehind: { ahead: 1, behind: 0 } };
+		const listed = {
+			...record,
+			available: true,
+			dirty: false,
+			aheadBehind: { ahead: 1, behind: 0 },
+			cleanupSkipped: "not_disposable",
+		};
 		const summary: IrohRemoteWorktreeSummary = {
 			id: "fix-login",
 			branch: "volt/fix-login",
 			baseRef: "main",
+			repositoryPath: "Volt",
 			createdAt: 1,
 			sessionIds: ["s-1"],
 		};
@@ -1078,7 +1171,10 @@ describe("remote intent services over protocol frames", () => {
 			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
 				resolvePrReview,
 				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 			}));
 			const phone = await workspaceStream(
 				fakeHost(join(workspacePath, "agent"), { prReviews }),
@@ -1116,7 +1212,7 @@ describe("remote intent services over protocol frames", () => {
 
 		it("lists open pull requests with display fields only, and failures as stable codes", async () => {
 			const workspacePath = tempDir();
-			const item = {
+			const item: PullRequestListResponse["pullRequests"][number] = {
 				number: 42,
 				title: "Fix login",
 				url: PR_URL,
@@ -1124,12 +1220,65 @@ describe("remote intent services over protocol frames", () => {
 				isDraft: false,
 				author: "octocat",
 				updatedAt: 1_795_168_800_000,
+				createdAt: 1_795_000_000_000,
+				baseRefName: "main",
+				headRefOid: HEAD_OID,
+				checks: {
+					state: "failing",
+					totalCount: 5,
+					passedCount: 2,
+					pendingCount: 1,
+					failedCount: 1,
+					neutralCount: 1,
+					unknownCount: 0,
+				},
+				reviewDecision: "changes_requested",
+				mergeState: "blocked",
+				mergeBlocker: "changes_requested",
+				// Its branch allows fewer ways than the repository.
+				mergeMethods: [{ id: "squash", label: "Squash and Merge" }],
+				viewerIsAuthor: false,
+				viewerReviewRequested: true,
+			};
+			const codeHost = {
+				name: "GitHub",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "#",
+					open: "Open",
+					check: "Check",
+					checks: "Checks",
+					merge: "Merge",
+					merged: "Merged",
+					issue: "Issue",
+					issues: "Issues",
+					issuePrefix: "#",
+				},
 			};
 			const answer: PullRequestListResponse = {
 				workspaceName: "ws",
 				provider: "github",
+				codeHost,
 				repository: "volt-hq/volt",
-				pullRequests: [item, { ...item, number: 41, url: `${PR_URL.slice(0, -2)}41`, isDraft: true }],
+				viewer: { login: "octocat", canMerge: true },
+				mergeMethods: [
+					{ id: "squash", label: "Squash and Merge" },
+					{ id: "merge", label: "Create a Merge Commit" },
+				],
+				pullRequests: [
+					item,
+					{
+						number: 41,
+						title: "Draft",
+						url: `${PR_URL.slice(0, -2)}41`,
+						headRefName: "draft",
+						isDraft: true,
+						// A blocker this host does not name yet still reaches the device.
+						mergeState: "blocked",
+						mergeBlocker: "merge_queue",
+					},
+				],
 				truncated: true,
 			};
 			const answers: Array<() => Promise<PullRequestListResponse>> = [
@@ -1138,10 +1287,21 @@ describe("remote intent services over protocol frames", () => {
 					({
 						...answer,
 						checkoutPath: workspacePath,
+						codeHost: { ...codeHost, canonicalId: "github:github.com/volt-hq/volt" },
+						viewer: { ...answer.viewer, token: "secret" },
+						mergeMethods: answer.mergeMethods?.map((method) => ({ ...method, setting: "secret" })),
 						pullRequests: answer.pullRequests.map((pullRequest) => ({
 							...pullRequest,
 							body: "secret",
-							headRefOid: HEAD_OID,
+							mergeCommitOid: "f".repeat(40),
+							...(pullRequest.mergeMethods === undefined
+								? {}
+								: {
+										mergeMethods: pullRequest.mergeMethods.map((method) => ({
+											...method,
+											setting: "secret",
+										})),
+									}),
 						})),
 					}) as PullRequestListResponse,
 				async () => ({ ...answer, workspaceName: "other" }),
@@ -1152,6 +1312,13 @@ describe("remote intent services over protocol frames", () => {
 					pullRequests: Array.from({ length: 51 }, (_, index) => ({ ...item, number: index + 1 })),
 				}),
 				async () => ({ ...answer, pullRequests: null }) as unknown as PullRequestListResponse,
+				async () => ({ ...answer, codeHost: { ...codeHost, name: "" } }),
+				async () => ({
+					...answer,
+					codeHost: { ...codeHost, terms: { ...codeHost.terms, pullRequestPrefix: "# " } },
+				}),
+				async () => ({ ...answer, viewer: { login: "line\nbreak" } }),
+				async () => ({ ...answer, pullRequests: [{ ...item, mergeState: "maybe" as "ready" }] }),
 				async () => Promise.reject(new PullRequestListError("pull_request_list_not_authenticated")),
 				async () => Promise.reject(new PullRequestListError("pull_request_list_unsupported")),
 				async () => Promise.reject(new PrReviewPreparationError("review_preparation_stale")),
@@ -1165,7 +1332,10 @@ describe("remote intent services over protocol frames", () => {
 			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests,
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 			}));
 			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
 			const phone = await workspaceStream(host, authorizationFor(workspacePath), {
@@ -1182,6 +1352,10 @@ describe("remote intent services over protocol frames", () => {
 				"pull_request_list_failed",
 				"pull_request_list_failed",
 				"pull_request_list_failed",
+				"pull_request_list_failed",
+				"pull_request_list_failed",
+				"pull_request_list_failed",
+				"pull_request_list_failed",
 				"pull_request_list_not_authenticated",
 				"pull_request_list_unsupported",
 				"pull_request_list_failed",
@@ -1193,7 +1367,14 @@ describe("remote intent services over protocol frames", () => {
 				});
 			}
 			const frames = JSON.stringify(phone.frames);
-			for (const leaked of ["gh pr list", "secret", HEAD_OID, "checkoutPath", "review_preparation"]) {
+			for (const leaked of [
+				"gh pr list",
+				"secret",
+				"f".repeat(40),
+				"checkoutPath",
+				"canonicalId",
+				"review_preparation",
+			]) {
 				expect(frames).not.toContain(leaked);
 			}
 
@@ -1209,7 +1390,281 @@ describe("remote intent services over protocol frames", () => {
 				});
 			}
 			expect(answers).toHaveLength(0);
-			expect(listPullRequests).toHaveBeenCalledTimes(10);
+			expect(listPullRequests).toHaveBeenCalledTimes(14);
+		});
+
+		it("lists open issues with display fields only, and failures as stable codes", async () => {
+			const workspacePath = tempDir();
+			const ISSUE_URL = "https://github.com/volt-hq/volt/issues/336";
+			const item: IssueListResponse["issues"][number] = {
+				number: 336,
+				title: "Work shows sessions as Detached",
+				url: ISSUE_URL,
+				author: "octocat",
+				updatedAt: 1_795_168_800_000,
+				labels: [{ name: "bug", color: "d73a4a" }, { name: "area:chat" }],
+				assignees: ["octocat", "hubot"],
+				commentCount: 4,
+				viewerIsAuthor: false,
+				viewerIsAssigned: true,
+			};
+			const codeHost = {
+				name: "GitHub",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "#",
+					open: "Open",
+					check: "Check",
+					checks: "Checks",
+					merge: "Merge",
+					merged: "Merged",
+					issue: "Issue",
+					issues: "Issues",
+					issuePrefix: "#",
+				},
+			};
+			const answer: IssueListResponse = {
+				workspaceName: "ws",
+				provider: "github",
+				codeHost,
+				repository: "volt-hq/volt",
+				viewer: { login: "octocat" },
+				// The second names an issue and says nothing else of it.
+				issues: [item, { number: 12, title: "Bare", url: `${ISSUE_URL.slice(0, -3)}12` }],
+				truncated: true,
+				openCount: 212,
+			};
+			const answers: Array<() => Promise<IssueListResponse>> = [
+				// A backend answer carries more than display fields; the device gets the display fields.
+				async () =>
+					({
+						...answer,
+						checkoutPath: workspacePath,
+						codeHost: { ...codeHost, canonicalId: "github:github.com/volt-hq/volt" },
+						// What the account may do with pull requests is not part of an issue list.
+						viewer: { ...answer.viewer, canMerge: true, token: "secret" },
+						issues: answer.issues.map((issue) => ({
+							...issue,
+							body: "secret",
+							bodyText: "secret",
+							labels: issue.labels?.map(({ name, color }) => ({
+								name,
+								color: color ?? "#bad",
+								description: "secret",
+							})),
+						})),
+					}) as IssueListResponse,
+				async () => ({ ...answer, workspaceName: "other" }),
+				async () => ({ ...answer, issues: [{ ...item, url: "http://insecure.example/issue" }] }),
+				async () => ({ ...answer, issues: [{ ...item, title: "bell\u0007" }] }),
+				async () => ({ ...answer, issues: [{ ...item, labels: [{ name: "line\nbreak" }] }] }),
+				async () => ({
+					...answer,
+					issues: [{ ...item, labels: Array.from({ length: 21 }, (_, index) => ({ name: `label-${index}` })) }],
+				}),
+				async () => ({
+					...answer,
+					issues: [{ ...item, assignees: Array.from({ length: 11 }, (_, index) => `user-${index}`) }],
+				}),
+				async () => ({
+					...answer,
+					issues: Array.from({ length: 101 }, (_, index) => ({ ...item, number: index + 1 })),
+				}),
+				async () => ({ ...answer, issues: null }) as unknown as IssueListResponse,
+				async () => ({ ...answer, openCount: -1 }),
+				async () => ({ ...answer, codeHost: { ...codeHost, terms: { ...codeHost.terms, issuePrefix: "# " } } }),
+				async () => ({ ...answer, codeHost: { ...codeHost, terms: { ...codeHost.terms, issues: "" } } }),
+				async () => ({ ...answer, viewer: { login: "line\nbreak" } }),
+				async () => Promise.reject(new IssueListError("issue_list_not_authenticated")),
+				async () => Promise.reject(new IssueListError("issue_list_unsupported")),
+				async () => Promise.reject(new IssueListError("issue_list_disabled")),
+				async () => Promise.reject(new PullRequestListError("pull_request_list_unsupported")),
+				async () => Promise.reject(new Error(`gh issue list failed in ${workspacePath}`)),
+			];
+			const listIssues = vi.fn<IrohRemotePrReviewRpcBackend["listIssues"]>(() => {
+				const next = answers.shift();
+				if (!next) throw new Error("No answer left");
+				return next();
+			});
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listIssues,
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			// Listing issues is a read: a device that may only observe lists them.
+			const observer = authorizationFor(workspacePath, {
+				grant: { schemaVersion: 1, revision: 1, capabilities: ["conversation.observe.v1"] },
+			});
+			const phone = await workspaceStream(host, observer, { kind: "discovery", purpose: "review" });
+
+			const listed = await phone.query("issues", { workingDirectory: "app" });
+			expect(listed.type === "result" ? listed.data : undefined).toEqual(answer);
+			expect(listIssues).toHaveBeenCalledWith("ws", { workingDirectory: "app" });
+			for (let malformed = 0; malformed < 12; malformed++) {
+				expect(await phone.query("issues"), `answer ${malformed}`).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: "issue_list_failed" },
+				});
+			}
+			// A stream reads only so often: the provider's own failures are asked for on another.
+			const again = await workspaceStream(host, observer, { kind: "discovery", purpose: "review" });
+			for (const expected of [
+				"issue_list_not_authenticated",
+				"issue_list_unsupported",
+				"issue_list_disabled",
+				"issue_list_failed",
+				"issue_list_failed",
+			]) {
+				expect(await again.query("issues")).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: expected },
+				});
+			}
+			const frames = JSON.stringify([...phone.frames, ...again.frames]);
+			for (const leaked of [
+				"gh issue list",
+				"secret",
+				"checkoutPath",
+				"canonicalId",
+				"canMerge",
+				"pull_request_list",
+			]) {
+				expect(frames).not.toContain(leaked);
+			}
+			// A source is one or the other, as for the pull request list.
+			expect(await again.query("issues", { workingDirectory: "app", sourceWorktreeId: "wt" })).toMatchObject({
+				type: "query_error",
+			});
+
+			// Only the review purpose lists issues.
+			for (const scope of [
+				{ kind: "discovery", purpose: "list_sessions" },
+				{ kind: "management", purpose: "manage_worktrees" },
+				{ kind: "management", purpose: "code_host" },
+			] as const) {
+				const other = await workspaceStream(host, authorizationFor(workspacePath), scope);
+				expect(await other.query("issues"), scope.purpose).toMatchObject({
+					type: "query_error",
+					reason: { code: "unavailable" },
+				});
+			}
+			expect(answers).toHaveLength(0);
+			expect(listIssues).toHaveBeenCalledTimes(18);
+		});
+
+		it("lists a workspace's repositories with display fields only, and any failure as one stable code", async () => {
+			const workspacePath = tempDir();
+			const codeHost = {
+				name: "Azure DevOps",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "!",
+					open: "Active",
+					check: "Policy",
+					checks: "Policies",
+					merge: "Complete",
+					merged: "Completed",
+					issue: "Work Item",
+					issues: "Work Items",
+					issuePrefix: "#",
+				},
+			};
+			const answer: RepositoryListResponse = {
+				workspaceName: "ws",
+				repositories: [
+					{
+						provider: "github",
+						codeHost: { name: "GitHub", terms: { ...codeHost.terms, pullRequestPrefix: "#" } },
+						repository: "volt-hq/volt",
+						capabilities: { pullRequests: true, issues: true },
+					},
+					{
+						workingDirectory: "payments",
+						provider: "azure-devops",
+						codeHost,
+						repository: "contoso/payments/api",
+						capabilities: { pullRequests: false, issues: false },
+					},
+				],
+				truncated: false,
+			};
+			const answers: Array<() => Promise<RepositoryListResponse>> = [
+				async () =>
+					({
+						...answer,
+						repositories: answer.repositories.map((repository) => ({
+							...repository,
+							canonicalId: "github:github.com/volt-hq/volt",
+							remoteUrl: "https://token@github.com/volt-hq/volt.git",
+							capabilities: { ...repository.capabilities, releases: true },
+						})),
+					}) as RepositoryListResponse,
+				async () => ({ ...answer, workspaceName: "other" }),
+				async () => ({
+					...answer,
+					repositories: [{ ...answer.repositories[1]!, workingDirectory: "../escape" }],
+				}),
+				async () => ({
+					...answer,
+					repositories: Array.from({ length: 33 }, (_, index) => ({
+						...answer.repositories[1]!,
+						workingDirectory: `folder-${index}`,
+					})),
+				}),
+				async () => Promise.reject(new Error(`git config failed in ${workspacePath}`)),
+			];
+			const listRepositories = vi.fn<IrohRemotePrReviewRpcBackend["listRepositories"]>(() => {
+				const next = answers.shift();
+				if (!next) throw new Error("No answer left");
+				return next();
+			});
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listRepositories,
+				listIssues: () => Promise.reject(new Error("not part of this test")),
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			const phone = await workspaceStream(host, authorizationFor(workspacePath), {
+				kind: "discovery",
+				purpose: "review",
+			});
+
+			const listed = await phone.query("repositories");
+			expect(listed.type === "result" ? listed.data : undefined).toEqual(answer);
+			expect(listRepositories).toHaveBeenCalledWith("ws");
+			for (let failure = 0; failure < 4; failure++) {
+				expect(await phone.query("repositories")).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: "request_failed" },
+				});
+			}
+			const frames = JSON.stringify(phone.frames);
+			for (const leaked of ["git config", "token@", "canonicalId", "remoteUrl", '"releases"']) {
+				expect(frames).not.toContain(leaked);
+			}
+
+			// Only the review purpose lists repositories.
+			for (const scope of [
+				{ kind: "discovery", purpose: "list_sessions" },
+				{ kind: "management", purpose: "list_workspace_directories" },
+			] as const) {
+				const other = await workspaceStream(host, authorizationFor(workspacePath), scope);
+				expect(await other.query("repositories"), scope.purpose).toMatchObject({
+					type: "query_error",
+					reason: { code: "unavailable" },
+				});
+			}
+			expect(answers).toHaveLength(0);
+			expect(listRepositories).toHaveBeenCalledTimes(5);
 		});
 
 		it("prepares a review only when the answer matches the request", async () => {
@@ -1249,7 +1704,10 @@ describe("remote intent services over protocol frames", () => {
 				return {
 					resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 					listPullRequests: () => Promise.reject(new Error("not part of this test")),
+					listRepositories: () => Promise.reject(new Error("not part of this test")),
+					listIssues: () => Promise.reject(new Error("not part of this test")),
 					preparePrReview,
+					mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 				};
 			});
 			const controller = new AbortController();
@@ -1281,6 +1739,256 @@ describe("remote intent services over protocol frames", () => {
 			}
 			expect(JSON.stringify(phone.frames)).not.toContain("git worktree add");
 		});
+
+		it("offers merge methods only to a device whose grant can merge", async () => {
+			const workspacePath = tempDir();
+			const listed: PullRequestListResponse = {
+				workspaceName: "ws",
+				provider: "github",
+				codeHost: {
+					name: "GitHub",
+					terms: {
+						pullRequest: "Pull Request",
+						pullRequests: "Pull Requests",
+						pullRequestPrefix: "#",
+						open: "Open",
+						check: "Check",
+						checks: "Checks",
+						merge: "Merge",
+						merged: "Merged",
+						issue: "Issue",
+						issues: "Issues",
+						issuePrefix: "#",
+					},
+				},
+				repository: "volt-hq/volt",
+				viewer: { login: "octocat", canMerge: true },
+				mergeMethods: [{ id: "squash", label: "Squash and Merge" }],
+				pullRequests: [
+					{
+						number: 42,
+						title: "Fix login",
+						url: PR_URL,
+						headRefName: "fix-login",
+						isDraft: false,
+						headRefOid: HEAD_OID,
+						mergeState: "ready",
+						mergeMethods: [{ id: "squash", label: "Squash and Merge" }],
+					},
+				],
+				truncated: false,
+			};
+			let answered = listed;
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: async () => answered,
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			const list = async (capabilities: RemoteGrant["capabilities"]) => {
+				const phone = await workspaceStream(
+					host,
+					authorizationFor(workspacePath, { grant: { schemaVersion: 1, revision: 1, capabilities } }),
+					{ kind: "discovery", purpose: "review" },
+				);
+				const answer = await phone.query("pull_requests");
+				return answer.type === "result" ? answer.data : undefined;
+			};
+
+			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.coding])).toEqual(listed);
+			// Everything else a reviewing device sees is the same: only the offer to merge is withheld, the
+			// repository's and each pull request's own.
+			const withoutMethods = {
+				...listed,
+				mergeMethods: undefined,
+				pullRequests: listed.pullRequests.map((pullRequest) => ({ ...pullRequest, mergeMethods: undefined })),
+			};
+			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.review])).toEqual(
+				JSON.parse(JSON.stringify(withoutMethods)),
+			);
+			// A pull request's methods narrow the repository's: without those there is nothing to narrow.
+			answered = { ...listed, mergeMethods: undefined };
+			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.coding])).toEqual(
+				JSON.parse(JSON.stringify(withoutMethods)),
+			);
+		});
+
+		it("merges a pull request on a code host stream, answering and auditing only what a device may see", async () => {
+			const workspacePath = tempDir();
+			const request = { workingDirectory: "app", number: "42", method: "squash", headRefOid: HEAD_OID };
+			const merged: PullRequestMergeResponse = {
+				workspaceName: "ws",
+				repository: "volt-hq/volt",
+				number: 42,
+				merged: true,
+			};
+			const answers: Array<() => Promise<PullRequestMergeResponse>> = [
+				async () =>
+					({ ...merged, mergeCommitOid: "f".repeat(40), checkoutPath: workspacePath }) as PullRequestMergeResponse,
+				// It merged, and the answer cannot be given: the device is told to look again.
+				async () => ({ ...merged, workspaceName: "other" }),
+				async () => ({ ...merged, number: 7 }),
+				async () => ({ ...merged, repository: "" }),
+				async () => Promise.reject(new PullRequestMergeError("pull_request_merge_head_moved")),
+				async () => Promise.reject(new PullRequestMergeError("pull_request_merge_blocked")),
+				async () => Promise.reject(new PrReviewPreparationError("review_preparation_stale")),
+				async () => Promise.reject(new Error(`gh api graphql failed in ${workspacePath}`)),
+			];
+			const mergePullRequest = vi.fn<IrohRemotePrReviewRpcBackend["mergePullRequest"]>(() => {
+				const next = answers.shift();
+				if (!next) throw new Error("No answer left");
+				return next();
+			});
+			const signals: Array<AbortSignal | undefined> = [];
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>((_authorization, signal) => {
+				signals.push(signal);
+				return {
+					resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+					listPullRequests: () => Promise.reject(new Error("not part of this test")),
+					listRepositories: () => Promise.reject(new Error("not part of this test")),
+					listIssues: () => Promise.reject(new Error("not part of this test")),
+					preparePrReview: () => Promise.reject(new Error("not part of this test")),
+					mergePullRequest,
+				};
+			});
+			const controller = new AbortController();
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			const phone = await workspaceStream(
+				host,
+				authorizationFor(workspacePath),
+				{ kind: "management", purpose: "code_host" },
+				{ signal: controller.signal },
+			);
+
+			const accepted = await phone.intent("merge_pull_request", request);
+			expect(accepted.type === "accepted" ? accepted.result : undefined).toEqual(merged);
+			expect(mergePullRequest).toHaveBeenCalledWith("ws", request);
+			expect(signals).toEqual([controller.signal]);
+			for (const expected of [
+				"pull_request_merge_failed",
+				"pull_request_merge_failed",
+				"pull_request_merge_failed",
+				"pull_request_merge_head_moved",
+				"pull_request_merge_blocked",
+				"pull_request_merge_failed",
+				"pull_request_merge_failed",
+			]) {
+				expect(await phone.intent("merge_pull_request", request)).toMatchObject({
+					type: "rejected",
+					reason: { code: "failed", message: expected },
+				});
+			}
+			expect(answers).toHaveLength(0);
+			const frames = JSON.stringify(phone.frames);
+			for (const leaked of ["gh api graphql", "f".repeat(40), "checkoutPath", "review_preparation"]) {
+				expect(frames).not.toContain(leaked);
+			}
+
+			// Each merge the device asked for is on record with what came of it, whatever the device was told.
+			const details = {
+				number: 42,
+				method: "squash",
+				headRefOid: HEAD_OID,
+				source: "remote_workspace_management_stream",
+			};
+			const event = { type: "pull_request_merged", timestamp: 0, clientNodeId: "n-phone", workspace: "ws" };
+			const done = { ...event, success: true, details: { ...details, repository: "volt-hq/volt" } };
+			const failed = (error: string) => ({ ...event, success: false, error, details });
+			expect(host.audit).toEqual([
+				done,
+				{ ...done, details: { ...details, repository: "volt-hq/volt" } },
+				done,
+				{ ...done, details: { ...details, repository: "" } },
+				failed("pull_request_merge_head_moved"),
+				failed("pull_request_merge_blocked"),
+				failed("pull_request_merge_failed"),
+				failed("pull_request_merge_failed"),
+			]);
+			expect(JSON.stringify(host.audit)).not.toContain("gh api graphql");
+		});
+
+		it("does not ask the host to merge a request it could not mean", async () => {
+			const workspacePath = tempDir();
+			const mergePullRequest = vi.fn<IrohRemotePrReviewRpcBackend["mergePullRequest"]>();
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest,
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			const phone = await workspaceStream(host, authorizationFor(workspacePath), {
+				kind: "management",
+				purpose: "code_host",
+			});
+			const request = { number: "42", method: "squash", headRefOid: HEAD_OID };
+
+			for (const invalid of [
+				{ ...request, number: 42 },
+				{ ...request, number: "0" },
+				{ ...request, number: "042" },
+				{ ...request, number: "2147483648" },
+				{ ...request, method: "" },
+				{ ...request, method: "Squash and Merge" },
+				{ ...request, headRefOid: "main" },
+				{ ...request, headRefOid: HEAD_OID.slice(1) },
+				{ ...request, headRefOid: undefined },
+				{ ...request, workingDirectory: "../escape" },
+				{ ...request, workingDirectory: "app", sourceWorktreeId: "wt-1" },
+				{ ...request, commitMessage: "ship it" },
+			]) {
+				expect(await phone.intent("merge_pull_request", invalid as never), JSON.stringify(invalid)).toMatchObject({
+					type: "rejected",
+					reason: { code: "invalid_input" },
+				});
+			}
+			expect(mergePullRequest).not.toHaveBeenCalled();
+			expect(host.audit).toEqual([]);
+		});
+
+		it("merges on a code host stream only", async () => {
+			const workspacePath = tempDir();
+			const mergePullRequest = vi.fn<IrohRemotePrReviewRpcBackend["mergePullRequest"]>();
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest,
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			const request = { number: "42", method: "squash", headRefOid: HEAD_OID };
+
+			for (const scope of [
+				{ kind: "discovery", purpose: "review" },
+				{ kind: "management", purpose: "manage_worktrees" },
+				{ kind: "management", purpose: "list_workspace_directories" },
+			] as const) {
+				const other = await workspaceStream(host, authorizationFor(workspacePath), scope);
+				expect(await other.intent("merge_pull_request", request), scope.purpose).toMatchObject({
+					type: "rejected",
+					reason: { code: "unavailable" },
+				});
+			}
+			// A code host stream serves the merge and nothing a wider stream does.
+			const phone = await workspaceStream(host, authorizationFor(workspacePath), {
+				kind: "management",
+				purpose: "code_host",
+			});
+			for (const query of ["pull_requests", "issues", "repositories", "worktrees", "sessions"] as const) {
+				expect(await phone.query(query), query).toMatchObject({
+					type: "query_error",
+					reason: { code: "unavailable" },
+				});
+			}
+			expect(mergePullRequest).not.toHaveBeenCalled();
+		});
 	});
 
 	it("answers session contexts only when each context matches the request, in order", async () => {
@@ -1289,6 +1997,8 @@ describe("remote intent services over protocol frames", () => {
 			sessionId,
 			startingGitContext: null,
 			changeContext: null,
+			checkoutContext: null,
+			runtime: null,
 		});
 		const answers: IrohRemoteSessionContext[][] = [
 			[context("s-a"), context("s-b")],
@@ -1329,7 +2039,7 @@ describe("workspaceStreamRedaction", () => {
 			{ purpose: "list_sessions", worktrees: false },
 			{ purpose: "agent_options", worktrees: false },
 			{ purpose: "session_contexts", worktrees: false },
-			{ purpose: "review", worktrees: false },
+			{ purpose: "review", worktrees: true },
 			{ purpose: "extensions", worktrees: true },
 			{ purpose: "unregister_workspace", worktrees: false },
 			{ purpose: "list_workspace_directories", worktrees: false },
@@ -1355,7 +2065,11 @@ describe("remoteStreamAllows", () => {
 			{ scope: { kind: "discovery", purpose: "list_sessions" }, intents: [], queries: ["sessions"] },
 			{ scope: { kind: "discovery", purpose: "agent_options" }, intents: [], queries: ["agent_options"] },
 			{ scope: { kind: "discovery", purpose: "session_contexts" }, intents: [], queries: ["session_contexts"] },
-			{ scope: { kind: "discovery", purpose: "review" }, intents: [], queries: ["pr_review", "pull_requests"] },
+			{
+				scope: { kind: "discovery", purpose: "review" },
+				intents: [],
+				queries: ["pr_review", "pull_requests", "issues", "repositories", "review_refs"],
+			},
 			{ scope: { kind: "discovery", purpose: "extensions" }, intents: [], queries: ["extension_inventory"] },
 			{
 				scope: { kind: "management", purpose: "unregister_workspace" },
@@ -1372,6 +2086,7 @@ describe("remoteStreamAllows", () => {
 				intents: ["create_worktree", "remove_worktree", "prepare_pr_review"],
 				queries: ["worktrees"],
 			},
+			{ scope: { kind: "management", purpose: "code_host" }, intents: ["merge_pull_request"], queries: [] },
 		];
 		const intents = new Set([...purposes.flatMap((purpose) => purpose.intents), "prompt", "set_keep_awake"]);
 		const queries = new Set([...purposes.flatMap((purpose) => purpose.queries), "intents", "host_status", "history"]);
@@ -1399,9 +2114,11 @@ describe("admitRemoteIntent", () => {
 		"fork",
 		"clone",
 		"plan_execute",
+		"start_goal",
 		"review",
 		"review_rerun",
 		"review_open_session",
+		"review_open_findings_chat",
 		"review_start_discussions",
 		"review_reset_discussion",
 		"open_work",

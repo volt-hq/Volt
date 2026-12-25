@@ -162,15 +162,16 @@ func newTestServiceWithPool(t *testing.T, pool *pgxpool.Pool) *testService {
 		appCheck,
 		testAppStoreVerifier{now: func() time.Time { return service.now }},
 		Config{
-			CredentialIssuer:              "https://credentials.volt.test",
-			MaxConcurrentRequests:         8,
-			RefreshMinInterval:            5 * time.Second,
-			EntitlementReconcileInterval:  24 * time.Hour,
-			MaxBootstrapRequestsPerMinute: 100,
-			MaxApprovalRequestsPerMinute:  100,
-			MaxExchangeRequestsPerMinute:  100,
-			ReadinessCheck:                pool.Ping,
-			Now:                           func() time.Time { return service.now },
+			CredentialIssuer:                 "https://credentials.volt.test",
+			MaxConcurrentRequests:            8,
+			RefreshMinInterval:               5 * time.Second,
+			EntitlementReconcileInterval:     24 * time.Hour,
+			MaxBootstrapRequestsPerMinute:    100,
+			MaxApprovalRequestsPerMinute:     100,
+			MaxExchangeRequestsPerMinute:     100,
+			MaxNotificationRequestsPerMinute: 2,
+			ReadinessCheck:                   pool.Ping,
+			Now:                              func() time.Time { return service.now },
 		},
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
@@ -679,6 +680,96 @@ func TestEnrollmentRequestBudgetsFailClosedAndReset(t *testing.T) {
 	})
 	if resetExchange.Code != http.StatusAccepted {
 		t.Fatalf("reset exchange status = %d, body = %s", resetExchange.Code, resetExchange.Body.String())
+	}
+}
+
+func TestRequestBudgetReadsClockInCountingOrder(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	var budget *requestBudget
+	budget = newRequestBudget(1, func() time.Time {
+		if budget.mutex.TryLock() {
+			budget.mutex.Unlock()
+			t.Error("request budget read its clock without holding its mutex")
+		}
+		return now
+	})
+
+	for _, step := range []struct {
+		name       string
+		advance    time.Duration
+		allowed    bool
+		retryAfter int
+	}{
+		{name: "first request", allowed: true},
+		{name: "over the budget", retryAfter: 60},
+		{name: "clock set back", advance: -time.Second, allowed: true},
+		{name: "over the budget after the clock was set back", retryAfter: 60},
+	} {
+		now = now.Add(step.advance)
+		allowed, retryAfter := budget.take()
+		if allowed != step.allowed || retryAfter != step.retryAfter {
+			t.Fatalf("%s: take() = (%t, %d), want (%t, %d)", step.name, allowed, retryAfter, step.allowed, step.retryAfter)
+		}
+	}
+}
+
+type countingNotificationVerifier struct {
+	testAppStoreVerifier
+	calls int
+}
+
+func (v *countingNotificationVerifier) VerifyNotification(
+	_ context.Context,
+	signedPayload string,
+) (appstore.Notification, error) {
+	v.calls++
+	if signedPayload != "genuine" {
+		return appstore.Notification{}, appstore.ErrProofInvalid
+	}
+	return appstore.Notification{Test: true}, nil
+}
+
+func TestAppStoreNotificationBudgetFailsClosedAndResets(t *testing.T) {
+	// The pool connects on first use, and no request here reaches the database.
+	pool, err := pgxpool.New(context.Background(), "postgres://test.invalid/volt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	service := newTestServiceWithPool(t, pool)
+	verifier := &countingNotificationVerifier{}
+	service.handler.appStore = verifier
+
+	for _, step := range []struct {
+		name       string
+		advance    time.Duration
+		body       string
+		status     int
+		errorCode  string
+		retryAfter string
+		calls      int
+	}{
+		{name: "genuine", body: `{"signedPayload":"genuine"}`, status: http.StatusNoContent, calls: 1},
+		{name: "forged", body: `{"signedPayload":"forged"}`, status: http.StatusUnauthorized, errorCode: "app_store_proof_invalid", calls: 2},
+		{name: "over budget", body: `{"signedPayload":"genuine"}`, status: http.StatusTooManyRequests, errorCode: "request_rate_limited", retryAfter: "60", calls: 2},
+		{name: "malformed over budget", body: "{", status: http.StatusTooManyRequests, errorCode: "request_rate_limited", retryAfter: "60", calls: 2},
+		{name: "next minute", advance: time.Minute, body: `{"signedPayload":"genuine"}`, status: http.StatusNoContent, calls: 3},
+	} {
+		service.now = service.now.Add(step.advance)
+		response := service.request(t, http.MethodPost, "/v1/app-store/notifications", step.body, nil)
+		if response.Code != step.status || response.Header().Get("Retry-After") != step.retryAfter {
+			t.Fatalf("%s: status = %d, headers = %v, body = %s", step.name, response.Code, response.Header(), response.Body.String())
+		}
+		if step.errorCode != "" {
+			var body errorResponse
+			decodeResponse(t, response, &body)
+			if body.Error != step.errorCode {
+				t.Fatalf("%s: error = %q, want %q", step.name, body.Error, step.errorCode)
+			}
+		}
+		if verifier.calls != step.calls {
+			t.Fatalf("%s: verifier calls = %d, want %d", step.name, verifier.calls, step.calls)
+		}
 	}
 }
 

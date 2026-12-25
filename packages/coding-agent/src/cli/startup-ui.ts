@@ -7,7 +7,7 @@ import {
 	type HostPromptDialogs,
 	type HostPromptOutcome,
 } from "../client/host-prompt.ts";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getSettingsPath, PACKAGE_NAME } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
@@ -18,6 +18,7 @@ import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
 } from "../modes/interactive/components/first-time-setup.ts";
+import { terminalView } from "../modes/interactive/terminal-view.ts";
 
 const OFFICIAL_PACKAGE_NAME = "@hansjm10/volt-coding-agent";
 const OFFICIAL_APP_NAME = "volt";
@@ -40,7 +41,11 @@ function isOfficialDistribution({ packageName, appName, configDirName }: Distrib
 function createStartupTui(settingsManager: SettingsManager): TUI {
 	initTheme(settingsManager.getTheme());
 	setKeybindings(KeybindingsManager.create());
-	const ui = new TuiMainScreen(new ProcessTerminal(), settingsManager.getShowHardwareCursor());
+	const ui = new TuiMainScreen(
+		terminalView()?.terminal ?? new ProcessTerminal(),
+		settingsManager.getShowHardwareCursor(),
+		getAgentDir(),
+	);
 	ui.setClearOnShrink(settingsManager.getClearOnShrink());
 	return ui;
 }
@@ -158,6 +163,8 @@ export class StartupTerminal implements HostPromptDialogs {
 			await stopped;
 			if (this.stopped === stopped && this.closeShown === undefined) break;
 		}
+		const disconnected = terminalView()?.disconnected;
+		if (disconnected) signal = signal ? AbortSignal.any([disconnected, signal]) : disconnected;
 		if (this.disposed || signal?.aborted) return { kind: "dismissed" };
 		return new Promise((resolve) => {
 			const ui = createStartupTui(this.settingsManager);
@@ -234,12 +241,15 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 	return new Promise((resolve) => {
 		const ui = createStartupTui(settingsManager);
 
+		const disconnected = terminalView()?.disconnected;
+		const cancel = () => void finish(undefined);
 		let settled = false;
 		const finish = async (result: FirstTimeSetupResult | undefined) => {
 			if (settled) {
 				return;
 			}
 			settled = true;
+			disconnected?.removeEventListener("abort", cancel);
 			if (result) {
 				settingsManager.setTheme(result.theme);
 				settingsManager.setEnableAnalytics(result.shareAnalytics);
@@ -251,8 +261,11 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 		};
 
 		const showSetup = async () => {
+			if (disconnected?.aborted) return resolve();
+			disconnected?.addEventListener("abort", cancel, { once: true });
 			ui.start();
 			const detection = await detectTerminalBackgroundTheme({ ui, timeoutMs: 100 });
+			if (settled) return;
 			setTheme(detection.theme);
 			const component = new FirstTimeSetupComponent({
 				detectedTheme: detection.theme,

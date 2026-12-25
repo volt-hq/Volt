@@ -24,12 +24,12 @@
  * (`worker_host_request`), and what it decides for a project applies to
  * that TUI's later conversations here (its client key), never to another
  * TUI's. Every hosted conversation's settings and credentials are watched
- * (D12).
+ * (D12), and the computer stays awake while one of them keeps a goal going.
  *
  * The daemon relays clients to it: a relay offer names a conversation it
  * hosts and the client's kind, and the worker redeems it and serves the
  * stream: a phone's on the remote profile (`serve-phone.ts`), a TUI's on the
- * local profile (`serve-local.ts`). The phone's daemon-backed intents and
+ * terminal profile (`serve-local.ts`). The phone's daemon-backed intents and
  * queries, and its authority, go to the daemon over the worker's connection,
  * scoped to that relay; a lost authority ends the stream with its fatal code.
  * Its completion pushes go the same way, scoped to the conversation and the
@@ -56,10 +56,12 @@
  * forced stop (then aborts it; a stop for lost authority aborts it at once),
  * ends its clients' streams, closes its conversations
  * (`session_shutdown{quit}`), has the daemon end the processes descended from
- * it (`worker_exit`), and exits. Losing its daemon connection stops it the
- * same way, without the daemon: a worker never outlives its daemon. A crash
- * takes every conversation it hosts with it; their clients reconnect, and
- * spawn a replacement.
+ * it (`worker_exit`), and exits. A stop or a close for lost authority that
+ * arrives while it stops for another reason aborts at once the turns it
+ * covers: every one, or the closed group's. Losing its daemon connection
+ * stops it the same way, without the daemon: a worker never outlives its
+ * daemon. A crash takes every conversation it hosts with it; their clients
+ * reconnect, and spawn a replacement.
  *
  * A worker spawned for a TUI's trust preflight hosts nothing: it decides the
  * project trust of a conversation in the TUI's directory as an open would,
@@ -76,18 +78,26 @@
 import { realpath } from "node:fs/promises";
 import { ConversationLockedError } from "../../core/conversation-log/conversation-lock.ts";
 import type { ProjectTrustContext } from "../../core/extensions/index.ts";
+import { closeExtensionGroup, processRequired } from "../../core/extensions/thread-host.ts";
 import { hostRequestTrustContext } from "../../core/host/trust-prompts.ts";
+import { resolveConversationProject } from "../../core/project-trust.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../../core/protocol/server/connection.ts";
-import {
-	type IrohRemoteHostHandshakeFailureOutcome,
-	isIrohRemoteHostHandshakeFailureOutcome,
-} from "../../core/remote/iroh/protocol.ts";
+import { isIrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
+import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
+import { SessionStoreError } from "../../core/session-store/index.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
+import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
+import { extensionPlacement } from "../../utils/extension-placement.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
+import { KeepAwakeController } from "../keep-awake.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "../process-tree.ts";
 import { admitRemoteIntent } from "../remote-intents.ts";
 import { type ResolvedSessionTargetWithManager, resolveIrohRemoteSessionTarget } from "../session-target.ts";
+import type { SessionWorktreeDaemon } from "../session-worktree.ts";
 import { holdWorkerGate } from "../worker-gate.ts";
 import type { WorkerExit, WorkerExitReason, WorkerLaunchRequest } from "../worker-launcher.ts";
 import { isPathInside } from "../workspace-directory.ts";
@@ -103,6 +113,7 @@ import {
 import {
 	type WorkerCloseEvent,
 	WorkerDaemonClient,
+	type WorkerOpenFailureOutcome,
 	type WorkerRelayOffer,
 	type WorkerStopEvent,
 } from "./daemon-client.ts";
@@ -120,8 +131,6 @@ export const WORKER_TURN_CAP_MS = 60_000;
 export const WORKER_LOCK_RETRY_MS = 75_000;
 /** Past the turn cap, how long closing the conversations may take before a stopping worker exits anyway. */
 const EXIT_DEADLINE_MARGIN_MS = 10_000;
-/** How long a worker that exits waits for the daemon to end its descendants (`worker_exit`). */
-const EXIT_ANSWER_TIMEOUT_MS = 5_000;
 const LOCK_RETRY_FIRST_DELAY_MS = 50;
 const LOCK_RETRY_MAX_DELAY_MS = 2_000;
 
@@ -130,6 +139,8 @@ export interface RunWorkerOptions {
 	readonly lockRetryMs?: number;
 	/** Once aborted, the worker stops as on a forced stop: a running turn finishes, for at most 60 s. */
 	readonly signal?: AbortSignal;
+	/** What keeps the computer awake for one conversation while its goal is active; a process of its own by default. */
+	readonly createKeepAwake?: () => KeepAwakeController;
 	/** The worker began to stop. */
 	onStopping?(reason: WorkerExitReason): void;
 }
@@ -148,8 +159,14 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The phone-facing outcome an open failure carries, if any. */
-function failureOutcome(error: unknown): IrohRemoteHostHandshakeFailureOutcome | undefined {
+/**
+ * The outcome the failed open of `spec` is reported with, if any: `session_exists` when the store has the id of the
+ * conversation it was to create, else the phone-facing one the error carries.
+ */
+function failureOutcome(error: unknown, spec: WorkerSpawnSpec): WorkerOpenFailureOutcome | undefined {
+	if ("create" in spec.session && error instanceof SessionStoreError && error.code === "session_already_exists") {
+		return "session_exists";
+	}
 	const outcome = typeof error === "object" && error !== null ? (error as { outcome?: unknown }).outcome : undefined;
 	return isIrohRemoteHostHandshakeFailureOutcome(outcome) ? outcome : undefined;
 }
@@ -280,6 +297,52 @@ async function preflightTrust(
 	});
 }
 
+class AdmissionDeclined extends Error {}
+
+type TerminalOpen = Extract<WorkerSpawnSpec, { origin: "tui" }>;
+
+/** A hook can override even an inherited saved decision. Never execute one during placement. */
+export function establishedProjectTrust(
+	spec: TerminalOpen,
+	agentDir: string,
+	session: ReadonlyMap<string, boolean> | undefined,
+): boolean | undefined {
+	const { trustPath } = resolveConversationProject(agentDir, spec.cwd);
+	if (!trustPath) return;
+	if (spec.config.trust !== undefined) return spec.config.trust;
+	if (spec.projectTrust?.path === trustPath) return spec.projectTrust.trusted;
+	const previous = session?.get(trustPath);
+	if (previous !== undefined) return previous;
+	if (spec.config.extensions?.length || extensionPlacement(agentDir) !== "empty") return;
+	return new ProjectTrustStore(agentDir).get(trustPath) ?? undefined;
+}
+
+/** A replacement process receives the original spec, but none of this process's session-only choices. */
+function canReopen(spec: TerminalOpen, agentDir: string, session: ReadonlyMap<string, boolean> | undefined): boolean {
+	try {
+		const { projectCwd, trustPath } = resolveConversationProject(agentDir, spec.cwd);
+		if (!hasTrustRequiringProjectResources(projectCwd)) return true;
+		const repeatable = establishedProjectTrust(spec, agentDir, undefined);
+		return (
+			trustPath !== undefined &&
+			repeatable !== undefined &&
+			repeatable === establishedProjectTrust(spec, agentDir, session)
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** What the worker does with the subagents of the conversations it opens. */
+interface WorkerSubagents {
+	/** Claim and host the conversation of one that starts. */
+	readonly register: (
+		event: IrohRemoteSubagentRuntimeCreatedEvent,
+	) => ReturnType<WorkerConversations["registerChild"]>;
+	/** Close those a conversation leaves finished in a worktree. */
+	readonly close: NonNullable<SessionWorktreeDaemon["closeSubagents"]>;
+}
+
 /**
  * Open a top-level conversation in a host of its own: a stored log, for a TUI's `--no-session` one in memory, or
  * for a TUI's new one a log created once its project trust is decided.
@@ -289,12 +352,48 @@ async function openConversation(
 	agentDir: string,
 	client: WorkerDaemonClient,
 	lock: { readonly retryMs: number; readonly signal: AbortSignal },
-	onSubagentRuntimeCreated: (
-		event: IrohRemoteSubagentRuntimeCreatedEvent,
-	) => ReturnType<WorkerConversations["registerChild"]>,
+	subagents: WorkerSubagents,
 	/** The project trust decided for each TUI's conversations here, by client key, then project. */
 	trustSessions: Map<string, Map<string, boolean>>,
 ): Promise<IrohRemoteAgentRuntime> {
+	if (spec.origin === "tui" && spec.terminalEnv && !spec.config.noExtensions) {
+		// This is the only retryable point. Nothing has opened a writer, run a factory or prompted.
+		try {
+			const opener = resolveConversationProject(agentDir, spec.cwd);
+			const session = trustSessions.get(spec.clientKey);
+			let saved: boolean | undefined;
+			for (const cwd of new Set([spec.cwd, spec.projectCwd ?? spec.cwd])) {
+				const { projectCwd, trustPath } = cwd === spec.cwd ? opener : resolveConversationProject(agentDir, cwd);
+				const matches = trustPath !== undefined && trustPath === opener.trustPath;
+				let known = matches ? spec.config.trust : undefined;
+				if (known === undefined && hasTrustRequiringProjectResources(projectCwd)) {
+					if (!matches) throw new AdmissionDeclined();
+					known = establishedProjectTrust(spec, agentDir, session);
+					if (known === undefined) throw new AdmissionDeclined();
+					saved = known;
+				}
+				const settingsManager = SettingsManager.create(projectCwd, agentDir, {
+					profile: spec.config.profile,
+					projectTrusted: known ?? true,
+				});
+				await new DefaultResourceLoader({
+					cwd: projectCwd,
+					agentDir,
+					settingsManager,
+					additionalExtensionPaths: spec.config.extensions,
+				}).checkExtensionPlacement();
+				const current = resolveConversationProject(agentDir, cwd);
+				if (current.trustPath !== trustPath || current.projectCwd !== projectCwd) throw new AdmissionDeclined();
+			}
+			if (saved !== undefined && opener.trustPath !== undefined) {
+				if (establishedProjectTrust(spec, agentDir, session) !== saved) throw new AdmissionDeclined();
+				// Carry the decision into normal store selection, scoped to this opener.
+				trustSession(trustSessions, spec.clientKey).set(opener.trustPath, saved);
+			}
+		} catch {
+			throw new AdmissionDeclined("Extensions require the original process environment");
+		}
+	}
 	const workspace = { name: spec.workspace.name, path: spec.workspace.path };
 	const primary = spec.session;
 	if ("trustPreflight" in primary) throw new Error("A trust preflight opens no conversation");
@@ -350,13 +449,14 @@ async function openConversation(
 					},
 				}),
 		validateCwd: (cwd) => assertInsideRoot(spec.root, cwd),
-		onSubagentRuntimeCreated,
+		onSubagentRuntimeCreated: subagents.register,
 		// Managed checkouts are restored by the daemon over the worker's own connection.
 		worktreeDaemon: {
 			restore: (sessionRef, cwd) => client.restoreWorktree(sessionRef, cwd),
 			create: (cwd, options) => client.createWorktree(cwd, options),
 			list: (cwd) => client.listWorktrees(cwd),
 			remove: (cwd, id) => client.removeWorktree(cwd, id),
+			closeSubagents: subagents.close,
 		},
 	});
 	return runtime;
@@ -452,6 +552,15 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 
 	const active = (): boolean => conversations?.active() ?? false;
 
+	/** The subagents of the conversations `hosted` opens: none closes while a client the worker serves shows it. */
+	const subagentsOf = (hosted: WorkerConversations): WorkerSubagents => ({
+		register: (event) => hosted.registerChild(event),
+		close: (sessionId, root) =>
+			hosted.closeSubagents(sessionId, root, (conversation) =>
+				[...served.values()].some((connection) => connection.observes(conversation)),
+			),
+	});
+
 	/** End the streams serving the conversations of `hosted`. */
 	const endStreams = async (hosted: readonly WorkerConversation[], shutdown: boolean): Promise<void> => {
 		const members = new Set(hosted.map(({ conversation }) => conversation));
@@ -464,12 +573,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 
 	/**
 	 * End as `exit`: ask the daemon to end the processes descended from this worker (`worker_exit`; not once it
-	 * is lost), then close the connection.
+	 * is lost), waiting as long as that can take, then close the connection.
 	 */
 	const leave = async (exit: WorkerExit): Promise<WorkerRun> => {
 		const descendantsEnded =
 			exit.reason === "stopped" || exit.reason === "failed"
-				? await client.exit(exit.reason, exit.error, EXIT_ANSWER_TIMEOUT_MS)
+				? await client.exit(exit.reason, exit.error, TREE_SWEEP_TIMEOUT_MS)
 				: undefined;
 		await client.close().catch(() => undefined);
 		return { exit, descendantsEnded };
@@ -565,13 +674,16 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	};
 
 	const onClose = (event: WorkerCloseEvent): void => {
+		// Lost authority stops the group's turns at once.
+		const authority = event.force && event.reason === "authority";
 		void (async () => {
 			// A conversation still opening closes once it opened (or failed to); a forced close stops its open.
 			if (event.force) openAborts.get(event.sessionId)?.abort();
 			await opening.get(event.sessionId)?.catch(() => undefined);
 			const hosted = conversations;
 			if (stopping || !hosted || hosted.top(event.sessionId) === undefined) {
-				// Closed already, or the worker stops: nothing of it serves on.
+				// Closed already, or the worker stops: nothing of it serves on. A stop may leave its turns their time.
+				if (stopping && authority) abortTurns(hosted?.group(event.sessionId) ?? []);
 				await client.closeResult(event.closeId, "closed").catch(() => undefined);
 				return;
 			}
@@ -582,9 +694,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				return;
 			}
 			await client.closeResult(event.closeId, "closed").catch(() => undefined);
-			// Lost authority stops the group's turns at once.
-			const capMs = !event.force ? undefined : event.reason === "authority" ? 0 : WORKER_TURN_CAP_MS;
-			await closeGroup(event.sessionId, capMs);
+			await closeGroup(event.sessionId, authority ? 0 : event.force ? WORKER_TURN_CAP_MS : undefined);
 		})();
 	};
 
@@ -592,7 +702,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	const openTop = (spec: WorkerSpawnSpec): Promise<unknown> => {
 		const sessionId = spec.session.sessionId;
 		const abort = new AbortController();
-		const task = (async () => {
+		const task = withConversationEnvironment(spec, async () => {
 			const hosted = conversations;
 			if (stopping || !hosted || !first || opening.has(sessionId) || hosted.get(sessionId) !== undefined) {
 				await client.openFailed(sessionId, "The worker cannot open the conversation now").catch(() => undefined);
@@ -620,12 +730,20 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 					request.agentDir,
 					client,
 					{ retryMs: lockRetryMs, signal: AbortSignal.any([halted.signal, abort.signal]) },
-					(event) => hosted.registerChild(event),
+					subagentsOf(hosted),
 					trustSessions,
 				);
 			} catch (error) {
+				if (spec.origin === "tui" && spec.terminalEnv) closeExtensionGroup(spec.terminalEnv);
 				if (!stopping) {
-					await client.openFailed(sessionId, errorMessage(error), failureOutcome(error)).catch(() => undefined);
+					await client
+						.openFailed(
+							sessionId,
+							errorMessage(error),
+							failureOutcome(error, spec),
+							error instanceof AdmissionDeclined,
+						)
+						.catch(() => undefined);
 				}
 				return;
 			}
@@ -636,7 +754,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			}
 			hosted.adoptTop(spec, opened);
 			await client.ready(sessionId, createdRef(spec, opened)).catch(() => undefined);
-		})();
+		});
 		opening.set(sessionId, task);
 		openAborts.set(sessionId, abort);
 		void task.finally(() => {
@@ -655,7 +773,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		const hosted = conversations;
 		const relayId = offer.relayId;
 		const conversation = target.conversation;
-		const task = (async () => {
+		const task = withConversationEnvironment(spec, async () => {
 			let relay: Awaited<ReturnType<WorkerDaemonClient["openRelay"]>>;
 			try {
 				relay = await client.openRelay(offer);
@@ -716,6 +834,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 					// The daemon re-reads the relay's authority before each frame acts (D4).
 					revalidate: async () => (await client.authority(relayId)) === "current",
 					ownsSession: (sessionId) => client.sessionOwned(relayId, sessionId),
+					openFindingsChat: (run, replaces) => client.openFindingsChat(relayId, run, replaces),
 				},
 				// The phone's own structural intents redirect it; an extension's moves open here (D1).
 				redirect: {
@@ -737,7 +856,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				changePullRequest: (sessionId) => client.changePullRequest(sessionId),
 				onConnection,
 			});
-		})().finally(() => losses.delete(relayId));
+		}).finally(() => losses.delete(relayId));
 		serving.add(task);
 		void task.finally(() => serving.delete(task));
 	};
@@ -786,17 +905,19 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			if (!stopping) await client.trustPreflighted(sessionId, store);
 		} catch (error) {
 			if (stopping) return exit.promise;
-			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error)).catch(() => undefined);
+			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error, first)).catch(() => undefined);
 			const run = await stop("failed", undefined);
 			return { ...run, exit: { reason: "failed", error: errorMessage(error) } };
 		}
 		return stop("stopped", undefined);
 	}
+	const logger = createDaemonLogger({ logPath: getDaemonPaths(request.agentDir).logPath });
 	// Every conversation of the worker is of one workspace (the daemon routes only compatible opens here).
 	conversations = new WorkerConversations({
 		client,
 		workspaceName: first.workspace.name,
-		log: createDaemonLogger({ logPath: getDaemonPaths(request.agentDir).logPath }).child("compaction"),
+		log: logger.child("compaction"),
+		createKeepAwake: options.createKeepAwake ?? (() => new KeepAwakeController({ log: logger.child("keep-awake") })),
 		// Settings or credentials another process wrote: the clients on that conversation refetch them.
 		onCatalogChanged: (conversation, catalog) => {
 			for (const connection of served.values()) {
@@ -808,14 +929,14 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	const hosted = conversations;
 	let failure: unknown;
 	let sessionRef: SessionReference | undefined;
-	const opened = (async () => {
+	const opened = withConversationEnvironment(first, async () => {
 		try {
 			const result = await openConversation(
 				first,
 				request.agentDir,
 				client,
 				{ retryMs: lockRetryMs, signal: halted.signal },
-				(event) => hosted.registerChild(event),
+				subagentsOf(hosted),
 				trustSessions,
 			);
 			if (stopping) {
@@ -829,7 +950,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			failure = error;
 			return false;
 		}
-	})();
+	});
 	opening.set(first.session.sessionId, opened);
 	const ready = await opened;
 	opening.delete(first.session.sessionId);
@@ -837,7 +958,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	if (stopping) return exit.promise;
 	if (!ready) {
 		await client
-			.openFailed(first.session.sessionId, errorMessage(failure), failureOutcome(failure))
+			.openFailed(
+				first.session.sessionId,
+				errorMessage(failure),
+				failureOutcome(failure, first),
+				failure instanceof AdmissionDeclined,
+			)
 			.catch(() => undefined);
 		return leave({ reason: "failed", error: errorMessage(failure) });
 	}
@@ -851,10 +977,21 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	sampler = setInterval(() => {
 		if (stopping) return;
 		const now = (conversations?.activeIds() ?? []).sort();
-		const key = now.join("\n");
+		const pending = hosted
+			.list()
+			.flatMap(({ conversation, kind }) => {
+				if (kind !== "conversation") return [];
+				const spec = hosted.specOf(conversation);
+				if (spec?.origin !== "tui" || !spec.terminalEnv || !processRequired.has(spec.terminalEnv)) return [];
+				// An unattended handoff cannot answer a fresh trust question.
+				if (!canReopen(spec, request.agentDir, trustSessions.get(spec.clientKey))) return [];
+				return [conversation.id];
+			})
+			.sort();
+		const key = JSON.stringify([now, pending]);
 		if (key === reportedActive) return;
 		reportedActive = key;
-		void client.activity(now).catch(() => undefined);
+		void client.activity(now, pending).catch(() => undefined);
 	}, ACTIVITY_SAMPLE_MS);
 	sampler.unref?.();
 

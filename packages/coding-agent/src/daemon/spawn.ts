@@ -1,21 +1,30 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isStandaloneBinary, VERSION } from "../config.ts";
 import { withoutSessionScratchEnv } from "../core/session-scratch.ts";
 import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts";
 import { readDaemonLockOwner } from "./daemon-lock.ts";
-import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./main.ts";
+import { createDaemonLogger } from "./log.ts";
 import { type DaemonPaths, ensureDaemonDirs, getDaemonPaths } from "./paths.ts";
+import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
 import { type InvalidVoltdStateFile, inspectVoltdStateFiles } from "./state.ts";
+import { type StartedDaemon, startWindowsDaemon } from "./windows-daemon-start.ts";
 
 // Source loading alone can take ~30s on metadata-heavy filesystems.
 const SPAWN_HEALTH_TIMEOUT_MS = 60_000;
 const SPAWN_HEALTH_POLL_MS = 100;
 const SPAWN_HEALTH_PROBE_TIMEOUT_MS = 500;
 const DAEMON_NODE_ARGS = ["--optimize-for-size"] as const;
-export const DAEMON_SHUTDOWN_TIMEOUT_MS = 75_000;
+/**
+ * How long a command waits for a daemon that stops, before it signals it: longer than all the daemon allows itself,
+ * which is 86 s for its workers (`WORKERS_STOP_TIMEOUT_MS`), then 5 s to dispose its extensions
+ * (`VOLTD_EXTENSION_DISPOSE_TIMEOUT_MS`). A signal that comes earlier cuts the kill of a stuck worker short. Not
+ * derived from those, which would load the daemon's modules into every command: `1616-stuck-worker-stop.test.ts`
+ * holds the order.
+ */
+export const DAEMON_SHUTDOWN_TIMEOUT_MS = 95_000;
 const DAEMON_EXIT_POLL_MS = 200;
 
 export type DaemonProbeState =
@@ -42,9 +51,9 @@ export interface DaemonProbeResult {
 }
 
 /**
- * Why this process cannot use a daemon whose endpoint the OS refused it. On Windows the
- * pipe's DACL comes from the process that created it: an elevated daemon's pipe refuses
- * the same user's non-elevated processes.
+ * Why this process cannot use a daemon whose endpoint the OS refused it. On Windows an
+ * elevated daemon's pipe refuses the same user's non-elevated processes only when the
+ * daemon could not replace the pipe's access list (`restrictWindowsPipeAccess`).
  */
 export function describeDaemonAccessDenied(pid: number | undefined, socketPath: string): string {
 	const daemon = `The Volt daemon${pid === undefined ? "" : ` (pid ${pid})`} is running`;
@@ -341,34 +350,87 @@ export async function waitForDaemonExit(options: WaitForDaemonExitOptions = {}):
 	return "timeout";
 }
 
-/** Spawn a detached daemon and wait up to 60s for local control readiness, not phone transport readiness. */
-export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Promise<SpawnDaemonResult> {
-	const paths: DaemonPaths = getDaemonPaths(agentDir);
-	ensureDaemonDirs(paths);
-	const invocation = resolveDaemonCliInvocation();
-	const logFd = openSync(paths.logPath, "a", 0o600);
-	const child = spawn(
-		invocation.command,
-		[...invocation.nodeArgs, ...invocation.entryArgs, "daemon", "run", "--foreground"],
-		{
-			detached: true,
-			windowsHide: true,
-			stdio: ["ignore", logFd, logFd],
-			cwd: agentDir,
-			// The daemon outlives and serves every session, so it never keeps the temp directory of one whose bash started it.
-			env: { ...withoutSessionScratchEnv(process.env), [ENV_AGENT_DIR]: agentDir },
-		},
-	);
-	// An unhandled "error" event would crash the calling CLI process; capture it
-	// and surface it through the health-wait result instead.
-	let spawnError: Error | undefined;
-	child.once("error", (error) => {
-		spawnError = error;
+/** The environment a daemon for `agentDir` gets from this process. */
+function daemonEnvironment(agentDir: string): NodeJS.ProcessEnv {
+	// The daemon outlives and serves every session, so it never keeps the temp directory of one whose bash started it.
+	return { ...withoutSessionScratchEnv(process.env), [ENV_AGENT_DIR]: agentDir };
+}
+
+/** Start the daemon's program detached, with what it prints outside its logger in `voltd.log`. */
+export function spawnDaemonProcess(agentDir: string, command: readonly [string, ...string[]]): ChildProcess {
+	const [program, ...args] = command;
+	const logFd = openSync(getDaemonPaths(agentDir).logPath, "a", 0o600);
+	const child = spawn(program, args, {
+		detached: true,
+		windowsHide: true,
+		stdio: ["ignore", logFd, logFd],
+		cwd: agentDir,
+		env: daemonEnvironment(agentDir),
 	});
 	child.unref();
 	// The child received duplicated descriptors at spawn; close the parent copy.
 	closeSync(logFd);
+	return child;
+}
 
+/** Start the daemon, on Windows outside this terminal's job if that is possible. */
+async function startDaemon(agentDir: string, paths: DaemonPaths): Promise<StartedDaemon> {
+	const { command, nodeArgs, entryArgs } = resolveDaemonCliInvocation();
+	const daemonCommand = [command, ...nodeArgs, ...entryArgs, "daemon", "run", "--foreground"] as const;
+	if (process.platform === "win32") {
+		try {
+			return await startWindowsDaemon({
+				agentDir,
+				daemonCommand,
+				cliCommand: [command, ...entryArgs],
+				env: daemonEnvironment(agentDir),
+			});
+		} catch (error) {
+			createDaemonLogger({ logPath: paths.logPath }).log(
+				"warn",
+				"daemon",
+				`starting the daemon as part of a terminal, so it may end when that terminal is closed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	const child = spawnDaemonProcess(agentDir, daemonCommand);
+	const started: StartedDaemon = {
+		get pid() {
+			return child.pid;
+		},
+		get exitCode() {
+			return child.exitCode;
+		},
+		get signalCode() {
+			return child.signalCode;
+		},
+		release: () => {},
+	};
+	// An unhandled "error" event would crash the calling CLI process; capture it
+	// and surface it through the health-wait result instead.
+	child.once("error", (error) => {
+		started.error = error;
+	});
+	return started;
+}
+
+/** Start a daemon that outlives this process and wait up to 60s for local control readiness, not phone transport readiness. */
+export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Promise<SpawnDaemonResult> {
+	const paths: DaemonPaths = getDaemonPaths(agentDir);
+	ensureDaemonDirs(paths);
+	const started = await startDaemon(agentDir, paths);
+	try {
+		return await waitForStartedDaemon(agentDir, paths, started);
+	} finally {
+		started.release();
+	}
+}
+
+async function waitForStartedDaemon(
+	agentDir: string,
+	paths: DaemonPaths,
+	started: StartedDaemon,
+): Promise<SpawnDaemonResult> {
 	const deadline = Date.now() + SPAWN_HEALTH_TIMEOUT_MS;
 	let socketPath = paths.socketPath;
 	while (true) {
@@ -378,16 +440,24 @@ export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Pro
 			socketPath = probe.socketPath;
 			// A concurrent starter may have won while our child exited. Accept that
 			// healthy daemon, but not a status from our own child after it has exited.
-			if (probe.healthy && (probe.pid !== child.pid || (child.exitCode === null && child.signalCode === null))) {
+			if (
+				probe.healthy &&
+				(probe.pid !== started.pid || (started.exitCode === null && started.signalCode === null))
+			) {
 				return { ok: true, pid: probe.pid, socketPath };
 			}
 		}
-		if (spawnError) {
-			return { ok: false, state: "not-running", socketPath, error: `failed to spawn voltd: ${spawnError.message}` };
+		if (started.error) {
+			return {
+				ok: false,
+				state: "not-running",
+				socketPath,
+				error: `failed to spawn voltd: ${started.error.message}`,
+			};
 		}
 		// Losing the startup lock does not mean startup failed: its owner can still
 		// be loading state before publishing an endpoint. Keep the original deadline.
-		const startupContended = child.exitCode === VOLTD_EXIT_STARTUP_CONTENDED && child.signalCode === null;
+		const startupContended = started.exitCode === VOLTD_EXIT_STARTUP_CONTENDED && started.signalCode === null;
 		// Unless the owner is the daemon the pidfile names: it has bound and published its endpoint,
 		// so it is no longer loading, and an answer probed after that publication is final.
 		const pidfile = startupContended ? readPidfile(paths.pidfilePath) : undefined;
@@ -408,12 +478,12 @@ export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Pro
 							"Check status and logs before retrying.",
 			};
 		}
-		if (!startupContended && (child.exitCode !== null || child.signalCode !== null)) {
-			const reason = child.signalCode === null ? `exit code ${child.exitCode}` : `signal ${child.signalCode}`;
+		if (!startupContended && (started.exitCode !== null || started.signalCode !== null)) {
+			const reason = started.signalCode === null ? `exit code ${started.exitCode}` : `signal ${started.signalCode}`;
 			return {
 				ok: false,
 				state: "not-running",
-				pid: child.pid,
+				pid: started.pid,
 				socketPath,
 				error: `voltd exited before becoming healthy (${reason})`,
 			};
@@ -432,10 +502,10 @@ export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Pro
 			return {
 				ok: false,
 				state: "starting",
-				pid: child.pid,
+				pid: started.pid,
 				socketPath,
 				error:
-					`voltd readiness unconfirmed after ${SPAWN_HEALTH_TIMEOUT_MS / 1000}s; process still running (pid ${child.pid}). ` +
+					`voltd readiness unconfirmed after ${SPAWN_HEALTH_TIMEOUT_MS / 1000}s; process still running (pid ${started.pid}). ` +
 					"Check status and logs before retrying.",
 			};
 		}

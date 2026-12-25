@@ -134,7 +134,7 @@ describe("regression #818: review discussion intents keep their rejection reason
 			expect(error).toBeInstanceOf(IntentRejectedError);
 			expect(rejectionReason(error)).toEqual({
 				code: "stale",
-				message: "The branch switched after the client's position",
+				message: "The conversation moved to another branch after the client's position",
 				ordinal: switched,
 			});
 		},

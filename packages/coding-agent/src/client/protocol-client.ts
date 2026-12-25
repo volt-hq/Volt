@@ -8,17 +8,19 @@
  * subscription ends `moved` and it subscribes to the target from a snapshot,
  * on the same connection or, following moves by reconnecting, on the next
  * one. On a gap in the live lane it resubscribes after its generation-pinned
- * position. `connect` again on a new transport resumes that same log; a client
- * that resumes after a lost connection (`resumeAfterLoss`) waits for that
- * instead of failing when its connection ends unannounced. Beside it,
- * `observe` subscribes to a conversation the client may read but not act on,
- * such as a child its conversation's work links, open or closed.
+ * position. A snapshot the host sends within a subscription, of the log the
+ * client holds, replaces the entries and changes nothing live. `connect` again
+ * on a new transport resumes that same log; a client that resumes after a lost
+ * connection (`resumeAfterLoss`) waits for that instead of failing when its
+ * connection ends unannounced. Beside it, `observe` subscribes to a
+ * conversation the client may read but not act on, such as a child its
+ * conversation's work links, open or closed.
  *
  * `createLoopbackClient` serves a conversation of an in-process host on the
  * local profile; `spawnRpcClient` runs `volt --mode rpc` as a child process.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ImageContent } from "@hansjm10/volt-ai";
 import {
@@ -53,11 +55,9 @@ import {
 import { VERSION } from "../config.ts";
 import type { ConversationHost } from "../core/host/conversation-host.ts";
 import type { HostedConversation } from "../core/host/hosted-conversation.ts";
-import { localProfile } from "../core/protocol/profiles.ts";
-import { serveConnection } from "../core/protocol/server/connection.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "../core/protocol/transport/jsonl.ts";
-import { createLoopbackRpcTransportPair } from "../core/protocol/transport/loopback-transport.ts";
 import type { RpcTransport } from "../core/protocol/transport/transport.ts";
+import { spawnProcess } from "../utils/child-process.ts";
 
 type AcceptedFrame = Extract<HostFrame, { type: "accepted" }>;
 type WelcomeFrame = Extract<HostFrame, { type: "welcome" }>;
@@ -261,8 +261,9 @@ class Observation implements ConversationObservation {
 		switch (frame.type) {
 			case "snapshot":
 				this.state = clientRestore(frame.ordinal, frame.state);
+				// Another snapshot of the log held changes nothing live.
+				if (frame.sessionGeneration !== this.sessionGeneration) this.live = emptyLiveFold();
 				this.sessionGeneration = frame.sessionGeneration;
-				this.live = emptyLiveFold();
 				this.received = true;
 				break;
 			case "entry":
@@ -780,11 +781,13 @@ export class ProtocolClient {
 				this.welcomeWaiter = undefined;
 				return;
 			case "snapshot":
-				if (!ours) return;
+				if (!ours || !subscription) return;
 				this.clientState = clientRestore(frame.ordinal, frame.state);
+				// Another snapshot of the log held changes nothing live.
+				if (frame.sessionGeneration !== this.clientGeneration) this.liveState = emptyLiveFold();
 				this.clientGeneration = frame.sessionGeneration;
-				this.liveState = emptyLiveFold();
-				this.queueChangedAt = frame.ordinal;
+				// Once caught up, it brings no input the client did not hold, and the host may publish no phase after it.
+				if (!subscription.caughtUp) this.queueChangedAt = frame.ordinal;
 				this.changed(frame);
 				return;
 			case "entry": {
@@ -1059,15 +1062,12 @@ export async function createLoopbackClient(
 	conversation: HostedConversation,
 	options: LoopbackClientOptions = {},
 ): Promise<LoopbackClient> {
-	const pair = createLoopbackRpcTransportPair();
-	const connection = serveConnection(pair.server, localProfile, {
-		host,
-		conversation,
-		...(options.anchor === undefined ? {} : { anchor: options.anchor }),
-	});
+	// Only SDK loopback clients serve a connection. Keep the host out of the daemon-backed terminal.
+	const { openLoopbackConnection } = await import("./loopback-connection.ts");
+	const { transport, connection } = openLoopbackConnection(host, conversation, options.anchor);
 	const client = new LoopbackClient(options, connection.closed);
 	try {
-		await client.connect(pair.client);
+		await client.connect(transport);
 		await connection.ready;
 	} catch (error) {
 		await client.stop();
@@ -1108,7 +1108,7 @@ export async function spawnRpcClient(options: SpawnRpcClientOptions = {}): Promi
 	if (options.provider) args.push("--provider", options.provider);
 	if (options.model) args.push("--model", options.model);
 	if (options.args) args.push(...options.args);
-	const child = spawn("node", args, {
+	const child = spawnProcess("node", args, {
 		cwd: options.cwd,
 		env: { ...process.env, ...options.env },
 		stdio: ["pipe", "pipe", "pipe"],

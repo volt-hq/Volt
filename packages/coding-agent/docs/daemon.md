@@ -63,6 +63,26 @@ volt remote worktree diff <id> [--workspace <name>]
 `live`, or `retiring`), whether a TUI or a phone opened it, its workspace and
 sessions, its attached clients, and its log.
 
+Without `--name`, `volt remote workspace add` uses the folder's name, with a
+numeric suffix such as `api-2` when another workspace has that name. A folder
+that is already registered keeps the name it has. A managed worktree or a folder
+in it is refused, with or without `--name`: use its parent workspace.
+
+With `--name`, a name that belongs to another folder is refused; choose another
+name, or remove the workspace that has it first. If that folder is gone, for
+example because you moved the repository, `--name` moves the name to the new
+folder and keeps its worktree records. Without `--name`, the name of a folder
+that is gone still counts as taken, so give a moved repository its name with
+`--name`.
+
+Without `--workspace`, `volt remote pair` uses the registered workspace that
+contains the current folder. If there is none, it registers the folder first and
+chooses the name as `volt remote workspace add` does without `--name`. The name
+of a folder that is gone counts as taken here too, so give a moved repository its
+name back with `volt remote workspace add --name` before you pair. In a managed
+worktree that no registered workspace contains, `pair` is refused: pass the
+parent workspace with `--workspace`.
+
 `volt remote host` is gone; running it prints a pointer to `volt daemon
 start`. Phone transport requires a Node.js npm install or source checkout with
 the exact required `@hansjm10/volt-iroh` wrapper and its optional selected
@@ -71,7 +91,28 @@ and standalone Node SEA builds (Iroh is not bundled) still run the daemon and
 its conversation workers for local terminals; their status reports phone
 transport `unavailable` (`native_binding_missing`) and pairing is refused.
 A standalone binary starts the daemon and its workers by re-running itself.
-On Windows the daemon listens on a named pipe instead of a socket.
+On Windows the daemon listens on a named pipe instead of a socket. Only your
+account and SYSTEM can open it: the daemon sets that with Windows PowerShell
+each time it starts. If that fails, the pipe keeps the access Windows gave it,
+which can refuse your normal terminals when an Administrator terminal started
+the daemon, and `voltd.log` says why.
+
+On Windows, too, all your terminals share one daemon, whichever of them started
+it. A daemon started from an Administrator terminal runs the commands of all
+your terminals and phones as Administrator, also those you ask for in a normal
+terminal, and Volt does not show it. Any program that runs as you can read the
+daemon's token and connect, so it can get Administrator rights without Windows
+asking. To end that, close Volt in your Administrator terminals, run `volt
+daemon stop`, and start Volt from a normal terminal.
+
+On Windows the daemon also outlives the terminal that started it when the
+terminal's host ends every process of a terminal it closes. For that, Volt
+starts the daemon through Windows PowerShell and WMI. If one of them is
+missing, blocked (for example by the Microsoft Defender rule for managed
+computers that blocks processes created through WMI) or too slow, the daemon
+starts as part of the terminal instead and may end when that terminal is
+closed; `voltd.log` then has a warning that says why. A daemon you run yourself
+with `volt daemon run --foreground` always ends with its terminal.
 
 `volt daemon install-service` writes a launchd LaunchAgent (macOS) or a
 systemd user unit (Linux) that starts the daemon at login. The service does
@@ -188,11 +229,16 @@ worker is still opening it, and **detached** otherwise; phones see this as
 the session's `runtimeState`. A detached conversation stays open in its
 worker for 30 minutes by default, so attaching again finds it warm. The timer
 runs only while the conversation is idle: no turn or other operation holds
-it, no work runs (a background job, a subagent, a review, an approved host
+it, no [goal](usage.md#goals) is active in it, also between the goal's turns,
+no work runs (a background job, a subagent, a review, an approved host
 action, or extension work), and no operation, such as a review discussion
 start, holds it open. When the timer fires, the worker closes the conversation
 (its extensions receive `session_shutdown`), unless it turned active in the
-meantime. Work suspended since a restart and host actions still waiting for
+meantime. If the conversation has not closed after 90 seconds, for example
+because an extension's `session_shutdown` handler hangs, the daemon stops its
+worker. Other conversations in that worker get up to 60 seconds to finish a
+running turn, and their clients reconnect. The conversation can then be opened
+again. Work suspended since a restart and host actions still waiting for
 approval keep nothing alive: they stay in the log and the conversation closes
 as any idle one does; a suspended subagent resumes once a client asks after the
 conversation opens again, and a pending approval ends with the conversation.
@@ -204,13 +250,25 @@ daemon is stopped; the daemon rewrites the file while it runs.
 Quitting the TUI detaches it; the conversation keeps running in its worker.
 If a turn is running when you quit, the TUI asks: **Stop turn and quit** (the
 default) stops the turn first, and **Leave running in background** quits and
-lets the turn finish in the worker. Other running work, such as a background
-job, keeps running without a question. `volt -c` or `volt -r` later attaches
-to the conversation again, including to a turn that is still running.
+lets the turn finish in the worker. With an active goal it asks the same about
+the goal, also between the goal's turns. Other running work, such as a
+background job, keeps running without a question. `volt -c` or `volt -r` later
+attaches to the conversation again, including to a turn that is still running.
+
+While a goal is active, its worker keeps the computer awake, and lets go when
+the goal ends or stops or its conversation closes. `volt daemon keep-awake`
+neither shows nor changes this: it is your own setting, for as long as the
+daemon runs.
 
 A `--no-session` conversation exists only in its worker's memory: only the
-TUI that opened it can attach to it, it is not listed, and it closes 10
-seconds after that TUI's last connection to it ends.
+TUI that opened it can attach to it, it is not listed, and once that TUI's
+last connection to it ended, it closes when it has been idle for 10 seconds. A
+goal left running there goes on until it ends. Once its terminal is gone,
+nobody can see or stop such a goal from Volt. `volt daemon status` lists its
+worker with the pid. On macOS and Linux, `kill <pid>` ends that conversation
+only: a turn that runs may finish first, for up to 60 seconds, and other
+conversations go on. What the goal reports is lost with the conversation. For
+a goal that is to run unattended, start Volt without `--no-session`.
 
 ### Several terminals and phones
 
@@ -242,7 +300,7 @@ Abort is non-destructive: stopping a turn never closes streams or
 conversations.
 
 A phone attached to a conversation a TUI opened uses the tools of that
-conversation's worker, which are the TUI's local tool set; `remote.allowTools`
+conversation's worker, which are the TUI's local tool set; `remote.denyTools`
 applies only to conversations a phone opened. A phone attaching to a
 conversation another phone opened with tools beyond its own grant is refused
 with `conversation_in_use`. See [Security](security.md).
@@ -280,8 +338,9 @@ Each worker watches the global and project `settings.json`, `auth.json`, and
 `models.json`. A change written by any process, such as `/settings` or
 `/login` in another terminal, reaches the conversations of every live worker:
 their settings reload (extensions see `settings_changed`) and their
-credentials and model lists refresh. The daemon reads `remote.allowTools` and
-`remote.pullRequestDiscovery` from the global settings when it starts.
+credentials and model lists refresh. The daemon reads `remote.denyTools`,
+`remote.lanDiscovery`, `remote.pullRequestDiscovery` and `remote.relay` from
+the global settings when it starts.
 
 ### Crashes, restarts, and stopping
 
@@ -289,14 +348,17 @@ credentials and model lists refresh. The daemon reads `remote.allowTools` and
   The TUI keeps the transcript on screen, shows "Reconnecting", and opens the
   conversation again with backoff (at most 5 seconds apart), which starts a
   new worker from the stored session and resumes the transcript where the TUI
-  left it. A turn in flight is lost. A `--no-session` conversation cannot be
-  recovered: the TUI reports that it was kept only in its worker's memory.
+  left it. A turn in flight is lost; an active [goal](usage.md#goals) goes on
+  with a new turn. A `--no-session` conversation cannot be recovered: the TUI
+  reports that it was kept only in its worker's memory.
 - **`volt daemon stop`, `volt daemon restart`, or `volt update`.** The daemon
   admits nothing new, tells its TUIs it is shutting down, and stops each
   worker: a running turn may finish for up to 60 seconds, then the worker
-  closes its conversations and exits. Open TUIs show "Host restarting" and
-  reconnect when the daemon is back. If no daemon is back after 10 seconds, a
-  TUI starts one itself. To keep the daemon stopped, quit your TUIs first.
+  closes its conversations and exits. It does not wait for an active goal,
+  which goes on when its conversation is opened again. Open TUIs show "Host
+  restarting" and reconnect when the daemon is back. If no daemon is back after
+  10 seconds, a TUI starts one itself. To keep the daemon stopped, quit your
+  TUIs first.
 - **The daemon crashes or is killed.** Its workers accept no more input, let a
   running turn finish for up to 60 seconds, and exit; a worker never outlives
   its daemon. A new daemon serves nothing until the previous daemon's workers
@@ -318,7 +380,7 @@ worker. The daemon does the cleanup itself, and counts only what it observed:
   closing its conversations took too long). Once its conversations have
   closed, so that extensions can stop their own processes in
   `session_shutdown`, it asks the daemon to end its descendants and waits up
-  to 5 seconds for the answer. The daemon ends every process still descended
+  to 11 seconds for the answer. The daemon ends every process still descended
   from the worker: SIGTERM, then SIGKILL to those still running 200 ms later.
   Windows has no SIGTERM for other processes, so there they are terminated at
   once. The worker then ends anything it still finds, and exits.
@@ -352,11 +414,13 @@ from a launcher that exits first. On macOS and Linux, start that launcher
 On macOS and Linux the process list comes from `/proc` (Linux) or `ps`
 (macOS).
 
-If the daemon itself dies in the moment between pausing a worker whose stop
-timed out and killing it, the worker stays paused. It still holds the worker
-gate, so every later daemon start waits 75 seconds and exits with code 7.
-`ps` shows the paused worker in state `T` (its log names its pid); kill it
-with `kill -KILL <pid>`.
+A daemon that exits between pausing a worker whose stop timed out and killing
+it, for example on a second signal, first kills the worker and what it can
+still find of its descendants. Only a daemon that is itself killed with
+SIGKILL, or crashes, in that moment leaves the worker paused. The worker then
+still holds the worker gate, so every later daemon start waits 75 seconds and
+exits with code 7. `ps` shows the paused worker in state `T` (its log names
+its pid); kill it with `kill -KILL <pid>`.
 
 ### Idle exit
 
@@ -583,7 +647,9 @@ identity, workspaces, worktrees, conversations, and existing device permissions.
 **Paired devices**.
 
 After reset, choose the new phone's access level and workspace, then scan the
-fresh pairing QR and verify its details. No daemon restart is needed. If the
+fresh pairing QR and verify its details. No daemon restart is needed, unless
+[`remote.relay`](settings.md#remote-access-daemon) moves the computer to another
+relay environment: then run `volt daemon restart` before you pair. If the
 broker is unavailable, the reset remains pending: retry it when online. Until it
 succeeds, new pairing codes pair phones for direct connections only. On the CLI,
 the equivalent is `volt remote credential revoke`, followed by `volt remote pair`
@@ -662,14 +728,18 @@ nor prompt delivery needs a launch receipt or transaction store.
 Select the repository and PR before creating a review conversation. The app
 resolves the PR without starting an agent, then asks the daemon to prepare its
 exact reviewed commit. This requires `conversation.observe.v1` for discovery
-and both `conversation.control.v1` and `worktrees.manage.v1` for preparation;
-ordinary coding/review/chat presets do not grant worktree management.
+and both `conversation.control.v1` and `worktrees.manage.v1` for preparation.
+The `coding` and `full` presets grant worktree management; `review` and `chat`
+do not.
 
 The daemon reuses only a clean, idle, registered worktree with the correct
-repository, PR branch and commit (or matching host-owned PR metadata).
-Otherwise it creates a dedicated worktree and local branch at the verified PR
-head, including fork PRs. It never switches, resets or stashes the parent
-checkout, installs dependencies, or runs checkout hooks or filters.
+repository, PR branch and commit (or matching host-owned PR metadata). Idle
+means that no conversation works in the worktree, including one that started
+elsewhere and moved in with the `worktree` tool, and that no command or
+background job of such a conversation still runs there. Otherwise it creates a
+dedicated worktree and local branch at the verified PR head, including fork
+PRs. It never switches, resets or stashes the parent checkout, installs
+dependencies, or runs checkout hooks or filters.
 
 Conversations in a review checkout work on the PR's files but load project
 settings, extensions, skills, prompts, MCP servers, and context files
@@ -685,6 +755,15 @@ that session, then start the review. Changed identities or moved heads fail
 explicitly: select and prepare a new review instead of retargeting an existing
 one. Successful checkouts remain after cancellation or later configuration
 failure, available for retry or explicit worktree removal.
+
+Once preparation is done, the worktree a review was started from is no longer
+held for that review: later lookups use the workspace's repository and the
+remote recorded for the review. Cleanup may take that worktree once nothing
+uses it. This includes a worktree the review itself ran in, once the review has
+opened and its conversation is closed; resuming the review then restores the
+checkout. Removal is where the two differ: removing a worktree a review was
+only started from does not affect the review, while removing the worktree a
+review runs in ends that review's checkout.
 
 General, findings handoffs and finding discussions inherit the same checkout.
 Ordinary discussion/fix prompts may edit it; resume never undoes those edits.
@@ -758,7 +837,7 @@ Key behaviors:
   session→worktree binding so resumes (a phone reattaching, a daemon restart,
   a TUI resuming the session) land back in the worktree checkout.
 - **Policy inheritance.** A worktree conversation uses exactly the parent
-  workspace's trust decision and tool allowlist — never wider. Trust is never
+  workspace's trust decision and tool policy — never wider. Trust is never
   prompted for or persisted on worktree paths. A pull-request review checkout
   loads its project resources from the workspace's repository instead of the
   checkout (see [App-started pull-request reviews](#app-started-pull-request-reviews)).
@@ -770,11 +849,19 @@ Key behaviors:
   checkout.
 - **Removal safety.** `worktree remove` refuses dirty worktrees, and worktrees
   with a conversation open in a worker, without `--force`; force closes those
-  conversations first. `worktree prune` reconciles records against the
+  conversations first. When a worktree is busy, the refusal names the review,
+  conversation or subagent that holds it. A conversation stored in another
+  session directory is reported without its title. A review or conversation
+  stays open until it has been idle with no client for the retention time (30
+  minutes by default; see
+  [Retention and background](#retention-and-background)). Ignored
+  dependency and build output that matches `regenerableIgnored` (see Cleanup
+  policies) does not make a worktree dirty. `worktree prune` reconciles records against the
   filesystem and quarantines unrecognized directories by renaming (never
   deleting) them. Removal without `--force` moves the checkout to
   `~/.volt/agent/worktrees/recovery/` first; `--force` deletes it, including
-  uncommitted changes. Up to 32 checkouts stay there: once the
+  uncommitted changes. The recovery copy keeps tracked files but not the
+  regenerable output. Up to 32 checkouts stay there: once the
   folder is full, the oldest ones that were clean when removed are deleted to
   make room, and `worktree prune --purge-recovery` deletes a workspace's clean
   ones at once. A checkout that changed during removal stays until you delete
@@ -782,7 +869,7 @@ Key behaviors:
   fails.
 - **Fresh checkouts are fresh.** Worktrees share git objects but not
   untracked files: `node_modules`, virtualenvs, and build caches must be
-  reinstalled per worktree.
+  reinstalled per worktree, and again after a reclaimed checkout is restored.
 
 Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
 
@@ -792,15 +879,24 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
 
 - `retention` (on by default, one hour): reclaim inactive, disposable checkouts
   after their conversation closes. Deadlines survive daemon restarts, and skipped
-  checkouts are retried. Clean review snapshots at their recorded PR head and
-  clean agent branches fully merged into their recorded base are eligible.
-  Before refusing a new checkout at the 16-checkout limit, Volt also attempts
-  reclamation regardless of the retention timer setting.
+  checkouts are retried. A clean checkout is eligible whether or not its branch
+  is merged: reclamation keeps the branch and its exact commit. Before refusing
+  a new checkout at the 16-checkout limit, Volt also attempts reclamation
+  regardless of the retention timer setting, oldest inactive checkout first.
+- The 16-checkout limit counts checkouts on disk. Records whose checkout was
+  deleted outside Volt do not count; `pruneOnStart` and
+  `volt remote worktree prune` drop them. An archived record counts only while
+  it is being restored (resume reserves its place before the checkout exists)
+  or while interrupted reclamation left its checkout at the original path or a
+  quarantine path.
 - Automatic reclamation preserves branches, exact commits, session bindings,
   transcripts, and review receipts. Resume recreates the same checkout at the
   recorded commit; a moved branch or changed repository fails explicitly rather
-  than redirecting the session or resetting user work. Archived records remain
-  listed with `available:false` until restored and do not consume checkout capacity.
+  than redirecting the session or resetting user work. The restored checkout
+  holds the tracked files only, so dependencies and build output must be set up
+  again (for example `npm install`). Archived records remain listed with
+  `available:false` until restored and, outside those restoring and
+  interrupted states, do not consume checkout capacity.
 - Resuming a session checks archive recovery state even when the checkout
   directory already exists. Every Volt process with a session open in a managed
   checkout (a worker, or a print, JSON, or RPC run) holds a lock on that
@@ -812,13 +908,46 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   before reporting success. Closing the connection releases it, including when
   restoration finishes after disconnect.
 - Conversations open in a worker, pending review launches, conversation
-  preparations, locked checkouts, dirty/untracked/ignored files, submodules,
-  and ambiguous ownership block reclamation. Adopted checkouts and older agent
-  records without disposable provenance are retained. Automatic cleanup never
-  forces deletion or deletes branches. Reclamation and skip reasons appear in
-  the audit log.
+  preparations, locked checkouts, dirty/untracked files, ignored files other
+  than regenerable output, submodules, a session working directory that holds
+  no tracked files (restoring the checkout would not recreate it), and
+  ambiguous ownership block reclamation. The directory check includes bound
+  `--session-dir` conversations and the directory the creator selected with
+  `worktree enter` on its current branch, including links in that path.
+  Volt defers reclamation when it cannot verify a binding's or creator's
+  store or session generation. Deleting a default-store TUI session or a
+  creator from its recorded store does not by itself block reclamation.
+  Adopted checkouts and older agent records without disposable provenance
+  are retained. Automatic cleanup never forces deletion or deletes branches.
+  Each result is one audit log entry, `worktree_retention_removed` or
+  `worktree_retention_skipped`. A skip's reason is in `details.reason`.
+  `volt remote worktree list` shows each kept checkout's last skip reason
+  since the daemon started, with an explanation; `--json` gives its code as
+  `cleanupSkipped`. The reason stays until cleanup next tries that checkout.
+  `busy` appears only with `--json`.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
+- `regenerableIgnored`: gitignore-style patterns for ignored content that can
+  be regenerated, so it neither blocks reclamation nor makes `worktree remove`
+  refuse. Patterns match case-sensitively. A matching directory covers its
+  contents only if it holds no tracked files. For example, `build/.env` next
+  to tracked build scripts still blocks cleanup, but a separately matched
+  `build/node_modules/` can be removed. Nested Git checkouts and
+  `sessions.sqlite` databases anywhere in the checkout block cleanup.
+  Setting it replaces the default list: `node_modules/`, `dist/`,
+  `build/`, `coverage/`, `.vitest/`, `.turbo/`, `.next/`, `.nuxt/`,
+  `.svelte-kit/`, `.astro/`, `.parcel-cache/`, `*.tsbuildinfo`, `target/`,
+  `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.build/`,
+  `DerivedData/`, `/.volt/npm/`, `/.volt/git/`, `**/.husky/_/`, and
+  `.DS_Store`. An empty list protects every ignored file, and so does an
+  invalid one (not a list, more than 100 patterns, or a blank, non-string,
+  multiline, negated, or over-256-character pattern). A `!` exception such
+  as `!dist/keep.txt` protects **all** ignored files because Git can report
+  the entire directory as one entry. The same protection applies to unsupported
+  patterns: bracket expressions, repeated `/`, spaces before `/`, whitespace
+  other than spaces, and backslash escapes except a leading `\!` or `\#`.
+  A list using `?` never authorizes removal of a non-ASCII path. Never list
+  secrets such as `.env` or local configuration you cannot recreate.
 
 If every checkout is protected, `worktree_limit_reached` means checkout capacity,
 not a GitHub-access problem. Finish active sessions, inspect
@@ -839,8 +968,8 @@ creates a new managed worktree (`name`, `branch`, `baseRef`; this needs the
 daemon, so it is available in conversations the daemon hosts). `worktree exit`
 moves the conversation back to where it started. Plan mode does not offer the
 tool. Conversations a paired device opens have it under the default remote
-tool grant (the `coding` and `full` presets); a custom `remote.allowTools` list
-must name `worktree`. A `worktree` call must be the only tool call in its message: one made
+tool grant (the `coding` and `full` presets) unless `remote.denyTools` names
+it. A `worktree` call must be the only tool call in its message: one made
 alongside other calls is refused, because those calls still run where the
 conversation works.
 
@@ -873,23 +1002,44 @@ worktree with the starting directory's project too.
 While the conversation works in a worktree, Volt holds a shared lock on it, so
 `worktree remove` and automatic reclamation wait. Background `bash` jobs and
 `!` commands started there keep holding it after the conversation leaves,
-until they finish, and so does a review started there. An `edit` or `write` that
-lands in the starting checkout instead of the worktree says so in its result.
+until they finish, and so does a review started there. A subagent working there
+holds it too, and can keep holding it once it finished: its conversation may stay
+open for clients to view, until `worktree exit` closes it or the conversation that
+started it closes. An `edit` or `write` that lands in the starting checkout instead
+of the worktree says so in its result.
+
+Entering a worktree another conversation uses, such as an open pull request
+review, is allowed, and the result tells the agent that both share one checkout.
+A subagent still open there counts as another conversation.
 
 The daemon records which conversation created each managed worktree.
 `worktree exit` removes the managed worktrees this conversation created: the
 one it leaves, and any it moved away from earlier (entering another worktree
-removes nothing). Each goes only when it has no changes, nothing the
+removes nothing). Each goes only when it has no changes (regenerable ignored
+output such as `node_modules` does not count), nothing the
 conversation started there is still running, and the agent did not pass
 `keep: true`. A worktree with changes or running commands, one another
 conversation (a fork of this one included) or the user created, and one Volt
 does not manage are always kept; the result says which and why. Removal keeps
 the branch.
 
+Before it removes a worktree, `worktree exit` closes the conversation's finished
+subagents there, including those its subagents started. Their logs stay, and
+clients can still open them from the conversation. While one of them is running,
+or a client is viewing one, none closes and the worktree stays; a later
+`worktree exit` removes it. `worktree exit` waits up to 10 seconds for the
+subagents in a worktree to close. If one has not finished by then, for example
+because an extension's `session_shutdown` handler hangs, the worktree stays and
+the result says so; a later `worktree exit` removes it once the subagent has
+closed. If something else holds the worktree, such as a review open there, the
+worktree stays too, and the result names the holder. A review or conversation
+stays open until it has been idle with no client for the
+[retention time](#retention-and-background).
+
 A worktree the conversation created and never removed is not kept forever:
 once the conversation is idle, `retention` (see Cleanup policies above)
-reclaims it like any disposable checkout, when it is clean and its branch is
-merged into its base. The branch and its commits stay.
+reclaims it like any disposable checkout, when it is clean. The branch and its
+commits stay, and resuming the conversation restores the checkout.
 
 The move is recorded in the session, so resuming it, or navigating the session
 tree, works in the worktree the branch recorded. The daemon restores the
@@ -947,7 +1097,9 @@ supported.
   issue, then restart the daemon.
 - `host_storage_full` → free computer disk/quota capacity, then retry. Rejected
   handshakes do not create an in-memory authorization, and the phone keeps its
-  saved pairing, selected agent, and transcript.
+  saved pairing, selected agent, and transcript. The status stays until a
+  pairing is next saved or the daemon restarts; a paired phone can reconnect
+  meanwhile.
 - `volt daemon status` reports that the daemon is not running → run `volt daemon
   start` and check `volt daemon logs`.
 - Stale socket after a crash: `volt daemon start` probes the socket, unlinks

@@ -28,7 +28,8 @@ describe("buildContext", () => {
 					convertToLlm: convertWithoutClientIdentity,
 					...(transform
 						? {
-								transformContext: (messages: AgentMessage[]) => {
+								transformContext: (shared: AgentMessage[]) => {
+									const messages = structuredClone(shared);
 									for (const message of messages) message.timestamp = 0;
 									return messages.reverse();
 								},
@@ -47,24 +48,29 @@ describe("buildContext", () => {
 		);
 	});
 
-	it("drops errored turns, synthesizes missing tool results, and passes the signal to transformContext", async () => {
+	it("drops errored turns, synthesizes missing tool results, and passes the state's messages and the signal to transformContext", async () => {
 		const entries = buildLog([
 			{ kind: "user", text: "go", array: false },
 			{ kind: "assistant", text: "", toolCalls: 1, stopReason: "toolUse", model: 0, invalidArguments: false },
 			{ kind: "user", text: "again", array: false },
 			{ kind: "assistant", text: "", toolCalls: 1, stopReason: "error", model: 0, invalidArguments: true },
 		]);
+		const state = fold(entries);
 		const signal = AbortSignal.timeout(10_000);
-		let received: AbortSignal | undefined;
-		const messages = await buildContext(fold(entries), {
+		let received: { messages: AgentMessage[]; signal: AbortSignal | undefined } | undefined;
+		const messages = await buildContext(state, {
 			convertToLlm: convertWithoutClientIdentity,
 			signal,
 			transformContext: (messages, transformSignal) => {
-				received = transformSignal;
+				received = { messages: [...messages], signal: transformSignal };
 				return messages;
 			},
 		});
-		expect(received).toBe(signal);
+		expect(received?.signal).toBe(signal);
+		expect(received?.messages).toHaveLength(state.context.messages.length);
+		for (const [index, message] of state.context.messages.entries()) {
+			expect(received?.messages[index]).toBe(message);
+		}
 		expect(messages.map((message) => message.role)).toEqual(["user", "assistant", "toolResult", "user", "user"]);
 		expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: "call-1", isError: true });
 		expect(messages[4]).toMatchObject({

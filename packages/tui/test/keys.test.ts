@@ -8,6 +8,7 @@ import {
 	decodeKittyPrintable,
 	decodePrintableKey,
 	Key,
+	type KeyId,
 	matchesKey,
 	parseKey,
 	setKittyProtocolActive,
@@ -453,6 +454,35 @@ describe("matchesKey", () => {
 			assert.strictEqual(parseKey("\x1b1"), undefined);
 			assert.strictEqual(matchesKey("\x1by", "alt+y"), false);
 			assert.strictEqual(parseKey("\x1by"), undefined);
+			setKittyProtocolActive(false);
+		});
+
+		it("should read ESC and a capital as shift+alt+letter without kitty, unless it means something else", () => {
+			setKittyProtocolActive(false);
+			const letters = Array.from({ length: 26 }, (_, index) => String.fromCharCode(97 + index));
+			const matched = letters.filter((letter) =>
+				matchesKey(`\x1b${letter.toUpperCase()}`, `alt+shift+${letter}` as KeyId),
+			);
+			assert.deepStrictEqual(
+				matched,
+				letters.filter((letter) => !"bfop".includes(letter)),
+			);
+			for (const letter of matched) {
+				assert.strictEqual(parseKey(`\x1b${letter.toUpperCase()}`), `shift+alt+${letter}`);
+			}
+			assert.strictEqual(matchesKey("\x1bJ", "alt+j"), false);
+			assert.strictEqual(matchesKey("\x1bJ", "shift+j"), false);
+			assert.strictEqual(matchesKey("\x1bj", "alt+shift+j"), false);
+			assert.strictEqual(matchesKey("\x1bJ", "alt+shift+k"), false);
+			// Alt+Left and Alt+Right, and the starts of SS3 and DCS sequences.
+			assert.strictEqual(parseKey("\x1bB"), "alt+left");
+			assert.strictEqual(parseKey("\x1bF"), "alt+right");
+			assert.strictEqual(parseKey("\x1bO"), undefined);
+			assert.strictEqual(parseKey("\x1bP"), undefined);
+
+			setKittyProtocolActive(true);
+			assert.strictEqual(matchesKey("\x1bJ", "alt+shift+j"), false);
+			assert.strictEqual(parseKey("\x1bJ"), undefined);
 			setKittyProtocolActive(false);
 		});
 

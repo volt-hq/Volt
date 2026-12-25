@@ -4,6 +4,7 @@ import { registerCodeHostIdentity } from "./identity.ts";
 import { discoverPullRequest } from "./pull-request-discovery.ts";
 import {
 	REVIEW_TARGET_CANCELLED,
+	type ReviewRemoteOptions,
 	type ReviewTargetFailure,
 	readReviewRemoteUrls,
 	reviewTargetFailure,
@@ -15,14 +16,19 @@ import type {
 	CodeHostProvider,
 	CodeHostPullRequestDiscoveryProvider,
 	CodeHostPullRequestStatusProvider,
-	ReviewCodeHostContextCaptureOptions,
 } from "./types.ts";
 
 /**
  * Resolution order: the first provider that accepts every URL of the selected remote serves the review.
  * Built-in identity rules are listed separately in identity.ts; keep both lists in step.
  */
-const providers: CodeHostProvider[] = [githubCliCodeHostProvider, azureDevOpsCodeHostProvider];
+const builtInProviders = [githubCliCodeHostProvider, azureDevOpsCodeHostProvider];
+const providers = [...builtInProviders];
+
+/** Only the built-ins are known to honor the pinned Git view during target resolution. */
+export function supportsPinnedReviewGit(provider: CodeHostProvider | undefined): boolean {
+	return provider !== undefined && builtInProviders.includes(provider);
+}
 
 /** Add a code-host provider and its identity rules after the built-ins. Returns a function that removes both. */
 export function registerCodeHostProvider(provider: CodeHostProvider): () => void {
@@ -48,7 +54,8 @@ export function getCodeHostProvider(providerId: string): CodeHostProvider {
 	return provider;
 }
 
-export type ResolveCodeHostProviderOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "number" | "signal"> & {
+export type ResolveCodeHostProviderOptions = ReviewRemoteOptions & {
+	number?: string;
 	/** Select the remote a numbered PR resolves in without naming one, as listing its pull requests does. */
 	numbered?: boolean;
 };

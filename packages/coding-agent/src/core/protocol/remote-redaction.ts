@@ -50,6 +50,7 @@ import type {
 	LiveItem,
 	LiveValue,
 	OptInLiveValueKind,
+	QueryResult,
 	ToolPresentation,
 	UiNode,
 	UiPatchOp,
@@ -68,7 +69,12 @@ import {
 	RPC_ACTIVE_TOOL_ARGS_MAX_SERIALIZED_BYTES,
 	WORK_CHECKPOINT_MAX_SERIALIZED_BYTES,
 } from "@hansjm10/volt-protocol";
-import { createIrohRemoteProjectionSanitizer, type IrohRemoteSanitizerOptions } from "../remote/iroh/sanitizer.ts";
+import {
+	createIrohRemoteProjectionSanitizer,
+	IROH_REMOTE_CUT_MARK,
+	type IrohRemoteSanitizerOptions,
+} from "../remote/iroh/sanitizer.ts";
+import { createReviewFileMetadata } from "../review-target-metadata.ts";
 import { fitPresentation } from "../ui/presentation.ts";
 import { presentationChange } from "../ui/presentation-state.ts";
 import { redactedWorkPhase } from "../work/phase.ts";
@@ -80,8 +86,8 @@ type ToolItem = Extract<LiveItem, { type: "tool" }>;
 
 /** One connection's outbound redaction. */
 export interface FrameRedactor {
-	/** The frame as the client may see it; none when nothing of it may reach the client. */
-	redact(frame: HostFrame): HostFrame | undefined;
+	/** The frame as the client may see it. A result's query name is not part of the wire frame. */
+	redact(frame: HostFrame, query?: string): HostFrame | undefined;
 	/** A client's answer to a host request, mapped back to the option values the host asked with. */
 	response(requestId: string, response: HostResponse): HostResponse;
 }
@@ -415,7 +421,10 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			let kept = text;
 			const bytes = Buffer.byteLength(text, "utf8");
 			if (bytes > budget) {
-				kept = Buffer.from(text, "utf8").subarray(0, Math.max(0, budget)).toString("utf8").replace(/�$/u, "");
+				kept = Buffer.from(text, "utf8")
+					.subarray(0, Math.max(0, budget))
+					.toString("utf8")
+					.replace(/\ufffd$/u, "");
 				view.frozen.add(index);
 			}
 			budget = Math.max(0, budget - Buffer.byteLength(kept, "utf8"));
@@ -502,7 +511,6 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 		if (end === 0) return;
 		const head = sanitizeText(ready.slice(0, end));
 		const rest = sanitizeText(ready.slice(end));
-		// On Windows, redacting a root turns every backslash of the text into a slash: lines apart may differ.
 		if (head + rest !== tail) return;
 		block.cut += end;
 		block.head += head;
@@ -706,12 +714,8 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	 * value, at its end or before more text) losing the start of a root the
 	 * cut left.
 	 */
-	const withoutCutRoots = (text: string): string => {
-		if (!text.includes("…")) return text;
-		const parts = text.split("…");
-		const rest = parts.pop() ?? "";
-		return `${parts.map((part) => sanitizer.sanitizeCutText(`${part}…`)).join("")}${rest}`;
-	};
+	const withoutCutRoots = (text: string): string =>
+		IROH_REMOTE_CUT_MARK.test(text) ? sanitizer.sanitizeCutText(text) : text;
 
 	/**
 	 * `value` with each string the host cut losing the start of a root the cut
@@ -994,7 +998,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	const fits = (frame: HostFrame): boolean => jsonBytes(frame) <= options.frameBytes;
 
 	return {
-		redact(frame) {
+		redact(frame, query) {
 			switch (frame.type) {
 				case "live":
 					return redactLive(frame);
@@ -1030,6 +1034,18 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 					return sanitize(frame);
 				case "result": {
 					const redacted = sanitize(frame);
+					if (query === "review.files" || query === "review.result") {
+						// Redacting either path can grow an item. Refit the visible prefix against the original totals.
+						const target =
+							query === "review.files"
+								? (redacted.data as QueryResult<"review.files">)
+								: (redacted.data as QueryResult<"review.result">).target;
+						const { files } = target;
+						target.files = createReviewFileMetadata(files.items, {
+							...files,
+							inventoryComplete: files.isComplete,
+						});
+					}
 					return fits(redacted)
 						? redacted
 						: {

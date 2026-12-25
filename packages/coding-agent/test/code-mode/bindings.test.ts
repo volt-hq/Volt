@@ -41,12 +41,14 @@ const DESIGN_NEVER = [
 	"submit_plan",
 	"update_plan_progress",
 	"request_replan",
+	"update_goal",
 	"jobs",
 	"subagent",
 	"subagent_registry",
 	"run_code",
 	"mcp",
 	"worktree",
+	"display_image",
 ];
 
 // Visibility under a grant depends only on the capability sets a resolver advertises, not on this authority.

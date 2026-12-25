@@ -6,7 +6,7 @@
 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createIrohRemotePresetAccess } from "../../../src/core/remote/iroh/access-grant.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../../../src/core/remote/iroh/authorization.ts";
@@ -85,7 +85,7 @@ async function storeSession(id: string, cwd: string, name?: string): Promise<voi
 }
 
 async function listSessions(stateManager: IrohRemoteHostStateManager) {
-	return listRemoteWorkspaceSessions(
+	const { sessions } = await listRemoteWorkspaceSessions(
 		{
 			agentDir,
 			workspaceSessions: new WorkspaceSessions({
@@ -96,7 +96,9 @@ async function listSessions(stateManager: IrohRemoteHostStateManager) {
 			stateManager,
 		},
 		authorization(),
+		{ start: 0 },
 	);
+	return sessions;
 }
 
 describe("#930 symlinked agent directory", () => {
@@ -128,7 +130,8 @@ describe("#930 symlinked agent directory", () => {
 		await storeSession("s-titled", workspacePath, `see ${checkout}/a.ts and ${resolvedCheckout}/b.ts`);
 
 		const [session] = await listSessions(new IrohRemoteHostStateManager());
-		expect(session?.sessionName).toBe("see /workspace/--ws--/fix-login/a.ts and /workspace/--ws--/fix-login/b.ts");
+		const shown = ["/workspace", "--ws--", "fix-login"].join(sep);
+		expect(session?.sessionName).toBe(`see ${shown}/a.ts and ${shown}/b.ts`);
 	});
 
 	it("redacts both spellings on worktree streams and on a phone's worktree conversation", () => {
@@ -149,9 +152,8 @@ describe("#930 symlinked agent directory", () => {
 			workspaceStreamRedaction("manage_worktrees", workspacePath, agentDir),
 			getRelaySanitizerOptions(relay, agentDir),
 		]) {
-			expect(createIrohRemoteProjectionSanitizer(options).sanitizeText(text)).toBe(
-				"/workspace/--ws--/other /workspace/--ws--/other",
-			);
+			const shown = ["/workspace", "--ws--", "other"].join(sep);
+			expect(createIrohRemoteProjectionSanitizer(options).sanitizeText(text)).toBe(`${shown} ${shown}`);
 		}
 	});
 });

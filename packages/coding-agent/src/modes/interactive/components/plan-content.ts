@@ -3,19 +3,29 @@
  * strip, the plan pane, and Plan Details) and matching the planning tools'
  * transcript cards:
  *
- * - a `◆ PLAN · PHASE` badge: the plan's mark in the theme's `planMode`
+ * - a `⠭⠭ PLAN · PHASE` badge: the plan's mark in the theme's `planMode`
  *   color, its phase in the color the cards give it;
  * - checklist items as a status glyph, their checklist number, and their
  *   text, with an outcome's task count muted two spaces after it, then the
- *   item's detail and its note below;
+ *   item's detail and its note below, all with code spans in the Markdown
+ *   code color and any other Markdown as written;
+ * - the summary as Markdown, as the expanded cards set it, with its section
+ *   labels as compact headings;
  * - the cards' `Checklist · …` heading;
- * - progress as the TUI's block bar.
+ * - progress as the TUI's dotted bar.
  *
  * Plan chrome (the badge mark, rules, the focused pane's divider) is
  * `planMode`; plan content uses the semantic status colors the cards do.
  */
 
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
+import {
+	Markdown,
+	PROGRESS_GLYPHS,
+	STATE_GLYPHS,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@hansjm10/volt-tui";
 import {
 	getPlanLeafSteps,
 	type PlanItem,
@@ -24,7 +34,7 @@ import {
 	type PlanStep,
 	type PlanStepStatus,
 } from "../../../core/planning.ts";
-import { type ThemeColor, theme } from "../../../core/theme/runtime.ts";
+import { getMarkdownTheme, type ThemeColor, theme } from "../../../core/theme/runtime.ts";
 
 export interface PlanProgress {
 	completed: number;
@@ -36,11 +46,6 @@ export interface PlanProgress {
 export interface NumberedPlanItem {
 	readonly item: PlanItem;
 	readonly number: string;
-}
-
-export function usesAsciiPlanMarkers(): boolean {
-	const termProgram = process.env.TERM_PROGRAM ?? "";
-	return process.env.VOLT_ASCII === "1" || process.env.TERM === "linux" || termProgram === "";
 }
 
 export function planPhaseLabel(plan: PlanState): string {
@@ -63,9 +68,9 @@ function planPhaseColor(phase: PlanPhase): ThemeColor {
 	return phase === "ready" ? "warning" : phase === "completed" ? "success" : phase === "draft" ? "muted" : "accent";
 }
 
-/** `◆ PLAN · PHASE`, or the mark alone before there is a plan. */
+/** `⠭⠭ PLAN · PHASE`, or the mark alone before there is a plan. */
 export function renderPlanBadge(plan: PlanState | null | undefined): string {
-	const mark = theme.bold(theme.fg("planMode", usesAsciiPlanMarkers() ? "PLAN" : "◆ PLAN"));
+	const mark = theme.bold(theme.fg("planMode", "⠭⠭ PLAN"));
 	if (!plan) return mark;
 	return `${mark}${theme.fg("dim", " · ")}${theme.bold(theme.fg(planPhaseColor(plan.phase), planPhaseLabel(plan)))}`;
 }
@@ -73,10 +78,9 @@ export function renderPlanBadge(plan: PlanState | null | undefined): string {
 /** A rule across `width` in the plan's chrome color, with `label` near its start. */
 export function renderPlanRule(width: number, label?: string): string {
 	if (width <= 0) return "";
-	const rule = usesAsciiPlanMarkers() ? "-" : "─";
-	if (label === undefined) return theme.fg("planMode", rule.repeat(width));
-	const head = `${rule.repeat(2)} `;
-	const tail = rule.repeat(Math.max(0, width - visibleWidth(head) - visibleWidth(label) - 1));
+	if (label === undefined) return theme.fg("planMode", "─".repeat(width));
+	const head = "── ";
+	const tail = "─".repeat(Math.max(0, width - visibleWidth(head) - visibleWidth(label) - 1));
 	return truncateToWidth(`${theme.fg("planMode", head)}${label}${theme.fg("planMode", ` ${tail}`)}`, width, "");
 }
 
@@ -145,8 +149,13 @@ export function getPlanExecutionPosition(plan: PlanState): PlanExecutionPosition
 	return current && { previous: leaves[at - 1], current, next: leaves[at + 1] };
 }
 
+/** The leaf an executing plan is on; none for a plan that is not executing. */
+export function getPlanRunningStep(plan: PlanState | null): NumberedPlanLeaf | undefined {
+	return plan?.phase === "active" ? getPlanExecutionPosition(plan)?.current : undefined;
+}
+
 /**
- * A plan's progress as the TUI's block bar, at most `maxBarWidth` cells, then
+ * A plan's progress as the TUI's dotted bar, at most `maxBarWidth` cells, then
  * its count: the bar fills the rest of `width`. A finished plan's bar is
  * complete in the success color.
  */
@@ -155,10 +164,10 @@ export function renderPlanProgressBar(plan: PlanState, width: number, maxBarWidt
 	const count = ` ${completed}/${total}`;
 	const barWidth = Math.max(4, Math.min(maxBarWidth, width - visibleWidth(count)));
 	const filled = total === 0 ? 0 : Math.round((completed / total) * barWidth);
-	const [full, empty] = usesAsciiPlanMarkers() ? ["#", "-"] : ["█", "░"];
 	const fill = total > 0 && completed === total ? "success" : "accent";
 	return truncateToWidth(
-		theme.fg(fill, full.repeat(filled)) + theme.fg("muted", empty.repeat(barWidth - filled) + count),
+		theme.fg(fill, PROGRESS_GLYPHS.filled.repeat(filled)) +
+			theme.fg("muted", PROGRESS_GLYPHS.remaining.repeat(barWidth - filled) + count),
 		width,
 		"",
 	);
@@ -205,16 +214,35 @@ export function appendWrappedPlanLine(
 	}
 }
 
-const ITEM_GLYPHS: Readonly<Record<PlanStepStatus, { unicode: string; ascii: string; color: ThemeColor }>> = {
-	completed: { unicode: "✓", ascii: "[x]", color: "success" },
-	in_progress: { unicode: "●", ascii: "[>]", color: "accent" },
-	pending: { unicode: "○", ascii: "[ ]", color: "muted" },
+const ITEM_GLYPHS: Readonly<Record<PlanStepStatus, { glyph: string; color: ThemeColor }>> = {
+	completed: { glyph: STATE_GLYPHS.done, color: "success" },
+	in_progress: { glyph: STATE_GLYPHS.active, color: "accent" },
+	pending: { glyph: STATE_GLYPHS.pending, color: "muted" },
 };
 
 /** An item's status glyph, as the cards draw a step's. */
 export function planItemGlyph(status: PlanStepStatus): string {
-	const glyph = ITEM_GLYPHS[status];
-	return theme.fg(glyph.color, usesAsciiPlanMarkers() ? glyph.ascii : glyph.unicode);
+	const { glyph, color } = ITEM_GLYPHS[status];
+	return theme.fg(color, glyph);
+}
+
+/** A code span: a run of backticks, closed on its line by the next run of the same length. */
+const CODE_SPAN = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g;
+
+/**
+ * `text` in `color`, its code spans in `codeColor` without their backticks.
+ * Segments are colored apart: a color's end resets the one around it.
+ */
+function styleInlineCode(text: string, color: ThemeColor, codeColor: ThemeColor = "mdCode"): string {
+	let styled = "";
+	let end = 0;
+	for (const span of text.matchAll(CODE_SPAN)) {
+		if (span.index > end) styled += theme.fg(color, text.slice(end, span.index));
+		// One space at each side only separates the code from backticks.
+		styled += theme.fg(codeColor, (span[2] ?? "").replace(/^ (.*[^ ].*) $/, "$1"));
+		end = span.index + span[0].length;
+	}
+	return end < text.length ? styled + theme.fg(color, text.slice(end)) : styled;
 }
 
 /** An outcome's task count as the cards give it: done of all. */
@@ -252,7 +280,8 @@ export function appendPlanItemLines(
 		number.padEnd(options.numberWidth ?? number.length),
 	)} `;
 	const textColumn = visibleWidth(prefix);
-	const text = theme.fg(item.status === "completed" ? "muted" : "text", item.text.replace(/\s+/g, " "));
+	const name = item.text.replace(/\s+/g, " ");
+	const text = item.status === "completed" ? styleInlineCode(name, "muted", "muted") : styleInlineCode(name, "text");
 	if (options.singleLine) {
 		const aside = options.aside === undefined ? "" : theme.fg("muted", `  ${options.aside}`);
 		// The text gives way so its aside stays beside it.
@@ -269,18 +298,33 @@ export function appendPlanItemLines(
 		options.aside === undefined ? "" : `  ${theme.fg("muted", options.aside)}`,
 	);
 	if (item.detail && item.status !== "completed") {
-		appendWrappedPlanLine(lines, " ".repeat(textColumn), theme.fg("muted", item.detail.replace(/\s+/g, " ")), width);
-	}
-	if (item.note) {
-		const arrow = usesAsciiPlanMarkers() ? "->" : "↳";
 		appendWrappedPlanLine(
 			lines,
-			`${" ".repeat(textColumn)}${theme.fg("dim", arrow)} `,
-			theme.fg("dim", item.note),
+			" ".repeat(textColumn),
+			styleInlineCode(item.detail.replace(/\s+/g, " "), "muted"),
+			width,
+		);
+	}
+	if (item.note) {
+		appendWrappedPlanLine(
+			lines,
+			`${" ".repeat(textColumn)}${theme.fg("dim", "↳")} `,
+			styleInlineCode(item.note, "dim"),
 			width,
 		);
 	}
 	return textColumn;
+}
+
+/**
+ * The item an executing plan is on, as the one line a plan view's header keeps
+ * in sight while its body scrolls; no line for a plan that is not executing.
+ */
+export function renderPlanCurrentStep(plan: PlanState | null, width: number): string[] {
+	const lines: string[] = [];
+	const running = getPlanRunningStep(plan);
+	if (running) appendPlanItemLines(lines, running, width, { singleLine: true });
+	return lines;
 }
 
 /**
@@ -305,19 +349,75 @@ export function appendPlanOutcomeLines(
 }
 
 /**
- * A plan's body, as the plan pane and Plan Details show it: its title and
- * summary, where an execution session runs it, then its checklist under the
- * cards' heading. A draft or ready plan shows every group; execution opens
- * only the group it is on.
+ * A plan view's summary as Markdown, kept between renders because a frame can
+ * draw the body more than once. It checks what it was rendered from itself: a
+ * theme change does not reach a view that is unmounted or a fullscreen root.
  */
-export function renderPlanBody(plan: PlanState, width: number): string[] {
-	if (width <= 0) return [];
+export class PlanSummaryView {
+	private summary: string | undefined;
+	private colors: typeof theme.resolvedColors | undefined;
+	private markdown: Markdown | undefined;
+
+	render(summary: string, width: number): readonly string[] {
+		// Each theme has its own colors object.
+		const colors = theme.resolvedColors;
+		if (!this.markdown || this.summary !== summary || this.colors !== colors) {
+			this.summary = summary;
+			this.colors = colors;
+			this.markdown = new Markdown(
+				summary,
+				0,
+				0,
+				getMarkdownTheme(),
+				{ color: (text) => theme.fg("text", text) },
+				{ compactHeadings: true },
+			);
+		}
+		return this.markdown.render(width).lines;
+	}
+}
+
+/** Whether a plan in `phase` is still being decided on: its summary leads its body, where an approved plan's checklist does. */
+function isPlanUnderReview(phase: PlanPhase): boolean {
+	return phase === "draft" || phase === "ready";
+}
+
+/** Whether a view that showed `previous` starts at the top for `next`: another plan, or the same one with its body reordered. */
+export function planBodyRestarts(previous: PlanState | null, next: PlanState | null): boolean {
+	if (previous?.id !== next?.id) return true;
+	return previous !== null && next !== null && isPlanUnderReview(previous.phase) !== isPlanUnderReview(next.phase);
+}
+
+/** Rows of a plan's body, from `start` up to but not including `end`. */
+export interface PlanRowRange {
+	readonly start: number;
+	readonly end: number;
+}
+
+export interface PlanBody {
+	readonly lines: string[];
+	/** The rows of the step execution is on, with its wrapped text, detail, and note. */
+	readonly runningStep: PlanRowRange | undefined;
+}
+
+/**
+ * A plan's body, as the plan pane and Plan Details show it: its title, where
+ * an execution session runs it, then its summary and its checklist under the
+ * cards' heading. The summary leads while the plan is a draft or ready, and
+ * the checklist once it is approved. A draft or ready plan shows every group;
+ * execution opens only the group it is on.
+ */
+export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): PlanBody {
+	if (width <= 0) return { lines: [], runningStep: undefined };
 	const lines: string[] = [];
 	appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", plan.title ?? "Untitled plan")), width);
-	if (plan.summary) {
+	const appendSummary = (): void => {
+		if (!plan.summary) return;
 		lines.push("");
-		appendWrappedPlanLine(lines, "", theme.fg("muted", plan.summary), width);
-	}
+		for (const line of summaryView.render(plan.summary, width)) lines.push(line);
+	};
+	const underReview = isPlanUnderReview(plan.phase);
+	if (underReview) appendSummary();
 	if (plan.phase === "handed_off" && plan.execution) {
 		lines.push("");
 		appendWrappedPlanLine(
@@ -328,6 +428,13 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 		);
 	}
 	lines.push("");
+	const runningStep = appendPlanChecklist(lines, plan, width);
+	if (!underReview) appendSummary();
+	return { lines, runningStep };
+}
+
+/** A plan's checklist under the cards' heading. Returns the rows of the step execution is on. */
+function appendPlanChecklist(lines: string[], plan: PlanState, width: number): PlanRowRange | undefined {
 	const progress = getPlanProgress(plan);
 	const started = getPlanLeafSteps(plan).some((leaf) => leaf.status !== "pending");
 	lines.push(
@@ -342,31 +449,31 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 	);
 	if (plan.steps.length === 0) {
 		lines.push(truncateToWidth(theme.fg("muted", "No steps yet"), width, ""));
-		return lines;
+		return undefined;
 	}
-	const current =
-		plan.phase === "active"
-			? (plan.steps.find((step) => (step.substeps ?? [step]).some((item) => item.status === "in_progress")) ??
-				plan.steps.find((step) => (step.substeps ?? [step]).some((item) => item.status === "pending")))
-			: undefined;
+	const running = getPlanRunningStep(plan);
+	let runningStep: PlanRowRange | undefined;
 	const numberWidth = `${plan.steps.length}`.length;
 	for (const [index, step] of plan.steps.entries()) {
 		const number = `${index + 1}`;
 		const aside = outcomeTaskCount(step);
+		const start = lines.length;
 		const textColumn = appendPlanItemLines(lines, { item: step, number }, width, {
 			numberWidth,
 			...(aside === undefined ? {} : { aside }),
 		});
-		const open =
-			step.substeps !== undefined && (plan.phase === "draft" || plan.phase === "ready" || current === step);
+		if (running?.item === step) runningStep = { start, end: lines.length };
+		const open = step.substeps !== undefined && (isPlanUnderReview(plan.phase) || running?.outcomeIndex === index);
 		if (!open) continue;
 		const substepNumberWidth = `${number}.${step.substeps!.length}`.length;
 		for (const [subindex, substep] of step.substeps!.entries()) {
+			const substepStart = lines.length;
 			appendPlanItemLines(lines, { item: substep, number: `${number}.${subindex + 1}` }, width, {
 				indent: textColumn,
 				numberWidth: substepNumberWidth,
 			});
+			if (running?.item === substep) runningStep = { start: substepStart, end: lines.length };
 		}
 	}
-	return lines;
+	return runningStep;
 }

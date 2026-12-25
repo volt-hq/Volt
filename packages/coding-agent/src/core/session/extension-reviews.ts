@@ -21,14 +21,13 @@ import type {
 } from "../extensions/types.ts";
 import {
 	MAX_PULL_REQUEST_NUMBER,
-	MUTABLE_WORKSPACE_REVIEW_TOOLS,
 	type ReviewCheckoutSetup,
 	type ReviewEffort,
 	type ReviewRunControls,
 	type ReviewTarget,
 } from "../review.ts";
 import { REVIEW_DISCUSSION_SOURCE_ACTION_MESSAGE } from "../review-discussion-policy.ts";
-import type { ReviewEngineRegistry } from "../review-engine.ts";
+import { type ReviewEngineRegistry, ReviewStartError } from "../review-engine.ts";
 import { projectReviewRun } from "../review-projection.ts";
 import { publishReviewRun } from "../review-publish.ts";
 import type { ConversationReviewOptions, StartedConversationReview } from "../review-start.ts";
@@ -83,11 +82,10 @@ export interface ExtensionReviewRunsHost {
 	sessionWriter(): SessionWriter;
 	work(): WorkRegistry;
 	reviewEngines(): ReviewEngineRegistry;
-	/** The names of the conversation's tools: what a standard review's auxiliary tools are checked against. */
-	toolNames(): readonly string[];
 	/** Whether `workId` is work of a kind the extension `owner` registered. */
 	ownsKindWork(owner: string, workId: string): boolean;
 	startReview(target: ReviewTarget, options: ConversationReviewOptions): Promise<StartedConversationReview>;
+	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -239,6 +237,8 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 					`ctx.reviews.start: extension ${owner} was disabled or reloaded while the review started; it was cancelled`,
 				);
 			}
+		} catch (error) {
+			throw error instanceof ReviewStartError ? invalid(error.message) : error;
 		} finally {
 			starting.delete(start);
 			if (starting.size === 0 && this.starting.get(owner) === starting) this.starting.delete(owner);
@@ -262,7 +262,8 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 				}),
 			)
 			.finally(() => this.running.delete(workId));
-		return { id: workId, ended };
+		// Reading the run after the executor detaches still holds a store lease. Drain it before session close.
+		return { id: workId, ended: this.host.trackAncillaryWork(ended) };
 	}
 
 	async result(runId: string): Promise<ExtensionReviewResult | undefined> {
@@ -366,7 +367,7 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		for (const start of starting) start.retired = true;
 		if (running.length === 0 && starting.length === 0) return;
 		await Promise.all(running.map((runId) => work.cancel(runId).catch(() => undefined)));
-		// A start still resolving its target cancels its review whenever it starts: the grace bounds waiting for it too.
+		// A start still being checked cancels its review whenever it starts: the grace bounds waiting for it too.
 		const stopped = Promise.all([
 			...running.map((runId) => work.settled(runId).catch(() => undefined)),
 			...starting.map(async (start) => {
@@ -406,7 +407,7 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		}
 	}
 
-	/** Check an extension's review start: what it reviews, on which engine, with which options. */
+	/** Check the shape of what an extension's review start names; the start itself checks the rest. */
 	private check(
 		owner: string,
 		options: ExtensionReviewStartOptions,
@@ -419,23 +420,12 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		const engine = options.engine === undefined ? undefined : optionalText(options.engine, "engine");
 		const extensionEngine = engine === STANDARD_REVIEW_ENGINE ? undefined : engine;
 		const params = engineParameters(options.params);
-		if (params !== undefined && extensionEngine === undefined) {
-			throw invalid("params need an engine other than standard");
-		}
 		const previousRunId = optionalText(options.previousRunId, "previousRunId");
 		if (options.followUps !== undefined && typeof options.followUps !== "boolean") {
 			throw invalid("followUps must be true or false");
 		}
 		const tools = textList(options.tools, "tools");
 		const setup = checkoutSetup(options.setup);
-		if (setup !== undefined && (tools === undefined || tools.length === 0)) {
-			throw invalid("setup applies to a review whose passes run tools in a checkout: name them in tools");
-		}
-		if (tools !== undefined) {
-			const available = new Set(this.host.toolNames());
-			const refused = tools.filter((name) => !available.has(name) || MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name));
-			if (refused.length > 0) throw invalid(`tools not available to reviews: ${refused.join(", ")}`);
-		}
 		const { parentWorkId } = options;
 		if (
 			parentWorkId !== undefined &&
@@ -479,18 +469,18 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 	/** How review `workId` ended: its run as its record says, else as its work does. */
 	private async end(workId: string): Promise<ExtensionReviewEnd> {
 		const record = await getCanonicalReviewRun(this.host.sessionManager, workId);
-		if (record !== undefined) {
-			return {
-				status: record.status,
-				...(record.errorMessage === undefined ? {} : { error: record.errorMessage }),
-				run: project(record),
-			};
-		}
 		const work = this.host.work().get(workId);
-		return {
-			status: work?.outcome === "cancelled" ? "cancelled" : "failed",
-			error: work?.error ?? "The review ended without a run record",
-		};
+		if (record !== undefined) {
+			// After a failed model request, the work's error is the stored sentence followed by the provider's own text,
+			// which records do not keep. Any other error is the record's: the work's may be cut short.
+			const { errorMessage } = record;
+			const error = errorMessage !== undefined && work?.error?.startsWith(errorMessage) ? work.error : errorMessage;
+			return { status: record.status, ...(error === undefined ? {} : { error }), run: project(record) };
+		}
+		// A review cancelled while it captured what it reviews leaves no record, which is no error.
+		const cancelled = work?.outcome === "cancelled";
+		const error = work?.error ?? (cancelled ? undefined : "The review ended without a run record");
+		return { status: cancelled ? "cancelled" : "failed", ...(error === undefined ? {} : { error }) };
 	}
 }
 

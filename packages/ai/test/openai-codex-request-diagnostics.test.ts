@@ -7,6 +7,7 @@ import {
 	resetOpenAICodexWebSocketDebugStats,
 	streamOpenAICodexResponses,
 } from "../src/providers/openai-codex-responses.ts";
+import { cleanupSessionResources } from "../src/session-resources.ts";
 import type { AssistantMessage, Context, Model } from "../src/types.ts";
 import type { AssistantMessageDiagnostic } from "../src/utils/diagnostics.ts";
 
@@ -178,7 +179,15 @@ function responseEvents(requestNumber: number): Record<string, unknown>[] {
 	];
 }
 
-function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: boolean } = {}) {
+const unsupported = {
+	type: "error",
+	code: "unsupported_value",
+	param: "tool_choice",
+	message: "allowed_tools unsupported",
+};
+function mockTransports(
+	settings: { failWebSocketSend?: boolean; retrySse?: boolean; rejectAt?: number; rejectSse?: boolean } = {},
+) {
 	const websocketBodies: SentBody[] = [];
 	const sseBodies: SentBody[] = [];
 	const sseBodyJson: string[] = [];
@@ -213,6 +222,7 @@ function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: bool
 			websocketBodies.push(JSON.parse(data) as SentBody);
 			if (settings.failWebSocketSend) throw new Error("fixture websocket dispatch failed");
 			const events = responseEvents(websocketBodies.length);
+			if (settings.rejectAt !== undefined) events.splice(settings.rejectAt, events.length, unsupported);
 			queueMicrotask(() => {
 				for (const event of events) this.dispatch("message", { data: JSON.stringify(event) });
 			});
@@ -230,11 +240,15 @@ function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: bool
 
 	const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
 		const url = input.toString();
-		if (url !== endpoint) throw new Error(`Unexpected mocked endpoint: ${url}`);
+		if (url !== endpoint && url !== "https://chatgpt.com/backend-api/codex/responses") {
+			throw new Error(`Unexpected mocked endpoint: ${url}`);
+		}
 		if (typeof init?.body !== "string") throw new Error("Expected serialized SSE request body");
 		sseRequests.push({ url, headers: new Headers(init.headers), method: init.method });
 		sseBodies.push(JSON.parse(init.body) as SentBody);
 		sseBodyJson.push(init.body);
+		if (settings.rejectSse && sseBodies.length === 1)
+			return Response.json({ error: { code: "unsupported_parameter", param: "tool_choice" } }, { status: 400 });
 		if (settings.retrySse && sseBodies.length === 1) {
 			return new Response("service unavailable", { status: 503, headers: { "retry-after-ms": "1" } });
 		}
@@ -248,7 +262,168 @@ function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: bool
 	return { websocketBodies, sseBodies, sseBodyJson, websocketConnections, sseRequests, fetchMock };
 }
 
+describe("Codex workspace cache routing", () => {
+	const direct = { ...model, baseUrl: "https://chatgpt.com/backend-api" };
+	const scoped = { ...options, metadata: { codexCacheWorkspace: hash("workspace") } };
+
+	it("shares the route but keeps socket continuations, request IDs and cache keys per conversation", async () => {
+		const mock = mockTransports();
+		const other = { ...scoped, sessionId: "other-session" };
+		const initial = context();
+		const first = await streamOpenAICodexResponses(direct, initial, scoped).result();
+		const second = await streamOpenAICodexResponses(direct, initial, other).result();
+		await streamOpenAICodexResponses(direct, appendReply(initial, first), scoped).result();
+		await streamOpenAICodexResponses(direct, appendReply(initial, second), other).result();
+
+		expect(mock.websocketConnections).toHaveLength(2);
+		const [a, b] = mock.websocketConnections.map((connection) => connection.headers!);
+		expect(a["session-id"]).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-8[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+		expect(b["session-id"]).toBe(a["session-id"]);
+		expect([a["x-client-request-id"], b["x-client-request-id"]]).toEqual([sessionId, other.sessionId]);
+		expect(mock.websocketBodies.map((body) => body.prompt_cache_key)).toEqual([
+			sessionId,
+			other.sessionId,
+			sessionId,
+			other.sessionId,
+		]);
+		expect(mock.websocketBodies.map((body) => body.previous_response_id)).toEqual([
+			undefined,
+			undefined,
+			first.responseId,
+			second.responseId,
+		]);
+		expect(JSON.stringify(onlyRequestDiagnostic(first))).not.toContain(a["session-id"]);
+		expect(JSON.stringify(mock.websocketBodies)).not.toContain(scoped.metadata.codexCacheWorkspace);
+	});
+
+	it("keeps the same route and conversation ID on WebSocket to SSE fallback", async () => {
+		const mock = mockTransports({ failWebSocketSend: true });
+		const result = await streamOpenAICodexResponses(direct, context(), scoped).result();
+		expect(result.stopReason).toBe("stop");
+		const headers = mock.sseRequests[0].headers;
+		expect(headers.get("session-id")).toBe(mock.websocketConnections[0].headers!["session-id"]);
+		expect(headers.get("session-id")).not.toBe(sessionId);
+		expect(headers.get("x-client-request-id")).toBe(sessionId);
+		expect(mock.sseBodies[0].prompt_cache_key).toBe(sessionId);
+	});
+
+	it("starts a new socket without a continuation when the resolved account changes", async () => {
+		const mock = mockTransports();
+		const initial = context();
+		const first = await streamOpenAICodexResponses(direct, initial, scoped).result();
+		const payload = { "https://api.openai.com/auth": { chatgpt_account_id: "other-account" } };
+		const second = await streamOpenAICodexResponses(direct, appendReply(initial, first), {
+			...scoped,
+			apiKey: `fake.${Buffer.from(JSON.stringify(payload)).toString("base64")}.signature`,
+		}).result();
+		expect(second.stopReason).toBe("stop");
+		expect(mock.websocketConnections).toHaveLength(2);
+		const [a, b] = mock.websocketConnections.map((connection) => connection.headers!);
+		expect(b["session-id"]).not.toBe(a["session-id"]);
+		expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
+	});
+
+	it("keeps conversation routing when the workspace digest is invalid or hashing is unavailable", async () => {
+		const mock = mockTransports();
+		await streamOpenAICodexResponses(direct, context(), {
+			...options,
+			transport: "sse",
+			metadata: { codexCacheWorkspace: "not-a-digest" },
+		}).result();
+		vi.stubGlobal("crypto", undefined);
+		await streamOpenAICodexResponses(direct, context(), { ...scoped, transport: "sse" }).result();
+		expect(mock.sseRequests.map(({ headers }) => headers.get("session-id"))).toEqual([sessionId, sessionId]);
+	});
+
+	it("does not apply the workspace route to custom endpoints or requests with caching disabled", async () => {
+		const mock = mockTransports();
+		await streamOpenAICodexResponses(model, context(), { ...scoped, transport: "sse" }).result();
+		expect(mock.sseRequests[0].headers.get("session-id")).toBe(sessionId);
+		for (let i = 0; i < 2; i++) {
+			await streamOpenAICodexResponses(direct, context(), { ...scoped, cacheRetention: "none" }).result();
+		}
+		const [a, b] = mock.websocketConnections.map((connection) => connection.headers!);
+		expect(a["session-id"]).not.toBe(b["session-id"]);
+		expect(mock.websocketBodies.map((body) => body.prompt_cache_key)).toEqual([undefined, undefined]);
+	});
+});
+
 describe("Codex redacted request diagnostics", () => {
+	it.each(["sse", 0, 1, 4] as const)("recovers from pre-acceptance validation only: %s", async (rejectAt) => {
+		const mock = mockTransports(rejectAt === "sse" ? { rejectSse: true } : { rejectAt });
+		const ctx = context();
+		const tools = ctx.tools!;
+		ctx.providerPrefix = {
+			systemPrompt: "stable",
+			tools: [...tools, { ...tools[0], name: "inactive" }],
+			controls: [{ before: 1, instructions: "policy", active: [tools[0].name] }],
+		};
+		const request = {
+			...options,
+			sessionId: "reject-test",
+			transport: rejectAt === "sse" ? ("sse" as const) : ("auto" as const),
+		};
+		try {
+			const result = await streamOpenAICodexResponses(model, ctx, request).result();
+			if (rejectAt === 1 || rejectAt === 4) {
+				expect(result.stopReason).toBe("error");
+				expect(mock.sseBodies).toHaveLength(0);
+				return;
+			}
+			expect(result.stopReason).toBe("stop");
+			const bodies = [...mock.websocketBodies, ...mock.sseBodies];
+			expect(bodies).toHaveLength(2);
+			expect(bodies[0].tools).toHaveLength(2);
+			expect(bodies[1].tools).toHaveLength(1);
+			expect(bodies[1].previous_response_id).toBeUndefined();
+			expect(bodies[1].tool_choice).toBe("auto");
+			expect(bodies[1].input[0]).toMatchObject({ content: [{ text: ctx.systemPrompt }] });
+		} finally {
+			cleanupSessionResources(request.sessionId);
+		}
+	});
+	it.each(["auto", "websocket-cached", "sse", "fallback"] as const)(
+		"keeps the stable catalog and verifies selector changes on %s",
+		async (transport) => {
+			const mock = mockTransports({ failWebSocketSend: transport === "fallback" });
+			const request = { ...options, transport: transport === "fallback" ? ("auto" as const) : transport };
+			const initial = context();
+			const build = { before: 1, instructions: "Build", active: ["private_tool_name"] };
+			const tools = [...initial.tools!, { ...initial.tools![0], name: "plan" }];
+			initial.providerPrefix = { systemPrompt: "base", tools, controls: [build] };
+			const first = await streamOpenAICodexResponses(model, initial, request).result();
+			const next = appendReply(initial, first);
+			next.tools = [tools[1]];
+			next.providerPrefix = {
+				...initial.providerPrefix,
+				controls: [build, { before: 3, instructions: "Plan", active: ["plan"] }],
+			};
+			const second = await streamOpenAICodexResponses(model, next, request).result();
+			const third = await streamOpenAICodexResponses(model, appendReply(next, second), request).result();
+			expect([first, second, third].map((m) => m.stopReason)).toEqual(["stop", "stop", "stop"]);
+			const socket = transport === "auto" || transport === "websocket-cached";
+			const [a, b, c] = socket ? mock.websocketBodies : mock.sseBodies;
+			expect(a.tools).toHaveLength(2);
+			expect(a.input).toMatchObject([
+				{ role: "developer", content: [{ text: "base" }] },
+				{ role: "developer", content: "Build" },
+				{ role: "user", content: [{ text: "private-first-prompt" }] },
+			]);
+			expect(b.tools).toEqual(a.tools);
+			expect(b.input.slice(0, a.input.length)).toEqual(a.input);
+			expect(b.input.at(-1)).toEqual({ role: "developer", content: "Plan" });
+			expect(b.tool_choice).toEqual({
+				type: "allowed_tools",
+				mode: "auto",
+				tools: [{ type: "function", name: "plan" }],
+			});
+			expect(b.previous_response_id).toBeUndefined();
+			if (socket) {
+				expect(onlyRequestDiagnostic(second).details.continuationReason).toBe("non_input_changed");
+				expect(c.previous_response_id).toBe(second.responseId);
+			}
+		},
+	);
 	it.each(["auto", "websocket-cached"] as const)(
 		"records full, append-only delta, and shorter-prefix requests with %s transport",
 		async (transport) => {
@@ -281,7 +456,7 @@ describe("Codex redacted request diagnostics", () => {
 				{ role: "user", content: [{ type: "input_text", text: "private-next-prompt" }] },
 			]);
 			expect(compactedBody.previous_response_id).toBeUndefined();
-			expect(compactedBody.input).toHaveLength(2);
+			expect(compactedBody.input).toHaveLength(3);
 			expect(compactedBody.input.slice(0, firstBody.input.length)).toEqual(firstBody.input);
 
 			const firstDetails = onlyRequestDiagnostic(first).details;
@@ -363,7 +538,7 @@ describe("Codex redacted request diagnostics", () => {
 			expect(mock.websocketBodies).toHaveLength(2);
 			const [firstBody, compactionBody] = mock.websocketBodies;
 			expect(firstBody.previous_response_id).toBeUndefined();
-			expect(firstBody.input).toHaveLength(2);
+			expect(firstBody.input).toHaveLength(3);
 			const checkpointInput = [{ role: "user", content: [{ type: "input_text", text: checkpointInstruction }] }];
 			expect(compactionBody).toEqual({
 				...firstBody,
@@ -388,7 +563,7 @@ describe("Codex redacted request diagnostics", () => {
 				requestMode: "delta",
 				continuationReason: "eligible",
 				connectionReused: true,
-				fullInputItems: 4,
+				fullInputItems: 5,
 				wireInputItems: 1,
 			});
 			const preCheckpointInput = [
@@ -412,6 +587,34 @@ describe("Codex redacted request diagnostics", () => {
 		},
 	);
 
+	it("replays the full input when the developer prompt changes on a cached WebSocket", async () => {
+		const mock = mockTransports();
+		const firstContext = context();
+		const first = await streamOpenAICodexResponses(model, firstContext, options).result();
+		const nextContext = appendReply(firstContext, first);
+		nextContext.systemPrompt = "private-updated-instructions";
+		const next = await streamOpenAICodexResponses(model, nextContext, options).result();
+
+		expect(next.stopReason).toBe("stop");
+		const [, replay] = mock.websocketBodies;
+		expect(replay.previous_response_id).toBeUndefined();
+		expect(replay).not.toHaveProperty("instructions");
+		expect(replay.input).toMatchObject([
+			{ role: "developer", content: [{ type: "input_text", text: nextContext.systemPrompt }] },
+			{ role: "user" },
+			{ role: "assistant" },
+			{ role: "user" },
+		]);
+		const record = onlyRequestDiagnostic(next);
+		expect(record.details).toMatchObject({
+			requestMode: "full",
+			continuationReason: "input_prefix_changed",
+			connectionReused: true,
+		});
+		expect(record.details.hashes?.inputItems[0]).toBe(hash(replay.input[0]));
+		expect(JSON.stringify(record)).not.toContain(nextContext.systemPrompt);
+	});
+
 	it("identifies the first changed history item without exposing its content", async () => {
 		const mock = mockTransports();
 		const firstContext = context();
@@ -421,7 +624,7 @@ describe("Codex redacted request diagnostics", () => {
 		changedContext.messages[1] = { role: "user", content: "private-replaced-history", timestamp: 2 };
 		const changed = await streamOpenAICodexResponses(model, changedContext, options).result();
 		expect(changed.stopReason).toBe("stop");
-		expect(mock.websocketBodies[1].input).toHaveLength(4);
+		expect(mock.websocketBodies[1].input).toHaveLength(5);
 		expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
 		const originalDetails = onlyRequestDiagnostic(first).details;
 		const changedDetails = onlyRequestDiagnostic(changed).details;
@@ -433,7 +636,7 @@ describe("Codex redacted request diagnostics", () => {
 		expectHashes(changedDetails, mock.websocketBodies[1].input, mock.websocketBodies[1]);
 		const originalHashes = originalDetails.hashes!.inputItems;
 		const changedHashes = changedDetails.hashes!.inputItems;
-		expect(originalHashes.findIndex((value, index) => value !== changedHashes[index])).toBe(1);
+		expect(originalHashes.findIndex((value, index) => value !== changedHashes[index])).toBe(2);
 		expect(changedDetails.hashes?.configuration).toBe(originalDetails.hashes?.configuration);
 		expect(JSON.stringify(requestDiagnostics(changed))).not.toContain("private-replaced-history");
 	});
@@ -454,7 +657,7 @@ describe("Codex redacted request diagnostics", () => {
 				...changedOptions,
 			}).result();
 			expect(second.stopReason).toBe("stop");
-			expect(mock.websocketBodies[1].input).toHaveLength(3);
+			expect(mock.websocketBodies[1].input).toHaveLength(4);
 			expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
 			const firstDetails = onlyRequestDiagnostic(first).details;
 			const secondDetails = onlyRequestDiagnostic(second).details;
@@ -583,8 +786,15 @@ describe("Codex redacted request diagnostics", () => {
 				expect(result.stopReason).toBe("stop");
 				expect(mock.websocketBodies).toHaveLength(1);
 				const body = mock.websocketBodies[0];
-				if (enabled) expectHashes(onlyRequestDiagnostic(result).details, body.input, body);
-				else expect(requestDiagnostics(result)).toEqual([]);
+				const { details } = onlyRequestDiagnostic(result);
+				if (enabled) expectHashes(details, body.input, body);
+				else {
+					expect(details).toStrictEqual({
+						transport: "websocket",
+						continuationReason: "no_previous_response",
+						connectionReused: false,
+					});
+				}
 				outcomes.push({ evaluations, body });
 			}
 			expect(outcomes[1]).toEqual(outcomes[0]);
@@ -696,6 +906,19 @@ describe("Codex redacted request diagnostics", () => {
 		expect(JSON.stringify(records)).toBe(saved);
 	});
 
+	it("records a failed WebSocket dispatch and its SSE fallback in order with diagnostics off", async () => {
+		mockTransports({ failWebSocketSend: true });
+		const result = await streamOpenAICodexResponses(model, context(), {
+			...options,
+			requestDiagnostics: false,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(requestDiagnostics(result).map((record) => record.details)).toStrictEqual([
+			{ transport: "websocket", continuationReason: "no_previous_response", connectionReused: false },
+			{ transport: "sse", continuationReason: "websocket_fallback" },
+		]);
+	});
+
 	it.each([
 		["cache disabled", { cacheRetention: "none" }, "cache_disabled", false],
 		["uncached transport", { transport: "websocket" }, "transport_not_cached", true],
@@ -713,7 +936,7 @@ describe("Codex redacted request diagnostics", () => {
 			).result();
 			expect(second.stopReason).toBe("stop");
 			expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
-			expect(mock.websocketBodies[1].input).toHaveLength(3);
+			expect(mock.websocketBodies[1].input).toHaveLength(4);
 			const details = onlyRequestDiagnostic(second).details;
 			expect(details).toMatchObject({
 				transport: "websocket",
@@ -735,11 +958,14 @@ describe("Codex redacted request diagnostics", () => {
 		"respects requestDiagnostics %s, ignores VOLT_CODEX_REQUEST_DIAGNOSTICS=%s, and keeps the body",
 		async (requested, processFlag, enabled) => {
 			const mock = mockTransports();
+			const digest = vi.spyOn(webcrypto.subtle, "digest");
+			const dispatchOnly = { transport: "sse", continuationReason: "sse_requested" };
 			const baseline = await streamOpenAICodexResponses(model, context(), {
 				...options,
 				transport: "sse",
 				requestDiagnostics: false,
 			}).result();
+			expect(digest).not.toHaveBeenCalled();
 			vi.stubEnv("VOLT_CODEX_REQUEST_DIAGNOSTICS", processFlag);
 			const result = await streamOpenAICodexResponses(model, context(), {
 				...options,
@@ -749,8 +975,14 @@ describe("Codex redacted request diagnostics", () => {
 			expect([baseline.stopReason, result.stopReason]).toEqual(["stop", "stop"]);
 			expect(mock.sseBodyJson).toHaveLength(2);
 			expect(mock.sseBodyJson[1]).toBe(mock.sseBodyJson[0]);
-			expect(requestDiagnostics(baseline)).toEqual([]);
-			expect(requestDiagnostics(result)).toHaveLength(enabled ? 1 : 0);
+			expect(onlyRequestDiagnostic(baseline).details).toStrictEqual(dispatchOnly);
+			const { details } = onlyRequestDiagnostic(result);
+			if (enabled) {
+				expectHashes(details, mock.sseBodies[1].input, mock.sseBodies[1]);
+			} else {
+				expect(details).toStrictEqual(dispatchOnly);
+				expect(digest).not.toHaveBeenCalled();
+			}
 		},
 	);
 
@@ -777,9 +1009,23 @@ describe("Codex redacted request diagnostics", () => {
 					},
 					settings,
 				).result();
-				for (const message of [first, second, compaction]) {
-					expect(message.stopReason).toBe("stop");
-					expect(requestDiagnostics(message)).toHaveLength(enabled ? 1 : 0);
+				const messages = [first, second, compaction];
+				expect(messages.map((message) => message.stopReason)).toEqual(["stop", "stop", "stop"]);
+				const details = messages.map((message) => onlyRequestDiagnostic(message).details);
+				if (!enabled) {
+					expect(details).toStrictEqual(
+						transport === "sse"
+							? messages.map(() => ({ transport: "sse", continuationReason: "sse_requested" }))
+							: [
+									{
+										transport: "websocket",
+										continuationReason: "no_previous_response",
+										connectionReused: false,
+									},
+									{ transport: "websocket", continuationReason: "eligible", connectionReused: true },
+									{ transport: "websocket", continuationReason: "input_shorter", connectionReused: true },
+								],
+					);
 				}
 				sequences.push(transport === "sse" ? mock.sseBodies : mock.websocketBodies);
 			}
@@ -841,8 +1087,8 @@ describe("Codex redacted request diagnostics", () => {
 				requestMode: "full",
 				continuationReason: "no_previous_response",
 				connectionReused: false,
-				fullInputItems: 1,
-				wireInputItems: 1,
+				fullInputItems: 2,
+				wireInputItems: 2,
 				hashesAvailable: false,
 			});
 			expect(JSON.stringify(record)).not.toContain("private-crypto-failure-secret");

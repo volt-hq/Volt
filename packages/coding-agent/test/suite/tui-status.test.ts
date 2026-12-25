@@ -2,9 +2,11 @@
  * The TUI's status from its store (architecture rewrite §10, Phase 6 slice
  * 6): the footer, the working, retry, and compaction indicators, the
  * turn-done alert, and the plan come from the client fold and the live lane;
+ * a goal alerts once, at its end, and counts as working until then;
  * the host's notices and its extensions' errors show as they arrive; the work
  * inspector reads the conversation's work and opens the conversations it
- * links, closed ones and their own children included; extension panels take
+ * links, closed ones and their own children included, and shows a background
+ * subagent and its job as one subagent; extension panels take
  * the keyboard from an empty editor and send their actions as intents.
  */
 
@@ -14,8 +16,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import type { PlanningState } from "@hansjm10/volt-protocol";
+import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall, type JsonObject } from "@hansjm10/volt-ai";
+import type { GoalStatus, PlanningState } from "@hansjm10/volt-protocol";
 import type { TerminalProgress } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME } from "../../src/config.ts";
@@ -23,9 +25,8 @@ import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
 import { reviewWorkInput } from "../../src/core/review-work.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
-import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
 import type { WorkExecution } from "../../src/core/work/registry.ts";
+import { confirmation, delegating, heldChildren, scout } from "./delegated-subagents.ts";
 import { createTuiHarness, type TuiHarness, type TuiHarnessOptions, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = {
@@ -38,6 +39,7 @@ const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, c
 const ESCAPE = "\x1b";
 const ENTER = "\r";
 const TAB = "\t";
+const CTRL_K = "\x0b";
 
 const harnesses: TuiHarness[] = [];
 
@@ -114,7 +116,6 @@ function held(text: string): { step: FauxResponseFactory; started: Promise<void>
 
 describe("the TUI's status from its store", () => {
 	it("shows the footer from the client fold, the live lane, and the catalogs", async () => {
-		vi.stubEnv("VOLT_ASCII", "1");
 		const { harness, tui, session } = await start({
 			extensions: [
 				{
@@ -129,13 +130,13 @@ describe("the TUI's status from its store", () => {
 		await tui.store.client.intent("set_session_name", { name: "Footer test" });
 
 		const shown = await waitForScreen(tui, "faux-1", "Footer test", "build passing", "context");
-		expect(shown).not.toContain("[phone");
+		expect(shown).not.toContain("📱");
 
 		// Paired devices attached to the conversation show from its live `presence`.
 		harness.startup.liveState.set("presence", { kind: "presence", remote: 2 });
-		await waitForScreen(tui, "[phone 2]");
+		await waitForScreen(tui, "📱 2");
 		harness.startup.liveState.set("presence", { kind: "presence", remote: 0 });
-		await waitForScreenWithout(tui, "[phone");
+		await waitForScreenWithout(tui, "📱");
 	});
 
 	it.each(["regular", "fullscreen"] as const)(
@@ -281,36 +282,126 @@ describe("the TUI's status from its store", () => {
 	});
 });
 
-function scout(): SubagentDefinition {
-	const filePath = join("/tmp", "tui-status-agents", "scout.md");
-	return {
-		name: "scout",
-		description: "scout description",
-		systemPrompt: "scout system prompt",
-		allowedSubagents: ["scout"],
-		source: "project",
-		sourceInfo: createSyntheticSourceInfo(filePath, {
-			source: "local",
-			scope: "project",
-			baseDir: join(filePath, ".."),
-		}),
-		filePath,
-	};
-}
-
-/** The confirmation token the subagent tool's preflight returned last in `context`. */
-function confirmation(context: Parameters<FauxResponseFactory>[0]): string {
-	for (let index = context.messages.length - 1; index >= 0; index -= 1) {
-		const message = context.messages[index];
-		if (message?.role !== "toolResult" || message.toolName !== "subagent") continue;
-		const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-		const token = /"confirm": "([^"]+)"/.exec(text)?.[1];
-		if (token) return token;
-	}
-	throw new Error("Expected a subagent spawn confirmation in the preflight result");
+/** A conversation whose model started `call` as a background subagent call, its children held. */
+async function delegated(call: JsonObject, tasks: readonly string[], options: Parameters<typeof start>[0] = {}) {
+	const started = await start({ subagents: [scout()], whenUnattached: "keep", ...options });
+	const children = heldChildren(tasks);
+	started.harness.faux.setResponses(Array.from({ length: 30 }, () => delegating(call, children)));
+	await started.session.prompt("Delegate it");
+	const work = (kind: string) => started.session.work.list().filter((record) => record.kind === kind);
+	return { ...started, children, work };
 }
 
 describe("the work inspector from the store", () => {
+	it("shows a background subagent and its job as one row, which opens the subagent during its run and after", async () => {
+		const task = "look into the chat scroll that sticks";
+		const title = "Investigate the stuck chat scroll";
+		const { tui, access, children, work } = await delegated({ agent: "scout", task, description: title }, [task]);
+		await waitForScreen(tui, `Work · ⠊⠱ running · subagent · ${title}`);
+		access.showWorkInspector();
+		const list = await waitForScreen(tui, "│ 1 running ", "→ ⠊⠱ running · subagent · ", title);
+		expect(list.match(/⠊⠱ running · subagent · /g)).toHaveLength(1);
+		expect(list).not.toContain("⠊⠱ running · job · ");
+
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "subagent · ⠊⠱ running", title);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, " · read-only", `› ${task}`);
+
+		children.release(task);
+		await vi.waitFor(
+			() =>
+				expect([...work("job"), ...work("subagent")].map((record) => record.outcome)).toEqual([
+					"completed",
+					"completed",
+				]),
+			{ timeout: 10_000 },
+		);
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, "subagent · ⢾⡷ completed", title);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "closed, read-only", `Report of ${task}`);
+	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"says why a background subagent failed in the conversation it opens (%s)",
+		async (tuiMode) => {
+			const task = "look into the chat scroll that sticks";
+			const { tui, access, children, work } = await delegated({ agent: "scout", task }, [task], { tuiMode });
+			children.fail(task);
+			await vi.waitFor(() => expect(work("subagent").map((record) => record.outcome)).toEqual(["failed"]), {
+				timeout: 10_000,
+			});
+			access.showWorkInspector();
+			await waitForScreen(tui, "→ ⡱⢎ failed · subagent · ");
+			tui.terminal.sendInput(ENTER);
+			await waitForScreen(tui, "subagent · ⡱⢎ failed");
+			tui.terminal.sendInput(ENTER);
+			const shown = await waitForScreen(tui, "closed, read-only", `› ${task}`, `[failure] No answer for ${task}`);
+			expect(shown.indexOf("[failure]")).toBeGreaterThan(shown.indexOf(`› ${task}`));
+		},
+	);
+
+	it("cancels a background subagent and its job as one, without a notice to the agent", async () => {
+		const task = "look into the chat scroll that sticks";
+		const title = "Investigate the stuck chat scroll";
+		const { harness, tui, access, session, work } = await delegated({ agent: "scout", task, description: title }, [
+			task,
+		]);
+		await waitForScreen(tui, `Work · ⠊⠱ running · subagent · ${title}`);
+		// The parent's three requests and the child's one.
+		await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(4), { timeout: 10_000 });
+		access.showWorkInspector();
+		await waitForScreen(tui, "→ ⠊⠱ running · subagent · ");
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "Cancel this work?", title);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "subagent · ⠒⠒ cancelled", title);
+
+		await session.work.waitForIdle();
+		await session.waitForIdle();
+		expect(work("job").map((record) => record.outcome)).toEqual(["cancelled"]);
+		expect(work("subagent").map((record) => record.outcome)).toEqual(["cancelled"]);
+		expect(session.messages.filter((message) => message.role === "custom")).toEqual([]);
+		expect(harness.faux.state.callCount).toBe(4);
+	});
+
+	it("shows three background subagents as a row each beside their job, and cancels one of them alone", async () => {
+		const tasks = ["audit package one", "audit package two", "audit package three"];
+		const title = "Audit the three packages";
+		const { tui, access, work } = await delegated(
+			{ tasks: tasks.map((task) => ({ agent: "scout", task })), description: title },
+			tasks,
+		);
+		const footer = (shown: string) => shown.split("\n").filter((line) => line.startsWith("Work · "));
+		expect(footer(await waitForScreen(tui, "· +2 "))).toEqual([
+			expect.stringMatching(new RegExp(`^Work · ⠊⠱ running · subagent · ${title} · .*\\+2 `)),
+		]);
+
+		access.showWorkInspector();
+		const list = await waitForScreen(tui, "│ 4 running ", "→ ⠊⠱ running · subagent · ");
+		expect(list.match(/⠊⠱ running · subagent · /g)).toHaveLength(3);
+		expect(list.match(/⠊⠱ running · job · /g)).toHaveLength(1);
+
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "Cancel this work?");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "subagent · ⠒⠒ cancelled");
+		expect(
+			work("subagent")
+				.map((record) => record.outcome ?? "open")
+				.sort(),
+		).toEqual(["cancelled", "open", "open"]);
+		expect(work("job").map((record) => record.outcome)).toEqual([undefined]);
+
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, "3 running · 1 cancelled");
+		tui.terminal.sendInput(ESCAPE);
+		expect(footer(await waitForScreen(tui, "· +1 "))).toEqual([
+			expect.stringMatching(new RegExp(`^Work · ⠊⠱ running · subagent · ${title} · .*\\+1 `)),
+		]);
+	});
+
 	it("opens a subagent's closed conversation, and from its work the closed grandchild", async () => {
 		const { harness, tui, access } = await start({ subagents: [scout()], whenUnattached: "keep" });
 		const spawn = { agent: "scout", task: "dig deeper" };
@@ -330,7 +421,7 @@ describe("the work inspector from the store", () => {
 		});
 
 		access.showWorkInspector();
-		await waitForScreen(tui, "─ Work ", "✓ completed", "subagent");
+		await waitForScreen(tui, "─ Work ", "⢾⡷ completed", "subagent");
 		tui.terminal.sendInput(ENTER);
 		await waitForScreen(tui, workId);
 		// The child closed: it opens read-only from its log, with its own work.
@@ -584,6 +675,183 @@ describe("the TUI's program status (OSC 7501)", () => {
 		tui.mode.stop("resume-hint");
 		await tui.terminal.flush();
 		expect(tui.terminal.programStatusEvents.filter((event) => event.type === "report")).toEqual([]);
+	});
+});
+
+describe("a goal's alert and program status", () => {
+	const app = "volt";
+	const GOAL_WAITS = "GOAL · waiting · Escape stop";
+	const GOAL_STOPPED = "GOAL · stopped · /goal resumes";
+
+	async function startGoalTui(mode: "bell" | "notify", options: Parameters<typeof start>[0] = {}) {
+		const started = await start({
+			...options,
+			globalSettings: { retry: { enabled: false }, ...options.globalSettings, terminal: { turnDoneAlert: mode } },
+		});
+		const { tui, session, harness } = started;
+		await waitForProgramStatus(tui, { state: "idle", app });
+		/** What each alert said, and how the goal was then. */
+		const alerts: Array<{ goal: GoalStatus | undefined; text?: string }> = [];
+		vi.spyOn(tui.terminal, "alert").mockImplementation(() => {
+			alerts.push({ goal: session.planningState.goal?.status });
+		});
+		vi.spyOn(tui.terminal, "notify").mockImplementation((_title, text) => {
+			alerts.push({ goal: session.planningState.goal?.status, text });
+		});
+		const directory = basename(harness.startup.cwd);
+		return {
+			...started,
+			alerts,
+			directory,
+			/** Commit the goal as `status`, a new one when there is none: what ends it here is not what the test is about. */
+			async setGoal(status: GoalStatus): Promise<void> {
+				const goal = session.planningState.goal ?? {
+					id: "goal-1",
+					sessionId: "any-session",
+					objective: "Complete the CSV export",
+					items: [],
+					assumptions: [],
+					checks: 0,
+				};
+				await session.sessionWriter.appendPlanningState({ mode: "build", plan: null, goal: { ...goal, status } });
+				await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe(status));
+			},
+			/** Run a prompt after the goal. Its own alert comes after any the goal still had to give, and is told from them. */
+			async promptAfterwards(): Promise<void> {
+				const before = alerts.length;
+				harness.faux.setResponses([fauxAssistantMessage("You are welcome")]);
+				await session.prompt("Thanks");
+				await vi.waitFor(() => expect(alerts.length).toBeGreaterThan(before));
+				await waitForScreen(tui, "You are welcome");
+			},
+			/** The states reported from report `from` on, each run of equal ones once. */
+			async reported(from = 0): Promise<string[]> {
+				await tui.terminal.flush();
+				return tui.terminal.programStatusEvents
+					.slice(from)
+					.flatMap((event) => (event.type === "report" ? (/state=(\w+)/.exec(event.body)?.[1] ?? []) : []))
+					.filter((state, index, states) => state !== states[index - 1]);
+			},
+		};
+	}
+
+	it("rings once for a goal of five turns, when it ended between them, and is working until then", async () => {
+		const { tui, harness, alerts, reported, promptAfterwards } = await startGoalTui("bell", {
+			responses: Array.from({ length: 5 }, () => "Nothing changed"),
+		});
+		const from = tui.terminal.programStatusEvents.length;
+		await tui.submit("/goal Complete the CSV export");
+		await waitForScreen(
+			tui,
+			"GOAL · incomplete · /goal resumes",
+			"goal · INCOMPLETE",
+			"no progress in 5 turns in a row",
+		);
+		await waitForProgramStatus(tui, { state: "done", app });
+		await vi.waitFor(() => expect(alerts).toHaveLength(1));
+		expect(harness.faux.state.callCount).toBe(5);
+		expect((await reported(from)).filter((state) => state !== "idle")).toEqual(["working", "done"]);
+
+		await promptAfterwards();
+		expect(alerts).toEqual([{ goal: "incomplete" }, { goal: "incomplete" }]);
+	});
+
+	it("says that a goal is complete once the turn it completed in ended, and nothing of it afterwards", async () => {
+		const { tui, harness, alerts, directory, setGoal, promptAfterwards } = await startGoalTui("notify");
+		const report = held("Here is the report");
+		harness.faux.setResponses([report.step]);
+		await tui.submit("/goal Complete the CSV export");
+		await report.started;
+		await setGoal("complete");
+		await waitForScreen(tui, "ASK VOLT · BUILD");
+		await waitForProgramStatus(tui, { state: "working", app });
+		expect(alerts).toEqual([]);
+
+		report.release();
+		await vi.waitFor(() => expect(alerts).toHaveLength(1));
+		await waitForProgramStatus(tui, { state: "done", app });
+		await promptAfterwards();
+		expect(alerts.map(({ text }) => text)).toEqual([
+			`Goal complete · ${directory}`,
+			`Finished responding · ${directory}`,
+		]);
+	});
+
+	it("alerts for no turn of a goal that waits, and for its end even when an extension aborted the last one", async () => {
+		const { tui, harness, session, alerts, directory, setGoal, promptAfterwards } = await startGoalTui("notify");
+		await setGoal("active");
+		await waitForScreen(tui, GOAL_WAITS);
+		await waitForProgramStatus(tui, { state: "working", app });
+		harness.faux.setResponses([
+			fauxAssistantMessage("A turn that ends"),
+			fauxAssistantMessage("", { stopReason: "aborted" }),
+		]);
+		await session.prompt("one");
+		await session.prompt("two");
+		await waitForScreen(tui, GOAL_WAITS, "A turn that ends");
+		await waitForProgramStatus(tui, { state: "working", app });
+
+		await setGoal("incomplete");
+		await waitForProgramStatus(tui, { state: "done", app });
+		await promptAfterwards();
+		expect(alerts.map(({ text }) => text)).toEqual([
+			`Goal incomplete · ${directory}`,
+			`Finished responding · ${directory}`,
+		]);
+	});
+
+	it.each<{ when: string; turn: "runs" | "ended"; retry?: true; committed?: true }>([
+		{ when: "during its turn", turn: "runs" },
+		{ when: "between its turns", turn: "ended" },
+		{ when: "while a failed request waits to be retried", turn: "runs", retry: true },
+		{ when: "so, with the stop recorded before the run ends", turn: "runs", retry: true, committed: true },
+	])("alerts for no goal the user stopped $when, and reports idle", async ({ turn, retry, committed }) => {
+		const { tui, harness, session, alerts, setGoal, promptAfterwards } = await startGoalTui("bell", {
+			globalSettings: { retry: { enabled: retry === true, maxRetries: 3, baseDelayMs: 30_000 } },
+		});
+		const running = held("Never shown");
+		if (turn === "ended") {
+			await setGoal("active");
+			harness.faux.setResponses([fauxAssistantMessage("A turn that ends")]);
+			await session.prompt("one");
+			await waitForScreen(tui, GOAL_WAITS, "A turn that ends");
+		} else {
+			harness.faux.setResponses([
+				retry
+					? fauxAssistantMessage("", {
+							stopReason: "error",
+							error: { kind: "overloaded", retryable: true, message: "overloaded_error" },
+						})
+					: running.step,
+			]);
+			await tui.submit("/goal Complete the CSV export");
+			if (retry) await waitForScreen(tui, "Retrying (1/3) in");
+			else await running.started;
+		}
+		if (committed) await setGoal("stopped");
+		await waitForProgramStatus(tui, { state: "working", app });
+		tui.terminal.sendInput(ESCAPE);
+		running.release();
+		await waitForScreen(tui, GOAL_STOPPED);
+		await session.waitForIdle();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		await promptAfterwards();
+		expect(alerts).toHaveLength(1);
+	});
+
+	it("alerts for no goal whose last turn the user aborted after it was complete", async () => {
+		const { tui, harness, session, alerts, setGoal, promptAfterwards } = await startGoalTui("bell");
+		const report = held("Never shown");
+		harness.faux.setResponses([report.step]);
+		await tui.submit("/goal Complete the CSV export");
+		await report.started;
+		await setGoal("complete");
+		tui.terminal.sendInput(ESCAPE);
+		report.release();
+		await session.waitForIdle();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		await promptAfterwards();
+		expect(alerts).toHaveLength(1);
 	});
 });
 
@@ -944,6 +1212,8 @@ describe("the TUI's working directory (OSC 7)", () => {
 			await waitForScreenWithout(tui, "worktree of");
 			expect(titles.at(-1)).toMatch(/ repo$/);
 		} finally {
+			// The session still runs in `home`. Close it first: Windows cannot remove a directory in use.
+			for (const harness of harnesses.splice(0)) await harness.cleanup();
 			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 		}
 	});

@@ -1,3 +1,4 @@
+import { oneLine } from "../tools/present-utils.ts";
 import { serverMatchesToolFilters, serverTrustsToolRead } from "./config.ts";
 import type { McpDiscoveryMetadata, McpDiscoveryTool } from "./metadata-cache.ts";
 import { classifyMcpToolRisk, isMcpToolTrustedReadCandidate } from "./safety.ts";
@@ -56,14 +57,6 @@ function normalizeLimit(limit: number | undefined): number {
 		return DEFAULT_MCP_SEARCH_LIMIT;
 	}
 	return Math.max(1, Math.min(MAX_MCP_SEARCH_LIMIT, Math.floor(limit)));
-}
-
-function boundedSummary(value: string | undefined): string {
-	const normalized = (value ?? "").replace(/\s+/g, " ").trim();
-	if (!normalized) {
-		return "No description.";
-	}
-	return normalized.length <= 180 ? normalized : `${normalized.slice(0, 177)}...`;
 }
 
 interface PreparedTool {
@@ -175,7 +168,7 @@ function searchPreparedMetadata(
 			server: server.id,
 			tool: tool.name,
 			title: tool.title ?? tool.name,
-			summary: boundedSummary(tool.description),
+			summary: oneLine(tool.description ?? "", 180) || "No description.",
 			risk: classifyMcpToolRisk(tool),
 			trustedRead: serverTrustsToolRead(server, tool.name) && isMcpToolTrustedReadCandidate(tool),
 			metadataHash,

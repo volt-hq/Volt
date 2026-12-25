@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createReviewSeedMessage, type ReviewUsageSnapshot, runReview } from "../../src/core/review.ts";
+import { createReviewSeedMessage, runReview } from "../../src/core/review.ts";
 import { STATIC_REVIEW_LIMITATION } from "../../src/core/review-presentation.ts";
 import type { ReviewCandidate, ReviewCandidateReport, ReviewVerificationReport } from "../../src/core/review-report.ts";
 import { type ReviewSnapshot, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
@@ -111,7 +111,7 @@ describe("review completeness recovery", () => {
 		}
 		writeFileSync(
 			join(harness.tempDir, "budget.ts"),
-			"export const output = 8192;\nexport const reasoning = 'minimal';\n",
+			"export const output = 8192;\nexport const reasoning = 'minimal';\nexport function budget(n: number) { return Math.max(8192, n); }\n",
 		);
 		for (const args of [
 			["add", "budget.ts"],
@@ -122,7 +122,7 @@ describe("review completeness recovery", () => {
 		}
 		writeFileSync(
 			join(harness.tempDir, "budget.ts"),
-			"export const output = 4096;\nexport const reasoning = 'high';\n",
+			"export const output = 4096;\nexport const reasoning = 'high';\nexport function budget(n: number) { return Math.max(4096, n); }\n",
 		);
 		const resolved = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
 			maxCommitRefBytes: 1024,
@@ -169,9 +169,98 @@ describe("review completeness recovery", () => {
 		});
 	}
 
+	it("admits a replayed omission without rediscovery, keeping PR presentation blind even through repair", async () => {
+		const passes: string[] = [];
+		const anchor = { ...location, startLine: 3, endLine: 3 };
+		const lines = { startLine: 3, endLine: 3 };
+		const verify = analysis("report_review_verification", verification(false));
+		verify.pop();
+		let proofId = "";
+		let blindPrompt = "";
+		const submit = (repair: boolean) =>
+			fauxAssistantMessage(
+				fauxToolCall("report_review_verification", {
+					...verification(false, repair ? [] : [candidate]),
+					reproduced: [
+						{ candidate: { ...candidate, changeLocation: anchor }, proofId, actual: "4096", rationale: PRIVATE },
+					],
+				} as never),
+				{ stopReason: "toolUse" },
+			);
+		// The replay must use the captured blobs, even if the workspace has moved on.
+		writeFileSync(join(harness.tempDir, "budget.ts"), "unrelated workspace edit");
+		harness.setResponses([
+			...analysis("report_review_candidates", empty),
+			...verify,
+			fauxAssistantMessage(
+				fauxToolCall("replay_regression", {
+					path: location.path,
+					base: lines,
+					head: lines,
+					args: "[0]",
+					expected: "8192",
+					controlArgs: "[9000]",
+					expectedControl: "9000",
+				}),
+				{ stopReason: "toolUse" },
+			),
+			(context) => {
+				const result = getMessageText(context.messages.at(-1));
+				proofId = /"proofId":"([a-f0-9-]+)"/.exec(result)?.[1] ?? "";
+				return submit(false); // Duplicate decision must trigger repair, not commit a partial pair.
+			},
+			() => submit(true),
+			...presentation(false, (prompt, tools) => {
+				blindPrompt = prompt;
+				expect(tools).not.toContain("replay_regression");
+				expect(tools).not.toContain("review_context");
+			}),
+		]);
+		const result = await run({ streamlined: true, onPass: (phase) => passes.push(phase) });
+		expect(proofId).not.toBe("");
+		expect(result.errorMessage).toBeUndefined();
+		expect(passes).toEqual(["discovery", "verification", "presentation"]);
+		expect(result.parsed).toMatchObject({
+			completionStatus: "complete",
+			overallCorrectness: "incorrect",
+			findings: [{ title: "Output budget can be consumed by reasoning", changeLocation: anchor }],
+		});
+		for (const secret of [PRIVATE, proofId]) {
+			expect(blindPrompt).not.toContain(secret);
+			expect(JSON.stringify(result)).not.toContain(secret);
+		}
+		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
+	it("routes unverifiable replay claims through the ordinary bounded challenge without dropping supplied P3s", async () => {
+		delete snapshot.codeHostContext;
+		const optional = { ...candidate, priority: 3 as const, candidateId: "optional", rootCauseKey: "comment" };
+		const claim = {
+			...verification(false, [optional]),
+			reproduced: [{ candidate, proofId: "invented", actual: "4096", rationale: "unconfirmed" }],
+		};
+		harness.setResponses([
+			...analysis("report_review_candidates", { ...empty, candidates: [optional] }, false),
+			...analysis("report_review_verification", claim, false),
+			...analysis("report_review_candidates", empty, false),
+			...analysis("report_review_verification", claim, false),
+			...presentation(true, () => {}),
+		]);
+		const rounds: number[] = [];
+		const result = await run({
+			streamlined: true,
+			onPass: (pass, round) => {
+				if (pass === "discovery") rounds.push(round);
+			},
+		});
+		expect(result.errorMessage).toBeUndefined();
+		expect(rounds).toEqual([1, 2]);
+		expect(result.parsed).toMatchObject({ completionStatus: "incomplete", findings: [{ priority: 3 }] });
+		expect(result.parsed?.verificationChallenge).toContain("Unverified concern");
+	});
+
 	it("recovers an omitted issue through fresh discovery, verification, and blind presentation", async () => {
 		const presentations: string[] = [];
-		const usage: ReviewUsageSnapshot[] = [];
 		let followUpContext = "";
 		const followUp = analysis("report_review_candidates", { ...empty, candidates: [candidate] });
 		followUp[0] = (context) => {
@@ -188,7 +277,7 @@ describe("review completeness recovery", () => {
 				expect(tools).not.toContain("review_context");
 			}),
 		]);
-		const result = await run({ onUsage: (value) => usage.push(value) });
+		const result = await run();
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.parsed).toMatchObject({
 			completionStatus: "complete",
@@ -204,8 +293,6 @@ describe("review completeness recovery", () => {
 		expect(presentations[0]).not.toContain(PRIVATE);
 		expect(harness.getPendingResponseCount()).toBe(0);
 		expect(harness.faux.state.callCount).toBe(18);
-		for (let i = 1; i < usage.length; i++)
-			expect(usage[i]!.totals.input).toBeGreaterThanOrEqual(usage[i - 1]!.totals.input);
 	});
 
 	it("retains initial candidates when follow-up discovery supplies only additions", async () => {
@@ -336,7 +423,6 @@ describe("review completeness recovery", () => {
 	it("does not require local findings to pass optional concern presentation", async () => {
 		delete snapshot.codeHostContext;
 		const localCandidate = { ...candidate, title: "Keep the output budget" };
-		const usage: ReviewUsageSnapshot[] = [];
 		harness.setResponses([
 			...analysis("report_review_candidates", { ...empty, candidates: [localCandidate] }, false),
 			...analysis("report_review_verification", verification(true, [localCandidate]), false),
@@ -349,7 +435,7 @@ describe("review completeness recovery", () => {
 				error: { kind: "unknown", retryable: false, message: "Presentation provider failure" },
 			}),
 		]);
-		const result = await run({ onUsage: (value) => usage.push(value) });
+		const result = await run();
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.parsed?.findings).toMatchObject([
 			{ title: localCandidate.title, verification: { outcome: "accepted" } },
@@ -357,8 +443,6 @@ describe("review completeness recovery", () => {
 		expect(result.parsed?.verificationChallenge).toContain("budget.ts:1-1");
 		expect(result.parsed?.verificationChallenge).toContain("Review presentation model request failed");
 		expect(harness.faux.state.callCount).toBe(8);
-		for (let i = 1; i < usage.length; i++)
-			expect(usage[i]!.totals.input).toBeGreaterThanOrEqual(usage[i - 1]!.totals.input);
 	});
 
 	it("can resolve an unsubstantiated challenge without inventing a finding", async () => {

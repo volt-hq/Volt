@@ -3,6 +3,7 @@
  */
 
 import { ProcessTerminal, setKeybindings, TuiMainScreen } from "@hansjm10/volt-tui";
+import { getAgentDir } from "../config.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import { deleteStoredSession } from "../core/session-delete.ts";
 import type { SessionInfo, SessionListProgress, SessionReference } from "../core/session-manager.ts";
@@ -10,6 +11,7 @@ import {
 	SessionSelectorComponent,
 	type SessionSelectorItem,
 } from "../modes/interactive/components/session-selector.ts";
+import { terminalView } from "../modes/interactive/terminal-view.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 
 type SessionsLoader = (onProgress?: SessionListProgress, query?: string) => Promise<SessionInfo[]>;
@@ -58,10 +60,20 @@ export async function selectSession(
 		return ref;
 	};
 	return new Promise((resolve) => {
-		const ui = new TuiMainScreen(new ProcessTerminal());
+		const view = terminalView();
+		const ui = new TuiMainScreen(view?.terminal ?? new ProcessTerminal(), undefined, getAgentDir());
 		const keybindings = KeybindingsManager.create();
 		setKeybindings(keybindings);
 		let resolved = false;
+		const cancel = () => {
+			if (resolved) return;
+			resolved = true;
+			view?.disconnected.removeEventListener("abort", cancel);
+			ui.stop();
+			resolve(null);
+		};
+		if (view?.disconnected.aborted) return resolve(null);
+		view?.disconnected.addEventListener("abort", cancel, { once: true });
 
 		const selector = new SessionSelectorComponent(
 			listed(currentSessionsLoader),
@@ -69,18 +81,14 @@ export async function selectSession(
 			(session) => {
 				if (!resolved) {
 					resolved = true;
+					view?.disconnected.removeEventListener("abort", cancel);
 					ui.stop();
 					resolve(refOf(session));
 				}
 			},
+			cancel,
 			() => {
-				if (!resolved) {
-					resolved = true;
-					ui.stop();
-					resolve(null);
-				}
-			},
-			() => {
+				if (view) return cancel();
 				ui.stop();
 				process.exit(0);
 			},

@@ -148,6 +148,7 @@ export interface Settings {
 	defaultModel?: string;
 	personality?: Personality; // default: "default"
 	defaultThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	defaultFastMode?: boolean; // New sessions on supported models; global settings and global profiles only
 	transport?: TransportSetting; // default: "auto"
 	steeringMode?: "all" | "one-at-a-time";
 	followUpMode?: "all" | "one-at-a-time";
@@ -162,6 +163,7 @@ export interface Settings {
 	quietStartup?: boolean;
 	defaultProjectTrust?: DefaultProjectTrust; // default: "ask"; global setting only
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
+	requireBashDescription?: boolean; // default: true - every bash call must give a description, which titles its card
 	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
 	collapseChangelog?: boolean; // Show condensed changelog after update (use /changelog for full)
 	enableInstallTelemetry?: boolean; // default: true - anonymous version/update ping after changelog-detected updates
@@ -238,10 +240,14 @@ export interface ScratchSettings {
 }
 
 export interface RemoteSettings {
-	/** Tool allowlist for daemon-owned headless runtimes only. */
-	allowTools?: string[];
+	/** Exact tool names taken away from conversations a phone opens. Global only: profiles and projects are ignored. */
+	denyTools?: string[];
 	/** Discover exact pull-request associations for trusted Work sessions. Default: true. */
 	pullRequestDiscovery?: boolean;
+	/** Advertise a paired host on private IPv4 networks. Global only, default true. */
+	lanDiscovery?: boolean;
+	/** The Volt relay environment of a computer without relay credentials. Global only, default `production`. */
+	relay?: "production" | "testflight";
 }
 
 /** Deep merge records: overrides take precedence, nested objects merge recursively, arrays replace. */
@@ -389,6 +395,7 @@ export interface SettingsManagerCreateOptions {
 }
 
 export interface SettingsStorage {
+	readCurrent(scope: SettingsScope): string | undefined;
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
 }
 
@@ -415,6 +422,10 @@ export class FileSettingsStorage implements SettingsStorage {
 		const resolvedAgentDir = resolvePath(agentDir);
 		this.globalSettingsPath = join(resolvedAgentDir, "settings.json");
 		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
+	}
+
+	private settingsPath(scope: SettingsScope): string {
+		return scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 	}
 
 	private acquireLockSyncWithRetry(path: string): () => void {
@@ -456,13 +467,14 @@ export class FileSettingsStorage implements SettingsStorage {
 		}
 	}
 
-	private readCurrent(scope: SettingsScope, path: string): string | undefined {
+	private readSettingsFile(scope: SettingsScope, path: string): string | undefined {
 		if (!existsSync(path)) return undefined;
 		if (scope === "global") {
 			hardenPrivateRegularFileSync(path);
 		} else {
 			const stat = lstatSync(path);
-			if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+			// A link count of 0 is a file a writer replaced during the check, not a link.
+			if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
 				throw new Error(`Refusing to use non-regular project settings file: ${path}`);
 			}
 		}
@@ -482,8 +494,16 @@ export class FileSettingsStorage implements SettingsStorage {
 		});
 	}
 
+	/** Reads without the lock: a writer replaces the file whole, so this sees the old text or the new one. */
+	readCurrent(scope: SettingsScope): string | undefined {
+		const path = this.settingsPath(scope);
+		if (!existsSync(path)) return undefined;
+		this.prepareDirectory(scope, dirname(path));
+		return this.readSettingsFile(scope, path);
+	}
+
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
+		const path = this.settingsPath(scope);
 		const dir = dirname(path);
 
 		let release: (() => void) | undefined;
@@ -491,7 +511,7 @@ export class FileSettingsStorage implements SettingsStorage {
 			if (existsSync(path)) {
 				this.prepareDirectory(scope, dir);
 				release = this.acquireLockSyncWithRetry(path);
-				const next = fn(this.readCurrent(scope, path));
+				const next = fn(this.readSettingsFile(scope, path));
 				if (next !== undefined) this.writeNext(scope, path, next);
 				return;
 			}
@@ -500,7 +520,7 @@ export class FileSettingsStorage implements SettingsStorage {
 			if (initialNext === undefined) return;
 			this.prepareDirectory(scope, dir);
 			release = this.acquireLockSyncWithRetry(path);
-			const current = this.readCurrent(scope, path);
+			const current = this.readSettingsFile(scope, path);
 			const next = current === undefined ? initialNext : fn(current);
 			if (next !== undefined) this.writeNext(scope, path, next);
 		} finally {
@@ -515,9 +535,12 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	private global: string | undefined;
 	private project: string | undefined;
 
+	readCurrent(scope: SettingsScope): string | undefined {
+		return scope === "global" ? this.global : this.project;
+	}
+
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		const current = scope === "global" ? this.global : this.project;
-		const next = fn(current);
+		const next = fn(this.readCurrent(scope));
 		if (next !== undefined) {
 			if (scope === "global") {
 				this.global = next;
@@ -753,11 +776,7 @@ export class SettingsManager {
 	): { settings: Settings; error: Error | null } {
 		if (scope === "project" && !projectTrusted) return { settings: {}, error: null };
 		try {
-			let content: string | undefined;
-			storage.withLock(scope, (current) => {
-				content = current;
-				return undefined;
-			});
+			const content = storage.readCurrent(scope);
 			const settings = content ? parseSettingsObject(content) : {};
 			const warnings = SettingsManager.validateSettingsAt(settings, "", scope);
 			if (isSettingsRecord(settings.profiles)) {
@@ -1071,7 +1090,6 @@ export class SettingsManager {
 				throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`, { cause: loadError });
 			}
 			task();
-			this.clearModifiedScope(scope);
 			// A later accepted write may already have changed the effective values.
 			// Publish only once the latest snapshot is durable, not after an older write.
 			if (this.writeWatermark === write) this.notifySettingsObservers();
@@ -1111,6 +1129,13 @@ export class SettingsManager {
 		return snapshot;
 	}
 
+	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings): void {
+		this.storage.withLock(scope, (current) => {
+			const settings = current ? parseSettingsObject(current) : {};
+			return JSON.stringify(merge(settings), null, 2);
+		});
+	}
+
 	private persistScopedSettings(
 		scope: SettingsScope,
 		snapshotSettings: Settings,
@@ -1120,8 +1145,7 @@ export class SettingsManager {
 		modifiedProfileNestedFields: ModifiedProfileNestedFields,
 		modifiedCompactionThresholds?: Map<string | undefined, Set<string>>,
 	): void {
-		this.storage.withLock(scope, (current) => {
-			const currentFileSettings = current ? parseSettingsObject(current) : {};
+		this.writeSettings(scope, (currentFileSettings) => {
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
 				const value = snapshotSettings[field];
@@ -1200,8 +1224,9 @@ export class SettingsManager {
 				}
 			}
 
-			return JSON.stringify(mergedSettings, null, 2);
+			return mergedSettings;
 		});
+		this.clearModifiedScope(scope);
 	}
 
 	private save(): void {
@@ -1414,6 +1439,26 @@ export class SettingsManager {
 		});
 	}
 
+	/** A trusted project can select the global profile, but only global settings supply the Fast default. */
+	getDefaultFastMode(): boolean {
+		return this.globalEffectiveSettings.defaultFastMode === true;
+	}
+
+	setDefaultFastMode(enabled: boolean): void {
+		if (this.globalSettingsLoadError) {
+			throw new Error("Host global settings could not be loaded; repair them and reload");
+		}
+		// Keep this choice out of other saves' snapshots: a failed /fast must never be retried by an unrelated edit.
+		const profile = this.activeProfile;
+		const change = { defaultFastMode: enabled };
+		const patch = profile ? { profiles: { [profile]: change } } : change;
+		this.enqueueWrite("global", () => {
+			this.writeSettings("global", (current) => deepMergeSettings(current, patch));
+			this.globalSettings = deepMergeSettings(this.globalSettings, patch);
+			this.mergeEffectiveSettings(false);
+		});
+	}
+
 	getTransport(): TransportSetting {
 		return this.settings.transport ?? "auto";
 	}
@@ -1619,6 +1664,38 @@ export class SettingsManager {
 		return typeof days === "number" && Number.isFinite(days) && days >= 0 ? days : DEFAULT_SCRATCH_RETENTION_DAYS;
 	}
 
+	/** `remote.denyTools` as the global settings hold it, unvalidated: the daemon refuses to start on an invalid value. */
+	getRemoteDenyTools(): unknown {
+		return this.globalSettings.remote?.denyTools;
+	}
+
+	/** `remote.relay` as the global settings hold it. Throws for any other value: the daemon refuses to start on it. */
+	getRemoteRelay(): RemoteSettings["relay"] {
+		const relay: unknown = this.globalSettings.remote?.relay;
+		if (relay === undefined || relay === "production" || relay === "testflight") return relay;
+		throw new Error('invalid remote.relay setting: expected "production" or "testflight"');
+	}
+
+	/**
+	 * The path of every `remote.allowTools` left in the global settings and their profiles, active or not and
+	 * whatever its value. The setting is gone; the daemon gives phones no tools while one remains.
+	 */
+	getLeftoverRemoteAllowTools(): string[] {
+		const profiles: unknown = this.globalSettings.profiles;
+		const holders: Array<[path: string, settings: unknown]> = [["", this.globalSettings]];
+		for (const [name, profile] of Object.entries(isSettingsRecord(profiles) ? profiles : {})) {
+			holders.push([`profiles.${name}.`, profile]);
+		}
+		return holders
+			.filter(
+				([, settings]) =>
+					isSettingsRecord(settings) &&
+					isSettingsRecord(settings.remote) &&
+					Object.hasOwn(settings.remote, "allowTools"),
+			)
+			.map(([path]) => `${path}remote.allowTools`);
+	}
+
 	getShellCommandPrefix(): string | undefined {
 		return this.settings.shellCommandPrefix;
 	}
@@ -1627,6 +1704,11 @@ export class SettingsManager {
 		this.updateGlobalSettings("shellCommandPrefix", (settings) => {
 			settings.shellCommandPrefix = prefix;
 		});
+	}
+
+	/** Whether every bash call must give a `description`: unless `requireBashDescription` is false. */
+	getRequireBashDescription(): boolean {
+		return this.settings.requireBashDescription !== false;
 	}
 
 	getNpmCommand(): string[] | undefined {

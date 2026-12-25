@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
 import {
@@ -9,8 +8,9 @@ import {
 	type RemoteCapability,
 	type RpcSessionListItem,
 } from "@hansjm10/volt-protocol";
-import { remoteReviewEngineView, reviewEngineView } from "../../extensions/inventory.ts";
+import { remoteReviewEngineView, reviewEngineView, standardReviewOptions } from "../../extensions/inventory.ts";
 import type { ExtensionRunner } from "../../extensions/runner.ts";
+import type { SessionPage, SessionPageRange } from "../../host/session-summaries.ts";
 import { getMcpRpcCapabilities, listMcpRpcServers } from "../../mcp/rpc.ts";
 import type { McpGatewayExecutionContext } from "../../mcp/types.ts";
 import { listAuthProviders } from "../../provider-auth.ts";
@@ -18,14 +18,17 @@ import { toIrohRemoteAgentOptionsCatalogModel } from "../../remote/iroh/agent-op
 import { getReviewGeneral } from "../../review-links.ts";
 import { projectReviewRun } from "../../review-projection.ts";
 import { getCanonicalReviewRun, listCanonicalReviewRuns } from "../../review-state.ts";
+import { createReviewFileMetadata } from "../../review-target-metadata.ts";
+import { activeReviewFiles } from "../../review-work.ts";
 import type { SubscriptionUsageReport } from "../../subscription-usage.ts";
+import { plainOutput } from "../../ui/ansi-tokens.ts";
 import type { WorkOutput } from "../../work/registry.ts";
 import { targetOf } from "../intents/conversation.ts";
 import { mcpManagerOf, workspaceService } from "../intents/host.ts";
 import { intentRegistry } from "../intents/index.ts";
-import { runReviewDiscussion } from "../intents/review.ts";
+import { listReviewRefs, runReviewDiscussion } from "../intents/review.ts";
 import { intentStateOf } from "../intents/state.ts";
-import { type IntentContext, missingCapability } from "../intents/types.ts";
+import { type IntentContext, missingCapability, WorkspaceIntentError } from "../intents/types.ts";
 import { conversationInfoQuery, resourcesQuery, toolsQuery } from "./conversation.ts";
 import {
 	editorCompletionsQuery,
@@ -124,6 +127,8 @@ export const modelsQuery = defineQuery({
 		const scoped = session.scopedModels.filter((scopedModel) => registry.hasConfiguredAuth(scopedModel.model));
 		const cycleScope: ReadonlyArray<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> =
 			session.scopedModels.length > 0 ? scoped : models.map((model) => ({ model }));
+		// It names a path on this machine, so it stays with clients in the host's trust domain.
+		const error = ctx.profile.name === "local" ? registry.getError() : undefined;
 		return {
 			models: models.map((model) => ({
 				...toIrohRemoteAgentOptionsCatalogModel(model),
@@ -134,6 +139,7 @@ export const modelsQuery = defineQuery({
 				modelId: model.id,
 				...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 			})),
+			...(error === undefined ? {} : { error }),
 		};
 	},
 });
@@ -160,13 +166,6 @@ export const sessionsQuery = defineQuery({
 		if (listWorkspace && (params.scope !== undefined || params.search !== undefined)) {
 			throw new QueryRejectedError("invalid_input", "This host lists its workspace's sessions alone");
 		}
-		const listed: RpcSessionListItem[] = listWorkspace
-			? await listWorkspace()
-			: await targetOf(ctx).conversation.listSessions({
-					...(params.scope === undefined ? {} : { scope: params.scope }),
-					...(params.search === undefined ? {} : { search: params.search }),
-				});
-		const sessions = remote ? listed.map(remoteSessionItem) : listed;
 		const start = params.cursor === undefined ? 0 : Number(params.cursor);
 		if (
 			!Number.isSafeInteger(start) ||
@@ -175,9 +174,18 @@ export const sessionsQuery = defineQuery({
 		) {
 			throw new QueryRejectedError("invalid_input", "Unknown sessions cursor");
 		}
-		const end = params.limit === undefined ? sessions.length : Math.min(sessions.length, start + params.limit);
-		const hasMore = end < sessions.length;
-		return { sessions: sessions.slice(start, end), hasMore, nextCursor: hasMore ? String(end) : null };
+		const range: SessionPageRange = { start, ...(params.limit === undefined ? {} : { limit: params.limit }) };
+		const { sessions, hasMore }: SessionPage<RpcSessionListItem> = listWorkspace
+			? await listWorkspace(range)
+			: await targetOf(ctx).conversation.listSessions(range, {
+					...(params.scope === undefined ? {} : { scope: params.scope }),
+					...(params.search === undefined ? {} : { search: params.search }),
+				});
+		return {
+			sessions: remote ? sessions.map(remoteSessionItem) : sessions,
+			hasMore,
+			nextCursor: hasMore ? String(start + sessions.length) : null,
+		};
 	},
 });
 
@@ -369,9 +377,7 @@ export const workOutputQuery = defineQuery({
 		}
 		if (!output) throw new QueryRejectedError("invalid_input", `Unknown work ${JSON.stringify(params.workId)}`);
 		// Plain text, its paths redacted for the subscriber before it is cut into chunks.
-		let plain = stripVTControlCharacters(output.text)
-			.replace(/\r\n?/g, "\n")
-			.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+		let plain = plainOutput(output.text, output.final);
 		if (output.truncated && ctx.subscriber?.projection.fidelity === "transcript") {
 			// The kept tail starts mid-line, where a root may have been cut: a transcript projection starts at the next line.
 			const lineEnd = plain.indexOf("\n");
@@ -483,13 +489,48 @@ export const prReviewQuery = defineQuery({
 	run: (ctx, params) => workspaceService(ctx, "resolvePrReview").operation(params),
 });
 
-/** The open pull requests a numbered `pr_review` could resolve, to choose one to review. */
+/** The open pull requests a numbered `pr_review` could resolve, with what the code host says of each. */
 export const pullRequestsQuery = defineQuery({
 	name: "pull_requests",
 	scope: "host",
 	remote: "safe",
 	requires: observe,
 	run: (ctx, params) => workspaceService(ctx, "listPullRequests").operation(params),
+});
+
+/** The open issues of the repository `pull_requests` lists for the same source: what names each, not what it says. */
+export const issuesQuery = defineQuery({
+	name: "issues",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	run: (ctx, params) => workspaceService(ctx, "listIssues").operation(params),
+});
+
+/** The workspace's checkouts on a registered code host, each a `pull_requests` and `issues` source. */
+export const repositoriesQuery = defineQuery({
+	name: "repositories",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	run: (ctx) => workspaceService(ctx, "listRepositories").operation(),
+});
+
+/** What the `review` intent's `base` and `ref` completions list at a checkout, before a conversation exists there. */
+export const reviewRefsQuery = defineQuery({
+	name: "review_refs",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	async run(ctx, params) {
+		const { name, operation } = workspaceService(ctx, "reviewSource");
+		try {
+			return { workspaceName: name, ...(await listReviewRefs(await operation(params), ctx.profile)) };
+		} catch {
+			// The client sees a stable code: what failed can name host paths.
+			throw new WorkspaceIntentError("review_refs_failed");
+		}
+	},
 });
 
 /** What a new conversation in the workspace would load, on hosts that evaluate it without one (the daemon). */
@@ -622,10 +663,25 @@ export const reviewEnginesQuery = defineQuery({
 	...review,
 	name: "review.engines",
 	async run(ctx) {
-		const views = targetOf(ctx).session.reviewEngines.list().map(reviewEngineView);
+		const { session } = targetOf(ctx);
+		const views = session.reviewEngines.list().map(reviewEngineView);
 		return {
+			...standardReviewOptions(session.settingsManager.isProjectTrusted()),
 			engines: ctx.profile.name === "remote" ? views.flatMap((view) => remoteReviewEngineView(view) ?? []) : views,
 		};
+	},
+});
+
+export const reviewFilesQuery = defineQuery({
+	...review,
+	name: "review.files",
+	async run(ctx, { runId }) {
+		const { session } = targetOf(ctx);
+		const files = activeReviewFiles(session.work, runId);
+		if (files) return { runId, files };
+		const record = await getCanonicalReviewRun(session.sessionManager, runId);
+		if (!record) throw new QueryRejectedError("unavailable", "Review files are unavailable for this run");
+		return { runId, files: createReviewFileMetadata(record.target.files, record.target.fileSummary) };
 	},
 });
 
@@ -690,6 +746,9 @@ export const BUILTIN_QUERIES = {
 	workspace_directories: workspaceDirectoriesQuery,
 	pr_review: prReviewQuery,
 	pull_requests: pullRequestsQuery,
+	issues: issuesQuery,
+	repositories: repositoriesQuery,
+	review_refs: reviewRefsQuery,
 	extension_inventory: extensionInventoryQuery,
 	"mcp.capabilities": mcpCapabilitiesQuery,
 	"mcp.servers": mcpServersQuery,
@@ -704,6 +763,7 @@ export const BUILTIN_QUERIES = {
 	"review.discussions": reviewDiscussionsQuery,
 	"review.discussion_source": reviewDiscussionSourceQuery,
 	"review.engines": reviewEnginesQuery,
+	"review.files": reviewFilesQuery,
 	"review.general": reviewGeneralQuery,
 	"review.result": reviewResultQuery,
 	"review.runs": reviewRunsQuery,

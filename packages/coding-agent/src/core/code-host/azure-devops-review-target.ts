@@ -13,6 +13,7 @@ import {
 } from "./azure-devops-rest.ts";
 import {
 	reviewTargetFailure as failure,
+	type ReviewRemoteOptions,
 	type ReviewTargetFailure,
 	readReviewRemoteUrls,
 	selectCurrentReviewRemote,
@@ -38,7 +39,7 @@ export interface AzureDevOpsReviewTarget {
 	title?: string;
 }
 
-type TargetOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "number" | "maxPullRequestNumber" | "signal">;
+type TargetOptions = ReviewRemoteOptions & Pick<ReviewCodeHostContextCaptureOptions, "number" | "maxPullRequestNumber">;
 
 /** The REST path of a repository's resources, its segments encoded. */
 export function azureDevOpsRepositoryPath(name: AzureDevOpsRepositoryName, repositoryId = name.repository): string {
@@ -52,7 +53,7 @@ export function sameAzureDevOpsName(left: unknown, right: string): boolean {
 
 async function resolveRemoteRepository(
 	remote: string,
-	options: TargetOptions,
+	options: ReviewRemoteOptions,
 ): Promise<
 	| { ok: true; repository: CanonicalCodeHostRepository; name: AzureDevOpsRepositoryName; remoteUrl: string }
 	| ReviewTargetFailure
@@ -77,6 +78,28 @@ async function resolveRemoteRepository(
 	}
 	// Git fetch uses the first URL; retain that exact validated transport, not just its repository name.
 	return { ok: true, repository, name, remoteUrl: urls[0]! };
+}
+
+/** The Azure DevOps repository a numbered review resolves in: a checkout's tracking remote, origin, or only remote. */
+export interface AzureDevOpsReviewRepository {
+	ok: true;
+	repository: CanonicalCodeHostRepository;
+	name: AzureDevOpsRepositoryName;
+	remote: string;
+	remoteUrl: string;
+}
+
+/**
+ * The repository a numbered review in `cwd` resolves in, when that is one Azure DevOps repository. Throws when
+ * Git metadata cannot be read.
+ */
+export async function resolveAzureDevOpsReviewRepository(
+	options: ReviewRemoteOptions,
+): Promise<AzureDevOpsReviewRepository | ReviewTargetFailure> {
+	const selected = await selectNumberedReviewRemote(options);
+	if (!selected.ok) return selected;
+	const resolved = await resolveRemoteRepository(selected.remote, options);
+	return resolved.ok ? { ...resolved, remote: selected.remote } : resolved;
 }
 
 function cancelledOr(options: TargetOptions, message: string): ReviewTargetFailure {

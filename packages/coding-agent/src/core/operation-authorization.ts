@@ -77,6 +77,7 @@ const STATIC_RESOLVERS = new Map<string, ToolOperationResolver>([
 	["grep", staticResolver("workspace.read")],
 	["find", staticResolver("workspace.read")],
 	["ls", staticResolver("workspace.read")],
+	["display_image", staticResolver("workspace.read")],
 	["web_search", staticResolver("network.read")],
 	["web_fetch", staticResolver("network.read")],
 	["edit", staticResolver("workspace.write")],
@@ -89,6 +90,7 @@ const STATIC_RESOLVERS = new Map<string, ToolOperationResolver>([
 	["request_user_input", staticResolver("session.input")],
 	["update_plan_progress", staticResolver("session.execution")],
 	["request_replan", staticResolver("session.execution")],
+	["update_goal", staticResolver("session.execution")],
 ]);
 
 const READ_ONLY_LSP_ACTIONS = new Set([

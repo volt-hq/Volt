@@ -6,9 +6,11 @@
  * item carries its presentation, presented with its tool call's arguments
  * from the entry's ancestors; a custom message whose type has a presenter
  * carries its presentation. On a transcript projection, a work notice's text
- * is rebuilt from its details.
+ * is rebuilt from its details, and a fixed line stands for the error of a call
+ * whose arguments failed validation.
  */
 
+import type { InvalidArgumentsDetails } from "@hansjm10/volt-agent-core";
 import type { ImageContent, JsonValue, TextContent, ToolCall } from "@hansjm10/volt-ai";
 import {
 	type ToolPresentation,
@@ -155,6 +157,25 @@ export function transcriptWorkNoticeText(entry: CommittedSessionEntry, projectio
 	return lines.join("\n");
 }
 
+/** What a transcript projection shows for the error of a call whose arguments failed validation. */
+const INVALID_ARGUMENTS_TEXT =
+	"The call's arguments failed validation. They are not shown here because they can hold a secret.";
+
+/**
+ * A tool result's content as `projection` shows it. The error of a call whose
+ * arguments failed validation quotes them, and a transcript projection leaves
+ * a call's arguments out, so there a fixed line stands for that error. The
+ * result's details tell, not its text, which a tool can print too.
+ */
+export function toolResultContent(
+	message: { content: ReadonlyArray<TextContent | ImageContent>; details?: unknown; isError: boolean },
+	projection: Projection,
+): ReadonlyArray<TextContent | ImageContent> {
+	if (projection.fidelity !== "transcript" || !message.isError) return message.content;
+	const details = message.details as Partial<InvalidArgumentsDetails> | null | undefined;
+	return details?.invalidArguments === true ? [{ type: "text", text: INVALID_ARGUMENTS_TEXT }] : message.content;
+}
+
 function assistantItem(
 	content: ReadonlyArray<TextContent | { type: "thinking"; thinking: string; redacted?: boolean } | ToolCall>,
 	stopReason: TranscriptItem["stopReason"],
@@ -229,7 +250,8 @@ function toolResultItem(
 	const call = findToolCall(entry, message.toolCallId, source);
 	const args = call === undefined ? undefined : projection.source(call).arguments;
 	const status = message.isError ? "failed" : "completed";
-	const imageCount = messageImages(message.content).length;
+	const content = toolResultContent(message, projection);
+	const imageCount = messageImages(content).length;
 	const presentation = projectToolPresentation(
 		toolName,
 		{
@@ -237,7 +259,7 @@ function toolResultItem(
 			argsComplete: true,
 			state: "done",
 			result: {
-				content: message.content,
+				content,
 				...(message.details === undefined ? {} : { details: message.details }),
 				isError: message.isError,
 				partial: false,
@@ -263,7 +285,14 @@ function toolResultItem(
 }
 
 function bashItem(
-	message: { command: string; output: string; exitCode?: number; cancelled: boolean; truncated: boolean },
+	message: {
+		command: string;
+		output: string;
+		exitCode?: number;
+		cancelled: boolean;
+		truncated: boolean;
+		durationMs?: number;
+	},
 	source: ProjectionSource,
 	projection: Projection,
 ): TranscriptItem {
@@ -298,6 +327,7 @@ function bashItem(
 		truncated: text.truncated,
 		toolName: "bash",
 		status,
+		...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
 		presentation,
 	};
 }
@@ -314,10 +344,32 @@ export function transcriptClientMessageId(entry: CommittedSessionEntry, projecti
 }
 
 /**
+ * The projection's source of `entry`, which its view and its `content` parts
+ * are made from. The text of an `mcp` result is JSON that holds descriptions
+ * the host cut to a bound, so a transcript projection also drops the start of
+ * a root each cut left. That is done to the raw text: on Windows, redaction
+ * can turn backslashes into slashes, which hides such a start.
+ */
+export function transcriptSource(entry: CommittedSessionEntry, projection: Projection): CommittedSessionEntry {
+	if (
+		projection.fidelity !== "transcript" ||
+		entry.type !== "message" ||
+		entry.message.role !== "toolResult" ||
+		entry.message.toolName !== "mcp"
+	) {
+		return projection.source(entry);
+	}
+	const content = entry.message.content.map((block) =>
+		block.type === "text" ? { ...block, text: projection.sourceCut(block.text) } : block,
+	);
+	return projection.source({ ...entry, message: { ...entry.message, content } });
+}
+
+/**
  * The transcript view of a message-like entry, or none for an entry no
  * transcript shows. The view is projected from the projection's source of
- * the entry, so the remote projection's paths are redacted before any text
- * is cut.
+ * the entry (`transcriptSource`), so the remote projection's paths are
+ * redacted before any text is cut.
  */
 export function projectTranscriptItem(
 	entry: CommittedSessionEntry,
@@ -325,7 +377,7 @@ export function projectTranscriptItem(
 	projection: Projection,
 ): TranscriptItem | undefined {
 	const notice = transcriptWorkNoticeText(entry, projection);
-	if (notice === undefined) return viewOf(entry, projection.source(entry), source, projection);
+	if (notice === undefined) return viewOf(entry, transcriptSource(entry, projection), source, projection);
 	const text = boundScalars(notice, projection.textScalars);
 	return { role: customRole(WORK_NOTICE_CUSTOM_TYPE), text: text.text, truncated: text.truncated };
 }

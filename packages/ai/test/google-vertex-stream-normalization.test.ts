@@ -201,8 +201,12 @@ describe("Google Vertex stream normalization", () => {
 		expect(textStarts.map((event) => event.contentIndex)).toEqual([1, 4]);
 		expect(toolStarts.map((event) => event.contentIndex)).toEqual([2, 3]);
 		expect(toolStarts[0]).toMatchObject({ id: "call-1", name: "lookup" });
-		expect(toolStarts[1]?.id).toMatch(/^lookup_\d+_\d+$/);
-		expect(toolStarts[1]?.id).not.toBe("call-1");
+		const freshId = toolStarts[1]?.id;
+		expect(freshId).toMatch(/^[A-Za-z0-9_-]{1,40}$/);
+		expect(freshId).not.toBe("call-1");
+		const toolEnds = events.filter((event) => event.type === "toolcall_end");
+		expect(toolEnds.map((event) => event.toolCall.id)).toEqual(["call-1", freshId]);
+		expect(result.content[3]).toMatchObject({ type: "toolCall", id: freshId });
 
 		const toolDeltas = events.filter((event) => event.type === "toolcall_delta");
 		expect(toolDeltas.map((event) => event.argsTextDelta)).toEqual(['{"query":"first"}', '{"query":"second"}']);

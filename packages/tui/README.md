@@ -21,7 +21,7 @@ under the MIT License.
 
 ## Quick Start
 
-```typescript
+```typescript check
 import { type TUI, Text, Editor, ProcessTerminal, TuiMainScreen, matchesKey } from "@hansjm10/volt-tui";
 
 // Create terminal
@@ -89,7 +89,7 @@ tui.addInputListener(handleApplicationShortcut);
 
 `TuiAltScreen` can render an explicit terminal-height layout. `VStack` and `HStack` allocate constrained regions, while `ScrollView` owns scrolling for one region. These constrained semantics apply only when a layout root is mounted on `TuiAltScreen`; `TuiMainScreen` renders the ordinary unbounded component document and leaves scrolling to the terminal.
 
-```typescript
+```typescript check tui_editor
 import {
   Container,
   isViewportTUI,
@@ -189,7 +189,7 @@ const handle = tui.showOverlay(component, {
   margin: { top: 1, right: 2, bottom: 1, left: 2 },
 
   // Responsive visibility
-  visible: (termWidth, termHeight) => termWidth >= 100  // Hide on narrow terminals
+  visible: (termWidth, termHeight) => termWidth >= 100, // Hide on narrow terminals
 
   // Focus behavior
   nonCapturing: true       // Don't auto-focus when shown
@@ -244,7 +244,8 @@ interface RenderFrame {
 interface Component {
   render(width: number): RenderFrame;
   handleInput?(data: string): void;
-  invalidate?(): void;
+  handleMouse?(event: MouseEvent): boolean | undefined;
+  invalidate(): void;
 }
 ```
 
@@ -252,7 +253,10 @@ interface Component {
 |--------|-------------|
 | `render(width)` | Returns all rendered lines and explicit image placements. Each line **must not exceed `width`** or the TUI renderer will error. Use `truncateToWidth()` or manual wrapping to ensure this. |
 | `handleInput?(data)` | Called when the component has focus and receives keyboard input. The `data` string contains raw terminal input (may include ANSI escape sequences). |
-| `invalidate?()` | Called to clear any cached render state. Components should re-render from scratch on the next `render()` call. |
+| `handleMouse?(event)` | Called in fullscreen mode for a mouse press, release or move over the component. Return `true` to stop the event; otherwise it goes on to the component this one is laid out in. |
+| `invalidate()` | Called to clear any cached render state. Components should re-render from scratch on the next `render()` call. |
+
+A `MouseEvent` has a `kind` (`down`, `up` or `move`), a `button` (`left`, `middle`, `right` or `none`), the modifiers `shift`, `ctrl` and `alt`, the cell on the screen (`screenX`, `screenY`) and the cell within the component (`x`, `y`), all counted from 0. `y` is the component's own line, also when its top is cropped or scrolled away; for a `ScrollView` or `VirtualList` it is the row of the viewport. Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList` and components added with `tui.addChild()` get none, and no component gets any while an overlay is visible. Act on `down`: `up` goes to whatever is under the pointer by then, and a `down` that no component handles starts a text selection, which keeps the mouse until the release. There is no leave event, and moves without a button do not arrive under tmux, screen or Zellij, so nothing needed may depend on hover. A handled `down` or `up` renders; after a `move` the component requests a render itself.
 
 Text-only components return `createRenderFrame(lines)`. Components that combine children must use frame helpers such as `concatRenderFrames()`, `sliceRenderFrame()`, `spliceRenderFrameRows()`, `prefixRenderFrame()`, and `mapRenderFrameLines()` so image placements are translated or clipped with the lines. Reading `child.render(width).lines` is appropriate only at a true text-only boundary such as HTML export, not while composing another component.
 
@@ -279,6 +283,8 @@ class MyInput implements Component, Focusable {
     // Emit marker right before the fake cursor
     return createRenderFrame([`> ${beforeCursor}${marker}\x1b[7m${atCursor}\x1b[27m${afterCursor}`]);
   }
+
+  invalidate(): void {}
 }
 ```
 
@@ -292,7 +298,7 @@ The cursor remains hidden by default. This keeps the fake cursor rendering, whil
 
 **Container components with embedded inputs:** When a container component (dialog, selector, etc.) contains an `Input` or `Editor` child, the container must implement `Focusable` and propagate the focus state to the child:
 
-```typescript
+```typescript check
 import { Container, type Focusable, Input } from "@hansjm10/volt-tui";
 
 class SearchDialog extends Container implements Focusable {
@@ -361,7 +367,9 @@ text.setCustomBgFn((text) => chalk.bgBlue(text));
 
 Single-line text that truncates to fit viewport width. Useful for status lines and headers.
 
-```typescript
+```typescript check
+import { TruncatedText } from "@hansjm10/volt-tui";
+
 const truncated = new TruncatedText(
   "This is a very long line that will be truncated...",
   0,  // paddingX (default: 0)
@@ -373,7 +381,9 @@ const truncated = new TruncatedText(
 
 Single-line text input with horizontal scrolling.
 
-```typescript
+```typescript check
+import { Input } from "@hansjm10/volt-tui";
+
 const input = new Input();
 input.onSubmit = (value) => console.log(value);
 input.setValue("initial");
@@ -475,10 +485,15 @@ const md = new Markdown(
   1,              // paddingX
   1,              // paddingY
   theme,          // MarkdownTheme
-  defaultStyle    // optional DefaultTextStyle
+  defaultStyle,   // optional DefaultTextStyle
+  options         // optional MarkdownOptions
 );
 md.setText("Updated markdown");
 ```
+
+**Options:**
+- `preserveOrderedListMarkers` - Keep the source's list markers instead of normalizing them
+- `compactHeadings` - Set headings without `#` markers or an added blank row below, and give the heading style to bold text that labels a section: alone on its line, or ending in a colon at the start of one
 
 **Features:**
 - Headings, bold, italic, code blocks, lists, links, blockquotes
@@ -606,7 +621,9 @@ settings.updateValue("theme", "light");
 
 Empty lines for vertical spacing.
 
-```typescript
+```typescript check
+import { Spacer } from "@hansjm10/volt-tui";
+
 const spacer = new Spacer(2); // 2 empty lines (default: 1)
 ```
 
@@ -648,7 +665,7 @@ Sixel is disabled inside tmux and GNU screen because these sessions do not relia
 
 Supports both slash commands and file paths.
 
-```typescript
+```typescript check tui_editor
 import { CombinedAutocompleteProvider } from "@hansjm10/volt-tui";
 
 const provider = new CombinedAutocompleteProvider(
@@ -715,15 +732,21 @@ The TUI works with any object implementing the `Terminal` interface:
 interface Terminal {
   start(onInput: (data: string) => void, onResize: () => void): void;
   stop(): void;
+  drainInput(maxMs?: number, idleMs?: number): Promise<void>;
   write(data: string): void;
   get columns(): number;
   get rows(): number;
+  get kittyProtocolActive(): boolean;
   moveBy(lines: number): void;
   hideCursor(): void;
   showCursor(): void;
   clearLine(): void;
   clearFromCursor(): void;
   clearScreen(): void;
+  setTitle(title: string): void;
+  alert(): void;
+  notify(title: string, body: string): void;
+  get focusState(): TerminalFocusState;
 }
 ```
 
@@ -733,7 +756,7 @@ interface Terminal {
 
 ## Utilities
 
-```typescript
+```typescript check
 import { visibleWidth, truncateToWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
 
 // Get visible width of string (ignoring ANSI codes)
@@ -758,7 +781,7 @@ When creating custom components, **each line in the returned frame must not exce
 
 Use `matchesKey()` with the `Key` helper for keyboard input:
 
-```typescript
+```typescript check
 import {
   createRenderFrame,
   matchesKey,
@@ -793,6 +816,8 @@ class MyInteractiveComponent implements Component {
       return truncateToWidth(prefix + item, width);
     }));
   }
+
+  invalidate(): void {}
 }
 ```
 
@@ -800,7 +825,7 @@ class MyInteractiveComponent implements Component {
 
 Use the provided utilities to ensure lines fit:
 
-```typescript
+```typescript check
 import {
   createRenderFrame,
   visibleWidth,
@@ -829,6 +854,8 @@ class MyComponent implements Component {
     // Pad to exact width (optional, for backgrounds)
     return createRenderFrame([line + " ".repeat(width - visible)]);
   }
+
+  invalidate(): void {}
 }
 ```
 
@@ -839,8 +866,9 @@ Both `visibleWidth()` and `truncateToWidth()` correctly handle ANSI escape codes
 - `visibleWidth()` ignores ANSI codes when calculating width
 - `truncateToWidth()` preserves ANSI codes and properly closes them when truncating
 
-```typescript
+```typescript check
 import chalk from "chalk";
+import { visibleWidth, truncateToWidth } from "@hansjm10/volt-tui";
 
 const styled = chalk.red("Hello") + " " + chalk.blue("World");
 const width = visibleWidth(styled); // 11 (not counting ANSI codes)
@@ -851,9 +879,11 @@ const truncated = truncateToWidth(styled, 8); // Red "Hello" + " W..." with prop
 
 For performance, components should cache their rendered output and only re-render when necessary:
 
-```typescript
+```typescript check
+import { createRenderFrame, truncateToWidth, type Component, type RenderFrame } from "@hansjm10/volt-tui";
+
 class CachedComponent implements Component {
-  private text: string;
+  private text = "Hello World";
   private cachedWidth?: number;
   private cachedFrame?: RenderFrame;
 
@@ -901,6 +931,24 @@ npm run check
 # Run the demo
 npx tsx test/chat-simple.ts
 ```
+
+### Runtime profiling
+
+To diagnose lag after startup, run from the repository root:
+
+```bash
+VOLT_TUI_PROFILE=1 ./volt-test.sh --tui-mode fullscreen
+```
+
+Scroll for a few seconds before and during the slow workload. Compare those windows in `~/.volt/agent/tui-profile-<pid>.jsonl` (or the configured agent/log directory). Volt creates the directory if needed. Each renderer queues a summary about once a second and when it stops. The CLI can exit before the final write completes, so collect several full windows before quitting. Writes to the same file stay in order across renderer switches. If a write is still pending, the next periodic window grows rather than queuing more writes. Profiling is off by default and records no input, prompts, or terminal contents. Leave `VOLT_TUI_WRITE_LOG` off while profiling: its synchronous file writes affect the measurements.
+
+Each line has a UTC end time (`at`), `mode`, elapsed `windowMs`, CPU time for the TUI process only (`cpuMs`), and the renderer's cumulative `getRenderMetrics()` counters (`totals`). Timings are per window, in milliseconds, with `count` and, when nonempty, `p50`, `p95`, and `max`:
+
+- `loopLateMs`: event-loop sampling delay beyond the 10 ms sampling interval. `loaderLateMs`: how late animated loader ticks ran relative to the 80 ms interval of the shared animation clock. A loader that survives a restart or mode switch starts a new baseline on its first tick, excluding time spent suspended.
+- `frameMs`: time in the renderer, including synchronous `writeMs` calls for frame output. These passive timings do not measure terminal round trips or when the terminal paints pixels.
+- `scrollToFrameMs` and `inputToFrameMs`: from handling a fullscreen scroll (including prompt lookup, selection auto-scroll and scrollbar drags that move the viewport) or focused-component input to the end of the next frame. Coalesced events count once, from the oldest event of each kind. These exclude time before Volt receives input. Regular mode's native scrollback is outside Volt.
+
+If the spinner stalls but frames stay fast, check `loopLateMs.max` and `cpuMs` for the same window. If frames are slow, compare `writeMs` with `frameMs` before attributing the cost to layout.
 
 ### Debug logging
 

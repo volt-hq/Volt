@@ -12,11 +12,16 @@
  * once it closed; a group closes as one, what it claimed first and its
  * top-level conversation last, which also closes the group when it closes
  * on its own (it lost its log). Each hosted conversation's Git state is
- * reported to the daemon for change association, and its settings and
- * credentials are watched for changes other processes write (D12).
+ * reported to the daemon for change association, its settings and
+ * credentials are watched for changes other processes write (D12), and the
+ * computer stays awake while it keeps a goal going.
  */
 
-import type { RpcGitContext } from "@hansjm10/volt-protocol/git-context";
+import { basename } from "node:path";
+import { RpcSessionWorktreeSchema } from "@hansjm10/volt-protocol";
+import { Compile } from "typebox/compile";
+import { bounded } from "../../core/extensions/registry.ts";
+import { closeExtensionGroup } from "../../core/extensions/thread-host.ts";
 import { GitContextObservationBinding } from "../../core/git-context-provider.ts";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
@@ -26,8 +31,11 @@ import { HostReviewDiscussionService, type ReviewDiscussionService } from "../..
 import { ReviewSourceUnavailableError } from "../../core/review-links.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
 import type { SubagentRuntimeRegistration } from "../../core/subagents/index.ts";
-import type { WorkerHostKind, WorkerSpawnSpec } from "../control-protocol.ts";
+import { canonicalizePath } from "../../utils/paths.ts";
+import type { ControlRequest, WorkerHostKind, WorkerSpawnSpec } from "../control-protocol.ts";
+import type { KeepAwakeController } from "../keep-awake.ts";
 import type { DaemonLogger } from "../log.ts";
+import { isPathInside } from "../workspace-directory.ts";
 import { observeCompactionFailures } from "./compaction-failure-log.ts";
 import type { IrohRemoteAgentRuntime, IrohRemoteSubagentRuntimeCreatedEvent } from "./conversation-factory.ts";
 import { type WorkerDaemonClient, WorkerRequestError } from "./daemon-client.ts";
@@ -38,6 +46,8 @@ const SIBLING_CLAIM_WAIT_MS = 15_000;
 const SIBLING_CLAIM_RETRY_MS = 200;
 /** How long a top-level conversation's release waits for its group's pending claims to settle. */
 const GROUP_RELEASE_WAIT_MS = 15_000;
+/** Longest `closeSubagents` waits for the subagents it closes: an extension's `session_shutdown` handler may hang. */
+const SUBAGENT_CLOSE_WAIT_MS = 10_000;
 
 /** A hosted conversation, in the host it opened in. */
 export interface WorkerConversation {
@@ -47,21 +57,56 @@ export interface WorkerConversation {
 	readonly kind: "conversation" | WorkerHostKind;
 	/** The top-level conversation whose group it is in (its own id for one). */
 	readonly top: string;
+	/** The conversations a subagent was started under, its parent first; undefined for any other conversation. */
+	readonly startedUnder?: readonly string[];
 }
 
-/** The branch Git state the daemon associates changes with; null when there is none to associate. */
-function branchContext(gitContext: RpcGitContext | null | undefined): {
-	repository: string;
-	branch: string;
-	headOid: string;
-	baseRef?: string;
-} | null {
-	if (!gitContext || gitContext.stale || gitContext.head.kind !== "branch") return null;
-	return {
-		repository: gitContext.repository,
-		branch: gitContext.head.name,
-		headOid: gitContext.head.oid,
-		...(gitContext.base === null ? {} : { baseRef: gitContext.base.ref }),
+const worktreeValidator = Compile(RpcSessionWorktreeSchema);
+
+/** Observe the checkout even with no clients. At home the daemon knows the session's placement. */
+export function observeSessionCheckout(
+	session: HostedConversation["session"],
+	report: (checkout: Extract<ControlRequest, { type: "change_observe" }>["gitContext"]) => void,
+): () => void {
+	const binding = new GitContextObservationBinding(
+		({ status, gitContext }) => {
+			if (status !== "definitive") return;
+			if (!gitContext || gitContext.stale) return report(null);
+			const state = session.workDirectoryState;
+			const worktree =
+				state?.worktreeRoot === undefined
+					? undefined
+					: {
+							name: basename(state.worktreeRoot),
+							...(state.worktreeId === undefined ? {} : { id: state.worktreeId }),
+						};
+			if (worktree && !worktreeValidator.Check(worktree)) return report(null);
+			report({
+				repository: gitContext.repository,
+				...(worktree ? { worktree } : {}),
+				branch: gitContext.head.kind === "detached" ? null : gitContext.head.name,
+				headOid: gitContext.head.kind === "unborn" ? null : gitContext.head.oid,
+				...(gitContext.base === null ? {} : { baseRef: gitContext.base.ref }),
+			});
+		},
+		{ monitor: true },
+	);
+	// Invalidate before the new provider scans, even if that scan never succeeds.
+	const stopWatchingMoves = session.subscribe(
+		(event) => {
+			if (
+				event.type === "work_directory_changed" ||
+				(event.type === "git_context_changed" && event.gitContext?.stale)
+			) {
+				report(null);
+			}
+		},
+		{ monitorGitContext: false },
+	);
+	binding.bind(session.gitContext);
+	return () => {
+		stopWatchingMoves();
+		binding.dispose();
 	};
 }
 
@@ -79,6 +124,7 @@ export class WorkerConversations {
 	private readonly workspaceName: string;
 	private readonly log: ReturnType<DaemonLogger["child"]>;
 	private readonly onCatalogChanged: (conversation: HostedConversation, catalog: "settings" | "models") => void;
+	private readonly createKeepAwake: () => KeepAwakeController;
 	private readonly hosted = new Map<string, WorkerConversation>();
 	/** What each top-level conversation was opened from, by its id. */
 	private readonly specs = new Map<string, WorkerSpawnSpec>();
@@ -86,7 +132,6 @@ export class WorkerConversations {
 	private readonly trust = new Map<string, (cwd: string) => boolean>();
 	/** Settles once a hosted conversation closed and was released, by its id. */
 	private readonly releases = new Map<string, Promise<void>>();
-	private readonly observations = new Map<string, GitContextObservationBinding>();
 	/** Sessions claimed and not yet open here: released if they never open. */
 	private readonly pendingClaims = new Set<string>();
 	private readonly reviews: HostReviewDiscussionService;
@@ -99,11 +144,14 @@ export class WorkerConversations {
 		log: ReturnType<DaemonLogger["child"]>;
 		/** Settings or credentials another process wrote changed what a hosted conversation's clients see. */
 		onCatalogChanged: (conversation: HostedConversation, catalog: "settings" | "models") => void;
+		/** What keeps the computer awake for one hosted conversation, beside the user's own setting, which the daemon holds. */
+		createKeepAwake: () => KeepAwakeController;
 	}) {
 		this.client = options.client;
 		this.workspaceName = options.workspaceName;
 		this.log = options.log;
 		this.onCatalogChanged = options.onCatalogChanged;
+		this.createKeepAwake = options.createKeepAwake;
 		this.reviews = new HostReviewDiscussionService({
 			findRuntime: (ref, requester) => {
 				if (!this.isHosted(requester))
@@ -172,7 +220,7 @@ export class WorkerConversations {
 		return [...this.hosted.values()].filter((hosted) => !hosted.conversation.closed);
 	}
 
-	/** Whether any hosted conversation is active (RFC §7.3): a turn, running work, or a hold. */
+	/** Whether any hosted conversation is active (RFC §7.3): a turn, a goal, running work, or a hold. */
 	active(): boolean {
 		return this.list().some((hosted) => hosted.conversation.isActive());
 	}
@@ -219,13 +267,49 @@ export class WorkerConversations {
 		if (errors.length > 1) throw new AggregateError(errors, "The worker's conversations did not close");
 	}
 
+	/**
+	 * Close the subagents started under `sessionId`, at any depth, that work in
+	 * the worktree at `root`, and wait for their release, so the daemon can
+	 * remove it. One that is active, has a client, or is `viewed` keeps the
+	 * worktree: then none closes. Resolves with how many keep it: `open` ones,
+	 * or `closing` ones, whose release did not follow within
+	 * `SUBAGENT_CLOSE_WAIT_MS`. Those go on closing, and a later call waits for
+	 * them again.
+	 */
+	async closeSubagents(
+		sessionId: string,
+		root: string,
+		viewed: (conversation: HostedConversation) => boolean,
+	): Promise<{ open: number; closing: number }> {
+		const worktreeRoot = canonicalizePath(root);
+		const subagents = [...this.hosted.values()].filter(
+			({ conversation, startedUnder }) =>
+				startedUnder?.includes(sessionId) &&
+				[conversation.cwd, conversation.session.workDirectoryState?.worktreeRoot].some(
+					(path) => path !== undefined && isPathInside(worktreeRoot, canonicalizePath(path)),
+				),
+		);
+		const kept = subagents.filter(
+			({ host, conversation }) =>
+				!conversation.closed &&
+				(conversation.isActive() || host.clientsOf(conversation).length > 0 || viewed(conversation)),
+		);
+		if (kept.length > 0) return { open: kept.length, closing: 0 };
+		await bounded(this.closeAndRelease(subagents), SUBAGENT_CLOSE_WAIT_MS);
+		return { open: 0, closing: subagents.filter(({ conversation }) => this.releases.has(conversation.id)).length };
+	}
+
 	/** Close the conversations `head`'s group claimed, and wait for their release. */
 	private async closeMembers(head: WorkerConversation): Promise<void> {
-		const members = [...this.hosted.values()].filter((entry) => entry.top === head.top && entry !== head);
+		await this.closeAndRelease([...this.hosted.values()].filter((entry) => entry.top === head.top && entry !== head));
+	}
+
+	/** Close `entries`, those already closing only waited for, and wait for their release. Never rejects. */
+	private async closeAndRelease(entries: readonly WorkerConversation[]): Promise<void> {
 		await Promise.allSettled(
-			members.map((entry) => (entry.conversation.closed ? undefined : entry.host.close(entry.conversation))),
+			entries.map((entry) => (entry.conversation.closed ? undefined : entry.host.close(entry.conversation))),
 		);
-		await Promise.allSettled(members.map((entry) => this.releases.get(entry.conversation.id)));
+		await Promise.allSettled(entries.map((entry) => this.releases.get(entry.conversation.id)));
 	}
 
 	reviewDiscussions(conversation: HostedConversation): ReviewDiscussionService {
@@ -269,9 +353,10 @@ export class WorkerConversations {
 
 	/**
 	 * Track a hosted conversation: report its Git state, record its failed
-	 * compactions, close it once it lost its log (a reconnecting client opens
-	 * it again from the store), and release it once it closed; a top-level
-	 * conversation closes its group first, and goes last.
+	 * compactions, keep the computer awake while its goal is active, close it
+	 * once it lost its log (a reconnecting client opens it again from the
+	 * store), and release it once it closed; a top-level conversation closes
+	 * its group first, and goes last.
 	 */
 	private track(hosted: WorkerConversation): void {
 		const sessionId = hosted.conversation.id;
@@ -283,32 +368,33 @@ export class WorkerConversations {
 			(catalog) => this.onCatalogChanged(hosted.conversation, catalog),
 			projectTrusted,
 		);
+		const { session } = hosted.conversation;
+		const keepAwake = this.createKeepAwake();
+		const followGoal = (): void => void keepAwake.setEnabled(session.runsGoal);
+		const stopFollowingGoal = session.subscribeActivity(followGoal);
+		followGoal();
 		void hosted.conversation.lost.then(() => {
 			if (!hosted.conversation.closed) void hosted.host.close(hosted.conversation).catch(() => undefined);
 		});
 		this.pendingClaims.delete(sessionId);
 		this.hosted.set(sessionId, hosted);
-		const binding = new GitContextObservationBinding(
-			(observation) => {
-				if (observation.status !== "definitive" || this.observations.get(sessionId) !== binding) return;
-				void this.client
-					.changeObserve(this.workspaceName, sessionId, branchContext(observation.gitContext))
-					.catch(() => undefined);
-			},
-			{ monitor: true },
-		);
-		this.observations.set(sessionId, binding);
-		binding.bind(hosted.conversation.session.gitContext);
+		const stopObserving = observeSessionCheckout(session, (checkout) => {
+			if (this.hosted.get(sessionId) !== hosted) return;
+			void this.client.changeObserve(this.workspaceName, sessionId, checkout).catch(() => undefined);
+		});
 		const released = hosted.conversation.whenClosed().then(async () => {
 			stopCompactionLog();
 			stopWatching();
-			binding.dispose();
-			if (this.observations.get(sessionId) === binding) this.observations.delete(sessionId);
+			stopObserving();
+			stopFollowingGoal();
+			keepAwake.setEnabled(false);
 			if (this.hosted.get(sessionId) !== hosted) return;
 			if (hosted.kind === "conversation") {
 				// The group closes with its head, what it claimed released first.
 				await this.closeMembers(hosted);
 				await hosted.host.dispose().catch(() => undefined);
+				const spec = this.specs.get(sessionId);
+				if (spec?.origin === "tui" && spec.terminalEnv) closeExtensionGroup(spec.terminalEnv);
 				this.specs.delete(sessionId);
 				this.trust.delete(sessionId);
 			}
@@ -352,8 +438,9 @@ export class WorkerConversations {
 
 	/**
 	 * A subagent of a hosted conversation created its child: claim it, so a
-	 * phone opening the child reaches this worker. The child stays open until
-	 * the worker stops.
+	 * phone opening the child reaches this worker. The child stays open once it
+	 * finished, until its group closes or a conversation it was started under
+	 * leaves the worktree it works in (`closeSubagents`).
 	 */
 	async registerChild(event: IrohRemoteSubagentRuntimeCreatedEvent): Promise<SubagentRuntimeRegistration> {
 		const parent = this.hosted.get(event.parentSessionId);
@@ -372,7 +459,13 @@ export class WorkerConversations {
 			commit: () => {
 				if (state !== "prepared") return;
 				state = "committed";
-				this.track({ host: event.host, conversation: event.conversation, kind: "child", top: parent.top });
+				this.track({
+					host: event.host,
+					conversation: event.conversation,
+					kind: "child",
+					top: parent.top,
+					startedUnder: [event.parentSessionId, ...(parent.startedUnder ?? [])],
+				});
 			},
 			rollback: async () => {
 				if (state === "rolled-back") return;

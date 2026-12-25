@@ -17,8 +17,10 @@ with GitHub Actions OIDC.
 ## Activation record
 
 - Protected `main` ruleset: `18875265`; pull requests and the
-  `build-check-test` GitHub Actions check are required, with zero required
-  approving reviews and no bypass actors.
+  `build-check-test` and `iOS app compatibility` GitHub Actions checks are
+  required. The paths in `.github/CODEOWNERS` also require the owner's approval,
+  which a later change to the pull request dismisses. No other approving review
+  is required, and there are no bypass actors.
 - Actions policy: GitHub-owned actions only, full-SHA pinning required,
   read-only default `GITHUB_TOKEN`, and the combined create/approve-pull-request
   repository toggle enabled. Volt workflows never approve or merge a pull
@@ -107,7 +109,8 @@ The preparation job must:
 
 The designated release owner reviews the pull request's generated changelog section,
 package metadata, lockfiles, shrinkwrap, and generated artifacts, waits for
-required checks, and merges it. Consumed `.changeset/` fragments are deleted in
+required checks, approves it (its files are in `.github/CODEOWNERS`), and
+merges it. Consumed `.changeset/` fragments are deleted in
 the same commit. The candidate SHA is the resulting commit on `main`, not the
 pre-merge release-branch SHA.
 

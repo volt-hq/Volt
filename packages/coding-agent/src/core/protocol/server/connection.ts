@@ -8,7 +8,9 @@
  * conversations by position (subscription.ts), invokes intents, runs queries,
  * and answers host requests. Intents and queries run one at a time in arrival
  * order; input intents (prompts) and dynamic intents answer once admitted
- * without holding later frames. Stopping intents (`abort`, `abort_bash`,
+ * without holding later frames. What waits for something outside Volt
+ * (`OUTSIDE_QUERIES`, `OUTSIDE_INTENTS`) starts in that order, but nothing
+ * sent after it waits for its answer. Stopping intents (`abort`, `abort_bash`,
  * `abort_retry`, `cancel_work`) run in a lane of their own, in arrival order
  * among themselves but not after the other frames before them, so a stop
  * never waits behind a long intent such as `compact`; a client that needs an
@@ -18,7 +20,9 @@
  * (`auth.login`, which waits for the user's browser) run in a lane of their
  * own the same way: each runs as conversation activity, so the prompts, the
  * queue's withdrawal, and the intents and queries sent while it runs do not
- * wait for it. A
+ * wait for it. A branch-fenced intent of the ordinary lane without an
+ * `expectedOrdinal` is checked against the branch that was active when its
+ * frame arrived, unless the client moved to another conversation since. A
  * stopping intent is checked against the connection's
  * authority like any other. Non-input intents are deduplicated per
  * conversation by `intentId`, or, for a client the host knows across its
@@ -95,6 +99,7 @@ import type { HostedConversation } from "../../host/hosted-conversation.ts";
 import type { LiveUpdate } from "../../host/live-state.ts";
 import { openFork, openNewSession, openStoredSession } from "../../host/session-intents.ts";
 import type { HostClient, HostClientMove, HostedRedirect, RedirectTarget } from "../../host/targets.ts";
+import type { ProbeHost } from "../../review-probe/policy.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../session-cwd.ts";
 import { SessionManager } from "../../session-manager.ts";
 import { SubscriptionUsageService } from "../../subscription-usage.ts";
@@ -111,7 +116,7 @@ import { RpcFrameTooLargeError, type RpcTransport } from "../transport/transport
 import { createLocalIntentServices } from "./local-services.ts";
 import { logSnapshot, Subscription, type SubscriptionEnd, subscriptionReads } from "./subscription.ts";
 
-/** Frames a connection holds for its intent and query lane, at most. */
+/** Frames a connection holds, at most: in its lanes, or waiting for something outside Volt. */
 const MAX_PENDING_FRAMES = 256;
 
 /** Links to closed children a connection remembers, at most. */
@@ -125,6 +130,7 @@ const STRUCTURAL_INTENTS: ReadonlySet<string> = new Set([
 	"clone",
 	"import_session",
 	"review_open_session",
+	"review_open_findings_chat",
 	"open_work",
 ]);
 
@@ -141,6 +147,34 @@ const STOPPING_INTENTS: ReadonlySet<string> = new Set(["abort", "abort_bash", "a
  * frames after it.
  */
 const ACTIVITY_INTENTS: ReadonlySet<string> = new Set(["bash", "compact", "navigate_tree", "auth.login"]);
+
+/**
+ * Queries and intents whose answer waits for something outside Volt: an MCP
+ * server, a provider, a code host, an MCP server's sign-in service, or an
+ * extension's completions. Each starts in its turn in the lane, but neither
+ * the frames after it nor another of these waits for its answer. Every other
+ * query stays in the lane to its answer, so an older answer to a catalog
+ * query never arrives after a newer one.
+ */
+const OUTSIDE_QUERIES: ReadonlySet<string> = new Set([
+	"mcp.tools",
+	"mcp.tool",
+	"mcp.resources",
+	"mcp.resource",
+	"mcp.prompts",
+	"mcp.prompt",
+	"subscription_usage",
+	"pull_requests",
+	"issues",
+	"pr_review",
+	"intent_completions",
+]);
+const OUTSIDE_INTENTS: ReadonlySet<string> = new Set([
+	"mcp.auth_start_device",
+	"mcp.auth_start_browser",
+	"mcp.auth_complete",
+	"mcp.auth_poll",
+]);
 
 /** Intents whose acceptance changes the `sessions` catalog without moving the client. */
 const SESSIONS_INTENTS: ReadonlySet<string> = new Set(["delete_session", "set_session_name"]);
@@ -253,8 +287,11 @@ export interface ServeConnectionOptions {
 	 * conversation.
 	 */
 	readonly clientKey?: string;
-	/** An intent of this client that starts a run (a prompt, a dynamic intent) was accepted on `conversation`. */
-	readonly onInputAccepted?: (conversation: HostedConversation) => void;
+	/**
+	 * An intent of this client that starts a run (a prompt, a goal, a dynamic intent) was accepted on `conversation`;
+	 * `startedGoal`: it started or resumed a goal.
+	 */
+	readonly onInputAccepted?: (conversation: HostedConversation, startedGoal: boolean) => void;
 	/** The source of the `input` event the client's prompts raise; `rpc` by default. */
 	readonly inputSource?: InputSource;
 }
@@ -269,6 +306,8 @@ export interface ProtocolConnection {
 	readonly closed: Promise<void>;
 	/** The conversation the client is on, if any. */
 	readonly conversation: HostedConversation | undefined;
+	/** Whether the open connection shows `conversation`: the one the client is on, or one it subscribes to, such as a subagent's. */
+	observes(conversation: HostedConversation): boolean;
 	/** Tell the client to refetch a catalog. */
 	changed(catalog: KnownCatalogName): void;
 	/** End every subscription with `ended{shutdown}`, then the connection with `fatal{host_shutdown}`. */
@@ -287,12 +326,23 @@ interface IntentEnvelope {
 	readonly input?: unknown;
 }
 
+/** Where a frame of the ordinary intent lane arrived: its conversation then, and that one's latest branch switch. */
+interface IntentArrival {
+	readonly conversation: HostedConversation;
+	readonly branchSwitch: number;
+}
+
 interface QueryEnvelope {
 	readonly type: "query";
 	readonly queryId: string;
 	readonly query: string;
 	readonly conversation?: string;
 	readonly params?: unknown;
+}
+
+/** A frame that left the lane once it started: it stays a pending frame until it is answered. */
+interface OutsideWait {
+	readonly answered: Promise<void>;
 }
 
 type IntentOutcomeFrame = Extract<HostFrame, { type: "accepted" | "rejected" }>;
@@ -382,6 +432,7 @@ const CODED_REJECTIONS: Readonly<Record<string, KnownRejectionCode>> = {
 	client_input_recovery_blocked: "unavailable",
 	conversation_locked: "locked",
 	review_discussions_unavailable: "unavailable",
+	review_findings_chat_busy: "busy",
 	review_source_unavailable: "unavailable",
 };
 
@@ -558,6 +609,16 @@ export function serveConnection(
 	profile: Profile,
 	options: ServeConnectionOptions,
 ): ProtocolConnection {
+	return serveHostConnection(transport, profile, options);
+}
+
+/** Internal composition seam. Public connections have no native policy reader. */
+export function serveHostConnection(
+	transport: RpcTransport,
+	profile: Profile,
+	options: ServeConnectionOptions,
+	probeHost?: ProbeHost,
+): ProtocolConnection {
 	const host = options.host;
 	if (options.conversation && !host) throw new Error("A connection to a conversation needs its host");
 	const connectionId = randomUUID();
@@ -575,6 +636,9 @@ export function serveConnection(
 	const reads = new ReadBudget(profile.limits.readBurst, profile.limits.readRefillMs);
 	const subscriptions = new Map<string, Subscription>();
 	const subscriptionUsage = new SubscriptionUsageService();
+	// A review outlives its subscriber. Its synchronous append guard can check authority and
+	// explicit revocation, but cannot consult an independent async store. Keep those reviews probe-free.
+	const reviewRevocation = probeHost && !options.revalidate ? new AbortController() : undefined;
 	let home = options.conversation;
 	let accepts: ReadonlySet<HostRequestKind> = new Set();
 	let helloReceived = false;
@@ -609,7 +673,7 @@ export function serveConnection(
 	let stopObservingClose: () => void = () => {};
 	const pendingWrites = new Set<Promise<void>>();
 
-	const write = (frame: HostFrame, fromCatalogQueue = false): void => {
+	const write = (frame: HostFrame, context?: { fromCatalogQueue?: boolean; query?: string }): void => {
 		if (fatalWritten) return;
 		if (closing && frame.type !== "fatal" && frame.type !== "ended") return;
 		if (frame.type !== "fatal") {
@@ -621,7 +685,7 @@ export function serveConnection(
 		}
 		// Watchers and synchronous attachment callbacks can invalidate catalogs
 		// before welcome. Keep their order, including repeats, until it is written.
-		if (frame.type === "changed" && !fromCatalogQueue && (!welcomeWritten || flushingCatalogs)) {
+		if (frame.type === "changed" && !context?.fromCatalogQueue && (!welcomeWritten || flushingCatalogs)) {
 			if (pendingCatalogChanges.length >= MAX_PENDING_FRAMES) {
 				void close({ code: "invalid_frame", message: "Too many catalog changes pending welcome" });
 				return;
@@ -631,7 +695,7 @@ export function serveConnection(
 		}
 		let redacted: HostFrame | undefined;
 		try {
-			redacted = redactor.redact(frame);
+			redacted = redactor.redact(frame, context?.query);
 		} catch (error) {
 			void fail(error);
 			return;
@@ -662,7 +726,7 @@ export function serveConnection(
 		flushingCatalogs = true;
 		while (pendingCatalogChanges.length > 0 && !closing && !fatalWritten) {
 			const catalog = pendingCatalogChanges.shift()!;
-			write({ type: "changed", catalog }, true);
+			write({ type: "changed", catalog }, { fromCatalogQueue: true });
 		}
 		flushingCatalogs = false;
 	}
@@ -1070,16 +1134,34 @@ export function serveConnection(
 		return resolveChild(id);
 	};
 
-	const intentServices = (conversation: HostedConversation | undefined): IntentServices => ({
-		...(conversation === undefined ? {} : createLocalIntentServices(conversation, { subscriptionUsage })),
+	const intentServices = (conversation: HostedConversation | undefined, intent?: string): IntentServices => ({
+		...(conversation === undefined
+			? {}
+			: createLocalIntentServices(conversation, {
+					subscriptionUsage,
+					...(intent === "review" && probeHost && reviewRevocation
+						? {
+								probeStart: {
+									profile: profile.name,
+									host: probeHost,
+									revoked: reviewRevocation.signal,
+									authority: options.authority,
+								},
+							}
+						: {}),
+				})),
 		...options.services?.(conversation),
 	});
 
-	const intentContext = (conversation: HostedConversation | undefined, intentId?: string): IntentContext => ({
+	const intentContext = (
+		conversation: HostedConversation | undefined,
+		intentId?: string,
+		intent?: string,
+	): IntentContext => ({
 		...(conversation === undefined || host === undefined
 			? {}
 			: { target: { session: conversation.session, conversation, host, client } }),
-		services: intentServices(conversation),
+		services: intentServices(conversation, intent),
 		profile: profile.intents,
 		subscriber: profile,
 		...(intentId === undefined ? {} : { intentId }),
@@ -1132,7 +1214,7 @@ export function serveConnection(
 		if (ending !== undefined) void close({ code: ending });
 	};
 
-	const runIntent = async (frame: IntentEnvelope): Promise<void> => {
+	const runIntent = async (frame: IntentEnvelope, arrival?: IntentArrival): Promise<OutsideWait | undefined> => {
 		const reject = (reason: RejectionReason): void => {
 			write({ type: "rejected", intentId: frame.intentId, reason });
 		};
@@ -1187,6 +1269,7 @@ export function serveConnection(
 			}
 		}
 		const input = INPUT_INTENTS.has(frame.type);
+		const outside = OUTSIDE_INTENTS.has(frame.type);
 		const windowScope =
 			options.clientKey === undefined ? (conversation ?? host ?? outcomeScope) : (host ?? outcomeScope);
 		const window = input ? undefined : outcomeWindow(windowScope, options.clientKey ?? "");
@@ -1197,9 +1280,12 @@ export function serveConnection(
 				reject({ code: "conflict", message: `Intent id ${frame.intentId} was used for another intent` });
 				return;
 			}
-			// A dynamic intent answers once admitted, without holding later frames, retried or not.
-			if (!isBuiltinIntentName(frame.type)) void remembered.outcome.then(write);
-			else write(await remembered.outcome);
+			// A dynamic intent, or one that waits for something outside Volt, holds no later frames, retried or not.
+			if (outside || !isBuiltinIntentName(frame.type)) {
+				const answered = remembered.outcome.then(write);
+				return outside ? { answered } : undefined;
+			}
+			write(await remembered.outcome);
 			return;
 		}
 		const outcome = Promise.withResolvers<IntentOutcomeFrame>();
@@ -1219,20 +1305,28 @@ export function serveConnection(
 			if (result.conversation !== undefined || SESSIONS_INTENTS.has(frame.type)) {
 				write({ type: "changed", catalog: "sessions" });
 			}
-			// Prompts and dynamic intents (prompt templates, skills, extension commands) start runs.
-			if ((input || !isBuiltinIntentName(frame.type)) && conversation) options.onInputAccepted?.(conversation);
+			// Prompts, goals, and dynamic intents (prompt templates, skills, extension commands) start runs.
+			const startedGoal = frame.type === "start_goal";
+			const startsRun = input || startedGoal || !isBuiltinIntentName(frame.type);
+			if (startsRun && conversation) options.onInputAccepted?.(conversation, startedGoal);
 		};
 		const rejected = (error: unknown): IntentOutcomeFrame => ({
 			type: "rejected",
 			intentId: frame.intentId,
 			reason: rejectionReason(error),
 		});
+		// Not written into the frame: its own value alone tells what a remote client sent, and whether a retry is the same.
+		const expectedOrdinal =
+			frame.expectedOrdinal ?? (arrival?.conversation === conversation ? arrival?.branchSwitch : undefined);
 		let prepared: ReturnType<typeof intentRegistry.prepareFrame>;
 		try {
 			prepared = ClientScope.run(client.id, () =>
-				intentRegistry.prepareFrame(intentContext(conversation, frame.intentId), frame.type, frame.input, {
-					...(frame.expectedOrdinal === undefined ? {} : { expectedOrdinal: frame.expectedOrdinal }),
-				}),
+				intentRegistry.prepareFrame(
+					intentContext(conversation, frame.intentId, frame.type),
+					frame.type,
+					frame.input,
+					expectedOrdinal === undefined ? {} : { expectedOrdinal },
+				),
 			);
 		} catch (error) {
 			// A refusal is not remembered: a retry is admitted afresh.
@@ -1250,18 +1344,18 @@ export function serveConnection(
 			}),
 			rejected,
 		);
-		// Prompts and dynamic intents answer once admitted, without holding later frames.
-		if (input || !isBuiltinIntentName(frame.type)) {
-			void run.then((result) => {
+		// Prompts, dynamic intents, and intents that wait for something outside Volt hold no later frames.
+		if (input || outside || !isBuiltinIntentName(frame.type)) {
+			const answered = run.then((result) => {
 				settle(result);
 				if (!laneBusy) flushMoves();
 			});
-			return;
+			return outside ? { answered } : undefined;
 		}
 		settle(await run);
 	};
 
-	const runQuery = async (frame: QueryEnvelope): Promise<void> => {
+	const runQuery = async (frame: QueryEnvelope): Promise<OutsideWait | undefined> => {
 		const refuse = (code: KnownQueryErrorCode, message: string, retryAfterMs?: number): void => {
 			write({
 				type: "query_error",
@@ -1296,14 +1390,18 @@ export function serveConnection(
 			refuse("unavailable", `Conversation ${frame.conversation ?? home?.id} is not open`);
 			return;
 		}
-		try {
-			const data = await ClientScope.run(client.id, () =>
-				queryRegistry.runFrame(intentContext(conversation), frame.query, frame.params),
-			);
-			write({ type: "result", queryId: frame.queryId, data });
-		} catch (error) {
-			write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
-		}
+		const answer = async (): Promise<void> => {
+			try {
+				const data = await ClientScope.run(client.id, () =>
+					queryRegistry.runFrame(intentContext(conversation), frame.query, frame.params),
+				);
+				write({ type: "result", queryId: frame.queryId, data }, { query: frame.query });
+			} catch (error) {
+				write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
+			}
+		};
+		if (OUTSIDE_QUERIES.has(frame.query)) return { answered: answer() };
+		await answer();
 	};
 
 	/**
@@ -1352,7 +1450,7 @@ export function serveConnection(
 			const data = await ClientScope.run(client.id, () =>
 				queryRegistry.runFrame({ ...intentContext(undefined), closedLog }, frame.query, frame.params),
 			);
-			write({ type: "result", queryId: frame.queryId, data });
+			write({ type: "result", queryId: frame.queryId, data }, { query: frame.query });
 		} catch (error) {
 			write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
 		} finally {
@@ -1360,24 +1458,33 @@ export function serveConnection(
 		}
 	};
 
-	/** Run intents and queries one at a time, once the client is attached. */
-	const enqueue = (task: () => Promise<void>): void => {
+	/**
+	 * Run intents and queries one at a time, once the client is attached. One
+	 * that waits for something outside Volt leaves the lane once it started,
+	 * and stays a pending frame until it is answered.
+	 */
+	const enqueue = (task: () => Promise<OutsideWait | undefined>): void => {
 		if (pendingFrames >= MAX_PENDING_FRAMES) {
 			void close({ code: "invalid_frame", message: `More than ${MAX_PENDING_FRAMES} frames are pending` });
 			return;
 		}
 		pendingFrames++;
+		const done = (): void => {
+			pendingFrames--;
+		};
 		lane = lane.then(async () => {
+			let wait: OutsideWait | undefined;
 			try {
 				await attached;
 				if (closing) return;
 				laneBusy = true;
-				await task();
+				wait = await task();
 			} catch {
 				// Each frame answers its own failure; the lane goes on.
 			} finally {
 				laneBusy = false;
-				pendingFrames--;
+				if (wait) void wait.answered.then(done, done);
+				else done();
 				flushMoves();
 			}
 		});
@@ -1391,7 +1498,7 @@ export function serveConnection(
 	 * the connection's authority one at a time. It counts toward the pending
 	 * frames as a lane frame does.
 	 */
-	const enqueueBeside = (lane: "stop" | "activity", task: () => Promise<void>): void => {
+	const enqueueBeside = (lane: "stop" | "activity", task: () => Promise<unknown>): void => {
 		if (pendingFrames >= MAX_PENDING_FRAMES) {
 			void close({ code: "invalid_frame", message: `More than ${MAX_PENDING_FRAMES} frames are pending` });
 			return;
@@ -1656,7 +1763,15 @@ export function serveConnection(
 				if (STOPPING_INTENTS.has(type)) enqueueBeside("stop", () => runIntent(value as unknown as IntentEnvelope));
 				else if (ACTIVITY_INTENTS.has(type)) {
 					enqueueBeside("activity", () => runIntent(value as unknown as IntentEnvelope));
-				} else enqueue(() => runIntent(value as unknown as IntentEnvelope));
+				} else {
+					const frame = value as unknown as IntentEnvelope;
+					const conversation = resolveTarget(frame.conversation);
+					const arrival = conversation && {
+						conversation,
+						branchSwitch: conversation.session.conversationGenerationRevision,
+					};
+					enqueue(() => runIntent(frame, arrival));
+				}
 				return;
 		}
 		void close({ code: "invalid_frame", message: `Invalid ${type} frame` });
@@ -1713,6 +1828,7 @@ export function serveConnection(
 	};
 
 	function close(fatal?: { readonly code: KnownFatalCode; readonly message?: string }): Promise<void> {
+		if (fatal?.code === "revoked" || fatal?.code === "workspace_unregistered") reviewRevocation?.abort();
 		if (closing) return closing;
 		if (fatal)
 			write({ type: "fatal", code: fatal.code, ...(fatal.message === undefined ? {} : { message: fatal.message }) });
@@ -1764,6 +1880,15 @@ export function serveConnection(
 		closed: closed.promise,
 		get conversation() {
 			return home;
+		},
+		observes(conversation) {
+			if (closing) return false;
+			return (
+				conversation === home ||
+				[...subscriptions.values()].some(
+					(subscription) => subscription.conversation === conversation && !subscription.isEnded,
+				)
+			);
 		},
 		changed(catalog) {
 			write({ type: "changed", catalog });

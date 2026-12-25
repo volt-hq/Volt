@@ -216,7 +216,7 @@ Panels, status items, notifications, dialogs, and work detail that are invalid o
 
   Every other attribute (black and white, 256-color and RGB colors, backgrounds) is dropped.
 - **Other text** (markdown, code, action and field labels, badges, diff lines and paths): control sequences are removed without styling.
-- **Everywhere**: every other escape sequence (cursor movement, OSC, DCS, and the like), C0 and C1 control characters other than tab and line feed (carriage returns included), and bidirectional embedding, override, and isolate characters are removed.
+- **Everywhere**: every other escape sequence (cursor movement, OSC, DCS, and the like), C0 and C1 control characters other than tab and line feed (carriage returns included), and bidirectional embedding, override, and isolate characters are removed. A control string (OSC, DCS, SOS, PM, or APC) that is not ended on its line keeps its text, with its start written as an escape such as `\u001b]`.
 - **Terminal output** is split into lines at line feeds; a node keeps its newest 2,000 lines and counts the rest in `omittedLines`, and terminal and diff lines are cut to 4,096 characters, ending in `…`.
 
 ## Rendering
@@ -225,5 +225,5 @@ Each client renders the data with its own components:
 
 - **TUI.** Every node type renders as a terminal component in both screen modes, with tokens in the active theme's colors. Code is syntax-highlighted by `language`; images render as terminal images where the terminal supports them, else as a one-line description; steps with times show their durations. Forms, action rows, cards, and trees take keyboard input once focused, and Tab moves through a card's interactive children. A `terminal` node shows its newest 12 lines, except in a tool card, which shows them all. Status items show in the footer; panels above or below the editor, or in fullscreen mode's sidebar (above the editor in regular mode), at most 12 rows each; dialogs and forms in place of the editor; tool calls as cards that Ctrl+O (`app.tools.expand`) expands from `summary` to `body`.
 - **RPC and SDK clients** receive the data in protocol frames and apply patches with `applyUiPatch`; the live fold (`foldLiveFrame` in `@hansjm10/volt-protocol`) applies the live lane's items. [rpc-extension-ui.ts](../examples/rpc-extension-ui.ts) renders the data as plain lines.
-- **Paired phones** render the same data on the remote profile: presentations within 16 KB and without image data, with host paths redacted from every frame. See [Iroh remote protocol](iroh-remote-protocol.md#the-remote-profile).
+- **Paired phones** render the same data on the remote profile: presentations within 16 KB and without image data (see [Iroh remote protocol](iroh-remote-protocol.md#the-remote-profile)). The workspace's path is replaced, but other host paths can reach the phone: see [Outbound path handling](iroh-remote-protocol.md#outbound-path-handling).
 - **HTML export** (`/export`) renders tool calls and custom messages from their presentations: text escaped, tokens as CSS classes, and actions and forms as inert text.

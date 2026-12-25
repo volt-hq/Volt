@@ -78,9 +78,9 @@ async function setup() {
 		},
 		work: () => work,
 		reviewEngines: () => new ReviewEngineRegistry(),
-		toolNames: () => [],
 		ownsKindWork: () => false,
 		startReview,
+		trackAncillaryWork: (operation) => operation,
 	});
 	return { fixture, work, sessionManager, runs, startReview };
 }

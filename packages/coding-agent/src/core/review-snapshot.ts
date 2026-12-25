@@ -1,12 +1,32 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import type { Stats } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
+import { constants, createReadStream, type Stats } from "node:fs";
+import {
+	copyFile,
+	type FileHandle,
+	link,
+	lstat,
+	mkdir,
+	mkdtemp,
+	open,
+	opendir,
+	readFile,
+	realpath,
+	rm,
+	utimes,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { buffer as readStream } from "node:stream/consumers";
 import { spawnProcess } from "../utils/child-process.ts";
 import { terminateProcessTree } from "../utils/shell.ts";
 import { normalizeReviewPath, reviewPathFromBytes, reviewPathToUtf8 } from "./review-path.ts";
+import { probeBatch } from "./review-probe/blobs.ts";
+import { GIT_VIEW_OVERRIDE, PROBE_HISTORY_ENV, probeCaptureEnvironment } from "./review-probe/git.ts";
+import { type ProbeApproval, type ProbeFile, prepareProbeInputs, probeObjects } from "./review-probe/layout.ts";
+import type { ProbeSelector } from "./review-probe/plan.ts";
+import { ProbeVerification, requireInput } from "./review-probe/verification.ts";
 
 export { normalizeReviewPath } from "./review-path.ts";
 
@@ -16,6 +36,7 @@ import {
 	type ReviewCodeHostContext,
 	type ReviewPullRequestIdentity,
 	resolveCodeHostProvider,
+	supportsPinnedReviewGit,
 } from "./code-host/index.ts";
 
 export type { ReviewPullRequestIdentity } from "./code-host/index.ts";
@@ -159,6 +180,11 @@ export interface ReviewSnapshot {
 	 * is the first 500 characters of its line.
 	 */
 	search(options: ReviewSnapshotSearchOptions): Promise<ReviewSnapshotSearchResult>;
+	/**
+	 * A new disposable checkout of the reviewed head, removed with the snapshot. Rejects with a
+	 * {@link ReviewHeadUnrepresentableError} when the filesystem cannot hold a name of the head, and with an ordinary
+	 * error for any other failure.
+	 */
 	materializeHead(): Promise<string>;
 	/**
 	 * Return `directory`, a checkout {@link materializeHead} made, to the reviewed head: tracked files restored and
@@ -189,6 +215,8 @@ export interface ResolveReviewSnapshotOptions {
 	 */
 	pullRequestContext?: boolean;
 	limits?: Partial<ReviewSnapshotLimits>;
+	/** Host-owned absolute executable for a potentially native review. Omitted for ordinary reviews. */
+	trustedProbeGit?: string;
 	signal?: AbortSignal;
 	onProgress?: (message: string) => void;
 }
@@ -215,15 +243,20 @@ interface CommandResult {
 	failure?: CommandOutputLimitFailure;
 }
 
+interface GitSettings extends ReviewSnapshotLimits {
+	probeGit?: string;
+}
+
 interface GitSource {
 	cwd: string;
 	env?: Record<string, string>;
 	objectDirectories: string[];
-	limits: ReviewSnapshotLimits;
+	limits: GitSettings;
 	signal?: AbortSignal;
 }
 
 interface SnapshotInit {
+	codeHostProvider?: CodeHostProvider;
 	description: string;
 	workflowDescription?: string;
 	diffCommand: string;
@@ -234,7 +267,7 @@ interface SnapshotInit {
 	root: string;
 	source: GitSource;
 	temporaryDirectories: string[];
-	limits: ReviewSnapshotLimits;
+	limits: GitSettings;
 }
 
 const CANONICAL_GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -301,8 +334,13 @@ function formatByteLimit(bytes: number): string {
 	return `${bytes} bytes`;
 }
 
-function runCommand(
-	command: string,
+function captureEnvironment(settings: GitSettings, overrides?: Record<string, string>): NodeJS.ProcessEnv {
+	if (settings.probeGit) return probeCaptureEnvironment(overrides);
+	return overrides ? { ...process.env, ...overrides } : process.env;
+}
+
+function runGit(
+	settings: GitSettings,
 	args: string[],
 	cwd: string,
 	options: {
@@ -316,10 +354,10 @@ function runCommand(
 	return new Promise((resolveResult) => {
 		const maxStdoutBytes = options.maxStdoutBytes ?? DEFAULT_REVIEW_SNAPSHOT_LIMITS.maxMetadataBytes;
 		const maxStderrBytes = options.maxStderrBytes ?? DEFAULT_REVIEW_SNAPSHOT_LIMITS.maxStderrBytes;
-		const proc = spawnProcess(command, args, {
+		const proc = spawnProcess(settings.probeGit ?? "git", args, {
 			cwd,
 			stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-			env: options.env ? { ...process.env, ...options.env } : process.env,
+			env: captureEnvironment(settings, options.env),
 		});
 		let stdout: Buffer[] = [];
 		let stdoutBytes = 0;
@@ -402,22 +440,23 @@ function runCommand(
  * tree, and the result settles only once the process has closed. A stopped command's exit code says nothing about
  * it. Rejects with whatever `onStdout` throws, after stopping the command.
  */
-function streamCommand(
-	command: string,
+function streamGit(
+	settings: GitSettings,
 	args: string[],
 	cwd: string,
 	options: {
 		env?: Record<string, string>;
 		signal?: AbortSignal;
 		maxStderrBytes: number;
+		offline?: { git: string; env: NodeJS.ProcessEnv; input: string };
 		onStdout: (chunk: Buffer) => boolean;
 	},
 ): Promise<Pick<CommandResult, "exitCode" | "stderr" | "failure">> {
 	return new Promise((resolveResult, rejectResult) => {
-		const proc = spawnProcess(command, args, {
+		const proc = spawnProcess(options.offline?.git ?? settings.probeGit ?? "git", args, {
 			cwd,
-			stdio: ["ignore", "pipe", "pipe"],
-			env: options.env ? { ...process.env, ...options.env } : process.env,
+			stdio: [options.offline ? "pipe" : "ignore", "pipe", "pipe"],
+			env: options.offline?.env ?? captureEnvironment(settings, options.env),
 		});
 		let stderr: Buffer[] = [];
 		let stderrBytes = 0;
@@ -428,6 +467,9 @@ function streamCommand(
 		let finishing = false;
 		const stop = (): void => {
 			stopped = true;
+			proc.stdin?.destroy();
+			// Ending the tree reads `ps` first. With its output closed, the command cannot run on to its end meanwhile.
+			proc.stdout?.destroy();
 			// A process that already exited has no tree left to end, and its id may by now be another's.
 			if (terminationPromise || proc.exitCode !== null || proc.signalCode !== null) return;
 			terminationPromise = proc.pid
@@ -477,8 +519,13 @@ function streamCommand(
 		});
 		proc.on("error", (error) => finish(null, error.message));
 		proc.on("close", (code) => finish(code));
+		proc.stdin?.on("error", (error) => {
+			readError ??= { error };
+			stop();
+		});
 		options.signal?.addEventListener("abort", stop, { once: true });
 		if (options.signal?.aborted) stop();
+		else if (options.offline) proc.stdin?.end(options.offline.input);
 	});
 }
 
@@ -489,7 +536,7 @@ async function git(
 	maxStdoutBytes = source.limits.maxMetadataBytes,
 ): Promise<CommandResult> {
 	throwIfResolutionCancelled(source.signal);
-	const result = await runCommand("git", args, source.cwd, {
+	const result = await runGit(source.limits, args, source.cwd, {
 		env: source.env,
 		input,
 		signal: source.signal,
@@ -539,6 +586,24 @@ async function requireCanonicalTree(
 	return result.ok && CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid) ? oid : undefined;
 }
 
+/** Unlike ancestry traversal, the stored commit header retains parents hidden by a shallow boundary. */
+async function isRootCommit(source: GitSource, commit: string): Promise<boolean> {
+	const result = await git(source, ["cat-file", "commit", commit]);
+	throwIfOutputLimited("git cat-file failed", result);
+	const end = result.stdout.indexOf("\n\n");
+	const header = end < 0 ? "" : result.stdout.toString("utf8", 0, end);
+	if (
+		!result.ok ||
+		!header.startsWith("tree ") ||
+		!CANONICAL_GIT_OBJECT_ID_PATTERN.test(header.slice(5, header.indexOf("\n"))) ||
+		!header.includes("\nauthor ") ||
+		!header.includes("\ncommitter ")
+	) {
+		throw new Error("Could not read the commit header.");
+	}
+	return !header.includes("\nparent ");
+}
+
 async function createEmptyTree(source: Pick<GitSource, "cwd" | "env" | "limits">): Promise<string> {
 	const result = await git(source, ["mktree"], "");
 	const oid = text(result).trim();
@@ -555,24 +620,71 @@ class ReviewSnapshotResolutionCancelledError extends Error {
 	}
 }
 
+/** The filesystem cannot hold a name of the reviewed head. The message says why, and at which path where it is known. */
+export class ReviewHeadUnrepresentableError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ReviewHeadUnrepresentableError";
+	}
+}
+
 function throwIfResolutionCancelled(signal: AbortSignal | undefined): void {
 	if (signal?.aborted) throw new ReviewSnapshotResolutionCancelledError();
 }
 
 function commandOptions(
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): { signal?: AbortSignal; maxStdoutBytes: number; maxStderrBytes: number } {
 	return { signal, maxStdoutBytes: limits.maxMetadataBytes, maxStderrBytes: limits.maxStderrBytes };
 }
 
-async function repositoryRoot(
-	cwd: string,
-	limits: ReviewSnapshotLimits,
-	signal?: AbortSignal,
-): Promise<string | undefined> {
+async function captureSettings(cwd: string, options: ResolveReviewSnapshotOptions): Promise<GitSettings> {
+	const limits = normalizeSnapshotLimits(options.limits);
+	const executable = options.trustedProbeGit;
+	if (!executable || !isAbsolute(executable) || Object.keys(process.env).some((key) => GIT_VIEW_OVERRIDE.test(key))) {
+		return limits;
+	}
+	try {
+		const probeGit = await realpath(executable);
+		if (process.platform === "win32" && !/\.exe$/i.test(probeGit)) return limits;
+		throwIfResolutionCancelled(options.signal);
+		// Probe the actual options, not a version string. An unsupported Git or a broken ref is ineligible.
+		const settings = { ...limits, probeGit };
+		const version = await runGit(
+			settings,
+			["--no-replace-objects", "--no-lazy-fetch", "version"],
+			cwd,
+			commandOptions(limits, options.signal),
+		);
+		throwIfResolutionCancelled(options.signal);
+		if (!version.ok || !text(version).startsWith("git version ")) return limits;
+		const refs = await runGit(
+			settings,
+			[
+				"--no-replace-objects",
+				"--no-lazy-fetch",
+				"for-each-ref",
+				"--count=1",
+				"--format=%(refname)",
+				"refs/replace/",
+			],
+			cwd,
+			commandOptions(limits, options.signal),
+		);
+		if (!refs.ok || refs.stderr || refs.stdout.length !== 0) return limits;
+		// The default graft file lives in the common directory even in a linked worktree.
+		const common = await repositoryCommonDirectory(cwd, settings, options.signal);
+		if (common && !(await lstatIfPresent(join(common, "info", "grafts")))) return settings;
+	} catch {
+		// An unavailable probe executable must not disable ordinary review.
+	}
+	return limits;
+}
+
+async function repositoryRoot(cwd: string, limits: GitSettings, signal?: AbortSignal): Promise<string | undefined> {
 	throwIfResolutionCancelled(signal);
-	const result = await runCommand("git", ["rev-parse", "--show-toplevel"], cwd, commandOptions(limits, signal));
+	const result = await runGit(limits, ["rev-parse", "--show-toplevel"], cwd, commandOptions(limits, signal));
 	throwIfResolutionCancelled(signal);
 	throwIfOutputLimited("git rev-parse failed", result);
 	return result.ok ? text(result).trim() || undefined : undefined;
@@ -580,12 +692,12 @@ async function repositoryRoot(
 
 async function repositoryObjectDirectory(
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
 	throwIfResolutionCancelled(signal);
-	const result = await runCommand(
-		"git",
+	const result = await runGit(
+		limits,
 		["rev-parse", "--path-format=absolute", "--git-path", "objects"],
 		cwd,
 		commandOptions(limits, signal),
@@ -597,11 +709,11 @@ async function repositoryObjectDirectory(
 
 async function repositoryCommonDirectory(
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	const result = await runCommand(
-		"git",
+	const result = await runGit(
+		limits,
 		["rev-parse", "--path-format=absolute", "--git-common-dir"],
 		cwd,
 		commandOptions(limits, signal),
@@ -613,11 +725,11 @@ async function repositoryCommonDirectory(
 
 async function repositoryObjectFormat(
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<"sha1" | "sha256" | undefined> {
 	throwIfResolutionCancelled(signal);
-	const result = await runCommand("git", ["rev-parse", "--show-object-format"], cwd, commandOptions(limits, signal));
+	const result = await runGit(limits, ["rev-parse", "--show-object-format"], cwd, commandOptions(limits, signal));
 	throwIfResolutionCancelled(signal);
 	throwIfOutputLimited("git rev-parse failed", result);
 	const format = text(result).trim();
@@ -626,16 +738,11 @@ async function repositoryObjectFormat(
 
 async function repositoryIsShallow(
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<boolean | undefined> {
 	throwIfResolutionCancelled(signal);
-	const result = await runCommand(
-		"git",
-		["rev-parse", "--is-shallow-repository"],
-		cwd,
-		commandOptions(limits, signal),
-	);
+	const result = await runGit(limits, ["rev-parse", "--is-shallow-repository"], cwd, commandOptions(limits, signal));
 	throwIfResolutionCancelled(signal);
 	throwIfOutputLimited("git rev-parse failed", result);
 	const shallow = text(result).trim();
@@ -644,12 +751,12 @@ async function repositoryIsShallow(
 
 async function repositoryIndexFile(
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
 	throwIfResolutionCancelled(signal);
-	const result = await runCommand(
-		"git",
+	const result = await runGit(
+		limits,
 		["rev-parse", "--path-format=absolute", "--git-path", "index"],
 		cwd,
 		commandOptions(limits, signal),
@@ -758,12 +865,12 @@ function parseAmbientFetchConfig(stdout: Buffer, remote: string): AmbientFetchCo
 async function repositoryFetchConfig(
 	cwd: string,
 	remote: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<ScopedFetchConfig> {
 	throwIfResolutionCancelled(signal);
-	const result = await runCommand(
-		"git",
+	const result = await runGit(
+		limits,
 		["config", "--null", "--show-scope", "--list", "--includes"],
 		cwd,
 		commandOptions(limits, signal),
@@ -846,14 +953,10 @@ function serializeGitConfig(entries: readonly FetchConfigEntry[]): string {
 		.join("");
 }
 
-async function detectBaseBranch(
-	cwd: string,
-	limits: ReviewSnapshotLimits,
-	signal?: AbortSignal,
-): Promise<string | undefined> {
+async function detectBaseBranch(cwd: string, limits: GitSettings, signal?: AbortSignal): Promise<string | undefined> {
 	throwIfResolutionCancelled(signal);
-	const originHead = await runCommand(
-		"git",
+	const originHead = await runGit(
+		limits,
 		["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
 		cwd,
 		commandOptions(limits, signal),
@@ -865,21 +968,31 @@ async function detectBaseBranch(
 		if (ref) return ref;
 	}
 	for (const candidate of ["main", "master"]) {
-		if (await resolveBranchBase(candidate, cwd, limits, signal)) return candidate;
+		const resolved = await resolveBranchBase(candidate, cwd, limits, signal);
+		if (resolved && !("error" in resolved)) return candidate;
 	}
 	return undefined;
 }
 
 type ResolvedBranchBase =
 	| (Extract<ReviewBranchBase, { kind: "local" }> & { displayRef: string })
-	| (Extract<ReviewBranchBase, { kind: "remote" }> & { displayRef: string });
+	| (Extract<ReviewBranchBase, { kind: "remote" }> & {
+			displayRef: string;
+			/** The full ref of this checkout's own copy of the branch. It may not exist. */
+			checkoutRef: string;
+	  });
 
-async function listConfiguredRemotes(
-	cwd: string,
-	limits: ReviewSnapshotLimits,
-	signal?: AbortSignal,
-): Promise<string[]> {
-	const result = await runCommand("git", ["remote"], cwd, commandOptions(limits, signal));
+/**
+ * The remote cannot supply the base. Names the full ref of this checkout's copy, if it has one, as the way on. A phone
+ * gets the same text: it holds only names the base branch list already shows.
+ */
+function remoteBaseUnavailable(problem: string, checkoutRef?: string): ReviewSnapshotResolutionError {
+	const error = checkoutRef ? `${problem} To review against this checkout's copy, use ${checkoutRef}.` : problem;
+	return { error, remoteError: error };
+}
+
+async function listConfiguredRemotes(cwd: string, limits: GitSettings, signal?: AbortSignal): Promise<string[]> {
+	const result = await runGit(limits, ["remote"], cwd, commandOptions(limits, signal));
 	throwIfResolutionCancelled(signal);
 	throwIfOutputLimited("git remote failed", result);
 	if (!result.ok) throw new Error(`git remote failed: ${commandError(result)}`);
@@ -902,14 +1015,9 @@ function remoteBranchFromTrackingRef(
 	return undefined;
 }
 
-async function refExists(
-	ref: string,
-	cwd: string,
-	limits: ReviewSnapshotLimits,
-	signal?: AbortSignal,
-): Promise<boolean> {
-	const result = await runCommand(
-		"git",
+async function refExists(ref: string, cwd: string, limits: GitSettings, signal?: AbortSignal): Promise<boolean> {
+	const result = await runGit(
+		limits,
 		["show-ref", "--verify", "--quiet", "--", ref],
 		cwd,
 		commandOptions(limits, signal),
@@ -919,22 +1027,22 @@ async function refExists(
 	return result.ok;
 }
 
-async function refNameIsValid(
-	ref: string,
-	cwd: string,
-	limits: ReviewSnapshotLimits,
-	signal?: AbortSignal,
-): Promise<boolean> {
-	const result = await runCommand("git", ["check-ref-format", ref], cwd, commandOptions(limits, signal));
+async function refNameIsValid(ref: string, cwd: string, limits: GitSettings, signal?: AbortSignal): Promise<boolean> {
+	const result = await runGit(limits, ["check-ref-format", ref], cwd, commandOptions(limits, signal));
 	throwIfResolutionCancelled(signal);
 	throwIfOutputLimited("git check-ref-format failed", result);
 	return result.ok;
 }
 
+/** A stored branch base as a review of it names it: `<remote>/<branch>`, or the local ref. */
+export function reviewBranchBaseName(base: ReviewBranchBase): string {
+	return base.kind === "local" ? base.ref : `${base.remote}/${base.remoteRef.slice("refs/heads/".length)}`;
+}
+
 async function resolveStoredBranchBase(
 	base: ReviewBranchBase,
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<ResolvedBranchBase | undefined> {
 	if (!base || typeof base !== "object" || (base.kind !== "local" && base.kind !== "remote")) return undefined;
@@ -942,7 +1050,7 @@ async function resolveStoredBranchBase(
 		if (typeof base.ref !== "string" || !base.ref.startsWith("refs/")) return undefined;
 		if (!(await refNameIsValid(base.ref, cwd, limits, signal))) return undefined;
 		return (await refExists(base.ref, cwd, limits, signal))
-			? { kind: "local", ref: base.ref, displayRef: base.ref }
+			? { kind: "local", ref: base.ref, displayRef: reviewBranchBaseName(base) }
 			: undefined;
 	}
 	if (
@@ -954,26 +1062,27 @@ async function resolveStoredBranchBase(
 		return undefined;
 	}
 	const remotes = await listConfiguredRemotes(cwd, limits, signal);
-	return remotes.includes(base.remote)
-		? {
-				kind: "remote",
-				remote: base.remote,
-				remoteRef: base.remoteRef,
-				displayRef: `${base.remote}/${base.remoteRef.slice("refs/heads/".length)}`,
-			}
-		: undefined;
+	if (!remotes.includes(base.remote)) return undefined;
+	const displayRef = reviewBranchBaseName(base);
+	return {
+		kind: "remote",
+		remote: base.remote,
+		remoteRef: base.remoteRef,
+		displayRef,
+		checkoutRef: `refs/remotes/${displayRef}`,
+	};
 }
 
 async function resolveBranchBase(
 	base: string,
 	cwd: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
-): Promise<ResolvedBranchBase | undefined> {
+): Promise<ResolvedBranchBase | ReviewSnapshotResolutionError | undefined> {
 	throwIfResolutionCancelled(signal);
 	const remotes = await listConfiguredRemotes(cwd, limits, signal);
-	const symbolic = await runCommand(
-		"git",
+	const symbolic = await runGit(
+		limits,
 		["rev-parse", "--symbolic-full-name", "--verify", "--quiet", "--end-of-options", base],
 		cwd,
 		commandOptions(limits, signal),
@@ -990,25 +1099,30 @@ async function resolveBranchBase(
 
 	if (fullRef.startsWith("refs/remotes/")) {
 		const remoteBranch = remoteBranchFromTrackingRef(fullRef, remotes);
-		if (remoteBranch) return { kind: "remote", ...remoteBranch, displayRef: base };
+		if (remoteBranch) return { kind: "remote", ...remoteBranch, displayRef: base, checkoutRef: fullRef };
+		return remoteBaseUnavailable(`No remote is configured for "${base}".`, fullRef);
 	}
 
-	for (const remote of remotes) {
-		const prefix = `${remote}/`;
-		if (!base.startsWith(prefix) || base.length === prefix.length) continue;
-		return {
-			kind: "remote",
-			remote,
-			remoteRef: `refs/heads/${base.slice(prefix.length)}`,
-			displayRef: base,
-		};
+	// When Git reads the name as a local branch, it is that branch, even if it also looks like a remote's.
+	const localBranchRef = fullRef.startsWith("refs/heads/") ? fullRef : `refs/heads/${base}`;
+	if (fullRef !== localBranchRef) {
+		for (const remote of remotes) {
+			const prefix = `${remote}/`;
+			if (!base.startsWith(prefix) || base.length === prefix.length) continue;
+			return {
+				kind: "remote",
+				remote,
+				remoteRef: `refs/heads/${base.slice(prefix.length)}`,
+				displayRef: base,
+				checkoutRef: `refs/remotes/${base}`,
+			};
+		}
 	}
 
-	const localBranchRef = `refs/heads/${base}`;
 	if (fullRef === localBranchRef || (await refExists(localBranchRef, cwd, limits, signal))) {
-		const branchName = base;
-		const upstream = await runCommand(
-			"git",
+		const branchName = localBranchRef.slice("refs/heads/".length);
+		const upstream = await runGit(
+			limits,
 			[
 				"for-each-ref",
 				"--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:short)",
@@ -1027,6 +1141,7 @@ async function resolveBranchBase(
 				remote: upstreamRemote,
 				remoteRef: upstreamRemoteRef,
 				displayRef: upstreamShort || `${upstreamRemote}/${upstreamRemoteRef.slice("refs/heads/".length)}`,
+				checkoutRef: localBranchRef,
 			};
 		}
 
@@ -1045,6 +1160,7 @@ async function resolveBranchBase(
 				remote,
 				remoteRef: `refs/heads/${branchName}`,
 				displayRef: `${remote}/${branchName}`,
+				checkoutRef: localBranchRef,
 			};
 		}
 		return { kind: "local", ref: localBranchRef, displayRef: base };
@@ -1060,7 +1176,13 @@ async function resolveBranchBase(
 			? matchingRemotes[0]
 			: undefined;
 	return remote
-		? { kind: "remote", remote, remoteRef: `refs/heads/${base}`, displayRef: `${remote}/${base}` }
+		? {
+				kind: "remote",
+				remote,
+				remoteRef: `refs/heads/${base}`,
+				displayRef: `${remote}/${base}`,
+				checkoutRef: `refs/remotes/${remote}/${base}`,
+			}
 		: undefined;
 }
 
@@ -1072,7 +1194,7 @@ function normalizePullRequestNumber(value: string | undefined, maximum: number):
 	return Number.isSafeInteger(numeric) && numeric <= maximum ? number : undefined;
 }
 
-async function createLocalSource(root: string, limits: ReviewSnapshotLimits, signal?: AbortSignal): Promise<GitSource> {
+async function createLocalSource(root: string, limits: GitSettings, signal?: AbortSignal): Promise<GitSource> {
 	const objects = await repositoryObjectDirectory(root, limits, signal);
 	if (!objects) throw new Error("Could not resolve the Git object directory.");
 	return { cwd: root, objectDirectories: [objects], limits, signal };
@@ -1144,14 +1266,14 @@ async function createRemoteBranchSource(
 	root: string,
 	remote: string,
 	remoteRef: string,
+	checkoutRef: string,
 	headCommit: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<{
 	source?: GitSource;
 	baseCommit?: string;
 	temporaryDirectory?: string;
-	shallow?: boolean;
 	error?: ReviewSnapshotResolutionError;
 }> {
 	throwIfResolutionCancelled(signal);
@@ -1159,7 +1281,7 @@ async function createRemoteBranchSource(
 		repositoryObjectDirectory(root, limits, signal),
 		repositoryObjectFormat(root, limits, signal),
 		repositoryIsShallow(root, limits, signal),
-		runCommand("git", ["remote", "get-url", remote], root, commandOptions(limits, signal)),
+		runGit(limits, ["remote", "get-url", remote], root, commandOptions(limits, signal)),
 		repositoryFetchConfig(root, remote, limits, signal),
 	]);
 	throwIfResolutionCancelled(signal);
@@ -1198,8 +1320,8 @@ async function createRemoteBranchSource(
 	const temporaryDirectory = await mkdtemp(join(tmpdir(), "volt-review-branch-"));
 	let retainTemporaryDirectory = false;
 	try {
-		const init = await runCommand(
-			"git",
+		const init = await runGit(
+			limits,
 			["init", "--bare", `--object-format=${objectFormat}`],
 			temporaryDirectory,
 			commandOptions(limits, signal),
@@ -1259,7 +1381,8 @@ async function createRemoteBranchSource(
 			};
 		}
 		const fetch = await fetchIsolatedRemote(
-			source,
+			// Untranslated, so that the answer for a missing branch is recognized below.
+			{ ...source, env: { ...source.env, LC_ALL: "C" } },
 			root,
 			fetchConfig,
 			remote,
@@ -1267,6 +1390,14 @@ async function createRemoteBranchSource(
 			["--no-tags", "--no-write-fetch-head", "--force"],
 			[`+${remoteRef}:refs/review/base`],
 		);
+		if (!fetch.ok && fetch.stderr.includes(`couldn't find remote ref ${remoteRef}`)) {
+			return {
+				error: remoteBaseUnavailable(
+					`${remote} has no branch "${remoteRef.slice("refs/heads/".length)}".`,
+					(await refExists(checkoutRef, root, limits, signal)) ? checkoutRef : undefined,
+				),
+			};
+		}
 		if (!fetch.ok) {
 			return {
 				error: {
@@ -1290,7 +1421,6 @@ async function createRemoteBranchSource(
 			source,
 			baseCommit,
 			temporaryDirectory,
-			shallow: sourceIsShallow === true,
 		};
 	} catch (error) {
 		if (error instanceof ReviewSnapshotResolutionCancelledError || signal?.aborted) throw error;
@@ -1307,7 +1437,7 @@ async function createRemoteBranchSource(
 
 async function createUncommittedSource(
 	root: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<{ source: GitSource; temporaryDirectory: string; originalIndex: string }> {
 	const originalObjects = await repositoryObjectDirectory(root, limits, signal);
@@ -1406,14 +1536,20 @@ async function captureWorktreeTree(
 	originalIndex: string,
 	baseTree: string,
 ): Promise<{ tree?: string; error?: ReviewSnapshotResolutionError }> {
+	// Staging changes what a status of the temporary index says. Both statuses read the user's index instead, which
+	// capture never writes, so they differ only when the working tree or that index changed meanwhile.
+	const statusSource: GitSource = {
+		...source,
+		env: { ...source.env, GIT_INDEX_FILE: originalIndex, GIT_OPTIONAL_LOCKS: "0" },
+	};
 	for (let attempt = 1; attempt <= MAX_STABLE_CAPTURE_ATTEMPTS; attempt++) {
-		const before = await git(source, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+		const before = await git(statusSource, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
 		if (!before.ok) return { error: commandFailure("git status failed", before) };
 		const firstStageError = await stageWorktree(source, originalIndex, baseTree, before.stdout);
 		if (firstStageError) return { error: firstStageError };
 		const firstTreeResult = await git(source, ["write-tree"]);
 		if (!firstTreeResult.ok) return { error: commandFailure("git write-tree failed", firstTreeResult) };
-		const after = await git(source, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+		const after = await git(statusSource, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
 		if (!after.ok) return { error: commandFailure("git status failed", after) };
 		const secondStageError = await stageWorktree(source, originalIndex, baseTree, after.stdout);
 		if (secondStageError) return { error: secondStageError };
@@ -1436,7 +1572,7 @@ async function createPullRequestSource(
 	root: string,
 	pullRequest: ReviewPullRequestIdentity,
 	fetchPlan: PullRequestFetchPlan,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	signal?: AbortSignal,
 ): Promise<{ source?: GitSource; temporaryDirectory?: string; error?: ReviewSnapshotResolutionError }> {
 	throwIfResolutionCancelled(signal);
@@ -1453,14 +1589,21 @@ async function createPullRequestSource(
 	const temporaryDirectory = await mkdtemp(join(tmpdir(), "volt-review-pr-"));
 	let retainTemporaryDirectory = false;
 	try {
-		const init = await runCommand(
-			"git",
+		const init = await runGit(
+			limits,
 			["init", "--bare", `--object-format=${objectFormat}`],
 			temporaryDirectory,
 			commandOptions(limits, signal),
 		);
 		throwIfResolutionCancelled(signal);
-		if (!init.ok) return { error: commandFailure("git init failed", init) };
+		if (!init.ok) {
+			return {
+				error: {
+					...commandFailure("git init failed", init),
+					remoteError: "Could not fetch the exact pull request snapshot.",
+				},
+			};
+		}
 		const objects = join(temporaryDirectory, "objects");
 		const alternatesPath = join(objects, "info", "alternates");
 		const borrowLocalObjects = sourceIsShallow === false && !fetchConfig.partialClone;
@@ -1739,15 +1882,17 @@ function collectLineRanges(lines: number[]): ReviewSnapshotLineRange[] {
 function parseHunks(path: string, patch: string): ReviewSnapshotHunk[] {
 	const lines = patch.split("\n");
 	const hunks: ReviewSnapshotHunk[] = [];
-	const headerPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+	// Only LF terminates a Git line. The function context after the ranges is opaque, including CR and U+2028.
+	const headerPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 	let index = 0;
 	while (index < lines.length) {
-		const match = headerPattern.exec(lines[index] ?? "");
-		if (!match) {
+		const header = lines[index] ?? "";
+		if (!header.startsWith("@@")) {
 			index++;
 			continue;
 		}
-		const header = lines[index] ?? "";
+		const match = headerPattern.exec(header);
+		if (!match) throw new Error("git diff returned a malformed hunk header.");
 		const oldStart = Number(match[1]);
 		const oldCount = Number(match[2] ?? "1");
 		const newStart = Number(match[3]);
@@ -1758,7 +1903,7 @@ function parseHunks(path: string, patch: string): ReviewSnapshotHunk[] {
 		let oldLine = oldStart;
 		let newLine = newStart;
 		index++;
-		while (index < lines.length && !lines[index]?.startsWith("@@ ")) {
+		while (index < lines.length && !lines[index]?.startsWith("@@")) {
 			const line = lines[index] ?? "";
 			if (line.startsWith("diff --git ")) break;
 			hunkLines.push(line);
@@ -1948,8 +2093,8 @@ async function searchTreePage(
 		});
 		return true;
 	});
-	const result = await streamCommand(
-		"git",
+	const result = await streamGit(
+		source.limits,
 		[
 			"grep",
 			// Whatever the repository or the user configures, the output keeps one shape.
@@ -2091,8 +2236,8 @@ async function readTreePatches(
 		header = undefined;
 		previousPath = undefined;
 	};
-	const result = await streamCommand(
-		"git",
+	const result = await streamGit(
+		source.limits,
 		[
 			"-c",
 			`core.bigFileThreshold=${source.limits.maxBlobBytes}`,
@@ -2207,6 +2352,271 @@ async function buildChangedFiles(
 	return changed;
 }
 
+interface ProbeSource {
+	git: string;
+	gitDirectory: string;
+	objectDirectories: string[];
+	index?: string;
+}
+
+/** Only the repository's own objects and stores created by this capture can supply probe bytes. */
+async function pinProbeSource(init: SnapshotInit, commonDirectory: string): Promise<ProbeSource | undefined> {
+	const { source } = init;
+	const git = source.limits.probeGit;
+	if (!git) return undefined;
+	if (init.identity.kind === "pr" && !supportsPinnedReviewGit(init.codeHostProvider)) return undefined;
+	try {
+		const local = join(commonDirectory, "objects");
+		const allowed = new Set([local]);
+		for (const temp of init.temporaryDirectories) allowed.add(join(await realpath(temp), "objects"));
+		const objectDirectories = await Promise.all(source.objectDirectories.map((dir) => realpath(dir)));
+		for (const dir of objectDirectories) {
+			if (!allowed.has(dir) || dir.includes(delimiter) || /[\r\n]/.test(dir)) return undefined;
+			const file = join(dir, "info", "alternates");
+			const stat = await lstatIfPresent(file);
+			if (!stat) continue;
+			// Only isolated fetches write this file, with one verified local alternate.
+			if (dir === local || !stat.isFile() || stat.size > 8192 || !objectDirectories.includes(local))
+				return undefined;
+			const expected = source.objectDirectories[objectDirectories.indexOf(local)];
+			if ((await readFile(file, "utf8")) !== `${resolve(expected)}\n`) return undefined;
+		}
+		const gitDirectory = source.cwd === init.root ? commonDirectory : await realpath(source.cwd);
+		return { git, gitDirectory, objectDirectories, index: source.env?.GIT_INDEX_FILE };
+	} catch {
+		return undefined;
+	}
+}
+
+/** The capture, not the caller, owns eligibility. A disposed or substituted snapshot cannot regain it. */
+export function isReviewProbeEligible(snapshot: ReviewSnapshot): boolean {
+	return snapshot instanceof GitReviewSnapshot && snapshot.probeEligible;
+}
+
+async function validateProbeStores(source: ProbeSource, signal: AbortSignal) {
+	const [, ...alternates] = source.objectDirectories;
+	// Don't accept new on-disk alternates between inventory and export. An isolated fetch may borrow
+	// one of the already pinned stores, but not an arbitrary path from a new alternates file.
+	for (const dir of source.objectDirectories) {
+		signal.throwIfAborted();
+		requireInput((await realpath(dir)) === dir);
+		const file = join(dir, "info", "alternates");
+		const stat = await lstatIfPresent(file);
+		if (stat) {
+			requireInput(stat.isFile() && stat.size <= 8192);
+			const path = await readFile(file, "utf8");
+			requireInput(
+				/^[^\r\n]+\n$/.test(path) && isAbsolute(path) && alternates.includes(await realpath(path.slice(0, -1))),
+			);
+		}
+	}
+}
+
+/** Use the pack index only for selection. probeBatch still verifies every tree and blob against its OID. */
+async function probePackMatches(file: FileHandle, pending: ReadonlyMap<string, Buffer>, signal: AbortSignal) {
+	// gitformat-pack: v1 interleaves a 4-byte offset before each name. v2 adds a magic/version
+	// header and stores the sorted names contiguously. Both have the same cumulative fan-out table.
+	const header = Buffer.alloc(8 + 256 * 4);
+	if ((await file.read(header)).bytesRead !== header.length) return [];
+	const v2 = header.readUInt32BE(0) === 0xff744f63;
+	if (v2 && header.readUInt32BE(4) !== 2) return [];
+	const fanout = header.subarray(v2 ? 8 : 0);
+	const firstName = (v2 ? 8 : 4) + 256 * 4;
+	// Nearby requests share one bounded window, never a buffer sized by the index's counts.
+	const window = Buffer.alloc(16 * 1024);
+	let start = 0;
+	let end = 0;
+	const matches: string[] = [];
+	for (const [oid, wanted] of pending) {
+		const prefix = wanted[0];
+		let low = prefix === 0 ? 0 : fanout.readUInt32BE((prefix - 1) * 4);
+		let high = fanout.readUInt32BE(prefix * 4);
+		const stride = wanted.length + (v2 ? 0 : 4);
+		while (low < high) {
+			signal.throwIfAborted();
+			const mid = Math.floor((low + high) / 2);
+			const position = firstName + mid * stride;
+			if (position < start || position + wanted.length > end) {
+				start = Math.max(firstName, position - window.length / 2);
+				end = start + (await file.read(window, 0, window.length, start)).bytesRead;
+				if (position + wanted.length > end) return [];
+			}
+			const offset = position - start;
+			const order = window.subarray(offset, offset + wanted.length).compare(wanted);
+			if (order === 0) {
+				matches.push(oid);
+				break;
+			}
+			if (order < 0) low = mid + 1;
+			else high = mid;
+		}
+	}
+	return matches;
+}
+
+/**
+ * Git follows info/alternates recursively even with GIT_ALTERNATE_OBJECT_DIRECTORIES set. Give it
+ * private directories containing only the requested loose objects and, if necessary, packs and
+ * indexes. Pin regular files across repacks, never a live directory or a symlink into one.
+ */
+async function populateProbeStores(directories: string[], views: string[], oids: Set<string>, signal: AbortSignal) {
+	// On filesystems without hard links, bound scratch copies independently of the verified output.
+	// Two sides, each up to 32 MiB of blobs plus the default 32 MiB tree metadata allowance.
+	let copyBudget = 128 * 1024 * 1024;
+	const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+	const inspect = async (path: string) => {
+		const original = await lstatIfPresent(path);
+		if (original) requireInput(original.isFile() && (await realpath(path)) === path);
+		return original;
+	};
+	const verify = (original: Stats, file: Stats) =>
+		requireInput(file.isFile() && file.dev === original.dev && file.ino === original.ino);
+	const pin = async (index: number, subdir: string, name: string, inspected?: Stats) => {
+		signal.throwIfAborted();
+		const path = join(directories[index], subdir, name);
+		const original = inspected ?? (await inspect(path));
+		if (!original) return false;
+		await mkdir(join(views[index], subdir), { recursive: true });
+		const target = join(views[index], subdir, name);
+		try {
+			await link(path, target);
+		} catch {
+			requireInput(original.size > 0 && original.size <= copyBudget);
+			copyBudget -= original.size;
+			const file = await open(path, flags);
+			try {
+				verify(original, await file.stat());
+				const bytes = file.createReadStream({ end: original.size - 1, autoClose: false });
+				await writeFile(target, bytes, { flag: "wx", mode: 0o600, signal });
+				requireInput(bytes.bytesRead === original.size);
+			} finally {
+				await file.close();
+			}
+			return true;
+		}
+		verify(original, await lstat(target));
+		return true;
+	};
+	for (const index of directories.keys()) {
+		for (const oid of oids) {
+			requireInput(CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid));
+			if (await pin(index, oid.slice(0, 2), oid.slice(2))) oids.delete(oid);
+		}
+	}
+	if (!oids.size) return;
+	const pending = new Map([...oids].sort().map((oid) => [oid, Buffer.from(oid, "hex")]));
+	for (const [index, directory] of directories.entries()) {
+		const packs = join(directory, "pack");
+		const stat = await lstatIfPresent(packs);
+		if (!stat) continue;
+		requireInput(stat.isDirectory());
+		// Like Git, prefer newer packs when the same object occurs in several of them.
+		const candidates: { name: string; mtime: number }[] = [];
+		for await (const { name } of await opendir(packs)) {
+			signal.throwIfAborted();
+			if (!name.endsWith(".pack")) continue;
+			const pack = await lstatIfPresent(join(packs, name));
+			if (pack?.isFile()) candidates.push({ name, mtime: pack.mtimeMs });
+		}
+		for (const { name } of candidates.sort((a, b) => b.mtime - a.mtime)) {
+			signal.throwIfAborted();
+			const indexName = `${name.slice(0, -5)}.idx`;
+			const path = join(packs, indexName);
+			const original = await inspect(path);
+			if (!original) continue;
+			// An unavailable index cannot supply objects. Leave those OIDs pending for other packs.
+			const file = await open(path, flags).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT" || error.code === "EACCES" || error.code === "EPERM") return undefined;
+				throw error;
+			});
+			if (!file) continue;
+			try {
+				verify(original, await file.stat());
+				const matches = await probePackMatches(file, pending, signal);
+				if (!matches.length || !(await pin(index, "pack", name))) continue;
+				// Reject an index replaced between the lookup and the link or copy.
+				await pin(index, "pack", indexName, original);
+				for (const oid of matches) pending.delete(oid);
+				if (!pending.size) return;
+			} finally {
+				await file.close();
+			}
+		}
+	}
+}
+
+async function readProbeSide(
+	source: ProbeSource,
+	settings: GitSettings,
+	batch: ReturnType<typeof probeBatch>,
+	signal: AbortSignal,
+) {
+	const [objects, ...alternates] = source.objectDirectories;
+	const env: NodeJS.ProcessEnv = {
+		GIT_DIR: source.gitDirectory,
+		GIT_OBJECT_DIRECTORY: objects,
+		GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates.join(delimiter),
+		...PROBE_HISTORY_ENV,
+		GIT_NO_LAZY_FETCH: "1",
+		GIT_ALLOW_PROTOCOL: "",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_CONFIG_NOSYSTEM: "1",
+		// Git for Windows recognizes /dev/null but rejects Node's \\.\nul as a config path.
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_OPTIONAL_LOCKS: "0",
+		LC_ALL: "C",
+	};
+	if (source.index) env.GIT_INDEX_FILE = source.index;
+	if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
+	signal.throwIfAborted();
+	const result = await streamGit(
+		settings,
+		[
+			"--no-replace-objects",
+			"--no-lazy-fetch",
+			"--no-pager",
+			"-c",
+			"core.hooksPath=/dev/null",
+			"-c",
+			"core.fsmonitor=false",
+			"cat-file",
+			"--batch",
+		],
+		source.gitDirectory,
+		{
+			offline: { git: source.git, env, input: batch.input },
+			signal,
+			maxStderrBytes: settings.maxStderrBytes,
+			onStdout: batch.push,
+		},
+	);
+	signal.throwIfAborted();
+	requireInput(result.exitCode === 0 && !result.failure && !result.stderr);
+	return batch.finish();
+}
+
+/** Internal only: both bundles or neither. No checkout, tool calls, proof or coverage mutations. */
+export async function exportReviewProbeInputs(
+	snapshot: ReviewSnapshot,
+	verification: ProbeVerification,
+	selector: ProbeSelector,
+	approval: ProbeApproval,
+	signal: AbortSignal,
+) {
+	try {
+		requireInput(snapshot instanceof GitReviewSnapshot && verification instanceof ProbeVerification);
+		const result = await snapshot.exportProbeInputs(verification, selector, approval, signal);
+		signal.throwIfAborted();
+		requireInput(snapshot.probeEligible);
+		return result;
+	} catch (error) {
+		if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
+			throw new DOMException("Review probe export cancelled.", "AbortError");
+		}
+		throw new Error("Review probe inputs unavailable.");
+	}
+}
+
 class GitReviewSnapshot implements ReviewSnapshot {
 	readonly description: string;
 	readonly workflowDescription?: string;
@@ -2219,7 +2629,12 @@ class GitReviewSnapshot implements ReviewSnapshot {
 	readonly commonDirectory: string;
 	readonly changedFiles: ReviewChangedFile[];
 	private readonly source: GitSource;
-	private readonly limits: ReviewSnapshotLimits;
+	readonly #probe?: {
+		source: ProbeSource;
+		root: string;
+		identity: ReviewSnapshotIdentity;
+	};
+	private readonly limits: GitSettings;
 	private readonly temporaryDirectories: string[];
 	private readonly materializedDirectories: string[] = [];
 	/** The commit each materialized checkout was made at, by directory: what {@link resetHead} returns it to. */
@@ -2227,11 +2642,16 @@ class GitReviewSnapshot implements ReviewSnapshot {
 	private readonly treeEntries = new Map<ReviewSnapshotRevision, Map<string, ReviewSnapshotTreeEntry>>();
 	private readonly pathspecUnsafeEntries = new Map<ReviewSnapshotRevision, ReadonlySet<ReviewSnapshotTreeEntry>>();
 	private readonly directoryEntries = new Map<ReviewSnapshotRevision, Map<string, ReviewSnapshotTreeEntry>>();
-	/** The searches still running. */
-	private readonly activeSearchWork = new Set<Promise<unknown>>();
-	/** Aborts when the snapshot is disposed, which stops those searches. */
+	/** Searches and probe exports may both be reading temporary object stores. */
+	private readonly activeReads = new Set<Promise<unknown>>();
 	private readonly disposalController = new AbortController();
 	private disposed = false;
+
+	get probeEligible(): boolean {
+		return (
+			!this.disposed && !!this.#probe && this.#probe.identity === this.identity && this.#probe.root === this.root
+		);
+	}
 
 	private constructor(
 		init: SnapshotInit,
@@ -2239,6 +2659,7 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		changedFiles: ReviewChangedFile[],
 		baseInventory: ParsedReviewSnapshotTree,
 		headInventory: ParsedReviewSnapshotTree,
+		probeSource?: ProbeSource,
 	) {
 		this.description = init.description;
 		this.workflowDescription = init.workflowDescription;
@@ -2253,6 +2674,28 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		this.limits = init.limits;
 		this.temporaryDirectories = init.temporaryDirectories;
 		this.changedFiles = changedFiles;
+		if (probeSource) {
+			// These records are also returned by listFiles/readFile and exposed on changedFiles.
+			for (const inventory of [baseInventory, headInventory]) {
+				for (const entry of inventory.entries.values()) Object.freeze(entry);
+			}
+			for (const file of changedFiles) {
+				for (const hunk of file.hunks) {
+					for (const ranges of [hunk.baseChangedLines, hunk.headChangedLines]) {
+						for (const range of ranges) Object.freeze(range);
+						Object.freeze(ranges);
+					}
+					Object.freeze(hunk);
+				}
+				Object.freeze(file.hunks);
+				Object.freeze(file);
+			}
+			Object.freeze(changedFiles);
+			// review_diff credits pages by path. Never allow a different inventory, even between eligibility checks.
+			Object.defineProperty(this, "changedFiles", { writable: false, configurable: false });
+			Object.freeze(this.identity);
+			this.#probe = { source: probeSource, root: this.root, identity: this.identity };
+		}
 		this.treeEntries.set("base", baseInventory.entries);
 		this.treeEntries.set("head", headInventory.entries);
 		this.directoryEntries.set("base", baseInventory.directories);
@@ -2280,7 +2723,8 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			baseInventory.entries,
 			headInventory.entries,
 		);
-		return new GitReviewSnapshot(init, commonDirectory, changedFiles, baseInventory, headInventory);
+		const probe = await pinProbeSource(init, commonDirectory);
+		return new GitReviewSnapshot(init, commonDirectory, changedFiles, baseInventory, headInventory, probe);
 	}
 
 	async readFile(revision: ReviewSnapshotRevision, path: string): Promise<ReviewSnapshotFile | undefined> {
@@ -2378,16 +2822,92 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			{ query: options.query, ignoreCase: options.ignoreCase === true, offset, limit: options.limit },
 			options.signal ? AbortSignal.any([options.signal, disposal]) : disposal,
 		);
-		this.trackSearchWork(page);
+		this.trackRead(page);
 		return page;
 	}
 
-	/** Remember a running search, so {@link dispose} can wait for its Git process to end. */
-	private trackSearchWork(promise: Promise<unknown>): void {
-		this.activeSearchWork.add(promise);
+	exportProbeInputs(
+		verification: ProbeVerification,
+		selector: ProbeSelector,
+		approval: ProbeApproval,
+		caller: AbortSignal,
+	) {
+		requireInput(this.#probe && this.probeEligible);
+		const { source } = this.#probe;
+		const signal = AbortSignal.any([caller, this.disposalController.signal]);
+		signal.throwIfAborted();
+		const trees = { base: this.treeEntries.get("base")!, head: this.treeEntries.get("head")! };
+		const { binding, scope, base, head } = prepareProbeInputs(
+			this,
+			verification,
+			selector,
+			approval,
+			trees,
+			this.limits.maxBlobBytes,
+		);
+		const oids = new Set<string>();
+		const batch = (side: ReviewSnapshotSide, files: ProbeFile[]) => {
+			const root = searchTree(this.identity, side);
+			const objects = probeObjects(files, root, this.directoryEntries.get(side)!);
+			for (const { oid } of objects) oids.add(oid);
+			return probeBatch(objects, scope === "linux-slice", this.limits.maxMetadataBytes);
+		};
+		const baseBatch = batch("base", base);
+		const headBatch = batch("head", head);
+		const read = async () => {
+			await validateProbeStores(source, signal);
+			const temporary = await realpath(tmpdir());
+			const device = (await lstat(temporary)).dev;
+			const views: string[] = [];
+			try {
+				for (const directory of source.objectDirectories) {
+					signal.throwIfAborted();
+					// A repository on another volume needs a same-filesystem scratch directory for hard links.
+					const prefix = "volt-review-objects-";
+					const local =
+						(await lstat(directory)).dev !== device
+							? await mkdtemp(join(directory, prefix)).catch(() => undefined)
+							: undefined;
+					const view = local ?? (await mkdtemp(join(temporary, prefix)));
+					views.push(view);
+					requireInput(!view.includes(delimiter));
+				}
+				await populateProbeStores(source.objectDirectories, views, oids, signal);
+				const isolated = { ...source, objectDirectories: views };
+				binding.recheck();
+				const before = await readProbeSide(isolated, this.limits, baseBatch, signal);
+				binding.recheck();
+				await validateProbeStores(source, signal);
+				const after = await readProbeSide(isolated, this.limits, headBatch, signal);
+				return {
+					pins: binding.pins,
+					scope,
+					base: before.files,
+					head: after.files,
+					digests: { baseInput: before.digest, headInput: after.digest },
+				};
+			} finally {
+				const cleanup = await Promise.allSettled(
+					views.map((view) => rm(view, { recursive: true, force: true, maxRetries: 3 })),
+				);
+				requireInput(cleanup.every((result) => result.status === "fulfilled"));
+			}
+		};
+		// Disposal wins even if terminating the child also caused an I/O or framing error.
+		const work = read().finally(() => {
+			signal.throwIfAborted();
+			binding.recheck();
+		});
+		this.trackRead(work);
+		return work;
+	}
+
+	/** Let dispose wait until the Git process has closed, on abort or failure too. */
+	private trackRead(promise: Promise<unknown>): void {
+		this.activeReads.add(promise);
 		void promise.then(
-			() => this.activeSearchWork.delete(promise),
-			() => this.activeSearchWork.delete(promise),
+			() => this.activeReads.delete(promise),
+			() => this.activeReads.delete(promise),
 		);
 	}
 
@@ -2402,7 +2922,7 @@ class GitReviewSnapshot implements ReviewSnapshot {
 				const native = nativeReviewCheckoutPath(entry.path);
 				const folded = native.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 				if (names.has(folded))
-					throw new Error(
+					throw new ReviewHeadUnrepresentableError(
 						`The Windows checkout cannot represent distinct snapshot paths at ${JSON.stringify(entry.path)}.`,
 					);
 				names.add(folded);
@@ -2410,7 +2930,7 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		}
 		const directory = await mkdtemp(join(tmpdir(), "volt-review-checkout-"));
 		this.materializedDirectories.push(directory);
-		const init = await runCommand("git", ["init"], directory, commandOptions(this.limits, this.source.signal));
+		const init = await runGit(this.limits, ["init"], directory, commandOptions(this.limits, this.source.signal));
 		if (!init.ok) throw new Error(`Could not initialize review checkout: ${commandError(init)}`);
 		const alternatesPath = join(directory, ".git", "objects", "info", "alternates");
 		await mkdir(join(directory, ".git", "objects", "info"), { recursive: true });
@@ -2419,8 +2939,8 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			`${this.source.objectDirectories.map((path) => resolve(path)).join("\n")}\n`,
 			"utf8",
 		);
-		const commit = await runCommand(
-			"git",
+		const commit = await runGit(
+			this.limits,
 			["commit-tree", this.identity.headTree, "-m", "Volt review snapshot"],
 			directory,
 			{
@@ -2437,13 +2957,13 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		if (!commit.ok || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(commitOid)) {
 			throw new Error(`Could not create review checkout commit: ${commandError(commit)}`);
 		}
-		const reset = await runCommand(
-			"git",
-			["reset", "--hard", commitOid],
-			directory,
-			commandOptions(this.limits, this.source.signal),
-		);
-		if (!reset.ok) throw new Error(`Could not materialize review checkout: ${commandError(reset)}`);
+		const reset = await runGit(this.limits, ["reset", "--hard", "--quiet", commitOid], directory, {
+			...commandOptions(this.limits, this.source.signal),
+			// Untranslated, without progress, and one line for each name Git could not write: a head may have many.
+			env: { LC_ALL: "C" },
+			maxStderrBytes: this.limits.maxMetadataBytes,
+		});
+		if (!reset.ok) throw materializeError(reset);
 		this.materializedCommits.set(directory, commitOid);
 		return directory;
 	}
@@ -2471,15 +2991,15 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			sourceSignal && signal ? AbortSignal.any([sourceSignal, signal]) : (sourceSignal ?? signal),
 		);
 		// Initialized submodules are reset too, to the commits the head records.
-		const reset = await runCommand(
-			"git",
+		const reset = await runGit(
+			this.limits,
 			["reset", "--hard", "--quiet", "--recurse-submodules", commit],
 			directory,
 			options,
 		);
 		if (!reset.ok) throw new Error(`Could not reset review checkout: ${commandError(reset)}`);
 		// Forced twice, so it also removes untracked directories that hold a repository of their own.
-		const clean = await runCommand("git", ["clean", "-d", "--force", "--force", "--quiet"], directory, options);
+		const clean = await runGit(this.limits, ["clean", "-d", "--force", "--force", "--quiet"], directory, options);
 		if (!clean.ok) throw new Error(`Could not clean review checkout: ${commandError(clean)}`);
 		for (const gitlink of gitlinks) {
 			await this.resetGitlink(
@@ -2531,8 +3051,8 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		if (used.has(realGitDirectory)) throw new Error(`The repository at ${workTree} shares its Git directory.`);
 		used.add(realGitDirectory);
 		const inRepository = (args: string[]): Promise<CommandResult> =>
-			runCommand(
-				"git",
+			runGit(
+				this.limits,
 				[`--git-dir=${realGitDirectory}`, `--work-tree=${realWorkTree}`, ...args],
 				realWorkTree,
 				options,
@@ -2567,9 +3087,8 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.disposalController.abort();
-		// A search's Git process reads objects from these directories, so each has ended before they are removed.
-		while (this.activeSearchWork.size > 0) {
-			await Promise.allSettled([...this.activeSearchWork]);
+		while (this.activeReads.size > 0) {
+			await Promise.allSettled([...this.activeReads]);
 		}
 		for (const directory of [...this.materializedDirectories, ...this.temporaryDirectories].reverse()) {
 			await rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -2601,23 +3120,46 @@ export function pageUtf8(textValue: string, offset: number, maxBytes: number): R
 	};
 }
 
+/**
+ * The error of a failed `git reset`, run with `LC_ALL=C`: a {@link ReviewHeadUnrepresentableError} when Git says that
+ * the filesystem cannot hold a name. The reason comes before the path, since readers may cut a long message.
+ */
+function materializeError(reset: CommandResult): Error {
+	for (const line of reset.stderr.split("\n")) {
+		const message = /^(?:error|fatal): (.+)$/s.exec(line.trimEnd())?.[1];
+		if (message === undefined) continue;
+		if (message.startsWith("invalid path '")) return new ReviewHeadUnrepresentableError(message);
+		const refused =
+			/^(.+): (File ?name too long|Illegal byte sequence|Invalid or incomplete multibyte or wide character)$/s.exec(
+				message,
+			);
+		if (refused) return new ReviewHeadUnrepresentableError(`${refused[2]}: ${refused[1]}`);
+	}
+	return new Error(`Could not materialize review checkout: ${commandError(reset)}`);
+}
+
 /** A path for a string-based checkout operation, never a lossy replacement or a Windows path alias. */
 function nativeReviewCheckoutPath(path: string): string {
 	const native = reviewPathToUtf8(path);
 	if (native === undefined)
-		throw new Error(`Snapshot path ${JSON.stringify(path)} is not valid UTF-8 for this checkout operation.`);
+		throw new ReviewHeadUnrepresentableError(
+			`Snapshot path ${JSON.stringify(path)} is not valid UTF-8 for this checkout operation.`,
+		);
 	if (
 		process.platform === "win32" &&
 		native
 			.split("/")
 			.some(
 				(component) =>
+					component.length > 255 ||
 					/[\\:*?"<>|\u0000-\u001f]/.test(component) ||
 					/[. ]$/.test(component) ||
 					/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(component),
 			)
 	) {
-		throw new Error(`Snapshot path ${JSON.stringify(path)} cannot be represented in this Windows checkout.`);
+		throw new ReviewHeadUnrepresentableError(
+			`Snapshot path ${JSON.stringify(path)} cannot be represented in this Windows checkout.`,
+		);
 	}
 	return native;
 }
@@ -2672,18 +3214,106 @@ interface BranchComparison {
 	release(): Promise<void>;
 }
 
+function ancestryOids(data: Buffer, oidLength: number): string[] {
+	if (!data.length) return [];
+	const oids = data
+		.toString("utf8")
+		.replace(/\r?\n$/, "")
+		.split(/\r?\n/);
+	if (oids.some((oid) => oid.length !== oidLength || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid))) {
+		throw new Error("Invalid Git ancestry metadata.");
+	}
+	return oids;
+}
+
+async function shallowBoundaries(source: GitSource, oidLength: number): Promise<Set<string>> {
+	// --git-path handles linked worktrees, but does not reflect GIT_SHALLOW_FILE.
+	let path = captureEnvironment(source.limits, source.env).GIT_SHALLOW_FILE;
+	if (path === "") return new Set();
+	if (path === undefined) {
+		const result = await git(source, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]);
+		throwIfOutputLimited("git rev-parse failed", result);
+		path = text(result).trimEnd();
+		if (!result.ok || !isAbsolute(path)) throw new Error("Could not locate Git shallow history.");
+	}
+	const limit = source.limits.maxMetadataBytes;
+	let data: Buffer;
+	try {
+		// The inclusive end lets us detect overflow without reading an unbounded file.
+		data = await readStream(createReadStream(resolve(source.cwd, path), { end: limit, signal: source.signal }));
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return new Set();
+		throw error;
+	}
+	if (data.length > limit) throw new Error(`Git shallow history exceeded the ${formatByteLimit(limit)} capture limit`);
+	return new Set(ancestryOids(data, oidLength));
+}
+
+async function resolveBranchMergeBase(
+	source: GitSource,
+	base: string,
+	head: string,
+): Promise<string | ReviewSnapshotResolutionError> {
+	const remoteError = "Could not resolve the branch merge base.";
+	const shallowError =
+		"Could not resolve the branch merge base from the available shallow history. Deepen or unshallow the repository and retry.";
+	let directory: string | undefined;
+	try {
+		// A concurrent fetch must not change the cuts between choosing a base and checking it.
+		const boundaries = await shallowBoundaries(source, head.length);
+		let shallowFile = "";
+		if (boundaries.size) {
+			directory = await mkdtemp(join(tmpdir(), "volt-review-ancestry-"));
+			shallowFile = join(directory, "shallow");
+			await writeFile(shallowFile, `${[...boundaries].join("\n")}\n`, { signal: source.signal });
+		}
+		const pinned = { ...source, env: { ...source.env, GIT_SHALLOW_FILE: shallowFile } };
+		const result = await git(pinned, ["merge-base", base, head]);
+		const candidate = text(result).trim();
+		if (!result.ok || candidate.length !== head.length || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(candidate)) {
+			if (
+				boundaries.size &&
+				result.exitCode === 1 &&
+				!result.failure &&
+				!result.stdout.length &&
+				!result.stderr.trim()
+			) {
+				return { error: shallowError, remoteError: shallowError };
+			}
+			return { ...commandFailure("git merge-base failed", result), remoteError };
+		}
+		// A common endpoint is already optimal. Otherwise a cut outside the candidate's
+		// ancestry can hide a better common ancestor even when merge-base succeeded.
+		if (boundaries.size && candidate !== base && candidate !== head) {
+			const roots = await git(pinned, ["rev-list", "--max-parents=0", base, head, `^${candidate}`]);
+			if (!roots.ok) return { ...commandFailure("git rev-list failed", roots), remoteError };
+			for (const root of ancestryOids(roots.stdout, head.length)) {
+				if (boundaries.has(root) && !(await isRootCommit(pinned, root))) {
+					return { error: shallowError, remoteError: shallowError };
+				}
+			}
+		}
+		return candidate;
+	} catch (error) {
+		throwIfResolutionCancelled(source.signal);
+		return { error: error instanceof Error ? error.message : String(error), remoteError };
+	} finally {
+		if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
 /** Resolve the branch's base and merge base, refreshing a remote base into an isolated repository. */
 async function resolveBranchComparison(
 	target: Extract<ReviewTarget, { kind: "branch" | "branch_uncommitted" }>,
 	root: string,
-	limits: ReviewSnapshotLimits,
+	limits: GitSettings,
 	options: ResolveReviewSnapshotOptions,
 	pendingTemporaryDirectories: Set<string>,
 ): Promise<BranchComparison | ReviewSnapshotResolutionError> {
 	const localSource = await createLocalSource(root, limits, options.signal);
 	const headCommit = await requireCanonicalCommit(localSource, "HEAD");
 	if (!headCommit) return { error: "Could not resolve the branch head." };
-	let resolvedBase: ResolvedBranchBase | undefined;
+	let resolvedBase: ResolvedBranchBase | ReviewSnapshotResolutionError | undefined;
 	if ("branchBase" in target) {
 		resolvedBase = target.branchBase
 			? await resolveStoredBranchBase(target.branchBase, root, limits, options.signal)
@@ -2694,11 +3324,11 @@ async function resolveBranchComparison(
 		if (!requestedBase) return { error: "Could not detect a base branch. Use /review branch <base>." };
 		resolvedBase = await resolveBranchBase(requestedBase, root, limits, options.signal);
 		if (!resolvedBase) return { error: `Base branch "${requestedBase}" not found.` };
+		if ("error" in resolvedBase) return resolvedBase;
 	}
 
 	let source = localSource;
 	let baseCommit: string | undefined;
-	let remoteSourceIsShallow = false;
 	const temporaryDirectories: string[] = [];
 	if (resolvedBase.kind === "remote") {
 		options.onProgress?.(`Refreshing ${resolvedBase.displayRef}…`);
@@ -2706,6 +3336,7 @@ async function resolveBranchComparison(
 			root,
 			resolvedBase.remote,
 			resolvedBase.remoteRef,
+			resolvedBase.checkoutRef,
 			headCommit,
 			limits,
 			options.signal,
@@ -2715,7 +3346,6 @@ async function resolveBranchComparison(
 		}
 		source = fetched.source;
 		baseCommit = fetched.baseCommit;
-		remoteSourceIsShallow = fetched.shallow === true;
 		temporaryDirectories.push(fetched.temporaryDirectory);
 		pendingTemporaryDirectories.add(fetched.temporaryDirectory);
 	} else {
@@ -2728,25 +3358,10 @@ async function resolveBranchComparison(
 			await rm(directory, { recursive: true, force: true }).catch(() => {});
 		}
 	};
-	const mergeBaseResult = await git(source, ["merge-base", baseCommit, headCommit]);
-	const mergeBaseCommit = text(mergeBaseResult).trim();
-	if (!mergeBaseResult.ok || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(mergeBaseCommit)) {
+	const mergeBaseCommit = await resolveBranchMergeBase(source, baseCommit, headCommit);
+	if (typeof mergeBaseCommit !== "string") {
 		await release();
-		if (
-			remoteSourceIsShallow &&
-			mergeBaseResult.exitCode === 1 &&
-			mergeBaseResult.failure === undefined &&
-			mergeBaseResult.stdout.length === 0 &&
-			!mergeBaseResult.stderr.trim()
-		) {
-			const error =
-				"Could not resolve the branch merge base from the available shallow history. Deepen or unshallow the repository and retry.";
-			return { error, remoteError: error };
-		}
-		return {
-			error: `git merge-base failed: ${commandError(mergeBaseResult)}`,
-			remoteError: "Could not resolve the branch merge base.",
-		};
+		return mergeBaseCommit;
 	}
 	const baseTree = await requireCanonicalTree(source, mergeBaseCommit);
 	const headCommitTree = await requireCanonicalTree(source, headCommit);
@@ -2780,7 +3395,8 @@ export async function resolveReviewSnapshot(
 	const pendingTemporaryDirectories = new Set<string>();
 	try {
 		throwIfResolutionCancelled(options.signal);
-		const limits = normalizeSnapshotLimits(options.limits);
+		const limits = await captureSettings(cwd, options);
+		throwIfResolutionCancelled(options.signal);
 		options.onProgress?.("Resolving repository…");
 		const root = await repositoryRoot(cwd, limits, options.signal);
 		if (!root) return { error: "Not inside a git repository." };
@@ -2934,6 +3550,11 @@ export async function resolveReviewSnapshot(
 				const headTree = await requireCanonicalTree(source, headCommit);
 				if (!headTree) return { error: "Could not resolve the commit tree." };
 				const parentCommit = await requireCanonicalCommit(source, `${headCommit}^1`);
+				if (!parentCommit && !(await isRootCommit(source, headCommit))) {
+					const error =
+						"Could not resolve the first parent of this commit. Deepen or unshallow the repository and retry.";
+					return { error, remoteError: error };
+				}
 				const baseTree = parentCommit
 					? await requireCanonicalTree(source, parentCommit)
 					: await createEmptyTree(source);
@@ -2965,22 +3586,22 @@ export async function resolveReviewSnapshot(
 						error: `PR number must be a canonical positive decimal no greater than ${options.maxPullRequestNumber}.`,
 					};
 				}
+				const remote = {
+					cwd: root,
+					...(normalized ? { number: normalized } : {}),
+					signal: options.signal,
+					...(limits.probeGit ? { probeGit: limits.probeGit } : {}),
+				};
 				let codeHostProvider = options.codeHostProvider;
 				if (!codeHostProvider) {
-					const resolved = await resolveCodeHostProvider({
-						cwd: root,
-						...(normalized ? { number: normalized } : {}),
-						signal: options.signal,
-					});
+					const resolved = await resolveCodeHostProvider(remote);
 					if (!resolved.ok) return resolved;
 					codeHostProvider = resolved.provider;
 				}
 				const capture = {
-					cwd: root,
-					...(normalized ? { number: normalized } : {}),
+					...remote,
 					...(target.expectedUrl === undefined ? {} : { expectedUrl: target.expectedUrl }),
 					maxPullRequestNumber: options.maxPullRequestNumber,
-					signal: options.signal,
 					onProgress: options.onProgress,
 				};
 				const captured =
@@ -3021,6 +3642,7 @@ export async function resolveReviewSnapshot(
 					description: `PR #${pullRequest.number} (${pullRequest.title})`,
 					workflowDescription: `PR #${pullRequest.number}`,
 					diffCommand: fetchPlan.diffCommand,
+					codeHostProvider,
 					codeHostContext: captured.context,
 					identity: {
 						kind: target.kind,
@@ -3054,6 +3676,10 @@ export async function resolveReviewSnapshot(
 		if (error instanceof ReviewSnapshotResolutionCancelledError || options.signal?.aborted) {
 			return { error: "Review cancelled.", cancelled: true };
 		}
-		return { error: error instanceof Error ? error.message : String(error) };
+		// An unexpected error can name host paths: only a local user reads it.
+		return {
+			error: error instanceof Error ? error.message : String(error),
+			remoteError: "Could not capture the review snapshot.",
+		};
 	}
 }

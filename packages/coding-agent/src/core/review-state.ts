@@ -22,8 +22,8 @@ import type {
 	ReviewSnapshotTreeEntry,
 } from "./review-snapshot.ts";
 import { parseReviewUsage } from "./review-usage.ts";
-import { type CustomEntry, type SessionEntry, SessionManager } from "./session-manager.ts";
-import type { SessionWriter } from "./session-writer.ts";
+import { type CustomEntry, type SessionEntry, SessionManager, type SessionReference } from "./session-manager.ts";
+import type { ConversationSessionWriter, SessionWriter } from "./session-writer.ts";
 import { parseWorkDirectoryEntryData, type WorkDirectoryEntryData } from "./work-directory.ts";
 
 export const REVIEW_RUN_CUSTOM_ENTRY_TYPE = "volt.review.run";
@@ -632,42 +632,85 @@ function reviewConversationGuard(manager: SessionManager): () => void {
 	};
 }
 
-/** Snapshot readers above intentionally stay local for persistence replay and handoff copying. */
+/** The runs a conversation's log retains, by id. */
+function retainedReviewRuns(manager: SessionManager): Map<string, HydratedReviewRunRecord> {
+	const { runs } = listReviewRuns(manager, { limit: MAX_HYDRATED_REVIEW_RUNS });
+	return new Map(runs.map((run) => [run.runId, run]));
+}
+
+/**
+ * Read `runIds` in their canonical sources, opening each source once: `read` gets a run's source and the run as the
+ * source holds it. A run without a source, which the conversation holds only a copy of, is not in the result. Snapshot
+ * readers above intentionally stay local for persistence replay and handoff copying.
+ */
 async function readCanonicalReviewState<T>(
 	manager: SessionManager,
-	runId: string,
-	read: (source: SessionManager) => T,
-): Promise<T> {
+	runIds: readonly string[],
+	read: (source: SessionManager, runId: string, run: HydratedReviewRunRecord | undefined) => T,
+): Promise<Map<string, T>> {
 	const assertCurrent = reviewConversationGuard(manager);
-	const ref = await resolveCanonicalReviewSource(manager, runId);
+	const resolveSource = async (runId: string): Promise<{ key: string; ref: SessionReference } | undefined> => {
+		const ref = await resolveCanonicalReviewSource(manager, runId);
+		assertCurrent();
+		if (!ref) return undefined;
+		return { key: JSON.stringify([ref.storeId, ref.sessionDirectory, ref.sessionId, ref.sessionGeneration]), ref };
+	};
+	const sources = new Map<string, { ref: SessionReference; runIds: string[] }>();
+	for (const runId of runIds) {
+		const resolved = await resolveSource(runId);
+		if (!resolved) continue;
+		const known = sources.get(resolved.key);
+		if (known) known.runIds.push(runId);
+		else sources.set(resolved.key, { ref: resolved.ref, runIds: [runId] });
+	}
+	const states = new Map<string, T>();
+	for (const [key, { ref, runIds: held }] of sources) {
+		let source: SessionManager;
+		try {
+			source = await SessionManager.openReadOnly(ref);
+		} catch (cause) {
+			throw new ReviewSourceUnavailableError(undefined, { cause });
+		}
+		try {
+			assertCurrent();
+			// A source reads its own runs: one it no longer holds is unknown. An alias's source must still hold it.
+			const self = manager.getSessionId() === ref.sessionId;
+			const retained = retainedReviewRuns(source);
+			for (const runId of held) {
+				const run = retained.get(runId);
+				if (!self && !run)
+					throw new ReviewSourceUnavailableError("The canonical review run is no longer retained.");
+				states.set(runId, read(source, runId, run));
+			}
+			for (const runId of held) {
+				if ((await resolveSource(runId))?.key !== key) throw new ReviewSourceUnavailableError();
+			}
+		} finally {
+			await source.closePersistence();
+			assertCurrent();
+		}
+	}
+	return states;
+}
+
+/** The runs of `runIds` that are known, by id, as their canonical sources hold them. */
+async function readCanonicalReviewRuns(
+	manager: SessionManager,
+	runIds: readonly string[],
+): Promise<Map<string, HydratedReviewRunRecord>> {
+	const assertCurrent = reviewConversationGuard(manager);
+	const canonical = await readCanonicalReviewState(manager, runIds, (_source, _runId, run) => run);
 	assertCurrent();
-	if (!ref) return read(manager);
-	let source: SessionManager;
-	try {
-		source = await SessionManager.openReadOnly(ref);
-	} catch (cause) {
-		throw new ReviewSourceUnavailableError(undefined, { cause });
+	const local = retainedReviewRuns(manager);
+	const runs = new Map<string, HydratedReviewRunRecord>();
+	for (const runId of runIds) {
+		const run = canonical.has(runId) ? canonical.get(runId) : local.get(runId);
+		if (!run) continue;
+		// Acknowledgment is conversation-local UI state, unlike canonical finding outcomes.
+		const acknowledgedAt = local.get(runId)?.acknowledgedAt;
+		runs.set(runId, acknowledgedAt === undefined ? run : { ...run, acknowledgedAt });
 	}
-	try {
-		// A source reads its own runs: one it no longer holds is unknown. An alias's source must still hold it.
-		const self = manager.getSessionId() === ref.sessionId;
-		if (!self && !getReviewRun(source, runId))
-			throw new ReviewSourceUnavailableError("The canonical review run is no longer retained.");
-		const result = read(source);
-		const current = await resolveCanonicalReviewSource(manager, runId);
-		assertCurrent();
-		if (
-			current?.storeId !== ref.storeId ||
-			current.sessionDirectory !== ref.sessionDirectory ||
-			current.sessionId !== ref.sessionId ||
-			current.sessionGeneration !== ref.sessionGeneration
-		)
-			throw new ReviewSourceUnavailableError();
-		return result;
-	} finally {
-		await source.closePersistence();
-		assertCurrent();
-	}
+	return runs;
 }
 
 /** Live review consumers must not use the copied finding statuses on a handoff alias. */
@@ -675,12 +718,7 @@ export async function getCanonicalReviewRun(
 	manager: SessionManager,
 	runId: string,
 ): Promise<HydratedReviewRunRecord | undefined> {
-	const assertCurrent = reviewConversationGuard(manager);
-	const record = await readCanonicalReviewState(manager, runId, (source) => getReviewRun(source, runId));
-	assertCurrent();
-	// Acknowledgment is conversation-local UI state, unlike canonical finding outcomes.
-	const acknowledgedAt = getReviewRun(manager, runId)?.acknowledgedAt;
-	return record && acknowledgedAt !== undefined ? { ...record, acknowledgedAt } : record;
+	return (await readCanonicalReviewRuns(manager, [runId])).get(runId);
 }
 
 export async function listCanonicalReviewRuns(
@@ -689,19 +727,24 @@ export async function listCanonicalReviewRuns(
 ): Promise<ReviewRunPage> {
 	const assertCurrent = reviewConversationGuard(manager);
 	const page = listReviewRuns(manager, options);
-	const runs: HydratedReviewRunRecord[] = [];
-	for (const run of page.runs) {
-		const current = await getCanonicalReviewRun(manager, run.runId);
-		assertCurrent();
-		if (!current) throw new ReviewSourceUnavailableError("The review run changed during listing.");
-		runs.push(current);
-	}
+	const current = await readCanonicalReviewRuns(
+		manager,
+		page.runs.map((run) => run.runId),
+	);
+	assertCurrent();
+	const runs = page.runs.map((run) => {
+		const found = current.get(run.runId);
+		if (!found) throw new ReviewSourceUnavailableError("The review run changed during listing.");
+		return found;
+	});
 	return { ...page, runs };
 }
 
+type FindingWriter = Pick<SessionWriter, "sessionManager" | "appendCustomEntry">;
+
 /** Use the runtime-owned writer for canonical aliases; never open a second unfenced writer. */
 export async function recordReviewFindingOutcome(
-	writer: SessionWriter,
+	writer: FindingWriter,
 	transition: Omit<ReviewFindingTransitionRecord, "schemaVersion" | "createdAt">,
 	options: {
 		recordCanonicalOutcome?: (
@@ -738,7 +781,10 @@ export async function recordReviewFindingOutcome(
 	return appendReviewFindingTransition(writer, transition);
 }
 
-export async function appendReviewRun(writer: SessionWriter, record: ReviewRunRecord): Promise<void> {
+export async function appendReviewRun(
+	writer: Pick<SessionWriter, "appendCustomEntry">,
+	record: ReviewRunRecord,
+): Promise<void> {
 	const persistedRecord = structuredClone(record) as HydratedReviewRunRecord;
 	delete persistedRecord.acknowledgedAt;
 	assertRecordSize(persistedRecord);
@@ -752,10 +798,44 @@ export async function appendReviewRun(writer: SessionWriter, record: ReviewRunRe
  */
 export async function appendReviewRunDurably(writer: SessionWriter, record: ReviewRunRecord): Promise<void> {
 	await appendReviewRun(writer, record);
-	if (!record.result) {
-		const notice = createReviewAccountingMessage(record);
-		await writer.appendCustomMessageEntry(notice.customType, notice.content, notice.display, notice.details);
+	if (!record.result) await appendAccountingNotice(writer, record);
+}
+
+async function appendAccountingNotice(
+	writer: Pick<SessionWriter, "appendCustomMessageEntry">,
+	record: ReviewRunRecord,
+): Promise<void> {
+	const notice = createReviewAccountingMessage(record);
+	await writer.appendCustomMessageEntry(notice.customType, notice.content, notice.display, notice.details);
+}
+
+/** False only for our own pre-handoff veto of the record. Never retry a log error, even a rollback. */
+export async function appendGuardedReviewRun(
+	writer: ConversationSessionWriter,
+	record: ReviewRunRecord,
+	current: () => boolean,
+): Promise<boolean> {
+	if (!current()) return false;
+	const veto = new Error("Review write no longer authorized");
+	const guarded = writer.guarded(() => {
+		if (!current()) throw veto;
+		return true;
+	});
+	try {
+		await appendReviewRun(guarded, record);
+	} catch (error) {
+		if (error === veto) return false;
+		throw error;
 	}
+	// A veto of the separate notice cannot undo or replace the committed record.
+	if (!record.result && current()) {
+		try {
+			await appendAccountingNotice(guarded, record);
+		} catch (error) {
+			if (error !== veto) throw error;
+		}
+	}
+	return true;
 }
 
 export async function acknowledgeReviewRun(
@@ -781,7 +861,7 @@ export async function acknowledgeReviewRun(
 }
 
 export async function appendReviewFindingTransition(
-	writer: SessionWriter,
+	writer: Pick<SessionWriter, "appendCustomEntry">,
 	transition: Omit<ReviewFindingTransitionRecord, "schemaVersion" | "createdAt"> & { createdAt?: number },
 ): Promise<ReviewFindingTransitionRecord> {
 	const record: ReviewFindingTransitionRecord = {
@@ -1322,12 +1402,18 @@ export async function dismissedFingerprintsOfFollowedRuns(
  * does not hold, or whose outcome it cannot record, is left as it is.
  */
 export async function closeFixedFindings(
-	writer: SessionWriter,
+	writer: FindingWriter,
 	previousRunId: string,
 	reviewRunId: string,
 	fixed: readonly ReviewPriorFindingDecision[],
+	current?: () => boolean,
 ): Promise<void> {
-	if (fixed.length === 0) return;
+	if (fixed.length === 0 || current?.() === false) return;
+	const assertCurrent =
+		current &&
+		(() => {
+			if (!current()) throw new ReviewSourceUnavailableError();
+		});
 	const seen = new Set<string>();
 	let runId: string | undefined = previousRunId;
 	while (runId !== undefined && !seen.has(runId) && seen.size < MAX_FOLLOWED_RUNS) {
@@ -1335,16 +1421,21 @@ export async function closeFixedFindings(
 		const run: HydratedReviewRunRecord | undefined = await getCanonicalReviewRun(writer.sessionManager, runId).catch(
 			() => undefined,
 		);
-		if (!run) return;
+		if (!run || current?.() === false) return;
 		for (const decision of fixed) {
 			const finding = run.result?.findings.find((candidate) => candidate.id === decision.findingId);
 			if (!finding || finding.status === "fixed" || finding.status === "dismissed") continue;
-			await recordReviewFindingOutcome(writer, {
-				runId: run.runId,
-				findingId: finding.id,
-				status: "fixed",
-				note: `Review ${reviewRunId} found it fixed: ${decision.rationale}`,
-			}).catch(() => undefined);
+			await recordReviewFindingOutcome(
+				writer,
+				{
+					runId: run.runId,
+					findingId: finding.id,
+					status: "fixed",
+					note: `Review ${reviewRunId} found it fixed: ${decision.rationale}`,
+				},
+				{ assertCurrent },
+			).catch(() => undefined);
+			if (current?.() === false) return;
 		}
 		runId = run.parentRunId;
 	}
@@ -1376,12 +1467,11 @@ export async function exportCanonicalReviewFeedback(
 	]);
 	let outcomes = feedback.outcomes;
 	for (const runId of runIds) {
-		const canonical = await readCanonicalReviewState(manager, runId, (source) =>
-			source === manager
-				? undefined
-				: exportReviewFeedback(source).outcomes.filter((outcome) => outcome.runId === runId),
+		const states = await readCanonicalReviewState(manager, [runId], (source) =>
+			exportReviewFeedback(source).outcomes.filter((outcome) => outcome.runId === runId),
 		);
 		assertCurrent();
+		const canonical = states.get(runId);
 		if (canonical) outcomes = [...outcomes.filter((outcome) => outcome.runId !== runId), ...canonical];
 	}
 	return { ...feedback, outcomes };

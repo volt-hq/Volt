@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getModel } from "../src/models.ts";
+import { getModel, getModels } from "../src/models.ts";
 import { convertMessages } from "../src/providers/openai-completions.ts";
 import type { AssistantMessage, Model, Tool, ToolResultMessage } from "../src/types.ts";
 import { stream, streamSimple } from "./test-client.ts";
@@ -252,28 +252,33 @@ describe("openai-completions tool_choice", () => {
 		expect(params.tool_stream).toBe(true);
 	});
 
+	// GLM-5.2 is no longer listed by z.ai. Exercise its effort mapping independently of the live catalog.
+	const baseGlm = getModel("zai", "glm-5.3");
+	const glm52: Model<"openai-completions"> = {
+		...baseGlm,
+		id: "glm-5.2",
+		name: "GLM-5.2",
+		compat: { ...baseGlm.compat, supportsReasoningEffort: true },
+		thinkingLevelMap: { minimal: null, low: "high", medium: "high", high: "high", xhigh: "max" },
+	};
+
 	it("stores z.ai tool_stream support in current model metadata", () => {
-		for (const modelId of ["glm-4.7", "glm-5-turbo", "glm-5.2", "glm-5.2-highspeed", "glm-5.3"] as const) {
-			expect(getModel("zai", modelId)?.compat?.zaiToolStream).toBe(true);
+		for (const modelId of ["glm-5.3", "glm-5.3-flash", "glm-5.4"] as const) {
+			expect(getModel("zai", modelId).compat?.zaiToolStream).toBe(true);
 		}
 	});
 
-	it("stores z.ai GLM-5.2 effort metadata", () => {
+	it("only sets GLM-5.2 effort metadata on the matching z.ai model", () => {
 		for (const provider of ["zai", "zai-coding-cn"] as const) {
-			const model = getModel(provider, "glm-5.2")!;
-			expect(model.compat?.supportsReasoningEffort).toBe(true);
-			expect(model.thinkingLevelMap).toEqual({
-				minimal: null,
-				low: "high",
-				medium: "high",
-				high: "high",
-				xhigh: "max",
-			});
+			for (const model of getModels(provider)) {
+				expect(model.compat?.supportsReasoningEffort ?? false).toBe(model.id === "glm-5.2");
+				expect(model.thinkingLevelMap).toEqual(model.id === "glm-5.2" ? glm52.thinkingLevelMap : undefined);
+			}
 		}
 	});
 
 	it("maps z.ai GLM-5.2 thinking levels to reasoning_effort", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+		const model = glm52;
 		const cases = [
 			{ reasoning: "low", effort: "high" },
 			{ reasoning: "medium", effort: "high" },
@@ -311,7 +316,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("omits z.ai GLM-5.2 reasoning_effort when thinking is off", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+		const model = glm52;
 		let payload: unknown;
 
 		await streamSimple(

@@ -1,14 +1,16 @@
 import type { TSchema } from "typebox";
 import { Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { presentMcpTool } from "../tools/mcp-presenter.ts";
+import { type McpGatewayToolDetails, mcpToolResult } from "./gateway-tool.ts";
 import type { McpManager } from "./manager.ts";
+import { callResultLabel, summarizeMcpError, summarizeMcpResult } from "./result-summary.ts";
 import type { McpDirectToolCandidate, McpGatewayCallResult } from "./types.ts";
 
-export interface McpDirectToolDetails {
+export interface McpDirectToolDetails extends McpGatewayToolDetails {
 	server: string;
 	tool: string;
 	metadataHash: string;
-	result: unknown;
 }
 
 function schemaForCandidate(candidate: McpDirectToolCandidate): TSchema {
@@ -31,49 +33,37 @@ export function createMcpDirectToolDefinitions(manager: McpManager): ToolDefinit
 			`If output is truncated, use the mcp gateway read_cache action with the returned cache id.`,
 		],
 		parameters: schemaForCandidate(candidate),
-		executionMode: "sequential",
-		async execute(_toolCallId, params, signal) {
+		present: presentMcpTool({ server: candidate.server, tool: candidate.tool.name }),
+		async execute(toolCallId, params, signal) {
+			const target = { server: candidate.server, tool: candidate.tool.name };
+			const called = { ...target, metadataHash: candidate.metadataHash };
 			let result: McpGatewayCallResult;
+			let label: string | undefined;
 			try {
 				result = await manager.callTool(
+					{ action: "call", ...target, arguments: params as Record<string, unknown> },
 					{
-						action: "call",
-						server: candidate.server,
-						tool: candidate.tool.name,
-						arguments: params as Record<string, unknown>,
+						surface: "model",
+						caller: "model",
+						toolCallId,
+						onCallResult: (raw) => {
+							label = callResultLabel(raw);
+						},
 					},
-					{ surface: "model", caller: "model" },
 					signal,
 				);
 			} catch (error) {
 				if (signal?.aborted) throw new Error("Operation aborted");
-				const failure = manager.formatGatewayResult("call", {
-					action: "call",
-					server: candidate.server,
-					tool: candidate.tool.name,
-					isError: true,
-					content: error instanceof Error ? error.message : String(error),
-				});
-				return {
-					content: [{ type: "text", text: failure.text }],
-					details: {
-						server: candidate.server,
-						tool: candidate.tool.name,
-						metadataHash: candidate.metadataHash,
-						result: failure.result,
-					},
-					isError: true,
-				};
+				const message = error instanceof Error ? error.message : String(error);
+				const failure = { action: "call", ...target, isError: true, content: message };
+				const { content, details } = mcpToolResult(manager, "call", failure, summarizeMcpError(message));
+				return { content, details: { ...called, ...details }, isError: true };
 			}
-			const formatted = manager.formatGatewayResult("call", result);
+			const summary = { ...summarizeMcpResult("call", result), ...(label === undefined ? {} : { label }) };
+			const { content, details } = mcpToolResult(manager, "call", result, summary);
 			return {
-				content: [{ type: "text", text: formatted.text }],
-				details: {
-					server: candidate.server,
-					tool: candidate.tool.name,
-					metadataHash: candidate.metadataHash,
-					result: formatted.result,
-				},
+				content,
+				details: { ...called, ...details },
 				...(result.isError || result.status === "failed" ? { isError: true } : {}),
 			};
 		},

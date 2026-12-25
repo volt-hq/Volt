@@ -16,6 +16,7 @@ import { createLoopbackClient, type LoopbackClient } from "../../src/client/prot
 import type { ExtensionContext, ExtensionFactory } from "../../src/core/extensions/index.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
 import type { ReviewEngineContext } from "../../src/core/review-engine.ts";
+import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHostHarness } from "./host-harness.ts";
 
 const PROBE = "ext:reviewer/probe";
@@ -29,7 +30,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function initializeRepository(cwd: string): void {
+const initializeBaseRepository = gitFixture((cwd) => {
 	const git = (...args: string[]): void => {
 		const result = spawnSync("git", args, { cwd, encoding: "utf8" });
 		if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
@@ -43,6 +44,10 @@ function initializeRepository(cwd: string): void {
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 1;\nexport const other = 2;\n");
 	git("add", ".");
 	git("commit", "-m", "initial");
+}, "sessions");
+
+function initializeRepository(cwd: string): void {
+	initializeBaseRepository(cwd);
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 1;\nexport const other = 3;\n");
 }
 
@@ -342,6 +347,20 @@ describe("ctx.reviews", () => {
 		expect(end.run).not.toHaveProperty("followUps");
 	});
 
+	test("finishes reading the extension review result before the conversation closes", async () => {
+		const { conversation, reviewer } = await setup();
+		const review = await reviewer.reviews.start({ target: { kind: "uncommitted" }, engine: PROBE });
+		const events: string[] = [];
+		const ended = review.ended.then((end) => events.push(end.status));
+
+		// The executor has stopped, but the extension may still be reading the run from SQLite.
+		await conversation.work.settled(review.id);
+		await conversation.close({ reason: "quit" });
+		events.push("closed");
+		await ended;
+		expect(events).toEqual(["completed", "closed"]);
+	});
+
 	test("collects follow-ups when asked: the valid ones the engine accepted, apart from the findings", async () => {
 		const { reviewer } = await setup();
 		const review = await reviewer.reviews.start({ target: { kind: "uncommitted" }, engine: PROBE, followUps: true });
@@ -381,6 +400,20 @@ describe("ctx.reviews", () => {
 		});
 	});
 
+	test("starts the standard review with streamlined verification when asked", async () => {
+		const { conversation, reviewer } = await setup();
+		const described = async (params?: { streamlined: boolean }): Promise<string> => {
+			const target = { kind: "uncommitted" } as const;
+			const review = await reviewer.reviews.start({ target, ...(params === undefined ? {} : { params }) });
+			const work = conversation.session.work.get(review.id);
+			await review.ended;
+			return JSON.stringify(work);
+		};
+		expect(await described({ streamlined: true })).toContain("(streamlined verification)");
+		expect(await described({ streamlined: false })).not.toContain("streamlined");
+		expect(await described()).not.toContain("streamlined");
+	});
+
 	test("needs the exec permission", async () => {
 		const { bystander, conversation } = await setup();
 		await expect(bystander.reviews.start({ target: { kind: "uncommitted" }, engine: PROBE })).rejects.toThrow(/exec/);
@@ -391,27 +424,10 @@ describe("ctx.reviews", () => {
 		["an unknown target", { target: { kind: "nowhere" } }, /target.kind must be one of/],
 		["a pull request without a number", { target: { kind: "pr" } }, /target.number must be a pull request number/],
 		["a commit without a ref", { target: { kind: "commit" } }, /target.ref must name the commit/],
-		["an unknown engine", { target: { kind: "uncommitted" }, engine: "ext:nobody/none" }, /Unknown review engine/],
-		[
-			"parameters for the standard review",
-			{ target: { kind: "uncommitted" }, params: { depth: 2 } },
-			/params need an engine/,
-		],
-		[
-			"an engine parameter out of bounds",
-			{ target: { kind: "uncommitted" }, engine: PROBE, params: { depth: 9 } },
-			/depth must be at most 3/,
-		],
 		[
 			"an earlier run it does not have",
 			{ target: { kind: "uncommitted" }, previousRunId: "review:nowhere" },
 			/Unknown review run/,
-		],
-		["a workspace file tool", { target: { kind: "uncommitted" }, tools: ["read"] }, /not available to reviews: read/],
-		[
-			"a setup with no tools to run in its checkout",
-			{ target: { kind: "uncommitted" }, setup: { command: "npm ci" } },
-			/setup applies to a review whose passes run tools/,
 		],
 		[
 			"a setup without a command",
@@ -423,12 +439,46 @@ describe("ctx.reviews", () => {
 			{ target: { kind: "uncommitted" }, tools: ["bash"], setup: { command: "npm ci", timeoutMs: 86_400_000 } },
 			/setup.timeoutMs must be a positive number/,
 		],
-		["a tool the conversation does not have", { target: { kind: "uncommitted" }, tools: ["teleport"] }, /teleport/],
 		["an effort it does not know", { target: { kind: "uncommitted" }, effort: "max" }, /effort must be one of/],
 		["parent work it does not own", { target: { kind: "uncommitted" }, parentWorkId: "work-1" }, /parentWorkId/],
 	])("refuses %s before anything starts", async (_name, options, message) => {
 		const { reviewer, conversation } = await setup();
 		await expect(reviewer.reviews.start(options as never)).rejects.toThrow(message);
+		expect(conversation.session.work.list().filter((item) => item.kind === "review")).toEqual([]);
+	});
+
+	test.each<[string, Record<string, unknown>, string]>([
+		["an unknown engine", { engine: "ext:nobody/none" }, "Unknown review engine: ext:nobody/none"],
+		[
+			"a target the engine does not review",
+			{ target: { kind: "commit", ref: "HEAD" }, engine: PROBE },
+			"The Probe engine does not review a commit target",
+		],
+		["an engine parameter out of bounds", { engine: PROBE, params: { depth: 9 } }, "depth must be at most 3"],
+		[
+			"a parameter the standard review does not have",
+			{ params: { streamlined: true, depth: 2 } },
+			"Unknown standard review option; expected streamlined",
+		],
+		["a standard parameter that is no boolean", { params: { streamlined: "yes" } }, "streamlined must be a boolean"],
+		[
+			"streamlined verification in a project that is not trusted",
+			{ params: { streamlined: true }, untrusted: true },
+			"Streamlined verification requires a trusted project.",
+		],
+		["a workspace file tool", { tools: ["read"] }, "Not available to reviews: read"],
+		["a tool the conversation does not have", { tools: ["teleport"] }, "Not available to reviews: teleport"],
+		[
+			"a setup with no tools to run in its checkout",
+			{ setup: { command: "npm ci" } },
+			"A review's setup applies with auxiliary tools: name them in tools",
+		],
+	])("refuses %s with the reason the review intent gives", async (_name, { untrusted, ...options }, message) => {
+		const { reviewer, conversation } = await setup();
+		if (untrusted) conversation.session.settingsManager.setProjectTrusted(false);
+		const refused = reviewer.reviews.start({ target: { kind: "uncommitted" }, ...options } as never);
+		await expect(refused).rejects.toBeInstanceOf(TypeError);
+		await expect(refused).rejects.toThrow(new TypeError(`ctx.reviews.start: ${message}`));
 		expect(conversation.session.work.list().filter((item) => item.kind === "review")).toEqual([]);
 	});
 
@@ -448,6 +498,38 @@ describe("ctx.reviews", () => {
 				errorMessage: "The review checkout's setup failed (exit 7): cannot-install",
 			},
 		});
+	});
+
+	test("keeps the end of a failed setup's output, which says why, in the error of a long one", async () => {
+		const { reviewer } = await setup();
+		const review = await reviewer.reviews.start({
+			target: { kind: "uncommitted" },
+			tools: ["bash"],
+			setup: { command: "printf '%02500d cannot-install' 0 >&2; exit 7" },
+		});
+		const end = await review.ended;
+		expect(end).toMatchObject({ status: "failed", error: expect.stringMatching(/0 cannot-install$/) });
+		expect(end.error).toBe(end.run?.errorMessage);
+	});
+
+	test("says why its standard review's model request failed, with the provider's own text only outside the record", async () => {
+		const { reviewer, faux } = await setup();
+		const providerText = "You have hit your ChatGPT usage limit. Try again in ~37 min.";
+		faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "quota", retryable: false, message: providerText },
+			}),
+		]);
+		const review = await reviewer.reviews.start({ target: { kind: "uncommitted" } });
+		const end = await review.ended;
+		const reason =
+			"Review discovery model request failed. The model's usage limit or credit is used up. Run /usage to see when it resets, or use another review model.";
+		expect(end).toMatchObject({ status: "failed", error: `${reason} ${providerText}` });
+		expect(end.run?.errorMessage).toBe(reason);
+		const stored = await reviewer.reviews.result(review.id);
+		expect(stored?.errorMessage).toBe(reason);
+		expect(JSON.stringify(stored)).not.toContain("37 min");
 	});
 
 	test("grants an engine's review its tools, and sets up each checkout the engine asks for", async () => {
@@ -557,7 +639,7 @@ describe("ctx.reviews", () => {
 		const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
 			fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 		faux.setResponses([
-			call("bash", { command: "cat setup-marker" }),
+			call("bash", { command: "cat setup-marker", description: "Read the setup marker" }),
 			(context) => {
 				seen.push(JSON.stringify(context.messages.at(-1)));
 				return call("review_probe", {});
@@ -676,10 +758,16 @@ describe("ctx.reviews", () => {
 			]);
 		}
 
-		// A review follows only a review of its own target.
-		await expect(
-			reviewer.reviews.start({ target: { kind: "commit", ref: "HEAD" }, engine: DECIDER, previousRunId: first.id }),
-		).rejects.toThrow(/reviewed another target/);
+		// A review follows only a review of its own target, which its capture shows.
+		const other = await reviewer.reviews.start({
+			target: { kind: "commit", ref: "HEAD" },
+			engine: DECIDER,
+			previousRunId: first.id,
+		});
+		expect(await other.ended).toEqual({
+			status: "failed",
+			error: expect.stringContaining("reviewed another target"),
+		});
 	});
 
 	test("does not report again a finding dismissed rounds ago", async () => {
@@ -763,8 +851,8 @@ describe("ctx.reviews", () => {
 		const work = conversation.session.work;
 		const start = work.start.bind(work);
 		const reloaded = Promise.withResolvers<void>();
-		// The review's start is still under way, as one resolving a pull request is, until the reload removed its
-		// engine, or until the reload ended, had it not waited for the start.
+		// The review's start is still under way until the reload removed its engine, or until the reload ended, had it not
+		// waited for the start.
 		vi.spyOn(work, "start").mockImplementation(async (kind, input, execute, options) => {
 			if (kind === "review") {
 				await Promise.race([

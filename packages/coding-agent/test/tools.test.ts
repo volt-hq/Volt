@@ -599,7 +599,8 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("line-2001");
 			expect(output).toContain("line-4000");
 			expect(output).toMatch(/\[Showing lines 2001-4000 of 4000\. Full output: /);
-			expect(output).not.toContain("4001");
+			// The name of the full output file is random and may itself contain 4001.
+			expect(output.split("Full output: ")[0]).not.toContain("4001");
 		});
 
 		it("should decode UTF-8 characters split across output chunks", async () => {
@@ -767,6 +768,29 @@ describe("Coding Agent Tools", () => {
 			const output = getTextOutput(result);
 			expect(output).toContain("kept.txt");
 			expect(output).not.toContain("ignored.txt");
+		});
+
+		it("should show the limit of a path pattern only when there are more matches", async () => {
+			const paths = ["a", "b", "c"].map((name) => {
+				mkdirSync(join(testDir, "src", name), { recursive: true });
+				writeFileSync(join(testDir, "src", name, "index.ts"), "");
+				return `src/${name}/index.ts`;
+			});
+			writeFileSync(join(testDir, "index.ts"), "");
+			const find = (limit: number) =>
+				findTool.execute("test-call-find-limit", { pattern: "src/**/index.ts", path: testDir, limit });
+
+			const limited = await find(2);
+			const [listed, notice] = getTextOutput(limited).split("\n\n");
+			const first = listed.split("\n");
+			expect(new Set(first).size).toBe(2);
+			expect(paths).toEqual(expect.arrayContaining(first));
+			expect(notice).toBe("[2 results limit reached. Use limit=4 for more, or refine pattern]");
+			expect(limited.details).toEqual({ resultLimitReached: 2 });
+
+			const all = await find(3);
+			expect(new Set(getTextOutput(all).split("\n"))).toEqual(new Set(paths));
+			expect(all.details).toBeUndefined();
 		});
 
 		it("should surface fd glob parse errors", async () => {
@@ -1011,6 +1035,53 @@ describe("edit tool fuzzy matching", () => {
 		await expect(promise).rejects.toThrow(/re-read it/);
 	});
 
+	it("should shorten very long lines in the closest-match snippet", async () => {
+		const testFile = join(testDir, "closest-match-long-line.txt");
+		const longLine = `const icon = "data:image/png;base64,${"A".repeat(40 * 1024)}";`;
+		const lineAtLimit = `// ${"b".repeat(497)}`;
+		const block = ["export function render() {", "\treturn icon;", "}"];
+		writeFileSync(testFile, [longLine, ...block, lineAtLimit, ""].join("\n"));
+
+		const error: unknown = await editTool
+			.execute("test-closest-long-1", {
+				path: testFile,
+				edits: [
+					{
+						oldText: "export function render() {\n\treturn image;\n}",
+						newText: "export function render() {\n\treturn null;\n}",
+					},
+				],
+			})
+			.catch((reason: unknown) => reason);
+
+		if (!(error instanceof Error)) throw new Error("Expected the edit call to fail");
+		const snippet = [`${longLine.slice(0, 500)}... [truncated]`, ...block, lineAtLimit].join("\n");
+		expect(lineAtLimit).toHaveLength(500);
+		expect(error.message).toContain(
+			`closest match in the file starts at line 1 and differs from your oldText:\n${snippet}\n\n`,
+		);
+	});
+
+	it("should shorten a very long line for every missing edit of a batch", async () => {
+		const testFile = join(testDir, "closest-match-one-line.json");
+		const line = `{ "name": "volt", "icon": "data:image/png;base64,${"A".repeat(40 * 1024)}", "license": "MIT" }`;
+		writeFileSync(testFile, line);
+
+		const error: unknown = await editTool
+			.execute("test-closest-long-2", {
+				path: testFile,
+				edits: [
+					{ oldText: '"name": "bolt", "icon":', newText: '"name": "nut", "icon":' },
+					{ oldText: '"license": "ISC" }', newText: '"license": "BSD" }' },
+				],
+			})
+			.catch((reason: unknown) => reason);
+
+		if (!(error instanceof Error)) throw new Error("Expected the edit call to fail");
+		expect(error.message.split(`\n${line.slice(0, 500)}... [truncated]\n`)).toHaveLength(3);
+		expect(error.message).not.toContain(line.slice(0, 501));
+	});
+
 	it("should omit the closest-match snippet when nothing is similar", async () => {
 		const testFile = join(testDir, "no-closest-match.txt");
 		writeFileSync(testFile, "completely different content\n");
@@ -1037,7 +1108,57 @@ describe("edit tool fuzzy matching", () => {
 					{ oldText: "missing\n", newText: "MISSING\n" },
 				],
 			}),
-		).rejects.toThrow(/Could not find edits\[1\]/);
+		).rejects.toThrow(/^Could not find edits\[1\]/);
+	});
+
+	it("should report every invalid edit of a batch in one error and leave the file unchanged", async () => {
+		const testFile = join(testDir, "multi-invalid.txt");
+		const original = [
+			"alpha",
+			"beta",
+			"gamma",
+			"target",
+			"delta",
+			"target",
+			"say(\u201Chi\u201D);",
+			"say(\u201Chi\u201D);",
+			"function greet(name) {",
+			'\tconsole.log("hi " + name);',
+			"\treturn name;",
+			"}",
+			"",
+		].join("\n");
+		writeFileSync(testFile, original);
+
+		const error: unknown = await editTool
+			.execute("test-multi-invalid-1", {
+				path: testFile,
+				edits: [
+					// Valid anchors that overlap each other: neither may be reported while others are invalid.
+					{ oldText: "alpha\nbeta\n", newText: "ALPHA\n" },
+					{ oldText: "beta\ngamma\n", newText: "GAMMA\n" },
+					{ oldText: "target\n", newText: "TARGET\n" },
+					{ oldText: 'say("hi");', newText: 'say("bye");' },
+					{
+						oldText: 'function greet(name) {\n\tconsole.log("hello " + name);\n\treturn name;\n}',
+						newText: "function greet(name) {\n\treturn name;\n}",
+					},
+					{ oldText: "", newText: "inserted\n" },
+				],
+			})
+			.catch((reason: unknown) => reason);
+
+		if (!(error instanceof Error)) throw new Error("Expected the edit call to fail");
+		const { message } = error;
+		expect(message.split("\n")[0]).toMatch(/^None of the 6 edits were applied to .*: 4 are invalid\.$/);
+		expect(Array.from(message.matchAll(/edits\[(\d+)\]/g), (match) => Number(match[1]))).toEqual([2, 3, 4, 5]);
+		expect(message).toMatch(/^Found 2 occurrences of edits\[2\] in .* \(lines 4, 6\)/m);
+		expect(message).toMatch(/^Found 2 occurrences of edits\[3\] in .* \(lines 7, 8\)/m);
+		expect(message).toMatch(/^Could not find edits\[4\] in /m);
+		expect(message).toContain("closest match in the file starts at line 8 ");
+		expect(message).toContain('\tconsole.log("hi " + name);\n');
+		expect(message).toMatch(/^edits\[5\]\.oldText must not be empty in /m);
+		expect(readFileSync(testFile, "utf-8")).toBe(original);
 	});
 
 	it("should support fuzzy matching in multi-edit mode", async () => {

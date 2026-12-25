@@ -11,6 +11,7 @@ import type {
 	ResponseOutputMessage,
 	ResponseReasoningItem,
 	ResponseStreamEvent,
+	ToolChoiceAllowed,
 } from "openai/resources/responses/responses.js";
 import { calculateCost } from "../models.ts";
 import { classifyProviderCode, createProviderError, ProviderStreamError } from "../stream/provider-errors.ts";
@@ -21,6 +22,7 @@ import type {
 	Context,
 	ImageContent,
 	Model,
+	ProviderPrefix,
 	ServiceTier,
 	StopReason,
 	TextContent,
@@ -31,6 +33,7 @@ import type {
 } from "../types.ts";
 import { shortHash } from "../utils/hash.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { openingControl } from "./provider-prefix.ts";
 import { transformMessages } from "./transform-messages.ts";
 
 // =============================================================================
@@ -88,6 +91,14 @@ export function scaleCost(cost: Usage["cost"], multiplier: number): Usage["cost"
 
 export interface ConvertResponsesMessagesOptions {
 	includeSystemPrompt?: boolean;
+	prefix?: ProviderPrefix;
+}
+
+export function responsesToolChoice(prefix: ProviderPrefix): ToolChoiceAllowed | "none" {
+	const active = prefix.controls.at(-1)!.active;
+	return active.length
+		? { type: "allowed_tools", mode: "auto", tools: active.map((name) => ({ type: "function", name })) }
+		: "none";
 }
 
 export interface ConvertResponsesToolsOptions {
@@ -155,17 +166,31 @@ export function convertResponsesMessages<TApi extends Api>(
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
 
 	const includeSystemPrompt = options?.includeSystemPrompt ?? true;
-	if (includeSystemPrompt && context.systemPrompt) {
-		const compat = model.compat as { supportsDeveloperRole?: boolean } | undefined;
-		const role = model.reasoning && compat?.supportsDeveloperRole !== false ? "developer" : "system";
+	const compat = model.compat as { supportsDeveloperRole?: boolean } | undefined;
+	const role =
+		model.api === "openai-codex-responses" || (model.reasoning && compat?.supportsDeveloperRole !== false)
+			? "developer"
+			: "system";
+	const systemPrompt = options?.prefix?.systemPrompt ?? context.systemPrompt;
+	if (includeSystemPrompt && systemPrompt) {
 		messages.push({
 			role,
-			content: sanitizeSurrogates(context.systemPrompt),
+			content: sanitizeSurrogates(systemPrompt),
 		});
 	}
 
+	// The first user message ends the implicit cache prefix. Later updates stay at their anchors.
+	const opening = openingControl(options?.prefix, transformedMessages);
+	if (opening) messages.push({ role, content: sanitizeSurrogates(opening.instructions) });
+
 	let msgIndex = 0;
-	for (const msg of transformedMessages) {
+	let controlIndex = opening ? 1 : 0;
+	for (const [index, msg] of transformedMessages.entries()) {
+		const control = options?.prefix?.controls[controlIndex];
+		if (control?.before === index) {
+			messages.push({ role, content: sanitizeSurrogates(control.instructions) });
+			controlIndex++;
+		}
 		if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				messages.push({
@@ -294,7 +319,8 @@ export function convertResponsesMessages<TApi extends Api>(
 		}
 		msgIndex++;
 	}
-
+	const tail = options?.prefix?.controls[controlIndex];
+	if (tail) messages.push({ role, content: sanitizeSurrogates(tail.instructions) });
 	return messages;
 }
 
