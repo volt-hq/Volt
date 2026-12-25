@@ -5,7 +5,8 @@
  * a goal alerts once, at its end, and counts as working until then;
  * the host's notices and its extensions' errors show as they arrive; the work
  * inspector reads the conversation's work and opens the conversations it
- * links, closed ones and their own children included; extension panels take
+ * links, closed ones and their own children included, and shows a background
+ * subagent and its job as one subagent; extension panels take
  * the keyboard from an empty editor and send their actions as intents.
  */
 
@@ -15,7 +16,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall, type JsonObject } from "@hansjm10/volt-ai";
 import type { GoalStatus, PlanningState } from "@hansjm10/volt-protocol";
 import type { TerminalProgress } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -39,6 +40,7 @@ const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, c
 const ESCAPE = "\x1b";
 const ENTER = "\r";
 const TAB = "\t";
+const CTRL_K = "\x0b";
 
 const harnesses: TuiHarness[] = [];
 
@@ -310,7 +312,141 @@ function confirmation(context: Parameters<FauxResponseFactory>[0]): string {
 	throw new Error("Expected a subagent spawn confirmation in the preflight result");
 }
 
+/** Subagents a test holds: each answers its report once its task is released, and stops when it is aborted. */
+function heldChildren(tasks: readonly string[]) {
+	const gates = new Map(tasks.map((task) => [task, Promise.withResolvers<void>()]));
+	return {
+		release: (task: string) => gates.get(task)?.resolve(),
+		/** The answer of the child `context` is of; undefined for the parent's request. */
+		answer: async (...[context, options]: Parameters<FauxResponseFactory>) => {
+			const first = JSON.stringify(context.messages.find((message) => message.role === "user")?.content ?? "");
+			const task = tasks.find((candidate) => first.includes(candidate));
+			if (task === undefined) return undefined;
+			const aborted = Promise.withResolvers<void>();
+			options?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			if (options?.signal?.aborted) aborted.resolve();
+			await Promise.race([gates.get(task)?.promise, aborted.promise]);
+			return options?.signal?.aborted
+				? fauxAssistantMessage("", { stopReason: "aborted" })
+				: fauxAssistantMessage(`Report of ${task}`);
+		},
+	};
+}
+
+/** A conversation whose model started `call` as a background subagent call, its children held. */
+async function delegated(call: JsonObject, tasks: readonly string[]) {
+	const started = await start({ subagents: [scout()], whenUnattached: "keep" });
+	const children = heldChildren(tasks);
+	// Parent and children take their answers from one queue, in any order: each answer comes from its context.
+	const respond: FauxResponseFactory = async (...request) => {
+		const report = await children.answer(...request);
+		if (report) return report;
+		const [context] = request;
+		const results = context.messages.filter((message) => message.role === "toolResult").length;
+		if (results > 1) return fauxAssistantMessage("The work runs in the background.");
+		const spawn = { ...call, background: true };
+		return fauxAssistantMessage(
+			fauxToolCall("subagent", results === 0 ? spawn : { ...spawn, confirm: confirmation(context) }),
+			{ stopReason: "toolUse" },
+		);
+	};
+	started.harness.faux.setResponses(Array.from({ length: 30 }, () => respond));
+	await started.session.prompt("Delegate it");
+	const work = (kind: string) => started.session.work.list().filter((record) => record.kind === kind);
+	return { ...started, children, work };
+}
+
 describe("the work inspector from the store", () => {
+	it("shows a background subagent and its job as one row, which opens the subagent during its run and after", async () => {
+		const task = "look into the chat scroll that sticks";
+		const title = "Investigate the stuck chat scroll";
+		const { tui, access, children, work } = await delegated({ agent: "scout", task, description: title }, [task]);
+		await waitForScreen(tui, `Work · ● running · subagent · ${title}`);
+		access.showWorkInspector();
+		const list = await waitForScreen(tui, "│ 1 running ", "→ ● running · subagent · ", title);
+		expect(list.match(/● running · subagent · /g)).toHaveLength(1);
+		expect(list).not.toContain("● running · job · ");
+
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "subagent · ● running", title);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, " · read-only", `› ${task}`);
+
+		children.release(task);
+		await vi.waitFor(
+			() =>
+				expect([...work("job"), ...work("subagent")].map((record) => record.outcome)).toEqual([
+					"completed",
+					"completed",
+				]),
+			{ timeout: 10_000 },
+		);
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, "subagent · ✓ completed", title);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "closed, read-only", `Report of ${task}`);
+	});
+
+	it("cancels a background subagent and its job as one, without a notice to the agent", async () => {
+		const task = "look into the chat scroll that sticks";
+		const title = "Investigate the stuck chat scroll";
+		const { harness, tui, access, session, work } = await delegated({ agent: "scout", task, description: title }, [
+			task,
+		]);
+		await waitForScreen(tui, `Work · ● running · subagent · ${title}`);
+		// The parent's three requests and the child's one.
+		await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(4), { timeout: 10_000 });
+		access.showWorkInspector();
+		await waitForScreen(tui, "→ ● running · subagent · ");
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "Cancel this work?", title);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "subagent · ○ cancelled", title);
+
+		await session.work.waitForIdle();
+		await session.waitForIdle();
+		expect(work("job").map((record) => record.outcome)).toEqual(["cancelled"]);
+		expect(work("subagent").map((record) => record.outcome)).toEqual(["cancelled"]);
+		expect(session.messages.filter((message) => message.role === "custom")).toEqual([]);
+		expect(harness.faux.state.callCount).toBe(4);
+	});
+
+	it("shows three background subagents as a row each beside their job, and cancels one of them alone", async () => {
+		const tasks = ["audit package one", "audit package two", "audit package three"];
+		const title = "Audit the three packages";
+		const { tui, access, work } = await delegated(
+			{ tasks: tasks.map((task) => ({ agent: "scout", task })), description: title },
+			tasks,
+		);
+		const footer = (shown: string) => shown.split("\n").filter((line) => line.startsWith("Work · "));
+		expect(footer(await waitForScreen(tui, "· +2 "))).toEqual([
+			expect.stringMatching(new RegExp(`^Work · ● running · subagent · ${title} · .*\\+2 `)),
+		]);
+
+		access.showWorkInspector();
+		const list = await waitForScreen(tui, "│ 4 running ", "→ ● running · subagent · ");
+		expect(list.match(/● running · subagent · /g)).toHaveLength(3);
+		expect(list.match(/● running · job · /g)).toHaveLength(1);
+
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "Cancel this work?");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "subagent · ○ cancelled");
+		expect(
+			work("subagent")
+				.map((record) => record.outcome ?? "open")
+				.sort(),
+		).toEqual(["cancelled", "open", "open"]);
+		expect(work("job").map((record) => record.outcome)).toEqual([undefined]);
+
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, "3 running · 1 cancelled");
+		tui.terminal.sendInput(ESCAPE);
+		expect(footer(await waitForScreen(tui, "· +1 "))).toEqual([
+			expect.stringMatching(new RegExp(`^Work · ● running · subagent · ${title} · .*\\+1 `)),
+		]);
+	});
+
 	it("opens a subagent's closed conversation, and from its work the closed grandchild", async () => {
 		const { harness, tui, access } = await start({ subagents: [scout()], whenUnattached: "keep" });
 		const spawn = { agent: "scout", task: "dig deeper" };
