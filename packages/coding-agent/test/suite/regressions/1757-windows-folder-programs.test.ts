@@ -349,7 +349,9 @@ describe.runIf(onWindows)("#1757 a program in the folder Volt works in", () => {
 		vi.spyOn(process.stdout, "write").mockReturnValue(true);
 		const ui = { mode: "regular" as const, stop: () => {}, start: () => {}, requestRender: () => {} };
 		expect((await editInExternalEditor(ui, "volt-1757-editor", "draft"))?.trim()).toBe("edited");
-		expect(await editInExternalEditor(ui, "volt-1757-missing", "draft")).toBeUndefined();
+		await expect(editInExternalEditor(ui, "volt-1757-missing", "draft")).rejects.toThrow(
+			"Could not start the external editor: volt-1757-missing.",
+		);
 
 		expect(dirname(getShellConfig("bash.exe").shell).toLowerCase()).not.toBe(folder.toLowerCase());
 		expect(ran(folder)).toEqual([]);
