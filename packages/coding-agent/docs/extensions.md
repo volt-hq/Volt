@@ -2170,6 +2170,8 @@ const result = await volt.exec("git", ["status"], { signal: ctx.signal, timeout:
 // result.stdout, result.stderr, result.code, result.killed
 ```
 
+On Windows, a bare `command` is looked up on `PATH` only, as on macOS and Linux: write a program that lies in the working directory as `.\tool`.
+
 `code` is the command's exit code, or 128 plus the signal's number when a signal ended the command: 139 after a crash with SIGSEGV, for example.
 
 A stop, at `timeout` or through `signal`, ends the command and everything it started, and the result has `killed: true`. On macOS and Linux they get SIGTERM, and what still runs 200 ms later is killed: `code` is normally 143, or 137 for a command that ignored SIGTERM. On Windows they are ended at once, normally with `code: 1`. If the command's own process had already exited, the call only stops reading: the result keeps that exit code, and what the command left running is not ended.

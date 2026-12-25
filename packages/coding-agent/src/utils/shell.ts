@@ -3,6 +3,7 @@ import { delimiter } from "node:path";
 import { type ChildProcess, spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 import { conversationEnvironment } from "./conversation-environment.ts";
+import { findNativeWindowsProgram, isBareProgramName, programPath } from "./find-program.ts";
 import { descendantsIn, type ProcessTable, readProcessTable, readProcessTableSync } from "./process-table.ts";
 
 export interface ShellConfig {
@@ -14,25 +15,8 @@ export interface ShellConfig {
  * Find bash executable on PATH (cross-platform)
  */
 function findBashOnPath(): string | null {
-	if (process.platform === "win32") {
-		// Windows: Use 'where' and verify file exists (where can return non-existent paths)
-		try {
-			const result = spawnSync("where", ["bash.exe"], {
-				encoding: "utf-8",
-				timeout: 5000,
-				windowsHide: true,
-			});
-			if (result.status === 0 && result.stdout) {
-				const firstMatch = result.stdout.trim().split(/\r?\n/)[0];
-				if (firstMatch && existsSync(firstMatch)) {
-					return firstMatch;
-				}
-			}
-		} catch {
-			// Ignore errors
-		}
-		return null;
-	}
+	// Windows: 'where' would list the current folder first
+	if (process.platform === "win32") return findNativeWindowsProgram("bash.exe") ?? null;
 
 	// Unix: Use 'which' and trust its output (handles Termux and special filesystems)
 	try {
@@ -59,7 +43,10 @@ function findBashOnPath(): string | null {
 export function getShellConfig(customShellPath?: string): ShellConfig {
 	// 1. Check user-specified shell path
 	if (customShellPath) {
-		if (existsSync(customShellPath)) {
+		if (process.platform === "win32" && isBareProgramName(customShellPath)) {
+			const shell = findNativeWindowsProgram(customShellPath);
+			if (shell) return { shell, args: ["-c"] };
+		} else if (existsSync(customShellPath)) {
 			return { shell: customShellPath, args: ["-c"] };
 		}
 		throw new Error(`Custom shell path not found: ${customShellPath}`);
@@ -258,7 +245,7 @@ function collectDescendantPids(pid: number, table: ProcessTable | undefined): nu
 
 function killWindowsTree(pid: number): void {
 	try {
-		spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+		spawn(programPath("taskkill"), ["/F", "/T", "/PID", String(pid)], {
 			stdio: "ignore",
 			detached: true,
 			windowsHide: true,
@@ -272,7 +259,7 @@ function terminateWindowsTree(pid: number): Promise<void> {
 	return new Promise((resolveTermination) => {
 		let taskkill: ReturnType<typeof spawn>;
 		try {
-			taskkill = spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+			taskkill = spawn(programPath("taskkill"), ["/F", "/T", "/PID", String(pid)], {
 				stdio: "ignore",
 				windowsHide: true,
 			});

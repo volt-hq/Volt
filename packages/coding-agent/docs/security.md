@@ -44,6 +44,12 @@ This is intentional. Volt is designed to operate on local source trees, invoke p
 
 Project trust is only an input-loading guard. It prevents a repository from silently changing volt's settings, MCP servers, or extensions before you approve it. It does not make untrusted code, untrusted prompts, or untrusted model output safe. Prompt injection from repository files, comments, documentation, context files, or build output is expected local-agent risk and cannot be reliably prevented by volt.
 
+## Programs Volt Starts on Windows
+
+On Windows, a program started by its bare name is normally looked for in the current folder before `PATH`, so a `git.cmd` in a repository would run in place of Git. Volt does not start programs that way. A bare name, such as `git`, `gh`, `npx`, or the command of an MCP server, is looked up only in the absolute folders on `PATH`, and the full path found there is what Volt starts. A name that `PATH` does not have is not started: it fails as a missing program does. To start a program that lies in the project folder, write its path: `.\tool`, `dir\tool`, or an absolute path. The one exception is a relative folder that you put on `PATH` yourself: a [language server](lsp.md#built-in-servers) may be found through it.
+
+This covers the programs Volt starts, not what they start in turn. A shell command that you or the model run, or a batch file such as one npm installs, still looks its own programs up by the rules of the shell that runs it, and `cmd.exe` looks in the current folder first.
+
 ## Extensions and Packages
 
 Extensions are trusted code: they run in the volt process with the user's permissions. Volt's extension controls say what an extension declares and keep its UI inert, but they are not a sandbox.

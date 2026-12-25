@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { programPath } from "../utils/find-program.ts";
 import { isPrReviewCheckoutClean } from "../utils/pr-review-clean-checkout.ts";
 import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../utils/pr-review-git-paths.ts";
 import {
@@ -83,13 +84,14 @@ async function readGit(cwd: string, args: readonly string[], signal?: AbortSigna
 		// So never spawn after cancellation, and settle an aborted read only after its
 		// process tree exits; execFile's own signal option settles before exit.
 		signal?.throwIfAborted();
+		const env = getPrReviewGitEnvironment("local");
 		return await new Promise<string>((resolveResult, reject) => {
 			const child = execFile(
-				"git",
+				programPath("git", env),
 				argv,
 				{
 					cwd,
-					env: getPrReviewGitEnvironment("local"),
+					env,
 					encoding: "utf8",
 					timeout: 5_000,
 					maxBuffer: 1024 * 1024,

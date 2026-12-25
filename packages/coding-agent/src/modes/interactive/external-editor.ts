@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { TUI } from "@hansjm10/volt-tui";
+import { findWindowsProgram, isBareProgramName } from "../../utils/find-program.ts";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
 import { terminalView } from "./terminal-view.ts";
 
@@ -27,6 +28,18 @@ const temporaryScratch: ExternalEditorScratch = {
 /** The configured external editor command, with any arguments, or undefined when none is set. */
 export function externalEditorCommand(): string | undefined {
 	return process.env.VISUAL || process.env.EDITOR || undefined;
+}
+
+/**
+ * The editor command for cmd.exe, which looks for a bare program name in Volt's folder before PATH: the program's full
+ * path takes its place. Undefined when PATH does not have it.
+ */
+function windowsEditorCommand(editorCommand: string): string | undefined {
+	const [word = ""] = /^\s*(?:"[^"]*"|\S+)/.exec(editorCommand) ?? [];
+	const name = word.replaceAll('"', "").trim();
+	if (!isBareProgramName(name)) return editorCommand;
+	const program = findWindowsProgram(name);
+	return program && `"${program}"${editorCommand.slice(word.length)}`;
 }
 
 /**
@@ -66,9 +79,12 @@ export async function editInExternalEditor(
 			return (await view.foreground(draftFile)) ? fs.readFileSync(draftFile, "utf-8").replace(/\n$/, "") : undefined;
 		}
 
-		// Split by space to support editor arguments (e.g., "code --wait").
-		const [editor, ...editorArgs] = editorCommand.split(" ");
 		process.stdout.write(`Launching external editor: ${editorCommand}\nVolt will resume when the editor exits.\n`);
+
+		const command = process.platform === "win32" ? windowsEditorCommand(editorCommand) : editorCommand;
+		if (command === undefined) return undefined;
+		// Split by space to support editor arguments (e.g., "code --wait").
+		const [editor, ...editorArgs] = command.split(" ");
 
 		// Do not use spawnSync here. On Windows, synchronous child_process calls can keep
 		// Node/libuv's console input read active after ui.stop() pauses stdin, racing
