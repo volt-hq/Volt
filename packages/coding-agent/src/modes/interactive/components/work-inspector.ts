@@ -14,6 +14,7 @@
  * Inspecting never starts inference or stops work by itself.
  */
 
+import type { AssistantMessage } from "@hansjm10/volt-ai";
 import type { ClientWorkItem, LiveValue, UiNode } from "@hansjm10/volt-protocol";
 import {
 	type Component,
@@ -33,6 +34,7 @@ import { isCorrectableRejection } from "../../../core/tool-rejection.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
+import { assistantFailureText } from "./assistant-message.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 
 /** A live `work/<workId>` value: present while this host's executor runs the work. */
@@ -351,8 +353,9 @@ function toolSummary(args: unknown): string {
 }
 
 /**
- * A conversation's messages as transcript lines: user and assistant text, tool calls with their outcome. A call the
- * tool rejected for the agent to correct is left out, as the transcript leaves it out (`isCorrectableRejection`).
+ * A conversation's messages as transcript lines: user and assistant text, tool calls with their outcome, and why a
+ * response failed or was stopped, which also ends its calls without a result. A call the tool rejected for the agent
+ * to correct is left out, as the transcript leaves it out (`isCorrectableRejection`).
  */
 export function conversationLines(messages: readonly unknown[], width: number): string[] {
 	const lines: string[] = [];
@@ -378,6 +381,7 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 			continue;
 		}
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+		const failure = assistantFailureText(message as Pick<AssistantMessage, "stopReason" | "error">);
 		for (const block of message.content) {
 			if (!isRecord(block)) continue;
 			if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
@@ -390,11 +394,13 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 				typeof block.name === "string" &&
 				!corrected.has(block.id)
 			) {
-				const glyph = failed.has(block.id)
-					? theme.fg("error", STATE_GLYPHS.failed)
-					: settled.has(block.id)
-						? theme.fg("success", STATE_GLYPHS.done)
-						: theme.fg("accent", STATE_GLYPHS.active);
+				const unanswered = !settled.has(block.id);
+				const glyph =
+					failed.has(block.id) || (unanswered && failure !== undefined)
+						? theme.fg("error", STATE_GLYPHS.failed)
+						: unanswered
+							? theme.fg("accent", STATE_GLYPHS.active)
+							: theme.fg("success", STATE_GLYPHS.done);
 				const summary = toolSummary(block.arguments);
 				lines.push(
 					truncateToWidth(
@@ -404,10 +410,9 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 				);
 			}
 		}
-		if (typeof message.errorMessage === "string" && message.errorMessage) {
-			for (const line of wrapTextWithAnsi(theme.fg("error", workDisplayText(message.errorMessage)), width)) {
-				lines.push(line);
-			}
+		if (failure !== undefined) {
+			lines.push("");
+			for (const line of wrapTextWithAnsi(theme.fg("error", workDisplayText(failure)), width)) lines.push(line);
 		}
 	}
 	return lines;

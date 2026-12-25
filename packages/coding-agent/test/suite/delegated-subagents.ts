@@ -7,11 +7,13 @@
 
 import { join } from "node:path";
 import {
+	type AssistantMessage,
 	type FauxResponseFactory,
 	fauxAssistantMessage,
 	fauxText,
 	fauxToolCall,
 	type JsonObject,
+	type ProviderError,
 } from "@hansjm10/volt-ai";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
@@ -45,8 +47,8 @@ export function confirmation(context: Parameters<FauxResponseFactory>[0]): strin
 	throw new Error("Expected a subagent spawn confirmation in the preflight result");
 }
 
-/** What a held subagent answers next: something it says before it goes on, or its report or an error, which end it. */
-type Answer = { readonly says: string } | "report" | "error";
+/** What a held subagent answers next: something it says before it goes on, its report, which ends it, or a failure. */
+type Answer = { readonly says: string } | { readonly fails: AssistantMessage } | "report";
 
 /**
  * Subagents a test holds: each answers its report once its task is released, and stops when it is aborted. Until then
@@ -66,7 +68,14 @@ export function heldChildren(tasks: readonly string[]) {
 	};
 	return {
 		release: (task: string) => give(task, "report"),
-		fail: (task: string) => give(task, "error"),
+		/** Fail its request, after `content`: that ends it, unless Volt retries the `error`. */
+		fail: (
+			task: string,
+			{
+				content = [fauxText("")],
+				error = { kind: "unknown", retryable: false, message: `No answer for ${task}` },
+			}: { content?: AssistantMessage["content"]; error?: ProviderError } = {},
+		) => give(task, { fails: fauxAssistantMessage(content, { stopReason: "error", error }) }),
 		say: (task: string, text: string) => give(task, { says: text }),
 		/** The answer of the child `context` is of; undefined for the parent's request. */
 		answer: async (...[context, options]: Parameters<FauxResponseFactory>) => {
@@ -82,10 +91,7 @@ export function heldChildren(tasks: readonly string[]) {
 				return fauxAssistantMessage("", { stopReason: "aborted" });
 			}
 			if (answer === "report") return fauxAssistantMessage(`Report of ${task}`);
-			if (answer === "error") {
-				const error = { kind: "unknown" as const, retryable: false, message: `No answer for ${task}` };
-				return fauxAssistantMessage("", { stopReason: "error", error });
-			}
+			if ("fails" in answer) return answer.fails;
 			// A tool call keeps the subagent's run going: its result asks for the next answer.
 			return fauxAssistantMessage([fauxText(answer.says), fauxToolCall("ls", {})], { stopReason: "toolUse" });
 		},

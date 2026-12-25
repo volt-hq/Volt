@@ -7,7 +7,13 @@
  * pill until it was seen (#1756).
  */
 
-import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall, type JsonObject } from "@hansjm10/volt-ai";
+import {
+	type FauxResponseFactory,
+	fauxAssistantMessage,
+	fauxText,
+	fauxToolCall,
+	type JsonObject,
+} from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
 import { visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -223,6 +229,12 @@ function contentRows(screen: string, heading = false): string[] {
 		heading ? rows.findIndex((row) => row.includes(" · read-only · ")) + 1 : 0,
 		rows.findIndex((row) => row.startsWith("[ Main ]")) - 1,
 	);
+}
+
+/** The rows of a transcript shorter than its tab: up to the empty rows that fill the tab. */
+function transcript(screen: string): string[] {
+	const rows = contentRows(screen, true).map((row) => row.trimEnd());
+	return rows.join("\n").trim().split("\n\n\n")[0]!.split("\n");
 }
 
 const LONG = Array.from({ length: 60 }, (_, index) => `${index + 1}. finding number ${index + 1}`).join("\n");
@@ -672,7 +684,8 @@ describe("a subagent that ended", () => {
 		expect(subagent(TWO)?.outcome).toBe("cancelled");
 
 		await click(tui, "Subagent:");
-		await waitForScreen(tui, `› ${ONE}`, "⡱⢎ failed · read-only");
+		const tab = await waitForScreen(tui, `› ${ONE}`, "⡱⢎ failed · read-only", "[failure]");
+		expect(transcript(tab)).toEqual([`› ${ONE}`, "", `[failure] No answer for ${ONE}`]);
 		expect(await pills(tui)).toEqual([`${running(ONE)} · failed`, running(THREE)]);
 		tui.terminal.sendInput(ESCAPE);
 		await expectMain(started);
@@ -747,6 +760,70 @@ describe("a subagent that ended", () => {
 	});
 });
 
+describe("a subagent's response that failed", () => {
+	const TASK = "inspect the login flow";
+	const LIMIT = { kind: "rate_limit", retryable: true, message: "Too many requests" } as const;
+
+	/** The tab of a held background subagent whose failed requests are retried after `baseDelayMs`. */
+	async function retrying(baseDelayMs: number) {
+		const started = await delegated([TASK], {
+			globalSettings: { ...SETTINGS, retry: { enabled: true, maxRetries: 3, baseDelayMs } },
+		});
+		await waitForScreen(started.tui, "[ Main ]");
+		started.tui.terminal.sendInput(ALT_J);
+		await waitForScreen(started.tui, BAR, `› ${TASK}`);
+		// The parent's three requests and the child's one.
+		await vi.waitFor(() => expect(started.harness.faux.state.callCount).toBe(4), { timeout: 5_000 });
+		return started;
+	}
+
+	it("says why below what it said and called before, whose unanswered call failed with it", async () => {
+		const { tui, children } = await delegated([TASK]);
+		await waitForScreen(tui, "[ Main ]");
+		tui.terminal.sendInput(ALT_J);
+		children.say(TASK, "Looking around.");
+		await waitForScreen(tui, "Looking around.", "⡱⢎ ls");
+		children.fail(TASK, {
+			content: [fauxText("Halfway there."), fauxToolCall("read", { path: "README.md" })],
+			error: { kind: "server", retryable: false, message: "The stream broke off." },
+		});
+		expect(transcript(await waitForScreen(tui, "⡱⢎ failed · read-only", "[failure]"))).toEqual([
+			`› ${TASK}`,
+			"",
+			"Looking around.",
+			"⡱⢎ ls",
+			"",
+			"Halfway there.",
+			"⡱⢎ read  README.md",
+			"",
+			"[failure] The stream broke off.",
+		]);
+	});
+
+	it("says why while the subagent waits to retry it", async () => {
+		const { harness, tui, children, subagent } = await retrying(30_000);
+		children.fail(TASK, { error: LIMIT });
+		const waiting = await waitForScreen(tui, "[failure]", "⠊⠱ running · read-only");
+		expect(transcript(waiting)).toEqual([`› ${TASK}`, "", "[failure] Too many requests"]);
+		expect(subagent(TASK)).toMatchObject({ state: "running" });
+		expect(subagent(TASK)?.outcome).toBeUndefined();
+		expect(harness.faux.state.callCount).toBe(4);
+	});
+
+	it("stays above what the subagent says after a retry that worked", async () => {
+		const { tui, children } = await retrying(1);
+		children.fail(TASK, { error: LIMIT });
+		children.release(TASK);
+		expect(transcript(await waitForScreen(tui, "Report of", "⢾⡷ completed · read-only"))).toEqual([
+			`› ${TASK}`,
+			"",
+			"[failure] Too many requests",
+			"",
+			`Report of ${TASK}`,
+		]);
+	});
+});
+
 describe("the keys of a work tab", () => {
 	const TASK = "inspect the login flow";
 	const QUESTION = "Cancel this work? Enter confirm · Esc keep";
@@ -789,6 +866,7 @@ describe("the keys of a work tab", () => {
 		const ended = await waitForScreen(tui, "cancelled · read-only", "Subagent: Look around · cancelled ]", BAR);
 		expect(ended).not.toContain("c cancel");
 		expect([subagent(TASK)?.outcome, job()?.outcome]).toEqual(["cancelled", "cancelled"]);
+		expect(transcript(await waitForScreen(tui, "[aborted]")).at(-1)).toBe("[aborted] Operation aborted");
 		tui.terminal.sendInput(ESCAPE);
 		await expectMain(started);
 		expect(await pills(tui)).toBeUndefined();

@@ -129,6 +129,37 @@ describe("AssistantMessageComponent", () => {
 		expect(rendered).toContain("[failure] Provider disconnected");
 	});
 
+	test.each([
+		["error", "Provider disconnected", "[failure] Provider disconnected"],
+		["error", "", "[failure] Unknown error"],
+		["error", undefined, "[failure] Unknown error"],
+		["aborted", "Request was aborted", "[aborted] Operation aborted"],
+		["aborted", undefined, "[aborted] Operation aborted"],
+		["aborted", "The host closed", "[aborted] The host closed"],
+	] as const)(
+		"ends a response that stopped with %s and %j with %s, unless it called a tool",
+		(stopReason, reason, line) => {
+			initTheme("dark");
+			const lines = (content: AssistantMessage["content"]) => {
+				const message = createAssistantMessage(content);
+				message.stopReason = stopReason;
+				if (reason !== undefined) message.error = { kind: "unknown", retryable: false, message: reason };
+				return new AssistantMessageComponent(message).render(60).lines;
+			};
+			const plain = (content: AssistantMessage["content"]) => lines(content).map((row) => stripAnsi(row).trimEnd());
+			const text = { type: "text" as const, text: "Partial response" };
+
+			expect(plain([])).toEqual(["", ` ${line}`]);
+			expect(plain([text])).toEqual(["", " Partial response", "", ` ${line}`]);
+			expect(lines([]).at(-1)).toContain(theme.fg("error", line));
+			// The row of the call says it there.
+			expect(plain([text, { type: "toolCall", id: "tool-1", name: "read", arguments: {} }])).toEqual([
+				"",
+				" Partial response",
+			]);
+		},
+	);
+
 	test("does not add OSC 133 zone markers when assistant message contains tool calls", () => {
 		initTheme("dark");
 
