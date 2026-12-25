@@ -49,9 +49,9 @@ export interface DaemonProbeResult {
 }
 
 /**
- * Why this process cannot use a daemon whose endpoint the OS refused it. On Windows the
- * pipe's DACL comes from the process that created it: an elevated daemon's pipe refuses
- * the same user's non-elevated processes.
+ * Why this process cannot use a daemon whose endpoint the OS refused it. On Windows an
+ * elevated daemon's pipe refuses the same user's non-elevated processes only when the
+ * daemon could not replace the pipe's access list (`restrictWindowsPipeAccess`).
  */
 export function describeDaemonAccessDenied(pid: number | undefined, socketPath: string): string {
 	const daemon = `The Volt daemon${pid === undefined ? "" : ` (pid ${pid})`} is running`;
