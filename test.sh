@@ -46,6 +46,9 @@ if command -v cygpath >/dev/null; then
     export USERPROFILE APPDATA="$USERPROFILE\\AppData\\Roaming" LOCALAPPDATA="$USERPROFILE\\AppData\\Local"
 fi
 
+# Git on Windows opens a window to ask for a sign-in, and waits for it.
+export GCM_INTERACTIVE=Never
+
 # Skip local LLM tests (ollama, lmstudio)
 export VOLT_NO_LOCAL_LLM=1
 
