@@ -77,7 +77,7 @@ interface WorkPill {
 /** What is drawn between a pair of brackets. */
 interface Tab {
 	readonly active: boolean;
-	/** The state of the tab's work, styled: one cell. */
+	/** The state of the tab's work, styled: one or two cells. */
 	readonly glyph?: string;
 	readonly text: string;
 	readonly time?: string;
@@ -101,9 +101,12 @@ function cut(text: string, width: number): string {
 	return width < 1 ? "" : `${sliceByColumn(text, 0, width - 1, true)}…`;
 }
 
-/** The cells of a tab. A letter stands for its glyph: the spinner's frames would fill the cache of measured texts. */
+/**
+ * The cells of a tab. Letters as wide as its glyph stand for it: the spinner's frames would fill the cache of
+ * measured texts.
+ */
 function tabWidth({ glyph, text, time }: Tab): number {
-	return visibleWidth(`[ ${[glyph && "x", text, time].filter(Boolean).join(" ")} ]`);
+	return visibleWidth(`[ ${[glyph && "x".repeat(visibleWidth(glyph)), text, time].filter(Boolean).join(" ")} ]`);
 }
 
 /** The cells of `tabs` side by side, one cell apart. */
