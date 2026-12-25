@@ -1,22 +1,39 @@
 #!/usr/bin/env bash
+# Run Volt's tests without this machine's sign-in, keys or settings, so that none reaches a paid provider:
+#
+#   ./test.sh [npm arguments]    (default: test, the full suite)
+#
+# They get an empty home folder and only the variables named below. The real home folder is not touched, so this can
+# run beside an open Volt, its daemon and other runs of itself.
 set -e
 
-AUTH_FILE="$HOME/.volt/agent/auth.json"
-AUTH_BACKUP="$HOME/.volt/agent/auth.json.bak"
+TEST_HOME="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/vt.XXXXXX")" && pwd -P)"
+trap 'rm -rf "$TEST_HOME" 2>/dev/null || true' EXIT
 
-# Restore auth.json on exit (success or failure)
-cleanup() {
-    if [[ -f "$AUTH_BACKUP" ]]; then
-        mv "$AUTH_BACKUP" "$AUTH_FILE"
-        echo "Restored auth.json"
-    fi
-}
-trap cleanup EXIT
+# A variable that is not named here is not passed on: a new provider's key needs no entry.
+shopt -s nocasematch # Windows spells them in mixed case.
+for name in $(compgen -e); do
+    case "$name" in
+        PATH | PWD | SHELL | USER | LOGNAME | TMPDIR | TEMP | TMP | TZ | LANG | LC_*) ;;
+        TERM | COLORTERM | NO_COLOR | FORCE_COLOR) ;;
+        CI | GITHUB_ACTIONS | GITHUB_REPOSITORY | GITHUB_SHA | GITHUB_STEP_SUMMARY | GITHUB_WORKSPACE) ;;
+        # What the tests and their runner are set with.
+        NODE_OPTIONS | VITEST_* | VOLT_TEST_* | VOLT_LSP_REAL_*) ;;
+        # Windows itself, and Git Bash.
+        ALLUSERSPROFILE | COMMONPROGRAMFILES | COMMONPROGRAMW6432 | COMPUTERNAME | COMSPEC | MSYS | MSYSTEM | \
+            NUMBER_OF_PROCESSORS | OS | PATHEXT | PROCESSOR_* | PROGRAMDATA | PROGRAMFILES | PROGRAMW6432 | PUBLIC | \
+            SYSTEMDRIVE | SYSTEMROOT | USERDOMAIN | USERNAME | WINDIR) ;;
+        *) unset -v "$name" ;;
+    esac
+done
+shopt -u nocasematch
 
-# Move auth.json out of the way
-if [[ -f "$AUTH_FILE" ]]; then
-    mv "$AUTH_FILE" "$AUTH_BACKUP"
-    echo "Moved auth.json to backup"
+export HOME="$TEST_HOME"
+if command -v cygpath >/dev/null; then
+    # Programs on Windows look for their settings here instead.
+    mkdir -p "$TEST_HOME/AppData/Roaming" "$TEST_HOME/AppData/Local"
+    USERPROFILE="$(cygpath -w "$TEST_HOME")"
+    export USERPROFILE APPDATA="$USERPROFILE\\AppData\\Roaming" LOCALAPPDATA="$USERPROFILE\\AppData\\Local"
 fi
 
 # Skip local LLM tests (ollama, lmstudio)
@@ -30,57 +47,7 @@ case "$IROH_PLATFORM" in
         ;;
 esac
 
-# Unset API keys (see packages/coding-agent/src/core/env-api-keys.ts)
-unset ANTHROPIC_API_KEY
-unset ANTHROPIC_OAUTH_TOKEN
-unset OPENAI_API_KEY
-unset AZURE_OPENAI_API_KEY
-unset DEEPSEEK_API_KEY
-unset GEMINI_API_KEY
-unset GOOGLE_CLOUD_API_KEY
-unset GROQ_API_KEY
-unset CEREBRAS_API_KEY
-unset XAI_API_KEY
-unset OPENROUTER_API_KEY
-unset ZAI_API_KEY
-unset ZAI_CODING_CN_API_KEY
-unset MISTRAL_API_KEY
-unset MINIMAX_API_KEY
-unset MINIMAX_CN_API_KEY
-unset MOONSHOT_API_KEY
-unset KIMI_API_KEY
-unset HF_TOKEN
-unset FIREWORKS_API_KEY
-unset TOGETHER_API_KEY
-unset AI_GATEWAY_API_KEY
-unset OPENCODE_API_KEY
-unset CLOUDFLARE_API_KEY
-unset CLOUDFLARE_ACCOUNT_ID
-unset CLOUDFLARE_GATEWAY_ID
-unset XIAOMI_API_KEY
-unset XIAOMI_TOKEN_PLAN_CN_API_KEY
-unset XIAOMI_TOKEN_PLAN_AMS_API_KEY
-unset XIAOMI_TOKEN_PLAN_SGP_API_KEY
-unset COPILOT_GITHUB_TOKEN
-unset GH_TOKEN
-unset GITHUB_TOKEN
-unset GOOGLE_APPLICATION_CREDENTIALS
-unset GOOGLE_CLOUD_PROJECT
-unset GCLOUD_PROJECT
-unset GOOGLE_CLOUD_LOCATION
-unset AWS_PROFILE
-unset AWS_ACCESS_KEY_ID
-unset AWS_SECRET_ACCESS_KEY
-unset AWS_SESSION_TOKEN
-unset AWS_REGION
-unset AWS_DEFAULT_REGION
-unset AWS_BEARER_TOKEN_BEDROCK
-unset AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
-unset AWS_CONTAINER_CREDENTIALS_FULL_URI
-unset AWS_WEB_IDENTITY_TOKEN_FILE
-unset BEDROCK_EXTENSIVE_MODEL_TEST
-
-echo "Running tests without API keys..."
+echo "Running tests without this machine's sign-in and keys..."
 # Default to the full suite; CI can pass npm arguments to select suites or shards.
 if [[ $# -eq 0 ]]; then
     set -- test

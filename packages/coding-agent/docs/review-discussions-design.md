@@ -79,6 +79,6 @@ Recovered finding inputs are terminalized as failed, with an interrupted explana
 
 Use the faux-provider suite harness and disposable stores. Regression coverage includes four overlapping discussions, canonical aliases, independent cancellation, duplicate starts/resets, exact-generation lookup, cold-source writes, TUI/phone competitors, publication rollback, revocation, detach retention, interrupted input recovery, actual persisted-session writes/shell execution, normal tool grants, and Plan-mode research restrictions.
 
-`test.sh` temporarily moves `$HOME/.volt/agent/auth.json`; run it with an isolated HOME when a developer daemon/session is active. Fresh worktrees need ignored local package compiler outputs for package-level typechecks/browser smoke; no dependency changes are required.
+`test.sh` runs the tests with an empty home folder, so it can run beside a developer daemon or session. Fresh worktrees need ignored local package compiler outputs for package-level typechecks/browser smoke; no dependency changes are required.
 
 See `session-format.md` for the transactional store upgrades; v5 drops the v2 review tables without backfill. Do not open real stores with new code until older CLI/daemon owners have been shut down. Implementation verification uses isolated daemons/stores, never an implicit developer-daemon restart.

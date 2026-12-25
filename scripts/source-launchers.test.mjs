@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,29 +17,27 @@ for (const { name, args, exitCode } of [
 		exitCode: 0,
 	},
 	{ name: "forwards other npm scripts", args: ["run", "test:memory-benchmark"], exitCode: 0 },
-	{
-		name: "preserves argument boundaries and restores auth after failure",
-		args: ["test", "--", "path with spaces"],
-		exitCode: 17,
-	},
+	{ name: "preserves argument boundaries and a failure", args: ["test", "--", "path with spaces"], exitCode: 17 },
 ]) {
-	test(`test.sh ${name}`, () => {
+	test(`test.sh ${name}, and keeps the machine's sign-in and keys out of the tests`, () => {
 		const home = mkdtempSync(join(tmpdir(), "volt-test-launcher-"));
-		const authDir = join(home, ".volt", "agent");
-		const authFile = join(authDir, "auth.json");
+		const authFile = join(home, ".volt", "agent", "auth.json");
 		const auth = '{"fixture":true}';
 		try {
-			mkdirSync(authDir, { recursive: true });
+			mkdirSync(dirname(authFile), { recursive: true });
 			writeFileSync(authFile, auth);
 			const result = spawnSync(
 				"bash",
 				[
 					"-c",
+					// The sign-in is looked for while the tests run: an open Volt has to find it, and the tests must not.
 					`npm() {
-    [[ ! -f "$HOME/.volt/agent/auth.json" ]] || return 90
-    [[ -z "\${OPENAI_API_KEY+x}" ]] || return 91
-    [[ -z "\${GITHUB_TOKEN+x}" ]] || return 92
-    [[ "$VOLT_NO_LOCAL_LLM" == 1 ]] || return 93
+    [[ -f "$VOLT_TEST_REAL_HOME/.volt/agent/auth.json" ]] || return 90
+    [[ ! -e "$HOME/.volt" ]] || return 91
+    [[ "$(node -p 'require("node:fs").existsSync(require("node:path").join(require("node:os").homedir(), ".volt"))')" == false ]] || return 92
+    [[ -z "\${OPENAI_API_KEY+x}\${GITHUB_TOKEN+x}\${SOME_NEW_PROVIDER_API_KEY+x}\${VOLT_CODING_AGENT_DIR+x}" ]] || return 93
+    [[ "$VOLT_NO_LOCAL_LLM" == 1 && "$VITEST_MAX_WORKERS" == 3 ]] || return 94
+    printf 'npm-home:%s\\n' "$(node -p 'require("node:os").homedir()')"
     printf 'npm-arg:%s\\n' "$@"
     return "$VOLT_TEST_NPM_EXIT_CODE"
 }
@@ -54,21 +52,28 @@ exec bash ./test.sh "$@"`,
 					env: {
 						...process.env,
 						HOME: home.replaceAll("\\", "/"),
+						USERPROFILE: home,
 						OPENAI_API_KEY: "fixture-key",
 						GITHUB_TOKEN: "fixture-token",
+						SOME_NEW_PROVIDER_API_KEY: "fixture-key",
+						VOLT_CODING_AGENT_DIR: home,
+						VITEST_MAX_WORKERS: "3",
+						VOLT_TEST_REAL_HOME: home.replaceAll("\\", "/"),
 						VOLT_TEST_NPM_EXIT_CODE: String(exitCode),
 					},
 				},
 			);
 			assert.equal(result.status, exitCode, result.error?.message || result.stderr || result.stdout);
-			assert.deepEqual(
+			const said = (label) =>
 				result.stdout
 					.split(/\r?\n/)
-					.filter((line) => line.startsWith("npm-arg:"))
-					.map((line) => line.slice("npm-arg:".length)),
-				args.length ? args : ["test"],
-			);
+					.filter((line) => line.startsWith(`npm-${label}:`))
+					.map((line) => line.slice(`npm-${label}:`.length));
+			assert.deepEqual(said("arg"), args.length ? args : ["test"]);
 			assert.equal(readFileSync(authFile, "utf8"), auth);
+			const [testHome] = said("home");
+			assert.ok(testHome);
+			assert.equal(existsSync(testHome), false, "the tests' home folder is removed");
 		} finally {
 			rmSync(home, { recursive: true, force: true });
 		}

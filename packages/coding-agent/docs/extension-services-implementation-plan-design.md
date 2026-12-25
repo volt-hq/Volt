@@ -220,7 +220,7 @@ npm run check
 ./test.sh
 ```
 
-`./test.sh` temporarily moves the user's auth file and restores it through a trap; run it serially and do not kill it mid-cleanup. Never substitute an unfiltered full Vitest invocation. No `npm run build`, direct `npm test`, paid inference, daemon restart, or mobile build is needed for this work.
+`./test.sh` runs the tests with an empty home folder and leaves the user's own alone. Never substitute an unfiltered full Vitest invocation. No `npm run build`, direct `npm test`, paid inference, daemon restart, or mobile build is needed for this work.
 
 ## 5. PR workflow and review focus
 
