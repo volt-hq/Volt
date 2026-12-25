@@ -1,5 +1,7 @@
 // Core TUI interfaces and classes
 
+// The clock of everything that moves while Volt works
+export { ANIMATION_INTERVAL_MS, onAnimationTick } from "./animation-clock.ts";
 // Autocomplete support
 export {
 	type AutocompleteItem,

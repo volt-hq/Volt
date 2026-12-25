@@ -10,11 +10,18 @@
 
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import type { ToolPresentation } from "@hansjm10/volt-protocol";
-import { type Component, createRenderFrame, getCapabilities, type RenderFrame, type TUI } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	createRenderFrame,
+	getCapabilities,
+	onAnimationTick,
+	type RenderFrame,
+	type TUI,
+} from "@hansjm10/volt-tui";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import type { UiIntentSink } from "../ui-node/intents.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
-import { RUNNING_ORBIT_INTERVAL_MS, runningOrbitAnimates } from "./art/running-orbit.ts";
+import { runningOrbitAnimates } from "./art/running-orbit.ts";
 
 export interface ToolCallRowOptions {
 	readonly showImages?: boolean;
@@ -64,8 +71,8 @@ export class ToolCallRow implements Component {
 	 */
 	private readonly converted = new Map<string, ToolCardImage>();
 	private ticker: ReturnType<typeof setInterval> | undefined;
-	/** Redraws the running call's mark as it orbits. */
-	private orbit: ReturnType<typeof setInterval> | undefined;
+	/** Ends the redraws of the running call's mark as it orbits. */
+	private endOrbit: (() => void) | undefined;
 	/** Image conversions still running: the row shows their images once they finish. */
 	private conversions = 0;
 	private disposed = false;
@@ -121,12 +128,11 @@ export class ToolCallRow implements Component {
 		}
 		if (update.state !== "running" || !runningOrbitAnimates()) {
 			this.stopOrbit();
-		} else if (this.orbit === undefined) {
-			this.orbit = setInterval(() => {
+		} else {
+			this.endOrbit ??= onAnimationTick(() => {
 				this.options.onChange?.();
 				this.ui.requestRender();
-			}, RUNNING_ORBIT_INTERVAL_MS);
-			this.orbit.unref?.();
+			});
 		}
 		if (update.state === "done") this.convertImages();
 		this.sync();
@@ -183,8 +189,8 @@ export class ToolCallRow implements Component {
 	}
 
 	private stopOrbit(): void {
-		if (this.orbit !== undefined) clearInterval(this.orbit);
-		this.orbit = undefined;
+		this.endOrbit?.();
+		this.endOrbit = undefined;
 	}
 
 	private createCard(): ToolCard {

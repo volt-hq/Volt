@@ -1335,20 +1335,30 @@ export class InteractiveMode {
 		const hostStarted = this.connector.started?.({ onStatus: (status) => this.showHostWait({ open: status }) });
 		void (hostStarted ?? Promise.resolve()).then(() => loaded());
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.composerBorder.invalidate();
-			if (this.loadingAnimation && APP_NAME === "volt") {
-				this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
-			}
-			this.updateEditorBorderColor();
-			// Scrollback shows the old theme: regular mode redraws it.
-			if (this.renderer instanceof TuiMainScreen) this.renderer.replayScrollback();
-			this.ui.requestRender();
-		});
-
 		this.connector.onThemeSnapshot((themeName) => this.applyDaemonThemeSnapshot(themeName));
+	}
+
+	/**
+	 * The theme changed, wherever from: draw everything in it, the conversation also while another view covers it.
+	 */
+	private themeChanged(): void {
+		this.ui.invalidate();
+		// A covered conversation is not mounted, and the sidebar is not among the main view's children.
+		this.mainView.invalidate();
+		this.panels.sidebar.invalidate();
+		this.composerBorder.invalidate();
+		if (this.loadingAnimation && APP_NAME === "volt") {
+			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+		}
+		this.updateEditorBorderColor();
+		// Scrollback shows the old theme: regular mode redraws it, after /transcript once it is back.
+		if (!(this.renderer instanceof TuiMainScreen)) {
+			this.mainView.requestReplay();
+		} else if (this.loading === undefined || this.chatContainer.hasScrollback) {
+			// Under the startup screen nothing of Volt is in scrollback yet: a replay would clear what the shell left.
+			this.renderer.replayScrollback();
+		}
+		this.ui.requestRender();
 	}
 
 	/**
@@ -1362,6 +1372,8 @@ export class InteractiveMode {
 	 * models its cycle steps through, when scoped.
 	 */
 	private async connect(): Promise<void> {
+		// What the conversation brings with it can change the theme before it shows.
+		onThemeChange(() => this.themeChanged());
 		try {
 			await connectThrough(this.connector, {
 				name: "volt-tui",
@@ -2281,9 +2293,7 @@ export class InteractiveMode {
 				? requested
 				: this.settingsManager.getTheme();
 		if (themeName === undefined || getCurrentThemeName() === themeName) return;
-		if (!setTheme(themeName, true).success) return;
-		this.ui.invalidate();
-		this.updateEditorBorderColor();
+		setTheme(themeName, true);
 	}
 
 	/** An extension asked the TUI to show a theme (`set_theme`): shown unless the user picked one here. */
@@ -2300,14 +2310,8 @@ export class InteractiveMode {
 	 * picked a theme in this TUI session.
 	 */
 	private applyDaemonThemeSnapshot(themeName: string): void {
-		if (this.localThemeOverride || getCurrentThemeName() === themeName) {
-			return;
-		}
-		const result = setTheme(themeName, true);
-		if (result.success) {
-			this.ui.invalidate();
-			this.ui.requestRender();
-		}
+		if (this.localThemeOverride || getCurrentThemeName() === themeName) return;
+		setTheme(themeName, true);
 	}
 
 	/**
@@ -2449,11 +2453,13 @@ export class InteractiveMode {
 			if (!result.success) {
 				this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to dark theme.`);
 			}
+		} else {
+			// The rows name keys, which the reload may have changed; a theme redraws them itself.
+			this.ui.invalidate();
 		}
 		this.applyRuntimeSettings();
 		this.setupAutocompleteProvider();
 		this.updateEditorBorderColor();
-		this.ui.invalidate();
 		this.ui.requestRender();
 	}
 
@@ -6085,7 +6091,8 @@ export class InteractiveMode {
 					availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
 					reviewModel: hostSettings.reviewModel ?? undefined,
 					availableModels: models.map((candidate) => `${candidate.provider}/${candidate.id}`),
-					currentTheme: settingsManager.getTheme() || "dark",
+					// The one that shows, not the saved one: leaving the list with Escape restores it.
+					currentTheme: getCurrentThemeName() ?? "dark",
 					availableThemes: getAvailableThemes(),
 					hideThinkingBlock: this.hideThinkingBlock,
 					collapseChangelog: settingsManager.getCollapseChangelog(),
@@ -6185,17 +6192,12 @@ export class InteractiveMode {
 						const result = setTheme(themeName, true);
 						settingsManager.setTheme(themeName);
 						this.localThemeOverride = true;
-						this.ui.invalidate();
 						if (!result.success) {
 							this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to dark theme.`);
 						}
 					},
 					onThemePreview: (themeName) => {
-						const result = setTheme(themeName, true);
-						if (result.success) {
-							this.ui.invalidate();
-							this.ui.requestRender();
-						}
+						setTheme(themeName, true);
 					},
 					onHideThinkingBlockChange: (hidden) => {
 						this.hideThinkingBlock = hidden;
