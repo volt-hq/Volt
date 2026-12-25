@@ -9,12 +9,12 @@ import { getReviewRun } from "../../../src/core/review-state.ts";
 import { ProjectTrustStore } from "../../../src/core/trust-manager.ts";
 import { getWorktreeCheckoutPath } from "../../../src/daemon/worktree-manager.ts";
 import { writeDaemonStateFile } from "../../utilities/iroh-host-state.ts";
-import { probeHost } from "../../utilities/probe-host.ts";
+import { probeHost, supportsProbeGit } from "../../utilities/probe-host.ts";
 import { probeFixture, standard } from "../probe-fixture.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
-it.each(["local", "remote"] as const)(
+it.runIf(supportsProbeGit).each(["local", "remote"] as const)(
 	"binds the direct %s intent without a confirmation dialog or a new public field",
 	async (profile) => {
 		const f = await probeFixture(profile);
@@ -94,7 +94,7 @@ it("does not treat a remote confirmation flag or implicit trust as native author
 	for (const result of prepare.mock.results) expect((await result.value).probe).toBeUndefined();
 });
 
-it.each([null, false, true])(
+it.runIf(supportsProbeGit).each([null, false, true])(
 	"requires exact saved approval for a remote probe under a trusted parent (project decision: %s)",
 	async (decision) => {
 		const f = await probeFixture("remote");

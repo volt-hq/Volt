@@ -289,7 +289,7 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		};
 		let failure = await ask(JSON.stringify(document, undefined, 1));
 		if (failure === undefined && reported === undefined) failure = await ask(ASK_AGAIN);
-		const usage = collectSessionUsage(session).totals;
+		const usage = collectSessionUsage(session);
 		if (failure !== undefined) return { usage, failure };
 		return reported === undefined ? { usage, failure: "the checker did not report" } : { usage, gaps: reported };
 	} finally {

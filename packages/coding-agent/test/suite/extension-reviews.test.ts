@@ -424,32 +424,10 @@ describe("ctx.reviews", () => {
 		["an unknown target", { target: { kind: "nowhere" } }, /target.kind must be one of/],
 		["a pull request without a number", { target: { kind: "pr" } }, /target.number must be a pull request number/],
 		["a commit without a ref", { target: { kind: "commit" } }, /target.ref must name the commit/],
-		["an unknown engine", { target: { kind: "uncommitted" }, engine: "ext:nobody/none" }, /Unknown review engine/],
-		[
-			"a parameter the standard review does not have",
-			{ target: { kind: "uncommitted" }, params: { streamlined: true, depth: 2 } },
-			/only parameter is streamlined/,
-		],
-		[
-			"a standard parameter that is no boolean",
-			{ target: { kind: "uncommitted" }, params: { streamlined: "yes" } },
-			/streamlined must be true or false/,
-		],
-		[
-			"an engine parameter out of bounds",
-			{ target: { kind: "uncommitted" }, engine: PROBE, params: { depth: 9 } },
-			/depth must be at most 3/,
-		],
 		[
 			"an earlier run it does not have",
 			{ target: { kind: "uncommitted" }, previousRunId: "review:nowhere" },
 			/Unknown review run/,
-		],
-		["a workspace file tool", { target: { kind: "uncommitted" }, tools: ["read"] }, /not available to reviews: read/],
-		[
-			"a setup with no tools to run in its checkout",
-			{ target: { kind: "uncommitted" }, setup: { command: "npm ci" } },
-			/setup applies to a review whose passes run tools/,
 		],
 		[
 			"a setup without a command",
@@ -461,12 +439,46 @@ describe("ctx.reviews", () => {
 			{ target: { kind: "uncommitted" }, tools: ["bash"], setup: { command: "npm ci", timeoutMs: 86_400_000 } },
 			/setup.timeoutMs must be a positive number/,
 		],
-		["a tool the conversation does not have", { target: { kind: "uncommitted" }, tools: ["teleport"] }, /teleport/],
 		["an effort it does not know", { target: { kind: "uncommitted" }, effort: "max" }, /effort must be one of/],
 		["parent work it does not own", { target: { kind: "uncommitted" }, parentWorkId: "work-1" }, /parentWorkId/],
 	])("refuses %s before anything starts", async (_name, options, message) => {
 		const { reviewer, conversation } = await setup();
 		await expect(reviewer.reviews.start(options as never)).rejects.toThrow(message);
+		expect(conversation.session.work.list().filter((item) => item.kind === "review")).toEqual([]);
+	});
+
+	test.each<[string, Record<string, unknown>, string]>([
+		["an unknown engine", { engine: "ext:nobody/none" }, "Unknown review engine: ext:nobody/none"],
+		[
+			"a target the engine does not review",
+			{ target: { kind: "commit", ref: "HEAD" }, engine: PROBE },
+			"The Probe engine does not review a commit target",
+		],
+		["an engine parameter out of bounds", { engine: PROBE, params: { depth: 9 } }, "depth must be at most 3"],
+		[
+			"a parameter the standard review does not have",
+			{ params: { streamlined: true, depth: 2 } },
+			"Unknown standard review option; expected streamlined",
+		],
+		["a standard parameter that is no boolean", { params: { streamlined: "yes" } }, "streamlined must be a boolean"],
+		[
+			"streamlined verification in a project that is not trusted",
+			{ params: { streamlined: true }, untrusted: true },
+			"Streamlined verification requires a trusted project.",
+		],
+		["a workspace file tool", { tools: ["read"] }, "Not available to reviews: read"],
+		["a tool the conversation does not have", { tools: ["teleport"] }, "Not available to reviews: teleport"],
+		[
+			"a setup with no tools to run in its checkout",
+			{ setup: { command: "npm ci" } },
+			"A review's setup applies with auxiliary tools: name them in tools",
+		],
+	])("refuses %s with the reason the review intent gives", async (_name, { untrusted, ...options }, message) => {
+		const { reviewer, conversation } = await setup();
+		if (untrusted) conversation.session.settingsManager.setProjectTrusted(false);
+		const refused = reviewer.reviews.start({ target: { kind: "uncommitted" }, ...options } as never);
+		await expect(refused).rejects.toBeInstanceOf(TypeError);
+		await expect(refused).rejects.toThrow(new TypeError(`ctx.reviews.start: ${message}`));
 		expect(conversation.session.work.list().filter((item) => item.kind === "review")).toEqual([]);
 	});
 

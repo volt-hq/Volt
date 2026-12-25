@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createReviewSeedMessage, type ReviewUsageSnapshot, runReview } from "../../src/core/review.ts";
+import { createReviewSeedMessage, runReview } from "../../src/core/review.ts";
 import { STATIC_REVIEW_LIMITATION } from "../../src/core/review-presentation.ts";
 import type { ReviewCandidate, ReviewCandidateReport, ReviewVerificationReport } from "../../src/core/review-report.ts";
 import { type ReviewSnapshot, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
@@ -261,7 +261,6 @@ describe("review completeness recovery", () => {
 
 	it("recovers an omitted issue through fresh discovery, verification, and blind presentation", async () => {
 		const presentations: string[] = [];
-		const usage: ReviewUsageSnapshot[] = [];
 		let followUpContext = "";
 		const followUp = analysis("report_review_candidates", { ...empty, candidates: [candidate] });
 		followUp[0] = (context) => {
@@ -278,7 +277,7 @@ describe("review completeness recovery", () => {
 				expect(tools).not.toContain("review_context");
 			}),
 		]);
-		const result = await run({ onUsage: (value) => usage.push(value) });
+		const result = await run();
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.parsed).toMatchObject({
 			completionStatus: "complete",
@@ -294,8 +293,6 @@ describe("review completeness recovery", () => {
 		expect(presentations[0]).not.toContain(PRIVATE);
 		expect(harness.getPendingResponseCount()).toBe(0);
 		expect(harness.faux.state.callCount).toBe(18);
-		for (let i = 1; i < usage.length; i++)
-			expect(usage[i]!.totals.input).toBeGreaterThanOrEqual(usage[i - 1]!.totals.input);
 	});
 
 	it("retains initial candidates when follow-up discovery supplies only additions", async () => {
@@ -426,7 +423,6 @@ describe("review completeness recovery", () => {
 	it("does not require local findings to pass optional concern presentation", async () => {
 		delete snapshot.codeHostContext;
 		const localCandidate = { ...candidate, title: "Keep the output budget" };
-		const usage: ReviewUsageSnapshot[] = [];
 		harness.setResponses([
 			...analysis("report_review_candidates", { ...empty, candidates: [localCandidate] }, false),
 			...analysis("report_review_verification", verification(true, [localCandidate]), false),
@@ -439,7 +435,7 @@ describe("review completeness recovery", () => {
 				error: { kind: "unknown", retryable: false, message: "Presentation provider failure" },
 			}),
 		]);
-		const result = await run({ onUsage: (value) => usage.push(value) });
+		const result = await run();
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.parsed?.findings).toMatchObject([
 			{ title: localCandidate.title, verification: { outcome: "accepted" } },
@@ -447,8 +443,6 @@ describe("review completeness recovery", () => {
 		expect(result.parsed?.verificationChallenge).toContain("budget.ts:1-1");
 		expect(result.parsed?.verificationChallenge).toContain("Review presentation model request failed");
 		expect(harness.faux.state.callCount).toBe(8);
-		for (let i = 1; i < usage.length; i++)
-			expect(usage[i]!.totals.input).toBeGreaterThanOrEqual(usage[i - 1]!.totals.input);
 	});
 
 	it("can resolve an unsubstantiated challenge without inventing a finding", async () => {

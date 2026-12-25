@@ -78,7 +78,6 @@ async function setup() {
 		},
 		work: () => work,
 		reviewEngines: () => new ReviewEngineRegistry(),
-		reviewableToolNames: () => [],
 		ownsKindWork: () => false,
 		startReview,
 		trackAncillaryWork: (operation) => operation,

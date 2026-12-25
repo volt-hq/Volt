@@ -265,12 +265,26 @@ function deepFreeze<T>(value: T): T {
 	return value;
 }
 
+/**
+ * A review that cannot start as it was asked for: something to correct (`invalid_input`), or what this client or
+ * project may not do (`not_allowed`). The message says what is wrong, for whoever started it.
+ */
+export class ReviewStartError extends Error {
+	readonly code: "invalid_input" | "not_allowed";
+
+	constructor(code: "invalid_input" | "not_allowed", message: string) {
+		super(message);
+		this.name = "ReviewStartError";
+		this.code = code;
+	}
+}
+
 /** Parameters that cannot be used; `localOnly` says a remote client set one only a local client may. */
-export class ReviewEngineParametersError extends Error {
+export class ReviewEngineParametersError extends ReviewStartError {
 	readonly reason: "invalid" | "local_only";
 
 	constructor(reason: "invalid" | "local_only", message: string) {
-		super(message);
+		super(reason === "local_only" ? "not_allowed" : "invalid_input", message);
 		this.name = "ReviewEngineParametersError";
 		this.reason = reason;
 	}

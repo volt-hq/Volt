@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createExtensionRuntime, loadExtensions } from "../../src/core/extensions/loader.ts";
 import { closeExtensionGroup } from "../../src/core/extensions/thread-host.ts";
 import * as review from "../../src/core/review.ts";
-import { REMOTE_REVIEW_FAILURE_MESSAGE, type ReviewCheckoutSetup } from "../../src/core/review.ts";
+import { REMOTE_REVIEW_FAILURE_MESSAGE, type ReviewTarget } from "../../src/core/review.ts";
 import {
 	type ReviewEngineCheckout,
 	type ReviewEngineContext,
@@ -20,15 +20,14 @@ import {
 	resolveReviewEngineParameters,
 	validateReviewEngine,
 } from "../../src/core/review-engine.ts";
-import { startEngineReview } from "../../src/core/review-engine-run.ts";
 import { projectReviewRun } from "../../src/core/review-projection.ts";
 import type { ReviewCandidateReport, ReviewVerificationReport } from "../../src/core/review-report.ts";
 import * as reviewSnapshots from "../../src/core/review-snapshot.ts";
+import { type ConversationReviewOptions, startConversationReview } from "../../src/core/review-start.ts";
 import { listReviewRuns, recordReviewFindingOutcome } from "../../src/core/review-state.ts";
 import type { ReviewUsageAttempt } from "../../src/core/review-usage.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import type { SettingsManager } from "../../src/core/settings-manager.ts";
 import { commitUnwrittenFiles, TOO_LONG_NAME } from "../utilities/byte-review-repository.ts";
 import { gitFixture } from "../utilities/git-fixture.ts";
 import { createTestResourceLoader } from "../utilities.ts";
@@ -74,10 +73,35 @@ function commitTooLongName(cwd: string): { kind: "commit"; sha: string } {
 const TOO_LONG_REASON =
 	process.platform === "win32" ? "cannot be represented in this Windows checkout" : "File name too long";
 
-/** `settings`, for a project the user did or did not trust. */
-function trustedAs(settings: SettingsManager, trusted: boolean): SettingsManager {
-	vi.spyOn(settings, "isProjectTrusted").mockReturnValue(trusted);
-	return settings;
+interface EngineStartOptions extends Partial<Omit<ConversationReviewOptions, "engine">> {
+	target?: ReviewTarget;
+	/** Whether the user trusts the project. */
+	trusted?: boolean;
+	/** Start it in a conversation with no model, as the host's own verification then has none. */
+	noModel?: boolean;
+}
+
+/** Start a review of `harness`'s conversation on the engine `declaration`, as its clients do. */
+async function startOnEngine(
+	harness: Harness,
+	declaration: ReviewEngineDeclaration,
+	{ target = { kind: "uncommitted" }, trusted = true, noModel, remote = false, ...options }: EngineStartOptions = {},
+): Promise<{ readonly workId: string }> {
+	const { session, tempDir } = harness;
+	vi.spyOn(harness.settingsManager, "isProjectTrusted").mockReturnValue(trusted);
+	if (noModel) vi.spyOn(session, "model", "get").mockReturnValue(undefined);
+	const remove = session.reviewEngines.register(declaration);
+	try {
+		return await startConversationReview(
+			session,
+			{ cwd: tempDir, agentDir: tempDir },
+			{ prepare: review.prepareReviewWorkflow, execute: review.executeReviewWorkflow },
+			target,
+			{ ...options, remote, engine: declaration.id },
+		);
+	} finally {
+		remove();
+	}
 }
 
 function candidates(overrides: Partial<ReviewCandidateReport["candidates"][number]> = {}): ReviewCandidateReport {
@@ -185,39 +209,8 @@ describe("review engines", () => {
 		const harness = await createHarness(options);
 		harnesses.push(harness);
 		initializeRepository(harness.tempDir);
-		const start = async (
-			declaration: ReviewEngineDeclaration,
-			options: {
-				remote?: boolean;
-				trusted?: boolean;
-				target?: Parameters<typeof startEngineReview>[0]["target"];
-				previousRunId?: string;
-				followUps?: boolean;
-				/** Start it in a conversation with no model, as the host's own verification then has none. */
-				noModel?: boolean;
-				controls?: { includeOptional?: boolean };
-				tools?: readonly string[];
-				setup?: ReviewCheckoutSetup;
-			} = {},
-		) => {
-			const { workId } = await startEngineReview({
-				engine: declaration,
-				target: options.target ?? { kind: "uncommitted" },
-				remote: options.remote ?? false,
-				...(options.previousRunId === undefined ? {} : { previousRunId: options.previousRunId }),
-				...(options.followUps === undefined ? {} : { followUps: options.followUps }),
-				...(options.controls === undefined ? {} : { controls: options.controls }),
-				...(options.tools === undefined ? {} : { tools: options.tools }),
-				...(options.setup === undefined ? {} : { setup: options.setup }),
-				cwd: harness.tempDir,
-				work: harness.session.work,
-				modelRegistry: harness.session.modelRegistry,
-				...(options.noModel ? {} : { model: harness.session.model }),
-				agentDir: harness.tempDir,
-				settingsManager: trustedAs(harness.settingsManager, options.trusted ?? true),
-				sessionManager: harness.session.sessionManager!,
-				sessionWriter: harness.session.sessionWriter,
-			});
+		const start = async (declaration: ReviewEngineDeclaration, options?: EngineStartOptions) => {
+			const { workId } = await startOnEngine(harness, declaration, options);
 			await harness.session.work.settled(workId);
 			return {
 				workId,
@@ -676,6 +669,7 @@ describe("review engines", () => {
 			}),
 			{
 				// What it installs is ignored, as installed dependencies are.
+				tools: ["bash"],
 				setup: {
 					command:
 						"mkdir -p installed .git/info && echo installed/ >> .git/info/exclude && echo run >> installed/runs",
@@ -730,7 +724,10 @@ describe("review engines", () => {
 					};
 					await reviewCarefully(ctx);
 				}),
-				{ setup: { command: "git -c protocol.file.allow=always submodule --quiet update --init" } },
+				{
+					tools: ["bash"],
+					setup: { command: "git -c protocol.file.allow=always submodule --quiet update --init" },
+				},
 			);
 			expect(work?.outcome).toBe("completed");
 			// Reused, with the submodule's tracked file restored and its untracked ones gone.
@@ -770,6 +767,7 @@ describe("review engines", () => {
 				await reviewCarefully(ctx);
 			}),
 			{
+				tools: ["bash"],
 				setup: {
 					command:
 						"mkdir -p installed .git/info && echo installed/ >> .git/info/exclude && echo run >> installed/runs",
@@ -865,6 +863,7 @@ describe("review engines", () => {
 						await reviewCarefully(ctx);
 					}),
 					{
+						tools: ["bash"],
 						setup: {
 							command: [
 								`git clone --quiet "${url(lib)}" vendor/x`,
@@ -943,8 +942,9 @@ describe("review engines", () => {
 		const started = Promise.withResolvers<void>();
 		let first: ReviewEngineCheckout | undefined;
 		let afterRelease: { leftBehind: boolean; nextPath: string } | undefined;
-		const { workId } = await startEngineReview({
-			engine: engine(async (ctx) => {
+		const { workId } = await startOnEngine(
+			harness,
+			engine(async (ctx) => {
 				first = await ctx.checkout();
 				writeFileSync(join(first.path, "left-behind"), "untracked\n");
 				started.resolve();
@@ -953,17 +953,7 @@ describe("review engines", () => {
 				const next = await ctx.checkout();
 				afterRelease = { leftBehind: existsSync(join(first.path, "left-behind")), nextPath: next.path };
 			}),
-			target: { kind: "uncommitted" },
-			remote: false,
-			cwd: harness.tempDir,
-			work: harness.session.work,
-			modelRegistry: harness.session.modelRegistry,
-			model: harness.session.model,
-			agentDir: harness.tempDir,
-			settingsManager: harness.settingsManager,
-			sessionManager: harness.session.sessionManager!,
-			sessionWriter: harness.session.sessionWriter,
-		});
+		);
 		await started.promise;
 		await harness.session.work.cancel(workId);
 		await harness.session.work.settled(workId);
@@ -1289,7 +1279,7 @@ export async function run(ctx) {
 		async function firstRound(
 			start: Awaited<ReturnType<typeof fixture>>["start"],
 			extra?: ReviewCandidateReport["candidates"][number],
-			target?: Parameters<typeof startEngineReview>[0]["target"],
+			target?: ReviewTarget,
 		) {
 			const first = await start(
 				engine(async (ctx) => {
@@ -1843,20 +1833,7 @@ export async function run(ctx) {
 				localOnly,
 			});
 		const run = (declaration: ReviewEngineDeclaration, params: Record<string, unknown>, remote: boolean) =>
-			startEngineReview({
-				engine: declaration,
-				target: { kind: "uncommitted" },
-				params,
-				remote,
-				cwd: harness.tempDir,
-				work: harness.session.work,
-				modelRegistry: harness.session.modelRegistry,
-				model: harness.session.model,
-				agentDir: harness.tempDir,
-				settingsManager: harness.settingsManager,
-				sessionManager: harness.session.sessionManager!,
-				sessionWriter: harness.session.sessionWriter,
-			});
+			startOnEngine(harness, declaration, { engineParams: params, remote });
 		// A client was told `exec` is free to set; the engine that runs has since made it local-only.
 		await expect(run(declared(["exec"]), { exec: true }, true)).rejects.toMatchObject({
 			reason: "local_only",
@@ -1984,8 +1961,9 @@ export async function run(ctx) {
 		it("cancels with the work and records the cancellation", async () => {
 			const { harness, start: _start } = await fixture();
 			const started = Promise.withResolvers<AbortSignal>();
-			const { workId } = await startEngineReview({
-				engine: engine(async (ctx) => {
+			const { workId } = await startOnEngine(
+				harness,
+				engine(async (ctx) => {
 					started.resolve(ctx.signal);
 					await new Promise<void>((resolve) =>
 						ctx.signal.addEventListener("abort", () => resolve(), { once: true }),
@@ -1993,17 +1971,7 @@ export async function run(ctx) {
 					// A cancelled engine may still try to submit; the run is cancelled all the same.
 					await reviewCarefully(ctx).catch(() => undefined);
 				}),
-				target: { kind: "uncommitted" },
-				remote: false,
-				cwd: harness.tempDir,
-				work: harness.session.work,
-				modelRegistry: harness.session.modelRegistry,
-				model: harness.session.model,
-				agentDir: harness.tempDir,
-				settingsManager: harness.settingsManager,
-				sessionManager: harness.session.sessionManager!,
-				sessionWriter: harness.session.sessionWriter,
-			});
+			);
 			const signal = await started.promise;
 			expect(signal.aborted).toBe(false);
 			expect(harness.session.work.get(workId)).toMatchObject({ state: "running" });
@@ -2056,22 +2024,13 @@ export async function run(ctx) {
 			const release = Promise.withResolvers<void>();
 			const running = async () => {
 				const entered = Promise.withResolvers<void>();
-				const { workId } = await startEngineReview({
-					engine: engine(async () => {
+				const { workId } = await startOnEngine(
+					harness,
+					engine(async () => {
 						entered.resolve();
 						await release.promise;
 					}),
-					target: { kind: "uncommitted" },
-					remote: false,
-					cwd: harness.tempDir,
-					work: harness.session.work,
-					modelRegistry: harness.session.modelRegistry,
-					model: harness.session.model,
-					agentDir: harness.tempDir,
-					settingsManager: harness.settingsManager,
-					sessionManager: harness.session.sessionManager!,
-					sessionWriter: harness.session.sessionWriter,
-				});
+				);
 				await entered.promise;
 				return workId;
 			};
@@ -2101,22 +2060,13 @@ export async function run(ctx) {
 		expect(snapshots.disposed()).toBe(3);
 
 		const entered = Promise.withResolvers<void>();
-		const { workId } = await startEngineReview({
-			engine: engine(async (ctx) => {
+		const { workId } = await startOnEngine(
+			harness,
+			engine(async (ctx) => {
 				entered.resolve();
 				await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
 			}),
-			target: { kind: "uncommitted" },
-			remote: false,
-			cwd: harness.tempDir,
-			work: harness.session.work,
-			modelRegistry: harness.session.modelRegistry,
-			model: harness.session.model,
-			agentDir: harness.tempDir,
-			settingsManager: harness.settingsManager,
-			sessionManager: harness.session.sessionManager!,
-			sessionWriter: harness.session.sessionWriter,
-		});
+		);
 		await entered.promise;
 		expect(snapshots.disposed()).toBe(3);
 		await harness.session.work.cancel(workId);

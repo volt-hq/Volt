@@ -4,6 +4,7 @@ import { readFile, rm } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Api, DeepReadonly, Model, ProviderError, ProviderErrorKind } from "@hansjm10/volt-ai";
+import type { ReviewUsageAccounting } from "@hansjm10/volt-protocol";
 import type { RpcGitContext } from "@hansjm10/volt-protocol/git-context";
 import { minimatch } from "minimatch";
 import { spawnProcess } from "../utils/child-process.ts";
@@ -108,7 +109,6 @@ import { WITHHELD_REVIEW_TOOLS } from "./review-tool-policy.ts";
 import {
 	createReviewSnapshotTools,
 	mergeObservedCoverage,
-	REVIEW_SNAPSHOT_TOOL_NAMES,
 	ReviewCoverageTracker,
 	type ReviewObservedCoverage,
 	reviewSnapshotToolGuidelines,
@@ -116,7 +116,7 @@ import {
 import { type ReviewUsageAttempt, ReviewUsageCollector } from "./review-usage.ts";
 import type { ReviewWorkData } from "./review-work.ts";
 import { SessionManager } from "./session-manager.ts";
-import type { SessionUsageProjection, SessionUsageTotals } from "./session-usage.ts";
+import type { SessionUsageTotals } from "./session-usage.ts";
 import type { SessionWriter } from "./session-writer.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { createLocalBashOperations } from "./tools/bash.ts";
@@ -164,7 +164,6 @@ export const DEFAULT_REVIEW_RUN_CONTROLS: ReviewRunControls = {
 	scopeMode: "incremental",
 };
 
-export const REMOTE_REVIEW_TOOL_NAMES = REVIEW_SNAPSHOT_TOOL_NAMES;
 export const REMOTE_REVIEW_FAILURE_MESSAGE = "The review could not be completed.";
 export const MAX_REVIEW_COMMIT_REF_BYTES = 1_024;
 export const MAX_PULL_REQUEST_NUMBER = 2_147_483_647;
@@ -813,10 +812,6 @@ async function prepareReviewPasses(
 
 export type ReviewPass = "discovery" | "verification" | "presentation";
 
-export interface ReviewUsageSnapshot extends SessionUsageProjection {
-	pass: ReviewPass;
-}
-
 export interface RunReviewOptions {
 	readonly probe?: ProbeRun;
 	/** Per-run local opt-in. Never inferred from a previous review or its stored controls. */
@@ -846,7 +841,6 @@ export interface RunReviewOptions {
 	/** A pass of round `round` starts. */
 	onPass?: (pass: ReviewPass, round: number) => void;
 	onSessionEvent?: (event: DeepReadonly<AgentSessionEvent>) => void;
-	onUsage?: (usage: ReviewUsageSnapshot) => void;
 	/** Local-only observer; never forward this warning into review/session/protocol data. */
 	onDiagnosticRetentionWarning?: (message: string) => void | Promise<void>;
 	/** Host each pass as a conversation of these passes while it runs, instead of a bare session. */
@@ -867,7 +861,10 @@ export interface ReviewRunResult {
 	fixedPriorFindings?: ReviewPriorFindingDecision[];
 	/** For the local user: may hold a provider's or an error's own text. */
 	errorMessage?: string;
-	/** Host-generated stage diagnosis; safe for PR persistence and remote clients. */
+	/**
+	 * What the run record keeps, and all a remote client reads: a host-generated stage diagnosis, safe for PR
+	 * persistence. For an engine's review started at the host, the engine's own text.
+	 */
 	publicErrorMessage?: string;
 }
 
@@ -885,6 +882,11 @@ export type ReviewWorkflowResult =
 export interface PrepareReviewWorkflowOptions {
 	probeOrigin?: symbol;
 	target: ReviewTarget;
+	/**
+	 * The extension engine that runs the review; none for the built-in pipeline. An engine reviews a pull request's
+	 * code, not its discussion, needs no model to start, and builds on nothing but the run it follows.
+	 */
+	engine?: ReviewEngineName;
 	controls?: Partial<ReviewRunControls>;
 	/** The earlier run an incremental review builds on. */
 	parentRunId?: string;
@@ -910,27 +912,55 @@ export interface PrepareReviewWorkflowOptions {
 	onProgress?: (message: string) => void;
 }
 
-export interface PreparedReviewWorkflow {
+/** An extension engine as run records name it. */
+interface ReviewEngineName {
+	readonly id: string;
+	readonly label: string;
+}
+
+interface PreparedReview {
 	readonly probe?: ProbeAdmission;
 	workflowId: string;
 	action: string;
 	target: ReviewTarget;
 	controls: ReviewRunControls;
 	resolution: ResolvedReview;
-	model: Model<Api>;
-	verifierModel: Model<Api>;
 	modelWarning?: string;
 	verifierModelWarning?: string;
 	startedAt: number;
-	incrementalPlan: ReviewIncrementalPlan;
+	/** What the review builds on; none for an engine's review that follows no earlier run. */
+	incrementalPlan?: ReviewIncrementalPlan;
 	/** Whether the review collects follow-ups. */
 	followUps?: boolean;
 	/** The worktree the review was started in, which its run records name. */
 	workDirectory?: WorkDirectoryEntryData;
 }
 
+/** A review ready to run: on the built-in pipeline with its models, or on an extension's engine. */
+export type PreparedReviewWorkflow = PreparedReview &
+	(
+		| { engine?: undefined; model: Model<Api>; verifierModel: Model<Api> }
+		| { engine: ReviewEngineName; model?: undefined; verifierModel?: undefined }
+	);
+
+/** What {@link executeReviewWorkflow} gives the run of an engine's review. */
+export interface ReviewEngineHost {
+	/** The review's accounting. It fails once the log the review was started from was replaced. */
+	readonly accounting: ReviewUsageCollector;
+	/** Throws when the checkout of a bound pull request changed since the capture: the engine must not run then. */
+	readonly verifyCheckout: () => Promise<void>;
+}
+
+/** How a review's run went, and what it used, as far as its record can say. */
+export type AccountedReviewRunResult = ReviewRunResult & { usage?: ReviewUsageAccounting };
+
 export interface ExecuteReviewWorkflowOptions {
 	prepared: PreparedReviewWorkflow;
+	/**
+	 * Runs the engine of a review prepared for one, in place of the built-in passes ({@link runReview}). As they do, it
+	 * disposes the snapshot, and it resolves also when the engine failed.
+	 */
+	runEngine?: (host: ReviewEngineHost) => Promise<AccountedReviewRunResult>;
 	streamlined?: boolean;
 	cwd: string;
 	agentDir: string;
@@ -949,11 +979,13 @@ export interface ExecuteReviewWorkflowOptions {
 	signal?: AbortSignal;
 	onProgress?: (message: string) => void;
 	onSessionEvent?: (event: DeepReadonly<AgentSessionEvent>) => void;
-	onUsage?: (usage: ReviewUsageSnapshot) => void;
 	onDiagnosticRetentionWarning?: RunReviewOptions["onDiagnosticRetentionWarning"];
 	/** Host each pass as a conversation, which the review's work links as its `child` while the pass runs. */
 	passes?: ReviewPasses;
-	/** The review's work: its stage and accounting so far, live and as a checkpoint per pass, and the pass it runs in. */
+	/**
+	 * The built-in review's work: its stage and accounting so far, live and as a checkpoint per pass, and the pass it
+	 * runs in. An engine reports its own progress.
+	 */
 	work?: Pick<WorkContext, "progress" | "checkpoint"> & Partial<Pick<WorkContext, "child">>;
 }
 
@@ -1013,6 +1045,27 @@ function resolveVerifierModel(options: {
 	return {
 		model: resolved.model ?? options.discoveryModel,
 		...(resolved.warning ? { warning: resolved.warning } : {}),
+	};
+}
+
+/** The models the built-in pipeline reviews and verifies with; without any there is no review. */
+function resolveReviewModels(options: {
+	settingsManager: SettingsManager;
+	modelRegistry: ModelRegistry;
+	currentModel?: Model<Api>;
+}) {
+	const { model, warning } = resolveReviewModel(options);
+	if (!model) throw new Error("No model available for review. Use /model to select one.");
+	const verifier = resolveVerifierModel({
+		settingsManager: options.settingsManager,
+		modelRegistry: options.modelRegistry,
+		discoveryModel: model,
+	});
+	return {
+		model,
+		verifierModel: verifier.model,
+		...(warning ? { modelWarning: warning } : {}),
+		...(verifier.warning ? { verifierModelWarning: verifier.warning } : {}),
 	};
 }
 
@@ -1163,6 +1216,10 @@ export async function verifyBoundPullRequest(
 	await assertPrReviewCheckout(binding, cwd, signal);
 }
 
+/**
+ * Prepare a review, on the built-in pipeline or on `options.engine`: capture what it reviews, find the run it builds on,
+ * and name its run. Whoever gets it disposes its snapshot, or has {@link executeReviewWorkflow} do so.
+ */
 export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOptions): Promise<PreparedReviewWorkflow> {
 	throwIfReviewPreparationCancelled(options.signal);
 	if (options.requireProjectTrust && !options.settingsManager.isProjectTrusted()) {
@@ -1171,8 +1228,11 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 	if (options.parentRunId !== undefined && options.previousRunId !== undefined) {
 		throw new Error("A review builds incrementally on one run or follows one, not both.");
 	}
+	const { engine } = options;
 	const probeStart =
-		options.probeOrigin === undefined ? undefined : prepareProbeAdmission(options.probeOrigin, options);
+		options.probeOrigin === undefined || engine !== undefined
+			? undefined
+			: prepareProbeAdmission(options.probeOrigin, options);
 	const controls = controlsWithDefaults({
 		...options.controls,
 		...(options.previousRunId === undefined ? {} : { scopeMode: "full" as const }),
@@ -1194,6 +1254,7 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 		cwd: options.cwd,
 		sessionManager: options.sessionManager,
 		parentRunId: options.parentRunId ?? options.previousRunId,
+		...(engine === undefined ? {} : { pullRequestContext: false }),
 		sanitizeRemoteErrors: options.sanitizeRemoteErrors,
 		...(probeStart ? { trustedProbeGit: probeStart.git } : {}),
 		signal: options.signal,
@@ -1201,13 +1262,7 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 	});
 	try {
 		if (previousRun) assertFollowsReviewOf(previousRun, resolution, options.workDirectory);
-		const reviewModel = resolveReviewModel(options);
-		if (!reviewModel.model) throw new Error("No model available for review. Use /model to select one.");
-		const verifier = resolveVerifierModel({
-			settingsManager: options.settingsManager,
-			modelRegistry: options.modelRegistry,
-			discoveryModel: reviewModel.model,
-		});
+		const reviewer = engine === undefined ? resolveReviewModels(options) : { engine };
 		const workflowId = options.workflowId ?? createReviewWorkflowId();
 		// A capture that could not keep one Git view is an ordinary review: no grant, no native tool.
 		const probe = isReviewProbeEligible(resolution) ? probeStart?.admit(workflowId, resolution) : undefined;
@@ -1218,17 +1273,16 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 			target,
 			controls,
 			resolution,
-			model: reviewModel.model,
-			verifierModel: verifier.model,
+			...reviewer,
 			startedAt: options.startedAt ?? Date.now(),
 			incrementalPlan: previousRun
 				? followUpReviewPlan(previousRun, resolution, dismissedEarlier)
-				: await planCanonicalIncrementalReview(options.sessionManager, resolution, controls, {
-						...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
-						...(options.workDirectory === undefined ? {} : { workDirectory: options.workDirectory }),
-					}),
-			...(reviewModel.warning ? { modelWarning: reviewModel.warning } : {}),
-			...(verifier.warning ? { verifierModelWarning: verifier.warning } : {}),
+				: engine === undefined
+					? await planCanonicalIncrementalReview(options.sessionManager, resolution, controls, {
+							...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
+							...(options.workDirectory === undefined ? {} : { workDirectory: options.workDirectory }),
+						})
+					: undefined,
 			...(options.followUps ? { followUps: true } : {}),
 			...(options.workDirectory === undefined ? {} : { workDirectory: { ...options.workDirectory } }),
 		};
@@ -1259,50 +1313,14 @@ function effortThinkingLevel(level: ThinkingLevel | undefined, effort: ReviewEff
 	return THINKING_ORDER[Math.max(index, THINKING_ORDER.indexOf("high"))];
 }
 
-const EMPTY_SESSION_USAGE: SessionUsageTotals = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	cost: 0,
-};
-
-function addSessionUsage(left: SessionUsageTotals, right: SessionUsageTotals): SessionUsageTotals {
+export function collectSessionUsage(session: AgentSession): SessionUsageTotals {
+	const { tokens, cost } = session.getSessionStats();
 	return {
-		input: left.input + right.input,
-		output: left.output + right.output,
-		cacheRead: left.cacheRead + right.cacheRead,
-		cacheWrite: left.cacheWrite + right.cacheWrite,
-		cost: left.cost + right.cost,
-	};
-}
-
-export function collectSessionUsage(session: AgentSession): {
-	totals: SessionUsageTotals;
-	contextUsage: ReturnType<AgentSession["getContextUsage"]>;
-	latestCacheHitRate: number | undefined;
-} {
-	const stats = session.getSessionStats();
-	let latestCacheHitRate: number | undefined;
-	const entries = session.sessionManager.getEntries();
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const usage = entry.message.usage;
-		const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-		latestCacheHitRate = promptTokens > 0 ? (usage.cacheRead / promptTokens) * 100 : undefined;
-		break;
-	}
-	return {
-		totals: {
-			input: stats.tokens.input,
-			output: stats.tokens.output,
-			cacheRead: stats.tokens.cacheRead,
-			cacheWrite: stats.tokens.cacheWrite,
-			cost: stats.cost,
-		},
-		contextUsage: stats.contextUsage,
-		latestCacheHitRate,
+		input: tokens.input,
+		output: tokens.output,
+		cacheRead: tokens.cacheRead,
+		cacheWrite: tokens.cacheWrite,
+		cost,
 	};
 }
 
@@ -1327,12 +1345,10 @@ interface ReviewPassOptions<TReport> {
 	prompt: string;
 	/** What is wrong with `report`, if anything. `final` is the repair attempt's: its errors fail the pass. */
 	repair: (report: TReport | undefined, final: boolean) => Promise<string[]> | string[];
-	priorUsage: SessionUsageTotals;
 	signal?: AbortSignal;
 	probe?: ProbeRun;
 	onPass?: RunReviewOptions["onPass"];
 	onEvent: (event: DeepReadonly<AgentSessionEvent>) => void;
-	onUsage?: (usage: ReviewUsageSnapshot) => void;
 	/** Host the pass as a conversation of these passes while it runs. */
 	passes?: ReviewPasses;
 	/** The pass reads the pull request text the code host provided: only local clients may observe it. */
@@ -1408,7 +1424,6 @@ class ReviewPassError extends Error {
 
 interface ReviewPassResult<TReport> {
 	report: TReport;
-	usage: SessionUsageTotals;
 	staticInspectionOnly: boolean;
 }
 
@@ -1480,24 +1495,6 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 		await closePass();
 		throw new Error("Review aborted");
 	}
-	const publishUsage = (): SessionUsageTotals => {
-		const usage = collectSessionUsage(session);
-		const totals = addSessionUsage(options.priorUsage, usage.totals);
-		try {
-			options.onUsage?.({
-				pass: options.name,
-				model: options.model,
-				thinkingLevel: session.thinkingLevel,
-				fastModeEnabled: session.fastModeEnabled,
-				contextUsage: usage.contextUsage,
-				totals,
-				...(usage.latestCacheHitRate === undefined ? {} : { latestCacheHitRate: usage.latestCacheHitRate }),
-			});
-		} catch {
-			// Usage observers are passive and cannot fail an isolated review pass.
-		}
-		return totals;
-	};
 	const inspectionDefinitions = new Set([...options.inspectionTools, options.collector.tool]);
 	let staticInspectionOnly = true;
 	const onAbort = (): void => {
@@ -1506,19 +1503,14 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 	options.signal?.addEventListener("abort", onAbort, { once: true });
 	const unsubscribe = session.subscribe(
 		(event) => {
-			try {
-				if (event.type === "tool_execution_start") {
-					const definition = session.getToolDefinition(event.toolName);
-					staticInspectionOnly &&= definition !== undefined && inspectionDefinitions.has(definition);
-				}
-				options.onEvent(event);
-			} finally {
-				if (event.type === "message_end" || event.type === "tool_execution_end") publishUsage();
+			if (event.type === "tool_execution_start") {
+				const definition = session.getToolDefinition(event.toolName);
+				staticInspectionOnly &&= definition !== undefined && inspectionDefinitions.has(definition);
 			}
+			options.onEvent(event);
 		},
 		{ monitorGitContext: false },
 	);
-	publishUsage();
 	let previousErrors: string[] = [];
 	let completed = false;
 	try {
@@ -1551,7 +1543,7 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 			const errors = await options.repair(report, attempt === 1);
 			if (report && errors.length === 0) {
 				completed = true;
-				return { report, usage: publishUsage(), staticInspectionOnly };
+				return { report, staticInspectionOnly };
 			}
 			previousErrors = errors.length > 0 ? errors : ["The terminating report tool was not called."];
 			if (attempt === 1) throw new ReviewPassError(options.name, "report", { cause: previousErrors });
@@ -1663,11 +1655,6 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 		let validatedFollowUps: ValidatedReviewFollowUp[] = [];
 		let unresolvedChallenge: DeclassifiedReviewChallenge | undefined;
 		let followUpFailure: string | undefined;
-		let usage = EMPTY_SESSION_USAGE;
-		const onUsage = (value: ReviewUsageSnapshot): void => {
-			usage = value.totals;
-			options.onUsage?.(value);
-		};
 		let staticInspectionOnly = true;
 		// The native probe of a committed round. A discarded follow-up round's probe says nothing.
 		let committedProbe: ProbeOutcome | undefined;
@@ -1771,18 +1758,15 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 						}
 						return validation.errors;
 					},
-					priorUsage: usage,
 					signal: options.signal,
 					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("discovery", event),
-					onUsage,
 					passes: options.passes,
 					readsCodeHostContext: snapshot.codeHostContext !== undefined,
 					onConversation: options.onPassConversation,
 					diagnostics: privateDiagnostics,
 				});
-				usage = candidatePass.usage;
 				staticInspectionOnly &&= candidatePass.staticInspectionOnly;
 				privateDiagnostics.recordModelLimitations("discovery", candidatePass.report.limitations);
 				phase = "verification";
@@ -1897,12 +1881,10 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 						}
 						return errors;
 					},
-					priorUsage: usage,
 					signal: options.signal,
 					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("verification", event, nativeProbe),
-					onUsage,
 					passes: options.passes,
 					readsCodeHostContext: snapshot.codeHostContext !== undefined,
 					nativeProbe,
@@ -1912,7 +1894,6 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					passActive = false;
 				});
 				if (options.probe && !options.probe.current()) return { aborted: true, raw: "" };
-				usage = verificationPass.usage;
 				staticInspectionOnly &&= verificationPass.staticInspectionOnly;
 				candidateReport = { ...candidatePass.report, candidates: roundCandidates };
 				verificationReport = {
@@ -1983,19 +1964,16 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 								...validateFollowUpPresentations(declassifiedFollowUps, report, presentationTracker.snapshot()),
 							]
 						: ["report_review_presentations was not called with a valid payload"],
-				priorUsage: usage,
 				signal: options.signal,
 				probe: options.probe,
 				onPass: options.onPass,
 				onEvent: (event) => onSessionEvent("presentation", event),
-				onUsage,
 				passes: options.passes,
 				readsCodeHostContext: false,
 				onConversation: options.onPassConversation,
 				diagnostics: privateDiagnostics,
 			});
 			presentationReport = presentationPass.report;
-			usage = presentationPass.usage;
 			staticInspectionOnly &&= presentationPass.staticInspectionOnly;
 		}
 		if (unresolvedChallenge) {
@@ -2027,12 +2005,10 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 						report
 							? validateReviewPresentations([], report, tracker.snapshot(), challenge)
 							: ["Missing challenge presentation report"],
-					priorUsage: usage,
 					signal: options.signal,
 					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("presentation", event),
-					onUsage,
 					passes: options.passes,
 					readsCodeHostContext: false,
 					onConversation: options.onPassConversation,
@@ -2311,7 +2287,6 @@ export async function decidePreviousFindings(
 				report
 					? previousFindingReportErrors(report, findings, linkable)
 					: ["report_review_verification was not called with a valid payload"],
-			priorUsage: EMPTY_SESSION_USAGE,
 			signal: options.signal,
 			onEvent: (event) => {
 				if (event.type === "tool_execution_start") {
@@ -2358,6 +2333,10 @@ function reviewPassStage(pass: ReviewPass, round: number): string {
 	return round > 1 ? `Follow-up ${stage.toLowerCase()} pass` : `${stage} pass`;
 }
 
+/**
+ * Run a prepared review and record how it ended in the log it was started from: on the built-in pipeline, or on an
+ * engine through `options.runEngine`. Nothing is written into a log that was replaced meanwhile. Disposes the snapshot.
+ */
 export async function executeReviewWorkflow(
 	options: ExecuteReviewWorkflowOptions,
 ): Promise<ExecuteReviewWorkflowResult> {
@@ -2380,7 +2359,9 @@ async function executePreparedReview(
 	options: ExecuteReviewWorkflowOptions,
 	probe?: ProbeRun,
 ): Promise<ExecuteReviewWorkflowResult> {
-	const { prepared, work } = options;
+	const { prepared } = options;
+	// An engine reports its own progress: the host's stages and usage are the built-in pipeline's.
+	const work = prepared.engine === undefined ? options.work : undefined;
 	const source = options.sessionWriter;
 	const sessionId = source?.sessionManager.getSessionId();
 	const generation = source?.sessionManager.getSessionRef()?.sessionGeneration;
@@ -2406,79 +2387,83 @@ async function executePreparedReview(
 		else work.progress({ text }, detail);
 	};
 	report(stage, false);
-	try {
-		if (prepared.target.kind === "pr" && !options.signal?.aborted) {
-			const binding = await readPrReviewBinding(
-				source?.sessionManager,
-				prepared.incrementalPlan?.previousRun?.runId,
-			);
-			assertSource();
-			if (binding) {
-				await verifyBoundPullRequest(binding, prepared.resolution, options.cwd, options.signal);
-				assertSource();
+	const verifyCheckout = async (): Promise<void> => {
+		if (prepared.target.kind !== "pr") return;
+		const binding = await readPrReviewBinding(source?.sessionManager, prepared.incrementalPlan?.previousRun?.runId);
+		assertSource();
+		if (!binding) return;
+		await verifyBoundPullRequest(binding, prepared.resolution, options.cwd, options.signal);
+		assertSource();
+	};
+	let result: AccountedReviewRunResult;
+	if (prepared.engine !== undefined) {
+		if (!options.runEngine) throw new Error(`Nothing runs the ${prepared.engine.label} engine`);
+		result = await options.runEngine({ accounting, verifyCheckout });
+	} else {
+		try {
+			if (!options.signal?.aborted) await verifyCheckout();
+		} catch (error) {
+			// A revoked run takes runReview's aborted path for cleanup and terminal accounting.
+			if (!probe || probe.current()) {
+				await prepared.resolution.dispose();
+				throw error;
 			}
 		}
-	} catch (error) {
-		// A revoked run takes runReview's aborted path for cleanup and terminal accounting.
-		if (!probe || probe.current()) {
-			await prepared.resolution.dispose();
-			throw error;
-		}
+		const reviewed = await runReview({
+			probe,
+			accounting,
+			cwd: options.cwd,
+			agentDir: options.agentDir,
+			model: prepared.model,
+			verifierModel: prepared.verifierModel,
+			thinkingLevel: options.thinkingLevel,
+			fastModeEnabled: options.fastModeEnabled,
+			authStorage: options.authStorage,
+			modelRegistry: options.modelRegistry,
+			settingsManager: options.settingsManager,
+			resolved: prepared.resolution,
+			streamlined: options.streamlined,
+			controls: prepared.controls,
+			parentResourceLoader: options.parentResourceLoader,
+			tools: options.tools,
+			...(options.setup === undefined ? {} : { setup: options.setup }),
+			signal: options.signal,
+			onProgress: options.onProgress,
+			onSetup: () => {
+				stage = "Setting up the review checkout";
+				report(stage, true);
+			},
+			onPass: (pass, round) => {
+				stage =
+					reviewPassStage(pass, round) + (options.streamlined && pass === "verification" ? " (streamlined)" : "");
+				report(stage, true);
+			},
+			onSessionEvent: (event) => {
+				options.onSessionEvent?.(event);
+				// Tool names only: a tool's arguments can carry private pull request context.
+				if (event.type === "tool_execution_start") report(`${stage}: ${event.toolName}`, false);
+			},
+			onDiagnosticRetentionWarning: options.onDiagnosticRetentionWarning,
+			passes: options.passes,
+			// The review's work runs in each pass while it runs: clients follow its `child` to observe it.
+			onPassConversation: (conversation) => work?.child?.({ conversation }),
+			workflowId: prepared.workflowId,
+			workflowAction: prepared.action,
+			incrementalPlan: prepared.incrementalPlan,
+			...(prepared.followUps ? { followUps: true } : {}),
+		});
+		result = { ...reviewed, usage: await accounting.finish() };
 	}
-	const result = await runReview({
-		probe,
-		accounting,
-		cwd: options.cwd,
-		agentDir: options.agentDir,
-		model: prepared.model,
-		verifierModel: prepared.verifierModel,
-		thinkingLevel: options.thinkingLevel,
-		fastModeEnabled: options.fastModeEnabled,
-		authStorage: options.authStorage,
-		modelRegistry: options.modelRegistry,
-		settingsManager: options.settingsManager,
-		resolved: prepared.resolution,
-		streamlined: options.streamlined,
-		controls: prepared.controls,
-		parentResourceLoader: options.parentResourceLoader,
-		tools: options.tools,
-		...(options.setup === undefined ? {} : { setup: options.setup }),
-		signal: options.signal,
-		onProgress: options.onProgress,
-		onSetup: () => {
-			stage = "Setting up the review checkout";
-			report(stage, true);
-		},
-		onPass: (pass, round) => {
-			stage =
-				reviewPassStage(pass, round) + (options.streamlined && pass === "verification" ? " (streamlined)" : "");
-			report(stage, true);
-		},
-		onSessionEvent: (event) => {
-			options.onSessionEvent?.(event);
-			// Tool names only: a tool's arguments can carry private pull request context.
-			if (event.type === "tool_execution_start") report(`${stage}: ${event.toolName}`, false);
-		},
-		onUsage: options.onUsage,
-		onDiagnosticRetentionWarning: options.onDiagnosticRetentionWarning,
-		passes: options.passes,
-		// The review's work runs in each pass while it runs: clients follow its `child` to observe it.
-		onPassConversation: (conversation) => work?.child?.({ conversation }),
-		workflowId: prepared.workflowId,
-		workflowAction: prepared.action,
-		incrementalPlan: prepared.incrementalPlan,
-		...(prepared.followUps ? { followUps: true } : {}),
-	});
-	const usage = await accounting.finish();
 	if (probe && !probe.attached()) return { status: "cancelled" };
 	assertSource();
 	const terminal = {
 		workflowId: prepared.workflowId,
 		workflowAction: prepared.action,
+		engine: prepared.engine,
 		startedAt: prepared.startedAt,
 		snapshot: prepared.resolution,
 		controls: prepared.controls,
-		usage,
+		usage: result.usage,
 		incrementalPlan: prepared.incrementalPlan,
 		...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
 	};

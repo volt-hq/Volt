@@ -1,23 +1,24 @@
 /**
  * Starting a review as the conversation's `review` work: on the built-in pipeline, or on an engine an extension
- * registered. The `review` intent and an extension's `ctx.reviews.start` share it. Target and admission errors
- * throw before any work exists; the review then runs detached from the conversation's turns, and its work id is
- * the run id of the record it ends with.
+ * registered. Both take the one path from the check of the start to the run record. The `review` intent and an
+ * extension's `ctx.reviews.start` share it. Target and admission errors throw before any work exists; the review then
+ * runs detached from the conversation's turns, and its work id is the run id of the record it ends with.
  */
 
+import type { ExtensionSettingsValues } from "@hansjm10/volt-protocol";
 import type { AgentSession } from "./agent-session.ts";
 import {
 	type executeReviewWorkflow,
 	type prepareReviewWorkflow,
 	REMOTE_REVIEW_FAILURE_MESSAGE,
-	REMOTE_REVIEW_TOOL_NAMES,
 	type ReviewCheckoutSetup,
 	type ReviewRunControls,
 	type ReviewTarget,
 	reviewWorkExecution,
 	reviewWorkTarget,
 } from "./review.ts";
-import { startEngineReview } from "./review-engine-run.ts";
+import { type ReviewEngineDeclaration, ReviewStartError, resolveReviewEngineParameters } from "./review-engine.ts";
+import { runEngineReview } from "./review-engine-run.ts";
 import { startReviewWork } from "./review-work.ts";
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
@@ -27,6 +28,7 @@ export type ReviewStartSession = Pick<
 	| "work"
 	| "reviewEngines"
 	| "reviewPasses"
+	| "reviewableToolNames"
 	| "modelRegistry"
 	| "model"
 	| "settingsManager"
@@ -41,7 +43,7 @@ export type ReviewStartSession = Pick<
 >;
 
 /**
- * The built-in pipeline a start runs, as its caller imports it. `review.ts` imports the session (through
+ * The pipeline a start runs, as its caller imports it. `review.ts` imports the session (through
  * `sdk.ts`), so this module can be evaluated inside that import cycle; taking the pipeline from the caller keeps
  * the caller's binding of it, which is what a module mock of `review.ts` replaces.
  */
@@ -61,7 +63,7 @@ export interface ConversationReviewOptions {
 	readonly remote: boolean;
 	/** The id of the extension engine to review with; none for the built-in pipeline. */
 	readonly engine?: string;
-	/** The engine's parameters as supplied; the engine's run checks them and fills in its defaults. */
+	/** The engine's parameters as supplied, or the built-in pipeline's only one, `streamlined`. */
 	readonly engineParams?: Readonly<Record<string, unknown>>;
 	readonly controls?: Partial<ReviewRunControls>;
 	/** The earlier run of the built-in pipeline an incremental review builds on. */
@@ -85,6 +87,90 @@ export interface StartedConversationReview {
 	readonly workId: string;
 	/** Why the review uses another model than the one configured, for a local client. */
 	readonly message?: string;
+}
+
+/** What of a start {@link checkReviewStart} checked and settled, for its review to run with. */
+export interface CheckedReviewStart {
+	/** The extension engine to review with, and its parameters with its defaults filled in; none for the built-in pipeline. */
+	readonly engine?: {
+		readonly declaration: ReviewEngineDeclaration;
+		readonly params: Readonly<ExtensionSettingsValues>;
+	};
+	/** Whether the built-in pipeline verifies streamlined. An engine's parameter of that name is its own. */
+	readonly streamlined: boolean;
+	/** Without them the review has its snapshot tools only. */
+	readonly tools?: readonly string[];
+	readonly setup?: ReviewCheckoutSetup;
+}
+
+/**
+ * Check what a start of a review of `target` asks for, before anything is captured; the one check there is, whoever
+ * starts it. The conversation must have the engine, which must review the target, allow a remote device to start it
+ * when one does, and take the parameters; the tools must be ones a review can be given. Throws a
+ * {@link ReviewStartError} otherwise.
+ */
+export function checkReviewStart(
+	session: Pick<ReviewStartSession, "reviewEngines" | "settingsManager" | "reviewableToolNames">,
+	target: ReviewTarget,
+	options: ConversationReviewOptions,
+): CheckedReviewStart {
+	const { remote, engineParams } = options;
+	let engine: CheckedReviewStart["engine"];
+	let streamlined = false;
+	if (options.engine !== undefined) {
+		const declaration = session.reviewEngines.get(options.engine);
+		if (!declaration) throw new ReviewStartError("invalid_input", `Unknown review engine: ${options.engine}`);
+		if (!declaration.targets.includes(target.kind)) {
+			throw new ReviewStartError(
+				"invalid_input",
+				`The ${declaration.label} engine does not review a ${target.kind} target`,
+			);
+		}
+		if (remote && !declaration.remoteSafe) {
+			throw new ReviewStartError(
+				"not_allowed",
+				`The ${declaration.label} engine is not available to remote clients`,
+			);
+		}
+		if (options.parentRunId !== undefined) {
+			throw new ReviewStartError(
+				"invalid_input",
+				`A review on the ${declaration.label} engine does not build on an earlier run`,
+			);
+		}
+		engine = { declaration, params: resolveReviewEngineParameters(declaration, engineParams, { remote }) };
+	} else if (engineParams !== undefined) {
+		if (!Object.hasOwn(engineParams, "streamlined") || Object.keys(engineParams).length !== 1) {
+			throw new ReviewStartError("invalid_input", "Unknown standard review option; expected streamlined");
+		}
+		if (typeof engineParams.streamlined !== "boolean") {
+			throw new ReviewStartError("invalid_input", "streamlined must be a boolean");
+		}
+		streamlined = engineParams.streamlined;
+		if (streamlined && !session.settingsManager.isProjectTrusted()) {
+			throw new ReviewStartError("not_allowed", "Streamlined verification requires a trusted project.");
+		}
+	}
+	// A remote review gets no auxiliary tools, and so runs no setup.
+	const tools = remote ? undefined : options.tools;
+	const setup = remote ? undefined : options.setup;
+	if (tools !== undefined) {
+		const available = new Set(session.reviewableToolNames());
+		const refused = tools.filter((name) => !available.has(name));
+		if (refused.length > 0) {
+			throw new ReviewStartError("invalid_input", `Not available to reviews: ${refused.join(", ")}`);
+		}
+	}
+	// A setup prepares the checkout auxiliary tools run in: without them there is none.
+	if (setup !== undefined && (tools === undefined || tools.length === 0)) {
+		throw new ReviewStartError("invalid_input", "A review's setup applies with auxiliary tools: name them in tools");
+	}
+	return {
+		...(engine === undefined ? {} : { engine }),
+		streamlined,
+		...(tools === undefined ? {} : { tools }),
+		...(setup === undefined ? {} : { setup }),
+	};
 }
 
 /** Where a review runs: the directory it reviews from, and the worktree it holds there until it ends. */
@@ -135,50 +221,12 @@ async function startReviewAt(
 	options: ConversationReviewOptions,
 	probeOrigin?: symbol,
 ): Promise<StartedConversationReview> {
-	if (options.engine !== undefined) {
-		const engine = session.reviewEngines.get(options.engine);
-		if (!engine) throw new Error(`Unknown review engine: ${options.engine}`);
-		if (options.parentRunId !== undefined) {
-			throw new Error(`A review on the ${engine.label} engine does not build on an earlier run`);
-		}
-		// As for the built-in pipeline: a remote review gets no auxiliary tools, and so runs no setup.
-		const tools = options.remote ? undefined : options.tools;
-		const setup = options.remote ? undefined : options.setup;
-		return await startEngineReview({
-			engine,
-			target,
-			controls: options.controls,
-			...(options.engineParams === undefined ? {} : { params: options.engineParams }),
-			remote: options.remote,
-			cwd: place.cwd,
-			...(place.workDirectory === undefined ? {} : { workDirectory: place.workDirectory }),
-			onEnd: place.release,
-			agentDir: environment.agentDir,
-			work: session.work,
-			modelRegistry: session.modelRegistry,
-			...(session.model === undefined ? {} : { model: session.model }),
-			thinkingLevel: session.thinkingLevel,
-			fastModeEnabled: session.fastModeEnabled,
-			...(tools === undefined ? {} : { tools }),
-			...(setup === undefined ? {} : { setup }),
-			// As for the built-in pipeline: a remote review gets no extension tools.
-			...(options.remote ? {} : { parentResourceLoader: session.resourceLoader }),
-			passes: session.reviewPasses,
-			settingsManager: session.settingsManager,
-			sessionManager: session.sessionManager,
-			sessionWriter: session.sessionWriter,
-			...(options.parentWorkId === undefined ? {} : { parentWorkId: options.parentWorkId }),
-			...(options.previousRunId === undefined ? {} : { previousRunId: options.previousRunId }),
-			...(options.followUps ? { followUps: true } : {}),
-		});
-	}
-	const streamlined = options.engineParams?.streamlined === true;
-	if (streamlined && !session.settingsManager.isProjectTrusted()) {
-		throw new Error("Streamlined verification requires a trusted project.");
-	}
+	const { engine, streamlined, tools, setup } = checkReviewStart(session, target, options);
+	const { model } = session;
 	// The fast preflight runs inline so target errors fail the start; the review then runs as the conversation's work.
 	const prepared = await pipeline.prepare({
 		target,
+		...(engine === undefined ? {} : { engine: { id: engine.declaration.id, label: engine.declaration.label } }),
 		...(probeOrigin === undefined ? {} : { probeOrigin }),
 		controls: options.controls,
 		...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
@@ -188,22 +236,28 @@ async function startReviewAt(
 		...(place.workDirectory === undefined ? {} : { workDirectory: place.workDirectory }),
 		settingsManager: session.settingsManager,
 		modelRegistry: session.modelRegistry,
-		currentModel: session.model,
+		currentModel: model,
 		sessionManager: session.sessionManager,
 		requireProjectTrust: options.remote,
 		sanitizeRemoteErrors: options.remote,
 	});
-	const thinkingLevel = session.thinkingLevel;
-	const fastModeEnabled = session.fastModeEnabled;
-	const modelRegistry = session.modelRegistry;
-	const settingsManager = session.settingsManager;
-	// Immutable snapshot tools only, unless a local caller named auxiliary tools of the conversation (never its
-	// workspace file tools). A remote review gets no auxiliary or extension tools at all.
-	const tools = options.remote ? REMOTE_REVIEW_TOOL_NAMES : (options.tools ?? REMOTE_REVIEW_TOOL_NAMES);
-	// Sandbox replay needs neither a checkout nor command tools. Remote reviews still get no setup.
-	const setup = options.remote ? undefined : options.setup;
-	const parentResourceLoader = options.remote ? undefined : session.resourceLoader;
-	const reviewed = reviewWorkTarget(prepared.resolution) + (streamlined ? " (streamlined verification)" : "");
+	// What the built-in passes run with, and an engine with the host's own pass after it.
+	const run = {
+		cwd: place.cwd,
+		agentDir: environment.agentDir,
+		modelRegistry: session.modelRegistry,
+		settingsManager: session.settingsManager,
+		thinkingLevel: session.thinkingLevel,
+		fastModeEnabled: session.fastModeEnabled,
+		// A remote review gets no extension tools at all.
+		parentResourceLoader: options.remote ? undefined : session.resourceLoader,
+		...(tools === undefined ? {} : { tools }),
+		...(setup === undefined ? {} : { setup }),
+		passes: session.reviewPasses,
+	};
+	const title =
+		reviewWorkTarget(prepared.resolution) +
+		(engine === undefined ? (streamlined ? " (streamlined verification)" : "") : ` with ${engine.declaration.label}`);
 	try {
 		await startReviewWork(
 			session.work,
@@ -211,31 +265,38 @@ async function startReviewAt(
 				workId: prepared.workflowId,
 				parentWorkId: options.parentWorkId,
 				action: prepared.action,
-				target: reviewed,
+				target: title,
 				changedFiles: prepared.resolution.changedFiles,
 			},
 			async (ctx) => {
 				try {
 					const result = await pipeline.execute({
+						...run,
 						prepared,
+						...(engine === undefined
+							? {}
+							: {
+									runEngine: (host) =>
+										runEngineReview({
+											...run,
+											...host,
+											engine: engine.declaration,
+											params: engine.params,
+											currentModel: model,
+											prepared,
+											title,
+											remote: options.remote,
+											work: ctx,
+										}),
+								}),
 						...(streamlined ? { streamlined } : {}),
-						cwd: place.cwd,
-						agentDir: environment.agentDir,
-						authStorage: modelRegistry.authStorage,
-						modelRegistry,
-						settingsManager,
+						authStorage: session.modelRegistry.authStorage,
 						sessionWriter: session.sessionWriter,
 						sanitizeRemoteErrors: options.remote,
-						thinkingLevel,
-						fastModeEnabled,
-						parentResourceLoader,
-						tools,
-						...(setup === undefined ? {} : { setup }),
 						signal: ctx.signal,
-						passes: session.reviewPasses,
 						work: ctx,
 					});
-					return reviewWorkExecution(result, reviewed);
+					return reviewWorkExecution(result, title);
 				} catch (error) {
 					// Unlike a failed result, a thrown error's text was not sanitized.
 					if (options.remote) return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
