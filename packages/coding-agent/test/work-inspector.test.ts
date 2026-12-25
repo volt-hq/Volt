@@ -4,11 +4,12 @@
  * kind detail with.
  */
 
+import { fauxAssistantMessage, fauxText, fauxToolCall, type ProviderError } from "@hansjm10/volt-ai";
 import type { ClientWorkItem, WorkNoticeDetails } from "@hansjm10/volt-protocol";
 import { getKeybindings, setKeybindings, visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import {
 	conversationLines,
 	type WorkConversation,
@@ -418,6 +419,90 @@ describe("conversation transcript lines", () => {
 		expect(lines).not.toContain("echo second");
 		expect(lines).toContain("⡱⢎ bash  echo third");
 		expect(lines).toContain("⢾⡷ bash  echo fixed");
+	});
+
+	/** Why the provider layer says a response failed. */
+	const because = (message: string): ProviderError => ({ kind: "server", retryable: false, message });
+	const plainLines = (messages: readonly unknown[], width = 60) =>
+		conversationLines(messages, width).map((line) => stripAnsi(line).trimEnd());
+
+	it("says why a response failed below the task, and below what the response said and called", () => {
+		const task = { role: "user", content: "inspect auth" };
+		const failure = { stopReason: "error", error: because("The stream broke off.") } as const;
+		expect(plainLines([task, fauxAssistantMessage([], failure)])).toEqual([
+			"",
+			"› inspect auth",
+			"",
+			"[failure] The stream broke off.",
+		]);
+		expect(
+			plainLines([
+				task,
+				fauxAssistantMessage(
+					[fauxText("Halfway there."), fauxToolCall("read", { path: "README.md" }), fauxToolCall("ls", {})],
+					failure,
+				),
+				fauxAssistantMessage("A retry that worked."),
+			]),
+		).toEqual([
+			"",
+			"› inspect auth",
+			"",
+			"Halfway there.",
+			"⡱⢎ read  README.md",
+			"⡱⢎ ls",
+			"",
+			"[failure] The stream broke off.",
+			"",
+			"A retry that worked.",
+		]);
+	});
+
+	it.each([
+		{ stopReason: "toolUse", unanswered: "⠊⠱" },
+		{ stopReason: "error", unanswered: "⡱⢎" },
+		{ stopReason: "aborted", unanswered: "⡱⢎" },
+	] as const)("marks a call without a result $unanswered in a response that ends with $stopReason", (response) => {
+		const lines = plainLines([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("bash", { command: "ls" }, { id: "answered" }),
+					fauxToolCall("read", { path: "README.md" }, { id: "unanswered" }),
+				],
+				{ stopReason: response.stopReason },
+			),
+			{ role: "toolResult", toolCallId: "answered", isError: false, content: [] },
+		]);
+		expect(lines.slice(0, 2)).toEqual(["⢾⡷ bash  ls", `${response.unanswered} read  README.md`]);
+	});
+
+	it.each([
+		["error", undefined, "[failure] Unknown error"],
+		["error", "", "[failure] Unknown error"],
+		["aborted", undefined, "[aborted] Operation aborted"],
+		["aborted", "Request was aborted", "[aborted] Operation aborted"],
+		["aborted", "The host closed.", "[aborted] The host closed."],
+	] as const)("ends a response that stopped with %s and %j with %s", (stopReason, reason, expected) => {
+		const error = reason === undefined ? undefined : because(reason);
+		expect(plainLines([fauxAssistantMessage([], { stopReason, error })])).toEqual(["", expected]);
+	});
+
+	it("wraps a long reason, keeps its lines, and lets its control codes have no effect", () => {
+		const failed = (message: string) => [fauxAssistantMessage([], { stopReason: "error", error: because(message) })];
+		const second = `Second line: ${"sign in again and retry ".repeat(12).trim()}`;
+		const message = `\x1b[32mKey refused.\x1b[0m\x1b[2J\x07\r\n\x1b[5;1H\x1b]0;title\x07${second}`;
+		for (const width of [22, 40, 80]) {
+			const lines = conversationLines(failed(message), width);
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const shown = lines.map(stripAnsi);
+			expect(shown.slice(0, 2)).toEqual(["", "[failure] Key refused."]);
+			expect(shown.length).toBeGreaterThan(3);
+			expect(shown.slice(2).join(" ").split(/\s+/)).toEqual(second.split(" "));
+			for (const code of ["\x1b[32m", "\x1b[0m", "\x1b[2J", "\x1b[5;1H", "\x1b]0;", "\x07", "\r", "title"]) {
+				expect(lines.join("\n")).not.toContain(code);
+			}
+		}
+		expect(conversationLines(failed("Key refused."), 80)).toEqual(["", theme.fg("error", "[failure] Key refused.")]);
 	});
 });
 

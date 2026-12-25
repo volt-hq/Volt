@@ -283,8 +283,8 @@ describe("the TUI's status from its store", () => {
 });
 
 /** A conversation whose model started `call` as a background subagent call, its children held. */
-async function delegated(call: JsonObject, tasks: readonly string[]) {
-	const started = await start({ subagents: [scout()], whenUnattached: "keep" });
+async function delegated(call: JsonObject, tasks: readonly string[], options: Parameters<typeof start>[0] = {}) {
+	const started = await start({ subagents: [scout()], whenUnattached: "keep", ...options });
 	const children = heldChildren(tasks);
 	started.harness.faux.setResponses(Array.from({ length: 30 }, () => delegating(call, children)));
 	await started.session.prompt("Delegate it");
@@ -322,6 +322,25 @@ describe("the work inspector from the store", () => {
 		tui.terminal.sendInput(ENTER);
 		await waitForScreen(tui, "closed, read-only", `Report of ${task}`);
 	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"says why a background subagent failed in the conversation it opens (%s)",
+		async (tuiMode) => {
+			const task = "look into the chat scroll that sticks";
+			const { tui, access, children, work } = await delegated({ agent: "scout", task }, [task], { tuiMode });
+			children.fail(task);
+			await vi.waitFor(() => expect(work("subagent").map((record) => record.outcome)).toEqual(["failed"]), {
+				timeout: 10_000,
+			});
+			access.showWorkInspector();
+			await waitForScreen(tui, "→ ⡱⢎ failed · subagent · ");
+			tui.terminal.sendInput(ENTER);
+			await waitForScreen(tui, "subagent · ⡱⢎ failed");
+			tui.terminal.sendInput(ENTER);
+			const shown = await waitForScreen(tui, "closed, read-only", `› ${task}`, `[failure] No answer for ${task}`);
+			expect(shown.indexOf("[failure]")).toBeGreaterThan(shown.indexOf(`› ${task}`));
+		},
+	);
 
 	it("cancels a background subagent and its job as one, without a notice to the agent", async () => {
 		const task = "look into the chat scroll that sticks";

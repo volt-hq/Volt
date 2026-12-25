@@ -38,6 +38,17 @@ function createThinkingMarkdownTheme(base: MarkdownTheme): MarkdownTheme {
 	};
 }
 
+/** Why a response failed or was stopped, as a transcript says it; undefined for one that did neither. */
+export function assistantFailureText(
+	message: DeepReadonly<Pick<AssistantMessage, "stopReason" | "error">>,
+): string | undefined {
+	const reason = message.error?.message;
+	if (message.stopReason === "aborted") {
+		return `[aborted] ${reason && reason !== "Request was aborted" ? reason : "Operation aborted"}`;
+	}
+	return message.stopReason === "error" ? `[failure] ${reason || "Unknown error"}` : undefined;
+}
+
 /** The mark of a thinking block, in the margin of the reply's text. */
 const THINKING_MARK = "⠔⠔";
 
@@ -250,23 +261,10 @@ export class AssistantMessageComponent extends Container {
 		// But only if there are no tool calls (tool execution components will show the error)
 		const hasToolCalls = message.content.some((c) => c.type === "toolCall");
 		this.hasToolCalls = hasToolCalls;
-		if (!hasToolCalls) {
-			if (message.stopReason === "aborted") {
-				const abortMessage =
-					message.error?.message && message.error.message !== "Request was aborted"
-						? message.error.message
-						: "Operation aborted";
-				if (hasVisibleContent) {
-					this.contentContainer.addChild(new Spacer(1));
-				} else {
-					this.contentContainer.addChild(new Spacer(1));
-				}
-				this.contentContainer.addChild(new Text(theme.fg("error", `[aborted] ${abortMessage}`), 1, 0));
-			} else if (message.stopReason === "error") {
-				const errorMsg = message.error?.message || "Unknown error";
-				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", `[failure] ${errorMsg}`), 1, 0));
-			}
+		const failure = hasToolCalls ? undefined : assistantFailureText(message);
+		if (failure !== undefined) {
+			this.contentContainer.addChild(new Spacer(1));
+			this.contentContainer.addChild(new Text(theme.fg("error", failure), 1, 0));
 		}
 	}
 }
