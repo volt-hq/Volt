@@ -48,16 +48,17 @@ import { DEFAULT_MAX_BYTES } from "./truncate.ts";
  * mode sandbox, whose nested calls go through the session's tool policies, and returns the rendered result.
  */
 
+// Models write arguments in the order declared here: the description first, so it titles the call while the script streams.
 const runCodeSchema = Type.Object({
-	code: Type.String({
-		description: "The script: the body of an async function, in JavaScript or erasable TypeScript",
-	}),
 	description: Type.Optional(
 		Type.String({
 			description:
 				'User-facing label for what the script does, at most 80 characters (e.g. "Find open PRs that touch the remote handshake"). Shown as the call\'s title in place of the code.',
 		}),
 	),
+	code: Type.String({
+		description: "The script: the body of an async function, in JavaScript or erasable TypeScript",
+	}),
 	timeoutMs: Type.Optional(
 		Type.Integer({
 			minimum: 1,
