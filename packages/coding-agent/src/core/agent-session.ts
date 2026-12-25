@@ -66,7 +66,7 @@ import type { LspServerStatus } from "./lsp/manager.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import type { McpManager } from "./mcp/manager.ts";
 import type { McpManagerEvent } from "./mcp/types.ts";
-import { type CustomMessageInput, withoutClientMessageId } from "./messages.ts";
+import { type CustomMessageInput, orderToolCallArguments, withoutClientMessageId } from "./messages.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { Personality } from "./personality.ts";
 import type { AgentMode, PlanExecution, PlanningState, PlanState, PlanStepStatus } from "./planning.ts";
@@ -607,7 +607,12 @@ export class AgentSession {
 			resolvePath(config.agentDir ?? getAgentDir()),
 			() => this.sessionId,
 		);
-		this._convertToLlm = config.convertToLlm;
+		// Every registered tool, active or not: the order of earlier calls must not change with the mode.
+		this._convertToLlm = async (messages) =>
+			orderToolCallArguments(
+				await config.convertToLlm(messages),
+				(name) => this._tools.registeredTool(name)?.parameters,
+			);
 		this.settingsManager = config.settingsManager;
 		const ownsGitContextProvider = config.gitContextProvider === undefined;
 		const gitContextProvider = config.gitContextProvider ?? new GitContextProvider(config.cwd);

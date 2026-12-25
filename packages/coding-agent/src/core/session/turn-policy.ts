@@ -150,26 +150,31 @@ export interface TurnToolCall extends ToolCallDecision {
 	input: JsonObject;
 }
 
-export type ToolCallPolicy<TCall extends object> = (
+/** What a policy makes of a call: its decision, and the `input` the call runs with when the policy replaces it. */
+export type ToolCallPolicyResult<TCall extends { input: object }> = ToolCallDecision & { input?: TCall["input"] };
+
+export type ToolCallPolicy<TCall extends { input: object }> = (
 	call: TCall & ToolCallDecision,
-) => ToolCallDecision | undefined | Promise<ToolCallDecision | undefined>;
+) => ToolCallPolicyResult<TCall> | undefined | Promise<ToolCallPolicyResult<TCall> | undefined>;
 
 /**
  * Run every policy on a tool call, in order, even after one blocks it. Each
- * sees a copy of the call carrying the decision so far. A block is final;
- * the latest reason wins.
+ * sees a copy of the call carrying the decision and input so far. A block is
+ * final; the latest reason and input win. Resolves without `input` when no
+ * policy replaced it.
  */
-export async function reduceToolCall<TCall extends object>(
+export async function reduceToolCall<TCall extends { input: object }>(
 	call: TCall,
 	policies: Iterable<ToolCallPolicy<TCall>>,
-): Promise<ToolCallDecision> {
-	const decision: ToolCallDecision = {};
+): Promise<ToolCallPolicyResult<TCall>> {
+	const reduced: ToolCallPolicyResult<TCall> = {};
 	for (const policy of policies) {
-		const result = await policy(structuredClone({ ...call, ...decision }));
-		if (result?.block === true) decision.block = true;
-		if (result?.reason !== undefined) decision.reason = result.reason;
+		const result = await policy(structuredClone({ ...call, ...reduced }));
+		if (result?.block === true) reduced.block = true;
+		if (result?.reason !== undefined) reduced.reason = result.reason;
+		if (result?.input !== undefined) reduced.input = result.input;
 	}
-	return decision;
+	return reduced;
 }
 
 function ownTurnPolicy(policy: AgentSessionTurnPolicy): Readonly<AgentSessionTurnPolicy> {
@@ -269,10 +274,11 @@ export class SessionTurnPolicy {
 					const conflict = worktreeCallConflict(assistantMessage);
 					if (conflict !== undefined) return { block: true, reason: conflict };
 				}
-				return await reduceToolCall<TurnToolCall>(
+				const { input, ...decision } = await reduceToolCall<TurnToolCall>(
 					{ type: "tool_call", toolCallId: toolCall.id, toolName: toolCall.name, input: args },
 					this.toolCallPolicies(signal),
 				);
+				return { ...decision, ...(input === undefined ? {} : { args: input }) };
 			},
 			afterToolCall: async ({ toolCall, args, result, isError }, signal) => {
 				const details = result.details as JsonValue | undefined;
@@ -424,6 +430,7 @@ export class SessionTurnPolicy {
 
 	/**
 	 * The session's tool-call policy (activity, extensions, capability profile), then registered turn policies.
+	 * Only the session's own policy replaces the call's input: with what the extension hooks left.
 	 * `origin` attributes the call for extension hooks: the agent's own calls, or a code mode script's.
 	 */
 	*toolCallPolicies(
@@ -435,7 +442,8 @@ export class SessionTurnPolicy {
 			yield async (event) => {
 				const snapshot = registration.policy;
 				if (!signal) return undefined;
-				return await withoutExtensionServices(() => snapshot.beforeToolCall?.(event, signal));
+				const decision = await withoutExtensionServices(() => snapshot.beforeToolCall?.(event, signal));
+				return decision && { block: decision.block, reason: decision.reason };
 			};
 		}
 	}
@@ -448,7 +456,7 @@ export class SessionTurnPolicy {
 		},
 		signal: AbortSignal | undefined,
 		origin: ExtensionOperationOrigin,
-	): Promise<{ block?: boolean; reason?: string } | undefined> {
+	): Promise<ToolCallPolicyResult<TurnToolCall> | undefined> {
 		this.host.assertNotLost();
 		if (!this.host.activeToolNames().includes(event.toolName)) {
 			return {
@@ -458,13 +466,22 @@ export class SessionTurnPolicy {
 					: `Tool ${event.toolName} is no longer active for this session.`,
 			};
 		}
-		let extensionDecision: { block?: boolean; reason?: string } | undefined;
-		if (this.host.extensionRunner().hasHandlers("tool_call")) {
-			extensionDecision = await this.host
-				.extensionRunner()
-				.emitToolCall({ type: "tool_call", ...event }, { origin, signal });
-			if (extensionDecision?.block) return extensionDecision;
-		}
+		if (!this.host.extensionRunner().hasHandlers("tool_call")) return this.authorizeCall(event);
+		const hooked = { type: "tool_call" as const, ...event };
+		const decision = await this.host.extensionRunner().emitToolCall(hooked, { origin, signal });
+		// What is checked is what runs. A hook may have replaced `input`, and one that kept a reference to it cannot
+		// change this copy. A hook that removed the input leaves an empty one: the original must not run.
+		const input = structuredClone(hooked.input ?? {});
+		const denied = decision?.block ? decision : this.authorizeCall({ ...event, input });
+		return { ...(denied ?? decision), input };
+	}
+
+	/** Check a call, with the input it will run with, against the active capability profile. */
+	private authorizeCall(event: {
+		toolName: string;
+		toolCallId: string;
+		input: JsonObject;
+	}): ToolCallDecision | undefined {
 		const profile = this.host.operationGrantProfile();
 		if (profile) {
 			const tools = this.host.tools();
@@ -493,7 +510,7 @@ export class SessionTurnPolicy {
 			}
 			this.authorizedOperationResolutions.set(event.toolCallId, decision.resolution);
 		}
-		return extensionDecision;
+		return undefined;
 	}
 
 	/**

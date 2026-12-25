@@ -751,9 +751,9 @@ async function prepareToolCall(
 
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		let validatedArgs: JsonObject;
+		let args: JsonObject;
 		try {
-			validatedArgs = validateToolArguments(tool, preparedToolCall) as JsonObject;
+			args = validateToolArguments(tool, preparedToolCall) as JsonObject;
 		} catch (error) {
 			return {
 				kind: "immediate",
@@ -768,7 +768,7 @@ async function prepareToolCall(
 				{
 					assistantMessage,
 					toolCall,
-					args: validatedArgs,
+					args,
 					context: currentContext,
 				},
 				signal,
@@ -787,6 +787,7 @@ async function prepareToolCall(
 					isError: true,
 				};
 			}
+			if (beforeResult?.args !== undefined) args = beforeResult.args;
 		}
 		if (signal?.aborted) {
 			return {
@@ -800,7 +801,7 @@ async function prepareToolCall(
 			toolCall,
 			origin: config.toolCallOrigin?.(toolCallIndex),
 			tool,
-			args: validatedArgs,
+			args,
 		};
 	} catch (error) {
 		return {
