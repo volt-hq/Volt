@@ -253,6 +253,8 @@ vi.mock("../src/core/review.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/core/review.ts")>();
 	return {
 		...actual,
+		// The id a start gives its work, and the run it ends with.
+		createReviewWorkflowId: () => "review:test",
 		prepareReviewWorkflow: reviewMocks.prepareReviewWorkflow,
 		executeReviewWorkflow: reviewMocks.executeReviewWorkflow,
 	};
@@ -811,8 +813,10 @@ describe("durable review intents over protocol frames", () => {
 		await expect(
 			client.intent("review_rerun", { runId: "review:standard", mode: "incremental" }),
 		).resolves.toMatchObject({ result: { workId: expect.any(String) } });
-		expect(reviewMocks.prepareReviewWorkflow).toHaveBeenCalledWith(
-			expect.objectContaining({ parentRunId: "review:standard" }),
+		await vi.waitFor(() =>
+			expect(reviewMocks.prepareReviewWorkflow).toHaveBeenCalledWith(
+				expect.objectContaining({ parentRunId: "review:standard" }),
+			),
 		);
 	});
 
@@ -829,6 +833,8 @@ describe("durable review intents over protocol frames", () => {
 		git("init", "--initial-branch=main");
 		git("config", "user.email", "review@example.com");
 		git("config", "user.name", "Review Test");
+		// The harness keeps its session database in the working directory, and the review's start writes to it.
+		writeFileSync(join(source.cwd, ".gitignore"), "sessions/\n");
 		writeFileSync(join(source.cwd, "src", "value.ts"), "export const value = 1;\nexport const other = 2;\n");
 		git("add", ".");
 		git("commit", "-m", "initial");

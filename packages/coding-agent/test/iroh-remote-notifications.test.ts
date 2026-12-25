@@ -85,6 +85,8 @@ vi.mock("../src/core/review.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof ReviewModule>();
 	return {
 		...actual,
+		// The id a start gives its work.
+		createReviewWorkflowId: () => "review:test",
 		prepareReviewWorkflow: reviewMocks.prepareReviewWorkflow,
 		executeReviewWorkflow: reviewMocks.executeReviewWorkflow,
 	};

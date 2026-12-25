@@ -10,7 +10,7 @@ import { githubCliCodeHostProvider } from "../../../src/core/code-host/index.ts"
 import type { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
 import { serveIrohRemoteConnection } from "../../../src/core/remote/iroh/connection.ts";
 import { appendReviewRun } from "../../../src/core/review-state.ts";
-import { activeReviewFiles, startReviewWork } from "../../../src/core/review-work.ts";
+import { activeReviewFiles, publishReviewFiles, reviewWorkInput } from "../../../src/core/review-work.ts";
 import { createIrohStreamPair } from "../../utilities/iroh-stream-pair.ts";
 import { connectRemotePhone, type RemotePhone } from "../../utilities/remote-phone.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../host-harness.ts";
@@ -53,6 +53,11 @@ async function filesFor(phone: RemotePhone, runId: string) {
 	if (!resultSchema.Check(response.data)) throw new Error(JSON.stringify(resultSchema.Errors(response.data)));
 	expect(response.data.runId).toBe(runId);
 	return response.data.files;
+}
+
+/** Resolves once the review captured its snapshot: until then its files are unavailable. */
+async function captured({ work }: HostedConversation, runId: string): Promise<void> {
+	await vi.waitFor(() => expect(activeReviewFiles(work, runId)).toBeDefined(), { timeout: 10_000 });
 }
 
 async function repository(options: HostHarnessOptions = {}) {
@@ -168,6 +173,7 @@ it.each(["uncommitted", "pr"])("keeps the %s review snapshot across edits and a 
 			reason: { message: `Unknown durable review run: ${runId}` },
 		});
 		// Exact equality also rules out PR text, hunks, contents and host paths.
+		await captured(source, runId);
 		expect(await filesFor(phone, runId)).toEqual(expected);
 		writeFileSync(file, "late edit\n");
 		writeFileSync(join(source.cwd, "late.txt"), "not reviewed\n");
@@ -202,14 +208,16 @@ it("distinguishes a known empty inventory from missing, foreign, unauthorized an
 	const other = await harness.openStartup();
 	const runId = "review:empty";
 	const release = Promise.withResolvers<void>();
-	await startReviewWork(
-		source.work,
-		{ workId: runId, action: "review.uncommitted", target: "changes", changedFiles: [] },
+	await source.work.start(
+		"review",
+		reviewWorkInput("review.uncommitted", "changes"),
 		async () => {
 			await release.promise;
 			return { outcome: "completed" };
 		},
+		{ workId: runId },
 	);
+	publishReviewFiles(source.work, runId, []);
 	try {
 		const observer = await connect(harness, source, ["conversation.observe.v1"]);
 		expect(await filesFor(observer, runId)).toEqual({
@@ -270,14 +278,16 @@ it.skipIf(process.platform === "win32").each(["path", "previousPath", "items"])(
 			changedFiles.push({ ...rename, path: "new.ts", previousPath: "old.ts", [bound]: long });
 		}
 		const release = Promise.withResolvers<void>();
-		await startReviewWork(
-			source.work,
-			{ workId: runId, action: "review.uncommitted", target: "changes", changedFiles },
+		await source.work.start(
+			"review",
+			reviewWorkInput("review.uncommitted", "changes"),
 			async () => {
 				await release.promise;
 				return { outcome: "completed" };
 			},
+			{ workId: runId },
 		);
+		publishReviewFiles(source.work, runId, changedFiles);
 		let files: QueryResult<"review.files">["files"];
 		try {
 			files = await filesFor(phone, runId);
@@ -362,6 +372,7 @@ it.each(["items", "bytes"])(
 		const runId = (accepted.result as { workId: string }).workId;
 		const totals = { totalCount: 201, additions: 400, deletions: 0, isComplete: false };
 		try {
+			await captured(source, runId);
 			const files = await filesFor(phone, runId);
 			expect(files).toMatchObject({
 				...totals,

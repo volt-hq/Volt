@@ -15,10 +15,10 @@ import { reviewWorkExecution } from "../src/core/review.ts";
 import { appendReviewRun, getReviewRun, type ReviewRunRecord } from "../src/core/review-state.ts";
 import {
 	activeReviewFiles,
+	publishReviewFiles,
 	REVIEW_WORK_MAX_ACTIVE,
 	reviewWorkData,
 	reviewWorkInput,
-	startReviewWork,
 } from "../src/core/review-work.ts";
 import { WorkError, type WorkExecution, type WorkExecutor, type WorkRegistry } from "../src/core/work/registry.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
@@ -155,27 +155,19 @@ describe("review work", () => {
 		expect(work.running()).toEqual([]);
 	});
 
-	it("keeps snapshot files only for admitted reviews, isolated by conversation and work id", async () => {
+	it("keeps snapshot files from their capture to the review's end, isolated by conversation and work id", async () => {
 		const { work } = (await sessionHarness()).session;
 		const other = (await sessionHarness()).session.work;
 		const start = async (registry: WorkRegistry, workId: string, path: string) => {
 			const run = held();
-			await startReviewWork(
-				registry,
-				{
-					workId,
-					action: "review.uncommitted",
-					target: "uncommitted changes",
-					changedFiles: [{ path, status: "modified", additions: 4, deletions: 2 }],
-				},
-				run.execute,
-			);
+			await startReview(registry, run.execute, workId);
+			expect(activeReviewFiles(registry, workId)).toBeUndefined();
+			publishReviewFiles(registry, workId, [{ path, status: "modified", additions: 4, deletions: 2 }]);
 			return run;
 		};
 		const first = await start(work, "review:one", "one.ts");
 		await start(work, "review:two", "two.ts");
 		await start(other, "review:one", "other.ts");
-		await expect(start(work, "review:one", "replacement.ts")).rejects.toThrow();
 		expect(activeReviewFiles(work, "review:one")?.items[0].path).toBe("one.ts");
 		expect(activeReviewFiles(work, "review:two")?.items[0].path).toBe("two.ts");
 		expect(activeReviewFiles(other, "review:one")?.items[0].path).toBe("other.ts");
@@ -188,6 +180,9 @@ describe("review work", () => {
 		expect(activeReviewFiles(work, "review:two")).toBeUndefined();
 		await other.cancelAll("closed");
 		expect(activeReviewFiles(other, "review:one")).toBeUndefined();
+		// A capture that ends after its review did publishes nothing.
+		publishReviewFiles(work, "review:one", [{ path: "late.ts", status: "added", additions: 1, deletions: 0 }]);
+		expect(activeReviewFiles(work, "review:one")).toBeUndefined();
 	});
 
 	it("evicts snapshot files when the executor detaches without a recorded outcome", async () => {
@@ -196,16 +191,8 @@ describe("review work", () => {
 		const { work } = harness.session;
 		const workId = "review:rollback";
 		const run = held();
-		await startReviewWork(
-			work,
-			{
-				workId,
-				action: "review.uncommitted",
-				target: "changes",
-				changedFiles: [{ path: "one.ts", status: "added", additions: 1, deletions: 0 }],
-			},
-			run.execute,
-		);
+		await startReview(work, run.execute, workId);
+		publishReviewFiles(work, workId, [{ path: "one.ts", status: "added", additions: 1, deletions: 0 }]);
 		expect(activeReviewFiles(work, workId)?.items[0].path).toBe("one.ts");
 		// Roll back the finish and the registry's retry without the result.
 		harness.log!.failNext("rolled_back", appendsEntryType("work_finished"));
