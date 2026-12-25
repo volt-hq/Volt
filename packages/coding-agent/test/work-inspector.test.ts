@@ -19,7 +19,7 @@ import {
 	type WorkSource,
 } from "../src/modes/interactive/components/work-inspector.ts";
 import { queuedWorkNoticeLine, workOutcomeLine } from "../src/modes/interactive/components/work-notice.ts";
-import { WorkStatus } from "../src/modes/interactive/components/work-status.ts";
+import { WorkStatus, WorkTabStatus } from "../src/modes/interactive/components/work-status.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const previousBindings = getKeybindings();
@@ -615,6 +615,75 @@ describe("work status list", () => {
 			expect(visibleWidth(rendered)).toBe(width);
 			expect(rendered.endsWith(hint)).toBe(true);
 		}
+	});
+});
+
+describe("fullscreen's footer line on Main", () => {
+	const works = (["subagent", "job", "subagent", "host_action", "ext:swarm-review/run"] as const).map((kind, index) =>
+		view(item(`work-${index}`, { kind })),
+	);
+	const ALT = "(?:Alt|Option)";
+
+	it("counts the open work of each kind, with the keys to the next tab and to the inspector at the right", () => {
+		const line = text(
+			new WorkTabStatus(
+				() => works,
+				() => true,
+			),
+			140,
+		);
+		expect(line).toMatch(
+			new RegExp(
+				`^Viewing Main conversation · 2 subagents, 1 job, 1 action, 1 work item +${ALT}\\+J next tab · ${ALT}\\+Shift\\+J work list$`,
+			),
+		);
+		expect(visibleWidth(line)).toBe(140);
+	});
+
+	it("drops the labels of the keys, then the keys, on a narrower terminal, and always fits", () => {
+		const status = new WorkTabStatus(
+			() => works.slice(0, 2),
+			() => true,
+		);
+		const content = "Viewing Main conversation · 1 subagent, 1 job";
+		const shown = Array.from({ length: 120 }, (_, index) => text(status, index + 1));
+		for (const [index, line] of shown.entries()) expect(visibleWidth(line)).toBeLessThanOrEqual(index + 1);
+		const forms = shown
+			.filter((line) => line.startsWith(content))
+			.map((line) =>
+				line
+					.slice(content.length)
+					.trim()
+					.replace(/Option/g, "Alt"),
+			);
+		expect([...new Set(forms)]).toEqual(["", "Alt+J · Alt+Shift+J", "Alt+J next tab · Alt+Shift+J work list"]);
+	});
+
+	it("names the tab key only while it switches tabs, and /work where no key opens the inspector", () => {
+		const status = new WorkTabStatus(
+			() => works.slice(1, 2),
+			() => false,
+		);
+		expect(text(status)).toMatch(new RegExp(`^Viewing Main conversation · 1 job +${ALT}\\+J work list$`));
+		setKeybindings(new KeybindingsManager({ "app.work.open": [], "app.work.tab.next": "f6" }));
+		expect(text(status)).toMatch(/ \/work$/);
+		expect(
+			text(
+				new WorkTabStatus(
+					() => works.slice(1, 2),
+					() => true,
+				),
+			),
+		).toMatch(/ F6 next tab · \/work$/);
+	});
+
+	it("shows nothing without open work", () => {
+		expect(
+			new WorkTabStatus(
+				() => [],
+				() => false,
+			).render(80).lines,
+		).toEqual([]);
 	});
 });
 

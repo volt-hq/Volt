@@ -16,6 +16,7 @@ import { InteractiveMode } from "../../../../src/modes/interactive/interactive-m
 type ShutdownThis = {
 	isShuttingDown: boolean;
 	disposeRuntimeHost: () => Promise<void>;
+	leaveWorkViews: () => void;
 	flushStdout: () => Promise<void>;
 	unregisterSignalHandlers: () => void;
 	/** Closes the conversation, then hands the session back to the daemon. */
@@ -76,6 +77,7 @@ function createContext(order: string[], info = conversationInfo()): ShutdownThis
 	return {
 		isShuttingDown: false,
 		disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
+		leaveWorkViews: vi.fn(),
 		flushStdout: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).flushStdout,
 		unregisterSignalHandlers: vi.fn(),
 		connector: {

@@ -14,23 +14,35 @@
  * shorter than {@link WORK_LIST_MIN_TERMINAL_ROWS} rows shows only the counts.
  * The inspector's key closes the first line. Nothing shows while no work is
  * open.
+ *
+ * Fullscreen shows open work as tabs (`WorkTabStrip`), and in the footer one
+ * line about them in place of the list: {@link WorkTabStatus}.
  */
 
-import { type Component, createRenderFrame, type RenderFrame, truncateToWidth, visibleWidth } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	createRenderFrame,
+	getKeybindings,
+	type RenderFrame,
+	truncateToWidth,
+	visibleWidth,
+} from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { formatKeyText, primaryKeyText } from "./keybinding-hints.ts";
 import {
 	progressText,
 	type SemanticWorkGroup,
 	semanticWorkGroups,
 	styledWorkGlyph,
 	styledWorkState,
+	type WorkItemView,
 	type WorkSource,
 	workDisplayText,
 	workStateLabel,
 	workTiming,
 	workTitle,
 } from "./work-inspector.ts";
+import { workNoun } from "./work-tab-strip.ts";
 
 /** Most lines the rows of several groups take below the counts; the last says how many more groups there are. */
 export const WORK_LIST_MAX_ROWS = 3;
@@ -66,7 +78,7 @@ function fitLine(content: string, more: string, width: number): string {
 
 /** `content` and `more` with the inspector's key right-aligned; narrow widths keep the content, not the key. */
 function withHint(content: string, width: number, more = ""): string {
-	const hint = keyDisplayText("app.work.open") || "/work";
+	const hint = primaryKeyText("app.work.open", { capitalize: true }) || "/work";
 	const hintWidth = visibleWidth(hint);
 	if (width < hintWidth + 16) return fitLine(content, more, width);
 	const shown = fitLine(content, more, width - hintWidth - 2);
@@ -116,5 +128,45 @@ export class WorkStatus implements Component {
 			rows.push(truncateToWidth(theme.fg("dim", `  +${groups.length - shown.length} more`), width));
 		}
 		return createRenderFrame([header, ...rows]);
+	}
+}
+
+/** Fullscreen's footer line on `Main`: how much open work there is, and the keys to its tabs and to the inspector. */
+export class WorkTabStatus implements Component {
+	private readonly works: () => readonly WorkItemView[];
+	private readonly switchesTabs: () => boolean;
+
+	/** `works` are the tabs' work; `switchesTabs` is whether the tab key goes to one now, and does not open the inspector. */
+	constructor(works: () => readonly WorkItemView[], switchesTabs: () => boolean) {
+		this.works = works;
+		this.switchesTabs = switchesTabs;
+	}
+
+	invalidate(): void {}
+
+	render(width: number): RenderFrame {
+		const counts = new Map<string, number>();
+		for (const { item } of this.works()) counts.set(workNoun(item.kind), (counts.get(workNoun(item.kind)) ?? 0) + 1);
+		if (counts.size === 0 || width <= 0) return createRenderFrame([]);
+		const summary = [...counts]
+			.map(([noun, count]) => `${count} ${noun === "work" ? "work item" : noun}${count === 1 ? "" : "s"}`)
+			.join(", ");
+		const content = `Viewing Main conversation · ${summary}`;
+		const keys = getKeybindings();
+		const tabKeys = this.switchesTabs() ? keys.getKeys("app.work.tab.next") : [];
+		const openKey = keys.getKeys("app.work.open").find((key) => !tabKeys.includes(key));
+		const hints = [
+			...tabKeys.slice(0, 1).map((key) => [formatKeyText(key, { capitalize: true }), "next tab"]),
+			openKey ? [formatKeyText(openKey, { capitalize: true }), "work list"] : ["/work"],
+		];
+		// The labels go first where the terminal is too narrow, then the keys.
+		const hint = [hints.map((parts) => parts.join(" ")), hints.map(([key]) => key)]
+			.map((parts) => parts.join(" · "))
+			.find((candidate) => visibleWidth(content) + 2 + visibleWidth(candidate) <= width);
+		const line =
+			hint === undefined
+				? truncateToWidth(content, width)
+				: `${content}${" ".repeat(width - visibleWidth(content) - visibleWidth(hint))}${hint}`;
+		return createRenderFrame([theme.fg("dim", line)]);
 	}
 }

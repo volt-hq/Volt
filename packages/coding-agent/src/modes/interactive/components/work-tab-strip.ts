@@ -44,12 +44,17 @@ export const MAIN_WORK_TAB = "main";
 /** The fewest cells a title is cut to while an inactive pill can still go into the badge. */
 const MIN_TITLE_WIDTH = 12;
 
-const KIND_PREFIXES: Record<string, string> = {
-	subagent: "Subagent:",
-	job: "Job:",
-	review: "Review:",
-	host_action: "Action:",
+const KIND_NOUNS: Record<string, string> = {
+	subagent: "subagent",
+	job: "job",
+	review: "review",
+	host_action: "action",
 };
+
+/** What a tab of work of `kind` shows, as one word. */
+export function workNoun(kind: string): string {
+	return KIND_NOUNS[kind] ?? "work";
+}
 
 export interface WorkTabStripOptions {
 	/** The work of the conversation, read at each render: the owner renders when it changes. */
@@ -175,6 +180,11 @@ export class WorkTabStrip implements Component {
 
 	invalidate(): void {}
 
+	/** The work of every pill in row order, those the badge stands for included. */
+	works(): WorkItemView[] {
+		return this.pills(this.options.activeTab()).map(({ view }) => view);
+	}
+
 	dispose(): void {
 		this.disposed = true;
 		this.stopSpinner();
@@ -204,18 +214,19 @@ export class WorkTabStrip implements Component {
 			text: "Main",
 			onClick: () => this.options.onSelect(MAIN_WORK_TAB),
 		};
-		const works = pills.map(
-			({ view, active }): WorkTab => ({
+		const works = pills.map(({ view, active }): WorkTab => {
+			const noun = workNoun(view.item.kind);
+			return {
 				active,
 				glyph: styledWorkGlyph(view, spinner),
-				prefix: KIND_PREFIXES[view.item.kind] ?? "Work:",
+				prefix: `${noun.charAt(0).toUpperCase()}${noun.slice(1)}:`,
 				title: workTitle(view.item),
 				text: "",
 				time: workTiming(view, now),
 				running: workStateLabel(view) === "running",
 				onClick: () => this.options.onSelect(view.item.workId),
-			}),
-		);
+			};
+		});
 		const drawn: string[] = [];
 		let start = 0;
 		let running = false;

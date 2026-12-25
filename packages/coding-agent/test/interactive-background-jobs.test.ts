@@ -524,22 +524,33 @@ describe("interactive background jobs", () => {
 			);
 			await terminal.waitForRender();
 			const viewport = terminal.getViewport();
-			const statusRow = viewport.findIndex((line) => line.includes("Work · ⠊⠱ running"));
+			const status = tuiMode === "regular" ? "Work · ⠊⠱ running" : "Viewing Main conversation · 1 job";
+			const statusRow = viewport.findIndex((line) => line.includes(status));
 			const editorRow = viewport.findIndex((line) => line.includes("ASK VOLT"));
 			expect(statusRow).toBeGreaterThanOrEqual(0);
 			expect(statusRow).toBeGreaterThan(editorRow);
 			expect(viewport.join("\n")).toContain("Keep the plan visible");
-			expect(viewport.filter((line) => line.includes("Work · ⠊⠱ running"))).toHaveLength(1);
-			expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+s · )?first live output/);
+			expect(viewport.filter((line) => line.includes(status))).toHaveLength(1);
 			// The output shows only as the work line's progress: not in the transcript or the plan pane.
-			expect(viewport.filter((line) => line.includes("first live output"))).toEqual([viewport[statusRow]]);
+			const progress = viewport.filter((line) => line.includes("first live output"));
+			if (tuiMode === "regular") {
+				expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+s · )?first live output/);
+				expect(progress).toEqual([viewport[statusRow]]);
+			} else {
+				expect(viewport[editorRow - 1]).toMatch(
+					/^\[ Main \] \[ . Job: Run focused integration checks (?:\d+s )?\]/,
+				);
+				expect(progress).toEqual([]);
+			}
 			expect(access.workStatus.render(80).lines).toHaveLength(1);
 
 			access.ui.setFocus(access.editor);
-			terminal.sendInput("\x1bj");
+			// Alt+J switches tabs in fullscreen while work is open; Alt+Shift+J opens the inspector everywhere.
+			const inspectorKey = tuiMode === "regular" ? "\x1bj" : "\x1bJ";
+			terminal.sendInput(inspectorKey);
 			await terminal.waitForRender();
 			expect(access.ui.getFocusedComponent()).toBeInstanceOf(WorkInspector);
-			terminal.sendInput("\x1bj");
+			terminal.sendInput(inspectorKey);
 			await terminal.waitForRender();
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
 		},
@@ -549,14 +560,18 @@ describe("interactive background jobs", () => {
 		"removes the work line once the job finished and keeps it in the inspector (%s)",
 		async (tuiMode) => {
 			const { access, terminal, jobs, job, finish } = await createFixture(tuiMode);
-			expect(terminal.getViewport().join("\n")).toContain("Work · ⠊⠱ running");
+			const status = tuiMode === "regular" ? "Work · " : "Viewing Main conversation · ";
+			expect(terminal.getViewport().join("\n")).toContain(
+				`${status}${tuiMode === "regular" ? "⠊⠱ running" : "1 job"}`,
+			);
 			expect(terminal.getViewport().join("\n")).not.toContain("first live output");
 			finish();
 			await jobs.wait([job.id]);
 			access.workRowsCoalescer.flush();
 			await terminal.waitForRender();
 			const settled = terminal.getViewport().join("\n");
-			expect(settled).not.toContain("Work · ");
+			expect(settled).not.toContain(status);
+			expect(settled).not.toContain("[ Main ]");
 			expect(settled).not.toContain("final output");
 			expect(access.workStatus.render(80).lines).toEqual([]);
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
@@ -1186,7 +1201,7 @@ describe("interactive background jobs", () => {
 			access.ui.requestRender();
 			await terminal.waitForRender();
 			expect(terminal.getViewport().join("\n")).toContain("X".repeat(80));
-			terminal.sendInput("\x1bj");
+			terminal.sendInput("\x1bJ");
 			await terminal.waitForRender();
 			expect(terminal.getViewport().slice(1, -1).join("\n")).not.toContain("X");
 			expect(access.ui.getFocusedComponent()).toBeInstanceOf(WorkInspector);

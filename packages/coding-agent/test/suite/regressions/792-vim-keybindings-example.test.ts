@@ -1,6 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { getKeybindings } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { KeybindingsManager } from "../../../src/core/keybindings.ts";
 import type { CustomEditor } from "../../../src/modes/interactive/components/custom-editor.ts";
 import { createTuiHarness, renderedScreen, type TuiHarness, waitForScreen } from "../tui-harness.ts";
 
@@ -24,8 +26,8 @@ function altLetterInput(example: KeybindingsExample, action: string): string {
 /**
  * The keybindings doc's Vim Example works as written: each alt+<letter> key it
  * binds to cursor movement reaches the editor, including alt+j, which the work
- * inspector claims by default, and the work inspector opens on the key the
- * example moves it to.
+ * tabs and the work inspector claim by default, and the work inspector opens on
+ * the key the example moves it to.
  */
 describe("regression #792: the keybindings doc's Vim Example", () => {
 	let harness: TuiHarness | undefined;
@@ -43,6 +45,12 @@ describe("regression #792: the keybindings doc's Vim Example", () => {
 		writeFileSync(join(harness.tempDir, "keybindings.json"), `${JSON.stringify(example, null, 2)}\n`, "utf-8");
 		const tui = await harness.startMode({ columns: 100, rows: 30 });
 		const editor = (tui.mode as unknown as { defaultEditor: CustomEditor }).defaultEditor;
+
+		// The key that moves the cursor down is one the TUI handles before the editor, unless the example takes it away.
+		const down = altLetterInput(example, "tui.editor.cursorDown");
+		const actions = ["app.work.open", "app.work.tab.next"] as const;
+		expect(actions.filter((action) => new KeybindingsManager().matches(down, action))).toEqual([...actions]);
+		expect(actions.filter((action) => getKeybindings().matches(down, action))).toEqual([]);
 
 		editor.setText("abc def\nghi jkl");
 		expect(editor.getCursor()).toEqual({ line: 1, col: 7 });

@@ -23,6 +23,7 @@ import {
 	type ClientState,
 	type ClientWorkItem,
 	type ConversationInfo,
+	emptyClientState,
 	HOST_NOTICE_SOURCE,
 	type HostPromptRequest,
 	type HostRequest,
@@ -65,6 +66,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	createRenderFrame,
 	fuzzyFilter,
 	HStack,
 	isKeyRelease,
@@ -233,9 +235,11 @@ import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
-import { WorkInspector } from "./components/work-inspector.ts";
+import { semanticWorkGroups, WorkInspector, type WorkItemView } from "./components/work-inspector.ts";
 import { queuedWorkNoticeLine, workOutcomeLine } from "./components/work-notice.ts";
-import { WorkStatus } from "./components/work-status.ts";
+import { WorkStatus, WorkTabStatus } from "./components/work-status.ts";
+import { MAIN_WORK_TAB, WorkTabStrip } from "./components/work-tab-strip.ts";
+import { WorkTabBar, WorkTabView } from "./components/work-tab-view.ts";
 import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
@@ -524,6 +528,12 @@ export function createInteractiveTuiReference(getTui: () => TUI): TUI {
 	});
 }
 
+/** Show `component` alone in `slot`, over all the height the slot has. */
+function fillSlot(slot: VStack, component: Component): void {
+	slot.clear();
+	slot.addChild(component, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
+}
+
 export class InteractiveMode {
 	/** What the TUI connects its client through: how it reaches the conversations of its host. */
 	private readonly connector: ConversationConnector;
@@ -674,6 +684,22 @@ export class InteractiveMode {
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
+	/** Fullscreen's tabs of open work, above the editor. */
+	private readonly workTabStrip = new WorkTabStrip({
+		source: () => this.work,
+		activeTab: () => this.workTab?.workId ?? MAIN_WORK_TAB,
+		requestRender: () => this.ui.requestRender(),
+		onSelect: (tabId) => this.selectWorkTab(tabId),
+		onOpenInspector: () => this.showWorkInspector(),
+	});
+	/** The work tab shown in place of the transcript, with its bar in place of the editor; undefined on `Main`. */
+	private workTab: WorkTabView | undefined;
+	/** The tabs visited since their pills showed, by work id: a tab returned to shows where it was scrolled to. */
+	private readonly workTabViews = new Map<string, WorkTabView>();
+	private readonly workTabBar = new WorkTabBar(
+		() => this.workTab && this.workPill(this.workTab.workId),
+		() => this.showMainTab(),
+	);
 	private unsubscribeWorkSource: (() => void) | undefined;
 
 	// Tool output expansion state
@@ -699,6 +725,8 @@ export class InteractiveMode {
 	// The compaction and retry indicators.
 	private autoCompactionLoader: Loader | undefined = undefined;
 	private retryLoader: Loader | undefined = undefined;
+	/** The indicator of a branch summary `/tree` runs. */
+	private branchSummaryLoader: Loader | undefined = undefined;
 	private retryCountdown: CountdownTimer | undefined = undefined;
 	/** The attempt start the retry indicator counts down to. */
 	private retryShownFor: number | undefined;
@@ -835,8 +863,9 @@ export class InteractiveMode {
 		});
 		const ui = createInteractiveTuiReference(() => this.renderer);
 		const setFocus: TUI["setFocus"] = (component) => {
-			// Host loaders can restore focus without changing views. Never leave their input behind this overlay.
-			if (component !== this.workInspector) this.dismissWorkInspector?.();
+			// Host loaders can restore focus without changing views. Never leave their input behind the work inspector or a
+			// work tab.
+			if (component !== this.workInspector && component !== this.workTabBar) this.leaveWorkViews();
 			ui.setFocus(component);
 		};
 		this.ui = new Proxy(ui, {
@@ -945,13 +974,24 @@ export class InteractiveMode {
 			() => this.ui.requestRender(),
 		);
 		this.footerContainer.addChild(this.footer);
-		this.footerContainer.addChild(this.workStatus);
+		const workTabStatus = new WorkTabStatus(
+			() => this.workTabStrip.works(),
+			() => this.nextWorkTab() !== undefined,
+		);
+		this.footerContainer.addChild({
+			render: (width) => {
+				if (this.ui.mode !== "fullscreen") return this.workStatus.render(width);
+				return this.workTab ? createRenderFrame([]) : workTabStatus.render(width);
+			},
+			invalidate: () => undefined,
+		});
 		this.fullscreenTranscript = this.chatContainer.list;
-		this.fullscreenFlexibleSlot = new VStack([
-			{ component: this.fullscreenTranscript, basis: 0, grow: 1, shrink: 1, minSize: 0 },
-		]);
+		this.fullscreenFlexibleSlot = new VStack();
+		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
 		const fullscreenDock = new VStack([
-			{ component: this.pendingMessagesContainer, shrink: 4, minSize: 0 },
+			// A running shell command names the key that cancels it, which a work tab takes.
+			{ component: this.pendingShellRows, shrink: 4, minSize: 0, visible: () => this.workTab === undefined },
+			{ component: this.queueContainer, shrink: 4, minSize: 0 },
 			{ component: this.statusContainer, shrink: 4, minSize: 0 },
 			{ component: this.widgetContainerAbove, shrink: 3, minSize: 0 },
 			{
@@ -960,6 +1000,7 @@ export class InteractiveMode {
 				minSize: 0,
 				visible: () => !this.mainView.isTerminalSplit(),
 			},
+			{ component: this.workTabStrip, shrink: 2, minSize: 0, visible: () => this.offersWorkTabs() },
 			{ component: this.editorContainer, shrink: 1, minSize: 1 },
 			{ component: this.widgetContainerBelow, shrink: 3, minSize: 0 },
 		]);
@@ -2297,6 +2338,7 @@ export class InteractiveMode {
 		this.fullscreenTranscript.setScrollbar(mode);
 		this.planInspector.setFullscreenScrollbar(mode);
 		this.planDetails?.setFullscreenScrollbar(mode);
+		for (const view of this.workTabViews.values()) view.list.setScrollbar(mode);
 	}
 
 	/**
@@ -2408,6 +2450,8 @@ export class InteractiveMode {
 			case "live":
 				this.liveView.apply(change);
 				if (!this.connected || this.store.conversation === undefined) return;
+				// A lost connection ended what the tab observed; the live state is sent whole once it is back.
+				if (change.reset) this.workTab?.reconnected();
 				if (change.reset || change.items.some((item) => "key" in item && item.key === "work_directory")) {
 					this.updateTerminalTitle();
 					this.syncWorkingDirectory();
@@ -2497,6 +2541,7 @@ export class InteractiveMode {
 		this.clearWorkSummaryTimer();
 		this.clearPromptCacheAlertTimer();
 		this.workSummary = undefined;
+		this.closeWorkTabs();
 		this.applyRuntimeSettings();
 		this.showSessionExtensions();
 		this.followWork();
@@ -2525,7 +2570,8 @@ export class InteractiveMode {
 	 */
 	private leaveConversation(): void {
 		this.holdRendering();
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
+		this.closeWorkTabs();
 		this.unsubscribeWorkSource?.();
 		this.unsubscribeWorkSource = undefined;
 		this.stopWorkTicker();
@@ -2716,7 +2762,31 @@ export class InteractiveMode {
 		const base = this.defaultWorkingMessage;
 		if (this.turnStartedAt === undefined) return base;
 		const elapsed = formatDuration(Date.now() - this.turnStartedAt, { wholeSeconds: true });
-		return `${base} (${elapsed} · ${keyText("app.interrupt")} to interrupt)`;
+		return `${base} (${elapsed}${this.mainKeyHint(` · ${keyText("app.interrupt")} to interrupt`)})`;
+	}
+
+	/** `hint`, which names a key of the editor, where the editor has the keyboard: a work tab takes or ignores that key. */
+	private mainKeyHint(hint: string): string {
+		return this.workTab ? "" : hint;
+	}
+
+	private compactionMessage(): string {
+		const reason = this.shownPhase?.compaction?.reason;
+		const cancelHint = this.mainKeyHint(` (${keyText("app.interrupt")} to cancel)`);
+		if (reason === "manual") return `Compacting context...${cancelHint}`;
+		return `${reason === "overflow" ? "Context overflow detected, " : ""}Auto-compacting...${cancelHint}`;
+	}
+
+	private branchSummaryMessage(): string {
+		return `Summarizing branch...${this.mainKeyHint(` (${keyText("app.interrupt")} to cancel)`)}`;
+	}
+
+	/** Write what the dock shows again after a work tab opened or closed; a retry's label follows with its next second. */
+	private refreshDockHints(): void {
+		this.loadingAnimation?.setMessage(this.getWorkingLoaderMessage());
+		this.autoCompactionLoader?.setMessage(this.compactionMessage());
+		this.branchSummaryLoader?.setMessage(this.branchSummaryMessage());
+		this.updatePendingMessagesDisplay();
 	}
 
 	private startWorkingElapsedTicker(): void {
@@ -2894,7 +2964,7 @@ export class InteractiveMode {
 	 * live state of the conversation the TUI shows.
 	 */
 	private resetExtensionUI(): void {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		this.dismissPendingExtensionDialogs();
 		this.clearTurnDoneAlertTimer();
 		this.clearPromptCacheAlertTimer();
@@ -3077,7 +3147,7 @@ export class InteractiveMode {
 			const dismiss = (): void => settle(undefined);
 			const cancel = (): void => settle({ cancelled: true });
 			options.signal?.addEventListener("abort", dismiss, { once: true });
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			const dialogOptions = { tui: this.ui, ...(options.timeout === undefined ? {} : { timeout: options.timeout }) };
 			component =
 				request.kind === "form"
@@ -3151,11 +3221,12 @@ export class InteractiveMode {
 		else this.showStatus(line.text);
 	}
 
-	/** Follow the work of the conversation the TUI shows: the footer's work line and the queued notices. */
+	/** Follow the work of the conversation the TUI shows: the footer's work line, the work tabs, and the queued notices. */
 	private followWork(): void {
 		this.unsubscribeWorkSource?.();
 		this.unsubscribeWorkSource = this.work.subscribe(() => {
 			this.workStatus.invalidate();
+			this.syncWorkTabs();
 			this.updatePendingMessagesDisplay();
 			this.workRowsCoalescer.update(undefined);
 			this.ui.requestRender();
@@ -3277,7 +3348,7 @@ export class InteractiveMode {
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.extensionSelectorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 			this.extensionSelector = new ExtensionSelectorComponent(
 				title,
@@ -3386,7 +3457,7 @@ export class InteractiveMode {
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.extensionInputRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 			this.extensionInput = new ExtensionInputComponent(
 				title,
@@ -3440,7 +3511,7 @@ export class InteractiveMode {
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.extensionEditorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 			this.extensionEditor = new ExtensionEditorComponent(
 				this.ui,
@@ -3490,7 +3561,7 @@ export class InteractiveMode {
 	 * they are. Rejects when the TUI dismisses its pending dialogs first.
 	 */
 	private mountUserInputDialog(create: UserInputDialogFactory): Promise<UserInputResponse> {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		const previousView = this.activeView;
 		const previousFocus = this.ui.getFocusedComponent();
 		return new Promise((resolve, reject) => {
@@ -3690,6 +3761,13 @@ export class InteractiveMode {
 				this.focusPanels()
 			) {
 				return { consume: true };
+			}
+			if (this.keybindings.matches(data, "app.work.tab.next")) {
+				const next = this.nextWorkTab();
+				if (next !== undefined) {
+					if (!isKeyRelease(data) && !isKeyRepeat(data)) this.selectWorkTab(next);
+					return { consume: true };
+				}
 			}
 			if (this.keybindings.matches(data, "app.work.open")) {
 				if (!isKeyRelease(data) && !isKeyRepeat(data)) {
@@ -4391,17 +4469,11 @@ export class InteractiveMode {
 				return;
 			case "compaction": {
 				if (this.autoCompactionLoader) return;
-				const reason = phase?.compaction?.reason;
-				const cancelHint = `(${keyText("app.interrupt")} to cancel)`;
-				const label =
-					reason === "manual"
-						? `Compacting context... ${cancelHint}`
-						: `${reason === "overflow" ? "Context overflow detected, " : ""}Auto-compacting... ${cancelHint}`;
 				this.autoCompactionLoader = new Loader(
 					this.ui,
 					(spinner) => theme.fg("accent", spinner),
 					(text) => theme.fg("muted", text),
-					label,
+					this.compactionMessage(),
 				);
 				this.statusContainer.addChild(this.autoCompactionLoader);
 				return;
@@ -4410,7 +4482,7 @@ export class InteractiveMode {
 				if (!waiting || this.retryShownFor === waiting.retryAt) return;
 				this.retryShownFor = waiting.retryAt;
 				const retryMessage = (seconds: number) =>
-					`Retrying (${waiting.attempt}/${waiting.maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`;
+					`Retrying (${waiting.attempt}/${waiting.maxAttempts}) in ${seconds}s...${this.mainKeyHint(` (${keyText("app.interrupt")} to cancel)`)}`;
 				const delayMs = Math.max(0, (waiting.retryAt ?? 0) - Date.now());
 				if (this.retryLoader) {
 					this.retryCountdown?.dispose();
@@ -4660,7 +4732,7 @@ export class InteractiveMode {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		this.connector.stopServing();
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
@@ -5104,6 +5176,7 @@ export class InteractiveMode {
 			this.focusPlanInspector();
 			return;
 		}
+		this.showMainTab();
 		this.planDetailsContainer.clear();
 		this.planDetails = new PlanDetailsComponent({
 			plan,
@@ -5134,13 +5207,13 @@ export class InteractiveMode {
 	}
 
 	private closePlanDetails(options: { focusConversation?: boolean } = {}): void {
+		this.showMainTab();
 		const closingDetails = this.planDetails;
 		this.planDetailsContainer.clear();
 		this.planDetails = undefined;
 		this.planStatusContainer.clear();
 		this.planStatusContainer.addChild(this.planStatus);
-		this.fullscreenFlexibleSlot.clear();
-		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
+		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
 		if (options.focusConversation !== false && this.activeView === this.conversationView) {
 			this.focusConversation();
 		} else {
@@ -5162,6 +5235,7 @@ export class InteractiveMode {
 		if (this.activeView !== this.conversationView || !this.mainView.isTerminalSplit()) {
 			return false;
 		}
+		this.showMainTab();
 		const focused = this.ui.getFocusedComponent();
 		let focusSource: Component | undefined;
 		let retargeted = false;
@@ -5494,9 +5568,10 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.queueContainer.addChild(new TruncatedText(text, 1, 0));
 			}
-			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
-			this.queueContainer.addChild(new TruncatedText(hintText, 1, 0));
+			const dequeueHint = this.mainKeyHint(
+				`↳ ${this.getAppKeyDisplay("app.message.dequeue")} to edit all queued messages`,
+			);
+			if (dequeueHint) this.queueContainer.addChild(new TruncatedText(theme.fg("dim", dequeueHint), 1, 0));
 		}
 	}
 
@@ -5664,9 +5739,9 @@ export class InteractiveMode {
 	private activateView(view: ActiveViewDescriptor, focus: Component | null, forceRender = true): void {
 		// A dialog that opened over the loading screen returns to the conversation once the load ended.
 		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
-		// A dedicated view must never receive input behind the work overlay.
-		if (focus === this.workInspector) focus = this.editor;
-		this.dismissWorkInspector?.();
+		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
+		if (focus === this.workInspector || focus === this.workTabBar) focus = this.editor;
+		this.leaveWorkViews();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
 		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
 		this.ui.clear();
@@ -5711,7 +5786,7 @@ export class InteractiveMode {
 	 * @param create Factory that receives a `done` callback and returns the component and focus target
 	 */
 	private showSelector(create: SelectorFactory): void {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		const previousView = this.activeView;
 		const previousFocus = this.ui.getFocusedComponent();
 		let component: Component | undefined;
@@ -5734,6 +5809,120 @@ export class InteractiveMode {
 			return;
 		}
 		this.activateView(this.createDedicatedView(component), created.focus);
+	}
+
+	/** Return to the conversation from what shows its work: the inspector closes, and `Main` shows. */
+	private leaveWorkViews(): void {
+		this.dismissWorkInspector?.();
+		this.showMainTab();
+	}
+
+	/** The work of the pill `workId` as it shows it. */
+	private workPill(workId: string): WorkItemView | undefined {
+		return this.workTabStrip.works().find((view) => view.item.workId === workId);
+	}
+
+	/** Whether the strip can show: not while a dialog has the editor's place. */
+	private offersWorkTabs(): boolean {
+		const shown = this.editorContainer.children[0];
+		return shown === this.editor || shown === this.workTabBar;
+	}
+
+	/** The tab `app.work.tab.next` goes to; undefined where it switches none, and the key opens the inspector. */
+	private nextWorkTab(): string | undefined {
+		if (this.ui.mode !== "fullscreen" || this.activeView !== this.conversationView) return undefined;
+		if (this.ui.hasOverlay() || !this.offersWorkTabs()) return undefined;
+		const works = this.workTabStrip.works();
+		if (works.length === 0) return undefined;
+		const tabs = [MAIN_WORK_TAB, ...works.map((view) => view.item.workId)];
+		return tabs[(tabs.indexOf(this.workTab?.workId ?? MAIN_WORK_TAB) + 1) % tabs.length];
+	}
+
+	/** Show a tab in place of the one that shows; only from and to `Main` do the editor and the focus change. */
+	private selectWorkTab(tabId: string): void {
+		if (tabId === MAIN_WORK_TAB) {
+			this.showMainTab();
+			return;
+		}
+		const shown = this.workTab;
+		if (shown?.workId === tabId) return;
+		if (shown === undefined) {
+			if (this.planDetails) this.closePlanDetails();
+			else if (this.planInspector.focused) this.focusConversation();
+		}
+		let view = this.workTabViews.get(tabId);
+		if (view === undefined) {
+			view = new WorkTabView({
+				source: this.work,
+				workId: tabId,
+				pill: () => this.workPill(tabId),
+				scrollbar: this.settingsManager.getFullscreenScrollbar(),
+				requestRender: () => this.ui.requestRender(),
+			});
+			this.workTabViews.set(tabId, view);
+		}
+		shown?.hide();
+		this.workTab = view;
+		fillSlot(this.fullscreenFlexibleSlot, view);
+		view.show();
+		this.pruneWorkTabs();
+		this.ui.requestRender();
+		if (shown !== undefined) return;
+		this.editorContainer.clear();
+		this.editorContainer.addChild(this.workTabBar);
+		this.refreshDockHints();
+		this.ui.setFocus(this.workTabBar);
+	}
+
+	/** Show the transcript and the editor again in place of a work tab. */
+	private showMainTab(): void {
+		const shown = this.workTab;
+		if (shown === undefined) return;
+		shown.hide();
+		this.workTab = undefined;
+		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
+		this.editorContainer.clear();
+		this.editorContainer.addChild(this.editor as Component);
+		this.refreshDockHints();
+		// An overlay above keeps the focus, and returns it to the editor instead of the bar.
+		this.ui.retargetFocus(this.workTabBar, this.editor as Component);
+		this.pruneWorkTabs();
+		this.ui.requestRender();
+	}
+
+	/**
+	 * The work changed: a tab opened on a job moves on to the first subagent the job started, and one whose work the
+	 * client no longer holds gives way to `Main`.
+	 */
+	private syncWorkTabs(): void {
+		// Between two snapshots the client holds nothing.
+		if (this.workTabViews.size === 0 || this.store.state === emptyClientState()) return;
+		const shown = this.workTab?.workId;
+		if (shown !== undefined) {
+			const started = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown)
+				?.members[0];
+			if (started) this.selectWorkTab(started.item.workId);
+			else if (this.work.item(shown) === undefined) this.showMainTab();
+		}
+		this.pruneWorkTabs();
+	}
+
+	/** Forget the visited tabs whose pill is gone. */
+	private pruneWorkTabs(): void {
+		if (this.workTabViews.size === 0) return;
+		const pills = new Set(this.workTabStrip.works().map((view) => view.item.workId));
+		for (const [workId, view] of this.workTabViews) {
+			if (pills.has(workId)) continue;
+			view.dispose();
+			this.workTabViews.delete(workId);
+		}
+	}
+
+	/** Show `Main` and forget every visited tab: another log shows, or the TUI stops. */
+	private closeWorkTabs(): void {
+		this.showMainTab();
+		for (const view of this.workTabViews.values()) view.dispose();
+		this.workTabViews.clear();
 	}
 
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
@@ -6614,9 +6803,10 @@ export class InteractiveMode {
 							this.ui,
 							(spinner) => theme.fg("accent", spinner),
 							(text) => theme.fg("muted", text),
-							`Summarizing branch... (${keyText("app.interrupt")} to cancel)`,
+							this.branchSummaryMessage(),
 						);
 						this.statusContainer.addChild(summaryLoader);
+						this.branchSummaryLoader = summaryLoader;
 						this.ui.requestRender();
 					}
 
@@ -6647,6 +6837,7 @@ export class InteractiveMode {
 					} finally {
 						if (summaryLoader) {
 							summaryLoader.stop();
+							if (this.branchSummaryLoader === summaryLoader) this.branchSummaryLoader = undefined;
 							this.statusContainer.clear();
 						}
 					}
@@ -6954,7 +7145,7 @@ export class InteractiveMode {
 	/** The sign-in dialog, shown in place of the editor until the sign-in ends. */
 	private openSignInView(provider: string): SignInView {
 		if (this.signInView) return this.signInView;
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		const restore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
 		const name = this.signIn?.provider === provider ? this.signIn.name : provider;
 		const view: SignInView = {
@@ -7030,7 +7221,7 @@ export class InteractiveMode {
 		await new Promise((resolve) => process.nextTick(resolve));
 
 		const showEditor = async (editor: Component): Promise<void> => {
-			this.dismissWorkInspector?.();
+			this.leaveWorkViews();
 			this.editorContainer.clear();
 			this.editorContainer.addChild(editor);
 			await loaded(editor);
@@ -7215,6 +7406,7 @@ export class InteractiveMode {
 		}
 
 		// Show cancellable loader, replacing the editor
+		this.leaveWorkViews();
 		const loader = new BorderedLoader(this.ui, theme, "Creating gist...");
 		this.editorContainer.clear();
 		this.editorContainer.addChild(loader);
@@ -7712,6 +7904,7 @@ export class InteractiveMode {
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
+		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
 		const focusPanels = this.getEditorKeyDisplay("tui.focus.next");
 
@@ -7728,6 +7921,7 @@ export class InteractiveMode {
 					{ key: toggleAgentMode, action: "Toggle Build / Plan mode" },
 					{ key: togglePlanPane, action: "Switch conversation / plan pane focus" },
 					{ key: cycleThinkingLevel, action: "Cycle thinking level" },
+					{ key: nextWorkTab, action: "Next work tab in fullscreen: Main, subagents, jobs" },
 					{ key: openWork, action: "Inspect work: jobs, subagents, reviews" },
 				],
 			},
@@ -8496,7 +8690,7 @@ export class InteractiveMode {
 	}
 
 	private async openReviewFindings(workId: string): Promise<void> {
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
 		// The review completed: the terminal keeps showing it done in the conversation of its findings.
 		this.openingRunOutcome = workRunOutcome("completed");
 		try {
@@ -8538,7 +8732,9 @@ export class InteractiveMode {
 			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
 		}
-		this.dismissWorkInspector?.();
+		this.leaveWorkViews();
+		this.closeWorkTabs();
+		this.workTabStrip.dispose();
 		this.stopWorkTicker();
 		this.workRowsCoalescer.dispose();
 		this.unsubscribeWorkSource?.();
