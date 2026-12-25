@@ -30,6 +30,8 @@ When the provider documents how long it retains the prompt cache, the footer cou
 | Hidden shell command | `!!command` runs without sending output to the model |
 | External editor | Ctrl+G opens `$VISUAL` or `$EDITOR` |
 
+For the external editor, `VISUAL` comes before `EDITOR`. Arguments follow the program, as in `code --wait`, which keeps Volt waiting until you close the file. On Windows, put a path with spaces in double quotes, as in `"C:\Program Files\Notepad++\notepad++.exe" -multiInst`. On macOS and Linux the value is split at spaces and quotes have no meaning, so an editor whose path has spaces needs a link or a wrapper script at a path without them.
+
 See [Keybindings](keybindings.md) for all shortcuts and customization.
 
 ## Slash Commands

@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
 	getCapabilities,
@@ -15,18 +18,53 @@ import {
 	setKittyProtocolActive,
 	TUI_KEYBINDINGS,
 } from "@hansjm10/volt-tui";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
 import { processFileArguments } from "../src/cli/file-processor.ts";
 import { terminalGroup, ticketProof } from "../src/cli/terminal-launcher.ts";
 import { interactiveLaunch, resolveAppMode } from "../src/cli/terminal-route.ts";
 import { getCurrentThemeName, initTheme, onThemeChange, setTheme, theme } from "../src/core/theme/state.ts";
+import { runInteractive } from "../src/main-interactive.ts";
+import { editInExternalEditor, editorLaunch } from "../src/modes/interactive/external-editor.ts";
 import { acceptTicket, attachTerminal, runInTerminalView } from "../src/modes/interactive/terminal-host.ts";
 import { terminalView } from "../src/modes/interactive/terminal-view.ts";
+
+vi.mock("../src/main-interactive.ts", () => ({ runInteractive: vi.fn() }));
 
 function proof(key: string, time: number) {
 	const nonce = time.toString(16).padStart(16, "0") + randomBytes(16).toString("hex");
 	return { nonce, hello: Buffer.from(nonce + ticketProof(key, "terminal", nonce)) };
+}
+
+/** Play the adapter up to its request for a view with `argv`. `received` gives what the host sent after its proof. */
+async function attachAdapter(argv: string[]) {
+	const key = randomBytes(32).toString("hex");
+	const server = createServer((socket) => attachTerminal(socket, key, new Set(), () => {}));
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const address = server.address();
+	if (!address || typeof address === "string") throw new Error("No listener");
+	const socket = connect(address.port, "127.0.0.1");
+	const close = () => {
+		socket.destroy();
+		server.close();
+	};
+	try {
+		const { hello, nonce } = proof(key, Date.now());
+		socket.write(hello);
+		const [response] = await once(socket, "data");
+		expect(response.toString()).toBe(ticketProof(key, "host", nonce));
+		const replies: Buffer[] = [];
+		socket.on("data", (chunk) => replies.push(chunk));
+		const args = Buffer.from(JSON.stringify({ ids: {}, argv }));
+		const header = Buffer.from([65, 0, 0, 0, 0, 0, 80, 0, 24]);
+		header.writeUInt32BE(args.length + 4, 1);
+		socket.write(Buffer.concat([header, args]));
+		return { socket, received: () => Buffer.concat(replies), close };
+	} catch (error) {
+		close();
+		throw error;
+	}
 }
 
 describe("terminal routing", () => {
@@ -96,33 +134,97 @@ describe("terminal routing", () => {
 
 describe("native terminal host", () => {
 	it("acknowledges a view before a local session error and reports its exit status", async () => {
-		const key = randomBytes(32).toString("hex");
-		const server = createServer((socket) => attachTerminal(socket, key, new Set(), () => {}));
-		server.listen(0, "127.0.0.1");
-		await once(server, "listening");
-		const address = server.address();
-		if (!address || typeof address === "string") throw new Error("No listener");
-		const socket = connect(address.port, "127.0.0.1");
+		const { socket, received, close } = await attachAdapter(["--session-id", "../invalid"]);
 		try {
-			const { hello, nonce } = proof(key, Date.now());
-			socket.write(hello);
-			const [response] = await once(socket, "data");
-			expect(response.toString()).toBe(ticketProof(key, "host", nonce));
-			const args = Buffer.from(JSON.stringify({ ids: {}, argv: ["--session-id", "../invalid"] }));
-			const header = Buffer.from([65, 0, 0, 0, 0, 0, 80, 0, 24]);
-			header.writeUInt32BE(args.length + 4, 1);
-			const replies: Buffer[] = [];
-			socket.on("data", (chunk) => replies.push(chunk));
-			socket.write(Buffer.concat([header, args]));
 			await once(socket, "end");
-			const bytes = Buffer.concat(replies);
+			const bytes = received();
 			expect(bytes.subarray(0, 5)).toEqual(Buffer.from([65, 0, 0, 0, 0]));
 			expect(bytes.toString()).toContain("Volt:");
 			expect(bytes.subarray(-6)).toEqual(Buffer.from([81, 0, 0, 0, 1, 1]));
 		} finally {
-			socket.destroy();
-			server.close();
+			close();
 		}
+	});
+
+	describe("starting the external editor through the adapter", () => {
+		const command = "node --wait";
+		let folder: string;
+
+		beforeEach(() => {
+			folder = mkdtempSync(join(tmpdir(), "volt-terminal-host-"));
+		});
+
+		afterEach(() => {
+			vi.mocked(runInteractive).mockReset();
+			rmSync(folder, { recursive: true, force: true });
+		});
+
+		/** Edit "draft" in a view, change the draft as an editor would, and give the adapter's answer. */
+		async function edit(answer: number) {
+			const draftFolder = join(folder, "draft");
+			const ui = { mode: "regular" as const, stop: vi.fn(), start: vi.fn(), requestRender: vi.fn() };
+			const scratch = {
+				create: () => {
+					mkdirSync(draftFolder);
+					return draftFolder;
+				},
+				remove: (path: string) => rmSync(path, { recursive: true }),
+			};
+			const edited = Promise.withResolvers<string | undefined>();
+			vi.mocked(runInteractive).mockImplementation(async () => {
+				edited.resolve(editInExternalEditor(ui, command, "draft", scratch));
+				await edited.promise.catch(() => {});
+			});
+			const { socket, received, close } = await attachAdapter([]);
+			try {
+				// After the five bytes that acknowledge the view.
+				const frame = await vi.waitFor(() => {
+					const bytes = received().subarray(5);
+					expect(bytes.length).toBeGreaterThan(5);
+					expect(bytes.length).toBe(5 + bytes.readUInt32BE(1));
+					return bytes;
+				});
+				const draftFile = join(draftFolder, "draft.volt.md");
+				expect(frame.toString("utf8", 0, 1)).toBe("E");
+				expect(frame.toString("utf8", 5).split("\0")).toEqual([...editorLaunch(command)!, draftFile]);
+				expect(readFileSync(draftFile, "utf8")).toBe("draft");
+				writeFileSync(draftFile, "changed\n");
+				const closed = once(socket, "close");
+				socket.write(Buffer.from([70, 0, 0, 0, 1, answer]));
+				const outcome = await edited.promise.then(
+					(text) => ({ text }),
+					(error: Error) => ({ error: error.message }),
+				);
+				await closed;
+				expect(existsSync(draftFolder)).toBe(false);
+				return {
+					outcome,
+					restarted: ui.start.mock.calls.length === 1,
+					frames: received().subarray(5 + frame.length),
+				};
+			} finally {
+				close();
+			}
+		}
+
+		/** The host's last frame: the view ended well. */
+		const ended = Buffer.from([81, 0, 0, 0, 1, 0]);
+
+		it.each([
+			{ answer: 0, means: "ended with an error", outcome: { text: undefined } },
+			{ answer: 1, means: "ended well", outcome: { text: "changed" } },
+			{
+				answer: 2,
+				means: "could not start",
+				outcome: { error: `Could not start the external editor: ${command}. Check $VISUAL and $EDITOR.` },
+			},
+		])("reads answer $answer as an editor that $means", async ({ answer, outcome }) => {
+			expect(await edit(answer)).toEqual({ outcome, restarted: true, frames: ended });
+		});
+
+		it("drops an adapter that gives any other answer", async () => {
+			expect(await edit(3)).toEqual({ outcome: { text: undefined }, restarted: false, frames: Buffer.alloc(0) });
+		});
 	});
 
 	it("splits incompatible launch environments and ignores key ordering", () => {
@@ -183,7 +285,7 @@ describe("native terminal host", () => {
 					disconnected: new AbortController().signal,
 					finish: vi.fn(),
 					finished: Promise.resolve(),
-					foreground: async () => false,
+					foreground: async () => "failed" as const,
 				};
 				return runInTerminalView(view, async () => {
 					const change = vi.fn();
