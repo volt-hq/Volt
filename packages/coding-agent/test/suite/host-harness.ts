@@ -4,7 +4,8 @@
  * records its lifecycle events.
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxProvider, type FauxProvider, fauxAssistantMessage } from "@hansjm10/volt-ai";
@@ -217,7 +218,9 @@ export async function createHostHarness(options: HostHarnessOptions = {}): Promi
 		},
 		async cleanup() {
 			await host.dispose().catch(() => undefined);
-			if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });
+			// Windows keeps the folder busy for a moment after a Git that ran in it was stopped. Only the async rm
+			// retries EBUSY on a directory; rmSync throws it at once.
+			await rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 		},
 	};
 }
