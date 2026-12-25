@@ -21,6 +21,8 @@ import { keyHint } from "./keybinding-hints.ts";
 
 export class ExtensionEditorComponent extends Container implements Focusable {
 	private editor: Editor;
+	/** Why the external editor could not be used. It draws no row while it is empty. */
+	private readonly editorError = new Text("", 1, 0);
 	private onSubmitCallback: (value: string) => void;
 	private onCancelCallback: () => void;
 	private tui: TUI;
@@ -69,6 +71,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 			this.onSubmitCallback(text);
 		};
 		this.addChild(this.editor);
+		this.addChild(this.editorError);
 
 		this.addChild(new Spacer(1));
 
@@ -99,8 +102,11 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 		// External editor (app keybinding)
 		if (this.keybindings.matches(keyData, "app.editor.external")) {
-			// The dialog has nowhere to report a failed launch; the draft stays as it is.
-			void this.openExternalEditor().catch(() => {});
+			void this.openExternalEditor().catch((error) => {
+				const message = error instanceof Error ? error.message : String(error);
+				this.editorError.setText(theme.fg("error", `Error: ${message}`));
+				this.tui.requestRender();
+			});
 			return;
 		}
 
@@ -114,6 +120,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 			return;
 		}
 
+		this.editorError.setText("");
 		const edited = await editInExternalEditor(this.tui, editorCommand, this.editor.getText());
 		if (edited !== undefined) this.editor.setText(edited);
 	}

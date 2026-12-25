@@ -173,26 +173,18 @@ fn connect(runtime: &Runtime, request: &[u8]) -> io::Result<Option<(TcpStream, V
     Ok(Some((stream, payload.to_vec())))
 }
 
-fn edit(draft: &[u8]) -> bool {
-    let Ok(path) = std::str::from_utf8(draft) else {
-        return false;
+/// Run the program and arguments the host chose, separated by NUL: 0 when it
+/// ended with an error, 1 when it ended well, 2 when it could not start.
+fn edit(launch: &[u8]) -> u8 {
+    let Ok(launch) = std::str::from_utf8(launch) else {
+        return 2;
     };
-    let Some(editor) = ["VISUAL", "EDITOR"]
-        .iter()
-        .find_map(|k| env::var(k).ok().filter(|s| !s.is_empty()))
-    else {
-        return false;
-    };
-    let mut args = editor.split_whitespace();
-    let Some(program) = args.next() else {
-        return false;
-    };
-    Command::new(program)
-        .args(args)
-        .arg(path)
+    let mut words = launch.split('\0');
+    Command::new(words.next().unwrap_or_default())
+        .args(words)
         .env_remove("OSC7577_TOKEN")
         .status()
-        .is_ok_and(|s| s.success())
+        .map_or(2, |status| u8::from(status.success()))
 }
 
 fn run() -> io::Result<u8> {
@@ -258,15 +250,15 @@ fn run() -> io::Result<u8> {
                 out.write_all(&bytes)?;
                 out.flush()?;
             }
-            Ok((tag @ (b'E' | b'S'), draft)) => {
+            Ok((tag @ (b'E' | b'S'), launch)) => {
                 input.restore()?;
-                let ok = if tag == b'E' {
-                    edit(&draft)
+                let outcome = if tag == b'E' {
+                    edit(&launch)
                 } else {
-                    tty::suspend()
+                    u8::from(tty::suspend())
                 };
                 input.raw()?;
-                frame(&mut stream, b'F', &[u8::from(ok)])?;
+                frame(&mut stream, b'F', &[outcome])?;
             }
             Ok((b'Q', bytes)) if bytes.len() == 1 => {
                 input.restore()?;
