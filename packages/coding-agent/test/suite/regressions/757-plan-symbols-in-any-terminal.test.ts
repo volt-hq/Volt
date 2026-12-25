@@ -20,6 +20,8 @@ describe("regression #757: plan views and the footer draw the same symbols in ev
 		harnesses.push(harness);
 		const session = harness.startup.session;
 		await session.setAgentMode("plan");
+		// A row between the switches: without one, the Build mode divider would take the place of the Plan mode one.
+		await session.sessionWriter.appendMessage({ role: "user", content: "Plan it", timestamp: Date.now() });
 		const draft = await session.updatePlan({
 			title: "Symbol check",
 			summary: "Check every plan view.",
