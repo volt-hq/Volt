@@ -12,7 +12,7 @@ import {
 	type TextContent,
 	validateToolArguments,
 } from "@hansjm10/volt-ai";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import type { ExtensionOperationOrigin } from "../extensions/index.ts";
 import { DEFAULT_MCP_MAX_CONCURRENT_CALLS } from "../mcp/config.ts";
 import { callToolResultToText, McpToolUnavailableError } from "../mcp/manager.ts";

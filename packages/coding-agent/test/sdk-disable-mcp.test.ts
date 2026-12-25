@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@hansjm10/volt-ai";
-import type { Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool as SdkTool } from "@modelcontextprotocol/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	createEmptyMcpMergedConfig,

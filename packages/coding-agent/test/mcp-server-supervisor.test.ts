@@ -39,7 +39,7 @@ function createFixture(lifecycle: McpLifecycle = "lazy") {
 	const close = vi.fn<McpClientConnection["close"]>(async () => undefined);
 	const connection: McpClientConnection = {
 		getServerVersion: () => ({ name: "fake", version: "1" }),
-		listTools: async (_params, options) => {
+		listTools: async (options) => {
 			await wait(options);
 			return { tools: [] };
 		},

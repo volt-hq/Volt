@@ -587,7 +587,7 @@ Decided. After the host checks of section 5.9, each nested call enters a per-scr
 | Per server | MCP tools | At most `maxConcurrentCalls` calls run at once per server |
 
 - The exclusive class respects what a tool's author declared, as DeepSeek's exclusive calls and Pydantic's `sequential=True` tools do. Pi does not: its nested calls run as soon as they are issued and ignore `executionMode` (`runToolCall` in `@earendil-works/pi-agent-core`).
-- MCP tools are limited per server instead of running one at a time. The MCP SDK Volt ships (1.32.2) ran 40 concurrent calls on one stdio connection in 309 ms with the server handling all 40 at once. In simulation, 40 MCP calls took 12.4 s one at a time and 3.1 s at four per server. MCP fan-out is one of the main uses of code mode.
+- MCP tools are limited per server instead of running one at a time. The MCP SDK Volt shipped then (1.32.2) ran 40 concurrent calls on one stdio connection in 309 ms with the server handling all 40 at once. In simulation, 40 MCP calls took 12.4 s one at a time and 3.1 s at four per server. MCP fan-out is one of the main uses of code mode.
 - Same-file edits need no scheduler rule: `edit` and `write` already serialize per canonical path.
 
 #### Limits
@@ -1299,7 +1299,7 @@ Nested-call scheduling, simulated with tool latencies of 15 ms (`read`), 20 ms (
 | One per server, others not held back | 12.4 s | 6.2 s | 0.8 s | 3.1 s |
 | Four per server, others not held back (decided) | 3.1 s | 1.5 s | 0.8 s | 1.0 s |
 
-MCP concurrency with the SDK Volt ships (`@modelcontextprotocol/sdk` 1.32.2), a stdio server whose tool waits 300 ms: 1 call took 320 ms; 10 and 40 concurrent calls took 309 ms each, with the server running 10 and 40 calls at once.
+MCP concurrency with the SDK Volt shipped then (`@modelcontextprotocol/sdk` 1.32.2), a stdio server whose tool waits 300 ms: 1 call took 320 ms; 10 and 40 concurrent calls took 309 ms each, with the server running 10 and 40 calls at once.
 
 Model-facing contract measurements (o200k tokenizer):
 

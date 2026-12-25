@@ -1,18 +1,19 @@
 import {
+	type AuthorizationServerMetadata,
 	auth,
 	discoverOAuthServerInfo,
+	IssuerMismatchError,
 	isHttpsUrl,
 	type OAuthServerInfo,
+	type OAuthTokens,
 	registerClient,
+	resolveClientMetadata,
+	type StoredOAuthClientInformation,
 	selectClientAuthMethod,
 	selectResourceURL,
-} from "@modelcontextprotocol/sdk/client/auth.js";
-import {
-	type AuthorizationServerMetadata,
-	type OAuthClientInformationMixed,
-	type OAuthTokens,
-	OAuthTokensSchema,
-} from "@modelcontextprotocol/sdk/shared/auth.js";
+	validateAuthorizationResponseIssuer,
+} from "@modelcontextprotocol/client";
+import { OAuthTokensSchema } from "@modelcontextprotocol/core";
 import { VERSION } from "../../config.ts";
 import { VoltMcpOAuthProvider } from "./oauth-provider.ts";
 import type { McpOAuthStore } from "./oauth-store.ts";
@@ -75,7 +76,7 @@ export interface McpOAuthPendingDeviceFlow {
 	nextPollAtMs: number;
 	authorizationServerUrl: string;
 	metadata: AuthorizationServerMetadata;
-	clientInformation: OAuthClientInformationMixed;
+	clientInformation: StoredOAuthClientInformation;
 	resource?: URL;
 }
 
@@ -243,10 +244,18 @@ async function discoverOAuthForServer(
 	if (resourceMetadataUrl) {
 		assertHttpsEndpoint(resourceMetadataUrl.toString(), "resource metadata URL");
 	}
-	return discoverOAuthServerInfo(server.url, {
+	// The SDK's check of the metadata's issuer (RFC 8414 section 3.3) refuses an issuer that differs only by its trailing
+	// `/`, as Auth0's do from the way MCP servers often list them.
+	const serverInfo = await discoverOAuthServerInfo(server.url, {
 		resourceMetadataUrl,
 		fetchFn,
+		skipIssuerMetadataValidation: true,
 	});
+	const issuer = serverInfo.authorizationServerMetadata?.issuer;
+	if (issuer !== undefined && !issuersMatch(issuer, serverInfo.authorizationServerUrl)) {
+		throw new IssuerMismatchError("metadata", serverInfo.authorizationServerUrl, issuer);
+	}
+	return serverInfo;
 }
 
 function saveDiscoveryState(
@@ -262,22 +271,16 @@ function saveDiscoveryState(
 	});
 }
 
-/** Same comparison as the SDK: parsed URLs, tolerating a single trailing `/` difference. */
+/** Same comparison as the SDK: as written, tolerating a single trailing `/` difference. */
 function issuersMatch(a: string, b: string): boolean {
-	let [x, y] = [a, b];
-	try {
-		[x, y] = [new URL(a).href, new URL(b).href];
-	} catch {
-		// Not two URLs: compared as written.
-	}
-	return x === y || (x.endsWith("/") && x.slice(0, -1) === y) || (y.endsWith("/") && y.slice(0, -1) === x);
+	return a === b || a === `${b}/` || `${a}/` === b;
 }
 
-function isBoundTo(clientInformation: OAuthClientInformationMixed, issuer: string): boolean {
+function isBoundTo(clientInformation: StoredOAuthClientInformation, issuer: string): boolean {
 	return typeof clientInformation.issuer === "string" && issuersMatch(clientInformation.issuer, issuer);
 }
 
-function boundElsewhereError(clientInformation: OAuthClientInformationMixed | undefined, issuer: string): Error {
+function boundElsewhereError(clientInformation: StoredOAuthClientInformation | undefined, issuer: string): Error {
 	return new Error(
 		`MCP OAuth client information is bound to authorization server ${clientInformation?.issuer ?? "(none)"} and is not presented to ${issuer}`,
 	);
@@ -290,7 +293,7 @@ async function ensureClientInformation(
 	metadata: AuthorizationServerMetadata | undefined,
 	scope: string | undefined,
 	fetchFn: typeof fetch = fetch,
-): Promise<OAuthClientInformationMixed> {
+): Promise<StoredOAuthClientInformation> {
 	const existing = provider.clientInformation();
 	if (existing && isBoundTo(existing, authorizationServerUrl)) {
 		return existing;
@@ -305,7 +308,7 @@ async function ensureClientInformation(
 		if (!isHttpsUrl(provider.clientMetadataUrl)) {
 			throw new Error("MCP OAuth client metadata URL must be an HTTPS URL with a path");
 		}
-		const clientInformation: OAuthClientInformationMixed = {
+		const clientInformation: StoredOAuthClientInformation = {
 			client_id: provider.clientMetadataUrl,
 			issuer: authorizationServerUrl,
 		};
@@ -315,10 +318,10 @@ async function ensureClientInformation(
 	if (!metadata?.registration_endpoint) {
 		throw new Error("MCP OAuth dynamic client registration is not available; configure auth.clientId");
 	}
-	const registered: OAuthClientInformationMixed = {
+	const registered: StoredOAuthClientInformation = {
 		...(await registerClient(authorizationServerUrl, {
 			metadata,
-			clientMetadata: provider.clientMetadata,
+			clientMetadata: resolveClientMetadata(provider),
 			scope,
 			fetchFn,
 		})),
@@ -332,7 +335,7 @@ async function ensureClientInformation(
 function addClientAuthentication(
 	params: URLSearchParams,
 	headers: Headers,
-	clientInformation: OAuthClientInformationMixed,
+	clientInformation: StoredOAuthClientInformation,
 	issuer: string,
 	metadata: AuthorizationServerMetadata,
 ): void {
@@ -452,14 +455,23 @@ export async function startMcpOAuthBrowserAuth(options: {
 	}
 }
 
-export async function completeMcpOAuthBrowserAuth(options: {
-	server: McpResolvedServerConfig;
-	store: McpOAuthStore;
-	redirectUrl: string | URL;
-	code: string;
+/** What the authorization server added to the redirect URL: a code, or an error in its place. */
+export interface McpOAuthCallback {
+	code?: string;
+	error?: string;
 	state?: string;
-	fetchFn?: typeof fetch;
-}): Promise<McpOAuthBrowserCompleteResult> {
+	/** The authorization server that answered (RFC 9207). */
+	iss?: string;
+}
+
+export async function completeMcpOAuthBrowserAuth(
+	options: {
+		server: McpResolvedServerConfig;
+		store: McpOAuthStore;
+		redirectUrl: string | URL;
+		fetchFn?: typeof fetch;
+	} & McpOAuthCallback,
+): Promise<McpOAuthBrowserCompleteResult> {
 	assertLoopbackRedirectUrl(options.redirectUrl);
 	const record = options.store.getRecord(options.server);
 	if (typeof record?.state !== "string" || record.state.length === 0 || options.state !== record.state) {
@@ -468,9 +480,20 @@ export async function completeMcpOAuthBrowserAuth(options: {
 	const fetchFn = createSafeMcpOAuthFetch(options.fetchFn);
 	const provider = providerFor(options.server, options.store, options.redirectUrl);
 	try {
+		if (!options.code) {
+			// Another server's answer is refused before its error is shown; `auth` does the same for a code.
+			const metadata = record.discoveryState?.authorizationServerMetadata;
+			validateAuthorizationResponseIssuer({
+				iss: options.iss,
+				expectedIssuer: metadata?.issuer,
+				issParameterSupported: metadata?.authorization_response_iss_parameter_supported === true,
+			});
+			throw new Error(`MCP OAuth authorization failed: ${options.error || "the callback has no code"}`);
+		}
 		await auth(provider, {
 			serverUrl: options.server.url ?? "",
 			authorizationCode: options.code,
+			iss: options.iss,
 			scope: options.server.auth?.scope,
 			resourceMetadataUrl: options.server.auth?.resourceMetadataUrl
 				? new URL(options.server.auth.resourceMetadataUrl)

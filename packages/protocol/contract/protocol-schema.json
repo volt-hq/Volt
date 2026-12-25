@@ -11840,6 +11840,9 @@
 				},
 				"state": {
 					"type": "string"
+				},
+				"iss": {
+					"type": "string"
 				}
 			},
 			"additionalProperties": false

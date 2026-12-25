@@ -561,6 +561,7 @@ export const mcpAuthCompleteIntent = defineIntent({
 			redirectUrl: input.redirectUrl,
 			code: input.code,
 			state: input.state,
+			iss: input.iss,
 		}),
 	accept: (result) => ({ result: result as never }),
 });

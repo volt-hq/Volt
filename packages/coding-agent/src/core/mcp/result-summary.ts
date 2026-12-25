@@ -5,7 +5,7 @@
  * bounded, and possibly rewritten by hooks. The model never sees it.
  */
 import { isDeepStrictEqual } from "node:util";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import { omitUndefined } from "../../utils/json.ts";
