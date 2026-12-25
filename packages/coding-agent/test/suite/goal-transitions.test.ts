@@ -674,15 +674,23 @@ describe("goals in the model's context", () => {
 					: [],
 			);
 
-	it("stops an active goal on reopening, says so once, and holds the goal once", async () => {
+	it.each<{ name: string; fields: Partial<GoalState>; status: GoalState["status"]; notices: string[] }>([
+		{ name: "keeps its own active goal on reopening", fields: {}, status: "active", notices: [] },
+		{
+			name: "stops an active goal copied from another session on opening, says so once",
+			fields: { sessionId: "another-session" },
+			status: "stopped",
+			notices: [
+				"The goal is stopped here, because this conversation is a copy of another one.\n\n/goal resumes it.",
+			],
+		},
+	])("$name, and holds the goal once", async ({ fields, status, notices }) => {
 		const provider = await open();
-		const ref = await storeSession();
+		const ref = await storeSession(fields);
 		const entries = await withSession(provider, ref, (session) => {
-			expect(session.planningState.goal).toMatchObject({ status: "stopped", items: ITEMS });
+			expect(session.planningState.goal).toMatchObject({ status, items: ITEMS });
 			expect(checkpoints(session)).toHaveLength(1);
-			expect(goalNotices(session)).toEqual([
-				"The goal stopped when this conversation was opened.\n\n/goal resumes it.",
-			]);
+			expect(goalNotices(session)).toEqual(notices);
 			return session.sessionManager.getEntries();
 		});
 		await withSession(provider, ref, async (session) => {
@@ -691,23 +699,23 @@ describe("goals in the model's context", () => {
 		});
 	});
 
-	it.each(["active", "stopped"] as const)(
-		"sends no message queued for a goal that is %s on reopening",
-		async (status) => {
-			const provider = await open();
-			const ref = await storeSession({ status });
-			const manager = await SessionManager.open(ref);
-			managers.push(manager);
-			await manager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT, false)]);
-			await manager.closePersistence();
-			await withSession(provider, ref, async (session) => {
-				await session.resumeRecoveredClientInputs();
-				expect(provider.faux.state.callCount).toBe(0);
-				expect(session.planningState.goal?.status).toBe("stopped");
-				expect(await nextRequest(provider, session)).not.toContain(GOAL_CONTINUE_TEXT);
-			});
-		},
-	);
+	it.each<{ name: string; fields: Partial<GoalState> }>([
+		{ name: "is stopped", fields: { status: "stopped" } },
+		{ name: "another session works on", fields: { sessionId: "another-session" } },
+	])("sends no message queued for a goal that $name on opening", async ({ fields }) => {
+		const provider = await open();
+		const ref = await storeSession(fields);
+		const manager = await SessionManager.open(ref);
+		managers.push(manager);
+		await manager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT, false)]);
+		await manager.closePersistence();
+		await withSession(provider, ref, async (session) => {
+			await session.resumeRecoveredClientInputs();
+			expect(provider.faux.state.callCount).toBe(0);
+			expect(session.planningState.goal?.status).toBe("stopped");
+			expect(await nextRequest(provider, session)).not.toContain(GOAL_CONTINUE_TEXT);
+		});
+	});
 
 	it("compares a reopened goal with the newest checkpoint", async () => {
 		const provider = await open();
@@ -733,7 +741,6 @@ describe("goals in the model's context", () => {
 		const ref = await storeSession();
 		const added = "The export is listed in the menu";
 		const before = await withSession(provider, ref, async (session) => {
-			await session.resumeGoal();
 			const call = fauxToolCall("update_goal", { add: [added] });
 			provider.setResponses([
 				fauxAssistantMessage(call, { stopReason: "toolUse" }),

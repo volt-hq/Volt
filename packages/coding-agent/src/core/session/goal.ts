@@ -2,13 +2,14 @@
  * Keeps a goal going ({@link SessionGoal}): starts its first turn, and another
  * each time one settles while the goal is active. Each is an ordinary turn a
  * host message starts, so that stopping, retries, overflow recovery, and
- * compaction work as they do for a prompt. The goal ends when it finishes,
- * makes no progress, or is stopped. Only a goal this runtime started or resumed
- * itself is kept going.
+ * compaction work as they do for a prompt. A failed turn only delays the next
+ * one. The goal ends when it finishes, makes no progress, or is stopped. A
+ * runtime keeps going the goal it started or resumed, and the one its own
+ * session left active, once that session's recovered input has run.
  */
 
 import type { AdmissionGate, AgentTool, Conversation } from "@hansjm10/volt-agent-core";
-import type { Api, Model } from "@hansjm10/volt-ai";
+import type { Api, Model, ProviderError, ProviderErrorKind } from "@hansjm10/volt-ai";
 import { RPC_GOAL_NOTE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import { formatNoModelSelectedMessage } from "../auth-guidance.ts";
 import {
@@ -34,6 +35,20 @@ const LOOK_AGAIN_MS = 1_000;
 const JOB_WAIT_LOOKS = 300;
 /** Turns in a row without progress that end a goal as incomplete. */
 const IDLE_TURNS_MAX = 5;
+/** How long a goal waits after each failed turn in a row before its next one; the last wait repeats. */
+const FAILED_TURN_WAITS_MS = [1, 2, 4, 8, 15].map((minutes) => minutes * 60_000);
+/** Failures that say nothing about the goal's work: the provider or the connection may recover, however long it takes. */
+const UNCOUNTED_FAILURES: ReadonlySet<ProviderErrorKind> = new Set([
+	"rate_limit",
+	"overloaded",
+	"server",
+	"network",
+	"timeout",
+	"quota",
+]);
+
+/** The error a turn failed with. */
+export type TurnFailure = Pick<ProviderError, "kind" | "message">;
 
 export interface SessionGoalHost {
 	readonly admissionGate: AdmissionGate;
@@ -51,6 +66,8 @@ export interface SessionGoalHost {
 	model(): Model<Api> | undefined;
 	/** A lease that throws once the session is disposed or lost, or its branch changed. */
 	captureGenerationAssertion(): () => void;
+	/** {@link SessionGoal.running} changed. */
+	activityChanged(): void;
 }
 
 /** The goal this runtime keeps going. */
@@ -61,8 +78,18 @@ interface GoalRun {
 	userSpoke: boolean;
 	/** Turns in a row without progress. */
 	idleTurns: number;
+	/** The last failure among those turns. */
+	idleFailure: string | undefined;
+	/** Failed turns in a row. */
+	failedTurns: number;
+	/** Turns whose end was counted. */
+	turns: number;
 	/** Looks since the last settlement that started no turn, a second apart. */
 	looks: number;
+}
+
+function createRun(goal: GoalState | undefined): GoalRun {
+	return { goal, userSpoke: false, idleTurns: 0, idleFailure: undefined, failedTurns: 0, turns: 0, looks: 0 };
 }
 
 export class SessionGoal {
@@ -71,9 +98,36 @@ export class SessionGoal {
 	private run: GoalRun | undefined;
 	/** The next look at whether a turn can start. */
 	private timer: NodeJS.Timeout | undefined;
+	/** The id of the goal the log left active, until {@link goOn} takes it up. */
+	private reopened: string | undefined;
 
 	constructor(host: SessionGoalHost) {
 		this.host = host;
+	}
+
+	/** Whether this runtime keeps a committed goal going, also while the goal waits between its turns. */
+	get running(): boolean {
+		return this.run?.goal !== undefined;
+	}
+
+	/** The session opened with a goal of its own still active. It waits for {@link goOn}, and keeps nothing open. */
+	reopen(goalId: string): void {
+		this.reopened = goalId;
+	}
+
+	/** The session's recovered input has run: go on with the goal it opened with, unless that stopped meanwhile. */
+	goOn(): void {
+		const { goal } = this.host.planning().current;
+		if (this.host.isClosed() || goal?.status !== "active" || goal.id !== this.reopened) return;
+		this.reopened = undefined;
+		this.run = createRun(goal);
+		this.host.activityChanged();
+		this.arm(this.run, 0);
+	}
+
+	/** The plan state changed: a goal that is no longer active ends its run at once, also in the middle of a wait. */
+	planningChanged(): void {
+		if (this.run?.goal !== undefined && this.activeGoal(this.run) === undefined) this.drop();
 	}
 
 	/**
@@ -87,7 +141,7 @@ export class SessionGoal {
 		if (this.run !== undefined && this.run.goal === undefined) throw new Error("A goal is already starting");
 		this.assertStartable();
 		this.drop();
-		const run: GoalRun = { goal: undefined, userSpoke: false, idleTurns: 0, looks: 0 };
+		const run = createRun(undefined);
 		this.run = run;
 		const committed = Promise.withResolvers<PlanningState>();
 		const turn = (async () => {
@@ -100,6 +154,7 @@ export class SessionGoal {
 				const planning = this.host.planning();
 				const state = await (objective === undefined ? planning.resumeGoal() : planning.startGoal(objective));
 				run.goal = planning.current.goal;
+				this.host.activityChanged();
 				committed.resolve(state);
 				return this.run === run && state.goal ? createGoalMessage(formatGoalCheckpoint(state.goal)) : undefined;
 			});
@@ -137,24 +192,33 @@ export class SessionGoal {
 	}
 
 	/** A turn settled; `failure` is the error its last response ended with, unless an abort ended the turn. */
-	settled(failure: string | undefined): void {
-		const { run } = this;
-		if (run?.goal === undefined) return;
+	settled(failure: TurnFailure | undefined): void {
+		if (this.run?.goal !== undefined) this.turnEnded(this.run, failure);
+	}
+
+	/** Count a turn of the goal that ended, or that failed to start, and time the look at the next one. */
+	private turnEnded(run: GoalRun, failure: TurnFailure | undefined): void {
 		const goal = this.activeGoal(run);
 		if (goal === undefined) {
 			this.drop();
 			return;
 		}
-		if (failure !== undefined) {
-			void this.fail(run, failure);
-			return;
+		if (goal !== run.goal || run.userSpoke) {
+			run.idleTurns = 0;
+			run.idleFailure = undefined;
+		} else if (failure === undefined || !UNCOUNTED_FAILURES.has(failure.kind)) {
+			run.idleTurns++;
+			run.idleFailure = failure?.message ?? run.idleFailure;
 		}
-		run.idleTurns = goal !== run.goal || run.userSpoke ? 0 : run.idleTurns + 1;
 		run.goal = goal;
 		run.userSpoke = false;
+		run.failedTurns = failure === undefined ? 0 : run.failedTurns + 1;
+		run.turns++;
 		run.looks = 0;
-		// A timer without a wait too: input that arrives with the settlement goes first.
-		this.arm(run, 0);
+		// A goal that ends now has nothing to wait for. Without a wait a timer too: input that arrives with the
+		// settlement goes first.
+		const waits = run.failedTurns > 0 && run.idleTurns < IDLE_TURNS_MAX;
+		this.arm(run, waits ? FAILED_TURN_WAITS_MS[Math.min(run.failedTurns, FAILED_TURN_WAITS_MS.length) - 1]! : 0);
 	}
 
 	/** The disposal fence: nothing starts another turn. */
@@ -163,9 +227,12 @@ export class SessionGoal {
 	}
 
 	private drop(): void {
+		const { running } = this;
 		this.run = undefined;
+		this.reopened = undefined;
 		clearTimeout(this.timer);
 		this.timer = undefined;
+		if (running) this.host.activityChanged();
 	}
 
 	/** The goal of `run` as it is now, or undefined when it is no longer the active one. */
@@ -208,10 +275,7 @@ export class SessionGoal {
 			return;
 		}
 		if (run.idleTurns >= IDLE_TURNS_MAX) {
-			const reason = `no progress in ${IDLE_TURNS_MAX} turns in a row`;
-			void this.end(run, `The goal ended as incomplete: ${reason}.`, (planning) =>
-				planning.endGoalIncomplete(reason),
-			);
+			void this.end(run);
 			return;
 		}
 		// A job that finishes starts a turn itself; one that is cancelled does not.
@@ -237,41 +301,38 @@ export class SessionGoal {
 	/** Wait for a turn the goal started: when no settlement decided what comes next, look again. */
 	private async follow(run: GoalRun, turn: Promise<void>): Promise<void> {
 		const { revision } = this.host.admissionGate;
-		let failure: string | undefined;
+		const { turns } = run;
+		let failure: TurnFailure | undefined;
 		try {
 			await turn;
 		} catch (error) {
 			if (!(error instanceof TurnMessageWithdrawnError)) {
-				failure = error instanceof Error ? error.message : String(error);
+				failure = { kind: "unknown", message: error instanceof Error ? error.message : String(error) };
 			}
+			// A message that could not be delivered rejects before its turn settles, which counts the same failure.
+			if (run.goal !== undefined) await this.host.conversation().waitForIdle();
 		}
 		if (this.run !== run) return;
 		// The goal did not commit, or the session closed.
 		if (run.goal === undefined || this.host.isClosed()) this.drop();
-		else if (failure !== undefined && revision === this.host.admissionGate.revision) await this.fail(run, failure);
-		else if (this.timer === undefined) this.lookAgain(run);
+		else if (run.turns !== turns) return;
+		else if (failure !== undefined && revision === this.host.admissionGate.revision) this.turnEnded(run, failure);
+		else this.lookAgain(run);
 	}
 
-	/** Stop a goal whose turn failed. */
-	private fail(run: GoalRun, failure: string): Promise<void> {
-		const reason = ellipsize(failure.trim(), RPC_GOAL_NOTE_MAX_CHARS);
-		return this.end(run, `The goal stopped because its turn failed: ${reason}`, (planning) =>
-			planning.stopGoal(run.goal?.id),
-		);
-	}
-
-	/** End the run, commit what becomes of its goal, and show `what` happened. */
-	private async end(
-		run: GoalRun,
-		what: string,
-		commit: (planning: SessionPlanning) => Promise<PlanningState>,
-	): Promise<void> {
+	/** End a goal without progress as incomplete, and say why. */
+	private async end(run: GoalRun): Promise<void> {
 		this.drop();
-		if (this.activeGoal(run) === undefined) return;
+		const failure = run.idleFailure?.trim();
+		const reason = ellipsize(
+			`no progress in ${IDLE_TURNS_MAX} turns in a row${failure ? `; the last failure: ${failure}` : ""}`,
+			RPC_GOAL_NOTE_MAX_CHARS,
+		);
 		try {
-			const { goal } = await commit(this.host.planning());
+			const { goal } = await this.host.planning().endGoalIncomplete(reason);
 			if (goal?.id !== run.goal?.id) return;
-			await this.host.prompting().sendCustomMessage(createGoalMessage(formatGoalEnd(what)), undefined, false);
+			const text = formatGoalEnd(`The goal ended as incomplete: ${reason}${/[.!?…]$/.test(reason) ? "" : "."}`);
+			await this.host.prompting().sendCustomMessage(createGoalMessage(text), undefined, false);
 		} catch {
 			// The session closed or its branch moved, so the goal is no longer this run's to end.
 		}

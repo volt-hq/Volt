@@ -40,6 +40,7 @@ import { WorktreeManager } from "../../../src/daemon/worktree-manager.ts";
 import { openTestHost } from "../../utilities/host-client.ts";
 import { anchorLiveReviewRun } from "../../utilities/review-runs.ts";
 import { createHarness } from "../harness.ts";
+import { inertKeepAwake } from "../in-process-worker-launcher.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
 
 // The harness's in-memory model registry streams its faux provider through a client registration a disk
@@ -261,6 +262,7 @@ async function fixture(nested = false, workspaceName = "project") {
 				workspaceName: spec.workspace.name,
 				log: () => {},
 				onCatalogChanged: () => {},
+				createKeepAwake: inertKeepAwake,
 			});
 			hosted.adoptTop({ ...spec, workerId: "w-test" }, { ...opened, projectTrusted: () => false });
 			const worker = { spec, ...opened, hosted };

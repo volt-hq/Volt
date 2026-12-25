@@ -208,7 +208,8 @@ worker is still opening it, and **detached** otherwise; phones see this as
 the session's `runtimeState`. A detached conversation stays open in its
 worker for 30 minutes by default, so attaching again finds it warm. The timer
 runs only while the conversation is idle: no turn or other operation holds
-it, no work runs (a background job, a subagent, a review, an approved host
+it, no [goal](usage.md#goals) is active in it, also between the goal's turns,
+no work runs (a background job, a subagent, a review, an approved host
 action, or extension work), and no operation, such as a review discussion
 start, holds it open. When the timer fires, the worker closes the conversation
 (its extensions receive `session_shutdown`), unless it turned active in the
@@ -228,13 +229,25 @@ daemon is stopped; the daemon rewrites the file while it runs.
 Quitting the TUI detaches it; the conversation keeps running in its worker.
 If a turn is running when you quit, the TUI asks: **Stop turn and quit** (the
 default) stops the turn first, and **Leave running in background** quits and
-lets the turn finish in the worker. Other running work, such as a background
-job, keeps running without a question. `volt -c` or `volt -r` later attaches
-to the conversation again, including to a turn that is still running.
+lets the turn finish in the worker. With an active goal it asks the same about
+the goal, also between the goal's turns. Other running work, such as a
+background job, keeps running without a question. `volt -c` or `volt -r` later
+attaches to the conversation again, including to a turn that is still running.
+
+While a goal is active, its worker keeps the computer awake, and lets go when
+the goal ends or stops or its conversation closes. `volt daemon keep-awake`
+neither shows nor changes this: it is your own setting, for as long as the
+daemon runs.
 
 A `--no-session` conversation exists only in its worker's memory: only the
-TUI that opened it can attach to it, it is not listed, and it closes 10
-seconds after that TUI's last connection to it ends.
+TUI that opened it can attach to it, it is not listed, and once that TUI's
+last connection to it ended, it closes when it has been idle for 10 seconds. A
+goal left running there goes on until it ends. Once its terminal is gone,
+nobody can see or stop such a goal from Volt. `volt daemon status` lists its
+worker with the pid. On macOS and Linux, `kill <pid>` ends that conversation
+only: a turn that runs may finish first, for up to 60 seconds, and other
+conversations go on. What the goal reports is lost with the conversation. For
+a goal that is to run unattended, start Volt without `--no-session`.
 
 ### Several terminals and phones
 
@@ -314,14 +327,17 @@ the global settings when it starts.
   The TUI keeps the transcript on screen, shows "Reconnecting", and opens the
   conversation again with backoff (at most 5 seconds apart), which starts a
   new worker from the stored session and resumes the transcript where the TUI
-  left it. A turn in flight is lost. A `--no-session` conversation cannot be
-  recovered: the TUI reports that it was kept only in its worker's memory.
+  left it. A turn in flight is lost; an active [goal](usage.md#goals) goes on
+  with a new turn. A `--no-session` conversation cannot be recovered: the TUI
+  reports that it was kept only in its worker's memory.
 - **`volt daemon stop`, `volt daemon restart`, or `volt update`.** The daemon
   admits nothing new, tells its TUIs it is shutting down, and stops each
   worker: a running turn may finish for up to 60 seconds, then the worker
-  closes its conversations and exits. Open TUIs show "Host restarting" and
-  reconnect when the daemon is back. If no daemon is back after 10 seconds, a
-  TUI starts one itself. To keep the daemon stopped, quit your TUIs first.
+  closes its conversations and exits. It does not wait for an active goal,
+  which goes on when its conversation is opened again. Open TUIs show "Host
+  restarting" and reconnect when the daemon is back. If no daemon is back after
+  10 seconds, a TUI starts one itself. To keep the daemon stopped, quit your
+  TUIs first.
 - **The daemon crashes or is killed.** Its workers accept no more input, let a
   running turn finish for up to 60 seconds, and exit; a worker never outlives
   its daemon. A new daemon serves nothing until the previous daemon's workers

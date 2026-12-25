@@ -21,7 +21,7 @@ export const GOAL_CUSTOM_TYPE = "volt-goal";
 /** The message that has the model go on with an active goal. The checkpoint and the results after it hold the goal. */
 export const GOAL_CONTINUE_TEXT = [
 	"[VOLT GOAL — TRUSTED HOST MESSAGE]",
-	"The goal is still active, and the last turn ended without finishing it. Go on with it: add its outcomes if it has none, work on the open ones, and call update_goal with finish: true once none is open. A goal whose turns change nothing in it ends as incomplete.",
+	"The goal is still active, and the last turn ended without finishing it. Go on with it: add its outcomes if it has none, work on the open ones, and call update_goal with finish: true once none is open. Check the current state before you repeat anything: what an interrupted turn started may have finished meanwhile. A goal whose turns change nothing in it ends as incomplete.",
 ].join("\n");
 
 /** What one `update_goal` call changes. Outcomes can be added, but not removed or reworded. */

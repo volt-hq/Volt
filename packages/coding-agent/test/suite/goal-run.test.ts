@@ -1,22 +1,36 @@
 /**
  * A goal the session keeps going (`start_goal`): how it starts and what refuses it, the turns that follow each other
- * and what they wait for, and what ends or stops it. Only the timers are fake, and a second goes by at a time, so that
+ * and what they wait for, what ends or stops it, and how it goes on after a failed turn and in a reopened session. Only the timers are fake, and a second goes by at a time, so that
  * the goal starts at most one turn in each.
  */
 
-import { type AssistantMessage, type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type ProviderErrorKind,
+} from "@hansjm10/volt-ai";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext } from "../../src/core/extensions/index.ts";
-import { formatGoalCheckpoint, GOAL_CONTINUE_TEXT, GOAL_CUSTOM_TYPE, type GoalState } from "../../src/core/goal.ts";
+import {
+	createGoalMessage,
+	formatGoalCheckpoint,
+	GOAL_CONTINUE_TEXT,
+	GOAL_CUSTOM_TYPE,
+	type GoalState,
+} from "../../src/core/goal.ts";
 import { ClientScope } from "../../src/core/host/client-scope.ts";
 import type { ConversationHost } from "../../src/core/host/conversation-host.ts";
 import type { PlanningState } from "../../src/core/planning.ts";
 import { type IntentContext, intentRegistry, LOCAL_INTENT_PROFILE } from "../../src/core/protocol/intents/index.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import * as nativeTools from "../../src/core/tools/index.ts";
 import { createFakeConversation } from "../utilities/fake-conversation-host.ts";
+import { type SeedLogBuild, seedSession } from "../utilities/seed-log.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
 const OBJECTIVE = "Complete the CSV export, with tests and docs";
@@ -35,7 +49,6 @@ const READY_PLAN: PlanningState = {
 		steps: [{ id: "step-1", text: "Write it", status: "pending" }],
 	},
 };
-const OVERLOADED = { kind: "overloaded", retryable: true, message: "overloaded_error" } as const;
 
 const harnesses: Harness[] = [];
 
@@ -63,10 +76,10 @@ async function open(options: HarnessOptions = {}): Promise<Harness> {
 	return harness;
 }
 
-async function seedGoal({ session }: Harness, fields: Partial<GoalState> = {}): Promise<GoalState> {
-	const goal: GoalState = {
+function goalOf(sessionId: string, fields: Partial<GoalState> = {}): GoalState {
+	return {
 		id: "seeded-goal",
-		sessionId: session.sessionId,
+		sessionId,
 		objective: OBJECTIVE,
 		status: "stopped",
 		items: ITEMS,
@@ -74,11 +87,20 @@ async function seedGoal({ session }: Harness, fields: Partial<GoalState> = {}): 
 		checks: 0,
 		...fields,
 	};
+}
+
+async function seedGoal({ session }: Harness, fields: Partial<GoalState> = {}): Promise<GoalState> {
+	const goal = goalOf(session.sessionId, fields);
 	await session.sessionWriter.appendPlanningState({ mode: "build", plan: null, goal });
 	return goal;
 }
 
 const done = () => fauxAssistantMessage("Done.");
+/** A response that fails, with an error of this kind. */
+const failing =
+	(kind: ProviderErrorKind = "overloaded", message = `${kind}_error`) =>
+	() =>
+		fauxAssistantMessage("", { stopReason: "error", error: { kind, retryable: kind !== "auth", message } });
 const callTool = (name: string, input: object) =>
 	fauxAssistantMessage(fauxToolCall(name, { ...input }), { stopReason: "toolUse" });
 
@@ -662,8 +684,6 @@ describe("stopping a goal", () => {
 				}),
 		};
 	};
-	const failing = () => fauxAssistantMessage("", { stopReason: "error", error: OVERLOADED });
-
 	/** What a goal does as it is aborted. */
 	const MOMENTS = {
 		"during a turn": async (harness: Harness) => {
@@ -677,7 +697,7 @@ describe("stopping a goal", () => {
 			await started(harness);
 		},
 		"while a request waits to be retried": async (harness: Harness) => {
-			harness.setResponses([failing(), ...Array.from({ length: 10 }, done)]);
+			harness.setResponses([failing()(), ...Array.from({ length: 10 }, done)]);
 			await startGoal(harness, OBJECTIVE);
 			await until(() => harness.session.isRetrying);
 		},
@@ -783,25 +803,136 @@ describe("stopping a goal", () => {
 		expect(harness.session.planningState).toEqual({ mode: "build", plan: null });
 		expect(requests).toEqual([]);
 	});
+});
 
-	it("happens when a turn fails after its retries, and says why", async () => {
-		const harness = await open({ settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1_000 } } });
-		const requests = answer(harness, [undefined, failing, failing]);
-		await started(harness);
-		vi.advanceTimersByTime(1_000);
-		await until(() => harness.session.isRetrying);
+describe("a failed turn of a goal", () => {
+	const MINUTE = 60;
+
+	/** Let `minutes` go by: nothing is asked for before they passed, and one more turn runs then. */
+	async function waits(harness: Harness, requests: readonly string[], minutes: number): Promise<void> {
+		const before = requests.length;
+		await pass(harness, minutes * MINUTE - 1);
+		expect(requests, `before ${minutes} minutes passed`).toHaveLength(before);
 		await pass(harness);
-		expect(requests).toHaveLength(3);
-		expect(status(harness)).toBe("stopped");
-		expect(goalMessages(harness).at(-1)).toEqual({
-			text: "The goal stopped because its turn failed: overloaded_error\n\n/goal resumes it.",
-			display: true,
-		});
-		await pass(harness, 3);
-		expect(requests).toHaveLength(3);
+		expect(requests, `after ${minutes} minutes`).toHaveLength(before + 1);
+	}
+
+	it("has the goal wait longer after each in a row, and a minute again after one that did not fail", async () => {
+		const harness = await open();
+		const failed = Array.from({ length: 7 }, () => failing());
+		const requests = answer(harness, [...failed, undefined, failing(), failing()]);
+		await started(harness);
+		for (const minutes of [1, 2, 4, 8, 15, 15, 15]) await waits(harness, requests, minutes);
+		// The eighth turn did not fail, so the next follows it at once.
+		expect(requests).toHaveLength(8);
+		await pass(harness);
+		expect(requests).toHaveLength(9);
+		await waits(harness, requests, 1);
+		await waits(harness, requests, 2);
+		expect(status(harness)).toBe("active");
+		expect(goalMessages(harness).filter(({ display }) => display)).toHaveLength(1);
 	});
 
-	it("happens when an extension fails the delivery of its message", async () => {
+	it("comes after its retries", async () => {
+		const harness = await open({ settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1_000 } } });
+		const requests = answer(harness, [failing(), failing()]);
+		await startGoal(harness, OBJECTIVE);
+		await until(() => harness.session.isRetrying);
+		await pass(harness);
+		expect(requests).toHaveLength(2);
+		await waits(harness, requests, 1);
+	});
+
+	it.each(["rate_limit", "overloaded", "server", "network", "timeout", "quota"] as const)(
+		"does not count as one without progress when it is %s",
+		async (kind) => {
+			const harness = await open();
+			const failed = Array.from({ length: 6 }, () => failing(kind));
+			const requests = answer(harness, [undefined, undefined, ...failed]);
+			await started(harness);
+			await pass(harness, 2);
+			for (const minutes of [1, 2, 4, 8, 15]) await waits(harness, requests, minutes);
+			expect(requests).toHaveLength(2 + 6);
+			expect(status(harness)).toBe("active");
+			// The two turns before them still count: three more end the goal.
+			await waits(harness, requests, 15);
+			await pass(harness, 10);
+			expect(requests).toHaveLength(2 + 6 + 3);
+			expect(harness.session.planningState.goal).toMatchObject({
+				status: "incomplete",
+				reason: "no progress in 5 turns in a row",
+			});
+		},
+	);
+
+	it("counts when it is any other, and the fifth ends the goal at once, with the last one as a reason", async () => {
+		const harness = await open();
+		const requests = answer(harness, [
+			failing("auth"),
+			undefined,
+			failing("auth"),
+			// This one does not count.
+			failing(),
+			failing("auth"),
+			failing("invalid_request", "Unknown tool"),
+		]);
+		await started(harness);
+		await waits(harness, requests, 1);
+		await pass(harness);
+		expect(requests).toHaveLength(3);
+		for (const minutes of [1, 2, 4]) await waits(harness, requests, minutes);
+		expect(status(harness)).toBe("active");
+		await pass(harness);
+		expect(requests).toHaveLength(6);
+		const reason = "no progress in 5 turns in a row; the last failure: Unknown tool";
+		expect(harness.session.planningState.goal).toMatchObject({ status: "incomplete", reason });
+		expect(goalMessages(harness).at(-1)).toEqual({
+			text: `The goal ended as incomplete: ${reason}.\n\n/goal resumes it.`,
+			display: true,
+		});
+	});
+
+	it("is cut in the reason to its limit", async () => {
+		const harness = await open();
+		answer(
+			harness,
+			Array.from({ length: 5 }, () => failing("auth", `Sign in again: ${"x".repeat(2_000)}`)),
+		);
+		await started(harness);
+		await pass(harness, 15 * MINUTE + 1);
+		const { goal } = harness.session.planningState;
+		expect(goal).toMatchObject({
+			status: "incomplete",
+			reason: expect.stringMatching(/^no progress in 5 turns in a row; the last failure: Sign in again: x+…$/),
+		});
+		expect(goal!.reason).toHaveLength(1_000);
+		expect(goalMessages(harness).at(-1)!.text).toBe(
+			`The goal ended as incomplete: ${goal!.reason}\n\n/goal resumes it.`,
+		);
+	});
+
+	it("starts the count over when it changed the goal, and its reason forgets earlier failures", async () => {
+		const harness = await open();
+		const change = () => callTool("update_goal", { add: ["The export writes every column"] });
+		const idle = Array.from({ length: 4 }, () => failing("auth"));
+		const requests = answer(harness, [...idle, change, failing()]);
+		await started(harness);
+		for (const minutes of [1, 2, 4]) await waits(harness, requests, minutes);
+		await pass(harness, 8 * MINUTE);
+		expect(requests).toHaveLength(6);
+		// It failed all the same: a fifth failure in a row.
+		await waits(harness, requests, 15);
+		await pass(harness, 3);
+		expect(status(harness)).toBe("active");
+		await pass(harness, 3);
+		expect(requests).toHaveLength(6 + 5);
+		expect(harness.session.planningState.goal).toMatchObject({
+			status: "incomplete",
+			reason: "no progress in 5 turns in a row",
+		});
+	});
+
+	it("counts once when an extension fails the delivery of its message", async () => {
 		const harness = await open({
 			extensionFactories: [
 				(volt) => {
@@ -815,14 +946,151 @@ describe("stopping a goal", () => {
 		});
 		const requests = answer(harness);
 		await started(harness);
-		await pass(harness, 3);
-		expect(status(harness)).toBe("stopped");
-		expect(goalMessages(harness).at(-1)).toEqual({
-			text: expect.stringMatching(
-				/^The goal stopped because its turn failed: .*message_end.*\n\n\/goal resumes it\.$/s,
-			),
-			display: true,
-		});
+		const turns = () => harness.eventsOfType("agent_settled").length;
+		expect(turns()).toBe(1);
+		await pass(harness);
+		expect(turns()).toBe(2);
+		for (const [index, minutes] of [1, 2, 4].entries()) {
+			await pass(harness, minutes * MINUTE - 1);
+			expect(turns()).toBe(2 + index);
+			await pass(harness);
+			expect(turns()).toBe(3 + index);
+		}
+		// The first turn made no progress either, so four failures end the goal, without another wait.
+		await pass(harness);
 		expect(requests).toHaveLength(1);
+		expect(harness.session.planningState.goal).toMatchObject({
+			status: "incomplete",
+			reason: expect.stringMatching(/^no progress in 5 turns in a row; the last failure: .*message_end/s),
+		});
+	});
+
+	it("counts once when it could not start, as without a model", async () => {
+		const harness = await open();
+		const requests = answer(harness);
+		await started(harness);
+		vi.spyOn(harness.session, "model", "get").mockReturnValue(undefined);
+		// Four such turns after the first one end the goal: at 1 s, and after 1, 2, and 4 minutes.
+		await pass(harness, 7 * MINUTE);
+		expect(status(harness)).toBe("active");
+		await pass(harness, 2);
+		expect(requests).toHaveLength(1);
+		expect(harness.session.planningState.goal).toMatchObject({
+			status: "incomplete",
+			reason: expect.stringMatching(/^no progress in 5 turns in a row; the last failure: No model selected/),
+		});
+	});
+});
+
+describe("a goal the log left active", () => {
+	/** Open a session whose last host was lost while it worked on a goal, with that host's queued goal message. */
+	async function reopen(options: { goal?: Partial<GoalState>; inputs?: SeedLogBuild } & HarnessOptions = {}) {
+		const { goal, inputs, ...harnessOptions } = options;
+		const sessionManager = SessionManager.inMemory();
+		const seeded = goalOf(sessionManager.getSessionId(), { status: "active", ...goal });
+		await sessionManager.logWriter.appendPlanningState({ mode: "build", plan: null, goal: seeded });
+		await sessionManager.logWriter.appendCustomMessageEntry(GOAL_CUSTOM_TYPE, formatGoalCheckpoint(seeded), true);
+		await sessionManager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT, false)]);
+		if (inputs) await seedSession(sessionManager, inputs);
+		return open({ sessionManager, ...harnessOptions });
+	}
+
+	const queuedInput: SeedLogBuild = (seed) =>
+		seed.clientInput("queued", "follow_up", { message: "And the import?" }, { queued: "follow_up" });
+
+	it("goes on once the recovered input has run", async () => {
+		const harness = await reopen({ inputs: queuedInput });
+		const requests = answer(harness);
+		await pass(harness, 3);
+		expect(harness.session.runsGoal).toBe(false);
+		expect(requests).toEqual([]);
+
+		await harness.session.resumeRecoveredClientInputs();
+		expect(requests).toEqual(["And the import?"]);
+		expect(harness.session.runsGoal).toBe(true);
+		await pass(harness);
+		expect(requests).toEqual(["And the import?", GOAL_CONTINUE_TEXT]);
+		expect(requests[1]).toContain("Check the current state before you repeat anything");
+		expect(status(harness)).toBe("active");
+		// Nothing says that it stopped, and the message the last host queued is not sent beside its own.
+		expect(goalMessages(harness).map(({ display }) => display)).toEqual([true, false]);
+		// The turns without progress count from the start.
+		await pass(harness, 10);
+		expect(requests).toHaveLength(1 + 5);
+		expect(status(harness)).toBe("incomplete");
+	});
+
+	it("goes on after recovered input that a hook failed", async () => {
+		const harness = await reopen({
+			inputs: queuedInput,
+			extensionFactories: [
+				(volt) => {
+					volt.on("message_end", ({ message }) =>
+						message.role === "user" ? { message: fauxAssistantMessage("Another role") } : undefined,
+					);
+				},
+			],
+		});
+		const requests = answer(harness);
+		await expect(harness.session.resumeRecoveredClientInputs()).rejects.toThrow("cannot change the role");
+		await pass(harness);
+		expect(requests).toEqual([GOAL_CONTINUE_TEXT]);
+	});
+
+	it("waits until input with an ambiguous outcome is discarded", async () => {
+		const harness = await reopen({
+			inputs: (seed) => seed.clientInput("lost", "prompt", { message: "Deploy it" }, { states: ["started"] }),
+		});
+		const requests = answer(harness);
+		await expect(harness.session.resumeRecoveredClientInputs()).rejects.toThrow("client_input_outcome_ambiguous");
+		await pass(harness, 3);
+		expect(harness.session.runsGoal).toBe(false);
+		expect(requests).toEqual([]);
+
+		await harness.session.discardAmbiguousClientInput("lost");
+		await harness.session.resumeRecoveredClientInputs();
+		expect(harness.session.runsGoal).toBe(true);
+		await pass(harness);
+		expect(requests).toEqual([GOAL_CONTINUE_TEXT]);
+	});
+
+	it("does not go on when it is stopped while the recovered input runs", async () => {
+		const harness = await reopen({ inputs: queuedInput });
+		const turn = held();
+		const requests = answer(harness, [turn.response]);
+		const recovery = harness.session.resumeRecoveredClientInputs();
+		await turn.asked;
+		const commit = Promise.withResolvers<void>();
+		const { conversation } = harness.control;
+		const setPlanning = conversation.setPlanning.bind(conversation);
+		vi.spyOn(conversation, "setPlanning").mockImplementationOnce(async (...change) => {
+			await commit.promise;
+			return setPlanning(...change);
+		});
+		const stopped = harness.session.stopGoal();
+		turn.release();
+		await recovery;
+		await pass(harness, 3);
+		expect(status(harness)).toBe("active");
+		expect(harness.session.runsGoal).toBe(false);
+		commit.resolve();
+		await stopped;
+		expect(status(harness)).toBe("stopped");
+		await pass(harness, 3);
+		expect(requests).toEqual(["And the import?"]);
+	});
+
+	it.each<{ name: string; goal: Partial<GoalState>; becomes: GoalState["status"] }>([
+		{ name: "the user stopped", goal: { status: "stopped" }, becomes: "stopped" },
+		{ name: "ended as incomplete", goal: { status: "incomplete", reason: "no progress" }, becomes: "incomplete" },
+		{ name: "is another session's", goal: { sessionId: "another-session" }, becomes: "stopped" },
+	])("does not go on with one that $name", async ({ goal, becomes }) => {
+		const harness = await reopen({ goal });
+		const requests = answer(harness);
+		await harness.session.resumeRecoveredClientInputs();
+		await pass(harness, 3);
+		expect(status(harness)).toBe(becomes);
+		expect(harness.session.runsGoal).toBe(false);
+		expect(requests).toEqual([]);
 	});
 });

@@ -44,7 +44,7 @@ Quitting the TUI detaches it; its conversation stays open in its worker. If a tu
 - **Stop turn and quit** (the default) stops the turn, waits up to a minute for it to settle, then quits.
 - **Leave running in background** quits and lets the turn finish in the worker.
 
-Other running work, such as background jobs, subagents, and reviews, keeps running in the worker without asking. `volt -c`, `volt -r`, `volt --session <id>`, or `/resume` attach to the conversation again, including while its turn still runs. Stopping the daemon (`volt daemon stop`, or `volt update`) lets each running turn finish for up to a minute, then closes every conversation; see [Background daemon](daemon.md#crashes-restarts-and-stopping).
+With an active [goal](usage.md#goals) it asks the same about the goal, also between the goal's turns. Other running work, such as background jobs, subagents, and reviews, keeps running in the worker without asking. `volt -c`, `volt -r`, `volt --session <id>`, or `/resume` attach to the conversation again, including while its turn still runs. Stopping the daemon (`volt daemon stop`, or `volt update`) lets each running turn finish for up to a minute, then closes every conversation; see [Background daemon](daemon.md#crashes-restarts-and-stopping).
 
 ### Several Terminals and Phones
 
@@ -52,9 +52,9 @@ Any number of terminals, and paired phones, can show the same conversation at on
 
 ### When a Conversation Closes
 
-A worker keeps a conversation open while a client shows it and while it is active: a turn or another operation runs, or work runs (a background job, a subagent, a review, an approved host action, or extension work). Once no client is attached and it is idle, the conversation stays open for 30 minutes by default, so attaching again is quick, then closes and its extensions receive `session_shutdown`; see [Background daemon](daemon.md#retention-and-background). Work suspended since a restart and host actions still waiting for approval do not keep it open.
+A worker keeps a conversation open while a client shows it and while it is active: a turn or another operation runs, a [goal](usage.md#goals) is active, or work runs (a background job, a subagent, a review, an approved host action, or extension work). Once no client is attached and it is idle, the conversation stays open for 30 minutes by default, so attaching again is quick, then closes and its extensions receive `session_shutdown`; see [Background daemon](daemon.md#retention-and-background). Work suspended since a restart and host actions still waiting for approval do not keep it open.
 
-A conversation started with `volt --no-session` exists only in its worker's memory. Only the terminal that started it can attach, it is not listed, and it ends 10 seconds after that terminal leaves it.
+A conversation started with `volt --no-session` exists only in its worker's memory. Only the terminal that started it can attach, it is not listed, and once that terminal has left, it ends when it has been idle for 10 seconds.
 
 If a worker crashes, a turn it was running is lost. The TUI shows `Reconnecting` and opens the conversation again from what was saved.
 
@@ -104,7 +104,7 @@ Extensions observe the stop through the aborted `ctx.signal` of their commands a
 
 ### Work and Switching Sessions
 
-Background jobs, subagents, reviews, host actions, and extension work are work items of the session that started them (see [Session Format](session-format.md#work-entries-host-only)); `/work` lists them. In interactive Volt, `/clear`, `/resume`, `/fork`, `/clone`, and `/import` move the terminal even while work runs: the work keeps running in the session's worker, which keeps the session open until it is idle and then closes it as described in [When a Conversation Closes](#when-a-conversation-closes). `/clear` stops a running turn or an active goal first, which also cancels the background jobs running then; the other commands leave them running. `volt --mode rpc` and SDK hosts refuse to leave a session while work runs, and so does a session change an extension command starts unless another client stays on the session: cancel the work in `/work` or wait for it to finish. Work suspended since a restart, such as a subagent that was running when Volt stopped, does not hold the session; it stays in `/work` until you resume or cancel it.
+Background jobs, subagents, reviews, host actions, and extension work are work items of the session that started them (see [Session Format](session-format.md#work-entries-host-only)); `/work` lists them. In interactive Volt, `/clear`, `/resume`, `/fork`, `/clone`, and `/import` move the terminal even while work runs: the work keeps running in the session's worker, which keeps the session open until it is idle and then closes it as described in [When a Conversation Closes](#when-a-conversation-closes). `/clear` stops a running turn or an active goal first, which also cancels the background jobs running then; the other commands leave them running. `volt --mode rpc` and SDK hosts refuse to leave a session while work runs or a goal is active, and so does a session change an extension command starts unless another client stays on the session: cancel the work in `/work` or wait for it to finish, and stop the goal. Work suspended since a restart, such as a subagent that was running when Volt stopped, does not hold the session; it stays in `/work` until you resume or cancel it.
 
 ## Resuming and Deleting Sessions
 

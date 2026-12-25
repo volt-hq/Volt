@@ -603,6 +603,101 @@ describe("TUI model, mode, and settings commands", () => {
 		expect(harness.faux.state.callCount).toBe(scenario.running ? 1 : 0);
 	});
 
+	describe("quitting", () => {
+		type Quitting = { shutdown(): Promise<void> };
+		const GOAL_CHOICES = ["A goal is active", "Stop goal and quit", "Leave running in background"];
+
+		/**
+		 * A TUI that quits without ending the test's process; with `inBackground`, its conversation goes on without it, as
+		 * one in a daemon worker does. `goal` is active and waits between its turns.
+		 */
+		async function quittable({ goal, inBackground }: { goal: boolean; inBackground: boolean }) {
+			const harness = await createTuiHarness({ globalSettings: SETTINGS });
+			harnesses.push(harness);
+			const connector = Object.assign(harness.connector, inBackground ? { runsInBackground: true } : {});
+			const tui = await harness.startMode({ connector, columns: 110, rows: 40 });
+			const { session } = harness.startup;
+			if (goal) {
+				await session.sessionWriter.appendPlanningState(goalState("active"));
+				await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe("active"));
+			}
+			const shutdown = vi.spyOn(tui.mode as unknown as Quitting, "shutdown").mockResolvedValue();
+			return { harness, tui, session, shutdown, intent: vi.spyOn(tui.store.client, "intent") };
+		}
+
+		/** Have a turn run that ends only as it is stopped. */
+		async function runTurn({ harness, tui, session }: Awaited<ReturnType<typeof quittable>>): Promise<void> {
+			const turn = heldTurn("Never");
+			harness.faux.setResponses([turn.response]);
+			void session.prompt("Go on");
+			await turn.started;
+			await vi.waitFor(() => expect(tui.store.phase?.operation).toBe("turn"));
+		}
+
+		it.each([
+			{ turn: false, when: "between a goal's turns" },
+			{ turn: true, when: "during a goal's turn" },
+		])("asks whether to stop the goal or leave it running, $when", async ({ turn }) => {
+			const quitting = await quittable({ goal: true, inBackground: true });
+			const { tui, session, shutdown, intent } = quitting;
+			if (turn) await runTurn(quitting);
+
+			const dismissed = tui.submit("/quit");
+			await waitForScreen(tui, ...GOAL_CHOICES);
+			tui.terminal.sendInput(ESC);
+			await dismissed;
+			expect(shutdown).not.toHaveBeenCalled();
+
+			const left = tui.submit("/quit");
+			await choose(tui, "Leave running in background");
+			await left;
+			expect(shutdown).toHaveBeenCalledTimes(1);
+			expect(intent).not.toHaveBeenCalled();
+			expect(session.planningState.goal?.status).toBe("active");
+
+			shutdown.mockImplementationOnce(async () => {
+				expect(session.planningState.goal?.status).toBe("stopped");
+				expect(session.isBusy).toBe(false);
+			});
+			const stopped = tui.submit("/quit");
+			await choose(tui, "Stop goal and quit");
+			await stopped;
+			expect(intent.mock.calls).toEqual([["abort"]]);
+			expect(shutdown).toHaveBeenCalledTimes(2);
+		});
+
+		it("asks about the turn without a goal, and nothing when neither runs", async () => {
+			const quitting = await quittable({ goal: false, inBackground: true });
+			const { tui, shutdown } = quitting;
+			await tui.submit("/quit");
+			expect(shutdown).toHaveBeenCalledTimes(1);
+			await runTurn(quitting);
+			const asked = tui.submit("/quit");
+			await waitForScreen(tui, "A turn is running", "Stop turn and quit", "Leave running in background");
+			await choose(tui, "Stop turn and quit");
+			await asked;
+			expect(shutdown).toHaveBeenCalledTimes(2);
+		});
+
+		it("warns once that a goal is active where the conversation ends with the TUI", async () => {
+			const quitting = await quittable({ goal: true, inBackground: false });
+			const { tui, shutdown } = quitting;
+			// Both quits come in the same moment, however long the turn takes to start between them.
+			const now = Date.now();
+			const quit = async () => {
+				const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+				await tui.submit("/quit");
+				clock.mockRestore();
+			};
+			await quit();
+			await waitForScreen(tui, "Work is active; quitting will interrupt it.");
+			expect(shutdown).not.toHaveBeenCalled();
+			await runTurn(quitting);
+			await quit();
+			expect(shutdown).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	it("selects a model by reference or in the selector, keeping it as the default", async () => {
 		const { harness, tui } = await start({
 			extension: fastProvider().extension,

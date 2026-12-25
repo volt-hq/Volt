@@ -42,7 +42,7 @@ import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionCompaction } from "./compaction.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
 import type { SessionGitContext } from "./git-context.ts";
-import type { SessionGoal } from "./goal.ts";
+import type { SessionGoal, TurnFailure } from "./goal.ts";
 import type { SessionJobs } from "./jobs.ts";
 import type { SessionPromptCache } from "./prompt-cache.ts";
 import type { SessionPrompting } from "./prompting.ts";
@@ -113,7 +113,7 @@ export class SessionEvents {
 	private readonly toolExecutions = new Map<string, PendingToolExecution>();
 	private errorMessage: string | undefined;
 	/** The error the run's last response ended with. Unlike `errorMessage`, an abort sets none. */
-	private failure: string | undefined;
+	private failure: TurnFailure | undefined;
 	/** The abort signal of the operation the run belongs to; the next one may hold the conversation as its turn settles. */
 	private operationSignal: AbortSignal | undefined;
 	/** When the active operation's abort source was first observed, for diagnostics. */
@@ -535,7 +535,10 @@ export class SessionEvents {
 			if (event.message.role === "assistant") {
 				const { error, stopReason } = event.message;
 				if (error) this.errorMessage = error.message;
-				this.failure = stopReason === "error" ? (error?.message ?? "Unknown error") : undefined;
+				this.failure =
+					stopReason === "error"
+						? { kind: error?.kind ?? "unknown", message: error?.message ?? "Unknown error" }
+						: undefined;
 			}
 		} else if (event.type === "agent_end") {
 			this.streaming = undefined;
