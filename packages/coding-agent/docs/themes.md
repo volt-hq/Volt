@@ -250,7 +250,7 @@ Editor border colors indicating thinking level (visual hierarchy from subtle to 
 
 | Token | Purpose |
 |-------|---------|
-| `planMode` | Editor border in Plan mode, the transcript divider where the mode changes, and the plan status marks |
+| `planMode` | Editor border in Plan mode, the transcript divider where Plan mode starts, and the plan status marks |
 
 ### HTML Export (optional)
 
