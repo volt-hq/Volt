@@ -806,7 +806,7 @@ Persisted factories and store queries are asynchronous. `inMemory()` remains syn
 - `await SessionManager.create(cwd, sessionDir?, options?)` - Create and durably reserve a persisted session. `options` takes `id`, `parentSession` (a `SessionReference`), and `origin`.
 - `await SessionManager.open(ref, cwdOverride?)` - Open a session for writing. Takes the session's lock; throws `ConversationLockedError` (`code: "conversation_locked"`) while another host has it open.
 - `await SessionManager.openReadOnly(ref, cwdOverride?)` - Open a session to read it. Takes no lock, so it works while the session is open elsewhere; every write throws.
-- `await SessionManager.continueRecent(cwd, sessionDir?)` - Open the most recent visible or pending-input session, or create one.
+- `await SessionManager.continueRecent(cwd, sessionDir?)` - Open the most recent visible or pending-input session that is not a subagent's, or create one.
 - `await SessionManager.findContinuation(cwd, sessionDir?)` - Find that session's reference without opening it.
 - `SessionManager.inMemory(cwd?, options?)` - Create a session without persistence.
 - `await SessionManager.openInMemory(log, cwd?)` - Open an in-memory session over an existing `ConversationLog`.
