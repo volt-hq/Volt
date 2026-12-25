@@ -48,6 +48,7 @@ import type {
 	AutocompleteProvider,
 	EditorComponent,
 	Keybinding,
+	LoaderIndicatorOptions,
 	MarkdownTheme,
 	OverlayHandle,
 	ProgramResume,
@@ -154,6 +155,7 @@ import {
 	type Theme,
 	theme,
 } from "../../core/theme/runtime.ts";
+import type { ThemeColor } from "../../core/theme/types.ts";
 import { formatDuration } from "../../core/tools/render-utils.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
@@ -187,6 +189,8 @@ import { TuiStore, type TuiStoreChange } from "./client/tui-store.ts";
 import { ConversationWork } from "./client/work-view.ts";
 import { readCompactionOutcome } from "./compaction-outcome.ts";
 import { ArminComponent } from "./components/armin.ts";
+import { ComposerBorderAnimator } from "./components/art/composer-border.ts";
+import { createWorkingBoltIndicator } from "./components/art/working-bolt.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CountdownTimer } from "./components/countdown-timer.ts";
@@ -630,6 +634,7 @@ export class InteractiveMode {
 	private revealedCompletedPlanId: string | undefined;
 	private defaultEditor: CustomEditor;
 	private editor: EditorComponent;
+	private readonly composerBorder: ComposerBorderAnimator;
 	private fdPath: string | undefined;
 	private editorContainer: Container;
 	private footer: FooterComponent;
@@ -899,12 +904,15 @@ export class InteractiveMode {
 		});
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
 		const autocompleteMaxVisible = this.settingsManager.getAutocompleteMaxVisible();
+		this.composerBorder = new ComposerBorderAnimator(() => this.ui.requestRender());
 		this.defaultEditor = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
 			topBorderLabel: this.planning().mode === "plan" ? PLAN_MODE_EDITOR_LABEL : "ASK VOLT · BUILD",
 			placeholder: "Type a request or / for commands",
 		});
+		this.defaultEditor.borderSideRenderer = (side, rowIndex, rowCount) =>
+			this.composerBorder.renderSide(side, rowIndex, rowCount);
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
@@ -1273,6 +1281,10 @@ export class InteractiveMode {
 		// Set up theme file watcher
 		onThemeChange(() => {
 			this.ui.invalidate();
+			this.composerBorder.invalidate();
+			if (this.loadingAnimation && APP_NAME === "volt") {
+				this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+			}
 			this.updateEditorBorderColor();
 			// Scrollback shows the old theme: regular mode redraws it.
 			if (this.renderer instanceof TuiMainScreen) this.renderer.replayScrollback();
@@ -2716,12 +2728,39 @@ export class InteractiveMode {
 		}
 	}
 
+	private activeEditorBorderToken(): ThemeColor {
+		if (this.isBashMode) return "bashMode";
+		if (this.planning().mode === "plan") return "planMode";
+		switch (this.store.state.thinkingLevel || "off") {
+			case "minimal":
+				return "thinkingMinimal";
+			case "low":
+				return "thinkingLow";
+			case "medium":
+				return "thinkingMedium";
+			case "high":
+				return "thinkingHigh";
+			case "xhigh":
+				return "thinkingXhigh";
+			default:
+				return "thinkingOff";
+		}
+	}
+
+	private getWorkingBoltIndicator(): LoaderIndicatorOptions | undefined {
+		if (APP_NAME !== "volt") return undefined;
+		const token = this.activeEditorBorderToken();
+		const modeToken = token === "planMode" || token === "bashMode" ? token : undefined;
+		return createWorkingBoltIndicator({ modeToken });
+	}
+
 	private createWorkingLoader(): Loader {
 		return new Loader(
 			this.ui,
 			(spinner) => theme.fg("accent", spinner),
 			(text) => theme.fg("muted", text),
 			this.getWorkingLoaderMessage(),
+			this.getWorkingBoltIndicator(),
 		);
 	}
 
@@ -4875,11 +4914,13 @@ export class InteractiveMode {
 	/** The composer's border and label: its mode (shell, Plan, Build), thinking level, and a ready plan's cue. */
 	private updateEditorBorderColor(streaming = this.runActive()): void {
 		const planning = this.planning();
-		this.editor.borderColor = this.isBashMode
-			? theme.getBashModeBorderColor()
-			: planning.mode === "plan"
-				? theme.getPlanModeBorderColor()
-				: theme.getThinkingBorderColor(this.store.state.thinkingLevel || "off");
+		const previousToken = this.composerBorder.activeToken;
+		const token = this.activeEditorBorderToken();
+		this.composerBorder.setMode(token, streaming);
+		this.editor.borderColor = (text) => this.composerBorder.renderLine(text);
+		if (this.loadingAnimation && token !== previousToken && APP_NAME === "volt") {
+			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+		}
 		const focused = this.ui.getFocusedComponent();
 		this.editor.setTopBorderLabel?.(
 			editorTopBorderLabelForState({
@@ -8464,6 +8505,7 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		this.composerBorder.stop();
 		if (this.builtInHeader instanceof StartupHeaderComponent) {
 			this.builtInHeader.stopAnimation();
 		}
