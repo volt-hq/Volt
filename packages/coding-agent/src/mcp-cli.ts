@@ -7,6 +7,7 @@ import { loadMcpConfig } from "./core/mcp/config-loader.ts";
 import { McpConfigWriter } from "./core/mcp/config-writer.ts";
 import { McpManager } from "./core/mcp/manager.ts";
 import { McpMetadataCache } from "./core/mcp/metadata-cache.ts";
+import type { McpOAuthCallback } from "./core/mcp/oauth-flow.ts";
 import { McpOAuthStore } from "./core/mcp/oauth-store.ts";
 import { McpOutputStore } from "./core/mcp/output-store.ts";
 import type { McpGatewayExecutionContext, McpGatewayInput } from "./core/mcp/types.ts";
@@ -164,20 +165,15 @@ function parseOptionalJsonArgs(value: string | undefined): Record<string, unknow
 	return parsed as Record<string, unknown>;
 }
 
-interface OAuthCallbackResult {
-	code: string;
-	state?: string;
-}
-
 async function createOAuthLoopbackReceiver(): Promise<{
 	redirectUrl: string;
-	waitForCallback: () => Promise<OAuthCallbackResult>;
+	waitForCallback: () => Promise<McpOAuthCallback>;
 	close: () => Promise<void>;
 }> {
 	const callbackPath = `/mcp/oauth/callback/${randomBytes(16).toString("base64url")}`;
-	let resolveCallback: ((value: OAuthCallbackResult) => void) | undefined;
+	let resolveCallback: ((value: McpOAuthCallback) => void) | undefined;
 	let rejectCallback: ((error: Error) => void) | undefined;
-	const callback = new Promise<OAuthCallbackResult>((resolve, reject) => {
+	const callback = new Promise<McpOAuthCallback>((resolve, reject) => {
 		resolveCallback = resolve;
 		rejectCallback = reject;
 	});
@@ -194,6 +190,10 @@ async function createOAuthLoopbackReceiver(): Promise<{
 				response.writeHead(404).end("Not found");
 				return;
 			}
+			const answer = {
+				state: url.searchParams.get("state") ?? undefined,
+				iss: url.searchParams.get("iss") ?? undefined,
+			};
 			const error = url.searchParams.get("error");
 			if (error) {
 				response
@@ -203,7 +203,7 @@ async function createOAuthLoopbackReceiver(): Promise<{
 						"referrer-policy": "no-referrer",
 					})
 					.end("<h1>Volt MCP authorization failed</h1><p>You can close this tab.</p>");
-				rejectCallback?.(new Error(`OAuth error: ${error}`));
+				resolveCallback?.({ ...answer, error });
 				return;
 			}
 			const code = url.searchParams.get("code");
@@ -219,7 +219,7 @@ async function createOAuthLoopbackReceiver(): Promise<{
 					"referrer-policy": "no-referrer",
 				})
 				.end("<h1>Volt MCP authorization complete</h1><p>You can close this tab and return to Volt.</p>");
-			resolveCallback?.({ code, state: url.searchParams.get("state") ?? undefined });
+			resolveCallback?.({ ...answer, code });
 		} catch (error) {
 			rejectCallback?.(error instanceof Error ? error : new Error(String(error)));
 		}
@@ -278,8 +278,7 @@ async function runBrowserAuth(manager: McpManager, serverId: string, json: boole
 		const callback = await receiver.waitForCallback();
 		return manager.completeServerBrowserAuth(serverId, {
 			redirectUrl: started.redirectUrl ?? receiver.redirectUrl,
-			code: callback.code,
-			state: callback.state,
+			...callback,
 		});
 	} finally {
 		await receiver.close();

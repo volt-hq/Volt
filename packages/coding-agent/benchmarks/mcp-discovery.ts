@@ -195,11 +195,9 @@ export function createDiscoveryBenchmarkFixture(catalog: DiscoveryCatalog, state
 				const tools = catalog.servers.find((entry) => entry.id === server.id)!.tools;
 				const connection: McpClientConnection = {
 					getServerVersion: () => ({ name: server.id, version: "1" }),
-					listTools: async (params) => {
-						transport.toolPages++;
-						const start = Number(params?.cursor ?? 0);
-						const end = Math.min(tools.length, start + 100);
-						return { tools: tools.slice(start, end), ...(end < tools.length ? { nextCursor: String(end) } : {}) };
+					listTools: async () => {
+						transport.toolPages += Math.max(1, Math.ceil(tools.length / 100));
+						return { tools: [...tools] };
 					},
 					listResources: async () => ({ resources: [] }),
 					listPrompts: async () => ({ prompts: [] }),

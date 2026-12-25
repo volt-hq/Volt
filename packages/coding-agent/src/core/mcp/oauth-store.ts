@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import type { OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js";
-import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type {
+	OAuthDiscoveryState,
+	StoredOAuthClientInformation,
+	StoredOAuthTokens,
+} from "@modelcontextprotocol/client";
 import { getAgentDir } from "../../config.ts";
 import { type AuthStorageBackend, FileAuthStorageBackend } from "../auth-storage.ts";
 import type { McpResolvedServerConfig } from "./types.ts";
@@ -9,8 +12,8 @@ import type { McpResolvedServerConfig } from "./types.ts";
 export interface McpOAuthStoredRecord {
 	serverId: string;
 	serverUrl: string;
-	clientInformation?: OAuthClientInformationMixed;
-	tokens?: OAuthTokens;
+	clientInformation?: StoredOAuthClientInformation;
+	tokens?: StoredOAuthTokens;
 	codeVerifier?: string;
 	state?: string;
 	discoveryState?: OAuthDiscoveryState;
@@ -81,7 +84,7 @@ function recordKey(server: McpResolvedServerConfig): string {
 }
 
 function clientInformationMatchesRedirect(
-	clientInformation: OAuthClientInformationMixed | undefined,
+	clientInformation: StoredOAuthClientInformation | undefined,
 	redirectUrl: string | URL | undefined,
 ): boolean {
 	if (!clientInformation || !redirectUrl || !("redirect_uris" in clientInformation)) {
@@ -121,7 +124,7 @@ export class McpOAuthStore {
 	getClientInformation(
 		server: McpResolvedServerConfig,
 		redirectUrl?: string | URL,
-	): OAuthClientInformationMixed | undefined {
+	): StoredOAuthClientInformation | undefined {
 		const clientInformation = this.getRecord(server)?.clientInformation;
 		return clientInformationMatchesRedirect(clientInformation, redirectUrl) ? clientInformation : undefined;
 	}

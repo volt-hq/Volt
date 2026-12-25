@@ -1,4 +1,4 @@
-import type { Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
+import type { SdkLogger, Tool as SdkTool } from "@modelcontextprotocol/client";
 import type { McpRisk } from "./types.ts";
 
 const TOKEN_START = "(?:^|[^a-z0-9])";
@@ -518,3 +518,8 @@ export function sanitizeMcpArguments(value: unknown, depth = 0): unknown {
 	}
 	return result;
 }
+
+/** Where the MCP SDK reports a problem it works around. Its messages can quote a server's reply, so they are redacted. */
+export const mcpSdkLogger: SdkLogger = {
+	warn: (...args) => console.warn(redactMcpText(args.map(String).join(" "))),
+};

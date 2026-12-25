@@ -897,7 +897,14 @@ export const INTENT_SCHEMAS = {
 	},
 	"mcp.auth_complete": {
 		input: Type.Object(
-			{ server, redirectUrl: Type.String(), code: Type.String(), state: Type.Optional(Type.String()) },
+			{
+				server,
+				redirectUrl: Type.String(),
+				code: Type.String(),
+				state: Type.Optional(Type.String()),
+				/** The callback's `iss`: the authorization server that answered. Required when that server announces it. */
+				iss: Type.Optional(Type.String()),
+			},
 			closed,
 		),
 		output: RpcMcpAuthResponseSchema,

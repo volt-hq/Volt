@@ -3,12 +3,11 @@ import type {
 	GetPromptResult,
 	ListPromptsResult,
 	ListResourcesResult,
-	ListToolsResult,
 	Prompt,
 	ReadResourceResult,
 	Resource,
 	Tool as SdkTool,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/client";
 import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { omitUndefined } from "../../utils/json.ts";
 import { getMcpServerAuthState } from "./auth.ts";
@@ -22,19 +21,21 @@ import {
 import type { McpMetadataCache } from "./metadata-cache.ts";
 import type { McpOAuthStore } from "./oauth-store.ts";
 import { redactMcpText } from "./safety.ts";
-import type {
-	McpAuthState,
-	McpCallProgress,
-	McpClientConnection,
-	McpClientFactory,
-	McpMetadataCategory,
-	McpRecentCallSummary,
-	McpRequestOptions,
-	McpResolvedServerConfig,
-	McpServerMetadata,
-	McpServerStatus,
-	McpServerSummary,
-	McpSettings,
+import {
+	MAX_MCP_LIST_PAGES,
+	type McpAuthState,
+	type McpCallProgress,
+	McpCatalogTooLargeError,
+	type McpClientConnection,
+	type McpClientFactory,
+	type McpMetadataCategory,
+	type McpRecentCallSummary,
+	type McpRequestOptions,
+	type McpResolvedServerConfig,
+	type McpServerMetadata,
+	type McpServerStatus,
+	type McpServerSummary,
+	type McpSettings,
 } from "./types.ts";
 
 const MAX_RECENT_CALLS = 25;
@@ -286,7 +287,9 @@ export class McpServerSupervisor {
 		return this.withConnection(signal, async (connection) => {
 			this.setState({ status: "discovering" });
 			try {
-				const tools = refreshTools ? await this.listAllTools(connection, signal) : undefined;
+				const tools = refreshTools
+					? (await connection.listTools(this.metadataRequestOptions(signal))).tools
+					: undefined;
 				const resources = refreshResources
 					? options.strict
 						? await this.listAllResources(connection, signal)
@@ -330,10 +333,7 @@ export class McpServerSupervisor {
 
 	async listResources(cursor: string | undefined, signal?: AbortSignal): Promise<ListResourcesResult> {
 		return this.withConnection(signal, (connection) =>
-			connection.listResources(
-				cursor ? { cursor } : undefined,
-				requestOptions(signal, getServerTimeoutMs(this.server, this.settings, "metadata")),
-			),
+			connection.listResources(cursor ? { cursor } : undefined, this.metadataRequestOptions(signal)),
 		);
 	}
 
@@ -348,10 +348,7 @@ export class McpServerSupervisor {
 
 	async listPrompts(cursor: string | undefined, signal?: AbortSignal): Promise<ListPromptsResult> {
 		return this.withConnection(signal, (connection) =>
-			connection.listPrompts(
-				cursor ? { cursor } : undefined,
-				requestOptions(signal, getServerTimeoutMs(this.server, this.settings, "metadata")),
-			),
+			connection.listPrompts(cursor ? { cursor } : undefined, this.metadataRequestOptions(signal)),
 		);
 	}
 
@@ -430,49 +427,42 @@ export class McpServerSupervisor {
 		};
 	}
 
-	private async listAllTools(connection: McpClientConnection, signal: AbortSignal | undefined): Promise<SdkTool[]> {
-		const tools: SdkTool[] = [];
-		let cursor: string | undefined;
-		do {
-			const result: ListToolsResult = await connection.listTools(
-				cursor ? { cursor } : undefined,
-				requestOptions(signal, getServerTimeoutMs(this.server, this.settings, "metadata")),
-			);
-			tools.push(...result.tools);
-			cursor = result.nextCursor;
-		} while (cursor);
-		return tools;
-	}
-
 	private async listAllResources(
 		connection: McpClientConnection,
 		signal: AbortSignal | undefined,
 	): Promise<Resource[]> {
-		const resources: Resource[] = [];
-		let cursor: string | undefined;
-		do {
-			const result: ListResourcesResult = await connection.listResources(
-				cursor ? { cursor } : undefined,
-				requestOptions(signal, getServerTimeoutMs(this.server, this.settings, "metadata")),
-			);
-			resources.push(...result.resources);
-			cursor = result.nextCursor;
-		} while (cursor);
-		return resources;
+		return this.listAllPages("resources", async (cursor) => {
+			const { resources, nextCursor } = await connection.listResources(cursor, this.metadataRequestOptions(signal));
+			return { items: resources, nextCursor };
+		});
 	}
 
 	private async listAllPrompts(connection: McpClientConnection, signal: AbortSignal | undefined): Promise<Prompt[]> {
-		const prompts: Prompt[] = [];
+		return this.listAllPages("prompts", async (cursor) => {
+			const { prompts, nextCursor } = await connection.listPrompts(cursor, this.metadataRequestOptions(signal));
+			return { items: prompts, nextCursor };
+		});
+	}
+
+	private async listAllPages<T>(
+		category: McpMetadataCategory,
+		readPage: (params: { cursor: string } | undefined) => Promise<{ items: T[]; nextCursor?: string }>,
+	): Promise<T[]> {
+		const items: T[] = [];
 		let cursor: string | undefined;
-		do {
-			const result: ListPromptsResult = await connection.listPrompts(
-				cursor ? { cursor } : undefined,
-				requestOptions(signal, getServerTimeoutMs(this.server, this.settings, "metadata")),
-			);
-			prompts.push(...result.prompts);
-			cursor = result.nextCursor;
-		} while (cursor);
-		return prompts;
+		for (let pages = 0; pages < MAX_MCP_LIST_PAGES; pages++) {
+			const page = await readPage(cursor ? { cursor } : undefined);
+			items.push(...page.items);
+			cursor = page.nextCursor;
+			if (!cursor) {
+				return items;
+			}
+		}
+		throw new McpCatalogTooLargeError(this.server.id, category);
+	}
+
+	private metadataRequestOptions(signal: AbortSignal | undefined): McpRequestOptions {
+		return requestOptions(signal, getServerTimeoutMs(this.server, this.settings, "metadata"));
 	}
 
 	private async commitMetadata(commit: () => McpServerMetadata): Promise<McpServerMetadata> {

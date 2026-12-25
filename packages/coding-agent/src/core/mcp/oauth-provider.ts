@@ -1,13 +1,15 @@
 import { randomBytes } from "node:crypto";
-import type { OAuthClientProvider, OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js";
 import type {
 	AuthorizationServerMetadata,
-	OAuthClientInformationMixed,
 	OAuthClientMetadata,
-	OAuthTokens,
-} from "@modelcontextprotocol/sdk/shared/auth.js";
+	OAuthClientProvider,
+	OAuthDiscoveryState,
+	StoredOAuthClientInformation,
+	StoredOAuthTokens,
+} from "@modelcontextprotocol/client";
 import { VERSION } from "../../config.ts";
 import type { McpOAuthStore } from "./oauth-store.ts";
+import { mcpSdkLogger } from "./safety.ts";
 import type { McpResolvedServerConfig } from "./types.ts";
 
 const DEFAULT_REDIRECT_URL = "http://127.0.0.1/mcp/oauth/callback";
@@ -75,7 +77,7 @@ function assertSafeDiscoveryState(state: OAuthDiscoveryState): void {
  * Pre-registered credentials carry the configured authorization server as
  * `issuer`, so the SDK and the device flow never present them to another one.
  */
-function staticClientInformation(server: McpResolvedServerConfig): OAuthClientInformationMixed | undefined {
+function staticClientInformation(server: McpResolvedServerConfig): StoredOAuthClientInformation | undefined {
 	const clientId = server.auth?.clientId?.trim();
 	if (!clientId) {
 		return undefined;
@@ -112,6 +114,7 @@ function clientMetadata(options: VoltMcpOAuthProviderOptions): OAuthClientMetada
 }
 
 export class VoltMcpOAuthProvider implements OAuthClientProvider {
+	readonly sdkLogger = mcpSdkLogger;
 	private server: McpResolvedServerConfig;
 	private store: McpOAuthStore;
 	private redirectUrlValue: string | URL | undefined;
@@ -124,7 +127,7 @@ export class VoltMcpOAuthProvider implements OAuthClientProvider {
 	 * register again, so without this the SDK refuses an authorization server other
 	 * than the configured issuer instead of registering a replacement client there.
 	 */
-	saveClientInformation?: (clientInformation: OAuthClientInformationMixed) => void;
+	saveClientInformation?: (clientInformation: StoredOAuthClientInformation) => void;
 
 	constructor(options: VoltMcpOAuthProviderOptions) {
 		this.server = options.server;
@@ -165,17 +168,17 @@ export class VoltMcpOAuthProvider implements OAuthClientProvider {
 		return this.stateValue;
 	}
 
-	clientInformation(): OAuthClientInformationMixed | undefined {
+	clientInformation(): StoredOAuthClientInformation | undefined {
 		return (
 			staticClientInformation(this.server) ?? this.store.getClientInformation(this.server, this.redirectUrlValue)
 		);
 	}
 
-	tokens(): OAuthTokens | undefined {
+	tokens(): StoredOAuthTokens | undefined {
 		return this.store.getRecord(this.server)?.tokens;
 	}
 
-	saveTokens(tokens: OAuthTokens): void {
+	saveTokens(tokens: StoredOAuthTokens): void {
 		this.store.patchRecord(this.server, { tokens });
 	}
 
