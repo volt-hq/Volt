@@ -25,17 +25,22 @@ export function windowsPowerShellPath(): string {
 }
 
 /**
+ * What to give Windows PowerShell as its environment: a copy of `environment` without `PSModulePath`. The value
+ * PowerShell 7 sets, which a Volt started from it inherits, points 5.1 at modules it cannot load; without one, 5.1 uses
+ * its own.
+ */
+export function windowsPowerShellEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	return Object.fromEntries(Object.entries(environment).filter(([name]) => name.toLowerCase() !== "psmodulepath"));
+}
+
+/**
  * Run a fixed script in the Windows PowerShell 5.1 that is part of Windows, without a window, and resolve with its
  * stdout. A rejection's message is one line that says why, without the script. Write the script with single quotes only:
  * it travels on the command line.
  */
 export async function runWindowsPowerShell(script: string, options: WindowsPowerShellOptions): Promise<string> {
 	const program = windowsPowerShellPath();
-	const env: NodeJS.ProcessEnv = { ...process.env, ...options.env };
-	// The value PowerShell 7 sets points 5.1 at modules it cannot load; without one, 5.1 uses its own.
-	for (const name of Object.keys(env)) {
-		if (name.toLowerCase() === "psmodulepath") delete env[name];
-	}
+	const env = windowsPowerShellEnvironment({ ...process.env, ...options.env });
 	return new Promise((resolve, reject) => {
 		const child = execFile(
 			program,

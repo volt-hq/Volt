@@ -164,6 +164,7 @@ describe("readClipboardText", () => {
 				encoding: "utf8",
 				maxBuffer: 50 * 1024 * 1024,
 				timeout: 5000,
+				env: expect.any(Object),
 			},
 			expect.any(Function),
 		);
