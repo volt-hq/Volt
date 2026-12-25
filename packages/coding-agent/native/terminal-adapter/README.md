@@ -22,7 +22,7 @@ scripts or separate adapter downloads are needed.
 
 ## Lifetime and isolation
 
-Each invocation starts a short-lived bootstrap process. It locates or starts a dedicated UI host using an owner-private directory under the agent directory. Keep that directory private to your OS account. The adapter and host exchange single-use proofs over loopback before passing input or output. The adapter owns raw mode, resize notifications and external editor execution. The UI host continues running for ten seconds after its last terminal closes.
+Each invocation starts a short-lived bootstrap process. It locates or starts a dedicated UI host using an owner-private directory under the agent directory. Keep that directory private to your OS account. The adapter and host exchange single-use proofs over loopback before passing input or output. The adapter owns raw mode, resize notifications and external editor execution. The host chooses the editor's program and arguments. The adapter runs exactly those and reports one of three answers: the editor ended with an error, ended well, or could not start. The UI host continues running for ten seconds after its last terminal closes.
 
 The user, installation, working directory and launch environment must match. Volt removes the terminal identifiers and program resume token before starting a host. Each view privately restores its own identifiers for the daemon connection. The resume token stays out of the daemon, workers and editor. Project trust still runs through the normal worker path. Different views own their own protocol clients, render state, bindings and themes. Extension code continues running in conversation workers.
 

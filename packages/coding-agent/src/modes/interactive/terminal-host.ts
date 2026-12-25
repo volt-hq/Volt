@@ -12,7 +12,7 @@ import { assertValidSessionId } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { withViewTheme } from "../../core/theme/active.ts";
 import { runInteractive } from "../../main-interactive.ts";
-import { type TerminalView, views } from "./terminal-view.ts";
+import { type ForegroundOutcome, type TerminalView, views } from "./terminal-view.ts";
 
 export function runInTerminalView<T>(view: TerminalView, run: () => T): T {
 	return views.run(view, () => withTerminalContext(view.env, () => withViewTheme(run)));
@@ -21,6 +21,8 @@ export function runInTerminalView<T>(view: TerminalView, run: () => T): T {
 const MAX_INPUT = 128 * 1024;
 const MAX_OUTPUT = 8 * 1024 * 1024;
 const TICKET_LIFETIME = 15000;
+/** What the native adapter's answers mean, by their number. */
+const FOREGROUND_OUTCOMES: readonly ForegroundOutcome[] = ["failed", "succeeded", "not started"];
 
 export function acceptTicket(hello: Buffer, key: string, used: Set<string>): string | undefined {
 	const nonce = hello.subarray(0, 48).toString("utf8");
@@ -81,7 +83,7 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 	);
 	const terminal = new ProcessTerminal({ input, output });
 	const disconnect = new AbortController();
-	let foreground: ((ok: boolean) => void) | undefined;
+	let foreground: ((outcome: ForegroundOutcome) => void) | undefined;
 	let exitCode = 0;
 	const done = Promise.withResolvers<void>();
 	const view: TerminalView = {
@@ -93,11 +95,11 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 			exitCode = status;
 			done.resolve();
 		},
-		foreground(draft) {
-			if (foreground || socket.destroyed) return Promise.resolve(false);
+		foreground(launch) {
+			if (foreground || socket.destroyed) return Promise.resolve("failed");
 			return new Promise((resolve) => {
 				foreground = resolve;
-				send(socket, draft === undefined ? "S" : "E", Buffer.from(draft ?? ""));
+				send(socket, launch ? "E" : "S", Buffer.from(launch?.join("\0") ?? ""));
 			});
 		},
 	};
@@ -106,7 +108,7 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 			"close",
 			AsyncLocalStorage.bind(() => {
 				disconnect.abort();
-				foreground?.(false);
+				foreground?.("failed");
 				input.end();
 			}),
 		);
@@ -152,8 +154,8 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 				output.columns = data.readUInt16BE(0);
 				output.rows = data.readUInt16BE(2);
 				output.emit("resize");
-			} else if (tag === "F" && data.length === 1 && foreground) {
-				foreground(data[0] === 1);
+			} else if (tag === "F" && data.length === 1 && foreground && data[0] < FOREGROUND_OUTCOMES.length) {
+				foreground(FOREGROUND_OUTCOMES[data[0]]);
 				foreground = undefined;
 			} else socket.destroy();
 			return undefined;
