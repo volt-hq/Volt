@@ -39,7 +39,7 @@ import {
 	createLifecycleFencedIrohStream,
 	IrohStreamLifecycleClosedError,
 } from "../src/daemon/iroh-stream-lifecycle.ts";
-import { runVoltDaemon } from "../src/daemon/main.ts";
+import { runVoltDaemon, type VoltdServiceExtension } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import type { IrohManagedRelayCredential } from "../src/daemon/relay-credential.ts";
 import {
@@ -267,6 +267,7 @@ describe("native Iroh test prerequisite", () => {
 });
 
 interface PhoneEndpoint {
+	id(): { toString(): string };
 	connect(addr: unknown, alpn: number[]): Promise<PhoneConnection>;
 	close(): Promise<void>;
 }
@@ -305,12 +306,12 @@ async function waitForHealthyDaemon(agentDir: string): Promise<DaemonProbeResult
 	return status;
 }
 
-function readAuditEvents(agentDir: string, type: string): IrohRemoteAuditEvent[] {
+function readAuditEvents(agentDir: string, type?: string): IrohRemoteAuditEvent[] {
 	return readFileSync(getDaemonPaths(agentDir).auditPath, "utf8")
 		.trimEnd()
 		.split("\n")
 		.map((line) => JSON.parse(line) as IrohRemoteAuditEvent)
-		.filter((event) => event.type === type);
+		.filter((event) => type === undefined || event.type === type);
 }
 
 async function expectIrohEndpointReady(control: DaemonClient): Promise<void> {
@@ -580,6 +581,65 @@ function withInjectedIncomings(endpoint: IrohEndpointLike, incomings: readonly I
 	};
 }
 
+/** A peer that opens no stream: acceptBi() fails with `acceptBiText` or, without one, once Volt closes the connection. */
+function createStreamlessPeer(nodeId: string, acceptBiText?: string) {
+	const closed = createDeferred();
+	const peer = {
+		acceptBiCalled: false,
+		closeReason: undefined as string | undefined,
+		incoming: { accept: async () => ({ connect: async () => connection }), async refuse() {} } as IrohIncomingLike,
+	};
+	const connection: IrohConnectionLike = {
+		remoteId: () => nodeId,
+		async acceptBi() {
+			peer.acceptBiCalled = true;
+			if (acceptBiText === undefined) await closed.promise;
+			throw new Error(acceptBiText ?? "LocallyClosed");
+		},
+		setMaxConcurrentBiStreams() {},
+		close(_errorCode, reason) {
+			peer.closeReason = Buffer.from(reason).toString("utf8");
+			closed.resolve();
+		},
+		closed: () => closed.promise,
+	};
+	return peer;
+}
+
+/** Runs a daemon with `service` during `run`, stops it, and returns the audit events and the text of both logs. */
+async function auditDaemonRun(
+	service: VoltdServiceExtension,
+	run: (agentDir: string, control: DaemonClient) => Promise<void>,
+): Promise<{ events: IrohRemoteAuditEvent[]; logged: string }> {
+	const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-first-stream-"));
+	let control: DaemonClient | undefined;
+	const daemon = runVoltDaemon({ agentDir, foreground: false }, [service]);
+	try {
+		const status = await waitForHealthyDaemon(agentDir);
+		control = createDaemonClient({
+			socketPath: status.socketPath,
+			client: "cli",
+			version: "test",
+			authToken: status.authToken,
+			reconnect: false,
+		});
+		try {
+			await run(agentDir, control);
+		} finally {
+			await control.request({ type: "shutdown" }).catch(() => {});
+			await daemon;
+		}
+		const paths = getDaemonPaths(agentDir);
+		return {
+			events: readAuditEvents(agentDir),
+			logged: readFileSync(paths.auditPath, "utf8") + readFileSync(paths.logPath, "utf8"),
+		};
+	} finally {
+		await control?.close();
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+}
+
 function withDeferredIncoming(
 	endpoint: IrohEndpointLike,
 	incomingReady: Promise<void>,
@@ -664,7 +724,7 @@ async function readJsonLine(
 	return { value: JSON.parse(result.line) as Record<string, unknown>, rest: result.rest };
 }
 
-// Captured from @hansjm10/volt-iroh 1.1.1-volt.7 on loopback: accept() gives Rust debug text, connect() display text.
+// Captured from @hansjm10/volt-iroh 1.1.1-volt.7 on loopback: accept() and acceptBi() give Rust debug text, connect() display text.
 const ACCEPT_TIMEOUT_TEXT = "TimedOut";
 const ACCEPT_ALPN_TEXT =
 	'TransportError(Error { code: Code::crypto(78), frame: None, reason: "peer doesn\'t support any known protocol", crypto: Some(NoApplicationProtocol) })';
@@ -677,6 +737,10 @@ const HOSTILE_ADDRESS = "203.0.113.9:4433";
 const HOSTILE_TOKEN = "hs-secret-1007";
 const HOSTILE_REASON = `${HOSTILE_ADDRESS} token=${HOSTILE_TOKEN}\ntimed out\nTimedOut the cryptographic handshake failed: error 120 Code::crypto(78)`;
 const CONNECT_HOSTILE_CLOSE_TEXT = `closed by peer: ${HOSTILE_REASON} (code 7)`;
+const acceptBiClosedText = (reason: string): string =>
+	`ApplicationClosed(ApplicationClose { error_code: 0, reason: b${JSON.stringify(reason)} })`;
+/** What follows the text of acceptBi() when the daemon runs with RUST_BACKTRACE=1. */
+const ACCEPT_BI_BACKTRACE = "\n\nStack backtrace:\n   0: _napi_register_module_v1";
 /** How connect() wraps its text when the daemon runs with RUST_BACKTRACE=1. */
 const withRustBacktrace = (text: string): string =>
 	`ConnectingError::ConnectionError (/rust/library/core/src/task/poll.rs:258:39)\nCaused by:\n    ${text}\n\nStack backtrace:\n   0: _napi_register_module_v1`;
@@ -697,6 +761,14 @@ describe("incoming handshake error classification", () => {
 		["an application close with a hostile reason", CONNECT_HOSTILE_CLOSE_TEXT, "closed"],
 		["a peer that was reset", "reset by peer", "closed"],
 		["a local close", "closed", "other"],
+		["acceptBi() after a peer close", acceptBiClosedText("superseded dial"), "closed"],
+		["the same with a hostile reason", acceptBiClosedText(HOSTILE_REASON), "closed"],
+		["the same with a backtrace", acceptBiClosedText("superseded dial") + ACCEPT_BI_BACKTRACE, "closed"],
+		["acceptBi() after a transport close", `ConnectionClosed(ConnectionClose { reason: b"timed out" })`, "closed"],
+		["acceptBi() after a reset", "Reset", "closed"],
+		["acceptBi() timeout with a backtrace", ACCEPT_TIMEOUT_TEXT + ACCEPT_BI_BACKTRACE, "timeout"],
+		["acceptBi() after a local close", "LocallyClosed", "other"],
+		["a text that names a peer close later", `unknown failure: ${acceptBiClosedText("done")}`, "other"],
 		["an unknown text", `unknown failure: ${CONNECT_TIMEOUT_TEXT}`, "other"],
 		["an empty text", "", "other"],
 	])("classifies %s", (_name, text, errorClass) => {
@@ -3722,6 +3794,178 @@ describe.skipIf(!nativeAvailable)("voltd iroh pre-registration ownership", () =>
 			await control?.close();
 			rmSync(agentDir, { recursive: true, force: true });
 		}
+	}, 30_000);
+
+	it("audits a peer close, a timeout and another failure before the first stream as different events", async () => {
+		const handshakeTimeoutMs = 200;
+		const closing = ["superseded dial", "timed out", "handshake timed out", "", HOSTILE_REASON, "TimedOut"].map(
+			(reason, index) => createStreamlessPeer(`closing-${index}`, acceptBiClosedText(reason)),
+		);
+		const failing = createStreamlessPeer("failing", `unknown failure: ${acceptBiClosedText(HOSTILE_REASON)}`);
+		const lost = createStreamlessPeer("lost", ACCEPT_TIMEOUT_TEXT);
+		const silent = createStreamlessPeer("silent");
+		const incomings = [...closing, failing, lost, silent].map((peer) => peer.incoming);
+		const { events, logged } = await auditDaemonRun(
+			createIrohDaemonService(
+				{ relayMode: "disabled" },
+				{ handshakeTimeoutMs, decorateEndpoint: (endpoint) => withInjectedIncomings(endpoint, incomings) },
+			),
+			async (agentDir) => {
+				await expect
+					.poll(() => readAuditEvents(agentDir, "iroh_security_handshake_timeout").length, { timeout: 15_000 })
+					.toBe(2);
+			},
+		);
+
+		const ofType = (type: string) => events.filter((event) => event.type === type);
+		const failure = (clientNodeId: unknown, error: string, details: Record<string, unknown> = {}) => ({
+			type: expect.any(String),
+			timestamp: expect.any(Number),
+			clientNodeId,
+			success: false,
+			error,
+			details: { connectionId: expect.stringMatching(/^conn-\d+$/), ...details },
+		});
+		const closed = failure(
+			expect.stringMatching(/^closing-\d$/),
+			"connection closed by the peer before opening a handshake stream",
+		);
+		expect(ofType("iroh_security_closed_before_stream")).toEqual([closed, closed, closed, closed]);
+		expect(ofType("security_events_rate_limited").map((event) => event.details)).toEqual([
+			expect.objectContaining({
+				eventType: "iroh_security_closed_before_stream",
+				sampledCount: 4,
+				suppressedCount: 2,
+			}),
+		]);
+		expect(ofType("iroh_security_handshake_timeout")).toEqual([
+			failure("lost", "connection timed out before opening a handshake stream"),
+			failure("silent", "connection did not authenticate before the handshake deadline", {
+				timeoutMs: handshakeTimeoutMs,
+			}),
+		]);
+		expect(silent.closeReason).toBe("handshake_timeout");
+		expect(ofType("iroh_security_transport_rejected")).toEqual([
+			failure("failing", "connection failed before opening a handshake stream", {
+				phase: "first_stream",
+				errorClass: "other",
+			}),
+		]);
+		// Four closes, two timeouts and one failure, each of another connection.
+		expect(new Set(events.flatMap((event) => event.details?.connectionId ?? [])).size).toBe(7);
+		for (const text of [HOSTILE_ADDRESS, HOSTILE_TOKEN, "superseded dial"]) expect(logged).not.toContain(text);
+	}, 30_000);
+
+	it("audits a phone that closes before its first stream, and no silent connection at shutdown", async () => {
+		const silent = createStreamlessPeer("silent");
+		const connectedNodeIds: string[] = [];
+		let endpoint: IrohEndpointLike | undefined;
+		let phone: PhoneEndpoint | undefined;
+		let phoneNodeId: string | undefined;
+		// Tells when the host has the connection, so that the close is not one during the transport handshake.
+		const withReportedConnect = (incoming: IrohIncomingLike): IrohIncomingLike => ({
+			async accept() {
+				const accepting = await incoming.accept();
+				return {
+					async connect() {
+						const connection = await accepting.connect();
+						connectedNodeIds.push(connection.remoteId().toString());
+						return connection;
+					},
+				};
+			},
+			refuse: () => incoming.refuse(),
+		});
+		try {
+			const { events, logged } = await auditDaemonRun(
+				createIrohDaemonService(
+					{ relayMode: "disabled" },
+					{
+						// No deadline can fire within this test.
+						handshakeTimeoutMs: 60_000,
+						decorateEndpoint: (bound) => {
+							endpoint = bound;
+							const injected = withInjectedIncomings(bound, [silent.incoming]);
+							return {
+								...injected,
+								async acceptNext() {
+									const incoming = await injected.acceptNext();
+									return incoming && withReportedConnect(incoming);
+								},
+							};
+						},
+					},
+				),
+				async (agentDir, control) => {
+					await expectIrohEndpointReady(control);
+					phone = await createPhoneEndpoint();
+					phoneNodeId = phone.id().toString();
+					const hostAddr = endpoint!.addr();
+					const connection = await phone.connect(
+						new native.iroh!.EndpointAddr(hostAddr.id(), null, [hostAddr.directAddresses()[0]]),
+						ALPN,
+					);
+					await expect.poll(() => connectedNodeIds, { timeout: 15_000 }).toContain(phoneNodeId);
+					connection.close(0n, Array.from(Buffer.from(HOSTILE_REASON, "utf8")));
+					await expect
+						.poll(() => readAuditEvents(agentDir, "iroh_security_closed_before_stream").length, {
+							timeout: 15_000,
+						})
+						.toBe(1);
+					await expect.poll(() => silent.acceptBiCalled).toBe(true);
+				},
+			);
+
+			expect(events.filter((event) => event.type.startsWith("iroh_security_"))).toEqual([
+				{
+					type: "iroh_security_closed_before_stream",
+					timestamp: expect.any(Number),
+					clientNodeId: phoneNodeId,
+					success: false,
+					error: "connection closed by the peer before opening a handshake stream",
+					details: { connectionId: expect.stringMatching(/^conn-\d+$/) },
+				},
+			]);
+			expect(silent.closeReason).toBe("host_shutdown");
+			for (const text of [HOSTILE_ADDRESS, HOSTILE_TOKEN]) expect(logged).not.toContain(text);
+		} finally {
+			await phone?.close().catch(() => {});
+		}
+	}, 30_000);
+
+	it("audits no timeout for a closed connection whose event is still being written at the deadline", async () => {
+		const handshakeTimeoutMs = 200;
+		const closing = createStreamlessPeer("closing", acceptBiClosedText("superseded dial"));
+		const writeGate = createDeferred();
+		const loggedTypes: string[] = [];
+		const service = createIrohDaemonService(
+			{ relayMode: "disabled" },
+			{ handshakeTimeoutMs, decorateEndpoint: (endpoint) => withInjectedIncomings(endpoint, [closing.incoming]) },
+		);
+		await auditDaemonRun(
+			(services) => {
+				const log = services.auditLogger.log.bind(services.auditLogger);
+				vi.spyOn(services.auditLogger, "log").mockImplementation(async (event) => {
+					loggedTypes.push(event.type);
+					if (event.type === "iroh_security_closed_before_stream") await writeGate.promise;
+					await log(event);
+				});
+				return service(services);
+			},
+			async () => {
+				try {
+					await expect
+						.poll(() => loggedTypes, { timeout: 15_000 })
+						.toContain("iroh_security_closed_before_stream");
+					await new Promise((resolve) => setTimeout(resolve, handshakeTimeoutMs * 2));
+				} finally {
+					writeGate.resolve();
+				}
+			},
+		);
+		expect(loggedTypes.filter((type) => type.startsWith("iroh_security_"))).toEqual([
+			"iroh_security_closed_before_stream",
+		]);
 	}, 30_000);
 
 	it("publishes a pre-registration rejection before a stalled connection.closed native tail", async () => {

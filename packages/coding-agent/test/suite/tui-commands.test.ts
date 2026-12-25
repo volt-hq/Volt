@@ -1113,6 +1113,22 @@ function reviewRepository(cwd: string): void {
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 2;\n");
 }
 
+/** Hold the TUI's requests to its host that `matches` picks until they are released. */
+function holdRequests(
+	tui: TuiModeFixture,
+	method: "intent" | "query",
+	matches: (name: unknown, input: unknown) => boolean,
+): { release: () => void } {
+	const client = tui.store.client;
+	const released = Promise.withResolvers<void>();
+	const send = client[method].bind(client) as (...args: unknown[]) => Promise<unknown>;
+	vi.spyOn(client, method).mockImplementation((async (...args: unknown[]) => {
+		if (matches(args[0], args[1])) await released.promise;
+		return await send(...args);
+	}) as never);
+	return { release: () => released.resolve() };
+}
+
 /** The review's discovery and verification passes, reporting nothing. */
 function quietReview() {
 	return [
@@ -1159,6 +1175,66 @@ describe("TUI reviews", () => {
 			await waitForScreen(tui, "Uncommitted changes", "Static review only.");
 		},
 	);
+
+	it("says it is preparing the review until the host started it", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		const discovery = heldTurn("never");
+		harness.faux.setResponses([discovery.response]);
+		const held = holdRequests(tui, "intent", (name) => name === "review");
+
+		const review = tui.submit("/review uncommitted");
+		await waitForScreen(tui, "Preparing review...");
+		held.release();
+		await review;
+		await waitForScreen(tui, "Review uncommitted changes", "Discovery pass");
+		// The job list covers the status area: look behind it.
+		await closeJobList(tui);
+		await waitForScreen(tui, "Work · ● running · review");
+		expect(tui.screen()).not.toContain("Preparing review...");
+		await stopReviews(tui);
+	});
+
+	it("stops saying it is preparing a review that cannot start", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		git(harness.tempDir, "add", ".");
+		git(harness.tempDir, "commit", "-m", "Commit everything");
+		const held = holdRequests(tui, "intent", (name) => name === "review");
+
+		const review = tui.submit("/review uncommitted");
+		await waitForScreen(tui, "Preparing review...");
+		held.release();
+		await review;
+		await waitForScreen(tui, "No uncommitted changes to review.");
+		expect(tui.screen()).not.toContain("Preparing review...");
+	});
+
+	it("says what the launcher waits for, keeping the equivalent command on screen", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		const discovery = heldTurn("never");
+		harness.faux.setResponses([discovery.response]);
+		const lookup = holdRequests(
+			tui,
+			"query",
+			(name, input) => name === "intent_completions" && (input as { field?: string }).field === "url",
+		);
+		const starting = holdRequests(tui, "intent", (name) => name === "review");
+
+		const review = tui.submit("/review");
+		await waitForScreen(tui, "Looking for this branch's pull request...");
+		expect(tui.screen()).not.toContain("Review what?");
+		lookup.release();
+		await choose(tui, "Uncommitted changes");
+		await waitForScreen(tui, "Review options");
+		expect(tui.screen()).not.toContain("Looking for this branch's pull request...");
+		tui.terminal.sendInput("\r");
+		await waitForScreen(tui, "Equivalent command: /review uncommitted", "Preparing review...");
+		starting.release();
+		await review;
+		await stopReviews(tui);
+	});
 
 	it("reports working to the terminal while /review runs, and done in the conversation of its findings", async () => {
 		const { harness, tui } = await start();

@@ -15,6 +15,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import { entryTreeText } from "../../../core/protocol/projection/transcript-start.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { formatKeyText, keyHint } from "./keybinding-hints.ts";
@@ -589,7 +590,7 @@ class TreeList implements Component {
 				if (!msg) break;
 				parts.push(msg.role);
 				if ("content" in msg && msg.content) {
-					parts.push(this.extractContent(msg.content));
+					parts.push(entryTreeText(msg.content));
 				}
 				if (msg.role === "bashExecution") {
 					const bashMsg = msg as { command?: string };
@@ -604,7 +605,7 @@ class TreeList implements Component {
 				if (typeof payload.content === "string") {
 					parts.push(payload.content);
 				} else {
-					parts.push(this.extractContent(payload.content));
+					parts.push(entryTreeText(payload.content));
 				}
 				break;
 			}
@@ -800,11 +801,11 @@ class TreeList implements Component {
 				const role = msg.role;
 				if (role === "user") {
 					const msgWithContent = msg as { content?: unknown };
-					const content = normalize(this.extractContent(msgWithContent.content));
+					const content = normalize(entryTreeText(msgWithContent.content));
 					result = theme.fg("accent", "user: ") + content;
 				} else if (role === "assistant") {
 					const msgWithContent = msg as { content?: unknown; stopReason?: string; error?: { message?: string } };
-					const textContent = normalize(this.extractContent(msgWithContent.content));
+					const textContent = normalize(entryTreeText(msgWithContent.content));
 					if (textContent) {
 						result = theme.fg("success", "assistant: ") + textContent;
 					} else if (msgWithContent.stopReason === "aborted") {
@@ -905,22 +906,6 @@ class TreeList implements Component {
 
 		const year = date.getFullYear().toString().slice(-2);
 		return `${year}/${month}/${day} ${time}`;
-	}
-
-	private extractContent(content: unknown): string {
-		const maxLen = 200;
-		if (typeof content === "string") return content.slice(0, maxLen);
-		if (Array.isArray(content)) {
-			let result = "";
-			for (const c of content) {
-				if (typeof c === "object" && c !== null && "type" in c && c.type === "text") {
-					result += (c as { text: string }).text;
-					if (result.length >= maxLen) return result.slice(0, maxLen);
-				}
-			}
-			return result;
-		}
-		return "";
 	}
 
 	private hasTextContent(content: unknown): boolean {

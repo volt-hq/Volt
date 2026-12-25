@@ -9,11 +9,13 @@ import {
 	type FauxResponseFactory,
 	fauxAssistantMessage,
 	fauxToolCall,
+	getModel,
 	type ProviderErrorKind,
 } from "@hansjm10/volt-ai";
 import type { UiNode, WorkProgress } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { streamOpenAICodexResponses } from "../../../ai/src/providers/openai-codex-responses.ts";
 import { AgentSession } from "../../src/core/agent-session.ts";
 import {
 	buildReviewPrompt,
@@ -2008,6 +2010,41 @@ describe("review pipeline", () => {
 			expect(run.publicErrorMessage).toBe(reason);
 			expect(run.errorMessage).toBe(`${reason} ${providerText}`);
 			expect(calls).toBe(pass === "discovery" ? 1 : 2);
+		});
+
+		it("says that the limit is used up when the Codex backend refuses with an error event", async () => {
+			// As received in https://github.com/volt-hq/Volt/issues/1729, which leaves out what the headers held.
+			const event = {
+				type: "error",
+				error: {
+					type: "usage_limit_reached",
+					message: "The usage limit has been reached",
+					plan_type: "pro",
+					resets_at: 1798322348,
+					limit_window_minutes: 10080,
+					resets_in_seconds: 173940,
+				},
+				status_code: 429,
+				headers: {},
+			};
+			vi.stubGlobal("fetch", async () => new Response(`data: ${JSON.stringify(event)}\n\n`));
+			onTestFinished(() => {
+				vi.unstubAllGlobals();
+			});
+			const account = btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }));
+			const failure = await streamOpenAICodexResponses(
+				getModel("openai-codex", "gpt-6.3-astra"),
+				{ messages: [{ role: "user", content: "Say ok", timestamp: 0 }] },
+				{ apiKey: `aaa.${account}.bbb`, transport: "sse" },
+			).result();
+			const sentence = failure.error?.message;
+			expect(sentence).toMatch(/^You have hit your ChatGPT usage limit \(pro plan\)\. Try again in ~\d+ min\.$/);
+
+			const { run } = await reviewFailingIn("discovery", failure);
+
+			const reason = `Review discovery model request failed. ${quotaAdvice}`;
+			expect(run.publicErrorMessage).toBe(reason);
+			expect(run.errorMessage).toBe(`${reason} ${sentence}`);
 		});
 
 		it("keeps the general advice for a failure the provider did not classify", async () => {

@@ -1112,7 +1112,6 @@ Likely files:
 - `packages/protocol/src/mcp.ts`
 - `packages/coding-agent/src/core/protocol/intents/host.ts`
 - `packages/coding-agent/src/core/protocol/queries/definitions.ts`
-- `packages/coding-agent/src/core/remote/iroh/control.ts`
 
 ### 9. Mobile app
 

@@ -34,7 +34,7 @@ were deleted with that code (Phase 7 slice 9).
 |--------|------------------------|-------|
 | **`WorkerRegistry`** | Which worker process hosts each conversation: spawning, sharing a worker among compatible conversations, attaching, relay offers, the per-log lock, per-conversation retention, retirement, crashes, workspace fences, and daemon loss. | **Model of record. Verified green** with shared workers and the restart wait (1,102,474 distinct states with liveness; safety variants 7,539,110 and 9,667,010). `WorkerRegistry.tla` / `.cfg`, safety variants `WorkerRegistrySafety.cfg` and `WorkerRegistrySharing.cfg`, variant `WorkerRegistryOrphans.cfg` (the finding below, without the restart wait) |
 | **`SessionTarget`** | Picking the right session on connect, so a phone never pins the wrong one. | **Verified green** (28 states) before its rekey overlay was removed; not re-run since (24 states by construction). `SessionTarget.tla` / `.cfg` |
-| **`ClientAuth`** | Pairing, revoking, and re-pairing a phone. | **Verified green** (9,678 states). `ClientAuth.tla` / `.cfg` |
+| **`ClientAuth`** | Pairing, revoking, and re-pairing a phone. | **Verified green** (9,678 states) before a paired phone that scans a ticket used its secret up; not re-run since. `ClientAuth.tla` / `.cfg` |
 | **`ClientConn`** | The phone's own connect / reconnect / detach / abort behavior. | **Verified green** (176 states). `ClientConn.tla` / `.cfg` |
 
 **Running the checker.** `./check.sh` runs TLC on `WorkerRegistry` (it

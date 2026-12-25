@@ -48,11 +48,12 @@ export interface IrohRemoteHostStateStore {
 }
 
 /**
- * Whether an authorization was a paired device's plain reconnect: accepted, with no pairing made and no expired
- * ticket retired. It changes no authority, only when the device was last seen and its label, so its save may wait.
+ * Whether an authorization was a paired device's plain reconnect: accepted, with no pairing code used up, as every
+ * pairing does, and no expired ticket retired. It changes no authority, only when the device was last seen and its
+ * label, so its save may wait.
  */
 export function isPlainIrohRemoteReconnect(result: IrohRemoteClientAuthorizationResult): boolean {
-	return result.ok && !result.paired && result.expiredPairingTickets === undefined;
+	return result.ok && !result.pairingSecretConsumed && result.expiredPairingTickets === undefined;
 }
 
 export class IrohRemoteStatePersistenceAmbiguousError extends Error {

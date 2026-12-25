@@ -20,6 +20,7 @@ const RATE_LIMITED_SECURITY_EVENT_TYPES = new Set([
 	"iroh_security_stream_limit",
 	"iroh_security_handshake_limit",
 	"iroh_security_handshake_timeout",
+	"iroh_security_closed_before_stream",
 	"iroh_security_transport_rejected",
 ]);
 

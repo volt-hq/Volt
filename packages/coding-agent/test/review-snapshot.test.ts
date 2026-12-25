@@ -2865,6 +2865,41 @@ if (args[0] === "reset") {
 		}
 	});
 
+	it("captures a working tree that does not change in one attempt, leaving the user's index alone", async () => {
+		const repository = createRepository();
+		writeFileSync(join(repository, "tracked.txt"), "after\n");
+		writeFileSync(join(repository, "staged.txt"), "staged\n");
+		git(repository, "add", "staged.txt");
+		writeFileSync(join(repository, "untracked.txt"), "untracked\n");
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		if (!realGit) throw new Error("Unable to locate git executable");
+		// Outside the repository, where they would be untracked files of the review.
+		const bin = mkdtempSync(join(tmpdir(), "volt-review-logged-git-"));
+		tempDirectories.push(bin);
+		const logPath = join(bin, "commands.log");
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { appendFileSync } from "node:fs";\nimport { spawnSync } from "node:child_process";\nconst args = process.argv.slice(2);\nappendFileSync(${JSON.stringify(logPath)}, args[0] + "\\n");\nconst result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });\nif (result.error) throw result.error;\nprocess.exitCode = result.status ?? 1;\n`,
+		);
+		const index = readFileSync(join(repository, ".git", "index"));
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+
+		const snapshot = await resolve({ kind: "uncommitted" }, repository);
+		expect(snapshot.changedFiles.map(({ path, status }) => ({ path, status }))).toEqual([
+			{ path: "staged.txt", status: "added" },
+			{ path: "tracked.txt", status: "modified" },
+			{ path: "untracked.txt", status: "added" },
+		]);
+		// An attempt stages the working tree twice, to see that it held still.
+		const commands = readFileSync(logPath, "utf8").split("\n");
+		expect(commands.filter((command) => command === "add")).toHaveLength(2);
+		expect(readFileSync(join(repository, ".git", "index")).equals(index)).toBe(true);
+	});
+
 	it("fails closed when uncommitted state changes throughout capture", async () => {
 		const repository = createRepository();
 		const realGit =

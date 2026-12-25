@@ -102,7 +102,7 @@ Fields:
 | `conversation` | one mode required | Conversation stream target: `{ "target": "last" }`, `{ "target": "new", "sessionId": "..." }`, or `{ "target": "session", "sessionId": "..." }`. A `new` target may include a `worktreeId` on `worktrees.v1` hosts and/or `workingDirectory` on `working_directories.v1` hosts. |
 | `workspaceDiscovery` | one mode required | Utility stream target: `{ "purpose": "list_sessions" }`, `{ "purpose": "session_contexts" }`, `{ "purpose": "review" }`, `{ "purpose": "extensions" }`, or, on `agent_options.v1` hosts, `{ "purpose": "agent_options" }`. |
 | `workspaceManagement` | one mode required | Utility stream target. Payloads are `{ "purpose": "unregister_workspace" }`, `{ "purpose": "list_workspace_directories" }`, `{ "purpose": "code_host" }`, or, on `worktrees.v1` hosts, `{ "purpose": "manage_worktrees" }`. |
-| `secret` | no | Pairing secret when completing a pairing ticket. Omitted for already-paired clients. |
+| `secret` | no | Pairing secret of a scanned pairing ticket. Sent by every client that scans one, already paired or not: the host uses the ticket up, and an already-paired client keeps the access it has. Omitted on ordinary reconnects. |
 | `clientLabel` | no | Human-readable client label requested during pairing. |
 | `clientNodeId` | no | Client-claimed node ID for diagnostics only. It is not authoritative. |
 

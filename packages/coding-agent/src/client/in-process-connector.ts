@@ -4,12 +4,13 @@
  * There is no daemon, no phone, and no background: the conversations live as
  * long as the host.
  *
- * Each `open` serves the client over a loopback connection on the local
- * profile. The client follows its moves by redirect and anchors its
- * conversation: a structural intent opens the target in this host (a stored
- * session a switch resumes too), redirects the client there, and closes the
- * conversation it left, as an anchor's move does; the client opens the target
- * through the connector again. Every connection carries the connector's
+ * Each `open` serves the client over a loopback connection on the terminal
+ * profile: the local one, whose snapshots carry in full only the entries the
+ * client's transcript shows. The client follows its moves by redirect and
+ * anchors its conversation: a structural intent opens the target in this host
+ * (a stored session a switch resumes too), redirects the client there, and
+ * closes the conversation it left, as an anchor's move does; the client opens
+ * the target through the connector again. Every connection carries the connector's
  * client key, so an intent the client retries after it reconnected answers as
  * it did, and an extension's fork leaves its editor text for the connection
  * the client reconnects on. Once the client attached to a conversation, the
@@ -24,7 +25,7 @@ import { ClientScope } from "../core/host/client-scope.ts";
 import type { ConversationHost } from "../core/host/conversation-host.ts";
 import type { HostedConversation } from "../core/host/hosted-conversation.ts";
 import type { HostedRedirect } from "../core/host/targets.ts";
-import { localProfile } from "../core/protocol/profiles.ts";
+import { terminalProfile } from "../core/protocol/profiles.ts";
 import { serveConnection } from "../core/protocol/server/connection.ts";
 import { createLoopbackRpcTransportPair } from "../core/protocol/transport/loopback-transport.ts";
 import type {
@@ -85,7 +86,7 @@ export class InProcessConnector implements ConversationConnector {
 	};
 
 	/**
-	 * Serve `target` to the client over a loopback connection on the local
+	 * Serve `target` to the client over a loopback connection on the terminal
 	 * profile: the startup conversation, or an open one by id (where a move
 	 * led the client). Rejects when the conversation is not open here.
 	 */
@@ -101,7 +102,7 @@ export class InProcessConnector implements ConversationConnector {
 			process.on("exit", this.closeLspTraces);
 		}
 		const pair = createLoopbackRpcTransportPair();
-		serveConnection(pair.server, localProfile, {
+		serveConnection(pair.server, terminalProfile, {
 			host: this.host,
 			conversation,
 			anchor: true,
