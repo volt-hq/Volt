@@ -1877,6 +1877,14 @@ export class AgentSession {
 		this._tools.appendSystemPromptContext(context);
 	}
 
+	/**
+	 * Hold this session to a subagent's limits, whatever its factory passed on.
+	 * The host calls it on a conversation it opens as a subagent, before the first turn.
+	 */
+	markSubagent(): void {
+		this._tools.markSubagent();
+	}
+
 	/** Current retry attempt (0 if not retrying) */
 	get retryAttempt(): number {
 		return this._retry.attempt;
