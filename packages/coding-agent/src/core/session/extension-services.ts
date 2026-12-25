@@ -385,12 +385,11 @@ export class SessionExtensionServices {
 			if (failure) return failure;
 			for (const { policy, callback } of policies) {
 				const result = await withoutExtensionServices(() =>
-					callback?.call(policy, { ...event, input }, request.signal),
+					callback?.call(policy, { ...event, input: structuredClone(input) }, request.signal),
 				);
 				failure = check(input);
 				if (failure) return failure;
 				if (result?.block) return { status: "denied", reason: "host_gate" };
-				input = validate(input);
 			}
 			failure = check(input);
 			if (failure) return failure;

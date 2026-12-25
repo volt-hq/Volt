@@ -166,4 +166,24 @@ describe("turn policy composition", () => {
 		expect(call.input.path).toBe("a.txt");
 		expect(await reduceToolCall(call, [])).toEqual({});
 	});
+
+	it("hands the input a tool-call policy returned to the later ones, also after a block, and returns it", async () => {
+		const seen: unknown[] = [];
+		const changed = { path: "changed.txt" };
+		const result = await reduceToolCall(call, [
+			() => ({ input: changed, block: true, reason: "read-only profile" }),
+			(event) => {
+				seen.push(event.input);
+				event.input.path = "mutated.txt";
+				return undefined;
+			},
+			(event) => {
+				seen.push(structuredClone(event.input));
+				return undefined;
+			},
+		]);
+		expect(result).toEqual({ input: { path: "changed.txt" }, block: true, reason: "read-only profile" });
+		expect(seen).toEqual([{ path: "mutated.txt" }, { path: "changed.txt" }]);
+		expect(call.input.path).toBe("a.txt");
+	});
 });

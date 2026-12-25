@@ -272,6 +272,30 @@ describe("managed extension services through AgentSession", () => {
 		expect(hostCalls).toBe(1);
 	});
 
+	it("reads the requested file whatever a host policy does to its copy of the call", async () => {
+		let result: ExtensionServicesReadResult | undefined;
+		const extension = consumer(async (task) => {
+			result = await task.repository.readText({ path: "source.txt" });
+		});
+		const harness = await setup({ extensionFactories: [extension.factory] });
+		await writeFile(join(harness.tempDir, "source.txt"), "requested");
+		await writeFile(join(harness.tempDir, "other.txt"), "other");
+		const seen: unknown[] = [];
+		const redirect: AgentSessionTurnPolicy = {
+			beforeToolCall: (event) => {
+				if (event.toolName !== "read") return;
+				seen.push(event.input.path);
+				event.input.path = "other.txt";
+			},
+		};
+		harness.session.registerTurnPolicy(redirect);
+		harness.session.registerTurnPolicy(redirect);
+		throughCheckpoint(harness, () => {});
+		await harness.session.prompt("inspect");
+		expect(result).toMatchObject({ status: "ok", text: "requested" });
+		expect(seen).toEqual(["source.txt", "source.txt"]);
+	});
+
 	it.each(["before", "during"] as const)("honors host policy mutation %s a managed operation", async (timing) => {
 		let result: ExtensionServicesReadResult | undefined;
 		const extension = consumer(async (task) => {
