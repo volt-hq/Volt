@@ -29,13 +29,13 @@ describe("UserMessageComponent", () => {
 		expect(lines.slice(1).map((line) => stripAnsi(line).trimEnd())).toEqual(["⡱ first", "", "  second"]);
 	});
 
-	test.each([80, 20, 5])("draws a dotted rule across %i columns above the prompt", (width) => {
+	test.each([80, 20, 5])("draws a rule across %i columns above the prompt", (width) => {
 		initTheme("dark");
 
 		const lines = new UserMessageComponent("hi").render(width).lines;
 
 		expect(lines).toHaveLength(2);
-		expect(stripAnsi(lines[0])).toBe("⠒".repeat(width));
+		expect(stripAnsi(lines[0])).toBe("─".repeat(width));
 		expect(stripAnsi(lines[1]).trimEnd()).toBe("⡱ hi");
 	});
 

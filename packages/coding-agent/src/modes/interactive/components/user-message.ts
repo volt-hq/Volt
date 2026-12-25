@@ -15,14 +15,14 @@ const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
-/** The dotted rule above a prompt, which shows where each turn starts: in the prompt mark's color, dimmed. */
+/** The rule above a prompt, which shows where each turn starts: in the prompt mark's color, dimmed. */
 class UserMessageRule implements Component {
 	invalidate(): void {
 		// The rule reads the theme at every render.
 	}
 
 	render(width: number): RenderFrame {
-		const rule = "⠒".repeat(Math.max(0, width));
+		const rule = "─".repeat(Math.max(0, width));
 		if (isNoColor()) return createRenderFrame([theme.fg("borderAccent", rule)]);
 		const light = isLightTheme();
 		const color = blendRgb(
