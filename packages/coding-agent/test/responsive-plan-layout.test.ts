@@ -211,7 +211,7 @@ function renderFrame(layout: ResponsivePlanLayoutComponent, width: number): { co
 /** The plan panel's rows among a frame's `lines`: from the plan's badge to the row above `below`. */
 function panelRows(lines: readonly string[], below = "editor"): string[] {
 	const shown = lines.map(stripAnsi);
-	const start = shown.findIndex((line) => line.startsWith(" ◆ PLAN"));
+	const start = shown.findIndex((line) => line.startsWith(" ⠭⠭ PLAN"));
 	return start === -1 ? [] : shown.slice(start, shown.indexOf(below));
 }
 
@@ -285,7 +285,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 			"F".repeat(160),
 		]);
 		// The badge and the focus key stand at the two ends of the terminal's width, and the hint closes the panel.
-		expect(panel[0]).toMatch(/^ ◆ PLAN · EXECUTING .* focus$/);
+		expect(panel[0]).toMatch(/^ ⠭⠭ PLAN · EXECUTING .* focus$/);
 		expect(visibleWidth(panel[0] ?? "")).toBe(159);
 		expect(panel.at(-1)).toMatch(/scroll.*page/);
 		expect(lines.join("\n")).not.toContain("│");
@@ -312,7 +312,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const panel = panelRows(layout.render(129).lines);
 		// Header (3), a blank row, the title, a blank row, the heading, the step, and the hint.
 		expect(panel).toHaveLength(9);
-		expect(panel.at(-2)).toBe(" ● 1 Only step");
+		expect(panel.at(-2)).toBe(" ⠊⠱ 1 Only step");
 	});
 
 	it("shows the running step on the panel's page in the smallest terminal that has the panel", () => {
@@ -327,8 +327,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 			layout.setPlanning(planning);
 			const panel = panelRows(layout.render(129).lines);
 			expect(panel).toHaveLength(8);
-			expect(panel[2]).toBe(` ● ${running} Long plan step ${running}`);
-			expect(panel.slice(3, -1)).toContain(` ● ${`${running}`.padEnd(2)} Long plan step ${running}`);
+			expect(panel[2]).toBe(` ⠊⠱ ${running} Long plan step ${running}`);
+			expect(panel.slice(3, -1)).toContain(` ⠊⠱ ${`${running}`.padEnd(2)} Long plan step ${running}`);
 		}
 	});
 
@@ -413,8 +413,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(viewport.join("\n")).toContain("message-40");
 		expect(viewport.join("\n")).not.toContain("message-1\n");
 		expect(viewport.join("\n")).toContain("EDITOR_BOTTOM");
-		expect(viewport.join("\n")).toContain("◆ PLAN · EXECUTING");
-		expect(panelRows(live, "EDITOR_TOP").slice(3, -1).join("\n")).toContain("● 2 Current work");
+		expect(viewport.join("\n")).toContain("⠭⠭ PLAN · EXECUTING");
+		expect(panelRows(live, "EDITOR_TOP").slice(3, -1).join("\n")).toContain("⠊⠱ 2 Current work");
 		expect(viewport.at(-1)).toBe("F".repeat(160));
 		for (const line of [...committed, ...live]) expect(visibleWidth(line)).toBeLessThanOrEqual(160);
 	});
@@ -515,7 +515,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 			expect(top).toMatch(/^rows 1–/);
 			for (const step of [2, 29, 30]) {
 				run(step);
-				expect(await screen()).toContain(`● ${step} Long plan step ${step}`);
+				expect(await screen()).toContain(`⠊⠱ ${step} Long plan step ${step}`);
 				expect(await position()).toBe(top);
 			}
 
@@ -537,7 +537,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 
 		// Back in regular mode while the step the user scrolled away from still runs.
 		inspector.setFullscreenActive(false);
-		expect(panelRows(layout.render(160).lines).slice(3, -1)).toContain(" ● 3  Long plan step 3");
+		expect(panelRows(layout.render(160).lines).slice(3, -1)).toContain(" ⠊⠱ 3  Long plan step 3");
 	});
 
 	it("keeps the selected plan pane searchable while the search overlay owns focus", async () => {
@@ -862,7 +862,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 				await terminal.waitForRender();
 			}
 			const buffer = plain(terminal.getScrollBuffer());
-			const panel = buffer.findIndex((line) => line.startsWith(" ◆ PLAN"));
+			const panel = buffer.findIndex((line) => line.startsWith(" ⠭⠭ PLAN"));
 			const fresh = new AssistantMessageComponent(message(text.length)).render(columns).lines;
 			expect(buffer.slice(0, panel)).toEqual(plain(fresh));
 		} finally {
@@ -1010,7 +1010,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const planning: PlanningState = { mode: "build", plan: plan("active") };
 		const { layout, inspector } = createLayout({ columns: 160, rows: 24, planning, transcript });
 		const render = (): string => layout.render(160).lines.map(stripAnsi).join("\n");
-		expect(render()).toContain("● 2 Current work");
+		expect(render()).toContain("⠊⠱ 2 Current work");
 		inspector.handleInput("\x1b[6~");
 		transcript.lines.push("assistant chunk 2");
 		const updated = plan("active");
@@ -1022,7 +1022,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const output = render();
 		expect(output).toContain("assistant chunk 2");
 		expect(output).toContain("Stream-safe update");
-		expect(output).toContain("● 3 Remaining work");
+		expect(output).toContain("⠊⠱ 3 Remaining work");
 	});
 
 	it("does not replay a partial iTerm2 block during a row-triggered viewport reset", async () => {

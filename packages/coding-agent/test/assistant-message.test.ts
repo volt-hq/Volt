@@ -44,12 +44,16 @@ describe("AssistantMessageComponent", () => {
 		initTheme("dark");
 		const message = createAssistantMessage([{ type: "thinking", thinking: "Check the render hierarchy" }]);
 
-		const visible = new AssistantMessageComponent(message).render(60).lines.join("\n");
-		expect(visible).toContain(theme.italic(theme.fg("accent", "[thinking]")));
-		expect(visible).toContain("Check the render hierarchy");
+		const visible = new AssistantMessageComponent(message).render(60).lines;
+		expect(visible.join("\n")).toContain(theme.italic(theme.fg("accent", "thinking")));
+		// The text sits under the label, past the mark.
+		expect(visible.map((line) => stripAnsi(line).trimEnd()).slice(-2)).toEqual([
+			"⠔⠔ thinking",
+			"   Check the render hierarchy",
+		]);
 
 		const hidden = stripAnsi(new AssistantMessageComponent(message, true).render(60).lines.join("\n"));
-		expect(hidden).toContain("[thinking] Thinking...");
+		expect(hidden).toContain("⠔⠔ Thinking...");
 		expect(hidden).not.toContain("Check the render hierarchy");
 	});
 
@@ -71,7 +75,7 @@ describe("AssistantMessageComponent", () => {
 		const lines = new AssistantMessageComponent(createAssistantMessage([{ type: "thinking", thinking }])).render(
 			80,
 		).lines;
-		const bodyLines = lines.filter((line) => !line.includes("[thinking]"));
+		const bodyLines = lines.filter((line) => !line.includes("⠔⠔"));
 		const body = bodyLines.join("\n");
 
 		const thinkingForeground = theme.fg("thinkingText", "\u0000").split("\u0000")[0];

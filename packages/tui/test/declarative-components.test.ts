@@ -109,7 +109,7 @@ describe("declarative components", () => {
 			"│ compiling a                │",
 			"│ compiling b                │",
 		]);
-		assert.strictEqual(rendered[1], "│ █████████████░░░░░░░░░░░░░ │");
+		assert.strictEqual(rendered[1], "│ ⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠂⠂⠂⠂⠂⠂⠂⠂⠂⠂⠂⠂⠂ │");
 	});
 
 	it("routes focus and actions through reconciled cards and forms", () => {

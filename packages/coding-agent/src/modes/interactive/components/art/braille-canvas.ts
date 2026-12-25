@@ -1,6 +1,6 @@
 import { theme } from "../../../../core/theme/runtime.ts";
 import { ansi256ToHex, hexToRgb, rgbTo256 } from "../../../../core/theme/tokens.ts";
-import type { ColorMode, ThemeColor, ThemeColorValue } from "../../../../core/theme/types.ts";
+import type { ColorMode, ThemeBg, ThemeColor, ThemeColorValue } from "../../../../core/theme/types.ts";
 
 /**
  * Reusable 2x4 Unicode Braille rasterizer, responsive size tiers, cached frame banks,
@@ -83,7 +83,7 @@ export function rgbToAnsiFg(rgb: Rgb, mode: ColorMode): string {
 }
 
 /** Resolve a Volt theme color token to an RGB triple, with a safe hex fallback. */
-export function resolveThemeRgb(token: ThemeColor, fallbackHex: string): Rgb {
+export function resolveThemeRgb(token: ThemeColor | ThemeBg, fallbackHex: string): Rgb {
 	const value: ThemeColorValue | undefined = theme.resolvedColors[token];
 	if (typeof value === "string" && value.startsWith("#") && value.length === 7) {
 		return hexToRgb(value);

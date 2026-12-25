@@ -95,7 +95,7 @@ beforeAll(() => {
 describe("PlanInspectorComponent", () => {
 	it("renders Plan mode before its first draft from PlanningState", () => {
 		const output = text(createInspector({ mode: "plan", plan: null }));
-		expect(output.split("\n")[0]).toMatch(/^ ◆ PLAN +/);
+		expect(output.split("\n")[0]).toMatch(/^ ⠭⠭ PLAN +/);
 		expect(output).not.toContain("DRAFT");
 		expect(output).toContain("No plan yet");
 		expect(output.replace(/\s+/g, " ")).toContain("initial research orientation");
@@ -107,7 +107,7 @@ describe("PlanInspectorComponent", () => {
 			expect(output).toContain(`${phase} lifecycle title`);
 			expect(output).toContain(`Canonical ${phase} lifecycle summary`);
 			// Items read as the cards draw them: glyph, checklist number, text; notes below.
-			expect(output).toMatch(/^ ✓ 1 Lifecycle step 1$/m);
+			expect(output).toMatch(/^ ⢾⡷ 1 Lifecycle step 1$/m);
 			expect(output).toMatch(/^ {5,}↳ Observed verification note$/m);
 			expect(output).not.toContain("Elapsed");
 			expect(output).not.toContain("Pause");
@@ -127,7 +127,7 @@ describe("PlanInspectorComponent", () => {
 		const output = lines.map(stripAnsi).join("\n");
 		// Focused, the header says how to leave; the progress bar and the cards' heading carry progress.
 		expect(output.split("\n")[0]).toMatch(/escape back$/);
-		expect(output.split("\n")[1]).toMatch(/^ █+░+ 1\/3/);
+		expect(output.split("\n")[1]).toMatch(/^ ⠒+⠂+ 1\/3/);
 		expect(output).toContain("Checklist · 1/3 complete");
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(48);
 	});
@@ -320,10 +320,10 @@ describe("PlanInspectorComponent", () => {
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
 		const output = lines.map(stripAnsi).join("\n");
 		expect(output).not.toContain("FINISHED_DETAIL");
-		expect(output).toMatch(/^ ✓ 1 Parse config\n {5,}↳ Verified$/m);
+		expect(output).toMatch(/^ ⢾⡷ 1 Parse config\n {5,}↳ Verified$/m);
 		// Each detail starts under its item's text and wraps there.
-		expect(output).toMatch(/^( +)● 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m);
-		const leaf = /^( +● 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(output);
+		expect(output).toMatch(/^( +)⠊⠱ 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m);
+		const leaf = /^( +⠊⠱ 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(output);
 		expect(leaf?.[2]).toHaveLength(leaf?.[1]?.length ?? -1);
 		expect(leaf?.[3]).toBe(leaf?.[2]);
 		expect(output.replace(/\s+/g, " ")).toContain("capped backoff; the fetch tests cover each status.");
@@ -375,7 +375,7 @@ describe("PlanInspectorComponent", () => {
 			const title = lines.indexOf(`${phase} lifecycle title`);
 			const summary = lines.indexOf(`Canonical ${phase} lifecycle summary`);
 			const checklist = lines.findIndex((line) => line.startsWith("Checklist ·"));
-			const last = lines.indexOf("○ 3 Lifecycle step 3");
+			const last = lines.indexOf("⢎⡱ 3 Lifecycle step 3");
 			expect(title).toBeGreaterThan(0);
 			// One blank row parts the title, the summary, and the checklist.
 			if (phase === "draft" || phase === "ready") {
@@ -393,24 +393,24 @@ describe("PlanInspectorComponent", () => {
 		state.plan!.summary = Array.from({ length: 40 }, (_, index) => `- Point ${index + 1}`).join("\n");
 		const inspector = createInspector(state);
 		inspector.setViewportRows(23);
-		expect(text(inspector, 48)).toContain("● 2 Lifecycle step 2");
+		expect(text(inspector, 48)).toContain("⠊⠱ 2 Lifecycle step 2");
 
 		delete state.plan!.summary;
 		inspector.setViewportRows(5);
 		text(inspector, 48);
 		for (let row = 0; row < 40; row++) inspector.handleInput("\x1b[B");
 		const lines = text(inspector, 48).split("\n");
-		expect(lines.at(-2)).toContain("○ 3 Lifecycle step 3");
+		expect(lines.at(-2)).toContain("⢎⡱ 3 Lifecycle step 3");
 	});
 
 	it("keeps the current step in the header of an executing plan, and only there", () => {
 		const state = planning("active", 40);
 		const inspector = createInspector(state);
 		const headerRow = (): string => text(inspector).split("\n")[2]!.trimEnd();
-		expect(headerRow()).toBe(" ● 2 Lifecycle step 2");
+		expect(headerRow()).toBe(" ⠊⠱ 2 Lifecycle step 2");
 		inspector.handleInput("\x1b[6~");
 		expect(text(inspector)).not.toContain("rows 1–");
-		expect(headerRow()).toBe(" ● 2 Lifecycle step 2");
+		expect(headerRow()).toBe(" ⠊⠱ 2 Lifecycle step 2");
 
 		// A substep by its own number; between steps, the one that comes next.
 		const group = {
@@ -424,13 +424,13 @@ describe("PlanInspectorComponent", () => {
 		};
 		const first = state.plan!.steps[0]!;
 		inspector.setPlanning({ ...state, plan: { ...state.plan!, steps: [first, group] } });
-		expect(headerRow()).toBe(" ● 2.2 Second task");
+		expect(headerRow()).toBe(" ⠊⠱ 2.2 Second task");
 		const paused = {
 			...group,
 			substeps: group.substeps.map((step) => (step.id === "b" ? { ...step, status: "pending" as const } : step)),
 		};
 		inspector.setPlanning({ ...state, plan: { ...state.plan!, steps: [first, paused] } });
-		expect(headerRow()).toBe(" ○ 2.2 Second task");
+		expect(headerRow()).toBe(" ⢎⡱ 2.2 Second task");
 
 		for (const phase of ["draft", "ready", "completed", "handed_off"] as const) {
 			inspector.setPlanning(planning(phase));
@@ -445,7 +445,7 @@ describe("PlanInspectorComponent", () => {
 		for (const width of [48, 72, 120]) {
 			const lines = inspector.render(width).lines;
 			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-			expect(stripAnsi(lines[2]!)).toMatch(/^ ● 2 Render renderPlanBody\(\) and /);
+			expect(stripAnsi(lines[2]!)).toMatch(/^ ⠊⠱ 2 Render renderPlanBody\(\) and /);
 		}
 		expect(stripAnsi(inspector.render(48).lines[2]!).trimEnd()).toMatch(/…$/);
 
@@ -456,7 +456,7 @@ describe("PlanInspectorComponent", () => {
 			const output = text(inspector, 72);
 			expect(output.split("\n")).toHaveLength(rows);
 			expect(output).toContain("scroll");
-			expect(/● 2 Render.*…$/.test(output.split("\n")[2]!.trimEnd())).toBe(rows >= 5);
+			expect(/⠊⠱ 2 Render.*…$/.test(output.split("\n")[2]!.trimEnd())).toBe(rows >= 5);
 		}
 	});
 
@@ -472,11 +472,11 @@ describe("PlanInspectorComponent", () => {
 		try {
 			await terminal.waitForRender();
 			expect(terminal.getViewport()[1]).toContain("rows 1–12/");
-			expect(terminal.getViewport()[2]).toContain("● 2 Lifecycle step 2");
+			expect(terminal.getViewport()[2]).toContain("⠊⠱ 2 Lifecycle step 2");
 			terminal.sendInput("\x1b[6~");
 			await terminal.waitForRender();
 			expect(terminal.getViewport()[1]).toMatch(/rows (?!1–)\d+–/);
-			expect(terminal.getViewport()[2]).toContain("● 2 Lifecycle step 2");
+			expect(terminal.getViewport()[2]).toContain("⠊⠱ 2 Lifecycle step 2");
 		} finally {
 			tui.stop({ preserveScreen: true });
 		}
@@ -554,9 +554,9 @@ describe("PlanInspectorComponent", () => {
 			inspector.setPlanning(grouped(outcome));
 			const shown = page(inspector);
 			expect(shown).toHaveLength(4);
-			const row = shown.findIndex((line) => line.includes(`● ${outcome}.1 Task ${outcome}.1`));
+			const row = shown.findIndex((line) => line.includes(`⠊⠱ ${outcome}.1 Task ${outcome}.1`));
 			expect(row).toBeGreaterThan(0);
-			expect(shown[row - 1]).toMatch(new RegExp(`● ${outcome} +Lifecycle step ${outcome} +0/2 tasks`));
+			expect(shown[row - 1]).toMatch(new RegExp(`⠊⠱ ${outcome} +Lifecycle step ${outcome} +0/2 tasks`));
 		}
 	});
 
@@ -592,21 +592,21 @@ describe("PlanInspectorComponent", () => {
 		};
 		const groups = createInspector(grouped("in_progress", "pending"));
 		groups.setViewportRows(8);
-		expect(page(groups).join("\n")).toContain("● 1.5 Task 5");
+		expect(page(groups).join("\n")).toContain("⠊⠱ 1.5 Task 5");
 		groups.setPlanning(grouped("completed", "pending"));
 		const moved = position(groups);
-		expect(page(groups).join("\n")).toContain("○ 2.1 Task 1");
+		expect(page(groups).join("\n")).toContain("⢎⡱ 2.1 Task 1");
 		groups.setPlanning(grouped("completed", "in_progress"));
 		expect(position(groups)).toBe(moved);
-		expect(page(groups).join("\n")).toContain("● 2.1 Task 1");
+		expect(page(groups).join("\n")).toContain("⠊⠱ 2.1 Task 1");
 	});
 
 	it("shows a step that fills the page or more from its first row, without moving back and forth", () => {
 		// A page of 8 rows; each word of the detail takes one.
 		for (const [detailRows, first] of [
-			[6, " ✓ 2  Lifecycle step 2"],
-			[7, " ● 3  Lifecycle step 3"],
-			[12, " ● 3  Lifecycle step 3"],
+			[6, " ⢾⡷ 2  Lifecycle step 2"],
+			[7, " ⠊⠱ 3  Lifecycle step 3"],
+			[12, " ⠊⠱ 3  Lifecycle step 3"],
 		] as const) {
 			const requestRender = vi.fn();
 			const inspector = createInspector(executing(1), { requestRender });
@@ -626,7 +626,7 @@ describe("PlanInspectorComponent", () => {
 			inspector.handleInput("\x1b[A");
 			inspector.focused = false;
 			expect(page(inspector)).toEqual(shown);
-			if (detailRows >= 7) expect(text(inspector, 20).split("\n")[3]).toContain("● 3");
+			if (detailRows >= 7) expect(text(inspector, 20).split("\n")[3]).toContain("⠊⠱ 3");
 		}
 	});
 
@@ -666,7 +666,7 @@ describe("PlanInspectorComponent", () => {
 		inspector.handleInput("\x1b[B");
 		inspector.handleInput("\x1b[B");
 		expect(position(inspector)).toBe("rows 3–10/18");
-		expect(page(inspector).at(-1)).toBe(" ● 6  Lifecycle step 6");
+		expect(page(inspector).at(-1)).toBe(" ⠊⠱ 6  Lifecycle step 6");
 		// A note pushes the step off the page: the panel holds while it has the focus.
 		inspector.setPlanning(executing(6, { note: "Half done" }));
 		expect(position(inspector)).toBe("rows 3–10/19");
@@ -878,7 +878,7 @@ describe("PlanInspectorComponent", () => {
 		inspector.setPlanning(progressed);
 		const updated = text(inspector, 48);
 		expect(updated).toContain("2/30");
-		expect(updated.split("\n").slice(3, 5)).toEqual([" ✓ 2  Lifecycle step 2", " ● 3  Lifecycle step 3"]);
+		expect(updated.split("\n").slice(3, 5)).toEqual([" ⢾⡷ 2  Lifecycle step 2", " ⠊⠱ 3  Lifecycle step 3"]);
 		inspector.setPlanning({ ...progressed, plan: { ...progressed.plan!, id: "plan-2" } });
 		expect(text(inspector, 48)).toContain("rows 1–");
 	});
