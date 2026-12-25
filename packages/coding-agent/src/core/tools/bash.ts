@@ -74,7 +74,13 @@ export const bashJobsTimeoutParameter = Type.Optional(
 const DESCRIPTION_PARAMETER_TEXT =
 	'User-facing description of what the command does, in at most 10 words (e.g. "Check daemon status and the installed volt version"). Shown as the call\'s one-line title above the command.';
 
+// Models write arguments in the order declared here: the description first, so it titles the call while the command streams.
 const bashSchema = Type.Object({
+	description: Type.Optional(
+		Type.String({
+			description: `${DESCRIPTION_PARAMETER_TEXT} Omit it for commands whose purpose is obvious, such as ls or cat.`,
+		}),
+	),
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(
 		Type.Number({
@@ -84,11 +90,6 @@ const bashSchema = Type.Object({
 	stallTimeout: Type.Optional(
 		Type.Number({
 			description: `Seconds without output before a command the call waits for is presumed hung (default ${DEFAULT_STALL_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}, 0 disables). Raise this only for commands that are legitimately silent for long stretches.`,
-		}),
-	),
-	description: Type.Optional(
-		Type.String({
-			description: `${DESCRIPTION_PARAMETER_TEXT} Omit it for commands whose purpose is obvious, such as ls or cat.`,
 		}),
 	),
 });
@@ -105,7 +106,7 @@ const bashSchemaRequiringDescription: typeof bashSchema = {
 		description: Type.Optional(Type.String({ description: DESCRIPTION_PARAMETER_TEXT })),
 	},
 	// The type lists the keys its properties require; the schema requires one more.
-	required: [...bashSchema.required, "description"] as unknown as typeof bashSchema.required,
+	required: ["description", ...bashSchema.required] as unknown as typeof bashSchema.required,
 };
 
 export type BashToolInput = Static<typeof bashSchema>;

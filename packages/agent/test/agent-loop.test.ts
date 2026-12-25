@@ -513,9 +513,10 @@ describe("runAgentLoop with AgentMessage", () => {
 		});
 	});
 
-	it("should execute mutated beforeToolCall args without revalidation", async () => {
+	it("should execute args returned by beforeToolCall without revalidation and keep the message", async () => {
 		const toolSchema = Type.Object({ value: Type.String() });
 		const executed: Array<string | number> = [];
+		const finalized: unknown[] = [];
 		const tool: AgentTool<typeof toolSchema, { value: string | number }> = {
 			name: "echo",
 			label: "Echo",
@@ -541,9 +542,9 @@ describe("runAgentLoop with AgentMessage", () => {
 		const config: AgentLoopConfig = {
 			model: createModel(),
 			convertToLlm: identityConverter,
-			beforeToolCall: async ({ args }) => {
-				const mutableArgs = args as { value: string | number };
-				mutableArgs.value = 123;
+			beforeToolCall: async () => ({ args: { value: 123 } }),
+			afterToolCall: async ({ args }) => {
+				finalized.push(args);
 				return undefined;
 			},
 		};
@@ -567,9 +568,13 @@ describe("runAgentLoop with AgentMessage", () => {
 			return stream;
 		};
 
-		await runAgentLoop([userPrompt], context, config, () => {}, undefined, streamFn);
+		const messages = await runAgentLoop([userPrompt], context, config, () => {}, undefined, streamFn);
 
 		expect(executed).toEqual([123]);
+		expect(finalized).toEqual([{ value: 123 }]);
+		expect(messages.find((message) => message.role === "assistant")?.content).toEqual([
+			{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } },
+		]);
 	});
 
 	it("should prepare tool arguments for validation", async () => {

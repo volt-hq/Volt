@@ -938,9 +938,12 @@ A tool call a code mode script makes also passes `tool_call` and `tool_result`, 
 `event.input` is mutable. Mutate it in place to patch tool arguments before execution.
 
 Behavior guarantees:
-- Mutations to `event.input` affect the actual tool execution
-- Later `tool_call` handlers see mutations made by earlier handlers
-- No re-validation is performed after your mutation
+- Mutations to `event.input` affect the actual tool execution: the tool runs with the input as the handlers left it, and the original does not run. This holds for every tool, for a background job (`background: true`), and for a call a code mode script makes
+- Later `tool_call` handlers see mutations made by earlier handlers, and so do the turn policies of an SDK host and `tool_result` handlers
+- What was checked is what runs: Plan mode checks the mutated input
+- No re-validation is performed after your mutation. To drop an optional argument, delete the property rather than set it to `undefined`
+- The transcript and the model keep the call as the model made it
+- In a script's MCP call through the `mcp` gateway, only `arguments` can change. The call is blocked when a handler changed its `action`, `server`, or `tool`
 - Return values from `tool_call` only control blocking via `{ block: true, reason?: string }`
 
 ```typescript check extension

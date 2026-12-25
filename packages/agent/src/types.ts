@@ -65,10 +65,14 @@ export type ToolCallOrigin = {
  *
  * Returning `{ block: true }` prevents the tool from executing. The loop emits an error tool result instead.
  * `reason` becomes the text shown in that error result. If omitted, a default blocked message is used.
+ *
+ * Returning `args` runs the tool with them instead of the validated arguments, without another validation.
+ * The assistant message and the tool execution events keep the arguments the model sent.
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
 	reason?: string;
+	args?: JsonObject;
 }
 
 /**
@@ -108,7 +112,7 @@ export interface AfterToolCallContext {
 	assistantMessage: AssistantMessage;
 	/** The raw tool call block from `assistantMessage.content`. */
 	toolCall: AgentToolCall;
-	/** Validated tool arguments for the target tool schema. */
+	/** The arguments the tool ran with: those `beforeToolCall` returned, otherwise the validated ones. */
 	args: JsonObject;
 	/** The executed tool result before any `afterToolCall` overrides are applied. */
 	result: AgentToolResult<unknown>;
@@ -320,6 +324,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Called before a tool is executed, after arguments have been validated.
 	 *
 	 * Return `{ block: true }` to prevent execution. The loop emits an error tool result instead.
+	 * Return `{ args }` to run the tool with other arguments.
 	 * The hook receives the agent abort signal and is responsible for honoring it.
 	 */
 	beforeToolCall?: (context: BeforeToolCallContext, signal?: AbortSignal) => Promise<BeforeToolCallResult | undefined>;

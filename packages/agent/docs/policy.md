@@ -123,8 +123,8 @@ afterProviderResponse?: (response: ProviderResponse, model: Model<Api>) => void 
 
 These are `AgentLoopConfig["beforeToolCall"]` and `["afterToolCall"]`.
 
-- `beforeToolCall(context, signal)` runs after argument validation with `{ assistantMessage, toolCall, args, context }`. Return `{ block: true, reason }` to skip execution; the tool result is an error with `reason`. An abort during the hook also produces an error result.
-- `afterToolCall(context, signal)` runs after execution with the result and `isError`. Return a partial override of `content`, `details`, `isError`, or `disposition`; omitted fields keep their values, with no deep merge.
+- `beforeToolCall(context, signal)` runs after argument validation with `{ assistantMessage, toolCall, args, context }`. Return `{ block: true, reason }` to skip execution; the tool result is an error with `reason`. Return `{ args }` to run the tool with other arguments: they are not validated again, `afterToolCall` gets them, and the assistant message and the tool execution events keep the arguments the model sent. An abort during the hook also produces an error result.
+- `afterToolCall(context, signal)` runs after execution with the `args` the tool ran with, the result, and `isError`. Return a partial override of `content`, `details`, `isError`, or `disposition`; omitted fields keep their values, with no deep merge.
 
 A throwing tool hook produces an error tool result with the thrown message.
 
