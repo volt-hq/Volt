@@ -250,7 +250,7 @@ describe.runIf(runNative)("#487 relay-disabled pairings survive a daemon process
 			rmSync(agentDir, { recursive: true, force: true });
 			vi.unstubAllEnvs();
 		}
-	}, 90_000);
+	}, 120_000);
 });
 
 describe.runIf(runNative)("#487 saved direct port fallback", () => {

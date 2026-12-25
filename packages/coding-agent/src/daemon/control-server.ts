@@ -88,6 +88,11 @@ export interface ControlServerOptions {
 	 * daemon's ack proves the same back: a client trusts no other endpoint.
 	 */
 	authToken?: string;
+	/**
+	 * Narrow who can open the endpoint, awaited once it listens and before the server is returned. If it rejects, that
+	 * is logged and the endpoint keeps the access it was created with.
+	 */
+	restrictPipeAccess?: (pipePath: string) => Promise<void>;
 	handlers: ControlServerHandlers;
 }
 
@@ -143,7 +148,7 @@ let controlConnectionSequence = 0;
 const ADMITTED_WHILE_SHUTTING_DOWN: ReadonlySet<string> = new Set(["worker_exit"]);
 
 export async function startControlServer(options: ControlServerOptions): Promise<ControlServer> {
-	const { socketPath, version, authToken, handlers } = options;
+	const { socketPath, version, authToken, restrictPipeAccess, handlers } = options;
 	const connections = new Map<string, ControlConnectionImpl>();
 	const pendingSockets = new Set<Socket>();
 	const admittedRequests = new Set<Promise<void>>();
@@ -426,6 +431,16 @@ export async function startControlServer(options: ControlServerOptions): Promise
 		chmodSync(socketPath, 0o600);
 	} catch {
 		// The socket may live on a filesystem without chmod support; directory perms still apply.
+	}
+	if (restrictPipeAccess) {
+		try {
+			await restrictPipeAccess(socketPath);
+		} catch (error) {
+			handlers.log?.(
+				"warn",
+				`the control pipe keeps its default access, so terminals with other rights than the daemon's may be refused: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	return {

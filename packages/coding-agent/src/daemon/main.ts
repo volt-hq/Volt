@@ -102,6 +102,12 @@ export interface VoltdConfig {
 	 * lock is held. Omitted (tests) keeps the inherited environment.
 	 */
 	prepareEnvironment?: () => Promise<DaemonEnvironmentResolution>;
+	/**
+	 * Narrow who can open the control pipe, each time one is bound and before
+	 * the pidfile names it. Omitted (tests, and every system but Windows) keeps
+	 * the access the pipe was created with.
+	 */
+	restrictPipeAccess?: (pipePath: string) => Promise<void>;
 	/** How conversation workers start. Without one, the daemon refuses to spawn any (tests of the control plane). */
 	workerLauncher?: WorkerLauncher;
 	/**
@@ -1064,6 +1070,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			socketPath: paths.socketPath,
 			version: VERSION,
 			authToken: pidfileToken,
+			restrictPipeAccess: config.restrictPipeAccess,
 			handlers: {
 				onRequest: handleRequest,
 				isShuttingDown: () => shutdownPhase !== "running",

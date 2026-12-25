@@ -1,0 +1,53 @@
+import { execFile } from "node:child_process";
+import { isAbsolute, join } from "node:path";
+
+/** How much of a failed script's stderr its rejection quotes. */
+const MAX_QUOTED_STDERR_CHARS = 300;
+
+export interface WindowsPowerShellOptions {
+	/** What the script is told, on top of the inherited environment. Never write such a value into the script. */
+	env: Record<string, string>;
+	timeoutMs: number;
+}
+
+/**
+ * Run a fixed script in the Windows PowerShell 5.1 that is part of Windows, without a window, and resolve with its
+ * stdout. It is started by its full path under `%SystemRoot%`, never looked up on PATH or in the current folder.
+ * A rejection's message is one line that says why, without the script. Write the script with single quotes only:
+ * it travels on the command line.
+ */
+export async function runWindowsPowerShell(script: string, options: WindowsPowerShellOptions): Promise<string> {
+	const systemRoot = process.env.SystemRoot;
+	if (systemRoot === undefined || !isAbsolute(systemRoot)) {
+		throw new Error("powershell.exe cannot be located: SystemRoot is not an absolute path");
+	}
+	const program = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	const env: NodeJS.ProcessEnv = { ...process.env, ...options.env };
+	// The value PowerShell 7 sets points 5.1 at modules it cannot load; without one, 5.1 uses its own.
+	for (const name of Object.keys(env)) {
+		if (name.toLowerCase() === "psmodulepath") delete env[name];
+	}
+	return new Promise((resolve, reject) => {
+		const child = execFile(
+			program,
+			["-NoProfile", "-NonInteractive", "-Command", script],
+			{ env, encoding: "utf8", windowsHide: true, timeout: options.timeoutMs, killSignal: "SIGKILL" },
+			(error, stdout, stderr) => {
+				if (!error) {
+					resolve(stdout);
+				} else if (error.code === "ENOENT") {
+					reject(new Error(`${program} was not found`));
+				} else if (typeof error.code === "number") {
+					const quoted = stderr.replace(/\s+/g, " ").trim().slice(0, MAX_QUOTED_STDERR_CHARS);
+					reject(new Error(`powershell.exe exited with code ${error.code}${quoted === "" ? "" : `: ${quoted}`}`));
+				} else if (error.killed) {
+					reject(new Error(`powershell.exe did not finish within ${options.timeoutMs / 1000} s`));
+				} else {
+					reject(new Error(`powershell.exe failed: ${error.code ?? error.signal}`));
+				}
+			},
+		);
+		// PowerShell waits for the end of a redirected stdin.
+		child.stdin?.end();
+	});
+}
