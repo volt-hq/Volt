@@ -152,12 +152,15 @@ export function loadIrohModule(): IrohNativeLoadResult {
 export type IrohHandshakeErrorClass = "timeout" | "closed" | "alpn" | "tls" | "other";
 
 /**
- * Classify why `Incoming.accept()` or `Accepting.connect()` failed.
+ * Classify why `Incoming.accept()`, `Accepting.connect()` or
+ * `Connection.acceptBi()` failed.
  *
  * The binding gives no error kind, only a message: the Rust debug text of the
- * connection error from `accept()`, and its display text from `connect()`.
- * Both start with the variant and its TLS alert code. A reason the peer chose
- * can follow, so every expression is anchored and none reads past the code.
+ * connection error from `accept()` and `acceptBi()`, and its display text from
+ * `connect()`. Both start with the variant and its TLS alert code. A reason the
+ * peer chose can follow, so every expression is anchored and none reads past
+ * the code. The debug text `ApplicationClosed(` was captured from the binding;
+ * `ConnectionClosed(` and `Reset` follow the names of their variants.
  */
 export function classifyIrohHandshakeError(error: unknown): IrohHandshakeErrorClass {
 	if (!(error instanceof Error)) return "other";
@@ -170,7 +173,9 @@ export function classifyIrohHandshakeError(error: unknown): IrohHandshakeErrorCl
 		);
 	// TLS alert 120 is no_application_protocol. The debug text writes it in hex.
 	if (alert !== null) return alert[1] === "78" || alert[2] === "120" ? "alpn" : "tls";
-	return /^(?:(?:aborted|closed) by peer: |reset by peer(?:\n|$))/.test(text) ? "closed" : "other";
+	const closed =
+		/^(?:(?:aborted|closed) by peer: |(?:Application|Connection)Closed\(|(?:Reset|reset by peer)(?:\n|$))/;
+	return closed.test(text) ? "closed" : "other";
 }
 
 export function formatIrohLoadError(error: unknown): string {

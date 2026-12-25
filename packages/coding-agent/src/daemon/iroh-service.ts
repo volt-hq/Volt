@@ -373,7 +373,7 @@ export interface IrohDaemonServiceDependencies {
 	/** Override pinned direct-port bind attempts and their retry spacing before the unpinned fallback (test-only). */
 	directPortBindAttempts?: number;
 	directPortRetryDelayMs?: number;
-	/** Override the connection authentication, first-stream accept, and stream handshake deadlines (test-only). */
+	/** Override the connection authentication and stream handshake deadlines (test-only). */
 	handshakeTimeoutMs?: number;
 }
 
@@ -3272,7 +3272,6 @@ class IrohDaemonService {
 		let authenticated = false;
 		const unauthenticatedTimeoutMs =
 			this.dependencies.handshakeTimeoutMs ?? IROH_UNAUTHENTICATED_CONNECTION_TIMEOUT_MS;
-		const handshakeTimeoutMs = this.dependencies.handshakeTimeoutMs ?? DEFAULT_IROH_REMOTE_HANDSHAKE_TIMEOUT_MS;
 		const unauthenticatedTimer = setTimeout(() => {
 			if (authenticated || supervisor.isClosing) return;
 			supervisor.requestClose("handshake_timeout", "immediate");
@@ -3304,13 +3303,11 @@ class IrohDaemonService {
 
 		try {
 			while (!supervisor.isClosing) {
-				// Bound only the wait for the first stream. The first stream authenticates
-				// asynchronously, and the unauthenticated timer already closes a connection
-				// that never authenticates; a sibling-accept deadline would tear down a
-				// single authenticated stream still serving a slow request.
-				const stream = await (acceptedStreamCount === 0
-					? withTimeout(connection.acceptBi(), handshakeTimeoutMs, "handshake timed out")
-					: connection.acceptBi());
+				// No accept has a deadline of its own. The unauthenticated timer closes a
+				// connection that opens no stream or never authenticates; a sibling-accept
+				// deadline would tear down a single authenticated stream still serving a
+				// slow request (#461).
+				const stream = await connection.acceptBi();
 				acceptedStreamCount++;
 				if (!this.admission.isOpen) {
 					closeIrohRemoteStream(stream, "host_shutdown");
@@ -3379,13 +3376,35 @@ class IrohDaemonService {
 				throw error;
 			}
 			if (acceptedStreamCount === 0 && !supervisor.isClosing) {
-				await this.logAudit({
-					type: "iroh_security_handshake_timeout",
-					clientNodeId: remoteId,
-					success: false,
-					error: "connection closed or timed out before opening a handshake stream",
-					details: { connectionId, timeoutMs: handshakeTimeoutMs },
-				});
+				// The deadline must not add a second event while this one is written.
+				clearTimeout(unauthenticatedTimer);
+				const errorClass = classifyIrohHandshakeError(error);
+				if (errorClass === "closed") {
+					await this.logAudit({
+						type: "iroh_security_closed_before_stream",
+						clientNodeId: remoteId,
+						success: false,
+						error: "connection closed by the peer before opening a handshake stream",
+						details: { connectionId },
+					});
+				} else if (errorClass === "timeout") {
+					// The transport gave up, not Volt's deadline, so there is no timeoutMs.
+					await this.logAudit({
+						type: "iroh_security_handshake_timeout",
+						clientNodeId: remoteId,
+						success: false,
+						error: "connection timed out before opening a handshake stream",
+						details: { connectionId },
+					});
+				} else {
+					await this.logAudit({
+						type: "iroh_security_transport_rejected",
+						clientNodeId: remoteId,
+						success: false,
+						error: "connection failed before opening a handshake stream",
+						details: { connectionId, phase: "first_stream", errorClass },
+					});
+				}
 			}
 		} finally {
 			clearTimeout(unauthenticatedTimer);
