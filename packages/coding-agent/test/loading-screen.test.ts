@@ -172,6 +172,7 @@ describe("snapPulseText", () => {
 	});
 
 	it("stays calm in muted when impact is 0 or reduced motion is enabled", () => {
+		vi.stubEnv("NO_COLOR", "");
 		const calm = snapPulseText("Starting Volt", 0);
 		expect(calm).toBe(theme.fg("muted", "Starting Volt"));
 		expect(snapPulseText("Starting Volt", 1, { reducedMotion: true })).toBe(theme.fg("muted", "Starting Volt"));
