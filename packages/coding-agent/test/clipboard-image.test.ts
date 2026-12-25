@@ -113,7 +113,8 @@ describe("readClipboardImage", () => {
 			// By its full path when the tests run on Windows.
 			if (/(?:^|\\)powershell\.exe$/i.test(command)) {
 				const spawnOptions = options as { env?: NodeJS.ProcessEnv };
-				expect(spawnOptions.env?.VOLT_WSL_CLIPBOARD_IMAGE_PATH).toBeUndefined();
+				// It inherits Volt's own environment.
+				expect(spawnOptions.env).toBeUndefined();
 				expect(args[2]).toContain("$path = 'C:\\Users\\O''Hare\\clip.png'");
 				if (!tmpFile) {
 					throw new Error("wslpath should be called before powershell.exe");

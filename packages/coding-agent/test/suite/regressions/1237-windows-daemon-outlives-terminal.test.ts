@@ -40,7 +40,7 @@ import { killStarted, processIsAlive, waitForPid } from "../../utilities/process
 
 vi.mock("../../../src/daemon/windows-powershell.ts", async (importOriginal) => {
 	const original = await importOriginal<{ runWindowsPowerShell: typeof runWindowsPowerShell }>();
-	return { runWindowsPowerShell: vi.fn(original.runWindowsPowerShell) };
+	return { ...original, runWindowsPowerShell: vi.fn(original.runWindowsPowerShell) };
 });
 
 const onWindows = process.platform === "win32";

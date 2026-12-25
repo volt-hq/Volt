@@ -1,5 +1,7 @@
 import { spawnProcess } from "../utils/child-process.ts";
+import { conversationEnvironment } from "../utils/conversation-environment.ts";
 import type { PidfileContents } from "./main.ts";
+import { windowsPowerShellEnvironment } from "./windows-powershell.ts";
 
 /**
  * Process-identity verification for the pidfile SIGTERM fallbacks: a pidfile
@@ -11,7 +13,12 @@ import type { PidfileContents } from "./main.ts";
  * `ps -o etime=,args=`; Windows queries Win32_Process via PowerShell CIM.
  */
 
-export type ProcessQueryRunner = (command: string, args: string[]) => Promise<{ code: number; output: string }>;
+/** Without `env` the command inherits Volt's own environment. */
+export type ProcessQueryRunner = (
+	command: string,
+	args: string[],
+	env?: NodeJS.ProcessEnv,
+) => Promise<{ code: number; output: string }>;
 
 export interface ProcessIdentity {
 	/** Absolute process start time; undefined when the platform query lacks it. */
@@ -46,9 +53,9 @@ export const DEFAULT_START_TIME_TOLERANCE_MS = 15_000;
  */
 const VOLTD_COMMAND_MARKERS = [/(?:^|[\s/\\])voltd(?=$|[\s/\\])/, "daemon run --foreground"] as const;
 
-const defaultRunner: ProcessQueryRunner = (command, args) =>
+const defaultRunner: ProcessQueryRunner = (command, args, env) =>
 	new Promise((resolve) => {
-		const child = spawnProcess(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawnProcess(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
 		let output = "";
 		child.stdout?.on("data", (chunk: Buffer) => {
 			output += chunk.toString("utf8");
@@ -111,7 +118,11 @@ async function queryWindowsProcess(pid: number, runner: ProcessQueryRunner): Pro
 	const script =
 		`$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; ` +
 		`if ($p) { ConvertTo-Json -Compress @{ startMs = [DateTimeOffset]::new($p.CreationDate).ToUnixTimeMilliseconds(); commandLine = [string]$p.CommandLine } }`;
-	const result = await runner("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+	const result = await runner(
+		"powershell.exe",
+		["-NoProfile", "-NonInteractive", "-Command", script],
+		windowsPowerShellEnvironment(conversationEnvironment()),
+	);
 	if (result.code !== 0) {
 		return undefined;
 	}
