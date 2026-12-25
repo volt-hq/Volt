@@ -8,7 +8,7 @@ import type {
 	ReadResourceResult,
 	Resource,
 	Tool as SdkTool,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/client";
 
 export type McpTransportKind = "stdio" | "streamable-http" | "sse";
 export type McpLifecycle = "lazy" | "eager" | "keep-alive";
@@ -305,6 +305,7 @@ export interface McpGatewayInput {
 	redirectUrl?: string;
 	code?: string;
 	state?: string;
+	iss?: string;
 	arguments?: Record<string, unknown>;
 	argumentsJson?: string;
 	resourceUri?: string;
@@ -357,10 +358,26 @@ export interface McpGatewayCallResult {
 	cacheUnavailable?: boolean;
 }
 
+/** Most pages Volt reads of one server's tools, resources, or prompts. */
+export const MAX_MCP_LIST_PAGES = 1000;
+
+/** A server that lists more of a category than Volt reads, or never ends the listing. */
+export class McpCatalogTooLargeError extends Error {
+	constructor(server: string, category: McpMetadataCategory) {
+		super(
+			`MCP server ${server} lists its ${category} on more than ${MAX_MCP_LIST_PAGES} pages, the most Volt reads. The server may be repeating pages; otherwise it has to list fewer ${category} or put more on a page.`,
+		);
+		this.name = "McpCatalogTooLargeError";
+	}
+}
+
 export interface McpClientConnection {
-	listTools(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListToolsResult>;
+	/** Every page of the server's tools. */
+	listTools(options: McpRequestOptions): Promise<ListToolsResult>;
+	/** One page, the first without a cursor. */
 	listResources(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListResourcesResult>;
 	readResource(params: { uri: string }, options: McpRequestOptions): Promise<ReadResourceResult>;
+	/** One page, the first without a cursor. */
 	listPrompts(params: { cursor?: string } | undefined, options: McpRequestOptions): Promise<ListPromptsResult>;
 	getPrompt(
 		params: { name: string; arguments?: Record<string, unknown> },
@@ -370,6 +387,7 @@ export interface McpClientConnection {
 		params: { name: string; arguments?: Record<string, unknown> },
 		options: McpRequestOptions,
 	): Promise<CallToolResult>;
+	/** The server's own name and version. A 2026-07-28 server may leave them out. */
 	getServerVersion(): { name: string; version: string } | undefined;
 	close(): Promise<void>;
 }

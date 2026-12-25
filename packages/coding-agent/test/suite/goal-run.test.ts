@@ -990,7 +990,7 @@ describe("a goal the log left active", () => {
 		const seeded = goalOf(sessionManager.getSessionId(), { status: "active", ...goal });
 		await sessionManager.logWriter.appendPlanningState({ mode: "build", plan: null, goal: seeded });
 		await sessionManager.logWriter.appendCustomMessageEntry(GOAL_CUSTOM_TYPE, formatGoalCheckpoint(seeded), true);
-		await sessionManager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT, false)]);
+		await sessionManager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT)]);
 		if (inputs) await seedSession(sessionManager, inputs);
 		return open({ sessionManager, ...harnessOptions });
 	}

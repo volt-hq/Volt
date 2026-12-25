@@ -1,7 +1,7 @@
 import { open } from "node:fs/promises";
 import type { AgentToolResult } from "@hansjm10/volt-agent-core";
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import { contentPartToText } from "../mcp/manager.ts";
 import { bashExitStatus } from "../tools/bash.ts";
 import { resolveReadPathAsync } from "../tools/path-utils.ts";

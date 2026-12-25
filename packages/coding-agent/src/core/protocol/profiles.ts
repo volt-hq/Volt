@@ -66,7 +66,7 @@ export interface ProfileLimits {
 	 * replays, and a closed child's log a read per this many entries it holds.
 	 */
 	readonly entriesPerRead: number;
-	/** Most entries a resume replays before it is answered with a snapshot instead. */
+	/** Most ordinals a resume may be behind, hidden entries included, before it is answered with a snapshot instead. */
 	readonly maxReplay: number;
 	/** Queued live bytes past which a subscription drops its queued live frames and resets. */
 	readonly liveQueueBytes: number;
@@ -296,11 +296,17 @@ function hostRequestCapability(kind: HostRequestKind): RemoteCapability | undefi
 	}
 }
 
+/**
+ * The remote profile's snapshot tail, and its replay bound: over a longer gap
+ * of visible entries a replay sends all that a snapshot sends, and more.
+ */
+const REMOTE_SNAPSHOT_TAIL = 100;
+
 /** The remote profile's bounds. */
 export const REMOTE_PROFILE_LIMITS: ProfileLimits = Object.freeze({
-	snapshotTail: 100,
+	snapshotTail: REMOTE_SNAPSHOT_TAIL,
 	entriesPerRead: HISTORY_PAGE_MAX_ENTRIES,
-	maxReplay: 1_000,
+	maxReplay: REMOTE_SNAPSHOT_TAIL,
 	liveQueueBytes: DEFAULT_CONVERSATION_PROJECTION_MAX_QUEUED_BYTES,
 	assistantSnapshotBytes: DEFAULT_CONVERSATION_PROJECTION_MAX_ASSISTANT_SNAPSHOT_SERIALIZED_BYTES,
 	frameBytes: DEFAULT_IROH_RPC_MAX_LINE_BYTES,

@@ -117,7 +117,10 @@ interface Span {
 	end: number;
 }
 
-/** The field-aware path sanitizer the remote profile's redaction runs on every frame. */
+/**
+ * The field-aware path sanitizer the remote profile's redaction runs on every frame. "Outbound path handling" in
+ * `docs/iroh-remote-protocol.md` says what is replaced and which spellings are not found.
+ */
 export function createIrohRemoteProjectionSanitizer(
 	options: IrohRemoteSanitizerOptions,
 ): IrohRemoteProjectionSanitizer {

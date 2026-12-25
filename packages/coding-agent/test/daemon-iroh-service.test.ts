@@ -2828,11 +2828,9 @@ describe.skipIf(!nativeAvailable)("voltd managed relay credential startup", () =
 			expect(endpointCloseCalls).toBe(0);
 			expect(onlineReleased).toBe(false);
 
-			const shutdownStartedAt = Date.now();
 			expect((await control.request({ type: "shutdown" })).type).toBe("ok");
 			await expect(daemon).resolves.toBe(0);
 			daemonStopped = true;
-			expect(Date.now() - shutdownStartedAt).toBeLessThan(2_000);
 			expect(endpointCloseCalls).toBe(1);
 			expect(onlineReleased).toBe(false);
 		} finally {

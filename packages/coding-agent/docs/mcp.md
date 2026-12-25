@@ -7,7 +7,7 @@ Implemented today:
 - config loading from `~/.config/mcp/mcp.json`, `~/.volt/agent/mcp.json`, trusted project `.mcp.json`, and trusted project `.volt/mcp.json`
 - one model-visible `mcp` gateway tool for status, server listing, cached search/describe, tool calls, resources, prompts (when enabled), and large-output cache reads
 - server-scoped search with optional selected-tool schemas, paged tool listings, and JSON Pointer/row retrieval from cached structured tool results
-- stdio, Streamable HTTP, and legacy SSE transports through the official TypeScript MCP SDK
+- stdio, Streamable HTTP, and legacy SSE transports through the official TypeScript MCP SDK, with servers of protocol 2026-07-28 and of earlier versions (see [Protocol versions](#protocol-versions))
 - project trust gating, restricted stdio env inheritance, include/exclude tool filters, output truncation/cache, metadata cache with stale refresh on detail/call paths, recent calls, audit logs, and local/RPC server status management
 - `volt mcp` CLI inspection/management commands and lightweight `/mcp` interactive status/actions
 - browser OAuth authorization-code + PKCE and OAuth device-code auth for HTTP/SSE MCP servers, with host-side token storage
@@ -32,7 +32,7 @@ Prior art:
 - Claude Code Tool Search defers MCP tools and loads only needed definitions, but relies on provider/model support for `tool_reference`: <https://code.claude.com/docs/en/mcp>
 - Goose Code Mode uses a small set of meta-tools for on-demand discovery and programmatic execution: <https://goose-docs.ai/docs/guides/managing-tools/code-mode/>
 - MCPProxy's retrieve/call routing modes validate the proxy pattern for large tool sets: <https://docs.mcpproxy.app/features/routing-modes/>
-- Official TypeScript SDK v1 provides `Client`, `StdioClientTransport`, `StreamableHTTPClientTransport`, and legacy `SSEClientTransport`: <https://ts.sdk.modelcontextprotocol.io/client>
+- Official TypeScript SDK v2 (`@modelcontextprotocol/client`) provides `Client`, `StdioClientTransport`, `StreamableHTTPClientTransport`, and legacy `SSEClientTransport`: <https://ts.sdk.modelcontextprotocol.io/v2/>
 
 ## Goals
 
@@ -221,10 +221,10 @@ Common fields:
 - `excludeTools?: string[]`
 - `directTools?: boolean | string[]`
 - `trustedReads?: { resources?: boolean; tools?: string[] }`
-- `connectTimeoutMs?: number`
+- `connectTimeoutMs?: number`: 15 seconds by default. A stdio server that ignores the [version check](#protocol-versions) can take half as long again.
 - `callTimeoutMs?: number`
 - `idleTimeoutMs?: number`
-- `metadataRefreshMs?: number`
+- `metadataRefreshMs?: number`: how long the server's tools, resources, and prompts are used before Volt asks for them again. A lifetime the server gives its own listings (`ttlMs`) does not change this, and `connect` always asks again.
 - `maxConcurrentCalls?: number`: how many calls to the server may run at once, 4 by default. It counts calls through the `mcp` tool and direct tools, calls from [scripts](code-mode.md#mcp-tools), and resource and prompt requests, across every conversation in the process.
 
 Stdio fields:
@@ -243,6 +243,20 @@ HTTP/SSE fields:
 - OAuth auth also supports `flow?: "browser" | "device" | "auto"`, `scope?: string`, `clientId?: string`, `clientSecret?: string`, `issuer?: string`, `clientMetadataUrl?: string`, `resourceMetadataUrl?: string`, and `tokenEndpointAuthMethod?: "client_secret_basic" | "client_secret_post" | "none"`.
 - A pre-registered `clientId` requires `issuer`, the authorization server URL the client is registered with. Volt presents the client credentials only to that authorization server, even if the MCP server names a different one.
 - Stored OAuth tokens and dynamically registered clients are bound to the authorization server that issued them and are never sent to another one. Credentials stored without that binding, as earlier Volt versions stored them, are discarded; authenticate the affected servers again with `volt mcp auth <server>` or `volt mcp auth-device <server>`.
+- Sign-in is refused when the metadata of the authorization server names a different `issuer` than the URL it was read from (RFC 8414); a trailing `/` makes no difference. The operator of that server has to correct it.
+- A browser sign-in is completed only if the answer carries the state Volt sent and, when it names the authorization server that gave it (`iss`), names the one Volt asked. A server that announces it always names itself is refused when it does not.
+- A call refused for a missing OAuth scope fails with the scope's name. Add it to `scope` and sign in again.
+
+### Protocol versions
+
+On connecting, Volt asks the server for protocol 2026-07-28. A server that does not offer it gets the `initialize` handshake of the versions before it, back to 2024-10-07. There is nothing to configure.
+
+- A stdio server is asked in the process the connection then uses. If it exits or refuses the handshake after the question, Volt starts it once more without asking. If it does not answer within half of `connectTimeoutMs`, Volt goes on with `initialize`. Volt asks such an older server only once per conversation, not on every reconnect.
+- An HTTP server that answers the question with a server error is tried once more with `initialize`. HTTP 401 and 403 are reported as they are.
+- The legacy `sse` transport is older than 2026-07-28 and always uses `initialize`. MCP has deprecated it: use `streamable-http` for a server that offers both.
+- Servers of 2026-07-28 have no sessions, and may leave out their name and version.
+
+Volt reads up to 1000 pages of a server's tools. A server that lists more fails to connect with an error that says so.
 
 ### Merge rules
 
@@ -339,6 +353,7 @@ packages/coding-agent/src/core/mcp/
 `client-factory.ts`
 
 - Creates SDK `Client` and transports.
+- Negotiates the [protocol version](#protocol-versions).
 - Uses `StdioClientTransport` for local commands.
 - Uses `StreamableHTTPClientTransport` for remote HTTP.
 - Uses `SSEClientTransport` only as fallback/compatibility.
@@ -996,7 +1011,7 @@ Sidecar rules:
 
 ### 1. Dependency and config foundation
 
-- Add pinned `@modelcontextprotocol/sdk` dependency.
+- Add pinned `@modelcontextprotocol/client` dependency.
 - Add MCP config types and loader.
 - Add file discovery for global/shared and project-local MCP config.
 - Add project-trust diagnostics for `.mcp.json` and `.volt/mcp.json`.

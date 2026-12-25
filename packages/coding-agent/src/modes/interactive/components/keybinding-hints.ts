@@ -2,7 +2,9 @@
  * Utilities for formatting keybinding hints in the UI.
  */
 
+import type { GoalState } from "@hansjm10/volt-protocol";
 import { getKeybindings, type Keybinding, type KeyId } from "@hansjm10/volt-tui";
+import { goalProgress } from "../../../core/goal.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 
 export interface KeyTextFormatOptions {
@@ -53,8 +55,17 @@ export function editorTopBorderLabel(mode: "ask" | "steer" | "shell"): string {
 /** The composer's label in Plan mode; its border takes the theme's `planMode` color. */
 export const PLAN_MODE_EDITOR_LABEL = "PLAN · READ-ONLY";
 
+/** The composer's label with a goal that is not complete: its progress, and what it waits for or how it goes on. */
+function goalEditorLabel(goal: Pick<GoalState, "status" | "items">, running: boolean): string {
+	const progress = goalProgress(goal);
+	const label = progress === undefined ? "GOAL" : `GOAL · ${progress}`;
+	if (goal.status !== "active") return `${label} · ${goal.status} · /goal resumes`;
+	return running ? label : `${label} · waiting · ${keyDisplayText("app.interrupt")} stop`;
+}
+
 export function editorTopBorderLabelForState(state: {
 	bashMode: boolean;
+	/** A run is on: from its start until it settles. */
 	streaming: boolean;
 	hasText: boolean;
 	agentMode: "build" | "plan";
@@ -63,6 +74,7 @@ export function editorTopBorderLabelForState(state: {
 	planChooserFocused?: boolean;
 	/** The plan panel was asked for, or had the focus, on a screen without a row for it. */
 	planHasNoRoom?: boolean;
+	goal?: Pick<GoalState, "status" | "items">;
 }): string {
 	// This answers the user's last key, and goes with the next one.
 	if (state.planHasNoRoom) return "No room to show the plan · enlarge the terminal";
@@ -74,6 +86,7 @@ export function editorTopBorderLabelForState(state: {
 	}
 	if (state.agentMode === "plan") return PLAN_MODE_EDITOR_LABEL;
 	if (state.streaming && state.hasText) return editorTopBorderLabel("steer");
+	if (state.goal && state.goal.status !== "complete") return goalEditorLabel(state.goal, state.streaming);
 	return "ASK VOLT · BUILD";
 }
 

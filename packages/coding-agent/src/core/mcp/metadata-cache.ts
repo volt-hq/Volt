@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { Prompt, Resource, Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
+import type { Prompt, Resource, Tool as SdkTool } from "@modelcontextprotocol/client";
 import { writeDurableAtomicFileSync } from "../../utils/durable-atomic-write.ts";
 import { ensurePrivateDirectorySync, hardenPrivateRegularFileSync } from "../../utils/private-files.ts";
 import { hashMcpMetadata } from "./config.ts";

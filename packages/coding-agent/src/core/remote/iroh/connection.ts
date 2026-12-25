@@ -44,7 +44,7 @@ export interface IrohRemoteConnectionOptions
 		RemoteRedactionOptions,
 		"workspacePath" | "remoteWorkspacePath" | "additionalRedactedPaths"
 	>;
-	/** Completion notifications for the device's own prompts; none without a conversation. */
+	/** Completion notifications for the device's own prompts and goals; none without a conversation. */
 	readonly notifications?: CompletionNotificationsOptions;
 	/** Overrides of the remote profile's bounds, for tests. */
 	readonly limits?: RemoteProfileLimits;
@@ -106,7 +106,9 @@ export function serveIrohRemoteConnection(options: IrohRemoteConnectionOptions):
 		...(options.allows === undefined ? {} : { allows: options.allows }),
 		...(options.relay === undefined ? {} : { relay: options.relay }),
 		...(options.clientKey === undefined ? {} : { clientKey: options.clientKey }),
-		...(notifications === undefined ? {} : { onInputAccepted: () => notifications.inputAccepted() }),
+		...(notifications === undefined
+			? {}
+			: { onInputAccepted: (_conversation, startedGoal) => notifications.inputAccepted(startedGoal) }),
 	});
 	void connection.closed
 		.finally(() => {

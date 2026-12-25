@@ -240,7 +240,7 @@ describe("MCP OAuth credentials are bound to their issuer (#843)", () => {
 				redirectUrl: REDIRECT_URL,
 				fetchFn: elsewhere.fetchFn,
 			}),
-		).rejects.toThrow(`${ISSUER_A} and is not presented to ${ISSUER_B}`);
+		).rejects.toThrow(`bound to "${ISSUER_A}" but this call resolved "${ISSUER_B}"`);
 		await expect(
 			startMcpOAuthDeviceAuth({ server, store: McpOAuthStore.create(agentDir), fetchFn: elsewhere.fetchFn }),
 		).rejects.toThrow(`${ISSUER_A} and is not presented to ${ISSUER_B}`);

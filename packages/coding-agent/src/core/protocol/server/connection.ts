@@ -8,7 +8,9 @@
  * conversations by position (subscription.ts), invokes intents, runs queries,
  * and answers host requests. Intents and queries run one at a time in arrival
  * order; input intents (prompts) and dynamic intents answer once admitted
- * without holding later frames. Stopping intents (`abort`, `abort_bash`,
+ * without holding later frames. What waits for something outside Volt
+ * (`OUTSIDE_QUERIES`, `OUTSIDE_INTENTS`) starts in that order, but nothing
+ * sent after it waits for its answer. Stopping intents (`abort`, `abort_bash`,
  * `abort_retry`, `cancel_work`) run in a lane of their own, in arrival order
  * among themselves but not after the other frames before them, so a stop
  * never waits behind a long intent such as `compact`; a client that needs an
@@ -114,7 +116,7 @@ import { RpcFrameTooLargeError, type RpcTransport } from "../transport/transport
 import { createLocalIntentServices } from "./local-services.ts";
 import { logSnapshot, Subscription, type SubscriptionEnd, subscriptionReads } from "./subscription.ts";
 
-/** Frames a connection holds for its intent and query lane, at most. */
+/** Frames a connection holds, at most: in its lanes, or waiting for something outside Volt. */
 const MAX_PENDING_FRAMES = 256;
 
 /** Links to closed children a connection remembers, at most. */
@@ -145,6 +147,34 @@ const STOPPING_INTENTS: ReadonlySet<string> = new Set(["abort", "abort_bash", "a
  * frames after it.
  */
 const ACTIVITY_INTENTS: ReadonlySet<string> = new Set(["bash", "compact", "navigate_tree", "auth.login"]);
+
+/**
+ * Queries and intents whose answer waits for something outside Volt: an MCP
+ * server, a provider, a code host, an MCP server's sign-in service, or an
+ * extension's completions. Each starts in its turn in the lane, but neither
+ * the frames after it nor another of these waits for its answer. Every other
+ * query stays in the lane to its answer, so an older answer to a catalog
+ * query never arrives after a newer one.
+ */
+const OUTSIDE_QUERIES: ReadonlySet<string> = new Set([
+	"mcp.tools",
+	"mcp.tool",
+	"mcp.resources",
+	"mcp.resource",
+	"mcp.prompts",
+	"mcp.prompt",
+	"subscription_usage",
+	"pull_requests",
+	"issues",
+	"pr_review",
+	"intent_completions",
+]);
+const OUTSIDE_INTENTS: ReadonlySet<string> = new Set([
+	"mcp.auth_start_device",
+	"mcp.auth_start_browser",
+	"mcp.auth_complete",
+	"mcp.auth_poll",
+]);
 
 /** Intents whose acceptance changes the `sessions` catalog without moving the client. */
 const SESSIONS_INTENTS: ReadonlySet<string> = new Set(["delete_session", "set_session_name"]);
@@ -257,8 +287,11 @@ export interface ServeConnectionOptions {
 	 * conversation.
 	 */
 	readonly clientKey?: string;
-	/** An intent of this client that starts a run (a prompt, a goal, a dynamic intent) was accepted on `conversation`. */
-	readonly onInputAccepted?: (conversation: HostedConversation) => void;
+	/**
+	 * An intent of this client that starts a run (a prompt, a goal, a dynamic intent) was accepted on `conversation`;
+	 * `startedGoal`: it started or resumed a goal.
+	 */
+	readonly onInputAccepted?: (conversation: HostedConversation, startedGoal: boolean) => void;
 	/** The source of the `input` event the client's prompts raise; `rpc` by default. */
 	readonly inputSource?: InputSource;
 }
@@ -305,6 +338,11 @@ interface QueryEnvelope {
 	readonly query: string;
 	readonly conversation?: string;
 	readonly params?: unknown;
+}
+
+/** A frame that left the lane once it started: it stays a pending frame until it is answered. */
+interface OutsideWait {
+	readonly answered: Promise<void>;
 }
 
 type IntentOutcomeFrame = Extract<HostFrame, { type: "accepted" | "rejected" }>;
@@ -1176,7 +1214,7 @@ export function serveHostConnection(
 		if (ending !== undefined) void close({ code: ending });
 	};
 
-	const runIntent = async (frame: IntentEnvelope, arrival?: IntentArrival): Promise<void> => {
+	const runIntent = async (frame: IntentEnvelope, arrival?: IntentArrival): Promise<OutsideWait | undefined> => {
 		const reject = (reason: RejectionReason): void => {
 			write({ type: "rejected", intentId: frame.intentId, reason });
 		};
@@ -1231,6 +1269,7 @@ export function serveHostConnection(
 			}
 		}
 		const input = INPUT_INTENTS.has(frame.type);
+		const outside = OUTSIDE_INTENTS.has(frame.type);
 		const windowScope =
 			options.clientKey === undefined ? (conversation ?? host ?? outcomeScope) : (host ?? outcomeScope);
 		const window = input ? undefined : outcomeWindow(windowScope, options.clientKey ?? "");
@@ -1241,9 +1280,12 @@ export function serveHostConnection(
 				reject({ code: "conflict", message: `Intent id ${frame.intentId} was used for another intent` });
 				return;
 			}
-			// A dynamic intent answers once admitted, without holding later frames, retried or not.
-			if (!isBuiltinIntentName(frame.type)) void remembered.outcome.then(write);
-			else write(await remembered.outcome);
+			// A dynamic intent, or one that waits for something outside Volt, holds no later frames, retried or not.
+			if (outside || !isBuiltinIntentName(frame.type)) {
+				const answered = remembered.outcome.then(write);
+				return outside ? { answered } : undefined;
+			}
+			write(await remembered.outcome);
 			return;
 		}
 		const outcome = Promise.withResolvers<IntentOutcomeFrame>();
@@ -1264,8 +1306,9 @@ export function serveHostConnection(
 				write({ type: "changed", catalog: "sessions" });
 			}
 			// Prompts, goals, and dynamic intents (prompt templates, skills, extension commands) start runs.
-			const startsRun = input || frame.type === "start_goal" || !isBuiltinIntentName(frame.type);
-			if (startsRun && conversation) options.onInputAccepted?.(conversation);
+			const startedGoal = frame.type === "start_goal";
+			const startsRun = input || startedGoal || !isBuiltinIntentName(frame.type);
+			if (startsRun && conversation) options.onInputAccepted?.(conversation, startedGoal);
 		};
 		const rejected = (error: unknown): IntentOutcomeFrame => ({
 			type: "rejected",
@@ -1301,18 +1344,18 @@ export function serveHostConnection(
 			}),
 			rejected,
 		);
-		// Prompts and dynamic intents answer once admitted, without holding later frames.
-		if (input || !isBuiltinIntentName(frame.type)) {
-			void run.then((result) => {
+		// Prompts, dynamic intents, and intents that wait for something outside Volt hold no later frames.
+		if (input || outside || !isBuiltinIntentName(frame.type)) {
+			const answered = run.then((result) => {
 				settle(result);
 				if (!laneBusy) flushMoves();
 			});
-			return;
+			return outside ? { answered } : undefined;
 		}
 		settle(await run);
 	};
 
-	const runQuery = async (frame: QueryEnvelope): Promise<void> => {
+	const runQuery = async (frame: QueryEnvelope): Promise<OutsideWait | undefined> => {
 		const refuse = (code: KnownQueryErrorCode, message: string, retryAfterMs?: number): void => {
 			write({
 				type: "query_error",
@@ -1347,14 +1390,18 @@ export function serveHostConnection(
 			refuse("unavailable", `Conversation ${frame.conversation ?? home?.id} is not open`);
 			return;
 		}
-		try {
-			const data = await ClientScope.run(client.id, () =>
-				queryRegistry.runFrame(intentContext(conversation), frame.query, frame.params),
-			);
-			write({ type: "result", queryId: frame.queryId, data }, { query: frame.query });
-		} catch (error) {
-			write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
-		}
+		const answer = async (): Promise<void> => {
+			try {
+				const data = await ClientScope.run(client.id, () =>
+					queryRegistry.runFrame(intentContext(conversation), frame.query, frame.params),
+				);
+				write({ type: "result", queryId: frame.queryId, data }, { query: frame.query });
+			} catch (error) {
+				write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
+			}
+		};
+		if (OUTSIDE_QUERIES.has(frame.query)) return { answered: answer() };
+		await answer();
 	};
 
 	/**
@@ -1411,24 +1458,33 @@ export function serveHostConnection(
 		}
 	};
 
-	/** Run intents and queries one at a time, once the client is attached. */
-	const enqueue = (task: () => Promise<void>): void => {
+	/**
+	 * Run intents and queries one at a time, once the client is attached. One
+	 * that waits for something outside Volt leaves the lane once it started,
+	 * and stays a pending frame until it is answered.
+	 */
+	const enqueue = (task: () => Promise<OutsideWait | undefined>): void => {
 		if (pendingFrames >= MAX_PENDING_FRAMES) {
 			void close({ code: "invalid_frame", message: `More than ${MAX_PENDING_FRAMES} frames are pending` });
 			return;
 		}
 		pendingFrames++;
+		const done = (): void => {
+			pendingFrames--;
+		};
 		lane = lane.then(async () => {
+			let wait: OutsideWait | undefined;
 			try {
 				await attached;
 				if (closing) return;
 				laneBusy = true;
-				await task();
+				wait = await task();
 			} catch {
 				// Each frame answers its own failure; the lane goes on.
 			} finally {
 				laneBusy = false;
-				pendingFrames--;
+				if (wait) void wait.answered.then(done, done);
+				else done();
 				flushMoves();
 			}
 		});
@@ -1442,7 +1498,7 @@ export function serveHostConnection(
 	 * the connection's authority one at a time. It counts toward the pending
 	 * frames as a lane frame does.
 	 */
-	const enqueueBeside = (lane: "stop" | "activity", task: () => Promise<void>): void => {
+	const enqueueBeside = (lane: "stop" | "activity", task: () => Promise<unknown>): void => {
 		if (pendingFrames >= MAX_PENDING_FRAMES) {
 			void close({ code: "invalid_frame", message: `More than ${MAX_PENDING_FRAMES} frames are pending` });
 			return;

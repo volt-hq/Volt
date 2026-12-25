@@ -43,7 +43,7 @@ describe("P3: iroh remote notification dedupe set growth", () => {
 		/** One accepted prompt whose run settles on leaf `runId`. */
 		const complete = async (runId: string, count: number): Promise<void> => {
 			leafId = "before-run";
-			notifications.inputAccepted();
+			notifications.inputAccepted(false);
 			// The run's start state was read; the idle conversation settles it on its new leaf.
 			leafId = runId;
 			await vi.waitFor(() => expect(delivered).toHaveLength(count), { interval: 1 });

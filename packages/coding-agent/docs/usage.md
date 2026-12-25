@@ -99,7 +99,7 @@ Configure delivery in [Settings](settings.md) with `steeringMode` and `followUpM
 
 An objective has at most 8,000 characters. The agent lists the outcomes that must hold for it to be met, works through them, and records what shows that each one holds. It decides instead of asking, and records those decisions as assumptions. Whenever a turn ends and the goal is still active, Volt starts the next one.
 
-A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded.
+A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded. A refused objective goes back into the editor.
 
 - **Steer**: messages you send go to the running turn, or run between two turns. They do not stop the goal.
 - **Stop**: Escape stops the goal, also while it waits between two turns. A `!` command that runs between them is cancelled first. `/clear` stops the goal too, before it starts the new session.
@@ -111,6 +111,20 @@ A goal has no time or spending limit. It ends in one of these ways:
 - **Complete**: every outcome holds, and a separate read-only check of the current state found no gaps.
 - **Incomplete**: some outcomes could not be finished, three of those checks found gaps, or 5 turns in a row made no progress. A turn makes progress when it changes the goal or you say something in it.
 - **Stopped**: you stopped it, or moved to a branch in `/tree` that had left it active.
+
+The editor's top border shows how the goal stands:
+
+| Label | The goal |
+|-------|----------|
+| `GOAL · 2/5` | Works on a turn. Two of its five outcomes are done; there is no count while it has no outcomes |
+| `GOAL · 2/5 · waiting · Escape stop` | Is active between two turns. The label names your key for `app.interrupt` |
+| `GOAL · 2/5 · stopped · /goal resumes` | Is stopped, or `incomplete` |
+
+While you type during a turn, the border shows the keys for steering instead.
+
+The transcript has a card for the start, a resume, and an end the host decides, and one for each change the agent makes to the goal. Collapsed, a card shows the objective, how the goal ended, or the outcomes that changed. Ctrl+O (`app.tools.expand`) also shows the whole objective, every outcome with its evidence or reason, and the assumptions. When the agent finishes the goal, the card says what the final check used, for example `Final check · 12.3k tokens · $0.0421`. A card of a very large goal counts the outcomes and assumptions it has no room for.
+
+With [`terminal.turnDoneAlert`](settings.md#terminal--images) on, a goal alerts once: when it is complete or incomplete and its last turn has ended. Its other turns do not alert, and neither does a goal you stop or drop. The terminal's program status stays `working` until then. A paired phone that started or resumed the goal gets one notification at that point. Other devices get none, and prompts sent while the goal is active do not notify.
 
 A turn that fails after its [retries](settings.md#retry) does not end the goal. The next one follows after 1 minute, and after 2, 4, 8, and then 15 minutes each for further failures in a row. A turn that does not fail ends the waiting. Rate limits, a used-up quota, timeouts, and a provider that is overloaded, broken, or out of reach do not count as turns without progress, so a goal waits them out however long they last. Any other failure counts, and the reason the goal ends with names the last one.
 

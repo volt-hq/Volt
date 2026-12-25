@@ -18,7 +18,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { cp } from "node:fs/promises";
+import { cp, rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,7 +36,7 @@ import { runWindowsPowerShell } from "../../../src/daemon/windows-powershell.ts"
 import { removeUncarriedEnvironment } from "../../../src/utils/uncarried-environment.ts";
 import { testBundlePath, testPackageDir } from "../../cli-process.ts";
 import { installFakePowerShell } from "../../utilities/fake-powershell.ts";
-import { killStarted, processIsAlive } from "../../utilities/process-tree.ts";
+import { killStarted, processIsAlive, waitForPid } from "../../utilities/process-tree.ts";
 
 vi.mock("../../../src/daemon/windows-powershell.ts", async (importOriginal) => {
 	const original = await importOriginal<{ runWindowsPowerShell: typeof runWindowsPowerShell }>();
@@ -59,13 +59,37 @@ beforeEach(() => {
 	mkdirSync(getDaemonPaths(agentDir).daemonDir, { recursive: true });
 	startedPids = [];
 	vi.mocked(runWindowsPowerShell).mockClear();
+	writeFileSync(
+		join(root, "record-launch.cjs"),
+		`require("node:fs").appendFileSync(${JSON.stringify(join(root, "launches.jsonl"))}, JSON.stringify({ pid: process.pid, args: [...process.execArgv, ...process.argv.slice(1)] }) + "\\n");`,
+	);
 });
 
-afterEach(() => {
+afterEach(async () => {
 	vi.unstubAllEnvs();
 	killStarted(startedPids);
-	rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-});
+	// On Windows the agent folder is busy until each process that runs in it, a launcher or a daemon, has ended. Only
+	// the async rm retries EBUSY on a directory; rmSync throws it immediately.
+	await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+}, PROCESS_LIMIT_MS);
+
+/** Have every Node program started from now on load a script of this test's folder first. */
+function preload(script: string): void {
+	vi.stubEnv("NODE_OPTIONS", `--require ${JSON.stringify(join(root, script))}`);
+}
+
+interface Launch {
+	readonly pid: number;
+	readonly args: string[];
+}
+
+/** The Node programs that were started with `record-launch.cjs` as their preload. */
+function launches(): Launch[] {
+	return readFileSync(join(root, "launches.jsonl"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line) as Launch);
+}
 
 function daemonLog(): string {
 	return readFileSync(getDaemonPaths(agentDir).logPath, "utf8");
@@ -82,19 +106,9 @@ describe("#1237 the handover of a daemon's start", () => {
 		readonly env: Record<string, string>;
 	}
 
-	interface Launch {
-		readonly pid: number;
-		readonly args: string[];
-	}
-
 	let env: NodeJS.ProcessEnv;
 
 	beforeEach(() => {
-		// Every Node program below, the launcher and the daemon among them, first writes down how it was started.
-		writeFileSync(
-			join(root, "record-launch.cjs"),
-			`require("node:fs").appendFileSync(${JSON.stringify(join(root, "launches.jsonl"))}, JSON.stringify({ pid: process.pid, args: [...process.execArgv, ...process.argv.slice(1)] }) + "\\n");`,
-		);
 		writeFileSync(
 			join(root, "daemon.cjs"),
 			`const { renameSync, writeFileSync } = require("node:fs");
@@ -120,7 +134,7 @@ console.log(started.pid);`,
 			installFakePowerShell(root, `exec '${process.execPath}' '${join(root, "powershell.cjs")}' "$@"`);
 			vi.stubEnv("SystemRoot", root);
 		}
-		vi.stubEnv("NODE_OPTIONS", `--require ${JSON.stringify(join(root, "record-launch.cjs"))}`);
+		preload("record-launch.cjs");
 		// The CLI sets the last one itself.
 		env = { ...withoutSessionScratchEnv(process.env), [ENV_AGENT_DIR]: agentDir, VOLT_CODING_AGENT: "true" };
 		removeUncarriedEnvironment(env);
@@ -138,20 +152,15 @@ console.log(started.pid);`,
 		);
 	}
 
-	function launches(): Launch[] {
-		return readFileSync(join(root, "launches.jsonl"), "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line) as Launch);
-	}
-
 	it(
 		"gives the daemon the terminal's environment and the agent folder, and shows no value on the way",
 		async () => {
 			const secret = "marker-of-a-secret";
 			env.VOLT_TEST_SECRET = secret;
 			env.VOLT_TEST_VALUE = `Grüße, 日本 "double" 'single' %PATH% $HOME; a=b\n${secret} `;
-			env.PSModulePath = join(root, "PowerShell 7", "Modules");
+			// Windows ignores the case of a name, and Vitest hands its workers there every name in capitals.
+			const modulePath = Object.keys(env).find((name) => name.toUpperCase() === "PSMODULEPATH") ?? "PSModulePath";
+			env[modulePath] = join(root, "PowerShell 7", "Modules");
 
 			const started = await start();
 			await vi.waitUntil(() => existsSync(join(root, "daemon.json")), { timeout: PROCESS_LIMIT_MS });
@@ -401,6 +410,10 @@ foreach ($id in $env:VOLT_TEST_PIDS.Split(',')) { [Console]::Out.WriteLine([Test
 /**
  * Loaded into every Node program of the terminal: it lets `volt daemon start` run on once it is done, as a terminal
  * does, and writes down how it went. With VOLT_TEST_NO_POWERSHELL that command, and only that one, finds no PowerShell.
+ *
+ * It holds a daemon until the test has looked at it and removed its pid file. Node on Windows puts itself into a job of
+ * its own when it first starts a process, and the daemon does so before it is ready. Only before that does "in no job"
+ * say that the daemon got none from the terminal or from WMI.
  */
 const TERMINAL_PRELOAD = `if (process.argv[2] === "daemon" && process.argv[3] === "start") {
 	if (process.env.VOLT_TEST_NO_POWERSHELL) {
@@ -418,6 +431,12 @@ const TERMINAL_PRELOAD = `if (process.argv[2] === "daemon" && process.argv[3] ==
 		renameSync(record + ".part", record);
 		setInterval(() => {}, 1_000);
 	});
+} else if (process.argv[2] === "daemon" && process.argv[3] === "run") {
+	const { existsSync, writeFileSync } = require("node:fs");
+	const pidFile = process.env.VOLT_TEST_DAEMON;
+	writeFileSync(pidFile, String(process.pid));
+	const never = new Int32Array(new SharedArrayBuffer(4));
+	while (existsSync(pidFile)) Atomics.wait(never, 0, 0, 50);
 }
 `;
 
@@ -457,8 +476,10 @@ describe.runIf(onWindows)("#1237 a daemon started from a terminal whose job ends
 		vi.stubEnv("VOLT_TEST_JOBS", join(root, "jobs.cs"));
 		vi.stubEnv("VOLT_TEST_CLOSE", join(root, "close"));
 		vi.stubEnv("VOLT_TEST_TERMINAL", join(root, "terminal.json"));
+		vi.stubEnv("VOLT_TEST_DAEMON", join(root, "daemon.pid"));
 		writeFileSync(join(root, "jobs.cs"), JOBS_SOURCE);
 		writeFileSync(join(root, "terminal.cjs"), TERMINAL_PRELOAD);
+		preload("terminal.cjs");
 	});
 
 	afterEach(async () => {
@@ -471,7 +492,6 @@ describe.runIf(onWindows)("#1237 a daemon started from a terminal whose job ends
 	async function openTerminal(env: Record<string, string> = {}): Promise<Terminal> {
 		host = runWindowsPowerShell(TERMINAL_HOST_SCRIPT, {
 			env: {
-				NODE_OPTIONS: `--require ${JSON.stringify(join(root, "terminal.cjs"))}`,
 				VOLT_TEST_NODE: process.execPath,
 				VOLT_TEST_ARGUMENTS: `"${cli}" daemon start`,
 				...env,
@@ -520,6 +540,17 @@ describe.runIf(onWindows)("#1237 a daemon started from a terminal whose job ends
 		return (await runWindowsPowerShell(DESCRIBE_SCRIPT, { env, timeoutMs: PROCESS_LIMIT_MS })).trim().split(/\r?\n/);
 	}
 
+	/** Look at the daemon that is being started before it has started any process, then let it run on. */
+	async function describeStartingDaemon(): Promise<{ pid: number; description: string }> {
+		const pidFile = join(root, "daemon.pid");
+		const pid = await waitForPid(pidFile, startedPids, 2 * PROCESS_LIMIT_MS);
+		const [description] = await describeProcesses(pid);
+		rmSync(pidFile);
+		// From here on `volt daemon stop` ends it.
+		startedPids.pop();
+		return { pid, description: description! };
+	}
+
 	function terminalWarnings(): string[] {
 		return daemonLog()
 			.split("\n")
@@ -529,25 +560,28 @@ describe.runIf(onWindows)("#1237 a daemon started from a terminal whose job ends
 	it(
 		"outlives it, in no job itself, and is what status, restart and stop work with",
 		async () => {
-			const terminal = await openTerminal();
-			const pid = await runningPid();
-			const [ofTerminal, ofDaemon] = await describeProcesses(terminal.pid, pid);
+			const [terminal, daemon] = await Promise.all([openTerminal(), describeStartingDaemon()]);
+			// A warning says why the daemon was started as part of the terminal instead.
+			expect(terminalWarnings()).toEqual([]);
+			const [ofTerminal] = await describeProcesses(terminal.pid);
 			expect(ofTerminal).toMatch(/^user=S-1-\S+ session=\d+ elevated=(?:True|False) job=True$/);
-			expect(ofDaemon).toBe(ofTerminal!.replace("job=True", "job=False"));
+			expect(daemon.description).toBe(ofTerminal!.replace("job=True", "job=False"));
+			expect(await runningPid()).toBe(daemon.pid);
 
 			expect(await closeTerminal()).toContain("terminal in job: True");
 			await expectGone(terminal.pid);
-			expect(await runningPid()).toBe(pid);
-			expect(await statusPid()).toBe(pid);
-			expect(terminalWarnings()).toEqual([]);
+			expect(await runningPid()).toBe(daemon.pid);
+			expect(await statusPid()).toBe(daemon.pid);
 
-			expect(await volt("daemon", "restart")).toMatchObject({ code: 0 });
-			const restarted = await runningPid();
-			expect(restarted).not.toBe(pid);
-			expect(await describeProcesses(restarted)).toEqual([ofDaemon]);
+			const [restart, restarted] = await Promise.all([volt("daemon", "restart"), describeStartingDaemon()]);
+			expect(restart).toMatchObject({ code: 0 });
+			expect(terminalWarnings()).toEqual([]);
+			expect(restarted.pid).not.toBe(daemon.pid);
+			expect(restarted.description).toBe(daemon.description);
+			expect(await runningPid()).toBe(restarted.pid);
 			expect(await verifyPidfileProcess(readPidfile(getDaemonPaths(agentDir).pidfilePath)!)).toBe("match");
 			expect(await volt("daemon", "stop")).toMatchObject({ code: 0 });
-			await expectGone(restarted);
+			await expectGone(restarted.pid);
 		},
 		TEST_LIMIT_MS,
 	);
@@ -555,13 +589,17 @@ describe.runIf(onWindows)("#1237 a daemon started from a terminal whose job ends
 	it(
 		"ends with it when PowerShell is missing, as every daemon did before, and voltd.log has one warning",
 		async () => {
-			const terminal = await openTerminal({ VOLT_TEST_NO_POWERSHELL: "1" });
-			const pid = await runningPid();
+			const [terminal, daemon] = await Promise.all([
+				openTerminal({ VOLT_TEST_NO_POWERSHELL: "1" }),
+				describeStartingDaemon(),
+			]);
+			expect(daemon.description).toMatch(/ job=True$/);
+			expect(await runningPid()).toBe(daemon.pid);
 			expect(terminalWarnings()).toEqual([expect.stringMatching(/ warn daemon .*powershell\.exe was not found$/)]);
 
 			expect(await closeTerminal()).toContain("terminal in job: True");
 			await expectGone(terminal.pid);
-			await expectGone(pid);
+			await expectGone(daemon.pid);
 			expect(await probeDaemon(agentDir)).toMatchObject({ healthy: false });
 		},
 		TEST_LIMIT_MS,
@@ -570,12 +608,19 @@ describe.runIf(onWindows)("#1237 a daemon started from a terminal whose job ends
 	it(
 		"is one daemon for two terminals that start it at the same moment",
 		async () => {
+			preload("record-launch.cjs");
 			const starts = await Promise.all([volt("daemon", "start"), volt("daemon", "start")]);
 			const pid = await runningPid();
 			for (const start of starts) {
 				expect(start).toMatchObject({ code: 0, stderr: expect.stringContaining(`(pid ${pid})`) });
 			}
 			expect(await statusPid()).toBe(pid);
+			// The other daemon ends by itself, as do both launchers, which have the daemon's command among their arguments.
+			// One that still waited for the startup lock would take it once this daemon is stopped.
+			const others = () => launches().filter((launch) => launch.args.includes("run") && launch.pid !== pid);
+			await vi.waitUntil(() => !others().some((launch) => processIsAlive(launch.pid)), {
+				timeout: PROCESS_LIMIT_MS,
+			});
 		},
 		TEST_LIMIT_MS,
 	);

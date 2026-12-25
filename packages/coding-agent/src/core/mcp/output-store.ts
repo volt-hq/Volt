@@ -37,7 +37,8 @@ export interface McpStoredOutput {
 	text: string;
 	bytes: number;
 	lines: number;
-	structuredContent?: Record<string, unknown>;
+	/** Any JSON value. */
+	structuredContent?: unknown;
 }
 
 export interface McpStoredOutputChunk {
@@ -138,7 +139,7 @@ export class McpOutputStore {
 		return this.maxOutputBytes;
 	}
 
-	shapeOutput(text: string, structuredContent?: Record<string, unknown>): McpStoredOutputResult {
+	shapeOutput(text: string, structuredContent?: unknown): McpStoredOutputResult {
 		const truncation = truncateHead(text, { maxBytes: this.maxOutputBytes, maxLines: this.maxOutputLines });
 		if (!truncation.truncated && structuredContent === undefined) {
 			return { content: text };
@@ -291,7 +292,7 @@ export class McpOutputStore {
 		return { text, result: fitted };
 	}
 
-	write(text: string, structuredContent?: Record<string, unknown>): string | undefined {
+	write(text: string, structuredContent?: unknown): string | undefined {
 		const id = createCacheId();
 		const record: McpStoredOutput = {
 			id,
@@ -439,11 +440,7 @@ export class McpOutputStore {
 			typeof record.bytes !== "number" ||
 			record.bytes !== byteLength(record.text) ||
 			typeof record.lines !== "number" ||
-			typeof record.createdAt !== "string" ||
-			(record.structuredContent !== undefined &&
-				(typeof record.structuredContent !== "object" ||
-					record.structuredContent === null ||
-					Array.isArray(record.structuredContent)))
+			typeof record.createdAt !== "string"
 		) {
 			throw new Error(`Invalid MCP cache entry: ${cacheId}`);
 		}
