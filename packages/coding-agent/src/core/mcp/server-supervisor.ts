@@ -223,9 +223,11 @@ export class McpServerSupervisor {
 				return connection;
 			})
 			.catch((error) => {
+				// A disconnect overtook this connect and set the state: what is here now may be a newer connection's.
+				if (generation !== this.connectGeneration) throw error;
 				this.connecting = undefined;
 				this.connection = undefined;
-				if (generation !== this.connectGeneration || isAbortError(error)) {
+				if (isAbortError(error)) {
 					this.setState({ status: this.server.enabled ? "disconnected" : "disabled" });
 					throw error;
 				}
@@ -285,6 +287,7 @@ export class McpServerSupervisor {
 			throw new Error(`MCP metadata refresh requires at least one category: ${this.server.id}`);
 		}
 		return this.withConnection(signal, async (connection) => {
+			const generation = this.connectGeneration;
 			this.setState({ status: "discovering" });
 			try {
 				const tools = refreshTools
@@ -324,8 +327,11 @@ export class McpServerSupervisor {
 				this.setState({ status: "ready" });
 				return metadata;
 			} catch (error) {
-				this.lastErrorValue = messageFromError(error);
-				this.setState({ status: isAbortError(error) ? "disconnected" : "error" });
+				// A disconnect that ended the listing is no failure of the server, and has set the state.
+				if (generation === this.connectGeneration) {
+					this.lastErrorValue = messageFromError(error);
+					this.setState({ status: isAbortError(error) ? "disconnected" : "error" });
+				}
 				throw error;
 			}
 		});

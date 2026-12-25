@@ -298,6 +298,8 @@ export class McpManager {
 	private configWriter: McpConfigWriter | undefined;
 	private oauthStore: McpOAuthStore | undefined;
 	private pendingDeviceAuth: Map<string, McpOAuthPendingDeviceFlow> = new Map();
+	/** Each server's newest device sign-in start, unless cancelled or signed out since: no other becomes pending. */
+	private deviceAuthStarts: Map<string, symbol> = new Map();
 	private sessionId: string | undefined;
 	private workspaceId: string | undefined;
 	private eventListeners: Set<McpManagerEventListener> = new Set();
@@ -629,10 +631,13 @@ export class McpManager {
 			return this.startServerAuth(serverId, { ...options, flow: "browser" });
 		}
 		if (flow === "device") {
+			const start = Symbol(serverId);
+			this.deviceAuthStarts.set(serverId, start);
 			const { result, pending } = await startMcpOAuthDeviceAuth({
 				server: supervisor.server,
 				store: this.oauthStore,
 			});
+			if (this.deviceAuthStarts.get(serverId) !== start) throw new Error("MCP OAuth flow cancelled.");
 			this.pendingDeviceAuth.set(serverId, pending);
 			supervisor.refreshAuthState();
 			this.emit({
@@ -723,6 +728,7 @@ export class McpManager {
 
 	cancelServerAuth(serverId: string): { action: "auth"; server: string; status: "cancelled"; message: string } {
 		this.pendingDeviceAuth.delete(serverId);
+		this.deviceAuthStarts.delete(serverId);
 		this.emitAuthUpdate(serverId, "cancelled", "MCP OAuth flow cancelled.");
 		return { action: "auth", server: serverId, status: "cancelled", message: "MCP OAuth flow cancelled." };
 	}
@@ -740,6 +746,7 @@ export class McpManager {
 		await supervisor.disconnect();
 		this.oauthStore.clear(supervisor.server, "all");
 		this.pendingDeviceAuth.delete(serverId);
+		this.deviceAuthStarts.delete(serverId);
 		supervisor.refreshAuthState();
 		this.emitAuthUpdate(supervisor.server.id, "logged_out");
 		return {
