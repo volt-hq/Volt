@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
-import { windowsPowerShellPath } from "./windows-powershell.ts";
+import { windowsPowerShellEnvironment, windowsPowerShellPath } from "./windows-powershell.ts";
 
 /**
  * Cross-platform "keep the host awake" assertion, held by voltd while
@@ -41,9 +41,10 @@ export interface KeepAwakeControllerOptions {
 
 /**
  * SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) = 0x80000001.
- * Exits non-zero when the call fails so the controller reports degraded.
+ * Any step that fails ends the script non-zero, so the controller reports degraded.
  */
 const WINDOWS_KEEP_AWAKE_SCRIPT = [
+	"$ErrorActionPreference = 'Stop';",
 	"Add-Type -Name KeepAwake -Namespace Volt -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags);';",
 	"if ([Volt.KeepAwake]::SetThreadExecutionState([uint32]'0x80000001') -eq 0) { exit 1 };",
 	"while ($true) { Start-Sleep -Seconds 3600 }",
@@ -54,10 +55,13 @@ const KILL_ESCALATION_MS = 2_000;
 /** A child alive this long is considered stable; the retry backoff resets. */
 const STABLE_CHILD_MS = 60_000;
 
-/** What holds the assertion on `platform`. `command` finds the program, and throws when it cannot be located. */
+/**
+ * What holds the assertion on `platform`. `command` finds the program, and throws when it cannot be located. Without
+ * `env` the program inherits Volt's own environment.
+ */
 export function getKeepAwakeCommand(
 	platform: NodeJS.Platform,
-): { method: KeepAwakeMethod; command: () => string; args: string[] } | undefined {
+): { method: KeepAwakeMethod; command: () => string; args: string[]; env?: () => NodeJS.ProcessEnv } | undefined {
 	switch (platform) {
 		case "darwin":
 			return { method: "caffeinate", command: () => "/usr/bin/caffeinate", args: ["-i", "-s"] };
@@ -79,6 +83,7 @@ export function getKeepAwakeCommand(
 				method: "powershell",
 				command: windowsPowerShellPath,
 				args: ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_KEEP_AWAKE_SCRIPT],
+				env: windowsPowerShellEnvironment,
 			};
 		default:
 			return undefined;
@@ -165,6 +170,7 @@ export class KeepAwakeController {
 		let child: ChildProcess;
 		try {
 			child = this.spawn(command.command(), command.args, {
+				env: command.env?.(),
 				stdio: ["ignore", "ignore", "ignore"],
 				windowsHide: true,
 			});

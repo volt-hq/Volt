@@ -4,6 +4,7 @@ import { randomUUID } from "crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
+import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
 import { programPath } from "./find-program.ts";
 
 export type ClipboardImage = {
@@ -173,6 +174,7 @@ function readClipboardImageViaPowerShell(wsl: boolean): ClipboardImage | null {
 
 		const result = runCommand(programPath("powershell.exe"), ["-NoProfile", "-Command", psScript], {
 			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
+			env: wsl ? undefined : windowsPowerShellEnvironment(),
 		});
 		if (!result.ok) {
 			return null;
