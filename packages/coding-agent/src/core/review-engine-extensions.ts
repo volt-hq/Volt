@@ -6,7 +6,8 @@
  * data work progress is, detail (UI data) goes through the extension's action policy, where `open_work` and
  * `cancel_work` are allowed only for the extension's own reviews, and the size of detail is capped. An
  * extension's reviews are cancelled when the extension is disabled or its generation is replaced: each is
- * aborted and waited for up to {@link EXTENSION_DISABLE_GRACE_MS}, so none runs on after its engine is gone.
+ * aborted and waited for up to {@link EXTENSION_DISABLE_GRACE_MS}, so none runs on after its engine is gone. A review
+ * that was still capturing what it reviews is cancelled when it comes to its engine.
  */
 
 import type { UiNode, WorkProgress } from "@hansjm10/volt-protocol";
@@ -62,7 +63,8 @@ export class ExtensionReviewEngines {
 			const key = `${extensionId}\u0000${name}`;
 			if (owned.has(name) || this.refused.has(key)) continue;
 			try {
-				owned.set(name, this.registry.register(this.wrap(extensionId, engine)));
+				const current = (): boolean => this.owned.get(extensionId) === owned;
+				owned.set(name, this.registry.register(this.wrap(extensionId, engine, current)));
 				this.owned.set(extensionId, owned);
 			} catch (refusal) {
 				this.refused.add(key);
@@ -113,8 +115,11 @@ export class ExtensionReviewEngines {
 		}
 	}
 
-	/** The engine as the host runs it: what the extension reports is read as data and bounded, and its reviews are tracked. */
-	private wrap(extensionId: string, engine: ReviewEngineDeclaration): ReviewEngineDeclaration {
+	/**
+	 * The engine as the host runs it: what the extension reports is read as data and bounded, and its reviews are
+	 * tracked. It runs only while `current`: until the extension was disabled or its generation replaced.
+	 */
+	private wrap(extensionId: string, engine: ReviewEngineDeclaration, current: () => boolean): ReviewEngineDeclaration {
 		const report =
 			(channel: (progress: WorkProgress, detail?: UiNode) => void) =>
 			(progress: WorkProgress, detail?: UiNode): void => {
@@ -137,6 +142,12 @@ export class ExtensionReviewEngines {
 		return {
 			...engine,
 			run: async (ctx: ReviewEngineContext): Promise<void> => {
+				if (!current()) {
+					await this.work()
+						.cancel(ctx.workId)
+						.catch(() => undefined);
+					return;
+				}
 				const running = this.running.get(extensionId) ?? new Set<string>();
 				this.running.set(extensionId, running);
 				running.add(ctx.workId);

@@ -101,7 +101,6 @@ import {
 	intentCommandFlagValue,
 	intentCommandForm,
 	intentCommandFormInput,
-	intentCommandUsage,
 	parseIntentCommand,
 	readCommandHints,
 } from "../../client/intent-command.ts";
@@ -166,6 +165,7 @@ import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
+import { programPath } from "../../utils/find-program.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -1231,7 +1231,8 @@ export class InteractiveMode {
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands
 		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
 		this.view?.disconnected.throwIfAborted();
-		this.fdPath = fdPath;
+		// The composer starts it with Node's own spawn.
+		this.fdPath = fdPath && programPath(fdPath);
 
 		// The loading screen shows until the conversation does. The editor keeps the keyboard, so what is
 		// typed meanwhile waits in it. The first frame is not forced: it leaves the terminal's scrollback.
@@ -1597,7 +1598,7 @@ export class InteractiveMode {
 
 		const runTmuxShow = (option: string): Promise<string | undefined> => {
 			return new Promise((resolve) => {
-				const proc = spawn("tmux", ["show", "-gv", option], {
+				const proc = spawn(programPath("tmux"), ["show", "-gv", option], {
 					stdio: ["ignore", "pipe", "ignore"],
 				});
 				let stdout = "";
@@ -7376,7 +7377,7 @@ export class InteractiveMode {
 	private async handleShareCommand(): Promise<void> {
 		// Check if gh is available and logged in
 		try {
-			const authResult = spawnSync("gh", ["auth", "status"], { encoding: "utf-8" });
+			const authResult = spawnSync(programPath("gh"), ["auth", "status"], { encoding: "utf-8" });
 			if (authResult.status !== 0) {
 				this.showError("GitHub CLI is not logged in. Run 'gh auth login' first.");
 				return;
@@ -7435,7 +7436,7 @@ export class InteractiveMode {
 
 		try {
 			const result = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve) => {
-				proc = spawn("gh", ["gist", "create", "--public=false", tmpFile]);
+				proc = spawn(programPath("gh"), ["gist", "create", "--public=false", tmpFile]);
 				let stdout = "";
 				let stderr = "";
 				proc.stdout?.on("data", (data) => {
@@ -8594,7 +8595,7 @@ export class InteractiveMode {
 			);
 		}
 
-		await this.runReview(reviewEngineInput(input, engine), intentCommandUsage(command));
+		await this.runReview(reviewEngineInput(input, engine));
 	}
 
 	/**
@@ -8658,19 +8659,17 @@ export class InteractiveMode {
 	/**
 	 * Start a review as the conversation's detached `review` work (every engine runs the same way) and show the
 	 * job list on it: its progress, steps, and detail, and its cancel key. The command returns once the review has
-	 * started, so the conversation stays usable, and the footer's work line follows the review while the list is
-	 * closed. A review that completes while the list still shows it opens its findings in a new conversation
-	 * (`review_open_session`) and moves the client there; otherwise a status line says how it ended, and Open in
-	 * /work opens its findings.
+	 * started, before it captures what it reviews, so the conversation stays usable, and the footer's work line
+	 * follows the review while the list is closed. A review that completes while the list still shows it opens its
+	 * findings in a new conversation (`review_open_session`) and moves the client there; otherwise a status line says
+	 * how it ended, and Open in /work opens its findings.
 	 */
-	private async runReview(start: ReviewEngineStart, usage: string): Promise<void> {
+	private async runReview(start: ReviewEngineStart): Promise<void> {
 		let workId: string;
 		try {
-			// The host captures what it reviews before the review is work the job list could show.
-			workId = await this.showingReviewWait("Preparing review...", () => this.startReview(start));
+			workId = await this.startReview(start);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			this.showError(message.includes("git") || message.includes("repository") ? `${message} ${usage}` : message);
+			this.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
 		this.showWorkInspector(workId);

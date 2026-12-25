@@ -108,7 +108,7 @@ async function start(running: number, options: { rows?: number; extension?: Exte
 		await session.prompt(MESSAGES[index]!);
 		await session.waitForIdle();
 	}
-	await waitForScreen(tui, MESSAGES.at(-1)!, "◆ PLAN · EXECUTING");
+	await waitForScreen(tui, MESSAGES.at(-1)!, "⠭⠭ PLAN · EXECUTING");
 	return { tui, control: tui.mode as unknown as ModeControl, startStep, noteStep };
 }
 
@@ -145,7 +145,7 @@ async function page(tui: TuiModeFixture): Promise<string> {
 
 /** Wait until the panel's header names `step` as the one that runs. */
 async function waitForStep(tui: TuiModeFixture, step: number): Promise<void> {
-	await vi.waitFor(async () => expect((await panelRows(tui))[2]).toBe(` ● ${step} Panel step ${step}`), {
+	await vi.waitFor(async () => expect((await panelRows(tui))[2]).toBe(` ⠊⠱ ${step} Panel step ${step}`), {
 		timeout: 5_000,
 	});
 }
@@ -165,7 +165,7 @@ describe("the plan panel in regular mode", () => {
 		const rows = screen.split("\n");
 		const panel = planPanelRows(screen);
 		expect(panel).toHaveLength(12);
-		expect(panel[0]).toMatch(/^ ◆ PLAN · EXECUTING .*(alt|option)\+p focus$/);
+		expect(panel[0]).toMatch(/^ ⠭⠭ PLAN · EXECUTING .*(alt|option)\+p focus$/);
 		expect(visibleWidth(panel[0]!)).toBe(159);
 		expect(panel.at(-1)).toMatch(/scroll.*page/);
 		const border = rows.indexOf(panel[0]!) + panel.length;
@@ -191,7 +191,7 @@ describe("the plan panel in regular mode", () => {
 		tui.terminal.sendInput(PAGE_DOWN);
 		expect(await position(tui)).toBe("rows 10–17/18");
 		const scrolled = await panelRows(tui);
-		expect(scrolled.join("\n")).toContain("○ 12 Panel step 12");
+		expect(scrolled.join("\n")).toContain("⢎⡱ 12 Panel step 12");
 		expect(scrolled).toHaveLength(focused.length);
 
 		tui.terminal.sendInput(ESCAPE);
@@ -224,7 +224,7 @@ describe("the plan panel in regular mode", () => {
 		await startStep(5);
 		await waitForStep(tui, 5);
 		expect(await position(tui)).toBe("rows 8–15/18");
-		expect(await page(tui)).toMatch(/^ ✓ 4 +Panel step 4\n ● 5 +Panel step 5\n/);
+		expect(await page(tui)).toMatch(/^ ⢾⡷ 4 +Panel step 4\n ⠊⠱ 5 +Panel step 5\n/);
 	});
 
 	it("stays where the user scrolled it until the next step starts", async () => {
@@ -240,7 +240,7 @@ describe("the plan panel in regular mode", () => {
 
 		await startStep(7);
 		await waitForStep(tui, 7);
-		expect(await page(tui)).toMatch(/● 7 +Panel step 7/);
+		expect(await page(tui)).toMatch(/⠊⠱ 7 +Panel step 7/);
 	});
 
 	it.each([
@@ -259,7 +259,7 @@ describe("the plan panel in regular mode", () => {
 
 		tui.terminal.sendInput(leave);
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
-		expect(await page(tui)).toMatch(/● 7 +Panel step 7/);
+		expect(await page(tui)).toMatch(/⠊⠱ 7 +Panel step 7/);
 	});
 
 	it("gives way to the strip in a smaller terminal and comes back with the focus Plan Details had", async () => {
@@ -268,13 +268,13 @@ describe("the plan panel in regular mode", () => {
 		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 
 		tui.terminal.resize(120, 40);
-		const strip = await waitForScreen(tui, `◆ PLAN · EXECUTING  ${PLAN_TITLE}`);
+		const strip = await waitForScreen(tui, `⠭⠭ PLAN · EXECUTING  ${PLAN_TITLE}`);
 		expect(planPanelRows(strip)).toEqual([]);
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
 		expectEachMessageOnce(tui);
 
 		tui.terminal.sendInput(ALT_P);
-		await waitForScreen(tui, "── ◆ PLAN · EXECUTING ─");
+		await waitForScreen(tui, "── ⠭⠭ PLAN · EXECUTING ─");
 		expect(control.renderer.getFocusedComponent()).toBe(control.planDetails);
 
 		tui.terminal.resize(129, 24);
@@ -283,18 +283,18 @@ describe("the plan panel in regular mode", () => {
 		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 		expect((await panelRows(tui)).join("\n")).toContain("7/12");
 		expect(await position(tui)).toBe("rows 11–14/18");
-		expect(await page(tui)).toMatch(/● 8 +Panel step 8/);
+		expect(await page(tui)).toMatch(/⠊⠱ 8 +Panel step 8/);
 		expectEachMessageOnce(tui);
 	});
 
 	it("becomes fullscreen's pane beside the conversation, and the panel again", async () => {
 		const { tui, control, startStep } = await start(1);
 		expect(control.switchTuiMode("fullscreen")).toBe(true);
-		await waitForScreen(tui, "│ ◆ PLAN · EXECUTING");
+		await waitForScreen(tui, "│ ⠭⠭ PLAN · EXECUTING");
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
 
 		await startStep(2);
-		await waitForScreen(tui, "│ ◆ PLAN · EXECUTING", "1/12");
+		await waitForScreen(tui, "│ ⠭⠭ PLAN · EXECUTING", "1/12");
 
 		expect(control.switchTuiMode("regular")).toBe(true);
 		await vi.waitFor(async () => expect(await panelRows(tui)).toHaveLength(12), { timeout: 5_000 });
@@ -312,10 +312,10 @@ describe("the plan panel in regular mode", () => {
 		expect(await position(tui)).toBe("rows 1–8/18");
 
 		expect(control.switchTuiMode("fullscreen")).toBe(true);
-		await waitForScreen(tui, "│ ◆ PLAN · EXECUTING");
+		await waitForScreen(tui, "│ ⠭⠭ PLAN · EXECUTING");
 		expect(control.switchTuiMode("regular")).toBe(true);
 		await vi.waitFor(async () => expect(await panelRows(tui)).toHaveLength(12), { timeout: 5_000 });
-		expect(await page(tui)).toMatch(/● 6 +Panel step 6/);
+		expect(await page(tui)).toMatch(/⠊⠱ 6 +Panel step 6/);
 	});
 
 	it("leaves the keys with the editor and says why when Alt+P finds no row for it", async () => {
@@ -369,7 +369,7 @@ describe("the plan panel in regular mode", () => {
 
 		setBox("one", false);
 		setBox("two", false);
-		const shown = await waitForScreen(tui, "◆ PLAN · EXECUTING", "ASK VOLT · BUILD");
+		const shown = await waitForScreen(tui, "⠭⠭ PLAN · EXECUTING", "ASK VOLT · BUILD");
 		expect(shown).not.toContain(NO_ROOM);
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
 		tui.terminal.sendInput(ALT_P);

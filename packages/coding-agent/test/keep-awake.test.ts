@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getKeepAwakeCommand, KeepAwakeController, type KeepAwakeStatus } from "../src/daemon/keep-awake.ts";
 
@@ -49,7 +50,7 @@ describe("getKeepAwakeCommand", () => {
 	it("uses caffeinate idle+system flags on darwin without touching the display", () => {
 		const command = getKeepAwakeCommand("darwin");
 		expect(command?.method).toBe("caffeinate");
-		expect(command?.command).toBe("/usr/bin/caffeinate");
+		expect(command?.command()).toBe("/usr/bin/caffeinate");
 		expect(command?.args).toEqual(["-i", "-s"]);
 		expect(command?.args).not.toContain("-d");
 	});
@@ -80,6 +81,7 @@ describe("KeepAwakeController", () => {
 	});
 	afterEach(() => {
 		vi.useRealTimers();
+		vi.unstubAllEnvs();
 	});
 
 	it("starts disabled", () => {
@@ -163,6 +165,26 @@ describe("KeepAwakeController", () => {
 			state: "degraded",
 			reason: "systemd-inhibit not found",
 		});
+	});
+
+	it("starts the PowerShell under SystemRoot on win32, by its full path", () => {
+		const systemRoot = resolve("Windows");
+		vi.stubEnv("SystemRoot", systemRoot);
+		const { controller, fake } = createController({ platform: "win32" });
+		expect(controller.setEnabled(true)).toEqual({ enabled: true, state: "active", method: "powershell" });
+		expect(fake.calls.map(({ command }) => command)).toEqual([
+			join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+		]);
+	});
+
+	it.each([undefined, "Windows"])("degrades and starts nothing on win32 when SystemRoot is %s", (systemRoot) => {
+		vi.stubEnv("SystemRoot", systemRoot);
+		const { controller, fake } = createController({ platform: "win32" });
+		const degraded = { enabled: true, state: "degraded", method: "powershell", reason: "powershell unavailable" };
+		expect(controller.setEnabled(true)).toEqual(degraded);
+		vi.advanceTimersByTime(1_000);
+		expect(controller.status).toEqual(degraded);
+		expect(fake.spawn).not.toHaveBeenCalled();
 	});
 
 	it("degrades with a generic reason on unsupported platforms", () => {

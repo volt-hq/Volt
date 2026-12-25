@@ -20,7 +20,7 @@
  * local profile; `spawnRpcClient` runs `volt --mode rpc` as a child process.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ImageContent } from "@hansjm10/volt-ai";
 import {
@@ -57,6 +57,7 @@ import type { ConversationHost } from "../core/host/conversation-host.ts";
 import type { HostedConversation } from "../core/host/hosted-conversation.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "../core/protocol/transport/jsonl.ts";
 import type { RpcTransport } from "../core/protocol/transport/transport.ts";
+import { spawnProcess } from "../utils/child-process.ts";
 
 type AcceptedFrame = Extract<HostFrame, { type: "accepted" }>;
 type WelcomeFrame = Extract<HostFrame, { type: "welcome" }>;
@@ -1107,7 +1108,7 @@ export async function spawnRpcClient(options: SpawnRpcClientOptions = {}): Promi
 	if (options.provider) args.push("--provider", options.provider);
 	if (options.model) args.push("--model", options.model);
 	if (options.args) args.push(...options.args);
-	const child = spawn("node", args, {
+	const child = spawnProcess("node", args, {
 		cwd: options.cwd,
 		env: { ...process.env, ...options.env },
 		stdio: ["pipe", "pipe", "pipe"],

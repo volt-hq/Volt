@@ -417,7 +417,7 @@ function expectCommitted(lines: readonly string[], status: string, output?: stri
 	const card = lines.findIndex((line) => line.startsWith(`${status} · Run focused integration checks`));
 	expect(card).toBeGreaterThan(0);
 	expect(lines.slice(card - 1)).toEqual([
-		"✓ $ Run focused integration checks",
+		"⢾⡷ $ Run focused integration checks",
 		lines[card],
 		...(output === undefined ? [] : [output]),
 		"ROW BELOW THE CARD",
@@ -524,7 +524,7 @@ describe("interactive background jobs", () => {
 			);
 			await terminal.waitForRender();
 			const viewport = terminal.getViewport();
-			const status = tuiMode === "regular" ? "Work · ● running" : "Viewing Main conversation · 1 job";
+			const status = tuiMode === "regular" ? "Work · ⠊⠱ running" : "Viewing Main conversation · 1 job";
 			const statusRow = viewport.findIndex((line) => line.includes(status));
 			const editorRow = viewport.findIndex((line) => line.includes("ASK VOLT"));
 			expect(statusRow).toBeGreaterThanOrEqual(0);
@@ -562,7 +562,7 @@ describe("interactive background jobs", () => {
 			const { access, terminal, jobs, job, finish } = await createFixture(tuiMode);
 			const status = tuiMode === "regular" ? "Work · " : "Viewing Main conversation · ";
 			expect(terminal.getViewport().join("\n")).toContain(
-				`${status}${tuiMode === "regular" ? "● running" : "1 job"}`,
+				`${status}${tuiMode === "regular" ? "⠊⠱ running" : "1 job"}`,
 			);
 			expect(terminal.getViewport().join("\n")).not.toContain("first live output");
 			finish();
@@ -577,7 +577,7 @@ describe("interactive background jobs", () => {
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
 			await access.defaultEditor.onSubmit?.("/work");
 			await terminal.waitForRender();
-			expect(terminal.getViewport().join("\n")).toContain("✓ completed");
+			expect(terminal.getViewport().join("\n")).toContain("⢾⡷ completed");
 			terminal.sendInput("\r");
 			await vi.waitFor(async () => {
 				await terminal.waitForRender();

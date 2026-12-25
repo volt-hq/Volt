@@ -2,7 +2,7 @@ import type { AgentToolResult } from "@hansjm10/volt-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { PRESENTATION_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initTheme } from "../../../src/core/theme/runtime.ts";
 import * as toolProgressCapture from "../../../src/core/tool-progress-capture.ts";
 import type { BashOperations } from "../../../src/core/tools/bash.ts";
@@ -71,6 +71,14 @@ afterEach(async () => {
 	for (const runtime of runtimes.splice(0)) await runtime.close();
 	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+});
+
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
@@ -267,7 +275,7 @@ describe("multi-job presentation and delivery", () => {
 				state: "running",
 			});
 			const frame = card.render(width);
-			expect(frame.lines.map(stripAnsi).join(" ").replace(/\s+/g, " ")).toContain("● wait for 2 jobs Waiting for");
+			expect(frame.lines.map(stripAnsi).join(" ").replace(/\s+/g, " ")).toContain("⠊⠱ wait for 2 jobs Waiting for");
 			for (const line of frame.lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 			first.finish.resolve();
 			second.finish.resolve();

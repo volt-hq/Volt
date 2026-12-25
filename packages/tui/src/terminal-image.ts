@@ -77,6 +77,8 @@ function probeTmuxHyperlinks(): boolean {
 			encoding: "utf8",
 			timeout: 250,
 			stdio: ["ignore", "pipe", "ignore"],
+			// Without it cmd.exe would start a `tmux` of the current folder before the one on PATH.
+			...(process.platform === "win32" && { env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" } }),
 		});
 		return termfeatures
 			.split(",")

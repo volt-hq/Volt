@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
+import { windowsPowerShellPath } from "./windows-powershell.ts";
 
 /**
  * Cross-platform "keep the host awake" assertion, held by voltd while
@@ -53,16 +54,17 @@ const KILL_ESCALATION_MS = 2_000;
 /** A child alive this long is considered stable; the retry backoff resets. */
 const STABLE_CHILD_MS = 60_000;
 
+/** What holds the assertion on `platform`. `command` finds the program, and throws when it cannot be located. */
 export function getKeepAwakeCommand(
 	platform: NodeJS.Platform,
-): { method: KeepAwakeMethod; command: string; args: string[] } | undefined {
+): { method: KeepAwakeMethod; command: () => string; args: string[] } | undefined {
 	switch (platform) {
 		case "darwin":
-			return { method: "caffeinate", command: "/usr/bin/caffeinate", args: ["-i", "-s"] };
+			return { method: "caffeinate", command: () => "/usr/bin/caffeinate", args: ["-i", "-s"] };
 		case "linux":
 			return {
 				method: "systemd-inhibit",
-				command: "systemd-inhibit",
+				command: () => "systemd-inhibit",
 				args: [
 					"--what=sleep:idle",
 					"--who=volt",
@@ -75,7 +77,7 @@ export function getKeepAwakeCommand(
 		case "win32":
 			return {
 				method: "powershell",
-				command: "powershell",
+				command: windowsPowerShellPath,
 				args: ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_KEEP_AWAKE_SCRIPT],
 			};
 		default:
@@ -162,7 +164,7 @@ export class KeepAwakeController {
 		const generation = this.generation;
 		let child: ChildProcess;
 		try {
-			child = this.spawn(command.command, command.args, {
+			child = this.spawn(command.command(), command.args, {
 				stdio: ["ignore", "ignore", "ignore"],
 				windowsHide: true,
 			});

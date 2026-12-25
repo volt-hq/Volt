@@ -9,6 +9,7 @@ import {
 } from "../styled-text.ts";
 import type { Component } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
+import { PROGRESS_GLYPHS, STATE_GLYPH_WIDTH, STATE_GLYPHS } from "./state-glyphs.ts";
 
 export interface ProgressBarProps {
 	value: number;
@@ -58,7 +59,8 @@ export class ProgressBar implements Component {
 		const filled = Math.round(fraction * barWidth);
 		const style = (token: SemanticToken, text: string): string => (text ? this.theme[token](text) : "");
 		const bar =
-			style(this.props.token ?? "accent", "█".repeat(filled)) + style("muted", "░".repeat(barWidth - filled));
+			style(this.props.token ?? "accent", PROGRESS_GLYPHS.filled.repeat(filled)) +
+			style("muted", PROGRESS_GLYPHS.remaining.repeat(barWidth - filled));
 		return createRenderFrame([truncateToWidth(`${label}${bar}${style("muted", percent)}`, width, "")]);
 	}
 }
@@ -83,15 +85,15 @@ export interface StepProgressProps {
 }
 
 const STEP_ICONS: Record<ProgressStepStatus, { icon: string; token: SemanticToken }> = {
-	pending: { icon: "○", token: "muted" },
-	active: { icon: "●", token: "accent" },
-	done: { icon: "✓", token: "success" },
-	failed: { icon: "✗", token: "error" },
-	skipped: { icon: "–", token: "muted" },
+	pending: { icon: STATE_GLYPHS.pending, token: "muted" },
+	active: { icon: STATE_GLYPHS.active, token: "accent" },
+	done: { icon: STATE_GLYPHS.done, token: "success" },
+	failed: { icon: STATE_GLYPHS.failed, token: "error" },
+	skipped: { icon: STATE_GLYPHS.skipped, token: "muted" },
 };
 
 /** Columns a step's icon and the space after it take: where its label starts. */
-const STEP_LABEL_COLUMN = 2;
+const STEP_LABEL_COLUMN = STATE_GLYPH_WIDTH + 1;
 
 /** Ordered list of steps with a status icon each. */
 export class StepProgress implements Component {

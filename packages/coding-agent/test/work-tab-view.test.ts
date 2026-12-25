@@ -203,9 +203,9 @@ describe("a subagent's tab", () => {
 		const conversation = new FakeConversation(messages);
 		view.show();
 		await source.answer(conversation);
-		expect((await screen()).join("\n")).toMatch(/● read {2}a\.ts\n● read {2}b\.ts/);
+		expect((await screen()).join("\n")).toMatch(/⠊⠱ read {2}a\.ts\n⠊⠱ read {2}b\.ts/);
 		conversation.show([...messages, result("b", true), result("a")]);
-		expect((await screen()).join("\n")).toMatch(/✓ read {2}a\.ts\n✗ read {2}b\.ts/);
+		expect((await screen()).join("\n")).toMatch(/⢾⡷ read {2}a\.ts\n⡱⢎ read {2}b\.ts/);
 		expect([0, 1].map((position) => view.list.rowAt(position)?.prompt)).toEqual([true, false]);
 		expect(view.list.rowCount).toBe(2);
 	});
@@ -376,8 +376,8 @@ describe("a job's tab", () => {
 		const source = new FakeSource(job({ title: "npm run a long check\nof everything" }));
 		const { view } = createView(source);
 		const heading = (width: number) => stripAnsi(view.render(width).lines[0]!);
-		expect(heading(100)).toBe("npm run a long check of everything · ● running · read-only · Following latest");
-		expect(heading(60)).toBe("npm run a long c… · ● running · read-only · Following latest");
+		expect(heading(100)).toBe("npm run a long check of everything · ⠊⠱ running · read-only · Following latest");
+		expect(heading(60)).toBe("npm run a long … · ⠊⠱ running · read-only · Following latest");
 		for (let width = 1; width <= 100; width++) expect(visibleWidth(heading(width))).toBeLessThanOrEqual(width);
 	});
 });

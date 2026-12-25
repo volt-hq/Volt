@@ -297,14 +297,14 @@ describe("the work inspector from the store", () => {
 		const task = "look into the chat scroll that sticks";
 		const title = "Investigate the stuck chat scroll";
 		const { tui, access, children, work } = await delegated({ agent: "scout", task, description: title }, [task]);
-		await waitForScreen(tui, `Work · ● running · subagent · ${title}`);
+		await waitForScreen(tui, `Work · ⠊⠱ running · subagent · ${title}`);
 		access.showWorkInspector();
-		const list = await waitForScreen(tui, "│ 1 running ", "→ ● running · subagent · ", title);
-		expect(list.match(/● running · subagent · /g)).toHaveLength(1);
-		expect(list).not.toContain("● running · job · ");
+		const list = await waitForScreen(tui, "│ 1 running ", "→ ⠊⠱ running · subagent · ", title);
+		expect(list.match(/⠊⠱ running · subagent · /g)).toHaveLength(1);
+		expect(list).not.toContain("⠊⠱ running · job · ");
 
 		tui.terminal.sendInput(ENTER);
-		await waitForScreen(tui, "subagent · ● running", title);
+		await waitForScreen(tui, "subagent · ⠊⠱ running", title);
 		tui.terminal.sendInput(ENTER);
 		await waitForScreen(tui, " · read-only", `› ${task}`);
 
@@ -318,7 +318,7 @@ describe("the work inspector from the store", () => {
 			{ timeout: 10_000 },
 		);
 		tui.terminal.sendInput(ESCAPE);
-		await waitForScreen(tui, "subagent · ✓ completed", title);
+		await waitForScreen(tui, "subagent · ⢾⡷ completed", title);
 		tui.terminal.sendInput(ENTER);
 		await waitForScreen(tui, "closed, read-only", `Report of ${task}`);
 	});
@@ -329,15 +329,15 @@ describe("the work inspector from the store", () => {
 		const { harness, tui, access, session, work } = await delegated({ agent: "scout", task, description: title }, [
 			task,
 		]);
-		await waitForScreen(tui, `Work · ● running · subagent · ${title}`);
+		await waitForScreen(tui, `Work · ⠊⠱ running · subagent · ${title}`);
 		// The parent's three requests and the child's one.
 		await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(4), { timeout: 10_000 });
 		access.showWorkInspector();
-		await waitForScreen(tui, "→ ● running · subagent · ");
+		await waitForScreen(tui, "→ ⠊⠱ running · subagent · ");
 		tui.terminal.sendInput(CTRL_K);
 		await waitForScreen(tui, "Cancel this work?", title);
 		tui.terminal.sendInput(ENTER);
-		await waitForScreen(tui, "subagent · ○ cancelled", title);
+		await waitForScreen(tui, "subagent · ⠒⠒ cancelled", title);
 
 		await session.work.waitForIdle();
 		await session.waitForIdle();
@@ -356,18 +356,18 @@ describe("the work inspector from the store", () => {
 		);
 		const footer = (shown: string) => shown.split("\n").filter((line) => line.startsWith("Work · "));
 		expect(footer(await waitForScreen(tui, "· +2 "))).toEqual([
-			expect.stringMatching(new RegExp(`^Work · ● running · subagent · ${title} · .*\\+2 `)),
+			expect.stringMatching(new RegExp(`^Work · ⠊⠱ running · subagent · ${title} · .*\\+2 `)),
 		]);
 
 		access.showWorkInspector();
-		const list = await waitForScreen(tui, "│ 4 running ", "→ ● running · subagent · ");
-		expect(list.match(/● running · subagent · /g)).toHaveLength(3);
-		expect(list.match(/● running · job · /g)).toHaveLength(1);
+		const list = await waitForScreen(tui, "│ 4 running ", "→ ⠊⠱ running · subagent · ");
+		expect(list.match(/⠊⠱ running · subagent · /g)).toHaveLength(3);
+		expect(list.match(/⠊⠱ running · job · /g)).toHaveLength(1);
 
 		tui.terminal.sendInput(CTRL_K);
 		await waitForScreen(tui, "Cancel this work?");
 		tui.terminal.sendInput(ENTER);
-		await waitForScreen(tui, "subagent · ○ cancelled");
+		await waitForScreen(tui, "subagent · ⠒⠒ cancelled");
 		expect(
 			work("subagent")
 				.map((record) => record.outcome ?? "open")
@@ -379,7 +379,7 @@ describe("the work inspector from the store", () => {
 		await waitForScreen(tui, "3 running · 1 cancelled");
 		tui.terminal.sendInput(ESCAPE);
 		expect(footer(await waitForScreen(tui, "· +1 "))).toEqual([
-			expect.stringMatching(new RegExp(`^Work · ● running · subagent · ${title} · .*\\+1 `)),
+			expect.stringMatching(new RegExp(`^Work · ⠊⠱ running · subagent · ${title} · .*\\+1 `)),
 		]);
 	});
 
@@ -402,7 +402,7 @@ describe("the work inspector from the store", () => {
 		});
 
 		access.showWorkInspector();
-		await waitForScreen(tui, "─ Work ", "✓ completed", "subagent");
+		await waitForScreen(tui, "─ Work ", "⢾⡷ completed", "subagent");
 		tui.terminal.sendInput(ENTER);
 		await waitForScreen(tui, workId);
 		// The child closed: it opens read-only from its log, with its own work.

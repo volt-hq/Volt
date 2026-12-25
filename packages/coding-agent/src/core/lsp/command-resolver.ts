@@ -1,9 +1,16 @@
-import { accessSync, constants, statSync } from "node:fs";
 import { posix, win32 } from "node:path";
+import {
+	defaultProbeExecutable,
+	type ExecutableProbe,
+	environmentValue,
+	executableCandidates,
+	type ProbedCandidates,
+	probeCandidates,
+	searchPath,
+} from "../../utils/find-program.ts";
 import { defaultLspLocatorHost, type LspLocatorHost, type LspToolchainLocator } from "./toolchain-locator.ts";
 
 export type LspLaunchSource = "absolute" | "project-relative" | "path" | "toolchain";
-export type LspExecutableProbeResult = "missing" | "unusable" | "executable";
 
 export interface LspLaunchDescriptor {
 	configuredCommand: string[];
@@ -28,7 +35,7 @@ export interface ResolveLspLaunchOptions {
 	/** Injectable for deterministic cross-platform tests. */
 	platform?: NodeJS.Platform;
 	/** Injectable filesystem probe. Defaults to distinguishing missing, unusable, and executable candidates. */
-	probeExecutable?: (path: string, platform: NodeJS.Platform) => LspExecutableProbeResult;
+	probeExecutable?: ExecutableProbe;
 	/** Host-owned toolchain fallback, only for an unchanged built-in bare command. */
 	toolchain?: {
 		locator: LspToolchainLocator;
@@ -37,79 +44,6 @@ export interface ResolveLspLaunchOptions {
 		/** Injectable for deterministic cross-platform tests. */
 		host?: LspLocatorHost;
 	};
-}
-
-function missingProbeResult(error: unknown): LspExecutableProbeResult {
-	return typeof error === "object" &&
-		error !== null &&
-		"code" in error &&
-		(error.code === "ENOENT" || error.code === "ENOTDIR")
-		? "missing"
-		: "unusable";
-}
-
-function defaultProbeExecutable(path: string, platform: NodeJS.Platform): LspExecutableProbeResult {
-	try {
-		if (!statSync(path).isFile()) return "unusable";
-	} catch (error) {
-		return missingProbeResult(error);
-	}
-	if (platform !== "win32") {
-		try {
-			accessSync(path, constants.X_OK);
-		} catch (error) {
-			return missingProbeResult(error);
-		}
-	}
-	return "executable";
-}
-
-function environmentValue(
-	environment: NodeJS.ProcessEnv,
-	name: "PATH" | "PATHEXT",
-	platform: NodeJS.Platform,
-): string | undefined {
-	if (platform !== "win32") return environment[name];
-	const entry = Object.entries(environment).find(([key]) => key.toUpperCase() === name);
-	return entry?.[1];
-}
-
-function windowsExecutableCandidates(path: string, pathExt: string | undefined): string[] {
-	const extensions = (pathExt ?? ".COM;.EXE;.BAT;.CMD")
-		.split(";")
-		.map((extension) => extension.trim())
-		.map((extension) => (extension === "" || extension.startsWith(".") ? extension : `.${extension}`));
-	const pathExtCandidates = extensions.map((extension) => `${path}${extension}`);
-	if (win32.extname(path) === "") {
-		return pathExtCandidates;
-	}
-
-	const lowerPath = path.toLowerCase();
-	return [path, ...pathExtCandidates.filter((candidate) => candidate.toLowerCase() !== lowerPath)];
-}
-
-function executableCandidates(path: string, platform: NodeJS.Platform, environment: NodeJS.ProcessEnv): string[] {
-	return platform === "win32"
-		? windowsExecutableCandidates(path, environmentValue(environment, "PATHEXT", platform))
-		: [path];
-}
-
-function probeCandidates(
-	candidates: readonly string[],
-	platform: NodeJS.Platform,
-	probeExecutable: (path: string, platform: NodeJS.Platform) => LspExecutableProbeResult,
-): { executable?: string; unusable?: string } {
-	let unusable: string | undefined;
-	for (const candidate of candidates) {
-		const result = probeExecutable(candidate, platform);
-		if (result === "executable") return { executable: candidate };
-		if (result === "unusable" && unusable === undefined) unusable = candidate;
-	}
-	return unusable ? { unusable } : {};
-}
-
-function unquotePathEntry(entry: string): string {
-	return entry.length >= 2 && entry.startsWith('"') && entry.endsWith('"') ? entry.slice(1, -1) : entry;
 }
 
 /**
@@ -134,24 +68,13 @@ export function resolveLspLaunch(
 	const probeExecutable = options.probeExecutable ?? defaultProbeExecutable;
 	const requestedExecutable = configuredCommand[0];
 	const explicitRelative = requestedExecutable.includes("/") || requestedExecutable.includes("\\");
-	const searchPath = (name: string): { executable?: string; unusable?: string } => {
-		const pathValue = environmentValue(environment, "PATH", platform);
-		const entries =
-			pathValue === undefined || pathValue === "" ? [] : pathValue.split(platform === "win32" ? ";" : ":");
-		let unusable: string | undefined;
-		for (const rawEntry of entries) {
-			const entry = platform === "win32" ? unquotePathEntry(rawEntry) : rawEntry;
-			const directory = pathApi.isAbsolute(entry) ? entry : pathApi.resolve(options.projectCwd, entry || ".");
-			const result = probeCandidates(
-				executableCandidates(pathApi.join(directory, name), platform, environment),
-				platform,
-				probeExecutable,
-			);
-			if (result.executable) return { executable: result.executable };
-			unusable ??= result.unusable;
-		}
-		return unusable ? { unusable } : {};
-	};
+	const findOnPath = (name: string): ProbedCandidates =>
+		searchPath(name, environmentValue(environment, "PATH", platform), {
+			platform,
+			candidatesFor: (path) => executableCandidates(path, platform, environment),
+			probeExecutable,
+			relativeTo: options.projectCwd,
+		});
 	let source: LspLaunchSource;
 	let bare: boolean;
 	let resolvedExecutable: string | undefined;
@@ -181,7 +104,7 @@ export function resolveLspLaunch(
 	} else {
 		source = "path";
 		bare = true;
-		const result = searchPath(requestedExecutable);
+		const result = findOnPath(requestedExecutable);
 		resolvedExecutable = result.executable;
 		unusableExecutable = result.unusable;
 	}
@@ -204,7 +127,7 @@ export function resolveLspLaunch(
 			platform,
 			environment,
 			...(resolvedExecutable ? { pathExecutable: resolvedExecutable } : {}),
-			findOnPath: (name) => searchPath(name).executable,
+			findOnPath: (name) => findOnPath(name).executable,
 			findExecutable,
 		});
 		if (

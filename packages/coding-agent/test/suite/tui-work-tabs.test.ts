@@ -228,7 +228,7 @@ describe("switching to a work tab", () => {
 				tui,
 				`› ${task}`,
 				BAR,
-				"Look around · ● running · read-only · Following latest",
+				"Look around · ⠊⠱ running · read-only · Following latest",
 			);
 			expect(tab).toMatch(/Esc back to Main · (?:Alt|Option)\+J next tab/);
 			expect(tab).not.toContain(EDITOR);
@@ -239,7 +239,7 @@ describe("switching to a work tab", () => {
 			await waitForScreen(tui, "The login flow has two callers.", " ls");
 			children.release(task);
 			// The tab outlives its work.
-			await waitForScreen(tui, `Report of ${task}`, "✓ completed · read-only", "[ ✓ Subagent: Look around", BAR);
+			await waitForScreen(tui, `Report of ${task}`, "⢾⡷ completed · read-only", "[ ⢾⡷ Subagent: Look around", BAR);
 		},
 	);
 
@@ -296,7 +296,7 @@ describe("switching to a work tab", () => {
 		await vi.waitFor(() =>
 			expect(started.session.work.list().some((record) => record.kind === "subagent")).toBe(true),
 		);
-		expect(await waitForScreen(tui, "─ Work ", "Look around")).toMatch(/● running · subagent · /);
+		expect(await waitForScreen(tui, "─ Work ", "Look around")).toMatch(/⠊⠱ running · subagent · /);
 		expect(tui.ui.getFocusedComponent()).toBeInstanceOf(WorkInspector);
 		tui.terminal.sendInput(ESCAPE);
 		await waitForScreen(tui, BAR, `› ${task}`);
@@ -352,7 +352,7 @@ describe("switching to a work tab", () => {
 		tui.terminal.sendInput(ALT_J);
 		await waitForScreen(tui, BAR);
 		children.release(task);
-		await waitForScreen(tui, "✓ completed", BAR);
+		await waitForScreen(tui, "⢾⡷ completed", BAR);
 		// The client keeps the newest 64 finished items.
 		for (let index = 0; index < 65; index++) {
 			const { workId } = await session.work.start(

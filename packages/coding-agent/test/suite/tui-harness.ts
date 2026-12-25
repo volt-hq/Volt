@@ -245,7 +245,7 @@ export async function waitForScreen(tui: TuiModeFixture, ...texts: string[]): Pr
 /** The rows of regular mode's plan panel on `screen`: from the plan's badge to the row above the editor's border. */
 export function planPanelRows(screen: string): string[] {
 	const rows = screen.split("\n");
-	const start = rows.findIndex((row) => row.startsWith(" ◆ PLAN · "));
+	const start = rows.findIndex((row) => row.startsWith(" ⠭⠭ PLAN · "));
 	if (start === -1) return [];
 	return rows.slice(
 		start,

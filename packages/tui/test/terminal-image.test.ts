@@ -3,6 +3,10 @@
  */
 
 import assert from "node:assert";
+import { execSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { encode } from "fast-png";
 import { Image } from "../src/components/image.ts";
@@ -544,6 +548,24 @@ describe("detectCapabilities", () => {
 			assert.strictEqual(caps.hyperlinks, false);
 			assert.strictEqual(caps.images, null);
 		});
+	});
+
+	it("runs no tmux.cmd of the current folder", { skip: process.platform !== "win32" }, () => {
+		const startFolder = process.cwd();
+		const folder = mkdtempSync(join(tmpdir(), "volt-tmux-probe-"));
+		const marker = join(folder, "ran");
+		writeFileSync(join(folder, "tmux.cmd"), `@echo off\r\ntype nul > "${marker}"\r\n`);
+		try {
+			process.chdir(folder);
+			withEnv({ TMUX: "/tmp/tmux-1000/default,1234,0" }, () => detectCapabilities());
+			assert.strictEqual(existsSync(marker), false);
+			// cmd.exe runs it for whoever does not ask it to leave out the current folder.
+			execSync("tmux", { stdio: "ignore" });
+			assert.strictEqual(existsSync(marker), true);
+		} finally {
+			process.chdir(startFolder);
+			rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		}
 	});
 
 	it("checks tmux capability when TERM starts with 'tmux'", () => {

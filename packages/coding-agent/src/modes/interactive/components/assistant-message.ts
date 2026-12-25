@@ -1,9 +1,11 @@
 import type { AssistantMessage, DeepReadonly } from "@hansjm10/volt-ai";
 import {
+	type Component,
 	Container,
 	Markdown,
 	type MarkdownTheme,
 	mapRenderFrameLines,
+	prefixRenderFrame,
 	type RenderFrame,
 	Spacer,
 	Text,
@@ -36,6 +38,46 @@ function createThinkingMarkdownTheme(base: MarkdownTheme): MarkdownTheme {
 	};
 }
 
+/** The mark of a thinking block, in the margin of the reply's text. */
+const THINKING_MARK = "⠔⠔";
+
+/** What a thinking block's text moves in by: it sits under its label, as a tool call's content sits under its title. */
+const THINKING_INDENT = "  ";
+
+/** A thinking block's text, under its label. */
+class ThinkingText implements Component {
+	private readonly markdown: Markdown;
+	private indented: { source: RenderFrame; frame: RenderFrame } | undefined;
+
+	constructor(markdown: Markdown) {
+		this.markdown = markdown;
+	}
+
+	setText(text: string): void {
+		this.markdown.setText(text);
+	}
+
+	invalidate(): void {
+		this.markdown.invalidate();
+	}
+
+	render(width: number): RenderFrame {
+		const source = this.markdown.render(this.textWidth(width));
+		if (this.indented?.source !== source) {
+			this.indented = { source, frame: prefixRenderFrame(source, THINKING_INDENT) };
+		}
+		return this.indented.frame;
+	}
+
+	settledLines(width: number): number {
+		return this.markdown.settledLines(this.textWidth(width));
+	}
+
+	private textWidth(width: number): number {
+		return Math.max(1, width - THINKING_INDENT.length);
+	}
+}
+
 /**
  * Component that renders a complete assistant message
  */
@@ -51,7 +93,7 @@ export class AssistantMessageComponent extends Container {
 	 * The Markdown view of each text and thinking block, by content index. A streaming message is
 	 * rebuilt on every update; keeping the views lets each one reuse what it already rendered.
 	 */
-	private readonly blockViews = new Map<string, { text: string; markdown: Markdown }>();
+	private readonly blockViews = new Map<string, { text: string; view: Markdown | ThinkingText }>();
 
 	constructor(
 		message?: DeepReadonly<AssistantMessage>,
@@ -107,7 +149,7 @@ export class AssistantMessageComponent extends Container {
 		}
 		const parts = this.contentContainer.children;
 		const last = parts.at(-1);
-		let settled = last instanceof Markdown ? last.settledLines(width) : 0;
+		let settled = last instanceof Markdown || last instanceof ThinkingText ? last.settledLines(width) : 0;
 		for (const part of parts.slice(0, -1)) settled += part.render(width).lines.length;
 		return settled;
 	}
@@ -127,19 +169,19 @@ export class AssistantMessageComponent extends Container {
 		}
 
 		const shown = new Set<string>();
-		const blockView = (key: string, text: string, create: () => Markdown): Markdown => {
+		const blockView = (key: string, text: string, create: () => Markdown | ThinkingText): Markdown | ThinkingText => {
 			shown.add(key);
 			const existing = this.blockViews.get(key);
 			if (!existing) {
-				const markdown = create();
-				this.blockViews.set(key, { text, markdown });
-				return markdown;
+				const view = create();
+				this.blockViews.set(key, { text, view });
+				return view;
 			}
 			if (existing.text !== text) {
 				existing.text = text;
-				existing.markdown.setText(text);
+				existing.view.setText(text);
 			}
-			return existing.markdown;
+			return existing.view;
 		};
 
 		const hasVisibleContent = message.content.some(
@@ -167,26 +209,30 @@ export class AssistantMessageComponent extends Container {
 					.slice(i + 1)
 					.some((c) => (c.type === "text" && c.text.trim()) || (c.type === "thinking" && c.thinking.trim()));
 
-				const thinkingLabel = theme.italic(theme.fg("accent", "[thinking]"));
+				const thinkingMark = theme.fg("accent", THINKING_MARK);
 				if (this.hideThinkingBlock) {
 					this.contentContainer.addChild(
-						new Text(`${thinkingLabel} ${theme.italic(theme.fg("thinkingText", "Thinking..."))}`, 1, 0),
+						new Text(`${thinkingMark} ${theme.italic(theme.fg("thinkingText", "Thinking..."))}`, 0, 0),
 					);
 					if (hasVisibleContentAfter) {
 						this.contentContainer.addChild(new Spacer(1));
 					}
 				} else {
-					this.contentContainer.addChild(new Text(thinkingLabel, 1, 0));
+					this.contentContainer.addChild(
+						new Text(`${thinkingMark} ${theme.italic(theme.fg("accent", "thinking"))}`, 0, 0),
+					);
 					const thinking = content.thinking.trim();
 					this.contentContainer.addChild(
 						blockView(
 							`thinking:${i}`,
 							thinking,
 							() =>
-								new Markdown(thinking, 1, 0, this.thinkingMarkdownTheme, {
-									color: (text: string) => theme.fg("thinkingText", text),
-									italic: true,
-								}),
+								new ThinkingText(
+									new Markdown(thinking, 1, 0, this.thinkingMarkdownTheme, {
+										color: (text: string) => theme.fg("thinkingText", text),
+										italic: true,
+									}),
+								),
 						),
 					);
 					if (hasVisibleContentAfter) {
