@@ -7,6 +7,8 @@ const MAX_QUOTED_STDERR_CHARS = 300;
 export interface WindowsPowerShellOptions {
 	/** What the script is told, on top of the inherited environment. Never write such a value into the script. */
 	env: Record<string, string>;
+	/** What the script reads as `$input`: ASCII only, since PowerShell decodes it with the console's code page. */
+	input?: string;
 	timeoutMs: number;
 }
 
@@ -47,7 +49,9 @@ export async function runWindowsPowerShell(script: string, options: WindowsPower
 				}
 			},
 		);
+		// A PowerShell that is missing or ends early closes its stdin; the callback above says why.
+		child.stdin?.on("error", () => {});
 		// PowerShell waits for the end of a redirected stdin.
-		child.stdin?.end();
+		child.stdin?.end(options.input);
 	});
 }

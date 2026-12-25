@@ -202,6 +202,7 @@ async function discoveryHandshake(
 describe.runIf(runNative)("#487 relay-disabled pairings survive a daemon process restart", () => {
 	beforeAll(useBundledDaemonCli);
 
+	// On Windows each of the two starts runs PowerShell twice, which has taken over 10 s on CI.
 	it("reconnects a paired phone with its original ticket after the daemon restarts", async () => {
 		vi.stubEnv("VOLT_IROH_RELAY_MODE", "disabled");
 		vi.stubEnv("VOLT_DAEMON_INHERIT_ENV", "1");
@@ -250,7 +251,7 @@ describe.runIf(runNative)("#487 relay-disabled pairings survive a daemon process
 			rmSync(agentDir, { recursive: true, force: true });
 			vi.unstubAllEnvs();
 		}
-	}, 120_000);
+	}, 240_000);
 });
 
 describe.runIf(runNative)("#487 saved direct port fallback", () => {

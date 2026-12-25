@@ -105,6 +105,15 @@ daemon's token and connect, so it can get Administrator rights without Windows
 asking. To end that, close Volt in your Administrator terminals, run `volt
 daemon stop`, and start Volt from a normal terminal.
 
+On Windows the daemon also outlives the terminal that started it when the
+terminal's host ends every process of a terminal it closes. For that, Volt
+starts the daemon through Windows PowerShell and WMI. If one of them is
+missing, blocked (for example by the Microsoft Defender rule for managed
+computers that blocks processes created through WMI) or too slow, the daemon
+starts as part of the terminal instead and may end when that terminal is
+closed; `voltd.log` then has a warning that says why. A daemon you run yourself
+with `volt daemon run --foreground` always ends with its terminal.
+
 `volt daemon install-service` writes a launchd LaunchAgent (macOS) or a
 systemd user unit (Linux) that starts the daemon at login. The service does
 not auto-restart after a graceful `volt daemon stop`; on Linux, run

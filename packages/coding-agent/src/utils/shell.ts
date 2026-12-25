@@ -219,7 +219,7 @@ function signalPid(pid: number, signal: NodeJS.Signals): void {
 	}
 }
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
 	if (!isSignalablePid(pid)) return false;
 	try {
 		process.kill(pid, 0);
