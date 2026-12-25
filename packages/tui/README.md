@@ -244,6 +244,7 @@ interface RenderFrame {
 interface Component {
   render(width: number): RenderFrame;
   handleInput?(data: string): void;
+  handleMouse?(event: MouseEvent): boolean | undefined;
   invalidate(): void;
 }
 ```
@@ -252,7 +253,10 @@ interface Component {
 |--------|-------------|
 | `render(width)` | Returns all rendered lines and explicit image placements. Each line **must not exceed `width`** or the TUI renderer will error. Use `truncateToWidth()` or manual wrapping to ensure this. |
 | `handleInput?(data)` | Called when the component has focus and receives keyboard input. The `data` string contains raw terminal input (may include ANSI escape sequences). |
+| `handleMouse?(event)` | Called in fullscreen mode for a mouse press, release or move over the component. Return `true` to stop the event; otherwise it goes on to the component this one is laid out in. |
 | `invalidate()` | Called to clear any cached render state. Components should re-render from scratch on the next `render()` call. |
+
+A `MouseEvent` has a `kind` (`down`, `up` or `move`), a `button` (`left`, `middle`, `right` or `none`), the modifiers `shift`, `ctrl` and `alt`, the cell on the screen (`screenX`, `screenY`) and the cell within the component (`x`, `y`), all counted from 0. `y` is the component's own line, also when its top is cropped or scrolled away; for a `ScrollView` or `VirtualList` it is the row of the viewport. Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList` and components added with `tui.addChild()` get none, and no component gets any while an overlay is visible. Act on `down`: `up` goes to whatever is under the pointer by then, and a `down` that no component handles starts a text selection, which keeps the mouse until the release. There is no leave event, and moves without a button do not arrive under tmux, screen or Zellij, so nothing needed may depend on hover. A handled `down` or `up` renders; after a `move` the component requests a render itself.
 
 Text-only components return `createRenderFrame(lines)`. Components that combine children must use frame helpers such as `concatRenderFrames()`, `sliceRenderFrame()`, `spliceRenderFrameRows()`, `prefixRenderFrame()`, and `mapRenderFrameLines()` so image placements are translated or clipped with the lines. Reading `child.render(width).lines` is appropriate only at a true text-only boundary such as HTML export, not while composing another component.
 

@@ -220,6 +220,7 @@ export {
 	type Focusable,
 	isFocusable,
 	isViewportTUI,
+	type MouseEvent,
 	type OverlayAnchor,
 	type OverlayHandle,
 	type OverlayMargin,
