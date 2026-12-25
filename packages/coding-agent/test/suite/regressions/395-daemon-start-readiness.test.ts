@@ -1,5 +1,5 @@
 import * as childProcess from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleDaemonCommand } from "../../../src/daemon/cli.ts";
 import { type ControlSocketProbe, probeControlSocket } from "../../../src/daemon/control-server.ts";
@@ -8,6 +8,7 @@ import { runVoltDaemon, VOLTD_EXIT_STARTUP_CONTENDED } from "../../../src/daemon
 import { getDaemonPaths } from "../../../src/daemon/paths.ts";
 import { handleRemoteControlCommand } from "../../../src/daemon/remote-cli.ts";
 import { ensureDaemonRunning, probeDaemon, spawnDetachedDaemon } from "../../../src/daemon/spawn.ts";
+import { type StartedDaemon, startWindowsDaemon } from "../../../src/daemon/windows-daemon-start.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -18,6 +19,12 @@ vi.mock("node:child_process", async (importOriginal) => ({
 vi.mock("../../../src/daemon/control-server.ts", async (importOriginal) => ({
 	...(await importOriginal<{ probeControlSocket: typeof probeControlSocket }>()),
 	probeControlSocket: vi.fn(),
+}));
+
+// Without PowerShell, Windows starts the daemon as every other system does.
+vi.mock("../../../src/daemon/windows-daemon-start.ts", async (importOriginal) => ({
+	...(await importOriginal<{ startWindowsDaemon: typeof startWindowsDaemon }>()),
+	startWindowsDaemon: vi.fn(),
 }));
 
 class DaemonChild extends childProcess.ChildProcess {
@@ -63,6 +70,7 @@ beforeEach(async () => {
 	vi.spyOn(child, "kill");
 	vi.mocked(childProcess.spawn).mockReset().mockReturnValue(child);
 	vi.mocked(probeControlSocket).mockReset().mockResolvedValue({ kind: "no-listener", cause: "not-found" });
+	vi.mocked(startWindowsDaemon).mockReset().mockRejectedValue(new Error("no PowerShell today"));
 	vi.useFakeTimers();
 	vi.setSystemTime(0);
 	process.exitCode = 0;
@@ -296,5 +304,111 @@ describe("#395 detached daemon startup readiness", () => {
 		expect(output).toHaveBeenCalledWith(expect.stringContaining("process still running (pid 4242)"));
 		expect(output).not.toHaveBeenCalledWith("voltd is not running. Start it with: volt daemon start");
 		expect(output).toHaveBeenCalledWith(`Check the log: ${getDaemonPaths(harness.tempDir).logPath}`);
+	});
+});
+
+describe("#1237 which way a daemon is started", () => {
+	const actualPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+
+	function stubPlatform(platform: NodeJS.Platform): void {
+		Object.defineProperty(process, "platform", { ...actualPlatform, value: platform });
+	}
+
+	afterEach(() => {
+		Object.defineProperty(process, "platform", actualPlatform);
+	});
+
+	/** A daemon that WMI's launcher started and reports on. */
+	function handOver(): StartedDaemon {
+		const started = { pid: 6161, exitCode: null, signalCode: null, release: vi.fn() };
+		vi.mocked(startWindowsDaemon).mockResolvedValue(started);
+		return started;
+	}
+
+	function terminalWarnings(): string[] {
+		const { logPath } = getDaemonPaths(harness.tempDir);
+		return existsSync(logPath)
+			? readFileSync(logPath, "utf8")
+					.split("\n")
+					.filter((line) => line.includes("warn"))
+			: [];
+	}
+
+	it("is outside the terminal on Windows, with the daemon's command and this environment", async () => {
+		stubPlatform("win32");
+		vi.stubEnv("VOLT_TEST_VALUE", "from the terminal");
+		const started = handOver();
+		vi.mocked(probeControlSocket).mockResolvedValue(healthyProbe(6161));
+		await expect(spawnDetachedDaemon(harness.tempDir)).resolves.toMatchObject({ ok: true, pid: 6161 });
+		expect(startWindowsDaemon).toHaveBeenCalledOnce();
+		const { agentDir, cliCommand, daemonCommand, env } = vi.mocked(startWindowsDaemon).mock.calls[0]![0];
+		expect(agentDir).toBe(harness.tempDir);
+		expect(cliCommand[0]).toBe(process.execPath);
+		expect(daemonCommand).toEqual([
+			process.execPath,
+			"--optimize-for-size",
+			...cliCommand.slice(1),
+			"daemon",
+			"run",
+			"--foreground",
+		]);
+		expect(env).toMatchObject({ VOLT_TEST_VALUE: "from the terminal", VOLT_CODING_AGENT_DIR: harness.tempDir });
+		expect(childProcess.spawn).not.toHaveBeenCalled();
+		expect(started.release).toHaveBeenCalledOnce();
+		expect(terminalWarnings()).toEqual([]);
+	});
+
+	it("reports at once that a daemon started that way ended", async () => {
+		stubPlatform("win32");
+		const started = handOver();
+		setTimeout(() => {
+			started.exitCode = 4;
+		}, 25);
+		const pending = spawnDetachedDaemon(harness.tempDir);
+		await vi.advanceTimersByTimeAsync(100);
+		await expect(pending).resolves.toMatchObject({
+			ok: false,
+			state: "not-running",
+			pid: 6161,
+			error: "voltd exited before becoming healthy (exit code 4)",
+		});
+		expect(started.release).toHaveBeenCalledOnce();
+		expect(childProcess.spawn).not.toHaveBeenCalled();
+	});
+
+	it("waits for the other starter when a daemon started that way lost the startup lock", async () => {
+		stubPlatform("win32");
+		handOver().exitCode = VOLTD_EXIT_STARTUP_CONTENDED;
+		vi.mocked(probeControlSocket).mockImplementation(async () =>
+			Date.now() >= 30_000 ? healthyProbe(5151) : { kind: "no-listener", cause: "not-found" },
+		);
+		const pending = spawnDetachedDaemon(harness.tempDir);
+		await vi.advanceTimersByTimeAsync(30_000);
+		await expect(pending).resolves.toMatchObject({ ok: true, pid: 5151 });
+		expect(childProcess.spawn).not.toHaveBeenCalled();
+	});
+
+	it("is the terminal's own when nothing else works on Windows, once and with one warning", async () => {
+		stubPlatform("win32");
+		vi.mocked(probeControlSocket).mockResolvedValue(healthyProbe());
+		await expect(spawnDetachedDaemon(harness.tempDir)).resolves.toMatchObject({ ok: true, pid: child.pid });
+		expect(startWindowsDaemon).toHaveBeenCalledOnce();
+		expect(childProcess.spawn).toHaveBeenCalledExactlyOnceWith(
+			process.execPath,
+			expect.arrayContaining(["daemon", "run", "--foreground"]),
+			expect.objectContaining({ detached: true, windowsHide: true, cwd: harness.tempDir }),
+		);
+		expect(terminalWarnings()).toEqual([
+			expect.stringMatching(/ warn daemon .*may end when that terminal is closed: no PowerShell today$/),
+		]);
+	});
+
+	it.each(["darwin", "linux"] as const)("is the terminal's own on %s", async (platform) => {
+		stubPlatform(platform);
+		vi.mocked(probeControlSocket).mockResolvedValue(healthyProbe());
+		await expect(spawnDetachedDaemon(harness.tempDir)).resolves.toMatchObject({ ok: true, pid: child.pid });
+		expect(startWindowsDaemon).not.toHaveBeenCalled();
+		expect(childProcess.spawn).toHaveBeenCalledOnce();
+		expect(terminalWarnings()).toEqual([]);
 	});
 });

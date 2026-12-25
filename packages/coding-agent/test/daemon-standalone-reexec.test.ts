@@ -114,14 +114,23 @@ describe("a standalone binary re-executes itself", () => {
 		expect(readFileSync(recordPath, "utf8")).not.toContain(workerToken);
 	});
 
+	// On Windows it starts the real PowerShell, which has taken over 10 s on CI.
 	it("starts the daemon as `volt daemon run --foreground`", async () => {
 		const agentDir = join(root, "agent");
 		await expect(spawnDetachedDaemon(agentDir)).resolves.toMatchObject({
 			ok: false,
 			error: "voltd exited before becoming healthy (exit code 0)",
 		});
-		expect(launches()).toEqual([{ program: "daemon", args: ["run", "--foreground"], execArgv: [] }]);
-	});
+		const run = { program: "daemon", args: ["run", "--foreground"], execArgv: [] };
+		// On Windows the launcher gets this environment too: the preload in it ends the launcher before it is ready,
+		// and the daemon is started without it.
+		const launch = {
+			program: "daemon",
+			args: ["launch", expect.stringMatching(/^\\\\\.\\pipe\\voltd-/), process.execPath, "daemon", ...run.args],
+			execArgv: [],
+		};
+		expect(launches()).toEqual(process.platform === "win32" ? [launch, run] : [run]);
+	}, 120_000);
 
 	it("runs its own daemon commands, not another installation's", async () => {
 		await expect(startInstalledDaemon(join(root, "agent"), join(root, "other install"), "terminal")).resolves.toBe(
