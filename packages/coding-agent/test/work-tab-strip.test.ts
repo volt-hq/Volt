@@ -197,6 +197,28 @@ describe("work tab strip content", () => {
 		expect(probe(strip, 200).map(({ id }) => id)).toEqual(["main", "agent-1"]);
 	});
 
+	it("lists the work of every pill in row order, those the badge stands for included", () => {
+		const { strip, row, state } = createStrip([
+			work("job-9", 9, { title: "npm test" }),
+			agent(3),
+			agent(1),
+			job(),
+			ended(agent(2)),
+			ended(work("job-0", 0)),
+		]);
+		const ids = () => strip.works().map(({ item }) => item.workId);
+		expect(row(40)).toBe("[ Main ] [ +3 ]");
+		expect(ids()).toEqual(["agent-1", "agent-3", "job-9"]);
+		// The group's only subagent stands under its job's title, as on its pill.
+		state.views = [agent(1), job()];
+		expect(strip.works().map(({ item }) => item.title)).toEqual(["Investigate the scroll"]);
+		state.activeTab = "agent-1";
+		state.views = [ended(agent(1)), ended(job())];
+		expect(ids()).toEqual(["agent-1"]);
+		state.activeTab = MAIN_WORK_TAB;
+		expect(ids()).toEqual([]);
+	});
+
 	it("keeps the active pill, in its place, after its work ended until another tab is active", () => {
 		const first = work("job-1", 1, { title: "npm ci", seconds: 20 });
 		const second = work("job-2", 2, { title: "npm test", seconds: 10 });

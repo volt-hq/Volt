@@ -1164,6 +1164,8 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (data === `\x1b${key}`) return true;
 		}
 
+		if (modifier === MODIFIERS.shift + MODIFIERS.alt && legacyShiftAltLetter(data) === key) return true;
+
 		if (modifier === MODIFIERS.ctrl) {
 			// Legacy: ctrl+key sends the control character
 			if (rawCtrl && data === rawCtrl) return true;
@@ -1201,6 +1203,14 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 	}
 
 	return false;
+}
+
+/**
+ * The lower-case letter of a legacy Shift+Alt+letter: ESC and the capital. ESC B and ESC F are Alt+Left and Alt+Right,
+ * and ESC O and ESC P start SS3 and DCS sequences.
+ */
+function legacyShiftAltLetter(data: string): string | undefined {
+	return !keyboard().kitty && /^\x1b[AC-EG-NQ-Z]$/.test(data) ? data.charAt(1).toLowerCase() : undefined;
 }
 
 /**
@@ -1300,6 +1310,8 @@ export function parseKey(data: string): string | undefined {
 		if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) {
 			return `alt+${String.fromCharCode(code)}`;
 		}
+		const shifted = legacyShiftAltLetter(data);
+		if (shifted) return `shift+alt+${shifted}`;
 	}
 	if (data === "\x1b[A") return "up";
 	if (data === "\x1b[B") return "down";

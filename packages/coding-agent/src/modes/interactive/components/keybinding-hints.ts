@@ -42,8 +42,8 @@ export function keyDisplayText(keybinding: Keybinding): string {
 }
 
 /** The first key bound to `keybinding`, for hint rows with no room to name every alternative. */
-export function primaryKeyText(keybinding: Keybinding): string {
-	return formatKeys(getKeybindings().getKeys(keybinding).slice(0, 1));
+export function primaryKeyText(keybinding: Keybinding, options: KeyTextFormatOptions = {}): string {
+	return formatKeys(getKeybindings().getKeys(keybinding).slice(0, 1), options);
 }
 
 export function editorTopBorderLabel(mode: "ask" | "steer" | "shell"): string {

@@ -124,8 +124,8 @@ function imageSafeCut(frame: RenderFrame, cut: number): number {
 	}
 }
 
-/** A virtualized list that takes the transcript's row changes since its last layout before it lays out. */
-class TranscriptList extends VirtualList {
+/** A virtualized list that takes its owner's row changes since its last layout, with `flush`, before it lays out. */
+export class TranscriptList extends VirtualList {
 	private readonly flush: () => void;
 
 	constructor(flush: () => void, options: VirtualListOptions) {

@@ -11,6 +11,7 @@ import { InteractiveMode } from "../../../../src/modes/interactive/interactive-m
 type ShutdownThis = {
 	isShuttingDown: boolean;
 	disposeRuntimeHost: () => Promise<void>;
+	leaveWorkViews: () => void;
 	unregisterSignalHandlers: () => void;
 	connector: { stopServing: () => void; dispose: () => Promise<void> };
 	ui: { terminal: { drainInput: (ms: number) => Promise<void> } };
@@ -64,6 +65,7 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 		const context: ShutdownThis = {
 			isShuttingDown: false,
 			disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
+			leaveWorkViews: vi.fn(),
 			unregisterSignalHandlers: vi.fn(() => {
 				order.push("unregister");
 			}),

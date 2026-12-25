@@ -25,9 +25,8 @@ import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
 import { reviewWorkInput } from "../../src/core/review-work.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
-import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
 import type { WorkExecution } from "../../src/core/work/registry.ts";
+import { confirmation, delegating, heldChildren, scout } from "./delegated-subagents.ts";
 import { createTuiHarness, type TuiHarness, type TuiHarnessOptions, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = {
@@ -283,74 +282,11 @@ describe("the TUI's status from its store", () => {
 	});
 });
 
-function scout(): SubagentDefinition {
-	const filePath = join("/tmp", "tui-status-agents", "scout.md");
-	return {
-		name: "scout",
-		description: "scout description",
-		systemPrompt: "scout system prompt",
-		allowedSubagents: ["scout"],
-		source: "project",
-		sourceInfo: createSyntheticSourceInfo(filePath, {
-			source: "local",
-			scope: "project",
-			baseDir: join(filePath, ".."),
-		}),
-		filePath,
-	};
-}
-
-/** The confirmation token the subagent tool's preflight returned last in `context`. */
-function confirmation(context: Parameters<FauxResponseFactory>[0]): string {
-	for (let index = context.messages.length - 1; index >= 0; index -= 1) {
-		const message = context.messages[index];
-		if (message?.role !== "toolResult" || message.toolName !== "subagent") continue;
-		const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-		const token = /"confirm": "([^"]+)"/.exec(text)?.[1];
-		if (token) return token;
-	}
-	throw new Error("Expected a subagent spawn confirmation in the preflight result");
-}
-
-/** Subagents a test holds: each answers its report once its task is released, and stops when it is aborted. */
-function heldChildren(tasks: readonly string[]) {
-	const gates = new Map(tasks.map((task) => [task, Promise.withResolvers<void>()]));
-	return {
-		release: (task: string) => gates.get(task)?.resolve(),
-		/** The answer of the child `context` is of; undefined for the parent's request. */
-		answer: async (...[context, options]: Parameters<FauxResponseFactory>) => {
-			const first = JSON.stringify(context.messages.find((message) => message.role === "user")?.content ?? "");
-			const task = tasks.find((candidate) => first.includes(candidate));
-			if (task === undefined) return undefined;
-			const aborted = Promise.withResolvers<void>();
-			options?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-			if (options?.signal?.aborted) aborted.resolve();
-			await Promise.race([gates.get(task)?.promise, aborted.promise]);
-			return options?.signal?.aborted
-				? fauxAssistantMessage("", { stopReason: "aborted" })
-				: fauxAssistantMessage(`Report of ${task}`);
-		},
-	};
-}
-
 /** A conversation whose model started `call` as a background subagent call, its children held. */
 async function delegated(call: JsonObject, tasks: readonly string[]) {
 	const started = await start({ subagents: [scout()], whenUnattached: "keep" });
 	const children = heldChildren(tasks);
-	// Parent and children take their answers from one queue, in any order: each answer comes from its context.
-	const respond: FauxResponseFactory = async (...request) => {
-		const report = await children.answer(...request);
-		if (report) return report;
-		const [context] = request;
-		const results = context.messages.filter((message) => message.role === "toolResult").length;
-		if (results > 1) return fauxAssistantMessage("The work runs in the background.");
-		const spawn = { ...call, background: true };
-		return fauxAssistantMessage(
-			fauxToolCall("subagent", results === 0 ? spawn : { ...spawn, confirm: confirmation(context) }),
-			{ stopReason: "toolUse" },
-		);
-	};
-	started.harness.faux.setResponses(Array.from({ length: 30 }, () => respond));
+	started.harness.faux.setResponses(Array.from({ length: 30 }, () => delegating(call, children)));
 	await started.session.prompt("Delegate it");
 	const work = (kind: string) => started.session.work.list().filter((record) => record.kind === kind);
 	return { ...started, children, work };

@@ -535,6 +535,7 @@ describe("InteractiveMode plan pane integration", () => {
 			planInspector: inspector,
 			planPaneReturnFocus: undefined,
 			getConversationFocusTarget: () => editor,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		(
@@ -669,6 +670,7 @@ describe("InteractiveMode plan pane integration", () => {
 			planStatus: new TestFocusableComponent("PLAN_STATUS"),
 			planStatusContainer: new Container(),
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		ui.addChild(detailsContainer);
@@ -762,6 +764,7 @@ describe("InteractiveMode plan pane integration", () => {
 			renderer: ui,
 			planning: () => ({ mode: "build", plan: { phase: "active" } }),
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		fakeThis.getConversationFocusTarget = () =>
@@ -838,6 +841,7 @@ describe("InteractiveMode plan pane integration", () => {
 			renderer: ui,
 			planning: () => planning,
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		fakeThis.getConversationFocusTarget = () =>
@@ -979,6 +983,7 @@ describe("InteractiveMode plan pane integration", () => {
 			planStatusContainer: new Container(),
 			settingsManager: { getFullscreenScrollbar: () => "auto" },
 			ui,
+			showMainTab: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 		};
 		fakeThis.getConversationFocusTarget = () =>
@@ -1042,7 +1047,7 @@ describe("InteractiveMode plan pane integration", () => {
 				(InteractiveMode as any).prototype.createDedicatedView.call(fakeThis, component),
 			activateView: (view: unknown, focus: Component | null, forceRender?: boolean) =>
 				(InteractiveMode as any).prototype.activateView.call(fakeThis, view, focus, forceRender),
-			dismissWorkInspector: undefined,
+			leaveWorkViews: vi.fn(),
 			editor,
 			editorContainer,
 			fullscreenTranscript: { setPrimary: vi.fn() },
