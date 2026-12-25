@@ -7897,6 +7897,25 @@ export class InteractiveMode {
 		}
 	}
 
+	/** Show `message` in the status area while `wait` runs, leaving the transcript's last status line in place. */
+	private async showingReviewWait<T>(message: string, wait: () => Promise<T>): Promise<T> {
+		const loader = new Loader(
+			this.ui,
+			(spinner) => theme.fg("accent", spinner),
+			(text) => theme.fg("muted", text),
+			message,
+		);
+		this.statusContainer.addChild(loader);
+		this.ui.requestRender();
+		try {
+			return await wait();
+		} finally {
+			loader.stop();
+			this.statusContainer.removeChild(loader);
+			this.ui.requestRender();
+		}
+	}
+
 	/** What to review, as the review intent's input: the pickers of the no-argument launcher. */
 	private async promptForReviewTarget(): Promise<IntentCommandInput | undefined> {
 		const branchLabel = "Against base branch";
@@ -7905,7 +7924,9 @@ export class InteractiveMode {
 		const prLabel = "Pull request";
 		const commitLabel = "Specific commit";
 		// The current branch's pull request, pinned by its URL as the picker shows it.
-		const currentPullRequest = (await this.reviewCompletions("url"))[0];
+		const [currentPullRequest] = await this.showingReviewWait("Looking for this branch's pull request...", () =>
+			this.reviewCompletions("url"),
+		);
 		const currentPullRequestLabel = currentPullRequest
 			? `Current PR ${sanitizeText(currentPullRequest.label ?? currentPullRequest.value)}`
 			: undefined;
@@ -8335,7 +8356,8 @@ export class InteractiveMode {
 	private async runReview(start: ReviewEngineStart, usage: string): Promise<void> {
 		let workId: string;
 		try {
-			workId = await this.startReview(start);
+			// The host captures what it reviews before the review is work the job list could show.
+			workId = await this.showingReviewWait("Preparing review...", () => this.startReview(start));
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			this.showError(message.includes("git") || message.includes("repository") ? `${message} ${usage}` : message);
