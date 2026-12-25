@@ -10,6 +10,12 @@ set -e
 TEST_HOME="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/vt.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$TEST_HOME" 2>/dev/null || true' EXIT
 
+# On Windows the npm that comes with Node hands over to one installed over it, which it finds through the home folder and
+# npm's own variables. Put that one first while they are there.
+if command -v cygpath >/dev/null; then
+    PATH="$(cygpath -u "$(command npm prefix -g)"):$PATH"
+fi
+
 # A variable that is not named here is not passed on: a new provider's key needs no entry.
 shopt -s nocasematch # Windows spells them in mixed case.
 for name in $(compgen -e); do
