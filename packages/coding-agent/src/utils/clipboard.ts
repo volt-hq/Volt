@@ -2,6 +2,7 @@ import { execFile, spawn } from "child_process";
 import { platform } from "os";
 import { terminalView } from "../modes/interactive/terminal-view.ts";
 import { isWaylandSession } from "./clipboard-image.ts";
+import { programPath } from "./find-program.ts";
 
 const CLIPBOARD_COMMAND_TIMEOUT_MS = 5000;
 const MAX_OSC52_ENCODED_LENGTH = 100_000;
@@ -105,7 +106,7 @@ export async function readClipboardText(): Promise<string | null> {
 	const currentPlatform = platform();
 	if (currentPlatform === "darwin") return readClipboardCommand("pbpaste", []);
 	if (currentPlatform === "win32") {
-		return readClipboardCommand("powershell.exe", [
+		return readClipboardCommand(programPath("powershell.exe"), [
 			"-NoProfile",
 			"-NonInteractive",
 			"-Command",
@@ -157,7 +158,7 @@ export async function copyToClipboard(text: string): Promise<void> {
 				await writeClipboardCommand("pbcopy", [], text);
 				copied = true;
 			} else if (p === "win32") {
-				await writeClipboardCommand("clip", [], text);
+				await writeClipboardCommand(programPath("clip"), [], text);
 				copied = true;
 			} else {
 				// Linux. Try Termux, Wayland, or X11 clipboard tools.

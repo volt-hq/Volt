@@ -15,6 +15,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { VERSION } from "../../config.ts";
+import { programNotFoundError, windowsLaunch } from "../../utils/child-process.ts";
 import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { buildMcpAuthorizationHeaders, resolveMcpStringRecordTemplates } from "./auth.ts";
@@ -322,13 +323,15 @@ export class DefaultMcpClientFactory implements McpClientFactory {
 			if (!server.command) {
 				throw new Error(`MCP stdio server ${server.id} is missing command`);
 			}
-			return new SingleProcessStdioTransport({
-				command: server.command,
-				args: server.args,
-				cwd: resolvePath(server.cwd ?? this.cwd, this.cwd),
-				env: buildStdioEnvironment(server, this.env),
-				stderr: "ignore",
-			});
+			const cwd = resolvePath(server.cwd ?? this.cwd, this.cwd);
+			const env = buildStdioEnvironment(server, this.env);
+			// The SDK starts it with cross-spawn, which on Windows would take a file of `cwd` for a bare name.
+			const program =
+				process.platform === "win32"
+					? windowsLaunch(server.command, server.args, { cwd, env })
+					: { command: server.command, args: server.args };
+			if (!program) throw programNotFoundError(server.command, server.args, "spawn");
+			return new SingleProcessStdioTransport({ ...program, cwd, env, stderr: "ignore" });
 		}
 		if (!server.url) {
 			throw new Error(`MCP HTTP server ${server.id} is missing URL`);

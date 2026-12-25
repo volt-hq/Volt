@@ -4,6 +4,7 @@ import { randomUUID } from "crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
+import { programPath } from "./find-program.ts";
 
 export type ClipboardImage = {
 	bytes: Uint8Array;
@@ -170,7 +171,7 @@ function readClipboardImageViaPowerShell(wsl: boolean): ClipboardImage | null {
 			"if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
 		].join("; ");
 
-		const result = runCommand("powershell.exe", ["-NoProfile", "-Command", psScript], {
+		const result = runCommand(programPath("powershell.exe"), ["-NoProfile", "-Command", psScript], {
 			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
 		});
 		if (!result.ok) {

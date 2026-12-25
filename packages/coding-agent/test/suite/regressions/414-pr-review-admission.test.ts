@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { githubCliCodeHostProvider, type ResolvedPullRequestCheckout } from "../../../src/core/code-host/index.ts";
@@ -639,6 +639,41 @@ describe("#414 PR review admission and worker spawn", () => {
 			expect(readFileSync(join(f.source, "value.txt"), "utf8")).toBe("parent\n");
 		},
 	);
+
+	// Only Windows ever looked for Git in the folder it is started in.
+	it.runIf(process.platform === "win32")("runs no git.cmd that the pull request adds (#1757)", async () => {
+		const f = await fixture();
+		const marker = join(dirname(f.target.remoteUrl), "git.cmd.ran");
+		git(f.source, "checkout", "topic");
+		writeFileSync(join(f.source, "git.cmd"), `@echo off\r\ntype nul > "${marker}"\r\n`);
+		git(f.source, "add", "git.cmd");
+		git(f.source, "commit", "-m", "add git.cmd");
+		const headRefOid = git(f.source, "rev-parse", "HEAD");
+		git(f.source, "push", f.target.remoteUrl, "HEAD:refs/pull/414/head");
+		git(f.source, "checkout", "main");
+		f.target.pullRequest.headRefOid = headRefOid;
+		const host = f.host();
+		const prepared = await host.checkouts.prepare(
+			f.workspace,
+			{ ...f.request, expectedPullRequest: { url: f.target.pullRequest.url, headRefOid } },
+			f.authority,
+		);
+		const { worker } = await host.attach({
+			target: "new",
+			sessionId: prepared.sessionId,
+			worktreeId: prepared.worktreeId,
+			workingDirectory: prepared.workingDirectory,
+		});
+		const { cwd, session } = worker.conversation;
+		expect(existsSync(join(cwd, "git.cmd"))).toBe(true);
+		const { gitContext } = await session.gitContext.provider.refresh();
+		expect(gitContext?.head).toEqual({
+			kind: "branch",
+			name: git(cwd, "branch", "--show-current"),
+			oid: headRefOid,
+		});
+		expect(existsSync(marker)).toBe(false);
+	});
 
 	it("cancels an open while asynchronous PR admission is pending without creating a session", async () => {
 		const f = await fixture();

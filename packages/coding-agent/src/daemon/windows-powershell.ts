@@ -13,17 +13,24 @@ export interface WindowsPowerShellOptions {
 }
 
 /**
- * Run a fixed script in the Windows PowerShell 5.1 that is part of Windows, without a window, and resolve with its
- * stdout. It is started by its full path under `%SystemRoot%`, never looked up on PATH or in the current folder.
- * A rejection's message is one line that says why, without the script. Write the script with single quotes only:
- * it travels on the command line.
+ * The full path of the Windows PowerShell 5.1 that is part of Windows, under `%SystemRoot%`: never looked up on PATH or
+ * in the current folder. Throws when `SystemRoot` is not an absolute path.
  */
-export async function runWindowsPowerShell(script: string, options: WindowsPowerShellOptions): Promise<string> {
+export function windowsPowerShellPath(): string {
 	const systemRoot = process.env.SystemRoot;
 	if (systemRoot === undefined || !isAbsolute(systemRoot)) {
 		throw new Error("powershell.exe cannot be located: SystemRoot is not an absolute path");
 	}
-	const program = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	return join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/**
+ * Run a fixed script in the Windows PowerShell 5.1 that is part of Windows, without a window, and resolve with its
+ * stdout. A rejection's message is one line that says why, without the script. Write the script with single quotes only:
+ * it travels on the command line.
+ */
+export async function runWindowsPowerShell(script: string, options: WindowsPowerShellOptions): Promise<string> {
+	const program = windowsPowerShellPath();
 	const env: NodeJS.ProcessEnv = { ...process.env, ...options.env };
 	// The value PowerShell 7 sets points 5.1 at modules it cannot load; without one, 5.1 uses its own.
 	for (const name of Object.keys(env)) {

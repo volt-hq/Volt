@@ -8,6 +8,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { programPath } from "../utils/find-program.ts";
 import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
 import { SessionManager, type SessionReference } from "./session-manager.ts";
 import { removeSessionScratch } from "./session-scratch.ts";
@@ -20,7 +21,10 @@ function moveToTrash(path: string): Promise<boolean> {
 	return new Promise((resolve) => {
 		let child: ReturnType<typeof spawn>;
 		try {
-			child = spawn("trash", path.startsWith("-") ? ["--", path] : [path], { stdio: "ignore", windowsHide: true });
+			child = spawn(programPath("trash"), path.startsWith("-") ? ["--", path] : [path], {
+				stdio: "ignore",
+				windowsHide: true,
+			});
 		} catch {
 			resolve(false);
 			return;

@@ -110,7 +110,8 @@ describe("readClipboardImage", () => {
 				return spawnOk(Buffer.from("C:\\Users\\O'Hare\\clip.png\n", "utf-8"));
 			}
 
-			if (command === "powershell.exe") {
+			// By its full path when the tests run on Windows.
+			if (/(?:^|\\)powershell\.exe$/i.test(command)) {
 				const spawnOptions = options as { env?: NodeJS.ProcessEnv };
 				expect(spawnOptions.env?.VOLT_WSL_CLIPBOARD_IMAGE_PATH).toBeUndefined();
 				expect(args[2]).toContain("$path = 'C:\\Users\\O''Hare\\clip.png'");
@@ -173,7 +174,8 @@ describe("readClipboardImage", () => {
 	test("Windows: reads PNG via PowerShell without WSL path translation", async () => {
 		let tmpFile: string | undefined;
 		mocks.spawnSync.mockImplementation((command, args) => {
-			expect(command).toBe("powershell.exe");
+			// On Windows by its full path, never by a name the current folder could answer to.
+			expect(command).toMatch(process.platform === "win32" ? /^[A-Z]:\\.*\\powershell\.exe$/i : /^powershell\.exe$/);
 			expect(args[2]).toContain("$path = '");
 			const match = args[2]?.match(/\$path = '([^']+)'/);
 			tmpFile = match?.[1];

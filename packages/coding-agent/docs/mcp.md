@@ -229,7 +229,7 @@ Common fields:
 
 Stdio fields:
 
-- `command: string`
+- `command: string`: a program on `PATH`, or a path. On Windows, a bare name is never looked up in the project folder: write a server that lies there as `.\\tool` in JSON, which is `.\tool`, relative to `cwd`.
 - `args?: string[]`
 - `cwd?: string`
 - `env?: Record<string, string>`
