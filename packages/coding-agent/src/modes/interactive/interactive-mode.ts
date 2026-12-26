@@ -1407,6 +1407,8 @@ export class InteractiveMode {
 				askHostRequest: (request, signal) =>
 					this.blockedWhile("permission", () => this.askOpenRequest(request, signal)),
 				onReconnecting: (attempt) => {
+					// On the way back from a move, rendering waits for a conversation that may take long to show.
+					this.releaseRendering();
 					this.showHostWait({
 						reconnect:
 							attempt.reason === "shutdown"
@@ -2236,9 +2238,7 @@ export class InteractiveMode {
 	 * meanwhile must be seen.
 	 */
 	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
+		this.releaseRendering();
 		try {
 			return await ask();
 		} finally {
@@ -2603,9 +2603,7 @@ export class InteractiveMode {
 		for (const row of said) this.chatContainer.addChild(row);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
+		this.releaseRendering();
 	}
 
 	/**
@@ -2641,6 +2639,13 @@ export class InteractiveMode {
 	 */
 	private holdRendering(): void {
 		if (this.loading === undefined) this.sessionRenderSuspension ??= this.ui.suspendRendering();
+	}
+
+	/** Draw again, when `holdRendering` holds it. */
+	private releaseRendering(): void {
+		const suspension = this.sessionRenderSuspension;
+		this.sessionRenderSuspension = undefined;
+		suspension?.release();
 	}
 
 	/**

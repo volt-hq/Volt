@@ -27,6 +27,12 @@
  * holds what the user sends; `connectThrough` opens the conversation again
  * with backoff, and the client resumes after its position, sending again
  * what was not answered.
+ *
+ * A move whose target cannot be opened leads the client back to the
+ * conversation it left, which is not open either when the host stopped
+ * meanwhile (#1814). A connector that reconnects tries the way back again as
+ * it does after a lost connection, until the client is there or the host says
+ * that the conversation cannot be opened; it does not try the target again.
  */
 
 import type { BuiltinIntentName, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
@@ -179,13 +185,13 @@ export interface ConversationConnector {
 	onThemeSnapshot(listener: (themeName: string) => void): () => void;
 }
 
-/** A connection the client lost, and the attempt to resume it. */
+/** An attempt to reach the client's conversation again: after a lost connection, or on the way back from a move. */
 export interface ReconnectAttempt {
 	/** From 1. */
 	readonly attempt: number;
-	/** `shutdown`: the host restarts; `lost`: the connection ended unannounced. */
+	/** `shutdown`: the host restarts; `lost`: the connection ended unannounced, or the way back failed otherwise. */
 	readonly reason: ProtocolClientDisconnected["reason"];
-	/** Why the previous attempt failed, after the first. */
+	/** Why the previous attempt failed; none before the first after a lost connection. */
 	readonly error?: Error;
 }
 
@@ -196,17 +202,17 @@ export interface ConnectThroughOptions
 	readonly onClient?: (client: ProtocolClient) => void;
 	/** Called with each conversation the connector opened for the client: the startup one, then each one a move led to. */
 	readonly onOpened?: (opened: OpenedConversation) => void;
-	/** The client lost its connection, and the connector opens its conversation again: each attempt. */
+	/** The connector opens the client's conversation again (a lost connection, a failed way back): each attempt. */
 	readonly onReconnecting?: (attempt: ReconnectAttempt) => void;
-	/** The client resumed on a new connection. */
+	/** The client is connected again, after attempts `onReconnecting` heard of. */
 	readonly onReconnected?: () => void;
 	/** A move's target could not be reached: the client goes back to the conversation it left. */
 	readonly onMoveFailed?: (error: Error, target: string) => void;
-	/** The client stopped for good: a move or a resume could not reach its conversation. */
+	/** The client stopped for good: neither a move, its way back, nor a resume could reach its conversation. */
 	readonly onStopped?: (error: Error) => void;
 }
 
-/** How long a resume waits before each attempt: quick first, at most 5 s. */
+/** How long the client waits before each attempt to reach its conversation again: quick first, at most 5 s. */
 function reconnectDelayMs(attempt: number): number {
 	return Math.min(5_000, 250 * 2 ** Math.min(attempt - 1, 5));
 }
@@ -215,8 +221,11 @@ function reconnectDelayMs(attempt: number): number {
  * Connect a protocol client through `connector`: open the startup
  * conversation and connect, then follow each move by opening its target and
  * connecting again. Resolves once the client caught up with the startup
- * conversation. A move whose target cannot be opened or reached stops the
- * client with that failure; a stopped client follows no move.
+ * conversation. A move whose target cannot be opened or reached leads the
+ * client back to the conversation it left. The client stops when that one
+ * cannot be reached either: at the first failure, or, through a connector
+ * that reconnects, once opening it again will not help. A stopped client
+ * follows no move.
  */
 export async function connectThrough(
 	connector: ConversationConnector,
@@ -266,6 +275,35 @@ export async function connectThrough(
 		await client.connect(opened.transport);
 		return true;
 	};
+	/**
+	 * Open the conversation `awaited` names again, with backoff, until the client is connected there, waits for it no
+	 * longer (`awaited` names none), or opening it again will not help, which stops the client.
+	 */
+	const reopen = async (
+		reason: ReconnectAttempt["reason"],
+		awaited: () => string | undefined,
+		failure?: Error,
+	): Promise<void> => {
+		let error = failure;
+		for (let attempt = 1; ; attempt++) {
+			const target = awaited();
+			if (target === undefined) return;
+			onReconnecting?.({ attempt, reason, ...(error === undefined ? {} : { error }) });
+			await new Promise((resolve) => setTimeout(resolve, reconnectDelayMs(attempt)));
+			if (awaited() === undefined) return;
+			try {
+				if (await reach({ kind: "session", sessionId: target, resume: true }, () => awaited() === target)) {
+					onReconnected?.();
+				}
+			} catch (cause) {
+				if (cause instanceof ConversationUnavailableError) {
+					await stop(cause);
+					return;
+				}
+				error = cause instanceof Error ? cause : new Error(String(cause));
+			}
+		}
+	};
 	/** The conversation the client showed last: where it goes back to when a move's target cannot be reached. */
 	let shown: string | undefined;
 	const follow = async (target: string): Promise<void> => {
@@ -288,10 +326,21 @@ export async function connectThrough(
 			}
 			onMoveFailed?.(error instanceof Error ? error : new Error(String(error)), target);
 			client.retarget(source);
+			/** The conversation left, while the client goes back there: a lost connection to it resumes there. */
+			const awaited = () => (!client.disconnected && client.moving === source ? source : undefined);
 			try {
 				await reach({ kind: "session", sessionId: source }, () => client.moving === source);
 			} catch (backError) {
-				if (!client.disconnected && client.moving === source) await stop(backError);
+				if (awaited() === undefined) return;
+				if (connector.reconnects !== true || backError instanceof ConversationUnavailableError) {
+					await stop(backError);
+					return;
+				}
+				await reopen(
+					(await connector.hostRestarting?.()) ? "shutdown" : "lost",
+					awaited,
+					backError instanceof Error ? backError : new Error(String(backError)),
+				);
 			}
 		}
 	};
@@ -303,26 +352,7 @@ export async function connectThrough(
 			onShutdownRequested?.();
 			return;
 		}
-		let error: Error | undefined;
-		for (let attempt = 1; client.disconnected; attempt++) {
-			const target = client.conversation;
-			if (target === undefined) return;
-			onReconnecting?.({ attempt, reason: lost.reason, ...(error === undefined ? {} : { error }) });
-			await new Promise((resolve) => setTimeout(resolve, reconnectDelayMs(attempt)));
-			if (!client.disconnected) return;
-			try {
-				const reopened = { kind: "session", sessionId: target, resume: true } as const;
-				if (await reach(reopened, () => client.disconnected && client.conversation === target)) {
-					onReconnected?.();
-				}
-			} catch (cause) {
-				if (cause instanceof ConversationUnavailableError) {
-					await stop(cause);
-					return;
-				}
-				error = cause instanceof Error ? cause : new Error(String(cause));
-			}
-		}
+		await reopen(lost.reason, () => (client.disconnected ? client.conversation : undefined));
 	};
 	/** Whether a resume runs: a connection lost again while it runs is resumed by the same loop. */
 	let resuming = false;

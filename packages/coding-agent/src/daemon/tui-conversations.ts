@@ -43,6 +43,10 @@
  * that connection's `conversation_host_response` answers it. A TUI that left,
  * the conversation's end, and the daemon's shutdown leave it unanswered.
  *
+ * A daemon that stops waits for no conversation to open (#1814): every open
+ * under way ends at once, refused `shutting_down`, and its TUI opens again
+ * once the daemon is back.
+ *
  * The answer carries a single-use relay id and token for the TUI's end of
  * its stream, valid for 10 s, during which the worker counts as attached.
  * When the TUI dials it, the daemon mints the worker's end: a local relay
@@ -235,9 +239,8 @@ export class TuiConversations {
 	private registering: Promise<unknown> = Promise.resolve();
 	/** The questions workers asked TUIs, by request id, until answered. */
 	private readonly questions = new Map<string, Question>();
-	/** The daemon stops: nobody is asked anything more. */
-	private questionsEnded = false;
-	private closed = false;
+	/** Aborted once the daemon stops: opens under way end, none begins, and nobody is asked anything more. */
+	private readonly stopping = new AbortController();
 
 	constructor(options: TuiConversationsOptions) {
 		this.options = options;
@@ -253,7 +256,7 @@ export class TuiConversations {
 		});
 		// The control server admits the request from TUIs only; this holds wherever it is called from.
 		if (connection.client !== "tui") return refuse("forbidden", "Only a TUI opens conversations");
-		if (this.closed) return refuse("shutting_down", "The daemon is shutting down");
+		if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 		const invalid = checkWorkerSpawnOptions(request.spawn, request.target);
 		if (invalid !== undefined) return refuse("invalid_request", invalid);
 		try {
@@ -273,6 +276,7 @@ export class TuiConversations {
 				{ workspaceName, workspaceGeneration: generation, sessionId: resolved.sessionId },
 				{
 					compatibility: { origin: "tui", config, ...(isolated && { terminalEnv: {} }) },
+					signal: this.stopping.signal,
 					client: request.clientKey,
 					exclusive: resolved.inMemory,
 					env: request.spawn.env,
@@ -312,6 +316,8 @@ export class TuiConversations {
 				...(opened.sessionRef === undefined ? {} : { sessionDir: opened.sessionRef.sessionDirectory }),
 			};
 		} catch (error) {
+			// Whatever it failed with, the daemon stops: the TUI opens again once it is back.
+			if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 			if (error instanceof WorkspaceConfirmationRequired) {
 				return {
 					type: "workspace_confirmation_required",
@@ -338,7 +344,7 @@ export class TuiConversations {
 			message,
 		});
 		if (connection.client !== "tui") return refuse("forbidden", "Only a TUI decides a conversation's project trust");
-		if (this.closed) return refuse("shutting_down", "The daemon is shutting down");
+		if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 		if (!request.spawn.persist)
 			return refuse("invalid_request", "A conversation without a session file is in no store");
 		const invalid = checkWorkerSpawnOptions(request.spawn, { kind: "new" });
@@ -392,7 +398,7 @@ export class TuiConversations {
 		request: HostPromptRequest,
 		signal: AbortSignal,
 	): Promise<{ readonly response?: HostResponse } | undefined> {
-		if (this.questionsEnded || signal.aborted) return Promise.resolve(undefined);
+		if (this.stopping.signal.aborted || signal.aborted) return Promise.resolve(undefined);
 		const requestId = `hq-${randomUUID()}`;
 		const asked = Promise.withResolvers<{ readonly response?: HostResponse } | undefined>();
 		const onAbort = () => settle(undefined);
@@ -427,9 +433,9 @@ export class TuiConversations {
 		}
 	}
 
-	/** The daemon stops: every question is left unanswered, and nobody is asked again. */
-	endQuestions(): void {
-		this.questionsEnded = true;
+	/** The daemon stops: the opens under way end, every question is left unanswered, and nobody is asked again. */
+	beginStopping(): void {
+		this.stopping.abort();
 		for (const question of [...this.questions.values()]) question.settle(undefined);
 	}
 
@@ -452,7 +458,7 @@ export class TuiConversations {
 		ignoredOptions: WorkerSpawnOnlyOption[];
 		sessionRef: SessionReference | undefined;
 	} {
-		if (this.closed) throw new TuiOpenError("shutting_down", "The daemon is shutting down");
+		if (this.stopping.signal.aborted) throw new TuiOpenError("shutting_down", "The daemon is shutting down");
 		const session = request.spawn.session;
 		const attached = outcome === "attached";
 		const apply: WorkerSessionOptions | undefined =
@@ -510,7 +516,7 @@ export class TuiConversations {
 		if (proof === undefined || !helloProofMatches("relay", ticket.token, binding, proof)) return false;
 		this.tickets.delete(relayId);
 		clearTimeout(ticket.timer);
-		if (this.closed) {
+		if (this.stopping.signal.aborted) {
 			ticket.release();
 			return false;
 		}
@@ -614,8 +620,7 @@ export class TuiConversations {
 
 	/** The daemon stopped its workers: nothing more opens, and the streams left close. */
 	close(): void {
-		this.closed = true;
-		this.endQuestions();
+		this.beginStopping();
 		for (const [relayId, ticket] of this.tickets) {
 			this.tickets.delete(relayId);
 			clearTimeout(ticket.timer);
