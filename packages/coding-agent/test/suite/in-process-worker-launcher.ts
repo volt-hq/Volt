@@ -19,14 +19,15 @@ import type {
 /** A keep-awake controller that starts no process: it does not know the platform. */
 export const inertKeepAwake = (): KeepAwakeController => new KeepAwakeController({ platform: "aix" });
 
-type InProcessWorkerOptions = Pick<RunWorkerOptions, "lockRetryMs" | "createKeepAwake">;
+type InProcessWorkerOptions = Pick<RunWorkerOptions, "lockRetryMs" | "createKeepAwake" | "signal" | "onStopping">;
 
 export class InProcessWorkerLauncher implements WorkerLauncher {
 	private readonly options: InProcessWorkerOptions;
 
 	/**
 	 * `lockRetryMs`: how long a worker's primary open retries a held lock (75 s by default). `createKeepAwake`: what
-	 * keeps the computer awake for a goal; nothing does by default.
+	 * keeps the computer awake for a goal; nothing does by default. `signal`: asks every worker launched here to exit,
+	 * later ones included, as a signal asks a worker process. `onStopping`: a worker began to stop.
 	 */
 	constructor(options: InProcessWorkerOptions = {}) {
 		this.options = { createKeepAwake: inertKeepAwake, ...options };

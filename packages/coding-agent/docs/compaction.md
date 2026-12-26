@@ -272,8 +272,15 @@ After navigation with summary:
 ### Cumulative File Tracking
 
 Both compaction and branch summarization track files cumulatively, whether Volt or an extension wrote the earlier summaries. Volt counts the files of a run of entries from:
-- The paths of `read`, `write`, and `edit` tool calls in its messages, including the calls a [`run_code`](settings.md#code-mode) script made, which its result records
+- The files the `read`, `write`, and `edit` tool calls in its messages touched, including the calls a [`run_code`](settings.md#code-mode) script made
 - The `readFiles` and `modifiedFiles` of each branch summary in it
+
+A call counts with the path it ran with, which an extension's [`tool_call`](extensions.md#tool_call) hook may have changed, and not with the path the model gave. Volt records that path as `details.path` on the results of these three tools, after the `tool_result` hooks, and a `run_code` result records it for each call of its script. So:
+
+- A call that was blocked, or rejected before its tool started, is not listed.
+- A call that failed once its tool had started is listed: it may have touched its file.
+- A call without a result, for example because Volt stopped while it ran, is listed with the path the model gave.
+- A result without a recorded path, as in sessions from before Volt recorded it, lists the path the model gave if the call succeeded. If it failed, nothing is listed: it may have been blocked. A result also has no recorded path when a hook replaced its `details` with a string, number, or array.
 
 A compaction counts the whole branch before its boundary, including the history earlier compactions summarized: that history stays on the branch, so no compaction needs to record it. A branch summary counts every entry of the branch it leaves, including entries too old to fit the summary request, and records the result on its entry: the branch it leaves is not part of the new branch, and forks and imports do not copy it.
 

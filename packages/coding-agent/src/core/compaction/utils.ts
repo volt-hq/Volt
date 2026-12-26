@@ -2,7 +2,6 @@
  * Shared utilities for compaction and branch summarization.
  */
 
-import type { AgentMessage } from "@hansjm10/volt-agent-core";
 import type { Message } from "@hansjm10/volt-ai";
 import type { SessionEntry } from "../session-manager.ts";
 
@@ -25,46 +24,39 @@ export function createFileOps(): FileOperations {
 }
 
 /**
- * Extract file operations from the tool calls of an assistant message, and from the nested calls a `run_code`
- * result records.
+ * The path a `read`, `write`, or `edit` call names in `args`: the arguments of the call, or a record of the call
+ * that keeps its `path`. Undefined for any other tool, and without a path.
  */
-export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOperations): void {
-	if (message.role === "toolResult") {
-		if (message.toolName === "run_code") extractRunCodeFileOps(message.details, fileOps);
-		return;
-	}
-	if (message.role !== "assistant") return;
-	if (!("content" in message) || !Array.isArray(message.content)) return;
-
-	for (const block of message.content) {
-		if (typeof block !== "object" || block === null) continue;
-		if (!("type" in block) || block.type !== "toolCall") continue;
-		if (!("arguments" in block) || !("name" in block)) continue;
-
-		const args = block.arguments as Record<string, unknown> | undefined;
-		if (!args) continue;
-
-		const path = typeof args.path === "string" ? args.path : undefined;
-		if (!path) continue;
-
-		addFileOp(fileOps, block.name, path);
-	}
+export function fileCallPath(toolName: string, args: unknown): string | undefined {
+	if (toolName !== "read" && toolName !== "write" && toolName !== "edit") return undefined;
+	return isRecord(args) && typeof args.path === "string" && args.path !== "" ? args.path : undefined;
 }
 
 /**
  * The paths of the `read`, `write`, and `edit` calls a `run_code` script made, from the call records in its result's
  * `details` (section 5.16 of docs/code-mode-design.md), whatever each call's status: a call that failed or was still
- * running when the script ended may have touched its file, as a direct call that failed may have.
+ * running when the script ended may have touched its file, as a direct call that failed may have. A call whose tool
+ * never started has no path in its record.
  */
-function extractRunCodeFileOps(details: unknown, fileOps: FileOperations): void {
+function addRunCodeFileOps(details: unknown, fileOps: FileOperations): void {
 	if (!isRecord(details) || !Array.isArray(details.calls)) return;
 	for (const call of details.calls) {
-		if (!isRecord(call) || typeof call.tool !== "string" || typeof call.path !== "string" || !call.path) continue;
-		addFileOp(fileOps, call.tool, call.path);
+		if (!isRecord(call) || typeof call.tool !== "string") continue;
+		addFileOp(fileOps, call.tool, fileCallPath(call.tool, call));
 	}
 }
 
-function addFileOp(fileOps: FileOperations, toolName: string, path: string): void {
+/**
+ * Whether a result only stands in for one that was never stored: closing a session stores a failed result for each
+ * call without one. The call may have run, unless its tool is known not to have started.
+ */
+function standsInForResult(details: unknown): boolean {
+	const execution = isRecord(details) ? details.execution : undefined;
+	return isRecord(execution) && execution.synthetic === true && execution.state !== "not_started";
+}
+
+function addFileOp(fileOps: FileOperations, toolName: string, path: string | undefined): void {
+	if (path === undefined) return;
 	switch (toolName) {
 		case "read":
 			fileOps.read.add(path);
@@ -83,22 +75,52 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * The file operations `entries` record: the path of each read, write, and
- * edit tool call, including those a `run_code` script made, and the files
+ * The file operations `entries` record: the files their `read`, `write`, and
+ * `edit` calls touched, including those a `run_code` script made, and the files
  * each branch summary records of the branch it left behind. A compaction
  * records none: the history it summarized precedes it on the same branch, so
  * a scan of the whole branch counts that history.
+ *
+ * A call's result records the path it ran with, which a `tool_call` hook may
+ * have changed, so that path counts and not the one the model gave. A result
+ * without a path counts with the call's own path when it succeeded, as results
+ * stored before they recorded one do, and not at all when it failed: the call
+ * was blocked, or rejected before it ran. A call without a result may have
+ * touched its file, and counts with its own path.
  */
 export function collectFileOps(entries: Iterable<SessionEntry>): FileOperations {
 	const fileOps = createFileOps();
+	/** The path of each call that has no result yet, by call id. */
+	const open = new Map<string, { toolName: string; path: string | undefined }>();
+	const countOpen = (id: string): void => {
+		const call = open.get(id);
+		if (call) addFileOp(fileOps, call.toolName, call.path);
+	};
 	for (const entry of entries) {
-		if (entry.type === "message") {
-			extractFileOpsFromMessage(entry.message, fileOps);
-		} else if (entry.type === "branch_summary") {
+		if (entry.type === "branch_summary") {
 			for (const path of entry.readFiles) fileOps.read.add(path);
 			for (const path of entry.modifiedFiles) fileOps.edited.add(path);
+			continue;
+		}
+		if (entry.type !== "message") continue;
+		const { message } = entry;
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				// The id is used again, so the earlier call gets no result anymore.
+				countOpen(block.id);
+				open.set(block.id, { toolName: block.name, path: fileCallPath(block.name, block.arguments) });
+			}
+		} else if (message.role === "toolResult") {
+			if (standsInForResult(message.details)) continue;
+			if (message.toolName === "run_code") addRunCodeFileOps(message.details, fileOps);
+			const ranPath = fileCallPath(message.toolName, message.details);
+			if (ranPath !== undefined) addFileOp(fileOps, message.toolName, ranPath);
+			else if (!message.isError) countOpen(message.toolCallId);
+			open.delete(message.toolCallId);
 		}
 	}
+	for (const id of open.keys()) countOpen(id);
 	return fileOps;
 }
 

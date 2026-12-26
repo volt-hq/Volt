@@ -366,6 +366,15 @@ the global settings when it starts.
   running it exits without starting (exit code 7) and its log names the worker
   logs to check. Meanwhile a TUI reconnecting to it shows that it is waiting
   for the previous daemon's conversations to stop.
+- **Background work when a worker stops.** Subagents, background jobs, reviews,
+  and extension work get the same 60 seconds as a running turn, whether you
+  stop, restart, or update the daemon, end the worker with `kill <pid>` on
+  macOS or Linux, or the daemon is lost. Subagents still running then are
+  suspended: open the conversation again and resume them from
+  [`/work`](usage.md#work). Other work ends `interrupted`, and so does a
+  subagent an extension started as part of its own work. When a conversation
+  loses its authority, for example because you removed its workspace with
+  `volt remote workspace remove`, the same happens at once.
 - A replacement worker waits up to 75 seconds for the previous holder of a
   conversation's lock to exit before the open fails with
   `conversation_locked`.

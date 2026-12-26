@@ -189,6 +189,7 @@ export class SettingsList implements Component {
 
 		// Main list input handling
 		const kb = getKeybindings();
+		const query = this.searchQuery;
 		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
 		if (kb.matches(data, "tui.select.up")) {
 			if (displayItems.length === 0) return;
@@ -196,18 +197,20 @@ export class SettingsList implements Component {
 		} else if (kb.matches(data, "tui.select.down")) {
 			if (displayItems.length === 0) return;
 			this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
-		} else if (kb.matches(data, "tui.select.confirm") || data === " ") {
+		} else if (kb.matches(data, "tui.select.confirm") || (data === " " && !query)) {
 			this.activateItem();
 		} else if (kb.matches(data, "tui.select.cancel")) {
 			this.onCancel();
 		} else if (this.searchEnabled && this.searchInput) {
-			const sanitized = data.replace(/ /g, "");
-			if (!sanitized) {
-				return;
-			}
-			this.searchInput.handleInput(sanitized);
-			this.applyFilter(this.searchInput.getValue());
+			this.searchInput.handleInput(data);
+			// Filtering selects the first match, so a space after the search must not filter again.
+			if (this.searchQuery !== query) this.applyFilter(this.searchQuery);
 		}
+	}
+
+	/** The search without its outer spaces; empty in a list without a search field. */
+	private get searchQuery(): string {
+		return this.searchInput?.getValue().trim() ?? "";
 	}
 
 	private activateItem(): void {
@@ -255,7 +258,7 @@ export class SettingsList implements Component {
 			truncateToWidth(
 				this.theme.hint(
 					this.searchEnabled
-						? "  Type to search · Enter/Space to change · Esc to cancel"
+						? `  Type to search · ${this.searchQuery ? "Enter" : "Enter/Space"} to change · Esc to cancel`
 						: "  Enter/Space to change · Esc to cancel",
 				),
 				width,

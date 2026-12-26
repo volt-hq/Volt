@@ -1,5 +1,6 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import { SettingsList, type SettingsListTheme } from "../src/components/settings-list.ts";
 import { visibleWidth } from "../src/utils.ts";
 
@@ -11,6 +12,54 @@ const theme: SettingsListTheme = {
 	hint: (text) => text,
 	section: (text) => text,
 };
+
+const ENTER = "\r";
+const DOWN = "\x1b[B";
+const BACKSPACE = "\x7f";
+
+function createList(enableSearch = true) {
+	const changes: [id: string, value: string][] = [];
+	let submenusOpened = 0;
+	const list = new SettingsList(
+		[
+			{ id: "autocompact", label: "Auto-compact", currentValue: "true", values: ["true", "false"] },
+			{
+				id: "thinking",
+				label: "Thinking level",
+				currentValue: "medium",
+				submenu: () => {
+					submenusOpened++;
+					return new SettingsList(
+						[],
+						5,
+						theme,
+						() => {},
+						() => {},
+					);
+				},
+			},
+			{ id: "steering-mode", label: "Steering mode", currentValue: "one", values: ["one", "all"] },
+			{ id: "tui-mode", label: "TUI mode", currentValue: "regular", values: ["regular", "fullscreen"] },
+		],
+		5,
+		theme,
+		(id, value) => changes.push([id, value]),
+		() => {},
+		{ enableSearch },
+	);
+	const lines = () => list.render(80).lines.map((line) => stripVTControlCharacters(line).trimEnd());
+	return {
+		changes,
+		submenusOpened: () => submenusOpened,
+		type: (text: string) => {
+			for (const character of text) list.handleInput(character);
+		},
+		press: (key: string) => list.handleInput(key),
+		searchLine: () => lines()[0],
+		selectedRow: () => lines().find((line) => line.startsWith(theme.cursor)),
+		screen: () => lines().join("\n"),
+	};
+}
 
 describe("SettingsList", () => {
 	it("renders section headings while keeping every line within width", () => {
@@ -33,5 +82,101 @@ describe("SettingsList", () => {
 		for (const line of lines) {
 			assert.ok(visibleWidth(line) <= width);
 		}
+	});
+
+	it("takes a space into the search and changes the setting only on Enter", () => {
+		const list = createList();
+		list.type("TUI mode");
+		assert.strictEqual(list.searchLine(), "> TUI mode");
+		assert.match(list.selectedRow() ?? "", /^→ TUI mode +regular$/);
+		assert.deepStrictEqual(list.changes, []);
+
+		list.press(ENTER);
+		assert.deepStrictEqual(list.changes, [["tui-mode", "fullscreen"]]);
+	});
+
+	it("opens a submenu found by a name with a space only on Enter", () => {
+		const list = createList();
+		list.type("Thinking level");
+		assert.match(list.selectedRow() ?? "", /^→ Thinking level +medium$/);
+		assert.strictEqual(list.submenusOpened(), 0);
+
+		list.press(ENTER);
+		assert.strictEqual(list.submenusOpened(), 1);
+	});
+
+	it("finds a setting by its words in any order", () => {
+		const list = createList();
+		list.type("mode tui");
+		assert.match(list.selectedRow() ?? "", /^→ TUI mode +regular$/);
+		assert.deepStrictEqual(list.changes, []);
+	});
+
+	it("changes the selected setting on a space while the search is empty", () => {
+		const list = createList();
+		list.press(" ");
+		assert.deepStrictEqual(list.changes, [["autocompact", "false"]]);
+
+		list.type("TUI mode");
+		for (let index = 0; index < "TUI mode".length; index++) list.press(BACKSPACE);
+		assert.strictEqual(list.searchLine(), ">");
+		assert.strictEqual(list.changes.length, 1);
+
+		list.press(" ");
+		assert.deepStrictEqual(list.changes.slice(1), [["autocompact", "true"]]);
+	});
+
+	it("keeps the selected row when a space follows a search and the down key", () => {
+		const list = createList();
+		list.type("mode");
+		assert.match(list.selectedRow() ?? "", /^→ TUI mode/);
+		list.press(DOWN);
+		const selected = list.selectedRow();
+		assert.match(selected ?? "", /^→ Steering mode +one$/);
+
+		list.type("  ");
+		assert.strictEqual(list.selectedRow(), selected);
+		assert.deepStrictEqual(list.changes, []);
+
+		list.press(ENTER);
+		assert.deepStrictEqual(list.changes, [["steering-mode", "all"]]);
+	});
+
+	it("finds a pasted name with a space without changing the setting", () => {
+		const list = createList();
+		list.press("\x1b[200~TUI mode\x1b[201~");
+		assert.strictEqual(list.searchLine(), "> TUI mode");
+		assert.match(list.selectedRow() ?? "", /^→ TUI mode +regular$/);
+		assert.deepStrictEqual(list.changes, []);
+	});
+
+	it("changes nothing on a space when no setting matches", () => {
+		const list = createList();
+		list.type("zzz ");
+		assert.ok(list.screen().includes("No matching settings"));
+		assert.deepStrictEqual(list.changes, []);
+	});
+
+	it("changes the selected setting on every space without a search field", () => {
+		const list = createList(false);
+		list.press(" ");
+		list.press(" ");
+		assert.deepStrictEqual(list.changes, [
+			["autocompact", "false"],
+			["autocompact", "true"],
+		]);
+		assert.ok(list.screen().endsWith("\n  Enter/Space to change · Esc to cancel"));
+	});
+
+	it("names the keys that change the setting in the hint", () => {
+		const emptyHint = "\n  Type to search · Enter/Space to change · Esc to cancel";
+		const list = createList();
+		assert.ok(list.screen().endsWith(emptyHint));
+
+		list.type("tui");
+		assert.ok(list.screen().endsWith("\n  Type to search · Enter to change · Esc to cancel"));
+
+		for (let index = 0; index < "tui".length; index++) list.press(BACKSPACE);
+		assert.ok(list.screen().endsWith(emptyHint));
 	});
 });
