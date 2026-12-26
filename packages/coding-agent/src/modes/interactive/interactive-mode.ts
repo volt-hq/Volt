@@ -6965,9 +6965,10 @@ export class InteractiveMode {
 	/**
 	 * `/resume`: the stored sessions of the conversation's workspace, or of
 	 * every session directory, as the `sessions` query lists and searches
-	 * them; picking one moves the client there. Renaming and deleting go
-	 * through their intents; the host deletes only sessions of this
-	 * workspace, so the picker refuses the others.
+	 * them, without the open conversation while it has no messages; picking
+	 * one moves the client there. Renaming and deleting go through their
+	 * intents; the host deletes only sessions of this workspace, so the
+	 * picker refuses the others.
 	 */
 	private showSessionSelector(): void {
 		const current = this.store.conversation;
@@ -6980,7 +6981,7 @@ export class InteractiveMode {
 				if (scope === "workspace" && !query?.trim()) {
 					workspace = new Set(sessions.map((session) => session.sessionId));
 				}
-				return sessions.map(sessionItem);
+				return sessions.filter((session) => !session.current || session.messageCount > 0).map(sessionItem);
 			};
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(

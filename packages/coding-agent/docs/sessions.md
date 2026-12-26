@@ -110,7 +110,7 @@ Background jobs, subagents, reviews, host actions, and extension work are work i
 
 ## Resuming and Deleting Sessions
 
-`/resume` opens an interactive session picker for the current folder. `volt -r` opens the same picker at startup. The current folder is exactly the directory Volt runs in: a session started in one of its subdirectories, or in a worktree checkout, is listed under All.
+`/resume` opens an interactive session picker for the current folder. `volt -r` opens the same picker at startup. The current folder is exactly the directory Volt runs in: a session started in one of its subdirectories, or in a worktree checkout, is listed under All. `/resume` lists the conversation you are in once it has a message.
 
 In the picker you can:
 
