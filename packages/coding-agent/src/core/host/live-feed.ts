@@ -17,9 +17,9 @@
  * The feed also raises the host's own notices (source `host`): a compaction
  * cancelled or failed, retries that gave up, prompt-cache reads that stay flat
  * while the context grows (`prompt_cache_flatline`, once per streak), and an
- * Anthropic subscription login on a model the conversation changed to (once per
- * conversation). A `models.json` error names the agent directory, so only the
- * local-only `resources` query reports it.
+ * Anthropic subscription login on a model the conversation changed to or starts
+ * a run on (once per conversation). A `models.json` error names the agent
+ * directory, so only the local-only `resources` query reports it.
  */
 
 import { type AssistantMessageEvent, type DeepReadonly, modelsAreEqual } from "@hansjm10/volt-ai";
@@ -331,6 +331,12 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				endTool(event.toolCallId, event.toolName, toolResult(event.result) ?? { content: [] }, event.isError);
 				return;
 			case "agent_start":
+				// A sign-in changes what the model draws on, and not the model. Only a stored login is checked at every run:
+				// resolving a key can run the command it names.
+				if (session.model && session.modelRegistry.isUsingOAuth(session.model)) warnAboutSubscription();
+				updatePhase();
+				updateIntents();
+				return;
 			case "agent_end":
 			case "agent_settled":
 			case "compaction_start":
