@@ -3202,7 +3202,7 @@ export class InteractiveMode {
 			this.showExtensionError(source, styledTextToPlain(message), detail);
 			return;
 		}
-		if (level === "info") this.showStatus(renderStyledText(message, TUI_SEMANTIC_THEME, "muted"));
+		if (level === "info") this.showEventLine(renderStyledText(message, TUI_SEMANTIC_THEME, "muted"));
 		else this.showExtensionNotify(styledTextToPlain(message), level);
 	}
 
@@ -3230,14 +3230,14 @@ export class InteractiveMode {
 	/**
 	 * Work whose executor detached ended: when it finished and nothing else
 	 * reports its end (it delivers no notice, and no tool call waits on it),
-	 * a status line says how.
+	 * a line of its own says how.
 	 */
 	private showWorkEnd(workId: string): void {
 		const item = this.work.item(workId);
 		if (item?.outcome === undefined || item.delivery !== "none" || item.toolCallId !== undefined) return;
 		const line = workOutcomeLine(item);
 		if (line.warning) this.showWarning(line.text);
-		else this.showStatus(line.text);
+		else this.showEventLine(line.text);
 	}
 
 	/** Follow the work of the conversation the TUI shows: the footer's work line, the work tabs, and the queued notices. */
@@ -4567,6 +4567,16 @@ export class InteractiveMode {
 		this.chatContainer.addChild(text);
 		this.lastStatusSpacer = spacer;
 		this.lastStatusText = text;
+		this.ui.requestRender();
+	}
+
+	/**
+	 * Say in the chat that something happened, in a dimmed line that stays, as a warning does. Only Volt's answers to a
+	 * key or command replace each other (`showStatus`): the next of them starts a line of its own below this one.
+	 */
+	private showEventLine(message: string): void {
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new Text(theme.fg("dim", message), 1, 0));
 		this.ui.requestRender();
 	}
 
