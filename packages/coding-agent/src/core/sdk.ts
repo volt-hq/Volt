@@ -21,6 +21,7 @@ import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
 import { formatGoalList, GOAL_CUSTOM_TYPE, isCheckpointOfObjective, isGoalCheckpoint } from "./goal.ts";
+import { MODEL_NOT_RESTORED } from "./host/host-notices.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -504,7 +505,7 @@ async function createAgentSessionWithTrackedResources(
 			model = restoredModel;
 		}
 		if (!model) {
-			modelFallbackMessage = `Could not restore model ${existingSession.model.provider}/${existingSession.model.modelId}`;
+			modelFallbackMessage = `${MODEL_NOT_RESTORED} ${existingSession.model.provider}/${existingSession.model.modelId}`;
 		}
 	}
 

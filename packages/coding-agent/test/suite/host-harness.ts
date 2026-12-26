@@ -68,6 +68,11 @@ export interface HostHarnessOptions {
 	globalSettings?: Partial<Settings>;
 	/** The faux provider's models; one model that does not think by default. */
 	models?: NonNullable<Parameters<typeof createFauxProvider>[0]>["models"];
+	/**
+	 * Each session runs the model its log names, or falls back as the CLI's do (`defaultProvider` and `defaultModel` of
+	 * `globalSettings`), instead of the faux provider's first model.
+	 */
+	modelFromLog?: boolean;
 	/** Skill files or directories every session loads. */
 	skillPaths?: string[];
 	/** Prompt template files or directories every session loads. */
@@ -175,7 +180,7 @@ export async function createHostHarness(options: HostHarnessOptions = {}): Promi
 				sessionStartEvent,
 				...(subagentToolManager === undefined ? {} : { subagentToolManager }),
 				...(options.customTools === undefined ? {} : { customTools: options.customTools }),
-				model: faux.getModel(),
+				...(options.modelFromLog === true ? {} : { model: faux.getModel() }),
 			})),
 			services,
 			diagnostics: services.diagnostics,

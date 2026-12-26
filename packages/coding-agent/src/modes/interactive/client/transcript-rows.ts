@@ -240,6 +240,19 @@ export class TranscriptRows implements Component {
 		this.commitPointStale = true;
 	}
 
+	/**
+	 * Remove the rows after the first `count` and return their components, in order, such as to add them again below
+	 * rows drawn meanwhile. When scrollback holds any of them, whole or in part, regular mode replays it without them;
+	 * otherwise scrollback stays as written.
+	 */
+	takeAfter(count: number): Component[] {
+		const taken = this.rows.slice(count);
+		const written = taken.some((row) => this.committed.has(row.key) || this.partial?.key === row.key);
+		for (const row of taken) this.removeChild(row.component);
+		if (written) this.restartScrollback();
+		return taken.map((row) => row.component);
+	}
+
 	/** Fold rows in fullscreen's list from now on, in place of the folds before; rows that are not rows are ignored. */
 	setFolds(folds: readonly TranscriptFold[]): void {
 		if (this.folds.length === 0 && folds.length === 0) return;
