@@ -1317,7 +1317,11 @@ describe("durable client input idempotency", () => {
 		);
 
 		await expect(
-			seedQueued(manager, "queued-oversized", { delivery: "steer", message: "\0".repeat(400 * 1024) }),
+			seedQueued(manager, "queued-oversized", {
+				delivery: "steer",
+				message: "\0".repeat(400 * 1024),
+				images: [{ type: "image", mimeType: "image/png", data: "A".repeat(2 * 1024 * 1024) }],
+			}),
 		).rejects.toThrow("serialized limit");
 		expect(manager.getClientInput("queued-oversized")?.state).toBe("accepted");
 		expect(manager.getClientInput("queued-oversized")?.queuedInput).toBeUndefined();

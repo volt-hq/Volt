@@ -33,13 +33,17 @@ function encode(width: number, height: number, mimeType: "image/png" | "image/jp
 const TINY_WEBP = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64");
 const TINY_GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
 
-/** A valid 1x1 WebP over the size limit: an ancillary chunk pads it, and Volt cannot resize WebP. */
-function largeWebp(): Buffer {
+/** An oversized animated WebP: passes format sniffing, exceeds the size limit, and cannot be re-encoded. */
+function largeAnimatedWebp(): Buffer {
 	const webp = Buffer.alloc((MAX_BASE64 * 3) / 4 + 64);
-	TINY_WEBP.copy(webp);
+	webp.write("RIFF", 0);
 	webp.writeUInt32LE(webp.length - 8, 4);
-	webp.write("JUNK", TINY_WEBP.length);
-	webp.writeUInt32LE(webp.length - TINY_WEBP.length - 8, TINY_WEBP.length + 4);
+	webp.write("WEBP", 8);
+	webp.write("VP8X", 12);
+	webp.writeUInt32LE(10, 16);
+	webp[20] = 0x02; // animation flag
+	webp.write("ANIM", 30);
+	webp.writeUInt32LE(0, 34);
 	return webp;
 }
 
@@ -156,7 +160,7 @@ describe("display_image", () => {
 	it.each([
 		{ name: "a missing file", file: "missing.png", bytes: undefined },
 		{ name: "a file that is no image", file: "notes.png", bytes: () => Buffer.from("just text") },
-		{ name: "an image that cannot be made small enough", file: "large.webp", bytes: largeWebp },
+		{ name: "an image that cannot be made small enough", file: "large.webp", bytes: largeAnimatedWebp },
 	])("names $name among several and shows none", async ({ file, bytes }) => {
 		const harness = await session();
 		writeFileSync(join(harness.tempDir, "valid.png"), await encode(2, 2, "image/png"));

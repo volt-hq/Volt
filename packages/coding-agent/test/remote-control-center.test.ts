@@ -1486,8 +1486,8 @@ describe("RemoteControlCenterComponent", () => {
 
 	it("falls back to text QR guidance when the terminal cannot draw the pairing image", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
-		// A single 1100 px cell already exceeds the Sixel raster budget, so the image render fails.
-		setCellDimensions({ widthPx: 1100, heightPx: 1100 });
+		// A single 16500 px wide cell exceeds Sixel's maxDecodedDimension (16384), so the image render fails.
+		setCellDimensions({ widthPx: 16_500, heightPx: 20 });
 		const ticket = managedRelayTicket();
 		const backend = new FakeBackend({ kind: "online", status: status() });
 		const { component } = createComponent(backend, 24);
