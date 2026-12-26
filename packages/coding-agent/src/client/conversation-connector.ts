@@ -101,11 +101,18 @@ export interface ConnectorOpenOptions {
 	readonly askWorkspaceRegistration?: (directory: string) => Promise<WorkspaceRegistration | undefined>;
 	/**
 	 * A question the host opening the conversation asks before it is open:
-	 * its project trust prompt, or a `project_trust` hook's dialog. Show it
-	 * until the user answers or `signal` aborts (the open ended); undefined
-	 * answers nothing.
+	 * its project trust prompt, a `project_trust` hook's dialog, or the
+	 * daemon's whether to continue one whose folder is gone in the client's.
+	 * Show it until the user answers or `signal` aborts (the open ended);
+	 * undefined answers nothing.
 	 */
 	readonly askHostRequest?: (request: HostPromptRequest, signal: AbortSignal) => Promise<HostResponse | undefined>;
+	/**
+	 * What the client tells its user about a conversation it opened, once its
+	 * host said where it runs: that it still runs in another folder than the
+	 * one the user continues in.
+	 */
+	readonly onNotice?: (notice: string) => void;
 }
 
 /**
@@ -132,7 +139,8 @@ export interface OpenedConversation {
 	/**
 	 * Told the folder the conversation runs in, once the client asked its host:
 	 * one that was open already may run in another than the connector opened it
-	 * with, and it opens there again after a lost connection.
+	 * with, and it opens there again after a lost connection, unless that
+	 * folder is gone.
 	 */
 	readonly runsIn?: (cwd: string) => void;
 }
@@ -247,6 +255,7 @@ export async function connectThrough(
 		onStatus,
 		askWorkspaceRegistration,
 		askHostRequest,
+		onNotice,
 		onReconnecting,
 		onReconnected,
 		onMoveFailed,
@@ -259,6 +268,7 @@ export async function connectThrough(
 		...(onStatus === undefined ? {} : { onStatus }),
 		...(askWorkspaceRegistration === undefined ? {} : { askWorkspaceRegistration }),
 		...(askHostRequest === undefined ? {} : { askHostRequest }),
+		...(onNotice === undefined ? {} : { onNotice }),
 	};
 	const client = new ProtocolClient({
 		...clientOptions,
@@ -271,6 +281,14 @@ export async function connectThrough(
 		await client.stop(cause);
 		onStopped?.(cause);
 	};
+	/** Tell the connector in which folder the conversation it opened runs, once the client is connected there. */
+	const reportFolder = ({ runsIn, sessionId }: OpenedConversation): void => {
+		if (runsIn === undefined) return;
+		void client
+			.query("conversation_info", undefined, { conversation: sessionId })
+			.then(({ cwd }) => runsIn(cwd))
+			.catch(() => undefined);
+	};
 	/** Open `target` and connect the client there; resolves whether the client is connected. */
 	const reach = async (target: ConnectorTarget, still: () => boolean): Promise<boolean> => {
 		const opened = await connector.open(target, openOptions);
@@ -281,13 +299,7 @@ export async function connectThrough(
 		}
 		onOpened?.(opened);
 		await client.connect(opened.transport);
-		const { runsIn, sessionId } = opened;
-		if (runsIn !== undefined) {
-			void client
-				.query("conversation_info", undefined, { conversation: sessionId })
-				.then(({ cwd }) => runsIn(cwd))
-				.catch(() => undefined);
-		}
+		reportFolder(opened);
 		return true;
 	};
 	/**
@@ -396,5 +408,6 @@ export async function connectThrough(
 		await client.stop();
 		throw error;
 	}
+	reportFolder(opened);
 	return client;
 }

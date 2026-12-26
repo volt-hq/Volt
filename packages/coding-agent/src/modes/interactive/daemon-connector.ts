@@ -33,9 +33,11 @@
  * session change of the client's own led there (its `session_start` reason,
  * and the conversation it left). When the conversation's own working
  * directory is gone, it runs in the one the user confirmed before the move,
- * or where it is open already: the connector never chooses one (#1838). A
- * stored conversation whose managed worktree checkout was archived is
- * restored first, pinned for as long as the control connection lasts.
+ * in the TUI's once the daemon asked the user, or where it is open already:
+ * the connector never chooses one (#1838). When it stays where it is open
+ * because it is in use, the client hears so (#1849). A stored conversation
+ * whose managed worktree checkout was archived is restored first, pinned for
+ * as long as the control connection lasts.
  *
  * Connections can end unannounced (a worker exited, the daemon restarted):
  * the client resumes on a connection the connector opens again
@@ -145,9 +147,10 @@ export interface DaemonConnectorOptions {
 	readonly daemon?: DaemonConnectorDaemon;
 }
 
-/** A conversation's open target, and the working directory it runs in as far as the connector knows. */
+/** A conversation's open target, and its working directory as far as the connector knows. */
 interface Located {
 	readonly target: ConversationOpenTarget;
+	/** Where it runs; when that is gone, where the user continues it: it opens there next (`ranIn`). */
 	readonly cwd: string;
 	/** The conversation's own working directory, where a lookup found it stored; none for one of a managed worktree. */
 	readonly storedCwd?: string;
@@ -281,6 +284,8 @@ export class DaemonConnector implements ConversationConnector {
 			const openTarget = located.target;
 			const cause =
 				target.kind === "session" && target.cause !== undefined ? this.openCause(target.cause) : undefined;
+			/** The folder of the conversation the TUI is on: where the user continues one whose own is gone. */
+			const here = this.current?.cwd ?? this.spawn.cwd;
 			let workspaceRegistration: WorkspaceRegistration | undefined;
 			for (;;) {
 				const control = await this.connect(options);
@@ -290,7 +295,7 @@ export class DaemonConnector implements ConversationConnector {
 				try {
 					const { opened, transport } = await openDaemonConversation(control, {
 						target: openTarget,
-						spawn: this.spawnFor(located.cwd),
+						spawn: { ...this.spawnFor(located.cwd), cwd: here },
 						clientKey: this.clientKey,
 						...(workspaceRegistration === undefined ? {} : { workspaceRegistration }),
 						...(cause === undefined ? {} : { cause }),
@@ -303,14 +308,39 @@ export class DaemonConnector implements ConversationConnector {
 					}
 					this.opened(located, opened.sessionId, opened.sessionDir, opened.workspaceName, transport);
 					const { storedCwd } = located;
+					const confirmed = openTarget.kind === "session" ? openTarget.cwdOverride : undefined;
+					// The user continues it, its own folder being gone. A startup names a folder only for such a one.
+					const continued =
+						target.kind === "startup"
+							? confirmed !== undefined
+							: cause?.reason === "resume" && storedCwd !== undefined && !existsSync(storedCwd);
+					const continuesIn = confirmed ?? (continued ? here : undefined);
 					return {
 						transport,
 						sessionId: opened.sessionId,
 						workspaceName: opened.workspaceName,
 						notices: openNotices(opened),
-						...(storedCwd === undefined
+						...(storedCwd === undefined && !continued
 							? {}
-							: { runsIn: (cwd: string) => this.ranIn(opened.sessionId, storedCwd, cwd) }),
+							: {
+									runsIn: (cwd: string) => {
+										// A TUI whose own folder is gone has none to continue in: it joins the conversation, in use or not.
+										const canContinue = continuesIn !== undefined && existsSync(continuesIn);
+										const gone = !existsSync(cwd);
+										if (storedCwd !== undefined) {
+											this.ranIn(opened.sessionId, storedCwd, gone && canContinue ? continuesIn : cwd);
+										}
+										// It stayed open elsewhere: it is in use.
+										const elsewhere =
+											gone || (confirmed !== undefined && !sameFilesystemLocation(cwd, confirmed));
+										if (continued && canContinue && elsewhere) {
+											options.onNotice?.(
+												`This conversation still runs in ${cwd}: another terminal or phone shows it, or work runs in it. ` +
+													"Once it has closed, it opens in the current folder.",
+											);
+										}
+									},
+								}),
 					};
 				} catch (error) {
 					if (!(error instanceof WorkspaceConfirmationRequiredError) || workspaceRegistration !== undefined) {
@@ -475,9 +505,11 @@ export class DaemonConnector implements ConversationConnector {
 	}
 
 	/**
-	 * The host said where the conversation `sessionId` of the folder `storedCwd` runs: in `cwd`. One that was open
-	 * already, or that the host moved the client to itself, may run in a folder this connector never heard of. It is
-	 * where the conversation goes on after a lost connection, and by which its spawn options are chosen.
+	 * The host said where the conversation `sessionId` of the folder `storedCwd` runs, and `cwd` is remembered for it:
+	 * that folder, or, when it is gone, the one the user continues the conversation in, if there is one (#1849). One
+	 * that was open already, or that the host moved the client to itself, may run in a folder this connector never
+	 * heard of. `cwd` is where the conversation goes on after a lost connection, by which its spawn options are chosen,
+	 * and where the user continues the next conversation whose own folder is gone.
 	 */
 	private ranIn(sessionId: string, storedCwd: string, cwd: string): void {
 		const known = this.targets.get(sessionId);
@@ -491,17 +523,24 @@ export class DaemonConnector implements ConversationConnector {
 	}
 
 	/**
-	 * Where a conversation opens: one the client lost its connection to where
-	 * it ran, any other in its own working directory, as the store holding it
-	 * says now (the one it opened from before, else the directory of the
-	 * conversation the client was on first). When that is gone, in the one
-	 * the user confirmed: with this move, else before. Without an answer none
-	 * is named, and the daemon opens it only where it is open already. A
+	 * Where a conversation opens: one the client lost its connection to in the
+	 * folder remembered for it (`ranIn`), any other in its own working
+	 * directory, as the store holding it says now (the one it opened from
+	 * before, else the directory of the conversation the client was on first).
+	 * When that is gone, in the one the user confirmed with this move, else in
+	 * the one remembered. A session change of the
+	 * user's own (`cause`) names no folder confirmed before, which would close
+	 * the conversation where it runs now (#1849): without an answer the daemon
+	 * joins it there, or asks the user to continue in the folder of the
+	 * conversation the client is on. That folder is then the `cwd` its spawn
+	 * options are chosen by, until its host says where it runs (`ranIn`). A
 	 * conversation no store holds only its worker has. A `--no-session` TUI's
 	 * conversations are all in memory.
 	 */
 	private async locate(moved: Extract<ConnectorTarget, { kind: "session" }>): Promise<LocatedSession> {
 		const { sessionId, cwdOverride: confirmed } = moved;
+		/** Whether the daemon settles where one whose folder is gone opens: the user moves there, and was not asked yet. */
+		const unsettled = moved.cause !== undefined && confirmed === undefined;
 		const known = this.targets.get(sessionId);
 		if (known !== undefined && moved.resume === true) return known;
 		const here = this.current ?? { target: { kind: "session", sessionId }, cwd: this.spawn.cwd };
@@ -515,12 +554,16 @@ export class DaemonConnector implements ConversationConnector {
 			: undefined;
 		if (found === undefined) {
 			const hosted: LocatedSession = known ?? { target: { kind: "session", sessionId }, cwd: here.cwd };
-			if (confirmed === undefined) return hosted;
-			return { ...hosted, target: { ...hosted.target, cwdOverride: confirmed }, cwd: confirmed };
+			if (confirmed !== undefined) {
+				return { ...hosted, target: { ...hosted.target, cwdOverride: confirmed }, cwd: confirmed };
+			}
+			if (!unsettled) return hosted;
+			const { cwdOverride: _confirmedBefore, ...target } = hosted.target;
+			return { ...hosted, target };
 		}
 		const managed = isPathUnderWorktreesRoot(this.agentDir, found.cwd);
 		const gone = found.cwd !== "" && !managed && !existsSync(found.cwd);
-		const cwdOverride = confirmed ?? (gone ? known?.target.cwdOverride : undefined);
+		const cwdOverride = confirmed ?? (gone && !unsettled ? known?.target.cwdOverride : undefined);
 		return {
 			target: {
 				kind: "session",
@@ -528,7 +571,7 @@ export class DaemonConnector implements ConversationConnector {
 				sessionDir: found.ref.sessionDirectory,
 				...(cwdOverride === undefined ? {} : { cwdOverride }),
 			},
-			cwd: cwdOverride ?? (found.cwd || here.cwd),
+			cwd: cwdOverride ?? (gone && unsettled ? here.cwd : found.cwd || here.cwd),
 			...(found.cwd === "" || managed ? {} : { storedCwd: found.cwd }),
 		};
 	}
@@ -734,7 +777,8 @@ export class DaemonConnector implements ConversationConnector {
 	}
 
 	/**
-	 * A worker opening a conversation for this TUI asks it (P7-8b): the
+	 * A worker opening a conversation for this TUI asks it (P7-8b), or the
+	 * daemon does before one opens (#1849): the
 	 * client of the latest open in flight shows the question, and its answer
 	 * goes back on the connection that asked. A worker asks one question at a
 	 * time, so a new one closes any still shown (one it gave up on, such as a

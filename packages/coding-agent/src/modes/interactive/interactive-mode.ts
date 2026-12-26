@@ -1397,6 +1397,7 @@ export class InteractiveMode {
 				onOpened: (opened) => {
 					for (const notice of opened.notices) this.showWarning(notice);
 				},
+				onNotice: (notice) => this.showWarning(notice),
 				onShutdownRequested: () => this.onShutdownRequested(),
 				onLost: (error) => {
 					this.lostCause = error;
