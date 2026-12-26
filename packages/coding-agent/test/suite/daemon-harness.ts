@@ -44,7 +44,10 @@ export interface DaemonHarnessOptions {
 	readonly workerLauncher?: WorkerLauncher;
 	/** The state's `detachedRuntimeTtlMs`; the daemon's default otherwise. */
 	readonly detachedRuntimeTtlMs?: number;
-	/** Single-file extensions (absolute paths) the workers' conversations load beside the faux provider; none may declare permissions. */
+	/**
+	 * Single-file extensions (absolute paths) the workers' conversations load beside the faux provider. The test
+	 * acknowledges the permissions one declares in `agentDir`, before the first open.
+	 */
 	readonly workerExtensions?: readonly string[];
 	/** The global settings' `remote`, which the daemon reads when it starts, settings it no longer has included; none otherwise. */
 	readonly remote?: object;
