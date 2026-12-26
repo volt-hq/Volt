@@ -371,7 +371,9 @@ the global settings when it starts.
   stop, restart, or update the daemon, end the worker with `kill <pid>` on
   macOS or Linux, or the daemon is lost. Subagents still running then are
   suspended: open the conversation again and resume them from
-  [`/work`](usage.md#work). Other work ends `interrupted`, and so does a
+  [`/work`](usage.md#work). When one that the agent had started finishes, the
+  agent learns of it with your next message and can then read its result; no
+  turn starts by itself. Other work ends `interrupted`, and so does a
   subagent an extension started as part of its own work. When a conversation
   loses its authority, for example because you removed its workspace with
   `volt remote workspace remove`, the same happens at once.

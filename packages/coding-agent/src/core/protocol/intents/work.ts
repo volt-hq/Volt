@@ -173,7 +173,7 @@ export const resumeWorkIntent = defineIntent({
 		return record ? remoteAvailability(view, work, record, "resume") : INTENT_ENABLED;
 	},
 	async run(ctx, input) {
-		await workOperation(ctx, input.workId, (work) => work.resume(input.workId), "resume");
+		await workOperation(ctx, input.workId, (work) => work.resume(input.workId, { byClient: true }), "resume");
 	},
 });
 

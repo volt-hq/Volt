@@ -2428,7 +2428,10 @@ export class SubagentManager {
 		// A child stopped before it took its task is given the task, as far as its work kept it.
 		const started = handle.conversation.session.messages.some((message) => message.role === "user");
 		const continuation = started || task === undefined ? SUBAGENT_RESUME_PROMPT : task;
-		return (ctx) => runWork(ctx, continuation);
+		// Delivered only when a client resumed a run a tool call had started: the finish of a run the model resumed,
+		// or one an extension or a client started, asks for no notice, and the kind delivers none by itself.
+		const deliver = { text: `Read its result with the \`subagent\` tool: \`{ "follow": "${item.workId}" }\`.` };
+		return async (ctx) => ({ ...(await runWork(ctx, continuation)), deliver });
 	}
 
 	private async notifyRuntimeCreated(options: {

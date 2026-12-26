@@ -1,7 +1,7 @@
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { WORK_INPUT_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol/work";
 import { describe, expect, it } from "vitest";
-import type { ConversationWorkStart } from "../../src/conversation/api.ts";
+import type { ConversationWorkFinish, ConversationWorkStart } from "../../src/conversation/api.ts";
 import type { Conversation } from "../../src/conversation/conversation.ts";
 import { fold } from "../../src/conversation/fold.ts";
 import { InMemoryConversationLog } from "../../src/conversation/in-memory-log.ts";
@@ -330,6 +330,42 @@ describe("Conversation work", () => {
 		expect(conversation.queue.steer).toHaveLength(0);
 	});
 
+	it("delivers the quiet notices queued before the next steer with it, one steer to a request", async () => {
+		const { conversation, log, faux } = await reconciled();
+		const requests: string[][] = [];
+		const quiet = async (text: string) => {
+			await conversation.work.start({ ...JOB, workId: text, delivery: "message" });
+			await conversation.work.finish(text, { outcome: "completed", deliver: { text } });
+		};
+		const answer = (context: Context) => {
+			requests.push(userTexts(context.messages));
+			return fauxAssistantMessage("noted");
+		};
+		faux.setResponses([
+			async (context: Context) => {
+				await quiet("notice 3");
+				await quiet("notice 4");
+				await conversation.steer({ message: "steer 1" });
+				await quiet("notice 5");
+				await conversation.steer({ message: "steer 2" });
+				await quiet("notice 6");
+				return answer(context);
+			},
+			answer,
+			answer,
+		]);
+		await quiet("notice 1");
+		await quiet("notice 2");
+
+		await promptAndSettle(conversation, "go");
+		const first = ["notice 1", "notice 2", "go"];
+		const second = [...first, "notice 3", "notice 4", "steer 1"];
+		expect(requests).toEqual([first, second, [...second, "notice 5", "steer 2"]]);
+		// Alone again, the last notice waits for a request the conversation makes anyway.
+		expect(conversation.queue.steer).toHaveLength(1);
+		expect(conversation.state).toEqual(fold(await readLog(log)));
+	});
+
 	it("delivers nothing for suppressed, cancelled, interrupted, or none-delivery results", async () => {
 		const { conversation, faux, events } = await reconciled();
 		faux.setResponses([]);
@@ -348,6 +384,42 @@ describe("Conversation work", () => {
 			Array(4).fill(["work_finished"]),
 		);
 		expect(faux.state.callCount).toBe(0);
+	});
+
+	it("queues a quiet notice for a none-delivery result whose finish asks for one", async () => {
+		const { conversation, log, faux } = await reconciled();
+		const requests: string[][] = [];
+		faux.setResponses([
+			(context: Context) => {
+				requests.push(userTexts(context.messages));
+				return fauxAssistantMessage("read");
+			},
+		]);
+		const text = "The run completed.";
+		const asks = { text, delivery: "message" as const };
+		const finish = async (workId: string, finished: ConversationWorkFinish, turnId?: string) => {
+			await conversation.work.start({
+				...JOB,
+				workId,
+				kind: "subagent",
+				delivery: "none",
+				...(turnId === undefined ? {} : { turnId }),
+			});
+			if (turnId !== undefined) await conversation.fenceTurn(turnId);
+			return (await conversation.work.finish(workId, finished)).notice;
+		};
+		expect(await finish("text-only", { outcome: "completed", deliver: { text } })).toBeUndefined();
+		expect(await finish("cancelled", { outcome: "cancelled", deliver: asks })).toBeUndefined();
+		expect(await finish("stopped", { outcome: "completed", deliver: asks }, "turn-1")).toBeUndefined();
+		expect(await finish("asked", { outcome: "completed", deliver: asks })).toMatchObject({ wake: false });
+		await conversation.waitForIdle();
+		expect(faux.state.callCount).toBe(0);
+		expect(conversation.queue.steer).toHaveLength(1);
+
+		await promptAndSettle(conversation, "what did it find?");
+		expect(requests).toEqual([[text, "what did it find?"]]);
+		expect(conversation.state.work.get("asked")).toMatchObject({ delivery: "none", outcome: "completed" });
+		expect(conversation.state).toEqual(fold(await readLog(log)));
 	});
 
 	it("keeps undelivered notices across a restart and delivers them", async () => {
