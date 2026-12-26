@@ -150,6 +150,30 @@ describe("regression #1625: a models.json that cannot be read", () => {
 		expect(screen).not.toContain("faux-1 [faux]");
 	});
 
+	it.each(["local/local-one", "local-one"])(
+		"switches with /model %s and then shows the reason (#1710)",
+		async (reference) => {
+			const { harness, tui, modelsPath } = await start();
+			writeFileSync(modelsPath, syntaxError(harness));
+
+			await tui.submit(`/model ${reference}`);
+			const warning = "Warning: Failed to parse models.json";
+			const screen = await waitForScreen(tui, "Model: local-one", warning, `File: ${modelsPath}`);
+			expect(screen.indexOf("Model: local-one")).toBeLessThan(screen.indexOf(warning));
+			expect(tui.store.state.model).toEqual({ provider: "local", modelId: "local-one" });
+		},
+	);
+
+	it("shows only the model for /model with a model's name while the file is readable or missing (#1710)", async () => {
+		const { tui, modelsPath } = await start();
+		await tui.submit("/model local/local-one");
+		expect(await waitForScreen(tui, "Model: local-one")).not.toContain("Warning:");
+
+		rmSync(modelsPath);
+		await tui.submit("/model faux-1");
+		expect(await waitForScreen(tui, "Model: faux-1")).not.toContain("Warning:");
+	});
+
 	it("uses the repaired file's contents alone, and drops the custom models with the file", async () => {
 		const { harness, tui, modelsPath } = await start();
 		writeFileSync(modelsPath, syntaxError(harness));
