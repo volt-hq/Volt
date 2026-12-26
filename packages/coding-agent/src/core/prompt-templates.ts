@@ -1,8 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve, sep } from "path";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { resolvePath } from "../utils/paths.ts";
+import { collectDocumentFiles } from "./resource-discovery.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 
 /**
@@ -131,48 +132,6 @@ function loadTemplateFromFile(filePath: string, sourceInfo: SourceInfo): PromptT
 	}
 }
 
-/**
- * Scan a directory for .md files (non-recursive) and load them as prompt templates.
- */
-function loadTemplatesFromDir(dir: string, getSourceInfo: (filePath: string) => SourceInfo): PromptTemplate[] {
-	const templates: PromptTemplate[] = [];
-
-	if (!existsSync(dir)) {
-		return templates;
-	}
-
-	try {
-		const entries = readdirSync(dir, { withFileTypes: true });
-
-		for (const entry of entries) {
-			const fullPath = join(dir, entry.name);
-
-			// For symlinks, check if they point to a file
-			let isFile = entry.isFile();
-			if (entry.isSymbolicLink()) {
-				try {
-					const stats = statSync(fullPath);
-					isFile = stats.isFile();
-				} catch {
-					// Broken symlink, skip it
-					continue;
-				}
-			}
-
-			if (isFile && entry.name.endsWith(".md")) {
-				const template = loadTemplateFromFile(fullPath, getSourceInfo(fullPath));
-				if (template) {
-					templates.push(template);
-				}
-			}
-		}
-	} catch {
-		return templates;
-	}
-
-	return templates;
-}
-
 export interface LoadPromptTemplatesOptions {
 	/** Working directory for project-local templates. */
 	cwd: string;
@@ -231,9 +190,20 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 		});
 	};
 
+	function loadDirectory(dir: string): void {
+		try {
+			for (const path of collectDocumentFiles(dir, ".md", "explicit")) {
+				const template = loadTemplateFromFile(path, getSourceInfo(path));
+				if (template) templates.push(template);
+			}
+		} catch {
+			// Ignore missing or unreadable template directories.
+		}
+	}
+
 	if (includeDefaults) {
-		templates.push(...loadTemplatesFromDir(globalPromptsDir, getSourceInfo));
-		templates.push(...loadTemplatesFromDir(projectPromptsDir, getSourceInfo));
+		loadDirectory(globalPromptsDir);
+		loadDirectory(projectPromptsDir);
 	}
 
 	// 3. Load explicit prompt paths
@@ -246,7 +216,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 		try {
 			const stats = statSync(resolvedPath);
 			if (stats.isDirectory()) {
-				templates.push(...loadTemplatesFromDir(resolvedPath, getSourceInfo));
+				loadDirectory(resolvedPath);
 			} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
 				const template = loadTemplateFromFile(resolvedPath, getSourceInfo(resolvedPath));
 				if (template) {

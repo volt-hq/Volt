@@ -295,6 +295,12 @@ function isSettingsRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function parseSettingsObject(content: string): Record<string, unknown> {
+	const value: unknown = JSON.parse(content);
+	if (!isSettingsRecord(value)) throw new Error("Settings must be a JSON object");
+	return value;
+}
+
 function defineOwnEnumerableProperty(target: Record<string, unknown>, key: string, value: unknown): void {
 	Object.defineProperty(target, key, {
 		value,
@@ -394,6 +400,7 @@ export interface SettingsStorage {
 }
 
 export interface SettingsError {
+	kind: "warning" | "load" | "write";
 	scope: SettingsScope;
 	error: Error;
 }
@@ -623,7 +630,7 @@ export class SettingsManager {
 			return;
 		}
 		this.reportedMissingProfiles.add(profileName);
-		this.recordError("global", new Error(`Profile "${profileName}" was selected but is not defined`));
+		this.recordError("global", "warning", new Error(`Profile "${profileName}" was selected but is not defined`));
 	}
 
 	/** Re-merge effective settings from global, project, profile overlays, and session overrides */
@@ -738,21 +745,9 @@ export class SettingsManager {
 	/** Create a SettingsManager from an arbitrary storage backend */
 	static fromStorage(storage: SettingsStorage, options: SettingsManagerCreateOptions = {}): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
-		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
-		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", projectTrusted);
 		const initialErrors: SettingsError[] = [];
-		if (globalLoad.error) {
-			initialErrors.push({ scope: "global", error: globalLoad.error });
-		}
-		if (projectLoad.error) {
-			initialErrors.push({ scope: "project", error: projectLoad.error });
-		}
-		for (const [scope, load] of [
-			["global", globalLoad],
-			["project", projectLoad],
-		] as const) {
-			for (const error of SettingsManager.shapeErrors(load.settings, scope)) initialErrors.push({ scope, error });
-		}
+		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global", initialErrors);
+		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", initialErrors, projectTrusted);
 
 		return new SettingsManager(
 			storage,
@@ -773,49 +768,52 @@ export class SettingsManager {
 		return SettingsManager.fromStorage(storage, options);
 	}
 
-	private static loadFromStorage(storage: SettingsStorage, scope: SettingsScope, projectTrusted = true): Settings {
-		if (scope === "project" && !projectTrusted) {
-			return {};
-		}
-
-		const content = storage.readCurrent(scope);
-		if (!content) {
-			return {};
-		}
-		return JSON.parse(content) as Settings;
-	}
-
 	private static tryLoadFromStorage(
 		storage: SettingsStorage,
 		scope: SettingsScope,
+		errors: SettingsError[],
 		projectTrusted = true,
 	): { settings: Settings; error: Error | null } {
+		if (scope === "project" && !projectTrusted) return { settings: {}, error: null };
 		try {
-			return { settings: SettingsManager.loadFromStorage(storage, scope, projectTrusted), error: null };
-		} catch (error) {
-			return { settings: {}, error: error as Error };
-		}
-	}
-
-	/** Why parts of loaded settings are ignored, in the settings themselves and in each of their profiles. */
-	private static shapeErrors(settings: Settings, scope: SettingsScope): Error[] {
-		const errors = SettingsManager.shapeErrorsAt(settings, "", scope);
-		if (isSettingsRecord(settings.profiles)) {
-			for (const [name, profile] of Object.entries(settings.profiles)) {
-				if (isSettingsRecord(profile))
-					errors.push(...SettingsManager.shapeErrorsAt(profile, `profiles.${name}.`, scope));
+			const content = storage.readCurrent(scope);
+			const settings = content ? parseSettingsObject(content) : {};
+			const warnings = SettingsManager.validateSettingsAt(settings, "", scope);
+			if (isSettingsRecord(settings.profiles)) {
+				for (const [name, profile] of Object.entries(settings.profiles)) {
+					if (isSettingsRecord(profile)) {
+						warnings.push(...SettingsManager.validateSettingsAt(profile, `profiles.${name}.`, scope));
+					}
+				}
 			}
+			for (const error of warnings) errors.push({ kind: "warning", scope, error });
+			return { settings, error: null };
+		} catch (cause) {
+			const error = cause instanceof Error ? cause : new Error(String(cause));
+			errors.push({ kind: "load", scope, error });
+			return { settings: {}, error };
 		}
-		return errors;
 	}
 
-	/** Shape errors of one settings object or profile; `path` prefixes the setting names in messages. */
-	private static shapeErrorsAt(
-		settings: Pick<Settings, "extensions" | "promptCache">,
-		path: string,
-		scope: SettingsScope,
-	): Error[] {
+	/** Validate a freshly parsed settings object or profile before it participates in a merge. */
+	private static validateSettingsAt(settings: Record<string, unknown>, path: string, scope: SettingsScope): Error[] {
 		const errors: Error[] = [];
+		for (const key of ["extensionPaths", "skills", "prompts", "themes"]) {
+			const value = settings[key];
+			// A profile can explicitly clear the inherited list.
+			if (value === undefined || (path && value === null)) continue;
+			if (!Array.isArray(value)) {
+				delete settings[key];
+				errors.push(new Error(`"${path}${key}" must be a list of paths; it is ignored`));
+				continue;
+			}
+			// Keep valid exclusions even when another entry is malformed.
+			const paths = value.filter((entry) => typeof entry === "string");
+			if (paths.length === value.length) continue;
+			if (paths.length) settings[key] = paths;
+			else delete settings[key];
+			errors.push(new Error(`"${path}${key}" must contain only strings; non-string entries are ignored`));
+		}
 		// `extensions` holds a list of paths, which `extensionPaths` now holds.
 		if (Array.isArray(settings.extensions)) {
 			errors.push(
@@ -834,7 +832,7 @@ export class SettingsManager {
 				}
 			}
 		}
-		const retention: unknown = settings.promptCache?.retention;
+		const retention = isSettingsRecord(settings.promptCache) ? settings.promptCache.retention : undefined;
 		if (retention !== undefined && retention !== "short" && retention !== "long") {
 			errors.push(
 				new Error(
@@ -956,27 +954,17 @@ export class SettingsManager {
 			return;
 		}
 
-		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", trusted);
+		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.errors, trusted);
 		this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
-		if (projectLoad.error) {
-			this.recordError("project", projectLoad.error);
-		}
-		for (const error of SettingsManager.shapeErrors(projectLoad.settings, "project"))
-			this.recordError("project", error);
 		this.mergeEffectiveSettings();
 	}
 
 	async reload(): Promise<void> {
 		await this.writeQueue;
-		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global");
-		if (!globalLoad.error) {
-			this.globalSettings = globalLoad.settings;
-			this.globalSettingsLoadError = null;
-		} else {
-			this.globalSettingsLoadError = globalLoad.error;
-			this.recordError("global", globalLoad.error);
-		}
+		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global", this.errors);
+		if (!globalLoad.error) this.globalSettings = globalLoad.settings;
+		this.globalSettingsLoadError = globalLoad.error;
 
 		this.modifiedFields.clear();
 		this.modifiedNestedFields.clear();
@@ -988,20 +976,9 @@ export class SettingsManager {
 		this.modifiedProjectProfileFields.clear();
 		this.modifiedProjectProfileNestedFields.clear();
 
-		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.projectTrusted);
-		if (!projectLoad.error) {
-			this.projectSettings = projectLoad.settings;
-			this.projectSettingsLoadError = null;
-		} else {
-			this.projectSettingsLoadError = projectLoad.error;
-			this.recordError("project", projectLoad.error);
-		}
-		for (const [scope, settings] of [
-			["global", this.globalSettings],
-			["project", this.projectSettings],
-		] as const) {
-			for (const error of SettingsManager.shapeErrors(settings, scope)) this.recordError(scope, error);
-		}
+		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.errors, this.projectTrusted);
+		if (!projectLoad.error) this.projectSettings = projectLoad.settings;
+		this.projectSettingsLoadError = projectLoad.error;
 
 		this.mergeEffectiveSettings();
 	}
@@ -1081,9 +1058,9 @@ export class SettingsManager {
 		}
 	}
 
-	private recordError(scope: SettingsScope, error: unknown): void {
+	private recordError(scope: SettingsScope, kind: SettingsError["kind"], error: unknown): void {
 		const normalizedError = error instanceof Error ? error : new Error(String(error));
-		this.errors.push({ scope, error: normalizedError });
+		this.errors.push({ kind, scope, error: normalizedError });
 	}
 
 	private clearModifiedScope(scope: SettingsScope): void {
@@ -1103,9 +1080,14 @@ export class SettingsManager {
 	}
 
 	private enqueueWrite(scope: SettingsScope, task: () => void): void {
+		// A blocked save must reject the same flush() as a failed disk write.
+		const loadError = this.getLoadError(scope);
 		const write = this.writeQueue.then(() => {
 			if (scope === "project") {
 				this.assertProjectTrustedForWrite();
+			}
+			if (loadError) {
+				throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`, { cause: loadError });
 			}
 			task();
 			// A later accepted write may already have changed the effective values.
@@ -1113,7 +1095,7 @@ export class SettingsManager {
 			if (this.writeWatermark === write) this.notifySettingsObservers();
 		});
 		this.writeQueue = write.catch((error) => {
-			this.recordError(scope, error);
+			this.recordError(scope, "write", error);
 		});
 		this.writeWatermark = write;
 		void write.catch(() => {});
@@ -1149,7 +1131,7 @@ export class SettingsManager {
 
 	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings): void {
 		this.storage.withLock(scope, (current) => {
-			const settings = current ? (JSON.parse(current) as Settings) : {};
+			const settings = current ? parseSettingsObject(current) : {};
 			return JSON.stringify(merge(settings), null, 2);
 		});
 	}
@@ -1250,10 +1232,6 @@ export class SettingsManager {
 	private save(): void {
 		this.mergeEffectiveSettings(false);
 
-		if (this.globalSettingsLoadError) {
-			return;
-		}
-
 		const snapshotGlobalSettings = structuredClone(this.globalSettings);
 		const modifiedFields = new Set(this.modifiedFields);
 		const modifiedNestedFields = this.cloneModifiedNestedFields(this.modifiedNestedFields);
@@ -1277,11 +1255,7 @@ export class SettingsManager {
 	private saveProjectSettings(settings: Settings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
-		this.mergeEffectiveSettings();
-
-		if (this.projectSettingsLoadError) {
-			return;
-		}
+		this.mergeEffectiveSettings(false);
 
 		const snapshotProjectSettings = structuredClone(this.projectSettings);
 		const modifiedFields = new Set(this.modifiedProjectFields);
@@ -1361,6 +1335,12 @@ export class SettingsManager {
 		await this.writeWatermark;
 	}
 
+	/** The scope's latest load failure, independent of whether its diagnostics were reported. */
+	getLoadError(scope: SettingsScope): Error | null {
+		return scope === "global" ? this.globalSettingsLoadError : this.projectSettingsLoadError;
+	}
+
+	/** Drain diagnostics for display. Use getLoadError() and flush() for load and write outcomes. */
 	drainErrors(): SettingsError[] {
 		const drained = [...this.errors];
 		this.errors = [];

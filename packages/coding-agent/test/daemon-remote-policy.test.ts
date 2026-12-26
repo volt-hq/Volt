@@ -106,6 +106,26 @@ describe("voltd remote tool policy settings", () => {
 		);
 	});
 
+	it("refuses to start with settings that hold no object", { timeout: 30_000 }, async () => {
+		writeFileSync(join(agentDir, "settings.json"), "[]");
+		await expect(runVoltDaemon({ agentDir, foreground: false })).resolves.toBe(1);
+		expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain("failed to load global settings");
+	});
+
+	it(
+		"starts with a warning about an inactive profile's prompts, and keeps its tool policy",
+		{
+			timeout: 30_000,
+		},
+		async () => {
+			const { policy } = await serve({ remote: { denyTools: ["bash"] }, profiles: { inactive: { prompts: "" } } });
+			expect(policy).toEqual({ denyTools: ["bash"], toolsBlockedBy: [] });
+			expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain(
+				'warn daemon global settings: "profiles.inactive.prompts"',
+			);
+		},
+	);
+
 	it.each([{ relay: "canary" }, { relay: "" }, { relay: null }, { relay: true }, { relay: {} }])(
 		"refuses to start when remote.relay is $relay",
 		{ timeout: 30_000 },

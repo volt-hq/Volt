@@ -38,6 +38,7 @@ import {
 	renderStoreShow,
 } from "../../store/render.ts";
 import { resolveStoreSource } from "../../store/resolver.ts";
+import { flushStoreSettings, type StoreContext } from "../../store/settings.ts";
 import {
 	chooseStoreRemoveTarget,
 	chooseStoreUpdateTarget,
@@ -88,18 +89,16 @@ export class PackageCommands {
 	 * install, into the settings files of the conversation's cwd it reads
 	 * itself; the conversation loads them as it reloads.
 	 */
-	private getStorePackageManager(): DefaultPackageManager {
-		const packageManager = new DefaultPackageManager({
-			cwd: this.host.cwd(),
-			agentDir: getAgentDir(),
-			settingsManager: this.host.settings(),
-		});
+	private getStoreContext(): StoreContext {
+		const cwd = this.host.cwd();
+		const settingsManager = this.host.settings();
+		const packageManager = new DefaultPackageManager({ cwd, agentDir: getAgentDir(), settingsManager });
 		packageManager.setProgressCallback((event) => {
 			if (event.type === "start" && event.message) {
 				this.presenter.showStatus(formatStoreProgressMessage(event.source, event.message));
 			}
 		});
-		return packageManager;
+		return { cwd, settingsManager, packageManager, warn: (message) => this.presenter.showWarning(message) };
 	}
 
 	private async loadStoreCatalog(required: boolean): Promise<StoreCatalog | undefined> {
@@ -292,7 +291,8 @@ export class PackageCommands {
 		try {
 			this.presenter.showStatus(`Preparing store install for ${formatStoreSourceSummary(input)}...`);
 			const resolved = await resolveStoreSource({ input, catalog: storeCatalog, pinGit: true });
-			const packageManager = this.getStorePackageManager();
+			const store = this.getStoreContext();
+			const { packageManager } = store;
 			const catalogId = resolved.catalogPackage?.id;
 			const installed =
 				catalogId === undefined
@@ -306,8 +306,8 @@ export class PackageCommands {
 			}
 			const inspection = await inspectStorePackage({
 				source: resolved.source,
-				cwd: this.host.cwd(),
-				npmCommand: this.host.settings().getNpmCommand(),
+				cwd: store.cwd,
+				npmCommand: store.settingsManager.getNpmCommand(),
 			});
 			const plan = buildStoreInstallPlan({
 				resolved,
@@ -331,23 +331,19 @@ export class PackageCommands {
 				local: scope === "project",
 				scripts: "never",
 			});
-			await this.host.settings().flush();
-			if (this.reportStoreSettingsErrors(packageManager, plan.source, scope)) {
-				return;
-			}
+			await flushStoreSettings(store, plan);
 			if (
 				!(await this.confirmPackagePermissions(
 					packageManager,
 					// A local package is found where it was installed from.
-					storeReviewSource(plan.source, this.host.cwd()),
+					storeReviewSource(plan.source, store.cwd),
 					scope,
 					"Declining removes the package.",
 					{ installed: true },
 				))
 			) {
 				await packageManager.removeAndPersist(plan.source, { local: scope === "project" });
-				await this.host.settings().flush();
-				this.reportStoreSettingsErrors(packageManager, plan.source, scope);
+				await flushStoreSettings(store);
 				this.presenter.showStatus(`Removed ${targetLabel}: its permissions were not acknowledged`);
 				return;
 			}
@@ -364,9 +360,9 @@ export class PackageCommands {
 		}
 		try {
 			const resolved = await resolveStoreSource({ input, catalog: storeCatalog, pinGit: false });
-			const packageManager = this.getStorePackageManager();
+			const store = this.getStoreContext();
 			const selection = chooseStoreRemoveTarget(
-				packageManager,
+				store.packageManager,
 				resolved.source,
 				local ?? false,
 				resolved.catalogPackage?.id,
@@ -385,18 +381,15 @@ export class PackageCommands {
 				this.presenter.showWarning(`No matching package found for ${input}`);
 				return;
 			}
-			await this.removeInstalledStorePackage(
-				packageManager,
-				selection.target,
-				selection.target.actionSource ?? selection.target.source,
-			);
+			await this.removeInstalledStorePackage(store, selection.target, selection.target.actionSource);
 		} catch (error: unknown) {
 			this.presenter.showError(error instanceof Error ? error.message : String(error));
 		}
 	}
 
 	private async showStoreUpdateFlow(input?: string, catalog?: StoreCatalog): Promise<void> {
-		const packageManager = this.getStorePackageManager();
+		const store = this.getStoreContext();
+		const { packageManager } = store;
 		if (!input) {
 			const confirmed = await this.presenter.confirm("Store update", "Update all installed packages?");
 			if (!confirmed) {
@@ -469,8 +462,8 @@ export class PackageCommands {
 
 			const inspection = await inspectStorePackage({
 				source: resolved.source,
-				cwd: this.host.cwd(),
-				npmCommand: this.host.settings().getNpmCommand(),
+				cwd: store.cwd,
+				npmCommand: store.settingsManager.getNpmCommand(),
 			});
 			const plan = buildStoreInstallPlan({
 				resolved,
@@ -504,16 +497,14 @@ export class PackageCommands {
 			) {
 				// The new pin was never configured: dropping its checkout leaves the installed pin as it was.
 				await packageManager.removeAndPersist(plan.source, { local });
+				await flushStoreSettings(store);
 				this.presenter.showStatus(`Kept ${currentLabel}: the update's permissions were not acknowledged`);
 				return;
 			}
 			// The new pin takes over the installed one's settings entry, and the installed pin's checkout goes.
 			packageManager.addSourceToSettings(plan.source, { local, scripts: "never", replace: target.source });
 			await packageManager.removeAndPersist(target.actionSource ?? target.source, { local });
-			await this.host.settings().flush();
-			if (this.reportStoreSettingsErrors(packageManager, plan.source, target.scope)) {
-				return;
-			}
+			await flushStoreSettings(store, plan);
 			await this.offerStoreReload(`Updated ${currentLabel} to ${targetLabel}`);
 		} catch (error: unknown) {
 			this.presenter.showError(error instanceof Error ? error.message : String(error));
@@ -741,8 +732,8 @@ export class PackageCommands {
 	}
 
 	private async showInstalledPackages(): Promise<void> {
-		const packageManager = this.getStorePackageManager();
-		const packages = packageManager.listConfiguredPackages();
+		const store = this.getStoreContext();
+		const packages = store.packageManager.listConfiguredPackages();
 		if (packages.length === 0) {
 			this.presenter.showStatus("No packages installed");
 			return;
@@ -768,14 +759,11 @@ export class PackageCommands {
 
 		const pkg = labels.get(selection);
 		if (pkg) {
-			await this.showInstalledStorePackageActions(packageManager, pkg);
+			await this.showInstalledStorePackageActions(store, pkg);
 		}
 	}
 
-	private async showInstalledStorePackageActions(
-		packageManager: DefaultPackageManager,
-		pkg: ConfiguredPackage,
-	): Promise<void> {
+	private async showInstalledStorePackageActions(store: StoreContext, pkg: ConfiguredPackage): Promise<void> {
 		const sourceLabel = formatStoreSourceSummary(pkg.source);
 		const action = await this.presenter.select(`${pkg.scope}: ${sourceLabel}`, [
 			"Show details",
@@ -796,19 +784,15 @@ export class PackageCommands {
 					`Installed path: ${pkg.installedPath ?? "not installed"}`,
 				].join("\n"),
 			);
-			await this.showInstalledStorePackageActions(packageManager, pkg);
+			await this.showInstalledStorePackageActions(store, pkg);
 			return;
 		}
 		if (action === "Update") {
-			await this.updateInstalledStorePackage(packageManager, pkg);
+			await this.updateInstalledStorePackage(store.packageManager, pkg);
 			return;
 		}
 		if (action === "Remove") {
-			await this.removeInstalledStorePackage(
-				packageManager,
-				{ source: pkg.source, scope: pkg.scope },
-				pkg.actionSource,
-			);
+			await this.removeInstalledStorePackage(store, { source: pkg.source, scope: pkg.scope }, pkg.actionSource);
 		}
 	}
 
@@ -832,7 +816,7 @@ export class PackageCommands {
 	}
 
 	private async removeInstalledStorePackage(
-		packageManager: DefaultPackageManager,
+		store: StoreContext,
 		target: StoreScopeTarget,
 		removeSource = target.source,
 	): Promise<void> {
@@ -852,13 +836,10 @@ export class PackageCommands {
 			return;
 		}
 		try {
-			const removed = await packageManager.removeAndPersist(removeSource, {
+			const removed = await store.packageManager.removeAndPersist(removeSource, {
 				local: target.scope === "project",
 			});
-			await this.host.settings().flush();
-			if (this.reportStoreSettingsErrors(packageManager, removeSource, target.scope)) {
-				return;
-			}
+			await flushStoreSettings(store);
 			if (!removed) {
 				this.presenter.showWarning(`No matching package found for ${targetLabel}`);
 				return;
@@ -867,25 +848,6 @@ export class PackageCommands {
 		} catch (error: unknown) {
 			this.presenter.showError(error instanceof Error ? error.message : String(error));
 		}
-	}
-
-	private reportStoreSettingsErrors(
-		packageManager: DefaultPackageManager,
-		source: string,
-		scope: StoreInstallScope,
-	): boolean {
-		const settingsErrors = this.host.settings().drainErrors();
-		if (settingsErrors.length === 0) {
-			return false;
-		}
-		const installedPath = packageManager.getInstalledPath(source, scope);
-		for (const { scope: errorScope, error } of settingsErrors) {
-			this.presenter.showWarning(`${errorScope} settings: ${error.message}`);
-		}
-		if (installedPath) {
-			this.presenter.showWarning(`Package was installed at ${installedPath}, but settings persistence failed.`);
-		}
-		return true;
 	}
 
 	/**

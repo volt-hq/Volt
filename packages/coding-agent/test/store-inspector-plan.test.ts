@@ -158,6 +158,28 @@ writeFileSync(${JSON.stringify(sentinelPath)}, "loaded");
 		expect(inspection.discoveredResources.themes).toEqual(["themes/dark.json"]);
 	});
 
+	it("applies manifest overrides to skill directories before displaying paths", async () => {
+		for (const name of ["disabled", "excluded"]) {
+			mkdirSync(join(packageDir, "skills", name));
+			writeFileSync(join(packageDir, "skills", name, "SKILL.md"), name);
+		}
+		const skills = ["skills/*", "!skills/*", "+./skills/helper", "+skills/disabled", "-skills/disabled"];
+		writeFileSync(join(packageDir, "package.json"), JSON.stringify({ volt: { skills } }));
+
+		const preview = await inspectStorePackage({ source: packageDir, cwd: tempDir });
+		expect(preview.discoveredResources.skills).toEqual(["skills/helper/SKILL.md"]);
+		expect(preview.discoveredResources).toEqual(await resolveRuntimeResources(packageDir));
+	});
+
+	it("keeps the first manifest path to a symlinked resource", async () => {
+		createDirectorySymlinkSync(join(packageDir, "skills"), join(packageDir, "alias"));
+		writeFileSync(join(packageDir, "package.json"), JSON.stringify({ volt: { skills: ["alias", "skills"] } }));
+
+		const preview = await inspectStorePackage({ source: packageDir, cwd: tempDir });
+		expect(preview.discoveredResources.skills).toEqual(["alias/helper/SKILL.md"]);
+		expect(preview.discoveredResources).toEqual(await resolveRuntimeResources(packageDir));
+	});
+
 	it("matches runtime loading for nested conventional skill markdown files", async () => {
 		const nestedPackageDir = join(tempDir, "nested-skill-markdown-pkg");
 		mkdirSync(join(nestedPackageDir, "skills", "nested"), { recursive: true });
@@ -251,6 +273,19 @@ writeFileSync(${JSON.stringify(sentinelPath)}, "loaded");
 		expect(inspection.warnings[0]).toContain("Failed to read package metadata:");
 		expect(inspection.discoveredResources).toEqual(runtimeResources);
 		expect(inspection.discoveredResources.extensions).toEqual(["extensions/ext.ts"]);
+	});
+
+	it("warns about a null volt field but discovers conventional resources like the runtime", async () => {
+		writeFileSync(join(packageDir, "package.json"), JSON.stringify({ volt: null }));
+
+		const preview = await inspectStorePackage({ source: packageDir, cwd: tempDir });
+		expect(preview.warnings).toContain(
+			'Invalid extension manifest: The "volt" field of package.json must be an object',
+		);
+		expect(preview.discoveredResources.extensions).toEqual(["extensions/example.ts"]);
+		expect(preview.discoveredResources.skills).toEqual(["skills/helper/SKILL.md"]);
+		expect(preview.discoveredResources).toEqual(await resolveRuntimeResources(packageDir));
+		expect(existsSync(sentinelPath)).toBe(false);
 	});
 
 	it("preserves empty volt manifests during inspection to match runtime loading", async () => {

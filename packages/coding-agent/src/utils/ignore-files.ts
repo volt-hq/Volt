@@ -6,10 +6,6 @@ const IGNORE_FILE_NAMES = [".gitignore", ".ignore", ".fdignore"];
 
 export type IgnoreMatcher = ReturnType<typeof ignore>;
 
-export function createIgnoreMatcher(): IgnoreMatcher {
-	return ignore();
-}
-
 function hasDirectorySeparator(pattern: string): boolean {
 	const withoutTrailingSlash = pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
 	return withoutTrailingSlash.includes("/");
@@ -43,7 +39,8 @@ function prefixIgnorePattern(line: string, prefix: string): string | null {
 	return negated ? `!${escaped}` : escaped;
 }
 
-export function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string): void {
+export function createIgnoreMatcher(dir: string, rootDir: string, parent?: IgnoreMatcher): IgnoreMatcher {
+	let matcher = parent ?? ignore();
 	const relativeDir = relative(rootDir, dir);
 	const prefix = relativeDir ? `${relativeDir.split(sep).join("/")}/` : "";
 
@@ -56,9 +53,11 @@ export function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string):
 				.split(/\r?\n/)
 				.map((line) => prefixIgnorePattern(line, prefix))
 				.filter((line): line is string => Boolean(line));
-			if (patterns.length > 0) {
-				ig.add(patterns);
-			}
+			if (patterns.length === 0) continue;
+			// A nested rule can fail at match time. Never add it to a sibling's matcher.
+			if (parent && matcher === parent) matcher = ignore().add(parent);
+			matcher.add(patterns);
 		} catch {}
 	}
+	return matcher;
 }
