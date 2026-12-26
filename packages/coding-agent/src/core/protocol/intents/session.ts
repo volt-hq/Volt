@@ -139,8 +139,9 @@ export const exportJsonlIntent = defineIntent({
 
 /**
  * Deletes a stored session of the conversation's workspace after writing its
- * recovery snapshot. A session open in this host is refused; one another
- * process holds is refused by its lock.
+ * recovery snapshot. A session open in this host is refused; one open in
+ * another closes first when nobody uses it, where the host can have it closed
+ * (`withStoredSession`). One still open is refused by its lock.
  */
 export const deleteSessionIntent = defineIntent({
 	name: "delete_session",
@@ -166,10 +167,8 @@ export const deleteSessionIntent = defineIntent({
 			throw new IntentRejectedError("invalid_input", `Session not found in current workspace: ${input.sessionId}`);
 		}
 		refuseOpen();
-		const { deleted, trashed } = await deleteStoredSession(
-			stored.ref,
-			conversation.session.settingsManager.getScratchRoot(),
-		);
+		const remove = () => deleteStoredSession(stored.ref, conversation.session.settingsManager.getScratchRoot());
+		const { deleted, trashed } = await (ctx.services.withStoredSession?.(input.sessionId, remove) ?? remove());
 		if (!deleted) throw new IntentRejectedError("invalid_input", `Session not found: ${input.sessionId}`);
 		return { trashed };
 	},

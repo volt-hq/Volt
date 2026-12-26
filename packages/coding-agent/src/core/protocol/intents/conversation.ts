@@ -470,7 +470,8 @@ export const setFastModeIntent = defineIntent({
 /**
  * `sessionId` renames another session: one open in this host through its
  * own log, a stored one of any session directory the `sessions` query lists
- * by writing its log.
+ * by writing its log. A stored one open elsewhere closes first when nobody
+ * uses it, where the host can have it closed (`withStoredSession`).
  */
 export const setSessionNameIntent = defineIntent({
 	name: "set_session_name",
@@ -496,12 +497,15 @@ export const setSessionNameIntent = defineIntent({
 		}
 		const stored = await findStoredSession(conversation, sessionId, "all");
 		if (!stored) throw new IntentRejectedError("invalid_input", `Session not found: ${sessionId}`);
-		const manager = await SessionManager.open(stored.ref);
-		try {
-			await manager.logWriter.appendSessionInfo(name);
-		} finally {
-			await manager.closePersistence();
-		}
+		const rename = async () => {
+			const manager = await SessionManager.open(stored.ref);
+			try {
+				await manager.logWriter.appendSessionInfo(name);
+			} finally {
+				await manager.closePersistence();
+			}
+		};
+		await (ctx.services.withStoredSession?.(sessionId, rename) ?? rename());
 		return name;
 	},
 });

@@ -224,6 +224,12 @@ export interface IntentServices {
 	readonly reviewDiscussions?: ReviewDiscussionService;
 	/** A paired device's findings chats, which the daemon keeps for its pairing and workspace. */
 	readonly reviewFindingsChats?: ReviewFindingsChatService;
+	/**
+	 * Run `change`, which renames or deletes the stored session `sessionId`, while no conversation has it open: one
+	 * nobody shows and nothing runs in closes first, one in use is rejected `unavailable`. On a host without it the
+	 * log's lock alone refuses the change.
+	 */
+	readonly withStoredSession?: <T>(sessionId: string, change: () => Promise<T>) => Promise<T>;
 	readonly subagents?: IntentSubagentServices;
 	readonly subscriptionUsage?: SubscriptionUsageService;
 	readonly keepAwake?: IntentKeepAwakeService;

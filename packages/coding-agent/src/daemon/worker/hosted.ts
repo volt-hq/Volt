@@ -8,7 +8,8 @@
  * the review sources they write through (siblings), and the targets of moves
  * an extension starts for a client (moved). A claim for a conversation
  * another worker hosts is refused; a stored session an extension switches
- * to is then left to that worker. Every hosted conversation is released
+ * to is then left to that worker. A stored session a client deletes or
+ * renames is claimed for the change alone. Every hosted conversation is released
  * once it closed; a group closes as one, what it claimed first and its
  * top-level conversation last, which also closes the group when it closes
  * on its own (it lost its log). Each hosted conversation's Git state is
@@ -27,6 +28,7 @@ import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
 import { sameFilesystemLocation } from "../../core/host/session-summaries.ts";
 import type { HostedRedirect, RedirectTarget } from "../../core/host/targets.ts";
+import { IntentRejectedError } from "../../core/protocol/intents/types.ts";
 import { HostReviewDiscussionService, type ReviewDiscussionService } from "../../core/review-discussions.ts";
 import { ReviewSourceUnavailableError } from "../../core/review-links.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
@@ -172,13 +174,7 @@ export class WorkerConversations {
 				if (this.hosted.has(ref.sessionId)) {
 					throw new WorkerRequestError("claimed", "another conversation in this worker hosts that source");
 				}
-				await this.claim(ref.sessionId, "sibling", requester.id);
-				try {
-					return await write();
-				} finally {
-					this.pendingClaims.delete(ref.sessionId);
-					await this.client.released(ref.sessionId).catch(() => undefined);
-				}
+				return this.whileClaimed(requester, ref.sessionId, write);
 			},
 			createSibling: (source, ref, assertCurrent) => this.openSibling(source, ref, assertCurrent),
 		});
@@ -316,6 +312,33 @@ export class WorkerConversations {
 		return this.reviews.forRuntime(conversation);
 	}
 
+	/**
+	 * Run `change`, which writes or deletes the stored session `sessionId`, for a client on `requester`, while no
+	 * worker hosts that session: a group that hosts it and is detached and idle closes first, as its TTL would close
+	 * it. Rejected `unavailable` when that group is in use, or does not close in time.
+	 */
+	withStoredSession<T>(requester: HostedConversation, sessionId: string, change: () => Promise<T>): Promise<T> {
+		return this.whileClaimed(requester, sessionId, change, async (error) => {
+			switch (error instanceof WorkerRequestError ? error.code : undefined) {
+				case "claimed":
+					throw new IntentRejectedError(
+						"unavailable",
+						`Session ${sessionId} is in use: it, or a conversation it is open with, is shown or runs work`,
+					);
+				case "retiring":
+					throw new IntentRejectedError(
+						"unavailable",
+						`Session ${sessionId} did not close within ${SIBLING_CLAIM_WAIT_MS / 1000} seconds; try again later`,
+					);
+				case "not_found":
+					// Another workspace's, which this worker may not claim: the log's lock alone refuses an open one.
+					return change();
+				default:
+					throw error;
+			}
+		});
+	}
+
 	/** The worker stops: review effects fail from here, and nothing more is claimed. */
 	beginStopping(): void {
 		this.stopping = true;
@@ -327,8 +350,8 @@ export class WorkerConversations {
 
 	/**
 	 * Claim `sessionId` from the daemon before it opens here. Rejects with code
-	 * `claimed` when another worker hosts it. A sibling claim waits while the
-	 * daemon retires a detached, idle worker that hosted it (`retiring`).
+	 * `claimed` when a worker hosts it. A sibling claim waits while the daemon
+	 * closes the detached, idle group that hosted it (`retiring`).
 	 */
 	private async claim(
 		sessionId: string,
@@ -349,6 +372,30 @@ export class WorkerConversations {
 			await new Promise((resolve) => setTimeout(resolve, SIBLING_CLAIM_RETRY_MS));
 		}
 		this.pendingClaims.add(sessionId);
+	}
+
+	/**
+	 * Run `use` while `sessionId`, which does not open here, is claimed for `requester`'s group, and release it.
+	 * `refused` answers instead when the claim fails; without it the claim's error is thrown.
+	 */
+	private async whileClaimed<T>(
+		requester: HostedConversation,
+		sessionId: string,
+		use: () => Promise<T>,
+		refused?: (error: unknown) => Promise<T>,
+	): Promise<T> {
+		try {
+			await this.claim(sessionId, "sibling", requester.id);
+		} catch (error) {
+			if (refused) return refused(error);
+			throw error;
+		}
+		try {
+			return await use();
+		} finally {
+			this.pendingClaims.delete(sessionId);
+			await this.client.released(sessionId).catch(() => undefined);
+		}
 	}
 
 	/**

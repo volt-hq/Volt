@@ -1309,17 +1309,22 @@ export class WorkerRegistry {
 				return ok;
 			}
 			case "worker_hosts": {
-				// A conversation the worker hosts already is in some group, maybe another's: a claim never moves
-				// it, and the release that would follow a granted one would drop it while it is open.
-				if (record.hosts.has(request.sessionId)) {
+				// A claim never moves a conversation the worker hosts already: the release that would follow a
+				// granted one would drop it while it is open. Only a sibling claim from another group may have
+				// it closed first (`claim`).
+				const parentTop = this.topOf(record, request.parentSessionId);
+				const hosted = record.hosts.get(request.sessionId);
+				if (hosted !== undefined && (request.kind !== "sibling" || hosted.top === parentTop?.id)) {
 					return refuse("claimed", "the worker hosts that conversation already");
 				}
 				// A worker claims only its own workspace's stored sessions, and a `--no-session` one also the
 				// conversations in its memory, which only its client reaches.
-				const parentTop = this.topOf(record, request.parentSessionId);
 				const session = parentTop?.conversation.spec?.session;
 				let ref: SessionReference | null | undefined;
-				if (request.inMemory === true) {
+				if (hosted !== undefined) {
+					// Its workspace is the worker's. `claim` grants nothing while it is hosted, so no log is kept.
+					ref = null;
+				} else if (request.inMemory === true) {
 					if (record.exclusiveTo !== undefined) ref = null;
 				} else {
 					ref = await this.options
@@ -1489,9 +1494,9 @@ export class WorkerRegistry {
 	 * the group of the conversation `parentSessionId` it hosts. Refused unless
 	 * the worker is live with a control connection, its generation is current
 	 * and its workspace admits, the parent's group is not closing, and no
-	 * registered worker hosts the session. A sibling claim of a session a
-	 * detached, idle group hosts closes that group early, as its TTL would
-	 * (`retiring`: the claimant retries).
+	 * registered worker hosts the session. A sibling claim of a session another
+	 * group hosts, in this worker or another, closes that group early when it is
+	 * detached and idle, as its TTL would (`retiring`: the claimant retries).
 	 */
 	private claim(
 		record: WorkerRecord,
@@ -1514,25 +1519,24 @@ export class WorkerRegistry {
 		if (parent.conversation.state !== "open") {
 			return { code: "closing", message: "the parent conversation is closing" };
 		}
-		// Hosted meanwhile (an open routed it here as a conversation of its own): never claimed into another group.
-		if (record.hosts.has(sessionId))
-			return { code: "claimed", message: "the worker hosts that conversation already" };
+		// Hosted, maybe only since the claim arrived (an open routed it): never claimed into another group.
 		const owner = this.hostOf(sessionId);
 		if (owner) {
-			// A review source or discussion a detached, idle group keeps only until its TTL runs: retention
-			// closes that group now, and the claimant retries once it was released.
+			// A conversation a detached, idle group keeps only until its TTL runs: retention closes that group
+			// now, and the claimant retries once it was released. The claimant's own group never closes for it.
 			const ownerTop = this.topOf(owner, sessionId);
 			if (
 				kind === "sibling" &&
 				owner.workspaceName === record.workspaceName &&
 				ownerTop !== undefined &&
+				ownerTop.id !== parent.id &&
 				(owner.state === "retiring" ||
 					ownerTop.conversation.state === "closing" ||
 					this.expire(owner, ownerTop.id, "sibling_claim"))
 			) {
 				return { code: "retiring", message: "the conversation is being closed where it is hosted; retry" };
 			}
-			return { code: "claimed", message: "another worker hosts that conversation" };
+			return { code: "claimed", message: "a worker hosts that conversation already" };
 		}
 		if (record.hosts.size >= MAX_WORKER_HOSTED_SESSIONS) {
 			return { code: "too_many", message: "the worker hosts too many conversations" };
