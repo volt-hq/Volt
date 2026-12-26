@@ -57,8 +57,8 @@ async function findExactSessionInfoInStore(
 /**
  * The stored session `sessionId`: in `sessionDir` when given, else in the
  * directories in `first`, then in the default store. A store that cannot be
- * read is skipped; when none could be read, the lookup fails with their
- * errors.
+ * read is skipped; when none could be read, the lookup fails with the error
+ * of the only one, or with those of all.
  */
 export async function findSessionByExactId(
 	sessionId: string,
@@ -93,6 +93,7 @@ export async function findSessionByExactId(
 		if (info) return { ref: info.ref, cwd: info.cwd };
 	}
 	if (readableStores === 0 && storeErrors.length > 0) {
+		if (storeErrors.length === 1) throw storeErrors[0];
 		throw new AggregateError(storeErrors, "Could not look up an exact session ID in any session store");
 	}
 	return undefined;

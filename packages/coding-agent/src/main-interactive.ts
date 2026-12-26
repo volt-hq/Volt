@@ -12,7 +12,7 @@ import {
 	type StartupContext,
 } from "./cli/startup.ts";
 import { StartupTerminal, shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
-import { resolveTuiStartupTarget, startupLooksUpStore } from "./cli/tui-startup.ts";
+import { resolveTuiStartupTarget, startupLooksUpStore, type TuiStartupExit } from "./cli/tui-startup.ts";
 import { createWorkerSpawnOptions } from "./cli/worker-options.ts";
 import { answerHostPrompt } from "./client/host-prompt.ts";
 import { resolveConversationProject } from "./core/project-trust.ts";
@@ -115,7 +115,12 @@ export async function runInteractive(
 						}
 					}
 				: promptConfirm,
-		});
+		}).catch(
+			(error: unknown): TuiStartupExit => ({
+				exit: 1,
+				message: error instanceof Error ? error.message : String(error),
+			}),
+		);
 		if ("exit" in startup) {
 			await connector.dispose();
 			if (view) {

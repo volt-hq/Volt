@@ -23,7 +23,6 @@ import {
 } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage } from "./core/auth-storage.ts";
-import { ConversationLockedError } from "./core/conversation-log/conversation-lock.ts";
 import type { ExtensionDefinition, ExtensionMode, LoadExtensionsResult } from "./core/extensions/types.ts";
 import { GitContextProviderPool } from "./core/git-context-provider-pool.ts";
 import { ConversationHost } from "./core/host/conversation-host.ts";
@@ -320,21 +319,15 @@ function toExtensionMode(appMode: AppMode): ExtensionMode {
 	return appMode === "interactive" || appMode === "rpc" ? "rpc" : appMode === "json" ? "json" : "print";
 }
 
-async function forkSessionOrExit(
+function forkSession(
 	source: Extract<ResolvedSession, { type: "path" | "local" | "global" }>,
 	cwd: string,
 	sessionDir?: string,
 	sessionId?: string,
 ): Promise<SessionManager> {
-	try {
-		return source.type === "path"
-			? await SessionManager.importFromJsonl(source.path, cwd, sessionDir, { id: sessionId })
-			: await SessionManager.forkFrom(source.ref, cwd, sessionDir, { id: sessionId });
-	} catch (error: unknown) {
-		const message = error instanceof Error ? error.message : String(error);
-		console.error(chalk.red(`Error: ${message}`));
-		process.exit(1);
-	}
+	return source.type === "path"
+		? SessionManager.importFromJsonl(source.path, cwd, sessionDir, { id: sessionId })
+		: SessionManager.forkFrom(source.ref, cwd, sessionDir, { id: sessionId });
 }
 
 async function createSessionManager(
@@ -362,7 +355,7 @@ async function createSessionManager(
 			case "path":
 			case "local":
 			case "global":
-				return forkSessionOrExit(resolved, cwd, sessionDir, parsed.sessionId);
+				return forkSession(resolved, cwd, sessionDir, parsed.sessionId);
 
 			case "not_found":
 				console.error(chalk.red(`No session found matching '${resolved.arg}'`));
@@ -387,7 +380,7 @@ async function createSessionManager(
 					console.log(chalk.dim("Aborted."));
 					process.exit(0);
 				}
-				return forkSessionOrExit(resolved, cwd, sessionDir);
+				return forkSession(resolved, cwd, sessionDir);
 			}
 
 			case "not_found":
@@ -597,9 +590,7 @@ export async function runInProcess(parsed: Args, appMode: AppMode, context: Star
 		initialSessionManager = await createSessionManager(parsed, cwd, effectiveSessionDir, startupSettingsManager);
 	} catch (error) {
 		if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
-		// Another process has the session open for writing.
-		if (!(error instanceof ConversationLockedError)) throw error;
-		console.error(chalk.red(`Error: ${error.message}`));
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
 		process.exit(1);
 	}
 	// From this point until the host opens the startup conversation, this is the sole
