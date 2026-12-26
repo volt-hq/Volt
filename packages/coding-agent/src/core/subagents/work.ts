@@ -6,10 +6,13 @@
  * persisted), and a nested child's `parentWorkId` is its parent run's id in
  * the parent conversation's log.
  *
- * The kind delivers nothing (the tool that started a child returns its
- * result), is cancellable, survives a restart suspended, and resumes only
+ * The kind delivers nothing by itself (the tool that started a child returns
+ * its result), is cancellable, survives a restart suspended, and resumes only
  * when a client or the model asks: a resume reopens the child's log, then
- * prompts the child to finish its task. A stop of the conversation (`abort`)
+ * prompts the child to finish its task. The end of a run that a tool started
+ * and a client resumed is queued as a quiet notice, which says how to read the
+ * result: the call that would have returned it is over. A run the model resumes
+ * returns its result to that call. A stop of the conversation (`abort`)
  * leaves subagents alone; a tool's own subagents end with its call. A paired
  * remote device observes subagents but may not cancel or resume their work,
  * as it could not abort or start them before work items; it still stops one

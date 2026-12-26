@@ -562,9 +562,11 @@ export type ConversationWorkFinish = Omit<WorkFinishedEntryPayload, "workId"> & 
 	/**
 	 * The notice a completed or failed `message` or `wake` item queues: its
 	 * text (a line naming the work and its outcome by default), or `false` to
-	 * deliver nothing.
+	 * deliver nothing. `delivery: "message"` queues it quietly although the
+	 * item's recorded delivery is `none`; without it, a `none` item delivers
+	 * nothing.
 	 */
-	readonly deliver?: false | { readonly text: string };
+	readonly deliver?: false | { readonly text: string; readonly delivery?: "message" };
 };
 
 export interface ConversationWorkFinished {
@@ -589,7 +591,8 @@ export interface ConversationWork {
 	 * kind queues its notice in the same batch: a host steer whose
 	 * `work_notice` custom message carries the result's metadata. A `wake`
 	 * notice starts a turn on an idle conversation; a `message` notice rides
-	 * the next turn. Both survive a restart as durable queued input.
+	 * the next turn. Both survive a restart as durable queued input. A finish
+	 * whose `deliver` asks for `message` queues one for a `none` item too.
 	 */
 	finish(workId: string, finish: ConversationWorkFinish): Promise<ConversationWorkFinished>;
 	/** Withdraw a queued host input, such as a notice whose result was already read. False once it is delivered or settled. */

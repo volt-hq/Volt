@@ -22,10 +22,13 @@
  * the kind's detail reach clients through the live `work/<workId>` value
  * (live.ts), so clients read output again only when its value changes; a
  * finished item's notice follows its kind's delivery (RFC §7.1): it commits
- * with the finish and carries metadata only. Work belongs to the turn that
- * started (or resumed) it, so once the host fences that turn
- * (`Conversation.fenceTurn`) the work finishes without a notice, however long
- * it runs afterwards, and a notice still queued is withdrawn.
+ * with the finish and carries metadata only. Work a tool call started and a
+ * client resumed has lost the call that waited for it: the text its executor
+ * gives is queued as a quiet notice (`message`) although its kind delivers
+ * nothing. Work belongs to the turn that started it, or whose own call resumed
+ * it, so once the host fences that turn (`Conversation.fenceTurn`) the work
+ * finishes without a notice, however long it runs afterwards, and a notice
+ * still queued is withdrawn. Work a client resumed belongs to no turn.
  *
  * Work of a kind that needs approval starts `awaiting_approval`; its
  * executor runs once `approve` checkpoints `running`, and a cancel or close
@@ -466,6 +469,8 @@ interface ActiveWork {
 	cancelling: boolean;
 	/** The conversation is closing: a cancelled execution leaves resumable work open and interrupts other work. */
 	closing: boolean;
+	/** A client resumed it: no tool call waits for its result. */
+	readonly byClient: boolean;
 	/** Work awaiting approval: resolves true once approved, false once it is stopped first. */
 	readonly approval?: PromiseWithResolvers<boolean>;
 	/** The executor's outcome no longer counts: the work is being finished, or was left. */
@@ -731,9 +736,12 @@ export class WorkRegistry {
 	 * Continue suspended work: open running work of a resumable kind that no
 	 * executor runs. Its kind prepares it first; a `running` checkpoint then
 	 * records that it runs again. A preparation that fails leaves the work
-	 * suspended, unless it was cancelled meanwhile.
+	 * suspended, unless it was cancelled meanwhile. `byClient`: a client
+	 * resumes it, and not a call of the running turn, so stopping that turn
+	 * does not concern it, and the end of work a tool call started reaches the
+	 * model as a quiet notice.
 	 */
-	async resume(workId: string): Promise<WorkRecord> {
+	async resume(workId: string, { byClient = false }: { readonly byClient?: boolean } = {}): Promise<WorkRecord> {
 		this.assertOpen();
 		await this.reconcile();
 		const record = this.requireOpen(workId);
@@ -747,11 +755,11 @@ export class WorkRegistry {
 			throw new WorkError("unavailable", `Work of kind ${record.kind} cannot resume in this host`);
 		}
 		this.reserve(definition, workId);
-		// Resumed work belongs to the turn that resumes it.
-		const turnId = this.host.turnId();
+		// Resumed work belongs to the turn whose call resumes it; a client's resume is of no turn.
+		const turnId = byClient ? undefined : this.host.turnId();
 		let active: ActiveWork;
 		try {
-			active = this.attach(record, definition);
+			active = this.attach(record, definition, byClient);
 		} finally {
 			this.release(definition);
 		}
@@ -1073,7 +1081,7 @@ export class WorkRegistry {
 		else this.starting.delete(definition.kind);
 	}
 
-	private attach(record: WorkRecord, definition: WorkKindDefinition): ActiveWork {
+	private attach(record: WorkRecord, definition: WorkKindDefinition, byClient = false): ActiveWork {
 		const active: ActiveWork = {
 			workId: record.workId,
 			definition,
@@ -1083,6 +1091,7 @@ export class WorkRegistry {
 			writes: Promise.resolve(),
 			cancelling: false,
 			closing: false,
+			byClient,
 			...(record.state === "awaiting_approval" ? { approval: Promise.withResolvers<boolean>() } : {}),
 			detached: false,
 			lastCheckpoint: Number.NEGATIVE_INFINITY,
@@ -1250,11 +1259,13 @@ export class WorkRegistry {
 			record && text.trim().length > 0
 				? `${record.title} (${record.kind} ${record.workId}) ${outcome === "failed" ? "failed" : "completed"}.\n${text}`
 				: undefined;
+		// The call that started the work ended before a client resumed it: only a notice tells the model.
+		const quiet = active.byClient && record?.toolCallId !== undefined ? { delivery: "message" as const } : {};
 		return {
 			outcome,
 			...(Object.keys(result).length === 0 ? {} : { result }),
 			...(typeof error === "string" ? { error: workText(error) } : {}),
-			...(!delivers ? { deliver: false as const } : own === undefined ? {} : { deliver: { text: own } }),
+			...(!delivers ? { deliver: false as const } : own === undefined ? {} : { deliver: { text: own, ...quiet } }),
 		};
 	}
 

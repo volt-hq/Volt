@@ -1191,6 +1191,16 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		return this.deliveryMeta.get(delivery.deliveryId)?.wake !== false;
 	}
 
+	/**
+	 * The steers the next request takes: all of them, or the next that wakes. Quiet input queued before
+	 * it rides along in either mode, since it asks for no answer of its own.
+	 */
+	private nextSteers(): readonly InboxDelivery<AgentDeliveryKind, AgentMessage>[] {
+		const steers = this.inbox.select("steer", "all");
+		const next = this.modes.steer === "all" ? -1 : steers.findIndex((delivery) => this.wakes(delivery));
+		return next === -1 ? steers : steers.slice(0, next + 1);
+	}
+
 	private hasWakingInput(kind?: AgentDeliveryKind): boolean {
 		return this.inbox.list(kind).some((delivery) => this.wakes(delivery));
 	}
@@ -1499,7 +1509,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		// A retried request and its continuation run before a pending prompt is delivered.
 		if (!hasIndependentRequest) run.holdPrompts = false;
 		const prompts = run.holdPrompts ? [] : this.inbox.select("prompt", "all");
-		let selected = [...prompts, ...this.inbox.select("steer", this.modes.steer)];
+		let selected = [...prompts, ...this.nextSteers()];
 		const followUps = (firstDecision && start.drainFollowUpsFirst) || !hasIndependentRequest;
 		if (selected.length === 0 && followUps) {
 			selected = [...this.inbox.select("followUp", this.modes.followUp)];
@@ -1508,7 +1518,6 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		const requesting =
 			hasIndependentRequest ||
 			selected.some((delivery) => this.wakes(delivery)) ||
-			this.hasWakingInput("steer") ||
 			(followUps && this.inbox.hasPending("followUp"));
 		if (!requesting) selected = [];
 		const suggested: AgentLoopNextAction =
@@ -2733,10 +2742,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	}
 
 	/**
-	 * Finish open work. A completed or failed result of a delivering kind
-	 * commits its notice in the same batch, as a host steer; a `wake` notice
-	 * then starts a turn on an idle conversation. Work fenced with its turn
-	 * finishes without one.
+	 * Finish open work. A completed or failed result of a delivering kind, or
+	 * one whose finish asks for a delivery itself, commits its notice in the
+	 * same batch, as a host steer; a `wake` notice then starts a turn on an
+	 * idle conversation. Work fenced with its turn finishes without one.
 	 */
 	private async finishWork(workId: string, finish: ConversationWorkFinish): Promise<ConversationWorkFinished> {
 		this.assertActive();
@@ -2749,10 +2758,11 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				throw new ConversationError("invalid_argument", `Work ${JSON.stringify(workId)} is not open`);
 			}
 			const turnId = this.workTurns.get(workId);
+			const delivery = (deliver ? deliver.delivery : undefined) ?? record.delivery;
 			const notice =
 				deliver !== false &&
 				!this.fencedWork.has(workId) &&
-				record.delivery !== "none" &&
+				delivery !== "none" &&
 				(payload.outcome === "completed" || payload.outcome === "failed")
 					? workNotice(record, payload, deliver?.text)
 					: undefined;
@@ -2763,7 +2773,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				this.forgetWorkTurn(workId);
 				return { record: this.workRecord(workId) };
 			}
-			const wake = record.delivery === "wake";
+			const wake = delivery === "wake";
 			const queuedInput: ClientInputQueuedPayload = {
 				delivery: "steer",
 				message: "",
