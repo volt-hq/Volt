@@ -127,6 +127,7 @@ import {
 	VERSION,
 } from "../../config.ts";
 import type { ExtensionUIDialogOptions } from "../../core/extensions/index.ts";
+import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, MODEL_NOT_RESTORED } from "../../core/host/host-notices.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCompactionSummaryMessage } from "../../core/messages.ts";
@@ -589,10 +590,20 @@ export class InteractiveMode {
 	/** The live state of the conversation the TUI shows: extension panels and title, notices, dialogs, and approvals. */
 	private readonly liveView: TuiLiveView;
 	/**
-	 * Notices that arrived before the TUI first showed its conversation, or during a reload, which draws the chat
-	 * afresh: they show below the transcript after that. None are held otherwise.
+	 * Notices that arrived during a reload, which draws the chat afresh: they show below the transcript after that. None
+	 * are held otherwise.
 	 */
-	private heldNotices: Parameters<LiveViewHost["notify"]>[] | undefined = [];
+	private heldNotices: Parameters<LiveViewHost["notify"]>[] | undefined;
+	/**
+	 * How many rows the chat had when a conversation began to open, none at start: what is said from then on goes below
+	 * its history. Undefined once it shows.
+	 */
+	private rowsBeforeOpening: number | undefined = 0;
+	/**
+	 * What the conversation the TUI shows reported, so the next one does not repeat it: load problems, as JSON, and the
+	 * texts of the host's notices.
+	 */
+	private reported = new Set<string>();
 	private renderer: TuiMainScreen | TuiAltScreen;
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
@@ -1373,7 +1384,8 @@ export class InteractiveMode {
 	 * view before the conversation is ready. The TUI reads its own settings
 	 * where the conversation runs; what its extensions contribute shows before
 	 * its messages, its slash commands and shortcuts as its intents catalog
-	 * lists them, its resources as the `resources` query lists them; then the
+	 * lists them, its resources as the `resources` query lists them; what was
+	 * said meanwhile and what loading it reported show below them; then the
 	 * models its cycle steps through, when scoped.
 	 */
 	private async connect(): Promise<void> {
@@ -1446,7 +1458,7 @@ export class InteractiveMode {
 		this.connected = true;
 		this.clientConnected.resolve();
 		this.showConversation({ afresh: false });
-		this.showHeldNotices();
+		this.showLoadReports("start");
 		this.showModelScope(models);
 	}
 
@@ -1577,8 +1589,6 @@ export class InteractiveMode {
 		});
 
 		const { initialMessage, initialImages, initialMessages } = this.options;
-
-		this.showResourceNotices();
 
 		await this.sendInitialMessages([
 			...(initialMessage ? [{ text: initialMessage, images: initialImages }] : []),
@@ -1986,17 +1996,12 @@ export class InteractiveMode {
 
 	/**
 	 * List the resources the conversation loaded, as the `resources` query
-	 * last answered: the listing unless startup is quiet (or `force`), and
-	 * what loading them reported, with `showDiagnosticsWhenQuiet` even then.
+	 * last answered, unless startup is quiet (or `force`).
 	 */
-	private showLoadedResources(options?: { force?: boolean; showDiagnosticsWhenQuiet?: boolean }): void {
+	private showLoadedResources(options?: { force?: boolean }): void {
 		const resources = this.resources;
 		if (!resources) return;
-		const showListing = options?.force || this.options.verbose || !this.settingsManager.getQuietStartup();
-		const showDiagnostics = showListing || options?.showDiagnosticsWhenQuiet === true;
-		if (!showListing && !showDiagnostics) {
-			return;
-		}
+		if (!options?.force && !this.options.verbose && this.settingsManager.getQuietStartup()) return;
 
 		const sectionHeader = (name: string) => theme.bold(theme.fg("accent", name.toUpperCase()));
 
@@ -2004,6 +2009,135 @@ export class InteractiveMode {
 			path: extension.path,
 			...(extension.source === undefined ? {} : { sourceInfo: extension.source }),
 		}));
+
+		const sections: Array<{ name: string; count: number; noun: string; body: string }> = [];
+		const contextFiles = resources.contextFiles;
+		if (contextFiles.length > 0) {
+			sections.push({
+				name: "Context",
+				count: contextFiles.length,
+				noun: "context",
+				body: contextFiles.map((file) => theme.fg("dim", `  ${this.formatDisplayPath(file.path)}`)).join("\n"),
+			});
+		}
+
+		const skills = resources.skills;
+		if (skills.length > 0) {
+			const groups = this.buildScopeGroups(
+				skills.map((skill) => ({
+					path: skill.path,
+					...(skill.source === undefined ? {} : { sourceInfo: skill.source }),
+				})),
+			);
+			sections.push({
+				name: "Skills",
+				count: skills.length,
+				noun: skills.length === 1 ? "skill" : "skills",
+				body: this.formatScopeGroups(groups, {
+					formatPath: (item) => this.formatDisplayPath(item.path),
+					formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
+				}),
+			});
+		}
+
+		const templates = resources.promptTemplates;
+		if (templates.length > 0) {
+			const groups = this.buildScopeGroups(
+				templates.map((template) => ({
+					path: template.path,
+					...(template.source === undefined ? {} : { sourceInfo: template.source }),
+				})),
+			);
+			const templateByPath = new Map(templates.map((template) => [template.path, template]));
+			sections.push({
+				name: "Prompts",
+				count: templates.length,
+				noun: templates.length === 1 ? "prompt" : "prompts",
+				body: this.formatScopeGroups(groups, {
+					formatPath: (item) => {
+						const template = templateByPath.get(item.path);
+						return template ? `/${template.name}` : this.formatDisplayPath(item.path);
+					},
+					formatPackagePath: (item) => {
+						const template = templateByPath.get(item.path);
+						return template ? `/${template.name}` : this.formatDisplayPath(item.path);
+					},
+				}),
+			});
+		}
+
+		if (extensions.length > 0) {
+			const groups = this.buildScopeGroups(extensions);
+			sections.push({
+				name: "Extensions",
+				count: extensions.length,
+				noun: extensions.length === 1 ? "extension" : "extensions",
+				body: this.formatScopeGroups(groups, {
+					formatPath: (item) => this.formatExtensionDisplayPath(item.path),
+					formatPackagePath: (item) =>
+						this.formatExtensionDisplayPath(this.getShortPath(item.path, item.sourceInfo)),
+				}),
+			});
+		}
+
+		const customThemes = resources.themes.flatMap((loadedTheme) =>
+			loadedTheme.path === undefined
+				? []
+				: [
+						{
+							path: loadedTheme.path,
+							...(loadedTheme.source === undefined ? {} : { sourceInfo: loadedTheme.source }),
+						},
+					],
+		);
+		if (customThemes.length > 0) {
+			const groups = this.buildScopeGroups(customThemes);
+			sections.push({
+				name: "Themes",
+				count: customThemes.length,
+				noun: customThemes.length === 1 ? "theme" : "themes",
+				body: this.formatScopeGroups(groups, {
+					formatPath: (item) => this.formatDisplayPath(item.path),
+					formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
+				}),
+			});
+		}
+
+		if (sections.length > 0) {
+			const resourceSummary = sections.map((section) => `${section.count} ${section.noun}`).join(" · ");
+			const resourceDetails = sections
+				.map((section) => `${sectionHeader(section.name)}\n${section.body}`)
+				.join("\n\n");
+			this.chatContainer.addChild(
+				new ExpandableText(
+					() => `${theme.bold(theme.fg("accent", "RESOURCES"))}${theme.fg("muted", `  ${resourceSummary}`)}`,
+					() => resourceDetails,
+					this.getStartupExpansionState(),
+					1,
+					0,
+				),
+			);
+			this.chatContainer.addChild(new Spacer(1));
+		}
+	}
+
+	/**
+	 * Show below the history what loading the conversation reported, as the
+	 * `resources` query last answered: its load problems, then the host's
+	 * notices, of which a reload shows only the errors. After a move, what the
+	 * conversation left reported too is not repeated, unless it is that a model
+	 * could not be restored: that is about the one conversation. The commands
+	 * and shortcuts the TUI's own commands and keys take join the extensions'
+	 * issues, except after a move.
+	 */
+	private showLoadReports(when: "start" | "reload" | "move"): void {
+		const resources = this.resources;
+		if (!resources) return;
+		const known = when === "reload" ? new Set<string>() : this.reported;
+		this.reported = new Set([
+			...resources.diagnostics.map((diagnostic) => JSON.stringify(diagnostic)),
+			...resources.notices.map((notice) => notice.message),
+		]);
 		const sourceInfos = new Map<string, ResourceSource>();
 		for (const resource of [...resources.extensions, ...resources.skills, ...resources.promptTemplates]) {
 			if (resource.source) sourceInfos.set(resource.path, resource.source);
@@ -2011,135 +2145,28 @@ export class InteractiveMode {
 		for (const loadedTheme of resources.themes) {
 			if (loadedTheme.path && loadedTheme.source) sourceInfos.set(loadedTheme.path, loadedTheme.source);
 		}
-
-		if (showListing) {
-			const sections: Array<{ name: string; count: number; noun: string; body: string }> = [];
-			const contextFiles = resources.contextFiles;
-			if (contextFiles.length > 0) {
-				sections.push({
-					name: "Context",
-					count: contextFiles.length,
-					noun: "context",
-					body: contextFiles.map((file) => theme.fg("dim", `  ${this.formatDisplayPath(file.path)}`)).join("\n"),
-				});
-			}
-
-			const skills = resources.skills;
-			if (skills.length > 0) {
-				const groups = this.buildScopeGroups(
-					skills.map((skill) => ({
-						path: skill.path,
-						...(skill.source === undefined ? {} : { sourceInfo: skill.source }),
-					})),
-				);
-				sections.push({
-					name: "Skills",
-					count: skills.length,
-					noun: skills.length === 1 ? "skill" : "skills",
-					body: this.formatScopeGroups(groups, {
-						formatPath: (item) => this.formatDisplayPath(item.path),
-						formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
-					}),
-				});
-			}
-
-			const templates = resources.promptTemplates;
-			if (templates.length > 0) {
-				const groups = this.buildScopeGroups(
-					templates.map((template) => ({
-						path: template.path,
-						...(template.source === undefined ? {} : { sourceInfo: template.source }),
-					})),
-				);
-				const templateByPath = new Map(templates.map((template) => [template.path, template]));
-				sections.push({
-					name: "Prompts",
-					count: templates.length,
-					noun: templates.length === 1 ? "prompt" : "prompts",
-					body: this.formatScopeGroups(groups, {
-						formatPath: (item) => {
-							const template = templateByPath.get(item.path);
-							return template ? `/${template.name}` : this.formatDisplayPath(item.path);
-						},
-						formatPackagePath: (item) => {
-							const template = templateByPath.get(item.path);
-							return template ? `/${template.name}` : this.formatDisplayPath(item.path);
-						},
-					}),
-				});
-			}
-
-			if (extensions.length > 0) {
-				const groups = this.buildScopeGroups(extensions);
-				sections.push({
-					name: "Extensions",
-					count: extensions.length,
-					noun: extensions.length === 1 ? "extension" : "extensions",
-					body: this.formatScopeGroups(groups, {
-						formatPath: (item) => this.formatExtensionDisplayPath(item.path),
-						formatPackagePath: (item) =>
-							this.formatExtensionDisplayPath(this.getShortPath(item.path, item.sourceInfo)),
-					}),
-				});
-			}
-
-			const customThemes = resources.themes.flatMap((loadedTheme) =>
-				loadedTheme.path === undefined
-					? []
-					: [
-							{
-								path: loadedTheme.path,
-								...(loadedTheme.source === undefined ? {} : { sourceInfo: loadedTheme.source }),
-							},
-						],
+		const diagnosticsOf = (resource: ResourceDiagnostic["resource"]) =>
+			resources.diagnostics.filter(
+				(diagnostic) => diagnostic.resource === resource && !known.has(JSON.stringify(diagnostic)),
 			);
-			if (customThemes.length > 0) {
-				const groups = this.buildScopeGroups(customThemes);
-				sections.push({
-					name: "Themes",
-					count: customThemes.length,
-					noun: customThemes.length === 1 ? "theme" : "themes",
-					body: this.formatScopeGroups(groups, {
-						formatPath: (item) => this.formatDisplayPath(item.path),
-						formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
-					}),
-				});
-			}
-
-			if (sections.length > 0) {
-				const resourceSummary = sections.map((section) => `${section.count} ${section.noun}`).join(" · ");
-				const resourceDetails = sections
-					.map((section) => `${sectionHeader(section.name)}\n${section.body}`)
-					.join("\n\n");
-				this.chatContainer.addChild(
-					new ExpandableText(
-						() => `${theme.bold(theme.fg("accent", "RESOURCES"))}${theme.fg("muted", `  ${resourceSummary}`)}`,
-						() => resourceDetails,
-						this.getStartupExpansionState(),
-						1,
-						0,
-					),
-				);
-				this.chatContainer.addChild(new Spacer(1));
-			}
+		const inputDiagnostics = when === "move" ? [] : this.inputDiagnostics;
+		const sections: Array<{ title: string; diagnostics: readonly LoadDiagnostic[] }> = [
+			{ title: "[Skill conflicts]", diagnostics: diagnosticsOf("skill") },
+			{ title: "[Prompt conflicts]", diagnostics: diagnosticsOf("prompt") },
+			{ title: "[Extension issues]", diagnostics: [...diagnosticsOf("extension"), ...inputDiagnostics] },
+			{ title: "[Theme conflicts]", diagnostics: diagnosticsOf("theme") },
+		];
+		for (const { title, diagnostics } of sections) {
+			if (diagnostics.length === 0) continue;
+			const last = this.chatContainer.children.at(-1);
+			if (last !== undefined && !(last instanceof Spacer)) this.chatContainer.addChild(new Spacer(1));
+			const warningLines = this.formatDiagnostics(diagnostics, sourceInfos);
+			this.chatContainer.addChild(new Text(`${theme.fg("warning", title)}\n${warningLines}`, 0, 0));
 		}
-
-		if (showDiagnostics) {
-			const diagnosticsOf = (resource: ResourceDiagnostic["resource"]) =>
-				resources.diagnostics.filter((diagnostic) => diagnostic.resource === resource);
-			const sections: Array<{ title: string; diagnostics: readonly LoadDiagnostic[] }> = [
-				{ title: "[Skill conflicts]", diagnostics: diagnosticsOf("skill") },
-				{ title: "[Prompt conflicts]", diagnostics: diagnosticsOf("prompt") },
-				// The commands and shortcuts the TUI's own commands and keys take join the extensions' own issues.
-				{ title: "[Extension issues]", diagnostics: [...diagnosticsOf("extension"), ...this.inputDiagnostics] },
-				{ title: "[Theme conflicts]", diagnostics: diagnosticsOf("theme") },
-			];
-			for (const { title, diagnostics } of sections) {
-				if (diagnostics.length === 0) continue;
-				const warningLines = this.formatDiagnostics(diagnostics, sourceInfos);
-				this.chatContainer.addChild(new Text(`${theme.fg("warning", title)}\n${warningLines}`, 0, 0));
-				this.chatContainer.addChild(new Spacer(1));
-			}
+		for (const { level, message } of resources.notices) {
+			const skipped =
+				when === "reload" ? level !== "error" : known.has(message) && !message.startsWith(MODEL_NOT_RESTORED);
+			if (!skipped) this.showNotice(level, message, HOST_NOTICE_SOURCE, undefined);
 		}
 	}
 
@@ -2259,14 +2286,12 @@ export class InteractiveMode {
 		if (!this.store.phase?.busy) void this.shutdown();
 	}
 
-	/** Show what the conversation's resources and extensions provide: themes, autocomplete, shortcuts, and the resources. */
+	/** Apply what the conversation's resources and extensions provide: themes, autocomplete, and shortcuts. */
 	private showSessionExtensions(): void {
 		this.registerThemes();
 		this.applyConfiguredTheme();
 		this.setupAutocompleteProvider();
 		this.setupExtensionShortcuts();
-		this.showLoadedResources({ force: false, showDiagnosticsWhenQuiet: true });
-		this.showStartupNoticesIfNeeded();
 	}
 
 	/**
@@ -2342,19 +2367,6 @@ export class InteractiveMode {
 	private hasGoalToDrop(): boolean {
 		const { goal } = this.planning();
 		return goal !== undefined && goal.status !== "complete";
-	}
-
-	/**
-	 * The notices the host keeps for the conversation the TUI shows, at
-	 * startup: a model it fell back from, a `models.json` it could not read,
-	 * and a subscription login that bills extra usage.
-	 */
-	private showResourceNotices(): void {
-		for (const notice of this.resources?.notices ?? []) {
-			if (notice.level === "error") this.showError(notice.message);
-			else if (notice.level === "warning") this.showWarning(notice.message);
-			else this.showStatus(notice.message);
-		}
 	}
 
 	private applyFullscreenScrollbarSetting(mode = this.settingsManager.getFullscreenScrollbar()): void {
@@ -2533,8 +2545,8 @@ export class InteractiveMode {
 	 * The TUI shows another log: of a conversation its client moved to, or of
 	 * one recreated under the same id. Once the client tells where it runs and
 	 * what it loaded, the TUI reads its own settings there (with the project
-	 * trust warning they call for) and registers its themes. A later move
-	 * follows its own conversation.
+	 * trust warning they call for), registers its themes, and shows what loading
+	 * it reported. A later move follows its own conversation.
 	 */
 	private async loadConversationScope(): Promise<void> {
 		const conversation = this.store.conversation;
@@ -2550,6 +2562,7 @@ export class InteractiveMode {
 		}
 		this.registerThemes();
 		this.applyConfiguredTheme();
+		if (resources !== undefined) this.showLoadReports("move");
 		this.ui.requestRender();
 	}
 
@@ -2557,10 +2570,13 @@ export class InteractiveMode {
 	 * Show the conversation the store shows as the TUI's: what its extensions
 	 * contribute, its status and plan, and its transcript, `afresh` in a
 	 * cleared chat (another log: a conversation the client moved to, or one
-	 * recreated under the same id) or after what the chat shows (at startup).
+	 * recreated under the same id) or, at startup, after the resources it loaded
+	 * and the changelog. What was said while it opened goes below that.
 	 * Rendering resumes once it shows.
 	 */
 	private showConversation(options: { afresh: boolean }): void {
+		const said = this.rowsBeforeOpening === undefined ? [] : this.chatContainer.takeAfter(this.rowsBeforeOpening);
+		this.rowsBeforeOpening = undefined;
 		this.quitConfirmation = undefined;
 		this.lastSigintTime = 0;
 		this.clearWorkSummaryTimer();
@@ -2569,6 +2585,10 @@ export class InteractiveMode {
 		this.closeWorkTabs();
 		this.applyRuntimeSettings();
 		this.showSessionExtensions();
+		if (!options.afresh) {
+			this.showLoadedResources({ force: false });
+			this.showStartupNoticesIfNeeded();
+		}
 		this.followWork();
 		this.closePlanDetails();
 		// A conversation the TUI moved to is a fresh presentation, so a ready plan is offered again.
@@ -2581,6 +2601,7 @@ export class InteractiveMode {
 		this.syncStatus();
 		this.updateTerminalTitle();
 		this.renderTranscript({ afresh: options.afresh });
+		for (const row of said) this.chatContainer.addChild(row);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
 		const suspension = this.sessionRenderSuspension;
@@ -2591,7 +2612,8 @@ export class InteractiveMode {
 	/**
 	 * The TUI leaves the conversation it shows: its client moves, or the TUI
 	 * quits. Rendering stops until the next conversation shows; what the TUI
-	 * showed for the conversation's extensions and work is released.
+	 * showed for the conversation's extensions and work is released. What is
+	 * said from here on goes below the next conversation's history.
 	 */
 	private leaveConversation(): void {
 		this.holdRendering();
@@ -2602,8 +2624,15 @@ export class InteractiveMode {
 		this.stopWorkTicker();
 		// The status of the conversation left behind stops showing.
 		this.syncStatus();
+		this.clearWorkSummaryTimer();
+		// A conversation that was switched to another provider's model warned of extra usage that the next one may draw on.
+		if (this.shownFold !== undefined && this.shownFold.model?.provider !== "anthropic") {
+			this.reported.delete(ANTHROPIC_SUBSCRIPTION_AUTH_WARNING);
+		}
 		this.shownFold = undefined;
 		this.resetExtensionUI();
+		// Before the client connected, nothing shows yet: all that was said since the start stays.
+		if (this.connected) this.rowsBeforeOpening = this.chatContainer.children.length;
 	}
 
 	/**
@@ -3208,6 +3237,7 @@ export class InteractiveMode {
 			this.heldNotices.push([level, message, source, detail]);
 			return;
 		}
+		if (source === HOST_NOTICE_SOURCE) this.reported.add(styledTextToPlain(message));
 		if (level === "error" && detail !== undefined && source !== undefined && source !== HOST_NOTICE_SOURCE) {
 			this.showExtensionError(source, styledTextToPlain(message), detail);
 			return;
@@ -7329,15 +7359,9 @@ export class InteractiveMode {
 			this.transcript.rebuild();
 			this.showHeldNotices();
 			await showEditor(this.editor as Component);
-			this.showLoadedResources({
-				force: false,
-				showDiagnosticsWhenQuiet: true,
-			});
+			this.showLoadedResources({ force: false });
+			this.showLoadReports("reload");
 			const savedImplicitProjectTrust = await this.maybeSaveImplicitProjectTrustAfterReload();
-			// What the reloaded setup reports as errors, such as a models.json the host could not read.
-			for (const notice of resources?.notices ?? []) {
-				if (notice.level === "error") this.showError(notice.message);
-			}
 			this.showStatus(
 				options?.successMessage?.(savedImplicitProjectTrust) ??
 					(savedImplicitProjectTrust

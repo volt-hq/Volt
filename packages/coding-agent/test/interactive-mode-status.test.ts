@@ -1568,11 +1568,9 @@ describe("InteractiveMode.showLoadedResources", () => {
 			skills: [{ filePath: "/tmp/skill/SKILL.md", name: "commit" }],
 			skillDiagnostics: [{ type: "warning", message: "duplicate skill name" }],
 		});
+		fakeThis.reported = new Set();
 
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-			showDiagnosticsWhenQuiet: true,
-		});
+		(InteractiveMode as any).prototype.showLoadReports.call(fakeThis, "start");
 
 		const output = renderAll(fakeThis.chatContainer);
 		expect(output).toContain("[Skill conflicts]");

@@ -5,7 +5,7 @@
  * queued input, and its managed-worktree pin are fixed until it closes.
  */
 
-import type { Api, Model } from "@hansjm10/volt-ai";
+import { type Api, type Model, modelsAreEqual } from "@hansjm10/volt-ai";
 import { releaseLocalSessionWorktree } from "../../daemon/session-worktree.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { AgentSessionDiagnostic, AgentSessionServices } from "../agent-session-services.ts";
@@ -147,7 +147,8 @@ export class HostedConversation {
 	readonly session: AgentSession;
 	readonly services: AgentSessionServices;
 	readonly diagnostics: AgentSessionDiagnostic[];
-	readonly modelFallbackMessage: string | undefined;
+	/** What opening the conversation said of its model, and the model it opened with. */
+	private readonly openedWith: { readonly message: string | undefined; readonly model: Model<Api> | undefined };
 	readonly subagentContext: SubagentRuntimeContext | undefined;
 	readonly lifetime: ConversationLifetime;
 	/** Why the conversation opened. */
@@ -178,7 +179,7 @@ export class HostedConversation {
 		this.session = created.session;
 		this.services = created.services;
 		this.diagnostics = created.diagnostics;
-		this.modelFallbackMessage = created.modelFallbackMessage;
+		this.openedWith = { message: created.modelFallbackMessage, model: created.session.model };
 		this.subagentContext = options.subagentContext;
 		this.lifetime = options.lifetime;
 		this.openedAs = options.openedAs;
@@ -210,6 +211,17 @@ export class HostedConversation {
 	 */
 	get liveState(): LiveState {
 		return this.session.liveState;
+	}
+
+	/**
+	 * Why the conversation runs another model than its log named, or none:
+	 * only while it still runs the model it opened with, or still has none.
+	 */
+	get modelFallbackMessage(): string | undefined {
+		const { message, model } = this.openedWith;
+		const current = this.session.model;
+		const unchanged = model === undefined ? current === undefined : modelsAreEqual(model, current);
+		return unchanged ? message : undefined;
 	}
 
 	/** The conversation id: its log's session id. */

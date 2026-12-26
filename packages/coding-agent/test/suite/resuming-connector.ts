@@ -97,7 +97,9 @@ export class ResumingConnector implements ConversationConnector {
 			anchor: false,
 			clientKey: "the-tui",
 			redirect: {
-				hostTarget: async () => ({ async commit() {}, async abort() {} }),
+				// A stored conversation that is still open is not opened again: the client reconnects to it.
+				hostTarget: async ({ sessionId, conversation: opened }) =>
+					opened === undefined && host.get(sessionId) ? undefined : { async commit() {}, async abort() {} },
 				hostsClientMoves: true,
 				hostsStoredSessions: true,
 			},

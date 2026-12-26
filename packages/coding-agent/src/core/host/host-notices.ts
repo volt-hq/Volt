@@ -13,6 +13,9 @@ import type { AgentSession } from "../agent-session.ts";
 export const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING =
 	"Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage.";
 
+/** How the message starts that tells which model a conversation's log names and could not run, and what runs instead. */
+export const MODEL_NOT_RESTORED = "Could not restore model";
+
 /** Whether `apiKey` is an Anthropic subscription (OAuth) token. */
 export function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
 	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");

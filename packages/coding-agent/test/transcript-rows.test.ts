@@ -474,6 +474,42 @@ describe("TranscriptRows scrollback", () => {
 		expect(frame(rows, 10)).toEqual({ live: ["tail"], committed: ["header", "other log"], replay: true });
 	});
 
+	it("takes the rows after a count, in order, and leaves scrollback alone when none of them is in it", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		for (const line of ["one", "two", "three"]) rows.addChild(new Row(line));
+		expect(frame(rows, 10).committed).toEqual(["header", "one", "two"]);
+		const [three] = rows.takeAfter(2);
+		expect(rows.render(20).lines).toEqual(["one", "two"]);
+		expect(rows.takeAfter(2)).toEqual([]);
+
+		rows.addChild(new Row("between"));
+		rows.addChild(three!);
+		expect(frame(rows, 10)).toEqual({ live: ["three"], committed: ["between"], replay: false });
+	});
+
+	it("replays scrollback once without the taken rows, wherever they were in it, whole or in part", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		for (const line of ["said", "more"]) rows.addChild(new Row(line));
+		expect(frame(rows, 10).committed).toEqual(["header", "said"]);
+		const taken = rows.takeAfter(0);
+		expect(taken).toHaveLength(2);
+		for (const row of [new Row("history"), ...taken]) rows.addChild(row);
+		expect(frame(rows, 10)).toEqual({
+			live: ["more"],
+			committed: ["header", "history", "said"],
+			replay: true,
+		});
+		expect(frame(rows, 10)).toEqual({ live: ["more"], committed: [], replay: false });
+
+		// Only the first lines of a row that does not fit are in scrollback.
+		const tall = new TranscriptRows(new Row("header"));
+		tall.addChild(new Row("a", "b", "c", "d"));
+		expect(frame(tall, 2)).toEqual({ live: ["c", "d"], committed: ["header", "a", "b"], replay: false });
+		const cut = tall.takeAfter(0);
+		for (const row of [new Row("history"), ...cut]) tall.addChild(row);
+		expect(frame(tall, 10)).toEqual({ live: ["a", "b", "c", "d"], committed: ["header", "history"], replay: true });
+	});
+
 	it("folds rows in fullscreen's list only: a summary in their place and replaced rows under their own keys", () => {
 		const rows = new TranscriptRows(new Row("header"));
 		const call = new Row("call");
