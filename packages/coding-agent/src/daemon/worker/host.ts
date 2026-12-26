@@ -42,26 +42,30 @@
  *
  * It closes one group when the daemon asks (`worker_close`): a close that
  * is not forced (retention) is refused when a conversation of the group is
- * active as it arrives; otherwise the group admits no new work, a running
- * turn finishes for at most 60 s on a forced close (at once for lost
- * authority), its clients' streams end, and its conversations close
- * (`session_shutdown{quit}`) and are released, the top-level one last. A
- * top-level conversation that closes on its own (it lost its log) closes its
- * group the same way. Its other groups serve on.
+ * active as it arrives; otherwise the group admits no new work, running
+ * turns and work finish for at most 60 s on a forced close and are then
+ * stopped (at once for lost authority), its clients' streams end, and its
+ * conversations close (`session_shutdown{quit}`) and are released, the
+ * top-level one last. A top-level conversation that closes on its own (it
+ * lost its log) closes its group the same way. Its other groups serve on.
  *
  * It stops when the daemon asks, once it hosts nothing or without the
  * option to refuse: a stop that is not forced is refused when a hosted
  * conversation is active as it arrives; otherwise the worker admits no new
- * work in any conversation, lets a running turn finish for at most 60 s on a
- * forced stop (then aborts it; a stop for lost authority aborts it at once),
- * ends its clients' streams, closes its conversations
+ * work in any conversation, lets running turns and work finish for at most
+ * 60 s on a forced stop (then stops them; a stop for lost authority does at
+ * once), ends its clients' streams, closes its conversations
  * (`session_shutdown{quit}`), has the daemon end the processes descended from
  * it (`worker_exit`), and exits. A stop or a close for lost authority that
- * arrives while it stops for another reason aborts at once the turns it
- * covers: every one, or the closed group's. Losing its daemon connection
- * stops it the same way, without the daemon: a worker never outlives its
- * daemon. A crash takes every conversation it hosts with it; their clients
- * reconnect, and spawn a replacement.
+ * arrives while it stops for another reason stops at once what runs in the
+ * conversations it covers: every one, or the closed group's. Losing its
+ * daemon connection stops it the same way, without the daemon: a worker never
+ * outlives its daemon. A crash takes every conversation it hosts with it;
+ * their clients reconnect, and spawn a replacement.
+ *
+ * What it stops, it closes first and aborts then: a subagent stays open in
+ * the log, suspended until a client resumes it, and other work ends
+ * `interrupted`.
  *
  * A worker spawned for a TUI's trust preflight hosts nothing: it decides the
  * project trust of a conversation in the TUI's directory as an open would,
@@ -504,7 +508,19 @@ export async function runWorker(request: WorkerLaunchRequest, options: RunWorker
 	}
 }
 
-/** Admit nothing new in `hosted`, let a running turn finish (at most `capMs` when given, then abort it). */
+/**
+ * Stop now what runs in `hosted`, conversations that close. Their work closes before their turns abort, all in one
+ * tick, so each registry knows that its conversation closes before anything ends: subagents stay open, suspended,
+ * and other work ends `interrupted`. Closing a conversation's work aborts its subagents' conversations, so the work
+ * of those closes first: they were hosted after it.
+ */
+async function stopRunning(hosted: readonly WorkerConversation[]): Promise<void> {
+	const closing = hosted.toReversed().map(({ conversation }) => conversation.work.cancelAll("closed"));
+	const aborting = hosted.map(({ conversation }) => conversation.session.abort());
+	await Promise.allSettled([...closing, ...aborting]);
+}
+
+/** Admit nothing new in `hosted`, let running turns and work finish (at most `capMs` when given, then stop them). */
 async function quiesce(hosted: readonly WorkerConversation[], capMs: number | undefined): Promise<void> {
 	for (const { conversation } of hosted) {
 		try {
@@ -522,7 +538,7 @@ async function quiesce(hosted: readonly WorkerConversation[], capMs: number | un
 	});
 	const finished = await Promise.race([idle.catch(() => true), capped]);
 	clearTimeout(timer);
-	if (!finished) await Promise.allSettled(hosted.map(({ conversation }) => conversation.session.abort()));
+	if (!finished) await stopRunning(hosted);
 }
 
 async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptions): Promise<WorkerRun> {
@@ -628,11 +644,6 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		return stopping;
 	};
 
-	/** Stop every running turn now. */
-	const abortTurns = (hosted: readonly WorkerConversation[]): void => {
-		for (const { conversation } of hosted) void conversation.session.abort().catch(() => undefined);
-	};
-
 	/**
 	 * Close the group of the top-level conversation `top`: it admits nothing
 	 * new, a running turn finishes for at most `capMs` (when given), its
@@ -641,7 +652,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	const closeGroup = (top: string, capMs: number | undefined): Promise<void> => {
 		const pending = closingGroups.get(top);
 		if (pending) {
-			if (capMs === 0) abortTurns(conversations?.group(top) ?? []);
+			if (capMs === 0) void stopRunning(conversations?.group(top) ?? []);
 			return pending;
 		}
 		const task = (async () => {
@@ -659,7 +670,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		// Lost authority stops the turns at once: the clients it served may no longer act here.
 		const authority = event.force && event.reason === "authority";
 		if (stopping) {
-			if (authority) abortTurns(conversations?.list() ?? []);
+			if (authority) void stopRunning(conversations?.list() ?? []);
 			void client.stopResult(event.stopId, "stopped").catch(() => undefined);
 			return;
 		}
@@ -683,7 +694,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			const hosted = conversations;
 			if (stopping || !hosted || hosted.top(event.sessionId) === undefined) {
 				// Closed already, or the worker stops: nothing of it serves on. A stop may leave its turns their time.
-				if (stopping && authority) abortTurns(hosted?.group(event.sessionId) ?? []);
+				if (stopping && authority) void stopRunning(hosted?.group(event.sessionId) ?? []);
 				await client.closeResult(event.closeId, "closed").catch(() => undefined);
 				return;
 			}
