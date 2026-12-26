@@ -74,7 +74,7 @@ describe("session selector rename", () => {
 		expect(output).toContain("rename");
 	});
 
-	it("does not show rename hint in --resume picker configuration", async () => {
+	it("shows rename hint in --resume picker configuration, which only gives a way to rename", async () => {
 		const sessions = [makeSession({ id: "a" })];
 		const keybindings = new KeybindingsManager();
 		const selector = new SessionSelectorComponent(
@@ -84,13 +84,13 @@ describe("session selector rename", () => {
 			() => {},
 			() => {},
 			() => {},
-			{ showRenameHint: false, keybindings },
+			{ renameSession: async () => {}, keybindings },
 		);
 		await flushPromises();
 
 		const output = selector.render(120).lines.join("\n");
-		expect(output).not.toContain("ctrl+r");
-		expect(output).not.toContain("rename");
+		expect(output).toContain("ctrl+r");
+		expect(output).toContain("rename");
 	});
 
 	it("reruns an active deep search after rename refresh", async () => {

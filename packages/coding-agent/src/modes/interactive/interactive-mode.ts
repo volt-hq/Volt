@@ -227,7 +227,11 @@ import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
+import {
+	OTHER_FOLDER_DELETE_REFUSAL,
+	SessionSelectorComponent,
+	type SessionSelectorItem,
+} from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
@@ -7005,9 +7009,7 @@ export class InteractiveMode {
 					keybindings: this.keybindings,
 					deleteSession: (session) => this.sessions.deleteSession(session.id),
 					deleteRefusal: (session) =>
-						workspace === undefined || workspace.has(session.id)
-							? undefined
-							: "Only sessions of this folder can be deleted here",
+						workspace === undefined || workspace.has(session.id) ? undefined : OTHER_FOLDER_DELETE_REFUSAL,
 				},
 				current,
 			);

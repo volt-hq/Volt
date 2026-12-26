@@ -195,7 +195,7 @@ describe("regression #1840: deleting or renaming a conversation that is still op
 			foreground: async () => "not started" as const,
 		};
 		const list = () => SessionManager.list(root, sessionDir);
-		const picked = views.run(view, () => selectSession(list, list, root));
+		const picked = views.run(view, () => selectSession(list, list, root, root));
 		const shown = (text: string) =>
 			vi.waitFor(async () => expect((await terminal.flushAndGetViewport()).join("\n")).toContain(text), {
 				timeout: 5_000,
