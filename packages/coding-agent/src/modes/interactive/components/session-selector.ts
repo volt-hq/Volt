@@ -606,14 +606,8 @@ class SessionList implements Component, Focusable {
 		}
 
 		// Ctrl+Backspace: non-invasive convenience alias for delete
-		// Only triggers deletion when the query is empty; otherwise it is forwarded to the input
-		if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
-			if (this.searchInput.getValue().length > 0) {
-				this.searchInput.handleInput(keyData);
-				this.filterSessions(this.searchInput.getValue());
-				return;
-			}
-
+		// Only triggers deletion when the query is empty; otherwise it goes to the input as any other key
+		if (kb.matches(keyData, "app.session.deleteNoninvasive") && this.searchInput.getValue().length === 0) {
 			this.startDeleteConfirmationForSelectedSession();
 			return;
 		}
@@ -650,8 +644,12 @@ class SessionList implements Component, Focusable {
 			const previousQuery = this.searchInput.getValue();
 			this.searchInput.handleInput(keyData);
 			const query = this.searchInput.getValue();
+			if (query === previousQuery) return;
+			// The best match is the first row, and what the last search answered was for another text.
+			this.selectedIndex = 0;
+			this.sessionsAlreadyMatchQuery = false;
 			this.filterSessions(query);
-			if (query !== previousQuery) this.onSearchQueryChange?.(query);
+			this.onSearchQueryChange?.(query);
 		}
 	}
 }
@@ -858,13 +856,16 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	private queueSearch(query: string): void {
 		if (this.searchTimer) clearTimeout(this.searchTimer);
 		this.searchLoadSeq += 1;
+		const loaded = this.scope === "all" ? this.allSessions : this.currentSessions;
 		if (!query.trim()) {
 			this.header.setLoading(false);
-			const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
-			this.sessionList.setSessions(sessions, this.scope === "all");
+			this.sessionList.setSessions(loaded ?? [], this.scope === "all");
 			this.requestRender();
 			return;
 		}
+		// Until the search answers, the list shows what it finds in the loaded sessions, not in those the last
+		// search found.
+		if (loaded) this.sessionList.setSessions(loaded, this.scope === "all");
 		const seq = this.searchLoadSeq;
 		this.searchTimer = setTimeout(() => {
 			this.searchTimer = undefined;

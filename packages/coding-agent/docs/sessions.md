@@ -114,7 +114,7 @@ Background jobs, subagents, reviews, host actions, and extension work are work i
 
 In the picker you can:
 
-- search by typing
+- search by typing: lists the sessions that hold every typed word, those with it in the name first, then in the messages, then in the folder; only if there are none, those that have its letters in order. The first 8 or more characters of a session ID find that session
 - switch between the current folder's sessions and all sessions of the store with Tab
 - toggle path display with Ctrl+P
 - toggle sort mode with Ctrl+S
