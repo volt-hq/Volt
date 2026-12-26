@@ -15,7 +15,7 @@ The stream is one subscription (`subscriptionId: "json-1"`) of the conversation 
 3. `live{basedOn, seq, reset?, items}` for the live lane: the first is a reset; then the run phase, token use, the streaming assistant message (`assistant_start`, `assistant_delta`, `assistant_end`), running tools (`tool`, with their `presentation` or a `patch` of it), work (`work/<id>`), extension status items, panels, and title (`ext_status/…`, `ext_panel/…`, `ext_title`, and `patch` items for panels), and notices;
 4. `ended{reason: "closed"}` once the run ends.
 
-When an extension command moves the run to another conversation (`ctx.newSession()` and the like), the subscription ends with `ended{reason: "moved", target}` and a new one (`json-2`, ...) starts from that conversation's snapshot.
+When an extension command moves the run to another conversation (`ctx.newSession()` and the like), the subscription ends with `ended{reason: "moved", target}` and a new one (`json-2`, ...) starts from that conversation's snapshot. If the run cannot join the other conversation, it comes back the same way: `json-2` ends with `moved` towards the first conversation, and `json-3` starts from that one's snapshot.
 
 ```json
 {"type":"snapshot","subscriptionId":"json-1","conversation":"01990f6e-…","sessionGeneration":"3f6a2c1e-…","ordinal":2,"state":{"leafId":null,"entries":[…],"earlier":false,"model":{"provider":"anthropic","modelId":"claude-sonnet-4-5"},…}}
