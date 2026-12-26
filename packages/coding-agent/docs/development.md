@@ -125,6 +125,8 @@ cd packages/coding-agent
 node ../../node_modules/vitest/dist/cli.js --run test/skills.test.ts
 ```
 
+`./test.sh` gives the tests an empty home folder and passes on only the environment variables it names, so they find neither your sign-in nor your API keys, and it can run beside an open Volt. A setting a test needs is named in the script or begins with `VOLT_TEST_`.
+
 Only run the full non-e2e suite with root `./test.sh` when explicitly requested. Do not run an unfiltered Vitest command: provider e2e tests can activate when credentials or endpoint settings are present. See [CONTRIBUTING.md](../../../CONTRIBUTING.md) for the validation policy and worker limits.
 
 ### Type-checking Markdown examples
