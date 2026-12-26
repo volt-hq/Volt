@@ -140,14 +140,14 @@ describe("session selector rename", () => {
 		selector.handleInput("\r");
 		await flushPromises();
 
-		expect(renameSession).toHaveBeenCalledWith(expect.objectContaining({ key: "target" }), "XOld");
+		expect(renameSession).toHaveBeenCalledWith(expect.objectContaining({ key: "target" }), "OldX");
 		expect(searchCalls).toBe(2);
 		expect(list.getSearchQuery()).toBe("deepterm");
 		expect(list.getSelectedSession()?.id).toBe("target");
 		const output = selector.render(120).lines.join("\n");
-		expect(output).toContain("XOld");
+		expect(output).toContain("OldX");
 		expect(output).toContain("Second Deep Match");
-		expect(output.indexOf("XOld")).toBeLessThan(output.indexOf("Second Deep Match"));
+		expect(output.indexOf("OldX")).toBeLessThan(output.indexOf("Second Deep Match"));
 	});
 
 	it("enters rename mode on Ctrl+R and submits with Enter", async () => {
@@ -180,7 +180,7 @@ describe("session selector rename", () => {
 		await flushPromises();
 
 		expect(renameSession).toHaveBeenCalledTimes(1);
-		expect(renameSession).toHaveBeenCalledWith(sessions[0], "XOld");
+		expect(renameSession).toHaveBeenCalledWith(sessions[0], "OldX");
 	});
 
 	it("keeps the list open and says that the session is open in another Volt, as for a delete (#1790)", async () => {
