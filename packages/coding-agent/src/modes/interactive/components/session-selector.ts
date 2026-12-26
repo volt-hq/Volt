@@ -8,6 +8,7 @@ import {
 	Input,
 	type RenderFrame,
 	Spacer,
+	sliceByColumn,
 	Text,
 	truncateToWidth,
 	visibleWidth,
@@ -53,6 +54,13 @@ function shortenPath(path: string): string {
 		return `~${path.slice(home.length)}`;
 	}
 	return path;
+}
+
+/** The path in at most `width` columns, cut from its start so that its last folder stays. */
+function cutPathStart(path: string, width: number): string {
+	const pathWidth = visibleWidth(path);
+	if (pathWidth <= width) return path;
+	return width < 1 ? "" : `…${sliceByColumn(path, pathWidth - width + 1, width - 1)}`;
 }
 
 function formatSessionDate(date: Date): string {
@@ -487,16 +495,20 @@ class SessionList implements Component, Focusable {
 			const age = formatSessionDate(session.modified);
 			const msgCount = String(session.messageCount);
 			let rightPart = `${msgCount} ${age}`;
+			const location = this.showPath && session.location ? `${shortenPath(session.location)} ` : "";
+			const prefixWidth = visibleWidth(prefix);
 			if (this.showCwd && session.cwd) {
-				rightPart = `${shortenPath(session.cwd)} ${rightPart}`;
+				// The name keeps at least half of what it shares with the path (-4 for cursor and spacing)
+				const shared = width - 4 - prefixWidth - visibleWidth(`${location} ${rightPart}`);
+				const nameWidth = Math.min(visibleWidth(normalizedMessage), Math.max(10, Math.ceil(shared / 2)));
+				rightPart = `${cutPathStart(shortenPath(session.cwd), shared - nameWidth)} ${rightPart}`;
 			}
-			if (this.showPath && session.location) rightPart = `${shortenPath(session.location)} ${rightPart}`;
+			rightPart = `${location}${rightPart}`;
 
 			// Cursor
 			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
 
 			// Calculate available width for message
-			const prefixWidth = visibleWidth(prefix);
 			const rightWidth = visibleWidth(rightPart) + 2; // +2 for spacing
 			const availableForMsg = width - 2 - prefixWidth - rightWidth; // -2 for cursor
 
