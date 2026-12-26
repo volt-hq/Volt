@@ -374,10 +374,14 @@ export class SessionClientInputs {
 
 	/**
 	 * {@link clearQueue}, with each input's images: what a client takes back
-	 * into its editor. A persistence failure carries the text back on
+	 * into its editor. With `keepHostInput`, only what {@link queueView} shows
+	 * as steering and follow-up is withdrawn; host messages stay queued. A
+	 * persistence failure carries the text back on
 	 * {@link QueueClearPersistenceError}.
 	 */
-	async withdrawQueue(): Promise<{ steering: WithdrawnInput[]; followUp: WithdrawnInput[] }> {
+	async withdrawQueue(
+		options: { readonly keepHostInput?: boolean } = {},
+	): Promise<{ steering: WithdrawnInput[]; followUp: WithdrawnInput[] }> {
 		const textOnly = (texts: readonly string[]) => texts.map((text) => ({ text }));
 		if (this.host.isDisposed() || this.host.isLost()) {
 			const handback = this.disposedQueueHandback ?? this.queueText();
@@ -389,7 +393,7 @@ export class SessionClientInputs {
 		const queued = this.queueText();
 		let cleared: ConversationQueue;
 		try {
-			cleared = await this.host.conversation().clearQueue();
+			cleared = await this.host.conversation().clearQueue(options);
 		} catch (error) {
 			// The conversation no longer holds the input, so the thrown error carries its text back.
 			throw new QueueClearPersistenceError(error instanceof Error ? error : new Error(String(error)), queued);

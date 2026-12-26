@@ -824,18 +824,29 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		});
 	}
 
-	/** Withdraw every queued steer and follow-up; durable inputs record `withdrawn`. */
-	async clearQueue(): Promise<ConversationQueue> {
+	/**
+	 * Withdraw every queued steer and follow-up; durable inputs record
+	 * `withdrawn`. With `keepHostInput`, input with a host origin stays queued,
+	 * in its order, and is delivered as if the queue had not been cleared.
+	 */
+	async clearQueue(options: { readonly keepHostInput?: boolean } = {}): Promise<ConversationQueue> {
 		this.assertActive();
-		const revoked = [...this.inbox.revoke("steer"), ...this.inbox.revoke("followUp")].sort(
+		const matches = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>): boolean => {
+			if (options.keepHostInput !== true) return true;
+			const clientMessageId = this.deliveryMeta.get(deliveryId)?.clientMessageId;
+			return (
+				clientMessageId === undefined || this.foldState.clientInputs.inputs.get(clientMessageId)?.origin !== "host"
+			);
+		};
+		const revoked = [...this.inbox.revoke("steer", matches), ...this.inbox.revoke("followUp", matches)].sort(
 			(left, right) => left.sequence - right.sequence,
 		);
 		if (revoked.length === 0) return { prompt: [], steer: [], followUp: [] };
 		const withdrawn: string[] = [];
 		for (const delivery of revoked) {
 			const meta = this.deliveryMeta.get(delivery.deliveryId);
+			// The attempt id stays until the loop ends: a turn that already prepared the delivery is refused its commit by it.
 			this.deliveryMeta.delete(delivery.deliveryId);
-			this.attemptIds.delete(delivery.deliveryId);
 			if (meta?.clientMessageId !== undefined) withdrawn.push(meta.clientMessageId);
 		}
 		this.publishQueue();
@@ -1441,6 +1452,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			await this.settleLoopFailure(run, model, error);
 		} finally {
 			this.rollbackLease();
+			this.attemptIds.clear();
 			this.deliveryEntries.clear();
 		}
 	}
