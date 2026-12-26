@@ -181,7 +181,6 @@ export class ModelSettings {
 		const thinkingLevel = this.thinkingLevelForModelSwitch(model);
 		await this.commitModelAndThinkingLevel(model, thinkingLevel);
 		this.host.assertActive();
-		this.host.syncPlanningRuntime();
 		if (persistDefault) {
 			this.host.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
 			if (this.supportsThinking() || thinkingLevel !== "off") {
@@ -225,6 +224,8 @@ export class ModelSettings {
 	private async commitModelAndThinkingLevel(model: Model<Api>, thinkingLevel: ThinkingLevel): Promise<void> {
 		this.selectedModels.set(modelKey(model.provider, model.id), model);
 		await this.host.conversation().setModel(model);
+		// The live feed works out the context use at the thinking level's commit: it counts the tools the model has.
+		this.host.syncPlanningRuntime();
 		await this.host.conversation().setThinkingLevel(thinkingLevel);
 	}
 
@@ -363,7 +364,6 @@ export class ModelSettings {
 		const thinkingLevel = this.thinkingLevelForModelSwitch(fallbackModel);
 		const previousThinkingLevel = this.thinkingLevel;
 		await this.commitModelAndThinkingLevel(fallbackModel, thinkingLevel);
-		this.host.syncPlanningRuntime();
 		this.publishThinkingLevelChange(thinkingLevel, previousThinkingLevel);
 	}
 }

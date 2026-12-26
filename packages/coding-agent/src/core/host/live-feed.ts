@@ -22,7 +22,7 @@
  * local-only `resources` query reports it.
  */
 
-import type { AssistantMessageEvent, DeepReadonly } from "@hansjm10/volt-ai";
+import { type AssistantMessageEvent, type DeepReadonly, modelsAreEqual } from "@hansjm10/volt-ai";
 import { HOST_NOTICE_SOURCE, type LiveItem, type LiveToolPartial, type LiveValue } from "@hansjm10/volt-protocol";
 import type { AgentSession, AgentSessionEvent } from "../agent-session.ts";
 import { liveIntentAvailability } from "../protocol/intents/state.ts";
@@ -33,13 +33,15 @@ import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, usesAnthropicSubscription } from "
 type SlimAssistantEvent = Extract<LiveItem, { type: "assistant_delta" }>["event"];
 
 /**
- * Entry types whose commit changes what the live `intents` value reads. A
- * branch move commits a host-only `leaf` entry, which entry listeners never
- * see: the activity change that ends its navigation, and the plan state
- * restored after it, refresh the value.
+ * Entry types whose commit changes what depends on the conversation's model
+ * and branch. Listeners see an entry before the conversation takes it over, so
+ * at a `model_change` the session still names the model it leaves: the new one
+ * can be read at the `thinking_level_change` that follows every model change.
+ * A branch move commits a host-only `leaf` entry, which entry listeners never
+ * see: the activity change that ends its navigation, and the generation change
+ * once the session restored the branch's tools, stand for it.
  */
-const INTENT_STATE_ENTRY_TYPES: ReadonlySet<string> = new Set([
-	"model_change",
+const BRANCH_STATE_ENTRY_TYPES: ReadonlySet<string> = new Set([
 	"thinking_level_change",
 	"fast_mode_change",
 	"planning_state_change",
@@ -238,6 +240,16 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			},
 			() => undefined,
 		);
+	};
+
+	let seenModel = session.model;
+	/** Work out what depends on the conversation's model and branch, once the conversation took a change of them over. */
+	const updateBranchState = (): void => {
+		updateIntents();
+		updateUsage();
+		if (modelsAreEqual(session.model, seenModel)) return;
+		seenModel = session.model;
+		warnAboutSubscription();
 	};
 
 	/** End a call: its end item carries what its final result changed of its presentation. */
@@ -447,10 +459,8 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			updateUsage();
 		} else if (entry.type === "compaction") {
 			updateUsage();
-		} else if (entry.type === "model_change") {
-			warnAboutSubscription();
 		}
-		if (INTENT_STATE_ENTRY_TYPES.has(entry.type)) updateIntents();
+		if (BRANCH_STATE_ENTRY_TYPES.has(entry.type)) updateBranchState();
 	};
 
 	const unsubscribers: Array<() => void> = [];
@@ -459,9 +469,11 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 	unsubscribers.push(
 		session.subscribeActivity(() => {
 			updatePhase();
-			updateIntents();
+			updateBranchState();
 		}),
 	);
+	const unsubscribeGeneration = session.subscribeConversationGenerationChanges?.(updateBranchState);
+	if (unsubscribeGeneration) unsubscribers.push(unsubscribeGeneration);
 	const unsubscribeSettings = session.settingsManager.subscribeCompactionSettings?.(updateIntents);
 	if (unsubscribeSettings) unsubscribers.push(unsubscribeSettings);
 
