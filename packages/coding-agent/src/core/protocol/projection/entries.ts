@@ -17,7 +17,8 @@
  * projected apart from its view: the client fold reads the envelope and only
  * the view's client id, so a fold entry ({@link projectFoldEntry}) skips
  * presenting the entry. So does an entry a terminal's transcript does not show
- * ({@link projectUnshownEntry}), which leaves out its message's bulk too.
+ * ({@link projectUnshownEntry}), which also leaves out the bulk of messages,
+ * client inputs, and finished work.
  */
 
 import {
@@ -55,8 +56,9 @@ const VIEW_ENTRY_TYPES: ReadonlySet<string> = new Set(["message", "compaction", 
 const HIDDEN_ANCESTOR_DEPTH = 4_096;
 
 /**
- * Queued input images without their data: a transcript client counts them,
- * and fetches the delivered message's images with the `content` query.
+ * Client input images without their data: a client only counts them. The
+ * delivered message has them: a terminal's transcript holds it whole, and a
+ * transcript client fetches them with the `content` query.
  */
 function withoutImageData<T extends { readonly data: string }>(images: readonly T[]): T[] {
 	return images.map((image) => ({ ...image, data: "" }));
@@ -215,9 +217,11 @@ export function projectEntry(
 
 /**
  * `entry` for a terminal whose transcript does not show it, or none when
- * `projection` hides it: its projected envelope, without a view, and of a
- * message what the terminal's `/tree`, `/fork`, and `/session` read. Making it
- * costs little, so it is not cached.
+ * `projection` hides it: its projected envelope, without a view, and of its
+ * payload what the terminal reads there. Of a message that is what `/tree`,
+ * `/fork`, and `/session` read. Client inputs go without their image data, and
+ * finished work without its output text (read with `work_output`) and result
+ * data. Making it costs little, so it is not cached.
  */
 export function projectUnshownEntry(
 	entry: CommittedSessionEntry,
@@ -225,8 +229,31 @@ export function projectUnshownEntry(
 	projection: Projection,
 ): ProjectedEntry | undefined {
 	if (!projection.includes(entry)) return undefined;
-	const unshown = entry.type === "message" ? { ...entry, message: withoutBulk(entry.message) } : entry;
-	return projectEnvelope(unshown, source, projection) as ProjectedEntry;
+	return projectEnvelope(unshownEntry(entry), source, projection) as ProjectedEntry;
+}
+
+/** A copy of `entry` without what {@link projectUnshownEntry} leaves out, or `entry` itself when that is nothing. */
+function unshownEntry(entry: CommittedSessionEntry): CommittedSessionEntry {
+	switch (entry.type) {
+		case "message":
+			return { ...entry, message: withoutBulk(entry.message) };
+		case "client_input_receipt":
+			return { ...entry, input: { ...entry.input, images: withoutImageData(entry.input.images) } };
+		case "client_input_queued": {
+			const { queuedInput } = entry;
+			return { ...entry, queuedInput: { ...queuedInput, images: withoutImageData(queuedInput.images) } };
+		}
+		case "work_finished": {
+			if (entry.result === undefined) return entry;
+			const { data: _data, output, ...result } = entry.result;
+			return {
+				...entry,
+				result: { ...result, ...(output === undefined ? {} : { output: { ...output, text: "" } }) },
+			};
+		}
+		default:
+			return entry;
+	}
 }
 
 /** A message without its tool or shell output and its image data: of a tool result's text, `/tree` searches the start. */

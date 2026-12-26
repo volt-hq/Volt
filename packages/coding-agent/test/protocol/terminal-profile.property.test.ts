@@ -1,14 +1,19 @@
 /**
- * The terminal profile (#1463): a terminal holds in full only the entries its
- * transcript shows. A real `ProtocolClient` and `TuiStore` follow a real
- * `Subscription` over an in-memory log, each frame passed as JSON text:
+ * The terminal profile (#1463, #1738): a terminal holds in full only the
+ * entries its transcript shows, and those that arrived since its newest
+ * snapshot. A real `ProtocolClient` and `TuiStore` follow a real `Subscription`
+ * over an in-memory log, each frame passed as JSON text:
  *
- * - after any steps (reads, compactions, branch moves with and without a
- *   summary, resyncs, lost connections with commits in between, live items),
- *   the terminal's transcript equals that of a full local snapshot, every
- *   other entry it holds is the full one without its view and its message's
- *   bulk, and its live state equals the host's;
+ * - after any steps (reads, prompts and queued input with images, work and its
+ *   notices, compactions, branch moves with and without a summary, resyncs,
+ *   lost connections with commits in between, live items), the terminal's
+ *   transcript equals that of a full local snapshot, every other entry its
+ *   snapshot carried is the full one without its view and its bulk (a
+ *   message's, a client input's image data, finished work's output text and
+ *   result data), and its queue, notices, work, and live state equal the
+ *   host's;
  * - what it received live before a compaction leaves with that compaction;
+ * - a snapshot holds neither old prompts' images nor what finished work put out;
  * - a conversation it observes beside its own is held alike;
  * - every other profile gets one snapshot, then entries, as before.
  */
@@ -28,6 +33,8 @@ import {
 	PROTOCOL_VERSION,
 	type ProjectedEntry,
 	REMOTE_CAPABILITIES,
+	WORK_NOTICE_CUSTOM_TYPE,
+	type WorkFinishedEntryPayload,
 } from "@hansjm10/volt-protocol";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
@@ -39,8 +46,9 @@ import { conversationProjectionSource, projectEntry } from "../../src/core/proto
 import { logSnapshot, Subscription } from "../../src/core/protocol/server/subscription.ts";
 import type { RpcLineHandler, RpcTransport } from "../../src/core/protocol/transport/transport.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { queuedInput } from "../../src/modes/interactive/client/input.ts";
 import { TuiStore, transcriptOf } from "../../src/modes/interactive/client/tui-store.ts";
-import { seedReadTurns, seedSession } from "../utilities/seed-log.ts";
+import { type LogSeed, seedReadTurns, seedSession } from "../utilities/seed-log.ts";
 import { builtinSessionPresenters } from "../utilities/test-presenters.ts";
 
 const HOST_CWD = "/tmp/volt-terminal-profile";
@@ -196,6 +204,11 @@ class Terminal {
 	get state(): ClientState {
 		return this.store.state;
 	}
+
+	/** The snapshots it received, oldest first. */
+	get snapshots(): Array<Extract<HostFrame, { type: "snapshot" }>> {
+		return this.frames.filter((frame) => frame.type === "snapshot");
+	}
 }
 
 const terminals: Terminal[] = [];
@@ -230,27 +243,54 @@ function messageWithoutBulk(message: LogMessage): LogMessage {
 	};
 }
 
-/** An entry as a terminal whose transcript does not show it holds it. */
+function payloadWithoutBulk(entry: ProjectedEntry): unknown {
+	const emptied = (images: readonly { data: string }[]) => images.map((image) => ({ ...image, data: "" }));
+	if (entry.type === "message" && entry.payload) {
+		return { ...entry.payload, message: messageWithoutBulk(entry.payload.message) };
+	}
+	if (entry.type === "client_input_receipt" && entry.payload) {
+		const { input } = entry.payload;
+		return { ...entry.payload, input: { ...input, images: emptied(input.images) } };
+	}
+	if (entry.type === "client_input_queued" && entry.payload) {
+		const { queuedInput: queued } = entry.payload;
+		return { ...entry.payload, queuedInput: { ...queued, images: emptied(queued.images) } };
+	}
+	if (entry.type === "work_finished" && entry.payload?.result) {
+		const { data: _data, ...result } = entry.payload.result;
+		if (result.output) result.output = { text: "", truncated: result.output.truncated };
+		return { ...entry.payload, result };
+	}
+	return entry.payload;
+}
+
+/** An entry as a snapshot brings it to a terminal whose transcript does not show it. */
 function withoutBulk(entry: ProjectedEntry): ProjectedEntry {
 	const { view: _view, ...envelope } = entry as ProjectedEntry & { view?: unknown };
-	if (entry.type !== "message" || entry.payload === undefined) return envelope as ProjectedEntry;
 	return {
 		...envelope,
-		payload: { ...entry.payload, message: messageWithoutBulk(entry.payload.message) },
+		...(entry.payload === undefined ? {} : { payload: payloadWithoutBulk(entry) }),
 	} as ProjectedEntry;
 }
 
-/** `state` shows the transcript of the whole log, and holds of every other entry only what the terminal reads of it. */
-function expectHolds(state: ClientState, host: Host): void {
-	const full = fullState(host);
+/**
+ * `state`, held by a client of `terminal`, shows the transcript of the whole log. Of every other entry its newest
+ * snapshot carried it holds only what the terminal reads there; what arrived since, it holds whole.
+ */
+function expectHolds(state: ClientState, terminal: Terminal): void {
+	const full = fullState(terminal.host);
 	const transcript = transcriptOf(clientActiveBranch(full));
 	expect(transcriptOf(clientActiveBranch(state))).toEqual(transcript);
 	const shown = new Set(transcript.map((entry) => entry.id));
+	const snapshotOrdinal = terminal.snapshots.at(-1)!.ordinal;
 	expect({ ...clientSnapshot(state), ordinal: state.ordinal }).toEqual({
 		...clientSnapshot(full),
 		ordinal: full.ordinal,
-		entries: full.entries.map((entry) => (shown.has(entry.id) ? entry : withoutBulk(entry))),
+		entries: full.entries.map((entry) =>
+			shown.has(entry.id) || entry.ordinal > snapshotOrdinal ? entry : withoutBulk(entry),
+		),
 	});
+	expect(queuedInput(state)).toEqual(queuedInput(full));
 }
 
 function liveView(live: LiveFoldState): unknown {
@@ -260,7 +300,7 @@ function liveView(live: LiveFoldState): unknown {
 function expectInStep(terminal: Terminal): void {
 	const { host, store, client } = terminal;
 	expect(store.transcript()).toEqual(transcriptOf(clientActiveBranch(fullState(host))));
-	expectHolds(terminal.state, host);
+	expectHolds(terminal.state, terminal);
 	expect(liveView(client.live)).toEqual(liveView(host.live.snapshot()));
 }
 
@@ -268,13 +308,19 @@ function expectInStep(terminal: Terminal): void {
 // Steps
 // ============================================================================
 
+type WorkKind = "job" | "subagent" | "review";
+type FinishedWork = Omit<WorkFinishedEntryPayload, "workId">;
+
 type Step =
 	| { kind: "read"; texts: string[]; image: boolean; details: boolean }
 	| { kind: "shell"; output: string }
 	| { kind: "note"; display: boolean }
 	| { kind: "mode"; plan: boolean }
 	| { kind: "label"; pick: number }
-	| { kind: "queue"; text: string }
+	| { kind: "prompt"; text: string; queued: boolean }
+	| { kind: "queue"; text: string; image: boolean }
+	| { kind: "notice"; title: string }
+	| { kind: "work"; of: WorkKind; finished: FinishedWork | undefined }
 	| { kind: "hidden" }
 	| { kind: "compact"; pick: number }
 	| { kind: "move"; pick: number; summary: boolean }
@@ -290,6 +336,24 @@ const text = fc.string({ minLength: 1, maxLength: 12 });
 const count = fc.integer({ min: 0, max: 5 });
 const is = <K extends Step["kind"]>(kind: K) => fc.constant(kind);
 
+// The log takes only objects with the ordinary prototype.
+const finishedWork: fc.Arbitrary<FinishedWork> = fc.record(
+	{
+		outcome: fc.constantFrom("completed", "failed"),
+		error: text,
+		result: fc.record(
+			{
+				summary: text,
+				child: fc.constant({ conversation: "child-conversation" }),
+				output: fc.record({ text, truncated: fc.boolean() }, { noNullPrototype: true }),
+				data: text.map((found) => ({ found })),
+			},
+			{ requiredKeys: [], noNullPrototype: true },
+		),
+	},
+	{ requiredKeys: ["outcome"], noNullPrototype: true },
+);
+
 const step: fc.Arbitrary<Step> = fc.oneof(
 	{
 		weight: 8,
@@ -304,7 +368,17 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 	{ weight: 1, arbitrary: fc.record({ kind: is("note"), display: fc.boolean() }) },
 	{ weight: 1, arbitrary: fc.record({ kind: is("mode"), plan: fc.boolean() }) },
 	{ weight: 1, arbitrary: fc.record({ kind: is("label"), pick: fc.nat() }) },
-	{ weight: 1, arbitrary: fc.record({ kind: is("queue"), text }) },
+	{ weight: 3, arbitrary: fc.record({ kind: is("prompt"), text, queued: fc.boolean() }) },
+	{ weight: 2, arbitrary: fc.record({ kind: is("queue"), text, image: fc.boolean() }) },
+	{ weight: 1, arbitrary: fc.record({ kind: is("notice"), title: text }) },
+	{
+		weight: 3,
+		arbitrary: fc.record({
+			kind: is("work"),
+			of: fc.constantFrom<WorkKind>("job", "subagent", "review"),
+			finished: fc.option(finishedWork, { nil: undefined }),
+		}),
+	},
 	{ weight: 1, arbitrary: fc.record({ kind: is("hidden") }) },
 	{ weight: 4, arbitrary: fc.record({ kind: is("compact"), pick: fc.nat() }) },
 	{ weight: 6, arbitrary: fc.record({ kind: is("move"), pick: fc.nat(), summary: fc.boolean() }) },
@@ -371,6 +445,34 @@ async function read(
 	});
 }
 
+/** A client's prompt with an image, queued as steering first with `queued`: its input, then the message it becomes. */
+function seedImagePrompt(seed: LogSeed, message: string, image: ImageContent, queued = false): void {
+	const clientMessageId = randomUUID();
+	seed
+		.clientInput(
+			clientMessageId,
+			queued ? "steer" : "prompt",
+			{ message, images: [image] },
+			{ ...(queued ? { queued: "steer" } : {}), states: ["started"] },
+		)
+		.user(message, { images: [image], clientMessageId });
+}
+
+/** Work that started, and ended with `finished`. */
+function seedWork(seed: LogSeed, workId: string, kind: WorkKind, finished?: FinishedWork): void {
+	seed.hostRecord("work_started", {
+		workId,
+		kind,
+		title: `The ${kind}`,
+		input: null,
+		cancellable: true,
+		delivery: "none",
+		resume: false,
+		state: "running",
+	});
+	if (finished) seed.hostRecord("work_finished", { workId, ...finished });
+}
+
 /** Move the leaf to `target`, before the first entry without one. */
 async function move(host: Host, target: string | null, summary: boolean): Promise<void> {
 	const writer = host.manager.logWriter;
@@ -412,10 +514,28 @@ async function take(terminal: Terminal, action: Step, run: Run): Promise<void> {
 			if (ids.length > 0) await writer.appendLabelChange(ids[action.pick % ids.length]!, "mark");
 			return;
 		}
-		case "queue":
-			await seedSession(manager, (seed) =>
-				seed.clientInput(randomUUID(), "steer", { message: action.text }, { queued: "steer" }),
-			);
+		case "prompt":
+			await seedSession(manager, (seed) => seedImagePrompt(seed, action.text, IMAGE, action.queued));
+			return;
+		case "queue": {
+			const input = { message: action.text, images: action.image ? [IMAGE] : [] };
+			await seedSession(manager, (seed) => seed.clientInput(randomUUID(), "steer", input, { queued: "steer" }));
+			return;
+		}
+		case "notice":
+			await writer.queueHostMessages("steer", [
+				{
+					role: "custom",
+					customType: WORK_NOTICE_CUSTOM_TYPE,
+					content: `${action.title} completed`,
+					display: true,
+					details: { workId: randomUUID(), kind: "job", title: action.title, outcome: "completed" },
+					timestamp: 1,
+				},
+			]);
+			return;
+		case "work":
+			await seedSession(manager, (seed) => seedWork(seed, randomUUID(), action.of, action.finished));
 			return;
 		case "hidden":
 			// The one entry the local profile hides: a log holds one.
@@ -575,6 +695,63 @@ describe("a terminal on the terminal profile", () => {
 		expectInStep(terminal);
 	});
 
+	it("receives at most 0.5 MiB for 20 old prompts of a 700 KiB image each, also after a compaction and a move", async () => {
+		const host = createHost();
+		const { manager } = host;
+		const image: ImageContent = { ...IMAGE, data: "A".repeat(700 * 1024) };
+		await seedSession(manager, (seed) => {
+			for (let prompt = 0; prompt < 20; prompt++) {
+				seedImagePrompt(seed, `What is in picture ${prompt}?`, image);
+				seed.assistant(`Picture ${prompt} shows a cat`);
+			}
+			seed.user("And now?").assistant("Nothing more").compaction().user("Go on").assistant("Going on");
+		});
+		const reply = manager.getLeafId();
+		const terminal = await Terminal.open(host);
+		await manager.logWriter.appendCompaction("The conversation so far, again", reply!, 1_000);
+		await move(host, reply, false);
+
+		const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) / (1024 * 1024);
+		const sizes = terminal.snapshots.map(size);
+		expect(sizes).toHaveLength(3);
+		for (const received of sizes) expect(received).toBeLessThanOrEqual(0.5);
+		expect(size(logSnapshot(manager, localProfile, manager.getOrdinal()))).toBeGreaterThan(13);
+		expectInStep(terminal);
+	});
+
+	it.each(["job", "subagent", "review"] as const)(
+		"receives of a finished %s how it ended, without its output text and result data",
+		async (kind) => {
+			const host = createHost();
+			const kept = { summary: "It is done", child: { conversation: "child-conversation" } };
+			await seedSession(host.manager, (seed) =>
+				seedWork(seed, "work", kind, {
+					outcome: "completed",
+					result: {
+						...kept,
+						output: { text: "what it printed", truncated: true },
+						data: { found: "what it found" },
+					},
+				}),
+			);
+
+			const terminal = await Terminal.open(host);
+
+			const finished = terminal.state.entries.find((entry) => entry.type === "work_finished");
+			expect(finished?.payload).toStrictEqual({
+				workId: "work",
+				outcome: "completed",
+				result: { ...kept, output: { text: "", truncated: true } },
+			});
+			expect(JSON.stringify(terminal.snapshots)).not.toMatch(/what it (printed|found)/);
+			expect(terminal.state.work.get("work")).toMatchObject({
+				kind,
+				outcome: "completed",
+				result: { ...kept, output: { truncated: true } },
+			});
+		},
+	);
+
 	it("keeps its live state and stays idle through the snapshots of a compaction and a move", async () => {
 		const host = createHost();
 		await read(host, "old", ["old file"]);
@@ -604,13 +781,13 @@ describe("a terminal on the terminal profile", () => {
 		const observation = terminal.client.observe(host.conversation.id);
 		host.live.set("ext_status/ci/run", { kind: "ext_status", extension: "ci", text: "green" });
 		const { live } = observation;
-		expectHolds(observation.state, host);
+		expectHolds(observation.state, terminal);
 
 		await host.manager.logWriter.appendCompaction("The conversation so far", host.manager.getLeafId()!, 1_000);
 
 		expect(observation.live).toBe(live);
 		expect(observation.live.values.get("ext_status/ci/run")).toMatchObject({ text: "green" });
-		expectHolds(observation.state, host);
+		expectHolds(observation.state, terminal);
 	});
 });
 
@@ -634,6 +811,13 @@ describe("the other profiles", () => {
 			await read(host, "first", ["x".repeat(1_000)], { image: true, details: true });
 			const first = host.manager.getLeafId()!;
 			await read(host, "second", ["second file"]);
+			await seedSession(host.manager, (seed) => {
+				seedImagePrompt(seed, "What is in this picture?", IMAGE, true);
+				seedWork(seed, "work", "job", {
+					outcome: "completed",
+					result: { output: { text: "what it printed", truncated: false }, data: { found: "what it found" } },
+				});
+			});
 			await writer.appendCompaction("The conversation so far", host.manager.getLeafId()!, 1_000);
 			const start = host.manager.getOrdinal();
 			const frames: HostFrame[] = [];
