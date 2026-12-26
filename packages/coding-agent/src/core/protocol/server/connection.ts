@@ -114,10 +114,20 @@ import { QueryRejectedError } from "../queries/types.ts";
 import { formatSchemaBoundError } from "../schema-errors.ts";
 import { RpcFrameTooLargeError, type RpcTransport } from "../transport/transport.ts";
 import { createLocalIntentServices } from "./local-services.ts";
-import { logSnapshot, Subscription, type SubscriptionEnd, subscriptionReads } from "./subscription.ts";
+import {
+	logSnapshot,
+	type NoticeItem,
+	noticeItem,
+	Subscription,
+	type SubscriptionEnd,
+	subscriptionReads,
+} from "./subscription.ts";
 
 /** Frames a connection holds, at most: in its lanes, or waiting for something outside Volt. */
 const MAX_PENDING_FRAMES = 256;
+
+/** Notices a connection keeps for the client until it subscribes, at most: the newest. */
+const MAX_PENDING_NOTICES = 20;
 
 /** Links to closed children a connection remembers, at most. */
 const MAX_CLOSED_LINKS = 64;
@@ -739,9 +749,14 @@ export function serveHostConnection(
 	};
 
 	const onExtensionError = (error: ExtensionError): void => {
+		if (!home) return;
+		const notice = noticeItem("error", `${error.event}: ${error.error}`, error.extensionId, error.stack);
+		if (!showsLive(home)) {
+			keepNotice(home, notice);
+			return;
+		}
 		for (const subscription of subscriptions.values()) {
-			if (subscription.conversation !== home) continue;
-			subscription.notice("error", `${error.event}: ${error.error}`, error.extensionId, error.stack);
+			if (subscription.conversation === home) subscription.notices([notice]);
 		}
 	};
 
@@ -875,12 +890,25 @@ export function serveHostConnection(
 	 */
 	let pendingTheme: { readonly conversation: HostedConversation; readonly name: string } | undefined;
 
+	/**
+	 * Notices and extension errors raised in the client's conversation while no
+	 * subscription of the client showed its live lane, oldest first: they reach
+	 * the first one that does.
+	 */
+	let pendingNotices: { readonly conversation: HostedConversation; readonly notice: NoticeItem }[] = [];
+
+	const keepNotice = (conversation: HostedConversation, notice: NoticeItem): void => {
+		pendingNotices.push({ conversation, notice });
+		if (pendingNotices.length > MAX_PENDING_NOTICES) pendingNotices.shift();
+	};
+
 	/** The client's own view of its conversation's live state, before and beside its subscriptions. */
 	const applyOwnLive = (update: LiveUpdate): void => {
 		const conversation = home;
-		if (profile.name !== "local" || !conversation || showsLive(conversation)) return;
+		if (!conversation || showsLive(conversation)) return;
 		for (const item of update.items) {
-			if (item.type === "directive" && item.directive === "set_theme")
+			if (item.type === "notice") keepNotice(conversation, item);
+			else if (profile.name === "local" && item.type === "directive" && item.directive === "set_theme")
 				pendingTheme = { conversation, name: item.name };
 		}
 	};
@@ -1654,6 +1682,14 @@ export function serveHostConnection(
 		if (theme?.conversation === conversation && subscription.receivesLive) {
 			pendingTheme = undefined;
 			conversation.liveState.setTheme(theme.name, { client: client.id });
+		}
+		// What was said before the client subscribed, in one frame: nothing the client shows itself comes between.
+		if (subscription.receivesLive) {
+			const said = pendingNotices.filter((pending) => pending.conversation === conversation);
+			if (said.length > 0) {
+				pendingNotices = pendingNotices.filter((pending) => pending.conversation !== conversation);
+				subscription.notices(said.map((pending) => pending.notice));
+			}
 		}
 	};
 

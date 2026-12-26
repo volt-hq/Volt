@@ -76,6 +76,22 @@ interface QueuedLive {
 	readonly bytes: number;
 }
 
+export type NoticeItem = Extract<LiveItem, { type: "notice" }>;
+
+/**
+ * A notice in plain text. Its text and detail, such as an extension's error
+ * and its stack, reach the client without terminal controls and bounded.
+ */
+export function noticeItem(level: NoticeItem["level"], message: string, source?: string, detail?: string): NoticeItem {
+	return {
+		type: "notice",
+		level,
+		message: plainNoticeText(message),
+		...(source === undefined ? {} : { source }),
+		...(detail === undefined ? {} : { detail: plainNoticeText(detail) }),
+	};
+}
+
 export type SubscriptionEnd =
 	| { readonly reason: "unsubscribed" | "closed" | "lost" | "shutdown" }
 	| { readonly reason: "moved"; readonly target: string };
@@ -257,26 +273,15 @@ export class Subscription {
 		}
 	}
 
-	/**
-	 * A transient notice on the live lane; it changes no streaming scope. Its
-	 * text and detail, such as an extension's error and its stack, reach the
-	 * client without terminal controls and bounded.
-	 */
-	notice(level: "info" | "warning" | "error", message: string, source?: string, detail?: string): void {
+	/** A transient notice on the live lane (see {@link noticeItem}). */
+	notice(level: NoticeItem["level"], message: string, source?: string, detail?: string): void {
+		this.notices([noticeItem(level, message, source, detail)]);
+	}
+
+	/** Transient notices on the live lane, in one frame; they change no streaming scope. */
+	notices(items: readonly NoticeItem[]): void {
 		if (!this.options.live || this.ended) return;
-		this.receive({
-			reset: false,
-			basedOn: this.basedOn,
-			items: [
-				{
-					type: "notice",
-					level,
-					message: plainNoticeText(message),
-					...(source === undefined ? {} : { source }),
-					...(detail === undefined ? {} : { detail: plainNoticeText(detail) }),
-				},
-			],
-		});
+		this.receive({ reset: false, basedOn: this.basedOn, items });
 	}
 
 	/** End the subscription: what the log holds is written first, then `ended`. */
