@@ -11,7 +11,11 @@ import jpeg from "@jimp/js-jpeg";
 import png from "@jimp/js-png";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { normalizeClientInputPayload } from "../src/core/session-entry-codec.ts";
-import { collectPromptImageAttachments, extractPathTokens } from "../src/modes/interactive/prompt-image-attachments.ts";
+import {
+	collectPromptImageAttachments,
+	extractPathTokens,
+	parseDroppedPaths,
+} from "../src/modes/interactive/prompt-image-attachments.ts";
 import { decodeImage } from "../src/utils/image-codec.ts";
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
@@ -38,9 +42,12 @@ beforeAll(async () => {
 	await writeFile(path.join(dir, "fake.png"), "not actually an image");
 	await writeFile(path.join(dir, "empty.png"), "");
 
-	// Deterministic, poorly compressible pixels reproduce a screenshot that is
-	// within the dimension limits but exceeds the prompt's base64 byte budget.
-	const pixels = Buffer.alloc(800 * 600 * 4);
+	// Deterministic, poorly compressible pixels reproduce a high-res screenshot
+	// within dimension limits whose raw PNG exceeds the 3 MiB per-image limit
+	// and whose two JPEGs fit individually but exceed the 3 MiB combined budget.
+	const width = 1200;
+	const height = 900;
+	const pixels = Buffer.alloc(width * height * 4);
 	let seed = 123456;
 	for (let index = 0; index < pixels.length; index++) {
 		seed ^= seed << 13;
@@ -49,14 +56,14 @@ beforeAll(async () => {
 		pixels[index] = index % 4 === 3 ? 255 : seed & 255;
 	}
 	const Image = createJimp({ formats: [png, jpeg], plugins: [] });
-	const image = Image.fromBitmap({ width: 800, height: 600, data: pixels });
+	const image = Image.fromBitmap({ width, height, data: pixels });
 	noisyPng = await image.getBuffer("image/png");
-	noisyJpeg = await image.getBuffer("image/jpeg", { quality: 80 });
+	noisyJpeg = await image.getBuffer("image/jpeg", { quality: 92 });
 	await writeFile(path.join(dir, "large.png"), noisyPng);
 	await writeFile(path.join(dir, "large.jpeg"), noisyJpeg);
 	await writeFile(path.join(dir, "large-copy.jpeg"), noisyJpeg);
 
-	// A valid 1x1 WebP with a large ancillary chunk: WebP has no local resize codec.
+	// Valid oversized WebP (padded with JUNK chunk) should now decode and resize.
 	const tinyWebp = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64");
 	const largeWebp = Buffer.alloc((RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES * 3) / 4 + 64);
 	tinyWebp.copy(largeWebp);
@@ -64,6 +71,18 @@ beforeAll(async () => {
 	largeWebp.write("JUNK", tinyWebp.length);
 	largeWebp.writeUInt32LE(largeWebp.length - tinyWebp.length - 8, tinyWebp.length + 4);
 	await writeFile(path.join(dir, "large.webp"), largeWebp);
+
+	// Oversized animated WebP passes magic-byte sniffing but cannot be re-encoded.
+	const animatedWebp = Buffer.alloc((RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES * 3) / 4 + 64);
+	animatedWebp.write("RIFF", 0);
+	animatedWebp.writeUInt32LE(animatedWebp.length - 8, 4);
+	animatedWebp.write("WEBP", 8);
+	animatedWebp.write("VP8X", 12);
+	animatedWebp.writeUInt32LE(10, 16);
+	animatedWebp[20] = 0x02;
+	animatedWebp.write("ANIM", 30);
+	animatedWebp.writeUInt32LE(0, 34);
+	await writeFile(path.join(dir, "animated.webp"), animatedWebp);
 });
 
 afterAll(async () => {
@@ -93,6 +112,45 @@ describe("extractPathTokens", () => {
 
 	it("treats an unterminated quote as a bare token", () => {
 		expect(extractPathTokens('hello "world')).toEqual(["hello", '"world']);
+	});
+
+	it("unescapes POSIX backslash-escaped spaces and metacharacters", () => {
+		expect(extractPathTokens("/Users/alice/Screenshot\\ 2026\\ \\(1\\).png")).toEqual([
+			"/Users/alice/Screenshot 2026 (1).png",
+		]);
+	});
+
+	it("preserves Windows drive and UNC backslashes and strips PowerShell & prefix", () => {
+		expect(extractPathTokens("C:\\Users\\alice\\shot.png")).toEqual(["C:\\Users\\alice\\shot.png"]);
+		expect(extractPathTokens("\\\\server\\share\\shot.png")).toEqual(["\\\\server\\share\\shot.png"]);
+		expect(extractPathTokens("& 'C:\\Users\\alice\\My Pictures\\shot.png'")).toEqual([
+			"C:\\Users\\alice\\My Pictures\\shot.png",
+		]);
+	});
+
+	it("decodes file:// URIs", () => {
+		expect(extractPathTokens("file:///Users/alice/my%20shot.png")).toEqual(["/Users/alice/my shot.png"]);
+	});
+});
+
+describe("parseDroppedPaths", () => {
+	it("parses single and multi-file drops across macOS, Linux, and Windows formats", () => {
+		expect(parseDroppedPaths("/Users/alice/Screenshot\\ 2026\\ AM.png ")).toEqual([
+			"/Users/alice/Screenshot 2026 AM.png",
+		]);
+		expect(parseDroppedPaths("& 'C:\\Users\\alice\\My Shot.png'")).toEqual(["C:\\Users\\alice\\My Shot.png"]);
+		expect(parseDroppedPaths("\"/tmp/one a.png\" '/tmp/two b.jpg'")).toEqual(["/tmp/one a.png", "/tmp/two b.jpg"]);
+		expect(parseDroppedPaths("file:///tmp/first%20img.png\nfile:///tmp/second%20img.jpg")).toEqual([
+			"/tmp/first img.png",
+			"/tmp/second img.jpg",
+		]);
+	});
+
+	it("rejects prose, remote URLs, and unrooted filenames", () => {
+		expect(parseDroppedPaths("look at /tmp/shot.png")).toBeNull();
+		expect(parseDroppedPaths("https://example.com/shot.png")).toBeNull();
+		expect(parseDroppedPaths("shot.png")).toBeNull();
+		expect(parseDroppedPaths('"/tmp/unclosed.png')).toBeNull();
 	});
 });
 
@@ -178,7 +236,7 @@ describe("collectPromptImageAttachments", () => {
 		expect(Buffer.byteLength(attachment.data, "utf8")).toBeLessThanOrEqual(
 			RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES,
 		);
-		expect(await decodeImage(Buffer.from(attachment.data, "base64"))).toMatchObject({ width: 800, height: 600 });
+		expect(await decodeImage(Buffer.from(attachment.data, "base64"))).toMatchObject({ width: 1200, height: 900 });
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
 	});
 
@@ -196,7 +254,7 @@ describe("collectPromptImageAttachments", () => {
 			const dataBytes = Buffer.byteLength(image.data, "utf8");
 			expect(dataBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES);
 			totalBytes += dataBytes + Buffer.byteLength(image.mimeType, "utf8");
-			expect(await decodeImage(Buffer.from(image.data, "base64"))).toMatchObject({ width: 800, height: 600 });
+			expect(await decodeImage(Buffer.from(image.data, "base64"))).toMatchObject({ width: 1200, height: 900 });
 		}
 		expect(totalBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGES_MAX_UTF8_BYTES);
 		for (const command of ["prompt", "steer", "follow_up"] as const) {
@@ -219,13 +277,53 @@ describe("collectPromptImageAttachments", () => {
 		},
 	);
 
-	it("reports an image that cannot fit without blocking other attachments", async () => {
-		const message = "compare large.webp shot.png";
+	it("resizes an oversized static WebP into the prompt budget", async () => {
+		const message = "describe large.webp";
 		const result = await collectPromptImageAttachments(message, dir, visionModel);
-		expect(result?.failedPaths).toEqual([path.join(dir, "large.webp")]);
+		expect(result?.failedPaths).toEqual([]);
+		expect(result?.attachedPaths).toEqual([path.join(dir, "large.webp")]);
+		expect(result?.images).toHaveLength(1);
+		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
+	});
+
+	it("reports an image that cannot fit without blocking other attachments", async () => {
+		const message = "compare animated.webp shot.png";
+		const result = await collectPromptImageAttachments(message, dir, visionModel);
+		expect(result?.failedPaths).toEqual([path.join(dir, "animated.webp")]);
 		expect(result?.attachedPaths).toEqual([path.join(dir, "shot.png")]);
 		expect(result?.images).toEqual([{ type: "image", mimeType: "image/png", data: TINY_PNG }]);
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
+	});
+
+	it("combines explicit composer attachments with fallback path tokens and deduplicates files", async () => {
+		const result = await collectPromptImageAttachments(
+			`compare [Image #1] [Image #2] with ${path.join(dir, "shot.png")} and photo.jpeg`,
+			dir,
+			visionModel,
+			[
+				{
+					id: 1,
+					marker: "[Image #1]",
+					label: "shot.png",
+					mimeType: "image/png",
+					sourcePath: path.join(dir, "shot.png"),
+				},
+				{
+					id: 2,
+					marker: "[Image #2]",
+					label: "clipboard.png",
+					mimeType: "image/png",
+					bytes: Buffer.from(TINY_PNG, "base64"),
+				},
+			],
+		);
+		expect(result).not.toBeNull();
+		expect(result!.images).toHaveLength(3);
+		expect(result!.attachedPaths).toEqual([
+			path.join(dir, "shot.png"),
+			"clipboard.png",
+			path.join(dir, "photo.jpeg"),
+		]);
 	});
 
 	it("caps the number of attachments at the protocol limit and reports the overflow", async () => {

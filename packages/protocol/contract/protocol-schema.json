@@ -14,9 +14,9 @@
 			"messageMaxUtf8Bytes": 524288,
 			"maxImages": 8,
 			"imageMimeTypeMaxUtf8Bytes": 256,
-			"imageDataMaxUtf8Bytes": 1048576,
-			"imagesMaxUtf8Bytes": 1572864,
-			"maxSerializedBytes": 2097152,
+			"imageDataMaxUtf8Bytes": 3145728,
+			"imagesMaxUtf8Bytes": 3145728,
+			"maxSerializedBytes": 3932160,
 			"queueMaxItems": 128
 		},
 		"gitContext": {
@@ -22607,7 +22607,7 @@
 				},
 				"data": {
 					"type": "string",
-					"x-volt-max-utf8-bytes": 1048576
+					"x-volt-max-utf8-bytes": 3145728
 				},
 				"mimeType": {
 					"type": "string",

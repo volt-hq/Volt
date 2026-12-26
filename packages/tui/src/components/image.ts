@@ -1,3 +1,4 @@
+import { renderHalfBlock } from "../half-block.ts";
 import { createRenderFrame, type ImagePlacement, type RenderFrame } from "../render-frame.ts";
 import {
 	allocateImageId,
@@ -5,6 +6,7 @@ import {
 	getCellDimensions,
 	getImageDimensions,
 	getImageRenderGeneration,
+	getTerminalBackgroundColor,
 	type ImageDimensions,
 	imageFallback,
 	releaseSixelImage,
@@ -22,6 +24,8 @@ export interface ImageOptions {
 	filename?: string;
 	/** Kitty image ID. If provided, reuses this ID (for animations/updates). */
 	imageId?: number;
+	/** Render truecolor Unicode half-block pixels when no native image protocol is available. */
+	trueColorFallback?: boolean;
 }
 
 export class Image implements Component {
@@ -78,7 +82,10 @@ export class Image implements Component {
 
 		const maxWidth = Math.max(1, Math.min(width - 2, this.options.maxWidthCells ?? 60));
 		const cellDimensions = getCellDimensions();
-		const defaultMaxHeight = Math.max(1, Math.ceil((maxWidth * cellDimensions.widthPx) / cellDimensions.heightPx));
+		const defaultMaxHeight = Math.max(
+			1,
+			Math.ceil((maxWidth * 1.5 * cellDimensions.widthPx) / cellDimensions.heightPx),
+		);
 		const maxHeight = this.options.maxHeightCells ?? defaultMaxHeight;
 
 		const caps = getCapabilities();
@@ -145,6 +152,20 @@ export class Image implements Component {
 						exactSequence: true,
 					};
 				}
+			} else {
+				const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
+				lines = [this.theme.fallbackColor(fallback)];
+			}
+		} else if (this.options.trueColorFallback && caps.trueColor && this.mimeType === "image/png") {
+			const background = getTerminalBackgroundColor();
+			const rendered = renderHalfBlock(this.base64Data, {
+				maxWidthCells: maxWidth,
+				maxHeightCells: maxHeight,
+				cellDimensions,
+				...(background === undefined ? {} : { background }),
+			});
+			if (rendered) {
+				lines = rendered.lines;
 			} else {
 				const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
 				lines = [this.theme.fallbackColor(fallback)];

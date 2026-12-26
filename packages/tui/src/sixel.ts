@@ -12,10 +12,10 @@ export const SIXEL_LIMITS = {
 	maxPngSourceBytes: 8 * 1024 * 1024,
 	maxDecodedDimension: 16_384,
 	maxDecodedPixels: 16 * 1024 * 1024,
-	maxTargetPixels: 1024 * 1024,
+	maxTargetPixels: 2 * 1024 * 1024,
 	maxTargetWidth: 4_096,
 	maxTargetHeight: 2_048,
-	maxEncodedBytes: 8 * 1024 * 1024,
+	maxEncodedBytes: 12 * 1024 * 1024,
 } as const;
 
 export interface RgbaRaster {
@@ -29,6 +29,11 @@ export interface IndexedSixelRaster {
 	height: number;
 	colors: Array<readonly [number, number, number]>;
 	indexes: Int16Array;
+}
+
+export interface SixelPrepareOptions {
+	/** Terminal background color used to composite semi-transparent pixels cleanly. */
+	readonly background?: readonly [number, number, number];
 }
 
 function checkedPixelCount(width: number, height: number, maxPixels: number): number | undefined {
@@ -48,6 +53,26 @@ export function isSixelTargetSizeAllowed(width: number, height: number): boolean
 		height <= SIXEL_LIMITS.maxTargetHeight &&
 		checkedPixelCount(width, height, SIXEL_LIMITS.maxTargetPixels) !== undefined
 	);
+}
+
+/** Proportionally clamp a target raster size so it fits within all Sixel limits. */
+export function clampSixelTargetSize(width: number, height: number): { width: number; height: number } {
+	let targetWidth = Math.max(1, Math.floor(width));
+	let targetHeight = Math.max(1, Math.floor(height));
+	if (isSixelTargetSizeAllowed(targetWidth, targetHeight)) {
+		return { width: targetWidth, height: targetHeight };
+	}
+	const widthScale = SIXEL_LIMITS.maxTargetWidth / targetWidth;
+	const heightScale = SIXEL_LIMITS.maxTargetHeight / targetHeight;
+	const pixelScale = Math.sqrt(SIXEL_LIMITS.maxTargetPixels / (targetWidth * targetHeight));
+	const scale = Math.min(1, widthScale, heightScale, pixelScale);
+	targetWidth = Math.max(1, Math.min(SIXEL_LIMITS.maxTargetWidth, Math.floor(targetWidth * scale)));
+	targetHeight = Math.max(1, Math.min(SIXEL_LIMITS.maxTargetHeight, Math.floor(targetHeight * scale)));
+	while (targetWidth * targetHeight > SIXEL_LIMITS.maxTargetPixels && (targetWidth > 1 || targetHeight > 1)) {
+		if (targetWidth >= targetHeight && targetWidth > 1) targetWidth--;
+		else targetHeight--;
+	}
+	return { width: targetWidth, height: targetHeight };
 }
 
 function sampleToByte(value: number, depth: number): number {
@@ -161,6 +186,15 @@ function validateRgbaRaster(raster: RgbaRaster, maxPixels: number): number {
 	return pixelCount;
 }
 
+function clampByte(value: number): number {
+	return value <= 0 ? 0 : value >= 255 ? 255 : Math.round(value);
+}
+
+/**
+ * Separable two-pass RGBA resampler with premultiplied alpha.
+ * Uses exact box area-averaging when downscaling (preserving thin text strokes
+ * and avoiding nearest-neighbor aliasing) and bilinear interpolation when upscaling.
+ */
 export function resizeRgbaRaster(source: RgbaRaster, width: number, height: number): RgbaRaster {
 	validateRgbaRaster(source, SIXEL_LIMITS.maxDecodedPixels);
 	const targetWidth = Math.max(1, Math.floor(width));
@@ -168,39 +202,162 @@ export function resizeRgbaRaster(source: RgbaRaster, width: number, height: numb
 	if (!isSixelTargetSizeAllowed(targetWidth, targetHeight)) throw new RangeError("Target raster exceeds Sixel limits");
 	if (targetWidth === source.width && targetHeight === source.height) return source;
 
-	const data = new Uint8Array(targetWidth * targetHeight * 4);
-	for (let y = 0; y < targetHeight; y++) {
-		const sourceY = Math.min(source.height - 1, Math.floor((y * source.height) / targetHeight));
-		for (let x = 0; x < targetWidth; x++) {
-			const sourceX = Math.min(source.width - 1, Math.floor((x * source.width) / targetWidth));
-			const sourceOffset = (sourceY * source.width + sourceX) * 4;
-			const targetOffset = (y * targetWidth + x) * 4;
-			data[targetOffset] = source.data[sourceOffset] ?? 0;
-			data[targetOffset + 1] = source.data[sourceOffset + 1] ?? 0;
-			data[targetOffset + 2] = source.data[sourceOffset + 2] ?? 0;
-			data[targetOffset + 3] = source.data[sourceOffset + 3] ?? 255;
+	const srcW = source.width;
+	const srcH = source.height;
+	const src = source.data;
+
+	// Pass 1: horizontal resample into premultiplied-alpha Float32 buffer (targetWidth x srcH)
+	const horiz = new Float32Array(targetWidth * srcH * 4);
+	const scaleX = srcW / targetWidth;
+	if (scaleX > 1) {
+		for (let dx = 0; dx < targetWidth; dx++) {
+			const x0 = dx * scaleX;
+			const x1 = (dx + 1) * scaleX;
+			const ix0 = Math.floor(x0);
+			const ix1 = Math.min(srcW - 1, Math.ceil(x1) - 1);
+			const invSpan = 1 / (x1 - x0);
+			for (let y = 0; y < srcH; y++) {
+				const srcRow = y * srcW;
+				let r = 0;
+				let g = 0;
+				let b = 0;
+				let a = 0;
+				for (let sx = ix0; sx <= ix1; sx++) {
+					const overlap = Math.min(sx + 1, x1) - Math.max(sx, x0);
+					if (overlap <= 0) continue;
+					const off = (srcRow + sx) * 4;
+					const alpha = src[off + 3]! / 255;
+					const w = overlap * invSpan;
+					const wa = w * alpha;
+					r += src[off]! * wa;
+					g += src[off + 1]! * wa;
+					b += src[off + 2]! * wa;
+					a += wa;
+				}
+				const dstOff = (y * targetWidth + dx) * 4;
+				horiz[dstOff] = r;
+				horiz[dstOff + 1] = g;
+				horiz[dstOff + 2] = b;
+				horiz[dstOff + 3] = a;
+			}
+		}
+	} else {
+		for (let dx = 0; dx < targetWidth; dx++) {
+			const fx = (dx + 0.5) * scaleX - 0.5;
+			const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
+			const x1 = Math.min(srcW - 1, x0 + 1);
+			const t = Math.max(0, Math.min(1, fx - x0));
+			const w0 = 1 - t;
+			const w1 = t;
+			for (let y = 0; y < srcH; y++) {
+				const off0 = (y * srcW + x0) * 4;
+				const off1 = (y * srcW + x1) * 4;
+				const a0 = (src[off0 + 3]! / 255) * w0;
+				const a1 = (src[off1 + 3]! / 255) * w1;
+				const dstOff = (y * targetWidth + dx) * 4;
+				horiz[dstOff] = src[off0]! * a0 + src[off1]! * a1;
+				horiz[dstOff + 1] = src[off0 + 1]! * a0 + src[off1 + 1]! * a1;
+				horiz[dstOff + 2] = src[off0 + 2]! * a0 + src[off1 + 2]! * a1;
+				horiz[dstOff + 3] = a0 + a1;
+			}
 		}
 	}
+
+	// Pass 2: vertical resample from premultiplied horiz buffer into un-premultiplied RGBA Uint8Array
+	const data = new Uint8Array(targetWidth * targetHeight * 4);
+	const scaleY = srcH / targetHeight;
+	if (scaleY > 1) {
+		for (let dy = 0; dy < targetHeight; dy++) {
+			const y0 = dy * scaleY;
+			const y1 = (dy + 1) * scaleY;
+			const iy0 = Math.floor(y0);
+			const iy1 = Math.min(srcH - 1, Math.ceil(y1) - 1);
+			const invSpan = 1 / (y1 - y0);
+			for (let dx = 0; dx < targetWidth; dx++) {
+				let r = 0;
+				let g = 0;
+				let b = 0;
+				let a = 0;
+				for (let sy = iy0; sy <= iy1; sy++) {
+					const overlap = Math.min(sy + 1, y1) - Math.max(sy, y0);
+					if (overlap <= 0) continue;
+					const w = overlap * invSpan;
+					const off = (sy * targetWidth + dx) * 4;
+					r += horiz[off]! * w;
+					g += horiz[off + 1]! * w;
+					b += horiz[off + 2]! * w;
+					a += horiz[off + 3]! * w;
+				}
+				const dstOff = (dy * targetWidth + dx) * 4;
+				if (a > 1e-6) {
+					const invA = 1 / a;
+					data[dstOff] = clampByte(r * invA);
+					data[dstOff + 1] = clampByte(g * invA);
+					data[dstOff + 2] = clampByte(b * invA);
+					data[dstOff + 3] = clampByte(a * 255);
+				} else {
+					data[dstOff] = 0;
+					data[dstOff + 1] = 0;
+					data[dstOff + 2] = 0;
+					data[dstOff + 3] = 0;
+				}
+			}
+		}
+	} else {
+		for (let dy = 0; dy < targetHeight; dy++) {
+			const fy = (dy + 0.5) * scaleY - 0.5;
+			const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
+			const y1 = Math.min(srcH - 1, y0 + 1);
+			const t = Math.max(0, Math.min(1, fy - y0));
+			const w0 = 1 - t;
+			const w1 = t;
+			for (let dx = 0; dx < targetWidth; dx++) {
+				const off0 = (y0 * targetWidth + dx) * 4;
+				const off1 = (y1 * targetWidth + dx) * 4;
+				const r = horiz[off0]! * w0 + horiz[off1]! * w1;
+				const g = horiz[off0 + 1]! * w0 + horiz[off1 + 1]! * w1;
+				const b = horiz[off0 + 2]! * w0 + horiz[off1 + 2]! * w1;
+				const a = horiz[off0 + 3]! * w0 + horiz[off1 + 3]! * w1;
+				const dstOff = (dy * targetWidth + dx) * 4;
+				if (a > 1e-6) {
+					const invA = 1 / a;
+					data[dstOff] = clampByte(r * invA);
+					data[dstOff + 1] = clampByte(g * invA);
+					data[dstOff + 2] = clampByte(b * invA);
+					data[dstOff + 3] = clampByte(a * 255);
+				} else {
+					data[dstOff] = 0;
+					data[dstOff + 1] = 0;
+					data[dstOff + 2] = 0;
+					data[dstOff + 3] = 0;
+				}
+			}
+		}
+	}
+
 	return { width: targetWidth, height: targetHeight, data };
 }
 
-interface HistogramColor {
-	value: number;
+interface HistogramBucket {
+	key: number;
 	red: number;
 	green: number;
 	blue: number;
+	sumRed: number;
+	sumGreen: number;
+	sumBlue: number;
 	count: number;
 }
 
 interface ColorBox {
-	colors: HistogramColor[];
+	colors: HistogramBucket[];
 	population: number;
 	redRange: number;
 	greenRange: number;
 	blueRange: number;
 }
 
-function createColorBox(colors: HistogramColor[]): ColorBox {
+function createColorBox(colors: HistogramBucket[]): ColorBox {
 	let population = 0;
 	let minRed = 255;
 	let maxRed = 0;
@@ -210,12 +367,12 @@ function createColorBox(colors: HistogramColor[]): ColorBox {
 	let maxBlue = 0;
 	for (const color of colors) {
 		population += color.count;
-		minRed = Math.min(minRed, color.red);
-		maxRed = Math.max(maxRed, color.red);
-		minGreen = Math.min(minGreen, color.green);
-		maxGreen = Math.max(maxGreen, color.green);
-		minBlue = Math.min(minBlue, color.blue);
-		maxBlue = Math.max(maxBlue, color.blue);
+		if (color.red < minRed) minRed = color.red;
+		if (color.red > maxRed) maxRed = color.red;
+		if (color.green < minGreen) minGreen = color.green;
+		if (color.green > maxGreen) maxGreen = color.green;
+		if (color.blue < minBlue) minBlue = color.blue;
+		if (color.blue > maxBlue) maxBlue = color.blue;
 	}
 	return {
 		colors,
@@ -234,7 +391,7 @@ function splitColorBox(box: ColorBox): [ColorBox, ColorBox] | null {
 			: box.blueRange > box.redRange && box.blueRange > box.greenRange
 				? "blue"
 				: "red";
-	const colors = [...box.colors].sort((left, right) => left[channel] - right[channel] || left.value - right.value);
+	const colors = [...box.colors].sort((left, right) => left[channel] - right[channel] || left.key - right.key);
 	const targetPopulation = box.population / 2;
 	let cumulativePopulation = 0;
 	let splitIndex = 1;
@@ -251,22 +408,27 @@ function representativeColor(box: ColorBox): readonly [number, number, number] {
 	let green = 0;
 	let blue = 0;
 	for (const color of box.colors) {
-		red += color.red * color.count;
-		green += color.green * color.count;
-		blue += color.blue * color.count;
+		red += color.sumRed;
+		green += color.sumGreen;
+		blue += color.sumBlue;
 	}
 	return [Math.round(red / box.population), Math.round(green / box.population), Math.round(blue / box.population)];
 }
 
-function nearestPaletteIndex(color: HistogramColor, palette: Array<readonly [number, number, number]>): number {
+function nearestPaletteIndexRgb(
+	red: number,
+	green: number,
+	blue: number,
+	palette: readonly (readonly [number, number, number])[],
+): number {
 	let bestIndex = 0;
 	let bestDistance = Number.POSITIVE_INFINITY;
 	for (let index = 0; index < palette.length; index++) {
 		const candidate = palette[index]!;
-		const redDistance = color.red - candidate[0];
-		const greenDistance = color.green - candidate[1];
-		const blueDistance = color.blue - candidate[2];
-		const distance = redDistance * redDistance + greenDistance * greenDistance + blueDistance * blueDistance;
+		const dr = red - candidate[0];
+		const dg = green - candidate[1];
+		const db = blue - candidate[2];
+		const distance = dr * dr + dg * dg + db * db;
 		if (distance < bestDistance) {
 			bestDistance = distance;
 			bestIndex = index;
@@ -275,79 +437,215 @@ function nearestPaletteIndex(color: HistogramColor, palette: Array<readonly [num
 	return bestIndex;
 }
 
-export function prepareSixelRaster(raster: RgbaRaster): IndexedSixelRaster {
+function colorPercentage(value: number): number {
+	return Math.round((value * 100) / 255);
+}
+
+/** Sixel encodes palette channels as integer percentages (0..100); compute the effective 8-bit RGB shown on screen. */
+function effectiveSixelRgb(color: readonly [number, number, number]): readonly [number, number, number] {
+	return [
+		Math.round((colorPercentage(color[0]) * 255) / 100),
+		Math.round((colorPercentage(color[1]) * 255) / 100),
+		Math.round((colorPercentage(color[2]) * 255) / 100),
+	];
+}
+
+export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOptions = {}): IndexedSixelRaster {
 	const pixelCount = validateRgbaRaster(raster, SIXEL_LIMITS.maxTargetPixels);
 	if (!isSixelTargetSizeAllowed(raster.width, raster.height))
 		throw new RangeError("Target raster exceeds Sixel limits");
-	const histogram = new Map<number, number>();
+
+	const bg = options.background;
+	const opaque = new Uint8Array(pixelCount);
+	const rgb = new Uint8Array(pixelCount * 3);
+	const exactColors = new Map<number, number>();
+	let exactOverflow = false;
+
 	for (let pixel = 0; pixel < pixelCount; pixel++) {
 		const offset = pixel * 4;
-		if ((raster.data[offset + 3] ?? 255) < SIXEL_ALPHA_THRESHOLD) continue;
-		const value =
-			((raster.data[offset] ?? 0) << 16) | ((raster.data[offset + 1] ?? 0) << 8) | (raster.data[offset + 2] ?? 0);
-		histogram.set(value, (histogram.get(value) ?? 0) + 1);
-	}
-
-	const histogramColors = [...histogram.entries()]
-		.map(
-			([value, count]): HistogramColor => ({
-				value,
-				red: (value >> 16) & 0xff,
-				green: (value >> 8) & 0xff,
-				blue: value & 0xff,
-				count,
-			}),
-		)
-		.sort((left, right) => left.value - right.value);
-
-	let colors: Array<readonly [number, number, number]>;
-	if (histogramColors.length <= SIXEL_MAX_COLORS) {
-		colors = histogramColors.map((color) => [color.red, color.green, color.blue]);
-	} else {
-		const boxes = [createColorBox(histogramColors)];
-		while (boxes.length < SIXEL_MAX_COLORS) {
-			let splitIndex = -1;
-			let splitScore = -1;
-			for (let index = 0; index < boxes.length; index++) {
-				const box = boxes[index]!;
-				if (box.colors.length < 2) continue;
-				const score = Math.max(box.redRange, box.greenRange, box.blueRange) * box.population;
-				if (score > splitScore) {
-					splitIndex = index;
-					splitScore = score;
+		const a = raster.data[offset + 3] ?? 255;
+		let r = raster.data[offset] ?? 0;
+		let g = raster.data[offset + 1] ?? 0;
+		let b = raster.data[offset + 2] ?? 0;
+		if (bg) {
+			if (a === 0) continue;
+			if (a < 255) {
+				const inv = 255 - a;
+				r = Math.round((r * a + bg[0] * inv) / 255);
+				g = Math.round((g * a + bg[1] * inv) / 255);
+				b = Math.round((b * a + bg[2] * inv) / 255);
+			}
+		} else {
+			if (a < SIXEL_ALPHA_THRESHOLD) continue;
+		}
+		opaque[pixel] = 1;
+		const outOff = pixel * 3;
+		rgb[outOff] = r;
+		rgb[outOff + 1] = g;
+		rgb[outOff + 2] = b;
+		if (!exactOverflow) {
+			const packed = (r << 16) | (g << 8) | b;
+			if (!exactColors.has(packed)) {
+				if (exactColors.size >= SIXEL_MAX_COLORS) {
+					exactOverflow = true;
+				} else {
+					exactColors.set(packed, 0);
 				}
 			}
-			if (splitIndex === -1) break;
-			const split = splitColorBox(boxes[splitIndex]!);
-			if (!split) break;
-			boxes.splice(splitIndex, 1, split[0], split[1]);
 		}
-		colors = boxes.map(representativeColor);
 	}
 
-	const colorIndexes = new Map<number, number>();
-	for (let index = 0; index < histogramColors.length; index++) {
-		const color = histogramColors[index]!;
-		colorIndexes.set(
-			color.value,
-			histogramColors.length <= SIXEL_MAX_COLORS ? index : nearestPaletteIndex(color, colors),
-		);
+	// Exact-color fast path: <= 256 unique colors preserve exact source colors without dithering.
+	if (!exactOverflow) {
+		const sorted = [...exactColors.keys()].sort((left, right) => left - right);
+		const colors: Array<readonly [number, number, number]> = sorted.map((value) => [
+			(value >> 16) & 0xff,
+			(value >> 8) & 0xff,
+			value & 0xff,
+		]);
+		const colorIndexes = new Map<number, number>();
+		for (let i = 0; i < sorted.length; i++) colorIndexes.set(sorted[i]!, i);
+		const indexes = new Int16Array(pixelCount);
+		indexes.fill(-1);
+		for (let pixel = 0; pixel < pixelCount; pixel++) {
+			if (!opaque[pixel]) continue;
+			const o = pixel * 3;
+			const packed = (rgb[o]! << 16) | (rgb[o + 1]! << 8) | rgb[o + 2]!;
+			indexes[pixel] = colorIndexes.get(packed) ?? -1;
+		}
+		return { width: raster.width, height: raster.height, colors, indexes };
 	}
 
+	// 5-bit-per-channel weighted histogram (32x32x32) for fast median-cut quantization.
+	const BUCKET_COUNT = 32 * 32 * 32;
+	const bucketCount = new Uint32Array(BUCKET_COUNT);
+	const bucketSumR = new Float64Array(BUCKET_COUNT);
+	const bucketSumG = new Float64Array(BUCKET_COUNT);
+	const bucketSumB = new Float64Array(BUCKET_COUNT);
+
+	for (let pixel = 0; pixel < pixelCount; pixel++) {
+		if (!opaque[pixel]) continue;
+		const o = pixel * 3;
+		const r = rgb[o]!;
+		const g = rgb[o + 1]!;
+		const b = rgb[o + 2]!;
+		const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+		bucketCount[key] = bucketCount[key]! + 1;
+		bucketSumR[key] = bucketSumR[key]! + r;
+		bucketSumG[key] = bucketSumG[key]! + g;
+		bucketSumB[key] = bucketSumB[key]! + b;
+	}
+
+	const histogramColors: HistogramBucket[] = [];
+	for (let key = 0; key < BUCKET_COUNT; key++) {
+		const count = bucketCount[key]!;
+		if (count === 0) continue;
+		const sumRed = bucketSumR[key]!;
+		const sumGreen = bucketSumG[key]!;
+		const sumBlue = bucketSumB[key]!;
+		histogramColors.push({
+			key,
+			red: sumRed / count,
+			green: sumGreen / count,
+			blue: sumBlue / count,
+			sumRed,
+			sumGreen,
+			sumBlue,
+			count,
+		});
+	}
+
+	const boxes = [createColorBox(histogramColors)];
+	while (boxes.length < SIXEL_MAX_COLORS) {
+		let splitIndex = -1;
+		let splitScore = -1;
+		for (let index = 0; index < boxes.length; index++) {
+			const box = boxes[index]!;
+			if (box.colors.length < 2) continue;
+			const score = Math.max(box.redRange, box.greenRange, box.blueRange) * box.population;
+			if (score > splitScore) {
+				splitIndex = index;
+				splitScore = score;
+			}
+		}
+		if (splitIndex === -1) break;
+		const split = splitColorBox(boxes[splitIndex]!);
+		if (!split) break;
+		boxes.splice(splitIndex, 1, split[0], split[1]);
+	}
+
+	const colors = boxes.map(representativeColor);
+	const effectivePalette = colors.map(effectiveSixelRgb);
+
+	// 5-bit lookup cache + Floyd-Steinberg error-diffusion dithering against the effective Sixel RGB palette.
+	const lut = new Int16Array(BUCKET_COUNT);
+	lut.fill(-1);
+	const lookupNearest = (r: number, g: number, b: number): number => {
+		const cr = r < 0 ? 0 : r > 255 ? 255 : r;
+		const cg = g < 0 ? 0 : g > 255 ? 255 : g;
+		const cb = b < 0 ? 0 : b > 255 ? 255 : b;
+		const key = ((cr >> 3) << 10) | ((cg >> 3) << 5) | (cb >> 3);
+		let idx = lut[key]!;
+		if (idx < 0) {
+			idx = nearestPaletteIndexRgb((cr & 0xf8) | 4, (cg & 0xf8) | 4, (cb & 0xf8) | 4, effectivePalette);
+			lut[key] = idx;
+		}
+		return idx;
+	};
+
+	const w = raster.width;
+	const h = raster.height;
+	const errCur = new Float32Array((w + 2) * 3);
+	const errNext = new Float32Array((w + 2) * 3);
 	const indexes = new Int16Array(pixelCount);
 	indexes.fill(-1);
-	for (let pixel = 0; pixel < pixelCount; pixel++) {
-		const offset = pixel * 4;
-		if ((raster.data[offset + 3] ?? 255) < SIXEL_ALPHA_THRESHOLD) continue;
-		const value =
-			((raster.data[offset] ?? 0) << 16) | ((raster.data[offset + 1] ?? 0) << 8) | (raster.data[offset + 2] ?? 0);
-		indexes[pixel] = colorIndexes.get(value) ?? -1;
-	}
-	return { width: raster.width, height: raster.height, colors, indexes };
-}
 
-function colorPercentage(value: number): number {
-	return Math.round((value * 100) / 255);
+	const clampErr = (v: number): number => (v < -64 ? -64 : v > 64 ? 64 : v);
+
+	for (let y = 0; y < h; y++) {
+		errNext.fill(0);
+		const rowOffset = y * w;
+		for (let x = 0; x < w; x++) {
+			const pixel = rowOffset + x;
+			if (!opaque[pixel]) continue;
+			const o = pixel * 3;
+			const eo = (x + 1) * 3;
+			const r = rgb[o]! + errCur[eo]!;
+			const g = rgb[o + 1]! + errCur[eo + 1]!;
+			const b = rgb[o + 2]! + errCur[eo + 2]!;
+			const best = lookupNearest(r, g, b);
+			indexes[pixel] = best;
+			const chosen = effectivePalette[best]!;
+			const er = clampErr(r - chosen[0]);
+			const eg = clampErr(g - chosen[1]);
+			const eb = clampErr(b - chosen[2]);
+
+			// Right (x + 1, y): 7/16
+			const eRight = (x + 2) * 3;
+			errCur[eRight] = errCur[eRight]! + er * (7 / 16);
+			errCur[eRight + 1] = errCur[eRight + 1]! + eg * (7 / 16);
+			errCur[eRight + 2] = errCur[eRight + 2]! + eb * (7 / 16);
+
+			// Bottom-left (x - 1, y + 1): 3/16
+			const eBL = x * 3;
+			errNext[eBL] = errNext[eBL]! + er * (3 / 16);
+			errNext[eBL + 1] = errNext[eBL + 1]! + eg * (3 / 16);
+			errNext[eBL + 2] = errNext[eBL + 2]! + eb * (3 / 16);
+
+			// Bottom (x, y + 1): 5/16
+			errNext[eo] = errNext[eo]! + er * (5 / 16);
+			errNext[eo + 1] = errNext[eo + 1]! + eg * (5 / 16);
+			errNext[eo + 2] = errNext[eo + 2]! + eb * (5 / 16);
+
+			// Bottom-right (x + 1, y + 1): 1/16
+			errNext[eRight] = errNext[eRight]! + er * (1 / 16);
+			errNext[eRight + 1] = errNext[eRight + 1]! + eg * (1 / 16);
+			errNext[eRight + 2] = errNext[eRight + 2]! + eb * (1 / 16);
+		}
+		errCur.set(errNext);
+	}
+
+	return { width: w, height: h, colors, indexes };
 }
 
 function encodeRun(character: string, count: number): string {

@@ -89,6 +89,7 @@ export {
 } from "./focus.ts";
 // Fuzzy matching
 export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./fuzzy.ts";
+export { type HalfBlockOptions, type HalfBlockResult, renderHalfBlock } from "./half-block.ts";
 // Keybindings
 export {
 	getKeybindings,
@@ -189,6 +190,7 @@ export { withTerminalContext } from "./terminal-context.ts";
 export {
 	allocateImageId,
 	type CellDimensions,
+	calculateImageCellSize,
 	calculateImageRows,
 	deleteAllKittyImages,
 	deleteKittyImage,
@@ -202,16 +204,20 @@ export {
 	getImageRenderGeneration,
 	getJpegDimensions,
 	getPngDimensions,
+	getTerminalBackgroundColor,
 	getWebpDimensions,
 	hyperlink,
+	type ImageCellSize,
 	type ImageDimensions,
 	type ImageProtocol,
 	type ImageRenderOptions,
 	imageFallback,
+	isSixelSupportedByDA1,
 	renderImage,
 	resetCapabilitiesCache,
 	setCapabilities,
 	setCellDimensions,
+	setTerminalBackgroundColor,
 	type TerminalCapabilities,
 } from "./terminal-image.ts";
 // Progress state (OSC 9;4)

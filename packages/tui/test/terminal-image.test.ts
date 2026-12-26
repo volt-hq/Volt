@@ -10,17 +10,21 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { encode } from "fast-png";
 import { Image } from "../src/components/image.ts";
+import { renderHalfBlock } from "../src/half-block.ts";
 import {
+	clampSixelTargetSize,
 	decodePngRaster,
 	encodePreparedSixelRange,
 	isSixelPngSourceSizeAllowed,
 	isSixelTargetSizeAllowed,
 	prepareSixelRaster,
 	type RgbaRaster,
+	resizeRgbaRaster,
 	SIXEL_LIMITS,
 } from "../src/sixel.ts";
 import {
 	applyDeviceAttributes,
+	calculateImageCellSize,
 	clearSixelImages,
 	cropImageLine,
 	deleteAllKittyImages,
@@ -32,10 +36,12 @@ import {
 	getSixelRegistryStats,
 	hyperlink,
 	isImageLine,
+	isSixelSupportedByDA1,
 	renderImage,
 	resetCapabilitiesCache,
 	setCapabilities,
 	setCellDimensions,
+	setTerminalBackgroundColor,
 } from "../src/terminal-image.ts";
 
 /** Encode a whole raster as one sixel image, as the terminal-image renderer does a full-height range. */
@@ -123,6 +129,25 @@ describe("Sixel support", () => {
 		});
 	});
 
+	it("enables Sixel on non-Windows terminals outside multiplexers when DA1 reports attribute 4", () => {
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		assert.ok(platformDescriptor);
+		withEnv({ TERM: "foot" }, () => {
+			try {
+				Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
+				resetCapabilitiesCache();
+				assert.strictEqual(getCapabilities().images, null);
+				assert.strictEqual(isSixelSupportedByDA1(), false);
+				assert.strictEqual(applyDeviceAttributes([62, 4, 22]), true);
+				assert.strictEqual(isSixelSupportedByDA1(), true);
+				assert.strictEqual(getCapabilities().images, "sixel");
+			} finally {
+				resetCapabilitiesCache();
+				Object.defineProperty(process, "platform", platformDescriptor);
+			}
+		});
+	});
+
 	it("keeps Sixel disabled inside terminal multiplexers", () => {
 		withEnv({ WT_SESSION: "session", TMUX: "session", TERM: "tmux-256color" }, () => {
 			resetCapabilitiesCache();
@@ -165,12 +190,21 @@ describe("Sixel support", () => {
 		assert.ok(paletteIndexes.every((index) => index >= 0 && index < 256));
 	});
 
-	it("sizes PNGs to terminal cells and reserves the rendered rows", () => {
+	it("sizes PNGs to terminal cells without upscaling small images and reserves rendered rows", () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
-			const data = pngBase64(2, 2, solidRgba(2, 2, [255, 0, 0, 255]));
-			const result = renderImage(data, { widthPx: 2, heightPx: 2 }, { maxWidthCells: 4, maxHeightCells: 2 });
+			// Small 2x2 PNG must stay native 2x2 pixels (1x1 cell) rather than upscaling to 20x20.
+			const tinyData = pngBase64(2, 2, solidRgba(2, 2, [255, 0, 0, 255]));
+			const tinyResult = renderImage(tinyData, { widthPx: 2, heightPx: 2 }, { maxWidthCells: 4, maxHeightCells: 2 });
+			assert.ok(tinyResult);
+			assert.strictEqual(tinyResult.columns, 1);
+			assert.strictEqual(tinyResult.rows, 1);
+			assert.ok(tinyResult.sequence.includes('"1;1;2;2'));
+
+			// Larger 40x40 PNG downscales into the 20x20 box (2x2 cells).
+			const data = pngBase64(40, 40, solidRgba(40, 40, [255, 0, 0, 255]));
+			const result = renderImage(data, { widthPx: 40, heightPx: 40 }, { maxWidthCells: 4, maxHeightCells: 2 });
 			assert.ok(result);
 			assert.strictEqual(result.columns, 2);
 			assert.strictEqual(result.rows, 2);
@@ -188,7 +222,7 @@ describe("Sixel support", () => {
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 4, maxHeightCells: 2 },
-				{ widthPx: 2, heightPx: 2 },
+				{ widthPx: 40, heightPx: 40 },
 			);
 			const lines = image.render(10).lines;
 			assert.strictEqual(lines.length, 2);
@@ -196,6 +230,41 @@ describe("Sixel support", () => {
 			assert.strictEqual(lineAt(lines, 1), "");
 			assert.strictEqual(image.render(10).lines, lines, "same-width renders should reuse the cached control stream");
 		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("area-averages downscaled rasters, composites semi-transparent alpha over background, and clamps HiDPI sizes", () => {
+		// 2x2 black/white checkerboard downscaled to 1x1 must average to mid-gray (~128), not nearest-neighbor 0 or 255.
+		const checker = new Uint8Array([0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
+		const downscaled = resizeRgbaRaster({ width: 2, height: 2, data: checker }, 1, 1);
+		assert.ok(downscaled.data[0]! >= 120 && downscaled.data[0]! <= 135);
+
+		// Semi-transparent white (alpha ~50%) over dark blue background composites smoothly rather than cutting out.
+		const semi = { width: 1, height: 1, data: Uint8Array.of(255, 255, 255, 128) };
+		const prepared = prepareSixelRaster(semi, { background: [0, 0, 100] });
+		assert.strictEqual(prepared.indexes[0], 0);
+		assert.ok(prepared.colors[0]![0] >= 124 && prepared.colors[0]![0] <= 132);
+		assert.ok(prepared.colors[0]![2] >= 174 && prepared.colors[0]![2] <= 182);
+
+		// Clamping preserves aspect ratio inside SIXEL_LIMITS instead of failing.
+		const clamped = clampSixelTargetSize(3000, 1500);
+		assert.strictEqual(isSixelTargetSizeAllowed(clamped.width, clamped.height), true);
+		assert.ok(clamped.width <= SIXEL_LIMITS.maxTargetWidth);
+		assert.ok(Math.abs(clamped.width / clamped.height - 2) < 0.05);
+
+		// setTerminalBackgroundColor flows into renderImage Sixel compositing.
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		setTerminalBackgroundColor([0, 0, 100]);
+		try {
+			const semiPng = pngBase64(1, 1, Uint8Array.of(255, 255, 255, 128));
+			const rendered = renderImage(semiPng, { widthPx: 1, heightPx: 1 }, { maxWidthCells: 10 });
+			assert.ok(rendered);
+			assert.ok(rendered.sequence.includes("#0;2;"));
+		} finally {
+			setTerminalBackgroundColor(undefined);
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
@@ -696,47 +765,120 @@ describe("Kitty image cursor movement", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
-			const result = renderImage("AAAA", { widthPx: 20, heightPx: 20 }, { maxWidthCells: 2, moveCursor: false });
-			assert.ok(result);
-			assert.ok(result.sequence.includes(",C=1,"));
-			assert.strictEqual(result.rows, 2);
+			// Native-fit 20x20 omits c/r so Kitty draws crisp 1:1 pixels while preserving C=1.
+			const nativeResult = renderImage(
+				"AAAA",
+				{ widthPx: 20, heightPx: 20 },
+				{ maxWidthCells: 2, moveCursor: false },
+			);
+			assert.ok(nativeResult);
+			assert.match(nativeResult.sequence, /,C=1[;,]/);
+			assert.ok(!nativeResult.sequence.includes(",c="));
+			assert.ok(!nativeResult.sequence.includes(",r="));
+			assert.strictEqual(nativeResult.rows, 2);
+
+			// Downscaled width-fit image passes only c= (not r=) to avoid aspect-ratio stretching.
+			const scaledResult = renderImage(
+				"AAAA",
+				{ widthPx: 40, heightPx: 30 },
+				{ maxWidthCells: 2, moveCursor: false },
+			);
+			assert.ok(scaledResult);
+			assert.match(scaledResult.sequence, /,C=1,/);
+			assert.ok(scaledResult.sequence.includes(",c=2"));
+			assert.ok(!scaledResult.sequence.includes(",r="));
+			assert.strictEqual(scaledResult.columns, 2);
+			assert.strictEqual(scaledResult.rows, 2);
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
 
-	it("honors maxHeightCells by reducing rendered width", () => {
+	it("honors maxHeightCells with single-axis Kitty scaling to preserve aspect ratio", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
 			const result = renderImage("AAAA", { widthPx: 10, heightPx: 100 }, { maxWidthCells: 10, maxHeightCells: 5 });
 			assert.ok(result);
+			assert.strictEqual(result.columns, 1);
 			assert.strictEqual(result.rows, 5);
-			assert.ok(result.sequence.includes(",c=1,r=5"));
+			assert.ok(result.sequence.includes(",r=5"));
+			assert.ok(!result.sequence.includes(",c="));
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
 
-	it("caps Image component height to a square pixel box by default", () => {
+	it("uses a portrait-friendly 1.5x default height cap without upscaling small images", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 20 });
 		try {
-			const image = new Image(
+			// maxWidthCells=10 -> 100px wide -> defaultMaxHeight = ceil(150 / 20) = 8 rows.
+			const tall = new Image(
+				"AAAA",
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 10 },
+				{ widthPx: 100, heightPx: 1000 },
+			);
+			const tallLines = tall.render(12).lines;
+			assert.strictEqual(tallLines.length, 8);
+			assert.ok(lineAt(tallLines, 0).includes(",r=8"));
+			assert.ok(!lineAt(tallLines, 0).includes(",c="));
+
+			// Small 10x100 image already fits within 100x160px so stays native at 5 rows.
+			const small = new Image(
 				"AAAA",
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 10 },
 				{ widthPx: 10, heightPx: 100 },
 			);
-			const lines = image.render(12).lines;
-			assert.strictEqual(lines.length, 5);
-			assert.ok(lineAt(lines, 0).includes(",c=1,r=5"));
+			const smallLines = small.render(12).lines;
+			assert.strictEqual(smallLines.length, 5);
+			assert.ok(!lineAt(smallLines, 0).includes(",c="));
+			assert.ok(!lineAt(smallLines, 0).includes(",r="));
+			assert.deepStrictEqual(
+				calculateImageCellSize({ widthPx: 10, heightPx: 20 }, 60, 40, { widthPx: 10, heightPx: 20 }),
+				{
+					columns: 1,
+					rows: 1,
+				},
+			);
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("renders truecolor Unicode half-block fallback only when opted in", () => {
+		setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+		setCellDimensions({ widthPx: 9, heightPx: 18 });
+		try {
+			// 2x2 image: top row red, bottom row blue -> single terminal row of 2 cells with ▀.
+			const pixels = new Uint8Array([255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+			const data = pngBase64(2, 2, pixels);
+			const halfBlock = renderHalfBlock(data, {
+				maxWidthCells: 20,
+				cellDimensions: { widthPx: 9, heightPx: 18 },
+			});
+			assert.ok(halfBlock);
+			assert.strictEqual(halfBlock.columns, 2);
+			assert.strictEqual(halfBlock.rows, 1);
+			assert.ok(halfBlock.lines[0]!.includes("▀"));
+			assert.ok(halfBlock.lines[0]!.includes("\x1b[38;2;255;0;0m"));
+			assert.ok(halfBlock.lines[0]!.includes("\x1b[48;2;0;0;255m"));
+
+			// Default Image keeps text fallback; trueColorFallback: true renders half-blocks.
+			const defaultImg = new Image(data, "image/png", { fallbackColor: (v) => v });
+			assert.ok(defaultImg.render(40).lines[0]!.includes("[Image:"));
+
+			const hbImg = new Image(data, "image/png", { fallbackColor: (v) => v }, { trueColorFallback: true });
+			assert.ok(hbImg.render(40).lines[0]!.includes("▀"));
+		} finally {
+			resetCapabilitiesCache();
 		}
 	});
 

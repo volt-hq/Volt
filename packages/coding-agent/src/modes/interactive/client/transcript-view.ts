@@ -77,6 +77,7 @@ import {
 	createCompactionSummaryMessage,
 } from "../../../core/messages.ts";
 import type { AgentMode } from "../../../core/planning.ts";
+import type { ImageFallbackMode, ImageWidthSetting } from "../../../core/settings-manager.ts";
 import { parseSkillBlock } from "../../../core/skill-block.ts";
 import { isRecord } from "../../../core/tools/present-utils.ts";
 import type { TruncationResult } from "../../../core/tools/truncate.ts";
@@ -87,6 +88,7 @@ import { AssistantMessageComponent } from "../components/assistant-message.ts";
 import { BashExecutionComponent } from "../components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "../components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "../components/compaction-summary-message.ts";
+import type { InspectableImage } from "../components/image-viewer-overlay.ts";
 import { PresentedMessageComponent } from "../components/presented-message.ts";
 import { SkillInvocationMessageComponent } from "../components/skill-invocation-message.ts";
 import { isCoalescableAssistantUpdate, StreamingRenderCoalescer } from "../components/streaming-render-coalescer.ts";
@@ -121,7 +123,8 @@ export interface TranscriptViewHost {
 	hideThinkingBlock(): boolean;
 	toolsExpanded(): boolean;
 	showImages(): boolean;
-	imageWidthCells(): number;
+	imageWidthCells(): ImageWidthSetting;
+	imageFallback?(): ImageFallbackMode;
 	/** The work a tool call started, read at every render of its row. */
 	toolCallWork(toolCallId: string): readonly ToolCardWork[];
 	/** Where a user shell command run while a turn holds the conversation shows until its entry commits. */
@@ -282,6 +285,11 @@ function textOf(content: string | readonly (TextContent | ImageContent)[]): stri
 		.join("");
 }
 
+function imagesOf(content: string | readonly (TextContent | ImageContent)[]): ImageContent[] {
+	if (typeof content === "string") return [];
+	return content.filter((block): block is ImageContent => block.type === "image");
+}
+
 /** A tool item's presentation. */
 function toolPresentation(view: TranscriptItem | undefined): ToolPresentation | undefined {
 	const presentation = view?.presentation;
@@ -327,6 +335,8 @@ export class TranscriptView {
 	private readonly entries = new Map<string, ProjectedEntry>();
 	/** Tool call rows, by tool call id. */
 	private readonly tools = new Map<string, ToolCallRow>();
+	/** User message rows that may render attached images. */
+	private readonly userMessages = new Set<UserMessageComponent>();
 	/** Tool calls whose result entry is drawn. */
 	private readonly committed = new Set<string>();
 	/** Custom message rows, by entry id. */
@@ -549,6 +559,46 @@ export class TranscriptView {
 		for (const row of this.tools.values()) change(row);
 	}
 
+	/** Apply image display changes to every tool call row and user message row. */
+	forEachImageRow(change: (row: ToolCallRow | UserMessageComponent) => void): void {
+		for (const row of this.tools.values()) change(row);
+		for (const message of this.userMessages) change(message);
+	}
+
+	/** Collect images shown in the transcript (user prompts and tool results) in chronological order. */
+	collectImages(): InspectableImage[] {
+		const collected: InspectableImage[] = [];
+		let userImageIndex = 0;
+		let toolImageIndex = 0;
+		for (const entry of this.rendered) {
+			if (entry.type !== "message") continue;
+			const message = entry.payload?.message;
+			if (!message) continue;
+			if (message.role === "user") {
+				for (const image of imagesOf(message.content)) {
+					userImageIndex++;
+					collected.push({
+						label: `User image #${userImageIndex}`,
+						source: "user",
+						mimeType: image.mimeType,
+						data: image.data,
+					});
+				}
+			} else if (message.role === "toolResult") {
+				for (const image of imagesOf(message.content)) {
+					toolImageIndex++;
+					collected.push({
+						label: `${message.toolName} image #${toolImageIndex}`,
+						source: "tool",
+						mimeType: image.mimeType,
+						data: image.data,
+					});
+				}
+			}
+		}
+		return collected;
+	}
+
 	/** Release the rows' timers and coalescers; shell rows waiting for their entries leave. */
 	dispose(): void {
 		this.streaming?.coalescer.dispose();
@@ -558,8 +608,10 @@ export class TranscriptView {
 		this.liveShell = undefined;
 		this.committedShellCommand = undefined;
 		for (const row of this.tools.values()) row.dispose();
+		for (const message of this.userMessages) message.dispose();
 		for (const message of this.messages.values()) message.dispose();
 		this.tools.clear();
+		this.userMessages.clear();
 		this.committed.clear();
 		this.messages.clear();
 		this.shownTools.clear();
@@ -668,20 +720,37 @@ export class TranscriptView {
 		switch (message.role) {
 			case "user": {
 				const text = textOf(message.content);
-				if (!text) return;
+				const images = imagesOf(message.content);
+				if (!text && images.length === 0) return;
 				if (this.container.children.length > 0) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
-				const skillBlock = parseSkillBlock(text);
-				const user = { prompt: true, key: this.entryKey(entry.id, "user") };
+				const skillBlock = text ? parseSkillBlock(text) : null;
+				const userKey = this.entryKey(entry.id, "user");
+				const addUserMessage = (messageText: string): void => {
+					const component = new UserMessageComponent(messageText, this.host.markdownTheme(), {
+						images,
+						ui: this.host.ui,
+						showImages: this.host.showImages(),
+						imageWidthCells: this.host.imageWidthCells(),
+						trueColorFallback: (this.host.imageFallback?.() ?? "text") === "halfblock",
+						onChange: () => this.container.markDirty(component),
+					});
+					this.userMessages.add(component);
+					this.add(component, {
+						prompt: true,
+						key: userKey,
+						...(images.length > 0 ? { final: () => component.settled } : {}),
+					});
+				};
 				if (!skillBlock) {
-					this.add(new UserMessageComponent(text, this.host.markdownTheme()), user);
+					addUserMessage(text);
 					return;
 				}
 				this.addExpandable(new SkillInvocationMessageComponent(skillBlock, this.host.markdownTheme()), {
 					key: this.entryKey(entry.id, "skill"),
 				});
-				if (skillBlock.userMessage) {
+				if (skillBlock.userMessage || images.length > 0) {
 					this.add(new Spacer(1), { key: this.entryKey(entry.id, "skill-gap") });
-					this.add(new UserMessageComponent(skillBlock.userMessage, this.host.markdownTheme()), user);
+					addUserMessage(skillBlock.userMessage ?? "");
 				}
 				return;
 			}
@@ -916,6 +985,7 @@ export class TranscriptView {
 		const row = new ToolCallRow(toolName, this.host.ui, {
 			showImages: this.host.showImages(),
 			imageWidthCells: this.host.imageWidthCells(),
+			trueColorFallback: (this.host.imageFallback?.() ?? "text") === "halfblock",
 			work: () => this.host.toolCallWork(toolCallId),
 			onChange: () => this.container.markDirty(row),
 		});

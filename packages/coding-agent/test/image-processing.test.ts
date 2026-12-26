@@ -57,8 +57,11 @@ describe("convertToPng", () => {
 		expect(buffer[3]).toBe(0x47); // 'G'
 	});
 
-	it("returns null when WebP conversion is unavailable", async () => {
-		await expect(convertToPng(TINY_WEBP, "image/webp")).resolves.toBeNull();
+	it("converts WebP to PNG", async () => {
+		const result = await convertToPng(TINY_WEBP, "image/webp");
+		expect(result).not.toBeNull();
+		expect(result!.mimeType).toBe("image/png");
+		expect(Buffer.from(result!.data, "base64").subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 	});
 
 	it("converts GIF to PNG", async () => {
@@ -179,7 +182,28 @@ describe("resizeImage", () => {
 		});
 	});
 
-	it("fails cleanly when WebP exceeds the byte limit", async () => {
+	it("resizes and re-encodes WebP when exceeding the byte limit", async () => {
+		const tinyWebp = Buffer.from(TINY_WEBP, "base64");
+		const paddedWebp = Buffer.alloc(16_384);
+		tinyWebp.copy(paddedWebp);
+		paddedWebp.writeUInt32LE(paddedWebp.length - 8, 4);
+		paddedWebp.write("JUNK", tinyWebp.length);
+		paddedWebp.writeUInt32LE(paddedWebp.length - tinyWebp.length - 8, tinyWebp.length + 4);
+
+		const result = await resizeImage(paddedWebp, "image/webp", {
+			maxWidth: 100,
+			maxHeight: 100,
+			maxBytes: 4096,
+		});
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(true);
+		expect(result!.width).toBe(1);
+		expect(result!.height).toBe(1);
+		expect(Buffer.byteLength(result!.data, "utf8")).toBeLessThanOrEqual(4096);
+	});
+
+	it("fails cleanly when WebP cannot be shrunk below maxBytes", async () => {
 		const result = await resizeImage(imageBytes(TINY_WEBP), "image/webp", {
 			maxWidth: 100,
 			maxHeight: 100,
@@ -187,6 +211,20 @@ describe("resizeImage", () => {
 		});
 
 		expect(result).toBeNull();
+	});
+
+	it("rejects animated WebP when decoding is required", async () => {
+		// Minimal RIFF WEBP VP8X header with animation flag (0x02) set.
+		const animated = Buffer.alloc(38);
+		animated.write("RIFF", 0);
+		animated.writeUInt32LE(30, 4);
+		animated.write("WEBP", 8);
+		animated.write("VP8X", 12);
+		animated.writeUInt32LE(10, 16);
+		animated[20] = 0x02; // animation flag
+		animated.write("ANIM", 30);
+		animated.writeUInt32LE(0, 34);
+		await expect(convertToPng(animated.toString("base64"), "image/webp")).resolves.toBeNull();
 	});
 
 	it("rejects malformed WebP input", async () => {

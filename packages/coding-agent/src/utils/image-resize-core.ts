@@ -2,7 +2,7 @@ export interface ImageResizeOptions {
 	maxWidth?: number; // Default: 2000
 	maxHeight?: number; // Default: 2000
 	maxBytes?: number; // Default: 4.5MB of base64 payload (below Anthropic's 5MB limit)
-	jpegQuality?: number; // Default: 80
+	jpegQuality?: number; // Default: 85
 }
 
 export interface ResizedImage {
@@ -22,7 +22,7 @@ const DEFAULT_OPTIONS: Required<ImageResizeOptions> = {
 	maxWidth: 2000,
 	maxHeight: 2000,
 	maxBytes: DEFAULT_MAX_BYTES,
-	jpegQuality: 80,
+	jpegQuality: 85,
 };
 
 interface EncodedCandidate {
@@ -111,14 +111,14 @@ function readWebpDimensions(bytes: Uint8Array): { width: number; height: number 
  * Resize an image to fit within the specified max dimensions and encoded file size.
  * Returns null if the image cannot be resized below maxBytes.
  *
- * Uses a pure-JavaScript Jimp codec set for PNG, JPEG, GIF, and BMP. WebP is
- * passed through when it already satisfies the limits because the standalone
- * distribution intentionally does not carry a WebP native or WASM codec.
+ * Uses pure-JavaScript codecs for PNG, JPEG, GIF, BMP, and single-frame WebP.
+ * In-limit WebP is passed through without re-encoding; oversized WebP is decoded
+ * and re-encoded as PNG or JPEG to fit the size and dimension budgets.
  *
  * Strategy for staying under maxBytes:
  * 1. First resize to maxWidth/maxHeight
- * 2. Try both PNG and JPEG formats, pick the smaller one
- * 3. If still too large, try JPEG with decreasing quality
+ * 2. Try lossless PNG first; return immediately if it fits
+ * 3. Otherwise try JPEG with decreasing quality, returning on the first fit
  * 4. If still too large, progressively reduce dimensions until 1x1
  */
 export async function resizeImageInProcess(
@@ -132,12 +132,10 @@ export async function resizeImageInProcess(
 
 	if (normalizedMimeType === "image/webp") {
 		const dimensions = readWebpDimensions(inputBytes);
-		if (
-			dimensions &&
-			dimensions.width <= opts.maxWidth &&
-			dimensions.height <= opts.maxHeight &&
-			inputBase64Size < opts.maxBytes
-		) {
+		if (!dimensions) {
+			return null;
+		}
+		if (dimensions.width <= opts.maxWidth && dimensions.height <= opts.maxHeight && inputBase64Size < opts.maxBytes) {
 			return {
 				data: Buffer.from(inputBytes).toString("base64"),
 				mimeType: normalizedMimeType,
@@ -148,7 +146,6 @@ export async function resizeImageInProcess(
 				wasResized: false,
 			};
 		}
-		return null;
 	}
 
 	try {
@@ -184,33 +181,44 @@ export async function resizeImageInProcess(
 			targetHeight = opts.maxHeight;
 		}
 
-		async function tryEncodings(width: number, height: number, jpegQualities: number[]): Promise<EncodedCandidate[]> {
-			const resized = resizeDecodedImage(image, width, height);
-			const candidates: EncodedCandidate[] = [encodeCandidate(await encodePng(resized), "image/png")];
-			for (const quality of jpegQualities) {
-				candidates.push(encodeCandidate(await encodeJpeg(resized, quality), "image/jpeg"));
+		async function findFittingEncoding(
+			width: number,
+			height: number,
+			jpegQualities: readonly number[],
+		): Promise<EncodedCandidate | null> {
+			const resized =
+				width === originalWidth && height === originalHeight ? image : resizeDecodedImage(image, width, height);
+			const pngCandidate = encodeCandidate(await encodePng(resized), "image/png");
+			if (pngCandidate.encodedSize < opts.maxBytes) {
+				return pngCandidate;
 			}
-			return candidates;
+			for (const quality of jpegQualities) {
+				const jpegCandidate = encodeCandidate(await encodeJpeg(resized, quality), "image/jpeg");
+				if (jpegCandidate.encodedSize < opts.maxBytes) {
+					return jpegCandidate;
+				}
+			}
+			return null;
 		}
 
-		const qualitySteps = Array.from(new Set([opts.jpegQuality, 85, 70, 55, 40]));
+		const qualitySteps = Array.from(
+			new Set([opts.jpegQuality, ...[85, 70, 55, 40].filter((quality) => quality < opts.jpegQuality)]),
+		);
 		let currentWidth = targetWidth;
 		let currentHeight = targetHeight;
 
 		while (true) {
-			const candidates = await tryEncodings(currentWidth, currentHeight, qualitySteps);
-			for (const candidate of candidates) {
-				if (candidate.encodedSize < opts.maxBytes) {
-					return {
-						data: candidate.data,
-						mimeType: candidate.mimeType,
-						originalWidth,
-						originalHeight,
-						width: currentWidth,
-						height: currentHeight,
-						wasResized: true,
-					};
-				}
+			const candidate = await findFittingEncoding(currentWidth, currentHeight, qualitySteps);
+			if (candidate) {
+				return {
+					data: candidate.data,
+					mimeType: candidate.mimeType,
+					originalWidth,
+					originalHeight,
+					width: currentWidth,
+					height: currentHeight,
+					wasResized: true,
+				};
 			}
 
 			if (currentWidth === 1 && currentHeight === 1) {

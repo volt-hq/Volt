@@ -147,7 +147,11 @@ export function queuedInput(state: ClientState): QueueView {
 	for (const input of state.queue) {
 		if (input.state !== "accepted" || input.delivery === undefined) continue;
 		if (input.origin !== "host") {
-			(input.delivery === "steer" ? steering : followUp).push(input.message);
+			const label =
+				input.imageCount > 0
+					? `${input.message ? `${input.message} ` : ""}[${input.imageCount} image${input.imageCount > 1 ? "s" : ""}]`
+					: input.message;
+			(input.delivery === "steer" ? steering : followUp).push(label);
 			continue;
 		}
 		// Host input: the messages its queued entry delivers, of which the work notices show.

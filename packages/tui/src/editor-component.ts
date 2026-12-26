@@ -35,6 +35,12 @@ export interface EditorComponent extends Component {
 	 */
 	onChange?: (text: string, change?: { submittedText: string }) => void;
 
+	/**
+	 * Optional bracketed-paste interceptor. Return true to consume the paste and
+	 * skip default text insertion (e.g., to attach dropped image files).
+	 */
+	onPaste?: (pastedText: string) => boolean;
+
 	// =========================================================================
 	// History support (optional)
 	// =========================================================================
@@ -48,6 +54,15 @@ export interface EditorComponent extends Component {
 
 	/** Insert text at current cursor position */
 	insertTextAtCursor?(text: string): void;
+
+	/** Register an atomic `[Image #N]` marker ID */
+	registerImageMarker?(id: number): void;
+
+	/** Clear registered atomic `[Image #N]` marker IDs */
+	clearImageMarkers?(): void;
+
+	/** Insert an atomic `[Image #N]` marker at the current cursor position */
+	insertImageMarker?(id: number): void;
 
 	/**
 	 * Get text with any markers expanded (e.g., paste markers).

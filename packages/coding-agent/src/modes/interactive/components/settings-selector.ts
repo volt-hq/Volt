@@ -17,6 +17,8 @@ import { PERSONALITIES, type Personality } from "../../../core/personality.ts";
 import type {
 	DefaultProjectTrust,
 	FullscreenExitOutput,
+	ImageFallbackMode,
+	ImageWidthSetting,
 	PromptCacheKeepAliveConfig,
 	TuiMode,
 	TurnDoneAlert,
@@ -77,7 +79,8 @@ export interface SettingsConfig {
 	compactionThresholdTokens: number;
 	personality: Personality;
 	showImages: boolean;
-	imageWidthCells: number;
+	imageWidthCells: ImageWidthSetting;
+	imageFallback?: ImageFallbackMode;
 	autoResizeImages: boolean;
 	blockImages: boolean;
 	enableSkillCommands: boolean;
@@ -142,7 +145,8 @@ export interface SettingsCallbacks {
 	onCompactionThresholdChange: (tokens: number) => void;
 	onPersonalityChange: (personality: Personality) => void;
 	onShowImagesChange: (enabled: boolean) => void;
-	onImageWidthCellsChange: (width: number) => void;
+	onImageWidthCellsChange: (width: ImageWidthSetting) => void;
+	onImageFallbackChange?: (mode: ImageFallbackMode) => void;
 	onAutoResizeImagesChange: (enabled: boolean) => void;
 	onBlockImagesChange: (blocked: boolean) => void;
 	onEnableSkillCommandsChange: (enabled: boolean) => void;
@@ -312,7 +316,10 @@ export class SettingsSelectorComponent extends Container {
 	constructor(config: SettingsConfig, callbacks: SettingsCallbacks, terminalRows: number = 24) {
 		super();
 
-		const supportsImages = getCapabilities().images;
+		const caps = getCapabilities();
+		const supportsNativeImages = caps.images !== null;
+		const supportsHalfBlock = !supportsNativeImages && caps.trueColor;
+		const supportsImages = supportsNativeImages || supportsHalfBlock;
 		const followUpKey = keyDisplayText("app.message.followUp");
 		let currentWarnings = { ...config.warnings };
 
@@ -558,8 +565,12 @@ export class SettingsSelectorComponent extends Container {
 			});
 		}
 
-		// Only show image toggle if terminal supports it
+		// Only show image display controls if terminal supports native images or truecolor half-block previews
+		let imageOptionsAdded = 0;
 		if (supportsImages) {
+			const widthChoice = String(config.imageWidthCells);
+			const widthValues = ["auto", "60", "80", "120"];
+			if (!widthValues.includes(widthChoice)) widthValues.push(widthChoice);
 			// Insert after autocompact
 			items.splice(1, 0, {
 				id: "show-images",
@@ -571,14 +582,27 @@ export class SettingsSelectorComponent extends Container {
 			items.splice(2, 0, {
 				id: "image-width-cells",
 				label: "Image width",
-				description: "Preferred inline image width in terminal cells",
-				currentValue: String(config.imageWidthCells),
-				values: ["60", "80", "120"],
+				description:
+					"Preferred inline image width in terminal cells ('auto' fills available width up to native pixels)",
+				currentValue: widthChoice,
+				values: widthValues,
 			});
+			imageOptionsAdded = 2;
+			if (supportsHalfBlock && callbacks.onImageFallbackChange) {
+				items.splice(3, 0, {
+					id: "image-fallback",
+					label: "Image fallback",
+					description:
+						"Render truecolor Unicode half-block previews when the terminal has no native image protocol",
+					currentValue: config.imageFallback ?? "halfblock",
+					values: ["halfblock", "text"],
+				});
+				imageOptionsAdded = 3;
+			}
 		}
 
 		// Image auto-resize toggle (always available, affects both attached and read images)
-		items.splice(supportsImages ? 3 : 1, 0, {
+		items.splice(1 + imageOptionsAdded, 0, {
 			id: "auto-resize-images",
 			label: "Auto-resize images",
 			description: "Resize large images to 2000x2000 max for better model compatibility",
@@ -734,6 +758,7 @@ export class SettingsSelectorComponent extends Container {
 			"autocomplete-max-visible": "Interface",
 			"show-images": "Images",
 			"image-width-cells": "Images",
+			"image-fallback": "Images",
 			"auto-resize-images": "Images",
 			"block-images": "Images",
 			"clear-on-shrink": "Terminal",
@@ -779,7 +804,10 @@ export class SettingsSelectorComponent extends Container {
 						callbacks.onShowImagesChange(newValue === "true");
 						break;
 					case "image-width-cells":
-						callbacks.onImageWidthCellsChange(parseInt(newValue, 10));
+						callbacks.onImageWidthCellsChange(newValue === "auto" ? "auto" : parseInt(newValue, 10));
+						break;
+					case "image-fallback":
+						callbacks.onImageFallbackChange?.(newValue as ImageFallbackMode);
 						break;
 					case "auto-resize-images":
 						callbacks.onAutoResizeImagesChange(newValue === "true");

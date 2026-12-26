@@ -32,6 +32,7 @@ import {
 	getSixelImageMetadata,
 	type ImageProtocol,
 	isImageLine,
+	isSixelSupportedByDA1,
 	setCapabilities,
 	type TerminalCapabilities,
 } from "./terminal-image.ts";
@@ -455,7 +456,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.uploadedKittyImages.clear();
 		if (capabilities.images === "iterm2") {
 			this.savedCapabilities = capabilities;
-			setCapabilities({ ...capabilities, images: null });
+			const altProtocol = isSixelSupportedByDA1() ? "sixel" : null;
+			setCapabilities({ ...capabilities, images: altProtocol });
+			if (altProtocol) this.imageProtocol = altProtocol;
 			this.invalidate();
 		}
 		this.lastDocument = [];

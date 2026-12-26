@@ -46,10 +46,13 @@ export interface RetrySettings {
 export type TurnDoneAlert = "off" | "bell" | "notify";
 export type TuiMode = RendererTuiMode;
 export type FullscreenExitOutput = "transcript" | "resume-hint";
+export type ImageWidthSetting = number | "auto";
+export type ImageFallbackMode = "halfblock" | "text";
 
 export interface TerminalSettings {
-	showImages?: boolean; // default: true (only relevant if terminal supports images)
-	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
+	showImages?: boolean; // default: true (only relevant if terminal supports images or half-block fallback)
+	imageWidthCells?: ImageWidthSetting; // default: "auto" (fills available width up to image native size)
+	imageFallback?: ImageFallbackMode; // default: "halfblock" (truecolor Unicode preview when no native image protocol)
 	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
 	scrollbackReplayLines?: number; // default: 3000 (most transcript lines regular mode redraws into scrollback after a resize or theme change)
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
@@ -2022,24 +2025,44 @@ export class SettingsManager {
 		);
 	}
 
-	getImageWidthCells(): number {
+	getImageWidthCells(): ImageWidthSetting {
 		const width = this.settings.terminal?.imageWidthCells;
+		if (width === "auto" || width === undefined) {
+			return "auto";
+		}
 		if (typeof width !== "number" || !Number.isFinite(width)) {
-			return 60;
+			return "auto";
 		}
 		return Math.max(1, Math.floor(width));
 	}
 
-	setImageWidthCells(width: number): void {
+	setImageWidthCells(width: ImageWidthSetting): void {
 		this.updateGlobalSettings(
 			"terminal",
 			(settings) => {
 				if (!settings.terminal) {
 					settings.terminal = {};
 				}
-				settings.terminal.imageWidthCells = Math.max(1, Math.floor(width));
+				settings.terminal.imageWidthCells = width === "auto" ? "auto" : Math.max(1, Math.floor(width));
 			},
 			"imageWidthCells",
+		);
+	}
+
+	getImageFallback(): ImageFallbackMode {
+		return this.settings.terminal?.imageFallback === "text" ? "text" : "halfblock";
+	}
+
+	setImageFallback(mode: ImageFallbackMode): void {
+		this.updateGlobalSettings(
+			"terminal",
+			(settings) => {
+				if (!settings.terminal) {
+					settings.terminal = {};
+				}
+				settings.terminal.imageFallback = mode;
+			},
+			"imageFallback",
 		);
 	}
 

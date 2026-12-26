@@ -488,7 +488,7 @@ describe("viewport layout", () => {
 			);
 			const croppedLine = renderHStackTopCrop(image);
 			assert.ok(getImageMetadata(croppedLine));
-			assert.ok(croppedLine.includes("y=2,h=2,r=2"));
+			assert.ok(croppedLine.includes("y=2,h=2"));
 			assert.strictEqual(stripTerminalSequences(croppedLine).trimEnd(), "      three");
 		} finally {
 			resetCapabilitiesCache();

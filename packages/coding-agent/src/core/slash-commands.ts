@@ -40,6 +40,7 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "mcp", description: "Show MCP server status (/mcp connect|disconnect|refresh <server>)" },
 	{ name: "changelog", description: "Show changelog entries" },
 	{ name: "hotkeys", description: "Show all keyboard shortcuts" },
+	{ name: "images", description: "Inspect attached and transcript images at full resolution" },
 	{ name: "transcript", description: "Open the transcript in a scrollable, searchable viewer" },
 	{ name: "redraw", description: "Redraw the screen and the transcript in terminal scrollback" },
 	{ name: "debug", description: "Capture diagnostics without interrupting work" },

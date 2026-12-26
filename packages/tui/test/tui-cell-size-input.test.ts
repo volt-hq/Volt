@@ -83,4 +83,31 @@ describe("TUI cell size responses", () => {
 			tui.stop();
 		});
 	});
+
+	it("derives cell size from CSI 14 t window pixel response when CSI 16 t does not answer", () => {
+		withImageTerminal(() => {
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+
+			const terminal = new VirtualTerminal(80, 24);
+			const tui = new TuiMainScreen(terminal);
+			const recorder = new InputRecorder();
+
+			tui.setFocus(recorder);
+			tui.start();
+
+			// 960x576 window across 80x24 cells -> 12x24 px per cell.
+			terminal.sendInput("\x1b[4;576;960t");
+			assert.deepStrictEqual(recorder.inputs, []);
+			assert.deepStrictEqual(getCellDimensions(), { widthPx: 12, heightPx: 24 });
+
+			// A direct CSI 6 response overrides and blocks a later CSI 4 response in the same query round.
+			terminal.sendInput("\x1b[6;20;10t");
+			assert.deepStrictEqual(getCellDimensions(), { widthPx: 10, heightPx: 20 });
+			terminal.sendInput("\x1b[4;576;960t");
+			assert.deepStrictEqual(getCellDimensions(), { widthPx: 10, heightPx: 20 });
+
+			tui.stop();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		});
+	});
 });

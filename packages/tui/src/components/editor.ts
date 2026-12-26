@@ -26,37 +26,59 @@ const PASTE_MARKER_REGEX = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
 /** Non-global version for single-segment testing. */
 const PASTE_MARKER_SINGLE = /^\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]$/;
 
-/** Check if a segment is a paste marker (i.e. was merged by segmentWithMarkers). */
-function isPasteMarker(segment: string): boolean {
-	return segment.length >= 10 && PASTE_MARKER_SINGLE.test(segment);
+/** Regex matching atomic image attachment markers like `[Image #1]`. */
+const IMAGE_MARKER_REGEX = /\[Image #(\d+)\]/g;
+const IMAGE_MARKER_SINGLE = /^\[Image #(\d+)\]$/;
+
+/** Check if a segment is an atomic paste or image marker merged by segmentWithMarkers. */
+function isAtomicMarker(segment: string): boolean {
+	return (
+		(segment.length >= 10 && PASTE_MARKER_SINGLE.test(segment)) ||
+		(segment.length >= 10 && IMAGE_MARKER_SINGLE.test(segment))
+	);
 }
 
 /**
  * A segmenter that wraps Intl.Segmenter and merges graphemes that fall
- * within paste markers into single atomic segments.  This makes cursor
- * movement, deletion, word-wrap, etc. treat paste markers as single units.
+ * within paste or image markers into single atomic segments. This makes cursor
+ * movement, deletion, word-wrap, etc. treat markers as single units.
  *
- * Only markers whose numeric ID exists in `validIds` are merged.
+ * Only markers whose numeric ID exists in `validPasteIds` or `validImageIds` are merged.
  */
 function segmentWithMarkers(
 	text: string,
 	baseSegmenter: Intl.Segmenter,
-	validIds: Set<number>,
+	validPasteIds: Set<number>,
+	validImageIds: Set<number>,
 ): Iterable<Intl.SegmentData> {
-	// Fast path: no paste markers in the text or no valid IDs.
-	if (validIds.size === 0 || !text.includes("[paste #")) {
+	// Fast path: no markers in the text or no valid IDs.
+	const hasPaste = validPasteIds.size > 0 && text.includes("[paste #");
+	const hasImage = validImageIds.size > 0 && text.includes("[Image #");
+	if (!hasPaste && !hasImage) {
 		return baseSegmenter.segment(text);
 	}
 
 	// Find all marker spans with valid IDs.
 	const markers: Array<{ start: number; end: number }> = [];
-	for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
-		const id = Number.parseInt(m[1]!, 10);
-		if (!validIds.has(id)) continue;
-		markers.push({ start: m.index, end: m.index + m[0].length });
+	if (hasPaste) {
+		for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
+			const id = Number.parseInt(m[1]!, 10);
+			if (!validPasteIds.has(id)) continue;
+			markers.push({ start: m.index, end: m.index + m[0].length });
+		}
+	}
+	if (hasImage) {
+		for (const m of text.matchAll(IMAGE_MARKER_REGEX)) {
+			const id = Number.parseInt(m[1]!, 10);
+			if (!validImageIds.has(id)) continue;
+			markers.push({ start: m.index, end: m.index + m[0].length });
+		}
 	}
 	if (markers.length === 0) {
 		return baseSegmenter.segment(text);
+	}
+	if (markers.length > 1) {
+		markers.sort((a, b) => a.start - b.start);
 	}
 
 	// Build merged segment list.
@@ -139,7 +161,7 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		const grapheme = seg.segment;
 		const gWidth = visibleWidth(grapheme);
 		const charIndex = seg.index;
-		const isWs = !isPasteMarker(grapheme) && isWhitespaceChar(grapheme);
+		const isWs = !isAtomicMarker(grapheme) && isWhitespaceChar(grapheme);
 
 		// Overflow check before advancing.
 		if (currentWidth + gWidth > maxWidth) {
@@ -188,12 +210,12 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		// or at a boundary where either side is CJK (CJK allows breaking
 		// between any adjacent characters).
 		const next = segments[i + 1];
-		if (isWs && next && (isPasteMarker(next.segment) || !isWhitespaceChar(next.segment))) {
+		if (isWs && next && (isAtomicMarker(next.segment) || !isWhitespaceChar(next.segment))) {
 			wrapOppIndex = next.index;
 			wrapOppWidth = currentWidth;
 		} else if (!isWs && next && !isWhitespaceChar(next.segment)) {
-			const isCjk = !isPasteMarker(grapheme) && cjkBreakRegex.test(grapheme);
-			const nextIsCjk = !isPasteMarker(next.segment) && cjkBreakRegex.test(next.segment);
+			const isCjk = !isAtomicMarker(grapheme) && cjkBreakRegex.test(grapheme);
+			const nextIsCjk = !isAtomicMarker(next.segment) && cjkBreakRegex.test(next.segment);
 			if (isCjk || nextIsCjk) {
 				wrapOppIndex = next.index;
 				wrapOppWidth = currentWidth;
@@ -298,6 +320,9 @@ export class Editor implements Component, Focusable {
 	private pastes: Map<number, string> = new Map();
 	private pasteCounter: number = 0;
 
+	// Registered image attachment marker IDs (`[Image #N]`)
+	private imageMarkerIds: Set<number> = new Set();
+
 	// Bracketed paste mode buffering
 	private pasteBuffer: string = "";
 	private isInPaste: boolean = false;
@@ -329,6 +354,7 @@ export class Editor implements Component, Focusable {
 
 	public onSubmit?: (text: string) => void;
 	public onChange?: EditorComponent["onChange"];
+	public onPaste?: (pastedText: string) => boolean;
 	public disableSubmit: boolean = false;
 
 	constructor(tui: TUI, theme: EditorTheme, options: EditorOptions = {}) {
@@ -351,14 +377,43 @@ export class Editor implements Component, Focusable {
 		}
 	}
 
+	/** Register an image attachment ID so `[Image #N]` behaves as an atomic segment. */
+	registerImageMarker(id: number): void {
+		this.imageMarkerIds.add(id);
+	}
+
+	/** Clear registered image marker IDs. */
+	clearImageMarkers(): void {
+		this.imageMarkerIds.clear();
+	}
+
+	/**
+	 * Insert an atomic `[Image #N]` marker at the current cursor position.
+	 * Separates the marker from adjacent non-whitespace characters with spaces.
+	 */
+	insertImageMarker(id: number): void {
+		this.registerImageMarker(id);
+		const currentLine = this.state.lines[this.state.cursorLine] || "";
+		const charBefore = this.state.cursorCol > 0 ? currentLine[this.state.cursorCol - 1] : "";
+		const charAfter = currentLine[this.state.cursorCol] ?? "";
+		const prefix = charBefore && !isWhitespaceChar(charBefore) ? " " : "";
+		const suffix = !charAfter || !isWhitespaceChar(charAfter) ? " " : "";
+		this.insertTextAtCursor(`${prefix}[Image #${id}]${suffix}`);
+	}
+
 	/** Set of currently valid paste IDs, for marker-aware segmentation. */
 	private validPasteIds(): Set<number> {
 		return new Set(this.pastes.keys());
 	}
 
-	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
+	/** Segment text with paste- and image-marker awareness, only merging markers with valid IDs. */
 	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
-		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+		return segmentWithMarkers(
+			text,
+			mode === "word" ? wordSegmenter : graphemeSegmenter,
+			this.validPasteIds(),
+			this.imageMarkerIds,
+		);
 	}
 
 	getPaddingX(): number {
@@ -1187,8 +1242,6 @@ export class Editor implements Component, Focusable {
 		this.exitHistoryBrowsing();
 		this.lastAction = null;
 
-		this.pushUndoSnapshot();
-
 		// Some terminals (e.g. tmux popups with extended-keys-format=csi-u) re-encode
 		// control bytes inside bracketed paste as CSI-u Ctrl+<letter> sequences
 		// (ESC [ <codepoint> ; 5 u). Decode those back to their literal byte so the
@@ -1210,9 +1263,15 @@ export class Editor implements Component, Focusable {
 			.filter((char) => char === "\n" || char.charCodeAt(0) >= 32)
 			.join("");
 
-		// If pasting a file path (starts with /, ~, or .) and the character before
+		if (this.onPaste?.(filteredText)) {
+			return;
+		}
+
+		this.pushUndoSnapshot();
+
+		// If pasting a file path (POSIX, Windows drive/UNC, or quoted) and the character before
 		// the cursor is a word character, prepend a space for better readability
-		if (/^[/~.]/.test(filteredText)) {
+		if (/^(?:[/~.]|[A-Za-z]:[\\/]|\\\\|["'][/~.A-Za-z])/.test(filteredText)) {
 			const currentLine = this.state.lines[this.state.cursorLine] || "";
 			const charBeforeCursor = this.state.cursorCol > 0 ? currentLine[this.state.cursorCol - 1] : "";
 			if (charBeforeCursor && /\w/.test(charBeforeCursor)) {
@@ -1293,6 +1352,7 @@ export class Editor implements Component, Focusable {
 		this.state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.pastes.clear();
 		this.pasteCounter = 0;
+		this.imageMarkerIds.clear();
 		this.exitHistoryBrowsing();
 		this.scrollOffset = 0;
 		this.undoStack.clear();
@@ -1890,7 +1950,7 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(
 			findWordBackward(currentLine, this.state.cursorCol, {
 				segment: (text) => this.segment(text, "word"),
-				isAtomicSegment: isPasteMarker,
+				isAtomicSegment: isAtomicMarker,
 			}),
 		);
 	}
@@ -2082,7 +2142,7 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(
 			findWordForward(currentLine, this.state.cursorCol, {
 				segment: (text) => this.segment(text, "word"),
-				isAtomicSegment: isPasteMarker,
+				isAtomicSegment: isAtomicMarker,
 			}),
 		);
 	}

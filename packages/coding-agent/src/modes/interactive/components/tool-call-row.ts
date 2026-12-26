@@ -18,6 +18,7 @@ import {
 	type RenderFrame,
 	type TUI,
 } from "@hansjm10/volt-tui";
+import type { ImageWidthSetting } from "../../../core/settings-manager.ts";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import type { UiIntentSink } from "../ui-node/intents.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
@@ -25,7 +26,8 @@ import { runningOrbitAnimates } from "./art/running-orbit.ts";
 
 export interface ToolCallRowOptions {
 	readonly showImages?: boolean;
-	readonly imageWidthCells?: number;
+	readonly imageWidthCells?: ImageWidthSetting;
+	readonly trueColorFallback?: boolean;
 	/** The work the call started, read at every render. */
 	readonly work?: () => readonly ToolCardWork[];
 	/** Where the presentation's actions send their intents. */
@@ -63,7 +65,8 @@ export class ToolCallRow implements Component {
 	private expanded = false;
 	private expandHint = true;
 	private showImages: boolean;
-	private imageWidthCells: number;
+	private imageWidthCells: ImageWidthSetting;
+	private trueColorFallback: boolean;
 	private card: ToolCard;
 	/**
 	 * What terminals that place PNG only show of the result's other images, by source data: the PNG version, or the
@@ -83,6 +86,7 @@ export class ToolCallRow implements Component {
 		this.options = options;
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
+		this.trueColorFallback = options.trueColorFallback ?? false;
 		this.card = this.createCard();
 	}
 
@@ -156,10 +160,17 @@ export class ToolCallRow implements Component {
 		this.replaceCard();
 	}
 
-	setImageWidthCells(width: number): void {
-		const cells = Math.max(1, Math.floor(width));
+	setImageWidthCells(width: ImageWidthSetting): void {
+		const cells: ImageWidthSetting = width === "auto" ? "auto" : Math.max(1, Math.floor(width));
 		if (this.imageWidthCells === cells) return;
 		this.imageWidthCells = cells;
+		this.replaceCard();
+	}
+
+	setTrueColorFallback(enabled: boolean): void {
+		if (this.trueColorFallback === enabled) return;
+		this.trueColorFallback = enabled;
+		if (enabled && this.current.state === "done") this.convertImages();
 		this.replaceCard();
 	}
 
@@ -197,6 +208,7 @@ export class ToolCallRow implements Component {
 		return new ToolCard(this.props(), {
 			showImages: this.showImages,
 			imageWidthCells: this.imageWidthCells,
+			trueColorFallback: this.trueColorFallback,
 			...(this.options.intents === undefined ? {} : { intents: this.options.intents }),
 		});
 	}
@@ -240,10 +252,19 @@ export class ToolCallRow implements Component {
 		return state === "running" ? Math.max(0, Date.now() - startedAt) : undefined;
 	}
 
+	private needsPngConversion(): boolean {
+		const caps = getCapabilities();
+		return (
+			caps.images === "kitty" ||
+			caps.images === "sixel" ||
+			(caps.images === null && this.trueColorFallback && caps.trueColor)
+		);
+	}
+
 	/** The result's images: where the terminal places PNG only, the other formats once their conversion ended. */
 	private images(): ToolCardImage[] {
 		if (this.current.state !== "done") return [];
-		const pngOnly = getCapabilities().images === "kitty" || getCapabilities().images === "sixel";
+		const pngOnly = this.needsPngConversion();
 		return (this.current.content ?? []).flatMap((block): ToolCardImage[] => {
 			if (block.type !== "image" || !IMAGE_MIME_TYPES.has(block.mimeType)) return [];
 			if (!pngOnly || block.mimeType === "image/png") {
@@ -256,8 +277,7 @@ export class ToolCallRow implements Component {
 
 	/** Convert the result's non-PNG images for terminals that place PNG only; each image converts once. */
 	private convertImages(): void {
-		const caps = getCapabilities();
-		if (caps.images !== "kitty" && caps.images !== "sixel") return;
+		if (!this.needsPngConversion()) return;
 		for (const block of this.current.content ?? []) {
 			if (block.type !== "image" || block.mimeType === "image/png" || this.converted.has(block.data)) continue;
 			const source = block.data;

@@ -30,6 +30,7 @@ import {
 	getCapabilities,
 	isImageLine,
 	setCellDimensions,
+	setTerminalBackgroundColor,
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
 import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
@@ -323,7 +324,21 @@ export function compositeTuiLine(
 	overlayWidth: number,
 	totalWidth: number,
 ): string {
-	if (isImageLine(baseLine)) return baseLine;
+	const fullWidth = startCol === 0 && overlayWidth >= totalWidth;
+	if (isImageLine(overlayLine)) {
+		const base =
+			fullWidth || isImageLine(baseLine)
+				? { before: "", beforeWidth: 0 }
+				: extractSegments(baseLine, startCol, startCol + overlayWidth, 0, true);
+		const beforePad = Math.max(0, startCol - base.beforeWidth);
+		return base.before + " ".repeat(beforePad) + SEGMENT_RESET + overlayLine;
+	}
+	if (!fullWidth && isImageLine(baseLine)) return baseLine;
+	if (fullWidth && isImageLine(baseLine)) {
+		const overlay = sliceWithWidth(overlayLine, 0, overlayWidth, true);
+		const overlayPad = Math.max(0, totalWidth - overlay.width);
+		return SEGMENT_RESET + overlay.text + " ".repeat(overlayPad) + SEGMENT_RESET;
+	}
 
 	const afterStart = startCol + overlayWidth;
 	const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
@@ -454,6 +469,8 @@ export abstract class TuiBase extends Container implements TUI {
 	protected stopped = false;
 	private timedOutOsc11BackgroundReplies = 0;
 	private pendingOsc11BackgroundQueries: PendingOsc11BackgroundQuery[] = [];
+	private cellSizeDirectReplyReceived = false;
+	private cellSizeResizeTimer: NodeJS.Timeout | undefined;
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
 	private terminalStarted = false;
@@ -931,6 +948,7 @@ export abstract class TuiBase extends Container implements TUI {
 			(data) => this.handleTerminalInput(data),
 			() => {
 				this.invalidateScreenSize();
+				this.scheduleCellSizeRequery();
 				this.requestRender();
 			},
 		);
@@ -985,13 +1003,25 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private queryCellSize(): void {
-		// Only query if terminal supports images (cell size is only used for image rendering)
-		if (!getCapabilities().images) {
+		const caps = getCapabilities();
+		if (!caps.images && !caps.trueColor) {
 			return;
 		}
-		// Query terminal for cell size in pixels: CSI 16 t
-		// Response format: CSI 6 ; height ; width t
-		this.terminal.write("\x1b[16t");
+		this.cellSizeDirectReplyReceived = false;
+		// Query cell size directly (CSI 16 t -> CSI 6;h;w t) and fall back to text-area
+		// pixel dimensions (CSI 14 t -> CSI 4;h;w t) when only window size is reported.
+		this.terminal.write("\x1b[16t\x1b[14t");
+	}
+
+	private scheduleCellSizeRequery(): void {
+		const caps = getCapabilities();
+		if (!caps.images && !caps.trueColor) return;
+		if (this.cellSizeResizeTimer) clearTimeout(this.cellSizeResizeTimer);
+		this.cellSizeResizeTimer = setTimeout(() => {
+			this.cellSizeResizeTimer = undefined;
+			if (!this.stopped) this.queryCellSize();
+		}, 150);
+		this.cellSizeResizeTimer.unref();
 	}
 
 	setProgramResume(resume: ProgramResume | undefined): void {
@@ -1103,6 +1133,10 @@ export abstract class TuiBase extends Container implements TUI {
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
 		this.cancelRenderTimer();
+		if (this.cellSizeResizeTimer) {
+			clearTimeout(this.cellSizeResizeTimer);
+			this.cellSizeResizeTimer = undefined;
+		}
 		for (const query of this.pendingOsc11BackgroundQueries.splice(0)) {
 			this.settleOsc11BackgroundQuery(query, undefined);
 		}
@@ -1317,13 +1351,16 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		if (!isOsc11BackgroundColorResponse(data)) return false;
 
+		const rgb = parseOsc11BackgroundColor(data);
+		if (rgb) setTerminalBackgroundColor([rgb.r, rgb.g, rgb.b]);
+
 		const query = this.pendingOsc11BackgroundQueries.shift();
 		if (!query) {
 			this.timedOutOsc11BackgroundReplies -= 1;
 			return true;
 		}
 
-		if (!query.settled) this.settleOsc11BackgroundQuery(query, parseOsc11BackgroundColor(data));
+		if (!query.settled) this.settleOsc11BackgroundQuery(query, rgb);
 		return true;
 	}
 
@@ -1350,23 +1387,48 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private consumeCellSizeResponse(data: string): boolean {
-		// Response format: ESC [ 6 ; height ; width t
-		const match = data.match(/^\x1b\[6;(\d+);(\d+)t$/);
-		if (!match) {
-			return false;
-		}
-
-		const heightValue = match[1];
-		const widthValue = match[2];
-		if (heightValue === undefined || widthValue === undefined) return false;
-		const heightPx = parseInt(heightValue, 10);
-		const widthPx = parseInt(widthValue, 10);
-		if (heightPx <= 0 || widthPx <= 0) {
+		// Direct cell size response: ESC [ 6 ; height ; width t
+		const directMatch = data.match(/^\x1b\[6;(\d+);(\d+)t$/);
+		if (directMatch) {
+			const heightValue = directMatch[1];
+			const widthValue = directMatch[2];
+			if (heightValue === undefined || widthValue === undefined) return false;
+			const heightPx = parseInt(heightValue, 10);
+			const widthPx = parseInt(widthValue, 10);
+			if (heightPx <= 0 || widthPx <= 0) {
+				return true;
+			}
+			this.cellSizeDirectReplyReceived = true;
+			setCellDimensions({ widthPx, heightPx });
+			this.invalidate();
+			this.requestRender();
 			return true;
 		}
 
+		// Text-area pixel size fallback: ESC [ 4 ; height ; width t
+		const windowMatch = data.match(/^\x1b\[4;(\d+);(\d+)t$/);
+		if (!windowMatch) {
+			return false;
+		}
+		if (this.cellSizeDirectReplyReceived) {
+			return true;
+		}
+		const winHeightValue = windowMatch[1];
+		const winWidthValue = windowMatch[2];
+		if (winHeightValue === undefined || winWidthValue === undefined) return false;
+		const winHeightPx = parseInt(winHeightValue, 10);
+		const winWidthPx = parseInt(winWidthValue, 10);
+		const cols = this.terminal.columns;
+		const rows = this.terminal.rows;
+		if (winHeightPx <= 0 || winWidthPx <= 0 || cols <= 0 || rows <= 0) {
+			return true;
+		}
+		const widthPx = Math.round(winWidthPx / cols);
+		const heightPx = Math.round(winHeightPx / rows);
+		if (widthPx < 4 || widthPx > 64 || heightPx < 8 || heightPx > 128) {
+			return true;
+		}
 		setCellDimensions({ widthPx, heightPx });
-		// Invalidate all components so images re-render with correct dimensions.
 		this.invalidate();
 		this.requestRender();
 		return true;
@@ -1556,19 +1618,31 @@ export abstract class TuiBase extends Container implements TUI {
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
 		for (const { overlayFrame, row, col, w } of rendered) {
+			const overlayTop = viewportStart + row;
+			const overlayBottom = overlayTop + overlayFrame.lines.length;
+			if (col === 0 && w >= termWidth) {
+				for (let i = images.length - 1; i >= 0; i--) {
+					const existing = images[i]!;
+					if (existing.top < overlayBottom && existing.top + existing.rows > overlayTop) {
+						images.splice(i, 1);
+					}
+				}
+			}
 			for (const [index, overlayLine] of overlayFrame.lines.entries()) {
-				const targetRow = viewportStart + row + index;
+				const targetRow = overlayTop + index;
 				const baseLine = result[targetRow];
 				if (baseLine === undefined) continue;
 				const truncatedOverlayLine =
-					visibleWidth(overlayLine) > w ? sliceByColumn(overlayLine, 0, w, true) : overlayLine;
+					!isImageLine(overlayLine) && visibleWidth(overlayLine) > w
+						? sliceByColumn(overlayLine, 0, w, true)
+						: overlayLine;
 				result[targetRow] = this.compositeLineAt(baseLine, truncatedOverlayLine, col, w, termWidth);
 			}
 			for (const image of overlayFrame.images) {
 				images.push({
 					...image,
-					top: image.top + viewportStart + row,
-					anchor: image.anchor + viewportStart + row,
+					top: image.top + overlayTop,
+					anchor: image.anchor + overlayTop,
 					left: image.left + col,
 				});
 			}

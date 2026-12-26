@@ -370,9 +370,10 @@ describe("host-presented tool rows", () => {
 		}
 	});
 
-	it("describes an image it cannot convert where the terminal places PNG only", async () => {
+	it("converts WebP result images to PNG on Kitty/Sixel and falls back for unconvertible images", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
-		const { component } = row("custom_tool", undefined, {
+		// Valid 1x1 WebP converts to PNG and renders as a Kitty placement.
+		const valid = row("custom_tool", undefined, {
 			args: {},
 			argsComplete: true,
 			state: "done",
@@ -386,11 +387,40 @@ describe("host-presented tool rows", () => {
 			},
 		});
 		try {
-			await vi.waitFor(() => expect(component.settled).toBe(true));
-			expect(component.render(80).images).toHaveLength(1);
-			expect(text(component)).toContain("[Image: [image/webp] 1x1]");
+			await vi.waitFor(() => expect(valid.component.settled).toBe(true));
+			expect(valid.component.render(80).images).toHaveLength(2);
 		} finally {
-			component.dispose();
+			valid.component.dispose();
+		}
+
+		// Animated/unconvertible WebP falls back to its one-line description.
+		const animated = Buffer.alloc(38);
+		animated.write("RIFF", 0);
+		animated.writeUInt32LE(30, 4);
+		animated.write("WEBP", 8);
+		animated.write("VP8X", 12);
+		animated.writeUInt32LE(10, 16);
+		animated[20] = 0x02;
+		animated.write("ANIM", 30);
+		const invalid = row("custom_tool", undefined, {
+			args: {},
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [
+					{ type: "image", mimeType: "image/png", data: PNG },
+					{ type: "image", mimeType: "image/webp", data: animated.toString("base64") },
+				],
+				isError: false,
+				partial: false,
+			},
+		});
+		try {
+			await vi.waitFor(() => expect(invalid.component.settled).toBe(true));
+			expect(invalid.component.render(80).images).toHaveLength(1);
+			expect(text(invalid.component)).toContain("[Image: [image/webp] 1x1]");
+		} finally {
+			invalid.component.dispose();
 		}
 	});
 

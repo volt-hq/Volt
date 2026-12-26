@@ -139,6 +139,7 @@ This routing remains configurable through the ordinary action bindings. For exam
 | `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and the plan panel (fullscreen: the plan pane); in a smaller terminal, open or close the plan's checklist viewer |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`$VISUAL` or `$EDITOR`) |
 | `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows) | Paste image from clipboard |
+| `app.images.view` | `alt+i` | Inspect attached and transcript images at full resolution (`/images`) |
 
 While work is active, quitting with `Ctrl+D`, double `Ctrl+C`, or `/quit` first shows a warning. Repeat the quit action within three seconds to confirm. Resuming editing or starting another operation requires a new confirmation. `Ctrl+C` always clears a nonempty editor first. Idle exit works immediately (`Ctrl+C` still needs two presses).
 

@@ -4,6 +4,7 @@ import gif from "@jimp/js-gif";
 import jpeg from "@jimp/js-jpeg";
 import png from "@jimp/js-png";
 import { ResizeStrategy, methods as resizeMethods } from "@jimp/plugin-resize";
+import { decodeWebp, isWebpBytes } from "./webp-decode.ts";
 
 const Image = createJimp({
 	formats: [png, jpeg, gif, bmp, msBmp],
@@ -21,6 +22,14 @@ export interface DecodedImage {
 }
 
 export async function decodeImage(bytes: Uint8Array): Promise<DecodedImage> {
+	if (isWebpBytes(bytes)) {
+		const decoded = decodeWebp(bytes);
+		return Image.fromBitmap({
+			width: decoded.width,
+			height: decoded.height,
+			data: Buffer.from(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength),
+		});
+	}
 	return Image.fromBuffer(Buffer.from(bytes));
 }
 

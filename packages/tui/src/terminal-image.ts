@@ -3,10 +3,10 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	clampSixelTargetSize,
 	decodePngRaster,
 	encodePreparedSixelRange,
 	type IndexedSixelRaster,
-	isSixelTargetSizeAllowed,
 	prepareSixelRaster,
 	resizeRgbaRaster,
 } from "./sixel.ts";
@@ -42,6 +42,8 @@ export interface ImageRenderOptions {
 
 const images = terminalLocal(() => ({
 	cachedCapabilities: null as TerminalCapabilities | null,
+	sixelSupportedByDA1: false,
+	terminalBackground: undefined as readonly [number, number, number] | undefined,
 	imageRenderGeneration: 0,
 	cellDimensions: { widthPx: 9, heightPx: 18 },
 	sixelImageMetadata: new Map<number, RegisteredSixelImage>(),
@@ -54,6 +56,30 @@ const images = terminalLocal(() => ({
 
 export function getImageRenderGeneration(): number {
 	return images().imageRenderGeneration;
+}
+
+export function isSixelSupportedByDA1(): boolean {
+	return images().sixelSupportedByDA1;
+}
+
+export function getTerminalBackgroundColor(): readonly [number, number, number] | undefined {
+	return images().terminalBackground;
+}
+
+export function setTerminalBackgroundColor(rgb: readonly [number, number, number] | undefined): void {
+	const current = images().terminalBackground;
+	if (
+		current === rgb ||
+		(current !== undefined &&
+			rgb !== undefined &&
+			current[0] === rgb[0] &&
+			current[1] === rgb[1] &&
+			current[2] === rgb[2])
+	) {
+		return;
+	}
+	images().terminalBackground = rgb ? [rgb[0], rgb[1], rgb[2]] : undefined;
+	images().imageRenderGeneration++;
 }
 
 export function getCellDimensions(): CellDimensions {
@@ -172,6 +198,7 @@ export function getCapabilities(): TerminalCapabilities {
 export function resetCapabilitiesCache(): void {
 	if (images().cachedCapabilities?.images === "sixel") clearSixelImages();
 	images().cachedCapabilities = null;
+	images().sixelSupportedByDA1 = false;
 	images().imageRenderGeneration++;
 }
 
@@ -190,12 +217,13 @@ export function setCapabilities(caps: TerminalCapabilities): void {
 	images().imageRenderGeneration++;
 }
 
-/** Enable negotiated Sixel support when Windows Terminal reports DA1 attribute 4. */
+/** Enable negotiated Sixel support when a non-multiplexed terminal reports DA1 attribute 4. */
 export function applyDeviceAttributes(attributes: readonly number[], env: NodeJS.ProcessEnv = terminalEnv()): boolean {
 	const term = env["TERM"]?.toLowerCase() ?? "";
 	if (
-		(!env["WT_SESSION"] && process.platform !== "win32") ||
 		env["TMUX"] ||
+		env["STY"] ||
+		env["ZELLIJ"] ||
 		term.startsWith("tmux") ||
 		term.startsWith("screen") ||
 		!attributes.includes(4)
@@ -203,6 +231,7 @@ export function applyDeviceAttributes(attributes: readonly number[], env: NodeJS
 		return false;
 	}
 
+	images().sixelSupportedByDA1 = true;
 	const capabilities = getCapabilities();
 	if (capabilities.images !== null) return false;
 	setCapabilities({ ...capabilities, images: "sixel" });
@@ -327,6 +356,8 @@ export function encodeITerm2(
 	return `\x1b]1337;File=${params.join(";")}:${base64Data}\x07`;
 }
 
+export type KittyFitAxis = "native" | "width" | "height";
+
 export interface ImageCellSize {
 	columns: number;
 	rows: number;
@@ -336,6 +367,9 @@ export interface KittyImageMetadata extends ImageCellSize {
 	imageId: number;
 	widthPx: number;
 	heightPx: number;
+	fitAxis?: KittyFitAxis;
+	displayHeightPx?: number;
+	cellHeightPx?: number;
 }
 
 export interface SixelImageMetadata extends ImageCellSize {
@@ -490,6 +524,9 @@ export function getKittyImageMetadata(line: string): KittyImageMetadata | undefi
 		rows: metadata.rows,
 		widthPx: metadata.widthPx,
 		heightPx: metadata.heightPx,
+		...(metadata.fitAxis === undefined ? {} : { fitAxis: metadata.fitAxis }),
+		...(metadata.displayHeightPx === undefined ? {} : { displayHeightPx: metadata.displayHeightPx }),
+		...(metadata.cellHeightPx === undefined ? {} : { cellHeightPx: metadata.cellHeightPx }),
 	};
 }
 
@@ -556,13 +593,29 @@ export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows
 	if (!metadata || !match || hiddenRows < 0 || hiddenRows >= metadata.rows || visibleRows <= 0) return line;
 	const croppedRows = Math.min(visibleRows, metadata.rows - hiddenRows);
 	if (hiddenRows === 0 && croppedRows === metadata.rows) return line;
-	const sourceY = Math.floor((metadata.heightPx * hiddenRows) / metadata.rows);
-	const sourceEnd = Math.ceil((metadata.heightPx * (hiddenRows + croppedRows)) / metadata.rows);
-	const sourceHeight = Math.max(1, Math.min(metadata.heightPx, sourceEnd) - sourceY);
+	let sourceY: number;
+	let sourceHeight: number;
+	if (metadata.displayHeightPx && metadata.displayHeightPx > 0 && metadata.cellHeightPx && metadata.cellHeightPx > 0) {
+		const dispStart = hiddenRows * metadata.cellHeightPx;
+		const dispEnd = Math.min(metadata.displayHeightPx, (hiddenRows + croppedRows) * metadata.cellHeightPx);
+		sourceY = Math.min(metadata.heightPx - 1, Math.floor((metadata.heightPx * dispStart) / metadata.displayHeightPx));
+		const sourceEnd = Math.min(
+			metadata.heightPx,
+			Math.ceil((metadata.heightPx * dispEnd) / metadata.displayHeightPx),
+		);
+		sourceHeight = Math.max(1, sourceEnd - sourceY);
+	} else {
+		sourceY = Math.floor((metadata.heightPx * hiddenRows) / metadata.rows);
+		const sourceEnd = Math.ceil((metadata.heightPx * (hiddenRows + croppedRows)) / metadata.rows);
+		sourceHeight = Math.max(1, Math.min(metadata.heightPx, sourceEnd) - sourceY);
+	}
 	const imageControls = match[1];
 	if (imageControls === undefined) return line;
 	const controls = imageControls.split(",").filter((control) => !/^[yhr]=/.test(control));
-	controls.push(`y=${sourceY}`, `h=${sourceHeight}`, `r=${croppedRows}`);
+	controls.push(`y=${sourceY}`, `h=${sourceHeight}`);
+	if (metadata.fitAxis === undefined || metadata.fitAxis === "height") {
+		controls.push(`r=${croppedRows}`);
+	}
 	return `${line.slice(0, match.index)}\x1b_G${controls.join(",")};${line.slice(match.index + match[0].length)}`;
 }
 
@@ -626,30 +679,60 @@ export function cropImageLine(line: string, hiddenRows: number, visibleRows: num
 	return line;
 }
 
+interface ImageLayoutMetrics extends ImageCellSize {
+	fitAxis: KittyFitAxis;
+	displayWidthPx: number;
+	displayHeightPx: number;
+}
+
+function calculateImageLayout(
+	imageDimensions: ImageDimensions,
+	maxWidthCells: number,
+	maxHeightCells?: number,
+	cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 },
+): ImageLayoutMetrics {
+	const maxWidth = Math.max(1, Math.floor(maxWidthCells));
+	const maxHeight = maxHeightCells === undefined ? undefined : Math.max(1, Math.floor(maxHeightCells));
+	const imageWidth = Math.max(1, imageDimensions.widthPx);
+	const imageHeight = Math.max(1, imageDimensions.heightPx);
+	const cellWidth = Math.max(1, cellDimensions.widthPx);
+	const cellHeight = Math.max(1, cellDimensions.heightPx);
+
+	const widthScale = (maxWidth * cellWidth) / imageWidth;
+	const heightScale = maxHeight === undefined ? Number.POSITIVE_INFINITY : (maxHeight * cellHeight) / imageHeight;
+	const scale = Math.min(1, widthScale, heightScale);
+
+	const displayWidthPx = imageWidth * scale;
+	const displayHeightPx = imageHeight * scale;
+	const columns = Math.ceil(displayWidthPx / cellWidth);
+	const rows = Math.ceil(displayHeightPx / cellHeight);
+
+	let fitAxis: KittyFitAxis;
+	if (scale >= 1) {
+		fitAxis = "native";
+	} else if (heightScale < widthScale) {
+		fitAxis = "height";
+	} else {
+		fitAxis = "width";
+	}
+
+	return {
+		columns: Math.max(1, Math.min(maxWidth, columns)),
+		rows: Math.max(1, maxHeight === undefined ? rows : Math.min(maxHeight, rows)),
+		fitAxis,
+		displayWidthPx,
+		displayHeightPx,
+	};
+}
+
 export function calculateImageCellSize(
 	imageDimensions: ImageDimensions,
 	maxWidthCells: number,
 	maxHeightCells?: number,
 	cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 },
 ): ImageCellSize {
-	const maxWidth = Math.max(1, Math.floor(maxWidthCells));
-	const maxHeight = maxHeightCells === undefined ? undefined : Math.max(1, Math.floor(maxHeightCells));
-	const imageWidth = Math.max(1, imageDimensions.widthPx);
-	const imageHeight = Math.max(1, imageDimensions.heightPx);
-
-	const widthScale = (maxWidth * cellDimensions.widthPx) / imageWidth;
-	const heightScale = maxHeight === undefined ? widthScale : (maxHeight * cellDimensions.heightPx) / imageHeight;
-	const scale = Math.min(widthScale, heightScale);
-
-	const scaledWidthPx = imageWidth * scale;
-	const scaledHeightPx = imageHeight * scale;
-	const columns = Math.ceil(scaledWidthPx / cellDimensions.widthPx);
-	const rows = Math.ceil(scaledHeightPx / cellDimensions.heightPx);
-
-	return {
-		columns: Math.max(1, Math.min(maxWidth, columns)),
-		rows: Math.max(1, maxHeight === undefined ? rows : Math.min(maxHeight, rows)),
-	};
+	const { columns, rows } = calculateImageLayout(imageDimensions, maxWidthCells, maxHeightCells, cellDimensions);
+	return { columns, rows };
 }
 
 export function calculateImageRows(
@@ -814,61 +897,68 @@ export function renderImage(
 	}
 
 	const maxWidth = options.maxWidthCells ?? 80;
-	const size = calculateImageCellSize(imageDimensions, maxWidth, options.maxHeightCells, getCellDimensions());
+	const cellSize = getCellDimensions();
+	const layout = calculateImageLayout(imageDimensions, maxWidth, options.maxHeightCells, cellSize);
 
 	if (caps.images === "kitty") {
 		if (options.imageId !== undefined) {
 			registerKittyImageMetadata({
 				imageId: options.imageId,
-				columns: size.columns,
-				rows: size.rows,
+				columns: layout.columns,
+				rows: layout.rows,
 				widthPx: imageDimensions.widthPx,
 				heightPx: imageDimensions.heightPx,
+				fitAxis: layout.fitAxis,
+				displayHeightPx: layout.displayHeightPx,
+				cellHeightPx: cellSize.heightPx,
 			});
 		}
+		// Pass at most one scaling axis so Kitty preserves native aspect ratio instead of stretching to a cell grid.
 		const sequence = encodeKitty(base64Data, {
-			columns: size.columns,
-			rows: size.rows,
+			...(layout.fitAxis === "width" ? { columns: layout.columns } : {}),
+			...(layout.fitAxis === "height" ? { rows: layout.rows } : {}),
 			...(options.imageId === undefined ? {} : { imageId: options.imageId }),
 			...(options.moveCursor === undefined ? {} : { moveCursor: options.moveCursor }),
 		});
 		return {
 			sequence,
-			columns: size.columns,
-			rows: size.rows,
+			columns: layout.columns,
+			rows: layout.rows,
 			...(options.imageId === undefined ? {} : { imageId: options.imageId }),
 		};
 	}
 
 	if (caps.images === "iterm2") {
 		const sequence = encodeITerm2(base64Data, {
-			width: size.columns,
+			width: layout.fitAxis === "native" ? `${Math.round(layout.displayWidthPx)}px` : layout.columns,
 			height: "auto",
 			preserveAspectRatio: options.preserveAspectRatio ?? true,
 		});
-		return { sequence, columns: size.columns, rows: size.rows };
+		return { sequence, columns: layout.columns, rows: layout.rows };
 	}
 
 	if (caps.images === "sixel") {
 		try {
 			const source = decodePngRaster(base64Data);
 			if (!source) return null;
-			const cells = calculateImageCellSize(
+			const sixelLayout = calculateImageLayout(
 				{ widthPx: source.width, heightPx: source.height },
 				maxWidth,
 				options.maxHeightCells,
-				getCellDimensions(),
+				cellSize,
 			);
-			const cellSize = getCellDimensions();
-			const scale = Math.min(
-				(cells.columns * cellSize.widthPx) / source.width,
-				(cells.rows * cellSize.heightPx) / source.height,
+			const rawWidthPx = Math.max(
+				1,
+				Math.min(sixelLayout.columns * cellSize.widthPx, Math.round(sixelLayout.displayWidthPx)),
 			);
-			const widthPx = Math.max(1, Math.min(cells.columns * cellSize.widthPx, Math.round(source.width * scale)));
-			const heightPx = Math.max(1, Math.min(cells.rows * cellSize.heightPx, Math.round(source.height * scale)));
-			if (!isSixelTargetSizeAllowed(widthPx, heightPx)) return null;
+			const rawHeightPx = Math.max(
+				1,
+				Math.min(sixelLayout.rows * cellSize.heightPx, Math.round(sixelLayout.displayHeightPx)),
+			);
+			const { width: widthPx, height: heightPx } = clampSixelTargetSize(rawWidthPx, rawHeightPx);
 			const raster = resizeRgbaRaster(source, widthPx, heightPx);
-			const prepared = prepareSixelRaster(raster);
+			const background = getTerminalBackgroundColor();
+			const prepared = prepareSixelRaster(raster, background === undefined ? undefined : { background });
 			const sequence = encodePreparedSixelRange(prepared);
 			const imageId = options.imageId ?? allocateImageId();
 			const metadata: SixelImageMetadata = {

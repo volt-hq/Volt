@@ -1,3 +1,4 @@
+import { closeSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
 
 const IMAGE_TYPE_SNIFF_BYTES = 4100;
@@ -17,6 +18,17 @@ export function detectSupportedImageMimeType(buffer: Uint8Array): string | null 
 		return "image/webp";
 	}
 	return null;
+}
+
+export function detectSupportedImageMimeTypeFromFileSync(filePath: string): string | null {
+	const fd = openSync(filePath, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(IMAGE_TYPE_SNIFF_BYTES);
+		const bytesRead = readSync(fd, buffer, 0, IMAGE_TYPE_SNIFF_BYTES, 0);
+		return detectSupportedImageMimeType(buffer.subarray(0, bytesRead));
+	} finally {
+		closeSync(fd);
+	}
 }
 
 export async function detectSupportedImageMimeTypeFromFile(filePath: string): Promise<string | null> {

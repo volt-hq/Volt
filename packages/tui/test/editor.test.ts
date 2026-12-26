@@ -4084,4 +4084,50 @@ describe("Editor component", () => {
 			assert.strictEqual(submitted, pastedText);
 		});
 	});
+
+	describe("Paste hook and atomic image markers", () => {
+		it("invokes onPaste before default paste insertion and skips insertion when consumed", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const seen: string[] = [];
+			editor.onPaste = (text) => {
+				seen.push(text);
+				if (text.endsWith(".png")) {
+					editor.insertImageMarker(1);
+					return true;
+				}
+				return false;
+			};
+
+			editor.handleInput("check");
+			editor.handleInput("\x1b[200~/tmp/shot.png\x1b[201~");
+			assert.deepStrictEqual(seen, ["/tmp/shot.png"]);
+			assert.strictEqual(editor.getText(), "check [Image #1] ");
+
+			// Non-consumed paste falls through to normal insertion.
+			editor.handleInput("\x1b[200~plain text\x1b[201~");
+			assert.strictEqual(editor.getText(), "check [Image #1] plain text");
+		});
+
+		it("treats registered [Image #N] markers as atomic segments for navigation, deletion, and undo", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.handleInput("hi");
+			editor.insertImageMarker(1);
+			assert.strictEqual(editor.getText(), "hi [Image #1] ");
+
+			// Backspace trailing space, then single Backspace deletes the entire `[Image #1]` marker.
+			editor.handleInput("\x7f");
+			assert.strictEqual(editor.getText(), "hi [Image #1]");
+			editor.handleInput("\x7f");
+			assert.strictEqual(editor.getText(), "hi ");
+
+			// Undo restores the marker atomically, and Left arrow steps over it in one move.
+			editor.handleInput("\x1b[45;5u"); // Ctrl+- (undo)
+			assert.strictEqual(editor.getText(), "hi [Image #1]");
+			assert.strictEqual(editor.getCursor().col, "hi [Image #1]".length);
+			editor.handleInput("\x1b[D"); // Left arrow
+			assert.strictEqual(editor.getCursor().col, 3);
+			editor.handleInput("\x1b[C"); // Right arrow
+			assert.strictEqual(editor.getCursor().col, "hi [Image #1]".length);
+		});
+	});
 });

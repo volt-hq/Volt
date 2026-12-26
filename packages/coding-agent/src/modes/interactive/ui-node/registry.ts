@@ -63,6 +63,7 @@ import {
 	wrapStyledText,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import type { ImageWidthSetting } from "../../../core/settings-manager.ts";
 import { getMarkdownTheme, highlightCode, theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { railPrefix } from "../components/rail.ts";
@@ -74,8 +75,10 @@ export interface UiNodeViewOptions {
 	readonly intents?: UiIntentSink;
 	/** Show image nodes as terminal images when the terminal can. Defaults to true. */
 	readonly showImages?: boolean;
-	/** Widest terminal image, in cells; 60 by default. */
-	readonly imageWidthCells?: number;
+	/** Widest terminal image, in cells, or `"auto"` to fit available width; 60 by default. */
+	readonly imageWidthCells?: ImageWidthSetting;
+	/** Render truecolor Unicode half-block previews when no native image protocol is available. */
+	readonly trueColorFallback?: boolean;
 	/** Show every line of terminal nodes instead of their newest 12, as tool cards do. */
 	readonly fullTerminals?: boolean;
 	/** Most rows one terminal line wraps to; the rest of a longer line is cut. Defaults to no bound. */
@@ -344,14 +347,18 @@ class CodeView implements Component {
 class ImageView implements Component {
 	private node: UiImageNode;
 	private readonly showImages: boolean;
-	private readonly maxWidthCells: number;
+	private readonly maxWidthCells: ImageWidthSetting;
+	private readonly trueColorFallback: boolean;
 	private image: Image | undefined;
+	private lastMaxWidth: number | undefined;
+	private lastHalfBlock: boolean | undefined;
 	private description: string | undefined;
 
-	constructor(node: UiImageNode, showImages: boolean, maxWidthCells: number) {
+	constructor(node: UiImageNode, showImages: boolean, maxWidthCells: ImageWidthSetting, trueColorFallback: boolean) {
 		this.node = node;
 		this.showImages = showImages;
 		this.maxWidthCells = maxWidthCells;
+		this.trueColorFallback = trueColorFallback;
 	}
 
 	set(node: UiImageNode): void {
@@ -367,18 +374,35 @@ class ImageView implements Component {
 	dispose(): void {
 		this.image?.dispose();
 		this.image = undefined;
+		this.lastMaxWidth = undefined;
+		this.lastHalfBlock = undefined;
 	}
 
 	render(width: number): RenderFrame {
-		const protocol = getCapabilities().images;
-		// Kitty and Sixel placements take PNG data only.
-		if (this.showImages && protocol !== null && (protocol === "iterm2" || this.node.mimeType === "image/png")) {
-			this.image ??= new Image(
-				this.node.data,
-				this.node.mimeType,
-				{ fallbackColor: (text) => theme.fg("muted", text) },
-				{ maxWidthCells: this.maxWidthCells },
-			);
+		const caps = getCapabilities();
+		const protocol = caps.images;
+		// Kitty, Sixel, and half-block placements take PNG data only.
+		const canRenderNative =
+			this.showImages && protocol !== null && (protocol === "iterm2" || this.node.mimeType === "image/png");
+		const canRenderHalfBlock =
+			this.showImages &&
+			protocol === null &&
+			this.trueColorFallback &&
+			caps.trueColor &&
+			this.node.mimeType === "image/png";
+		if (canRenderNative || canRenderHalfBlock) {
+			const resolvedMaxWidth = this.maxWidthCells === "auto" ? Math.max(1, width - 2) : this.maxWidthCells;
+			if (!this.image || this.lastMaxWidth !== resolvedMaxWidth || this.lastHalfBlock !== canRenderHalfBlock) {
+				this.image?.dispose();
+				this.image = new Image(
+					this.node.data,
+					this.node.mimeType,
+					{ fallbackColor: (text) => theme.fg("muted", text) },
+					{ maxWidthCells: resolvedMaxWidth, trueColorFallback: canRenderHalfBlock },
+				);
+				this.lastMaxWidth = resolvedMaxWidth;
+				this.lastHalfBlock = canRenderHalfBlock;
+			}
 			return this.image.render(width);
 		}
 		this.description ??= this.describe();
@@ -590,7 +614,11 @@ export function createUiNodeRegistry(options: UiNodeViewOptions = {}): ViewRegis
 	const { intents } = options;
 	const semantic = options.semanticTheme ?? TUI_SEMANTIC_THEME;
 	const showImages = options.showImages ?? true;
-	const imageWidthCells = Math.max(1, Math.floor(options.imageWidthCells ?? IMAGE_MAX_WIDTH_CELLS));
+	const imageWidthCells: ImageWidthSetting =
+		options.imageWidthCells === "auto"
+			? "auto"
+			: Math.max(1, Math.floor(options.imageWidthCells ?? IMAGE_MAX_WIDTH_CELLS));
+	const trueColorFallback = options.trueColorFallback === true;
 	const fullTerminals = options.fullTerminals === true;
 	const { terminalRowsPerLine } = options;
 	const registry = new ViewRegistry<UiNode>();
@@ -664,7 +692,7 @@ export function createUiNodeRegistry(options: UiNodeViewOptions = {}): ViewRegis
 		},
 	});
 	registry.register("image", {
-		create: (node) => new ImageView(node, showImages, imageWidthCells),
+		create: (node) => new ImageView(node, showImages, imageWidthCells, trueColorFallback),
 		update: (view, node) => view.set(node),
 	});
 	registry.register("tree", {
