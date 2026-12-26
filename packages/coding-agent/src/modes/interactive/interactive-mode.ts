@@ -3965,6 +3965,8 @@ export class InteractiveMode {
 		const submit = async (text: string): Promise<void> => {
 			text = text.trim();
 			if (!text) return;
+			// Whatever the user sends goes to the end of the conversation, which then follows new output.
+			this.fullscreenTranscript.scrollToEnd();
 
 			// Local inspection never enters prompt admission or the foreground wait queue.
 			if (text === "/work") {
@@ -5040,6 +5042,7 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
+		this.fullscreenTranscript.scrollToEnd();
 		if (text === "/work") {
 			this.editor.setText("");
 			this.showWorkInspector();
@@ -5761,6 +5764,7 @@ export class InteractiveMode {
 		// The viewer's search shows as an overlay, which would keep the renderer from switching.
 		while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
 		this.activeView = viewer.returnView;
+		this.fullscreenTranscript.scrollToEnd();
 		this.switchTuiMode("regular", startRenderer);
 		this.ui.setFocus(viewer.returnFocus);
 	}
