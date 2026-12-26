@@ -250,7 +250,7 @@ import type { ConversationPresenter, SelectorFactory } from "./conversation-pres
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
-import { TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
+import { type LiveViewHost, TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
 import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
 import {
@@ -588,6 +588,11 @@ export class InteractiveMode {
 	private lostCause: Error | undefined;
 	/** The live state of the conversation the TUI shows: extension panels and title, notices, dialogs, and approvals. */
 	private readonly liveView: TuiLiveView;
+	/**
+	 * Notices that arrived before the TUI first showed its conversation, or during a reload, which draws the chat
+	 * afresh: they show below the transcript after that. None are held otherwise.
+	 */
+	private heldNotices: Parameters<LiveViewHost["notify"]>[] | undefined = [];
 	private renderer: TuiMainScreen | TuiAltScreen;
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
@@ -1441,6 +1446,7 @@ export class InteractiveMode {
 		this.connected = true;
 		this.clientConnected.resolve();
 		this.showConversation({ afresh: false });
+		this.showHeldNotices();
 		this.showModelScope(models);
 	}
 
@@ -3198,12 +3204,23 @@ export class InteractiveMode {
 		source: string | undefined,
 		detail: string | undefined,
 	): void {
+		if (this.heldNotices) {
+			this.heldNotices.push([level, message, source, detail]);
+			return;
+		}
 		if (level === "error" && detail !== undefined && source !== undefined && source !== HOST_NOTICE_SOURCE) {
 			this.showExtensionError(source, styledTextToPlain(message), detail);
 			return;
 		}
 		if (level === "info") this.showStatus(renderStyledText(message, TUI_SEMANTIC_THEME, "muted"));
 		else this.showExtensionNotify(styledTextToPlain(message), level);
+	}
+
+	/** Show the held notices, in the order they arrived, and hold none from here on. */
+	private showHeldNotices(): void {
+		const held = this.heldNotices ?? [];
+		this.heldNotices = undefined;
+		for (const [level, message, source, detail] of held) this.showNotice(level, message, source, detail);
 	}
 
 	/** An extension's runtime error, and its stack dimmed and indented. */
@@ -7262,6 +7279,7 @@ export class InteractiveMode {
 			await loaded(editor);
 		};
 
+		this.heldNotices = [];
 		try {
 			// The host reloads the conversation's resources and settings; the TUI reloads its own.
 			await this.sessions.reload();
@@ -7299,6 +7317,7 @@ export class InteractiveMode {
 			this.setupAutocompleteProvider();
 			this.setupExtensionShortcuts();
 			this.transcript.rebuild();
+			this.showHeldNotices();
 			await showEditor(this.editor as Component);
 			this.showLoadedResources({
 				force: false,
@@ -7318,6 +7337,7 @@ export class InteractiveMode {
 			return true;
 		} catch (error) {
 			await showEditor(previousEditor as Component);
+			this.showHeldNotices();
 			this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
 			return false;
 		}
