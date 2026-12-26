@@ -41,6 +41,7 @@ const SETTINGS = {
 };
 const ESC = "\x1b";
 const EXPAND_TURNS = "\x1bo";
+const TOGGLE_THINKING = "\x14";
 
 const USAGE: Usage = {
 	input: 1,
@@ -868,6 +869,25 @@ describe("finished turns in fullscreen", () => {
 		await toggleSetting();
 		await waitForScreen(tui, "Worked for", "The repo is fine.");
 		await waitForScreenWithout(tui, "$ echo alpha");
+	});
+
+	it("keeps folded turns folded, without their thinking, as thinking is hidden and shown", async () => {
+		const { tui } = await start({ before: finishedTurn });
+		await waitForScreen(tui, "Worked for", "The repo is fine.");
+
+		for (const [now, thinking, other] of [
+			["hidden", "Thinking...", "private reasoning"],
+			["visible", "private reasoning", "Thinking..."],
+		] as const) {
+			tui.terminal.sendInput(TOGGLE_THINKING);
+			const folded = await waitForScreen(tui, "Worked for", "The repo is fine.", `Thinking blocks: ${now}`);
+			for (const text of ["private reasoning", "Thinking...", "$ echo alpha"]) expect(folded).not.toContain(text);
+
+			tui.terminal.sendInput(EXPAND_TURNS);
+			expect(await waitForScreen(tui, "$ echo alpha", thinking, "The repo is fine.")).not.toContain(other);
+			tui.terminal.sendInput(EXPAND_TURNS);
+			await waitForScreenWithout(tui, "$ echo alpha");
+		}
 	});
 
 	it("shows every row with collapseFinishedTurns off", async () => {

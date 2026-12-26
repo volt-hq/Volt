@@ -131,7 +131,7 @@ describe("the transcript drawn afresh while a call runs", () => {
 		]);
 		const { state, view, text } = createView([assistantEntry()], running);
 		view.show();
-		// Toggling the thinking blocks draws the transcript afresh while the call runs.
+		// The transcript is drawn afresh while the call runs.
 		view.rebuild();
 		expect(text()).toContain(`⠊⠱ ${TOOL_NAME}`);
 
