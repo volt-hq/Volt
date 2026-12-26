@@ -13,6 +13,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import { CONVERSATION_STILL_OPEN } from "../../../core/conversation-log/conversation-lock.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -894,7 +895,10 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 
 	private showFailure(action: "delete" | "rename", error: unknown): void {
 		const message = error instanceof Error ? error.message : String(error);
-		this.header.setStatusMessage({ type: "error", message: `Failed to ${action}: ${message}` }, 3000);
+		this.header.setStatusMessage(
+			{ type: "error", message: `Failed to ${action}: ${message}` },
+			message === CONVERSATION_STILL_OPEN ? 6000 : 3000,
+		);
 	}
 
 	private enterRenameMode(session: SessionSelectorItem): void {

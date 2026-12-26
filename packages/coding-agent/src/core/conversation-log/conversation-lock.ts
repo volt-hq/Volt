@@ -9,6 +9,13 @@ export type ConversationLockAcquisition =
 	| { readonly status: "held"; readonly holder: ConversationLockHolder };
 
 /**
+ * Why a stored conversation was not deleted or renamed. With `Failed to delete: `
+ * before it, it fills the two rows the session picker has for it at 80 columns.
+ */
+export const CONVERSATION_STILL_OPEN =
+	"It is still open. Volt closes it 30 minutes (by default) after everyone left and its work ended, a subagent's with its parent. Try again then.";
+
+/**
  * A persisted conversation is open for writing elsewhere: its per-log lock is
  * held by another host. `code` is the stable `conversation_locked` error code
  * that RPC responses and phone handshakes carry.
@@ -18,15 +25,27 @@ export class ConversationLockedError extends Error {
 	readonly sessionId: string;
 	readonly holder: ConversationLockHolder;
 
-	constructor(sessionId: string, holder: ConversationLockHolder) {
-		super(
-			holder === "this_process"
-				? `Session ${sessionId} is already open for writing in this Volt process.`
-				: `Session ${sessionId} is open in another Volt process. Quit that session there (or switch it to another session), then retry. Listing, searching, and exporting it still work.`,
-		);
+	constructor(
+		sessionId: string,
+		holder: ConversationLockHolder,
+		message = holder === "this_process"
+			? `Session ${sessionId} is already open for writing in this Volt process.`
+			: `Session ${sessionId} is open in another Volt process. Quit that session there (or switch it to another session), then retry. Listing, searching, and exporting it still work.`,
+	) {
+		super(message);
 		this.name = "ConversationLockedError";
 		this.sessionId = sessionId;
 		this.holder = holder;
+	}
+}
+
+/** Run a change to a stored conversation; one refused by its lock fails with {@link CONVERSATION_STILL_OPEN}. */
+export async function changeStoredConversation<T>(change: () => Promise<T>): Promise<T> {
+	try {
+		return await change();
+	} catch (error) {
+		if (!(error instanceof ConversationLockedError)) throw error;
+		throw new ConversationLockedError(error.sessionId, error.holder, CONVERSATION_STILL_OPEN);
 	}
 }
 

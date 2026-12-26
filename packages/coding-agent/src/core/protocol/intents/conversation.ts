@@ -8,6 +8,7 @@ import type { Api, Model } from "@hansjm10/volt-ai";
 import type { WithdrawnInput } from "@hansjm10/volt-protocol";
 import { resolvePath } from "../../../utils/paths.ts";
 import type { AgentSession } from "../../agent-session.ts";
+import { changeStoredConversation } from "../../conversation-log/conversation-lock.ts";
 import { ClientScope } from "../../host/client-scope.ts";
 import { executePlan } from "../../host/plan-handoff.ts";
 import { findStoredSession, openFork, openNewSession, openStoredSessionById } from "../../host/session-intents.ts";
@@ -496,7 +497,7 @@ export const setSessionNameIntent = defineIntent({
 		}
 		const stored = await findStoredSession(conversation, sessionId, "all");
 		if (!stored) throw new IntentRejectedError("invalid_input", `Session not found: ${sessionId}`);
-		const manager = await SessionManager.open(stored.ref);
+		const manager = await changeStoredConversation(() => SessionManager.open(stored.ref));
 		try {
 			await manager.logWriter.appendSessionInfo(name);
 		} finally {
