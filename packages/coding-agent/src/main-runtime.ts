@@ -374,6 +374,13 @@ async function createSessionManager(
 				return SessionManager.open(resolved.ref);
 
 			case "global": {
+				// Input that has ended never answers the question, and piped input is no answer to it.
+				if (!process.stdin.isTTY) {
+					const { sessionId } = resolved.ref;
+					throw new Error(
+						`Session '${sessionId}' is stored for another directory (${resolved.cwd}); run Volt there to continue it, or use --fork ${sessionId} to copy it here`,
+					);
+				}
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 				const shouldFork = await promptConfirm("Fork this session into current directory?");
 				if (!shouldFork) {
@@ -390,6 +397,11 @@ async function createSessionManager(
 	}
 
 	if (parsed.resume) {
+		if (!process.stdin.isTTY) {
+			throw new Error(
+				"Picking a session needs a terminal; use --session <id> to continue one, or -c for the latest one of this directory",
+			);
+		}
 		initTheme(settingsManager.getTheme(), true);
 		try {
 			const selectedRef = await selectSession(

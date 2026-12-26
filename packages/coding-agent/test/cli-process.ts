@@ -28,19 +28,30 @@ export function testBundlePath(entry: "cli.js" | "lsp-cli-preload.js"): string {
 	return join(testPackageDir(), "dist", entry);
 }
 
-/** Run the CLI built once by Vitest global setup, with a fresh process and isolated state by default. */
+/**
+ * Run the CLI built once by Vitest global setup, with a fresh process and isolated state by default.
+ * `input` is piped to its stdin, which is empty without it.
+ */
 export async function runCli(
 	args: string[],
-	{ dirs = createCliDirs(), offline = true, timeoutMs = 50_000, captureStdout = false } = {},
+	{
+		dirs = createCliDirs(),
+		offline = true,
+		timeoutMs = 50_000,
+		captureStdout = false,
+		input = undefined as string | undefined,
+	} = {},
 ) {
 	const child = spawn(process.execPath, [testBundlePath("cli.js"), ...args], {
 		cwd: dirs.projectDir,
 		env: { ...process.env, [ENV_AGENT_DIR]: dirs.agentDir, ...(offline ? { VOLT_OFFLINE: "1" } : {}) },
 		// Session tests discard even large outputs like --list-models. Only pipe what a caller reads.
-		stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"],
+		stdio: [input === undefined ? "ignore" : "pipe", captureStdout ? "pipe" : "ignore", "pipe"],
 		timeout: timeoutMs,
 		killSignal: "SIGKILL",
 	});
+	// The CLI may exit before it reads its input, which fails the write.
+	child.stdin?.on("error", () => {}).end(input);
 	let stdout = "";
 	let stderr = "";
 	child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {

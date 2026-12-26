@@ -25,7 +25,7 @@ volt --fork <id|path>    # Fork by partial ID, or import a JSONL snapshot as a n
 
 `volt -c` continues your most recent session of the directory and not a subagent's, even when the subagent wrote last. If the directory has only subagents' sessions, it starts a new one. Reopen a subagent's session with `volt -r`, `/resume`, or `volt --session <id>`. A copy made with `/fork` or `/clone` in a subagent's session, or imported from a snapshot of one (`/import`, or a path given to `--session` or `--fork`), still counts as a subagent's and is reopened the same way. A copy made with `volt --fork <id>` counts as yours, and `volt -c` continues it.
 
-In interactive Volt, `--session` with the ID of a session from another directory offers to fork it into the current directory.
+In interactive Volt, `--session` with the ID of a session from another directory offers to fork it into the current directory. `volt -p` started with a keyboard asks the same. Where standard input is no terminal, as in a script, a cron job, or a pipe, Volt does not ask and does not take the input as an answer: it prints an error that names the session's directory and exits with code 1. To go on, run Volt in that directory, or copy the session into the current one with `--fork <id>`. `volt -r` without a terminal also prints an error and exits with code 1; use `--session <id>` or `-c` instead.
 
 Use `/session` in interactive mode to see the session's name, store directory (`In-memory` with `--no-session`), session ID, message counts, tokens, and cost.
 
