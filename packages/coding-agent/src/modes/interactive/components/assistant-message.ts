@@ -35,6 +35,10 @@ function createThinkingMarkdownTheme(base: MarkdownTheme): MarkdownTheme {
 		hr: thinkingText,
 		listBullet: thinkingText,
 		highlightCode: (code: string) => code.split("\n").map((line) => thinkingText(line)),
+		// The base may read it from the settings as it draws: a copy would keep the value it has now.
+		get codeBlockIndent() {
+			return base.codeBlockIndent;
+		},
 	};
 }
 
