@@ -1,16 +1,44 @@
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
+	MEMORY_BENCHMARK_CHECKPOINTS,
+	MEMORY_BENCHMARK_SCENARIOS,
 	MemoryBenchmarkCleanup,
+	WorkerEventQueue,
 	aggregateProcessTree,
 	compareMemoryBenchmarkReports,
 	parseMemoryBenchmarkArgs,
 	parsePosixProcessTable,
 	parseWindowsProcessTable,
+	spawnLongRunning,
 	summarizeMemoryBenchmarkValues,
 	validateMemorySnapshotResponse,
 } from "./benchmark-coding-agent-memory.mjs";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(scriptDir, "..");
+
+/** The URLs the specifiers resolve to from the repository root, in a Node process with these options. */
+function resolveSpecifiers(specifiers, nodeOptions = []) {
+	const script = "console.log(JSON.stringify(process.argv.slice(1).map((name) => import.meta.resolve(name))))";
+	const result = spawnSync(process.execPath, [...nodeOptions, "--input-type=module", "-e", script, ...specifiers], {
+		cwd: repoRoot,
+		encoding: "utf8",
+	});
+	assert.equal(result.status, 0, result.stderr);
+	return JSON.parse(result.stdout);
+}
+
+async function createTemporaryDirectory(t) {
+	const directory = await mkdtemp(join(tmpdir(), "volt-memory-benchmark-test-"));
+	t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+	return directory;
+}
 
 function summary(median) {
 	return { min: median, median, average: median, max: median };
@@ -181,6 +209,70 @@ describe("memory benchmark report comparison", () => {
 			/workload differs/,
 		);
 	});
+});
+
+describe("memory benchmark source runs", () => {
+	test("resolves the packages to source only with the volt-source condition", () => {
+		const entries = {
+			"@hansjm10/volt-ai": "index",
+			"@hansjm10/volt-ai/oauth": "oauth",
+			"@hansjm10/volt-protocol": "index",
+			"@hansjm10/volt-agent-core": "index",
+			"@hansjm10/volt-tui": "index",
+		};
+		const specifiers = Object.keys(entries);
+		const source = resolveSpecifiers(specifiers, ["--conditions", "volt-source"]);
+		const built = resolveSpecifiers(specifiers);
+		// Only the endings: a file that is not built resolves without following the workspace link.
+		for (const [index, specifier] of specifiers.entries()) {
+			const name = entries[specifier];
+			assert(source[index].endsWith(`/src/${name}.ts`), `${specifier} with volt-source: ${source[index]}`);
+			assert(built[index].endsWith(`/dist/${name}.js`), `${specifier} without a condition: ${built[index]}`);
+		}
+		const [inner] = resolveSpecifiers(["@hansjm10/volt-tui/dist/components/editor.js"]);
+		assert(inner.endsWith("/dist/components/editor.js"), inner);
+	});
+
+	test("reports the worker's own error when it fails", async (t) => {
+		const root = await createTemporaryDirectory(t);
+		const running = spawnLongRunning(
+			process.execPath,
+			[
+				"--experimental-strip-types",
+				"--conditions",
+				"volt-source",
+				join(scriptDir, "benchmark-coding-agent-memory-worker.mjs"),
+				"--scenario",
+				"missing",
+				"--root",
+				root,
+			],
+			{ cwd: repoRoot, env: process.env },
+		);
+		try {
+			await assert.rejects(new WorkerEventQueue(running).next(), /Unsupported worker scenario: missing/);
+		} finally {
+			running.child.kill();
+			await running.exit;
+		}
+	});
+
+	test(
+		"runs every scenario once",
+		// A busy developer machine could miss the benchmark's time limits.
+		{ skip: process.platform === "linux" && process.env.CI ? false : "runs only in CI on Linux" },
+		async (t) => {
+			const output = join(await createTemporaryDirectory(t), "report.json");
+			const driver = join(scriptDir, "benchmark-coding-agent-memory.mjs");
+			const result = spawnSync(process.execPath, [driver, "--quick", "--output", output], { encoding: "utf8" });
+			assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+			const { summaries } = JSON.parse(await readFile(output, "utf8"));
+			assert.deepEqual(Object.keys(summaries), MEMORY_BENCHMARK_SCENARIOS);
+			for (const scenario of MEMORY_BENCHMARK_SCENARIOS) {
+				assert.deepEqual(Object.keys(summaries[scenario]), MEMORY_BENCHMARK_CHECKPOINTS[scenario]);
+			}
+		},
+	);
 });
 
 describe("memory benchmark cleanup and process tables", () => {

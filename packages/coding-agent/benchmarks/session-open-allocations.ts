@@ -3,7 +3,7 @@
  * session store's worker thread, and how much of it is canonicalizing JSON.
  *
  * Run from the repository root, after npm run setup:
- * JITI_TSCONFIG_PATHS=true npx --no-install jiti packages/coding-agent/benchmarks/session-open-allocations.ts
+ * node --experimental-strip-types --conditions volt-source packages/coding-agent/benchmarks/session-open-allocations.ts
  *
  * The session has 400 turns that each read 8 KiB, and a compaction that keeps
  * the last 10. The store is open already, so startup is not measured. V8's

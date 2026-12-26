@@ -51,6 +51,7 @@
 		},
 		"./oauth": {
 			"types": "./dist/oauth.d.ts",
+			"volt-source": "./src/oauth.ts",
 			"import": "./dist/oauth.js"
 		},
 		"./bedrock-provider": {

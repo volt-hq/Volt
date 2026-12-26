@@ -567,15 +567,22 @@ class SnapshotServer {
 	}
 }
 
-class WorkerEventQueue {
-	constructor(stream, childExit) {
+export class WorkerEventQueue {
+	constructor(running) {
 		this.queue = [];
 		this.waiters = [];
 		this.buffer = "";
-		stream.setEncoding("utf8");
-		stream.on("data", (chunk) => this.onData(chunk));
-		childExit.then(
-			(result) => this.finish(new Error(`worker exited before completing checkpoints (code ${result.code}, signal ${result.signal ?? "none"})`)),
+		const { stdout } = running.child;
+		stdout.setEncoding("utf8");
+		stdout.on("data", (chunk) => this.onData(chunk));
+		running.exit.then(
+			(result) =>
+				this.finish(
+					new Error(
+						running.getStderr().trim() ||
+							`worker exited before completing checkpoints (code ${result.code}, signal ${result.signal ?? "none"})`,
+					),
+				),
 			(error) => this.finish(error),
 		);
 	}
@@ -630,7 +637,7 @@ class WorkerEventQueue {
 	}
 }
 
-function spawnLongRunning(executable, args, options) {
+export function spawnLongRunning(executable, args, options) {
 	const child = spawn(executable, args, {
 		cwd: options.cwd,
 		env: options.env,
@@ -643,7 +650,8 @@ function spawnLongRunning(executable, args, options) {
 	child.stderr.on("data", (chunk) => (stderr += chunk));
 	const exit = new Promise((resolveExit, rejectExit) => {
 		child.once("error", rejectExit);
-		child.once("exit", (code, signal) => resolveExit({ code: code ?? 0, signal }));
+		// Not "exit": by "close", stdout and stderr have been read to the end.
+		child.once("close", (code, signal) => resolveExit({ code: code ?? 0, signal }));
 	});
 	return { child, exit, getStderr: () => stderr };
 }
@@ -770,9 +778,7 @@ async function runWorkerScenario(scenario, options, setActiveCleanup) {
 			{ cwd: repoRoot, env: context.env },
 		);
 		context.cleanup.add("terminate benchmark worker", () => terminateProcessTree(running.child.pid, running.child));
-		const events = new WorkerEventQueue(running.child.stdout, running.exit);
-		const hello = await context.snapshotServer.waitForHello();
-		assert.equal(hello.pid, running.child.pid);
+		const events = new WorkerEventQueue(running);
 		const checkpoints = [];
 		const expectedCheckpoints = MEMORY_BENCHMARK_CHECKPOINTS[scenario];
 		for (let checkpointIndex = 0; checkpointIndex < expectedCheckpoints.length; checkpointIndex++) {
@@ -781,6 +787,9 @@ async function runWorkerScenario(scenario, options, setActiveCleanup) {
 			if (event?.type !== "checkpoint" || event.name !== expectedName || typeof event.id !== "string") {
 				throw new Error(`Expected ${scenario}/${expectedName} checkpoint, received ${JSON.stringify(event)}`);
 			}
+			// After the first event, so that a worker that dies while loading is reported with its own error.
+			const hello = await context.snapshotServer.waitForHello();
+			assert.equal(hello.pid, running.child.pid);
 			const checkpoint = await captureCheckpoint(
 				context.snapshotServer,
 				expectedName,
@@ -1073,7 +1082,7 @@ async function runDaemonWorkerScenario(options, setActiveCleanup) {
 		);
 		// The worker is the driver's child: terminating the driver's tree ends it too.
 		context.cleanup.add("terminate worker-idle driver", () => terminateProcessTree(running.child.pid, running.child));
-		const events = new WorkerEventQueue(running.child.stdout, running.exit);
+		const events = new WorkerEventQueue(running);
 		const event = await events.next();
 		if (event?.type !== "checkpoint" || event.name !== "idle" || typeof event.id !== "string") {
 			throw new Error(`Expected worker-idle/idle checkpoint, received ${JSON.stringify(event)}`);
