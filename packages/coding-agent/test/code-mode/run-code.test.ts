@@ -601,7 +601,8 @@ describe("run_code details", () => {
 			durationMs: 5,
 			storeWrites: { set: [], delete: [] },
 		};
-		return buildRunCodeDetails({ result, calls, rendered, language: "javascript" });
+		const ranPaths = new Map(calls.map((call) => [call.seq, String(call.args?.path)]));
+		return buildRunCodeDetails({ result, calls, ranPaths, rendered, language: "javascript" });
 	}
 
 	/** Every fourth call writes; the others read. Each has a path of `pathChars` characters. */

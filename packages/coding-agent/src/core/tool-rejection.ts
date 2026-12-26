@@ -39,10 +39,13 @@ export interface ToolRejectionDetails {
 /** The consecutive rejection from which clients show a rejected call. */
 export const TOOL_REJECTIONS_SHOWN_FROM = 3;
 
-/** The rejection a call's result details record, when they are exactly a rejection's. */
+/**
+ * The rejection a call's result details record, when they are exactly a rejection's. The `path` the session adds to
+ * the details of every `read`, `write`, and `edit` call does not count.
+ */
 export function toolRejectionOf(details: unknown): ToolRejectionDetails["rejection"] | undefined {
 	if (typeof details !== "object" || details === null || Array.isArray(details)) return undefined;
-	const keys = Object.keys(details);
+	const keys = Object.keys(details).filter((key) => key !== "path");
 	const rejection = (details as { rejection?: unknown }).rejection;
 	if (keys.length !== 1 || typeof rejection !== "object" || rejection === null) return undefined;
 	const consecutive = (rejection as { consecutive?: unknown }).consecutive;

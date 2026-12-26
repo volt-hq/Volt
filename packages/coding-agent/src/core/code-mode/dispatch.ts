@@ -133,6 +133,11 @@ export interface CodeModeCallHandlerOptions {
 	parentOrigin?: ToolCallOrigin;
 	/** Schedules the script's calls; one per script. */
 	scheduler?: CodeModeCallScheduler;
+	/**
+	 * Told of each call of a built-in or extension tool as its tool starts, with the input it runs with. A call that
+	 * never starts, such as a blocked one, is not reported.
+	 */
+	onToolStart?(seq: number, toolName: string, input: JsonObject): void;
 }
 
 /**
@@ -302,9 +307,10 @@ export function createCodeModeCallHandler(
 		}
 
 		// The server limit applies only to MCP targets.
-		const executed = await schedule(0, () =>
-			run(registered.tool, toolCallId, input, call.signal, options.parentOrigin),
-		);
+		const executed = await schedule(0, () => {
+			options.onToolStart?.(call.seq, toolName, input);
+			return run(registered.tool, toolCallId, input, call.signal, options.parentOrigin);
+		});
 		const reviewed = await host.toolResult(
 			{
 				toolName,

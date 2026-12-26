@@ -38,6 +38,7 @@ import {
 	type CodeModeStoreWrites,
 	runCodeModeScript,
 } from "../code-mode/runtime.ts";
+import { fileCallPath } from "../compaction/utils.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { presentRunCode } from "./run-code-presenter.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -77,7 +78,10 @@ export interface RunCodeCallDetails {
 	tool: string;
 	/** A preview of the arguments; dropped for read-only calls when the records do not fit their bound. */
 	argsPreview?: string;
-	/** The exact `path` argument of a `read`, `write`, or `edit` call. */
+	/**
+	 * The path a `read`, `write`, or `edit` call ran with, for compaction's file lists: the `path` argument as
+	 * `tool_call` hooks left it. Absent when the tool never started, as for a blocked call.
+	 */
 	path?: string;
 	status: CodeModeCallStatus;
 	/** Whether the call's trusted operation resolution holds only read capabilities (section 5.11). */
@@ -341,8 +345,6 @@ function taggingImages(images: CodeModeCallImages, onRef: (ref: CodeModeImageRef
 const MAX_DETAILS_BYTES = 64 * 1024;
 const MAX_DETAILS_ARGS_PREVIEW_CHARS = 160;
 const MAX_DETAILS_ERROR_CHARS = 256;
-/** Tools whose `path` argument `details` records, for compaction's file lists. */
-const PATH_TOOLS = new Set(["read", "write", "edit"]);
 /** `"argsPreview":` and the comma after the value; `status` always follows it. */
 const ARGS_PREVIEW_ENVELOPE_BYTES = '"argsPreview":,'.length;
 
@@ -359,6 +361,8 @@ function jsonBytes(value: unknown): number {
 export function buildRunCodeDetails(input: {
 	result: CodeModeScriptResult;
 	calls: readonly CodeModeRenderCall[];
+	/** The path each `read`, `write`, and `edit` call ran with, by `seq`. */
+	ranPaths: ReadonlyMap<number, string>;
 	rendered: CodeModeRenderedResult;
 	language: RunCodeDetails["language"];
 	maxBytes?: number;
@@ -367,7 +371,7 @@ export function buildRunCodeDetails(input: {
 	const callTotals: RunCodeDetails["callTotals"] = { completed: 0, failed: 0, cancelled: 0, unsettled: 0 };
 	const calls = input.calls.map((call): RunCodeCallDetails => {
 		callTotals[call.status]++;
-		const path = PATH_TOOLS.has(call.tool) && typeof call.args?.path === "string" ? call.args.path : undefined;
+		const path = input.ranPaths.get(call.seq);
 		return {
 			seq: call.seq,
 			tool: call.tool,
@@ -570,6 +574,7 @@ export function createRunCodeToolDefinition(
 			const targets = new Map(bindings.map((binding) => [binding.name, binding.target]));
 			const images = new CodeModeImageStore();
 			const callArgs = new Map<number, Record<string, unknown>>();
+			const ranPaths = new Map<number, string>();
 			// The source of each image reference issued, in the order they were issued.
 			const imageSources = new Map<string, string>();
 			let result: CodeModeScriptResult;
@@ -579,6 +584,10 @@ export function createRunCodeToolDefinition(
 					bindings,
 					parentToolCallId: toolCallId,
 					parentOrigin: origin,
+					onToolStart: (seq, toolName, input) => {
+						const path = fileCallPath(toolName, input);
+						if (path !== undefined) ranPaths.set(seq, path);
+					},
 				});
 				const progress = onUpdate && new RunCodeProgressReporter(onUpdate, prepared.language);
 				try {
@@ -651,6 +660,7 @@ export function createRunCodeToolDefinition(
 			const details = buildRunCodeDetails({
 				result,
 				calls,
+				ranPaths,
 				rendered,
 				language: prepared.ok ? prepared.language : "typescript",
 			});

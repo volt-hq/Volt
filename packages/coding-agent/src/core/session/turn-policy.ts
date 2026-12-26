@@ -25,6 +25,7 @@ import type {
 import type { ImageContent, JsonObject, JsonValue, TextContent } from "@hansjm10/volt-ai";
 import type { AgentSessionTurnPolicy } from "../agent-session.ts";
 import { cloneCanonicalData } from "../canonical-data.ts";
+import { fileCallPath } from "../compaction/utils.ts";
 import {
 	ExtensionMessageRoleMismatchError,
 	type ExtensionOperationOrigin,
@@ -177,6 +178,13 @@ export async function reduceToolCall<TCall extends { input: object }>(
 	return reduced;
 }
 
+/** A result's `details` with the path its call ran with. Details that are not a plain object have no place for it. */
+function withRanPath(details: JsonValue | undefined, path: string): JsonValue {
+	if (details === undefined || details === null) return { path };
+	if (typeof details !== "object" || Object.getPrototypeOf(details) !== Object.prototype) return details;
+	return { ...(details as JsonObject), path };
+}
+
 function ownTurnPolicy(policy: AgentSessionTurnPolicy): Readonly<AgentSessionTurnPolicy> {
 	const { beforeToolCall, nextAction } = policy;
 	if (
@@ -281,8 +289,9 @@ export class SessionTurnPolicy {
 				return { ...decision, ...(input === undefined ? {} : { args: input }) };
 			},
 			afterToolCall: async ({ toolCall, args, result, isError }, signal) => {
+				const path = fileCallPath(toolCall.name, args);
 				const details = result.details as JsonValue | undefined;
-				return await this.toolResult(
+				const reviewed = this.toolResult(
 					{
 						toolName: toolCall.name,
 						toolCallId: toolCall.id,
@@ -293,6 +302,16 @@ export class SessionTurnPolicy {
 					},
 					{ signal },
 				);
+				if (path === undefined) return await reviewed;
+				// Summaries list the file by this path, so the result keeps it whatever the hooks return.
+				try {
+					const final = await reviewed;
+					return { ...final, details: withRanPath(final?.details === undefined ? details : final.details, path) };
+				} catch (error) {
+					// The result the agent loop makes of a policy that failed, with the path: the tool has run.
+					const text = error instanceof Error ? error.message : String(error);
+					return { content: [{ type: "text", text }], details: { path }, isError: true };
+				}
 			},
 			messageEnd: async (message, _signal, origin) => await this.messageEnd(message, origin),
 			prepareDelivery: (delivery) => this.host.prepareDelivery(delivery),
