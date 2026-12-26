@@ -639,14 +639,15 @@ function retainedReviewRuns(manager: SessionManager): Map<string, HydratedReview
 }
 
 /**
- * Read `runIds` in their canonical sources, opening each source once: `read` gets a run's source and the run as the
- * source holds it. A run without a source, which the conversation holds only a copy of, is not in the result. Snapshot
- * readers above intentionally stay local for persistence replay and handoff copying.
+ * Read `runIds` in their canonical sources. A conversation that holds its log reads its own runs from it; every other
+ * source is opened, once. `readSource` is called once for each source, and what it returns gets each of the source's
+ * runs as the source holds it. A run without a source, which the conversation holds only a copy of, is not in the
+ * result. Snapshot readers above intentionally stay local for persistence replay and handoff copying.
  */
 async function readCanonicalReviewState<T>(
 	manager: SessionManager,
 	runIds: readonly string[],
-	read: (source: SessionManager, runId: string, run: HydratedReviewRunRecord | undefined) => T,
+	readSource: (source: SessionManager) => (runId: string, run: HydratedReviewRunRecord | undefined) => T,
 ): Promise<Map<string, T>> {
 	const assertCurrent = reviewConversationGuard(manager);
 	const resolveSource = async (runId: string): Promise<{ key: string; ref: SessionReference } | undefined> => {
@@ -665,28 +666,33 @@ async function readCanonicalReviewState<T>(
 	}
 	const states = new Map<string, T>();
 	for (const [key, { ref, runIds: held }] of sources) {
-		let source: SessionManager;
-		try {
-			source = await SessionManager.openReadOnly(ref);
-		} catch (cause) {
-			throw new ReviewSourceUnavailableError(undefined, { cause });
+		const self = manager.getSessionId() === ref.sessionId;
+		// Asked at each source, right before its read: the conversation can close while another source is opened.
+		const own = self && manager.holdsLog();
+		let source = manager;
+		if (!own) {
+			try {
+				source = await SessionManager.openReadOnly(ref);
+			} catch (cause) {
+				throw new ReviewSourceUnavailableError(undefined, { cause });
+			}
 		}
 		try {
 			assertCurrent();
 			// A source reads its own runs: one it no longer holds is unknown. An alias's source must still hold it.
-			const self = manager.getSessionId() === ref.sessionId;
 			const retained = retainedReviewRuns(source);
+			const read = readSource(source);
 			for (const runId of held) {
 				const run = retained.get(runId);
 				if (!self && !run)
 					throw new ReviewSourceUnavailableError("The canonical review run is no longer retained.");
-				states.set(runId, read(source, runId, run));
+				states.set(runId, read(runId, run));
 			}
 			for (const runId of held) {
 				if ((await resolveSource(runId))?.key !== key) throw new ReviewSourceUnavailableError();
 			}
 		} finally {
-			await source.closePersistence();
+			if (!own) await source.closePersistence();
 			assertCurrent();
 		}
 	}
@@ -699,7 +705,7 @@ async function readCanonicalReviewRuns(
 	runIds: readonly string[],
 ): Promise<Map<string, HydratedReviewRunRecord>> {
 	const assertCurrent = reviewConversationGuard(manager);
-	const canonical = await readCanonicalReviewState(manager, runIds, (_source, _runId, run) => run);
+	const canonical = await readCanonicalReviewState(manager, runIds, () => (_runId, run) => run);
 	assertCurrent();
 	const local = retainedReviewRuns(manager);
 	const runs = new Map<string, HydratedReviewRunRecord>();
@@ -1461,20 +1467,19 @@ export async function exportCanonicalReviewFeedback(
 ): Promise<ReturnType<typeof exportReviewFeedback>> {
 	const assertCurrent = reviewConversationGuard(manager);
 	const feedback = exportReviewFeedback(manager);
-	const runIds = new Set([
-		...listReviewRuns(manager, { limit: 50 }).runs.map((run) => run.runId),
-		...feedback.outcomes.map((outcome) => outcome.runId),
-	]);
-	let outcomes = feedback.outcomes;
-	for (const runId of runIds) {
-		const states = await readCanonicalReviewState(manager, [runId], (source) =>
-			exportReviewFeedback(source).outcomes.filter((outcome) => outcome.runId === runId),
-		);
-		assertCurrent();
-		const canonical = states.get(runId);
-		if (canonical) outcomes = [...outcomes.filter((outcome) => outcome.runId !== runId), ...canonical];
-	}
-	return { ...feedback, outcomes };
+	const runIds = [
+		...new Set([
+			...listReviewRuns(manager, { limit: 50 }).runs.map((run) => run.runId),
+			...feedback.outcomes.map((outcome) => outcome.runId),
+		]),
+	];
+	const canonical = await readCanonicalReviewState(manager, runIds, (source) => {
+		const { outcomes } = source === manager ? feedback : exportReviewFeedback(source);
+		return (runId) => outcomes.filter((outcome) => outcome.runId === runId);
+	});
+	assertCurrent();
+	const local = feedback.outcomes.filter((outcome) => !canonical.has(outcome.runId));
+	return { ...feedback, outcomes: [...local, ...runIds.flatMap((runId) => canonical.get(runId) ?? [])] };
 }
 
 export function exportReviewFeedback(sessionManager: SessionManager): {

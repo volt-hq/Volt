@@ -25,8 +25,10 @@ import { publishReviewRun } from "../../../src/core/review-publish.ts";
 import type { ReviewSnapshot } from "../../../src/core/review-snapshot.ts";
 import {
 	acknowledgeReviewRun,
+	appendReviewFindingTransition,
 	appendReviewRun,
 	appendReviewRunDurably,
+	closeFixedFindings,
 	exportCanonicalReviewFeedback,
 	exportReviewFeedback,
 	getCanonicalReviewRun,
@@ -38,10 +40,11 @@ import {
 } from "../../../src/core/review-state.ts";
 import { createAgentSession } from "../../../src/core/sdk.ts";
 import { SessionManager } from "../../../src/core/session-manager.ts";
+import { injectFaultyLog, lose } from "../../utilities/faulty-log.ts";
 import { openTestHost } from "../../utilities/host-client.ts";
 import { createIrohStreamPair } from "../../utilities/iroh-stream-pair.ts";
 import { connectRemotePhone } from "../../utilities/remote-phone.ts";
-import { anchorLiveReviewRun } from "../../utilities/review-runs.ts";
+import { anchorLiveReviewRun, anchorReviewRun } from "../../utilities/review-runs.ts";
 import { createHarness } from "../harness.ts";
 
 /** A conversation this test hosts, with the review discussion service a daemon would give it. */
@@ -227,6 +230,19 @@ function contextOf(runtime: Owned): IntentContext {
 
 function recordOutcome(runtime: Owned, input: IntentInput<"review_record_finding_outcome">) {
 	return intentRegistry.invoke(contextOf(runtime), "review_record_finding_outcome", input);
+}
+
+/** Record `run` in `runtime`'s conversation as a review that ran there does. */
+async function addOwnRun({ session }: Owned, run: ReviewRunRecord): Promise<void> {
+	await anchorLiveReviewRun(session, run.runId);
+	await appendReviewRunDurably(session.sessionWriter, run);
+}
+
+/** Record `run` in `source`'s conversation, and hand it off to `alias`'s. */
+async function addHandedOffRun(source: Owned, alias: Owned, run: ReviewRunRecord): Promise<void> {
+	await addOwnRun(source, run);
+	await appendReviewRun(alias.session.sessionWriter, run);
+	await registerReviewHandoffAliases(source.session.sessionManager, alias.session.sessionWriter, [run.runId]);
 }
 
 const SOURCE_UNAVAILABLE = { code: "review_source_unavailable" };
@@ -423,7 +439,7 @@ describe("Regression #341 canonical finding hydration and outcomes", () => {
 		const open = vi.spyOn(SessionManager, "openReadOnly");
 		const opened = () => open.mock.calls.splice(0).map(([ref]) => ref.sessionId);
 		const page = await listCanonicalReviewRuns(alias);
-		expect(opened().sort()).toEqual([source.session.sessionId, session.sessionId].sort());
+		expect(opened()).toEqual([source.session.sessionId]);
 		expect(page).toEqual({ runs: expected });
 		expect(page.runs.map((run) => [run.runId, run.acknowledgedAt])).toEqual(
 			ids.map((runId, index) => [runId, [undefined, undefined, undefined, 400, undefined, 300, 100][index]]),
@@ -435,11 +451,181 @@ describe("Regression #341 canonical finding hydration and outcomes", () => {
 
 		// Two pages give the same runs, each opening only the sources of its own.
 		const first = await listCanonicalReviewRuns(alias, { limit: 4 });
-		expect(opened()).toEqual([session.sessionId]);
+		expect(opened()).toEqual([]);
 		const second = await listCanonicalReviewRuns(alias, { limit: 4, cursor: first.nextCursor });
 		expect(opened()).toEqual([source.session.sessionId]);
 		expect([...first.runs, ...second.runs]).toEqual(expected);
 		expect(second.nextCursor).toBeUndefined();
+	});
+
+	it("reads a conversation's own runs from the log it holds, opening no conversation", async () => {
+		const { source } = await fixture();
+		const { sessionManager: manager, sessionWriter: writer } = source.session;
+		await addOwnRun(source, { ...review("review:second", 3), parentRunId: "review:341" });
+		const opens = [vi.spyOn(SessionManager, "openReadOnly"), vi.spyOn(SessionManager, "open")];
+
+		await recordOutcome(source, { runId: "review:341", findingId: "f2", status: "accepted" });
+		await closeFixedFindings(writer, "review:second", "review:third", [
+			{ findingId: "f1", outcome: "fixed", method: "inspection", rationale: "Guarded", confidence: 0.9 },
+		]);
+		expect(await queryRegistry.run(contextOf(source), "review.result", { runId: "review:341" })).toMatchObject({
+			findings: [{ status: "fixed" }, { status: "accepted" }, { status: "open" }],
+		});
+		expect(await queryRegistry.run(contextOf(source), "review.runs", {})).toMatchObject({
+			runs: [{ runId: "review:second" }, { runId: "review:341" }],
+		});
+		expect(
+			(await listCanonicalReviewRuns(manager)).runs.map((run) =>
+				run.result!.findings.map((finding) => finding.status),
+			),
+		).toEqual([
+			["fixed", "open", "open"],
+			["fixed", "accepted", "open"],
+		]);
+		expect(await intentRegistry.invoke(contextOf(source), "review_export_feedback", {})).toMatchObject({
+			result: {
+				outcomes: [
+					{ runId: "review:second", findingId: "f1", status: "fixed" },
+					{ runId: "review:341", findingId: "f2", status: "accepted" },
+					{ runId: "review:341", findingId: "f1", status: "fixed" },
+				],
+			},
+		});
+		for (const open of opens) expect(open).not.toHaveBeenCalled();
+		// The reads left the conversation's log open.
+		await recordOutcome(source, { runId: "review:341", findingId: "f3", status: "fixed" });
+		expect((await getCanonicalReviewRun(manager, "review:341"))!.result!.findings[2]!.status).toBe("fixed");
+	});
+
+	it("exports each source's outcomes in run order, opening each other source once", async () => {
+		const { source, aliases } = await fixture();
+		const alias = aliases[0]!;
+		const { session } = alias;
+		// With the fixture's, three runs handed off from the source; two of the conversation's own, and two copies.
+		await addHandedOffRun(source, alias, review("review:second", 3));
+		await addHandedOffRun(source, alias, review("review:third", 4));
+		await addOwnRun(alias, review("review:own", 5));
+		await addOwnRun(alias, review("review:own-too", 6));
+		await appendReviewRun(session.sessionWriter, review("review:copy", 7));
+		await appendReviewRun(session.sessionWriter, review("review:copy-too", 8));
+		for (const [runtime, runId, findingId, status] of [
+			[alias, "review:copy", "f1", "accepted"],
+			[source, "review:second", "f1", "accepted"],
+			[alias, "review:own", "f1", "accepted"],
+			[source, "review:341", "f3", "fixed"],
+			[alias, "review:own-too", "f2", "accepted"],
+			[alias, "review:copy-too", "f2", "fixed"],
+			[source, "review:third", "f2", "accepted"],
+			[alias, "review:own", "f3", "fixed"],
+			[source, "review:second", "f1", "fixed"],
+			[alias, "review:copy", "f1", "fixed"],
+			[source, "review:341", "f1", "accepted"],
+			[alias, "review:own-too", "f1", "fixed"],
+		] as const) {
+			await recordOutcome(runtime, { runId, findingId, status });
+		}
+		// An outcome the conversation's own log holds of a run handed off to it, which its source never recorded.
+		await appendReviewFindingTransition(session.sessionWriter, {
+			runId: "review:second",
+			findingId: "f2",
+			status: "fixed",
+		});
+
+		const open = vi.spyOn(SessionManager, "openReadOnly");
+		const { outcomes } = await exportCanonicalReviewFeedback(session.sessionManager);
+		expect(outcomes.map(({ runId, findingId, status }) => [runId, findingId, status])).toEqual([
+			["review:copy", "f1", "accepted"],
+			["review:copy-too", "f2", "fixed"],
+			["review:copy", "f1", "fixed"],
+			["review:own-too", "f2", "accepted"],
+			["review:own-too", "f1", "fixed"],
+			["review:own", "f1", "accepted"],
+			["review:own", "f3", "fixed"],
+			["review:third", "f2", "accepted"],
+			["review:second", "f1", "accepted"],
+			["review:second", "f1", "fixed"],
+			["review:341", "f3", "fixed"],
+			["review:341", "f1", "accepted"],
+		]);
+		expect(open.mock.calls.map(([ref]) => ref.sessionId)).toEqual([source.session.sessionId]);
+	});
+
+	it("walks each source's log as often for many runs as for one", async () => {
+		const { source, aliases } = await fixture();
+		const alias = aliases[0]!;
+		await addOwnRun(alias, review("review:own", 5));
+		const walk = vi.spyOn(SessionManager.prototype, "getBranch");
+		const walks = async () => {
+			walk.mockClear();
+			await exportCanonicalReviewFeedback(alias.session.sessionManager);
+			const walked = (walk.mock.contexts as SessionManager[]).map((manager) => manager.getSessionId());
+			return [alias, source].map(({ session }) => walked.filter((id) => id === session.sessionId).length);
+		};
+		const forOne = await walks();
+		expect(Math.min(...forOne)).toBeGreaterThan(0);
+		for (const [index, name] of ["second", "third", "fourth"].entries()) {
+			await addHandedOffRun(source, alias, review(`review:${name}`, 10 + index));
+			await addOwnRun(alias, review(`review:own-${name}`, 20 + index));
+		}
+		expect(await walks()).toEqual(forOne);
+	});
+
+	it.each(["opened read-only", "closed", "lost"])(
+		"reads the store for the own runs of a conversation whose log is %s",
+		async (state) => {
+			const { root, directory, managers } = await fixture();
+			const manager = await SessionManager.create(root, directory);
+			managers.push(manager);
+			await anchorReviewRun(manager, "review:own");
+			await appendReviewRun(manager.logWriter, review("review:own"));
+			const ref = manager.getSessionRef()!;
+			const outcome = { runId: "review:own", findingId: "f1", status: "fixed" } as const;
+			let stale = manager;
+			if (state === "opened read-only") {
+				stale = await SessionManager.openReadOnly(ref);
+				managers.push(stale);
+				await recordReviewFindingOutcome(manager.logWriter, outcome);
+			} else if (state === "closed") {
+				await manager.closePersistence();
+				const reopened = await SessionManager.open(ref);
+				managers.push(reopened);
+				await recordReviewFindingOutcome(reopened.logWriter, outcome);
+			} else {
+				// The outcome is committed, but the manager never learns of it.
+				injectFaultyLog(manager).failNext(lose("uncertain_commit", { committed: true }));
+				await expect(recordReviewFindingOutcome(manager.logWriter, outcome)).rejects.toMatchObject({
+					reason: "uncertain_commit",
+				});
+			}
+			expect(getReviewRun(stale, "review:own")!.result!.findings[0]!.status).toBe("open");
+			expect((await getCanonicalReviewRun(stale, "review:own"))!.result!.findings[0]!.status).toBe("fixed");
+			expect((await listCanonicalReviewRuns(stale)).runs[0]!.result!.findings[0]!.status).toBe("fixed");
+			expect((await exportCanonicalReviewFeedback(stale)).outcomes).toMatchObject([outcome]);
+		},
+	);
+
+	it("returns copies of the runs and outcomes it reads from the held log", async () => {
+		const { source } = await fixture();
+		const manager = source.session.sessionManager;
+		await recordOutcome(source, {
+			runId: "review:341",
+			findingId: "f1",
+			status: "dismissed",
+			reason: "intentional",
+			note: "As designed",
+		});
+		const entries = structuredClone(manager.getEntries());
+		const run = (await getCanonicalReviewRun(manager, "review:341"))!;
+		const { outcomes } = await exportCanonicalReviewFeedback(manager);
+		const original = structuredClone({ run, outcomes });
+		run.result!.findings[0]!.status = "open";
+		run.target.files.push({ path: "other.ts", hunkIds: [], reviewable: true });
+		outcomes[0]!.status = "open";
+		outcomes[0]!.note = "Changed";
+		outcomes.length = 0;
+		expect(manager.getEntries()).toEqual(entries);
+		expect(await getCanonicalReviewRun(manager, "review:341")).toEqual(original.run);
+		expect((await exportCanonicalReviewFeedback(manager)).outcomes).toEqual(original.outcomes);
 	});
 
 	it.each(["the source", "the conversation"])("fails the list when %s changes while it is read", async (changed) => {
@@ -460,6 +646,52 @@ describe("Regression #341 canonical finding hydration and outcomes", () => {
 			return opened;
 		});
 		await expect(listCanonicalReviewRuns(alias)).rejects.toMatchObject(SOURCE_UNAVAILABLE);
+	});
+
+	it.each([
+		["list", "the source is replaced"],
+		["export", "the source is deleted"],
+		["export", "the source is replaced"],
+		["export", "the conversation changes"],
+	])("fails the %s when %s while the source is opened", async (read, change) => {
+		const { root, directory, source, aliases, runtimes, managers } = await fixture();
+		const alias = aliases[0]!.session.sessionManager;
+		const ref = source.session.sessionRef!;
+		// No conversation has the source open, so it can be deleted.
+		await source.dispose();
+		runtimes.splice(runtimes.indexOf(source), 1);
+		const open = SessionManager.openReadOnly.bind(SessionManager);
+		vi.spyOn(SessionManager, "openReadOnly").mockImplementationOnce(async (...args) => {
+			const opened = await open(...args);
+			if (change === "the conversation changes") {
+				const own = alias.getSessionRef()!;
+				vi.spyOn(alias, "getSessionRef").mockReturnValue({ ...own, sessionGeneration: "replacement" });
+				return opened;
+			}
+			expect(await SessionManager.delete(ref)).toBe(true);
+			if (change === "the source is replaced") {
+				const replacement = await SessionManager.create(root, directory, { id: ref.sessionId });
+				managers.push(replacement);
+				await appendReviewRun(replacement.logWriter, review());
+			}
+			return opened;
+		});
+		await expect(
+			read === "list" ? listCanonicalReviewRuns(alias) : exportCanonicalReviewFeedback(alias),
+		).rejects.toMatchObject(SOURCE_UNAVAILABLE);
+	});
+
+	it("fails the list and the export of own runs when the conversation changes meanwhile", async () => {
+		const { source } = await fixture();
+		const manager = source.session.sessionManager;
+		const reads = Promise.allSettled([listCanonicalReviewRuns(manager), exportCanonicalReviewFeedback(manager)]);
+		// Both now look up where the run is; the reads of the conversation itself follow.
+		const own = manager.getSessionRef()!;
+		vi.spyOn(manager, "getSessionRef").mockReturnValue({ ...own, sessionGeneration: "replacement" });
+		expect(await reads).toMatchObject([
+			{ status: "rejected", reason: SOURCE_UNAVAILABLE },
+			{ status: "rejected", reason: SOURCE_UNAVAILABLE },
+		]);
 	});
 
 	it("fails the list when the conversation's log no longer holds a run it lists", async () => {

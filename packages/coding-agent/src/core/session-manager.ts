@@ -1403,6 +1403,15 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Whether this manager holds its session's log for writing, so that its view
+	 * is the newest committed state. A read-only, closed, or lost manager may be
+	 * behind the store.
+	 */
+	holdsLog(): boolean {
+		return !this.readOnly && !this.closed && this.lostError === undefined;
+	}
+
 	/** Run `task` on the lane after every earlier task settles. */
 	private _enqueue<T>(task: () => T | Promise<T>): Promise<T> {
 		const run = this.lane.then(task);
