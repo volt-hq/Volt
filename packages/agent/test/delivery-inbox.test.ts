@@ -61,6 +61,51 @@ describe("DeliveryInbox", () => {
 		expect(inbox.list()).toEqual([]);
 	});
 
+	it("revokes only the matching deliveries, and leaves the rest of the lease and the queue in order", () => {
+		const inbox = createInbox();
+		const [mineReady, keptReady, minePreparing, keptPreparing, mineLeased, keptLeased] = [
+			"mine ready",
+			"kept ready",
+			"mine preparing",
+			"kept preparing",
+			"mine leased",
+			"kept leased",
+		].map((text) => inbox.enqueue("steer", [text]));
+		const lease = inbox.lease(inbox.select("steer", "all"));
+		const minePending = inbox.enqueue("steer", ["mine pending"]);
+		const keptPending = inbox.enqueue("steer", ["kept pending"]);
+		const otherKind = inbox.enqueue("followUp", ["mine too, but a follow-up"]);
+		const attempts = new Map(
+			[mineReady, keptReady, minePreparing, keptPreparing].map((delivery) => [
+				delivery,
+				lease.prepare(delivery!.deliveryId)!.attemptId,
+			]),
+		);
+		for (const delivery of [mineReady, keptReady]) {
+			lease.completePreparation(delivery!.deliveryId, attempts.get(delivery)!, "prepared");
+		}
+
+		const mine = (delivery: { messages: readonly string[] }) => delivery.messages[0]!.startsWith("mine");
+		expect(inbox.revoke("steer", mine)).toEqual([mineReady, minePreparing, mineLeased, minePending]);
+		expect(inbox.revoke("steer", mine)).toEqual([]);
+		expect(inbox.list()).toEqual([keptReady, keptPreparing, keptLeased, keptPending, otherKind]);
+		expect(lease.beginCommit(mineReady!.deliveryId, attempts.get(mineReady)!)).toBeUndefined();
+		expect(
+			lease.completePreparation(minePreparing!.deliveryId, attempts.get(minePreparing)!, "prepared"),
+		).toBeUndefined();
+		expect(lease.prepare(mineLeased!.deliveryId)).toBeUndefined();
+
+		lease.completePreparation(keptPreparing!.deliveryId, attempts.get(keptPreparing)!, "prepared");
+		for (const delivery of [keptReady, keptPreparing]) {
+			expect(lease.beginCommit(delivery!.deliveryId, attempts.get(delivery)!)).toBe(delivery);
+			expect(lease.settleCommit(delivery!.deliveryId, attempts.get(delivery)!, "committed")).toBe(delivery);
+		}
+		expect(lease.rollback()).toEqual([keptLeased]);
+		expect(inbox.revoke("steer", mine)).toEqual([]);
+		expect(lease.settleRollback(keptLeased!.deliveryId, "retained")).toBe(keptLeased);
+		expect(inbox.select("steer", "all")).toEqual([keptLeased, keptPending]);
+	});
+
 	it("restores an explicitly retained attempt with stable identity and FIFO order", () => {
 		const inbox = createInbox();
 		const first = inbox.enqueue("steer", ["first"]);

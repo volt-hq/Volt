@@ -191,11 +191,14 @@ class InboxDeliveryLease<TKind extends string, TMessage> implements DeliveryLeas
 		this.finish(this, []);
 	}
 
-	revoke(kind: TKind): readonly InboxDelivery<TKind, TMessage>[] {
+	revoke(
+		kind: TKind,
+		matches: (delivery: InboxDelivery<TKind, TMessage>) => boolean,
+	): readonly InboxDelivery<TKind, TMessage>[] {
 		if (!this.active) return [];
 		const revoked: InboxDelivery<TKind, TMessage>[] = [];
 		for (const entry of this.entries) {
-			if (entry.delivery.kind !== kind) continue;
+			if (entry.delivery.kind !== kind || !matches(entry.delivery)) continue;
 			if (entry.status === "leased" || entry.status === "preparing" || entry.status === "ready") {
 				entry.status = "revoked";
 				revoked.push(entry.delivery);
@@ -325,10 +328,14 @@ export class DeliveryInbox<TKind extends string, TMessage> {
 		return lease;
 	}
 
-	revoke(kind: TKind): readonly InboxDelivery<TKind, TMessage>[] {
-		const revoked = this.pending.filter((delivery) => delivery.kind === kind);
-		this.pending = this.pending.filter((delivery) => delivery.kind !== kind);
-		const leased = this.activeLease?.revoke(kind) ?? [];
+	/** Revoke the uncommitted deliveries of `kind` that match, pending or leased; the others keep their place. */
+	revoke(
+		kind: TKind,
+		matches: (delivery: InboxDelivery<TKind, TMessage>) => boolean = () => true,
+	): readonly InboxDelivery<TKind, TMessage>[] {
+		const revoked = this.pending.filter((delivery) => delivery.kind === kind && matches(delivery));
+		this.pending = this.pending.filter((delivery) => delivery.kind !== kind || !matches(delivery));
+		const leased = this.activeLease?.revoke(kind, matches) ?? [];
 		return [...revoked, ...leased].sort((left, right) => left.sequence - right.sequence);
 	}
 

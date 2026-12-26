@@ -63,6 +63,10 @@ function summarizer(messages: readonly AgentMessage[] = []): ConversationSummari
 	};
 }
 
+function hostMessage(content: string): AgentMessage {
+	return { role: "custom", customType: "notice", content, display: true, timestamp: 1 };
+}
+
 async function copyLog(log: ConversationLog, conversationId: string): Promise<InMemoryConversationLog> {
 	const copy = new InMemoryConversationLog(conversationId);
 	for (const entry of await readLog(log)) {
@@ -613,6 +617,152 @@ describe("Conversation host-origin input", () => {
 			code: "client_input_conflict",
 		});
 		await expect(conversation.queueMessages("steer", [])).rejects.toMatchObject({ code: "invalid_argument" });
+	});
+
+	it("keeps host input queued, in its order, when a clear asks for it", async () => {
+		const { conversation, faux, log } = await openConversation();
+		const entered = deferred();
+		const release = deferred();
+		let requested: string[] = [];
+		faux.setResponses([
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return fauxAssistantMessage("reply 1");
+			},
+			...[2, 3, 4].map((reply) => (context: Context) => {
+				requested = transcript(context);
+				return fauxAssistantMessage(`reply ${reply}`);
+			}),
+		]);
+		await conversation.prompt({ message: "first" });
+		await entered.promise;
+		const kept = [await conversation.queueMessages("followUp", [hostMessage("host follow-up")])];
+		const taken = [await conversation.steer({ message: "user steer 1" })];
+		kept.push(await conversation.queueMessages("steer", [hostMessage("host steer 1")]));
+		taken.push(await conversation.followUp({ message: "user follow-up" }));
+		taken.push(await conversation.steer({ message: "user steer 2" }));
+		kept.push(await conversation.queueMessages("steer", [hostMessage("host steer 2")]));
+
+		const cleared = await conversation.clearQueue({ keepHostInput: true });
+		expect(cleared.steer.map(textOf)).toEqual(["user steer 1", "user steer 2"]);
+		expect(cleared.followUp.map(textOf)).toEqual(["user follow-up"]);
+		for (const { completion } of taken) await expect(completion).resolves.toEqual({ state: "withdrawn" });
+		expect(conversation.queue.steer.map(textOf)).toEqual(["host steer 1", "host steer 2"]);
+		expect(conversation.queue.followUp.map(textOf)).toEqual(["host follow-up"]);
+		expect(conversation.state).toEqual(fold(await readLog(log)));
+
+		release.resolve();
+		for (const { completion } of kept) await expect(completion).resolves.toMatchObject({ state: "completed" });
+		await conversation.waitForIdle();
+		expect(requested).toEqual([
+			"user:first",
+			"assistant:reply 1",
+			"user:host steer 1",
+			"assistant:reply 2",
+			"user:host steer 2",
+			"assistant:reply 3",
+			"user:host follow-up",
+		]);
+		expect(faux.state.callCount).toBe(4);
+		expect(conversation.state).toEqual(fold(await readLog(log)));
+	});
+
+	it("still delivers kept host input when a clear takes all the turn was delivering", async () => {
+		const entered = deferred();
+		const release = deferred();
+		const delivering = deferred();
+		const deliver = deferred();
+		const { conversation, faux, log } = await openConversation({
+			policy: {
+				messageEnd: async (message, _signal, origin) => {
+					if (origin === "delivery" && textOf(message) === "user steer") {
+						delivering.resolve();
+						await deliver.promise;
+					}
+					return undefined;
+				},
+			},
+		});
+		let requested: string[] = [];
+		faux.setResponses([
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return fauxAssistantMessage("reply 1");
+			},
+			(context) => {
+				requested = transcript(context);
+				return fauxAssistantMessage("reply 2");
+			},
+		]);
+		await conversation.prompt({ message: "first" });
+		await entered.promise;
+		await conversation.steer({ message: "user steer" });
+		const kept = await conversation.queueMessages("steer", [hostMessage("host steer")]);
+		release.resolve();
+		await delivering.promise;
+
+		expect((await conversation.clearQueue({ keepHostInput: true })).steer.map(textOf)).toEqual(["user steer"]);
+		deliver.resolve();
+		await expect(kept.completion).resolves.toMatchObject({ state: "completed" });
+		await conversation.waitForIdle();
+		expect(requested).toEqual(["user:first", "assistant:reply 1", "user:host steer"]);
+		expect(faux.state.callCount).toBe(2);
+		expect(conversation.state).toEqual(fold(await readLog(log)));
+	});
+
+	it("keeps host input a turn is already delivering when a clear asks for it", async () => {
+		const entered = deferred();
+		const release = deferred();
+		const delivering = deferred();
+		const deliver = deferred();
+		const { conversation, faux, log } = await openConversation({
+			queueModes: { steer: "all" },
+			policy: {
+				messageEnd: async (message, _signal, origin) => {
+					// Before it "user 1" and "host 1" are ready, and after it "user 3" and "host 2" wait.
+					if (origin === "delivery" && textOf(message) === "user 2") {
+						delivering.resolve();
+						await deliver.promise;
+					}
+					return undefined;
+				},
+			},
+		});
+		let requested: string[] = [];
+		faux.setResponses([
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return fauxAssistantMessage("reply 1");
+			},
+			(context) => {
+				requested = transcript(context);
+				return fauxAssistantMessage("reply 2");
+			},
+		]);
+		await conversation.prompt({ message: "first" });
+		await entered.promise;
+		const taken = [await conversation.steer({ message: "user 1" })];
+		const kept = [await conversation.queueMessages("steer", [hostMessage("host 1")])];
+		taken.push(await conversation.steer({ message: "user 2" }));
+		taken.push(await conversation.steer({ message: "user 3" }));
+		kept.push(await conversation.queueMessages("steer", [hostMessage("host 2")]));
+		release.resolve();
+		await delivering.promise;
+
+		const cleared = await conversation.clearQueue({ keepHostInput: true });
+		expect(cleared.steer.map(textOf)).toEqual(["user 1", "user 2", "user 3"]);
+		for (const { completion } of taken) await expect(completion).resolves.toEqual({ state: "withdrawn" });
+		deliver.resolve();
+		for (const { completion } of kept) await expect(completion).resolves.toMatchObject({ state: "completed" });
+		await conversation.waitForIdle();
+
+		expect(requested).toEqual(["user:first", "assistant:reply 1", "user:host 1", "user:host 2"]);
+		expect(faux.state.callCount).toBe(2);
+		expect(conversation.queue).toEqual({ prompt: [], steer: [], followUp: [] });
+		expect(conversation.state).toEqual(fold(await readLog(log)));
 	});
 });
 
