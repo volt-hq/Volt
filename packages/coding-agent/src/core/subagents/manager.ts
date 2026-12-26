@@ -38,6 +38,7 @@ import {
 	SubagentDelegationScope,
 	type SubagentDelegationScopeLimits,
 	type SubagentDelegationScopeOptions,
+	SubagentLimitError,
 } from "./delegation-scope.ts";
 import type { SubagentDefinition } from "./index.ts";
 import {
@@ -437,9 +438,10 @@ function getFinalAssistantText(event: SubagentEndEvent): string | undefined {
 function resolveTerminalResult(
 	event: SubagentEndEvent,
 	abortRequested: boolean,
+	limitError: string | undefined,
 ): Pick<SubagentResult, "status" | "error"> {
 	if (abortRequested) {
-		return { status: "cancelled" };
+		return { status: "cancelled", ...(limitError === undefined ? {} : { error: limitError }) };
 	}
 	for (let index = event.messages.length - 1; index >= 0; index -= 1) {
 		const message = event.messages[index];
@@ -521,14 +523,13 @@ function boundedOutput(text: string): { text: string; truncated: boolean } {
 	return { text: text.slice(0, low), truncated: true };
 }
 
-/** What a child's ended run records on its work: the final report as output, or why it failed. */
+/** What a child's ended run records on its work: its final report, and why it failed or which limit stopped it. */
 function subagentExecution(result: SubagentResult): WorkExecution {
-	if (result.status === "cancelled") return { outcome: "cancelled" };
-	const output = getFinalAssistantText(result.event);
+	const output = result.status === "cancelled" ? undefined : getFinalAssistantText(result.event);
 	return {
 		outcome: result.status,
 		...(output === undefined ? {} : { result: { output: boundedOutput(output) } }),
-		...(result.status === "failed" && result.error !== undefined ? { error: result.error } : {}),
+		...(result.error === undefined ? {} : { error: result.error }),
 	};
 }
 
@@ -1748,9 +1749,18 @@ export class SubagentManager {
 		}
 		let published = false;
 		let abortRequested = false;
-		const markRunAbortRequested = (): void => {
+		/** The message of the limit that stopped the run, unless something else stopped it first. */
+		let limitError: string | undefined;
+		const markRunAbortRequested = (turnLimitError?: string): void => {
 			if (abortRequested) return;
 			abortRequested = true;
+			// Every stop here marks the run before it aborts the child's session: one aborted already was
+			// stopped in its own conversation, and the usage of its last reply may cross a limit only now.
+			if (!runtime.session.signal?.aborted) {
+				const scopeReason: unknown = delegation.scopeLease.scope.signal.reason;
+				limitError =
+					turnLimitError ?? (scopeReason instanceof SubagentLimitError ? scopeReason.message : undefined);
+			}
 			this.markActivityAbortRequested(id);
 		};
 		const budgetFinalizers: Array<() => void> = [];
@@ -1799,7 +1809,7 @@ export class SubagentManager {
 			let finalResponseSatisfiedBudget = false;
 			const abortForTurnBudget = (): void => {
 				stopAfterTurnForBudget = true;
-				markRunAbortRequested();
+				markRunAbortRequested(`Subagent ${id} exceeded its ${turnBudget.limits.maxTurns}-turn limit (maxTurns).`);
 				void runtime.session.abort().catch(() => undefined);
 			};
 			const unregisterBudgetPolicy = runtime.session.registerTurnPolicy({
@@ -1979,7 +1989,7 @@ export class SubagentManager {
 				} catch (error) {
 					const stopped = promptFailure?.stopped ?? abortRequested;
 					return stopped
-						? { outcome: "cancelled" }
+						? { outcome: "cancelled", ...(limitError === undefined ? {} : { error: limitError }) }
 						: { outcome: "failed", error: errorMessage(promptFailure?.error ?? error) };
 				} finally {
 					unsubscribeActivity();
@@ -2039,15 +2049,15 @@ export class SubagentManager {
 						this.finishActivity(
 							id,
 							abortRequested ? "cancelled" : "failed",
-							abortRequested ? undefined : errorMessage(error),
+							abortRequested ? limitError : errorMessage(error),
 						);
 						return;
 					}
 					await rollbackRuntimeRegistration();
 				},
-				onAbortRequested: markRunAbortRequested,
+				onAbortRequested: () => markRunAbortRequested(),
 				isAbortRequested: () => abortRequested,
-				resolveTerminalResult: (event) => resolveTerminalResult(event, abortRequested),
+				resolveTerminalResult: (event) => resolveTerminalResult(event, abortRequested, limitError),
 				// Turn-budget wiring outlives the first terminal: scope accounting on
 				// a disposed scope is a guarded no-op, while the per-runtime turn
 				// posture keeps applying to re-prompts until the runtime is disposed.
@@ -2087,7 +2097,7 @@ export class SubagentManager {
 				},
 				(error: unknown) => {
 					const status = abortRequested ? "cancelled" : "failed";
-					const message = status === "failed" ? errorMessage(error) : undefined;
+					const message = abortRequested ? limitError : errorMessage(error);
 					this.finishActivity(id, status, message);
 					this.getRegistry().complete(id, status, message !== undefined ? { error: message } : {});
 				},
