@@ -36,6 +36,12 @@ export interface SubagentDelegationScopeLimits {
 	maxDurationMs?: number;
 }
 
+/**
+ * Why a scope aborted when a limit of its tree was crossed. A cancel or a close
+ * aborts the same signal with another error.
+ */
+export class SubagentLimitError extends Error {}
+
 /** Largest finite deadline Node's timers accept without overflowing to 1ms. */
 export const MAX_SUBAGENT_DURATION_MS = 2_147_483_647;
 
@@ -191,7 +197,7 @@ export class SubagentDelegationScope {
 		if (Number.isFinite(this.limits.maxDurationMs) && !this.signal.aborted) {
 			this.deadlineTimer = setTimeout(() => {
 				this.abort(
-					new Error(
+					new SubagentLimitError(
 						`Subagent delegation tree ${this.id} exceeded its ${this.limits.maxDurationMs}ms deadline (maxDurationMs).`,
 					),
 				);
@@ -380,7 +386,7 @@ export class SubagentDelegationScope {
 		if (Number.isFinite(costUsd) && costUsd > 0) this.costUsd += costUsd;
 		if (this.tokensUsed > this.limits.maxTotalTokens) {
 			this.abort(
-				new Error(
+				new SubagentLimitError(
 					`Subagent delegation tree ${this.id} exceeded its ${this.limits.maxTotalTokens}-token budget (maxTotalTokens).`,
 				),
 			);
@@ -388,7 +394,7 @@ export class SubagentDelegationScope {
 		}
 		if (this.costUsd > this.limits.maxTotalCostUsd) {
 			this.abort(
-				new Error(
+				new SubagentLimitError(
 					`Subagent delegation tree ${this.id} exceeded its $${this.limits.maxTotalCostUsd} cost budget (maxTotalCostUsd).`,
 				),
 			);
