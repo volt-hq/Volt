@@ -2928,7 +2928,7 @@ ctx.ui.notify("Disk almost full", "warning");
 ctx.ui.notify([{ text: "Build failed", token: "error" }], "error");
 ```
 
-A notification holds at most 16 KB of JSON; longer plain text is cut. It leaves no state: a client that attaches later does not see it.
+A notification holds at most 16 KB of JSON; longer plain text is cut. It leaves no state: a client that attaches later does not see it. In the terminal each notification keeps a line of its own, which later notifications and Volt's status lines do not replace.
 
 ### Dialogs and Forms
 

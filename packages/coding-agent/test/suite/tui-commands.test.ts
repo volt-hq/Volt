@@ -131,8 +131,8 @@ async function stopReviews(tui: TuiModeFixture): Promise<void> {
 	}
 	(tui.mode as unknown as ModeAccess).dismissWorkInspector?.();
 	if (stopped.length === 0) return;
-	// A review ends after the cancel is sent, and the TUI says so in a status line a moment later. Wait for that
-	// line: a status the test waits for next would otherwise be replaced by it, as the TUI keeps one status line.
+	// A review ends after the cancel is sent, and the TUI says so in a line of its own a moment later. Wait for that
+	// line: it would otherwise arrive among the lines the test looks at next.
 	await vi.waitFor(
 		() => {
 			const lines = stopped.flatMap((workId) => {
