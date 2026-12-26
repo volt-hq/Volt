@@ -5520,10 +5520,7 @@ export class InteractiveMode {
 	private toggleThinkingBlockVisibility(): void {
 		this.hideThinkingBlock = !this.hideThinkingBlock;
 		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
-
-		// The transcript draws afresh, what streams included.
-		this.transcript.rebuild();
-		this.chatContainer.recutCommitPoint();
+		this.transcript.applyThinkingVisibility();
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
@@ -6259,7 +6256,7 @@ export class InteractiveMode {
 					onHideThinkingBlockChange: (hidden) => {
 						this.hideThinkingBlock = hidden;
 						settingsManager.setHideThinkingBlock(hidden);
-						this.transcript.rebuild();
+						this.transcript.applyThinkingVisibility();
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						settingsManager.setCollapseChangelog(collapsed);

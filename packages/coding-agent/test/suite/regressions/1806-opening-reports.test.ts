@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, getModels } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConnectorTarget } from "../../../src/client/conversation-connector.ts";
+import type { ConnectorTarget, ConversationConnector } from "../../../src/client/conversation-connector.ts";
 import type { ExtensionDefinition } from "../../../src/core/extensions/index.ts";
 import { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
 import { SessionManager, type SessionReference } from "../../../src/core/session-manager.ts";
@@ -266,6 +266,70 @@ describe.each(["regular", "fullscreen"] as const)("regression #1806: what an ope
 		];
 		await waitForScreen(tui, ...said);
 		expectOnceInOrder(tui, ...said);
+	});
+
+	/** Resume `target` over connections `open` opens, with Ctrl+T pressed before the first of them opens. */
+	async function resumeWithCtrlT(
+		harness: TuiHarness,
+		tui: TuiModeFixture,
+		target: SessionReference,
+		open: ConversationConnector["open"],
+	): ReturnType<TuiModeFixture["resume"]> {
+		const pressed = Promise.withResolvers<void>();
+		vi.spyOn(harness.connector, "open").mockImplementation(async (to, options) => {
+			await pressed.promise;
+			return open(to, options);
+		});
+		const resuming = tui.resume(target);
+		await vi.waitFor(() => expect(tui.store.moving).toBeDefined());
+		tui.terminal.sendInput("\x14");
+		await vi.waitFor(() => expect(rowsOf(tui).render(COLUMNS).lines.join("\n")).toContain("Thinking blocks: hidden"));
+		pressed.resolve();
+		return resuming;
+	}
+
+	// #1812: showing or hiding thinking removes no row, so what is said later in the move still finds its place.
+	it("shows the connector's line after /resume when Ctrl+T was pressed while it opened", async () => {
+		const harness = await create();
+		const tui = await startMode(harness);
+		await tui.submit("/session");
+		await waitForScreen(tui, "Session Info");
+		const open = harness.connector.open.bind(harness.connector);
+		const outcome = await resumeWithCtrlT(harness, tui, await store(harness, "stored"), async (to, options) => ({
+			...(await open(to, options)),
+			notices: [KEPT_OPTION],
+		}));
+		expect(outcome).toMatchObject({ cancelled: false });
+		const said = [lastAnswer("stored"), KEPT_OPTION, "Resumed session"];
+		await waitForScreen(tui, ...said);
+		expectOnceInOrder(tui, ...said);
+		expect(rowsOf(tui).render(COLUMNS).lines.join("\n")).not.toContain("Session Info");
+	});
+
+	it("says why a move's target could not be opened when Ctrl+T was pressed while it opened", async () => {
+		const harness = await create();
+		const tui = await startMode(harness);
+		await tui.submit("/session");
+		await waitForScreen(tui, "Session Info");
+		const source = harness.startup.session.sessionManager.getSessionRef();
+		if (!source) throw new Error("The startup session is not stored");
+		const target = await store(harness, "stored");
+		const open = harness.connector.open.bind(harness.connector);
+		const outcome = await resumeWithCtrlT(harness, tui, target, async (to, options) => {
+			if (to.kind === "session" && to.sessionId === target.sessionId) throw new Error("the worker broke");
+			// This host closed the conversation the client left; a daemon starts its worker again.
+			if (!harness.host.get(source.sessionId)) await harness.host.open({ kind: "session", ref: source });
+			return open(to, options);
+		});
+		expect(outcome).toEqual({ cancelled: true });
+		const said = [
+			lastAnswer("start"),
+			"Could not open the conversation: the worker broke",
+			"Failed to resume session",
+		];
+		await waitForScreen(tui, ...said);
+		expectOnceInOrder(tui, ...said);
+		expect(rowsOf(tui).render(COLUMNS).lines.join("\n")).not.toContain("Session Info");
 	});
 
 	it("shows only the reports of the conversation shown when the user moved on before they arrived", async () => {

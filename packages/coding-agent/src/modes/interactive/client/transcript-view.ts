@@ -399,6 +399,19 @@ export class TranscriptView {
 	}
 
 	/**
+	 * Whether thinking shows changed: every assistant message, what streams included, shows or hides its thinking as it
+	 * says now. Every row stays where it is, also those the log does not hold, such as notices.
+	 */
+	applyThinkingVisibility(): void {
+		const hidden = this.host.hideThinkingBlock();
+		for (const component of this.assistants.values()) component.setHideThinkingBlock(hidden);
+		this.streaming?.component.setHideThinkingBlock(hidden);
+		this.container.recutCommitPoint();
+		this.container.markAllDirty();
+		this.host.ui.requestRender();
+	}
+
+	/**
 	 * Show what the store changed: rows for entries appended to the
 	 * transcript, or the transcript afresh when it changed otherwise; then
 	 * what streams, after `items`.
