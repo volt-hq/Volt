@@ -600,8 +600,8 @@ export class InteractiveMode {
 	 */
 	private rowsBeforeOpening: number | undefined = 0;
 	/**
-	 * What the conversation the TUI shows reported, so the next one does not repeat it: load problems, as JSON, and the
-	 * texts of the host's notices.
+	 * What the user was shown of what the conversation the TUI shows reported, so the next one does not repeat it: load
+	 * problems, as JSON, and the texts of the host's notices.
 	 */
 	private reported = new Set<string>();
 	private renderer: TuiMainScreen | TuiAltScreen;
@@ -2124,11 +2124,12 @@ export class InteractiveMode {
 	/**
 	 * Show below the history what loading the conversation reported, as the
 	 * `resources` query last answered: its load problems, then the host's
-	 * notices, of which a reload shows only the errors. After a move, what the
-	 * conversation left reported too is not repeated, unless it is that a model
-	 * could not be restored: that is about the one conversation. The commands
-	 * and shortcuts the TUI's own commands and keys take join the extensions'
-	 * issues, except after a move.
+	 * notices, of which a reload shows only the errors. A warning it holds back
+	 * counts as reported only if it was reported before, so the next move shows
+	 * it. After a move, what the conversation left reported too is not repeated,
+	 * unless it is that a model could not be restored: that is about the one
+	 * conversation. The commands and shortcuts the TUI's own commands and keys
+	 * take join the extensions' issues, except after a move.
 	 */
 	private showLoadReports(when: "start" | "reload" | "move"): void {
 		const resources = this.resources;
@@ -2136,7 +2137,9 @@ export class InteractiveMode {
 		const known = when === "reload" ? new Set<string>() : this.reported;
 		this.reported = new Set([
 			...resources.diagnostics.map((diagnostic) => JSON.stringify(diagnostic)),
-			...resources.notices.map((notice) => notice.message),
+			...resources.notices
+				.filter(({ level, message }) => when !== "reload" || level === "error" || this.reported.has(message))
+				.map((notice) => notice.message),
 		]);
 		const sourceInfos = new Map<string, ResourceSource>();
 		for (const resource of [...resources.extensions, ...resources.skills, ...resources.promptTemplates]) {
