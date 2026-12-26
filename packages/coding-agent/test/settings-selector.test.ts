@@ -1,4 +1,4 @@
-import { setKeybindings } from "@hansjm10/volt-tui";
+import { resetCapabilitiesCache, setCapabilities, setKeybindings } from "@hansjm10/volt-tui";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { Personality } from "../src/core/personality.ts";
@@ -102,6 +102,68 @@ function createCallbacks(onPersonalityChange: (personality: Personality) => void
 }
 
 describe("SettingsSelectorComponent", () => {
+	test("finds every setting by its name as shown and changes it only on Enter", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const createSelector = () => {
+				const onCallback = vi.fn();
+				const callbacks: SettingsCallbacks = {
+					...createCallbacks(() => {}),
+					onThemePreview: () => {},
+					onTurnDoneAlertChange: () => {},
+					onPromptCacheKeepAliveChange: () => {},
+				};
+				for (const name of Object.keys(callbacks) as (keyof SettingsCallbacks)[]) callbacks[name] = onCallback;
+				const config = createConfig("default");
+				config.promptCacheKeepAlive = { enabled: true, idleWindowMs: 0 };
+				const selector = new SettingsSelectorComponent(config, callbacks);
+				const list = selector.getSettingsList();
+				const lines = () => list.render(100).lines.map((line) => stripAnsi(line).trimEnd());
+				return {
+					onCallback,
+					selector,
+					list,
+					selectedRow: () => lines().find((line) => line.startsWith("→ ")) ?? "",
+					showsMainList: () => lines().some((line) => line.includes("Type to search")),
+				};
+			};
+
+			const { selector, list, selectedRow } = createSelector();
+			const optionCount = Number(/(\d+) options/.exec(stripAnsi(selector.render(100).lines.join("\n")))?.[1]);
+			const rowsByLabel = new Map<string, string>();
+			const firstRow = selectedRow();
+			for (let index = 0; index < optionCount; index++) {
+				const row = selectedRow();
+				rowsByLabel.set(/^→ (.+?) {2,}/.exec(row)?.[1] ?? "", row);
+				list.handleInput("\x1b[B");
+			}
+			expect(selectedRow()).toBe(firstRow);
+			expect(rowsByLabel.size).toBe(optionCount);
+			expect([...rowsByLabel.keys()]).toEqual(
+				expect.arrayContaining([
+					"Show images",
+					"Turn done alert",
+					"Prompt cache keepalive",
+					"Default project trust",
+				]),
+			);
+
+			for (const [label, row] of rowsByLabel) {
+				const search = createSelector();
+				for (const character of label) search.list.handleInput(character);
+				expect(search.onCallback, label).not.toHaveBeenCalled();
+				expect(search.showsMainList(), label).toBe(true);
+				expect(search.selectedRow(), label).toBe(row);
+
+				search.list.handleInput("\n");
+				// Enter changes the setting once, or opens its submenu, which replaces the list.
+				expect(search.onCallback, label).toHaveBeenCalledTimes(search.showsMainList() ? 1 : 0);
+			}
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
 	test("selects 350k for the current model independently of warnings and can restore the default", () => {
 		const onCompactionThresholdChange = vi.fn();
 		const callbacks = createCallbacks(() => {});
@@ -111,10 +173,10 @@ describe("SettingsSelectorComponent", () => {
 		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
 		for (const character of "compactat") list.handleInput(character);
 		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("openai-codex/gpt-6-astra");
-		for (let index = 0; index < 5; index++) list.handleInput(" ");
+		for (let index = 0; index < 5; index++) list.handleInput("\n");
 		expect(onCompactionThresholdChange).toHaveBeenLastCalledWith(350_000);
 		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("350k");
-		for (let index = 0; index < 3; index++) list.handleInput(" ");
+		for (let index = 0; index < 3; index++) list.handleInput("\n");
 		expect(onCompactionThresholdChange).toHaveBeenLastCalledWith(0);
 		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("default");
 		expect(callbacks.onWarningsChange).not.toHaveBeenCalled();
@@ -146,7 +208,7 @@ describe("SettingsSelectorComponent", () => {
 		const cycle = (label: string, count: number) => {
 			const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
 			for (const character of label.replaceAll(" ", "")) list.handleInput(character);
-			for (let index = 0; index < count; index++) list.handleInput(" ");
+			for (let index = 0; index < count; index++) list.handleInput("\n");
 		};
 
 		cycle("TUI mode", 1);
@@ -166,8 +228,8 @@ describe("SettingsSelectorComponent", () => {
 		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
 		for (const character of "programstatus") list.handleInput(character);
 		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("Program status");
-		list.handleInput(" ");
-		list.handleInput(" ");
+		list.handleInput("\n");
+		list.handleInput("\n");
 		expect(onProgramStatusChange.mock.calls).toEqual([[false], [true]]);
 	});
 
@@ -178,8 +240,8 @@ describe("SettingsSelectorComponent", () => {
 		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
 		for (const character of "reportworking") list.handleInput(character);
 		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("Report working directory");
-		list.handleInput(" ");
-		list.handleInput(" ");
+		list.handleInput("\n");
+		list.handleInput("\n");
 		expect(onReportWorkingDirectoryChange.mock.calls).toEqual([[false], [true]]);
 	});
 
@@ -241,5 +303,18 @@ describe("SettingsSelectorComponent", () => {
 		settingsList.handleInput("\n");
 
 		expect(onWarningsChange).toHaveBeenCalledWith({ contextTokens: 500_000 });
+	});
+
+	test("changes a warning on a space in the warnings settings", () => {
+		const onWarningsChange = vi.fn();
+		const callbacks = createCallbacks(() => {});
+		callbacks.onWarningsChange = onWarningsChange;
+		const settingsList = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
+
+		for (const character of "warnings") settingsList.handleInput(character);
+		settingsList.handleInput("\n");
+		settingsList.handleInput(" ");
+
+		expect(onWarningsChange.mock.calls).toEqual([[{ anthropicExtraUsage: false }]]);
 	});
 });
