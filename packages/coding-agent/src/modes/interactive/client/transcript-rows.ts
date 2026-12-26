@@ -15,8 +15,9 @@
  * changes later; what neither fits nor is settled waits unseen until it
  * settles, the row is final, or another row follows. A committed row is never
  * rendered for scrollback again, except by a replay, which redraws the newest
- * committed rows up to a cap after a resize, a theme change, or a transcript
- * that changed otherwise than by appending.
+ * committed rows up to a cap after a resize, a theme change, display settings
+ * read again that changed, or a transcript that changed otherwise than by
+ * appending.
  *
  * The list re-renders the rows in view on every layout, so what fullscreen
  * shows is always current. A row that changes off screen keeps its cached

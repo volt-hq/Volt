@@ -1734,10 +1734,14 @@ export class InteractiveMode {
 			.catch(() => undefined);
 	}
 
+	/** The Markdown theme, with code indented as the TUI's settings say when it draws. */
 	private getMarkdownThemeWithSettings(): MarkdownTheme {
+		const codeBlockIndent = (): string => this.settingsManager.getCodeBlockIndent();
 		return {
 			...getMarkdownTheme(),
-			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
+			get codeBlockIndent() {
+				return codeBlockIndent();
+			},
 		};
 	}
 
@@ -2376,13 +2380,17 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Apply the TUI's settings to what shows: the scrollbar, thinking blocks, finished turns, cursor, editor, and working
-	 * directory report.
+	 * Apply the TUI's settings to what shows: the scrollbar, the messages drawn (thinking blocks, images, and code
+	 * indentation; in regular mode the terminal's scrollback too), finished turns, cursor, editor, and working directory
+	 * report.
 	 */
 	private applyRuntimeSettings(): void {
 		const settingsManager = this.settingsManager;
 		this.applyFullscreenScrollbarSetting(settingsManager.getFullscreenScrollbar());
 		this.hideThinkingBlock = settingsManager.getHideThinkingBlock();
+		if (this.transcript.applyDisplaySettings() && this.chatContainer.hasScrollback) {
+			this.chatContainer.requestReplay();
+		}
 		this.transcript.refold();
 		this.ui.setShowHardwareCursor(settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(settingsManager.getClearOnShrink());
@@ -5517,7 +5525,7 @@ export class InteractiveMode {
 	private toggleThinkingBlockVisibility(): void {
 		this.hideThinkingBlock = !this.hideThinkingBlock;
 		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
-		this.transcript.applyThinkingVisibility();
+		this.transcript.applyDisplaySettings();
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
@@ -6196,11 +6204,11 @@ export class InteractiveMode {
 					},
 					onShowImagesChange: (enabled) => {
 						settingsManager.setShowImages(enabled);
-						this.transcript.forEachToolRow((row) => row.setShowImages(enabled));
+						this.transcript.applyDisplaySettings();
 					},
 					onImageWidthCellsChange: (width) => {
 						settingsManager.setImageWidthCells(width);
-						this.transcript.forEachToolRow((row) => row.setImageWidthCells(width));
+						this.transcript.applyDisplaySettings();
 					},
 					onAutoResizeImagesChange: (enabled) => {
 						setHostSettings({ imageAutoResize: enabled });
@@ -6253,7 +6261,7 @@ export class InteractiveMode {
 					onHideThinkingBlockChange: (hidden) => {
 						this.hideThinkingBlock = hidden;
 						settingsManager.setHideThinkingBlock(hidden);
-						this.transcript.applyThinkingVisibility();
+						this.transcript.applyDisplaySettings();
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						settingsManager.setCollapseChangelog(collapsed);
