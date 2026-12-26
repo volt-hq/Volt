@@ -2,6 +2,7 @@ import { execSync } from "node:child_process";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
+import { clearImageCompositeCache } from "./line-compositor.ts";
 import {
 	clampSixelTargetSize,
 	decodePngRaster,
@@ -9,6 +10,7 @@ import {
 	type IndexedSixelRaster,
 	prepareSixelRaster,
 	resizeRgbaRaster,
+	SIXEL_LIMITS,
 } from "./sixel.ts";
 import { terminalEnv, terminalLocal } from "./terminal-context.ts";
 
@@ -30,6 +32,8 @@ export interface ImageDimensions {
 	heightPx: number;
 }
 
+export type SixelQuality = "balanced" | "high";
+
 export interface ImageRenderOptions {
 	maxWidthCells?: number;
 	maxHeightCells?: number;
@@ -38,7 +42,12 @@ export interface ImageRenderOptions {
 	imageId?: number;
 	/** Whether Kitty should apply its default cursor movement after placement. */
 	moveCursor?: boolean;
+	/** Sixel encoding preset: `"balanced"` (default) favors compact RLE-friendly inline frames; `"high"` uses full 2 MP Floyd-Steinberg output. */
+	sixelQuality?: SixelQuality;
 }
+
+const SIXEL_BALANCED_MAX_TARGET_PIXELS = 550_000;
+const SIXEL_BALANCED_MAX_COLORS = 128;
 
 const images = terminalLocal(() => ({
 	cachedCapabilities: null as TerminalCapabilities | null,
@@ -247,6 +256,13 @@ export function isImageLine(line: string): boolean {
 	if (line.startsWith(KITTY_PREFIX) || line.startsWith(ITERM2_PREFIX) || line.startsWith(SIXEL_PREFIX)) {
 		return true;
 	}
+	// Check the leading prefix before scanning multi-kilobyte/megabyte image payloads.
+	if (line.length > 512) {
+		const head = line.slice(0, 512);
+		if (head.includes(KITTY_PREFIX) || head.includes(ITERM2_PREFIX) || head.includes(SIXEL_PREFIX)) {
+			return true;
+		}
+	}
 	// Slow path: sequence elsewhere (multi-row images and Sixel cursor saves have prefixes)
 	return line.includes(KITTY_PREFIX) || line.includes(ITERM2_PREFIX) || line.includes(SIXEL_PREFIX);
 }
@@ -382,6 +398,7 @@ export type TerminalImageMetadata = KittyImageMetadata | SixelImageMetadata;
 
 interface RegisteredSixelImage {
 	prepared: IndexedSixelRaster;
+	cellHeightPx: number;
 	preparedBytes: number;
 	cropStreams: Map<string, string>;
 }
@@ -412,6 +429,7 @@ export function clearSixelImages(): void {
 	images().cachedSixelCropBytes = 0;
 	images().cachedSixelCropCount = 0;
 	images().imageRenderGeneration++;
+	clearImageCompositeCache();
 }
 
 export function getSixelRegistryStats(): {
@@ -428,10 +446,10 @@ export function getSixelRegistryStats(): {
 	};
 }
 
-function registerSixelImage(imageId: number, prepared: IndexedSixelRaster): void {
+function registerSixelImage(imageId: number, prepared: IndexedSixelRaster, cellHeightPx: number): void {
 	removeRegisteredSixelImage(imageId);
 	const preparedBytes = prepared.indexes.byteLength + prepared.colors.length * 3;
-	images().sixelImageMetadata.set(imageId, { prepared, preparedBytes, cropStreams: new Map() });
+	images().sixelImageMetadata.set(imageId, { prepared, cellHeightPx, preparedBytes, cropStreams: new Map() });
 	images().registeredSixelBytes += preparedBytes;
 	while (
 		images().sixelImageMetadata.size > MAX_REGISTERED_SIXEL_IMAGES ||
@@ -473,7 +491,11 @@ function sixelMarker(metadata: SixelImageMetadata): string {
 }
 
 export function getSixelImageMetadata(line: string): SixelImageMetadata | undefined {
-	const match = /\x1b_pi:s=(\d+),c=(\d+),r=(\d+),y=(\d+),h=(\d+)\x07/.exec(line);
+	const markerStart = line.indexOf("\x1b_pi:s=");
+	if (markerStart === -1) return undefined;
+	const markerEnd = line.indexOf("\x07", markerStart + 7);
+	if (markerEnd === -1) return undefined;
+	const match = /^\x1b_pi:s=(\d+),c=(\d+),r=(\d+),y=(\d+),h=(\d+)\x07$/.exec(line.slice(markerStart, markerEnd + 1));
 	if (!match) return undefined;
 	const values = match.slice(1).map((value) => Number.parseInt(value ?? "", 10));
 	if (values.some((value) => !Number.isInteger(value) || value < 0)) return undefined;
@@ -509,8 +531,11 @@ export function registerKittyImageMetadata(metadata: KittyImageMetadata): void {
 }
 
 function getRegisteredKittyImageMetadata(line: string): RegisteredKittyImageMetadata | undefined {
-	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
-	if (!controls) return undefined;
+	const start = line.indexOf(KITTY_PREFIX);
+	if (start === -1) return undefined;
+	const semi = line.indexOf(";", start + KITTY_PREFIX.length);
+	if (semi === -1) return undefined;
+	const controls = line.slice(start + KITTY_PREFIX.length, semi);
 	const imageId = /(?:^|,)i=(\d+)(?:,|$)/.exec(controls)?.[1];
 	return imageId === undefined ? undefined : images().kittyImageMetadata.get(Number.parseInt(imageId, 10));
 }
@@ -552,13 +577,14 @@ const KITTY_PLACEMENT_CONTROL_KEYS = new Set([
 
 /** Build a placement-only command for an image line emitted by {@link renderImage}. */
 export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
-	const match = /\x1b_G([^;]*);/.exec(line);
+	const start = line.indexOf(KITTY_PREFIX);
+	if (start === -1) return undefined;
+	const semi = line.indexOf(";", start + KITTY_PREFIX.length);
 	const metadata = getRegisteredKittyImageMetadata(line);
-	if (!match || !metadata) return undefined;
+	if (semi === -1 || !metadata) return undefined;
 
-	const initialControls = match[1];
-	if (initialControls === undefined) return undefined;
-	let commandStart = match.index;
+	const initialControls = line.slice(start + KITTY_PREFIX.length, semi);
+	let commandStart = start;
 	let commandControls = initialControls;
 	let transmissionEnd: number;
 	while (true) {
@@ -580,17 +606,20 @@ export function getKittyImagePlacement(line: string): KittyImagePlacement | unde
 	return {
 		imageId: metadata.imageId,
 		transmissionGeneration: metadata.transmissionGeneration,
-		transmissionBytes: transmissionEnd - match.index,
+		transmissionBytes: transmissionEnd - start,
 		estimatedDecodedBytes: metadata.widthPx * metadata.heightPx * 4,
 		sequence,
-		replacementLine: `${line.slice(0, match.index)}${sequence}${line.slice(transmissionEnd)}`,
+		replacementLine: `${line.slice(0, start)}${sequence}${line.slice(transmissionEnd)}`,
 	};
 }
 
 export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows: number): string {
 	const metadata = getKittyImageMetadata(line);
-	const match = /\x1b_G([^;]*);/.exec(line);
-	if (!metadata || !match || hiddenRows < 0 || hiddenRows >= metadata.rows || visibleRows <= 0) return line;
+	const start = line.indexOf(KITTY_PREFIX);
+	const semi = start === -1 ? -1 : line.indexOf(";", start + KITTY_PREFIX.length);
+	if (!metadata || start === -1 || semi === -1 || hiddenRows < 0 || hiddenRows >= metadata.rows || visibleRows <= 0) {
+		return line;
+	}
 	const croppedRows = Math.min(visibleRows, metadata.rows - hiddenRows);
 	if (hiddenRows === 0 && croppedRows === metadata.rows) return line;
 	let sourceY: number;
@@ -609,14 +638,13 @@ export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows
 		const sourceEnd = Math.ceil((metadata.heightPx * (hiddenRows + croppedRows)) / metadata.rows);
 		sourceHeight = Math.max(1, Math.min(metadata.heightPx, sourceEnd) - sourceY);
 	}
-	const imageControls = match[1];
-	if (imageControls === undefined) return line;
+	const imageControls = line.slice(start + KITTY_PREFIX.length, semi);
 	const controls = imageControls.split(",").filter((control) => !/^[yhr]=/.test(control));
 	controls.push(`y=${sourceY}`, `h=${sourceHeight}`);
 	if (metadata.fitAxis === undefined || metadata.fitAxis === "height") {
 		controls.push(`r=${croppedRows}`);
 	}
-	return `${line.slice(0, match.index)}\x1b_G${controls.join(",")};${line.slice(match.index + match[0].length)}`;
+	return `${line.slice(0, start)}\x1b_G${controls.join(",")};${line.slice(semi + 1)}`;
 }
 
 export function getImageMetadata(line: string): TerminalImageMetadata | undefined {
@@ -642,8 +670,10 @@ export function cropSixelImageLine(line: string, hiddenRows: number, visibleRows
 	images().sixelImageMetadata.delete(metadata.imageId);
 	images().sixelImageMetadata.set(metadata.imageId, registered);
 
-	const sourceY = metadata.sourceY + Math.floor((metadata.sourceHeight * hiddenRows) / metadata.rows);
-	const sourceEnd = metadata.sourceY + Math.ceil((metadata.sourceHeight * (hiddenRows + croppedRows)) / metadata.rows);
+	const stepPx = registered.cellHeightPx;
+	const maxSourceEnd = metadata.sourceY + metadata.sourceHeight;
+	const sourceY = Math.min(maxSourceEnd - 1, metadata.sourceY + hiddenRows * stepPx);
+	const sourceEnd = Math.min(maxSourceEnd, metadata.sourceY + (hiddenRows + croppedRows) * stepPx);
 	const sourceHeight = Math.max(1, sourceEnd - sourceY);
 	if (sourceY < 0 || sourceY + sourceHeight > registered.prepared.height) {
 		return removeSixelImage(line, markerIndex);
@@ -655,22 +685,27 @@ export function cropSixelImageLine(line: string, hiddenRows: number, visibleRows
 		sourceY,
 		sourceHeight,
 	};
-	const cacheKey = `${sourceY}:${sourceHeight}`;
-	let stream = registered.cropStreams.get(cacheKey);
-	if (stream) {
+	const cacheKey = `${sourceY}:${sourceHeight}:${metadata.columns}:${croppedRows}`;
+	let markedStream = registered.cropStreams.get(cacheKey);
+	if (markedStream) {
 		registered.cropStreams.delete(cacheKey);
-		registered.cropStreams.set(cacheKey, stream);
+		registered.cropStreams.set(cacheKey, markedStream);
 	} else {
+		let stream: string;
 		try {
 			stream = encodePreparedSixelRange(registered.prepared, sourceY, sourceHeight);
 		} catch {
 			return removeSixelImage(line, markerIndex);
 		}
-		cacheSixelCrop(metadata.imageId, cacheKey, stream);
+		markedStream = `${sixelMarker(nextMetadata)}${stream}`;
+		cacheSixelCrop(metadata.imageId, cacheKey, markedStream);
 	}
 	const sequenceEnd = line.indexOf("\x1b8", markerIndex);
+	if (markerIndex === 0 && (sequenceEnd === -1 || sequenceEnd + 2 === line.length)) {
+		return markedStream;
+	}
 	const suffix = sequenceEnd === -1 ? "" : line.slice(sequenceEnd + 2);
-	return `${line.slice(0, markerIndex)}${sixelMarker(nextMetadata)}${stream}${suffix}`;
+	return `${line.slice(0, markerIndex)}${markedStream}${suffix}`;
 }
 
 export function cropImageLine(line: string, hiddenRows: number, visibleRows: number): string {
@@ -955,10 +990,19 @@ export function renderImage(
 				1,
 				Math.min(sixelLayout.rows * cellSize.heightPx, Math.round(sixelLayout.displayHeightPx)),
 			);
-			const { width: widthPx, height: heightPx } = clampSixelTargetSize(rawWidthPx, rawHeightPx);
+			const highQuality = options.sixelQuality === "high";
+			const { width: widthPx, height: heightPx } = clampSixelTargetSize(
+				rawWidthPx,
+				rawHeightPx,
+				highQuality ? SIXEL_LIMITS.maxTargetPixels : SIXEL_BALANCED_MAX_TARGET_PIXELS,
+			);
 			const raster = resizeRgbaRaster(source, widthPx, heightPx);
 			const background = getTerminalBackgroundColor();
-			const prepared = prepareSixelRaster(raster, background === undefined ? undefined : { background });
+			const prepared = prepareSixelRaster(raster, {
+				...(background === undefined ? {} : { background }),
+				maxColors: highQuality ? 256 : SIXEL_BALANCED_MAX_COLORS,
+				dither: highQuality ? "floyd-steinberg" : "none",
+			});
 			const sequence = encodePreparedSixelRange(prepared);
 			const imageId = options.imageId ?? allocateImageId();
 			const metadata: SixelImageMetadata = {
@@ -968,7 +1012,7 @@ export function renderImage(
 				sourceY: 0,
 				sourceHeight: heightPx,
 			};
-			registerSixelImage(imageId, prepared);
+			registerSixelImage(imageId, prepared, cellSize.heightPx);
 			return {
 				sequence: `${sixelMarker(metadata)}${sequence}`,
 				columns: metadata.columns,

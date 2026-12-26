@@ -319,6 +319,81 @@ describe("Sixel support", () => {
 		}
 	});
 
+	it("matches uncached encoding across 6px-aligned band-cached crops and unaligned crops", () => {
+		const width = 12;
+		const height = 20;
+		const data = new Uint8Array(width * height * 4);
+		for (let y = 0; y < height; y++) {
+			for (let x = 0; x < width; x++) {
+				const off = (y * width + x) * 4;
+				data[off] = (x * 21 + y * 7) % 256;
+				data[off + 1] = (y * 13) % 256;
+				data[off + 2] = ((x + y) * 17) % 256;
+				data[off + 3] = 255;
+			}
+		}
+		const prepared = prepareSixelRaster({ width, height, data }, { dither: "none", maxColors: 64 });
+		// Warm the WeakMap band cache with a full encode.
+		encodePreparedSixelRange(prepared);
+
+		// Compare band-cached crops against a fresh clone (not in WeakMap) across aligned & unaligned slices.
+		for (const [top, sliceHeight] of [
+			[0, 6],
+			[6, 12],
+			[6, 14],
+			[12, 8],
+			[3, 9],
+		] as const) {
+			const freshClone = {
+				width: prepared.width,
+				height: prepared.height,
+				colors: prepared.colors,
+				indexes: prepared.indexes,
+			};
+			assert.strictEqual(
+				encodePreparedSixelRange(prepared, top, sliceHeight),
+				encodePreparedSixelRange(freshClone, top, sliceHeight),
+				`crop ${top}:${sliceHeight} should match uncached output byte-for-byte`,
+			);
+		}
+	});
+
+	it("uses compact balanced Sixel inline by default and full 2MP Floyd-Steinberg for high quality", () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			// Build a 1200x800 gradient PNG (960K px > 550K balanced cap, < 2M high cap) with >256 colors.
+			const w = 1200;
+			const h = 800;
+			const data = new Uint8Array(w * h * 4);
+			for (let y = 0; y < h; y++) {
+				for (let x = 0; x < w; x++) {
+					const off = (y * w + x) * 4;
+					data[off] = Math.floor((x * 255) / w);
+					data[off + 1] = Math.floor((y * 255) / h);
+					data[off + 2] = ((x + y) >> 3) & 0xff;
+					data[off + 3] = 255;
+				}
+			}
+			const png = pngBase64(w, h, data);
+			const balanced = renderImage(png, { widthPx: w, heightPx: h }, { maxWidthCells: 120, maxHeightCells: 80 });
+			const high = renderImage(
+				png,
+				{ widthPx: w, heightPx: h },
+				{ maxWidthCells: 120, maxHeightCells: 80, sixelQuality: "high" },
+			);
+			assert.ok(balanced);
+			assert.ok(high);
+			// Balanced clamps below 550K px and uses <=128 colors without dithering; high keeps native 1200x800.
+			assert.ok(high.sequence.includes('"1;1;1200;800'));
+			assert.ok(!balanced.sequence.includes('"1;1;1200;800'));
+			assert.ok(balanced.sequence.length < high.sequence.length * 0.5);
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("bounds source, decoded, target, and encoded Sixel work without large allocations", () => {
 		assert.strictEqual(isSixelPngSourceSizeAllowed(Math.ceil(SIXEL_LIMITS.maxPngSourceBytes / 3) * 4), true);
 		assert.strictEqual(isSixelPngSourceSizeAllowed(Math.ceil(SIXEL_LIMITS.maxPngSourceBytes / 3) * 4 + 1), false);

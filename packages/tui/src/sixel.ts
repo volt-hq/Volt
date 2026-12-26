@@ -31,9 +31,15 @@ export interface IndexedSixelRaster {
 	indexes: Int16Array;
 }
 
+export type SixelDitherMode = "floyd-steinberg" | "none";
+
 export interface SixelPrepareOptions {
 	/** Terminal background color used to composite semi-transparent pixels cleanly. */
 	readonly background?: readonly [number, number, number];
+	/** Maximum adaptive palette colors (2..256). Defaults to 256. */
+	readonly maxColors?: number;
+	/** Dithering strategy when quantizing > maxColors. Defaults to "floyd-steinberg". */
+	readonly dither?: SixelDitherMode;
 }
 
 function checkedPixelCount(width: number, height: number, maxPixels: number): number | undefined {
@@ -56,19 +62,28 @@ export function isSixelTargetSizeAllowed(width: number, height: number): boolean
 }
 
 /** Proportionally clamp a target raster size so it fits within all Sixel limits. */
-export function clampSixelTargetSize(width: number, height: number): { width: number; height: number } {
+export function clampSixelTargetSize(
+	width: number,
+	height: number,
+	maxTargetPixels: number = SIXEL_LIMITS.maxTargetPixels,
+): { width: number; height: number } {
+	const effectiveMaxPixels = Math.max(1, Math.min(SIXEL_LIMITS.maxTargetPixels, Math.floor(maxTargetPixels)));
 	let targetWidth = Math.max(1, Math.floor(width));
 	let targetHeight = Math.max(1, Math.floor(height));
-	if (isSixelTargetSizeAllowed(targetWidth, targetHeight)) {
+	if (
+		targetWidth <= SIXEL_LIMITS.maxTargetWidth &&
+		targetHeight <= SIXEL_LIMITS.maxTargetHeight &&
+		checkedPixelCount(targetWidth, targetHeight, effectiveMaxPixels) !== undefined
+	) {
 		return { width: targetWidth, height: targetHeight };
 	}
 	const widthScale = SIXEL_LIMITS.maxTargetWidth / targetWidth;
 	const heightScale = SIXEL_LIMITS.maxTargetHeight / targetHeight;
-	const pixelScale = Math.sqrt(SIXEL_LIMITS.maxTargetPixels / (targetWidth * targetHeight));
+	const pixelScale = Math.sqrt(effectiveMaxPixels / (targetWidth * targetHeight));
 	const scale = Math.min(1, widthScale, heightScale, pixelScale);
 	targetWidth = Math.max(1, Math.min(SIXEL_LIMITS.maxTargetWidth, Math.floor(targetWidth * scale)));
 	targetHeight = Math.max(1, Math.min(SIXEL_LIMITS.maxTargetHeight, Math.floor(targetHeight * scale)));
-	while (targetWidth * targetHeight > SIXEL_LIMITS.maxTargetPixels && (targetWidth > 1 || targetHeight > 1)) {
+	while (targetWidth * targetHeight > effectiveMaxPixels && (targetWidth > 1 || targetHeight > 1)) {
 		if (targetWidth >= targetHeight && targetWidth > 1) targetWidth--;
 		else targetHeight--;
 	}
@@ -456,6 +471,8 @@ export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOpti
 		throw new RangeError("Target raster exceeds Sixel limits");
 
 	const bg = options.background;
+	const maxColors = Math.max(2, Math.min(SIXEL_MAX_COLORS, Math.floor(options.maxColors ?? SIXEL_MAX_COLORS)));
+	const dither: SixelDitherMode = options.dither ?? "floyd-steinberg";
 	const opaque = new Uint8Array(pixelCount);
 	const rgb = new Uint8Array(pixelCount * 3);
 	const exactColors = new Map<number, number>();
@@ -486,7 +503,7 @@ export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOpti
 		if (!exactOverflow) {
 			const packed = (r << 16) | (g << 8) | b;
 			if (!exactColors.has(packed)) {
-				if (exactColors.size >= SIXEL_MAX_COLORS) {
+				if (exactColors.size >= maxColors) {
 					exactOverflow = true;
 				} else {
 					exactColors.set(packed, 0);
@@ -495,7 +512,7 @@ export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOpti
 		}
 	}
 
-	// Exact-color fast path: <= 256 unique colors preserve exact source colors without dithering.
+	// Exact-color fast path: <= maxColors unique colors preserve exact source colors without dithering.
 	if (!exactOverflow) {
 		const sorted = [...exactColors.keys()].sort((left, right) => left - right);
 		const colors: Array<readonly [number, number, number]> = sorted.map((value) => [
@@ -556,7 +573,7 @@ export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOpti
 	}
 
 	const boxes = [createColorBox(histogramColors)];
-	while (boxes.length < SIXEL_MAX_COLORS) {
+	while (boxes.length < maxColors) {
 		let splitIndex = -1;
 		let splitScore = -1;
 		for (let index = 0; index < boxes.length; index++) {
@@ -595,10 +612,20 @@ export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOpti
 
 	const w = raster.width;
 	const h = raster.height;
-	const errCur = new Float32Array((w + 2) * 3);
-	const errNext = new Float32Array((w + 2) * 3);
 	const indexes = new Int16Array(pixelCount);
 	indexes.fill(-1);
+
+	if (dither === "none") {
+		for (let pixel = 0; pixel < pixelCount; pixel++) {
+			if (!opaque[pixel]) continue;
+			const o = pixel * 3;
+			indexes[pixel] = lookupNearest(rgb[o]!, rgb[o + 1]!, rgb[o + 2]!);
+		}
+		return { width: w, height: h, colors, indexes };
+	}
+
+	const errCur = new Float32Array((w + 2) * 3);
+	const errNext = new Float32Array((w + 2) * 3);
 
 	const clampErr = (v: number): number => (v < -64 ? -64 : v > 64 ? 64 : v);
 
@@ -648,28 +675,21 @@ export function prepareSixelRaster(raster: RgbaRaster, options: SixelPrepareOpti
 	return { width: w, height: h, colors, indexes };
 }
 
-function encodeRun(character: string, count: number): string {
-	return count >= 4 ? `!${count}${character}` : character.repeat(count);
+const SIXEL_CHARS: readonly string[] = Array.from({ length: 64 }, (_, i) => String.fromCharCode(63 + i));
+
+interface CachedSixelBands {
+	readonly bandStrings: readonly string[];
+	/** 8 Uint32 bitmask words (256 palette bits) per 6-row band. */
+	readonly bandColorMasks: Uint32Array;
 }
 
-function encodeSixelRow(values: ArrayLike<number>): string {
-	let end = values.length;
-	while (end > 0 && values[end - 1] === 0) end--;
-	if (end === 0) return "?";
-	let result = "";
-	let current = String.fromCharCode(63 + (values[0] ?? 0));
-	let count = 1;
-	for (let index = 1; index < end; index++) {
-		const character = String.fromCharCode(63 + (values[index] ?? 0));
-		if (character === current) {
-			count++;
-			continue;
-		}
-		result += encodeRun(current, count);
-		current = character;
-		count = 1;
-	}
-	return result + encodeRun(current, count);
+const cachedSixelBands = new WeakMap<IndexedSixelRaster, CachedSixelBands>();
+
+function encodeRun(character: string, count: number): string {
+	if (count >= 4) return `!${count}${character}`;
+	if (count === 1) return character;
+	if (count === 2) return character + character;
+	return character + character + character;
 }
 
 export function encodePreparedSixelRange(
@@ -702,17 +722,67 @@ export function encodePreparedSixelRange(
 		chunks.push(value);
 	};
 
-	const usedColors = new Set<number>();
-	for (let y = safeTop; y < safeTop + safeHeight; y++) {
-		const rowOffset = y * prepared.width;
-		for (let x = 0; x < prepared.width; x++) {
-			const color = prepared.indexes[rowOffset + x] ?? -1;
-			if (color >= 0) usedColors.add(color);
+	const width = prepared.width;
+	const colorCount = prepared.colors.length;
+	const bandCount = Math.ceil(safeHeight / 6);
+
+	// Fast path: reuse pre-encoded 6-row bands for band-aligned vertical crops.
+	if (safeTop % 6 === 0 && (safeHeight % 6 === 0 || safeTop + safeHeight === prepared.height)) {
+		const cached = cachedSixelBands.get(prepared);
+		if (cached) {
+			const startBand = safeTop / 6;
+			const endBand = startBand + bandCount;
+			let m0 = 0;
+			let m1 = 0;
+			let m2 = 0;
+			let m3 = 0;
+			let m4 = 0;
+			let m5 = 0;
+			let m6 = 0;
+			let m7 = 0;
+			for (let band = startBand; band < endBand; band++) {
+				const base = band * 8;
+				m0 |= cached.bandColorMasks[base]!;
+				m1 |= cached.bandColorMasks[base + 1]!;
+				m2 |= cached.bandColorMasks[base + 2]!;
+				m3 |= cached.bandColorMasks[base + 3]!;
+				m4 |= cached.bandColorMasks[base + 4]!;
+				m5 |= cached.bandColorMasks[base + 5]!;
+				m6 |= cached.bandColorMasks[base + 6]!;
+				m7 |= cached.bandColorMasks[base + 7]!;
+			}
+			const masks = [m0, m1, m2, m3, m4, m5, m6, m7];
+			append(`\x1b7\x1bP0;1;0q"1;1;${width};${safeHeight}`);
+			for (let color = 0; color < colorCount; color++) {
+				if (((masks[color >> 5]! >>> (color & 31)) & 1) === 0) continue;
+				const paletteColor = prepared.colors[color];
+				if (!paletteColor) throw new RangeError("Prepared Sixel palette index is invalid");
+				append(
+					`#${color};2;${colorPercentage(paletteColor[0])};${colorPercentage(paletteColor[1])};${colorPercentage(paletteColor[2])}`,
+				);
+			}
+			for (let band = startBand; band < endBand; band++) {
+				if (band > startBand) append("-");
+				append(cached.bandStrings[band]!);
+			}
+			append("\x1b\\\x1b8");
+			return chunks.join("");
 		}
 	}
-	const colors = [...usedColors].sort((left, right) => left - right);
-	append(`\x1b7\x1bP0;1;0q"1;1;${prepared.width};${safeHeight}`);
-	for (const color of colors) {
+
+	const usedColors = new Uint8Array(colorCount);
+	for (let y = safeTop; y < safeTop + safeHeight; y++) {
+		const rowOffset = y * width;
+		for (let x = 0; x < width; x++) {
+			const color = prepared.indexes[rowOffset + x] ?? -1;
+			if (color < 0) continue;
+			if (color >= colorCount) throw new RangeError("Prepared Sixel palette index is invalid");
+			usedColors[color] = 1;
+		}
+	}
+	append(`\x1b7\x1bP0;1;0q"1;1;${width};${safeHeight}`);
+	for (let color = 0; color < colorCount; color++) {
+		if (!usedColors[color]) continue;
 		const paletteColor = prepared.colors[color];
 		if (!paletteColor) throw new RangeError("Prepared Sixel palette index is invalid");
 		append(
@@ -720,37 +790,87 @@ export function encodePreparedSixelRange(
 		);
 	}
 
-	const bandCount = Math.ceil(safeHeight / 6);
+	const cacheFullBands = safeTop === 0 && safeHeight === prepared.height;
+	const bandStrings: string[] | undefined = cacheFullBands ? [] : undefined;
+	const bandColorMasks: Uint32Array | undefined = cacheFullBands ? new Uint32Array(bandCount * 8) : undefined;
+
+	const stamp = new Int32Array(colorCount);
+	const minCol = new Int32Array(colorCount);
+	const maxCol = new Int32Array(colorCount);
+	const activeColors = new Int32Array(colorCount);
+	const buf = new Uint8Array(colorCount * width);
+
 	for (let band = 0; band < bandCount; band++) {
-		const bandRows = new Map<number, Uint8Array>();
-		for (let bit = 0; bit < 6; bit++) {
-			const relativeY = band * 6 + bit;
-			if (relativeY >= safeHeight) break;
-			const rowOffset = (safeTop + relativeY) * prepared.width;
-			for (let x = 0; x < prepared.width; x++) {
+		const bandId = band + 1;
+		let activeCount = 0;
+		const yBase = safeTop + band * 6;
+		const bitLimit = Math.min(6, safeTop + safeHeight - yBase);
+		const maskBase = band * 8;
+
+		for (let bit = 0; bit < bitLimit; bit++) {
+			const bitMask = 1 << bit;
+			const rowOffset = (yBase + bit) * width;
+			for (let x = 0; x < width; x++) {
 				const color = prepared.indexes[rowOffset + x] ?? -1;
 				if (color < 0) continue;
-				let values = bandRows.get(color);
-				if (!values) {
-					values = new Uint8Array(prepared.width);
-					bandRows.set(color, values);
+				const base = color * width;
+				if (stamp[color] !== bandId) {
+					stamp[color] = bandId;
+					activeColors[activeCount++] = color;
+					minCol[color] = x;
+					maxCol[color] = x;
+					if (bandColorMasks) {
+						bandColorMasks[maskBase + (color >> 5)] =
+							bandColorMasks[maskBase + (color >> 5)]! | (1 << (color & 31));
+					}
+				} else {
+					if (x < minCol[color]!) minCol[color] = x;
+					if (x > maxCol[color]!) maxCol[color] = x;
 				}
-				values[x] = (values[x] ?? 0) | (1 << bit);
+				buf[base + x] = buf[base + x]! | bitMask;
 			}
 		}
 
-		const bandColors = [...bandRows.keys()].sort((left, right) => left - right);
-		if (bandColors.length === 0) {
-			append("?");
+		let bandStr: string;
+		if (activeCount === 0) {
+			bandStr = "?";
 		} else {
-			for (let index = 0; index < bandColors.length; index++) {
-				if (index > 0) append("$");
-				const color = bandColors[index]!;
-				append(`#${color}${encodeSixelRow(bandRows.get(color)!)}`);
+			const sub = activeColors.subarray(0, activeCount);
+			sub.sort();
+			const bandParts: string[] = [];
+			for (let index = 0; index < activeCount; index++) {
+				const color = sub[index]!;
+				const base = color * width;
+				const start = minCol[color]!;
+				const end = maxCol[color]! + 1;
+				let rowStr = index > 0 ? `$#${color}` : `#${color}`;
+				if (start > 0) rowStr += encodeRun("?", start);
+				let current = buf[base + start]!;
+				let count = 1;
+				for (let x = start + 1; x < end; x++) {
+					const value = buf[base + x]!;
+					if (value === current) {
+						count++;
+					} else {
+						rowStr += encodeRun(SIXEL_CHARS[current]!, count);
+						current = value;
+						count = 1;
+					}
+				}
+				rowStr += encodeRun(SIXEL_CHARS[current]!, count);
+				buf.fill(0, base + start, base + end);
+				bandParts.push(rowStr);
 			}
+			bandStr = bandParts.length === 1 ? bandParts[0]! : bandParts.join("");
 		}
-		if (band < bandCount - 1) append("-");
+
+		if (bandStrings) bandStrings.push(bandStr);
+		if (band > 0) append("-");
+		append(bandStr);
 	}
 	append("\x1b\\\x1b8");
+	if (bandStrings && bandColorMasks) {
+		cachedSixelBands.set(prepared, { bandStrings, bandColorMasks });
+	}
 	return chunks.join("");
 }

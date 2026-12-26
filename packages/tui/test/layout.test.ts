@@ -526,6 +526,27 @@ describe("viewport layout", () => {
 		}
 	});
 
+	it("reuses identical composited line references across repeated layout renders with stationary images", () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const image = new Image(
+				solidPngBase64(2, 4),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 4 },
+				{ widthPx: 2, heightPx: 4 },
+			);
+			const first = renderLayoutFrame(image, 10, 4, () => {});
+			const second = renderLayoutFrame(image, 10, 4, () => {});
+			assert.strictEqual(second.lines[0], first.lines[0]);
+			assert.ok(first.lines[0]!.includes("\x1bP0;1;0q"));
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("composes horizontal children at allocated widths", () => {
 		const frame = renderLayoutFrame(
 			new HStack([

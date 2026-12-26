@@ -11,6 +11,7 @@ import {
 	imageFallback,
 	releaseSixelImage,
 	renderImage,
+	type SixelQuality,
 } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 
@@ -26,6 +27,8 @@ export interface ImageOptions {
 	imageId?: number;
 	/** Render truecolor Unicode half-block pixels when no native image protocol is available. */
 	trueColorFallback?: boolean;
+	/** Sixel encoding preset (`"balanced"` default for inline display, `"high"` for full-res inspection). */
+	sixelQuality?: SixelQuality;
 }
 
 export class Image implements Component {
@@ -100,6 +103,7 @@ export class Image implements Component {
 				maxWidthCells: maxWidth,
 				maxHeightCells: maxHeight,
 				...(this.imageId === undefined ? {} : { imageId: this.imageId }),
+				...(this.options.sixelQuality === undefined ? {} : { sixelQuality: this.options.sixelQuality }),
 				moveCursor: false,
 			});
 

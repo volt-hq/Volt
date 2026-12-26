@@ -21,7 +21,13 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import type { Scrollable } from "./layout-node.ts";
-import { createRenderFrame, mapRenderFrameLines, type RenderFrame, sliceRenderFrame } from "./render-frame.ts";
+import {
+	createRenderFrame,
+	type ImagePlacement,
+	mapRenderFrameLines,
+	type RenderFrame,
+	sliceRenderFrame,
+} from "./render-frame.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
@@ -50,6 +56,7 @@ import {
 import { tuiProfiles } from "./tui-profile.ts";
 import {
 	extractAnsiCode,
+	extractSegments,
 	getGraphemeCellRange,
 	getOsc8LinkAtColumn,
 	getWordSegmenter,
@@ -69,6 +76,8 @@ const BEGIN_SYNCHRONIZED_OUTPUT = "\x1b[?2026h";
 const END_SYNCHRONIZED_OUTPUT = "\x1b[?2026l";
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 const OSC133_PROMPT_START = /^\x1b\]133;A(?:\x07|\x1b\\)/;
+const TRAILING_RESET_REGEX = /(?:\x1b\[0m|\x1b\]8;;\x07)+$/;
+const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
 const PAGE_SCROLL_OVERLAP = 4;
 const MAX_CACHED_OFFSCREEN_KITTY_IMAGES = 16;
 const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES = 32 * 1024 * 1024;
@@ -1751,15 +1760,97 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		);
 	}
 
-	private changedRowsIntersectSixelImage(frame: RenderFrame, otherScreen: readonly string[]): boolean {
-		for (const image of frame.images) {
-			if (image.protocol !== "sixel") continue;
-			const endRow = Math.min(frame.lines.length, image.top + image.rows);
-			for (let row = image.top; row < endRow; row++) {
-				if (frame.lines[row] !== otherScreen[row]) return true;
+	private sixelPlacementsMatch(a: readonly ImagePlacement[], b: readonly ImagePlacement[]): boolean {
+		let indexB = 0;
+		for (let indexA = 0; indexA < a.length; indexA++) {
+			const imgA = a[indexA]!;
+			if (imgA.protocol !== "sixel") continue;
+			while (indexB < b.length && b[indexB]!.protocol !== "sixel") indexB++;
+			if (indexB >= b.length) return false;
+			const imgB = b[indexB++]!;
+			if (
+				imgA.top !== imgB.top ||
+				imgA.anchor !== imgB.anchor ||
+				imgA.left !== imgB.left ||
+				imgA.columns !== imgB.columns ||
+				imgA.rows !== imgB.rows ||
+				imgA.imageId !== imgB.imageId ||
+				imgA.sequence !== imgB.sequence
+			) {
+				return false;
 			}
 		}
-		return false;
+		while (indexB < b.length) {
+			if (b[indexB++]!.protocol === "sixel") return false;
+		}
+		return true;
+	}
+
+	private sixelRowLeftSignature(line: string, columns: number): string {
+		let prefix = sliceByColumn(line, 0, columns, true);
+		while (prefix.length > 0) {
+			const withoutResets = prefix.replace(TRAILING_RESET_REGEX, "");
+			if (withoutResets !== prefix) {
+				prefix = withoutResets;
+				continue;
+			}
+			const trimmedSpaces = prefix.trimEnd();
+			if (trimmedSpaces === prefix) break;
+			// Only treat trailing spaces as blank when no SGR attribute can still be active over them.
+			const lastEsc = trimmedSpaces.lastIndexOf("\x1b");
+			if (lastEsc === -1) return trimmedSpaces;
+			const tail = trimmedSpaces.slice(lastEsc);
+			if (tail === "\x1b[0m" || trimmedSpaces.endsWith(SEGMENT_RESET)) {
+				prefix = trimmedSpaces;
+				continue;
+			}
+			break;
+		}
+		return prefix;
+	}
+
+	/**
+	 * Determine whether changed rows overlapping visible Sixel images require a full `\x1b[2J`
+	 * + Sixel redraw, or can be updated in place strictly to the right of the Sixel columns
+	 * (for example, when the transient scrollbar appears or fades out beside an image).
+	 */
+	private analyzeSixelRowChanges(
+		screenFrame: RenderFrame,
+		previousFrame: RenderFrame,
+		width: number,
+	): { needsRedraw: boolean; partialRightRows: Map<number, number> | undefined } {
+		if (!this.sixelPlacementsMatch(screenFrame.images, previousFrame.images)) {
+			return { needsRedraw: true, partialRightRows: undefined };
+		}
+
+		let sixelRightByRow: Map<number, number> | undefined;
+		for (const image of screenFrame.images) {
+			if (image.protocol !== "sixel") continue;
+			sixelRightByRow ??= new Map<number, number>();
+			const endRow = Math.min(screenFrame.lines.length, image.top + image.rows);
+			const right = image.left + image.columns;
+			for (let row = image.top; row < endRow; row++) {
+				const existing = sixelRightByRow.get(row);
+				if (existing === undefined || right > existing) sixelRightByRow.set(row, right);
+			}
+		}
+		if (!sixelRightByRow) return { needsRedraw: false, partialRightRows: undefined };
+
+		let partialRightRows: Map<number, number> | undefined;
+		for (const [row, imageRight] of sixelRightByRow) {
+			const nextLine = screenFrame.lines[row] ?? "";
+			const prevLine = previousFrame.lines[row] ?? "";
+			if (nextLine === prevLine) continue;
+			if (imageRight >= width || isImageLine(nextLine) || isImageLine(prevLine)) {
+				return { needsRedraw: true, partialRightRows: undefined };
+			}
+			if (this.sixelRowLeftSignature(nextLine, imageRight) !== this.sixelRowLeftSignature(prevLine, imageRight)) {
+				return { needsRedraw: true, partialRightRows: undefined };
+			}
+			partialRightRows ??= new Map<number, number>();
+			partialRightRows.set(row, imageRight);
+		}
+		return { needsRedraw: false, partialRightRows };
 	}
 
 	protected override doRender(): void {
@@ -1772,7 +1863,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
 		}
 		let screenFrame = mapRenderFrameLines(createRenderFrame(nextLayout.lines, nextLayout.images), (line) =>
-			line.replace(OSC133_ZONE_PREFIX, ""),
+			line.startsWith("\x1b]133;") ? line.replace(OSC133_ZONE_PREFIX, "") : line,
 		);
 		screenFrame = this.applySearchHighlights(screenFrame, nextLayout);
 		screenFrame = this.compositeOverlays(screenFrame, width, height);
@@ -1798,10 +1889,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				line !== this.previousScreen[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
 		);
 		const previousFrame = createRenderFrame(this.previousScreen, this.previousImages);
-		const sixelRasterRowsNeedRedraw =
-			this.imageProtocol === "sixel" &&
-			(this.changedRowsIntersectSixelImage(screenFrame, this.previousScreen) ||
-				this.changedRowsIntersectSixelImage(previousFrame, screen));
+		const sixelRowAnalysis =
+			!fullRedraw && !imageAnchorsNeedRedraw && this.imageProtocol === "sixel"
+				? this.analyzeSixelRowChanges(screenFrame, previousFrame, width)
+				: undefined;
+		const sixelRasterRowsNeedRedraw = sixelRowAnalysis?.needsRedraw ?? false;
+		const partialSixelRightRows = sixelRowAnalysis?.partialRightRows;
 		const imagesNeedRedraw = imageAnchorsNeedRedraw || sixelRasterRowsNeedRedraw;
 		const redrawImages = fullRedraw || imagesNeedRedraw;
 		const hadUploadedKittyImages = this.uploadedKittyImages.size > 0;
@@ -1834,6 +1927,19 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		for (let row = 0; row < height; row++) {
 			if (!redrawImages && screen[row] === baseline[row]) continue;
 			const line = preparedKittyScreen.lines[row] ?? "";
+			const partialStartCol = !redrawImages ? partialSixelRightRows?.get(row) : undefined;
+			if (partialStartCol !== undefined) {
+				const suffix = extractSegments(
+					line,
+					partialStartCol,
+					partialStartCol,
+					Math.max(0, width - partialStartCol),
+					true,
+				).after;
+				buffer += `\x1b[${row + 1};${partialStartCol + 1}H\x1b[0m\x1b[0K`;
+				if (suffix) buffer += `${suffix}${SEGMENT_RESET}`;
+				continue;
+			}
 			buffer += eraseRow(row);
 			if (!deferSixelImages || !getSixelImageMetadata(line)) buffer += line;
 		}

@@ -247,10 +247,13 @@ export function visibleWidth(str: string): number {
 		return str.length;
 	}
 
-	// Check cache
-	const cached = widthCache.get(str);
-	if (cached !== undefined) {
-		return cached;
+	// Check cache (skip huge image/escape lines to avoid hashing and pinning megabytes)
+	const cacheable = str.length <= 4096;
+	if (cacheable) {
+		const cached = widthCache.get(str);
+		if (cached !== undefined) {
+			return cached;
+		}
 	}
 
 	// Normalize: tabs to 3 spaces, strip ANSI escape codes
@@ -283,13 +286,15 @@ export function visibleWidth(str: string): number {
 	}
 
 	// Cache result
-	if (widthCache.size >= WIDTH_CACHE_SIZE) {
-		const firstKey = widthCache.keys().next().value;
-		if (firstKey !== undefined) {
-			widthCache.delete(firstKey);
+	if (cacheable) {
+		if (widthCache.size >= WIDTH_CACHE_SIZE) {
+			const firstKey = widthCache.keys().next().value;
+			if (firstKey !== undefined) {
+				widthCache.delete(firstKey);
+			}
 		}
+		widthCache.set(str, width);
 	}
-	widthCache.set(str, width);
 
 	return width;
 }
@@ -423,37 +428,23 @@ export function extractAnsiCode(str: string, pos: number): { code: string; lengt
 	// DCS sequence: ESC P ... ST (ESC \)
 	// Used by Sixel image streams.
 	if (next === "P") {
-		let j = pos + 2;
-		while (j < str.length) {
-			if (str[j] === "\x1b" && str[j + 1] === "\\") return { code: str.substring(pos, j + 2), length: j + 2 - pos };
-			j++;
-		}
-		return null;
+		const end = str.indexOf("\x1b\\", pos + 2);
+		return end === -1 ? null : { code: str.substring(pos, end + 2), length: end + 2 - pos };
 	}
 
 	// DECSC/DECRC: save or restore the cursor around a Sixel stream.
 	if (next === "7" || next === "8") return { code: str.substring(pos, pos + 2), length: 2 };
 
-	// OSC sequence: ESC ] ... BEL or ESC ] ... ST (ESC \)
-	// Used for hyperlinks (OSC 8), window titles, etc.
-	if (next === "]") {
-		let j = pos + 2;
-		while (j < str.length) {
-			if (str[j] === "\x07") return { code: str.substring(pos, j + 1), length: j + 1 - pos };
-			if (str[j] === "\x1b" && str[j + 1] === "\\") return { code: str.substring(pos, j + 2), length: j + 2 - pos };
-			j++;
+	// OSC (ESC ]) and APC (ESC _) sequences terminate at BEL or ST (ESC \).
+	// Used for hyperlinks (OSC 8), window titles, cursor markers, and Kitty/iTerm2 image commands.
+	if (next === "]" || next === "_") {
+		const bel = str.indexOf("\x07", pos + 2);
+		const st = str.indexOf("\x1b\\", pos + 2);
+		if (bel !== -1 && (st === -1 || bel < st)) {
+			return { code: str.substring(pos, bel + 1), length: bel + 1 - pos };
 		}
-		return null;
-	}
-
-	// APC sequence: ESC _ ... BEL or ESC _ ... ST (ESC \)
-	// Used for cursor marker and application-specific commands
-	if (next === "_") {
-		let j = pos + 2;
-		while (j < str.length) {
-			if (str[j] === "\x07") return { code: str.substring(pos, j + 1), length: j + 1 - pos };
-			if (str[j] === "\x1b" && str[j + 1] === "\\") return { code: str.substring(pos, j + 2), length: j + 2 - pos };
-			j++;
+		if (st !== -1) {
+			return { code: str.substring(pos, st + 2), length: st + 2 - pos };
 		}
 		return null;
 	}

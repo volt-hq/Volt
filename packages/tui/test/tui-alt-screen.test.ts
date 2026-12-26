@@ -1031,6 +1031,75 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("updates scrollbar-only changes beside a Sixel image without full-screen clear or Sixel resend", async () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const image = renderImage(
+				solidPngBase64(2, 3, [255, 0, 0, 255]),
+				{ widthPx: 2, heightPx: 3 },
+				{ maxWidthCells: 2 },
+			);
+			assert.ok(image);
+			const terminal = new RecordingTerminal(20, 3);
+			const tui = new TuiAltScreen(terminal);
+			const scrollbarBg = "\x1b[48;5;240m";
+			let lines = [image.sequence, "", ""];
+			tui.addChild({
+				render: () => sixelFrame(lines, image),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			// Scrollbar appears at rightmost column (col 19), strictly to the right of Sixel columns [0, 2).
+			let eventCount = terminal.events.length;
+			lines = [image.sequence, `${" ".repeat(19)}${scrollbarBg} \x1b[49m`, ""];
+			tui.requestRender();
+			await terminal.waitForRender();
+			const showScrollbar = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(!showScrollbar.includes("\x1b[2J"), "scrollbar show beside Sixel must not clear screen");
+			assert.ok(!showScrollbar.includes("\x1bP0;1;0q"), "scrollbar show beside Sixel must not resend Sixel");
+			assert.ok(showScrollbar.includes("\x1b[2;3H\x1b[0m\x1b[0K"));
+			assert.ok(showScrollbar.includes(scrollbarBg));
+
+			// Scrollbar fades back out.
+			eventCount = terminal.events.length;
+			lines = [image.sequence, "", ""];
+			tui.requestRender();
+			await terminal.waitForRender();
+			const hideScrollbar = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(!hideScrollbar.includes("\x1b[2J"), "scrollbar fade beside Sixel must not clear screen");
+			assert.ok(!hideScrollbar.includes("\x1bP0;1;0q"), "scrollbar fade beside Sixel must not resend Sixel");
+			assert.ok(hideScrollbar.includes("\x1b[2;3H\x1b[0m\x1b[0K"));
+
+			// Styled background overlapping Sixel columns [0, 2) must still trigger full Sixel redraw.
+			eventCount = terminal.events.length;
+			lines = [image.sequence, "\x1b[42m  \x1b[0m", ""];
+			tui.requestRender();
+			await terminal.waitForRender();
+			const overlapRedraw = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(overlapRedraw.includes("\x1b[2J"));
+			assert.ok(overlapRedraw.includes("\x1bP0;1;0q"));
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("crops a Sixel image whose first line is above the viewport", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 4 });

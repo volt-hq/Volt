@@ -247,6 +247,7 @@ export class ImageViewerOverlayComponent implements Component {
 					maxHeightCells,
 					...(current.sourcePath ? { filename: current.sourcePath } : { filename: current.label }),
 					trueColorFallback: canHalfBlock,
+					sixelQuality: "high",
 				},
 				resolved.dimensions,
 			);

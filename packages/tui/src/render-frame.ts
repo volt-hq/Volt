@@ -141,7 +141,10 @@ export function spliceRenderFrameRows(
 export function mapRenderFrameLines(frame: RenderFrame, mapLine: (line: string, row: number) => string): RenderFrame {
 	const lines = frame.lines.map(mapLine);
 	for (const image of frame.images) {
-		if (image.exactSequence && !lines[image.anchor]?.includes(image.sequence)) {
+		if (!image.exactSequence) continue;
+		const mapped = lines[image.anchor];
+		if (mapped === frame.lines[image.anchor]) continue;
+		if (!mapped?.includes(image.sequence)) {
 			throw new Error(`Render-frame line transform removed an image sequence at row ${image.anchor}`);
 		}
 	}

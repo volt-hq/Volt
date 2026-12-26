@@ -215,6 +215,7 @@ export {
 	isSixelSupportedByDA1,
 	renderImage,
 	resetCapabilitiesCache,
+	type SixelQuality,
 	setCapabilities,
 	setCellDimensions,
 	setTerminalBackgroundColor,

@@ -1,7 +1,7 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
-import { compositeLayoutLine } from "./line-compositor.ts";
+import { compositeImageSequence, compositeLayoutLine } from "./line-compositor.ts";
 import type { ImagePlacement, RenderFrame } from "./render-frame.ts";
 import { cropImageLine, getImageMetadata, isImageLine } from "./terminal-image.ts";
 import { type Component, CURSOR_MARKER } from "./tui.ts";
@@ -9,6 +9,33 @@ import { extractAnsiCode, getGraphemeCellRange, sliceByColumn, visibleWidth } fr
 
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 const MAX_LAYOUT_PASSES = 8;
+const IMAGE_STRIP_CACHE_SIZE = 8;
+
+interface CachedStrippedImageLine {
+	readonly line: string;
+	readonly sequence: string;
+	readonly result: string;
+}
+
+const stripImageCache: CachedStrippedImageLine[] = [];
+let stripImageCacheNext = 0;
+
+function stripExactImageSequence(line: string, sequence: string): string {
+	if (line === sequence) return "";
+	for (let i = 0; i < stripImageCache.length; i++) {
+		const entry = stripImageCache[i]!;
+		if (entry.line === line && entry.sequence === sequence) return entry.result;
+	}
+	const result = line.replace(sequence, "");
+	const entry: CachedStrippedImageLine = { line, sequence, result };
+	if (stripImageCache.length < IMAGE_STRIP_CACHE_SIZE) {
+		stripImageCache.push(entry);
+	} else {
+		stripImageCache[stripImageCacheNext] = entry;
+		stripImageCacheNext = (stripImageCacheNext + 1) % IMAGE_STRIP_CACHE_SIZE;
+	}
+	return result;
+}
 
 export interface LayoutRect {
 	x: number;
@@ -364,12 +391,12 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 			const sourceRow = offset + row - box.rect.y;
 			const sourceLine = box.lines[sourceRow];
 			if (sourceLine === undefined) continue;
-			let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
+			let line = sourceLine.startsWith("\x1b]133;") ? sourceLine.replace(OSC133_ZONE_PREFIX, "") : sourceLine;
 			let hasExactImageAnchor = false;
 			for (const image of box.images ?? []) {
 				if (!image.exactSequence || image.anchor !== sourceRow) continue;
 				hasExactImageAnchor = true;
-				line = line.replace(image.sequence, "");
+				line = stripExactImageSequence(line, image.sequence);
 			}
 			if (!hasExactImageAnchor) {
 				const metadata = getImageMetadata(line);
@@ -407,7 +434,7 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 					: image.sequence;
 			const left = box.rect.x + image.left;
 			if (image.exactSequence) {
-				screen[drawRow] = compositeLayoutLine(
+				screen[drawRow] = compositeImageSequence(
 					screen[drawRow] ?? "",
 					sequence,
 					left,
