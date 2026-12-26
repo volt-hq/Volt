@@ -31,13 +31,14 @@ for (const { name, args, exitCode } of [
 				[
 					"-c",
 					// The sign-in is looked for while the tests run: an open Volt has to find it, and the tests must not.
+					// Git Bash rewrites HOME from C:/ to /c/ but not VOLT_TEST_REAL_HOME: pwd spells that one the same way.
 					`npm() {
     [[ -f "$VOLT_TEST_REAL_HOME/.volt/agent/auth.json" ]] || return 90
     [[ ! -e "$HOME/.volt" ]] || return 91
     [[ "$(node -p 'require("node:fs").existsSync(require("node:path").join(require("node:os").homedir(), ".volt"))')" == false ]] || return 92
     [[ -z "\${OPENAI_API_KEY+x}\${GITHUB_TOKEN+x}\${SOME_NEW_PROVIDER_API_KEY+x}\${VOLT_CODING_AGENT_DIR+x}" ]] || return 93
     [[ "$VOLT_NO_LOCAL_LLM" == 1 && "$VITEST_MAX_WORKERS" == 3 ]] || return 94
-    [[ "$RUSTUP_HOME" == "$VOLT_TEST_REAL_HOME/.rustup" && "$GCM_INTERACTIVE" == Never ]] || return 95
+    [[ "$RUSTUP_HOME" == "$(cd "$VOLT_TEST_REAL_HOME" && pwd)/.rustup" && "$GCM_INTERACTIVE" == Never ]] || return 95
     printf 'npm-home:%s\\n' "$(node -p 'require("node:os").homedir()')"
     printf 'npm-arg:%s\\n' "$@"
     return "$VOLT_TEST_NPM_EXIT_CODE"
