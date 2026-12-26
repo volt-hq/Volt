@@ -11,6 +11,7 @@ import {
 	Text,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
@@ -169,7 +170,7 @@ class SessionSelectorHeader implements Component {
 		const left = truncateToWidth(leftText, availableLeft, "");
 		const spacing = Math.max(0, width - visibleWidth(left) - visibleWidth(rightText));
 
-		// Build hint lines - changes based on state (all branches truncate to width)
+		// Build hint lines - changes based on state (all branches fit the width)
 		let hintLine1: string;
 		let hintLine2: string;
 		if (this.confirmingDeletePath !== null) {
@@ -178,8 +179,9 @@ class SessionSelectorHeader implements Component {
 			hintLine2 = "";
 		} else if (this.statusMessage) {
 			const color = this.statusMessage.type === "error" ? "error" : "accent";
-			hintLine1 = theme.fg(color, truncateToWidth(this.statusMessage.message, width, "…"));
-			hintLine2 = "";
+			const [firstRow = "", ...rest] = wrapTextWithAnsi(this.statusMessage.message, width);
+			hintLine1 = theme.fg(color, firstRow);
+			hintLine2 = theme.fg(color, truncateToWidth(rest.join(" "), width, "…"));
 		} else {
 			const pathState = this.showPath ? "(on)" : "(off)";
 			const sep = theme.fg("muted", " · ");
@@ -840,8 +842,7 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 				);
 				await this.refreshSessionsAfterMutation();
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				this.header.setStatusMessage({ type: "error", message: `Failed to delete: ${message}` }, 3000);
+				this.showFailure("delete", error);
 			}
 			this.requestRender();
 		};
@@ -889,6 +890,11 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 			);
 		}
 		this.requestRender();
+	}
+
+	private showFailure(action: "delete" | "rename", error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		this.header.setStatusMessage({ type: "error", message: `Failed to ${action}: ${message}` }, 3000);
 	}
 
 	private enterRenameMode(session: SessionSelectorItem): void {
@@ -942,6 +948,8 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
+		} catch (error) {
+			this.showFailure("rename", error);
 		} finally {
 			this.exitRenameMode();
 		}
