@@ -193,7 +193,7 @@ import { ConversationWork } from "./client/work-view.ts";
 import { readCompactionOutcome } from "./compaction-outcome.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { ComposerBorderAnimator } from "./components/art/composer-border.ts";
-import { createWorkingBoltIndicator } from "./components/art/working-bolt.ts";
+import { createWorkingSweep, workingSweepColor } from "./components/art/working-sweep.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CountdownTimer } from "./components/countdown-timer.ts";
@@ -682,7 +682,6 @@ export class InteractiveMode {
 	private workSummaryTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 	private promptCacheAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 	private promptCacheAlertAt: number | undefined = undefined;
-	private readonly defaultWorkingMessage = "Working...";
 
 	private lastSigintTime = 0;
 	private lastEscapeTime = 0;
@@ -971,8 +970,7 @@ export class InteractiveMode {
 			topBorderLabel: this.planning().mode === "plan" ? PLAN_MODE_EDITOR_LABEL : "ASK VOLT · BUILD",
 			placeholder: "Type a request or / for commands",
 		});
-		this.defaultEditor.borderSideRenderer = (side, rowIndex, rowCount) =>
-			this.composerBorder.renderSide(side, rowIndex, rowCount);
+		this.defaultEditor.borderSideRenderer = (side) => this.composerBorder.renderSide(side);
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
@@ -1363,9 +1361,7 @@ export class InteractiveMode {
 		this.mainView.invalidate();
 		this.panels.sidebar.invalidate();
 		this.composerBorder.invalidate();
-		if (this.loadingAnimation && APP_NAME === "volt") {
-			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
-		}
+		this.loadingAnimation?.setIndicator(this.getWorkingSweep());
 		this.updateEditorBorderColor();
 		// Scrollback shows the old theme: regular mode redraws it, after /transcript once it is back.
 		if (!(this.renderer instanceof TuiMainScreen)) {
@@ -2815,11 +2811,11 @@ export class InteractiveMode {
 		};
 	}
 
+	/** What follows the "Working..." of {@link getWorkingSweep}. */
 	private getWorkingLoaderMessage(): string {
-		const base = this.defaultWorkingMessage;
-		if (this.turnStartedAt === undefined) return base;
+		if (this.turnStartedAt === undefined) return "";
 		const elapsed = formatDuration(Date.now() - this.turnStartedAt, { wholeSeconds: true });
-		return `${base} (${elapsed}${this.mainKeyHint(` · ${keyText("app.interrupt")} to interrupt`)})`;
+		return `(${elapsed}${this.mainKeyHint(` · ${keyText("app.interrupt")} to interrupt`)})`;
 	}
 
 	/** `hint`, which names a key of the editor, where the editor has the keyboard: a work tab takes or ignores that key. */
@@ -2879,11 +2875,8 @@ export class InteractiveMode {
 		}
 	}
 
-	private getWorkingBoltIndicator(): LoaderIndicatorOptions | undefined {
-		if (APP_NAME !== "volt") return undefined;
-		const token = this.activeEditorBorderToken();
-		const modeToken = token === "planMode" || token === "bashMode" ? token : undefined;
-		return createWorkingBoltIndicator({ modeToken });
+	private getWorkingSweep(): LoaderIndicatorOptions {
+		return createWorkingSweep("Working...", workingSweepColor(this.activeEditorBorderToken()));
 	}
 
 	private createWorkingLoader(): Loader {
@@ -2892,7 +2885,7 @@ export class InteractiveMode {
 			(spinner) => theme.fg("accent", spinner),
 			(text) => theme.fg("muted", text),
 			this.getWorkingLoaderMessage(),
-			this.getWorkingBoltIndicator(),
+			this.getWorkingSweep(),
 		);
 	}
 
@@ -5119,10 +5112,11 @@ export class InteractiveMode {
 		const planning = this.planning();
 		const previousToken = this.composerBorder.activeToken;
 		const token = this.activeEditorBorderToken();
-		this.composerBorder.setMode(token, streaming);
+		this.composerBorder.setMode(token);
 		this.editor.borderColor = (text) => this.composerBorder.renderLine(text);
-		if (this.loadingAnimation && token !== previousToken && APP_NAME === "volt") {
-			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+		// A new indicator starts over: a change of the thinking level leaves the sweep as it is.
+		if (workingSweepColor(token) !== workingSweepColor(previousToken)) {
+			this.loadingAnimation?.setIndicator(this.getWorkingSweep());
 		}
 		const focused = this.ui.getFocusedComponent();
 		this.editor.setTopBorderLabel?.(

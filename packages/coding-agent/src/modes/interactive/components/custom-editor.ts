@@ -11,11 +11,7 @@ import {
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 
-export type EditorBorderSideRenderer = (
-	side: "left" | "right",
-	rowIndex: number,
-	rowCount: number,
-) => string | undefined;
+export type EditorBorderSideRenderer = (side: "left" | "right") => string | undefined;
 
 /**
  * Custom editor that handles app-level keybindings for coding-agent and supports
@@ -49,18 +45,16 @@ export class CustomEditor extends Editor {
 			return frame;
 		}
 		const vertical = this.borderColor("│");
-		const bodyCount = bottomIndex - 1;
-		const firstLeft = this.borderSideRenderer("left", 0, bodyCount);
-		if (firstLeft === undefined) {
+		const left = this.borderSideRenderer("left");
+		if (left === undefined) {
 			return frame;
 		}
+		const right = this.borderSideRenderer("right") ?? vertical;
 		const lines = [...frame.lines];
 		for (let i = 1; i < bottomIndex; i++) {
 			const line = lines[i]!;
 			if (line.length >= vertical.length * 2 && line.startsWith(vertical) && line.endsWith(vertical)) {
 				const inner = line.slice(vertical.length, line.length - vertical.length);
-				const left = i === 1 ? firstLeft : (this.borderSideRenderer("left", i - 1, bodyCount) ?? vertical);
-				const right = this.borderSideRenderer("right", i - 1, bodyCount) ?? vertical;
 				lines[i] = `${left}${inner}${right}`;
 			}
 		}

@@ -15,17 +15,13 @@ import {
 
 /**
  * Animated composer border styling for Build, Plan, and Bash modes:
- * - Calm static border while idle/typing (zero timer, zero per-character overhead).
+ * - Calm static border except during a switch (zero timer, zero per-character overhead).
  * - Crisp left-to-right color wipe (~550ms) with bright leading edge when switching modes
  *   (e.g. Build violet <-> Plan cyan <-> Bash green).
- * - Smooth orbiting perimeter glint around the composer border while Volt is working.
  * - Static under REDUCE_MOTION=1 and NO_COLOR.
  */
 
 export const COMPOSER_WIPE_DURATION_MS = 550;
-export const COMPOSER_GLINT_CYCLE_MS = 3200;
-
-export type ComposerBorderEdge = "top" | "bottom" | "left" | "right";
 
 export interface ComposerBorderOptions {
 	/** Force reduced-motion static rendering (defaults to REDUCE_MOTION env check). */
@@ -34,10 +30,9 @@ export interface ComposerBorderOptions {
 	readonly now?: () => number;
 }
 
-const DARK_GLINT_TARGET: Rgb = { r: 245, g: 240, b: 255 };
-const LIGHT_GLINT_TARGET: Rgb = { r: 24, g: 18, b: 42 };
+const DARK_FLASH_TARGET: Rgb = { r: 245, g: 240, b: 255 };
+const LIGHT_FLASH_TARGET: Rgb = { r: 24, g: 18, b: 42 };
 const WIPE_LEADING_WIDTH = 0.18;
-const GLINT_HALF_WIDTH = 0.14;
 
 function fallbackHexForToken(token: ThemeColor, lightTheme: boolean): string {
 	if (token === "planMode") return lightTheme ? "#0e7490" : "#56b6c2";
@@ -46,23 +41,14 @@ function fallbackHexForToken(token: ThemeColor, lightTheme: boolean): string {
 	return lightTheme ? "#7c3aed" : "#9575e0";
 }
 
-function glintTargetRgb(base: Rgb, lightTheme: boolean): Rgb {
-	return lightTheme ? blendRgb(base, LIGHT_GLINT_TARGET, 0.5) : blendRgb(base, DARK_GLINT_TARGET, 0.78);
-}
-
-/** Map a normalized edge coordinate to a continuous clockwise [0, 1) perimeter position. */
-export function perimeterPosition(edge: ComposerBorderEdge, u: number): number {
-	const t = clamp(u, 0, 1);
-	if (edge === "top") return t * 0.46;
-	if (edge === "right") return 0.46 + t * 0.04;
-	if (edge === "bottom") return 0.5 + (1 - t) * 0.46;
-	return 0.96 + (1 - t) * 0.04;
+function flashTargetRgb(base: Rgb, lightTheme: boolean): Rgb {
+	return lightTheme ? blendRgb(base, LIGHT_FLASH_TARGET, 0.5) : blendRgb(base, DARK_FLASH_TARGET, 0.78);
 }
 
 /**
  * Stateful animator for the interactive composer border.
- * Listens to the shared animation clock only during a mode-switch wipe or while
- * a turn is actively running, and keeps zero timers running while idle.
+ * Listens to the shared animation clock only during a mode-switch wipe, and
+ * keeps zero timers running otherwise.
  */
 export class ComposerBorderAnimator {
 	private readonly requestRender: () => void;
@@ -71,8 +57,6 @@ export class ComposerBorderAnimator {
 
 	private token: ThemeColor = "thinkingMedium";
 	private initialized = false;
-	private working = false;
-	private workingStartedAt = 0;
 
 	private wiping = false;
 	private wipeStartedAt = 0;
@@ -99,17 +83,14 @@ export class ComposerBorderAnimator {
 	}
 
 	get isAnimating(): boolean {
-		return !this.reducedMotion && !isNoColor() && (this.wiping || this.working);
+		return !this.reducedMotion && !isNoColor() && this.wiping;
 	}
 
-	/** Update the composer's border theme token and working state. */
-	setMode(token: ThemeColor, working: boolean): void {
-		const timestamp = this.now();
+	/** Update the composer's border theme token. */
+	setMode(token: ThemeColor): void {
 		if (!this.initialized) {
 			this.initialized = true;
 			this.token = token;
-			this.working = working;
-			if (working) this.workingStartedAt = timestamp;
 			this.invalidate();
 			this.syncTimer();
 			return;
@@ -121,15 +102,8 @@ export class ComposerBorderAnimator {
 			this.invalidate();
 			if (!this.reducedMotion && !isNoColor()) {
 				this.previousRgb = prevRgb;
-				this.wipeStartedAt = timestamp;
+				this.wipeStartedAt = this.now();
 				this.wiping = true;
-			}
-		}
-
-		if (working !== this.working) {
-			this.working = working;
-			if (working) {
-				this.workingStartedAt = timestamp;
 			}
 		}
 
@@ -148,7 +122,6 @@ export class ComposerBorderAnimator {
 		this.endTicks?.();
 		this.endTicks = undefined;
 		this.wiping = false;
-		this.working = false;
 	}
 
 	/**
@@ -160,22 +133,18 @@ export class ComposerBorderAnimator {
 		if (!this.refreshActiveState() || isNoColor()) {
 			return theme.fg(this.token, text);
 		}
-		if (text.startsWith("╭")) {
-			return this.styleHorizontalBorder(text, "top");
-		}
-		if (text.startsWith("╰")) {
-			return this.styleHorizontalBorder(text, "bottom");
+		if (text.startsWith("╭") || text.startsWith("╰")) {
+			return this.styleHorizontalBorder(text);
 		}
 		return theme.fg(this.token, text);
 	}
 
 	/** Render a left or right vertical border cell (`│`) while animating, or undefined when idle. */
-	renderSide(side: "left" | "right", rowIndex: number, rowCount: number): string | undefined {
+	renderSide(side: "left" | "right"): string | undefined {
 		if (!this.refreshActiveState() || isNoColor()) {
 			return undefined;
 		}
-		const u = (rowIndex + 0.5) / Math.max(1, rowCount);
-		const rgb = this.colorAt(side, u, this.now());
+		const rgb = this.colorAt(side === "left" ? 0 : 1, this.now());
 		const mode: ColorMode = theme.getColorMode();
 		return `${rgbToAnsiFg(rgb, mode)}│${RESET_FG}`;
 	}
@@ -185,7 +154,7 @@ export class ComposerBorderAnimator {
 		if (this.cachedBaseRgb === undefined || this.cachedBrightRgb === undefined || this.cachedLight !== light) {
 			const base = resolveThemeRgb(this.token, fallbackHexForToken(this.token, light));
 			this.cachedBaseRgb = base;
-			this.cachedBrightRgb = glintTargetRgb(base, light);
+			this.cachedBrightRgb = flashTargetRgb(base, light);
 			this.cachedLight = light;
 		}
 		return { base: this.cachedBaseRgb, bright: this.cachedBrightRgb };
@@ -198,12 +167,11 @@ export class ComposerBorderAnimator {
 			this.previousRgb = undefined;
 			this.syncTimer();
 		}
-		return this.wiping || this.working;
+		return this.wiping;
 	}
 
 	private syncTimer(): void {
-		const active = !this.reducedMotion && !isNoColor() && (this.wiping || this.working);
-		if (!active) {
+		if (!this.isAnimating) {
 			this.endTicks?.();
 			this.endTicks = undefined;
 			return;
@@ -212,15 +180,13 @@ export class ComposerBorderAnimator {
 			if (this.wiping && this.now() - this.wipeStartedAt >= COMPOSER_WIPE_DURATION_MS) {
 				this.wiping = false;
 				this.previousRgb = undefined;
-				if (!this.working) {
-					this.syncTimer();
-				}
+				this.syncTimer();
 			}
 			this.requestRender();
 		});
 	}
 
-	private styleHorizontalBorder(text: string, edge: "top" | "bottom"): string {
+	private styleHorizontalBorder(text: string): string {
 		const chars = Array.from(text);
 		if (chars.length === 0) return "";
 		const timestamp = this.now();
@@ -230,7 +196,7 @@ export class ComposerBorderAnimator {
 		let out = "";
 		let activeAnsi = "";
 		for (let i = 0; i < chars.length; i++) {
-			const rgb = this.colorAt(edge, i / denom, timestamp);
+			const rgb = this.colorAt(i / denom, timestamp);
 			const ansi = rgbToAnsiFg(rgb, mode);
 			if (ansi !== activeAnsi) {
 				out += ansi;
@@ -241,29 +207,16 @@ export class ComposerBorderAnimator {
 		return activeAnsi ? `${out}${RESET_FG}` : out;
 	}
 
-	private colorAt(edge: ComposerBorderEdge, u: number, timestamp: number): Rgb {
+	/** The color at `u`, from 0 at the border's left end to 1 at its right one. */
+	private colorAt(u: number, timestamp: number): Rgb {
 		const { base, bright } = this.resolveColors();
-		if (this.wiping && this.previousRgb !== undefined) {
-			const progress = clamp((timestamp - this.wipeStartedAt) / COMPOSER_WIPE_DURATION_MS, 0, 1);
-			const edgeU = edge === "left" ? 0 : edge === "right" ? 1 : u;
-			if (edgeU > progress) {
-				return this.previousRgb;
-			}
-			const dist = progress - edgeU;
-			const flash = dist < WIPE_LEADING_WIDTH ? 0.5 * (1 + Math.cos((Math.PI * dist) / WIPE_LEADING_WIDTH)) : 0;
-			return blendRgb(base, bright, flash * 0.92);
+		if (!this.wiping || this.previousRgb === undefined) return base;
+		const progress = clamp((timestamp - this.wipeStartedAt) / COMPOSER_WIPE_DURATION_MS, 0, 1);
+		if (u > progress) {
+			return this.previousRgb;
 		}
-
-		if (this.working) {
-			const elapsed = Math.max(0, timestamp - this.workingStartedAt);
-			const orbit = (elapsed % COMPOSER_GLINT_CYCLE_MS) / COMPOSER_GLINT_CYCLE_MS;
-			const pos = perimeterPosition(edge, u);
-			let dist = Math.abs(pos - orbit);
-			if (dist > 0.5) dist = 1 - dist;
-			const glow = dist < GLINT_HALF_WIDTH ? 0.5 * (1 + Math.cos((Math.PI * dist) / GLINT_HALF_WIDTH)) : 0;
-			return blendRgb(base, bright, glow * 0.9);
-		}
-
-		return base;
+		const dist = progress - u;
+		const flash = dist < WIPE_LEADING_WIDTH ? 0.5 * (1 + Math.cos((Math.PI * dist) / WIPE_LEADING_WIDTH)) : 0;
+		return blendRgb(base, bright, flash * 0.92);
 	}
 }
