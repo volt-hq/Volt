@@ -6429,6 +6429,7 @@ export class InteractiveMode {
 			const model = findExactModelReferenceMatch(searchTerm, candidates);
 			if (model) {
 				await this.selectModel(model);
+				if (catalog.error) this.showWarning(catalog.error);
 				return;
 			}
 		}
