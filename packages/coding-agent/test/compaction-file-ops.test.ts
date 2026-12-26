@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@hansjm10/volt-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { describe, expect, it } from "vitest";
 import { collectFileOps, computeFileLists } from "../src/core/compaction/utils.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
@@ -18,6 +19,24 @@ function toolResult(toolName: string, details: unknown): SessionEntry {
 		content: [{ type: "text", text: "result" }],
 		details,
 		isError: false,
+		timestamp: 0,
+	});
+}
+
+/** A `read`, `write`, or `edit` call the model made, with this path. */
+function call(id: string, name: string, path: string): SessionEntry {
+	return entry(fauxAssistantMessage(fauxToolCall(name, { path }, { id }), { stopReason: "toolUse" }));
+}
+
+/** The result of the call `id`. */
+function resultOf(id: string, toolName: string, isError: boolean, details?: unknown): SessionEntry {
+	return entry({
+		role: "toolResult",
+		toolCallId: id,
+		toolName,
+		content: [{ type: "text", text: "result" }],
+		...(details === undefined ? {} : { details }),
+		isError,
 		timestamp: 0,
 	});
 }
@@ -79,6 +98,61 @@ describe("collectFileOps", () => {
 		]);
 
 		expect(result).toMatchObject({ readFiles: [], modifiedFiles: ["src/a.ts"] });
+	});
+
+	it("counts the path a result records and not its call's, also when the call failed or lies before the entries", () => {
+		const result = lists([
+			call("1", "write", "original.ts"),
+			resultOf("1", "write", false, { lsp: {}, path: "changed.ts" }),
+			call("2", "read", "original.ts"),
+			resultOf("2", "read", true, { path: "missing.ts" }),
+			resultOf("before", "edit", false, { path: "earlier.ts" }),
+		]);
+
+		expect(result).toMatchObject({ read: ["missing.ts"], written: ["changed.ts"], edited: ["earlier.ts"] });
+	});
+
+	it("counts a successful result without a path with its call's, and a failed one not at all", () => {
+		const result = lists([
+			call("1", "read", "read.ts"),
+			resultOf("1", "read", false),
+			call("2", "write", "written.ts"),
+			resultOf("2", "write", false, { lsp: {} }),
+			call("3", "edit", "edited.ts"),
+			resultOf("3", "edit", false, "not an object"),
+			call("4", "write", "blocked.ts"),
+			resultOf("4", "write", true, {}),
+		]);
+
+		expect(result).toMatchObject({ read: ["read.ts"], written: ["written.ts"], edited: ["edited.ts"] });
+	});
+
+	it("counts a call without a result, also when closing the session stored one in its place", () => {
+		const standIn = (id: string, state: string) =>
+			resultOf(id, "write", true, { execution: { state, synthetic: true } });
+		const result = lists([
+			call("1", "write", "unknown.ts"),
+			call("2", "write", "interrupted.ts"),
+			call("3", "write", "not-started.ts"),
+			call("4", "write", "open.ts"),
+			standIn("1", "unknown"),
+			standIn("2", "interrupted"),
+			standIn("3", "not_started"),
+		]);
+
+		expect(result.written).toEqual(["interrupted.ts", "open.ts", "unknown.ts"]);
+	});
+
+	it("still counts a call without a result when a later call uses its id", () => {
+		const result = lists([
+			call("same", "write", "first.ts"),
+			call("same", "write", "second.ts"),
+			resultOf("same", "write", true, {}),
+			call("same", "edit", "third.ts"),
+			resultOf("same", "edit", false, { path: "changed.ts" }),
+		]);
+
+		expect(result).toMatchObject({ written: ["first.ts"], edited: ["changed.ts"] });
 	});
 
 	it("ignores other tools' results and records that are not well-formed", () => {

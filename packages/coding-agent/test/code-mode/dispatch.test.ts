@@ -7,7 +7,11 @@ import type { CallToolResult } from "@modelcontextprotocol/client";
 import { Type } from "typebox";
 import { afterAll, describe, expect, it } from "vitest";
 import type { CodeModeBindingSpec } from "../../src/core/code-mode/bindings.ts";
-import { type CodeModeDispatchHost, createCodeModeCallHandler } from "../../src/core/code-mode/dispatch.ts";
+import {
+	type CodeModeCallHandlerOptions,
+	type CodeModeDispatchHost,
+	createCodeModeCallHandler,
+} from "../../src/core/code-mode/dispatch.ts";
 import { CodeModeImageStore } from "../../src/core/code-mode/images.ts";
 import { type CodeModeCall, CodeModeCallError } from "../../src/core/code-mode/runtime.ts";
 import { CodeModeCallScheduler, CodeModeServerLimiter } from "../../src/core/code-mode/scheduler.ts";
@@ -173,12 +177,17 @@ function mcpCall(
 	return { ...call(seq, tool, args, signal), binding: JSON.stringify(["mcp", server, tool]) };
 }
 
-function handlerFor(host: CodeModeDispatchHost, bindings: CodeModeBindingSpec[]) {
+function handlerFor(
+	host: CodeModeDispatchHost,
+	bindings: CodeModeBindingSpec[],
+	onToolStart?: CodeModeCallHandlerOptions["onToolStart"],
+) {
 	return createCodeModeCallHandler({
 		host,
 		bindings,
 		parentToolCallId: "parent",
 		scheduler: new CodeModeCallScheduler({ limiter: new CodeModeServerLimiter() }),
+		onToolStart,
 	});
 }
 
@@ -311,6 +320,39 @@ describe("code mode call dispatch", () => {
 		expect(await handlerFor(host, [binding("read")])(call(1, "read", { path: "a.ts" }))).toBe("read changed.ts");
 		expect(scheduled).toStrictEqual(["changed.ts"]);
 		expect(resultCalls.map(({ input }) => input)).toStrictEqual([{ path: "changed.ts" }]);
+	});
+
+	it("reports a call as its tool starts, with the input the policy returned, and none that never starts", async () => {
+		const reported: unknown[] = [];
+		let finish: () => void = () => {};
+		const write = tool(
+			"write",
+			async (_id, args) => {
+				reported.push(`runs ${String(args.path)}`);
+				await new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+				throw new Error("the disk is full");
+			},
+			{ executionMode: "sequential" },
+		);
+		const { host } = fakeHost({
+			tools: [write],
+			decide: ({ input }) =>
+				input.path === "secret.env" ? { block: true } : { input: { ...input, path: "changed.ts" } },
+		});
+		const handle = handlerFor(host, [binding("write")], (...call) => reported.push(call));
+		const running = handle(call(1, "write", { path: "a.ts" }));
+		const blocked = handle(call(2, "write", { path: "secret.env" }));
+		const controller = new AbortController();
+		const queued = handle(call(3, "write", { path: "b.ts" }, controller.signal));
+		expect(await rejection(blocked)).toMatchObject({ kind: "blocked" });
+		await settle();
+		controller.abort(new Error("the script ended"));
+		expect(await rejection(queued)).toMatchObject({ kind: "cancelled", reason: "not_started" });
+		finish();
+		expect(await rejection(running)).toMatchObject({ kind: "failed" });
+		expect(reported).toStrictEqual([[1, "write", { path: "changed.ts" }], "runs changed.ts"]);
 	});
 
 	it("passes a tool's failure through the tool-result policy and rejects with it", async () => {
