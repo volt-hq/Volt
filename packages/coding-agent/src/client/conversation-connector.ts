@@ -56,14 +56,16 @@ export type ConnectorTarget =
 	| { readonly kind: "startup" }
 	/**
 	 * A conversation by id, such as the one a move led the client to (with
-	 * `cause` when a session change of its own did); with `resume`, the one
-	 * the client lost its connection to.
+	 * `cause` when a session change of its own did, and `cwdOverride` when the
+	 * user confirmed that folder for a conversation whose own is gone); with
+	 * `resume`, the one the client lost its connection to.
 	 */
 	| {
 			readonly kind: "session";
 			readonly sessionId: string;
 			readonly resume?: true;
 			readonly cause?: SessionChangeCause;
+			readonly cwdOverride?: string;
 	  };
 
 /**
@@ -127,6 +129,12 @@ export interface OpenedConversation {
 	readonly workspaceName?: string;
 	/** What the client tells its user about the open, such as options its host did not apply. */
 	readonly notices: readonly string[];
+	/**
+	 * Told the folder the conversation runs in, once the client asked its host:
+	 * one that was open already may run in another than the connector opened it
+	 * with, and it opens there again after a lost connection.
+	 */
+	readonly runsIn?: (cwd: string) => void;
 }
 
 /** How the TUI reaches the conversations of its host. */
@@ -273,6 +281,13 @@ export async function connectThrough(
 		}
 		onOpened?.(opened);
 		await client.connect(opened.transport);
+		const { runsIn, sessionId } = opened;
+		if (runsIn !== undefined) {
+			void client
+				.query("conversation_info", undefined, { conversation: sessionId })
+				.then(({ cwd }) => runsIn(cwd))
+				.catch(() => undefined);
+		}
 		return true;
 	};
 	/**
@@ -314,7 +329,12 @@ export async function connectThrough(
 			moved === undefined || reason === undefined ? undefined : { reason, previousSessionId: moved.from };
 		try {
 			await reach(
-				{ kind: "session", sessionId: target, ...(cause === undefined ? {} : { cause }) },
+				{
+					kind: "session",
+					sessionId: target,
+					...(cause === undefined ? {} : { cause }),
+					...(moved?.cwdOverride === undefined ? {} : { cwdOverride: moved.cwdOverride }),
+				},
 				() => client.moving === target,
 			);
 		} catch (error) {
