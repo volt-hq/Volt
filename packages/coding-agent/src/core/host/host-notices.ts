@@ -2,9 +2,9 @@
  * What the host tells a conversation's users on its own: an Anthropic
  * subscription login billing extra usage, and a `models.json` it could not
  * read. The live feed raises the first as a notice when the conversation
- * changes to such a model; the `resources` query lists both as they hold when
- * a local client asks. A `models.json` error names the agent directory, so it
- * never reaches the live lane, which paired devices read.
+ * changes to such a model or starts a run on one; the `resources` query lists
+ * both as they hold when a local client asks. A `models.json` error names the
+ * agent directory, so it never reaches the live lane, which paired devices read.
  */
 
 import type { Api, Model } from "@hansjm10/volt-ai";
