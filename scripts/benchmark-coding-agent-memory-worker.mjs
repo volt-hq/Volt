@@ -218,7 +218,7 @@ async function writeExtensionFixture(context) {
 	await mkdir(dirname(extensionPath), { recursive: true });
 	await writeFile(
 		extensionPath,
-		`import { writeFileSync } from "node:fs";\nimport { Type } from "@hansjm10/volt-ai";\nimport { defineTool } from "@hansjm10/volt-coding-agent";\n\nexport default function (volt) {\n\tvolt.on("session_start", () => {\n\t\twriteFileSync(${JSON.stringify(markerPath)}, "started\\n");\n\t});\n\tvolt.registerTool(defineTool({\n\t\tname: "benchmark_extension",\n\t\tlabel: "Benchmark extension",\n\t\tdescription: "Exercise the memory benchmark extension loader",\n\t\tparameters: Type.Object({ value: Type.String() }),\n\t\tasync execute(_id, params) {\n\t\t\treturn { content: [{ type: "text", text: \`extension:\${params.value}\` }], details: {} };\n\t\t},\n\t}));\n}\n`,
+		`import { writeFileSync } from "node:fs";\nimport { Type } from "@hansjm10/volt-ai";\nimport { defineTool } from "@hansjm10/volt-coding-agent";\n\nexport const manifest = { id: "benchmark-extension", displayName: "Benchmark extension" };\n\nexport default function (volt) {\n\tvolt.on("session_start", () => {\n\t\twriteFileSync(${JSON.stringify(markerPath)}, "started\\n");\n\t});\n\tvolt.registerTool(defineTool({\n\t\tname: "benchmark_extension",\n\t\tlabel: "Benchmark extension",\n\t\tdescription: "Exercise the memory benchmark extension loader",\n\t\tparameters: Type.Object({ value: Type.String() }),\n\t\tasync execute(_id, params) {\n\t\t\treturn { content: [{ type: "text", text: \`extension:\${params.value}\` }], details: {} };\n\t\t},\n\t}));\n}\n`,
 		"utf8",
 	);
 	return { extensionPath, markerPath };
@@ -234,7 +234,10 @@ async function runExtension(context) {
 	});
 	try {
 		const extensionRunner = created.runtime.conversation.session.extensionRunner;
-		assert.deepEqual(extensionRunner.getExtensionPaths(), [fixture.extensionPath]);
+		assert.deepEqual(
+			extensionRunner.getExtensions().map((extension) => extension.path),
+			[fixture.extensionPath],
+		);
 		assert(extensionRunner.getAllRegisteredTools().some((tool) => tool.definition.name === "benchmark_extension"));
 		assert.equal(extensionRunner.hasHandlers("session_start"), true);
 		assert.equal((await readFile(fixture.markerPath, "utf8")).trim(), "started");
@@ -388,5 +391,6 @@ async function main() {
 
 main().catch((error) => {
 	process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
-	process.exitCode = 1;
+	// The checkpoint channel's open stdin would keep the process alive.
+	process.exit(1);
 });
