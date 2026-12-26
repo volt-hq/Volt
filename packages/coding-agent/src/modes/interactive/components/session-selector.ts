@@ -858,9 +858,7 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 		this.searchLoadSeq += 1;
 		const loaded = this.scope === "all" ? this.allSessions : this.currentSessions;
 		if (!query.trim()) {
-			this.header.setLoading(false);
-			this.sessionList.setSessions(loaded ?? [], this.scope === "all");
-			this.requestRender();
+			this.showScope();
 			return;
 		}
 		// Until the search answers, the list shows what it finds in the loaded sessions, not in those the last
@@ -1047,37 +1045,23 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	}
 
 	private toggleScope(): void {
-		const query = this.sessionList.getSearchQuery();
-		if (this.scope === "current") {
-			this.scope = "all";
-			this.header.setScope(this.scope);
-			if (query.trim()) {
-				this.queueSearch(query);
-				return;
-			}
-
-			if (this.allSessions !== null) {
-				this.header.setLoading(false);
-				this.sessionList.setSessions(this.allSessions, true);
-				this.requestRender();
-				return;
-			}
-
-			if (!this.allLoading) {
-				void this.loadScope("all", "toggle");
-			}
-			return;
-		}
-
-		this.scope = "current";
+		this.scope = this.scope === "current" ? "all" : "current";
 		this.header.setScope(this.scope);
-		if (query.trim()) {
-			this.queueSearch(query);
-			return;
-		}
-		this.header.setLoading(this.currentLoading);
-		this.sessionList.setSessions(this.currentSessions ?? [], false);
+		const query = this.sessionList.getSearchQuery();
+		if (query.trim()) this.queueSearch(query);
+		else this.showScope();
+	}
+
+	/** With nothing typed, list the scope's sessions, and load them unless they are loaded or being loaded. */
+	private showScope(): void {
+		const all = this.scope === "all";
+		const loaded = all ? this.allSessions : this.currentSessions;
+		const loading = all ? this.allLoading : this.currentLoading;
+		this.header.setLoading(loading);
+		// Rows already there may stay until All has come, but the current folder never shows another folder's.
+		if (loaded || !all) this.sessionList.setSessions(loaded ?? [], all);
 		this.requestRender();
+		if (!loaded && !loading) void this.loadScope(this.scope, "toggle");
 	}
 
 	showEntries(count: number): void {
