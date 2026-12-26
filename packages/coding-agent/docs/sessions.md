@@ -23,6 +23,8 @@ volt --session <id|path> # Resume by partial ID, or import a JSONL snapshot by p
 volt --fork <id|path>    # Fork by partial ID, or import a JSONL snapshot as a new session
 ```
 
+Volt looks up a partial ID among this directory's sessions first, and only when none of them fits, among all sessions of the store. When exactly one session of this directory fits, Volt opens it, even if sessions of other directories fit too. When several fit, Volt opens none of them: it lists up to ten, newest first, each with its whole ID and its name or first message, and exits with code 1. Give more of the ID, or choose the session with `volt -r`.
+
 `volt -c` continues your most recent session of the directory and not a subagent's, even when the subagent wrote last. If the directory has only subagents' sessions, it starts a new one. Reopen a subagent's session with `volt -r`, `/resume`, or `volt --session <id>`. A copy made with `/fork` or `/clone` in a subagent's session, or imported from a snapshot of one (`/import`, or a path given to `--session` or `--fork`), still counts as a subagent's and is reopened the same way. A copy made with `volt --fork <id>` counts as yours, and `volt -c` continues it.
 
 In interactive Volt, `--session` with the ID of a session from another directory offers to fork it into the current directory.
