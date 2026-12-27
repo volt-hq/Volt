@@ -269,7 +269,7 @@ describe("TUI Kitty image cleanup", () => {
 		}
 	});
 
-	it("does not use cursor-up placement for Kitty images taller than the viewport", async () => {
+	it("slices Kitty images taller than the viewport without moving cursor up past terminal height", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
@@ -291,7 +291,14 @@ describe("TUI Kitty image cleanup", () => {
 			);
 			const imageFrame = image.render(40);
 			const imageLines = imageFrame.lines;
-			const imageSequence = imageFrame.images[0]?.renderSequence(0, imageLines.length) ?? "";
+			const placement = imageFrame.images[0]!;
+			const firstSlice =
+				placement.renderSequence(0, terminal.rows, { placementOnly: false, moveCursor: false }) ?? "";
+			const secondSlice =
+				placement.renderSequence(terminal.rows, imageLines.length - terminal.rows, {
+					placementOnly: true,
+					moveCursor: false,
+				}) ?? "";
 			assert.ok(imageLines.length > terminal.rows, "test image should exceed the viewport height");
 
 			component.setFrame(
@@ -301,10 +308,11 @@ describe("TUI Kitty image cleanup", () => {
 			await terminal.waitForRender();
 
 			const writes = terminal.getWrites();
-			assert.ok(writes.includes(imageSequence), "image placement should be drawn");
+			assert.ok(writes.includes(firstSlice), "first viewport-sized Kitty slice should be uploaded and placed");
+			assert.ok(writes.includes(secondSlice), "remaining rows should be placed in a follow-up Kitty slice");
 			assert.ok(
-				!writes.includes(`\x1b[${imageLines.length - 1}A\r${imageSequence}`),
-				"taller-than-viewport images must keep the #4461 first-row placement path",
+				!writes.includes(`\x1b[${imageLines.length - 1}A`),
+				"taller-than-viewport images must never cursor-up past terminal height",
 			);
 
 			tui.stop();
@@ -434,6 +442,108 @@ describe("TUI Kitty image cleanup", () => {
 		assert.ok(writes.includes("live-1-edited"));
 
 		tui.stop();
+	});
+
+	it("fullRender slices tall Kitty/Sixel images into viewport-sized chunks and avoids overwriting tall iTerm2 images", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 3);
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+
+		const slices: Array<{ hidden: number; visible: number; placementOnly: boolean }> = [];
+		const tallKitty: ImagePlacement = {
+			top: 0,
+			left: 0,
+			columns: 4,
+			rows: 7,
+			protocol: "kitty",
+			imageId: 901,
+			hiddenTopRows: 0,
+			contentKey: "tall-kitty-901",
+			renderSequence: (hidden, visible, opts) => {
+				slices.push({ hidden, visible, placementOnly: opts?.placementOnly ?? false });
+				return opts?.placementOnly
+					? `\x1b_Ga=p,q=2,C=1,i=901,r=${visible},y=${hidden};\x1b\\`
+					: `\x1b_Ga=T,f=100,q=2,C=1,i=901,r=${visible},y=${hidden};AAAA\x1b\\`;
+			},
+		};
+		component.setFrame(createRenderFrame(["r0", "r1", "r2", "r3", "r4", "r5", "r6"], [tallKitty]));
+		tui.start();
+		await terminal.waitForRender();
+
+		assert.deepStrictEqual(slices, [
+			{ hidden: 0, visible: 3, placementOnly: false },
+			{ hidden: 3, visible: 3, placementOnly: true },
+			{ hidden: 6, visible: 1, placementOnly: true },
+		]);
+		const kittyWrites = terminal.getWrites();
+		assert.ok(!kittyWrites.includes("\x1b[6A"), "tall image must never issue cursor-up taller than terminal height");
+		tui.stop();
+
+		const itermTerminal = new LoggingVirtualTerminal(40, 3);
+		const itermTui = new TuiMainScreen(itermTerminal);
+		const itermComp = new TestComponent();
+		itermTui.addChild(itermComp);
+		const tallIterm: ImagePlacement = {
+			top: 0,
+			left: 0,
+			columns: 4,
+			rows: 5,
+			protocol: "iterm2",
+			hiddenTopRows: 0,
+			contentKey: "tall-iterm",
+			renderSequence: () => "\x1b]1337;File=inline=1:AAAA\x07",
+		};
+		itermComp.setFrame(createRenderFrame(["", "", "", "", "", "after"], [tallIterm]));
+		itermTui.start();
+		await itermTerminal.waitForRender();
+
+		const itermWrites = itermTerminal.getWrites();
+		assert.ok(itermWrites.includes("\x1b]1337;File=inline=1:AAAA\x07"));
+		assert.ok(!itermWrites.includes("\x1b7"), "tall iTerm2 emit must not save/restore cursor across scroll");
+		assert.ok(
+			itermWrites.includes("\x1b]1337;File=inline=1:AAAA\x07\r\nafter"),
+			"must not emit extra blank rows after tall iTerm2 image",
+		);
+		itermTui.stop();
+	});
+
+	it("restoreRenderState retains non-Kitty images so hiding a Sixel image across a mode switch clears its rows", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 6);
+		const firstTui = new TuiMainScreen(terminal);
+		const firstComp = new TestComponent();
+		firstTui.addChild(firstComp);
+
+		const sixelPlacement: ImagePlacement = {
+			top: 1,
+			left: 0,
+			columns: 4,
+			rows: 2,
+			protocol: "sixel",
+			imageId: 303,
+			hiddenTopRows: 0,
+			contentKey: "sixel-303",
+			renderSequence: () => "\x1bP0;1;0q#0;2;0;0;0#0~~\x1b\\",
+		};
+		firstComp.setFrame(createRenderFrame(["top", "", "", "bottom"], [sixelPlacement]));
+		firstTui.start();
+		await terminal.waitForRender();
+		const saved = firstTui.captureRenderState();
+		firstTui.stop({ preserveScreen: true });
+		terminal.clearWrites();
+
+		// Return to main screen with identical text lines, but the Sixel image has been hidden/removed.
+		const secondTui = new TuiMainScreen(terminal);
+		const secondComp = new TestComponent();
+		secondTui.addChild(secondComp);
+		secondTui.restoreRenderState(saved);
+		secondComp.setFrame(createRenderFrame(["top", "", "", "bottom"], []));
+		secondTui.start();
+		await terminal.waitForRender();
+
+		const writes = terminal.getWrites();
+		assert.ok(writes.includes("\x1b[2K"), "removing a Sixel image across mode switch must erase its rows");
+		secondTui.stop();
 	});
 
 	it("re-emits a Sixel image when a lower HStack sibling row changes", async () => {

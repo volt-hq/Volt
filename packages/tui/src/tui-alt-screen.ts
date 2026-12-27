@@ -598,6 +598,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 
 		const terminalRows = Math.max(1, this.terminal.rows);
+		const uploadedKittyIds = new Set<number>();
 		let buffer = "";
 		for (let i = 0; i < lines.length; i++) {
 			const rowImages = imagesByTop.get(i);
@@ -609,35 +610,67 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					}
 				}
 				const blockRows = blockEnd - i + 1;
-				if (blockRows <= terminalRows) {
+				const blockImages: ImagePlacement[] = [];
+				for (let r = i; r <= blockEnd; r++) {
+					for (const img of imagesByTop.get(r) ?? []) blockImages.push(img);
+				}
+				const hasITerm2 = blockImages.some((img) => img.protocol === "iterm2");
+				if (blockRows > terminalRows && hasITerm2) {
+					// iTerm2 cannot crop vertically and scrolls naturally on emit; do not save/restore cursor
+					// or emit \x1b[2K erases over rows covered by an iTerm2 image.
+					let coveredUntil = i - 1;
 					for (let r = i; r <= blockEnd; r++) {
-						buffer += `${r > i ? "\r\n" : ""}\r\x1b[2K${lines[r] ?? ""}`;
-					}
-					if (blockRows > 1) buffer += `\x1b[${blockRows - 1}A`;
-					for (let r = i; r <= blockEnd; r++) {
+						if (r <= coveredUntil) continue;
+						buffer += `\r\x1b[2K${lines[r] ?? ""}`;
 						for (const img of imagesByTop.get(r) ?? []) {
 							const visibleRows = Math.min(img.rows, lines.length - img.top);
+							if (visibleRows <= 0) continue;
 							const seq = img.renderSequence(img.hiddenTopRows, visibleRows, { moveCursor: false });
 							if (!seq) continue;
 							const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
-							buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+							if (img.protocol === "iterm2") {
+								buffer += `\r${colMove}${seq}`;
+								coveredUntil = Math.max(coveredUntil, img.top + visibleRows - 1);
+							} else {
+								buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+							}
 						}
-						if (r < blockEnd) buffer += "\x1b[1B";
+						buffer += "\r\n";
 					}
-					buffer += "\r\n";
 					i = blockEnd;
 					continue;
 				}
-				// Image block taller than the terminal: emit on the first row without cursor-up.
-				buffer += `\r\x1b[2K${lines[i] ?? ""}`;
-				for (const img of rowImages) {
-					const visibleRows = Math.min(img.rows, lines.length - img.top);
-					const seq = img.renderSequence(img.hiddenTopRows, visibleRows, { moveCursor: false });
-					if (!seq) continue;
-					const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
-					buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+				// Emit the block in vertical slices <= terminalRows so cursor-up never clamps off-screen.
+				for (let chunkStart = i; chunkStart <= blockEnd; chunkStart += terminalRows) {
+					const chunkEnd = Math.min(blockEnd, chunkStart + terminalRows - 1);
+					const chunkRows = chunkEnd - chunkStart + 1;
+					for (let r = chunkStart; r <= chunkEnd; r++) {
+						buffer += `${r > chunkStart ? "\r\n" : ""}\r\x1b[2K${lines[r] ?? ""}`;
+					}
+					if (chunkRows > 1) buffer += `\x1b[${chunkRows - 1}A`;
+					for (let r = chunkStart; r <= chunkEnd; r++) {
+						for (const img of blockImages) {
+							if (img.top + img.rows <= chunkStart || Math.max(chunkStart, img.top) !== r) continue;
+							const visibleBottom = Math.min(chunkEnd + 1, img.top + img.rows);
+							const visibleRows = visibleBottom - r;
+							if (visibleRows <= 0) continue;
+							const hiddenOffset = r - img.top;
+							const placementOnly =
+								img.protocol === "kitty" && img.imageId !== undefined && uploadedKittyIds.has(img.imageId);
+							const seq = img.renderSequence(img.hiddenTopRows + hiddenOffset, visibleRows, {
+								placementOnly,
+								moveCursor: false,
+							});
+							if (!seq) continue;
+							if (img.protocol === "kitty" && img.imageId !== undefined) uploadedKittyIds.add(img.imageId);
+							const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+							buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+						}
+						if (r < chunkEnd) buffer += "\x1b[1B";
+					}
+					buffer += "\r\n";
 				}
-				buffer += "\r\n";
+				i = blockEnd;
 				continue;
 			}
 			buffer += `\r\x1b[2K${lines[i] ?? ""}\r\n`;
@@ -695,11 +728,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		images: readonly ImagePlacement[],
 		height: number,
 	): {
-		placementOnlyIds: Set<number>;
+		previouslyUploadedKeys: Map<number, unknown>;
 		evictedImageDeletion: string;
 	} {
 		const visibleImageIds = new Set<number>();
-		const placementOnlyIds = new Set<number>();
+		const previouslyUploadedKeys = new Map<number, unknown>();
 		const nextVisibleEntries = new Map<number, CachedKittyImage>();
 		for (const image of images) {
 			if (
@@ -711,9 +744,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				continue;
 			}
 			visibleImageIds.add(image.imageId);
-			const cachedImage = this.uploadedKittyImages.get(image.imageId);
-			if (cachedImage && cachedImage.contentKey === image.contentKey) {
-				placementOnlyIds.add(image.imageId);
+			if (!previouslyUploadedKeys.has(image.imageId)) {
+				const cachedImage = this.uploadedKittyImages.get(image.imageId);
+				if (cachedImage) previouslyUploadedKeys.set(image.imageId, cachedImage.contentKey);
 			}
 			nextVisibleEntries.set(image.imageId, {
 				contentKey: image.contentKey,
@@ -752,7 +785,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			cachedOffscreenTransmissionBytes -= cachedImage.transmissionBytes;
 			cachedOffscreenDecodedBytes -= cachedImage.decodedBytes;
 		}
-		return { placementOnlyIds, evictedImageDeletion };
+		return { previouslyUploadedKeys, evictedImageDeletion };
 	}
 
 	protected override invalidateScreenSize(): void {
@@ -1912,7 +1945,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const preparedKitty =
 			redrawImages && hasKitty
 				? this.prepareKittyPlacements(screenFrame.images, height)
-				: { placementOnlyIds: new Set<number>(), evictedImageDeletion: "" };
+				: { previouslyUploadedKeys: new Map<number, unknown>(), evictedImageDeletion: "" };
 
 		let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
 		const screenCleared = fullRedraw || (imagesNeedRedraw && hasRasterClearProtocol);
@@ -1949,7 +1982,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 
 		if (redrawImages) {
-			const uploadedInFrame = new Map<number, unknown>();
+			const currentUploadedKeys = new Map<number, unknown>(preparedKitty.previouslyUploadedKeys);
 			for (const image of screenFrame.images) {
 				if (image.top >= height || image.top + image.rows <= 0) continue;
 				const clipTop = Math.max(0, -image.top);
@@ -1959,8 +1992,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				const kittyId = image.protocol === "kitty" ? image.imageId : undefined;
 				const placementOnly =
 					kittyId !== undefined &&
-					(preparedKitty.placementOnlyIds.has(kittyId) ||
-						(uploadedInFrame.has(kittyId) && uploadedInFrame.get(kittyId) === image.contentKey));
+					currentUploadedKeys.has(kittyId) &&
+					currentUploadedKeys.get(kittyId) === image.contentKey;
 				const seq = image.renderSequence(image.hiddenTopRows + clipTop, visibleRows, {
 					placementOnly,
 					moveCursor: false,
@@ -1968,10 +2001,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				if (!seq) {
 					if (kittyId !== undefined && !placementOnly) {
 						this.uploadedKittyImages.delete(kittyId);
+						currentUploadedKeys.delete(kittyId);
 					}
 					continue;
 				}
-				if (kittyId !== undefined) uploadedInFrame.set(kittyId, image.contentKey);
+				if (kittyId !== undefined) currentUploadedKeys.set(kittyId, image.contentKey);
 				buffer += `\x1b[${visibleTop + 1};${image.left + 1}H${seq}`;
 			}
 		}

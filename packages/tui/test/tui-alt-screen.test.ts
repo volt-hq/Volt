@@ -3357,4 +3357,115 @@ describe("TuiAltScreen component mouse events", () => {
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
+
+	it("formatExitFrame slices Kitty/Sixel blocks taller than terminalRows and emits tall iTerm2 without erasing rows", async () => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		await terminal.waitForRender();
+
+		const eventCount = terminal.events.length;
+		const slices: Array<{ hidden: number; visible: number; placementOnly: boolean }> = [];
+		const tallKitty = {
+			top: 0,
+			left: 0,
+			columns: 4,
+			rows: 7,
+			protocol: "kitty" as const,
+			imageId: 808,
+			hiddenTopRows: 0,
+			contentKey: "exit-tall-kitty",
+			renderSequence: (hidden: number, visible: number, opts?: { placementOnly?: boolean }) => {
+				slices.push({ hidden, visible, placementOnly: opts?.placementOnly ?? false });
+				return opts?.placementOnly
+					? `\x1b_Ga=p,q=2,C=1,i=808,r=${visible},y=${hidden};\x1b\\`
+					: `\x1b_Ga=T,f=100,q=2,C=1,i=808,r=${visible},y=${hidden};AAAA\x1b\\`;
+			},
+		};
+		const tallIterm = {
+			top: 7,
+			left: 0,
+			columns: 4,
+			rows: 5,
+			protocol: "iterm2" as const,
+			hiddenTopRows: 0,
+			contentKey: "exit-tall-iterm",
+			renderSequence: () => "\x1b]1337;File=inline=1:BBBB\x07",
+		};
+		tui.stop({
+			exitTranscript: () => [
+				createRenderFrame(
+					["k0", "k1", "k2", "k3", "k4", "k5", "k6", "i0", "i1", "i2", "i3", "i4", "tail"],
+					[tallKitty, tallIterm],
+				),
+			],
+		});
+
+		assert.deepStrictEqual(slices, [
+			{ hidden: 0, visible: 3, placementOnly: false },
+			{ hidden: 3, visible: 3, placementOnly: true },
+			{ hidden: 6, visible: 1, placementOnly: true },
+		]);
+		const writes = terminal.events
+			.slice(eventCount)
+			.filter((event): event is { type: "write"; data: string } => event.type === "write")
+			.map((event) => event.data)
+			.join("");
+		assert.ok(!writes.includes("\x1b[6A"), "must not move cursor up more than terminalRows - 1");
+		assert.ok(writes.includes("\x1b]1337;File=inline=1:BBBB\x07\r\n"));
+		assert.ok(
+			!writes.includes("\x1b7\x1b]1337;File=inline=1:BBBB\x07\x1b8"),
+			"tall iTerm2 must not wrap in DECSC/DECRC",
+		);
+		assert.ok(!writes.includes("i1"), "must not emit erase rows over tall iTerm2 image body");
+		assert.ok(writes.includes("tail"));
+	});
+
+	it("uploads a new Kitty payload when a second placement in the same frame reuses an uploaded imageId with a different contentKey", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			const makePlacement = (top: number, key: string, payload: string) => ({
+				top,
+				left: 0,
+				columns: 2,
+				rows: 1,
+				protocol: "kitty" as const,
+				imageId: 909,
+				hiddenTopRows: 0,
+				contentKey: key,
+				renderSequence: (_hidden: number, _visible: number, opts?: { placementOnly?: boolean }) =>
+					opts?.placementOnly
+						? `\x1b_Ga=p,q=2,C=1,c=2,r=1,i=909;\x1b\\`
+						: `\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=909;${payload}\x1b\\`,
+			});
+
+			let placements = [makePlacement(0, "key-A", "AAAA")];
+			tui.setLayoutRoot({
+				render: () => createRenderFrame(["", "", "", ""], placements),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			const eventCount = terminal.events.length;
+			placements = [makePlacement(0, "key-A", "AAAA"), makePlacement(1, "key-B", "BBBB")];
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			const secondWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			const reuseA = secondWrites.indexOf("a=p,q=2,C=1,c=2,r=1,i=909;");
+			const uploadB = secondWrites.indexOf("a=T,f=100,q=2,C=1,c=2,r=1,i=909;BBBB");
+			assert.ok(reuseA >= 0, "first placement matching previously uploaded key-A should reuse with a=p");
+			assert.ok(uploadB > reuseA, "second placement with different key-B must transmit with a=T, not reuse key-A");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
 });

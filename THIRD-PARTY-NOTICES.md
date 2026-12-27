@@ -49,8 +49,10 @@ features.
 Volt's pure-Rust Node-API image probing and terminal graphics encoder; npm
 selects its optional native platform package across all eight supported targets,
 and standalone archives stage the matching platform prebuild under
-`native/volt-image/prebuilds/` alongside `LICENSES/volt-image-LICENSE-{MIT,APACHE}.txt`.
-Installing with `--omit=optional` falls back to text image descriptions.
+`native/volt-image/prebuilds/` alongside `LICENSES/volt-image-LICENSE-{MIT,APACHE}.txt`
+and the checksum-pinned Rust dependency license tree under `LICENSES/volt-image-rust/`
+(recorded in `compliance/volt-image.json`). Installing with `--omit=optional`
+falls back to text image descriptions.
 
 This notice is not a substitute for the applicable license texts or the
 release owner's review. Before creating a public release tag, verify the

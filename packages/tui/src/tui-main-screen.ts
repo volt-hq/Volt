@@ -20,6 +20,7 @@ function isTermuxSession(): boolean {
 
 export interface TuiMainScreenRenderState {
 	previousLines: string[];
+	previousImages: ImagePlacement[];
 	previousWidth: number;
 	previousHeight: number;
 	cursorRow: number;
@@ -88,6 +89,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	captureRenderState(): TuiMainScreenRenderState {
 		return {
 			previousLines: [...this.previousLines],
+			previousImages: this.previousImages.map((image) => ({ ...image })),
 			previousWidth: this.previousWidth,
 			previousHeight: this.previousHeight,
 			cursorRow: this.cursorRow,
@@ -101,7 +103,11 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
 		this.previousLines = [...state.previousLines];
-		this.previousImages = [];
+		// Leaving fullscreen clears Kitty images globally, whereas Sixel/iTerm2 rasters survive on the main screen;
+		// retain non-Kitty placements so hiding/removing them across a mode switch still erases their rows.
+		this.previousImages = state.previousImages
+			.filter((image) => image.protocol !== "kitty")
+			.map((image) => ({ ...image }));
 		this.previousKittyImageIds = new Set();
 		this.previousWidth = state.previousWidth;
 		this.previousHeight = state.previousHeight;
@@ -482,6 +488,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				buffer += "\r\n".repeat(skippedRows);
 			}
 			const imagesByTop = this.groupImagesByTop(newImages, newLines.length);
+			const uploadedKittyIds = new Set<number>();
 			for (let i = renderStart; i < newLines.length; i++) {
 				if (i > renderStart) buffer += "\r\n";
 				const line = newLines[i];
@@ -490,7 +497,74 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				if (rowImages && rowImages.length > 0) {
 					const blockEnd = this.computeImageBlockEnd(i, newLines.length - 1, imagesByTop);
 					const blockRows = blockEnd - i + 1;
-					if (blockRows > 1 && blockRows <= height) {
+					const blockImages: ImagePlacement[] = [];
+					for (let r = i; r <= blockEnd; r++) {
+						for (const img of imagesByTop.get(r) ?? []) blockImages.push(img);
+					}
+					const hasITerm2 = blockImages.some((img) => img.protocol === "iterm2");
+					if (blockRows > height && hasITerm2) {
+						// iTerm2 cannot crop vertically and scrolls naturally when emitted; avoid \x1b7...\x1b8 or trailing
+						// newlines over rows covered by an iTerm2 image that would shift or overwrite the image.
+						let coveredUntil = i - 1;
+						for (let r = i; r <= blockEnd; r++) {
+							if (r <= coveredUntil) continue;
+							if (r > i) buffer += "\r\n";
+							buffer += newLines[r] ?? "";
+							for (const img of imagesByTop.get(r) ?? []) {
+								const visibleRows = Math.min(img.rows, newLines.length - img.top);
+								if (visibleRows <= 0) continue;
+								const seq = img.renderSequence(img.hiddenTopRows, visibleRows, { moveCursor: false });
+								if (!seq) continue;
+								const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+								if (img.protocol === "iterm2") {
+									buffer += `\r${colMove}${seq}`;
+									coveredUntil = Math.max(coveredUntil, img.top + visibleRows - 1);
+								} else {
+									buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+								}
+							}
+						}
+						i = blockEnd;
+						continue;
+					}
+					if (blockRows > height) {
+						// Emit tall Kitty/Sixel blocks in viewport-sized vertical slices so cursor-up never clamps.
+						const sliceHeight = Math.max(1, height);
+						for (let chunkStart = i; chunkStart <= blockEnd; chunkStart += sliceHeight) {
+							const chunkEnd = Math.min(blockEnd, chunkStart + sliceHeight - 1);
+							const chunkRows = chunkEnd - chunkStart + 1;
+							if (chunkStart > i) buffer += "\r\n";
+							for (let r = chunkStart; r <= chunkEnd; r++) {
+								buffer += r === chunkStart ? `${newLines[r] ?? ""}` : `\r\n${newLines[r] ?? ""}`;
+							}
+							if (chunkRows > 1) buffer += `\x1b[${chunkRows - 1}A`;
+							for (let r = chunkStart; r <= chunkEnd; r++) {
+								for (const img of blockImages) {
+									if (img.top + img.rows <= chunkStart || Math.max(chunkStart, img.top) !== r) continue;
+									const visibleBottom = Math.min(chunkEnd + 1, img.top + img.rows);
+									const visibleRows = visibleBottom - r;
+									if (visibleRows <= 0) continue;
+									const hiddenOffset = r - img.top;
+									const placementOnly =
+										img.protocol === "kitty" &&
+										img.imageId !== undefined &&
+										uploadedKittyIds.has(img.imageId);
+									const seq = img.renderSequence(img.hiddenTopRows + hiddenOffset, visibleRows, {
+										placementOnly,
+										moveCursor: false,
+									});
+									if (!seq) continue;
+									if (img.protocol === "kitty" && img.imageId !== undefined) uploadedKittyIds.add(img.imageId);
+									const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+									buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+								}
+								if (r < chunkEnd) buffer += "\x1b[1B";
+							}
+						}
+						i = blockEnd;
+						continue;
+					}
+					if (blockRows > 1) {
 						buffer += line;
 						for (let r = i + 1; r <= blockEnd; r++) {
 							buffer += `\r\n${newLines[r] ?? ""}`;

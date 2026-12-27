@@ -359,6 +359,34 @@ describe("Sixel and native terminal image support", () => {
 		}
 	});
 
+	it("preserves cached native handles when width changes keep contentKey unchanged or during alternating layout probes", () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const png = encodeRgbaPng(10, 4, solidRgba(10, 4, [10, 200, 30, 255]));
+			const image = new Image(png, "image/png", { fallbackColor: (value) => value }, { maxWidthCells: 10 });
+
+			const first = image.render(120);
+			assert.ok(first.images[0]?.renderSequence(0, 4)?.includes("\x1bP0;1;0q"));
+			assert.strictEqual(getPreparedImageStats().images, 1);
+
+			// Resizing 120 -> 119 leaves maxWidth = 10 and contentKey identical; handle must remain cached.
+			const resizedSameMax = image.render(119);
+			assert.strictEqual(resizedSameMax.images[0]?.contentKey, first.images[0]?.contentKey);
+			assert.strictEqual(getPreparedImageStats().images, 1, "unchanged contentKey must not dispose cached handle");
+
+			// Probing at a narrower width without emitting must not dispose the emitted handle.
+			image.render(8);
+			assert.strictEqual(getPreparedImageStats().images, 1, "unemitted probe width must not evict emitted handle");
+
+			image.dispose();
+			assert.strictEqual(getPreparedImageStats().images, 0, "dispose must release all owned prepared handles");
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("renders truecolor half-block fallback when requested without native graphics protocol", () => {
 		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 20 });

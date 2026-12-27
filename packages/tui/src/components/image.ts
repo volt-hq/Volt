@@ -60,7 +60,7 @@ export class Image implements Component {
 	private readonly theme: ImageTheme;
 	private readonly options: ImageOptions;
 	private imageId: number | undefined;
-	private cachedPreparedKey: string | undefined;
+	private readonly ownedPreparedKeys = new Set<string>();
 
 	private cachedFrame: RenderFrame | undefined;
 	private cachedWidth: number | undefined;
@@ -89,10 +89,8 @@ export class Image implements Component {
 	}
 
 	invalidate(): void {
-		if (this.cachedPreparedKey !== undefined) {
-			releasePreparedImage(this.cachedPreparedKey);
-			this.cachedPreparedKey = undefined;
-		}
+		for (const key of this.ownedPreparedKeys) releasePreparedImage(key);
+		this.ownedPreparedKeys.clear();
 		this.cachedFrame = undefined;
 		this.cachedWidth = undefined;
 		this.cachedGeneration = undefined;
@@ -100,10 +98,8 @@ export class Image implements Component {
 
 	/** Release native prepared pixel buffers retained for this image. Safe to call repeatedly. */
 	dispose(): void {
-		if (this.cachedPreparedKey !== undefined) {
-			releasePreparedImage(this.cachedPreparedKey);
-			this.cachedPreparedKey = undefined;
-		}
+		for (const key of this.ownedPreparedKeys) releasePreparedImage(key);
+		this.ownedPreparedKeys.clear();
 		this.cachedFrame = undefined;
 		this.cachedWidth = undefined;
 		this.cachedGeneration = undefined;
@@ -113,12 +109,6 @@ export class Image implements Component {
 		const generation = getImageRenderGeneration();
 		if (this.cachedFrame && this.cachedWidth === width && this.cachedGeneration === generation) {
 			return this.cachedFrame;
-		}
-
-		// Width or terminal generation changed: drop this instance's prior prepared handle.
-		if (this.cachedPreparedKey !== undefined) {
-			releasePreparedImage(this.cachedPreparedKey);
-			this.cachedPreparedKey = undefined;
 		}
 
 		const maxWidth = Math.max(1, Math.min(width - 2, this.options.maxWidthCells ?? 60));
@@ -172,8 +162,8 @@ export class Image implements Component {
 			const background = getTerminalBackgroundColor();
 			const bgKey = background ? `${background[0]},${background[1]},${background[2]}` : "none";
 			const contentKey = `${this.instanceId}:${imageId}:${generation}:${protocol}:${maxWidth}x${maxHeight}:${quality}:${bgKey}`;
-			this.cachedPreparedKey = contentKey;
 			const sourceBytes = this.sourceBytes;
+			const ownedPreparedKeys = this.ownedPreparedKeys;
 
 			const willResizeForKitty =
 				protocol === "kitty" &&
@@ -207,6 +197,7 @@ export class Image implements Component {
 					return null;
 				}
 				registerPreparedImage(contentKey, handle);
+				ownedPreparedKeys.add(contentKey);
 				return handle;
 			};
 

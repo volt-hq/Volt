@@ -18,7 +18,10 @@ export class HStack extends Stack {
 
 		const intrinsicWidths = entries.map((entry) => {
 			const frame = entry.component.render(safeWidth);
-			return frame.lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
+			let max = 0;
+			for (const line of frame.lines) max = Math.max(max, visibleWidth(line));
+			for (const image of frame.images) max = Math.max(max, image.left + image.columns);
+			return max;
 		});
 		const widths = allocateStackSizes(entries, intrinsicWidths, safeWidth, this.gap);
 		const rendered = entries.map((entry, index) =>
@@ -40,10 +43,13 @@ export class HStack extends Stack {
 				result[target] = compositeLayoutLine(result[target]!, frame.lines[row]!, x, childWidth, safeWidth);
 			}
 			for (const image of frame.images) {
+				if (image.columns <= 0 || image.left < 0 || image.left + image.columns > childWidth) continue;
+				const left = image.left + x;
+				if (left + image.columns > safeWidth) continue;
 				images.push({
 					...image,
 					top: image.top + offset,
-					left: image.left + x,
+					left,
 				});
 			}
 			x += childWidth + this.gap;

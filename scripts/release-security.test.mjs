@@ -2255,6 +2255,25 @@ test("published packages and binary build include the repository license and not
 	assert.match(standaloneBuild, /does not exactly match compliance\/volt-image\.json/);
 	assert.match(standaloneBuild, /"volt-image-rust"/);
 	assert.match(standaloneBuild, /native\/volt-image\/prebuilds/);
+	const tuiNativeLoader = readFileSync("packages/tui/src/native-loader.ts", "utf8");
+	const tuiTerminalImage = readFileSync("packages/tui/src/terminal-image.ts", "utf8");
+	const loadVoltImageStart = tuiTerminalImage.indexOf("function loadVoltImage()");
+	assert.ok(loadVoltImageStart >= 0, "terminal-image.ts must define loadVoltImage()");
+	const loadVoltImageSource = tuiTerminalImage.slice(loadVoltImageStart);
+	assert.match(tuiNativeLoader, /export const isStandaloneBinary =/);
+	assert.match(tuiNativeLoader, /__VOLT_STANDALONE__/);
+	assert.match(
+		loadVoltImageSource,
+		/if \(isStandaloneBinary\) \{[\s\S]*?"native",\s*"volt-image",\s*"prebuilds"[\s\S]*?return cachedVoltImage;\s*\}/,
+	);
+	assert.ok(
+		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("resolveOptionalModulePath("),
+		"standalone SEA must load volt-image exclusively from its sidecar before any node_modules lookup",
+	);
+	assert.ok(
+		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("loadOptionalModule("),
+		"standalone SEA must load volt-image exclusively from its sidecar before loadOptionalModule",
+	);
 	assert.match(standaloneBuild, /git.*ls-files/);
 	assert.match(standaloneBuild, /binary-metafile\.json/);
 	assert.match(standaloneBuild, /binary-license-manifest\.json/);

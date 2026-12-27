@@ -96,7 +96,11 @@ function measureHeight(context: LayoutContext, component: Component, width: numb
 }
 
 function measureWidth(context: LayoutContext, component: Component, width: number): number {
-	return renderCached(context, component, width).lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
+	const frame = renderCached(context, component, width);
+	let max = 0;
+	for (const line of frame.lines) max = Math.max(max, visibleWidth(line));
+	for (const image of frame.images) max = Math.max(max, image.left + image.columns);
+	return max;
 }
 
 function withParent(box: LayoutBox, parent: LayoutBox): LayoutBox {
@@ -381,14 +385,16 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 			if (partial && image.protocol === "iterm2") continue;
 
 			const left = box.rect.x + image.left;
-			const visibleCols = Math.min(image.columns, Math.max(0, totalWidth - left));
-			if (visibleCols <= 0) continue;
+			const clipLeft = Math.max(box.clip.x, 0);
+			const clipRight = Math.min(box.clip.x + box.clip.width, totalWidth);
+			// Protocols do not crop horizontally, so drop placements that would bleed outside box.clip.
+			if (image.columns <= 0 || left < clipLeft || left + image.columns > clipRight) continue;
 
 			screenImages.push({
 				...image,
 				top: visibleTop,
 				left,
-				columns: visibleCols,
+				columns: image.columns,
 				rows: visibleRows,
 				hiddenTopRows: image.hiddenTopRows + hiddenDelta,
 			});

@@ -876,4 +876,99 @@ describe("viewport layout", () => {
 		);
 		assert.strictEqual(stripTerminalSequences(frame.lines[0] ?? "").trimEnd(), "left  界x");
 	});
+
+	it("measures intrinsic image width in auto-sized HStack children and clips overflowing images to box.clip", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const image = new Image(
+				solidPngBase64(40, 20),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 4, maxHeightCells: 2, imageId: 701 },
+			);
+			const stack = new HStack([image, { component: new Text("caption", 0, 0), basis: 0, grow: 1 }], { gap: 1 });
+
+			// Direct HStack.render() and renderLayoutFrame() must both measure the auto-sized Image (> 0) instead of omitting it.
+			const direct = stack.render(20);
+			assert.strictEqual(direct.images.length, 1);
+			assert.strictEqual(direct.images[0]?.left, 0);
+			assert.ok((direct.images[0]?.columns ?? 0) > 0);
+			assert.ok(direct.lines[0]?.includes("caption"));
+
+			const laidOut = renderLayoutFrame(stack, 20, 2, () => {});
+			assert.strictEqual(laidOut.images.length, 1);
+			assert.strictEqual(laidOut.images[0]?.left, 0);
+			assert.ok((laidOut.images[0]?.columns ?? 0) > 0);
+			assert.ok(laidOut.lines[0]?.includes("caption"));
+
+			// A fixed 4-column image component without explicit basis measures as 4 columns and places sibling after gap.
+			const exactImageComponent = {
+				render: () =>
+					createRenderFrame(
+						["", ""],
+						[
+							{
+								top: 0,
+								left: 0,
+								columns: 4,
+								rows: 2,
+								protocol: "kitty" as const,
+								imageId: 703,
+								hiddenTopRows: 0,
+								contentKey: "exact-703",
+								renderSequence: () => "\x1b_Ga=T,f=100,q=2,C=1,c=4,r=2,i=703;AAAA\x1b\\",
+							},
+						],
+					),
+				invalidate: () => {},
+			};
+			const exactStack = new HStack([exactImageComponent, { component: new Text("cap", 0, 0), basis: 0, grow: 1 }], {
+				gap: 1,
+			});
+			const exactDirect = exactStack.render(20);
+			assert.deepStrictEqual(
+				{ left: exactDirect.images[0]?.left, columns: exactDirect.images[0]?.columns },
+				{ left: 0, columns: 4 },
+			);
+			assert.strictEqual(stripTerminalSequences(exactDirect.lines[0] ?? "").indexOf("cap"), 5);
+			const exactLaidOut = renderLayoutFrame(exactStack, 20, 2, () => {});
+			assert.deepStrictEqual(
+				{ left: exactLaidOut.images[0]?.left, columns: exactLaidOut.images[0]?.columns },
+				{ left: 0, columns: 4 },
+			);
+			assert.strictEqual(stripTerminalSequences(exactLaidOut.lines[0] ?? "").indexOf("cap"), 5);
+
+			// An image overflowing its split-pane clip width must be dropped rather than bleeding into the sibling pane.
+			const overflowingComponent = {
+				render: () =>
+					createRenderFrame(
+						["", ""],
+						[
+							{
+								top: 0,
+								left: 0,
+								columns: 12,
+								rows: 2,
+								protocol: "kitty" as const,
+								imageId: 702,
+								hiddenTopRows: 0,
+								contentKey: "overflow-702",
+								renderSequence: () => "\x1b_Ga=T,f=100,q=2,C=1,c=12,r=2,i=702;AAAA\x1b\\",
+							},
+						],
+					),
+				invalidate: () => {},
+			};
+			const split = new HStack([
+				{ component: overflowingComponent, basis: 6, shrink: 0 },
+				{ component: new Text("sibling", 0, 0), basis: 10, shrink: 0 },
+			]);
+			assert.strictEqual(renderLayoutFrame(split, 16, 2, () => {}).images.length, 0);
+			assert.strictEqual(split.render(16).images.length, 0);
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
 });

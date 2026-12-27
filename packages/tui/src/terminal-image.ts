@@ -10,7 +10,7 @@ import type {
 	PreparedTerminalImage,
 	PrepareTerminalImageOptions,
 } from "@hansjm10/volt-image";
-import { loadNativeAddon, loadOptionalModule, resolveOptionalModulePath } from "./native-loader.ts";
+import { isStandaloneBinary, loadNativeAddon, loadOptionalModule, resolveOptionalModulePath } from "./native-loader.ts";
 import { terminalEnv, terminalLocal } from "./terminal-context.ts";
 
 interface VoltImageNative {
@@ -64,7 +64,25 @@ function voltImagePlatformTargets(): string[] {
 function loadVoltImage(): VoltImageNative | null {
 	if (cachedVoltImage !== undefined) return cachedVoltImage;
 
-	// On Windows, stage the native .node addon outside the install directory before loading so running
+	// Standalone SEA binaries must load exclusively from their staged sidecar beside process.execPath
+	// and never walk ancestor node_modules directories or honor NAPI_RS_NATIVE_LIBRARY_PATH.
+	if (isStandaloneBinary) {
+		const targets = voltImagePlatformTargets();
+		const sidecarCandidates = targets.map((target) =>
+			path.join(
+				path.dirname(process.execPath),
+				"native",
+				"volt-image",
+				"prebuilds",
+				target,
+				`volt-image.${target}.node`,
+			),
+		);
+		cachedVoltImage = loadNativeAddon(sidecarCandidates, isVoltImageNative) ?? null;
+		return cachedVoltImage;
+	}
+
+	// On Windows (npm/source), stage the native .node addon outside the install directory before loading so running
 	// processes never hold DLL locks that block npm upgrades or self-updates.
 	if (process.platform === "win32") {
 		const targets = voltImagePlatformTargets();
@@ -79,34 +97,13 @@ function loadVoltImage(): VoltImageNative | null {
 			const pkgResolved = resolveOptionalModulePath(`@hansjm10/volt-image-${target}/${binaryName}`);
 			if (pkgResolved) winCandidates.add(pkgResolved);
 			if (wrapperPkg) winCandidates.add(path.join(path.dirname(wrapperPkg), binaryName));
-			winCandidates.add(
-				path.join(path.dirname(process.execPath), "native", "volt-image", "prebuilds", target, binaryName),
-			);
 		}
 		cachedVoltImage = loadNativeAddon([...winCandidates], isVoltImageNative) ?? null;
 		return cachedVoltImage;
 	}
 
 	const pkg = loadOptionalModule("@hansjm10/volt-image", isVoltImageNative);
-	if (pkg && (pkg.isNativeAvailable ? pkg.isNativeAvailable() : true)) {
-		cachedVoltImage = pkg;
-		return pkg;
-	}
-
-	// Standalone SEA binaries ship the target prebuild beside process.execPath.
-	const targets = voltImagePlatformTargets();
-	const sidecarCandidates = targets.map((target) =>
-		path.join(
-			path.dirname(process.execPath),
-			"native",
-			"volt-image",
-			"prebuilds",
-			target,
-			`volt-image.${target}.node`,
-		),
-	);
-	const sidecar = loadNativeAddon(sidecarCandidates, isVoltImageNative);
-	cachedVoltImage = sidecar ?? null;
+	cachedVoltImage = pkg && (pkg.isNativeAvailable ? pkg.isNativeAvailable() : true) ? pkg : null;
 	return cachedVoltImage;
 }
 

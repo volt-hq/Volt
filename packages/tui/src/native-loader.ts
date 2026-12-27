@@ -5,7 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
+declare const __VOLT_STANDALONE__: boolean | undefined;
+
 const moduleUrl: string | undefined = import.meta.url;
+export const isStandaloneBinary =
+	(typeof __VOLT_STANDALONE__ !== "undefined" && __VOLT_STANDALONE__ === true) || !moduleUrl;
 const cjsRequire = createRequire(moduleUrl || pathToFileURL(process.execPath).href);
 const WINDOWS_NATIVE_CACHE_DIRECTORY = path.join(os.tmpdir(), "volt-tui-native");
 
