@@ -18,7 +18,7 @@ import {
 	mcpTransportToDto,
 	serverMatchesToolFilters,
 } from "./config.ts";
-import type { McpMetadataCache } from "./metadata-cache.ts";
+import { type McpMetadataCache, metadataForCategory } from "./metadata-cache.ts";
 import type { McpOAuthStore } from "./oauth-store.ts";
 import { redactMcpText } from "./safety.ts";
 import {
@@ -324,18 +324,17 @@ export class McpServerSupervisor {
 				const metadata = await this.commitMetadata(() => {
 					// The refresh may have been overtaken while waiting to commit. Publish the cache and live state together.
 					checkCurrent();
-					const cached = this.cachedMetadata;
 					const updated = this.metadataCache.set(
 						this.server.id,
 						{
 							server: this.server.id,
 							...(serverVersion ? { serverVersion: `${serverVersion.name}@${serverVersion.version}` } : {}),
 							configHash: hashMcpServerConfig(this.server),
-							tools: refreshTools
-								? uniqueByName(tools ?? []).filter((tool) => serverMatchesToolFilters(this.server, tool.name))
-								: (cached?.tools ?? []),
-							resources: refreshResources ? (resources ?? []) : (cached?.resources ?? []),
-							prompts: refreshPrompts ? (prompts ?? []) : (cached?.prompts ?? []),
+							tools: uniqueByName(tools ?? []).filter((tool) =>
+								serverMatchesToolFilters(this.server, tool.name),
+							),
+							resources: resources ?? [],
+							prompts: prompts ?? [],
 						},
 						refreshedCategories,
 					);
@@ -420,11 +419,15 @@ export class McpServerSupervisor {
 	}
 
 	findCachedTool(toolName: string): SdkTool | undefined {
-		return this.cachedMetadata?.tools.find((tool) => tool.name === toolName);
+		const cached = metadataForCategory(this.cachedMetadata, hashMcpServerConfig(this.server), "tools");
+		return cached?.tools.find((tool) => tool.name === toolName);
 	}
 
 	getSummary(): McpServerSummary {
-		const cachedMetadata = this.cachedMetadata;
+		// Status changes during compact discovery must not clone tool schemas.
+		const cached = this.metadataCache.getDiscovery(this.server.id);
+		const configHash = hashMcpServerConfig(this.server);
+		const tools = metadataForCategory(cached, configHash, "tools")?.tools;
 		return {
 			id: this.server.id,
 			displayName: this.server.displayName,
@@ -437,14 +440,13 @@ export class McpServerSupervisor {
 			status: this.statusValue,
 			authState: this.authStateValue,
 			toolCounts: {
-				cached: cachedMetadata?.tools.length ?? 0,
-				...(this.liveToolCountValue !== undefined ? { live: this.liveToolCountValue } : {}),
-				enabled:
-					cachedMetadata?.tools.filter((tool) => serverMatchesToolFilters(this.server, tool.name)).length ?? 0,
+				cached: tools?.length ?? 0,
+				...(tools && this.liveToolCountValue !== undefined ? { live: this.liveToolCountValue } : {}),
+				enabled: tools?.filter((tool) => serverMatchesToolFilters(this.server, tool.name)).length ?? 0,
 			},
 			...omitUndefined({
-				resourceCount: cachedMetadata?.resources.length,
-				promptCount: cachedMetadata?.prompts.length,
+				resourceCount: metadataForCategory(cached, configHash, "resources")?.resourceCount,
+				promptCount: metadataForCategory(cached, configHash, "prompts")?.promptCount,
 			}),
 			recentCalls: this.recentCalls,
 			...(this.lastErrorValue ? { lastError: this.lastErrorValue } : {}),

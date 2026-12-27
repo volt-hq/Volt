@@ -17,7 +17,12 @@ import {
 	serverTrustsToolRead,
 } from "./config.ts";
 import type { McpConfigWriter } from "./config-writer.ts";
-import { type McpDiscoveryMetadata, type McpMetadataCache, toMcpDiscoveryMetadata } from "./metadata-cache.ts";
+import {
+	type McpDiscoveryMetadata,
+	type McpMetadataCache,
+	metadataForCategory,
+	toMcpDiscoveryMetadata,
+} from "./metadata-cache.ts";
 import {
 	completeMcpOAuthBrowserAuth,
 	type McpOAuthCallback,
@@ -1017,7 +1022,7 @@ export class McpManager {
 		) {
 			const refreshed = await this.refreshInspectedTools(supervisor, signal, context.restrictedTrustedRead);
 			metadata = refreshed ? toMcpDiscoveryMetadata(refreshed) : this.metadataCache.getDiscovery(server.id);
-			if (metadata?.configHash !== hashMcpServerConfig(server)) metadata = undefined;
+			metadata = metadataForCategory(metadata, hashMcpServerConfig(server), "tools");
 		}
 		const tools = (metadata?.tools ?? [])
 			.filter((tool) => serverMatchesToolFilters(server, tool.name))
@@ -1553,9 +1558,9 @@ export class McpManager {
 			| undefined,
 		categories: readonly McpMetadataCategory[] = ALL_METADATA_CATEGORIES,
 	): boolean {
-		if (metadata && metadata.configHash !== hashMcpServerConfig(supervisor.server)) {
-			return true;
-		}
+		if (!metadata) return true;
+		const configHash = hashMcpServerConfig(supervisor.server);
+		if (categories.some((category) => !metadataForCategory(metadata, configHash, category))) return true;
 		return this.metadataCache.isStale(
 			metadata,
 			getServerTimeoutMs(supervisor.server, this.config.settings, "refresh"),
@@ -1583,7 +1588,8 @@ export class McpManager {
 	): Promise<McpServerMetadata | undefined> {
 		const cached = restricted ? undefined : this.freshToolMetadata(supervisor);
 		if (cached) return cached;
-		return (await this.refreshInspectedTools(supervisor, signal, restricted)) ?? supervisor.cachedMetadata;
+		const metadata = (await this.refreshInspectedTools(supervisor, signal, restricted)) ?? supervisor.cachedMetadata;
+		return metadataForCategory(metadata, hashMcpServerConfig(supervisor.server), "tools");
 	}
 
 	/** Return the refresh result, or undefined to read the current cache. Never catch a withdrawn wait. */

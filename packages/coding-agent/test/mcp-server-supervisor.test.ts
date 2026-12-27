@@ -317,7 +317,7 @@ describe("MCP metadata refresh validity", () => {
 					const { supervisor, serve, started, expectSuperseded } = createDiscoveryFixture();
 					serve(["seed"]);
 					const before = seeded ? await supervisor.refreshMetadata() : undefined;
-					const counts = supervisor.getSummary().toolCounts;
+					const { toolCounts, resourceCount, promptCount } = supervisor.getSummary();
 					vi.advanceTimersByTime(100);
 					serve(["old", "extra"], category);
 					const refresh = supervisor.refreshMetadata();
@@ -326,8 +326,19 @@ describe("MCP metadata refresh validity", () => {
 					else await supervisor.setEnabled(false);
 					const after = supervisor.getSummary();
 					expect(after.status).toBe(action === "disconnect" ? "disconnected" : "disabled");
-					expect(after.toolCounts).toEqual(counts);
+					if (action === "disable") {
+						expect(after.toolCounts).toEqual({ cached: 0, enabled: 0 });
+						expect(after).not.toHaveProperty("resourceCount");
+						expect(after).not.toHaveProperty("promptCount");
+						expect(supervisor.findCachedTool("seed")).toBeUndefined();
+					}
 					await expectSuperseded(refresh, outcome, before);
+					if (action === "disable") await supervisor.setEnabled(true);
+					const visible = supervisor.getSummary();
+					expect(visible.toolCounts).toEqual(toolCounts);
+					expect(visible.resourceCount).toBe(resourceCount);
+					expect(visible.promptCount).toBe(promptCount);
+					expect(supervisor.findCachedTool("seed")).toEqual(before?.tools[0]);
 				},
 			);
 
