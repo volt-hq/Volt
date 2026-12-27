@@ -1,6 +1,6 @@
-import png from "@jimp/js-png";
 import { expect, it, vi } from "vitest";
 import { readVideo } from "../src/core/tools/video-read.ts";
+import { encodeRgbaPng } from "../src/utils/png-encode.ts";
 import { ffmpeg, images, mediaAvailable, read, withRecording } from "./video-fixtures.ts";
 
 const range = { path: "-a & b's (clip).mov", start_seconds: 0, end_seconds: 0.2 };
@@ -88,7 +88,7 @@ it.runIf(mediaAvailable("libx264"))(
 );
 
 it("never returns partial, extra, mistimed or over-budget images", async () => {
-	const image = png().encode({ data: Buffer.alloc(16), width: 2, height: 2 });
+	const image = encodeRgbaPng(2, 2, Buffer.alloc(16));
 	await expect(readVideo(source({}, image), range)).resolves.toMatchObject({ details: { timestamps: [0] } });
 	await expect(readVideo(source({}, image, 1), range)).rejects.toThrow(/manifest/);
 	for (const bytes of [Buffer.alloc(0), image.subarray(0, -1), Buffer.concat([image, image])]) {
