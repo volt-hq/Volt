@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { writeDurableAtomicFileSync } from "../utils/durable-atomic-write.ts";
+import { jsonFileErrorReason } from "../utils/json.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { ensurePrivateDirectorySync, hardenPrivateRegularFileSync } from "../utils/private-files.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -395,6 +396,8 @@ export interface SettingsManagerCreateOptions {
 }
 
 export interface SettingsStorage {
+	/** The file that holds a scope's settings, which its load error names; a store without files has none. */
+	settingsPath?(scope: SettingsScope): string;
 	readCurrent(scope: SettingsScope): string | undefined;
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
 }
@@ -424,7 +427,7 @@ export class FileSettingsStorage implements SettingsStorage {
 		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
 	}
 
-	private settingsPath(scope: SettingsScope): string {
+	settingsPath(scope: SettingsScope): string {
 		return scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 	}
 
@@ -789,7 +792,9 @@ export class SettingsManager {
 			for (const error of warnings) errors.push({ kind: "warning", scope, error });
 			return { settings, error: null };
 		} catch (cause) {
-			const error = cause instanceof Error ? cause : new Error(String(cause));
+			const reason = jsonFileErrorReason(cause);
+			const path = storage.settingsPath?.(scope);
+			const error = new Error(path === undefined ? reason : `${reason}\n\nFile: ${path}`, { cause });
 			errors.push({ kind: "load", scope, error });
 			return { settings: {}, error };
 		}

@@ -127,7 +127,11 @@ import {
 	VERSION,
 } from "../../config.ts";
 import type { ExtensionUIDialogOptions } from "../../core/extensions/index.ts";
-import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, MODEL_NOT_RESTORED } from "../../core/host/host-notices.ts";
+import {
+	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
+	MCP_JSON_ERROR,
+	MODEL_NOT_RESTORED,
+} from "../../core/host/host-notices.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCompactionSummaryMessage } from "../../core/messages.ts";
@@ -1094,7 +1098,7 @@ export class InteractiveMode {
 			return;
 		}
 
-		if (detection.confidence === "high") {
+		if (detection.confidence === "high" && this.settingsManager.getLoadError("global") === null) {
 			this.settingsManager.setTheme(detection.theme);
 			await this.settingsManager.flush();
 		}
@@ -2752,14 +2756,14 @@ export class InteractiveMode {
 		options?: { unsentDraft?: string },
 	): Promise<void> {
 		const message = error instanceof Error ? error.message : String(error);
-		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
 		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 		this.stop();
-		// Stopping the TUI cancels the render that would show the error, and the
-		// session behind the screen may already be disposed: print it instead.
-		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stderr.write(text));
+		// Print the error only here: stopping the TUI can render the conversation one last time.
+		// The native launcher keeps its terminal raw, where a line feed alone does not return to the first column.
+		const write = (text: string) =>
+			this.view ? this.view.terminal.write(text.replaceAll("\n", "\r\n")) : process.stderr.write(text);
 		write(`${prefix}: ${message}\n`);
 		const unsentDraft = options?.unsentDraft?.trim();
 		if (unsentDraft) {
@@ -7877,6 +7881,13 @@ export class InteractiveMode {
 			this.chatContainer.addChild(new Text(info, 1, 0));
 			this.ui.requestRender();
 		};
+		const heading = theme.bold("MCP Servers");
+		// What the report at the start and after /reload says of the MCP files that could not be used.
+		const configErrors = async (): Promise<string[]> => {
+			const resources = await client.query("resources").catch(() => undefined);
+			const messages = (resources?.notices ?? []).map(({ message }) => message);
+			return messages.filter((text) => text.startsWith(MCP_JSON_ERROR)).map((text) => theme.fg("error", text));
+		};
 		const [action, server] = (args ?? "").split(/\s+/, 2);
 		let servers: QueryResult<"mcp.servers">["servers"];
 		try {
@@ -7894,15 +7905,20 @@ export class InteractiveMode {
 			servers = (await client.query("mcp.servers")).servers;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			showInfo(`${theme.bold("MCP Servers")}\n\n${theme.fg("error", message)}`);
+			showInfo([heading, theme.fg("error", message), ...(await configErrors())].join("\n\n"));
 			return;
 		}
 
+		const errors = await configErrors();
 		if (servers.length === 0) {
-			showInfo("MCP is not configured. Add servers to ~/.volt/agent/mcp.json, .mcp.json, or .volt/mcp.json.");
+			showInfo(
+				errors.length > 0
+					? [heading, ...errors].join("\n\n")
+					: "MCP is not configured. Add servers to ~/.volt/agent/mcp.json, .mcp.json, or .volt/mcp.json.",
+			);
 			return;
 		}
-		let info = `${theme.bold("MCP Servers")}\n`;
+		let info = `${heading}\n`;
 		for (const entry of servers) {
 			const statusColor =
 				entry.status === "ready" || entry.status === "connected"
@@ -7923,7 +7939,7 @@ export class InteractiveMode {
 			info += "\n";
 		}
 		info += `\n${theme.fg("dim", "Use /mcp connect <server>, /mcp refresh <server>, or /mcp disconnect <server>.")}`;
-		showInfo(info);
+		showInfo([info, ...errors].join("\n\n"));
 	}
 
 	private handleChangelogCommand(): void {

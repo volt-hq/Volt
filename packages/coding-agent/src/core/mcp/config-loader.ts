@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME } from "../../config.ts";
+import { jsonFileErrorReason } from "../../utils/json.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import {
 	createEmptyMcpMergedConfig,
@@ -31,7 +32,7 @@ function parseMcpConfigFile(path: string): { config?: McpRawConfigFile; diagnost
 		return {
 			diagnostic: {
 				severity: "error",
-				message: `Failed to read MCP config: ${error instanceof Error ? error.message : String(error)}`,
+				message: `Failed to read MCP config: ${jsonFileErrorReason(error)}`,
 				path,
 			},
 		};

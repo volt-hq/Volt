@@ -28,7 +28,7 @@ import { McpAuditLogger } from "./mcp/audit.ts";
 import { DefaultMcpClientFactory } from "./mcp/client-factory.ts";
 import { loadMcpConfig } from "./mcp/config-loader.ts";
 import { McpConfigWriter } from "./mcp/config-writer.ts";
-import { McpManager } from "./mcp/manager.ts";
+import { McpManager, type McpSetup } from "./mcp/manager.ts";
 import { McpMetadataCache } from "./mcp/metadata-cache.ts";
 import { McpOAuthStore } from "./mcp/oauth-store.ts";
 import { McpOutputStore } from "./mcp/output-store.ts";
@@ -552,12 +552,13 @@ async function createAgentSessionWithTrackedResources(
 	}
 
 	const isSubagentRuntime = options.subagentToolManager?.isSubagentRuntime?.() === true;
-	const createDefaultMcpManager = async (): Promise<McpManager | undefined> => {
+	const createDefaultMcpManager = async (): Promise<McpSetup> => {
 		const mcpProjectTrusted =
 			options.projectTrusted ?? (options.settingsManager ? settingsManager.isProjectTrusted() : false);
 		const mcpConfig = loadMcpConfig({ cwd: projectCwd, agentDir, projectTrusted: mcpProjectTrusted });
+		const { diagnostics } = mcpConfig;
 		if (!mcpConfig.settings.enabled || Object.keys(mcpConfig.servers).length === 0) {
-			return undefined;
+			return { diagnostics };
 		}
 		const mcpOAuthStore = McpOAuthStore.create(agentDir);
 		const manager = new McpManager({
@@ -586,11 +587,11 @@ async function createAgentSessionWithTrackedResources(
 				})
 				.catch(() => undefined);
 		}
-		return manager;
+		return { manager, diagnostics };
 	};
-	const suppliedMcpManager = options.mcpManager;
-	const mcpManager = options.disableMcp ? undefined : (suppliedMcpManager ?? (await createDefaultMcpManager()));
-	if (!options.disableMcp && suppliedMcpManager === undefined && mcpManager !== undefined) {
+	const defaultMcp = options.disableMcp || options.mcpManager ? undefined : await createDefaultMcpManager();
+	const mcpManager = options.disableMcp ? undefined : (options.mcpManager ?? defaultMcp?.manager);
+	if (defaultMcp && mcpManager) {
 		untransferredFinalizers.push(() => mcpManager.dispose());
 	}
 
@@ -798,7 +799,8 @@ async function createAgentSessionWithTrackedResources(
 		lspServerPool: options.lspServerPool,
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
 		mcpManager,
-		mcpManagerFactory: options.disableMcp || suppliedMcpManager ? undefined : createDefaultMcpManager,
+		mcpDiagnostics: defaultMcp?.diagnostics,
+		mcpManagerFactory: defaultMcp ? createDefaultMcpManager : undefined,
 		createSession: createAgentSession,
 	});
 	untransferredFinalizers.length = 0;

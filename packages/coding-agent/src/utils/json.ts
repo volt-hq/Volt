@@ -1,3 +1,14 @@
+/** A JSON file's read or syntax error without V8's excerpts, which can include credentials. */
+export function jsonFileErrorReason(error: unknown): string {
+	if (!(error instanceof SyntaxError)) return error instanceof Error ? error.message : String(error);
+	const { message } = error;
+	if (message.startsWith("Unexpected token")) {
+		const location = message.match(/ at position \d+(?: \(line \d+ column \d+\))?$/)?.[0] ?? "";
+		return `Unexpected token in JSON${location}`;
+	}
+	return message.endsWith(" is not valid JSON") ? "Invalid JSON" : message;
+}
+
 /** Strip `//` line comments and trailing commas from JSON, leaving string literals untouched. */
 export function stripJsonComments(input: string): string {
 	return input

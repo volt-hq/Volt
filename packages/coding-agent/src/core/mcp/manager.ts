@@ -38,6 +38,7 @@ import {
 import type {
 	McpCallerSurface,
 	McpClientFactory,
+	McpConfigDiagnostic,
 	McpDirectToolCandidate,
 	McpGatewayCallResult,
 	McpGatewayExecutionContext,
@@ -56,6 +57,14 @@ import type {
 	McpServerSummary,
 	McpToolSummary,
 } from "./types.ts";
+
+/** What a session loads of its MCP configuration. */
+export interface McpSetup {
+	/** None when MCP is off or no server is left. */
+	readonly manager?: McpManager;
+	/** What reading the configuration files reported, whether a server is left or not. */
+	readonly diagnostics: readonly McpConfigDiagnostic[];
+}
 
 export interface McpManagerOptions {
 	config: McpResolvedConfig;

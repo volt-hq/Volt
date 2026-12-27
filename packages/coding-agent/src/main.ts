@@ -1,7 +1,13 @@
 /** Select a CLI entry before loading its implementation. */
 import chalk from "chalk";
 import { type Args, parseArgs } from "./cli/args.ts";
-import { collectSettingsDiagnostics, isTruthyEnvFlag, reportDiagnostics, type StartupContext } from "./cli/startup.ts";
+import {
+	collectSettingsDiagnostics,
+	isTruthyEnvFlag,
+	reportDiagnostics,
+	type StartupContext,
+	unreadSettings,
+} from "./cli/startup.ts";
 import { resolveAppMode, sessionFlagError, stripCommandProfileArgs } from "./cli/terminal-route.ts";
 import { getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import type { ExtensionDefinition } from "./core/extensions/types.ts";
@@ -210,6 +216,7 @@ export async function main(args: string[], options?: MainOptions) {
 		const { runInteractive } = await import("./main-interactive.ts");
 		return runInteractive(parsed, context, resumeToken);
 	}
+	reportDiagnostics(unreadSettings(startupSettingsManager, "global"));
 	// Keep the conversation host, tools and providers out of the terminal.
 	const { runInProcess } = await import("./main-runtime.ts");
 	return runInProcess(parsed, appMode, context);

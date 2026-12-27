@@ -4,10 +4,8 @@
 
 import { access, readFile, stat } from "node:fs/promises";
 import type { ImageContent } from "@hansjm10/volt-ai";
-import chalk from "chalk";
 import { resolve } from "path";
 import { resolveReadPath } from "../core/tools/path-utils.ts";
-import { terminalView } from "../modes/interactive/terminal-view.ts";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
 
@@ -35,9 +33,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		try {
 			await access(absolutePath);
 		} catch {
-			if (terminalView()) throw new Error(`File not found: ${absolutePath}`);
-			console.error(chalk.red(`Error: File not found: ${absolutePath}`));
-			process.exit(1);
+			throw new Error(`File not found: ${absolutePath}`);
 		}
 
 		// Check if file is empty
@@ -95,9 +91,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 				text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
 			} catch (error: unknown) {
 				const message = error instanceof Error ? error.message : String(error);
-				if (terminalView()) throw new Error(`Could not read file ${absolutePath}: ${message}`);
-				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
-				process.exit(1);
+				throw new Error(`Could not read file ${absolutePath}: ${message}`, { cause: error });
 			}
 		}
 	}
