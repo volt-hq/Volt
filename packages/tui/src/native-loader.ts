@@ -50,9 +50,10 @@ export function loadNativeAddon<T>(
 	return undefined;
 }
 
-export function resolveOptionalModulePath(specifier: string): string | undefined {
+export function resolveOptionalModulePath(specifier: string, fromPath?: string): string | undefined {
 	try {
-		return cjsRequire.resolve(specifier);
+		const resolver = fromPath ? createRequire(fromPath) : cjsRequire;
+		return resolver.resolve(specifier);
 	} catch {
 		return undefined;
 	}

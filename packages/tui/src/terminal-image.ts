@@ -35,14 +35,27 @@ function isVoltImageNative(value: unknown): value is VoltImageNative {
 	);
 }
 
+function readLinuxGlibcVersionRuntime(): string | undefined {
+	const reportApi = process.report as (typeof process.report & { excludeNetwork?: boolean }) | undefined;
+	if (!reportApi?.getReport) return undefined;
+	const hadExcludeNetwork = "excludeNetwork" in reportApi;
+	const previousExcludeNetwork = reportApi.excludeNetwork;
+	try {
+		if (hadExcludeNetwork) reportApi.excludeNetwork = true;
+		const report = reportApi.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+		return report?.header?.glibcVersionRuntime;
+	} finally {
+		if (hadExcludeNetwork && previousExcludeNetwork !== undefined) reportApi.excludeNetwork = previousExcludeNetwork;
+	}
+}
+
 function voltImagePlatformTargets(): string[] {
 	const { platform, arch } = process;
 	if (arch !== "x64" && arch !== "arm64") return [];
 	if (platform === "darwin") return [`darwin-${arch}`];
 	if (platform === "win32") return [`win32-${arch}-msvc`];
 	if (platform === "linux") {
-		const report = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
-		const isMusl = !report?.header?.glibcVersionRuntime;
+		const isMusl = !readLinuxGlibcVersionRuntime();
 		return isMusl ? [`linux-${arch}-musl`, `linux-${arch}-gnu`] : [`linux-${arch}-gnu`, `linux-${arch}-musl`];
 	}
 	return [];
@@ -50,27 +63,28 @@ function voltImagePlatformTargets(): string[] {
 
 function loadVoltImage(): VoltImageNative | null {
 	if (cachedVoltImage !== undefined) return cachedVoltImage;
-	const targets = voltImagePlatformTargets();
 
 	// On Windows, stage the native .node addon outside the install directory before loading so running
 	// processes never hold DLL locks that block npm upgrades or self-updates.
 	if (process.platform === "win32") {
-		const winCandidates: string[] = [];
+		const targets = voltImagePlatformTargets();
+		const wrapperPkg = resolveOptionalModulePath("@hansjm10/volt-image/package.json");
+		const winCandidates = new Set<string>();
 		for (const target of targets) {
 			const binaryName = `volt-image.${target}.node`;
+			const nestedResolved = wrapperPkg
+				? resolveOptionalModulePath(`@hansjm10/volt-image-${target}/${binaryName}`, wrapperPkg)
+				: undefined;
+			if (nestedResolved) winCandidates.add(nestedResolved);
 			const pkgResolved = resolveOptionalModulePath(`@hansjm10/volt-image-${target}/${binaryName}`);
-			if (pkgResolved) winCandidates.push(pkgResolved);
-			const wrapperPkg = resolveOptionalModulePath("@hansjm10/volt-image/package.json");
-			if (wrapperPkg) winCandidates.push(path.join(path.dirname(wrapperPkg), binaryName));
-			winCandidates.push(
+			if (pkgResolved) winCandidates.add(pkgResolved);
+			if (wrapperPkg) winCandidates.add(path.join(path.dirname(wrapperPkg), binaryName));
+			winCandidates.add(
 				path.join(path.dirname(process.execPath), "native", "volt-image", "prebuilds", target, binaryName),
 			);
 		}
-		const staged = loadNativeAddon(winCandidates, isVoltImageNative);
-		if (staged) {
-			cachedVoltImage = staged;
-			return staged;
-		}
+		cachedVoltImage = loadNativeAddon([...winCandidates], isVoltImageNative) ?? null;
+		return cachedVoltImage;
 	}
 
 	const pkg = loadOptionalModule("@hansjm10/volt-image", isVoltImageNative);
@@ -80,6 +94,7 @@ function loadVoltImage(): VoltImageNative | null {
 	}
 
 	// Standalone SEA binaries ship the target prebuild beside process.execPath.
+	const targets = voltImagePlatformTargets();
 	const sidecarCandidates = targets.map((target) =>
 		path.join(
 			path.dirname(process.execPath),
@@ -145,7 +160,7 @@ const images = terminalLocal(() => ({
 	terminalBackground: undefined as readonly [number, number, number] | undefined,
 	imageRenderGeneration: 0,
 	cellDimensions: { widthPx: 9, heightPx: 18 },
-	preparedImages: new Map<number, RegisteredPreparedImage>(),
+	preparedImages: new Map<string, RegisteredPreparedImage>(),
 	preparedBytes: 0,
 }));
 
@@ -363,35 +378,35 @@ function estimatedHandleBytes(handle: PreparedTerminalImage): number {
 	return Math.max(1, handle.byteSize + rasterBytes);
 }
 
-export function registerPreparedImage(id: number, handle: PreparedTerminalImage): void {
-	releasePreparedImage(id);
+export function registerPreparedImage(key: string, handle: PreparedTerminalImage): void {
+	releasePreparedImage(key);
 	const bytes = estimatedHandleBytes(handle);
 	const state = images();
-	state.preparedImages.set(id, { handle, bytes });
+	state.preparedImages.set(key, { handle, bytes });
 	state.preparedBytes += bytes;
 	while (state.preparedImages.size > MAX_PREPARED_IMAGES || state.preparedBytes > MAX_PREPARED_BYTES) {
-		const oldestId = state.preparedImages.keys().next().value;
-		if (oldestId === undefined || oldestId === id) break;
-		releasePreparedImage(oldestId);
+		const oldestKey = state.preparedImages.keys().next().value;
+		if (oldestKey === undefined || oldestKey === key) break;
+		releasePreparedImage(oldestKey);
 	}
 }
 
-export function getRegisteredPreparedImage(id: number): PreparedTerminalImage | undefined {
+export function getRegisteredPreparedImage(key: string): PreparedTerminalImage | undefined {
 	const state = images();
-	const entry = state.preparedImages.get(id);
+	const entry = state.preparedImages.get(key);
 	if (!entry) return undefined;
 	// Refresh LRU recency.
-	state.preparedImages.delete(id);
-	state.preparedImages.set(id, entry);
+	state.preparedImages.delete(key);
+	state.preparedImages.set(key, entry);
 	return entry.handle;
 }
 
-export function releasePreparedImage(id: number): void {
+export function releasePreparedImage(key: string): void {
 	const state = images();
-	const existing = state.preparedImages.get(id);
+	const existing = state.preparedImages.get(key);
 	if (!existing) return;
 	state.preparedBytes = Math.max(0, state.preparedBytes - existing.bytes);
-	state.preparedImages.delete(id);
+	state.preparedImages.delete(key);
 	existing.handle.dispose();
 }
 
@@ -446,13 +461,20 @@ export function getImageDimensions(base64Data: string, _mimeType?: string): Imag
 	}
 }
 
-export function calculateImageCellSize(
+export interface ImageLayoutMetrics {
+	columns: number;
+	rows: number;
+	displayWidthPx: number;
+	displayHeightPx: number;
+}
+
+export function calculateImageLayout(
 	imageDimensions: ImageDimensions,
 	maxWidthCells: number,
 	maxHeightCells?: number,
 	cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 },
 	maxTargetPixels?: number,
-): ImageCellSize {
+): ImageLayoutMetrics {
 	const native = loadVoltImage();
 	if (native) {
 		const layout = native.calculateImageLayout({
@@ -464,7 +486,12 @@ export function calculateImageCellSize(
 			cellHeightPx: Math.max(1, Math.floor(cellDimensions.heightPx)),
 			...(maxTargetPixels === undefined ? {} : { maxTargetPixels: Math.max(1, Math.floor(maxTargetPixels)) }),
 		});
-		return { columns: layout.columns, rows: layout.rows };
+		return {
+			columns: layout.columns,
+			rows: layout.rows,
+			displayWidthPx: layout.displayWidthPx,
+			displayHeightPx: layout.displayHeightPx,
+		};
 	}
 
 	const maxWidth = Math.max(1, Math.floor(maxWidthCells));
@@ -480,14 +507,27 @@ export function calculateImageCellSize(
 		const area = imageWidth * scale * (imageHeight * scale);
 		if (area > maxTargetPixels) scale *= Math.sqrt(maxTargetPixels / area);
 	}
-	const columns = Math.max(1, Math.min(maxWidth, Math.ceil((imageWidth * scale) / cellWidth)));
+	const displayWidthPx = Math.max(1, imageWidth * scale);
+	const displayHeightPx = Math.max(1, imageHeight * scale);
+	const columns = Math.max(1, Math.min(maxWidth, Math.ceil(displayWidthPx / cellWidth)));
 	const rows = Math.max(
 		1,
 		maxHeight === undefined
-			? Math.ceil((imageHeight * scale) / cellHeight)
-			: Math.min(maxHeight, Math.ceil((imageHeight * scale) / cellHeight)),
+			? Math.ceil(displayHeightPx / cellHeight)
+			: Math.min(maxHeight, Math.ceil(displayHeightPx / cellHeight)),
 	);
-	return { columns, rows };
+	return { columns, rows, displayWidthPx, displayHeightPx };
+}
+
+export function calculateImageCellSize(
+	imageDimensions: ImageDimensions,
+	maxWidthCells: number,
+	maxHeightCells?: number,
+	cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 },
+	maxTargetPixels?: number,
+): ImageCellSize {
+	const layout = calculateImageLayout(imageDimensions, maxWidthCells, maxHeightCells, cellDimensions, maxTargetPixels);
+	return { columns: layout.columns, rows: layout.rows };
 }
 
 export function calculateImageRows(

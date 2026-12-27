@@ -2216,6 +2216,45 @@ test("published packages and binary build include the repository license and not
 	assert.match(standaloneBuild, /Workspace filesystem addon checksum mismatch/);
 	assert.match(standaloneBuild, /Workspace filesystem Rust license tree does not exactly match inventory\.json/);
 	assert.match(standaloneBuild, /Standalone workspace filesystem addon fingerprint does not match its manifest/);
+
+	const voltImageCompliance = JSON.parse(readFileSync("compliance/volt-image.json", "utf8"));
+	assert.equal(voltImageCompliance.schemaVersion, 1);
+	assert.equal(voltImageCompliance.package, "@hansjm10/volt-image");
+	assert.equal(
+		JSON.parse(readFileSync("node_modules/@hansjm10/volt-image/package.json", "utf8")).version,
+		voltImageCompliance.version,
+	);
+	assert.match(voltImageCompliance.sourceCommit, /^[0-9a-f]{40}$/);
+	assert.match(voltImageCompliance.cargoLockSha256, /^[0-9a-f]{64}$/);
+	assert.ok(Array.isArray(voltImageCompliance.packages) && voltImageCompliance.packages.length > 0);
+	const voltImageLicenseRoot = `compliance/volt-image-${voltImageCompliance.version}`;
+	const expectedVoltImageLicenses = [];
+	for (const dependency of voltImageCompliance.packages) {
+		assert.ok(Array.isArray(dependency.licenseFiles) && dependency.licenseFiles.length > 0);
+		for (const license of dependency.licenseFiles) {
+			assert.ok(license.path.startsWith(`${voltImageLicenseRoot}/`));
+			assert.equal(createHash("sha256").update(readFileSync(license.path)).digest("hex"), license.sha256);
+			if (license.source !== undefined) assert.match(license.source, /^https:\/\/github\.com\//);
+			expectedVoltImageLicenses.push(license.path);
+		}
+	}
+	const actualVoltImageLicenses = [];
+	const walkVoltImageLicenses = (dir) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const child = `${dir}/${entry.name}`;
+			if (entry.isDirectory()) walkVoltImageLicenses(child);
+			else actualVoltImageLicenses.push(child);
+		}
+	};
+	walkVoltImageLicenses(voltImageLicenseRoot);
+	assert.deepEqual(actualVoltImageLicenses.sort(), expectedVoltImageLicenses.sort());
+	assert.match(standaloneBuild, /compliance", "volt-image\.json"/);
+	assert.match(standaloneBuild, /copyVoltImageAssets/);
+	assert.match(standaloneBuild, /assertStagedVoltImageAddon/);
+	assert.match(standaloneBuild, /volt-image license checksum mismatch/);
+	assert.match(standaloneBuild, /does not exactly match compliance\/volt-image\.json/);
+	assert.match(standaloneBuild, /"volt-image-rust"/);
+	assert.match(standaloneBuild, /native\/volt-image\/prebuilds/);
 	assert.match(standaloneBuild, /git.*ls-files/);
 	assert.match(standaloneBuild, /binary-metafile\.json/);
 	assert.match(standaloneBuild, /binary-license-manifest\.json/);

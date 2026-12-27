@@ -40,6 +40,7 @@ const workspaceFsRoot = join(codingAgentRoot, "native", "workspace-fs");
 const defaultOutputDirectory = join(codingAgentRoot, "binaries");
 const runtimeConfigPath = join(repoRoot, "compliance", "standalone-runtime.json");
 const quickjsConfigPath = join(repoRoot, "compliance", "quickjs-wasi.json");
+const voltImageCompliancePath = join(repoRoot, "compliance", "volt-image.json");
 // The code mode engine, loaded next to the executable; the only WASM file the standalone binary ships.
 const QUICKJS_WASM = "quickjs.wasm";
 // The icon Windows shows for volt.exe in Explorer and Task Manager.
@@ -412,7 +413,84 @@ function assertStagedWorkspaceFsAddon(stageDirectory, target) {
 	root.close();
 }
 
+const SMOKE_PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+	"base64",
+);
+
+function assertStagedVoltImageAddon(stageDirectory, target) {
+	const nativeTarget = workspaceFsTarget(target);
+	const binaryName = `volt-image.${nativeTarget}.node`;
+	const addonPath = join(stageDirectory, "native", "volt-image", "prebuilds", nativeTarget, binaryName);
+	assertRequiredFile(addonPath);
+	const addon = cjsRequire(addonPath);
+	const exports = Object.keys(addon).sort();
+	const expectedExports = [
+		"PrepareTerminalImageTask",
+		"PreparedTerminalImage",
+		"ResizeImageTask",
+		"calculateImageLayout",
+		"prepareTerminalImage",
+		"prepareTerminalImageSync",
+		"probeImage",
+		"resizeImage",
+	];
+	if (JSON.stringify(exports) !== JSON.stringify(expectedExports)) {
+		throw new Error(`Standalone volt-image addon exports are invalid: ${exports.join(", ")}`);
+	}
+	const probed = addon.probeImage(SMOKE_PNG);
+	if (!probed || probed.widthPx !== 1 || probed.heightPx !== 1 || probed.mimeType !== "image/png") {
+		throw new Error(`Standalone volt-image addon probeImage smoke failed: ${JSON.stringify(probed)}`);
+	}
+	const layout = addon.calculateImageLayout({
+		widthPx: 1,
+		heightPx: 1,
+		maxWidthCells: 10,
+		cellWidthPx: 9,
+		cellHeightPx: 18,
+	});
+	if (!layout || layout.columns !== 1 || layout.rows !== 1) {
+		throw new Error(`Standalone volt-image addon calculateImageLayout smoke failed: ${JSON.stringify(layout)}`);
+	}
+	const prepared = addon.prepareTerminalImageSync(SMOKE_PNG, {
+		protocol: "sixel",
+		maxWidthCells: 10,
+		cellWidthPx: 9,
+		cellHeightPx: 18,
+	});
+	if (!prepared) throw new Error("Standalone volt-image addon prepareTerminalImageSync smoke returned null");
+	try {
+		const encoded = prepared.encode();
+		if (!encoded?.sequence?.includes("\x1bP")) {
+			throw new Error("Standalone volt-image addon encode smoke produced no Sixel sequence");
+		}
+	} finally {
+		prepared.dispose();
+	}
+}
+
 function copyVoltImageAssets(stageDirectory, target) {
+	const config = JSON.parse(readFileSync(voltImageCompliancePath, "utf8"));
+	if (
+		config.schemaVersion !== 1 ||
+		config.package !== "@hansjm10/volt-image" ||
+		typeof config.version !== "string" ||
+		!/^[0-9a-f]{40}$/.test(config.sourceCommit ?? "") ||
+		!/^[0-9a-f]{64}$/.test(config.cargoLockSha256 ?? "") ||
+		!Array.isArray(config.packages) ||
+		config.packages.length === 0
+	) {
+		throw new Error("compliance/volt-image.json is malformed");
+	}
+	const wrapperPackageJsonPath = cjsRequire.resolve("@hansjm10/volt-image/package.json");
+	const wrapperRoot = dirname(wrapperPackageJsonPath);
+	const installedVersion = JSON.parse(readFileSync(wrapperPackageJsonPath, "utf8")).version;
+	if (installedVersion !== config.version) {
+		throw new Error(
+			`@hansjm10/volt-image ${installedVersion} is installed, but compliance/volt-image.json pins ${config.version}`,
+		);
+	}
+
 	const nativeTarget = workspaceFsTarget(target);
 	const packageName = `@hansjm10/volt-image-${nativeTarget}`;
 	const binaryName = `volt-image.${nativeTarget}.node`;
@@ -420,7 +498,6 @@ function copyVoltImageAssets(stageDirectory, target) {
 	try {
 		sourceAddon = cjsRequire.resolve(`${packageName}/${binaryName}`);
 	} catch {
-		const wrapperRoot = dirname(cjsRequire.resolve("@hansjm10/volt-image/package.json"));
 		const localCandidate = join(wrapperRoot, binaryName);
 		if (existsSync(localCandidate)) sourceAddon = localCandidate;
 	}
@@ -433,15 +510,48 @@ function copyVoltImageAssets(stageDirectory, target) {
 	copyFileSync(sourceAddon, destinationAddon);
 	chmodSync(destinationAddon, 0o644);
 
-	const wrapperRoot = dirname(cjsRequire.resolve("@hansjm10/volt-image/package.json"));
 	const destinationLicenses = join(stageDirectory, "LICENSES");
 	mkdirSync(destinationLicenses, { recursive: true, mode: 0o755 });
 	for (const licenseFile of ["LICENSE-MIT", "LICENSE-APACHE"]) {
 		const licenseSource = join(wrapperRoot, licenseFile);
-		if (existsSync(licenseSource)) {
-			copyFileSync(licenseSource, join(destinationLicenses, `volt-image-${licenseFile}.txt`));
+		assertRequiredFile(licenseSource);
+		copyFileSync(licenseSource, join(destinationLicenses, `volt-image-${licenseFile}.txt`));
+	}
+
+	const licenseRoot = join(repoRoot, "compliance", `volt-image-${config.version}`);
+	const prefix = `compliance/volt-image-${config.version}/`;
+	const expectedLicenseFiles = new Set();
+	for (const dependency of config.packages) {
+		if (!Array.isArray(dependency.licenseFiles) || dependency.licenseFiles.length === 0) {
+			throw new Error(`compliance/volt-image.json has no license texts for ${dependency.name}@${dependency.version}`);
+		}
+		for (const license of dependency.licenseFiles) {
+			if (
+				typeof license.path !== "string" ||
+				!license.path.startsWith(prefix) ||
+				!/^[0-9a-f]{64}$/.test(license.sha256 ?? "")
+			) {
+				throw new Error(`compliance/volt-image.json has a malformed license record: ${license.path}`);
+			}
+			const relativePath = license.path.slice(prefix.length);
+			const source = join(licenseRoot, ...relativePath.split("/"));
+			assertRequiredFile(source);
+			const digest = createHash("sha256").update(readFileSync(source)).digest("hex");
+			if (digest !== license.sha256) throw new Error(`volt-image license checksum mismatch: ${license.path}`);
+			expectedLicenseFiles.add(relativePath);
 		}
 	}
+	const actualLicenseFiles = collectRegularFiles(licenseRoot);
+	if (actualLicenseFiles.length === 0 || JSON.stringify(actualLicenseFiles) !== JSON.stringify([...expectedLicenseFiles].sort())) {
+		throw new Error(`compliance/volt-image-${config.version} does not exactly match compliance/volt-image.json`);
+	}
+	const destinationRustLicenses = join(destinationLicenses, "volt-image-rust");
+	for (const relativePath of actualLicenseFiles) {
+		const destination = join(destinationRustLicenses, ...relativePath.split("/"));
+		mkdirSync(dirname(destination), { recursive: true, mode: 0o755 });
+		copyFileSync(join(licenseRoot, ...relativePath.split("/")), destination);
+	}
+	copyFileSync(voltImageCompliancePath, join(destinationRustLicenses, "inventory.json"));
 }
 
 function copyReleaseAssets(stageDirectory, target) {
@@ -828,6 +938,7 @@ async function build() {
 	try {
 		copyReleaseAssets(stageDirectory, target);
 		assertStagedWorkspaceFsAddon(stageDirectory, target);
+		assertStagedVoltImageAddon(stageDirectory, target);
 		if (options.stage_assets_only) {
 			assertNoSymlinks(stageDirectory);
 			assertStagedBinarySidecars(stageDirectory, target);

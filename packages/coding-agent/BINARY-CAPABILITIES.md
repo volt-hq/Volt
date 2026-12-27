@@ -22,8 +22,8 @@ binding; `--omit=optional` disables phone transport, and Darwin x64 is unsupport
 Release binaries are built natively for macOS arm64/x64, Linux arm64/x64, and
 Windows arm64/x64. Each archive includes its matching capability-rooted
 workspace filesystem addon, its native `@hansjm10/volt-image` terminal-image
-addon, and the generated Rust dependency license inventory. The official Node.js
-Linux binaries require glibc 2.28 or newer and
+addon, and the Rust dependency license inventories for both addons. The
+official Node.js Linux binaries require glibc 2.28 or newer and
 do not support Alpine/musl, even though the npm package also carries musl
 prebuilds. Windows beta executables are not
 Authenticode-signed; verify the release archive against the published
@@ -32,11 +32,12 @@ injection, not Developer ID notarized.
 
 The standalone's pure-JavaScript resize pipeline locally resizes PNG, JPEG, GIF,
 and BMP; WebP can be sent through when it already fits the inline limits. Inline
-Kitty, Sixel, and half-block terminal previews decode PNG, JPEG, GIF, WebP, and
-BMP via the staged `@hansjm10/volt-image` addon.
+Kitty, iTerm2, and Sixel terminal previews in `volt` decode PNG, JPEG, GIF, and
+WebP via the staged `@hansjm10/volt-image` addon.
 
 See `THIRD-PARTY-NOTICES.md` and the archive's generated
 `binary-license-manifest.json` for the exact embedded runtime and JavaScript
-license inventory. Rust notices are under `LICENSES/workspace-fs-rust/`.
+license inventory. Rust notices are under `LICENSES/workspace-fs-rust/` and
+`LICENSES/volt-image-rust/` (plus `LICENSES/volt-image-LICENSE-{MIT,APACHE}.txt`).
 `standalone-file-manifest.json` records the checksum, size, and mode of every
-other staged archive file, including the matching native addon and notices.
+other staged archive file, including the matching native addons and notices.

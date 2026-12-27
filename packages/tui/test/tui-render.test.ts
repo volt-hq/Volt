@@ -347,14 +347,14 @@ describe("TUI Kitty image cleanup", () => {
 		const component = new TestComponent();
 		tui.addChild(component);
 
-		const initial = kittyFrame(["", "", ""], 1, 2, 88, "AAAA");
+		const initial = kittyFrame(["", "", "below"], 0, 2, 88, "AAAA");
 		const image = initial.images[0]!.renderSequence(0, 2)!;
 		component.setFrame(initial);
 		tui.start();
 		await terminal.waitForRender();
 		terminal.clearWrites();
 
-		component.setFrame(kittyFrame(["covered", "", ""], 1, 2, 88, "AAAA"));
+		component.setFrame(kittyFrame(["covered", "", "below"], 0, 2, 88, "AAAA"));
 		tui.requestRender();
 		await terminal.waitForRender();
 
@@ -365,6 +365,73 @@ describe("TUI Kitty image cleanup", () => {
 		assert.ok(drawIndex >= 0, "unchanged image line should be redrawn after deleting the placement");
 		assert.ok(deleteIndex < drawIndex, "old placement must be deleted before the image line is redrawn");
 		assert.ok(!writes.includes("\x1b[2J"), "reserved row changes should not force a full redraw");
+
+		tui.stop();
+	});
+
+	it("does not redraw an untouched image below a changed line", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 10);
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+
+		const initial = kittyFrame(["header", "sep", "", ""], 2, 2, 91, "BBBB");
+		const image = initial.images[0]!.renderSequence(0, 2)!;
+		component.setFrame(initial);
+		tui.start();
+		await terminal.waitForRender();
+		terminal.clearWrites();
+
+		component.setFrame(kittyFrame(["header-updated", "sep", "", ""], 2, 2, 91, "BBBB"));
+		tui.requestRender();
+		await terminal.waitForRender();
+
+		const writes = terminal.getWrites();
+		assert.ok(writes.includes("header-updated"));
+		assert.ok(!writes.includes(deleteKittyImage(91)), "untouched image below changed row must not be deleted");
+		assert.ok(!writes.includes(image), "untouched image below changed row must not be redrawn");
+
+		tui.stop();
+	});
+
+	it("trimCommittedLines keeps previousImages aligned when a committed image straddles viewport top", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const tui = new TuiMainScreen(terminal);
+		const live = new TestComponent();
+		live.lines = ["live-0", "live-1"];
+		tui.addChild(live);
+
+		// Committed frame: 2 header rows + 4-row Kitty image (rows 2..5).
+		// With 2 live rows (total 8 rows) and terminal height 5, viewportTop = 3, which cuts through the image (rows 2..5).
+		const committed = createRenderFrame(["c0", "c1", "", "", "", ""], [kittyPlacement(2, 4, 95, "CCCC")]);
+		let delivered = false;
+		let replayCount = 0;
+		tui.setScrollback({
+			requestReplay() {
+				delivered = false;
+				replayCount++;
+			},
+			takeCommitted() {
+				if (delivered) return { frames: [], replay: false };
+				delivered = true;
+				return { frames: [committed], replay: replayCount > 0 };
+			},
+		});
+
+		tui.start();
+		await terminal.waitForRender();
+		const redrawsAfterStart = tui.fullRedraws;
+		terminal.clearWrites();
+
+		live.lines = ["live-0", "live-1-edited"];
+		tui.requestRender();
+		await terminal.waitForRender();
+
+		const writes = terminal.getWrites();
+		assert.strictEqual(tui.fullRedraws, redrawsAfterStart, "editing a live row must not force a scrollback replay");
+		assert.ok(!writes.includes("\x1b[3J"), "must not clear scrollback");
+		assert.ok(!writes.includes("\x1b_Ga=T"), "must not duplicate the straddling committed Kitty image");
+		assert.ok(writes.includes("live-1-edited"));
 
 		tui.stop();
 	});

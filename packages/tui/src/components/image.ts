@@ -1,7 +1,7 @@
 import { createRenderFrame, type ImagePlacement, type RenderFrame } from "../render-frame.ts";
 import {
 	allocateImageId,
-	calculateImageCellSize,
+	calculateImageLayout,
 	getCapabilities,
 	getCellDimensions,
 	getImageRenderGeneration,
@@ -49,7 +49,10 @@ function isWithinTerminalImageLimits(bytesLength: number, dimensions: ImageDimen
 	return dimensions.widthPx * dimensions.heightPx <= TERMINAL_IMAGE_LIMITS.maxDecodedPixels;
 }
 
+let nextImageInstanceId = 1;
+
 export class Image implements Component {
+	private readonly instanceId = nextImageInstanceId++;
 	private readonly sourceBytes: Buffer;
 	private readonly mimeType: string;
 	private readonly probedDimensions: ImageDimensions | undefined;
@@ -57,6 +60,7 @@ export class Image implements Component {
 	private readonly theme: ImageTheme;
 	private readonly options: ImageOptions;
 	private imageId: number | undefined;
+	private cachedPreparedKey: string | undefined;
 
 	private cachedFrame: RenderFrame | undefined;
 	private cachedWidth: number | undefined;
@@ -85,7 +89,10 @@ export class Image implements Component {
 	}
 
 	invalidate(): void {
-		if (this.imageId !== undefined) releasePreparedImage(this.imageId);
+		if (this.cachedPreparedKey !== undefined) {
+			releasePreparedImage(this.cachedPreparedKey);
+			this.cachedPreparedKey = undefined;
+		}
 		this.cachedFrame = undefined;
 		this.cachedWidth = undefined;
 		this.cachedGeneration = undefined;
@@ -93,7 +100,10 @@ export class Image implements Component {
 
 	/** Release native prepared pixel buffers retained for this image. Safe to call repeatedly. */
 	dispose(): void {
-		if (this.imageId !== undefined) releasePreparedImage(this.imageId);
+		if (this.cachedPreparedKey !== undefined) {
+			releasePreparedImage(this.cachedPreparedKey);
+			this.cachedPreparedKey = undefined;
+		}
 		this.cachedFrame = undefined;
 		this.cachedWidth = undefined;
 		this.cachedGeneration = undefined;
@@ -105,8 +115,11 @@ export class Image implements Component {
 			return this.cachedFrame;
 		}
 
-		// Width or terminal generation changed: drop any stale native preparation.
-		if (this.imageId !== undefined) releasePreparedImage(this.imageId);
+		// Width or terminal generation changed: drop this instance's prior prepared handle.
+		if (this.cachedPreparedKey !== undefined) {
+			releasePreparedImage(this.cachedPreparedKey);
+			this.cachedPreparedKey = undefined;
+		}
 
 		const maxWidth = Math.max(1, Math.min(width - 2, this.options.maxWidthCells ?? 60));
 		const cellDimensions = getCellDimensions();
@@ -139,14 +152,11 @@ export class Image implements Component {
 						: TERMINAL_IMAGE_LIMITS.sixelBalancedMaxPixels
 					: undefined;
 
-			// Compute exact cell footprint from header dimensions without decoding pixels.
-			let { columns, rows } = calculateImageCellSize(
-				sourceDimensions,
-				maxWidth,
-				maxHeight,
-				cellDimensions,
-				maxTargetPixels,
-			);
+			// Compute exact cell footprint and resized pixel dimensions without decoding pixels.
+			const layout = calculateImageLayout(sourceDimensions, maxWidth, maxHeight, cellDimensions, maxTargetPixels);
+			let { columns, rows } = layout;
+			let targetWidthPx = Math.max(1, Math.round(layout.displayWidthPx));
+			let targetHeightPx = Math.max(1, Math.round(layout.displayHeightPx));
 			if (protocol === "sixel") {
 				const maxColsByWidth = Math.max(1, Math.ceil(TERMINAL_IMAGE_LIMITS.sixelMaxWidth / cellDimensions.widthPx));
 				const maxRowsByHeight = Math.max(
@@ -155,14 +165,33 @@ export class Image implements Component {
 				);
 				columns = Math.min(columns, maxColsByWidth);
 				rows = Math.min(rows, maxRowsByHeight);
+				targetWidthPx = Math.min(targetWidthPx, TERMINAL_IMAGE_LIMITS.sixelMaxWidth);
+				targetHeightPx = Math.min(targetHeightPx, TERMINAL_IMAGE_LIMITS.sixelMaxHeight);
 			}
 
 			const background = getTerminalBackgroundColor();
-			const contentKey = `${imageId}:${generation}:${protocol}:${maxWidth}x${maxHeight}:${quality}`;
+			const bgKey = background ? `${background[0]},${background[1]},${background[2]}` : "none";
+			const contentKey = `${this.instanceId}:${imageId}:${generation}:${protocol}:${maxWidth}x${maxHeight}:${quality}:${bgKey}`;
+			this.cachedPreparedKey = contentKey;
 			const sourceBytes = this.sourceBytes;
 
+			const willResizeForKitty =
+				protocol === "kitty" &&
+				quality === "balanced" &&
+				(sourceDimensions.widthPx > targetWidthPx * 2 || sourceDimensions.heightPx > targetHeightPx * 2);
+			const effectiveWidthPx = protocol === "sixel" || willResizeForKitty ? targetWidthPx : sourceDimensions.widthPx;
+			const effectiveHeightPx =
+				protocol === "sixel" || willResizeForKitty ? targetHeightPx : sourceDimensions.heightPx;
+			const decodedBytes = effectiveWidthPx * effectiveHeightPx * 4;
+			const rawTransmissionBytes = willResizeForKitty
+				? Math.min(sourceBytes.byteLength, decodedBytes)
+				: sourceBytes.byteLength;
+			const transmissionBytes = Math.ceil((rawTransmissionBytes * 4) / 3);
+
+			let decodeFailed = false;
 			const ensurePrepared = (): PreparedTerminalImage | null => {
-				const cached = getRegisteredPreparedImage(imageId);
+				if (decodeFailed) return null;
+				const cached = getRegisteredPreparedImage(contentKey);
 				if (cached) return cached;
 				const handle = prepareTerminalImageHandle(sourceBytes, {
 					protocol,
@@ -173,8 +202,11 @@ export class Image implements Component {
 					...(background === undefined ? {} : { backgroundRgb: background }),
 					quality,
 				});
-				if (!handle) return null;
-				registerPreparedImage(imageId, handle);
+				if (!handle) {
+					decodeFailed = true;
+					return null;
+				}
+				registerPreparedImage(contentKey, handle);
 				return handle;
 			};
 
@@ -188,8 +220,8 @@ export class Image implements Component {
 				imageId,
 				hiddenTopRows: 0,
 				contentKey,
-				transmissionBytes: Math.ceil((sourceBytes.byteLength * 4) / 3),
-				decodedBytes: sourceDimensions.widthPx * sourceDimensions.heightPx * 4,
+				transmissionBytes,
+				decodedBytes,
 				renderSequence: (hiddenTopRows, visibleRows, options) => {
 					const handle = ensurePrepared();
 					if (!handle) return null;

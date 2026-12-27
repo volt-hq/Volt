@@ -290,7 +290,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const expandForImages = (images: readonly ImagePlacement[]): void => {
 			for (const image of images) {
 				const blockEnd = Math.min(maxLine, image.top + image.rows - 1);
-				if (blockEnd < expandedFirstChanged) continue;
+				if (blockEnd < expandedFirstChanged || image.top > expandedLastChanged) continue;
 				expandedFirstChanged = Math.min(expandedFirstChanged, image.top);
 				expandedLastChanged = Math.max(expandedLastChanged, blockEnd);
 			}
@@ -361,11 +361,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private trimCommittedLines(): void {
 		const drop = Math.min(this.committedFrame.lines.length, this.previousViewportTop, this.previousLines.length);
 		if (drop <= 0) return;
+		const trimmedPrevious = sliceRenderFrame(createRenderFrame(this.previousLines, this.previousImages), drop);
 		this.committedFrame = sliceRenderFrame(this.committedFrame, drop);
-		this.previousLines = this.previousLines.slice(drop);
-		this.previousImages = this.previousImages
-			.filter((image) => image.top >= drop)
-			.map((image) => ({ ...image, top: image.top - drop }));
+		this.previousLines = [...trimmedPrevious.lines];
+		this.previousImages = trimmedPrevious.images.map((image) => ({ ...image }));
 		this.cursorRow = Math.max(0, this.cursorRow - drop);
 		this.hardwareCursorRow = Math.max(0, this.hardwareCursorRow - drop);
 		this.maxLinesRendered = Math.max(0, this.maxLinesRendered - drop);

@@ -3185,4 +3185,176 @@ describe("TuiAltScreen component mouse events", () => {
 		tui.stop({ preserveScreen: true });
 		list.dispose();
 	});
+
+	it("formatExitFrame aligns an image block matching terminalRows without scrolling its top row off", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		await terminal.waitForRender();
+
+		const eventCount = terminal.events.length;
+		const fullHeightImage = {
+			top: 0,
+			left: 0,
+			columns: 4,
+			rows: 4,
+			protocol: "kitty" as const,
+			imageId: 404,
+			hiddenTopRows: 0,
+			contentKey: "exit-full-height",
+			renderSequence: () => "\x1b_Ga=T,f=100,q=2,C=1,c=4,r=4,i=404;AAAA\x1b\\",
+		};
+		tui.stop({
+			exitTranscript: () => [createRenderFrame(["r0", "r1", "r2", "r3"], [fullHeightImage])],
+		});
+
+		const writes = terminal.events
+			.slice(eventCount)
+			.filter((event): event is { type: "write"; data: string } => event.type === "write")
+			.map((event) => event.data)
+			.join("");
+		assert.ok(writes.includes("\x1b[3A"), "4-row block in 4-row terminal must move up blockRows - 1 (3) rows");
+		assert.ok(!writes.includes("\x1b[4A"), "must not emit trailing CRLF + blockRows cursor-up");
+		assert.ok(
+			!writes.includes("r3\x1b[0m\x1b]8;;\x07\r\n\x1b[3A"),
+			"final block row must not emit CRLF before cursor-up",
+		);
+	});
+
+	it("uploads Kitty data before emitting placement-only when two placements share imageId and contentKey in one frame", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			const makePlacement = (top: number, left: number) => ({
+				top,
+				left,
+				columns: 2,
+				rows: 1,
+				protocol: "kitty" as const,
+				imageId: 505,
+				hiddenTopRows: 0,
+				contentKey: "shared-key",
+				renderSequence: (_hidden: number, _visible: number, opts?: { placementOnly?: boolean }) =>
+					opts?.placementOnly
+						? "\x1b_Ga=p,q=2,C=1,c=2,r=1,i=505;\x1b\\"
+						: "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=505;AAAA\x1b\\",
+			});
+			tui.setLayoutRoot({
+				render: () => createRenderFrame(["", "", "", ""], [makePlacement(0, 0), makePlacement(1, 0)]),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			const writes = terminal.events
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			const transmitIndex = writes.indexOf("a=T,f=100,q=2,C=1,c=2,r=1,i=505;");
+			const placeIndex = writes.indexOf("a=p,q=2,C=1,c=2,r=1,i=505;");
+			assert.ok(transmitIndex >= 0, "first placement must transmit image data with a=T");
+			assert.ok(placeIndex > transmitIndex, "second placement in same frame may reuse uploaded ID with a=p");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("does not mark out-of-viewport Kitty placements as uploaded before they become visible", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 3);
+			const tui = new TuiAltScreen(terminal);
+			let placementTop = 10;
+			tui.setLayoutRoot({
+				render: () =>
+					createRenderFrame(
+						["a", "b", "c"],
+						[
+							{
+								top: placementTop,
+								left: 0,
+								columns: 2,
+								rows: 1,
+								protocol: "kitty",
+								imageId: 606,
+								hiddenTopRows: 0,
+								contentKey: "offscreen-key",
+								renderSequence: (_hidden, _visible, opts) =>
+									opts?.placementOnly
+										? "\x1b_Ga=p,q=2,C=1,c=2,r=1,i=606;\x1b\\"
+										: "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=606;BBBB\x1b\\",
+							},
+						],
+					),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			const eventCount = terminal.events.length;
+			placementTop = 1;
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			const secondFrameWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(
+				secondFrameWrites.includes("a=T,f=100,q=2,C=1,c=2,r=1,i=606;"),
+				"placement entering viewport for the first time must upload with a=T, not a=p",
+			);
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("triggers Sixel redraw instead of dropping a wide grapheme straddling the right boundary", async () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const terminal = new RecordingTerminal(12, 3);
+			const tui = new TuiAltScreen(terminal);
+			let row0 = "    ok";
+			const placement = {
+				top: 0,
+				left: 0,
+				columns: 4,
+				rows: 2,
+				protocol: "sixel" as const,
+				imageId: 707,
+				hiddenTopRows: 0,
+				contentKey: "sixel-wide-boundary",
+				renderSequence: () => "\x1bP0;1;0q#0;2;0;0;0#0~~\x1b\\",
+			};
+			tui.setLayoutRoot({
+				render: () => createRenderFrame([row0, "    ", "bottom"], [placement]),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			const eventCount = terminal.events.length;
+			// Wide CJK glyph '界' occupies columns [3, 4], straddling rightCol = 4.
+			row0 = "   界ok";
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			const writes = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(writes.includes("界"), "wide grapheme straddling rightCol must not be dropped");
+			assert.ok(writes.includes("\x1b[2J"), "boundary-straddling wide grapheme must trigger full Sixel redraw");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
 });

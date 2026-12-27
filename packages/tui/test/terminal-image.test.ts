@@ -277,7 +277,7 @@ describe("Sixel and native terminal image support", () => {
 					cellHeightPx: 1,
 				});
 				assert.ok(handle);
-				registerPreparedImage(id, handle);
+				registerPreparedImage(`test-${id}`, handle);
 			}
 			assert.strictEqual(getPreparedImageStats().images, 64);
 
@@ -286,6 +286,76 @@ describe("Sixel and native terminal image support", () => {
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("keys prepared handles by contentKey so shared imageIds and older frames never reuse mismatched geometry", () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const wide = encodeRgbaPng(8, 2, solidRgba(8, 2, [255, 0, 0, 255]));
+			const narrow = encodeRgbaPng(2, 2, solidRgba(2, 2, [0, 0, 255, 255]));
+
+			const firstImage = new Image(
+				wide,
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 8, maxHeightCells: 2, imageId: 77 },
+			);
+			const secondImage = new Image(
+				narrow,
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 2, imageId: 77 },
+			);
+
+			const frameWide = firstImage.render(10);
+			const frameResized = firstImage.render(6);
+			const frameSecond = secondImage.render(10);
+
+			assert.notStrictEqual(frameWide.images[0]?.contentKey, frameResized.images[0]?.contentKey);
+			assert.notStrictEqual(frameWide.images[0]?.contentKey, frameSecond.images[0]?.contentKey);
+
+			const seqSecond = frameSecond.images[0]?.renderSequence(0, 2) ?? "";
+			const seqWide = frameWide.images[0]?.renderSequence(0, 2) ?? "";
+			const seqResized = frameResized.images[0]?.renderSequence(0, 2) ?? "";
+
+			assert.ok(seqSecond.includes('"1;1;2;2'), "second image keeps its 2x2 geometry");
+			assert.ok(seqWide.includes('"1;1;8;2'), "earlier cached frame keeps its 8x2 geometry");
+			assert.ok(seqResized.includes('"1;1;4;1'), "resized frame keeps its 4x1 geometry");
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("memoizes failed lazy decodes and computes Kitty memory accounting from resized layout dimensions", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 9, heightPx: 18 });
+		try {
+			// Valid 24-byte PNG header for a 4000x3000 photo, but truncated body (fails decode lazily).
+			const largeHeader = Buffer.alloc(24);
+			Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(largeHeader);
+			largeHeader.writeUInt32BE(13, 8);
+			largeHeader.write("IHDR", 12, "ascii");
+			largeHeader.writeUInt32BE(4000, 16);
+			largeHeader.writeUInt32BE(3000, 20);
+
+			const image = new Image(largeHeader, "image/png", { fallbackColor: (value) => value }, { maxWidthCells: 60 });
+			const frame = image.render(80);
+			const placement = frame.images[0];
+			assert.ok(placement);
+			// Balanced Kitty mode downscales 4000x3000 to ~540x405 (~0.83 MiB), far below unresized 48 MiB.
+			assert.ok(
+				(placement.decodedBytes ?? Number.POSITIVE_INFINITY) < 2 * 1024 * 1024,
+				`expected resized decodedBytes < 2 MiB, got ${placement.decodedBytes}`,
+			);
+			// Repeated renderSequence calls on a truncated payload must fail cleanly and never register a handle.
+			assert.strictEqual(placement.renderSequence(0, placement.rows), null);
+			assert.strictEqual(placement.renderSequence(0, placement.rows), null);
+			assert.strictEqual(getPreparedImageStats().images, 0);
+		} finally {
+			resetCapabilitiesCache();
 		}
 	});
 

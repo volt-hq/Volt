@@ -611,9 +611,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				const blockRows = blockEnd - i + 1;
 				if (blockRows <= terminalRows) {
 					for (let r = i; r <= blockEnd; r++) {
-						buffer += `\r\x1b[2K${lines[r] ?? ""}\r\n`;
+						buffer += `${r > i ? "\r\n" : ""}\r\x1b[2K${lines[r] ?? ""}`;
 					}
-					buffer += `\x1b[${blockRows}A`;
+					if (blockRows > 1) buffer += `\x1b[${blockRows - 1}A`;
 					for (let r = i; r <= blockEnd; r++) {
 						for (const img of imagesByTop.get(r) ?? []) {
 							const visibleRows = Math.min(img.rows, lines.length - img.top);
@@ -691,25 +691,39 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return this.imageProtocol === "kitty" || this.uploadedKittyImages.size > 0 ? deleteAllKittyImages() : "";
 	}
 
-	private prepareKittyPlacements(images: readonly ImagePlacement[]): {
+	private prepareKittyPlacements(
+		images: readonly ImagePlacement[],
+		height: number,
+	): {
 		placementOnlyIds: Set<number>;
 		evictedImageDeletion: string;
 	} {
 		const visibleImageIds = new Set<number>();
 		const placementOnlyIds = new Set<number>();
+		const nextVisibleEntries = new Map<number, CachedKittyImage>();
 		for (const image of images) {
-			if (image.protocol !== "kitty" || image.imageId === undefined) continue;
+			if (
+				image.protocol !== "kitty" ||
+				image.imageId === undefined ||
+				image.top >= height ||
+				image.top + image.rows <= 0
+			) {
+				continue;
+			}
 			visibleImageIds.add(image.imageId);
 			const cachedImage = this.uploadedKittyImages.get(image.imageId);
 			if (cachedImage && cachedImage.contentKey === image.contentKey) {
 				placementOnlyIds.add(image.imageId);
 			}
-			if (cachedImage) this.uploadedKittyImages.delete(image.imageId);
-			this.uploadedKittyImages.set(image.imageId, {
+			nextVisibleEntries.set(image.imageId, {
 				contentKey: image.contentKey,
 				transmissionBytes: image.transmissionBytes ?? 0,
 				decodedBytes: image.decodedBytes ?? 0,
 			});
+		}
+		for (const [imageId, entry] of nextVisibleEntries) {
+			if (this.uploadedKittyImages.has(imageId)) this.uploadedKittyImages.delete(imageId);
+			this.uploadedKittyImages.set(imageId, entry);
 		}
 
 		let cachedOffscreenImageCount = 0;
@@ -1831,7 +1845,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const remainingWidth = width - rightCol;
 			const prevSeg = extractSegments(prevLine, rightCol, rightCol, remainingWidth, true);
 			const nextSeg = extractSegments(nextLine, rightCol, rightCol, remainingWidth, true);
-			if (normalizeSixelPrefix(prevSeg.before) !== normalizeSixelPrefix(nextSeg.before)) {
+			if (
+				prevSeg.beforeWidth + prevSeg.afterWidth !== visibleWidth(prevLine) ||
+				nextSeg.beforeWidth + nextSeg.afterWidth !== visibleWidth(nextLine) ||
+				normalizeSixelPrefix(prevSeg.before) !== normalizeSixelPrefix(nextSeg.before)
+			) {
 				return { needsRedraw: true, partialRows: new Map() };
 			}
 			partialRows.set(row, { col: rightCol, suffix: nextSeg.after });
@@ -1893,7 +1911,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const hadUploadedKittyImages = this.uploadedKittyImages.size > 0;
 		const preparedKitty =
 			redrawImages && hasKitty
-				? this.prepareKittyPlacements(screenFrame.images)
+				? this.prepareKittyPlacements(screenFrame.images, height)
 				: { placementOnlyIds: new Set<number>(), evictedImageDeletion: "" };
 
 		let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
@@ -1931,26 +1949,29 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 
 		if (redrawImages) {
+			const uploadedInFrame = new Map<number, unknown>();
 			for (const image of screenFrame.images) {
 				if (image.top >= height || image.top + image.rows <= 0) continue;
 				const clipTop = Math.max(0, -image.top);
 				const visibleTop = image.top + clipTop;
 				const visibleRows = Math.min(height, image.top + image.rows) - visibleTop;
 				if (visibleRows <= 0) continue;
+				const kittyId = image.protocol === "kitty" ? image.imageId : undefined;
 				const placementOnly =
-					image.protocol === "kitty" &&
-					image.imageId !== undefined &&
-					preparedKitty.placementOnlyIds.has(image.imageId);
+					kittyId !== undefined &&
+					(preparedKitty.placementOnlyIds.has(kittyId) ||
+						(uploadedInFrame.has(kittyId) && uploadedInFrame.get(kittyId) === image.contentKey));
 				const seq = image.renderSequence(image.hiddenTopRows + clipTop, visibleRows, {
 					placementOnly,
 					moveCursor: false,
 				});
 				if (!seq) {
-					if (image.protocol === "kitty" && image.imageId !== undefined && !placementOnly) {
-						this.uploadedKittyImages.delete(image.imageId);
+					if (kittyId !== undefined && !placementOnly) {
+						this.uploadedKittyImages.delete(kittyId);
 					}
 					continue;
 				}
+				if (kittyId !== undefined) uploadedInFrame.set(kittyId, image.contentKey);
 				buffer += `\x1b[${visibleTop + 1};${image.left + 1}H${seq}`;
 			}
 		}
