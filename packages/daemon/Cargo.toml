@@ -1,0 +1,13 @@
+[package]
+name = "voltd"
+version = "0.9.5"
+description = "Volt local daemon and conversation worker supervisor"
+repository = "https://github.com/volt-hq/Volt"
+include = ["src/**", "Cargo.lock", "README.md"]
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+publish = false
+
+[dependencies]
+sha2 = "=0.11.0"

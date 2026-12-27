@@ -1,0 +1,62 @@
+# voltd
+
+Development-only Rust implementation of Volt's local daemon. The Cargo package builds independently. It is **not** installed or started by `volt`; the production daemon remains TypeScript. Never use this binary on an existing Volt profile.
+
+## Run from the Volt checkout
+
+Run `npm run setup` in the checkout first. Use Rust 1.97.1 or newer. From `packages/daemon`, in Bash:
+
+```sh
+node_exe=$(node -p 'process.execPath')
+launcher=$(node -p 'require("node:path").resolve("../../scripts/run-coding-agent-source.mjs")')
+profile=$(node -p 'require("node:path").join(require("node:os").tmpdir(), "voltd-" + require("node:crypto").randomUUID())')
+printf 'Development profile: %s\n' "$profile"
+cargo run --locked -- --agent-dir "$profile" -- "$node_exe" "$launcher"
+```
+
+`--agent-dir` must name a new absolute directory with an existing parent, or a profile this binary created (marked `.rust-voltd`). Keep the profile private. Long Unix socket paths fall back to a private runtime directory. The daemon runs in the foreground. Add `--service` after the profile to keep it running while idle and use the inherited login service environment as the Unix shell base. Otherwise it exits after five minutes without clients, paired devices or workers. A second shutdown signal forces exit. The command after `--` must be a trusted absolute executable followed by its fixed arguments. The daemon appends `daemon worker`. Without that command the control plane can run but cannot start conversations.
+
+Use the matching Volt source version with `VOLT_CODING_AGENT_DIR` set **only for the client process**. For example, from a second shell with the same variable values, while the daemon is running:
+
+```sh
+VOLT_CODING_AGENT_DIR="$profile" "$node_exe" "$launcher" daemon status
+VOLT_CODING_AGENT_DIR="$profile" "$node_exe" "$launcher" daemon stop
+```
+
+`daemon status` reports the running daemon but exits 1 because `extension_missing` means phone access is unavailable. `daemon stop` should exit 0.
+
+Both implementations use `daemon/voltd.lock` and the worker lifetime gate. A second starter probes the published endpoint for up to 500 ms. It exits 3 for an authenticated, healthy daemon, 5 for a proven protocol mismatch, or 6 when startup is still contended (#395). Do not alternate implementations on a development profile: the Rust reader rejects unsupported state. The Cargo version is the version reported in the pidfile and on the wire. The process tests check it against the source client.
+
+## Boundary
+
+Rust owns the local endpoint, control protocol 11, one-use worker admission, worker processes, assignment and retention, trust-question routing, local relay tickets, workspace registration and generation tracking. A relay forwards conversation protocol 1 bytes without decoding them. The existing TypeScript worker still owns project trust decisions, extensions, the session writer and providers.
+
+The state reader accepts a subset of version 1. Local clients can create, adopt, list, resolve, bind and prune Git worktrees. Non-purging prune removes confirmed missing records and renames untracked checkout directories for recovery, without deleting their contents. It protects active leases, registered roots, review receipts and archived paths. Worker requests are scoped to the registered workspace and the Git repository containing the conversation directory. A worker can create a worktree for a hosted session, reuse a branch, and release its own pins. A pin checks the exact store, generation and directory or creator reference. Disconnect releases pins. Open conversations hold a shared checkout lock.
+
+The daemon reconciles workspaces with checkout records or directories on startup unless `settings.worktreeCleanup.pruneOnStart` is `false`. At startup and once per minute, the daemon checks disposable checkouts against `settings.worktreeCleanup.retention` in `daemon/state.json` (default enabled, one hour). It parks eligible clean checkouts next to their original paths, keeping the Git branch and recording the recovery location before the move. Resume and explicit restore recheck repository identity, the branch, the session index and placement. A parked checkout still counts toward capacity. Explicit removal moves a clean, idle checkout into `worktrees/recovery` and retains its branch. Removal refuses adopted checkouts, ignored files and submodules, even with `force`. Recovery is capped at 32 entries; nothing is automatically purged.
+
+Local device administration supports grant changes, revocation and repair approval. The daemon validates and preserves offline relay credentials, push targets, review records and pairing state. It refuses revocations that need a push or broker call, and refuses to open a saved review checkout without review admission. Unregistration cancels pending tickets only for the exact workspace and retains pairing tombstones. The binary also serves theme and keep-awake requests, rotates `voltd.log` at 10 MiB, keeps two 8 MiB `audit.jsonl` backups and prunes old worker logs.
+
+Four Node adapters are embedded in the executable:
+
+- With the absolute Node executable shown above, `src/index.mjs` uses the built-in read-only SQLite driver to check the exact v6 session schema and retrieve a log reference and indexed cwd. Rust validates placement and sends the reference to the worker. The worker must acquire the log. A non-Node worker command has only the current daemon's bounded cache of 4096 creation references, not cold lookup.
+- `src/fork.mjs` uses the source launcher's `SessionManager.forkFrom` to create the active branch and its lineage. Rust verifies the returned reference against the new index and binds it before the worker opens it. A `cwdOverride` on resume does not change the stored directory.
+- `src/retention.mjs` queries the default session index by checkout and checks recorded custom references and creator locations. Unknown bindings or stores outside the profile block archival.
+- With the source launcher above, `src/provider.mjs` calls Volt's code-host providers and project trust manager. Rust stores associations in `changes.json`, fences asynchronous discovery and status updates, and batches status polls by provider and host. A checkout can discover another PR without replacing the historical link. Malformed data is backed up before recovery; size limits protect the new association. Set `remote.pullRequestDiscovery` to `false` in `settings.json` or its selected `defaultProfile` to disable provider calls. The package does not bundle the provider runtime.
+
+Workers use `<profile>/tmp` as their system temp root. Startup and six-hour sweeps re-read `scratch.retentionDays` (default 30; zero disables cleanup) and take each session's exclusive lease before removal. For a dedicated absolute `scratch.root` outside the profile, the development daemon also requires a regular file named `.rust-voltd-scratch` directly in that root containing the absolute profile path. Never opt a shared or production temporary directory into cleanup. On Unix, `VOLT_DAEMON_INHERIT_ENV=1` skips login-shell resolution.
+
+## Not ready for production
+
+Live Iroh pairing and phone connections, relay credential exchange, notifications, review launches, disk reclamation, destructive removal and service installation are not ported. Unsupported state fails startup instead of being silently migrated. The parser accepts finite fractional settings and lock timestamps; integer control fields stay strict. SQLite checks, fork creation and Git operations are synchronous on the control loop. On Windows and Linux with pidfds and procfs, a normal `worker_exit` sweeps current descendants rather than killing all processes in the group. Other Unix targets retain group fallback. Unix process groups cannot recover every detached descendant after a crash. The release scripts and production launcher still select the TypeScript daemon.
+
+## Verification
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --include-ignored --test-threads=3
+cargo package --locked --allow-dirty --target-dir target/package-check
+```
+
+Native tests cover stuck closes and retention races (#1490), authority escalation (#1495), orphan survival (#1616), extension process fallback and handoff, and offline authority records. The process regressions in `tests/daemon.rs` run the actual Cargo binary with temporary profiles. They include the stranded checkout binding (#83), stored fork lineage (#585), trusted and untrusted project stores (#1127), a real terminal reconnecting after the daemon stops during a held move (#1814), renaming a detached sibling (#1844) and restart recovery of an archived checkout. `--include-ignored` also runs source-only session-store tests in `src/checkout/tests/recovery.rs` and `src/workers/tests.rs`, including an exclusive worker claiming a stored session and creating a worktree with its exact reference. Use `cargo test --locked --bin voltd` without that flag for native tests outside the monorepo. `tests/client.mjs` drives the existing Volt clients; `tests/probe.mjs` uses Volt's control proofs to test concurrent startup. Both require the surrounding checkout. No provider requests are made. Keep the package verification target separate so artifacts built from the extracted archive cannot be reused as the daemon under test. The archive contains the Rust sources and native unit tests, not the checkout-dependent peer.
