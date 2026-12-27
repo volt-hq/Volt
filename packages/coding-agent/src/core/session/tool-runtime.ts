@@ -1182,7 +1182,7 @@ export class SessionToolRuntime {
 		directMcpToolDefinitions: ToolDefinition<any, any>[];
 	} {
 		const workDirectory = this.host.workDirectory();
-		const autoResizeImages = this.host.settingsManager.getImageAutoResize();
+		const { settingsManager } = this.host;
 		const shellCommandPrefix = this.host.settingsManager.getShellCommandPrefix();
 		const shellPath = this.host.settingsManager.getShellPath();
 		const scratch = this.host.scratch();
@@ -1237,7 +1237,12 @@ export class SessionToolRuntime {
 						ask: (request, signal) => userInputFromClients(this.host.liveState, request, signal),
 					},
 					jobs: { jobs: this.host.jobs().runtime },
-					read: { autoResizeImages, shellPath },
+					read: {
+						get autoResizeImages() {
+							return settingsManager.getImageAutoResize();
+						},
+						shellPath,
+					},
 					bash: {
 						commandPrefix: shellCommandPrefix,
 						shellPath,
@@ -1361,7 +1366,9 @@ export class SessionToolRuntime {
 						dispatchHost: () =>
 							codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory(), shellPath),
 						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
-						autoResizeImages,
+						get autoResizeImages() {
+							return settingsManager.getImageAutoResize();
+						},
 						...(scratch === undefined ? {} : { outputDirectory: scratch.outputDirectory }),
 						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
 						recordStoreWrites: async (writes) => {
