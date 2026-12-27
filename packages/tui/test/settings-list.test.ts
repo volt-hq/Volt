@@ -84,6 +84,43 @@ describe("SettingsList", () => {
 		}
 	});
 
+	it("cycles from the last choice when the displayed value is reconciled in place", () => {
+		const item = { id: "mode", label: "Mode", currentValue: "one", values: ["one", "two", "three"] };
+		const changes: string[] = [];
+		const list = new SettingsList(
+			[item],
+			5,
+			theme,
+			(_id, value) => {
+				changes.push(value);
+				item.currentValue = "one";
+			},
+			() => {},
+		);
+		for (let index = 0; index < 3; index++) {
+			list.handleInput(ENTER);
+			assert.strictEqual(list.render(80).lines[0], "→ Mode  one");
+		}
+		assert.deepStrictEqual(changes, ["two", "three", "one"]);
+	});
+
+	it("resets the cycle on explicit update after a refusal", () => {
+		const changes: string[] = [];
+		const list = new SettingsList(
+			[{ id: "option", label: "Option", currentValue: "off", values: ["off", "on"] }],
+			5,
+			theme,
+			(_id, value) => changes.push(value),
+			() => {},
+		);
+		list.handleInput(ENTER);
+		assert.strictEqual(list.render(80).lines[0], "→ Option  on");
+		list.updateValue("option", "off");
+		assert.strictEqual(list.render(80).lines[0], "→ Option  off");
+		list.handleInput(ENTER);
+		assert.deepStrictEqual(changes, ["on", "on"]);
+	});
+
 	it("takes a space into the search and changes the setting only on Enter", () => {
 		const list = createList();
 		list.type("TUI mode");

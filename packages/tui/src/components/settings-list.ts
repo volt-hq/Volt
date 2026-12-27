@@ -40,6 +40,8 @@ export class SettingsList implements Component {
 	private filteredItems: SettingItem[];
 	private theme: SettingsListTheme;
 	private selectedIndex = 0;
+	// A caller can reconcile the displayed item in place without losing the next step in a cycle.
+	private readonly choices = new Map<SettingItem, string>();
 	private maxVisible: number;
 	private onChange: (id: string, newValue: string) => void;
 	private onCancel: () => void;
@@ -70,10 +72,11 @@ export class SettingsList implements Component {
 		}
 	}
 
-	/** Update an item's currentValue */
+	/** Reset both the displayed value and the starting point for cycling. */
 	updateValue(id: string, newValue: string): void {
 		const item = this.items.find((i) => i.id === id);
 		if (item) {
+			this.choices.set(item, newValue);
 			item.currentValue = newValue;
 		}
 	}
@@ -229,10 +232,11 @@ export class SettingsList implements Component {
 			});
 		} else if (item.values && item.values.length > 0) {
 			// Cycle through values
-			const currentIndex = item.values.indexOf(item.currentValue);
+			const currentIndex = item.values.indexOf(this.choices.get(item) ?? item.currentValue);
 			const nextIndex = (currentIndex + 1) % item.values.length;
 			const newValue = item.values[nextIndex];
 			if (newValue === undefined) return;
+			this.choices.set(item, newValue);
 			item.currentValue = newValue;
 			this.onChange(item.id, newValue);
 		}

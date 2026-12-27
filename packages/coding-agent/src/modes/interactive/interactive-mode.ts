@@ -129,7 +129,7 @@ import {
 } from "../../config.ts";
 import type { ExtensionUIDialogOptions } from "../../core/extensions/index.ts";
 import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, MODEL_NOT_RESTORED } from "../../core/host/host-notices.ts";
-import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCompactionSummaryMessage } from "../../core/messages.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
@@ -233,7 +233,7 @@ import {
 	SessionSelectorComponent,
 	type SessionSelectorItem,
 } from "./components/session-selector.ts";
-import { SettingsSelectorComponent } from "./components/settings-selector.ts";
+import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
@@ -886,6 +886,10 @@ export class InteractiveMode {
 	 * host's intents.
 	 */
 	private settingsManager: SettingsManager;
+	private settingsOpening = 0;
+	private pendingWarningWrite: { inScope(): boolean; write: Promise<void> } | undefined;
+	/** Only a newer edit of the same setting supersedes feedback, not reopening the selector. */
+	private readonly latestSettingsEdits = new Map<string, symbol>();
 	/** Where the TUI's settings were read: the conversation's cwd, project trust, and settings profile. */
 	private settingsScope: TuiSettingsScope;
 	/** Whether the chat shows the project trust warning of the conversation it shows. */
@@ -6303,103 +6307,156 @@ export class InteractiveMode {
 	private async showSettingsSelector(): Promise<void> {
 		await this.clientConnected.promise;
 		const client = this.store.client;
-		let hostSettings: QueryResult<"settings">;
+		const opening = ++this.settingsOpening;
+		const conversation = this.store.conversation;
+		const settingsManager = this.settingsManager;
+		const inScope = () =>
+			this.store.conversation === conversation && this.settingsManager === settingsManager && !this.isShuttingDown;
+		const current = () => this.settingsOpening === opening && inScope();
+		// Don't seed a new Warnings draft before the previous selector's queued writes reach the host.
+		const pending = this.pendingWarningWrite;
+		if (pending?.inScope()) {
+			// The edit reports its own failure. Reopen from what actually applies either way.
+			await pending.write.catch(() => {});
+			if (!current()) return;
+		}
+		let initialSettings: QueryResult<"settings">;
 		let models: readonly RpcCatalogModel[];
 		try {
-			[hostSettings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
+			[initialSettings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
 		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
+			if (current()) this.showError(`Could not read settings: ${errorText(error)}`);
 			return;
 		}
+		if (!current()) return;
 		const ref = this.store.state.model;
 		const model = ref === null ? undefined : models.find((m) => m.provider === ref.provider && m.id === ref.modelId);
 		const currentModel = ref === null ? undefined : `${ref.provider}/${ref.modelId}`;
-		const settingsManager = this.settingsManager;
-		const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
-		/** Change settings the host reads; a refusal shows. */
-		const setHostSettings = (values: HostSettingsValues, status?: string): void => {
-			void client.intent("set_settings", values).then(
-				() => {
-					if (status !== undefined) this.showStatus(status);
+		const availableModels = models.map((candidate) => `${candidate.provider}/${candidate.id}`);
+		const availableThemes = getAvailableThemes();
+		const project = (hostSettings: QueryResult<"settings">): SettingsConfig => {
+			const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
+			return {
+				autoCompact: hostSettings.autoCompaction,
+				currentModel,
+				compactionThresholdTokens: hostSettings.compactionThresholdTokens ?? 0,
+				personality: hostSettings.personality ?? "default",
+				showImages: settingsManager.getShowImages(),
+				imageWidthCells: settingsManager.getImageWidthCells(),
+				autoResizeImages: hostSettings.imageAutoResize ?? true,
+				blockImages: hostSettings.blockImages ?? false,
+				enableSkillCommands: settingsManager.getEnableSkillCommands(),
+				steeringMode: hostSettings.steeringMode,
+				followUpMode: hostSettings.followUpMode,
+				transport: hostSettings.transport ?? "auto",
+				httpIdleTimeoutMs: hostSettings.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+				thinkingLevel: this.store.state.thinkingLevel,
+				availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
+				reviewModel: hostSettings.reviewModel ?? undefined,
+				availableModels,
+				// The one that shows, not the saved one: leaving the list with Escape restores it.
+				currentTheme: getCurrentThemeName() ?? "dark",
+				availableThemes,
+				hideThinkingBlock: this.hideThinkingBlock,
+				collapseChangelog: settingsManager.getCollapseChangelog(),
+				enableInstallTelemetry: hostSettings.enableInstallTelemetry ?? true,
+				doubleEscapeAction: settingsManager.getDoubleEscapeAction(),
+				treeFilterMode: settingsManager.getTreeFilterMode(),
+				showHardwareCursor: settingsManager.getShowHardwareCursor(),
+				defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+				editorPaddingX: settingsManager.getEditorPaddingX(),
+				autocompleteMaxVisible: settingsManager.getAutocompleteMaxVisible(),
+				quietStartup: settingsManager.getQuietStartup(),
+				clearOnShrink: settingsManager.getClearOnShrink(),
+				showTerminalProgress: settingsManager.getShowTerminalProgress(),
+				programStatus: settingsManager.getProgramStatus(),
+				reportWorkingDirectory: settingsManager.getReportWorkingDirectory(),
+				turnDoneAlert: settingsManager.getTurnDoneAlert(),
+				promptCacheKeepAlive: {
+					enabled: keepAlive !== "off",
+					idleWindowMs: keepAlive === "off" ? 0 : keepAlive * 60_000,
 				},
-				(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
-			);
+				tuiMode: this.ui.mode,
+				fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
+				fullscreenScrollbar: settingsManager.getFullscreenScrollbar(),
+				collapseFinishedTurns: settingsManager.getCollapseFinishedTurns(),
+				warnings: hostSettings.warnings ?? settingsManager.getWarnings(),
+			};
 		};
-		const runIntent = (run: () => Promise<unknown>): void => {
-			void run().catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+		const setHostSettings = async (values: HostSettingsValues) => {
+			await client.intent("set_settings", values);
 		};
 		this.showSelector((done) => {
+			let closed = false;
+			const onEdit = async (edit: SettingsEdit): Promise<void> => {
+				const { id, label, requested } = edit;
+				const generation = Symbol(id);
+				this.latestSettingsEdits.set(id, generation);
+				const isLatest = () => inScope() && this.latestSettingsEdits.get(id) === generation;
+				let intent: Promise<void> | undefined;
+				let failure: string | undefined;
+				try {
+					intent = edit.write() ?? undefined;
+					if (edit.list === "warnings" && intent) this.pendingWarningWrite = { inScope, write: intent };
+					await (intent ?? settingsManager.flush());
+				} catch (error) {
+					failure = `Could not save ${label}: ${errorText(error)}`;
+				}
+				if (intent && this.pendingWarningWrite?.write === intent) this.pendingWarningWrite = undefined;
+				// Even a superseded write can be the last accepted choice if the next write fails.
+				if (!closed && current()) edit.settleWrite(failure === undefined);
+				if (!isLatest()) return;
+
+				// Even a rejected intent may leave a different effective value. Never replace its reason with a read error.
+				let snapshot: SettingsConfig | undefined;
+				let effective: string | undefined;
+				try {
+					snapshot = project(intent ? await client.query("settings") : initialSettings);
+					effective = edit.read(snapshot);
+				} catch (error) {
+					failure = `${failure ? `${failure}. ` : ""}Could not verify ${label}: ${errorText(error)}`;
+				}
+				if (!isLatest()) return;
+
+				// Escape closes the list, not the user's request for feedback in this conversation.
+				let feedback: string | undefined;
+				if (failure) {
+					feedback = theme.fg("error", failure);
+					this.showError(failure);
+				} else if (effective !== requested) {
+					let warning = `${label}: saved ${requested}, but it does not apply here. Current value: ${effective}.`;
+					if (id === "block-images" && effective === "false") warning += " Images can still reach the model.";
+					feedback = theme.fg("warning", warning);
+					this.showWarning(warning);
+				} else if (["personality", "review-model", "http-idle-timeout", "tui-mode"].includes(id)) {
+					this.showStatus(`${label}: ${effective}`);
+				}
+				if (!closed && current()) {
+					edit.finish(effective, feedback, snapshot);
+					this.ui.requestRender();
+				}
+			};
 			const selector = new SettingsSelectorComponent(
+				project(initialSettings),
 				{
-					autoCompact: hostSettings.autoCompaction,
-					currentModel,
-					compactionThresholdTokens: hostSettings.compactionThresholdTokens ?? 0,
-					personality: hostSettings.personality ?? "default",
-					showImages: settingsManager.getShowImages(),
-					imageWidthCells: settingsManager.getImageWidthCells(),
-					autoResizeImages: hostSettings.imageAutoResize ?? true,
-					blockImages: hostSettings.blockImages ?? false,
-					enableSkillCommands: settingsManager.getEnableSkillCommands(),
-					steeringMode: hostSettings.steeringMode,
-					followUpMode: hostSettings.followUpMode,
-					transport: hostSettings.transport ?? "auto",
-					httpIdleTimeoutMs: hostSettings.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS,
-					thinkingLevel: this.store.state.thinkingLevel,
-					availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
-					reviewModel: hostSettings.reviewModel ?? undefined,
-					availableModels: models.map((candidate) => `${candidate.provider}/${candidate.id}`),
-					// The one that shows, not the saved one: leaving the list with Escape restores it.
-					currentTheme: getCurrentThemeName() ?? "dark",
-					availableThemes: getAvailableThemes(),
-					hideThinkingBlock: this.hideThinkingBlock,
-					collapseChangelog: settingsManager.getCollapseChangelog(),
-					enableInstallTelemetry: hostSettings.enableInstallTelemetry ?? true,
-					doubleEscapeAction: settingsManager.getDoubleEscapeAction(),
-					treeFilterMode: settingsManager.getTreeFilterMode(),
-					showHardwareCursor: settingsManager.getShowHardwareCursor(),
-					defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
-					editorPaddingX: settingsManager.getEditorPaddingX(),
-					autocompleteMaxVisible: settingsManager.getAutocompleteMaxVisible(),
-					quietStartup: settingsManager.getQuietStartup(),
-					clearOnShrink: settingsManager.getClearOnShrink(),
-					showTerminalProgress: settingsManager.getShowTerminalProgress(),
-					programStatus: settingsManager.getProgramStatus(),
-					reportWorkingDirectory: settingsManager.getReportWorkingDirectory(),
-					turnDoneAlert: settingsManager.getTurnDoneAlert(),
-					promptCacheKeepAlive: {
-						enabled: keepAlive !== "off",
-						idleWindowMs: keepAlive === "off" ? 0 : keepAlive * 60_000,
+					onEdit,
+					onAutoCompactChange: async (enabled) => {
+						await client.intent("set_auto_compaction", {
+							enabled,
+							...(ref === null ? {} : { provider: ref.provider, modelId: ref.modelId }),
+							expectedProfile: initialSettings.profile,
+						});
 					},
-					tuiMode: this.ui.mode,
-					fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
-					fullscreenScrollbar: settingsManager.getFullscreenScrollbar(),
-					collapseFinishedTurns: settingsManager.getCollapseFinishedTurns(),
-					warnings: hostSettings.warnings ?? settingsManager.getWarnings(),
-				},
-				{
-					onAutoCompactChange: (enabled) => {
-						runIntent(() =>
-							client.intent("set_auto_compaction", {
-								enabled,
-								...(ref === null ? {} : { provider: ref.provider, modelId: ref.modelId }),
-								expectedProfile: hostSettings.profile,
-							}),
-						);
-					},
-					onCompactionThresholdChange: (tokens) => {
+					onCompactionThresholdChange: async (tokens) => {
 						if (ref === null) return;
-						runIntent(() =>
-							client.intent("set_compaction_threshold", {
-								tokens,
-								provider: ref.provider,
-								modelId: ref.modelId,
-								expectedProfile: hostSettings.profile,
-							}),
-						);
+						await client.intent("set_compaction_threshold", {
+							tokens,
+							provider: ref.provider,
+							modelId: ref.modelId,
+							expectedProfile: initialSettings.profile,
+						});
 					},
-					onPersonalityChange: (personality) => {
-						setHostSettings({ personality }, `Personality: ${personality}`);
-					},
+					onPersonalityChange: (personality) => setHostSettings({ personality }),
 					onShowImagesChange: (enabled) => {
 						settingsManager.setShowImages(enabled);
 						this.transcript.applyDisplaySettings();
@@ -6408,43 +6465,25 @@ export class InteractiveMode {
 						settingsManager.setImageWidthCells(width);
 						this.transcript.applyDisplaySettings();
 					},
-					onAutoResizeImagesChange: (enabled) => {
-						setHostSettings({ imageAutoResize: enabled });
-					},
-					onBlockImagesChange: (blocked) => {
-						setHostSettings({ blockImages: blocked });
-					},
+					onAutoResizeImagesChange: (imageAutoResize) => setHostSettings({ imageAutoResize }),
+					onBlockImagesChange: (blockImages) => setHostSettings({ blockImages }),
 					onEnableSkillCommandsChange: (enabled) => {
 						settingsManager.setEnableSkillCommands(enabled);
 						this.setupAutocompleteProvider();
 					},
-					onSteeringModeChange: (mode) => {
-						runIntent(() => client.intent("set_steering_mode", { mode }));
+					onSteeringModeChange: async (mode) => {
+						await client.intent("set_steering_mode", { mode });
 					},
-					onFollowUpModeChange: (mode) => {
-						runIntent(() => client.intent("set_follow_up_mode", { mode }));
+					onFollowUpModeChange: async (mode) => {
+						await client.intent("set_follow_up_mode", { mode });
 					},
-					onTransportChange: (transport) => {
-						setHostSettings({ transport });
+					onTransportChange: (transport) => setHostSettings({ transport }),
+					onHttpIdleTimeoutMsChange: (httpIdleTimeoutMs) => setHostSettings({ httpIdleTimeoutMs }),
+					onThinkingLevelChange: async (level) => {
+						await this.input.selectThinkingLevel(level);
+						this.updateEditorBorderColor();
 					},
-					onHttpIdleTimeoutMsChange: (timeoutMs) => {
-						setHostSettings(
-							{ httpIdleTimeoutMs: timeoutMs },
-							`HTTP idle timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`,
-						);
-					},
-					onThinkingLevelChange: (level) => {
-						runIntent(async () => {
-							await this.input.selectThinkingLevel(level);
-							this.updateEditorBorderColor();
-						});
-					},
-					onReviewModelChange: (modelReference) => {
-						setHostSettings(
-							{ reviewModel: modelReference ?? null },
-							`Review model: ${modelReference ?? "session model"}`,
-						);
-					},
+					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
 					onThemeChange: (themeName) => {
 						const result = setTheme(themeName, true);
 						settingsManager.setTheme(themeName);
@@ -6464,9 +6503,7 @@ export class InteractiveMode {
 					onCollapseChangelogChange: (collapsed) => {
 						settingsManager.setCollapseChangelog(collapsed);
 					},
-					onEnableInstallTelemetryChange: (enabled) => {
-						setHostSettings({ enableInstallTelemetry: enabled });
-					},
+					onEnableInstallTelemetryChange: (enableInstallTelemetry) => setHostSettings({ enableInstallTelemetry }),
 					onQuietStartupChange: (enabled) => {
 						settingsManager.setQuietStartup(enabled);
 					},
@@ -6481,25 +6518,23 @@ export class InteractiveMode {
 					},
 					onShowHardwareCursorChange: (enabled) => {
 						settingsManager.setShowHardwareCursor(enabled);
-						this.ui.setShowHardwareCursor(enabled);
+						this.ui.setShowHardwareCursor(settingsManager.getShowHardwareCursor());
 					},
 					onEditorPaddingXChange: (padding) => {
 						settingsManager.setEditorPaddingX(padding);
-						this.defaultEditor.setPaddingX(padding);
-						if (this.editor !== this.defaultEditor && this.editor.setPaddingX !== undefined) {
-							this.editor.setPaddingX(padding);
-						}
+						const effective = settingsManager.getEditorPaddingX();
+						this.defaultEditor.setPaddingX(effective);
+						if (this.editor !== this.defaultEditor) this.editor.setPaddingX?.(effective);
 					},
 					onAutocompleteMaxVisibleChange: (maxVisible) => {
 						settingsManager.setAutocompleteMaxVisible(maxVisible);
-						this.defaultEditor.setAutocompleteMaxVisible(maxVisible);
-						if (this.editor !== this.defaultEditor && this.editor.setAutocompleteMaxVisible !== undefined) {
-							this.editor.setAutocompleteMaxVisible(maxVisible);
-						}
+						const effective = settingsManager.getAutocompleteMaxVisible();
+						this.defaultEditor.setAutocompleteMaxVisible(effective);
+						if (this.editor !== this.defaultEditor) this.editor.setAutocompleteMaxVisible?.(effective);
 					},
 					onClearOnShrinkChange: (enabled) => {
 						settingsManager.setClearOnShrink(enabled);
-						this.ui.setClearOnShrink(enabled);
+						this.ui.setClearOnShrink(settingsManager.getClearOnShrink());
 					},
 					onShowTerminalProgressChange: (enabled) => {
 						settingsManager.setShowTerminalProgress(enabled);
@@ -6516,24 +6551,17 @@ export class InteractiveMode {
 					onTurnDoneAlertChange: (mode) => {
 						settingsManager.setTurnDoneAlert(mode);
 					},
-					onPromptCacheKeepAliveChange: (mode) => {
-						setHostSettings({ promptCacheKeepAlive: mode });
-					},
+					onPromptCacheKeepAliveChange: (promptCacheKeepAlive) => setHostSettings({ promptCacheKeepAlive }),
 					onTuiModeChange: (mode) => {
-						if (!this.switchTuiMode(mode)) {
-							selector.getSettingsList().updateValue("tui-mode", this.ui.mode);
-							this.showStatus("Close active overlays before changing TUI mode");
-							return;
-						}
+						if (!this.switchTuiMode(mode)) throw new Error("Close active overlays before changing TUI mode");
 						settingsManager.setTuiMode(mode);
-						this.showStatus(`TUI mode: ${mode}`);
 					},
 					onFullscreenExitOutputChange: (output) => {
 						settingsManager.setFullscreenExitOutput(output);
 					},
 					onFullscreenScrollbarChange: (mode) => {
 						settingsManager.setFullscreenScrollbar(mode);
-						this.applyFullscreenScrollbarSetting(mode);
+						this.applyFullscreenScrollbarSetting();
 					},
 					onCollapseFinishedTurnsChange: (collapse) => {
 						settingsManager.setCollapseFinishedTurns(collapse);
@@ -6541,7 +6569,8 @@ export class InteractiveMode {
 						this.transcript.refold();
 					},
 					onWarningsChange: (warnings) => {
-						setHostSettings({ warnings });
+						// A whole-object write queued behind another must not follow a conversation or profile change.
+						if (inScope()) return setHostSettings({ warnings });
 					},
 					onCancel: () => {
 						done();
@@ -6550,7 +6579,13 @@ export class InteractiveMode {
 				},
 				this.ui.terminal.rows,
 			);
-			return { component: selector, focus: selector.getSettingsList() };
+			return {
+				component: selector,
+				focus: selector.getSettingsList(),
+				dispose: () => {
+					closed = true;
+				},
+			};
 		});
 	}
 

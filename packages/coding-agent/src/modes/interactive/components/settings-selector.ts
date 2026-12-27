@@ -22,7 +22,7 @@ import type {
 	TurnDoneAlert,
 	WarningSettings,
 } from "../../../core/settings-manager.ts";
-import { getSelectListTheme, getSettingsListTheme, theme } from "../../../core/theme/runtime.ts";
+import { getCurrentThemeName, getSelectListTheme, getSettingsListTheme, theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 
@@ -137,26 +137,41 @@ function parsePromptCacheKeepAlive(value: string): "off" | number | undefined {
 	return match ? Number(match[1]) : undefined;
 }
 
+/** Host changes return the intent to await; display changes write synchronously to the TUI's manager. */
+type SettingChange<T> = (value: T) => void | Promise<void>;
+
+export interface SettingsEdit {
+	list: "main" | "warnings";
+	id: string;
+	label: string;
+	requested: string;
+	write(): void | Promise<void>;
+	read(config: SettingsConfig): string;
+	settleWrite(saved: boolean): void;
+	finish(effective: string | undefined, feedback: string | undefined, snapshot?: SettingsConfig): void;
+}
+
 export interface SettingsCallbacks {
-	onAutoCompactChange: (enabled: boolean) => void;
-	onCompactionThresholdChange: (tokens: number) => void;
-	onPersonalityChange: (personality: Personality) => void;
+	onEdit: (edit: SettingsEdit) => void;
+	onAutoCompactChange: SettingChange<boolean>;
+	onCompactionThresholdChange: SettingChange<number>;
+	onPersonalityChange: SettingChange<Personality>;
 	onShowImagesChange: (enabled: boolean) => void;
 	onImageWidthCellsChange: (width: number) => void;
-	onAutoResizeImagesChange: (enabled: boolean) => void;
-	onBlockImagesChange: (blocked: boolean) => void;
+	onAutoResizeImagesChange: SettingChange<boolean>;
+	onBlockImagesChange: SettingChange<boolean>;
 	onEnableSkillCommandsChange: (enabled: boolean) => void;
-	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
-	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
-	onTransportChange: (transport: Transport) => void;
-	onHttpIdleTimeoutMsChange: (timeoutMs: number) => void;
-	onThinkingLevelChange: (level: ThinkingLevel) => void;
-	onReviewModelChange: (modelReference: string | undefined) => void;
+	onSteeringModeChange: SettingChange<SettingsConfig["steeringMode"]>;
+	onFollowUpModeChange: SettingChange<SettingsConfig["followUpMode"]>;
+	onTransportChange: SettingChange<Transport>;
+	onHttpIdleTimeoutMsChange: SettingChange<number>;
+	onThinkingLevelChange: SettingChange<ThinkingLevel>;
+	onReviewModelChange: SettingChange<string | undefined>;
 	onThemeChange: (theme: string) => void;
 	onThemePreview?: (theme: string) => void;
 	onHideThinkingBlockChange: (hidden: boolean) => void;
 	onCollapseChangelogChange: (collapsed: boolean) => void;
-	onEnableInstallTelemetryChange: (enabled: boolean) => void;
+	onEnableInstallTelemetryChange: SettingChange<boolean>;
 	onDoubleEscapeActionChange: (action: "fork" | "tree" | "none") => void;
 	onTreeFilterModeChange: (mode: "default" | "no-tools" | "user-only" | "labeled-only" | "all") => void;
 	onShowHardwareCursorChange: (enabled: boolean) => void;
@@ -170,73 +185,141 @@ export interface SettingsCallbacks {
 	onReportWorkingDirectoryChange: (enabled: boolean) => void;
 	onTurnDoneAlertChange?: (mode: TurnDoneAlert) => void;
 	/** `"off"`, or the idle window in minutes (0 = only while work runs). */
-	onPromptCacheKeepAliveChange?: (mode: "off" | number) => void;
+	onPromptCacheKeepAliveChange?: SettingChange<"off" | number>;
 	onTuiModeChange: (mode: TuiMode) => void;
 	onFullscreenExitOutputChange: (output: FullscreenExitOutput) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
 	onCollapseFinishedTurnsChange: (collapse: boolean) => void;
-	onWarningsChange: (warnings: WarningSettings) => void;
+	onWarningsChange: SettingChange<WarningSettings>;
 	onCancel: () => void;
 }
 
-/**
- * A submenu component for selecting from a list of options.
- */
-class WarningSettingsSubmenu extends Container {
-	private settingsList: SettingsList;
-	private state: WarningSettings;
+interface Setting extends Omit<SettingItem, "currentValue"> {
+	read(config: SettingsConfig): string;
+	write?: SettingChange<string>;
+}
 
-	constructor(warnings: WarningSettings, onChange: (warnings: WarningSettings) => void, onCancel: () => void) {
-		super();
+/** Keep the same items (including their filter and submenu references) throughout an opening. */
+function settingsList(
+	settings: Setting[],
+	config: SettingsConfig,
+	maxVisible: number,
+	onEdit: SettingsCallbacks["onEdit"],
+	onCancel: () => void,
+	kind: SettingsEdit["list"],
+): SettingsList {
+	let issued = 0;
+	let lastWarningsReadback = 0;
+	const items = settings.map((setting) => {
+		const currentValue = setting.read(config);
+		return {
+			...setting,
+			currentValue,
+			effective: currentValue,
+			hint: setting.description,
+			issued: 0,
+			accepted: { order: 0, value: currentValue },
+			refused: false,
+		};
+	});
+	const list = new SettingsList(
+		items,
+		maxVisible,
+		getSettingsListTheme(),
+		(id, requested) => {
+			const item = items.find((row) => row.id === id);
+			if (!item?.write) return;
+			const { write, read, label } = item;
+			const order = ++issued;
+			item.issued = order;
+			item.refused = false;
+			// SettingsList has advanced the choice. Don't present it as effective before readback.
+			item.currentValue = item.effective;
+			item.description = `Checking ${label}…`;
+			onEdit({
+				list: kind,
+				id,
+				label,
+				requested,
+				read,
+				write: () => write(requested),
+				settleWrite(saved) {
+					// A refused undo can arrive before the acknowledgement of the choice it tried to undo.
+					if (saved && order > item.accepted.order) item.accepted = { order, value: requested };
+					if (order === item.issued) item.refused = !saved;
+					if (item.refused) {
+						list.updateValue(id, item.accepted.value);
+						item.currentValue = item.effective;
+					}
+				},
+				finish(effective, feedback, snapshot) {
+					item.description = feedback ?? item.hint;
+					// Warnings writes replace both fields. Feedback and cycling still belong to each row.
+					if (kind === "warnings") {
+						if (order < lastWarningsReadback) return;
+						lastWarningsReadback = order;
+					}
+					for (const row of kind === "warnings" ? items : [item]) {
+						const value = row === item ? effective : snapshot && row.read(snapshot);
+						row.effective = value ?? "unverified";
+						row.currentValue = row.effective;
+					}
+				},
+			});
+		},
+		onCancel,
+		{ enableSearch: kind === "main" },
+	);
+	if (kind === "warnings") {
+		// A failed readback can mark the other row unverified before its first edit.
+		for (const item of items) list.updateValue(item.id, item.currentValue);
+	}
+	return list;
+}
 
-		this.state = { ...warnings };
-		const contextWarningTokens = this.state.contextTokens ?? 350_000;
-		const contextWarningChoices = [...new Set([...CONTEXT_WARNING_TOKEN_PRESETS, contextWarningTokens])]
-			.sort((a, b) => a - b)
-			.map(formatContextWarningTokens);
-
-		const items: SettingItem[] = [
+function warningSettings(config: SettingsConfig, callbacks: SettingsCallbacks, onCancel: () => void): SettingsList {
+	// set_settings replaces both fields. Build each write from the last accepted draft, not a pending edit or readback.
+	let draft = config.warnings;
+	let pending: Promise<void> | undefined;
+	const change = (patch: WarningSettings) => {
+		const write = async () => {
+			const next = { ...draft, ...patch };
+			await callbacks.onWarningsChange(next);
+			draft = next;
+		};
+		const result = pending ? pending.then(write) : write();
+		// Report a refusal to its row, but let the next write proceed.
+		pending = result.catch(() => {});
+		return result;
+	};
+	const contextWarningTokens = draft.contextTokens ?? 350_000;
+	return settingsList(
+		[
 			{
 				id: "anthropic-extra-usage",
 				label: "Anthropic extra usage",
 				description: "Warn when Anthropic subscription auth may use paid extra usage",
-				currentValue: (this.state.anthropicExtraUsage ?? true) ? "true" : "false",
+				read: ({ warnings }) => String(warnings.anthropicExtraUsage ?? true),
+				write: (value) => change({ anthropicExtraUsage: value === "true" }),
 				values: ["true", "false"],
 			},
 			{
 				id: "context-tokens",
 				label: "Context usage",
 				description: "Warn in the footer at this context token count. The default is 350k.",
-				currentValue: formatContextWarningTokens(contextWarningTokens),
-				values: contextWarningChoices,
+				read: ({ warnings }) => formatContextWarningTokens(warnings.contextTokens ?? 350_000),
+				write: (value) => change({ contextTokens: parseContextWarningTokens(value) }),
+				values: [...new Set([...CONTEXT_WARNING_TOKEN_PRESETS, contextWarningTokens])]
+					.sort((a, b) => a - b)
+					.map(formatContextWarningTokens),
 			},
-		];
-
-		this.settingsList = new SettingsList(
-			items,
-			Math.min(items.length, 10),
-			getSettingsListTheme(),
-			(id, newValue) => {
-				switch (id) {
-					case "anthropic-extra-usage":
-						this.state = { ...this.state, anthropicExtraUsage: newValue === "true" };
-						onChange({ ...this.state });
-						break;
-					case "context-tokens":
-						this.state = { ...this.state, contextTokens: parseContextWarningTokens(newValue) };
-						onChange({ ...this.state });
-						break;
-				}
-			},
-			onCancel,
-		);
-
-		this.addChild(this.settingsList);
-	}
-
-	handleInput(data: string): void {
-		this.settingsList.handleInput(data);
-	}
+		],
+		config,
+		2,
+		callbacks.onEdit,
+		onCancel,
+		"warnings",
+	);
 }
 
 class SelectSubmenu extends Container {
@@ -314,21 +397,24 @@ export class SettingsSelectorComponent extends Container {
 
 		const supportsImages = getCapabilities().images;
 		const followUpKey = keyDisplayText("app.message.followUp");
-		let currentWarnings = { ...config.warnings };
+		let warnings: SettingsList | undefined;
+		let themeBeforePreview: string | undefined;
 
-		const items: SettingItem[] = [
+		const items: Setting[] = [
 			{
 				id: "autocompact",
 				label: "Auto-compact",
 				description: "Automatically compact context when it gets too large",
-				currentValue: config.autoCompact ? "true" : "false",
+				read: (settings) => String(settings.autoCompact),
+				write: (value) => callbacks.onAutoCompactChange(value === "true"),
 				values: ["true", "false"],
 			},
 			{
 				id: "personality",
 				label: "Personality",
 				description: "Communication style for Volt's built-in system prompt",
-				currentValue: config.personality,
+				read: (settings) => settings.personality,
+				write: (value) => callbacks.onPersonalityChange(value as Personality),
 				values: [...PERSONALITIES],
 			},
 			{
@@ -336,21 +422,24 @@ export class SettingsSelectorComponent extends Container {
 				label: "Steering mode",
 				description:
 					"Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.",
-				currentValue: config.steeringMode,
+				read: (settings) => settings.steeringMode,
+				write: (value) => callbacks.onSteeringModeChange(value as SettingsConfig["steeringMode"]),
 				values: ["one-at-a-time", "all"],
 			},
 			{
 				id: "follow-up-mode",
 				label: "Follow-up mode",
 				description: `${followUpKey} queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.`,
-				currentValue: config.followUpMode,
+				read: (settings) => settings.followUpMode,
+				write: (value) => callbacks.onFollowUpModeChange(value as SettingsConfig["followUpMode"]),
 				values: ["one-at-a-time", "all"],
 			},
 			{
 				id: "transport",
 				label: "Transport",
 				description: "Preferred transport for providers that support multiple transports",
-				currentValue: config.transport,
+				read: (settings) => settings.transport,
+				write: (value) => callbacks.onTransportChange(value as Transport),
 				values: ["sse", "websocket", "websocket-cached", "auto"],
 			},
 			{
@@ -358,78 +447,88 @@ export class SettingsSelectorComponent extends Container {
 				label: "HTTP idle timeout",
 				description:
 					"Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.",
-				currentValue: formatHttpIdleTimeoutMs(config.httpIdleTimeoutMs),
+				read: (settings) => formatHttpIdleTimeoutMs(settings.httpIdleTimeoutMs),
+				write: (value) => {
+					const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === value);
+					if (choice) return callbacks.onHttpIdleTimeoutMsChange(choice.timeoutMs);
+				},
 				values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
 			},
 			{
 				id: "hide-thinking",
 				label: "Hide thinking",
 				description: "Hide thinking blocks in assistant responses",
-				currentValue: config.hideThinkingBlock ? "true" : "false",
+				read: (settings) => String(settings.hideThinkingBlock),
+				write: (value) => callbacks.onHideThinkingBlockChange(value === "true"),
 				values: ["true", "false"],
 			},
 			{
 				id: "collapse-changelog",
 				label: "Collapse changelog",
 				description: "Show condensed changelog after updates",
-				currentValue: config.collapseChangelog ? "true" : "false",
+				read: (settings) => String(settings.collapseChangelog),
+				write: (value) => callbacks.onCollapseChangelogChange(value === "true"),
 				values: ["true", "false"],
 			},
 			{
 				id: "quiet-startup",
 				label: "Quiet startup",
 				description: "Disable verbose printing at startup",
-				currentValue: config.quietStartup ? "true" : "false",
+				read: (settings) => String(settings.quietStartup),
+				write: (value) => callbacks.onQuietStartupChange(value === "true"),
 				values: ["true", "false"],
 			},
 			{
 				id: "install-telemetry",
 				label: "Install telemetry",
 				description: "Send an anonymous version/update ping after changelog-detected updates",
-				currentValue: config.enableInstallTelemetry ? "true" : "false",
+				read: (settings) => String(settings.enableInstallTelemetry),
+				write: (value) => callbacks.onEnableInstallTelemetryChange(value === "true"),
 				values: ["true", "false"],
 			},
 			{
 				id: "default-project-trust",
 				label: "Default project trust",
 				description: "Fallback behavior when no extension or saved trust decision decides project trust",
-				currentValue: DEFAULT_PROJECT_TRUST_LABELS[config.defaultProjectTrust],
+				read: (settings) => DEFAULT_PROJECT_TRUST_LABELS[settings.defaultProjectTrust],
+				write: (value) => {
+					const trust = DEFAULT_PROJECT_TRUST_BY_LABEL.get(value);
+					if (trust) callbacks.onDefaultProjectTrustChange(trust);
+				},
 				values: Object.values(DEFAULT_PROJECT_TRUST_LABELS),
 			},
 			{
 				id: "double-escape-action",
 				label: "Double-escape action",
 				description: "Action when pressing Escape twice with empty editor",
-				currentValue: config.doubleEscapeAction,
+				read: (settings) => settings.doubleEscapeAction,
+				write: (value) => callbacks.onDoubleEscapeActionChange(value as SettingsConfig["doubleEscapeAction"]),
 				values: ["tree", "fork", "none"],
 			},
 			{
 				id: "tree-filter-mode",
 				label: "Tree filter mode",
 				description: "Default filter when opening /tree",
-				currentValue: config.treeFilterMode,
+				read: (settings) => settings.treeFilterMode,
+				write: (value) => callbacks.onTreeFilterModeChange(value as SettingsConfig["treeFilterMode"]),
 				values: ["default", "no-tools", "user-only", "labeled-only", "all"],
 			},
 			{
 				id: "warnings",
 				label: "Warnings",
 				description: "Enable or disable individual warnings",
-				currentValue: "configure",
-				submenu: (_currentValue, done) =>
-					new WarningSettingsSubmenu(
-						currentWarnings,
-						(warnings) => {
-							currentWarnings = warnings;
-							callbacks.onWarningsChange(warnings);
-						},
-						() => done(),
-					),
+				read: () => "configure",
+				submenu: (_currentValue, done) => {
+					warnings ??= warningSettings(config, callbacks, done);
+					return warnings;
+				},
 			},
 			{
 				id: "thinking",
 				label: "Thinking level",
 				description: "Reasoning depth for thinking-capable models",
-				currentValue: config.thinkingLevel,
+				read: (settings) => settings.thinkingLevel,
+				write: (value) => callbacks.onThinkingLevelChange(value as ThinkingLevel),
 				submenu: (currentValue, done) =>
 					new SelectSubmenu(
 						"Thinking Level",
@@ -440,10 +539,7 @@ export class SettingsSelectorComponent extends Container {
 							description: THINKING_DESCRIPTIONS[level],
 						})),
 						currentValue,
-						(value) => {
-							callbacks.onThinkingLevelChange(value as ThinkingLevel);
-							done(value);
-						},
+						done,
 						() => done(),
 					),
 			},
@@ -451,7 +547,8 @@ export class SettingsSelectorComponent extends Container {
 				id: "review-model",
 				label: "Review model",
 				description: "Model used by /review (falls back to the session model)",
-				currentValue: config.reviewModel ?? SESSION_MODEL_LABEL,
+				read: (settings) => settings.reviewModel ?? SESSION_MODEL_LABEL,
+				write: (value) => callbacks.onReviewModelChange(value === SESSION_MODEL_LABEL ? undefined : value),
 				submenu: (currentValue, done) =>
 					new SelectSubmenu(
 						"Review Model",
@@ -468,10 +565,7 @@ export class SettingsSelectorComponent extends Container {
 							})),
 						],
 						currentValue,
-						(value) => {
-							callbacks.onReviewModelChange(value === SESSION_MODEL_LABEL ? undefined : value);
-							done(value);
-						},
+						done,
 						() => done(),
 					),
 			},
@@ -479,21 +573,24 @@ export class SettingsSelectorComponent extends Container {
 				id: "tui-mode",
 				label: "TUI mode",
 				description: "Interface layout; regular uses native scrollback and fullscreen uses a fixed viewport",
-				currentValue: config.tuiMode,
+				read: (settings) => settings.tuiMode,
+				write: (value) => callbacks.onTuiModeChange(value as TuiMode),
 				values: ["regular", "fullscreen"],
 			},
 			{
 				id: "fullscreen-exit-output",
 				label: "Fullscreen exit output",
 				description: "Print the transcript or only a session resume hint when exiting fullscreen mode",
-				currentValue: config.fullscreenExitOutput,
+				read: (settings) => settings.fullscreenExitOutput,
+				write: (value) => callbacks.onFullscreenExitOutputChange(value as FullscreenExitOutput),
 				values: ["transcript", "resume-hint"],
 			},
 			{
 				id: "fullscreen-scrollbar",
 				label: "Fullscreen scrollbar",
 				description: "Scrollbar behavior in fullscreen mode; has no effect in regular mode",
-				currentValue: config.fullscreenScrollbar,
+				read: (settings) => settings.fullscreenScrollbar,
+				write: (value) => callbacks.onFullscreenScrollbarChange(value as ScrollViewScrollbar),
 				values: ["auto", "always", "hidden"],
 			},
 			{
@@ -501,37 +598,38 @@ export class SettingsSelectorComponent extends Container {
 				label: "Collapse finished turns",
 				description:
 					"Fold a finished turn's tool calls and thinking into one summary row in fullscreen mode and /transcript",
-				currentValue: config.collapseFinishedTurns ? "true" : "false",
+				read: (settings) => String(settings.collapseFinishedTurns),
+				write: (value) => callbacks.onCollapseFinishedTurnsChange(value === "true"),
 				values: ["true", "false"],
 			},
 			{
 				id: "theme",
 				label: "Theme",
 				description: "Color theme for the interface",
-				currentValue: config.currentTheme,
-				submenu: (currentValue, done) =>
-					new SelectSubmenu(
+				// A previous save can finish during a preview. The preview isn't the applied theme.
+				read: (settings) => themeBeforePreview ?? settings.currentTheme,
+				write: callbacks.onThemeChange,
+				submenu: (currentValue, done) => {
+					const original = getCurrentThemeName() ?? currentValue;
+					themeBeforePreview = original;
+					const finish = (value?: string) => {
+						themeBeforePreview = undefined;
+						if (value === undefined) callbacks.onThemePreview?.(original);
+						done(value);
+					};
+					return new SelectSubmenu(
 						"Theme",
 						"Select color theme",
 						config.availableThemes.map((t) => ({
 							value: t,
 							label: t,
 						})),
-						currentValue,
-						(value) => {
-							callbacks.onThemeChange(value);
-							done(value);
-						},
-						() => {
-							// Restore original theme on cancel
-							callbacks.onThemePreview?.(currentValue);
-							done();
-						},
-						(value) => {
-							// Preview theme on selection change
-							callbacks.onThemePreview?.(value);
-						},
-					),
+						original,
+						finish,
+						() => finish(),
+						callbacks.onThemePreview,
+					);
+				},
 			},
 		];
 
@@ -553,7 +651,9 @@ export class SettingsSelectorComponent extends Container {
 				id: "compact-at",
 				label: "Compact at",
 				description: `Auto-compact ${config.currentModel} at this token count. Default uses the context limit; requires Auto-compact. Custom counts can be set in settings.json.`,
-				currentValue: formatCompactionThreshold(config.compactionThresholdTokens),
+				read: (settings) => formatCompactionThreshold(settings.compactionThresholdTokens),
+				write: (value) =>
+					callbacks.onCompactionThresholdChange(value === "default" ? 0 : parseContextWarningTokens(value)),
 				values: thresholds.map(formatCompactionThreshold),
 			});
 		}
@@ -565,14 +665,16 @@ export class SettingsSelectorComponent extends Container {
 				id: "show-images",
 				label: "Show images",
 				description: "Render images inline in terminal",
-				currentValue: config.showImages ? "true" : "false",
+				read: (settings) => String(settings.showImages),
+				write: (value) => callbacks.onShowImagesChange(value === "true"),
 				values: ["true", "false"],
 			});
 			items.splice(2, 0, {
 				id: "image-width-cells",
 				label: "Image width",
 				description: "Preferred inline image width in terminal cells",
-				currentValue: String(config.imageWidthCells),
+				read: (settings) => String(settings.imageWidthCells),
+				write: (value) => callbacks.onImageWidthCellsChange(parseInt(value, 10)),
 				values: ["60", "80", "120"],
 			});
 		}
@@ -582,7 +684,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "auto-resize-images",
 			label: "Auto-resize images",
 			description: "Resize large images to 2000x2000 max for better model compatibility",
-			currentValue: config.autoResizeImages ? "true" : "false",
+			read: (settings) => String(settings.autoResizeImages),
+			write: (value) => callbacks.onAutoResizeImagesChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -592,7 +695,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "block-images",
 			label: "Block images",
 			description: "Prevent images from being sent to LLM providers",
-			currentValue: config.blockImages ? "true" : "false",
+			read: (settings) => String(settings.blockImages),
+			write: (value) => callbacks.onBlockImagesChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -602,7 +706,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "skill-commands",
 			label: "Skill commands",
 			description: "Register skills as /skill:name commands",
-			currentValue: config.enableSkillCommands ? "true" : "false",
+			read: (settings) => String(settings.enableSkillCommands),
+			write: (value) => callbacks.onEnableSkillCommandsChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -612,7 +717,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "show-hardware-cursor",
 			label: "Show hardware cursor",
 			description: "Show the terminal cursor while still positioning it for IME support",
-			currentValue: config.showHardwareCursor ? "true" : "false",
+			read: (settings) => String(settings.showHardwareCursor),
+			write: (value) => callbacks.onShowHardwareCursorChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -622,7 +728,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "editor-padding",
 			label: "Editor padding",
 			description: "Horizontal padding for input editor (0-3)",
-			currentValue: String(config.editorPaddingX),
+			read: (settings) => String(settings.editorPaddingX),
+			write: (value) => callbacks.onEditorPaddingXChange(parseInt(value, 10)),
 			values: ["0", "1", "2", "3"],
 		});
 
@@ -632,7 +739,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "autocomplete-max-visible",
 			label: "Autocomplete max items",
 			description: "Max visible items in autocomplete dropdown (3-20)",
-			currentValue: String(config.autocompleteMaxVisible),
+			read: (settings) => String(settings.autocompleteMaxVisible),
+			write: (value) => callbacks.onAutocompleteMaxVisibleChange(parseInt(value, 10)),
 			values: ["3", "5", "7", "10", "15", "20"],
 		});
 
@@ -642,7 +750,8 @@ export class SettingsSelectorComponent extends Container {
 			id: "clear-on-shrink",
 			label: "Clear on shrink",
 			description: "Clear empty rows when content shrinks (may cause flicker)",
-			currentValue: config.clearOnShrink ? "true" : "false",
+			read: (settings) => String(settings.clearOnShrink),
+			write: (value) => callbacks.onClearOnShrinkChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -653,7 +762,8 @@ export class SettingsSelectorComponent extends Container {
 			label: "Terminal progress",
 			description:
 				"Show OSC 9;4 progress in the terminal tab bar or taskbar: running, paused while Volt waits on you, or error after a failed turn",
-			currentValue: config.showTerminalProgress ? "true" : "false",
+			read: (settings) => String(settings.showTerminalProgress),
+			write: (value) => callbacks.onShowTerminalProgressChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -665,7 +775,8 @@ export class SettingsSelectorComponent extends Container {
 				label: "Turn done alert",
 				description:
 					"Alert when Volt finishes a response while the terminal is unfocused: bell or desktop notification",
-				currentValue: config.turnDoneAlert ?? "off",
+				read: (settings) => settings.turnDoneAlert ?? "off",
+				write: (value) => callbacks.onTurnDoneAlertChange?.(value as TurnDoneAlert),
 				values: ["off", "bell", "notify"],
 			});
 		}
@@ -677,7 +788,8 @@ export class SettingsSelectorComponent extends Container {
 			label: "Program status",
 			description:
 				"Tell terminals that support OSC 7501 whether Volt is idle, working, waiting on you, done, or failed",
-			currentValue: config.programStatus ? "true" : "false",
+			read: (settings) => String(settings.programStatus),
+			write: (value) => callbacks.onProgramStatusChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -688,7 +800,8 @@ export class SettingsSelectorComponent extends Container {
 			label: "Report working directory",
 			description:
 				"Tell the terminal the conversation's directory (OSC 7), so a new tab or split opens there; Volt reports the shell's again when it quits or suspends",
-			currentValue: config.reportWorkingDirectory ? "true" : "false",
+			read: (settings) => String(settings.reportWorkingDirectory),
+			write: (value) => callbacks.onReportWorkingDirectoryChange(value === "true"),
 			values: ["true", "false"],
 		});
 
@@ -700,7 +813,12 @@ export class SettingsSelectorComponent extends Container {
 				label: "Prompt cache keepalive",
 				description:
 					"Refresh supported prompt caches shortly before expiry while work runs and for this long after it finishes",
-				currentValue,
+				read: (settings) =>
+					settings.promptCacheKeepAlive ? formatPromptCacheKeepAlive(settings.promptCacheKeepAlive) : "off",
+				write: (value) => {
+					const mode = parsePromptCacheKeepAlive(value);
+					if (mode !== undefined) return callbacks.onPromptCacheKeepAliveChange?.(mode);
+				},
 				values: PROMPT_CACHE_KEEPALIVE_CHOICES.includes(currentValue)
 					? [...PROMPT_CACHE_KEEPALIVE_CHOICES]
 					: [...PROMPT_CACHE_KEEPALIVE_CHOICES, currentValue],
@@ -758,126 +876,13 @@ export class SettingsSelectorComponent extends Container {
 		this.addChild(new Text(theme.fg("dim", `${items.length} options · type to search`), 1, 0));
 		this.addChild(new Spacer(1));
 
-		this.settingsList = new SettingsList(
+		this.settingsList = settingsList(
 			items,
+			config,
 			Math.max(5, Math.min(12, terminalRows - 16)),
-			getSettingsListTheme(),
-			(id, newValue) => {
-				switch (id) {
-					case "autocompact":
-						callbacks.onAutoCompactChange(newValue === "true");
-						break;
-					case "compact-at":
-						callbacks.onCompactionThresholdChange(
-							newValue === "default" ? 0 : parseContextWarningTokens(newValue),
-						);
-						break;
-					case "personality":
-						callbacks.onPersonalityChange(newValue as Personality);
-						break;
-					case "show-images":
-						callbacks.onShowImagesChange(newValue === "true");
-						break;
-					case "image-width-cells":
-						callbacks.onImageWidthCellsChange(parseInt(newValue, 10));
-						break;
-					case "auto-resize-images":
-						callbacks.onAutoResizeImagesChange(newValue === "true");
-						break;
-					case "block-images":
-						callbacks.onBlockImagesChange(newValue === "true");
-						break;
-					case "skill-commands":
-						callbacks.onEnableSkillCommandsChange(newValue === "true");
-						break;
-					case "steering-mode":
-						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");
-						break;
-					case "follow-up-mode":
-						callbacks.onFollowUpModeChange(newValue as "all" | "one-at-a-time");
-						break;
-					case "transport":
-						callbacks.onTransportChange(newValue as Transport);
-						break;
-					case "prompt-cache-keepalive": {
-						const mode = parsePromptCacheKeepAlive(newValue);
-						if (mode !== undefined) callbacks.onPromptCacheKeepAliveChange?.(mode);
-						break;
-					}
-					case "http-idle-timeout": {
-						const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === newValue);
-						if (choice) {
-							callbacks.onHttpIdleTimeoutMsChange(choice.timeoutMs);
-						}
-						break;
-					}
-					case "hide-thinking":
-						callbacks.onHideThinkingBlockChange(newValue === "true");
-						break;
-					case "collapse-changelog":
-						callbacks.onCollapseChangelogChange(newValue === "true");
-						break;
-					case "quiet-startup":
-						callbacks.onQuietStartupChange(newValue === "true");
-						break;
-					case "install-telemetry":
-						callbacks.onEnableInstallTelemetryChange(newValue === "true");
-						break;
-					case "default-project-trust": {
-						const defaultProjectTrust = DEFAULT_PROJECT_TRUST_BY_LABEL.get(newValue);
-						if (defaultProjectTrust) {
-							callbacks.onDefaultProjectTrustChange(defaultProjectTrust);
-						}
-						break;
-					}
-					case "double-escape-action":
-						callbacks.onDoubleEscapeActionChange(newValue as "fork" | "tree");
-						break;
-					case "tree-filter-mode":
-						callbacks.onTreeFilterModeChange(
-							newValue as "default" | "no-tools" | "user-only" | "labeled-only" | "all",
-						);
-						break;
-					case "show-hardware-cursor":
-						callbacks.onShowHardwareCursorChange(newValue === "true");
-						break;
-					case "editor-padding":
-						callbacks.onEditorPaddingXChange(parseInt(newValue, 10));
-						break;
-					case "autocomplete-max-visible":
-						callbacks.onAutocompleteMaxVisibleChange(parseInt(newValue, 10));
-						break;
-					case "clear-on-shrink":
-						callbacks.onClearOnShrinkChange(newValue === "true");
-						break;
-					case "terminal-progress":
-						callbacks.onShowTerminalProgressChange(newValue === "true");
-						break;
-					case "program-status":
-						callbacks.onProgramStatusChange(newValue === "true");
-						break;
-					case "report-working-directory":
-						callbacks.onReportWorkingDirectoryChange(newValue === "true");
-						break;
-					case "turn-done-alert":
-						callbacks.onTurnDoneAlertChange?.(newValue as TurnDoneAlert);
-						break;
-					case "tui-mode":
-						callbacks.onTuiModeChange(newValue as TuiMode);
-						break;
-					case "fullscreen-exit-output":
-						callbacks.onFullscreenExitOutputChange(newValue as FullscreenExitOutput);
-						break;
-					case "fullscreen-scrollbar":
-						callbacks.onFullscreenScrollbarChange(newValue as ScrollViewScrollbar);
-						break;
-					case "collapse-finished-turns":
-						callbacks.onCollapseFinishedTurnsChange(newValue === "true");
-						break;
-				}
-			},
+			callbacks.onEdit,
 			callbacks.onCancel,
-			{ enableSearch: true },
+			"main",
 		);
 
 		this.addChild(this.settingsList);
