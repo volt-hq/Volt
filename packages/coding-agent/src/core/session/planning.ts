@@ -82,7 +82,11 @@ export interface SessionPlanningHost {
 	/** Whether the session is a review finding discussion. */
 	isReviewDiscussion(): boolean;
 	/** Check a goal the model says is finished. `validate` throws for gaps the goal cannot take. */
-	checkGoal(goal: GoalState, validate: (gaps: readonly GoalGap[]) => void, signal?: AbortSignal): Promise<GoalCheck>;
+	checkGoal(
+		goal: GoalState,
+		validate: (gaps: readonly GoalGap[]) => GoalState,
+		signal?: AbortSignal,
+	): Promise<GoalCheck>;
 	/** Track work that must settle before the session's resources close. */
 	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
 	/** The plan state the runtime follows changed. */
@@ -238,13 +242,14 @@ export class SessionPlanning {
 	 * the committed snapshot becomes the runtime's plan state and is published
 	 * as it commits.
 	 */
-	private async commit(next: PlanningState): Promise<PlanningState> {
+	private async commit(next: PlanningState, authorize?: () => void): Promise<PlanningState> {
 		this.host.assertActive();
 		const parsed = parsePlanningState(next);
 		if (parsed.mode === "plan" && this.host.hasRunningJobs()) {
 			throw new Error("Cannot enter Plan mode while background jobs are active; abort or wait for them to finish");
 		}
 		const onAskedBranch = (): boolean => {
+			authorize?.();
 			if (this.host.generation() !== this.transitionGeneration) {
 				throw new Error("The conversation moved to another branch before this change applied; nothing was changed");
 			}
@@ -403,17 +408,24 @@ export class SessionPlanning {
 	 * result counts only if the same goal is still active.
 	 */
 	async finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
-		const check = await this.host.checkGoal(goal, (gaps) => void this.parsedGoal(checkedGoal(goal, gaps)), signal);
+		// A stop and resume can put identical values back. Only this committed snapshot owns the check.
+		const initial = this.state.goal;
+		const stale = new Error("the goal or its inputs changed, so the check does not count");
+		if (initial?.status !== "active" || !isDeepStrictEqual(initial, goal)) throw stale;
+		const check = await this.host.checkGoal(initial, (gaps) => this.parsedGoal(checkedGoal(initial, gaps)), signal);
 		if ("failure" in check) return check;
-		const { usage, gaps } = check;
+		const { usage, checked } = check;
 		return this.enqueue(async () => {
-			const current = this.state.goal;
-			if (current?.id !== goal.id || current.status !== "active") {
-				return { usage, failure: "the goal is no longer active, so the check does not count" };
+			const authorize = () => {
+				if (this.state.goal !== initial || signal?.aborted || !check.current()) throw stale;
+			};
+			try {
+				await this.commit({ mode: "build", plan: null, goal: checked }, authorize);
+				return { usage, goal: checked };
+			} catch (error) {
+				if (error !== stale) throw error;
+				return { usage, failure: stale.message };
 			}
-			const checked = this.parsedGoal(checkedGoal(current, gaps));
-			await this.commitGoal(checked);
-			return { usage, goal: checked };
 		});
 	}
 

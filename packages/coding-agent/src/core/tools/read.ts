@@ -95,7 +95,7 @@ export function createReadToolDefinition(
 					const onAbort = () => {
 						aborted = true;
 						// Managed work keeps ownership until the in-flight file operation has drained.
-						if (!observation) reject(new Error("Operation aborted"));
+						if (!observation || observation.goalCheck) reject(new Error("Operation aborted"));
 					};
 					signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -170,14 +170,17 @@ export function createReadToolDefinition(
 									];
 								}
 							} else {
-								// Exact skill grants read only through a descriptor with the issued identity.
+								// Check the opened descriptor: a cached path could now name a FIFO with no writer.
 								let buffer: Buffer;
-								if (expected) {
-									const file = await open(readPath, "r");
+								if (expected || (canonicalPath && observation?.goalCheck)) {
+									const flags = expected ? "r" : constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+									const file = await open(readPath, flags);
 									try {
 										const stat = await file.stat();
 										if (aborted) throw new Error("Operation aborted");
-										if (stat.dev !== expected.device || stat.ino !== expected.inode)
+										if (observation?.goalCheck && !stat.isFile())
+											throw Object.assign(new Error("Not a regular file"), { code: "ERR_NOT_REGULAR_FILE" });
+										if (expected && (stat.dev !== expected.device || stat.ino !== expected.inode))
 											throw new RepositoryObservationError(
 												"invalidated",
 												"resource_changed",

@@ -13,7 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import type {
 	AgentAbortSource,
 	AgentEvent,
@@ -60,6 +60,7 @@ import {
 	type GoalUpdate,
 } from "./goal.ts";
 import { checkGoal, GOAL_CHECK_TOOL_NAMES, type GoalCheck, goalCommands } from "./goal-check.ts";
+import { GoalCheckEvidence } from "./goal-check-evidence.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
@@ -462,6 +463,7 @@ export class AgentSession {
 	private readonly _prompting: SessionPrompting;
 	private readonly _planning: SessionPlanning;
 	private readonly _goal: SessionGoal;
+	private readonly _goalEvidence = new GoalCheckEvidence();
 	private readonly _compaction: SessionCompaction;
 	private readonly _navigation: SessionNavigation;
 
@@ -638,7 +640,10 @@ export class AgentSession {
 					const provider = new GitContextProvider(cwd, baseRef === undefined ? {} : { baseRef });
 					return { provider, release: () => provider.dispose() };
 				}),
-			retargetTools: (workRoot) => this._tools.retargetWorkDirectory(workRoot),
+			retargetTools: (workRoot) => {
+				this._goalEvidence.clear();
+				this._tools.retargetWorkDirectory(workRoot);
+			},
 			gitContextChanged: (gitContext) => this._events.emit({ type: "git_context_changed", gitContext }),
 			workDirectoryChanged: (state) =>
 				this._events.emit({
@@ -664,7 +669,10 @@ export class AgentSession {
 			isReviewDiscussion: () => this.isReviewDiscussion,
 			checkGoal: (goal, validate, signal) => this._checkGoal(config.createSession, goal, validate, signal),
 			trackAncillaryWork: (work) => this._trackAdmittedAncillaryWork(work),
-			planningChanged: () => this._goal.planningChanged(),
+			planningChanged: () => {
+				this._goalEvidence.planningChanged(this._planning.current.goal);
+				this._goal.planningChanged();
+			},
 			emit: (event) => this._events.emit(event),
 		});
 		this._modelSettings = new ModelSettings(
@@ -1652,6 +1660,7 @@ export class AgentSession {
 				this._extensionServices.invalidate();
 				this._events.endOperation();
 				this._goal.dispose();
+				this._goalEvidence.clear();
 				this._promptCache.dispose();
 				this._lifetimeAbort.abort(new Error("AgentSession is disposed"));
 				// Teardown never releases its hold, even if an overlapping abort finishes.
@@ -2016,25 +2025,58 @@ export class AgentSession {
 	private async _checkGoal(
 		createSession: AgentSessionConfig["createSession"],
 		goal: GoalState,
-		validate: (gaps: readonly GoalGap[]) => void,
+		validate: (gaps: readonly GoalGap[]) => GoalState,
 		signal: AbortSignal | undefined,
 	): Promise<GoalCheck> {
 		const { model } = this;
 		if (createSession === undefined) throw new Error("this session cannot open the one that checks a goal");
 		if (model === undefined) throw new Error("the final check needs a model, and none is selected");
 		const mayUse = (name: string) => this._tools.isToolActive(name) && this._tools.isTrustedBuiltin(name);
+		const grants = () => ["bash", ...GOAL_CHECK_TOOL_NAMES].filter(mayUse);
+		const allowed = grants();
+		const commands = () =>
+			goalCommands(this.sessionManager.getBranch(), this.sessionManager.getConversationState().work, goal.id);
+		const inputs = commands();
+		const ordinal = this.sessionManager.getOrdinal();
+		// The same work directory string can point at a different checkout after a link is retargeted.
+		const directoryIdentity = () => {
+			try {
+				const { dev, ino } = statSync(this.workDirectory, { bigint: true });
+				return `${dev}:${ino}`;
+			} catch {
+				return undefined;
+			}
+		};
+		const directory = directoryIdentity();
+		const scope = () =>
+			JSON.stringify([
+				this.sessionId,
+				this._generation(),
+				this.workDirectory,
+				this.workDirectoryState,
+				directory,
+				this.settingsManager.getShellPath(),
+				grants(),
+			]);
+		const binding = scope();
 		return checkGoal({
 			goal,
-			commands: goalCommands(
-				this.sessionManager.getBranch(),
-				this.sessionManager.getConversationState().work,
-				goal.id,
-			),
+			commands: inputs,
+			evidence: this._goalEvidence,
+			binding: directory === undefined ? undefined : binding,
+			current: () => !this._disposed && !this._lostError && scope() === binding,
+			inputsCurrent: () => {
+				if (directoryIdentity() !== directory) return false;
+				if (ordinal === this.sessionManager.getOrdinal()) return true;
+				const latest = commands();
+				return inputs.revision === latest.revision && inputs.reusable === latest.reusable;
+			},
 			validate,
 			...(signal === undefined ? {} : { signal }),
 			createSession: async (options) => {
 				const checker = await createSession(options);
 				checker.session._compaction.isGoalChecker = true;
+				checker.session._toolProgressDiagnostics.collectArgumentSamples = false;
 				return checker;
 			},
 			cwd: this.workDirectory,
@@ -2044,7 +2086,7 @@ export class AgentSession {
 			model,
 			thinkingLevel: this.thinkingLevel,
 			// A shell reads whatever these tools do.
-			tools: mayUse("bash") ? GOAL_CHECK_TOOL_NAMES : GOAL_CHECK_TOOL_NAMES.filter(mayUse),
+			tools: allowed.includes("bash") ? GOAL_CHECK_TOOL_NAMES : allowed,
 		});
 	}
 
@@ -2690,6 +2732,8 @@ export class AgentSession {
 		command: string,
 		options: { excludeFromContext?: boolean; operations?: BashOperations } = {},
 	): Promise<BashResult> {
+		// The shell can change the workspace before its history entry commits, even inside a user_bash hook.
+		this._goalEvidence.revoke();
 		return this._trackAdmittedAncillaryWork(this._bash.runUserCommand(command, options));
 	}
 

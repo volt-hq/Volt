@@ -116,6 +116,8 @@ function callKey(id: string): string {
 
 /** Passive, bounded diagnostics. Never retains assistant prose, reasoning, tool output, or request metadata. */
 export class ToolProgressDiagnostics {
+	/** Private checker sessions keep counts but never collect argument text for diagnostic captures. */
+	collectArgumentSamples = true;
 	private calls = new Map<number, TrackedTool>();
 	private contentCalls = new Map<number, number>();
 	private nextCallIdentity = 0;
@@ -199,7 +201,7 @@ export class ToolProgressDiagnostics {
 					// Never skip omitted input to fill spare bytes with a later chunk.
 					// Recheck a full, untruncated sample: a trailing high surrogate
 					// may combine with this delta and no longer fit the byte limit.
-					if (!call.sampleTruncated) {
+					if (this.collectArgumentSamples && !call.sampleTruncated) {
 						call.rawArgumentSample = prefixBytes(
 							call.rawArgumentSample + delta.slice(0, remaining + 2),
 							TOOL_PROGRESS_SAMPLE_BYTES,
