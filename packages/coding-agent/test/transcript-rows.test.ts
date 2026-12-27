@@ -374,7 +374,15 @@ describe("TranscriptRows scrollback", () => {
 		["at the end", ["text 1", "text 2", "IMAGE", "", ""], 2],
 	])("writes an image %s of a changing last row whole or not at all", (_place, lines, top) => {
 		const sequence = "IMAGE";
-		const placement = { top, anchor: top, left: 0, columns: 2, rows: 3, sequence, exactSequence: true };
+		const placement = {
+			top,
+			left: 0,
+			columns: 2,
+			rows: 3,
+			hiddenTopRows: 0,
+			contentKey: "kitty-test",
+			renderSequence: () => sequence,
+		};
 		const image = createRenderFrame(lines, [{ ...placement, protocol: "kitty" }]);
 		const row = { render: () => image, invalidate: () => {} };
 		for (let budget = 0; budget <= lines.length; budget++) {
