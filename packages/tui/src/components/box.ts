@@ -1,6 +1,7 @@
 import {
 	concatRenderFrames,
 	createRenderFrame,
+	imagePlacementListsEqual,
 	mapRenderFrameLines,
 	prefixRenderFrame,
 	type RenderFrame,
@@ -68,22 +69,7 @@ export class Box implements Component {
 			cache.bgSample === bgSample &&
 			cache.childFrame.lines.length === childFrame.lines.length &&
 			cache.childFrame.lines.every((line, index) => line === childFrame.lines[index]) &&
-			cache.childFrame.images.length === childFrame.images.length &&
-			cache.childFrame.images.every((image, index) => {
-				const next = childFrame.images[index];
-				return (
-					next !== undefined &&
-					image.top === next.top &&
-					image.anchor === next.anchor &&
-					image.left === next.left &&
-					image.columns === next.columns &&
-					image.rows === next.rows &&
-					image.protocol === next.protocol &&
-					image.imageId === next.imageId &&
-					image.sequence === next.sequence &&
-					image.exactSequence === next.exactSequence
-				);
-			})
+			imagePlacementListsEqual(cache.childFrame.images, childFrame.images)
 		);
 	}
 

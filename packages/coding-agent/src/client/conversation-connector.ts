@@ -33,6 +33,12 @@
  * meanwhile (#1814). A connector that reconnects tries the way back again as
  * it does after a lost connection, until the client is there or the host says
  * that the conversation cannot be opened; it does not try the target again.
+ *
+ * An open can take long: a conversation another process has open is waited
+ * for. Until the target of a move is open, the client can give the move up
+ * (`onMoving`), which leads it back the same way (#1850). The connector may
+ * go on with that open: what it still opens is closed, and nothing it says or
+ * asks reaches the client.
  */
 
 import type { BuiltinIntentName, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
@@ -86,6 +92,8 @@ const SESSION_CHANGE_REASONS = new Map<string, SessionChangeCause["reason"]>([
 
 /** What the client hears from the host of the conversations it opens beside the protocol, and what the host asks it. */
 export interface ConnectorOpenOptions {
+	/** Aborted once the client gave this open up: it takes no conversation from it anymore, and answers nothing it asks. */
+	readonly signal?: AbortSignal;
 	/** An extension asked to shut down (`ctx.shutdown()`). */
 	readonly onShutdownRequested?: () => void;
 	/** The conversation the client is on lost its log. */
@@ -213,11 +221,16 @@ export interface ReconnectAttempt {
 
 export interface ConnectThroughOptions
 	extends Omit<ProtocolClientOptions, "followMoves" | "resumeAfterLoss">,
-		ConnectorOpenOptions {
+		Omit<ConnectorOpenOptions, "signal"> {
 	/** Called with the client before it says hello, so the caller observes its changes from the first. */
 	readonly onClient?: (client: ProtocolClient) => void;
 	/** Called with each conversation the connector opened for the client: the startup one, then each one a move led to. */
 	readonly onOpened?: (opened: OpenedConversation) => void;
+	/**
+	 * The connector opens the target of a move the client can go back from: `giveUp` ends the wait for it and leads the
+	 * client back to the conversation it left, without `onMoveFailed`. It works until `onOpened`.
+	 */
+	readonly onMoving?: (giveUp: () => void) => void;
 	/** The connector opens the client's conversation again (a lost connection, a failed way back): each attempt. */
 	readonly onReconnecting?: (attempt: ReconnectAttempt) => void;
 	/** The client is connected again, after attempts `onReconnecting` heard of. */
@@ -227,6 +240,9 @@ export interface ConnectThroughOptions
 	/** The client stopped for good: neither a move, its way back, nor a resume could reach its conversation. */
 	readonly onStopped?: (error: Error) => void;
 }
+
+/** What ends the wait for the target of a move the client gave up. */
+const MOVE_GIVEN_UP = new Error("The client gave the move up");
 
 /** How long the client waits before each attempt to reach its conversation again: quick first, at most 5 s. */
 function reconnectDelayMs(attempt: number): number {
@@ -238,7 +254,8 @@ function reconnectDelayMs(attempt: number): number {
  * conversation and connect, then follow each move by opening its target and
  * connecting again. Resolves once the client caught up with the startup
  * conversation. A move whose target cannot be opened or reached leads the
- * client back to the conversation it left. The client stops when that one
+ * client back to the conversation it left, as giving the move up does
+ * (`onMoving`). The client stops when that one
  * cannot be reached either: at the first failure, or, through a connector
  * that reconnects, once opening it again will not help. A stopped client
  * follows no move.
@@ -250,6 +267,7 @@ export async function connectThrough(
 	const {
 		onClient,
 		onOpened,
+		onMoving,
 		onShutdownRequested,
 		onLost,
 		onStatus,
@@ -289,9 +307,48 @@ export async function connectThrough(
 			.then(({ cwd }) => runsIn(cwd))
 			.catch(() => undefined);
 	};
-	/** Open `target` and connect the client there; resolves whether the client is connected. */
-	const reach = async (target: ConnectorTarget, still: () => boolean): Promise<boolean> => {
-		const opened = await connector.open(target, openOptions);
+	/** What an open the client can give up tells and asks it: nothing once `signal` aborted. */
+	const untilGivenUp = (signal: AbortSignal): ConnectorOpenOptions => ({
+		...openOptions,
+		signal,
+		...(onStatus === undefined
+			? {}
+			: {
+					onStatus: (status) => {
+						if (!signal.aborted) onStatus(status);
+					},
+				}),
+		...(askWorkspaceRegistration === undefined
+			? {}
+			: {
+					askWorkspaceRegistration: async (directory) =>
+						signal.aborted ? undefined : askWorkspaceRegistration(directory),
+				}),
+		...(askHostRequest === undefined
+			? {}
+			: {
+					askHostRequest: async (request, ended) => (signal.aborted ? undefined : askHostRequest(request, ended)),
+				}),
+	});
+	/**
+	 * Open `target` and connect the client there; resolves whether the client is connected. Rejects with
+	 * `MOVE_GIVEN_UP` when `signal` aborts before the target is open.
+	 */
+	const reach = async (target: ConnectorTarget, still: () => boolean, signal?: AbortSignal): Promise<boolean> => {
+		const opening = connector.open(target, signal === undefined ? openOptions : untilGivenUp(signal));
+		if (signal !== undefined) {
+			const givenUp = new Promise<void>((resolve) =>
+				signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+			await Promise.race([opening, givenUp]).catch(() => undefined);
+			if (signal.aborted) {
+				// The open goes on without the client, which may even open the same conversation again meanwhile.
+				void opening.then(({ transport }) => transport.close()).catch(() => undefined);
+				onStatus?.(undefined);
+				throw MOVE_GIVEN_UP;
+			}
+		}
+		const opened = await opening;
 		if (!still()) {
 			// The client stopped, or moved on, meanwhile.
 			await opened.transport.close();
@@ -339,6 +396,8 @@ export async function connectThrough(
 		const reason = moved === undefined ? undefined : SESSION_CHANGE_REASONS.get(moved.intent);
 		const cause: SessionChangeCause | undefined =
 			moved === undefined || reason === undefined ? undefined : { reason, previousSessionId: moved.from };
+		const attempt = new AbortController();
+		if (source !== undefined && source !== target) onMoving?.(() => attempt.abort());
 		try {
 			await reach(
 				{
@@ -348,6 +407,7 @@ export async function connectThrough(
 					...(moved?.cwdOverride === undefined ? {} : { cwdOverride: moved.cwdOverride }),
 				},
 				() => client.moving === target,
+				attempt.signal,
 			);
 		} catch (error) {
 			// A lost connection to the target resumes there.
@@ -356,7 +416,9 @@ export async function connectThrough(
 				await stop(error);
 				return;
 			}
-			onMoveFailed?.(error instanceof Error ? error : new Error(String(error)), target);
+			if (error !== MOVE_GIVEN_UP) {
+				onMoveFailed?.(error instanceof Error ? error : new Error(String(error)), target);
+			}
 			client.retarget(source);
 			/** The conversation left, while the client goes back there: a lost connection to it resumes there. */
 			const awaited = () => (!client.disconnected && client.moving === source ? source : undefined);
