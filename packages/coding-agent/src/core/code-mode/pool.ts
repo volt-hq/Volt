@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -102,7 +103,12 @@ export class CodeModeWorker {
 	}
 
 	attach(listener: CodeModeWorkerListener): void {
-		this.listener = listener;
+		// The worker's lifetime listeners run in its creator's context, not necessarily this script's.
+		this.listener = {
+			onMessage: AsyncLocalStorage.bind((message) => listener.onMessage(message)),
+			onMalformed: AsyncLocalStorage.bind(() => listener.onMalformed()),
+			onExit: AsyncLocalStorage.bind((reason) => listener.onExit(reason)),
+		};
 	}
 
 	detach(): void {
