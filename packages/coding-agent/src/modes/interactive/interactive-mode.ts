@@ -172,6 +172,7 @@ import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelo
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { programPath } from "../../utils/find-program.ts";
+import { jsonFileErrorReason } from "../../utils/json.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -370,7 +371,7 @@ function isDeadTerminalError(error: unknown): boolean {
 const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 /** Idle time after settlement before the transcript records when work finished. */
 const WORK_SUMMARY_IDLE_MS = 60_000;
-const STDOUT_FLUSH_TIMEOUT_MS = 1000;
+const OUTPUT_FLUSH_TIMEOUT_MS = 1000;
 /** How long the loading screen shows at least: until the bolt's first snap has joined its halves and rested. */
 const LOADING_MIN_VISIBLE_MS = 1100;
 /**
@@ -908,7 +909,7 @@ export class InteractiveMode {
 	constructor(connector: ConversationConnector, options: InteractiveModeOptions = {}) {
 		this.connector = connector;
 		this.settingsScope = options.settingsScope ?? { cwd: process.cwd(), projectTrusted: false };
-		this.settingsManager = this.createDisplaySettings();
+		this.settingsManager = this.createDisplaySettings(this.settingsScope);
 		this.liveView = this.createLiveView();
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		this.options = { ...options, tuiMode };
@@ -1492,7 +1493,7 @@ export class InteractiveMode {
 			client.query("models").catch(() => undefined),
 		]);
 		this.resources = resources;
-		if (scope) this.followSettings(scope);
+		if (scope) await this.followSettings(scope);
 		// The changelog shows new entries in a new conversation only.
 		this.changelogMarkdown = this.getChangelogForDisplay();
 		this.connected = true;
@@ -2461,8 +2462,7 @@ export class InteractiveMode {
 	}
 
 	/** The TUI's settings where its settings scope says: the settings files of its cwd, for its trust and profile. */
-	private createDisplaySettings(): SettingsManager {
-		const { cwd, projectTrusted, profile } = this.settingsScope;
+	private createDisplaySettings({ cwd, projectTrusted, profile }: TuiSettingsScope): SettingsManager {
 		return SettingsManager.create(cwd, getAgentDir(), {
 			projectTrusted,
 			...(profile === undefined ? {} : { profile }),
@@ -2490,21 +2490,26 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Read the TUI's settings again when the conversation it shows runs in
-	 * another cwd, project trust, or settings profile (`scope`); writes still
-	 * queued finish on their own.
+	 * Read the TUI's settings again when the conversation changes its cwd, project trust, or profile.
+	 * A profile change uses the same files: keep the manager so a reload cannot hide a failed save from flush().
 	 */
-	private followSettings(scope: TuiSettingsScope): boolean {
+	private async followSettings(scope: TuiSettingsScope): Promise<boolean> {
 		const current = this.settingsScope;
-		if (
-			current.cwd === scope.cwd &&
-			current.projectTrusted === scope.projectTrusted &&
-			current.profile === scope.profile
-		) {
-			return false;
+		const sameProject = current.cwd === scope.cwd && current.projectTrusted === scope.projectTrusted;
+		if (sameProject && current.profile === scope.profile) return false;
+
+		if (sameProject) {
+			const settings = this.settingsManager;
+			// An explicit profile overrides an invalid default on disk. Clear it only after reading any repair,
+			// since setActiveProfile(undefined) immediately applies the cached default.
+			if (scope.profile !== undefined) settings.setActiveProfile(scope.profile);
+			await settings.reload();
+			if (settings !== this.settingsManager) return false;
+			if (scope.profile === undefined) settings.setActiveProfile(undefined);
+		} else {
+			this.settingsManager = this.createDisplaySettings(scope);
 		}
 		this.settingsScope = scope;
-		this.settingsManager = this.createDisplaySettings();
 		return true;
 	}
 
@@ -2512,7 +2517,8 @@ export class InteractiveMode {
 	private async rereadSettings(): Promise<void> {
 		const conversation = this.store.conversation;
 		const scope = await this.readSettingsScope();
-		if (scope === undefined || this.store.conversation !== conversation || !this.followSettings(scope)) return;
+		if (scope === undefined || this.store.conversation !== conversation || !(await this.followSettings(scope)))
+			return;
 		this.applyRuntimeSettings();
 		this.ui.requestRender();
 	}
@@ -2527,7 +2533,7 @@ export class InteractiveMode {
 			this.readSettingsScope(),
 			this.store.client.query("resources").catch(() => undefined),
 		]);
-		if (scope === undefined || !this.followSettings(scope)) await this.settingsManager.reload();
+		if (scope === undefined || !(await this.followSettings(scope))) await this.settingsManager.reload();
 		this.keybindings.reload();
 		if (resources !== undefined) this.resources = resources;
 		this.registerThemes();
@@ -2623,7 +2629,7 @@ export class InteractiveMode {
 		]);
 		if (conversation === undefined || this.store.conversation !== conversation) return;
 		if (resources !== undefined) this.resources = resources;
-		if (scope !== undefined && this.followSettings(scope)) {
+		if (scope !== undefined && (await this.followSettings(scope))) {
 			this.applyRuntimeSettings();
 			if (!this.trustWarningShown) this.renderProjectTrustWarningIfNeeded();
 		}
@@ -2903,6 +2909,12 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	private writeExitError(text: string): void {
+		// The native launcher keeps its terminal raw, where a line feed alone does not return to the first column.
+		if (this.view) this.view.terminal.write(text.replaceAll("\n", "\r\n"));
+		else process.stderr.write(text);
+	}
+
 	private async handleFatalRuntimeError(
 		prefix: string,
 		error: unknown,
@@ -2914,14 +2926,11 @@ export class InteractiveMode {
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 		this.stop();
 		// Print the error only here: stopping the TUI can render the conversation one last time.
-		// The native launcher keeps its terminal raw, where a line feed alone does not return to the first column.
-		const write = (text: string) =>
-			this.view ? this.view.terminal.write(text.replaceAll("\n", "\r\n")) : process.stderr.write(text);
-		write(`${prefix}: ${message}\n`);
+		this.writeExitError(`${prefix}: ${message}\n`);
 		const unsentDraft = options?.unsentDraft?.trim();
 		if (unsentDraft) {
 			// The editor dies with the process; hand the draft back for copying.
-			write(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
+			this.writeExitError(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
 		}
 		if (this.view) {
 			this.isShuttingDown = true;
@@ -4984,20 +4993,20 @@ export class InteractiveMode {
 		return this.connector.dispose({ beforeDispose: () => this.leaveConversation() });
 	}
 
-	private async flushStdout(): Promise<void> {
-		await new Promise<void>((resolve) => {
+	private flushOutput(stream: NodeJS.WritableStream): Promise<void> {
+		return new Promise<void>((resolve) => {
 			let settled = false;
-			const timeout = setTimeout(settle, STDOUT_FLUSH_TIMEOUT_MS);
+			const timeout = setTimeout(settle, OUTPUT_FLUSH_TIMEOUT_MS);
 			function settle() {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timeout);
-				process.stdout.off("error", settle);
+				stream.off("error", settle);
 				resolve();
 			}
-			process.stdout.once("error", settle);
+			stream.once("error", settle);
 			try {
-				process.stdout.write("", settle);
+				stream.write("", settle);
 			} catch {
 				settle();
 			}
@@ -5013,61 +5022,54 @@ export class InteractiveMode {
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
 
-		const rememberActiveProfile = async () => {
-			this.settingsManager.rememberActiveProfile();
-			await this.settingsManager.flush();
-		};
 		await this.closeLspTrace().catch(() => {});
 		this.cleanupAllScratchDirectories();
 
+		let info: ConversationInfo | undefined;
+		let profile: string | undefined;
+		if (!options?.fromSignal) {
+			// Interactive quit stops the TUI first so extension cleanup cannot repaint the final frame.
+			// Drain in-flight Kitty key releases so they don't leak to the parent shell over slow SSH.
+			await this.ui.terminal.drainInput(1000);
+			// Read the resume hint's session and profile while the host still serves them. Quit waits for no move.
+			if (this.connected && this.movingSince === undefined) {
+				info = await this.sessions.info().catch(() => undefined);
+			}
+			profile = this.catalogs.settings?.profile;
+
+			// The user quit: the terminal has nothing to resume. A signal and a crash leave the record.
+			this.programResumeFinal = true;
+			this.ui.setProgramResume(undefined);
+			this.stop();
+		}
+
+		// On SIGTERM/SIGHUP, session_shutdown must run before a dead or stalled terminal can prevent
+		// extension cleanup. A restore write that emits EIO triggers emergencyTerminalExit (#4144).
+		await this.disposeRuntimeHost();
+		let saveFailure: string | undefined;
+		try {
+			this.settingsManager.rememberActiveProfile();
+			await this.settingsManager.flush();
+		} catch (error) {
+			saveFailure = stripTerminalControls(jsonFileErrorReason(error));
+		}
+
 		if (options?.fromSignal) {
-			// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
-			// (session_shutdown) BEFORE touching the terminal. Extension teardown
-			// such as removing sockets does not write to the tty, so it must not be
-			// skipped if a later terminal-restore write fails on a dead or stalled
-			// terminal. If the terminal is gone, the restore writes below emit EIO,
-			// which the stdout/stderr error handler turns into emergencyTerminalExit;
-			// the render loop is already idle, so this cannot hot-spin (see #4144).
-			await this.disposeRuntimeHost();
-			await rememberActiveProfile();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
-			if (this.view) return this.view.finish(0);
-			await this.flushStdout();
-			process.exit(0);
+		} else {
+			const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
+			const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
+			if (this.leftRunning) write(`${chalk.dim(`The ${this.leftRunning} keeps running in the background.`)}\n`);
+			if (resumeCommand) write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
-		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
-		// TUI before emitting shutdown events so extension UI cleanup cannot repaint
-		// the final frame while the process is exiting.
-		// Drain any in-flight Kitty key release events before stopping.
-		// This prevents escape sequences from leaking to the parent shell over slow SSH.
-		await this.ui.terminal.drainInput(1000);
-		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
-		// hint names both. A client that moves would ask only once it is connected again, and quitting waits for no move.
-		const info =
-			this.connected && this.movingSince === undefined
-				? await this.sessions.info().catch(() => undefined)
-				: undefined;
-		const profile = this.catalogs.settings?.profile;
-
-		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
-		this.programResumeFinal = true;
-		this.ui.setProgramResume(undefined);
-		this.stop();
-		await this.disposeRuntimeHost();
-		await rememberActiveProfile();
-
-		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
-		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
-		if (this.leftRunning) write(`${chalk.dim(`The ${this.leftRunning} keeps running in the background.`)}\n`);
-		if (resumeCommand) {
-			write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
-		}
-
-		if (this.view) return this.view.finish(0);
-		await this.flushStdout();
-		process.exit(0);
+		if (saveFailure !== undefined) this.writeExitError(`Volt could not save settings: ${saveFailure}\n`);
+		const status = saveFailure === undefined ? 0 : 1;
+		if (this.view) return this.view.finish(status);
+		const streams = saveFailure === undefined ? [process.stdout] : [process.stdout, process.stderr];
+		await Promise.all(streams.map((stream) => this.flushOutput(stream)));
+		process.exit(status);
 	}
 
 	private emergencyTerminalExit(): never {
@@ -7561,7 +7563,7 @@ export class InteractiveMode {
 				this.readSettingsScope(),
 			]);
 			this.resources = resources;
-			if (scope === undefined || !this.followSettings(scope)) await this.settingsManager.reload();
+			if (scope === undefined || !(await this.followSettings(scope))) await this.settingsManager.reload();
 			this.keybindings.reload();
 			const keybindingsError = this.keybindings.getError();
 			if (isExpandable(this.builtInHeader)) {

@@ -17,7 +17,8 @@ type ShutdownThis = {
 	isShuttingDown: boolean;
 	disposeRuntimeHost: () => Promise<void>;
 	leaveWorkViews: () => void;
-	flushStdout: () => Promise<void>;
+	flushOutput: (stream: NodeJS.WritableStream) => Promise<void>;
+	writeExitError: (text: string) => void;
 	unregisterSignalHandlers: () => void;
 	/** Closes the conversation, then hands the session back to the daemon. */
 	connector: { stopServing: () => void; dispose: () => Promise<void> };
@@ -40,7 +41,8 @@ type ShutdownThis = {
 
 type InteractiveModePrototypeWithShutdown = {
 	disposeRuntimeHost(this: ShutdownThis): Promise<void>;
-	flushStdout(this: ShutdownThis): Promise<void>;
+	flushOutput(this: ShutdownThis, stream: NodeJS.WritableStream): Promise<void>;
+	writeExitError(this: ShutdownThis, text: string): void;
 	shutdown(this: ShutdownThis, options?: { fromSignal?: boolean }): Promise<void>;
 };
 
@@ -78,7 +80,8 @@ function createContext(order: string[], info = conversationInfo()): ShutdownThis
 		isShuttingDown: false,
 		disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
 		leaveWorkViews: vi.fn(),
-		flushStdout: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).flushStdout,
+		flushOutput: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).flushOutput,
+		writeExitError: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).writeExitError,
 		unregisterSignalHandlers: vi.fn(),
 		connector: {
 			stopServing: vi.fn(),
@@ -180,39 +183,44 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		expect(process.stdout.listenerCount("error")).toBe(initialErrorListenerCount);
 	});
 
-	test("signal-triggered shutdown bounds a stalled stdout flush", async () => {
+	test.each(["stdout", "stderr"] as const)("signal-triggered shutdown bounds a stalled %s flush", async (channel) => {
 		vi.useFakeTimers();
+		const stream = process[channel];
+		const context = createContext([]);
+		if (channel === "stderr") {
+			context.settingsManager.flush = vi.fn().mockRejectedValue(new Error("Disk full"));
+			vi.spyOn(process.stdout, "write").mockImplementation(completeStdoutWrite);
+		}
 		const exit = vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const initialErrorListenerCount = process.stdout.listenerCount("error");
+		const initialErrorListenerCount = stream.listenerCount("error");
 		const initialTimerCount = vi.getTimerCount();
 		let flushStarted: (() => void) | undefined;
 		const started = new Promise<void>((resolve) => {
 			flushStarted = resolve;
 		});
-		vi.spyOn(process.stdout, "write").mockImplementation(((...args: unknown[]) => {
+		vi.spyOn(stream, "write").mockImplementation(((...args: unknown[]) => {
 			if (args[0] === "") {
 				flushStarted?.();
 				return false;
 			}
 			getStdoutWriteCallback(args)?.();
 			return true;
-		}) as typeof process.stdout.write);
-		const context = createContext([]);
+		}) as typeof stream.write);
 
 		const shutdown = callShutdown(context, { fromSignal: true });
 		await started;
 		expect(exit).not.toHaveBeenCalled();
-		expect(process.stdout.listenerCount("error")).toBe(initialErrorListenerCount + 1);
+		expect(stream.listenerCount("error")).toBe(initialErrorListenerCount + 1);
 
 		await vi.advanceTimersByTimeAsync(999);
 		expect(exit).not.toHaveBeenCalled();
 		await vi.advanceTimersByTimeAsync(1);
 		await shutdown;
 
-		expect(exit).toHaveBeenCalledWith(0);
-		expect(process.stdout.listenerCount("error")).toBe(initialErrorListenerCount);
+		expect(exit).toHaveBeenCalledExactlyOnceWith(channel === "stderr" ? 1 : 0);
+		expect(stream.listenerCount("error")).toBe(initialErrorListenerCount);
 		expect(vi.getTimerCount()).toBe(initialTimerCount);
 	});
 
