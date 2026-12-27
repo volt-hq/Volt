@@ -10,6 +10,7 @@ import type {
 	WorkConversation,
 	WorkItemView,
 	WorkOpenResult,
+	WorkOutputTail,
 } from "../src/modes/interactive/components/work-inspector.ts";
 import {
 	WorkTabBar,
@@ -20,6 +21,8 @@ import {
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const PAGE_UP = "\x1b[5~";
+const PAGE_DOWN = "\x1b[6~";
+const HOME = "\x1b[H";
 const END = "\x1b[F";
 
 const previousBindings = getKeybindings();
@@ -83,7 +86,7 @@ class FakeConversation implements WorkConversation {
 /** One work item, its output, and the conversations its openings give, in order. */
 class FakeSource implements WorkTabSource {
 	view: WorkItemView;
-	text: string | undefined;
+	tail: WorkOutputTail | undefined;
 	readonly opened: PromiseWithResolvers<WorkOpenResult>[] = [];
 	private readonly listeners = new Set<() => void>();
 
@@ -106,11 +109,11 @@ class FakeSource implements WorkTabSource {
 		return opening.promise;
 	}
 
-	newestOutput(): string | undefined {
-		return this.text;
+	newestOutputTail(): WorkOutputTail | undefined {
+		return this.tail;
 	}
 
-	change(change: { view?: WorkItemView; text?: string }): void {
+	change(change: { view?: WorkItemView; tail?: WorkOutputTail }): void {
 		Object.assign(this, change);
 		for (const listener of [...this.listeners]) listener();
 	}
@@ -342,43 +345,106 @@ describe("a job's tab", () => {
 			.join("\n")
 			.slice(-12_000);
 
+	const tail = (text: string, flags: Partial<WorkOutputTail> = {}): WorkOutputTail => ({
+		text,
+		truncated: false,
+		partial: false,
+		final: false,
+		...flags,
+	});
+
+	it.each([
+		{ truncated: true, partial: false, notice: " · older output dropped" },
+		{ truncated: false, partial: true, notice: " · newest part" },
+		{ truncated: true, partial: true, notice: " · older output dropped" },
+		{ truncated: false, partial: false, notice: "" },
+	])(
+		"cuts the title before the first frame's notice (truncated: $truncated, partial: $partial)",
+		({ truncated, partial, notice }) => {
+			const source = new FakeSource(job({ title: "x".repeat(100) }));
+			source.tail = tail("output marker", { truncated, partial });
+			const { view } = createView(source);
+			view.show();
+			const lines = view.render(80).lines.map(stripAnsi);
+			const suffix = `… · ⠊⠱ running · read-only · Following latest${notice}`;
+			expect(lines[0]).toBe("x".repeat(80 - visibleWidth(suffix)) + suffix);
+			expect(lines.slice(1)).toContain("output marker");
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
+		},
+	);
+
+	/** Check the heading and row synchronously, before another scheduled redraw can fix a stale heading. */
+	function expectResumed(view: WorkTabView, line: number, notice: string) {
+		const lines = view.render(80).lines.map(stripAnsi);
+		expect(lines[0]).toBe(`npm test · ⠊⠱ running · read-only · Following latest${notice}`);
+		expect(lines.at(-1)).toContain(`line ${line} `);
+	}
+
 	it("follows the newest output, and keeps the lines in view while it is scrolled up", async () => {
 		const source = new FakeSource(job());
-		const { view, terminal, screen } = await mount(source);
-		source.text = newest(1_000);
+		const { view, terminal, screen } = await mount(source, { columns: 80 });
+		source.tail = tail(newest(1_000), { partial: true });
 		view.show();
 		expect(source.opened).toHaveLength(0);
 		expect((await screen()).at(-1)).toMatch(/^line 1000 /);
-		source.change({ text: newest(1_001) });
+		source.change({ tail: tail(newest(1_001), { partial: true }) });
 		expect((await screen()).at(-1)).toMatch(/^line 1001 /);
 
 		terminal.sendInput(PAGE_UP);
 		const paused = await screen();
-		expect(paused[0]).toContain("Scroll paused");
+		expect(paused[0]).toContain("Scroll paused · newest part");
 		expect(paused.at(-1)).not.toMatch(/^line 1001 /);
+		source.change({ tail: tail(newest(1_001), { truncated: true }) });
+		expect(await screen()).toEqual(paused);
 		// The window moved past every line that was in it.
-		source.change({ text: newest(3_000) });
+		source.change({ tail: tail(newest(3_000), { truncated: true, partial: true }) });
 		expect(newest(3_000)).not.toContain("line 1001 ");
 		expect(await screen()).toEqual(paused);
+		view.hide();
+		view.show();
+		expect(await screen()).toEqual(paused);
 		terminal.sendInput(END);
+		expectResumed(view, 3_000, " · older output dropped");
 		const latest = await screen();
 		expect(latest.at(-1)).toMatch(/^line 3000 /);
 		expect(latest[0]).toContain("Following latest");
 	});
 
+	it("updates flags without new text, holds them at Home and resumes when Page Down reaches the bottom", async () => {
+		const source = new FakeSource(job());
+		const { view, terminal, screen } = await mount(source, { columns: 80 });
+		source.tail = tail(newest(15));
+		view.show();
+		const initial = await screen();
+		source.change({ tail: tail(newest(15), { truncated: true }) });
+		const changed = await screen();
+		expect(changed[0]).toContain("Following latest · older output dropped");
+		expect(changed.slice(1)).toEqual(initial.slice(1));
+		terminal.sendInput(HOME);
+		const paused = await screen();
+		expect(paused[0]).toContain("Scroll paused · older output dropped");
+		expect(paused[2]).toMatch(/^line 1 /);
+		source.change({ tail: tail(newest(40), { partial: true }) });
+		expect(await screen()).toEqual(paused);
+		terminal.sendInput(PAGE_DOWN);
+		expectResumed(view, 40, " · newest part");
+		expect((await screen()).at(-1)).toMatch(/^line 40 /);
+	});
+
 	it("holds the lines in view while following is off, and shows the newest once it is on again", async () => {
 		const source = new FakeSource(job());
-		const { view, screen } = await mount(source);
-		source.text = newest(1_000);
+		const { view, screen } = await mount(source, { columns: 80 });
+		source.tail = tail(newest(1_000), { partial: true });
 		view.show();
 		const following = await screen();
 		view.toggleFollow();
 		const paused = await screen();
-		expect(paused[0]).toContain("Scroll paused");
+		expect(paused[0]).toContain("Scroll paused · newest part");
 		expect(paused.slice(1)).toEqual(following.slice(1));
-		source.change({ text: newest(1_001) });
+		source.change({ tail: tail(newest(1_001), { truncated: true }) });
 		expect(await screen()).toEqual(paused);
 		view.toggleFollow();
+		expectResumed(view, 1_001, " · older output dropped");
 		const latest = await screen();
 		expect(latest[0]).toContain("Following latest");
 		expect(latest.at(-1)).toMatch(/^line 1001 /);
@@ -386,18 +452,40 @@ describe("a job's tab", () => {
 
 	it("holds content shorter than the screen too, also once it grows past it", async () => {
 		const source = new FakeSource(job());
-		const { view, screen } = await mount(source);
-		source.text = newest(3);
+		const { view, screen } = await mount(source, { columns: 80 });
+		source.tail = tail(newest(3), { truncated: true });
 		view.show();
 		await screen();
 		view.toggleFollow();
 		const paused = await screen();
-		expect(paused[0]).toContain("Scroll paused");
+		expect(paused[0]).toContain("Scroll paused · older output dropped");
 		expect(paused.join("\n")).toContain("line 3 ");
-		source.change({ text: newest(40) });
+		source.change({ tail: tail(newest(40)) });
 		expect(await screen()).toEqual(paused);
 		view.toggleFollow();
+		expectResumed(view, 40, "");
 		expect((await screen()).at(-1)).toMatch(/^line 40 /);
+	});
+
+	it.each([
+		{ output: tail(" \n\t", { partial: true }), notice: " · newest part" },
+		{ output: tail("\n\n", { truncated: true }), notice: " · older output dropped" },
+		{ output: tail(" \n\t"), notice: "" },
+	])("only reports no output for a complete blank tail (notice: '$notice')", ({ output, notice }) => {
+		const source = new FakeSource(job({ progress: { text: "Writing results" } }));
+		source.tail = output;
+		const { view } = createView(source);
+		view.show();
+		const running = view.render(80).lines.map(stripAnsi);
+		expect(running[0]).toContain(`Following latest${notice}`);
+		expect(running.slice(1).filter(Boolean)).toEqual(
+			notice ? ["Writing results"] : ["No output yet.", "Writing results"],
+		);
+
+		source.change({ view: job({ outcome: "completed" }), tail: { ...output, final: true } });
+		const ended = view.render(80).lines.map(stripAnsi);
+		expect(ended[0]).toContain(`Following latest${notice}`);
+		expect(ended.slice(1).filter(Boolean)).toEqual(notice ? [] : ["No output was produced."]);
 	});
 
 	it("says that there is no output, with the progress the work reports", async () => {

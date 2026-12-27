@@ -122,6 +122,11 @@ export function workDisplayText(text: string): string {
 	return stripAnsi(text).replace(/\r\n?/g, "\n").replace(CONTROL_CHARACTERS, "").replace(/\t/g, "   ");
 }
 
+/** Why the displayed tail lacks earlier output, if it does. */
+export function workOutputNotice(tail: WorkOutputTail | undefined): string | undefined {
+	return tail?.truncated ? "older output dropped" : tail?.partial ? "newest part" : undefined;
+}
+
 /** An item's state as one word: its outcome once finished, else its open state. */
 export function workStateLabel(view: Pick<WorkItemView, "item" | "live" | "suspended">): string {
 	const { item } = view;
@@ -890,7 +895,7 @@ export class WorkInspector implements Component {
 		this.retryOutput = false;
 		const paused = this.follow ? undefined : this.displayedOutput;
 		const output = paused?.tail ?? latest;
-		const notice = output?.truncated ? "older output dropped" : output?.partial ? "newest part" : undefined;
+		const notice = workOutputNotice(output);
 		const text = output && workDisplayText(output.text).trimEnd();
 		if (!text) {
 			const message = notice ?? (output?.final ? "No output was produced" : undefined);
