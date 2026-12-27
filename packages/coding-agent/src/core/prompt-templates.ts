@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve, sep } from "path";
 import { CONFIG_DIR_NAME } from "../config.ts";
-import { parseFrontmatter } from "../utils/frontmatter.ts";
+import { parseFrontmatterText } from "../utils/frontmatter.ts";
 import { resolvePath } from "../utils/paths.ts";
+import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { collectDocumentFiles } from "./resource-discovery.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 
@@ -101,15 +102,19 @@ export function substituteArgs(content: string, args: string[]): string {
 	);
 }
 
-function loadTemplateFromFile(filePath: string, sourceInfo: SourceInfo): PromptTemplate | null {
+function loadTemplateFromFile(
+	filePath: string,
+	sourceInfo: SourceInfo,
+	diagnostics: ResourceDiagnostic[],
+): PromptTemplate | null {
 	try {
 		const rawContent = readFileSync(filePath, "utf-8");
-		const { frontmatter, body } = parseFrontmatter<Record<string, string>>(rawContent);
+		const { fields, body } = parseFrontmatterText(rawContent, ["description", "argument-hint"]);
 
 		const name = basename(filePath).replace(/\.md$/, "");
 
 		// Get description from frontmatter or first non-empty line
-		let description = frontmatter.description || "";
+		let description = fields.description || "";
 		if (!description) {
 			const firstLine = body.split("\n").find((line) => line.trim());
 			if (firstLine) {
@@ -122,12 +127,14 @@ function loadTemplateFromFile(filePath: string, sourceInfo: SourceInfo): PromptT
 		return {
 			name,
 			description,
-			...(frontmatter["argument-hint"] && { argumentHint: frontmatter["argument-hint"] }),
+			...(fields["argument-hint"] && { argumentHint: fields["argument-hint"] }),
 			content: body,
 			sourceInfo,
 			filePath,
 		};
-	} catch {
+	} catch (error) {
+		const message = error instanceof Error ? error.message : "failed to load prompt template";
+		diagnostics.push({ type: "warning", message, path: filePath });
 		return null;
 	}
 }
@@ -148,14 +155,20 @@ export interface LoadPromptTemplatesOptions {
  * 1. Global: agentDir/prompts/
  * 2. Project: cwd/{CONFIG_DIR_NAME}/prompts/
  * 3. Explicit prompt paths
+ *
+ * A template file that cannot be read or parsed is skipped, with a diagnostic that gives the reason.
  */
-export function loadPromptTemplates(options: LoadPromptTemplatesOptions): PromptTemplate[] {
+export function loadPromptTemplates(options: LoadPromptTemplatesOptions): {
+	prompts: PromptTemplate[];
+	diagnostics: ResourceDiagnostic[];
+} {
 	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir);
 	const promptPaths = options.promptPaths;
 	const includeDefaults = options.includeDefaults;
 
 	const templates: PromptTemplate[] = [];
+	const diagnostics: ResourceDiagnostic[] = [];
 
 	const globalPromptsDir = join(resolvedAgentDir, "prompts");
 	const projectPromptsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "prompts");
@@ -193,7 +206,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 	function loadDirectory(dir: string): void {
 		try {
 			for (const path of collectDocumentFiles(dir, ".md", "explicit")) {
-				const template = loadTemplateFromFile(path, getSourceInfo(path));
+				const template = loadTemplateFromFile(path, getSourceInfo(path), diagnostics);
 				if (template) templates.push(template);
 			}
 		} catch {
@@ -218,7 +231,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 			if (stats.isDirectory()) {
 				loadDirectory(resolvedPath);
 			} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
-				const template = loadTemplateFromFile(resolvedPath, getSourceInfo(resolvedPath));
+				const template = loadTemplateFromFile(resolvedPath, getSourceInfo(resolvedPath), diagnostics);
 				if (template) {
 					templates.push(template);
 				}
@@ -228,7 +241,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 		}
 	}
 
-	return templates;
+	return { prompts: templates, diagnostics };
 }
 
 /**
