@@ -178,6 +178,14 @@ tools, the system prompt, resource paths, `--approve`/`--no-approve`, and
 the like) stay as that worker has them, and the TUI shows a warning naming
 the options it did not apply.
 
+**Renamed or moved folders.** When a conversation's folder no longer exists,
+`-r` and `/resume` ask whether to continue it in your current folder. If a
+worker still has the conversation open somewhere else, but no terminal or phone
+shows it and nothing runs in it, the daemon closes it first, and it opens in
+the folder you confirm. If it is in use, the TUI joins it where it runs and
+shows a warning naming that folder. `/resume` joins a conversation that is open
+in another folder that exists without asking.
+
 **Sensitive directories.** The daemon never registers these as a workspace
 without asking: a filesystem root, your home directory or a directory
 containing it, and a directory that contains or is inside Volt's agent

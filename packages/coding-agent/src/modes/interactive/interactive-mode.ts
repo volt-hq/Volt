@@ -767,8 +767,9 @@ export class InteractiveMode {
 	private finishedTurnsExpanded = false;
 
 	private signalCleanupHandlers: Array<() => void> = [];
-	/** Pasted images stay here until the terminal closes: the text that names them can come back and be sent again. */
 	private scratchDirectories = new Set<string>();
+	/** Only the files this terminal pasted can attach without delimiters, including when text comes back to the editor. */
+	private readonly pastedImagePaths = new Set<string>();
 	private lspTraceScratchDirectory: string | undefined;
 	/** Whether `/lsp trace` traces language server traffic. */
 	private lspTracing = false;
@@ -1426,6 +1427,7 @@ export class InteractiveMode {
 					// What the connector says about a conversation it opened, such as options its host did not apply.
 					for (const notice of opened.notices) this.showWarning(notice);
 				},
+				onNotice: (notice) => this.showWarning(notice),
 				onShutdownRequested: () => this.onShutdownRequested(),
 				onLost: (error) => {
 					this.lostCause = error;
@@ -1446,7 +1448,10 @@ export class InteractiveMode {
 								: `Reconnecting${attempt.error === undefined ? "" : ` (${attempt.error.message})`}`,
 					});
 				},
-				onReconnected: () => this.showHostWait({ reconnect: undefined }),
+				onReconnected: () => {
+					this.showHostWait({ reconnect: undefined });
+					void this.followReopenedFolder();
+				},
 				onMoveFailed: (error) => {
 					this.setGiveUpMove(undefined);
 					this.showError(`Could not open the conversation: ${error.message}`);
@@ -2617,6 +2622,22 @@ export class InteractiveMode {
 		this.applyConfiguredTheme();
 		if (resources !== undefined) this.showLoadReports("move");
 		this.ui.requestRender();
+	}
+
+	/**
+	 * The conversation is open again after a lost connection, which resets nothing the TUI read of it. When it goes
+	 * on in another folder, its own being gone (#1871), the TUI reads again what depends on the folder: the catalogs
+	 * its status reads, the commands, and its own settings.
+	 */
+	private async followReopenedFolder(): Promise<void> {
+		const { conversation, client } = this.store;
+		const known = this.catalogs.conversationInfo;
+		if (!this.connected || known === undefined) return;
+		const info = await client.query("conversation_info").catch(() => undefined);
+		if (info === undefined || info.cwd === known.cwd || this.store.conversation !== conversation) return;
+		this.catalogs.refresh("models", "settings", "conversation_info");
+		void this.refreshInput();
+		void this.loadConversationScope();
 	}
 
 	/**
@@ -3820,6 +3841,7 @@ export class InteractiveMode {
 	}
 
 	private cleanupAllScratchDirectories(): void {
+		this.pastedImagePaths.clear();
 		for (const directoryPath of [...this.scratchDirectories]) {
 			this.removeScratchDirectory(directoryPath);
 		}
@@ -4039,6 +4061,7 @@ export class InteractiveMode {
 			// Insert file path directly
 			this.editor.insertTextAtCursor?.(filePath);
 			this.ui.requestRender();
+			this.pastedImagePaths.add(filePath);
 		} catch {
 			if (scratchDirectory) {
 				this.removeScratchDirectory(scratchDirectory);
@@ -4053,10 +4076,15 @@ export class InteractiveMode {
 	 * text), which the conversation's model in the `models` catalog says.
 	 */
 	private async collectPromptImages(text: string): Promise<ImageContent[] | undefined> {
-		if (!mayAttachImages(text)) return undefined;
+		if (!mayAttachImages(text, this.pastedImagePaths)) return undefined;
 		let result: Awaited<ReturnType<typeof collectPromptImageAttachments>>;
 		try {
-			result = await collectPromptImageAttachments(text, process.cwd(), await this.input.model());
+			result = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				await this.input.model(),
+				this.pastedImagePaths,
+			);
 		} catch {
 			return undefined;
 		}
@@ -5839,7 +5867,12 @@ export class InteractiveMode {
 		for (const { text, images } of withdrawn) {
 			if (images === undefined) continue;
 			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
-			const found = await collectPromptImageAttachments(text, process.cwd(), { input: ["image"] });
+			const found = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				{ input: ["image"] },
+				this.pastedImagePaths,
+			);
 			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
 		}
 		if (missing === 0) return;

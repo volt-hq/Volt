@@ -18,11 +18,18 @@
  * the worker hosting it, and a fork's copy is written by the open. One a
  * worker hosts outside its own directory's workspace (the user continued it
  * in another directory, its own being gone) is joined in the workspace it
- * runs in, whatever directory the open names (#1838). The
- * registry then attaches the TUI to the live worker hosting it, opens it in
- * a live worker spawned with the same environment and spawn-only options
- * (the same compatibility key) that has room (D11 revised), or spawns one
- * with the TUI's environment and options; an attach to a conversation that
+ * runs in, whatever directory the open names (#1838), as long as a client
+ * shows it or work runs in it. An unused one is closed first, as its
+ * retention TTL would, and opens where the user continues it (#1849): when
+ * the open names another directory than the one it runs in, or when a
+ * `/resume` names none and the one it runs in is gone too. The TUI of such a
+ * `/resume` is asked whether to continue in its own directory. An open that
+ * names none and is no `/resume` (a reconnect, the way back from a move that
+ * failed) closes nothing and asks nothing. The registry then attaches the TUI
+ * to the live worker hosting it, opens it in a live worker spawned with the
+ * same environment and spawn-only options (the same compatibility key) that
+ * has room (D11 revised), or spawns one with the TUI's environment and
+ * options; an attach to a conversation that
  * was open already applies the open's session-level options once the TUI
  * attached, and names the spawn-only ones its worker does not share.
  *
@@ -71,7 +78,8 @@ import type { IrohRemoteAuditEventInput } from "../core/remote/iroh/audit.ts";
 import { isIrohRemoteWorkspaceName } from "../core/remote/iroh/handshake.ts";
 import type { IrohRemoteWorkspace } from "../core/remote/iroh/state.ts";
 import { getIrohRemoteWorkspaceNameAlias } from "../core/remote/iroh/workspace.ts";
-import { SessionManager, type SessionReference } from "../core/session-manager.ts";
+import { formatMissingSessionCwdPrompt } from "../core/session-cwd.ts";
+import { type SessionLocation, SessionManager, type SessionReference } from "../core/session-manager.ts";
 import { extensionPlacement } from "../utils/extension-placement.ts";
 import type {
 	ControlEvent,
@@ -119,7 +127,7 @@ type ConversationHostResponse = Extract<ControlRequest, { type: "conversation_ho
 /** What a TUI's worker is spawned with, and how its directory registers: from an open, or a trust preflight. */
 type TuiSpawnRequest = Pick<ConversationOpenRequest, "spawn" | "clientKey" | "workspaceRegistration" | "projectTrust">;
 
-/** A question a worker asks the TUI whose open it opens, until answered. */
+/** A question a worker asks the TUI whose open it opens, or the daemon asks it (`settleDirectory`), until answered. */
 interface Question {
 	/** The control connection asked: the only one that answers. */
 	readonly connectionId: string;
@@ -241,7 +249,7 @@ export class TuiConversations {
 	private readonly relayWorkers = new Map<RelayLifecycleOwner, string>();
 	/** Registrations run one at a time: two opens of a new directory register it once. */
 	private registering: Promise<unknown> = Promise.resolve();
-	/** The questions workers asked TUIs, by request id, until answered. */
+	/** The questions workers, or the daemon itself, asked TUIs, by request id, until answered. */
 	private readonly questions = new Map<string, Question>();
 	/** Aborted once the daemon stops: opens under way end, none begins, and nobody is asked anything more. */
 	private readonly stopping = new AbortController();
@@ -264,7 +272,7 @@ export class TuiConversations {
 		const invalid = checkWorkerSpawnOptions(request.spawn, request.target);
 		if (invalid !== undefined) return refuse("invalid_request", invalid);
 		try {
-			const resolved = await this.resolve(request);
+			const resolved = await this.resolve(request, connection.connectionId);
 			const workspaceName = resolved.placement.workspace.name;
 			const generation = this.options.currentGeneration(workspaceName);
 			if (generation === undefined) throw new TuiOpenError("workspace_unavailable", "The workspace is unregistered");
@@ -392,9 +400,9 @@ export class TuiConversations {
 
 	/**
 	 * Ask the TUI on `connectionId` what a worker opening its conversation
-	 * `sessionId` asks, until it answers, it left, `signal` aborts, or the
-	 * daemon stops: what it answered, or undefined when it was not asked or
-	 * gave no answer before.
+	 * `sessionId` asks, or the daemon before it opens one (`settleDirectory`),
+	 * until it answers, it left, `signal` aborts, or the daemon stops: what it
+	 * answered, or undefined when it was not asked or gave no answer before.
 	 */
 	private ask(
 		connectionId: string,
@@ -447,7 +455,10 @@ export class TuiConversations {
 	 * Count the TUI's stream as attached to `worker`, in the turn the registry
 	 * looked it up in, and issue its end of the relay. A conversation this
 	 * open opened (in a worker it spawned, or one it was routed into) was
-	 * built with the open's options; one it found open keeps its own.
+	 * built with the open's options; one it found open keeps its own. The
+	 * worker of a `--no-session` TUI has that TUI's own options: only the
+	 * `--approve`/`--no-approve` left out for another project can differ,
+	 * which ignores nothing.
 	 */
 	private issueTicket(
 		connection: ControlConnection,
@@ -498,7 +509,10 @@ export class TuiConversations {
 			ticket,
 			outcome,
 			spawned: outcome === "spawned",
-			ignoredOptions: attached ? differingSpawnOnlyOptions(request.spawn.config, worker.spec) : [],
+			ignoredOptions:
+				attached && !("inMemory" in worker.spec.session)
+					? differingSpawnOnlyOptions(request.spawn.config, worker.spec)
+					: [],
 			sessionRef: worker.sessionRef,
 		};
 	}
@@ -637,17 +651,21 @@ export class TuiConversations {
 	// Resolution
 	// ==========================================================================
 
-	/** The conversation `request` names, read-only. */
-	private async resolve(request: ConversationOpenRequest): Promise<ResolvedOpen> {
+	/** The conversation `request`, of the TUI on `connectionId`, names: read-only, but for `settleDirectory`. */
+	private async resolve(request: ConversationOpenRequest, connectionId: string): Promise<ResolvedOpen> {
 		const { target, spawn } = request;
 		const defaultDirectory = this.options.sessions.sessionDir;
 		if (target.kind === "session") {
 			const directory = target.sessionDir ?? defaultDirectory;
 			const stored = await findStoredSessionLocation(directory, target.sessionId);
+			const cwdOverride =
+				stored === undefined
+					? target.cwdOverride
+					: await this.settleDirectory(stored, target.cwdOverride, request, connectionId);
 			const hostingWorkspace = this.options.workers.workspaceHosting(target.sessionId);
 			const workspace = this.options.workspaces().find((candidate) => candidate.name === hostingWorkspace);
 			if (stored !== undefined && (workspace === undefined || (await this.belongsTo(workspace, stored.cwd)))) {
-				return this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
+				return this.resolveStored(stored.ref, stored.cwd, cwdOverride, request);
 			}
 			if (workspace === undefined) throw new TuiOpenError("session_not_found", "No such conversation");
 			// A conversation a worker hosts, joined where it runs: one not stored there (a `--no-session` one, or one a
@@ -662,7 +680,7 @@ export class TuiConversations {
 					if (stored === undefined) {
 						throw new TuiOpenError("session_not_found", "The conversation is not stored");
 					}
-					const reopened = await this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
+					const reopened = await this.resolveStored(stored.ref, stored.cwd, cwdOverride, request);
 					return reopened.prepare(generation);
 				},
 			};
@@ -700,7 +718,10 @@ export class TuiConversations {
 				return this.resolveStored(existing.ref, existing.cwd, undefined, request);
 			}
 			if (target.sessionId !== undefined && this.options.workers.workspaceHosting(target.sessionId) !== undefined) {
-				return this.resolve({ ...request, target: { kind: "session", sessionId: target.sessionId, sessionDir } });
+				return this.resolve(
+					{ ...request, target: { kind: "session", sessionId: target.sessionId, sessionDir } },
+					connectionId,
+				);
 			}
 			const sessionId = target.sessionId ?? uuidv7();
 			return {
@@ -739,6 +760,44 @@ export class TuiConversations {
 					SessionManager.forkFrom(source, cwd, sessionDir, { id: sessionId }),
 				),
 		};
+	}
+
+	/**
+	 * The directory a stored conversation whose own is gone opens in: the one the user confirmed before the open
+	 * (`named`), or for a `/resume` without one, the TUI's once the user confirms it now. An unused conversation that
+	 * runs elsewhere is closed for it first. One that stays open is joined where it runs, whatever this resolves.
+	 * Without anything to settle, it resolves `named`.
+	 */
+	private async settleDirectory(
+		stored: SessionLocation,
+		named: string | undefined,
+		request: ConversationOpenRequest,
+		connectionId: string,
+	): Promise<string | undefined> {
+		const { ref, cwd: storedCwd } = stored;
+		if (named === undefined && request.cause?.reason !== "resume") return named;
+		if (storedCwd === "" || isPathUnderWorktreesRoot(this.options.agentDir, storedCwd)) return named;
+		if ((await realPathOrUndefined(storedCwd)) !== undefined) return named;
+		// Where the user continues; a TUI whose own directory is gone has nowhere to.
+		const here = await realPathOrUndefined(named ?? request.spawn.cwd);
+		if (here === undefined) return named;
+		const running = this.options.workers.workingDirectoryOf(ref.sessionId);
+		const runsIn = running === undefined ? undefined : await realPathOrUndefined(running);
+		if (runsIn !== undefined && (named === undefined || runsIn === here)) return named;
+		const closed = await this.options.workers.closeUnused(ref.sessionId, this.stopping.signal);
+		if (!closed || named !== undefined) return named;
+		const { cwd } = request.spawn;
+		const question: HostPromptRequest = {
+			kind: "confirm",
+			title: "Session cwd not found",
+			message: formatMissingSessionCwdPrompt({ sessionRef: ref, sessionCwd: storedCwd, fallbackCwd: cwd }),
+		};
+		const answer = (await this.ask(connectionId, ref.sessionId, question, this.stopping.signal))?.response;
+		if (answer === undefined || !("confirmed" in answer) || !answer.confirmed) {
+			throw new TuiOpenError("invalid_cwd", `The conversation's working directory does not exist: ${storedCwd}`);
+		}
+		// Another TUI may have opened it meanwhile.
+		return this.settleDirectory(stored, cwd, request, connectionId);
 	}
 
 	/**
