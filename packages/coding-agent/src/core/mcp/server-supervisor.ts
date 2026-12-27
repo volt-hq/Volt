@@ -36,6 +36,7 @@ import {
 	type McpServerStatus,
 	type McpServerSummary,
 	type McpSettings,
+	resolveMcpStdioCwd,
 } from "./types.ts";
 
 const MAX_RECENT_CALLS = 25;
@@ -168,6 +169,21 @@ export class McpServerSupervisor {
 
 	get recentCalls(): McpRecentCallSummary[] {
 		return [...this.recentCallsValue];
+	}
+
+	/** A user-level stdio definition can launch different programs in different projects. */
+	get configHash(): string | undefined {
+		if (this.server.transport !== "stdio" || !this.clientFactory[resolveMcpStdioCwd]) {
+			return hashMcpServerConfig(this.server);
+		}
+		let cwd: string;
+		try {
+			cwd = this.clientFactory[resolveMcpStdioCwd](this.server);
+		} catch {
+			// An invalid path cannot identify cached metadata. Connecting will report the error.
+			return undefined;
+		}
+		return hashMcpServerConfig({ ...this.server, cwd });
 	}
 
 	get cachedMetadata(): McpServerMetadata | undefined {
@@ -329,7 +345,7 @@ export class McpServerSupervisor {
 						{
 							server: this.server.id,
 							...(serverVersion ? { serverVersion: `${serverVersion.name}@${serverVersion.version}` } : {}),
-							configHash: hashMcpServerConfig(this.server),
+							configHash: this.configHash,
 							tools: uniqueByName(tools ?? []).filter((tool) =>
 								serverMatchesToolFilters(this.server, tool.name),
 							),
@@ -419,14 +435,14 @@ export class McpServerSupervisor {
 	}
 
 	findCachedTool(toolName: string): SdkTool | undefined {
-		const cached = metadataForCategory(this.cachedMetadata, hashMcpServerConfig(this.server), "tools");
+		const cached = metadataForCategory(this.cachedMetadata, this.configHash, "tools");
 		return cached?.tools.find((tool) => tool.name === toolName);
 	}
 
 	getSummary(): McpServerSummary {
 		// Status changes during compact discovery must not clone tool schemas.
 		const cached = this.metadataCache.getDiscovery(this.server.id);
-		const configHash = hashMcpServerConfig(this.server);
+		const configHash = this.configHash;
 		const tools = metadataForCategory(cached, configHash, "tools")?.tools;
 		return {
 			id: this.server.id,

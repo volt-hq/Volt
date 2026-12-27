@@ -9,7 +9,6 @@ import {
 	DEFAULT_MCP_MAX_CONCURRENT_CALLS,
 	getMcpDirectToolName,
 	getServerTimeoutMs,
-	hashMcpServerConfig,
 	serverHasTrustedReads,
 	serverHasTrustedToolReads,
 	serverMatchesToolFilters,
@@ -1022,7 +1021,7 @@ export class McpManager {
 		) {
 			const refreshed = await this.refreshInspectedTools(supervisor, signal, context.restrictedTrustedRead);
 			metadata = refreshed ? toMcpDiscoveryMetadata(refreshed) : this.metadataCache.getDiscovery(server.id);
-			metadata = metadataForCategory(metadata, hashMcpServerConfig(server), "tools");
+			metadata = metadataForCategory(metadata, supervisor.configHash, "tools");
 		}
 		const tools = (metadata?.tools ?? [])
 			.filter((tool) => serverMatchesToolFilters(server, tool.name))
@@ -1559,7 +1558,7 @@ export class McpManager {
 		categories: readonly McpMetadataCategory[] = ALL_METADATA_CATEGORIES,
 	): boolean {
 		if (!metadata) return true;
-		const configHash = hashMcpServerConfig(supervisor.server);
+		const configHash = supervisor.configHash;
 		if (categories.some((category) => !metadataForCategory(metadata, configHash, category))) return true;
 		return this.metadataCache.isStale(
 			metadata,
@@ -1589,7 +1588,7 @@ export class McpManager {
 		const cached = restricted ? undefined : this.freshToolMetadata(supervisor);
 		if (cached) return cached;
 		const metadata = (await this.refreshInspectedTools(supervisor, signal, restricted)) ?? supervisor.cachedMetadata;
-		return metadataForCategory(metadata, hashMcpServerConfig(supervisor.server), "tools");
+		return metadataForCategory(metadata, supervisor.configHash, "tools");
 	}
 
 	/** Return the refresh result, or undefined to read the current cache. Never catch a withdrawn wait. */

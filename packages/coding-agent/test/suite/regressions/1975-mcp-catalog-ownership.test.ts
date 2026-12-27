@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { type QueryName, type QueryParams, type QueryResult, REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
 import type { Tool } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { codeModeCallExpression, computeCodeModeBindings } from "../../../src/core/code-mode/bindings.ts";
+import { DefaultMcpClientFactory } from "../../../src/core/mcp/client-factory.ts";
 import { hashMcpMetadata, hashMcpServerConfig } from "../../../src/core/mcp/config.ts";
 import { loadMcpConfig } from "../../../src/core/mcp/config-loader.ts";
 import { createMcpTool, type McpGatewayToolInput } from "../../../src/core/mcp/gateway-tool.ts";
@@ -15,6 +16,7 @@ import type { McpClientFactory, McpServerConfig } from "../../../src/core/mcp/ty
 import type { IntentContext, IntentTarget } from "../../../src/core/protocol/intents/types.ts";
 import { remoteProfile } from "../../../src/core/protocol/profiles.ts";
 import { queryRegistry } from "../../../src/core/protocol/queries/index.ts";
+import { HeldMcpServer } from "../../utilities/held-mcp-server.ts";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
 const server = "notes";
@@ -37,12 +39,21 @@ type Failure = "connect" | "tools";
 const directories: string[] = [];
 const harnesses: Harness[] = [];
 afterEach(async () => {
-	vi.unstubAllEnvs();
-	for (const harness of harnesses.splice(0)) await harness.cleanup();
-	for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+	try {
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
+	} finally {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+	}
 });
 
-async function fixture(options: { resourcesOnly?: boolean; metadataRefreshMs?: number } = {}) {
+interface FixtureOptions {
+	resourcesOnly?: boolean;
+	metadataRefreshMs?: number;
+}
+
+function setup(options: FixtureOptions) {
 	const root = mkdtempSync(join(tmpdir(), "volt-1975-"));
 	directories.push(root);
 	vi.stubEnv("HOME", root);
@@ -60,8 +71,6 @@ async function fixture(options: { resourcesOnly?: boolean; metadataRefreshMs?: n
 		};
 		writeFileSync(join(dir, "mcp.json"), JSON.stringify({ servers: { notes } }));
 	}
-	configure(agentDir);
-	configure(join(project, ".volt"));
 	const requests: string[] = [];
 	const state = {
 		now: Date.now(),
@@ -70,7 +79,7 @@ async function fixture(options: { resourcesOnly?: boolean; metadataRefreshMs?: n
 		resources: [{ name: "old", uri: "notes:old" }],
 		failure: undefined as Failure | undefined,
 	};
-	const clientFactory: McpClientFactory = {
+	const stub: McpClientFactory = {
 		async connect() {
 			requests.push("connect");
 			if (state.failure === "connect") throw new Error("connection failed");
@@ -98,7 +107,7 @@ async function fixture(options: { resourcesOnly?: boolean; metadataRefreshMs?: n
 	};
 	const cacheOptions = { agentDir, now: () => state.now };
 	const source = { agentDir, cwd: project, projectTrusted: true };
-	function createManager() {
+	function createManager(clientFactory: McpClientFactory) {
 		const config = loadMcpConfig(source);
 		const cache = new McpMetadataCache(cacheOptions);
 		const manager = new McpManager({
@@ -107,39 +116,23 @@ async function fixture(options: { resourcesOnly?: boolean; metadataRefreshMs?: n
 			metadataCache: cache,
 			outputStore: new McpOutputStore({ agentDir }),
 		});
-		return { manager, cache, configHash: hashMcpServerConfig(config.servers.notes) };
+		return { manager, cache, definition: config.servers.notes };
 	}
-	const seed = createManager();
-	try {
-		await seed.manager.connectServer(server);
-	} finally {
-		await seed.manager.dispose();
-	}
-	const saved = seed.cache.get(server)!;
-	requests.length = 0;
-	state.tools = [current];
-	state.resources = resources;
-
-	function change(kind: Change) {
-		if (kind === "project") {
-			source.cwd = join(root, "second");
-			configure(join(source.cwd, ".volt"));
-		} else if (kind === "trust") {
-			source.projectTrusted = false;
-		} else if (kind === "command") {
-			configure(join(project, ".volt"), { command: "another-server" });
-		} else {
-			configure(
-				join(project, ".volt"),
-				kind === "includeTools" ? { includeTools: [current.name] } : { excludeTools: [previous.name] },
-			);
-			// On recovery the upstream still offers the excluded tool.
-			state.tools.push(previous);
+	async function seed(clientFactory = stub) {
+		const { manager, cache } = createManager(clientFactory);
+		try {
+			await manager.connectServer(server);
+		} finally {
+			await manager.dispose();
 		}
+		requests.length = 0;
+		state.tools = [current];
+		state.resources = resources;
+		return cache.get(server)!;
 	}
 
-	async function open() {
-		const { manager, cache, configHash } = createManager();
+	async function open(clientFactory = stub) {
+		const { manager, cache, definition } = createManager(clientFactory);
 		const gateway = createMcpTool({
 			manager,
 			codeModeBinding: (id, tool) => codeModeCallExpression(["mcp", id, tool]),
@@ -168,7 +161,34 @@ async function fixture(options: { resourcesOnly?: boolean; metadataRefreshMs?: n
 			expect(JSON.parse(getMessageText(result))).toEqual(result.details.result);
 			return result.details.result;
 		}
-		return { manager, cache, configHash, query, model, requests, state };
+		return { manager, cache, definition, query, model, requests, state };
+	}
+	return { root, source, configure, seed, open, stub, state, requests, cacheOptions };
+}
+
+async function fixture(options: FixtureOptions = {}) {
+	const { root, source, configure, seed, open, state, requests, cacheOptions } = setup(options);
+	const project = source.cwd;
+	configure(source.agentDir);
+	configure(join(project, ".volt"));
+	const saved = await seed();
+
+	function change(kind: Change) {
+		if (kind === "project") {
+			source.cwd = join(root, "second");
+			configure(join(source.cwd, ".volt"));
+		} else if (kind === "trust") {
+			source.projectTrusted = false;
+		} else if (kind === "command") {
+			configure(join(project, ".volt"), { command: "another-server" });
+		} else {
+			configure(
+				join(project, ".volt"),
+				kind === "includeTools" ? { includeTools: [current.name] } : { excludeTools: [previous.name] },
+			);
+			// On recovery the upstream still offers the excluded tool.
+			state.tools.push(previous);
+		}
 	}
 	return { state, requests, saved, change, open, cacheOptions };
 }
@@ -189,6 +209,17 @@ async function cachedViews({ manager, query, model, requests }: Catalog) {
 	}).map(({ path }) => path);
 	expect(requests).toHaveLength(count);
 	return { summaries, search, direct, callable: mcpTools.map(({ tool }) => tool), paths };
+}
+
+function expectEmptyViews(views: Awaited<ReturnType<typeof cachedViews>>, resourceCount?: number) {
+	for (const summary of views.summaries) {
+		expect(summary.toolCounts).toEqual({ cached: 0, enabled: 0 });
+		expect(summary.resourceCount).toBe(resourceCount);
+		expect(summary).not.toHaveProperty("promptCount");
+	}
+	expect(views.search).toMatchObject({ matches: [] });
+	expect(views.search).not.toHaveProperty("selectedTool");
+	expect(views).toMatchObject({ direct: [], callable: [], paths: [] });
 }
 
 async function expectUnavailable(catalog: Catalog, failure: Failure, resourceCount?: number) {
@@ -213,29 +244,25 @@ async function expectUnavailable(catalog: Catalog, failure: Failure, resourceCou
 		message: expect.any(String),
 	});
 	expect(JSON.stringify([tools, page, detail])).not.toMatch(/unpublished manuscripts|folioNumber/);
-	for (const views of [before, await cachedViews(catalog)]) {
-		for (const summary of views.summaries) {
-			expect(summary.toolCounts).toEqual({ cached: 0, enabled: 0 });
-			expect(summary.resourceCount).toBe(resourceCount);
-			expect(summary).not.toHaveProperty("promptCount");
-		}
-		expect(views.search).toMatchObject({ matches: [] });
-		expect(views.search).not.toHaveProperty("selectedTool");
-		expect(views).toMatchObject({ direct: [], callable: [], paths: [] });
-	}
+	expectEmptyViews(before, resourceCount);
+	expectEmptyViews(await cachedViews(catalog), resourceCount);
 }
 
 async function expectRecovered(catalog: Catalog) {
 	const { query, model } = catalog;
-	expect(await query("mcp.tools", { server })).toMatchObject({ stale: false, tools: [current] });
-	expect((await query("mcp.tool", { server, tool: current.name })).tool).toMatchObject(current);
+	const list = await query("mcp.tools", { server });
+	const { tool } = await query("mcp.tool", { server, tool: current.name });
+	expect(list).toMatchObject({ stale: false, tools: [current] });
+	expect(tool).toMatchObject(current);
 	await expect(query("mcp.tool", { server, tool: previous.name })).rejects.toThrow("MCP tool not found");
 	expect(await model({ action: "list_tools" })).toMatchObject({
 		stale: false,
 		total: 1,
 		tools: [{ name: current.name }],
 	});
-	expect(await model({ action: "describe", tool: current.name })).toMatchObject({
+	const description = await model({ action: "describe", tool: current.name });
+	expect(JSON.stringify([list, tool, description])).not.toMatch(/unpublished manuscripts|folioNumber/);
+	expect(description).toMatchObject({
 		tool: current.name,
 		inputSchema: current.inputSchema,
 		codeMode: { call: "tools.mcp.notes.public_note(args)" },
@@ -253,8 +280,8 @@ async function expectRecovered(catalog: Catalog) {
 	for (const summary of views.summaries) expect(summary.toolCounts).toMatchObject({ cached: 1, enabled: 1 });
 }
 
-async function refreshResources(catalog: Catalog) {
-	const { state, manager, requests, cache, configHash } = catalog;
+async function refreshResources(catalog: Catalog, configHash = hashMcpServerConfig(catalog.definition)) {
+	const { state, manager, requests, cache } = catalog;
 	state.failure = undefined;
 	requests.length = 0;
 	state.now += 100;
@@ -275,6 +302,31 @@ async function refreshResources(catalog: Catalog) {
 	expect(summary).not.toHaveProperty("promptCount");
 }
 
+async function expectMatching(catalog: Catalog, saved: Fixture["saved"], stale: boolean, failure: Failure) {
+	const { manager, cache, query, model, requests, state } = catalog;
+	state.failure = failure;
+	const tool = { ...previous, lastSeenAt: saved.toolsLastSeenAt, stale };
+	expect(await query("mcp.tools", { server })).toMatchObject({
+		tools: [tool],
+		stale,
+		metadataHash: saved.metadataHash,
+	});
+	expect((await query("mcp.tool", { server, tool: previous.name })).tool).toMatchObject(tool);
+	expect(await model({ action: "describe", tool: previous.name })).toMatchObject({
+		inputSchema: previous.inputSchema,
+	});
+	expect(await model({ action: "list_tools" })).toMatchObject({
+		stale,
+		tools: [{ name: previous.name }],
+		metadataHash: saved.metadataHash,
+	});
+	expect(requests.filter((request) => request === failure)).toHaveLength(stale ? 4 : 0);
+	if (!stale) expect(requests).toEqual([]);
+	await expect(manager.listTools(server, undefined, { restrictedTrustedRead: true })).rejects.toThrow(/failed/);
+	expect(requests.filter((request) => request === failure)).toHaveLength(stale ? 5 : 1);
+	expect(cache.get(server)).toEqual(saved);
+}
+
 describe("#1975 MCP catalog ownership", () => {
 	for (const failure of ["connect", "tools"] as const) {
 		for (const age of ["fresh", "expired"]) {
@@ -286,7 +338,7 @@ describe("#1975 MCP catalog ownership", () => {
 					if (age === "expired") state.now += 1_001;
 					const catalog = await open();
 					expect(catalog.cache.get(server)).toEqual(saved);
-					expect(catalog.configHash).not.toBe(saved.configHash);
+					expect(hashMcpServerConfig(catalog.definition)).not.toBe(saved.configHash);
 					await expectUnavailable(catalog, failure);
 					state.failure = undefined;
 					await expectRecovered(catalog);
@@ -297,32 +349,10 @@ describe("#1975 MCP catalog ownership", () => {
 			);
 
 			it(`keeps matching ${age} tools for unrestricted inspection when ${failure} fails`, async () => {
-				const { state, requests, saved, open } = await fixture();
+				const { state, saved, open } = await fixture();
 				const stale = age === "expired";
 				if (stale) state.now += 1_001;
-				state.failure = failure;
-				const { manager, cache, query, model } = await open();
-				const tool = { ...previous, lastSeenAt: saved.toolsLastSeenAt, stale };
-				expect(await query("mcp.tools", { server })).toMatchObject({
-					tools: [tool],
-					stale,
-					metadataHash: saved.metadataHash,
-				});
-				expect((await query("mcp.tool", { server, tool: previous.name })).tool).toMatchObject(tool);
-				expect(await model({ action: "describe", tool: previous.name })).toMatchObject({
-					inputSchema: previous.inputSchema,
-				});
-				expect(await model({ action: "list_tools" })).toMatchObject({
-					stale,
-					tools: [{ name: previous.name }],
-					metadataHash: saved.metadataHash,
-				});
-				expect(requests.filter((request) => request === failure)).toHaveLength(stale ? 4 : 0);
-				if (!stale) expect(requests).toEqual([]);
-				await expect(manager.listTools(server, undefined, { restrictedTrustedRead: true })).rejects.toThrow(
-					/failed/,
-				);
-				expect(cache.get(server)).toEqual(saved);
+				await expectMatching(await open(), saved, stale, failure);
 			});
 		}
 
@@ -394,5 +424,209 @@ describe("#1975 MCP catalog ownership", () => {
 		expect(requests).toEqual(["connect", "tools"]);
 		expect(full).not.toHaveBeenCalled();
 		expect(selected).not.toHaveBeenCalled();
+	});
+});
+
+type UserLocation = "agent" | "shared";
+
+function userProjects(location: UserLocation, options: FixtureOptions & { client?: McpClientFactory | "real" } = {}) {
+	const { root, source, configure, seed, open, stub, state, requests, cacheOptions } = setup(options);
+	const userDir = location === "agent" ? source.agentDir : join(root, ".config", "mcp");
+	const first = source.cwd;
+	const second = join(root, "second");
+	mkdirSync(first);
+	mkdirSync(second);
+	function factory(cwd: string) {
+		source.cwd = cwd;
+		const factory = new DefaultMcpClientFactory({ cwd });
+		// Keep the factory's real launch directory even when controlling the server's responses.
+		if (options.client !== "real") vi.spyOn(factory, "connect").mockImplementation((options.client ?? stub).connect);
+		return factory;
+	}
+	return {
+		first,
+		second,
+		state,
+		requests,
+		cacheOptions,
+		configure: (overrides: Partial<McpServerConfig>) => configure(userDir, overrides),
+		seed: () => seed(factory(first)),
+		// An injected factory with no launch resolver writes the original, unresolved configuration hash.
+		seedUnscoped: () => seed(stub),
+		open: (cwd = second) => open(factory(cwd)),
+	};
+}
+
+async function realProjects(location: UserLocation, cwd: string | undefined) {
+	const { first, second, configure, seed, open } = userProjects(location, { client: "real" });
+	const script = join(import.meta.dirname, "..", "..", "fixtures", "mcp-stdio-server.ts");
+	const log = "launch.log";
+	configure({ command: process.execPath, args: [script, "directory", log], cwd });
+	for (const [project, tool] of [
+		[first, previous],
+		[second, current],
+	] as const) {
+		const dir = join(project, cwd ?? "");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "tool.json"), JSON.stringify(tool));
+	}
+	const saved = await seed();
+	expect(saved).toMatchObject({
+		serverVersion: "notes@1",
+		tools: [previous],
+		resources: [{ name: previous.name }],
+		prompts: [{ name: previous.name }],
+	});
+	expect(readFileSync(join(first, cwd ?? "", log), "utf8")).toContain("tools/list");
+	const path = join(second, cwd ?? "", log);
+	const seen = () => (existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : []);
+	return { saved, open, seen };
+}
+
+describe("#1984 MCP catalog ownership by launch directory", () => {
+	const cases = (["agent", "shared"] as const).flatMap((location) =>
+		[undefined, ".", "subdir"].map((cwd) => ({ location, cwd })),
+	);
+
+	it.each(cases)(
+		"$location cwd=$cwd hides the first catalog until inspection launches the second server",
+		async ({ location, cwd }) => {
+			const { saved, open, seen } = await realProjects(location, cwd);
+			const catalog = await open();
+			expect(catalog.definition.source.scope).toBe("user");
+			expect(catalog.cache.get(server)).toEqual(saved);
+			expectEmptyViews(await cachedViews(catalog));
+			expect(seen()).toEqual([]);
+			await expectRecovered(catalog);
+			expect(catalog.cache.get(server)?.serverVersion).toBe(saved.serverVersion);
+			const discovery = seen();
+			expect(discovery).toContain("tools/list");
+			expect(discovery.filter((method) => method === "start")).toHaveLength(1);
+			await catalog.manager.dispose();
+			await expectRecovered(await open());
+			expect(seen()).toEqual(discovery);
+		},
+	);
+
+	it.each(cases)(
+		"$location cwd=$cwd lets the first call discover a tool unique to the second server",
+		async ({ location, cwd }) => {
+			const { saved, open, seen } = await realProjects(location, cwd);
+			const { cache, model } = await open();
+			expect(cache.get(server)).toEqual(saved);
+			expect(seen()).toEqual([]);
+			expect(await model({ action: "call", tool: current.name, arguments: { slug: "beta" } })).toMatchObject({
+				status: "completed",
+				content: 'public_note {"slug":"beta"}',
+			});
+			expect(seen().filter((method) => method.startsWith("tools/"))).toEqual(["tools/list", "tools/call"]);
+		},
+	);
+
+	for (const failure of ["connect", "tools"] as const) {
+		for (const age of ["fresh", "expired"]) {
+			it.each(cases)(
+				`$location cwd=$cwd rejects ${age} foreign tools when ${failure} fails, then recovers`,
+				async ({ location, cwd }) => {
+					const { configure, seed, open, state } = userProjects(location);
+					configure({ cwd });
+					const saved = await seed();
+					if (age === "expired") state.now += 1_001;
+					const catalog = await open();
+					expect(catalog.cache.get(server)).toEqual(saved);
+					await expectUnavailable(catalog, failure);
+					state.failure = undefined;
+					await expectRecovered(catalog);
+					expect(catalog.cache.get(server)?.tools).toEqual([current]);
+				},
+			);
+		}
+	}
+
+	it.each(cases)("$location cwd=$cwd rejects an older unscoped v3 entry", async ({ location, cwd }) => {
+		const { configure, seedUnscoped, open, state, cacheOptions } = userProjects(location);
+		configure({ cwd });
+		const old = await seedUnscoped();
+		const catalog = await open();
+		expect(old.configHash).toBe(hashMcpServerConfig(catalog.definition));
+		expect(catalog.cache.get(server)).toEqual(old);
+		await expectUnavailable(catalog, "connect");
+		state.failure = undefined;
+		await expectRecovered(catalog);
+		expect(catalog.definition.cwd).toBe(cwd);
+		const updated = new McpMetadataCache(cacheOptions).get(server);
+		expect(updated?.tools).toEqual([current]);
+		expect(updated?.configHash).not.toBe(old.configHash);
+	});
+
+	it("does not claim a catalog for an invalid file URL", async () => {
+		const { configure, seedUnscoped, open } = userProjects("agent");
+		configure({ cwd: "file://%" });
+		await seedUnscoped();
+		await expectUnavailable(await open(), "connect");
+	});
+
+	it.each(cases)(
+		"$location cwd=$cwd keeps only the second directory's resources across a reopen",
+		async ({ location, cwd }) => {
+			const { configure, second, seed, open, cacheOptions } = userProjects(location, { resourcesOnly: true });
+			configure({ cwd });
+			const saved = await seed();
+			expect(saved.tools).toEqual([previous]);
+			expect(saved.prompts).toEqual([{ name: "old_prompt" }]);
+			const catalog = await open();
+			await refreshResources(catalog, hashMcpServerConfig({ ...catalog.definition, cwd: join(second, cwd ?? "") }));
+			catalog.requests.length = 0;
+			const reopened = await open();
+			expect(reopened.cache.get(server)).toEqual(catalog.cache.get(server));
+			await expectUnavailable(reopened, "connect", 1);
+			const dir = join(cacheOptions.agentDir, "mcp", "metadata");
+			const files = readdirSync(dir);
+			expect(files).toHaveLength(1);
+			expect(JSON.parse(readFileSync(join(dir, files[0]), "utf8"))).toEqual({
+				version: 3,
+				metadata: catalog.cache.get(server),
+			});
+		},
+	);
+
+	it.each(["same project", "equivalent cwd", "absolute", "relative", "streamable-http", "sse"] as const)(
+		"reuses matching %s metadata locally and offline but not for restricted reads",
+		async (kind) => {
+			const { first, second, configure, seed, open, requests, state } = userProjects("agent");
+			const shared = join("..", "first");
+			if (kind === "streamable-http" || kind === "sse")
+				configure({ transport: kind, command: undefined, url: "https://notes.example/mcp" });
+			else configure({ cwd: kind === "relative" ? shared : kind === "same project" ? undefined : first });
+			const saved = await seed();
+			if (kind === "equivalent cwd") configure({ cwd: shared });
+			const project = kind === "same project" ? first : second;
+			await expectMatching(await open(project), saved, false, "connect");
+			requests.length = 0;
+			state.now += 1_001;
+			await expectMatching(await open(project), saved, true, "tools");
+		},
+	);
+
+	it("shares the same server ID's call limit across launch directories", async () => {
+		const held = new HeldMcpServer();
+		const { first, open, configure } = userProjects("agent", { client: held.clientFactory });
+		configure({ maxConcurrentCalls: 1 });
+		const a = await open(first);
+		const b = await open();
+		const calls = [a, b].map(({ model }, index) =>
+			model({ action: "call", tool: "wait", arguments: { label: String(index) } }),
+		);
+		try {
+			await held.expectArrivals(["0"]);
+			held.release("0");
+			await held.expectArrivals(["0", "1"]);
+			held.release("1");
+			await Promise.all(calls);
+			expect(held.peak).toBe(1);
+		} finally {
+			held.releaseAll();
+			await Promise.allSettled(calls);
+		}
 	});
 });

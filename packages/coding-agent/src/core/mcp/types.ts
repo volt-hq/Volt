@@ -399,7 +399,11 @@ export interface McpRequestOptions {
 	onProgress?: (progress: McpCallProgress) => void;
 }
 
+/** @internal The directory a stdio factory uses to start the server, also used to identify its catalog. */
+export const resolveMcpStdioCwd = Symbol("resolveMcpStdioCwd");
+
 export interface McpClientFactory {
+	[resolveMcpStdioCwd]?(server: McpResolvedServerConfig): string;
 	connect(server: McpResolvedServerConfig, options: McpRequestOptions): Promise<McpClientConnection>;
 }
 
