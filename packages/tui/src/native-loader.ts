@@ -5,7 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
+declare const __VOLT_STANDALONE__: boolean | undefined;
+
 const moduleUrl: string | undefined = import.meta.url;
+export const isStandaloneBinary =
+	(typeof __VOLT_STANDALONE__ !== "undefined" && __VOLT_STANDALONE__ === true) || !moduleUrl;
 const cjsRequire = createRequire(moduleUrl || pathToFileURL(process.execPath).href);
 const WINDOWS_NATIVE_CACHE_DIRECTORY = path.join(os.tmpdir(), "volt-tui-native");
 
@@ -46,6 +50,25 @@ export function loadNativeAddon<T>(
 		} catch {
 			// Try the next possible packaging location.
 		}
+	}
+	return undefined;
+}
+
+export function resolveOptionalModulePath(specifier: string, fromPath?: string): string | undefined {
+	try {
+		const resolver = fromPath ? createRequire(fromPath) : cjsRequire;
+		return resolver.resolve(specifier);
+	} catch {
+		return undefined;
+	}
+}
+
+export function loadOptionalModule<T>(specifier: string, isExpected: (value: unknown) => value is T): T | undefined {
+	try {
+		const loaded = cjsRequire(specifier) as unknown;
+		if (isExpected(loaded)) return loaded;
+	} catch {
+		// Optional package is unavailable in this environment (e.g. standalone SEA or --omit=optional).
 	}
 	return undefined;
 }

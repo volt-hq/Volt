@@ -58,8 +58,8 @@ async function bundleTestCli(outdir: string): Promise<void> {
 		format: "esm",
 		target: "node22",
 		conditions: ["volt-source"],
-		// As in the npm bundle, let Node resolve the platform-native Iroh binding.
-		external: ["@hansjm10/volt-iroh"],
+		// As in the npm bundle, let Node resolve platform-native bindings.
+		external: ["@hansjm10/volt-iroh", "@hansjm10/volt-image"],
 		define: { __VOLT_BUNDLED_CLI__: "true", __VOLT_STANDALONE__: "false" },
 		logLevel: "warning",
 		banner: {

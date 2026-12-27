@@ -46,13 +46,13 @@ describe("frames past the call-argument limit", () => {
 	it("concatenates a frame of 300k lines and translates images below it", () => {
 		const image: ImagePlacement = {
 			top: 0,
-			anchor: 0,
 			left: 0,
 			columns: 1,
 			rows: 1,
 			protocol: "kitty",
-			sequence: "",
-			exactSequence: false,
+			hiddenTopRows: 0,
+			contentKey: "large-frame-test",
+			renderSequence: () => "",
 		};
 		const frame = concatRenderFrames([
 			createRenderFrame(["first"]),
@@ -64,8 +64,8 @@ describe("frames past the call-argument limit", () => {
 		assert.strictEqual(frame.lines[LARGE], `line ${LARGE - 1}`);
 		assert.strictEqual(frame.lines[LARGE + 1], "last");
 		assert.deepStrictEqual(
-			frame.images.map((placement) => [placement.top, placement.anchor]),
-			[[LARGE + 1, LARGE + 1]],
+			frame.images.map((placement) => placement.top),
+			[LARGE + 1],
 		);
 	});
 

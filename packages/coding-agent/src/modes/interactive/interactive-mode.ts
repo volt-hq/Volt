@@ -1489,7 +1489,7 @@ export class InteractiveMode {
 		this.connected = true;
 		this.clientConnected.resolve();
 		this.showConversation({ afresh: false });
-		this.showLoadReports("start");
+		this.showLoadReports("start", this.keybindings.getError());
 		this.showModelScope(models);
 	}
 
@@ -2166,7 +2166,8 @@ export class InteractiveMode {
 	 * conversation. The commands and shortcuts the TUI's own commands and keys
 	 * take join the extensions' issues, except after a move.
 	 */
-	private showLoadReports(when: "start" | "reload" | "move"): void {
+	private showLoadReports(when: "start" | "reload" | "move", keybindingsError?: string): void {
+		if (keybindingsError !== undefined) this.showError(keybindingsError);
 		const resources = this.resources;
 		if (!resources) return;
 		const known = when === "reload" ? new Set<string>() : this.reported;
@@ -7518,6 +7519,7 @@ export class InteractiveMode {
 			this.resources = resources;
 			if (scope === undefined || !this.followSettings(scope)) await this.settingsManager.reload();
 			this.keybindings.reload();
+			const keybindingsError = this.keybindings.getError();
 			if (isExpandable(this.builtInHeader)) {
 				this.builtInHeader.setExpanded(this.toolOutputExpanded);
 			}
@@ -7546,13 +7548,13 @@ export class InteractiveMode {
 			this.showHeldNotices();
 			await showEditor(this.editor as Component);
 			this.showLoadedResources({ force: false });
-			this.showLoadReports("reload");
+			this.showLoadReports("reload", keybindingsError);
 			const savedImplicitProjectTrust = await this.maybeSaveImplicitProjectTrustAfterReload();
+			const keybindings = keybindingsError === undefined ? "keybindings, " : "";
+			const trust = savedImplicitProjectTrust ? "; saved project trust" : "";
 			this.showStatus(
 				options?.successMessage?.(savedImplicitProjectTrust) ??
-					(savedImplicitProjectTrust
-						? "Reloaded keybindings, extensions, skills, prompts, themes; saved project trust"
-						: "Reloaded keybindings, extensions, skills, prompts, themes"),
+					`Reloaded ${keybindings}extensions, skills, prompts, themes${trust}`,
 			);
 			return true;
 		} catch (error) {

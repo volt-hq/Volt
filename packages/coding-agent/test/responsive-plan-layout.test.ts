@@ -14,6 +14,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it } from "vitest";
 import { resetCapabilitiesCache, setCapabilities, setCellDimensions } from "../../tui/src/terminal-image.ts";
+import { solidPngBase64 } from "../../tui/test/test-png.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanState } from "../src/core/planning.ts";
@@ -939,56 +940,65 @@ describe("ResponsivePlanLayoutComponent", () => {
 	it("preserves Kitty image placement and reserved rows", () => {
 		const image = "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=3,i=42;AAAA\x1b\\";
 		const transcript = new LinesComponent(
-			["before", image, "", "", "after"],
+			["before", "", "", "", "after"],
 			[
 				{
 					top: 1,
-					anchor: 1,
 					left: 0,
 					columns: 2,
 					rows: 3,
 					protocol: "kitty",
 					imageId: 42,
-					sequence: image,
-					exactSequence: true,
+					hiddenTopRows: 0,
+					contentKey: "kitty-42",
+					renderSequence: () => image,
 				},
 			],
 		);
 		const { layout } = createLayout({ columns: 129, rows: 24, transcript });
-		const rendered = layout.render(129).lines;
-		const imageIndex = rendered.findIndex((line) => line.includes("i=42"));
-		expect(imageIndex).toBeGreaterThanOrEqual(0);
-		expect(rendered[imageIndex]).toBe(image);
-		expect(rendered[imageIndex + 1]).toBe("");
-		expect(rendered[imageIndex + 2]).toBe("");
-		expect(stripAnsi(rendered[imageIndex + 3] ?? "")).toContain("after");
+		const rendered = layout.render(129);
+		const placement = rendered.images.find((entry) => entry.imageId === 42);
+		expect(placement).toBeDefined();
+		expect(placement?.rows).toBe(3);
+		expect(placement?.renderSequence(0, 3)).toBe(image);
+		const imageIndex = placement!.top;
+		expect(rendered.lines[imageIndex]).toBe("");
+		expect(rendered.lines[imageIndex + 1]).toBe("");
+		expect(rendered.lines[imageIndex + 2]).toBe("");
+		expect(stripAnsi(rendered.lines[imageIndex + 3] ?? "")).toContain("after");
 	});
 
 	it("preserves multi-row iTerm protocol rows in the viewport and committed scrollback", () => {
-		const image = `\x1b[2A\x1b]1337;File=inline=1;width=60;height=auto:${"iVBORw0KGgoAAAANSUhEUg".repeat(8)}\x07`;
+		const image = `\x1b]1337;File=inline=1;width=60;height=auto:${"iVBORw0KGgoAAAANSUhEUg".repeat(8)}\x07`;
 		const transcript = new LinesComponent(
-			["before", "", "", image, "after"],
+			["before", "", "", "", "after"],
 			[
 				{
 					top: 1,
-					anchor: 3,
 					left: 0,
 					columns: 60,
 					rows: 3,
 					protocol: "iterm2",
-					sequence: image,
-					exactSequence: true,
+					hiddenTopRows: 0,
+					contentKey: "iterm2-test",
+					renderSequence: () => image,
 				},
 			],
 		);
 		const { layout } = createLayout({ columns: 129, rows: 24, transcript });
 
-		const visible = renderFrame(layout, 129).live;
-		expect(visible.find((line) => line.includes("\x1b]1337;File="))).toBe(image);
+		const visible = layout.render(129);
+		expect(visible.images.find((entry) => entry.protocol === "iterm2")?.renderSequence(0, 3)).toBe(image);
 
 		transcript.lines.push(...Array.from({ length: 30 }, (_, index) => `later-${index + 1}`));
-		const historical = renderFrame(layout, 129).committed;
-		expect(historical.find((line) => line.includes("\x1b]1337;File="))).toBe(image);
+		layout.render(129);
+		const committedFrames = layout.takeCommitted(129).frames;
+		expect(
+			committedFrames
+				.flatMap((frame) => frame.images)
+				.find((entry) => entry.protocol === "iterm2")
+				?.renderSequence(0, 3),
+		).toBe(image);
 	});
 
 	it("offers a ready plan's actions in the panel at the smallest size that shows it", () => {
@@ -1032,11 +1042,10 @@ describe("ResponsivePlanLayoutComponent", () => {
 			try {
 				const columns = 129;
 				const image = new Image(
-					"AAAA",
+					solidPngBase64(20, 30),
 					"image/png",
 					{ fallbackColor: (value) => value },
 					{ maxWidthCells: 2, maxHeightCells: 3 },
-					{ widthPx: 20, heightPx: 30 },
 				);
 				// These counts put the image at the top of the screen at 24 rows, where the viewport top cuts it at 23.
 				const compactPlan = new LinesComponent(

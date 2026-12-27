@@ -371,15 +371,15 @@ class ImageView implements Component {
 
 	render(width: number): RenderFrame {
 		const protocol = getCapabilities().images;
-		// Kitty and Sixel placements take PNG data only.
-		if (this.showImages && protocol !== null && (protocol === "iterm2" || this.node.mimeType === "image/png")) {
+		if (this.showImages && protocol !== null) {
 			this.image ??= new Image(
 				this.node.data,
 				this.node.mimeType,
 				{ fallbackColor: (text) => theme.fg("muted", text) },
 				{ maxWidthCells: this.maxWidthCells },
 			);
-			return this.image.render(width);
+			const frame = this.image.render(width);
+			if (frame.images.length > 0) return frame;
 		}
 		this.description ??= this.describe();
 		return createRenderFrame([theme.fg("muted", truncateToWidth(this.description, width, "…"))]);
