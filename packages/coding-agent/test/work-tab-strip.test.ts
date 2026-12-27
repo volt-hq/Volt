@@ -96,7 +96,7 @@ function createStrip(views: readonly WorkItemView[] | undefined, activeTab: stri
 			state.views && {
 				items: () => state.views ?? [],
 				subscribe: () => () => undefined,
-				output: unused,
+				newestOutputTail: () => undefined,
 				cancel: unused,
 				resume: unused,
 				open: unused,

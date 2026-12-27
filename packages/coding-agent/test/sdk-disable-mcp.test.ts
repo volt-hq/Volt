@@ -18,6 +18,7 @@ import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { createHarness } from "./suite/harness.ts";
 
 function makeConfig(tempDir: string): McpResolvedConfig {
 	const source = sourceForMcpConfigPath(join(tempDir, "mcp.json"), {
@@ -31,7 +32,7 @@ function makeConfig(tempDir: string): McpResolvedConfig {
 		merged,
 		{
 			settings: { maxOutputBytes: 1024, maxOutputLines: 10 },
-			servers: { fake: { command: "fake-mcp", lifecycle: "keep-alive" } },
+			servers: { fake: { command: "fake-mcp", lifecycle: "keep-alive" }, broken: {} },
 		},
 		source,
 	);
@@ -99,13 +100,25 @@ describe("createAgentSession disableMcp", () => {
 		const manager = buildManager();
 		const { session } = await createSession(false, manager);
 		expect(session.getAllTools().map((tool) => tool.name)).toContain("mcp");
+		expect(session.getMcpDiagnostics()).toMatchObject([{ severity: "error", serverId: "broken" }]);
 		session.dispose();
+	});
+
+	it("retains the supplied manager's servers and diagnostics when using AgentSession.create directly", async () => {
+		const harness = await createHarness({ mcpManager: buildManager() });
+		try {
+			expect(harness.session.getMcpManager()?.listServers()).toMatchObject([{ id: "fake" }]);
+			expect(harness.session.getMcpDiagnostics()).toMatchObject([{ severity: "error", serverId: "broken" }]);
+		} finally {
+			await harness.cleanup();
+		}
 	});
 
 	it("suppresses the MCP gateway tool and ignores the manager when disabled", async () => {
 		const manager = buildManager();
 		const { session } = await createSession(true, manager);
 		expect(session.getAllTools().map((tool) => tool.name)).not.toContain("mcp");
+		expect(session.getMcpDiagnostics()).toEqual([]);
 		session.dispose();
 		// disableMcp ignores the passed manager, so the session must not have taken
 		// ownership of it; dispose it here to release resources.
