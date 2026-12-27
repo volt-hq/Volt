@@ -49,6 +49,12 @@ export interface EditorComponent extends Component {
 	/** Insert text at current cursor position */
 	insertTextAtCursor?(text: string): void;
 
+	/** Optional paste interceptor. Return true to consume the pasted text. */
+	onPaste?: (text: string) => boolean | undefined;
+
+	/** Register literal strings treated as atomic units for cursor motion, deletion, and wrapping. */
+	setAtomicMarkers?(markers: Iterable<string>): void;
+
 	/**
 	 * Get text with any markers expanded (e.g., paste markers).
 	 * Falls back to getText() if not implemented.

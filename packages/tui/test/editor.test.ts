@@ -4358,4 +4358,92 @@ describe("Editor component", () => {
 			assert.strictEqual(submitted, pastedText);
 		});
 	});
+
+	describe("Custom atomic markers and paste interception", () => {
+		it("treats registered atomic markers as single units for navigation, deletion, and undo", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAtomicMarkers(["[Image #1]", "[Image #2]"]);
+			editor.setText("look [Image #1] ok");
+
+			// Cursor starts at end ("ok" len 2 -> col 18). Move left across "ok" and space to end of marker.
+			editor.handleInput("\x1b[D");
+			editor.handleInput("\x1b[D");
+			editor.handleInput("\x1b[D");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 15 });
+
+			// One Left arrow steps across the entire "[Image #1]" marker.
+			editor.handleInput("\x1b[D");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 5 });
+
+			// One Right arrow steps back past the entire marker.
+			editor.handleInput("\x1b[C");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 15 });
+
+			// One Backspace deletes the entire marker.
+			editor.handleInput("\x7f");
+			assert.strictEqual(editor.getText(), "look  ok");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 5 });
+
+			// Undo restores the marker and Forward Delete removes it in one press.
+			editor.handleInput("\x1f"); // Ctrl+-
+			assert.strictEqual(editor.getText(), "look [Image #1] ok");
+			editor.handleInput("\x1b[D"); // step to start of marker
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 5 });
+			editor.handleInput("\x1b[3~"); // Delete
+			assert.strictEqual(editor.getText(), "look  ok");
+		});
+
+		it("does not split registered atomic markers when word-wrapping", () => {
+			const editor = new Editor(createTestTUI(24, 24), defaultEditorTheme);
+			editor.setAtomicMarkers(["[Image #1]"]);
+			editor.setText("compare this [Image #1] now");
+
+			const rendered = editor.render(22).lines.map(stripSideBorders).join("\n");
+			assert.ok(rendered.includes("[Image #1]"), `expected intact marker in:\n${rendered}`);
+		});
+
+		it("lets onPaste intercept bracketed paste and falls back when unhandled", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const seen: string[] = [];
+			editor.onPaste = (text) => {
+				seen.push(text);
+				if (text === "/tmp/shot.png") {
+					editor.setAtomicMarkers(["[Image #1]"]);
+					editor.insertTextAtCursor("[Image #1] ");
+					return true;
+				}
+				return false;
+			};
+
+			editor.handleInput("\x1b[200~/tmp/shot.png\x1b[201~");
+			assert.strictEqual(editor.getText(), "[Image #1] ");
+
+			// Single undo removes the intercepted paste cleanly.
+			editor.handleInput("\x1f");
+			assert.strictEqual(editor.getText(), "");
+
+			// Unhandled paste inserts text normally.
+			editor.handleInput("\x1b[200~hello world\x1b[201~");
+			assert.strictEqual(editor.getText(), "hello world");
+			assert.deepStrictEqual(seen, ["/tmp/shot.png", "hello world"]);
+		});
+
+		it("invokes onPaste for unbracketed multi-char path chunks", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.onPaste = (text) => {
+				if (text.endsWith(".png")) {
+					editor.insertTextAtCursor("[Image #1] ");
+					return true;
+				}
+				return false;
+			};
+
+			editor.handleInput("C:\\Users\\me\\shot.png");
+			assert.strictEqual(editor.getText(), "[Image #1] ");
+
+			// Non-image path chunk falls back to normal character insertion.
+			editor.handleInput("src/app.ts");
+			assert.strictEqual(editor.getText(), "[Image #1] src/app.ts");
+		});
+	});
 });

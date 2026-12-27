@@ -26,6 +26,7 @@ export interface AppKeybindings {
 	"app.tools.expand": true;
 	"app.thinking.toggle": true;
 	"app.turns.expand": true;
+	"app.images.inspect": true;
 	"app.session.toggleNamedFilter": true;
 	"app.editor.external": true;
 	"app.message.followUp": true;
@@ -118,6 +119,10 @@ export const KEYBINDINGS = {
 	"app.turns.expand": {
 		defaultKeys: "alt+o",
 		description: "Expand or collapse finished turns",
+	},
+	"app.images.inspect": {
+		defaultKeys: "alt+i",
+		description: "Inspect images in high quality",
 	},
 	"app.session.toggleNamedFilter": {
 		defaultKeys: "ctrl+n",
