@@ -261,8 +261,12 @@ function runCode(target: CodeModeWorkerPool = pool) {
 		},
 		*toolCallPolicies() {},
 		toolResult: async () => undefined,
-		callMcpTool: async () => ({ content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] }),
-		mcpServerLimit: () => 4,
+		prepareMcpTool: (server, _tool, _args, _parent, signal) => ({
+			server,
+			limit: 4,
+			signal,
+			run: async () => ({ result: { content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] } }),
+		}),
 	};
 	return createRunCodeTool({
 		bindingSources: () =>

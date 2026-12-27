@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { CallToolResult, GetPromptResult, ReadResourceResult } from "@modelcontextprotocol/client";
 import { omitUndefined } from "../../utils/json.ts";
 import { CODE_MODE_MCP_RESULT_SHAPE } from "../code-mode/bindings.ts";
-import { CodeModeCallScheduler } from "../code-mode/scheduler.ts";
+import { CodeModeCallNotStartedError, CodeModeCallScheduler } from "../code-mode/scheduler.ts";
 import { oneLine } from "../tools/present-utils.ts";
 import type { McpAuditLogger } from "./audit.ts";
 import {
@@ -64,6 +64,14 @@ export interface McpSetup {
 	readonly manager?: McpManager;
 	/** What reading the configuration files reported, whether a server is left or not. */
 	readonly diagnostics: readonly McpConfigDiagnostic[];
+}
+
+/** A request bound to the server that was enabled when it was submitted. Only the wait uses this signal. */
+export interface McpServerOperation<T> {
+	readonly server: string;
+	readonly limit: number;
+	readonly signal: AbortSignal;
+	run(): Promise<T>;
 }
 
 export interface McpManagerOptions {
@@ -300,6 +308,8 @@ function getPromptResultToText(result: GetPromptResult): string {
 export class McpManager {
 	private config: McpResolvedConfig;
 	private supervisors: Map<string, McpServerSupervisor>;
+	private readonly disposal = new AbortController();
+	private readonly admissions = new Map<McpServerSupervisor, AbortController>();
 	private metadataCache: McpMetadataCache;
 	private searchIndex = new McpSearchIndex();
 	private outputStore: McpOutputStore;
@@ -439,6 +449,7 @@ export class McpManager {
 	}
 
 	async startEagerServers(signal?: AbortSignal, options: { trustedReadsOnly?: boolean } = {}): Promise<void> {
+		if (this.disposal.signal.aborted) return;
 		const eager = Array.from(this.supervisors.values()).filter(
 			(supervisor) =>
 				supervisor.server.enabled &&
@@ -472,18 +483,48 @@ export class McpManager {
 
 	/** Tool calls and resource and prompt requests of the server that may run at once, across the process. */
 	getMaxConcurrentCalls(serverId: string): number {
-		return this.findServerConfig(serverId)?.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
+		return this.getSupervisor(serverId).server.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
 	}
 
-	/**
-	 * Runs a request to the server once fewer than its limit run in the process, scripts' calls included. A request
-	 * cancelled while it waits is never sent. `callToolRaw` and `runToolCall` take no slot: a script's call already
-	 * holds one when it gets there, and with a limit of 1 would wait for itself.
-	 */
-	private withServerSlot<T>(serverId: string, run: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-		// Scripts' calls are counted under the configured id, however this caller spelled it.
-		const server = this.findServerConfig(serverId)?.id ?? serverId;
-		const limit = this.getMaxConcurrentCalls(serverId);
+	private retireWaits(supervisor: McpServerSupervisor): void {
+		const admission = this.admissions.get(supervisor);
+		this.admissions.delete(supervisor);
+		admission?.abort();
+	}
+
+	/** Bind the wait to this manager and this server's current lifetime, not to the connection's idle timer. */
+	private prepareServerOperation<T>(
+		supervisor: McpServerSupervisor,
+		run: (supervisor: McpServerSupervisor) => Promise<T>,
+		caller: AbortSignal | undefined,
+	): McpServerOperation<T> {
+		let admission = this.admissions.get(supervisor);
+		if (!admission) {
+			admission = new AbortController();
+			this.admissions.set(supervisor, admission);
+		}
+		const server = supervisor.server.id;
+		const lifetime = [this.disposal.signal, admission.signal];
+		const signal = AbortSignal.any(caller ? [...lifetime, caller] : lifetime);
+		return {
+			server,
+			limit: this.getMaxConcurrentCalls(server),
+			signal,
+			run: () => {
+				// A scheduler can reserve several calls before starting the first one.
+				if (signal.aborted) throw new CodeModeCallNotStartedError(signal.reason);
+				return run(supervisor);
+			},
+		};
+	}
+
+	/** Scripts submit their prepared operation to their own scheduler instead, taking the same slot exactly once. */
+	private withServerSlot<T>(
+		supervisor: McpServerSupervisor,
+		request: (supervisor: McpServerSupervisor) => Promise<T>,
+		caller: AbortSignal | undefined,
+	): Promise<T> {
+		const { server, limit, run, signal } = this.prepareServerOperation(supervisor, request, caller);
 		return new CodeModeCallScheduler().schedule({ kind: "server", server, limit }, run, signal);
 	}
 
@@ -502,6 +543,7 @@ export class McpManager {
 	}
 
 	async dispose(): Promise<void> {
+		this.disposal.abort(new Error("MCP manager is disposed"));
 		await Promise.allSettled(Array.from(this.supervisors.values(), (supervisor) => supervisor.disconnect()));
 	}
 
@@ -596,7 +638,7 @@ export class McpManager {
 		signal?: AbortSignal,
 		options: { restrictedTrustedRead?: boolean } = {},
 	): Promise<{ action: "connect"; server: McpServerSummary }> {
-		const supervisor = this.getSupervisor(serverId);
+		const supervisor = this.getEnabledSupervisor(serverId);
 		if (options.restrictedTrustedRead && !serverHasTrustedReads(supervisor.server)) {
 			throw new Error(`MCP server has no configured trusted reads: ${serverId}`);
 		}
@@ -609,6 +651,7 @@ export class McpManager {
 
 	async disconnectServer(serverId: string): Promise<{ action: "disconnect"; server: McpServerSummary }> {
 		const supervisor = this.getSupervisor(serverId);
+		this.retireWaits(supervisor);
 		await supervisor.disconnect();
 		return { action: "disconnect", server: supervisor.getSummary() };
 	}
@@ -622,6 +665,7 @@ export class McpManager {
 			throw new Error("MCP config persistence is not available");
 		}
 		const persisted = this.configWriter.setServerEnabled(supervisor.server, enabled);
+		if (!enabled) this.retireWaits(supervisor);
 		await supervisor.setEnabled(enabled);
 		this.emit({ type: "mcp_servers_changed", servers: this.listServers() });
 		return { action: "set_enabled", server: supervisor.getSummary(), persisted };
@@ -777,7 +821,7 @@ export class McpManager {
 		metadataHash?: string;
 		stale: boolean;
 	}> {
-		const supervisor = this.getSupervisor(serverId);
+		const supervisor = this.getEnabledSupervisor(serverId);
 		if (options.restrictedTrustedRead && !serverHasTrustedToolReads(supervisor.server)) {
 			throw new Error(`MCP server has no configured trusted tool reads: ${serverId}`);
 		}
@@ -916,9 +960,8 @@ export class McpManager {
 		context: McpGatewayExecutionContext,
 		signal?: AbortSignal,
 	): Promise<unknown> {
-		const supervisor = this.getSupervisor(requireString(input.server, "server"));
+		const supervisor = this.getEnabledSupervisor(requireString(input.server, "server"));
 		const server = supervisor.server;
-		if (!server.enabled) throw new Error(`MCP server is disabled: ${server.id}`);
 		if (context.restrictedTrustedRead && !serverHasTrustedToolReads(server)) {
 			throw new Error(`MCP server has no configured trusted tool reads: ${server.id}`);
 		}
@@ -1012,7 +1055,7 @@ export class McpManager {
 		signal?: AbortSignal,
 		options: { restrictedTrustedRead?: boolean } = {},
 	): Promise<unknown> {
-		const supervisor = this.getSupervisor(serverId);
+		const supervisor = this.getEnabledSupervisor(serverId);
 		if (options.restrictedTrustedRead && !serverHasTrustedToolReads(supervisor.server)) {
 			throw new Error(`MCP server has no configured trusted tool reads: ${serverId}`);
 		}
@@ -1054,8 +1097,8 @@ export class McpManager {
 			throw new Error("MCP resources are disabled by config");
 		}
 		const result = await this.withServerSlot(
-			serverId,
-			() => this.getSupervisor(serverId).listResources(cursor, signal),
+			this.getEnabledSupervisor(serverId),
+			(supervisor) => supervisor.listResources(cursor, signal),
 			signal,
 		);
 		return omitUndefined({
@@ -1087,8 +1130,8 @@ export class McpManager {
 		const startedAt = Date.now();
 		try {
 			const result = await this.withServerSlot(
-				serverId,
-				() => this.getSupervisor(serverId).readResource(uri, signal),
+				this.getEnabledSupervisor(serverId),
+				(supervisor) => supervisor.readResource(uri, signal),
 				signal,
 			);
 			const text = readResourceResultToText(result);
@@ -1129,8 +1172,8 @@ export class McpManager {
 			throw new Error("MCP prompts are disabled by config");
 		}
 		const result = await this.withServerSlot(
-			serverId,
-			() => this.getSupervisor(serverId).listPrompts(cursor, signal),
+			this.getEnabledSupervisor(serverId),
+			(supervisor) => supervisor.listPrompts(cursor, signal),
 			signal,
 		);
 		return omitUndefined({
@@ -1166,8 +1209,8 @@ export class McpManager {
 		const startedAt = Date.now();
 		try {
 			const result = await this.withServerSlot(
-				serverId,
-				() => this.getSupervisor(serverId).getPrompt(name, args, signal),
+				this.getEnabledSupervisor(serverId),
+				(supervisor) => supervisor.getPrompt(name, args, signal),
 				signal,
 			);
 			const text = getPromptResultToText(result);
@@ -1255,9 +1298,9 @@ export class McpManager {
 		const toolName = requireString(input.tool, "tool");
 		const args = parseArguments(input);
 		const { result, risk, shaped } = await this.withServerSlot(
-			serverId,
-			() =>
-				this.runToolCall(serverId, toolName, args, context, signal, (text, raw) =>
+			this.getToolSupervisor(serverId),
+			(supervisor) =>
+				this.runToolCall(supervisor, serverId, toolName, args, context, signal, (text, raw) =>
 					this.outputStore.shapeOutput(text, raw.structuredContent),
 				),
 			signal,
@@ -1277,13 +1320,29 @@ export class McpManager {
 		};
 	}
 
+	/** The script schedules this operation once. Its grant profile is read only after admission. */
+	prepareToolCallRaw(
+		serverId: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		context: () => McpGatewayExecutionContext,
+		signal?: AbortSignal,
+	): McpServerOperation<{ result: CallToolResult; risk: McpRisk; metadataHash: string }> {
+		return this.prepareServerOperation(
+			this.getToolSupervisor(serverId),
+			(supervisor) => this.callToolRaw(supervisor, serverId, toolName, args, context(), signal),
+			signal,
+		);
+	}
+
 	/**
 	 * Calls an MCP tool for a code mode script and returns its result as the server sent it, with the checks, events,
 	 * recent-call record, and audit entry of `callTool`. The output is neither bounded nor written to the output
 	 * store. A failure before the request is sent throws `McpToolUnavailableError`; a server that needs
 	 * authentication is reported with how to sign in.
 	 */
-	async callToolRaw(
+	private async callToolRaw(
+		supervisor: McpServerSupervisor,
 		serverId: string,
 		toolName: string,
 		args: Record<string, unknown>,
@@ -1292,6 +1351,7 @@ export class McpManager {
 	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string }> {
 		try {
 			const { result, risk, metadataHash } = await this.runToolCall(
+				supervisor,
 				serverId,
 				toolName,
 				args,
@@ -1319,6 +1379,7 @@ export class McpManager {
 	 * throws `McpToolUnavailableError` with the failure's message.
 	 */
 	private async runToolCall<S extends McpStoredOutputResult | undefined>(
+		supervisor: McpServerSupervisor,
 		serverId: string,
 		toolName: string,
 		args: Record<string, unknown>,
@@ -1326,10 +1387,8 @@ export class McpManager {
 		signal: AbortSignal | undefined,
 		shape: (text: string, result: CallToolResult) => S,
 	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string; shaped: S }> {
-		let supervisor: McpServerSupervisor;
 		let metadata: McpServerMetadata;
 		try {
-			supervisor = this.getSupervisor(serverId);
 			metadata = context.restrictedTrustedRead
 				? await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH)
 				: await this.getFreshToolMetadata(supervisor, signal);
@@ -1492,6 +1551,21 @@ export class McpManager {
 			throw new Error(`MCP server not found: ${serverId}`);
 		}
 		return supervisor;
+	}
+
+	private getEnabledSupervisor(serverId: string): McpServerSupervisor {
+		this.disposal.signal.throwIfAborted();
+		const supervisor = this.getSupervisor(serverId);
+		if (!supervisor.server.enabled) throw new Error(`MCP server is disabled: ${supervisor.server.id}`);
+		return supervisor;
+	}
+
+	private getToolSupervisor(serverId: string): McpServerSupervisor {
+		try {
+			return this.getEnabledSupervisor(serverId);
+		} catch (error) {
+			throw toolUnavailable(error);
+		}
 	}
 
 	private requireOAuthSupervisor(serverId: string): McpServerSupervisor {

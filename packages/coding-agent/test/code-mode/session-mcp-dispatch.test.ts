@@ -328,6 +328,34 @@ describe("code mode MCP dispatch in a session", () => {
 		expect(heldServer.peak).toBe(1);
 	});
 
+	it("withdraws a script call on disconnect before the model frees the slot", async () => {
+		const session = await createSession({ agentMode: "build", heldLimit: 1 });
+		const manager = session.getMcpManager()!;
+		const gateway = (session as unknown as SessionInternals)._tools.registeredTool("mcp")!;
+		const model = gateway.execute("model", {
+			action: "call",
+			server: "fake",
+			tool: "wait",
+			arguments: { label: "model" },
+		});
+		await heldServer.expectArrivals(["model"]);
+		const path = ["mcp", "fake", "wait"];
+		const waiting = scriptCalls(session)(path, { label: "obsolete" });
+		const rejection = expect(waiting).rejects.toMatchObject({ kind: "failed", reason: "unavailable" });
+		await vi.waitFor(() => expect(seen.map((event) => event.type)).toEqual(["tool_call"]));
+		await heldServer.expectArrivals(["model"]);
+		await manager.disconnectServer("fake");
+		await rejection;
+		expect(seen.map((event) => event.type)).toEqual(["tool_call", "tool_result"]);
+		heldServer.releaseAll();
+		await model;
+		expect(heldServer.connections).toEqual(["fake"]);
+		expect(await scriptCalls(session)(path, { label: "fresh" })).toMatchObject({ text: "fresh done" });
+		expect(heldServer.arrivals).toEqual(["model", "fresh"]);
+		expect(heldServer.connections).toEqual(["fake", "fake"]);
+		expect(auditEntries().map((entry) => entry.arguments)).toEqual([{ label: "model" }, { label: "fresh" }]);
+	});
+
 	/** What the session's gateway tells the model about a tool through either schema-discovery path. */
 	async function discoverTool(
 		session: AgentSession,

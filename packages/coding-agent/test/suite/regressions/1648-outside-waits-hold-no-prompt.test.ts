@@ -6,12 +6,14 @@
  * its answer.
  */
 
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type HostFrame, type QueryName, type QueryParams, REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LoopbackClient } from "../../../src/client/protocol-client.ts";
 import { InMemoryAuthStorageBackend } from "../../../src/core/auth-storage.ts";
 import type { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
+import { DefaultMcpClientFactory } from "../../../src/core/mcp/client-factory.ts";
 import {
 	createEmptyMcpMergedConfig,
 	finalizeMcpConfig,
@@ -248,6 +250,62 @@ describe("a frame that waits for something outside Volt", () => {
 		expect(server.peak).toBe(1);
 	});
 
+	it.each(["mcp.disconnect", "mcp.set_enabled", "reload"])(
+		"%s can overtake a waiting read without letting it reconnect",
+		async (intent) => {
+			const server = new HeldMcpServer();
+			const factory = vi
+				.spyOn(DefaultMcpClientFactory.prototype, "connect")
+				.mockImplementation(server.clientFactory.connect);
+			cleanups.push(() => factory.mockRestore());
+			const lazy = { command: "fake-mcp", lifecycle: "lazy", maxConcurrentCalls: 1 };
+			cleanups.push(() => vi.unstubAllEnvs());
+			const fixture = await setup({
+				beforeCreate: (session) => {
+					const home = session.getCwd();
+					vi.stubEnv("HOME", home);
+					vi.stubEnv("USERPROFILE", home);
+					writeFileSync(join(home, "mcp.json"), JSON.stringify({ servers: { busy: lazy, idle: lazy } }));
+				},
+			});
+			const client = await connect(fixture);
+			const manager = fixture.conversation.session.getMcpManager()!;
+			const holder = manager.readResource("busy", "slot", { surface: "local" });
+			cleanups.push(async () => {
+				server.releaseAll();
+				await holder;
+			});
+			await server.expectArrivals(["slot"]);
+			const errors: HostFrame[] = [];
+			client.onFrame((frame) => {
+				if (frame.type === "query_error") errors.push(frame);
+			});
+			const waiting = client.query("mcp.resource", { server: "busy", resourceUri: "obsolete" });
+			await expectNothingHeld(client, waiting);
+			await client.waitForIdle();
+			await expect(client.query("mcp.resources", { server: "idle" })).resolves.toMatchObject({ server: "idle" });
+			await server.expectArrivals(["slot"]);
+			if (intent === "reload") {
+				await client.intent("reload");
+				expect(fixture.conversation.session.getMcpManager()).not.toBe(manager);
+			} else if (intent === "mcp.set_enabled") {
+				await client.intent(intent, { server: "busy", enabled: false });
+				await client.intent(intent, { server: "busy", enabled: true });
+			} else await client.intent(intent, { server: "busy" });
+			await expect(waiting).rejects.toThrow("cancelled before it ran");
+			server.releaseAll();
+			await holder;
+			await server.expectArrivals(["slot"]);
+			expect(server.connections).toEqual(["busy", "idle"]);
+			await expect(client.query("mcp.resource", { server: "busy", resourceUri: "fresh" })).resolves.toMatchObject({
+				result: { content: expect.stringContaining("fresh done") },
+			});
+			expect(server.connections).toEqual(["busy", "idle", "busy"]);
+			expect(server.arrivals).toEqual(["slot", "fresh"]);
+			expect(errors).toHaveLength(1);
+		},
+	);
+
 	it.each<{ query: QueryName; params: object; answer: object }>([
 		{ query: "mcp.tools", params: {}, answer: { tools: [{ name: "wait" }] } },
 		{ query: "mcp.tool", params: { tool: "wait" }, answer: { tool: { name: "wait" } } },
@@ -334,6 +392,7 @@ describe("a frame that waits for something outside Volt", () => {
 		const answered = vi.fn();
 		void waiting.then(answered, answered);
 		await expect(client.query("mcp.resources", { server: "idle" })).resolves.toMatchObject({ server: "idle" });
+		await client.intent("mcp.disconnect", { server: "idle" });
 		expect(answered).not.toHaveBeenCalled();
 
 		server.release("slot");

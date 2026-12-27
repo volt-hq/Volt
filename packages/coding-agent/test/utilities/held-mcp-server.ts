@@ -23,6 +23,9 @@ import type { McpClientConnection, McpClientFactory } from "../../src/core/mcp/t
 export class HeldMcpServer {
 	/** The labels of the requests that reached the server, in order of arrival. */
 	readonly arrivals: string[] = [];
+	readonly connections: string[] = [];
+	readonly listings: string[] = [];
+	readOnlyHint: boolean | undefined;
 	/** The most requests the server ran at once. */
 	peak = 0;
 	private running = 0;
@@ -31,17 +34,35 @@ export class HeldMcpServer {
 
 	/** Connects any number of managers to this server. */
 	readonly clientFactory: McpClientFactory = {
-		connect: async () =>
-			({
+		connect: async ({ id }) => {
+			this.connections.push(id);
+			return {
 				getServerVersion: () => ({ name: "held", version: "1.0.0" }),
-				listTools: async () => ({
-					tools: [{ name: "wait", inputSchema: { type: "object", properties: { label: { type: "string" } } } }],
-				}),
-				listResources: async () => ({ resources: [] }),
+				listTools: async () => {
+					this.listings.push(`${id}.tools`);
+					return {
+						tools: [
+							{
+								name: "wait",
+								inputSchema: { type: "object", properties: { label: { type: "string" } } },
+								...(this.readOnlyHint === undefined
+									? {}
+									: { annotations: { readOnlyHint: this.readOnlyHint } }),
+							},
+						],
+					};
+				},
+				listResources: async () => {
+					this.listings.push(`${id}.resources`);
+					return { resources: [] };
+				},
 				readResource: async ({ uri }, { signal }) => ({
 					contents: [{ uri, text: await this.hold(uri, signal) }],
 				}),
-				listPrompts: async () => ({ prompts: [] }),
+				listPrompts: async () => {
+					this.listings.push(`${id}.prompts`);
+					return { prompts: [] };
+				},
 				getPrompt: async ({ name }, { signal }) => ({
 					messages: [{ role: "user", content: { type: "text", text: await this.hold(name, signal) } }],
 				}),
@@ -49,7 +70,8 @@ export class HeldMcpServer {
 					content: [{ type: "text", text: await this.hold(String(params.arguments?.label), signal) }],
 				}),
 				close: async () => undefined,
-			}) as McpClientConnection,
+			} as McpClientConnection;
+		},
 	};
 
 	/** A manager that keeps its files in `dir`, connected to this server as `fake`, whose `wait` is also a direct tool. */
