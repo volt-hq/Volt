@@ -2333,10 +2333,11 @@ export class AgentSession {
 	/**
 	 * Take every queued input back, with its images, steering first: what a
 	 * client restores to its editor. Withdrawn durably, as {@link clearQueue}.
+	 * @param options.keepHostInput Leave what the host queued (notices of finished work, extension messages) queued
 	 * @throws QueueClearPersistenceError when the cleared state could not be persisted
 	 */
-	async withdrawQueue(): Promise<WithdrawnInput[]> {
-		const { steering, followUp } = await this._clientInputs.withdrawQueue();
+	async withdrawQueue(options?: { readonly keepHostInput?: boolean }): Promise<WithdrawnInput[]> {
+		const { steering, followUp } = await this._clientInputs.withdrawQueue(options);
 		return [...steering, ...followUp];
 	}
 

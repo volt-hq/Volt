@@ -219,4 +219,125 @@ describe("a client resuming after a lost connection", () => {
 		await client.caughtUp();
 		expect(userTexts(client)).toEqual(["stay here"]);
 	});
+
+	it.each([
+		{ restarting: true, reason: "shutdown" },
+		{ restarting: false, reason: "lost" },
+	] as const)(
+		"tries the way back again until the conversation it left is open, and not the target ($reason, #1814)",
+		async ({ restarting, reason }) => {
+			const attempts: ReconnectAttempt[] = [];
+			const reconnected = vi.fn();
+			const moveFailed = vi.fn();
+			const stopped = vi.fn();
+			const { startup, connector, client } = await start({
+				onReconnecting: (attempt) => attempts.push(attempt),
+				onReconnected: reconnected,
+				onMoveFailed: moveFailed,
+				onStopped: stopped,
+			});
+			connector.restarting = restarting;
+			await client.promptAndWait("stay here");
+			connector.failNext.push(new Error("The daemon stops"), new Error("Refused once"), new Error("Refused twice"));
+
+			const target = (await client.intent("new_session", {})).conversation;
+			await vi.waitFor(() => expect(reconnected).toHaveBeenCalledOnce(), { timeout: 10_000 });
+			expect(moveFailed.mock.calls).toEqual([[expect.objectContaining({ message: "The daemon stops" }), target]]);
+			expect(attempts).toEqual([
+				{ attempt: 1, reason, error: expect.objectContaining({ message: "Refused once" }) },
+				{ attempt: 2, reason, error: expect.objectContaining({ message: "Refused twice" }) },
+			]);
+			expect(connector.opened.slice(1)).toEqual([
+				expect.objectContaining({ kind: "session", sessionId: target }),
+				{ kind: "session", sessionId: startup.id },
+				{ kind: "session", sessionId: startup.id, resume: true },
+				{ kind: "session", sessionId: startup.id, resume: true },
+			]);
+			expect(client.moving).toBeUndefined();
+			expect(client.conversation).toBe(startup.id);
+			await client.promptAndWait("and go on");
+			expect(userTexts(client)).toEqual(["stay here", "and go on"]);
+			expect(stopped).not.toHaveBeenCalled();
+		},
+	);
+
+	it("resumes on the way back when a connection to the conversation it left is lost (#1814)", async () => {
+		const attempts: ReconnectAttempt[] = [];
+		const reconnected = vi.fn();
+		const { startup, connector, client } = await start({
+			onReconnecting: (attempt) => attempts.push(attempt),
+			onReconnected: reconnected,
+		});
+		connector.restarting = true;
+		await client.promptAndWait("stay here");
+		connector.failNext.push(new Error("The daemon stops"), new Error("Refused once"));
+		const open = connector.open.bind(connector);
+		vi.spyOn(connector, "open").mockImplementation(async (target) => {
+			const opened = await open(target);
+			// The first connection back ends as the client says hello.
+			if (connector.connections.length !== 2) return opened;
+			const closed = new Set<(error?: Error) => void>();
+			const transport: RpcTransport = {
+				write: () => {
+					for (const handler of [...closed]) handler(new Error("The relay closed"));
+				},
+				onLine: () => () => {},
+				onClose: (handler) => {
+					closed.add(handler);
+					return () => closed.delete(handler);
+				},
+				close: () => {},
+			};
+			return { ...opened, transport };
+		});
+
+		await client.intent("new_session", {});
+		await vi.waitFor(() => expect(reconnected).toHaveBeenCalledOnce(), { timeout: 10_000 });
+		expect(attempts.map(({ attempt, reason }) => [attempt, reason])).toEqual([
+			[1, "shutdown"],
+			[1, "lost"],
+		]);
+		expect(client.conversation).toBe(startup.id);
+		expect(userTexts(client)).toEqual(["stay here"]);
+	});
+
+	it("stops on the way back once the conversation it left can no longer be opened (#1814)", async () => {
+		const attempts: ReconnectAttempt[] = [];
+		const stopped = vi.fn();
+		const { connector, client } = await start({
+			onReconnecting: (attempt) => attempts.push(attempt),
+			onStopped: stopped,
+		});
+		const gone = new ConversationUnavailableError("The conversation is gone");
+		connector.failNext.push(
+			new Error("The daemon stops"),
+			new Error("Refused once"),
+			new Error("Refused twice"),
+			gone,
+		);
+		await Promise.allSettled([client.intent("new_session", {})]);
+		await vi.waitFor(() => expect(stopped).toHaveBeenCalledOnce(), { timeout: 10_000 });
+		expect(stopped).toHaveBeenCalledWith(gone);
+		expect(attempts).toHaveLength(2);
+		await expect(client.prompt("nowhere")).rejects.toThrow("The conversation is gone");
+		// The startup, the target, and three tries back.
+		expect(connector.opened).toHaveLength(5);
+	});
+
+	it.each([
+		{ why: "its refusal is final", reconnects: true, refusal: new ConversationUnavailableError("Open elsewhere") },
+		{ why: "the connector does not reconnect", reconnects: false, refusal: new Error("Not open here") },
+	])("stops at once on the way back when $why (#1814)", async ({ reconnects, refusal }) => {
+		const reconnecting = vi.fn();
+		const stopped = vi.fn();
+		const { connector, client } = await start({ onReconnecting: reconnecting, onStopped: stopped });
+		Object.defineProperty(connector, "reconnects", { value: reconnects });
+		connector.failNext.push(new Error("The target did not open"), refusal);
+		await Promise.allSettled([client.intent("new_session", {})]);
+		await vi.waitFor(() => expect(stopped).toHaveBeenCalledOnce());
+		expect(stopped).toHaveBeenCalledWith(refusal);
+		expect(reconnecting).not.toHaveBeenCalled();
+		// The startup, the target, and one try back.
+		expect(connector.opened).toHaveLength(3);
+	});
 });

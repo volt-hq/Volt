@@ -413,6 +413,10 @@ export class WorkerRegistry {
 			readonly compatibility: WorkerCompatibility;
 			readonly prepare: () => Promise<WorkerSpawnInput>;
 			readonly attach: (worker: LiveWorker, outcome: WorkerOpenOutcome) => T;
+			/**
+			 * Once aborted, this open waits for nothing more and rejects with the signal's reason, after a `prepare`
+			 * under way finished. What a worker opens for it goes on: other opens of the conversation reach it.
+			 */
 			readonly signal?: AbortSignal;
 			/** The opening client's key (a TUI's); phones have none. */
 			readonly client?: string;
@@ -445,7 +449,7 @@ export class WorkerRegistry {
 			if (this.closed) throw new WorkerOpenError("The daemon is shutting down");
 			const fence = this.fences.get(key.workspaceName);
 			if (fence) {
-				await fence;
+				await this.waitFor(fence, options.signal);
 				continue;
 			}
 			if (this.options.currentGeneration(key.workspaceName) !== key.workspaceGeneration) {
@@ -493,8 +497,9 @@ export class WorkerRegistry {
 				reserved = { record, outcome: shared ? "routed" : "spawned" };
 				conversation.routing++;
 				try {
-					if (shared) await this.openIn(shared, key.sessionId, conversation, prepare, options.env, waited);
-					else await this.launch(record, prepare, options.env, placement.reason, waited);
+					if (shared)
+						await this.openIn(shared, key.sessionId, conversation, prepare, options.env, waited, options.signal);
+					else await this.launch(record, prepare, options.env, placement.reason, waited, options.signal);
 				} catch (error) {
 					if (!(error instanceof ProcessRequired) || compatibility.origin !== "tui" || !compatibility.terminalEnv)
 						throw error;
@@ -764,13 +769,17 @@ export class WorkerRegistry {
 		return undefined;
 	}
 
-	/** Build the spawn and start the worker; resolves once its first conversation is open, rejects with its failure. */
+	/**
+	 * Build the spawn and start the worker; resolves once its first conversation is open, rejects with its failure,
+	 * or once `signal` aborts.
+	 */
 	private async launch(
 		record: WorkerRecord,
 		prepare: () => Promise<WorkerSpawnInput>,
 		env: Readonly<Record<string, string>> | undefined,
 		reason: string,
 		waited: boolean,
+		signal: AbortSignal | undefined,
 	): Promise<void> {
 		const conversation = record.conversations.get(record.primarySessionId);
 		if (!conversation) throw new Error("A starting worker has no conversation");
@@ -784,7 +793,7 @@ export class WorkerRegistry {
 			throw error;
 		}
 		this.start(record, input, env, reason, waited);
-		await conversation.ready.promise;
+		await this.waitFor(conversation.ready.promise, signal);
 	}
 
 	/** A placement snapshot for the workspace. Never include environment, configuration or keys. */
@@ -870,9 +879,9 @@ export class WorkerRegistry {
 	/**
 	 * Prepare the conversation routed into the live worker `record` and have
 	 * the worker open it (`worker_open`); resolves once it is open there,
-	 * rejects with its failure. A worker that does not report it within
-	 * `WORKER_READY_TIMEOUT_MS` is asked to close it without the option to
-	 * refuse, and the open fails.
+	 * rejects with its failure, or once `signal` aborts. A worker that does
+	 * not report it within `WORKER_READY_TIMEOUT_MS` is asked to close it
+	 * without the option to refuse, and the open fails.
 	 */
 	private async openIn(
 		record: WorkerRecord,
@@ -881,6 +890,7 @@ export class WorkerRegistry {
 		prepare: () => Promise<WorkerSpawnInput>,
 		env: Readonly<Record<string, string>> | undefined,
 		waited: boolean,
+		signal: AbortSignal | undefined,
 	): Promise<void> {
 		let input: WorkerSpawnInput;
 		try {
@@ -935,7 +945,7 @@ export class WorkerRegistry {
 			throw error;
 		}
 		this.armOpenReady(record, sessionId, conversation);
-		await conversation.ready.promise;
+		await this.waitFor(conversation.ready.promise, signal);
 	}
 
 	/** A worker that never reports ready (a lock it cannot take) is retired. */

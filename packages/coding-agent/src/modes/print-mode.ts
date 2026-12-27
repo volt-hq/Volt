@@ -115,12 +115,11 @@ export async function runPrintMode(
 			kind: "in_place",
 			prepare: (to) => {
 				current = to;
-			},
-			onMoved: (to) => {
-				observeLoss(to);
+				// Before the target's extensions start, so what they say there is in its frames.
 				endSubscription({ reason: "moved", target: to.id });
 				subscribe();
 			},
+			onMoved: (to) => observeLoss(to),
 		},
 	};
 
@@ -153,8 +152,8 @@ export async function runPrintMode(
 	observeLoss(conversation);
 
 	try {
-		await host.attach(client, conversation);
 		subscribe();
+		await host.attach(client, conversation);
 
 		if (initialMessage) {
 			await session().prompt(initialMessage, { images: initialImages });

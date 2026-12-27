@@ -159,6 +159,8 @@ export interface ProtocolClientMoveCause {
 	/** The intent's name. */
 	readonly intent: string;
 	readonly from: string;
+	/** The folder a `switch_session` named for a conversation whose own is gone. */
+	readonly cwdOverride?: string;
 }
 
 /**
@@ -370,7 +372,9 @@ export class ProtocolClient {
 	/** What moved the client to `movingTo`, when an intent of its own did. */
 	private movedBy: ProtocolClientMoveCause | undefined;
 	/** The intent the host accepted last as moving the client, and the conversation it named, until a move ends the subscription. */
-	private acceptedMove: { readonly intent: string; readonly conversation: string } | undefined;
+	private acceptedMove:
+		| { readonly intent: string; readonly conversation: string; readonly cwdOverride?: string }
+		| undefined;
 	/** The connection the client lost, until the next `connect` resumes (`resumeAfterLoss`). */
 	private lostConnection: ProtocolClientDisconnected | undefined;
 	private requestOrder = 0;
@@ -851,7 +855,11 @@ export class ProtocolClient {
 					this.acceptedMove = undefined;
 					const cause =
 						accepted?.conversation === frame.target && subscription
-							? { intent: accepted.intent, from: subscription.conversation }
+							? {
+									intent: accepted.intent,
+									from: subscription.conversation,
+									...(accepted.cwdOverride === undefined ? {} : { cwdOverride: accepted.cwdOverride }),
+								}
 							: undefined;
 					if (this.options.followMoves === "reconnect") this.redirected(frame.target, cause);
 					else this.subscribe(frame.target, "snapshot");
@@ -873,8 +881,16 @@ export class ProtocolClient {
 				if (frame.type === "accepted") {
 					// A structural intent names the conversation it moved the client to before the move ends the
 					// subscription; one naming where the client is already (a retry answered after the move) moves nothing.
-					if (frame.conversation !== undefined && frame.conversation !== subscription?.conversation)
-						this.acceptedMove = { intent: pending.name, conversation: frame.conversation };
+					if (frame.conversation !== undefined && frame.conversation !== subscription?.conversation) {
+						// An import stores the folder it named, so only a switch's goes with the move.
+						const { input } = pending.frame;
+						const named = pending.name === "switch_session" && isRecord(input) ? input.cwdOverride : undefined;
+						this.acceptedMove = {
+							intent: pending.name,
+							conversation: frame.conversation,
+							...(typeof named === "string" ? { cwdOverride: named } : {}),
+						};
+					}
 					pending.resolve(frame);
 				} else pending.reject(new ProtocolRejectedError(pending.name, frame.reason));
 				return;

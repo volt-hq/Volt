@@ -4,15 +4,12 @@
  */
 
 import type { ClientWorkItem } from "@hansjm10/volt-protocol";
-import { type Component, createRenderFrame, Loader, type TUI, TuiAltScreen, VStack } from "@hansjm10/volt-tui";
+import { Loader, type TUI, TuiAltScreen, VStack } from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
 import { initTheme, theme } from "../../../src/core/theme/runtime.ts";
-import {
-	COMPOSER_GLINT_CYCLE_MS,
-	ComposerBorderAnimator,
-} from "../../../src/modes/interactive/components/art/composer-border.ts";
-import { createWorkingBoltIndicator } from "../../../src/modes/interactive/components/art/working-bolt.ts";
+import { ComposerBorderAnimator } from "../../../src/modes/interactive/components/art/composer-border.ts";
+import { createWorkingSweep } from "../../../src/modes/interactive/components/art/working-sweep.ts";
 import { ToolCallRow } from "../../../src/modes/interactive/components/tool-call-row.ts";
 import type { WorkItemView } from "../../../src/modes/interactive/components/work-inspector.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "../../../src/modes/interactive/components/work-tab-strip.ts";
@@ -34,12 +31,12 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
-/** A turn at work on `ui`: the glint, the bolt, three running tool calls, and the tab of a running job. */
+/** A turn at work on `ui`: the working label, three running tool calls, and the tab of a running job. */
 function turnAtWork(ui: TUI, call: { startedAt?: number } = {}) {
 	const rows = [1, 2, 3].map(() => new ToolCallRow("probe", ui));
 	for (const row of rows) row.update({ state: "running", ...call });
 
-	const loader = new Loader(ui, String, String, "Working...", createWorkingBoltIndicator());
+	const loader = new Loader(ui, String, String, "", createWorkingSweep("Working...", "accent"));
 
 	const job: ClientWorkItem = {
 		workId: "job-1",
@@ -71,30 +68,17 @@ function turnAtWork(ui: TUI, call: { startedAt?: number } = {}) {
 		onOpenInspector: () => undefined,
 	});
 
-	const border = new ComposerBorderAnimator(() => ui.requestRender());
-	border.setMode("thinkingHigh", true);
-	const composer: Component = {
-		render: () => createRenderFrame([border.renderLine(BORDER)]),
-		invalidate: () => undefined,
-	};
-
-	const parts = [...rows, loader, strip, composer];
+	const parts = [...rows, loader, strip];
 	/** Each ends one part, the strip last. */
 	const end = [
 		...rows.map((row) => () => row.update({ state: "done" })),
-		() => border.setMode("thinkingHigh", false),
 		() => loader.stop(),
 		() => {
 			work = [];
 			strip.render(60);
 		},
 	];
-	const dispose = [
-		...rows.map((row) => () => row.dispose()),
-		() => border.stop(),
-		() => loader.stop(),
-		() => strip.dispose(),
-	];
+	const dispose = [...rows.map((row) => () => row.dispose()), () => loader.stop(), () => strip.dispose()];
 	disposals.push(...dispose);
 	const draw = () => {
 		for (const part of parts) part.render(60);
@@ -106,8 +90,8 @@ describe("a turn at work", () => {
 	it("draws at most 16 frames a second with everything on the screen that moves", async () => {
 		const tui = new TuiAltScreen(new VirtualTerminal(60, 24), false);
 		const { parts, loader } = turnAtWork(tui, { startedAt: Date.now() });
-		// The working line counts the seconds beside the bolt.
-		const elapsed = setInterval(() => loader.setMessage(`Working... ${Math.floor(Date.now() / 1000)}s`), 1000);
+		// The working line counts the seconds beside its label.
+		const elapsed = setInterval(() => loader.setMessage(`(${Math.floor(Date.now() / 1000)}s)`), 1000);
 		tui.setLayoutRoot(new VStack(parts.map((component) => ({ component, shrink: 0 }))));
 		tui.start();
 		disposals.push(() => {
@@ -161,28 +145,26 @@ describe("a turn at work", () => {
 });
 
 describe("the speeds on the shared clock", () => {
-	function createBorder() {
-		const requestRender = vi.fn();
-		const border = new ComposerBorderAnimator(requestRender);
-		disposals.push(() => border.stop());
-		return { border, requestRender };
-	}
-
-	it("takes the glint around the composer in 3.2 seconds", () => {
-		expect(COMPOSER_GLINT_CYCLE_MS).toBe(3200);
-		const { border } = createBorder();
-		border.setMode("thinkingHigh", true);
-		const first = border.renderLine(BORDER);
-		vi.advanceTimersByTime(1600);
-		expect(border.renderLine(BORDER)).not.toBe(first);
-		vi.advanceTimersByTime(1600);
-		expect(border.renderLine(BORDER)).toBe(first);
+	it("takes the color through the working label, and rests, in 2.32 seconds", () => {
+		const ui = { requestRender: vi.fn() } as unknown as TUI;
+		const loader = new Loader(ui, String, String, "", createWorkingSweep("Working...", "accent"));
+		disposals.push(() => loader.stop());
+		const first = loader.render(60).lines;
+		vi.advanceTimersByTime(960);
+		const within = loader.render(60).lines;
+		expect(within).not.toEqual(first);
+		vi.advanceTimersByTime(1360);
+		expect(loader.render(60).lines).toEqual(first);
+		vi.advanceTimersByTime(960);
+		expect(loader.render(60).lines).toEqual(within);
 	});
 
 	it("ends the wipe of a mode switch with the first tick after 0.55 seconds", () => {
-		const { border, requestRender } = createBorder();
-		border.setMode("thinkingHigh", false);
-		border.setMode("planMode", false);
+		const requestRender = vi.fn();
+		const border = new ComposerBorderAnimator(requestRender);
+		disposals.push(() => border.stop());
+		border.setMode("thinkingHigh");
+		border.setMode("planMode");
 		vi.advanceTimersByTime(400);
 		const earlier = border.renderLine(BORDER);
 		vi.advanceTimersByTime(80);

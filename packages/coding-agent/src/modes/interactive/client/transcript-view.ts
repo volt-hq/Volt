@@ -354,6 +354,8 @@ export class TranscriptView {
 	private readonly summaries = new Map<string, TurnSummaryComponent>();
 	/** What the folds were placed for: the folds change only when it does. */
 	private foldedFor: string | undefined;
+	/** The display settings the rows drawn hold; none before the transcript is drawn. */
+	private drawnWith: string | undefined;
 
 	constructor(store: TranscriptSource, container: TranscriptRows, host: TranscriptViewHost) {
 		this.store = store;
@@ -382,6 +384,7 @@ export class TranscriptView {
 	/** Draw the store's transcript after what the container shows, then what streams. */
 	show(): void {
 		this.dispose();
+		this.drawnWith = this.displaySettings();
 		const transcript = this.store.transcript();
 		for (const entry of transcript) this.append(entry, false);
 		this.rendered = [...transcript];
@@ -399,16 +402,34 @@ export class TranscriptView {
 	}
 
 	/**
-	 * Whether thinking shows changed: every assistant message, what streams included, shows or hides its thinking as it
-	 * says now. Every row stays where it is, also those the log does not hold, such as notices.
+	 * The display settings may have changed: every row drawn, what streams included, follows them as they are now:
+	 * whether thinking shows, whether images show and how wide, and how far code is indented. Every row stays where it
+	 * is, also those the log does not hold, such as notices. Returns whether the rows drawn held other settings.
 	 */
-	applyThinkingVisibility(): void {
+	applyDisplaySettings(): boolean {
+		const settings = this.displaySettings();
+		if (this.drawnWith === undefined || this.drawnWith === settings) return false;
+		this.drawnWith = settings;
 		const hidden = this.host.hideThinkingBlock();
 		for (const component of this.assistants.values()) component.setHideThinkingBlock(hidden);
 		this.streaming?.component.setHideThinkingBlock(hidden);
+		for (const row of this.tools.values()) {
+			row.setShowImages(this.host.showImages());
+			row.setImageWidthCells(this.host.imageWidthCells());
+		}
+		// The Markdown theme reads the indentation as it draws: what is drawn already has to draw again.
+		this.container.invalidate();
+		// While no turn folds, the rows do not hold the replies kept for the folds.
+		for (const reply of this.replies.values()) reply.invalidate();
 		this.container.recutCommitPoint();
-		this.container.markAllDirty();
 		this.host.ui.requestRender();
+		return true;
+	}
+
+	/** The display settings a row holds from when it is drawn, as they are now. */
+	private displaySettings(): string {
+		const { host } = this;
+		return `${host.hideThinkingBlock()}:${host.showImages()}:${host.imageWidthCells()}:${host.markdownTheme().codeBlockIndent}`;
 	}
 
 	/**
@@ -557,11 +578,6 @@ export class TranscriptView {
 		for (const toolCallId of toolCallIds) this.tools.get(toolCallId)?.invalidate();
 	}
 
-	/** Apply `change` to every tool call row. */
-	forEachToolRow(change: (row: ToolCallRow) => void): void {
-		for (const row of this.tools.values()) change(row);
-	}
-
 	/** Release the rows' timers and coalescers; shell rows waiting for their entries leave. */
 	dispose(): void {
 		this.streaming?.coalescer.dispose();
@@ -581,6 +597,7 @@ export class TranscriptView {
 		this.replies.clear();
 		this.summaries.clear();
 		this.foldedFor = undefined;
+		this.drawnWith = undefined;
 		this.rendered = [];
 		this.agentMode = "build";
 		this.modeDivider = undefined;

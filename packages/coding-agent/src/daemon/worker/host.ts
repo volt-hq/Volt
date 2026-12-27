@@ -61,7 +61,9 @@
  * conversations it covers: every one, or the closed group's. Losing its
  * daemon connection stops it the same way, without the daemon: a worker never
  * outlives its daemon. A crash takes every conversation it hosts with it;
- * their clients reconnect, and spawn a replacement.
+ * their clients reconnect, and spawn a replacement. A stop waits for the
+ * conversations still opening, which then close: when the daemon shuts down,
+ * for at most 5 s, since nobody waits for them there anymore (#1814).
  *
  * What it stops, it closes first and aborts then: a subagent stays open in
  * the log, suspended until a client resumes it, and other work ends
@@ -133,6 +135,8 @@ const ACTIVITY_SAMPLE_MS = 250;
 export const WORKER_TURN_CAP_MS = 60_000;
 /** How long a worker retries the lock of a log it opens while another holder has it. */
 export const WORKER_LOCK_RETRY_MS = 75_000;
+/** How long a stop for the daemon's shutdown waits for conversations still opening (an extension that loads slowly). */
+const SHUTDOWN_OPENING_WAIT_MS = 5_000;
 /** Past the turn cap, how long closing the conversations may take before a stopping worker exits anyway. */
 const EXIT_DEADLINE_MARGIN_MS = 10_000;
 const LOCK_RETRY_FIRST_DELAY_MS = 50;
@@ -520,6 +524,24 @@ async function stopRunning(hosted: readonly WorkerConversation[]): Promise<void>
 	await Promise.allSettled([...closing, ...aborting]);
 }
 
+/** Whether `promise` settled within `ms`. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<false>((resolve) => {
+		timer = setTimeout(() => resolve(false), ms);
+		timer.unref?.();
+	});
+	const settled = promise.then(
+		() => true,
+		() => true,
+	);
+	try {
+		return await Promise.race([settled, late]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /** Admit nothing new in `hosted`, let running turns and work finish (at most `capMs` when given, then stop them). */
 async function quiesce(hosted: readonly WorkerConversation[], capMs: number | undefined): Promise<void> {
 	for (const { conversation } of hosted) {
@@ -530,20 +552,16 @@ async function quiesce(hosted: readonly WorkerConversation[], capMs: number | un
 		}
 	}
 	if (capMs === undefined) return;
-	const idle = Promise.all(hosted.map(({ conversation }) => conversation.waitForIdle())).then(() => true);
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const capped = new Promise<false>((resolve) => {
-		timer = setTimeout(() => resolve(false), capMs);
-		timer.unref?.();
-	});
-	const finished = await Promise.race([idle.catch(() => true), capped]);
-	clearTimeout(timer);
-	if (!finished) await stopRunning(hosted);
+	const idle = Promise.all(hosted.map(({ conversation }) => conversation.waitForIdle()));
+	if (!(await settledWithin(idle, capMs))) await stopRunning(hosted);
 }
 
 async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptions): Promise<WorkerRun> {
 	let conversations: WorkerConversations | undefined;
-	/** The top-level conversations being opened, by session: a stop or a close meanwhile waits for them. */
+	/**
+	 * The top-level conversations being opened, by session: a stop or a close meanwhile waits for them. One that opens
+	 * once the stop went on without it closes at once.
+	 */
 	const opening = new Map<string, Promise<unknown>>();
 	/** Aborts the open of a routed conversation (a lock it still retries): a forced close of it cancels it. */
 	const openAborts = new Map<string, AbortController>();
@@ -613,7 +631,8 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		stopping ??= (async (): Promise<WorkerRun> => {
 			clearInterval(sampler);
 			const closed = (async (): Promise<string | undefined> => {
-				await Promise.allSettled([...opening.values()]);
+				const opened = Promise.allSettled([...opening.values()]);
+				await (shuttingDown ? settledWithin(opened, SHUTDOWN_OPENING_WAIT_MS) : opened);
 				conversations?.beginStopping();
 				const hosted = conversations?.list() ?? [];
 				await quiesce(hosted, capMs);
@@ -963,9 +982,10 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		}
 	});
 	opening.set(first.session.sessionId, opened);
-	const ready = await opened;
+	// A stop may end the worker without it.
+	const ready = await Promise.race([opened, exit.promise.then(() => false)]);
 	opening.delete(first.session.sessionId);
-	// A stop that arrived while it opened closed it.
+	// A stop that arrived while it opened closed it, or left it behind.
 	if (stopping) return exit.promise;
 	if (!ready) {
 		await client

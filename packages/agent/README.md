@@ -122,7 +122,7 @@ admission.completion; // completed | failed | withdrawn
 - `admitInput(command, input, { deliver: false })` records input the host runs itself. Call `markInputStarted(id)` before running it, then `settleClientInput(id, outcome)`. A started input without an outcome is never run again.
 - `queueMessages(kind, messages, { wake?, turnId? })` queues host messages as one durable input with a host origin. A quiet steer (`wake: false`) rides a request a turn makes anyway and never starts or extends a turn.
 - `fenceTurn(turnId)` fences the host input a turn produced: messages queued with that `turnId` and the notices of work that belongs to it (`work.start({ turnId })`, or a resume's `work.checkpoint(workId, { state: "running", turnId })`; the binding lives in this runtime only). In one commit-lane step it withdraws those still queued and fences the turn's open work until it finishes; later ones are refused (a refused `queueMessages` commits nothing and its completion settles `withdrawn`; fenced work finishes without its notice).
-- `clearQueue()` withdraws every queued steer and follow-up and returns them.
+- `clearQueue({ keepHostInput? })` withdraws every queued steer and follow-up and returns them. With `keepHostInput: true`, input with a host origin stays queued in its order.
 - `continue()` runs a turn over pending input, a paused continuation, or a context that ends with input.
 
 Queued input a previous runtime left behind is queued again on open; `continue()` delivers it. A started input without an outcome blocks that replay (`clientInputRecovery(state).kind === "blocked"`) until the host settles it.

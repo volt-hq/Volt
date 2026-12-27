@@ -42,6 +42,8 @@ async function currentPullRequest(): Promise<IntentOption | undefined> {
 }
 
 beforeEach(async () => {
+	// The picker gives up after a limit in real time, which the real git here can outlast on a busy machine.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	harness = await createHostHarness({ globalSettings: { lsp: { enabled: false } } });
 	git("init", "--initial-branch=local-topic");
 	git(
@@ -128,6 +130,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.useRealTimers();
 	await client.stop();
 	await harness.cleanup();
 	vi.restoreAllMocks();

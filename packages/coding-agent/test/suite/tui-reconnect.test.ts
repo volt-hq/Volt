@@ -7,7 +7,14 @@
 
 import { type FauxResponseFactory, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
+import { ResumingConnector } from "./resuming-connector.ts";
+import {
+	createTuiHarness,
+	renderedScreen,
+	type TuiHarness,
+	type TuiModeFixture,
+	waitForScreen,
+} from "./tui-harness.ts";
 
 const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
 const ESCAPE = "\x1b";
@@ -166,4 +173,67 @@ describe("the TUI while its client moves", () => {
 		reply.release();
 		await waitForScreen(tui, "recovered reply");
 	});
+});
+
+describe.each(["regular", "fullscreen"] as const)("the TUI on its way back from a move, %s mode (#1814)", (tuiMode) => {
+	const harnesses: TuiHarness[] = [];
+
+	afterEach(async () => {
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
+		vi.restoreAllMocks();
+	});
+
+	it.each(["/resume", "/clear"] as const)(
+		"shows that the host restarts while %s cannot go back yet, then the conversation it left and why",
+		async (command) => {
+			const lastAnswer = "answer 20.";
+			const reason = "Could not open the conversation: the daemon stops";
+			const harness = await createTuiHarness({
+				globalSettings: SETTINGS,
+				whenUnattached: "keep",
+				startup: {
+					// More than the screen holds.
+					seed: async (writer) => {
+						for (let turn = 1; turn <= 20; turn++) {
+							await writer.appendMessage({ role: "user", content: `question ${turn}.`, timestamp: turn });
+							await writer.appendMessage(fauxAssistantMessage(`answer ${turn}.`));
+						}
+					},
+				},
+			});
+			harnesses.push(harness);
+			// A conversation the terminal leaves stays open, as in the daemon.
+			const connector = Object.assign(new ResumingConnector(harness.connector, { keepsOpen: true }), {
+				hostRestarting: async () => true,
+			});
+			const tui = await harness.startMode({ tuiMode, columns: 100, rows: 30, connector });
+			await waitForScreen(tui, lastAnswer);
+			const stored = await harness.storeSession();
+			const back = Promise.withResolvers<void>();
+			let tries = 0;
+			const open = connector.open.bind(connector);
+			vi.spyOn(connector, "open").mockImplementation(async (target, options) => {
+				if (target.kind !== "session" || target.sessionId !== harness.startup.id)
+					throw new Error("the daemon stops");
+				tries++;
+				if (tries === 1) throw new Error("no daemon yet");
+				await back.promise;
+				return open(target, options);
+			});
+
+			const moving = command === "/clear" ? tui.submit(command) : tui.resume(stored);
+			await vi.waitFor(() => expect(tries).toBe(2), { timeout: 5_000 });
+			await waitForScreen(tui, "Host restarting", command === "/clear" ? "Starting a new session" : reason);
+
+			back.resolve();
+			await moving;
+			await waitForScreen(tui, lastAnswer, reason);
+			expect(tui.store.conversation).toBe(harness.startup.id);
+			expect(await renderedScreen(tui)).not.toContain("Host restarting");
+			const written = tui.terminal.getScrollBuffer().join("\n");
+			for (const text of [lastAnswer, reason]) expect(written.split(text), text).toHaveLength(2);
+			expect(written.indexOf(lastAnswer)).toBeLessThan(written.indexOf(reason));
+			expect(written).not.toContain("Host restarting");
+		},
+	);
 });

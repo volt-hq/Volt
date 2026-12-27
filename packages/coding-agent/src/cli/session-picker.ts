@@ -4,10 +4,14 @@
 
 import { ProcessTerminal, setKeybindings, TuiMainScreen } from "@hansjm10/volt-tui";
 import { getAgentDir } from "../config.ts";
+import { sameFilesystemLocation } from "../core/host/session-summaries.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import { deleteStoredSession } from "../core/session-delete.ts";
 import type { SessionInfo, SessionListProgress, SessionReference } from "../core/session-manager.ts";
+import { renameStoredSession } from "../core/session-rename.ts";
+import { FittedDialog } from "../modes/interactive/components/fitted-dialog.ts";
 import {
+	OTHER_FOLDER_DELETE_REFUSAL,
 	SessionSelectorComponent,
 	type SessionSelectorItem,
 } from "../modes/interactive/components/session-selector.ts";
@@ -43,6 +47,8 @@ export async function selectSession(
 	allSessionsLoader: SessionsLoader,
 	/** The scratch root (the `scratch.root` setting), where a deleted session's scratch directory is removed. */
 	scratchRoot: string | undefined,
+	/** The folder whose sessions can be deleted; one stored without a folder can be too. */
+	cwd: string,
 ): Promise<SessionReference | null> {
 	// The selector lists sessions by key; the references they stand for, by the same key.
 	const refs = new Map<string, SessionReference>();
@@ -94,14 +100,16 @@ export async function selectSession(
 			},
 			() => ui.requestRender(),
 			{
-				showRenameHint: false,
+				renameSession: (session, name) => renameStoredSession(refOf(session), name),
 				keybindings,
 				deleteSession: (session) => deleteStoredSession(refOf(session), scratchRoot),
+				deleteRefusal: (session) =>
+					session.cwd && !sameFilesystemLocation(session.cwd, cwd) ? OTHER_FOLDER_DELETE_REFUSAL : undefined,
 			},
 		);
 
-		ui.addChild(selector);
-		ui.setFocus(selector.getSessionList());
+		ui.addChild(new FittedDialog(selector, ui));
+		ui.setFocus(selector);
 		ui.start();
 	});
 }

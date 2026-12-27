@@ -15,7 +15,10 @@
  * trust, in the TUI's `--session-dir`, else in the store the conversation's
  * settings name with that trust, and reports it when it is open, #1127; or a
  * `--no-session` worker keeps it in memory), a stored one is found in its session directory or in
- * the worker hosting it, and a fork's copy is written by the open. The
+ * the worker hosting it, and a fork's copy is written by the open. One a
+ * worker hosts outside its own directory's workspace (the user continued it
+ * in another directory, its own being gone) is joined in the workspace it
+ * runs in, whatever directory the open names (#1838). The
  * registry then attaches the TUI to the live worker hosting it, opens it in
  * a live worker spawned with the same environment and spawn-only options
  * (the same compatibility key) that has room (D11 revised), or spawns one
@@ -42,6 +45,10 @@
  * connection of that open only, as `conversation_host_request`, and only
  * that connection's `conversation_host_response` answers it. A TUI that left,
  * the conversation's end, and the daemon's shutdown leave it unanswered.
+ *
+ * A daemon that stops waits for no conversation to open (#1814): every open
+ * under way ends at once, refused `shutting_down`, and its TUI opens again
+ * once the daemon is back.
  *
  * The answer carries a single-use relay id and token for the TUI's end of
  * its stream, valid for 10 s, during which the worker counts as attached.
@@ -104,6 +111,7 @@ import {
 	splitWorkerEnvironment,
 } from "./worker-spawn-options.ts";
 import { findStoredSessionLocation, type SessionPlacement, type WorkspaceSessions } from "./workspace-sessions.ts";
+import { isPathUnderWorktreesRoot } from "./worktree-manager.ts";
 
 type ConversationOpenRequest = Extract<ControlRequest, { type: "conversation_open" }>;
 type ProjectTrustPreflightRequest = Extract<ControlRequest, { type: "project_trust_preflight" }>;
@@ -235,9 +243,8 @@ export class TuiConversations {
 	private registering: Promise<unknown> = Promise.resolve();
 	/** The questions workers asked TUIs, by request id, until answered. */
 	private readonly questions = new Map<string, Question>();
-	/** The daemon stops: nobody is asked anything more. */
-	private questionsEnded = false;
-	private closed = false;
+	/** Aborted once the daemon stops: opens under way end, none begins, and nobody is asked anything more. */
+	private readonly stopping = new AbortController();
 
 	constructor(options: TuiConversationsOptions) {
 		this.options = options;
@@ -253,7 +260,7 @@ export class TuiConversations {
 		});
 		// The control server admits the request from TUIs only; this holds wherever it is called from.
 		if (connection.client !== "tui") return refuse("forbidden", "Only a TUI opens conversations");
-		if (this.closed) return refuse("shutting_down", "The daemon is shutting down");
+		if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 		const invalid = checkWorkerSpawnOptions(request.spawn, request.target);
 		if (invalid !== undefined) return refuse("invalid_request", invalid);
 		try {
@@ -273,6 +280,7 @@ export class TuiConversations {
 				{ workspaceName, workspaceGeneration: generation, sessionId: resolved.sessionId },
 				{
 					compatibility: { origin: "tui", config, ...(isolated && { terminalEnv: {} }) },
+					signal: this.stopping.signal,
 					client: request.clientKey,
 					exclusive: resolved.inMemory,
 					env: request.spawn.env,
@@ -312,6 +320,8 @@ export class TuiConversations {
 				...(opened.sessionRef === undefined ? {} : { sessionDir: opened.sessionRef.sessionDirectory }),
 			};
 		} catch (error) {
+			// Whatever it failed with, the daemon stops: the TUI opens again once it is back.
+			if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 			if (error instanceof WorkspaceConfirmationRequired) {
 				return {
 					type: "workspace_confirmation_required",
@@ -338,7 +348,7 @@ export class TuiConversations {
 			message,
 		});
 		if (connection.client !== "tui") return refuse("forbidden", "Only a TUI decides a conversation's project trust");
-		if (this.closed) return refuse("shutting_down", "The daemon is shutting down");
+		if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 		if (!request.spawn.persist)
 			return refuse("invalid_request", "A conversation without a session file is in no store");
 		const invalid = checkWorkerSpawnOptions(request.spawn, { kind: "new" });
@@ -392,7 +402,7 @@ export class TuiConversations {
 		request: HostPromptRequest,
 		signal: AbortSignal,
 	): Promise<{ readonly response?: HostResponse } | undefined> {
-		if (this.questionsEnded || signal.aborted) return Promise.resolve(undefined);
+		if (this.stopping.signal.aborted || signal.aborted) return Promise.resolve(undefined);
 		const requestId = `hq-${randomUUID()}`;
 		const asked = Promise.withResolvers<{ readonly response?: HostResponse } | undefined>();
 		const onAbort = () => settle(undefined);
@@ -427,9 +437,9 @@ export class TuiConversations {
 		}
 	}
 
-	/** The daemon stops: every question is left unanswered, and nobody is asked again. */
-	endQuestions(): void {
-		this.questionsEnded = true;
+	/** The daemon stops: the opens under way end, every question is left unanswered, and nobody is asked again. */
+	beginStopping(): void {
+		this.stopping.abort();
 		for (const question of [...this.questions.values()]) question.settle(undefined);
 	}
 
@@ -452,7 +462,7 @@ export class TuiConversations {
 		ignoredOptions: WorkerSpawnOnlyOption[];
 		sessionRef: SessionReference | undefined;
 	} {
-		if (this.closed) throw new TuiOpenError("shutting_down", "The daemon is shutting down");
+		if (this.stopping.signal.aborted) throw new TuiOpenError("shutting_down", "The daemon is shutting down");
 		const session = request.spawn.session;
 		const attached = outcome === "attached";
 		const apply: WorkerSessionOptions | undefined =
@@ -510,7 +520,7 @@ export class TuiConversations {
 		if (proof === undefined || !helloProofMatches("relay", ticket.token, binding, proof)) return false;
 		this.tickets.delete(relayId);
 		clearTimeout(ticket.timer);
-		if (this.closed) {
+		if (this.stopping.signal.aborted) {
 			ticket.release();
 			return false;
 		}
@@ -614,8 +624,7 @@ export class TuiConversations {
 
 	/** The daemon stopped its workers: nothing more opens, and the streams left close. */
 	close(): void {
-		this.closed = true;
-		this.endQuestions();
+		this.beginStopping();
 		for (const [relayId, ticket] of this.tickets) {
 			this.tickets.delete(relayId);
 			clearTimeout(ticket.timer);
@@ -635,17 +644,27 @@ export class TuiConversations {
 		if (target.kind === "session") {
 			const directory = target.sessionDir ?? defaultDirectory;
 			const stored = await findStoredSessionLocation(directory, target.sessionId);
-			if (stored !== undefined) return this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
-			// Not stored there: a conversation a worker hosts (a `--no-session` one, or one a move led to).
 			const hostingWorkspace = this.options.workers.workspaceHosting(target.sessionId);
 			const workspace = this.options.workspaces().find((candidate) => candidate.name === hostingWorkspace);
+			if (stored !== undefined && (workspace === undefined || (await this.belongsTo(workspace, stored.cwd)))) {
+				return this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
+			}
 			if (workspace === undefined) throw new TuiOpenError("session_not_found", "No such conversation");
+			// A conversation a worker hosts, joined where it runs: one not stored there (a `--no-session` one, or one a
+			// move led to), or one that runs in another workspace than its own directory's.
 			return {
 				placement: { workspace, root: workspace.path },
 				sessionId: target.sessionId,
 				selection: "resumed",
 				inMemory: false,
-				prepare: () => Promise.reject(new TuiOpenError("session_not_found", "The conversation is not stored")),
+				// Its worker exited meanwhile: a stored one opens again, in the directory the open names.
+				prepare: async (generation) => {
+					if (stored === undefined) {
+						throw new TuiOpenError("session_not_found", "The conversation is not stored");
+					}
+					const reopened = await this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
+					return reopened.prepare(generation);
+				},
 			};
 		}
 		const cwd = await realDirectory(spawn.cwd);
@@ -720,6 +739,16 @@ export class TuiConversations {
 					SessionManager.forkFrom(source, cwd, sessionDir, { id: sessionId }),
 				),
 		};
+	}
+
+	/**
+	 * Whether a conversation stored for the directory `cwd` runs in `workspace` when it runs in its own directory:
+	 * not when that is gone, or in another workspace or none. One of a managed worktree never runs elsewhere.
+	 */
+	private async belongsTo(workspace: IrohRemoteWorkspace, cwd: string): Promise<boolean> {
+		if (isPathUnderWorktreesRoot(this.options.agentDir, cwd)) return true;
+		const directory = await realPathOrUndefined(cwd);
+		return directory !== undefined && (await this.registeredPlacement(directory))?.workspace.name === workspace.name;
 	}
 
 	/** A stored conversation, run in (the real path of) its own working directory or `cwdOverride`. */

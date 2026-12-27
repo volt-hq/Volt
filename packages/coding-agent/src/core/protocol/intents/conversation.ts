@@ -14,7 +14,7 @@ import { findStoredSession, openFork, openNewSession, openStoredSessionById } fr
 import { acknowledgeReviewRun, appendReviewRun, getCanonicalReviewRun } from "../../review-state.ts";
 import { QueueClearPersistenceError } from "../../session/client-inputs.ts";
 import { MissingSessionCwdError } from "../../session-cwd.ts";
-import { SessionManager } from "../../session-manager.ts";
+import { renameStoredSession } from "../../session-rename.ts";
 import type { SessionWriter } from "../../session-writer.ts";
 import {
 	agentModeState,
@@ -84,13 +84,17 @@ export async function rejectingMissingCwd<T>(open: () => Promise<T>): Promise<T>
 }
 
 /**
- * Take the conversation's queued input back, steering first. When the
+ * Take the conversation's queued input back, steering first. What the host
+ * queued is withdrawn too, unless `keepHostInput` leaves it queued. When the
  * withdrawal could not be recorded, the input is still taken back: the
  * error carries its text, the only copy left.
  */
-export async function withdrawQueuedInput(session: AgentSession): Promise<WithdrawnInput[]> {
+export async function withdrawQueuedInput(
+	session: AgentSession,
+	options?: { readonly keepHostInput?: boolean },
+): Promise<WithdrawnInput[]> {
 	try {
-		return await session.withdrawQueue();
+		return await session.withdrawQueue(options);
 	} catch (error) {
 		if (!(error instanceof QueueClearPersistenceError)) throw error;
 		return [...error.steering, ...error.followUp].map((text) => ({ text }));
@@ -248,6 +252,7 @@ export const abortIntent = defineIntent({
 	accept: (withdrawn) => (withdrawn === undefined ? {} : { result: withdrawn }),
 });
 
+/** The run goes on, so what the host queued for the model stays queued: only the client's input is taken back. */
 export const withdrawQueuedIntent = defineIntent({
 	name: "withdraw_queued",
 	label: "Edit queued messages",
@@ -259,7 +264,7 @@ export const withdrawQueuedIntent = defineIntent({
 	requires: control,
 	whileBusy: "run",
 	async run(ctx) {
-		return { messages: await withdrawQueuedInput(targetOf(ctx).session) };
+		return { messages: await withdrawQueuedInput(targetOf(ctx).session, { keepHostInput: true }) };
 	},
 	accept: (result) => ({ result }),
 });
@@ -491,12 +496,7 @@ export const setSessionNameIntent = defineIntent({
 		}
 		const stored = await findStoredSession(conversation, sessionId, "all");
 		if (!stored) throw new IntentRejectedError("invalid_input", `Session not found: ${sessionId}`);
-		const manager = await SessionManager.open(stored.ref);
-		try {
-			await manager.logWriter.appendSessionInfo(name);
-		} finally {
-			await manager.closePersistence();
-		}
+		await renameStoredSession(stored.ref, name);
 		return name;
 	},
 });

@@ -40,6 +40,7 @@ const ESCAPE = "\x1b";
 const ENTER = "\r";
 const TAB = "\t";
 const CTRL_K = "\x0b";
+const CTRL_SHIFT_T = "\x1b[116;6u";
 
 const harnesses: TuiHarness[] = [];
 
@@ -162,6 +163,41 @@ describe("the TUI's status from its store", () => {
 			await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
 		},
 	);
+
+	it("moves the working color on through a change of the thinking level, which leaves the color as it is", async () => {
+		vi.stubEnv("NO_COLOR", "");
+		vi.stubEnv("REDUCE_MOTION", "");
+		const { harness, tui, session } = await start({ models: [{ id: "faux-1", reasoning: true }] });
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		// The clock stands still where the test puts it.
+		let now = performance.now();
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		/** The color of each letter of "Working". */
+		const letters = async () => {
+			const rows = (await screen(tui)).split("\n");
+			const row = rows.findIndex((line) => line.includes("Working... ("));
+			const column = rows[row]!.indexOf("Working");
+			return Array.from("Working", (_, index) => tui.terminal.getCellStyle(column + index, row).foreground);
+		};
+
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForScreen(tui, "Working... (");
+		expect(new Set(await letters()).size).toBe(1);
+		now += 1000;
+		await vi.waitFor(async () => expect(new Set(await letters()).size).toBeGreaterThan(1));
+		const colors = await letters();
+
+		const before = tui.store.state.thinkingLevel;
+		tui.terminal.sendInput(CTRL_SHIFT_T);
+		await vi.waitFor(() => expect(tui.store.state.thinkingLevel).not.toBe(before));
+		await waitForScreen(tui, `Thinking level: ${tui.store.state.thinkingLevel}`);
+		expect(await letters()).toEqual(colors);
+
+		reply.release();
+		await run;
+	});
 
 	it("counts down to a retry's attempt, and Escape stops the retry", async () => {
 		const { harness, tui, session } = await start({

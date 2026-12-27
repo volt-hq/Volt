@@ -627,8 +627,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		// runtimes for up to 60s and clients must not wait blind. New hellos are
 		// already rejected via the shutdown admission gate.
 		controlServer?.broadcast({ type: "daemon_shutdown" });
-		// What workers ask TUIs as they open conversations is not answered now: those opens finish without it.
-		tuiConversations.endQuestions();
+		// The conversations TUIs open now end refused, and what workers ask those TUIs is not answered: from here on
+		// the control server refuses the workers' reports those opens wait for, and they would hold up its drain.
+		tuiConversations.beginStopping();
 		// Close control request admission synchronously, then let the initiating
 		// shutdown handler return its ok and drain with every request admitted before
 		// the cut. No extension or durable state can quiesce underneath those tasks.

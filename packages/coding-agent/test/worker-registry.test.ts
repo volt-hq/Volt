@@ -433,6 +433,43 @@ describe("worker registry", () => {
 		expect(launched).toHaveLength(1);
 	});
 
+	it("ends an open its signal aborts at once, whatever it waits for, and still takes the worker's report (#1814)", async () => {
+		const { registry, spawnInput, launched, start, opensOf, ready, generations } = setup();
+		const cancellable = (sessionId: string) => {
+			const controller = new AbortController();
+			const input = spawnInput(sessionId, 1, "ws", "same");
+			const opened = registry.open(
+				{ workspaceName: "ws", workspaceGeneration: 1, sessionId },
+				{ compatibility: input, signal: controller.signal, prepare: async () => input, attach: () => undefined },
+			);
+			return { controller, opened };
+		};
+		// The worker spawned for it has not reported it open.
+		const spawned = cancellable("s1");
+		await waitUntil(() => launched.length === 1);
+		spawned.controller.abort();
+		await expect(spawned.opened).rejects.toMatchObject({ name: "AbortError" });
+		const worker = await start(0);
+		expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1"] }]);
+
+		// Nor has the live worker it was routed into.
+		const routed = cancellable("s2");
+		await waitUntil(() => opensOf(worker).length === 2);
+		routed.controller.abort();
+		await expect(routed.opened).rejects.toMatchObject({ name: "AbortError" });
+		await ready(worker, "s2");
+		expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1", "s2"] }]);
+
+		// The workspace is fenced until that worker exited.
+		generations.set("ws", 2);
+		const fence = registry.fenceWorkspace("ws");
+		const fenced = cancellable("s3");
+		fenced.controller.abort();
+		await expect(fenced.opened).rejects.toMatchObject({ name: "AbortError" });
+		worker.exit();
+		await fence;
+	});
+
 	it("limits the wait for a slow startup to one short budget", async () => {
 		const { open, launched, audits, start } = setup();
 		vi.useFakeTimers();

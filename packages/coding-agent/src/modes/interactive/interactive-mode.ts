@@ -193,7 +193,7 @@ import { ConversationWork } from "./client/work-view.ts";
 import { readCompactionOutcome } from "./compaction-outcome.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { ComposerBorderAnimator } from "./components/art/composer-border.ts";
-import { createWorkingBoltIndicator } from "./components/art/working-bolt.ts";
+import { createWorkingSweep, workingSweepColor } from "./components/art/working-sweep.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CountdownTimer } from "./components/countdown-timer.ts";
@@ -227,7 +227,11 @@ import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
+import {
+	OTHER_FOLDER_DELETE_REFUSAL,
+	SessionSelectorComponent,
+	type SessionSelectorItem,
+} from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
@@ -682,7 +686,6 @@ export class InteractiveMode {
 	private workSummaryTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 	private promptCacheAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 	private promptCacheAlertAt: number | undefined = undefined;
-	private readonly defaultWorkingMessage = "Working...";
 
 	private lastSigintTime = 0;
 	private lastEscapeTime = 0;
@@ -971,8 +974,7 @@ export class InteractiveMode {
 			topBorderLabel: this.planning().mode === "plan" ? PLAN_MODE_EDITOR_LABEL : "ASK VOLT · BUILD",
 			placeholder: "Type a request or / for commands",
 		});
-		this.defaultEditor.borderSideRenderer = (side, rowIndex, rowCount) =>
-			this.composerBorder.renderSide(side, rowIndex, rowCount);
+		this.defaultEditor.borderSideRenderer = (side) => this.composerBorder.renderSide(side);
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
@@ -1363,9 +1365,7 @@ export class InteractiveMode {
 		this.mainView.invalidate();
 		this.panels.sidebar.invalidate();
 		this.composerBorder.invalidate();
-		if (this.loadingAnimation && APP_NAME === "volt") {
-			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
-		}
+		this.loadingAnimation?.setIndicator(this.getWorkingSweep());
 		this.updateEditorBorderColor();
 		// Scrollback shows the old theme: regular mode redraws it, after /transcript once it is back.
 		if (!(this.renderer instanceof TuiMainScreen)) {
@@ -1411,6 +1411,8 @@ export class InteractiveMode {
 				askHostRequest: (request, signal) =>
 					this.blockedWhile("permission", () => this.askOpenRequest(request, signal)),
 				onReconnecting: (attempt) => {
+					// On the way back from a move, rendering waits for a conversation that may take long to show.
+					this.releaseRendering();
 					this.showHostWait({
 						reconnect:
 							attempt.reason === "shutdown"
@@ -1738,10 +1740,14 @@ export class InteractiveMode {
 			.catch(() => undefined);
 	}
 
+	/** The Markdown theme, with code indented as the TUI's settings say when it draws. */
 	private getMarkdownThemeWithSettings(): MarkdownTheme {
+		const codeBlockIndent = (): string => this.settingsManager.getCodeBlockIndent();
 		return {
 			...getMarkdownTheme(),
-			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
+			get codeBlockIndent() {
+				return codeBlockIndent();
+			},
 		};
 	}
 
@@ -2240,9 +2246,7 @@ export class InteractiveMode {
 	 * meanwhile must be seen.
 	 */
 	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
+		this.releaseRendering();
 		try {
 			return await ask();
 		} finally {
@@ -2380,13 +2384,17 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Apply the TUI's settings to what shows: the scrollbar, thinking blocks, finished turns, cursor, editor, and working
-	 * directory report.
+	 * Apply the TUI's settings to what shows: the scrollbar, the messages drawn (thinking blocks, images, and code
+	 * indentation; in regular mode the terminal's scrollback too), finished turns, cursor, editor, and working directory
+	 * report.
 	 */
 	private applyRuntimeSettings(): void {
 		const settingsManager = this.settingsManager;
 		this.applyFullscreenScrollbarSetting(settingsManager.getFullscreenScrollbar());
 		this.hideThinkingBlock = settingsManager.getHideThinkingBlock();
+		if (this.transcript.applyDisplaySettings() && this.chatContainer.hasScrollback) {
+			this.chatContainer.requestReplay();
+		}
 		this.transcript.refold();
 		this.ui.setShowHardwareCursor(settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(settingsManager.getClearOnShrink());
@@ -2607,9 +2615,7 @@ export class InteractiveMode {
 		for (const row of said) this.chatContainer.addChild(row);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
+		this.releaseRendering();
 	}
 
 	/**
@@ -2645,6 +2651,13 @@ export class InteractiveMode {
 	 */
 	private holdRendering(): void {
 		if (this.loading === undefined) this.sessionRenderSuspension ??= this.ui.suspendRendering();
+	}
+
+	/** Draw again, when `holdRendering` holds it. */
+	private releaseRendering(): void {
+		const suspension = this.sessionRenderSuspension;
+		this.sessionRenderSuspension = undefined;
+		suspension?.release();
 	}
 
 	/**
@@ -2815,11 +2828,11 @@ export class InteractiveMode {
 		};
 	}
 
+	/** What follows the "Working..." of {@link getWorkingSweep}. */
 	private getWorkingLoaderMessage(): string {
-		const base = this.defaultWorkingMessage;
-		if (this.turnStartedAt === undefined) return base;
+		if (this.turnStartedAt === undefined) return "";
 		const elapsed = formatDuration(Date.now() - this.turnStartedAt, { wholeSeconds: true });
-		return `${base} (${elapsed}${this.mainKeyHint(` · ${keyText("app.interrupt")} to interrupt`)})`;
+		return `(${elapsed}${this.mainKeyHint(` · ${keyText("app.interrupt")} to interrupt`)})`;
 	}
 
 	/** `hint`, which names a key of the editor, where the editor has the keyboard: a work tab takes or ignores that key. */
@@ -2879,11 +2892,8 @@ export class InteractiveMode {
 		}
 	}
 
-	private getWorkingBoltIndicator(): LoaderIndicatorOptions | undefined {
-		if (APP_NAME !== "volt") return undefined;
-		const token = this.activeEditorBorderToken();
-		const modeToken = token === "planMode" || token === "bashMode" ? token : undefined;
-		return createWorkingBoltIndicator({ modeToken });
+	private getWorkingSweep(): LoaderIndicatorOptions {
+		return createWorkingSweep("Working...", workingSweepColor(this.activeEditorBorderToken()));
 	}
 
 	private createWorkingLoader(): Loader {
@@ -2892,7 +2902,7 @@ export class InteractiveMode {
 			(spinner) => theme.fg("accent", spinner),
 			(text) => theme.fg("muted", text),
 			this.getWorkingLoaderMessage(),
-			this.getWorkingBoltIndicator(),
+			this.getWorkingSweep(),
 		);
 	}
 
@@ -3959,6 +3969,8 @@ export class InteractiveMode {
 		const submit = async (text: string): Promise<void> => {
 			text = text.trim();
 			if (!text) return;
+			// Whatever the user sends goes to the end of the conversation, which then follows new output.
+			this.fullscreenTranscript.scrollToEnd();
 
 			// Local inspection never enters prompt admission or the foreground wait queue.
 			if (text === "/work") {
@@ -5034,6 +5046,7 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
+		this.fullscreenTranscript.scrollToEnd();
 		if (text === "/work") {
 			this.editor.setText("");
 			this.showWorkInspector();
@@ -5119,10 +5132,11 @@ export class InteractiveMode {
 		const planning = this.planning();
 		const previousToken = this.composerBorder.activeToken;
 		const token = this.activeEditorBorderToken();
-		this.composerBorder.setMode(token, streaming);
+		this.composerBorder.setMode(token);
 		this.editor.borderColor = (text) => this.composerBorder.renderLine(text);
-		if (this.loadingAnimation && token !== previousToken && APP_NAME === "volt") {
-			this.loadingAnimation.setIndicator(this.getWorkingBoltIndicator());
+		// A new indicator starts over: a change of the thinking level leaves the sweep as it is.
+		if (workingSweepColor(token) !== workingSweepColor(previousToken)) {
+			this.loadingAnimation?.setIndicator(this.getWorkingSweep());
 		}
 		const focused = this.ui.getFocusedComponent();
 		this.editor.setTopBorderLabel?.(
@@ -5523,7 +5537,7 @@ export class InteractiveMode {
 	private toggleThinkingBlockVisibility(): void {
 		this.hideThinkingBlock = !this.hideThinkingBlock;
 		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
-		this.transcript.applyThinkingVisibility();
+		this.transcript.applyDisplaySettings();
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
@@ -5754,6 +5768,7 @@ export class InteractiveMode {
 		// The viewer's search shows as an overlay, which would keep the renderer from switching.
 		while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
 		this.activeView = viewer.returnView;
+		this.fullscreenTranscript.scrollToEnd();
 		this.switchTuiMode("regular", startRenderer);
 		this.ui.setFocus(viewer.returnFocus);
 	}
@@ -6202,11 +6217,11 @@ export class InteractiveMode {
 					},
 					onShowImagesChange: (enabled) => {
 						settingsManager.setShowImages(enabled);
-						this.transcript.forEachToolRow((row) => row.setShowImages(enabled));
+						this.transcript.applyDisplaySettings();
 					},
 					onImageWidthCellsChange: (width) => {
 						settingsManager.setImageWidthCells(width);
-						this.transcript.forEachToolRow((row) => row.setImageWidthCells(width));
+						this.transcript.applyDisplaySettings();
 					},
 					onAutoResizeImagesChange: (enabled) => {
 						setHostSettings({ imageAutoResize: enabled });
@@ -6259,7 +6274,7 @@ export class InteractiveMode {
 					onHideThinkingBlockChange: (hidden) => {
 						this.hideThinkingBlock = hidden;
 						settingsManager.setHideThinkingBlock(hidden);
-						this.transcript.applyThinkingVisibility();
+						this.transcript.applyDisplaySettings();
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						settingsManager.setCollapseChangelog(collapsed);
@@ -6954,9 +6969,10 @@ export class InteractiveMode {
 	/**
 	 * `/resume`: the stored sessions of the conversation's workspace, or of
 	 * every session directory, as the `sessions` query lists and searches
-	 * them; picking one moves the client there. Renaming and deleting go
-	 * through their intents; the host deletes only sessions of this
-	 * workspace, so the picker refuses the others.
+	 * them, without the open conversation while it has no messages; picking
+	 * one moves the client there. Renaming and deleting go through their
+	 * intents; the host deletes only sessions of this workspace, so the
+	 * picker refuses the others.
 	 */
 	private showSessionSelector(): void {
 		const current = this.store.conversation;
@@ -6969,7 +6985,7 @@ export class InteractiveMode {
 				if (scope === "workspace" && !query?.trim()) {
 					workspace = new Set(sessions.map((session) => session.sessionId));
 				}
-				return sessions.map(sessionItem);
+				return sessions.filter((session) => !session.current || session.messageCount > 0).map(sessionItem);
 			};
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
@@ -6994,9 +7010,7 @@ export class InteractiveMode {
 					keybindings: this.keybindings,
 					deleteSession: (session) => this.sessions.deleteSession(session.id),
 					deleteRefusal: (session) =>
-						workspace === undefined || workspace.has(session.id)
-							? undefined
-							: "Only sessions of this folder can be deleted here",
+						workspace === undefined || workspace.has(session.id) ? undefined : OTHER_FOLDER_DELETE_REFUSAL,
 				},
 				current,
 			);
