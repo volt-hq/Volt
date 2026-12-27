@@ -10,6 +10,7 @@ import type { ResourceDiagnostic as LoadedResourceDiagnostic } from "../../diagn
 import {
 	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
 	modelsJsonErrorText,
+	setupFileErrorTexts,
 	usesAnthropicSubscription,
 } from "../../host/host-notices.ts";
 import { SESSION_STORE_DATABASE_FILENAME } from "../../session-store/types.ts";
@@ -118,6 +119,7 @@ export const resourcesQuery = defineQuery({
 		}
 		const modelsError = session.modelRegistry.getError();
 		if (modelsError !== undefined) notices.push({ level: "error", message: modelsJsonErrorText(modelsError) });
+		for (const message of setupFileErrorTexts(session)) notices.push({ level: "error", message });
 		if (await usesAnthropicSubscription(session, session.model)) {
 			notices.push({ level: "warning", message: ANTHROPIC_SUBSCRIPTION_AUTH_WARNING });
 		}

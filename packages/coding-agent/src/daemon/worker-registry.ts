@@ -1631,11 +1631,12 @@ export class WorkerRegistry {
 	}
 
 	/**
-	 * The TTL fired on a detached, idle group, or a sibling claim needs a
-	 * conversation in it: ask the worker to close the group. It may refuse if
-	 * it turned active. Whether the close went out.
+	 * The TTL fired on a detached, idle group, or a conversation in it is
+	 * needed elsewhere (a sibling claim, `closeUnused`): ask the worker to
+	 * close the group. It may refuse if it turned active. Whether the close
+	 * went out.
 	 */
-	private expire(record: WorkerRecord, top: string, why: number | "sibling_claim"): boolean {
+	private expire(record: WorkerRecord, top: string, why: number | "sibling_claim" | "opened_elsewhere"): boolean {
 		const conversation = record.conversations.get(top);
 		if (!conversation || !this.detachedIdle(record, top, conversation)) return false;
 		clearTimeout(conversation.retention);
@@ -1644,7 +1645,7 @@ export class WorkerRegistry {
 		this.options.log?.("info", "closing a detached idle conversation", {
 			workerId: record.workerId,
 			sessionId: top,
-			...(why === "sibling_claim" ? { why } : { ttlMs: why }),
+			...(typeof why === "number" ? { ttlMs: why } : { why }),
 		});
 		return true;
 	}
@@ -1862,9 +1863,36 @@ export class WorkerRegistry {
 		await this.closeTop(record, top.id, top.conversation, reason);
 	}
 
+	/**
+	 * Close the group hosting `sessionId` now, as its TTL would, when it is
+	 * detached and idle: the conversation opens elsewhere next. One closing
+	 * already, or whose worker retires, is waited for. Resolves whether no
+	 * worker hosts it any more: false when it is in use, or its worker refused
+	 * the close. Rejects once `signal` aborts.
+	 */
+	async closeUnused(sessionId: string, signal: AbortSignal): Promise<boolean> {
+		for (let record = this.hostOf(sessionId); record; record = this.hostOf(sessionId)) {
+			const top = this.topOf(record, sessionId);
+			const ending = record.state === "retiring" || top?.conversation.state === "closing";
+			if (!ending && (!top || !this.expire(record, top.id, "opened_elsewhere"))) return false;
+			await this.waitFor(record.changed.promise, signal);
+		}
+		return true;
+	}
+
 	/** The workspace of the registered worker hosting `sessionId`, whichever it is. */
 	workspaceHosting(sessionId: string): string | undefined {
 		return this.hostOf(sessionId)?.workspaceName;
+	}
+
+	/**
+	 * The working directory of the top-level conversation whose group
+	 * `sessionId` is in; undefined when no worker hosts it, or its worker was
+	 * not sent it yet.
+	 */
+	workingDirectoryOf(sessionId: string): string | undefined {
+		const record = this.hostOf(sessionId);
+		return record && this.topOf(record, sessionId)?.conversation.spec?.cwd;
 	}
 
 	/**

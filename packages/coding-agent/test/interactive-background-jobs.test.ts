@@ -40,6 +40,7 @@ import { presentToolCall } from "../src/core/ui/presentation.ts";
 import type { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import type { TranscriptView } from "../src/modes/interactive/client/transcript-view.ts";
 import { TuiStore, type TuiStoreChange } from "../src/modes/interactive/client/tui-store.ts";
+import type { ConversationWork } from "../src/modes/interactive/client/work-view.ts";
 import type { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
 import { PresentedMessageComponent } from "../src/modes/interactive/components/presented-message.ts";
 import type { StreamingRenderCoalescer } from "../src/modes/interactive/components/streaming-render-coalescer.ts";
@@ -62,6 +63,7 @@ type InteractiveTestAccess = {
 	conversationView: View;
 	chatContainer: Container;
 	editorContainer: Container;
+	work: ConversationWork;
 	workStatus: WorkStatus;
 	workInspector?: WorkInspector;
 	workOverlay?: OverlayHandle;
@@ -424,6 +426,163 @@ function expectCommitted(lines: readonly string[], status: string, output?: stri
 	]);
 	expect(lines.filter((line) => line.includes("Run focused integration checks"))).toHaveLength(2);
 }
+
+/** Wait for both the job's coalesced progress and the read it triggers, even with the inspector paused. */
+async function publishOutput({ access, job, update, terminal }: Fixture, text: string, totalBytes?: number) {
+	const version = access.work.outputVersion(job.id);
+	update({
+		content: [{ type: "text", text }],
+		...(totalBytes === undefined ? {} : { details: { truncation: { totalBytes } } }),
+	});
+	await vi.waitFor(() => {
+		expect(access.work.items()[0]?.live).toMatchObject({
+			progress: { text: text.trimEnd().split("\n").at(-1) },
+			output: { bytes: totalBytes ?? Buffer.byteLength(text) },
+		});
+		access.workRowsCoalescer.flush();
+		expect(access.work.outputVersion(job.id)).not.toBe(version);
+		expect(access.work.readingOutput(job.id)).toBe(false);
+	});
+	await terminal.waitForRender();
+}
+
+/** Only the inspector's output rows, not the last line repeated as live progress above the range. */
+function inspectorOutput(terminal: VirtualTerminal) {
+	const screen = terminal.getViewport();
+	const index = screen.findIndex((row) => row.includes(" · lines "));
+	const range = screen[index]?.match(/(Following latest|Scroll paused).* · lines (\d+)-(\d+) \/ (\d+)/);
+	if (!range) throw new Error(`Missing inspector range:\n${screen.join("\n")}`);
+	const count = Number(range[3]) - Number(range[2]) + 1;
+	const rows = screen.slice(index + 1, index + 1 + count).map((line) => line.slice(2, -2).trimEnd());
+	return { heading: range[0], rows };
+}
+
+describe.each(["regular", "fullscreen"] as const)("%s /work output", (tuiMode) => {
+	describe.each([
+		["Page Up", "\x1b[5~"],
+		["Home", "\x1b[H"],
+	])("paused with %s", (_name, key) => {
+		const dropped = " · older output dropped";
+		const partial = " · newest part";
+		// Four digits, padding and a newline: 5, 100 or 40 scalars. The 100-scalar lines wrap into two rows.
+		const padding = `${"x".repeat(34)}𐐀`;
+		it.each([
+			{
+				shape: "line retention",
+				pad: "",
+				start: 2100,
+				end: 4300,
+				first: 101,
+				rows: 2000,
+				notice: dropped,
+				next: dropped,
+			},
+			{
+				shape: "byte retention with wrapping",
+				pad: "x".repeat(95),
+				start: 600,
+				end: 1200,
+				first: 481,
+				rows: 240,
+				notice: dropped,
+				next: dropped,
+			},
+			{
+				shape: "sliding scalar window",
+				pad: padding,
+				start: 400,
+				end: 800,
+				first: 101,
+				rows: 300,
+				notice: partial,
+				next: partial,
+			},
+			{
+				shape: "complete to partial",
+				pad: padding,
+				start: 80,
+				end: 400,
+				first: 1,
+				rows: 80,
+				notice: "",
+				next: partial,
+			},
+			{
+				shape: "partial to truncated",
+				pad: padding,
+				start: 400,
+				end: 1400,
+				first: 101,
+				rows: 300,
+				notice: partial,
+				next: dropped,
+			},
+		])("keeps the displayed rows and range across $shape", async ({ pad, start, end, first, rows, notice, next }) => {
+			const fixture = await createFixture(tuiMode);
+			const { access, terminal } = fixture;
+			const number = (n: number) => String(n).padStart(4, "0");
+			const publish = (n: number) => {
+				const text = Array.from({ length: n }, (_, i) => `${number(i + 1)}${pad}\n`).join("");
+				return publishOutput(fixture, text, Buffer.byteLength(text));
+			};
+			await publish(start);
+			const query = vi.spyOn(access.store.client, "query");
+			await access.defaultEditor.onSubmit?.("/work");
+			await terminal.waitForRender();
+			const press = async (data: string) => {
+				terminal.sendInput(data);
+				await terminal.waitForRender();
+				return inspectorOutput(terminal);
+			};
+			const initial = await press("\r");
+			expect(initial.heading).toContain(`Following latest${notice} · lines `);
+			expect(initial.heading).toContain(`-${rows} / ${rows}`);
+			expect(initial.rows.join("")).toContain(number(start));
+			const before = await press(key);
+			expect(before.heading).toContain(`Scroll paused${notice} · lines `);
+			expect(before.rows).not.toEqual(initial.rows);
+			await publish(end);
+			expect(terminal.getViewport().join("\n")).toContain(number(end));
+			expect(inspectorOutput(terminal)).toEqual(before);
+
+			const top = await press("\x1b[H");
+			expect(top.heading).toContain(`Scroll paused${notice} · lines 1-`);
+			expect(top.rows[0]).toMatch(new RegExp(`^${number(first)}`));
+			expect((await press("\x1b[B")).rows[0]).toBe(top.rows[1]);
+			const resumed = await press("\x1b[F");
+			expect(resumed.heading).toContain(`Following latest${next} · lines `);
+			expect(resumed.rows.join("")).toContain(number(end));
+			// Opening, scrolling and resuming share the launch row's read, including the newest-offset query.
+			expect(query.mock.calls.filter(([name]) => name === "work_output")).toHaveLength(pad ? 2 : 1);
+		});
+	});
+
+	it("shares equal-byte job replacements with the launch card without moving paused text", async () => {
+		const fixture = await createFixture(tuiMode);
+		const { access, terminal } = fixture;
+		const card = await acknowledgeLaunch(fixture);
+		const lines = Array.from({ length: 40 }, (_, i) => `step ${i}\n`).join("");
+		await publishOutput(fixture, `${lines}tool read started`);
+		const query = vi.spyOn(access.store.client, "query");
+		await access.defaultEditor.onSubmit?.("/work");
+		await terminal.waitForRender();
+		terminal.sendInput("\r");
+		await terminal.waitForRender();
+		expect(inspectorOutput(terminal).rows.at(-1)).toBe("tool read started");
+		await publishOutput(fixture, `${lines}tool bash started`);
+		expect(inspectorOutput(terminal).rows.at(-1)).toBe("tool bash started");
+		terminal.sendInput("\x1b[5~");
+		await terminal.waitForRender();
+		const before = inspectorOutput(terminal);
+		await publishOutput(fixture, `${lines}tool edit started`);
+		expect(stripAnsi(card.render(80).lines.join("\n"))).toContain("tool edit started");
+		expect(inspectorOutput(terminal)).toEqual(before);
+		terminal.sendInput("\x1b[F");
+		await terminal.waitForRender();
+		expect(inspectorOutput(terminal).rows.at(-1)).toBe("tool edit started");
+		expect(query.mock.calls.filter(([name]) => name === "work_output")).toHaveLength(2);
+	});
+});
 
 describe("interactive background jobs", () => {
 	it("registers /work, and no longer /jobs or /subagents, as a built-in local command", () => {

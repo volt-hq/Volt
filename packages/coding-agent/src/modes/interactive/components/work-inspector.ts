@@ -96,9 +96,10 @@ export type WorkOpenResult =
 export interface WorkSource {
 	/** The conversation's work: open items, then the newest finished ones. */
 	items(): readonly WorkItemView[];
-	/** Observe changes of the items and their live values. */
+	/** Observe changes of the items, their live values and the end of each output read. */
 	subscribe(listener: () => void): () => void;
-	output(workId: string): Promise<WorkOutputTail>;
+	/** The latest available tail, starting a read if the output changed. Retry a failed read on user request only. */
+	newestOutputTail(workId: string, options?: { retryFailed?: boolean }): WorkOutputTail | undefined;
 	cancel(workId: string): Promise<void>;
 	resume(workId: string): Promise<void>;
 	open(workId: string): Promise<WorkOpenResult>;
@@ -432,10 +433,9 @@ export class WorkInspector implements Component {
 	private selectedId?: string;
 	private notice?: string;
 	private disposed = false;
-	// Output of the item in detail.
-	private output?: { workId: string; tail: WorkOutputTail; key: string };
-	/** The read in flight: its item, and the change it reads after. */
-	private outputFetch?: { workId: string; key: string };
+	/** The tail last drawn, not a newer one that may have arrived between that frame and a scroll key. */
+	private displayedOutput?: { tail: WorkOutputTail; width: number; height: number; metadataRows: number };
+	private retryOutput = true;
 	private follow = true;
 	private scrollTop = 0;
 	private viewportRows = 1;
@@ -457,7 +457,6 @@ export class WorkInspector implements Component {
 			this.options.requestRender();
 		}, 1000);
 		this.timer.unref?.();
-		this.syncOutput();
 	}
 
 	/** The item the inspector shows in detail, when it shows one (not the list). */
@@ -473,11 +472,8 @@ export class WorkInspector implements Component {
 		this.options.requestRender();
 	}
 
-	/** Re-read the source: a changed item may need its output read again. */
 	refresh(): void {
-		if (this.disposed) return;
-		this.syncOutput();
-		this.options.requestRender();
+		if (!this.disposed) this.options.requestRender();
 	}
 
 	invalidate(): void {
@@ -503,6 +499,7 @@ export class WorkInspector implements Component {
 	/** Select the selected row by its own id; in the list, the first row once the selected one is gone. */
 	private ensureSelection(rows: readonly WorkRow[]): WorkRow | undefined {
 		const row = workRow(rows, this.selectedId) ?? (this.mode === "list" ? rows[0] : undefined);
+		if (row?.item.workId !== this.selectedId) this.resetScroll();
 		if (row || this.mode === "list") this.selectedId = row?.item.workId;
 		return row;
 	}
@@ -544,6 +541,7 @@ export class WorkInspector implements Component {
 			case "detail":
 				if (keys.matches(data, "tui.select.cancel")) {
 					this.mode = "list";
+					this.resetScroll();
 					this.notice = undefined;
 				} else if (
 					!this.action(data, view) &&
@@ -624,9 +622,7 @@ export class WorkInspector implements Component {
 		this.selectedId = workId;
 		this.mode = "detail";
 		this.notice = undefined;
-		this.output = undefined;
 		this.resetScroll();
-		this.syncOutput();
 	}
 
 	private closeConversation(): void {
@@ -689,16 +685,24 @@ export class WorkInspector implements Component {
 	}
 
 	private resetScroll(): void {
-		this.follow = true;
+		this.displayedOutput = undefined;
+		this.rowCount = 0;
 		this.scrollTop = 0;
+		this.followLatest();
+	}
+
+	private followLatest(): void {
+		this.follow = true;
+		this.retryOutput = true;
 	}
 
 	private scroll(data: string): void {
 		const keys = getKeybindings();
 		if (keys.matches(data, "app.work.follow")) {
-			this.follow = true;
+			this.followLatest();
 			return;
 		}
+		if (this.mode === "detail" && this.rowCount === 0) return;
 		if (keys.matches(data, "tui.altScreen.top")) {
 			this.follow = false;
 			this.scrollTop = 0;
@@ -716,36 +720,7 @@ export class WorkInspector implements Component {
 		if (movement === 0) return;
 		this.follow = false;
 		this.scrollTop = Math.max(0, Math.min(this.scrollTop + movement, this.rowCount - this.viewportRows));
-		if (movement > 0 && this.scrollTop >= this.rowCount - this.viewportRows) this.follow = true;
-	}
-
-	/**
-	 * Read the selected item's output again when it may have changed: its live
-	 * value changed (output, or the progress its kind reports with it), or it
-	 * finished.
-	 */
-	private syncOutput(): void {
-		if (this.mode === "list" || this.selectedId === undefined) return;
-		const view = workRow(workRows(this.source.items()), this.selectedId);
-		if (!view) return;
-		const workId = view.item.workId;
-		const { detail: _detail, ...live } = view.live ?? { kind: "work", workId };
-		const key = `${JSON.stringify(live)}:${view.item.outcome ?? view.item.state}`;
-		if (this.outputFetch?.workId === workId && this.outputFetch.key === key) return;
-		if (this.output?.workId === workId && this.output.key === key) return;
-		const fetch = { workId, key };
-		this.outputFetch = fetch;
-		void this.source.output(workId).then(
-			(tail) => {
-				if (this.disposed || this.outputFetch !== fetch) return;
-				this.outputFetch = undefined;
-				this.output = { workId, tail, key };
-				this.options.requestRender();
-			},
-			() => {
-				if (this.outputFetch === fetch) this.outputFetch = undefined;
-			},
-		);
+		if (movement > 0 && this.scrollTop >= this.rowCount - this.viewportRows) this.followLatest();
 	}
 
 	render(width: number): RenderFrame {
@@ -907,27 +882,46 @@ export class WorkInspector implements Component {
 			lines.push("");
 			for (const line of summary) lines.push(line);
 		}
-		const output = this.output?.workId === view.item.workId ? this.output.tail : undefined;
-		const text = output ? workDisplayText(output.text).trimEnd() : "";
-		const outputLines = text ? text.split("\n").flatMap((line) => wrapTextWithAnsi(line, width)) : [];
 		const footerRows = Math.min(footer.length, Math.max(1, height - 4));
 		// Metadata keeps at most half the body; the output scrolls below it.
 		const metadataRows = Math.max(1, Math.floor((height - footerRows - 4) / 2));
 		const kept = lines.length <= metadataRows ? lines : [...lines.slice(0, metadataRows - 1), theme.fg("dim", "…")];
-		if (outputLines.length === 0) {
-			if (output?.final) kept.push("", theme.fg("dim", "No output was produced"));
+		const latest = this.source.newestOutputTail(view.item.workId, { retryFailed: this.retryOutput });
+		this.retryOutput = false;
+		const paused = this.follow ? undefined : this.displayedOutput;
+		const output = paused?.tail ?? latest;
+		const notice = output?.truncated ? "older output dropped" : output?.partial ? "newest part" : undefined;
+		const text = output && workDisplayText(output.text).trimEnd();
+		if (!text) {
+			const message = notice ?? (output?.final ? "No output was produced" : undefined);
+			if (message) kept.push("", theme.fg("dim", message));
+			this.displayedOutput = undefined;
 			this.rowCount = 0;
 			return { lines: kept, footer };
 		}
+		const outputLines = text.split("\n").flatMap((line) => wrapTextWithAnsi(line, width));
 		kept.push("");
-		this.viewportRows = Math.max(1, height - kept.length - footerRows - 5);
+		const fixed = paused?.width === width && paused.height === height;
+		if (fixed) {
+			// Live progress can wrap or disappear. Keep its original space, using the blank separator for a
+			// first progress line if it arrives while paused, so the output and its range stay put.
+			const room = Math.min(metadataRows + 1, paused.metadataRows);
+			if (kept.length > room && kept[room - 1] === "") kept.splice(room - 1, 1);
+			kept.splice(room);
+			while (kept.length < room) kept.push("");
+		} else {
+			this.displayedOutput = { tail: output, width, height, metadataRows: kept.length };
+		}
+		// A shorter footer on completion must not expand the paused range or change the page step.
+		const available = Math.max(1, height - kept.length - footerRows - 5);
+		this.viewportRows = fixed ? Math.min(this.viewportRows, available) : available;
 		this.rowCount = outputLines.length;
 		const maximum = Math.max(0, outputLines.length - this.viewportRows);
 		this.scrollTop = this.follow ? maximum : Math.min(this.scrollTop, maximum);
 		kept.push(
 			theme.fg(
 				"dim",
-				`${this.follow ? "Following latest" : "Scroll paused"}${output?.truncated ? " · older output dropped" : output?.partial ? " · newest part" : ""} · lines ${this.scrollTop + 1}-${Math.min(this.scrollTop + this.viewportRows, outputLines.length)} / ${outputLines.length}`,
+				`${this.follow ? "Following latest" : "Scroll paused"}${notice ? ` · ${notice}` : ""} · lines ${this.scrollTop + 1}-${Math.min(this.scrollTop + this.viewportRows, outputLines.length)} / ${outputLines.length}`,
 			),
 		);
 		for (const line of outputLines.slice(this.scrollTop, this.scrollTop + this.viewportRows)) {

@@ -141,6 +141,8 @@ interface ContextCompactionOptions {
 	thinkingLevel: ThinkingLevel;
 	thinkingBudgets?: ThinkingBudgets;
 	retry: SummarizationRetryOptions;
+	/** Allow one summary-only correction across the native request and all fallback chunks. */
+	allowToolCallCorrection?: boolean;
 	customInstructions?: string;
 	/** Awaited before a failure (including cancellation) is rethrown; its own errors are ignored. */
 	onFailure?: (report: CompactionFailureReport) => Promise<void>;
@@ -306,8 +308,14 @@ export async function compactContext(
 			}
 		}
 	};
+	let toolCallCorrectionAvailable = options.allowToolCallCorrection === true;
 	const requester = (strategy: CompactionRequestUsage["strategy"]): CheckpointRequester => ({
 		send: (request) => send(request, strategy),
+		takeToolCallCorrection: () => {
+			if (!toolCallCorrectionAvailable) return false;
+			toolCallCorrectionAvailable = false;
+			return true;
+		},
 		retrying: () => {
 			phase = `retry wait after ${strategy} request ${requests.length}`;
 		},

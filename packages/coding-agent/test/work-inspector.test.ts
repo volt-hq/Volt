@@ -41,6 +41,10 @@ const ESCAPE = "\x1b";
 const CTRL_K = "\x0b";
 const CTRL_R = "\x12";
 const PAGE_UP = "\x1b[5~";
+const PAGE_DOWN = "\x1b[6~";
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const HOME = "\x1b[H";
 const END = "\x1b[F";
 
 function item(workId: string, overrides: Partial<ClientWorkItem> = {}): ClientWorkItem {
@@ -74,10 +78,6 @@ class FakeSource implements WorkSource {
 	readonly cancel = vi.fn(async (_workId: string) => {});
 	readonly resume = vi.fn(async (_workId: string) => {});
 	readonly open = vi.fn(async (_workId: string): Promise<WorkOpenResult> => ({ kind: "moved" }));
-	readonly output = vi.fn(
-		async (workId: string): Promise<WorkOutputTail> =>
-			this.outputs.get(workId) ?? { text: "", truncated: false, partial: false, final: false },
-	);
 	private readonly listeners = new Set<() => void>();
 
 	constructor(views: WorkItemView[]) {
@@ -86,6 +86,10 @@ class FakeSource implements WorkSource {
 
 	items(): readonly WorkItemView[] {
 		return this.views;
+	}
+
+	newestOutputTail(workId: string): WorkOutputTail | undefined {
+		return this.outputs.get(workId);
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -229,6 +233,148 @@ describe("work inspector", () => {
 		expect(text(component)).toContain("⡱⢎ failed");
 		expect(text(component)).toContain("3 failed");
 		expect(text(component)).toContain("exit 1");
+	});
+
+	it.each([
+		["", true, false, "older output dropped"],
+		[" \n\t", false, true, "newest part"],
+		["", true, true, "older output dropped"],
+		["", false, false, "No output was produced"],
+	] as const)("explains an empty tail (text %j, truncated %s, partial %s)", (output, truncated, partial, expected) => {
+		const source = new FakeSource([view(item("one", { outcome: "completed" }))]);
+		source.outputs.set("one", { text: output, truncated, partial, final: true });
+		const { component } = inspector(source, 24, "one");
+		const shown = text(component);
+		expect(shown.match(/older output dropped|newest part|No output was produced/g)).toEqual([expected]);
+		expect(shown).not.toContain(" · lines ");
+	});
+
+	it("keeps the paused range and page size when completion shortens the footer", () => {
+		const job = item("one", { progress: { text: "last step" } });
+		const source = new FakeSource([view(job)]);
+		const output = Array.from({ length: 50 }, (_, i) => `entry ${i + 1}`).join("\n");
+		source.outputs.set("one", { text: output, truncated: false, partial: false, final: false });
+		const { component } = inspector(source, 22, "one");
+		expect(text(component, 64)).toContain("Ctrl+K cancel");
+		component.handleInput(PAGE_UP);
+		const before = text(component, 64);
+		expect(before).toContain("Scroll paused · lines 33-41 / 50");
+		source.views = [view({ ...job, outcome: "completed" })];
+		source.outputs.set("one", { text: output, truncated: false, partial: false, final: true });
+		source.changed();
+		const after = text(component, 64);
+		expect(after).toContain("completed");
+		expect(after).not.toContain("Ctrl+K cancel");
+		const paused = (screen: string) => screen.split("\n").filter((line) => /Scroll paused|entry \d+/.test(line));
+		expect(paused(after)).toEqual(paused(before));
+		component.handleInput(PAGE_UP);
+		expect(text(component, 64)).toContain("Scroll paused · lines 24-32 / 50");
+		component.handleInput(PAGE_DOWN);
+		expect(paused(text(component, 64))).toEqual(paused(before));
+		component.handleInput(PAGE_DOWN);
+		expect(text(component, 64)).toContain("Following latest · lines 41-50 / 50");
+	});
+
+	it.each([
+		["End", HOME, END],
+		["Page Down", PAGE_UP, PAGE_DOWN],
+		["Down", UP, DOWN],
+	])(
+		"keeps the displayed output but updates progress and state until %s resumes following",
+		(_name, pause, resume) => {
+			const running = view(item("one"), { live: { kind: "work", workId: "one", progress: { text: "starting" } } });
+			const source = new FakeSource([running]);
+			const first = {
+				text: Array.from({ length: 50 }, (_, i) => `original ${i}`).join("\n"),
+				truncated: false,
+				partial: true,
+				final: false,
+			};
+			source.outputs.set("one", first);
+			const { component } = inspector(source, 24, "one");
+			expect(text(component)).toContain("original 49");
+			// The live tail can change between a draw and the key that pauses that frame.
+			source.outputs.set("one", { ...first, text: "replacement", truncated: true });
+			source.changed();
+			component.handleInput(pause);
+			const before = text(component);
+			expect(before).toContain("Scroll paused · newest part · lines");
+			expect(before).toContain("original ");
+			source.views = [
+				view(item("one", { state: "cancelling" }), {
+					live: { kind: "work", workId: "one", progress: { text: `stopping ${"a long command ".repeat(9)}` } },
+				}),
+			];
+			source.outputs.set("one", { ...first, text: "last while paused", truncated: true });
+			source.changed();
+			const after = text(component);
+			expect(after).toContain("cancelling");
+			expect(after).toContain("stopping");
+			expect(after.slice(after.indexOf("Scroll paused"))).toBe(before.slice(before.indexOf("Scroll paused")));
+			component.handleInput(resume);
+			expect(text(component)).toContain("Following latest · older output dropped · lines 1-1 / 1");
+			expect(text(component)).toContain("last while paused");
+			source.views = [view(item("one", { outcome: "cancelled" }))];
+			source.outputs.set("one", { ...first, text: "recorded output", partial: false, final: true });
+			source.changed();
+			expect(text(component)).toContain("Following latest · lines 1-1 / 1");
+			expect(text(component)).toContain("recorded output");
+		},
+	);
+
+	it.each([
+		[false, false, ""],
+		[false, true, " · newest part"],
+		[true, false, " · older output dropped"],
+		[true, true, " · older output dropped"],
+	] as const)("keeps the notice at 80 columns (truncated %s, partial %s)", (truncated, partial, notice) => {
+		const source = new FakeSource([view(item("one", { title: "a long description ".repeat(10) }))]);
+		source.outputs.set("one", {
+			text: Array.from({ length: 40 }, (_, i) => `${i}${"x".repeat(90)}`).join("\n"),
+			truncated,
+			partial,
+			final: false,
+		});
+		const { component } = inspector(source, 24, "one");
+		const initial = text(component);
+		expect(initial).toContain(`Following latest${notice} · lines `);
+		expect(initial).toContain("-80 / 80");
+		component.handleInput(HOME);
+		const top = text(component);
+		expect(top).toContain(`Scroll paused${notice} · lines 1-`);
+		expect(top).toContain("0xxxxxxxx");
+		source.outputs.set("one", { text: "final", truncated: false, partial: false, final: true });
+		source.changed();
+		expect(text(component)).toBe(top);
+		source.views = [
+			view(source.views[0]!.item, { live: { kind: "work", workId: "one", progress: { text: "first progress" } } }),
+		];
+		source.changed();
+		const updated = text(component);
+		expect(updated).toContain("first progress");
+		expect(updated.slice(updated.indexOf("Scroll paused"))).toBe(top.slice(top.indexOf("Scroll paused")));
+		component.handleInput(END);
+		expect(text(component)).toContain("Following latest · lines 1-1 / 1");
+	});
+
+	it("clears paused rows and their notice before the next item's first output arrives", () => {
+		const source = new FakeSource([view(item("one")), view(item("two"))]);
+		source.outputs.set("one", { text: "old text\n".repeat(40), truncated: true, partial: false, final: false });
+		const { component } = inspector(source, 24, "one");
+		expect(text(component)).toContain("old text");
+		component.handleInput(HOME);
+		expect(text(component)).toContain("Scroll paused · older output dropped");
+		component.handleInput(ESCAPE);
+		text(component);
+		component.handleInput(DOWN);
+		component.handleInput(ENTER);
+		const pending = text(component);
+		expect(pending).toContain("Work two");
+		expect(pending).not.toMatch(/old text|older output dropped|Scroll paused| · lines /);
+		source.outputs.set("two", { text: "new text", truncated: false, partial: false, final: false });
+		source.changed();
+		expect(text(component)).toContain("Following latest · lines 1-1 / 1");
+		expect(text(component)).toContain("new text");
 	});
 
 	it("cancels only the selected work, after confirmation, when its kind allows it", async () => {
@@ -836,10 +982,11 @@ describe("a background subagent call", () => {
 		const { component } = inspector(source);
 		expect(rows(component)).toEqual([`⠊⠱ running · subagent · ${TITLE}`]);
 		expect(text(component)).toMatch(/│ 1 running\s+│/);
+		source.outputs.set("agent-1", { text: "agent output", truncated: false, partial: false, final: false });
 		component.handleInput(ENTER);
 		expect(text(component)).toContain("subagent · ⠊⠱ running");
 		expect(text(component)).toContain(TITLE);
-		expect(source.output).toHaveBeenLastCalledWith("agent-1");
+		expect(text(component)).toContain("agent output");
 		component.handleInput(ENTER);
 		expect(source.open).toHaveBeenCalledExactlyOnceWith("agent-1");
 	});

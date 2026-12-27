@@ -128,7 +128,11 @@ import {
 	VERSION,
 } from "../../config.ts";
 import type { ExtensionUIDialogOptions } from "../../core/extensions/index.ts";
-import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, MODEL_NOT_RESTORED } from "../../core/host/host-notices.ts";
+import {
+	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
+	MCP_JSON_ERROR,
+	MODEL_NOT_RESTORED,
+} from "../../core/host/host-notices.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCompactionSummaryMessage } from "../../core/messages.ts";
@@ -768,7 +772,8 @@ export class InteractiveMode {
 
 	private signalCleanupHandlers: Array<() => void> = [];
 	private scratchDirectories = new Set<string>();
-	private clipboardScratchFiles = new Map<string, string>();
+	/** Only the files this terminal pasted can attach without delimiters, including when text comes back to the editor. */
+	private readonly pastedImagePaths = new Set<string>();
 	private lspTraceScratchDirectory: string | undefined;
 	/** Whether `/lsp trace` traces language server traffic. */
 	private lspTracing = false;
@@ -1121,7 +1126,7 @@ export class InteractiveMode {
 			return;
 		}
 
-		if (detection.confidence === "high") {
+		if (detection.confidence === "high" && this.settingsManager.getLoadError("global") === null) {
 			this.settingsManager.setTheme(detection.theme);
 			await this.settingsManager.flush();
 		}
@@ -1430,6 +1435,7 @@ export class InteractiveMode {
 					// What the connector says about a conversation it opened, such as options its host did not apply.
 					for (const notice of opened.notices) this.showWarning(notice);
 				},
+				onNotice: (notice) => this.showWarning(notice),
 				onShutdownRequested: () => this.onShutdownRequested(),
 				onLost: (error) => {
 					this.lostCause = error;
@@ -1450,7 +1456,10 @@ export class InteractiveMode {
 								: `Reconnecting${attempt.error === undefined ? "" : ` (${attempt.error.message})`}`,
 					});
 				},
-				onReconnected: () => this.showHostWait({ reconnect: undefined }),
+				onReconnected: () => {
+					this.showHostWait({ reconnect: undefined });
+					void this.followReopenedFolder();
+				},
 				onMoveFailed: (error) => {
 					this.setGiveUpMove(undefined);
 					this.showError(`Could not open the conversation: ${error.message}`);
@@ -2624,6 +2633,22 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * The conversation is open again after a lost connection, which resets nothing the TUI read of it. When it goes
+	 * on in another folder, its own being gone (#1871), the TUI reads again what depends on the folder: the catalogs
+	 * its status reads, the commands, and its own settings.
+	 */
+	private async followReopenedFolder(): Promise<void> {
+		const { conversation, client } = this.store;
+		const known = this.catalogs.conversationInfo;
+		if (!this.connected || known === undefined) return;
+		const info = await client.query("conversation_info").catch(() => undefined);
+		if (info === undefined || info.cwd === known.cwd || this.store.conversation !== conversation) return;
+		this.catalogs.refresh("models", "settings", "conversation_info");
+		void this.refreshInput();
+		void this.loadConversationScope();
+	}
+
+	/**
 	 * Show the conversation the store shows as the TUI's: what its extensions
 	 * contribute, its status and plan, and its transcript, `afresh` in a
 	 * cleared chat (another log: a conversation the client moved to, or one
@@ -2883,14 +2908,14 @@ export class InteractiveMode {
 		options?: { unsentDraft?: string },
 	): Promise<void> {
 		const message = error instanceof Error ? error.message : String(error);
-		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
 		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 		this.stop();
-		// Stopping the TUI cancels the render that would show the error, and the
-		// session behind the screen may already be disposed: print it instead.
-		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stderr.write(text));
+		// Print the error only here: stopping the TUI can render the conversation one last time.
+		// The native launcher keeps its terminal raw, where a line feed alone does not return to the first column.
+		const write = (text: string) =>
+			this.view ? this.view.terminal.write(text.replaceAll("\n", "\r\n")) : process.stderr.write(text);
 		write(`${prefix}: ${message}\n`);
 		const unsentDraft = options?.unsentDraft?.trim();
 		if (unsentDraft) {
@@ -3818,32 +3843,13 @@ export class InteractiveMode {
 			if (this.lspTraceScratchDirectory === directoryPath) {
 				this.lspTraceScratchDirectory = undefined;
 			}
-			for (const [filePath, scratchDirectory] of this.clipboardScratchFiles) {
-				if (scratchDirectory === directoryPath) {
-					this.clipboardScratchFiles.delete(filePath);
-				}
-			}
 		} catch {
 			// Cleanup is retried during shutdown.
 		}
 	}
 
-	private cleanupClipboardScratchFilesInText(text: string): void {
-		this.cleanupClipboardScratchFiles(
-			[...this.clipboardScratchFiles.keys()].filter((filePath) => text.includes(filePath)),
-		);
-	}
-
-	private cleanupClipboardScratchFiles(filePaths: readonly string[]): void {
-		for (const filePath of filePaths) {
-			const directoryPath = this.clipboardScratchFiles.get(filePath);
-			if (directoryPath) {
-				this.removeScratchDirectory(directoryPath);
-			}
-		}
-	}
-
 	private cleanupAllScratchDirectories(): void {
+		this.pastedImagePaths.clear();
 		for (const directoryPath of [...this.scratchDirectories]) {
 			this.removeScratchDirectory(directoryPath);
 		}
@@ -4059,11 +4065,11 @@ export class InteractiveMode {
 			const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 			const filePath = path.join(scratchDirectory, `image.${ext}`);
 			writePrivateNewFileSync(filePath, Buffer.from(image.bytes));
-			this.clipboardScratchFiles.set(filePath, scratchDirectory);
 
 			// Insert file path directly
 			this.editor.insertTextAtCursor?.(filePath);
 			this.ui.requestRender();
+			this.pastedImagePaths.add(filePath);
 		} catch {
 			if (scratchDirectory) {
 				this.removeScratchDirectory(scratchDirectory);
@@ -4078,37 +4084,36 @@ export class InteractiveMode {
 	 * text), which the conversation's model in the `models` catalog says.
 	 */
 	private async collectPromptImages(text: string): Promise<ImageContent[] | undefined> {
-		if (!mayAttachImages(text)) return undefined;
+		if (!mayAttachImages(text, this.pastedImagePaths)) return undefined;
 		let result: Awaited<ReturnType<typeof collectPromptImageAttachments>>;
 		try {
-			result = await collectPromptImageAttachments(text, process.cwd(), await this.input.model());
+			result = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				await this.input.model(),
+				this.pastedImagePaths,
+			);
 		} catch {
 			return undefined;
 		}
 		if (!result) {
 			return undefined;
 		}
-		try {
-			if (result.attachedPaths.length > 0) {
-				const names = result.attachedPaths.map((filePath) => path.basename(filePath));
-				this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
-			}
-			if (result.cappedPaths.length > 0) {
-				this.showWarning(
-					`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
-				);
-			}
-			if (result.failedPaths.length > 0) {
-				this.showWarning(
-					`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
-				);
-			}
-			return result.images.length > 0 ? result.images : undefined;
-		} finally {
-			// Attached images have already been copied into the model payload. Capped
-			// or failed paths remain available as plain-text file references.
-			this.cleanupClipboardScratchFiles(result.attachedPaths);
+		if (result.attachedPaths.length > 0) {
+			const names = result.attachedPaths.map((filePath) => path.basename(filePath));
+			this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
 		}
+		if (result.cappedPaths.length > 0) {
+			this.showWarning(
+				`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
+			);
+		}
+		if (result.failedPaths.length > 0) {
+			this.showWarning(
+				`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
+			);
+		}
+		return result.images.length > 0 ? result.images : undefined;
 	}
 
 	private setupEditorSubmitHandler(): void {
@@ -5757,7 +5762,6 @@ export class InteractiveMode {
 	// =========================================================================
 
 	clearEditor(): void {
-		this.cleanupClipboardScratchFilesInText(this.editor.getText());
 		this.editor.setText("");
 		this.ui.requestRender();
 	}
@@ -5858,12 +5862,35 @@ export class InteractiveMode {
 	/** Put withdrawn queued text before the editor's draft; the count of inputs it put back. */
 	private putQueuedTextInEditor(withdrawn: readonly WithdrawnInput[]): number {
 		if (withdrawn.length > 0) this.putTextInEditor(withdrawn.map((input) => input.text));
+		this.runKeyAction(() => this.warnOfMissingImages(withdrawn));
 		return withdrawn.length;
+	}
+
+	/**
+	 * Say how many images of the withdrawn input its returned text no longer leads to, for example because another client
+	 * queued them, or a terminal closed since.
+	 */
+	private async warnOfMissingImages(withdrawn: readonly WithdrawnInput[]): Promise<void> {
+		let missing = 0;
+		for (const { text, images } of withdrawn) {
+			if (images === undefined) continue;
+			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
+			const found = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				{ input: ["image"] },
+				this.pastedImagePaths,
+			);
+			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
+		}
+		if (missing === 0) return;
+		this.showWarning(`${missing} image${missing > 1 ? "s" : ""} could not be restored.`);
 	}
 
 	/** Put `texts` before the editor's draft. */
 	private putTextInEditor(texts: readonly string[]): void {
 		this.editor.setText([...texts, this.editor.getText()].filter((text) => text.trim()).join("\n\n"));
+		this.ui.requestRender();
 	}
 
 	// =========================================================================
@@ -8098,6 +8125,13 @@ export class InteractiveMode {
 			this.chatContainer.addChild(new Text(info, 1, 0));
 			this.ui.requestRender();
 		};
+		const heading = theme.bold("MCP Servers");
+		// What the report at the start and after /reload says of the MCP files that could not be used.
+		const configErrors = async (): Promise<string[]> => {
+			const resources = await client.query("resources").catch(() => undefined);
+			const messages = (resources?.notices ?? []).map(({ message }) => message);
+			return messages.filter((text) => text.startsWith(MCP_JSON_ERROR)).map((text) => theme.fg("error", text));
+		};
 		const [action, server] = (args ?? "").split(/\s+/, 2);
 		let servers: QueryResult<"mcp.servers">["servers"];
 		try {
@@ -8115,15 +8149,20 @@ export class InteractiveMode {
 			servers = (await client.query("mcp.servers")).servers;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			showInfo(`${theme.bold("MCP Servers")}\n\n${theme.fg("error", message)}`);
+			showInfo([heading, theme.fg("error", message), ...(await configErrors())].join("\n\n"));
 			return;
 		}
 
+		const errors = await configErrors();
 		if (servers.length === 0) {
-			showInfo("MCP is not configured. Add servers to ~/.volt/agent/mcp.json, .mcp.json, or .volt/mcp.json.");
+			showInfo(
+				errors.length > 0
+					? [heading, ...errors].join("\n\n")
+					: "MCP is not configured. Add servers to ~/.volt/agent/mcp.json, .mcp.json, or .volt/mcp.json.",
+			);
 			return;
 		}
-		let info = `${theme.bold("MCP Servers")}\n`;
+		let info = `${heading}\n`;
 		for (const entry of servers) {
 			const statusColor =
 				entry.status === "ready" || entry.status === "connected"
@@ -8144,7 +8183,7 @@ export class InteractiveMode {
 			info += "\n";
 		}
 		info += `\n${theme.fg("dim", "Use /mcp connect <server>, /mcp refresh <server>, or /mcp disconnect <server>.")}`;
-		showInfo(info);
+		showInfo([info, ...errors].join("\n\n"));
 	}
 
 	private handleChangelogCommand(): void {
