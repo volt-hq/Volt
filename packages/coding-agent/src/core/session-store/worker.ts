@@ -5,7 +5,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { ensurePrivateDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
 import { decodeStoredSessionEntry, parsePersistedSessionEntry, sessionEntryEnvelope } from "../session-entry-codec.ts";
 import type { SessionEntry } from "../session-manager.ts";
-import { fuzzyMatchSessionText } from "../session-search.ts";
+import { rankSessions } from "../session-search.ts";
 import { hardenSessionStoreFiles } from "./artifacts.ts";
 import {
 	digestSessionStoreTransactionPayload,
@@ -681,92 +681,11 @@ function findContinuationSession(cwd: string | null): SessionStoreSessionSummary
 	return row ? summaryFromRow(row) : null;
 }
 
-interface ParsedSearchQuery {
-	readonly mode: "tokens" | "regex";
-	readonly tokens: readonly { readonly kind: "fuzzy" | "phrase"; readonly value: string }[];
-	readonly regex: RegExp | null;
-	readonly invalid: boolean;
-}
-
-function parseSearchQuery(query: string): ParsedSearchQuery {
-	const trimmed = query.trim();
-	if (!trimmed) return { mode: "tokens", tokens: [], regex: null, invalid: false };
-	if (trimmed.startsWith("re:")) {
-		const pattern = trimmed.slice(3).trim();
-		if (!pattern) return { mode: "regex", tokens: [], regex: null, invalid: true };
-		try {
-			return { mode: "regex", tokens: [], regex: new RegExp(pattern, "i"), invalid: false };
-		} catch {
-			return { mode: "regex", tokens: [], regex: null, invalid: true };
-		}
-	}
-
-	const tokens: { kind: "fuzzy" | "phrase"; value: string }[] = [];
-	let buffer = "";
-	let inQuote = false;
-	const flush = (kind: "fuzzy" | "phrase"): void => {
-		const value = buffer.trim();
-		buffer = "";
-		if (value) tokens.push({ kind, value });
-	};
-	for (const character of trimmed) {
-		if (character === '"') {
-			flush(inQuote ? "phrase" : "fuzzy");
-			inQuote = !inQuote;
-		} else if (!inQuote && /\s/u.test(character)) {
-			flush("fuzzy");
-		} else {
-			buffer += character;
-		}
-	}
-	if (inQuote) {
-		return {
-			mode: "tokens",
-			tokens: trimmed
-				.split(/\s+/u)
-				.map((value) => value.trim())
-				.filter((value) => value.length > 0)
-				.map((value) => ({ kind: "fuzzy" as const, value })),
-			regex: null,
-			invalid: false,
-		};
-	}
-	flush("fuzzy");
-	return { mode: "tokens", tokens, regex: null, invalid: false };
-}
-
-function matchSearchText(text: string, parsed: ParsedSearchQuery): { matches: boolean; score: number } {
-	if (parsed.invalid) return { matches: false, score: 0 };
-	if (parsed.mode === "regex") {
-		if (!parsed.regex) return { matches: false, score: 0 };
-		const index = text.search(parsed.regex);
-		return index < 0 ? { matches: false, score: 0 } : { matches: true, score: index * 0.1 };
-	}
-	if (parsed.tokens.length === 0) return { matches: true, score: 0 };
-
-	let score = 0;
-	let normalizedText: string | undefined;
-	for (const token of parsed.tokens) {
-		if (token.kind === "fuzzy") {
-			const match = fuzzyMatchSessionText(token.value, text);
-			if (!match.matches) return { matches: false, score: 0 };
-			score += match.score;
-			continue;
-		}
-		normalizedText ??= text.toLowerCase().replace(/\s+/gu, " ").trim();
-		const phrase = token.value.toLowerCase().replace(/\s+/gu, " ").trim();
-		if (!phrase) continue;
-		const index = normalizedText.indexOf(phrase);
-		if (index < 0) return { matches: false, score: 0 };
-		score += index * 0.1;
-	}
-	return { matches: true, score };
-}
-
 /**
- * Deep search preserves the established matcher while retaining chunks for at
- * most one session document. Latency still scales with searchable bytes and
- * query complexity; JavaScript RegExp execution has no general time bound.
+ * Deep search ranks what the shared matcher finds in the sessions' extracted
+ * text, reading the chunks of one session at a time. Latency still scales with
+ * searchable bytes and query complexity; JavaScript RegExp execution has no
+ * general time bound.
  */
 function searchSessions(
 	query: string,
@@ -776,28 +695,18 @@ function searchSessions(
 ): SessionStoreSearchResult[] {
 	const db = requireDatabase();
 	return withDeferredReadTransaction(db, () => {
-		const sessions = listSessions(includeHidden, cwd, cwdRoots);
-		const parsed = parseSearchQuery(query);
-		if (parsed.invalid || sessions.length === 0) return [];
-
 		const chunksForSession = db.prepare(
 			`SELECT text FROM search_chunks
 			WHERE session_id = ?
 			ORDER BY chunk_index`,
 		);
-		const results: SessionStoreSearchResult[] = [];
-		for (const session of sessions) {
-			const chunks: string[] = [];
-			for (const row of chunksForSession.iterate(session.id)) chunks.push(sqlString(row, "text"));
-			const extractedText = chunks.join(" ");
-			const match = matchSearchText(`${session.id} ${session.name ?? ""} ${extractedText} ${session.cwd}`, parsed);
-			if (match.matches) results.push({ summary: session, score: match.score });
-		}
-		results.sort((left, right) => {
-			if (left.score !== right.score) return left.score - right.score;
-			return Date.parse(right.summary.updatedAt) - Date.parse(left.summary.updatedAt);
-		});
-		return results;
+		return rankSessions(listSessions(includeHidden, cwd, cwdRoots), query, (session) => ({
+			id: session.id,
+			name: session.name ?? "",
+			messages: Array.from(chunksForSession.iterate(session.id), (row) => sqlString(row, "text")).join(" "),
+			cwd: session.cwd,
+			modified: new Date(session.updatedAt),
+		})).map(({ session, score }) => ({ summary: session, score }));
 	});
 }
 

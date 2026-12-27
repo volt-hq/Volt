@@ -64,6 +64,24 @@ describe("Form", () => {
 		assert.deepStrictEqual(submitted, [{ name: "Ada", notify: true, level: "high", retries: 3 }]);
 	});
 
+	it("edits text and number fields from the end of the value they open with", () => {
+		const form = new Form(PLAIN_SEMANTIC_THEME, {
+			fields: [
+				{ kind: "string", id: "name", label: "Name", value: "world" },
+				{ kind: "integer", id: "count", label: "Count", value: 42 },
+			],
+		});
+		form.focused = true;
+
+		form.handleInput(KEYS.backspace);
+		type(form, "X");
+		form.handleInput(KEYS.tab);
+		form.handleInput(KEYS.backspace);
+		type(form, "7");
+
+		assert.deepStrictEqual(form.getValues(), { name: "worlX", count: 47 });
+	});
+
 	it("shows validation errors after a submit attempt and focuses the first invalid field", () => {
 		const form = new Form(tagTheme, { fields });
 		const submitted: FormValues[] = [];

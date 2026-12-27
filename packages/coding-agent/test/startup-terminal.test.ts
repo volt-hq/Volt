@@ -91,6 +91,7 @@ it("writes startup prompt, resume and config profiles to the same expanded agent
 			async () => [],
 			async () => [],
 			undefined,
+			root,
 		);
 		(await shown(1)).sendInput(ESCAPE);
 		await resume;

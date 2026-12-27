@@ -14,7 +14,7 @@ import { findStoredSession, openFork, openNewSession, openStoredSessionById } fr
 import { acknowledgeReviewRun, appendReviewRun, getCanonicalReviewRun } from "../../review-state.ts";
 import { QueueClearPersistenceError } from "../../session/client-inputs.ts";
 import { MissingSessionCwdError } from "../../session-cwd.ts";
-import { SessionManager } from "../../session-manager.ts";
+import { renameStoredSession } from "../../session-rename.ts";
 import type { SessionWriter } from "../../session-writer.ts";
 import {
 	agentModeState,
@@ -496,12 +496,7 @@ export const setSessionNameIntent = defineIntent({
 		}
 		const stored = await findStoredSession(conversation, sessionId, "all");
 		if (!stored) throw new IntentRejectedError("invalid_input", `Session not found: ${sessionId}`);
-		const manager = await SessionManager.open(stored.ref);
-		try {
-			await manager.logWriter.appendSessionInfo(name);
-		} finally {
-			await manager.closePersistence();
-		}
+		await renameStoredSession(stored.ref, name);
 		return name;
 	},
 });
