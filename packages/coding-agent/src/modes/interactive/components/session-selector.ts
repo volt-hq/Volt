@@ -8,11 +8,13 @@ import {
 	Input,
 	type RenderFrame,
 	Spacer,
+	sliceByColumn,
 	Text,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import { CONVERSATION_STILL_OPEN } from "../../../core/conversation-log/conversation-lock.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -30,6 +32,9 @@ type SessionScope = "current" | "all";
 
 /** The most sessions the list shows (one line each). */
 const MOST_SESSIONS = 10;
+
+/** Why a session of another folder is not deleted, in every picker. */
+export const OTHER_FOLDER_DELETE_REFUSAL = "Only sessions of this folder can be deleted here";
 
 /** One session the selector lists. */
 export interface SessionSelectorItem extends SearchableSession {
@@ -53,6 +58,13 @@ function shortenPath(path: string): string {
 		return `~${path.slice(home.length)}`;
 	}
 	return path;
+}
+
+/** The path in at most `width` columns, cut from its start so that its last folder stays. */
+function cutPathStart(path: string, width: number): string {
+	const pathWidth = visibleWidth(path);
+	if (pathWidth <= width) return path;
+	return width < 1 ? "" : `…${sliceByColumn(path, pathWidth - width + 1, width - 1)}`;
 }
 
 function formatSessionDate(date: Date): string {
@@ -487,16 +499,20 @@ class SessionList implements Component, Focusable {
 			const age = formatSessionDate(session.modified);
 			const msgCount = String(session.messageCount);
 			let rightPart = `${msgCount} ${age}`;
+			const location = this.showPath && session.location ? `${shortenPath(session.location)} ` : "";
+			const prefixWidth = visibleWidth(prefix);
 			if (this.showCwd && session.cwd) {
-				rightPart = `${shortenPath(session.cwd)} ${rightPart}`;
+				// The name keeps at least half of what it shares with the path (-4 for cursor and spacing)
+				const shared = width - 4 - prefixWidth - visibleWidth(`${location} ${rightPart}`);
+				const nameWidth = Math.min(visibleWidth(normalizedMessage), Math.max(10, Math.ceil(shared / 2)));
+				rightPart = `${cutPathStart(shortenPath(session.cwd), shared - nameWidth)} ${rightPart}`;
 			}
-			if (this.showPath && session.location) rightPart = `${shortenPath(session.location)} ${rightPart}`;
+			rightPart = `${location}${rightPart}`;
 
 			// Cursor
 			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
 
 			// Calculate available width for message
-			const prefixWidth = visibleWidth(prefix);
 			const rightWidth = visibleWidth(rightPart) + 2; // +2 for spacing
 			const availableForMsg = width - 2 - prefixWidth - rightWidth; // -2 for cursor
 
@@ -712,6 +728,8 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	private mode: "list" | "rename" = "list";
 	private renameInput = new Input();
 	private renameTarget: SessionSelectorItem | null = null;
+	/** A rename is being saved: a second one would be refused by the lock the first holds. */
+	private renaming = false;
 
 	// Focusable implementation - propagate to sessionList for IME cursor positioning
 	private _focused = false;
@@ -894,7 +912,10 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 
 	private showFailure(action: "delete" | "rename", error: unknown): void {
 		const message = error instanceof Error ? error.message : String(error);
-		this.header.setStatusMessage({ type: "error", message: `Failed to ${action}: ${message}` }, 3000);
+		this.header.setStatusMessage(
+			{ type: "error", message: `Failed to ${action}: ${message}` },
+			message === CONVERSATION_STILL_OPEN ? 6000 : 3000,
+		);
 	}
 
 	private enterRenameMode(session: SessionSelectorItem): void {
@@ -930,6 +951,7 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	}
 
 	private async confirmRename(value: string): Promise<void> {
+		if (this.renaming) return;
 		const next = value.trim();
 		if (!next) return;
 		const target = this.renameTarget;
@@ -945,12 +967,14 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 			return;
 		}
 
+		this.renaming = true;
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
 		} catch (error) {
 			this.showFailure("rename", error);
 		} finally {
+			this.renaming = false;
 			this.exitRenameMode();
 		}
 	}

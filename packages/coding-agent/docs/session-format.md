@@ -495,7 +495,7 @@ A session directory holds:
 |------|----------|
 | `sessions.sqlite` | The store. SQLite may keep active `sessions.sqlite-wal` and `sessions.sqlite-shm` sidecars beside it; treat all three files as one live store. |
 | `locks/` | Per-session writer locks (see [Locking](#locking)). |
-| `deleted-session-snapshots/` | Recovery snapshots of deleted sessions that no `trash` command took. |
+| `deleted-session-snapshots/` | Recovery snapshots that no `trash` command took, or whose delete failed (see [Deleting Sessions](#deleting-sessions)). |
 
 The directory is owner-only (`0700`), and the database and its sidecars are owner-readable and -writable only (`0600`); symlinked and hard-linked store files are refused. The store runs in WAL mode with full synchronous commits and foreign keys on; Volt reaches it through a worker thread, and every Volt process using the store shares it, waiting up to 5 seconds for another's commit.
 
@@ -536,7 +536,7 @@ Unknown versions, altered schema objects, invalid metadata, and failed integrity
 
 ### Deleting Sessions
 
-Delete sessions through `/resume` or `volt -r`, the `delete_session` intent, or `SessionManager.delete(ref)`. All but `SessionManager.delete` first export a JSONL recovery snapshot into `deleted-session-snapshots/` under the session directory, move it to the system trash when a `trash` command takes it, and then delete the session only if it has not moved past the snapshot's last ordinal. Deleting a session removes its entries, projections, commit records, and the review index rows it anchors.
+Delete sessions through `/resume` or `volt -r`, the `delete_session` intent, or `SessionManager.delete(ref)`. All but `SessionManager.delete` first check that the session's lock is free, then export a JSONL recovery snapshot into `deleted-session-snapshots/` under the session directory, delete the session only if it has not moved past the snapshot's last ordinal, and then move the snapshot to the system trash when a `trash` command takes it. A delete refused because the session is open leaves no snapshot, also when the session was opened after the check. A delete that fails for another reason keeps the snapshot in `deleted-session-snapshots/`. Deleting a session removes its entries, projections, commit records, and the review index rows it anchors.
 
 ## JSONL Snapshots
 

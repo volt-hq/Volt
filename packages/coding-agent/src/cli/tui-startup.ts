@@ -2,9 +2,10 @@
  * Where the interactive TUI starts (Phase 7 plan §9 row 8): the conversation
  * it opens in a daemon worker, resolved read-only from its arguments. The
  * TUI never opens a stored log for writing: a worker does, and decides its
- * project trust (P7-8b). A JSONL file it starts from (`--session`/`--fork`
- * with a file path) is imported into the store here, as a new session the
- * worker then opens.
+ * project trust (P7-8b). The one exception is a rename in the `--resume`
+ * picker, which closes the log again once the name is written. A JSONL file
+ * it starts from (`--session`/`--fork` with a file path) is imported into the
+ * store here, as a new session the worker then opens.
  *
  * A new conversation's store is its worker's to choose once it decided the
  * project's trust (#1127), unless the user named one (`--session-dir`, or
@@ -238,6 +239,7 @@ async function resolveStartupTarget(
 				(onProgress, query) =>
 					query ? SessionManager.searchAll(query, sessionDir) : SessionManager.listAll(sessionDir, onProgress),
 				context.settingsManager.getScratchRoot(),
+				cwd,
 			);
 		} finally {
 			stopThemeWatcher();
