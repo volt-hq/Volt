@@ -950,9 +950,10 @@ test("release package versions and the product changelog must match the tag", ()
 	assert.throws(() => verifyReleasePackageMetadata("v1.2.3", (path) => files.get(path)), /expected @hansjm10\/volt-ai/);
 });
 
-test("npm policy requires the exact Iroh wrapper while quarantining third-party releases", () => {
+test("npm policy requires the exact Iroh and image wrappers while quarantining third-party releases", () => {
 	const rootManifest = JSON.parse(readFileSync("package.json", "utf8"));
 	const codingAgentManifest = JSON.parse(readFileSync("packages/coding-agent/package.json", "utf8"));
+	const tuiManifest = JSON.parse(readFileSync("packages/tui/package.json", "utf8"));
 	assert.equal(rootManifest.packageManager, "npm@11.17.0");
 	assert.deepEqual(rootManifest.devEngines?.packageManager, {
 		name: "npm",
@@ -963,13 +964,16 @@ test("npm policy requires the exact Iroh wrapper while quarantining third-party 
 		"save-exact=true",
 		"min-release-age=2",
 		"min-release-age-exclude[]=@hansjm10/volt-iroh*",
+		"min-release-age-exclude[]=@hansjm10/volt-image*",
 	]);
 	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-iroh"], undefined);
+	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.1.0");
+	assert.equal(tuiManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
 
-	for (const [path, rootPath] of [
-		["package-lock.json", "packages/coding-agent"],
-		["packages/coding-agent/npm-shrinkwrap.json", ""],
+	for (const [path, rootPath, tuiPath] of [
+		["package-lock.json", "packages/coding-agent", "packages/tui"],
+		["packages/coding-agent/npm-shrinkwrap.json", "", "node_modules/@hansjm10/volt-tui"],
 	]) {
 		const lock = JSON.parse(readFileSync(path, "utf8"));
 		const root = lock.packages[rootPath];
@@ -989,6 +993,22 @@ test("npm policy requires the exact Iroh wrapper while quarantining third-party 
 		);
 		assert.ok(bindings.length > 0, `${path} includes platform bindings`);
 		for (const [entryPath, entry] of bindings) {
+			assert.equal(entry.optional, true, `${path} keeps ${entryPath} optional`);
+			assert.match(entry.integrity, /^sha512-/);
+		}
+
+		const tui = lock.packages[tuiPath];
+		const imageWrapper = lock.packages["node_modules/@hansjm10/volt-image"];
+		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.1.0", `${path} requires the volt-image wrapper`);
+		assert.equal(tui.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper`);
+		assert.equal(imageWrapper.version, "0.1.0");
+		assert.equal(imageWrapper.optional, undefined, `${path} marks volt-image wrapper required`);
+		assert.match(imageWrapper.integrity, /^sha512-/);
+		const imageBindings = Object.entries(lock.packages).filter(([entryPath]) =>
+			/^node_modules\/@hansjm10\/volt-image-(?!$)/.test(entryPath),
+		);
+		assert.equal(imageBindings.length, 8, `${path} includes all 8 volt-image platform bindings`);
+		for (const [entryPath, entry] of imageBindings) {
 			assert.equal(entry.optional, true, `${path} keeps ${entryPath} optional`);
 			assert.match(entry.integrity, /^sha512-/);
 		}
@@ -1155,8 +1175,11 @@ test("release tooling publishes only the canonical Volt package identities under
 	assert.equal(publishScript.match(/historicalBeta: pkg\.historicalBeta/g)?.length, 3);
 	for (const { directory, name } of RELEASE_PACKAGE_IDENTITIES) {
 		const manifest = JSON.parse(readFileSync(`${directory}/package.json`, "utf8"));
-		for (const dependency of Object.keys(manifest.dependencies ?? {}).filter((dependencyName) =>
-			dependencyName.startsWith("@hansjm10/volt-") && dependencyName !== "@hansjm10/volt-iroh",
+		for (const dependency of Object.keys(manifest.dependencies ?? {}).filter(
+			(dependencyName) =>
+				dependencyName.startsWith("@hansjm10/volt-") &&
+				dependencyName !== "@hansjm10/volt-iroh" &&
+				dependencyName !== "@hansjm10/volt-image",
 		)) {
 			assert.ok(
 				publishedNames.indexOf(dependency) < publishedNames.indexOf(name),

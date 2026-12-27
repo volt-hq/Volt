@@ -21,17 +21,21 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import type { Scrollable } from "./layout-node.ts";
-import { createRenderFrame, mapRenderFrameLines, type RenderFrame, sliceRenderFrame } from "./render-frame.ts";
+import {
+	createRenderFrame,
+	type ImagePlacement,
+	imagePlacementListsEqual,
+	mapRenderFrameLines,
+	type RenderFrame,
+	sliceRenderFrame,
+} from "./render-frame.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
 	deleteAllKittyPlacements,
 	deleteKittyImage,
 	getCapabilities,
-	getKittyImagePlacement,
-	getSixelImageMetadata,
 	type ImageProtocol,
-	isImageLine,
 	setCapabilities,
 	type TerminalCapabilities,
 } from "./terminal-image.ts";
@@ -49,6 +53,7 @@ import {
 import { tuiProfiles } from "./tui-profile.ts";
 import {
 	extractAnsiCode,
+	extractSegments,
 	getGraphemeCellRange,
 	getOsc8LinkAtColumn,
 	getWordSegmenter,
@@ -122,12 +127,7 @@ function cheaperScroll(
 	next: RenderFrame,
 	statusFor: (line: string) => string | undefined,
 ) {
-	if (
-		previous.images.length ||
-		next.images.length ||
-		previous.lines.some(isImageLine) ||
-		next.lines.some(isImageLine)
-	) {
+	if (previous.images.length || next.images.length) {
 		return undefined;
 	}
 	const { top, end, delta } = region;
@@ -209,9 +209,22 @@ function getScrollContent(box: LayoutBox): ScrollContent | undefined {
 }
 
 interface CachedKittyImage {
-	transmissionGeneration: number;
+	contentKey: unknown;
 	transmissionBytes: number;
-	estimatedDecodedBytes: number;
+	decodedBytes: number;
+}
+
+/** Normalize trailing resets and unstyled spaces inserted as padding before a right-side scrollbar. */
+function normalizeSixelPrefix(prefix: string): string {
+	const trimmed = prefix.replace(/(?:\x1b\[0m|\x1b\]8;;\x07)+$/, "");
+	if (!trimmed.endsWith(" ")) return trimmed;
+	const lastEsc = trimmed.lastIndexOf("\x1b");
+	if (lastEsc === -1) return trimmed.trimEnd();
+	const tail = trimmed.slice(lastEsc);
+	if (/^(?:\x1b\[0m|\x1b\]8;;\x07)+ +$/.test(tail)) {
+		return trimmed.slice(0, lastEsc).replace(/(?:\x1b\[0m|\x1b\]8;;\x07)+$/, "");
+	}
+	return trimmed;
 }
 
 /**
@@ -336,7 +349,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	readonly [VIEWPORT_TUI] = true as const;
 	private previousScreen: string[] = [];
 	private previousImages: RenderFrame["images"] = [];
-	private lastDocument: string[] = [];
 	private previousScreenWidth = 0;
 	private previousScreenHeight = 0;
 	private canShiftRows = false;
@@ -458,7 +470,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			setCapabilities({ ...capabilities, images: null });
 			this.invalidate();
 		}
-		this.lastDocument = [];
 		this.selectionAnchor = undefined;
 		this.selectionFocus = undefined;
 		this.selectionGranularity = "character";
@@ -520,14 +531,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 		// The document goes to the main screen: render it with the capabilities the alternate screen overrode.
 		const capabilityRestore = this.restoreSavedCapabilities();
-		let documentLines: string[] | undefined;
+		let exitContent: string | undefined;
 		let transcriptError: unknown;
 		let transcriptFailed = false;
 		if (!options.preserveScreen) {
 			try {
 				const width = Math.max(1, this.terminal.columns);
-				this.lastDocument = this.exitDocumentLines(this.render(width), width);
-				documentLines = this.lastDocument;
+				const documentFrame = this.render(width);
+				exitContent = this.formatExitFrame(documentFrame, width);
 			} catch (error) {
 				transcriptError = error;
 				transcriptFailed = true;
@@ -538,13 +549,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		let outputFailed = false;
 		try {
 			let buffer = `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}`;
-			if (documentLines) {
-				buffer += DISABLE_AUTOWRAP;
-				for (let row = 0; row < documentLines.length; row++) {
-					if (row > 0) buffer += "\r\n";
-					buffer += `\r\x1b[2K${documentLines[row] ?? ""}`;
-				}
-				buffer += `\x1b[0m${ENABLE_AUTOWRAP}\r\n`;
+			if (exitContent !== undefined) {
+				buffer += `${DISABLE_AUTOWRAP}${exitContent}\x1b[0m${ENABLE_AUTOWRAP}`;
+				if (exitContent.length === 0) buffer += "\r\n";
 			}
 			buffer += `\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
 			this.terminal.write(buffer);
@@ -575,12 +582,67 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return undefined;
 	}
 
-	/** Lines of a frame as the main screen shows them after the alternate screen: no zone marks, cursor, or overflow. */
-	private exitDocumentLines(frame: RenderFrame, width: number): string[] {
+	/** Serialize a frame (including out-of-band images) for sequential main-screen output after leaving alt mode. */
+	private formatExitFrame(frame: RenderFrame, width: number): string {
 		const cleaned = mapRenderFrameLines(frame, (line) =>
 			line.replace(OSC133_ZONE_PREFIX, "").replaceAll(CURSOR_MARKER, ""),
 		);
-		return [...this.applyLineResets(cleaned, width).lines];
+		const normalized = this.applyLineResets(cleaned, width);
+		const lines = normalized.lines;
+		const imagesByTop = new Map<number, ImagePlacement[]>();
+		for (const image of normalized.images) {
+			if (image.top < 0 || image.top >= lines.length) continue;
+			const bucket = imagesByTop.get(image.top);
+			if (bucket) bucket.push(image);
+			else imagesByTop.set(image.top, [image]);
+		}
+
+		const terminalRows = Math.max(1, this.terminal.rows);
+		let buffer = "";
+		for (let i = 0; i < lines.length; i++) {
+			const rowImages = imagesByTop.get(i);
+			if (rowImages && rowImages.length > 0) {
+				let blockEnd = i;
+				for (let r = i; r <= blockEnd; r++) {
+					for (const img of imagesByTop.get(r) ?? []) {
+						blockEnd = Math.min(lines.length - 1, Math.max(blockEnd, img.top + img.rows - 1));
+					}
+				}
+				const blockRows = blockEnd - i + 1;
+				if (blockRows <= terminalRows) {
+					for (let r = i; r <= blockEnd; r++) {
+						buffer += `\r\x1b[2K${lines[r] ?? ""}\r\n`;
+					}
+					buffer += `\x1b[${blockRows}A`;
+					for (let r = i; r <= blockEnd; r++) {
+						for (const img of imagesByTop.get(r) ?? []) {
+							const visibleRows = Math.min(img.rows, lines.length - img.top);
+							const seq = img.renderSequence(img.hiddenTopRows, visibleRows, { moveCursor: false });
+							if (!seq) continue;
+							const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+							buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+						}
+						if (r < blockEnd) buffer += "\x1b[1B";
+					}
+					buffer += "\r\n";
+					i = blockEnd;
+					continue;
+				}
+				// Image block taller than the terminal: emit on the first row without cursor-up.
+				buffer += `\r\x1b[2K${lines[i] ?? ""}`;
+				for (const img of rowImages) {
+					const visibleRows = Math.min(img.rows, lines.length - img.top);
+					const seq = img.renderSequence(img.hiddenTopRows, visibleRows, { moveCursor: false });
+					if (!seq) continue;
+					const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+					buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+				}
+				buffer += "\r\n";
+				continue;
+			}
+			buffer += `\r\x1b[2K${lines[i] ?? ""}\r\n`;
+		}
+		return buffer;
 	}
 
 	/** Leave the alternate screen, then write the transcript's frames to the main screen one write per frame. */
@@ -602,8 +664,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const width = Math.max(1, this.terminal.columns);
 			try {
 				for (const frame of transcript(width)) {
-					let buffer = "";
-					for (const line of this.exitDocumentLines(frame, width)) buffer += `\r\x1b[2K${line}\r\n`;
+					const buffer = this.formatExitFrame(frame, width);
 					if (buffer) this.terminal.write(buffer);
 				}
 			} catch (error) {
@@ -627,29 +688,29 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private deleteKittyImages(): string {
-		return this.imageProtocol === "kitty" ? deleteAllKittyImages() : "";
+		return this.imageProtocol === "kitty" || this.uploadedKittyImages.size > 0 ? deleteAllKittyImages() : "";
 	}
 
-	private prepareKittyScreen(screen: string[]): { lines: string[]; evictedImageDeletion: string } {
+	private prepareKittyPlacements(images: readonly ImagePlacement[]): {
+		placementOnlyIds: Set<number>;
+		evictedImageDeletion: string;
+	} {
 		const visibleImageIds = new Set<number>();
-		const lines = screen.map((line) => {
-			const placement = getKittyImagePlacement(line);
-			if (!placement) return line;
-			visibleImageIds.add(placement.imageId);
-
-			const cachedImage = this.uploadedKittyImages.get(placement.imageId);
-			const nextCachedImage = {
-				transmissionGeneration: placement.transmissionGeneration,
-				transmissionBytes: placement.transmissionBytes,
-				estimatedDecodedBytes: placement.estimatedDecodedBytes,
-			};
-			if (cachedImage) this.uploadedKittyImages.delete(placement.imageId);
-			this.uploadedKittyImages.set(placement.imageId, nextCachedImage);
-
-			return cachedImage?.transmissionGeneration === placement.transmissionGeneration
-				? placement.replacementLine
-				: line;
-		});
+		const placementOnlyIds = new Set<number>();
+		for (const image of images) {
+			if (image.protocol !== "kitty" || image.imageId === undefined) continue;
+			visibleImageIds.add(image.imageId);
+			const cachedImage = this.uploadedKittyImages.get(image.imageId);
+			if (cachedImage && cachedImage.contentKey === image.contentKey) {
+				placementOnlyIds.add(image.imageId);
+			}
+			if (cachedImage) this.uploadedKittyImages.delete(image.imageId);
+			this.uploadedKittyImages.set(image.imageId, {
+				contentKey: image.contentKey,
+				transmissionBytes: image.transmissionBytes ?? 0,
+				decodedBytes: image.decodedBytes ?? 0,
+			});
+		}
 
 		let cachedOffscreenImageCount = 0;
 		let cachedOffscreenTransmissionBytes = 0;
@@ -658,7 +719,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (visibleImageIds.has(imageId)) continue;
 			cachedOffscreenImageCount += 1;
 			cachedOffscreenTransmissionBytes += cachedImage.transmissionBytes;
-			cachedOffscreenDecodedBytes += cachedImage.estimatedDecodedBytes;
+			cachedOffscreenDecodedBytes += cachedImage.decodedBytes;
 		}
 
 		let evictedImageDeletion = "";
@@ -675,9 +736,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.uploadedKittyImages.delete(imageId);
 			cachedOffscreenImageCount -= 1;
 			cachedOffscreenTransmissionBytes -= cachedImage.transmissionBytes;
-			cachedOffscreenDecodedBytes -= cachedImage.estimatedDecodedBytes;
+			cachedOffscreenDecodedBytes -= cachedImage.decodedBytes;
 		}
-		return { lines, evictedImageDeletion };
+		return { placementOnlyIds, evictedImageDeletion };
 	}
 
 	protected override invalidateScreenSize(): void {
@@ -1628,7 +1689,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const result = [...screen];
 		for (const [row, ranges] of rangesByRow) {
 			let line = result[row] ?? "";
-			if (isImageLine(line)) continue;
 			const lineWidth = visibleWidth(line);
 			for (const range of ranges.sort((a, b) => b.startCol - a.startCol)) {
 				const startCol = Math.min(range.startCol, lineWidth);
@@ -1696,13 +1756,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			};
 		}
 		const result = screen.map((line, row) => {
-			if (
-				row < minRow ||
-				row > maxRow ||
-				row < screenSelection.start.row ||
-				row > screenSelection.end.row ||
-				isImageLine(line)
-			) {
+			if (row < minRow || row > maxRow || row < screenSelection.start.row || row > screenSelection.end.row) {
 				return line;
 			}
 			const lineWidth = visibleWidth(line);
@@ -1748,15 +1802,41 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		);
 	}
 
-	private changedRowsIntersectSixelImage(frame: RenderFrame, otherScreen: readonly string[]): boolean {
-		for (const image of frame.images) {
+	private analyzeSixelRowChanges(
+		screen: readonly string[],
+		baseline: readonly string[],
+		images: readonly ImagePlacement[],
+		width: number,
+		height: number,
+	): { needsRedraw: boolean; partialRows: Map<number, { col: number; suffix: string }> } {
+		const partialRows = new Map<number, { col: number; suffix: string }>();
+		const rowMaxRight = new Map<number, number>();
+		for (const image of images) {
 			if (image.protocol !== "sixel") continue;
-			const endRow = Math.min(frame.lines.length, image.top + image.rows);
-			for (let row = image.top; row < endRow; row++) {
-				if (frame.lines[row] !== otherScreen[row]) return true;
+			const startRow = Math.max(0, image.top);
+			const endRow = Math.min(height, image.top + image.rows);
+			const rightCol = Math.min(width, image.left + image.columns);
+			for (let row = startRow; row < endRow; row++) {
+				const existing = rowMaxRight.get(row) ?? 0;
+				if (rightCol > existing) rowMaxRight.set(row, rightCol);
 			}
 		}
-		return false;
+		if (rowMaxRight.size === 0) return { needsRedraw: false, partialRows };
+
+		for (const [row, rightCol] of rowMaxRight) {
+			const nextLine = screen[row] ?? "";
+			const prevLine = baseline[row] ?? "";
+			if (nextLine === prevLine) continue;
+			if (rightCol >= width) return { needsRedraw: true, partialRows: new Map() };
+			const remainingWidth = width - rightCol;
+			const prevSeg = extractSegments(prevLine, rightCol, rightCol, remainingWidth, true);
+			const nextSeg = extractSegments(nextLine, rightCol, rightCol, remainingWidth, true);
+			if (normalizeSixelPrefix(prevSeg.before) !== normalizeSixelPrefix(nextSeg.before)) {
+				return { needsRedraw: true, partialRows: new Map() };
+			}
+			partialRows.set(row, { col: rightCol, suffix: nextSeg.after });
+		}
+		return { needsRedraw: false, partialRows };
 	}
 
 	protected override doRender(): void {
@@ -1790,36 +1870,47 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const region = this.canShiftRows
 			? scrollRegion(nextLayout, fullRedraw ? undefined : this.previousRegion)
 			: undefined;
-		const imageAnchorsNeedRedraw = screen.some(
-			(line, row) =>
-				line !== this.previousScreen[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
-		);
 		const previousFrame = createRenderFrame(this.previousScreen, this.previousImages);
-		const sixelRasterRowsNeedRedraw =
-			this.imageProtocol === "sixel" &&
-			(this.changedRowsIntersectSixelImage(screenFrame, this.previousScreen) ||
-				this.changedRowsIntersectSixelImage(previousFrame, screen));
-		const imagesNeedRedraw = imageAnchorsNeedRedraw || sixelRasterRowsNeedRedraw;
+		const imagesChanged = !imagePlacementListsEqual(this.previousImages, screenFrame.images);
+		const sixelAnalysis =
+			!fullRedraw && !imagesChanged
+				? this.analyzeSixelRowChanges(screen, this.previousScreen, screenFrame.images, width, height)
+				: { needsRedraw: false, partialRows: new Map<number, { col: number; suffix: string }>() };
+		const imagesNeedRedraw = imagesChanged || sixelAnalysis.needsRedraw;
 		const redrawImages = fullRedraw || imagesNeedRedraw;
+
+		const hasKitty =
+			this.imageProtocol === "kitty" ||
+			this.uploadedKittyImages.size > 0 ||
+			screenFrame.images.some((image) => image.protocol === "kitty") ||
+			this.previousImages.some((image) => image.protocol === "kitty");
+		const hasRasterClearProtocol =
+			this.imageProtocol === "sixel" ||
+			this.imageProtocol === "iterm2" ||
+			screenFrame.images.some((image) => image.protocol === "sixel" || image.protocol === "iterm2") ||
+			this.previousImages.some((image) => image.protocol === "sixel" || image.protocol === "iterm2");
+
 		const hadUploadedKittyImages = this.uploadedKittyImages.size > 0;
-		const preparedKittyScreen =
-			redrawImages && this.imageProtocol === "kitty"
-				? this.prepareKittyScreen(screen)
-				: { lines: screen, evictedImageDeletion: "" };
+		const preparedKitty =
+			redrawImages && hasKitty
+				? this.prepareKittyPlacements(screenFrame.images)
+				: { placementOnlyIds: new Set<number>(), evictedImageDeletion: "" };
 
 		let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
+		const screenCleared = fullRedraw || (imagesNeedRedraw && hasRasterClearProtocol);
 		if (fullRedraw) {
 			this.fullRedrawCount += 1;
-			const clearImages =
-				this.imageProtocol === "kitty" && hadUploadedKittyImages
+			const clearImages = hasKitty
+				? hadUploadedKittyImages
 					? deleteAllKittyPlacements()
-					: this.deleteKittyImages();
+					: deleteAllKittyImages()
+				: "";
 			buffer += `${clearImages}\x1b[2J`;
 		} else if (imagesNeedRedraw) {
-			if (this.imageProtocol === "iterm2" || this.imageProtocol === "sixel") buffer += "\x1b[2J";
-			else if (this.imageProtocol === "kitty") buffer += deleteAllKittyPlacements();
+			if (hasRasterClearProtocol) buffer += "\x1b[2J";
+			if (hasKitty) buffer += deleteAllKittyPlacements();
 		}
-		buffer += preparedKittyScreen.evictedImageDeletion;
+		buffer += preparedKitty.evictedImageDeletion;
 
 		const shift =
 			!redrawImages && region?.delta
@@ -1827,18 +1918,40 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				: undefined;
 		if (shift) buffer += shift.commands;
 		const baseline = shift?.shifted ?? this.previousScreen;
-		const deferSixelImages = redrawImages && this.imageProtocol === "sixel";
+
 		for (let row = 0; row < height; row++) {
-			if (!redrawImages && screen[row] === baseline[row]) continue;
-			const line = preparedKittyScreen.lines[row] ?? "";
-			buffer += eraseRow(row);
-			if (!deferSixelImages || !getSixelImageMetadata(line)) buffer += line;
+			const line = screen[row] ?? "";
+			if (!screenCleared && line === baseline[row]) continue;
+			const partial = !redrawImages ? sixelAnalysis.partialRows.get(row) : undefined;
+			if (partial) {
+				buffer += `\x1b[${row + 1};${partial.col + 1}H\x1b[0m\x1b[0K${partial.suffix}${partial.suffix ? "\x1b[0m\x1b]8;;\x07" : ""}`;
+				continue;
+			}
+			buffer += `${eraseRow(row)}${line}`;
 		}
-		if (deferSixelImages) {
-			for (let row = 0; row < height; row++) {
-				const line = preparedKittyScreen.lines[row] ?? "";
-				if (!getSixelImageMetadata(line)) continue;
-				buffer += `\x1b[${row + 1};1H${line}`;
+
+		if (redrawImages) {
+			for (const image of screenFrame.images) {
+				if (image.top >= height || image.top + image.rows <= 0) continue;
+				const clipTop = Math.max(0, -image.top);
+				const visibleTop = image.top + clipTop;
+				const visibleRows = Math.min(height, image.top + image.rows) - visibleTop;
+				if (visibleRows <= 0) continue;
+				const placementOnly =
+					image.protocol === "kitty" &&
+					image.imageId !== undefined &&
+					preparedKitty.placementOnlyIds.has(image.imageId);
+				const seq = image.renderSequence(image.hiddenTopRows + clipTop, visibleRows, {
+					placementOnly,
+					moveCursor: false,
+				});
+				if (!seq) {
+					if (image.protocol === "kitty" && image.imageId !== undefined && !placementOnly) {
+						this.uploadedKittyImages.delete(image.imageId);
+					}
+					continue;
+				}
+				buffer += `\x1b[${visibleTop + 1};${image.left + 1}H${seq}`;
 			}
 		}
 

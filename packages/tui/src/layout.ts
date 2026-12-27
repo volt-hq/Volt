@@ -3,7 +3,6 @@ import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
 import { compositeLayoutLine } from "./line-compositor.ts";
 import type { ImagePlacement, RenderFrame } from "./render-frame.ts";
-import { cropImageLine, getImageMetadata, isImageLine } from "./terminal-image.ts";
 import { type Component, CURSOR_MARKER } from "./tui.ts";
 import { extractAnsiCode, getGraphemeCellRange, sliceByColumn, visibleWidth } from "./utils.ts";
 
@@ -28,7 +27,6 @@ export interface LayoutBox {
 	lineOffset?: number;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
-	scrollContentImages?: readonly ImagePlacement[];
 	/** Virtualized list whose visible rows are this box's `lines`, starting `lineOffset` lines above the viewport. */
 	list?: ListLayoutState;
 	layer: number;
@@ -176,7 +174,6 @@ function layoutComponent(
 			children: [childBox],
 			scrollView,
 			scrollContentLines: renderCached(context, node.component, contentWidth).lines,
-			scrollContentImages: renderCached(context, node.component, contentWidth).images,
 			layer: 0,
 		};
 		childBox.parent = box;
@@ -287,8 +284,6 @@ function layoutComponent(
 }
 
 function styleScrollbarCell(line: string, column: number, totalWidth: number, style: (text: string) => string): string {
-	if (isImageLine(line)) return line;
-
 	const graphemeRange = getGraphemeCellRange(line, column);
 	const start = graphemeRange?.start ?? column;
 	const end = graphemeRange?.end ?? column + 1;
@@ -317,9 +312,7 @@ export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefi
 	const scroller = getBoxScroller(box);
 	if (!scroller?.isScrollbarVisible || box.rect.width <= 0 || box.rect.height <= 0) return undefined;
 
-	const contentHeight = box.list
-		? box.list.lineCount
-		: (box.children[0]?.rect.height ?? box.scrollContentLines?.length ?? 0);
+	const contentHeight = box.list ? box.list.lineCount : (box.children[0]?.rect.height ?? 0);
 	const trackHeight = box.rect.height;
 
 	const minThumbHeight = Math.min(2, trackHeight);
@@ -364,21 +357,7 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 			const sourceRow = offset + row - box.rect.y;
 			const sourceLine = box.lines[sourceRow];
 			if (sourceLine === undefined) continue;
-			let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
-			let hasExactImageAnchor = false;
-			for (const image of box.images ?? []) {
-				if (!image.exactSequence || image.anchor !== sourceRow) continue;
-				hasExactImageAnchor = true;
-				line = line.replace(image.sequence, "");
-			}
-			if (!hasExactImageAnchor) {
-				const metadata = getImageMetadata(line);
-				if (metadata) {
-					const clipBottom = Math.min(screen.length, box.clip.y + box.clip.height);
-					const visibleRows = Math.min(metadata.rows, clipBottom - row);
-					if (visibleRows < metadata.rows) line = cropImageLine(line, 0, visibleRows);
-				}
-			}
+			const line = sourceLine.startsWith("\x1b]133;") ? sourceLine.replace(OSC133_ZONE_PREFIX, "") : sourceLine;
 			// Fast path: a full-width box painting onto an untouched row can use the
 			// source line reference directly. Compositing here would rebuild the row
 			// string through ANSI/grapheme segmentation every frame.
@@ -396,93 +375,27 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 			const visibleBottom = Math.min(imageBottom, box.clip.y + box.clip.height, screen.length);
 			if (visibleBottom <= visibleTop) continue;
 
-			const hiddenRows = visibleTop - imageTop;
+			const hiddenDelta = visibleTop - imageTop;
 			const visibleRows = visibleBottom - visibleTop;
-			const anchorRow = box.rect.y + image.anchor - offset;
-			const drawRow = hiddenRows > 0 ? visibleTop : anchorRow;
-			if (drawRow < visibleTop || drawRow >= visibleBottom) continue;
-			const sequence =
-				hiddenRows > 0 || visibleRows < image.rows
-					? cropImageLine(image.sequence, hiddenRows, visibleRows)
-					: image.sequence;
+			const partial = hiddenDelta > 0 || visibleRows < image.rows;
+			if (partial && image.protocol === "iterm2") continue;
+
 			const left = box.rect.x + image.left;
-			if (image.exactSequence) {
-				screen[drawRow] = compositeLayoutLine(
-					screen[drawRow] ?? "",
-					sequence,
-					left,
-					Math.min(image.columns, Math.max(0, totalWidth - left)),
-					totalWidth,
-				);
-			}
+			const visibleCols = Math.min(image.columns, Math.max(0, totalWidth - left));
+			if (visibleCols <= 0) continue;
+
 			screenImages.push({
 				...image,
 				top: visibleTop,
-				anchor: drawRow,
 				left,
+				columns: visibleCols,
 				rows: visibleRows,
-				sequence,
+				hiddenTopRows: image.hiddenTopRows + hiddenDelta,
 			});
 		}
 	}
 	for (const child of box.children) paintBox(child, screen, totalWidth, screenImages);
-
-	if (box.scrollView && box.scrollContentLines) {
-		paintTopCroppedImageLine(
-			box,
-			box.scrollContentLines,
-			box.scrollContentImages,
-			box.scrollView.scrollTop,
-			screen,
-			totalWidth,
-		);
-	} else if (box.list && box.lines) {
-		paintTopCroppedImageLine(box, box.lines, box.images, box.lineOffset ?? 0, screen, totalWidth);
-	}
-
 	paintScrollbar(box, screen, totalWidth);
-}
-
-/**
- * Paint the visible part of a line-encoded image that starts above a scrolled viewport. Its anchor line is not
- * painted, so the image is cropped and drawn on the viewport's first row.
- */
-function paintTopCroppedImageLine(
-	box: LayoutBox,
-	contentLines: readonly string[],
-	contentImages: readonly ImagePlacement[] | undefined,
-	hiddenTop: number,
-	screen: string[],
-	totalWidth: number,
-): void {
-	if (hiddenTop <= 0 || box.rect.height <= 0) return;
-	const structuredTopCropAnchors = new Set(
-		(contentImages ?? [])
-			.filter((image) => image.exactSequence && image.top < hiddenTop && image.top + image.rows > hiddenTop)
-			.map((image) => image.anchor),
-	);
-	for (let imageRow = hiddenTop - 1; imageRow >= 0; imageRow--) {
-		const imageLine = contentLines[imageRow] ?? "";
-		const metadata = getImageMetadata(imageLine);
-		if (metadata) {
-			if (!structuredTopCropAnchors.has(imageRow)) {
-				const hiddenRows = hiddenTop - imageRow;
-				if (hiddenRows < metadata.rows) {
-					const visibleRows = Math.min(box.rect.height, metadata.rows - hiddenRows);
-					const cropped = cropImageLine(imageLine, hiddenRows, visibleRows);
-					screen[box.rect.y] = compositeLayoutLine(
-						screen[box.rect.y] ?? "",
-						cropped,
-						box.rect.x,
-						box.rect.width,
-						totalWidth,
-					);
-				}
-			}
-			break;
-		}
-		if (imageLine !== "") break;
-	}
 }
 
 export function renderLayoutFrame(

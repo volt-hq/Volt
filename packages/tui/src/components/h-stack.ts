@@ -43,7 +43,6 @@ export class HStack extends Stack {
 				images.push({
 					...image,
 					top: image.top + offset,
-					anchor: image.anchor + offset,
 					left: image.left + x,
 				});
 			}

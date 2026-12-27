@@ -1,19 +1,13 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
-import { encode } from "fast-png";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
 import { Text } from "../src/components/text.ts";
 import { type Component, TuiMainScreen } from "../src/index.ts";
-import { concatRenderFrames, createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
-import {
-	deleteKittyImage,
-	encodeKitty,
-	resetCapabilitiesCache,
-	setCapabilities,
-	setCellDimensions,
-} from "../src/terminal-image.ts";
+import { concatRenderFrames, createRenderFrame, type ImagePlacement, type RenderFrame } from "../src/render-frame.ts";
+import { deleteKittyImage, resetCapabilitiesCache, setCapabilities, setCellDimensions } from "../src/terminal-image.ts";
+import { solidPngBase64 } from "./test-png.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 class TestComponent implements Component {
@@ -32,21 +26,29 @@ class TestComponent implements Component {
 	invalidate(): void {}
 }
 
-function kittyFrame(lines: readonly string[], anchor: number, rows: number, imageId: number): RenderFrame {
-	const sequence = lines[anchor] ?? "";
-	return createRenderFrame(lines, [
-		{
-			top: anchor,
-			anchor,
-			left: 0,
-			columns: 2,
-			rows,
-			protocol: "kitty",
-			imageId,
-			sequence,
-			exactSequence: true,
-		},
-	]);
+function kittyPlacement(top: number, rows: number, imageId: number, payload = "AAAA"): ImagePlacement {
+	const sequence = `\x1b_Ga=T,f=100,q=2,C=1,c=2,r=${rows},i=${imageId};${payload}\x1b\\`;
+	return {
+		top,
+		left: 0,
+		columns: 2,
+		rows,
+		protocol: "kitty",
+		imageId,
+		hiddenTopRows: 0,
+		contentKey: `kitty-${imageId}-${rows}-${payload}`,
+		renderSequence: () => sequence,
+	};
+}
+
+function kittyFrame(
+	lines: readonly string[],
+	top: number,
+	rows: number,
+	imageId: number,
+	payload = "AAAA",
+): RenderFrame {
+	return createRenderFrame(lines, [kittyPlacement(top, rows, imageId, payload)]);
 }
 
 function deleteKittyPlacements(imageId: number): string {
@@ -68,18 +70,6 @@ class LoggingVirtualTerminal extends VirtualTerminal {
 	clearWrites(): void {
 		this.writes = [];
 	}
-}
-
-function solidPngBase64(width: number, height: number): string {
-	const data = new Uint8Array(width * height * 4);
-	for (let pixel = 0; pixel < width * height; pixel++) data.set([0, 0, 255, 255], pixel * 4);
-	return Buffer.from(encode({ width, height, channels: 4, depth: 8, data })).toString("base64");
-}
-
-function lineAt(lines: readonly string[], index: number): string {
-	const line = lines[index];
-	assert.notStrictEqual(line, undefined, `Expected rendered line at index ${index}`);
-	return line ?? "";
 }
 
 async function withEnv<T>(updates: Record<string, string | undefined>, run: () => Promise<T>): Promise<T> {
@@ -159,15 +149,13 @@ describe("TUI Kitty image cleanup", () => {
 			terminal.clearWrites();
 
 			const image = new Image(
-				"AAAA",
+				solidPngBase64(20, 20),
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 2 },
-				{ widthPx: 20, heightPx: 20 },
 			);
 			const imageFrame = image.render(40);
-			const imageLines = imageFrame.lines;
-			const imageSequence = lineAt(imageLines, 0);
+			const imageSequence = imageFrame.images[0]?.renderSequence(0, 2) ?? "";
 			component.setFrame(
 				concatRenderFrames([createRenderFrame(["before"]), imageFrame, createRenderFrame(["after"])]),
 			);
@@ -175,8 +163,9 @@ describe("TUI Kitty image cleanup", () => {
 			await terminal.waitForRender();
 
 			const writes = terminal.getWrites();
+			const reset = "\x1b[0m\x1b]8;;\x07";
 			assert.ok(
-				writes.includes(`\x1b[2K\r\n\x1b[2K\x1b[1A${imageSequence}\x1b[1B`),
+				writes.includes(`\x1b[2K${reset}\r\n\x1b[2K${reset}\x1b[1A\r${imageSequence}\x1b[1B`),
 				"reserved rows should be cleared before the image placement is drawn",
 			);
 			assert.ok(
@@ -207,11 +196,10 @@ describe("TUI Kitty image cleanup", () => {
 			terminal.clearWrites();
 
 			const image = new Image(
-				"AAAA",
+				solidPngBase64(30, 30),
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 3 },
-				{ widthPx: 30, heightPx: 30 },
 			);
 			component.setFrame(
 				concatRenderFrames([createRenderFrame(["before"]), image.render(40), createRenderFrame(["after"])]),
@@ -245,15 +233,13 @@ describe("TUI Kitty image cleanup", () => {
 			terminal.clearWrites();
 
 			const image = new Image(
-				"AAAA",
+				solidPngBase64(30, 30),
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 3 },
-				{ widthPx: 30, heightPx: 30 },
 			);
 			const imageFrame = image.render(40);
-			const imageLines = imageFrame.lines;
-			const imageSequence = lineAt(imageLines, 0);
+			const imageSequence = imageFrame.images[0]?.renderSequence(0, 3) ?? "";
 			component.setFrame(
 				concatRenderFrames([
 					createRenderFrame(["l0", "l1", "l2", "l3", "l4"]),
@@ -265,9 +251,10 @@ describe("TUI Kitty image cleanup", () => {
 			await terminal.waitForRender();
 
 			const writes = terminal.getWrites();
+			const reset = "\x1b[0m\x1b]8;;\x07";
 			assert.ok(tui.fullRedraws > redrawsBeforeImage, "scrolling image append should force a full redraw");
 			assert.ok(
-				writes.includes(`\r\n\r\n\x1b[2A${imageSequence}\x1b[2B`),
+				writes.includes(`${reset}\r\n${reset}\r\n${reset}\x1b[2A\r${imageSequence}\x1b[2B`),
 				"full redraw should reserve visible image rows before drawing the placement",
 			);
 			assert.ok(
@@ -297,15 +284,14 @@ describe("TUI Kitty image cleanup", () => {
 			terminal.clearWrites();
 
 			const image = new Image(
-				"AAAA",
+				solidPngBase64(60, 60),
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 6 },
-				{ widthPx: 60, heightPx: 60 },
 			);
 			const imageFrame = image.render(40);
 			const imageLines = imageFrame.lines;
-			const imageSequence = lineAt(imageLines, 0);
+			const imageSequence = imageFrame.images[0]?.renderSequence(0, imageLines.length) ?? "";
 			assert.ok(imageLines.length > terminal.rows, "test image should exceed the viewport height");
 
 			component.setFrame(
@@ -317,7 +303,7 @@ describe("TUI Kitty image cleanup", () => {
 			const writes = terminal.getWrites();
 			assert.ok(writes.includes(imageSequence), "image placement should be drawn");
 			assert.ok(
-				!writes.includes(`\x1b[${imageLines.length - 1}A${imageSequence}`),
+				!writes.includes(`\x1b[${imageLines.length - 1}A\r${imageSequence}`),
 				"taller-than-viewport images must keep the #4461 first-row placement path",
 			);
 
@@ -334,14 +320,14 @@ describe("TUI Kitty image cleanup", () => {
 		const component = new TestComponent();
 		tui.addChild(component);
 
-		const oldImage = encodeKitty("AAAA", { columns: 2, rows: 2, imageId: 42, moveCursor: false });
-		component.setFrame(kittyFrame(["top", oldImage], 1, 2, 42));
+		component.setFrame(kittyFrame(["top", "", ""], 1, 2, 42, "AAAA"));
 		tui.start();
 		await terminal.waitForRender();
 		terminal.clearWrites();
 
-		const newImage = encodeKitty("BBBB", { columns: 2, rows: 1, imageId: 42, moveCursor: false });
-		component.setFrame(kittyFrame([newImage, ""], 0, 1, 42));
+		const nextFrame = kittyFrame(["", ""], 0, 1, 42, "BBBB");
+		const newImage = nextFrame.images[0]!.renderSequence(0, 1)!;
+		component.setFrame(nextFrame);
 		tui.requestRender();
 		await terminal.waitForRender();
 
@@ -361,13 +347,14 @@ describe("TUI Kitty image cleanup", () => {
 		const component = new TestComponent();
 		tui.addChild(component);
 
-		const image = encodeKitty("AAAA", { columns: 2, rows: 2, imageId: 88, moveCursor: false });
-		component.setFrame(kittyFrame(["", image], 1, 2, 88));
+		const initial = kittyFrame(["", "", ""], 1, 2, 88, "AAAA");
+		const image = initial.images[0]!.renderSequence(0, 2)!;
+		component.setFrame(initial);
 		tui.start();
 		await terminal.waitForRender();
 		terminal.clearWrites();
 
-		component.setFrame(kittyFrame(["covered", image], 1, 2, 88));
+		component.setFrame(kittyFrame(["covered", "", ""], 1, 2, 88, "AAAA"));
 		tui.requestRender();
 		await terminal.waitForRender();
 
@@ -393,7 +380,6 @@ describe("TUI Kitty image cleanup", () => {
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 2, maxHeightCells: 4 },
-				{ widthPx: 2, heightPx: 4 },
 			);
 			const sibling = new Text("one\ntwo\nthree\nfour", 0, 0);
 			tui.addChild(
@@ -411,7 +397,6 @@ describe("TUI Kitty image cleanup", () => {
 			await terminal.waitForRender();
 
 			const writes = terminal.getWrites();
-			assert.ok(writes.includes("\x1b_pi:s="), "the Sixel anchor should be re-emitted");
 			assert.ok(writes.includes("\x1bP0;1;0q"), "the Sixel raster should be repainted");
 			assert.ok(writes.includes("CHANGED"), "the changed sibling row should be repainted");
 			assert.ok(!writes.includes("\x1b[2J"), "the repaint should remain differential");
@@ -428,8 +413,7 @@ describe("TUI Kitty image cleanup", () => {
 		const component = new TestComponent();
 		tui.addChild(component);
 
-		const image = encodeKitty("AAAA", { columns: 2, rows: 2, imageId: 77, moveCursor: false });
-		component.setFrame(kittyFrame([image], 0, 2, 77));
+		component.setFrame(kittyFrame(["", ""], 0, 2, 77, "AAAA"));
 		tui.start();
 		await terminal.waitForRender();
 		terminal.clearWrites();
@@ -453,10 +437,9 @@ describe("TUI Kitty image cleanup", () => {
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
 		const component = new TestComponent();
-		const image = encodeKitty("AAAA", { columns: 2, rows: 2, imageId: 101, moveCursor: false });
-		component.setFrame(
-			kittyFrame(["line 0", "line 1", "line 2", "line 3", image, "", "line 6", "line 7"], 4, 2, 101),
-		);
+		const frame = kittyFrame(["line 0", "line 1", "line 2", "line 3", "", "", "line 6", "line 7"], 4, 2, 101, "AAAA");
+		const image = frame.images[0]!.renderSequence(0, 2)!;
+		component.setFrame(frame);
 		tui.addChild(component);
 		tui.start();
 		await terminal.waitForRender();
@@ -485,10 +468,9 @@ describe("TUI Kitty image cleanup", () => {
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
 		const component = new TestComponent();
-		const image = encodeKitty("AAAA", { columns: 2, rows: 2, imageId: 102, moveCursor: false });
-		component.setFrame(
-			kittyFrame(["line 0", "line 1", "line 2", "line 3", image, "", "line 6", "line 7"], 4, 2, 102),
-		);
+		const frame = kittyFrame(["line 0", "line 1", "line 2", "line 3", "", "", "line 6", "line 7"], 4, 2, 102, "AAAA");
+		const image = frame.images[0]!.renderSequence(0, 2)!;
+		component.setFrame(frame);
 		tui.addChild(component);
 		tui.start();
 		await terminal.waitForRender();
@@ -515,35 +497,12 @@ describe("TUI Kitty image cleanup", () => {
 		const terminal = new LoggingVirtualTerminal(40, 5);
 		const tui = new TuiMainScreen(terminal);
 		const component = new TestComponent();
-		const historicalImage = encodeKitty("AAAA", { columns: 2, rows: 2, imageId: 103, moveCursor: false });
-		const visibleImage = encodeKitty("BBBB", { columns: 2, rows: 2, imageId: 104, moveCursor: false });
-		const lines = ["line 0", historicalImage, "", "line 3", "line 4", "line 5", visibleImage, "", "line 8", "line 9"];
-		component.setFrame(
-			createRenderFrame(lines, [
-				{
-					top: 1,
-					anchor: 1,
-					left: 0,
-					columns: 2,
-					rows: 2,
-					protocol: "kitty",
-					imageId: 103,
-					sequence: historicalImage,
-					exactSequence: true,
-				},
-				{
-					top: 6,
-					anchor: 6,
-					left: 0,
-					columns: 2,
-					rows: 2,
-					protocol: "kitty",
-					imageId: 104,
-					sequence: visibleImage,
-					exactSequence: true,
-				},
-			]),
-		);
+		const historical = kittyPlacement(1, 2, 103, "AAAA");
+		const visible = kittyPlacement(6, 2, 104, "BBBB");
+		const historicalImage = historical.renderSequence(0, 2)!;
+		const visibleImage = visible.renderSequence(0, 2)!;
+		const lines = ["line 0", "", "", "line 3", "line 4", "line 5", "", "", "line 8", "line 9"];
+		component.setFrame(createRenderFrame(lines, [historical, visible]));
 		tui.addChild(component);
 		tui.start();
 		await terminal.waitForRender();

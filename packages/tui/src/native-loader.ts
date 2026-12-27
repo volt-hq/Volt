@@ -49,3 +49,21 @@ export function loadNativeAddon<T>(
 	}
 	return undefined;
 }
+
+export function resolveOptionalModulePath(specifier: string): string | undefined {
+	try {
+		return cjsRequire.resolve(specifier);
+	} catch {
+		return undefined;
+	}
+}
+
+export function loadOptionalModule<T>(specifier: string, isExpected: (value: unknown) => value is T): T | undefined {
+	try {
+		const loaded = cjsRequire(specifier) as unknown;
+		if (isExpected(loaded)) return loaded;
+	} catch {
+		// Optional package is unavailable in this environment (e.g. standalone SEA or --omit=optional).
+	}
+	return undefined;
+}

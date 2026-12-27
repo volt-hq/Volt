@@ -1,6 +1,5 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { encode } from "fast-png";
 import { findAltScreenSearchMatches } from "../src/alt-screen-search.ts";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
@@ -10,49 +9,57 @@ import { VStack } from "../src/components/v-stack.ts";
 import { VirtualList, type VirtualListRow } from "../src/components/virtual-list.ts";
 import { type Component, Container, type MouseEvent } from "../src/index.ts";
 import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../src/keybindings.ts";
-import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
+import { concatRenderFrames, createRenderFrame, type ImagePlacement, type RenderFrame } from "../src/render-frame.ts";
 import { ProcessTerminal } from "../src/terminal.ts";
 import {
-	encodeKitty,
-	getSixelRegistryStats,
+	getPreparedImageStats,
 	hyperlink,
-	registerKittyImageMetadata,
-	renderImage,
 	resetCapabilitiesCache,
 	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
 import { CURSOR_MARKER } from "../src/tui.ts";
 import { TuiAltScreen, type TuiAltScreenOptions } from "../src/tui-alt-screen.ts";
+import { encodeRgbaPng, solidPngBase64 } from "./test-png.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 
-function solidPngBase64(width: number, height: number, rgba: readonly [number, number, number, number]): string {
+function noisyPngBase64(width: number, height: number): string {
 	const data = new Uint8Array(width * height * 4);
-	for (let pixel = 0; pixel < width * height; pixel++) data.set(rgba, pixel * 4);
-	return Buffer.from(encode({ width, height, channels: 4, depth: 8, data })).toString("base64");
+	let state = 0x12345678;
+	for (let i = 0; i < data.length; i += 4) {
+		state = (state * 1664525 + 1013904223) >>> 0;
+		data[i] = state & 0xff;
+		data[i + 1] = (state >>> 8) & 0xff;
+		data[i + 2] = (state >>> 16) & 0xff;
+		data[i + 3] = 255;
+	}
+	return encodeRgbaPng(width, height, data).toString("base64");
 }
 
-function sixelFrame(
-	lines: readonly string[],
-	image: { sequence: string; columns: number; rows: number; imageId?: number },
-): RenderFrame {
-	const anchor = lines.indexOf(image.sequence);
-	if (anchor === -1) return createRenderFrame(lines);
-	return createRenderFrame(lines, [
-		{
-			top: anchor,
-			anchor,
-			left: 0,
-			columns: image.columns,
-			rows: image.rows,
-			protocol: "sixel",
-			...(image.imageId === undefined ? {} : { imageId: image.imageId }),
-			sequence: image.sequence,
-			exactSequence: true,
-		},
-	]);
+function syntheticKittyPlacement(
+	imageId: number,
+	options: { top?: number; left?: number; columns?: number; rows?: number; decodedBytes?: number } = {},
+): ImagePlacement {
+	const columns = options.columns ?? 2;
+	const rows = options.rows ?? 1;
+	return {
+		top: options.top ?? 0,
+		left: options.left ?? 0,
+		columns,
+		rows,
+		protocol: "kitty",
+		imageId,
+		hiddenTopRows: 0,
+		contentKey: `kitty-${imageId}`,
+		transmissionBytes: 1024,
+		decodedBytes: options.decodedBytes ?? 100 * 50 * 4,
+		renderSequence: (_hidden, vis, opts) =>
+			opts?.placementOnly
+				? `\x1b_Ga=p,q=2,C=1,i=${imageId},c=${columns},r=${vis}\x1b\\`
+				: `\x1b_Ga=T,f=100,q=2,C=1,i=${imageId},c=${columns},r=${vis};AAAA\x1b\\`,
+	};
 }
 
 class InputOverlay {
@@ -837,11 +844,10 @@ describe("TuiAltScreen", () => {
 			});
 			tui.addChild(
 				new Image(
-					"AAAA",
+					solidPngBase64(10, 10),
 					"image/png",
 					{ fallbackColor: (value) => value },
 					{ filename: "example.png" },
-					{ widthPx: 10, heightPx: 10 },
 				),
 			);
 			tui.start();
@@ -866,11 +872,10 @@ describe("TuiAltScreen", () => {
 				const terminal = new RecordingTerminal(20, 3);
 				const tui = new TuiAltScreen(terminal);
 				const image = new Image(
-					"AAAA",
+					solidPngBase64(10, 10),
 					"image/png",
 					{ fallbackColor: (value) => value },
 					{ filename: "example.png" },
-					{ widthPx: 10, heightPx: 10 },
 				);
 				// A parent that caches its frame, as transcript rows do: fullscreen caches the fallback.
 				let cached: { width: number; frame: RenderFrame } | undefined;
@@ -910,9 +915,19 @@ describe("TuiAltScreen", () => {
 		try {
 			const terminal = new RecordingTerminal(20, 3);
 			const tui = new TuiAltScreen(terminal);
-			const imageLine = "\x1b]1337;File=inline=1;width=2;height=auto:AAAA\x07";
+			const placement: ImagePlacement = {
+				top: 0,
+				left: 0,
+				columns: 2,
+				rows: 3,
+				protocol: "iterm2",
+				hiddenTopRows: 0,
+				contentKey: "iterm2-test",
+				renderSequence: (hidden, vis) =>
+					hidden === 0 && vis === 3 ? "\x1b]1337;File=inline=1;width=2;height=auto:AAAA\x07" : null,
+			};
 			tui.addChild({
-				render: () => createRenderFrame([imageLine, "", "", "after", "more", "end"]),
+				render: () => createRenderFrame(["", "", "", "after", "more", "end"], [placement]),
 				invalidate: () => {},
 			});
 			tui.start();
@@ -936,19 +951,19 @@ describe("TuiAltScreen", () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 1 });
 		try {
-			const image = renderImage(
+			const image = new Image(
 				solidPngBase64(2, 3, [255, 0, 0, 255]),
-				{ widthPx: 2, heightPx: 3 },
-				{ maxWidthCells: 2 },
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3 },
 			);
-			assert.ok(image);
-			assert.strictEqual(image.rows, 3);
 			const terminal = new RecordingTerminal(20, 3);
 			const tui = new TuiAltScreen(terminal);
-			let lines = [image.sequence, "", ""];
+			let showImage = true;
+			let lines = ["gone", "middle", "end"];
 			tui.addChild({
-				render: () => sixelFrame(lines, image),
-				invalidate: () => {},
+				render: (width) => (showImage ? image.render(width) : createRenderFrame(lines)),
+				invalidate: () => image.invalidate(),
 			});
 			tui.start();
 			await terminal.waitForRender();
@@ -959,7 +974,7 @@ describe("TuiAltScreen", () => {
 			assert.ok(initialRender.lastIndexOf("\x1b[2K") < initialRender.indexOf("\x1bP0;1;0q"));
 
 			let eventCount = terminal.events.length;
-			lines = ["gone", "middle", "end"];
+			showImage = false;
 			tui.requestRender();
 			await terminal.waitForRender();
 			const imageRemoval = terminal.events
@@ -983,37 +998,52 @@ describe("TuiAltScreen", () => {
 				.join("");
 			assert.ok(!textChange.includes("\x1b[2J"));
 			assert.ok(textChange.includes("changed"));
-			assert.strictEqual(getSixelRegistryStats().images, 1);
+			assert.strictEqual(getPreparedImageStats().images, 1);
 			tui.stop();
-			assert.strictEqual(getSixelRegistryStats().images, 0);
+			assert.strictEqual(getPreparedImageStats().images, 0);
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
 
-	it("repaints a Sixel image when a working-status update clears one of its reserved rows", async () => {
+	it("repaints a Sixel image when text inside its span changes, but updates right-of-image scrollbars in place", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 1 });
 		try {
-			const image = renderImage(
+			const image = new Image(
 				solidPngBase64(2, 3, [255, 0, 0, 255]),
-				{ widthPx: 2, heightPx: 3 },
-				{ maxWidthCells: 2 },
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3 },
 			);
-			assert.ok(image);
 			const terminal = new RecordingTerminal(20, 3);
 			const tui = new TuiAltScreen(terminal);
-			let lines = [image.sequence, "", ""];
+			let rowLines = ["", "", ""];
 			tui.addChild({
-				render: () => sixelFrame(lines, image),
-				invalidate: () => {},
+				render: (width) => createRenderFrame(rowLines, image.render(width).images),
+				invalidate: () => image.invalidate(),
 			});
 			tui.start();
 			await terminal.waitForRender();
 
-			const eventCount = terminal.events.length;
-			lines = [image.sequence, "Working...", ""];
+			// Updating a column strictly to the right of the Sixel image (like a scrollbar) must NOT clear or resend Sixel.
+			let eventCount = terminal.events.length;
+			rowLines = ["", `${" ".repeat(19)}\x1b[48;5;8m \x1b[49m`, ""];
+			tui.requestRender();
+			await terminal.waitForRender();
+			const scrollbarWrite = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(!scrollbarWrite.includes("\x1b[2J"), "right-of-image update must not clear screen");
+			assert.ok(!scrollbarWrite.includes("\x1bP0;1;0q"), "right-of-image update must not resend Sixel");
+			assert.ok(scrollbarWrite.includes("\x1b[2;3H\x1b[0m\x1b[0K"), "partial row update starts right of Sixel");
+
+			// Updating text inside the Sixel span clears and repaints Sixel after the text.
+			eventCount = terminal.events.length;
+			rowLines = ["", "Working...", ""];
 			tui.requestRender();
 			await terminal.waitForRender();
 			const redraw = terminal.events
@@ -1031,22 +1061,70 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("occludes underlying images when a modal overlay overlaps them and restores them on hide", async () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const image = new Image(
+				solidPngBase64(4, 3, [255, 0, 0, 255]),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 4, maxHeightCells: 3 },
+			);
+			const terminal = new RecordingTerminal(20, 4);
+			const tui = new TuiAltScreen(terminal);
+			tui.setLayoutRoot(image);
+			tui.start();
+			await terminal.waitForRender();
+
+			let eventCount = terminal.events.length;
+			const handle = tui.showOverlay(new Text("modal", 0, 0), { anchor: "top-left", width: 10 });
+			await terminal.waitForRender();
+			const overlayWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(overlayWrites.includes("\x1b[2J"));
+			assert.ok(overlayWrites.includes("modal"));
+			assert.ok(!overlayWrites.includes("\x1bP0;1;0q"), "occluded image must not paint over overlay");
+
+			eventCount = terminal.events.length;
+			handle.hide();
+			await terminal.waitForRender();
+			const restoredWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(restoredWrites.includes("\x1bP0;1;0q"), "underlying image returns after overlay hides");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("crops a Sixel image whose first line is above the viewport", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 4 });
 		try {
 			const terminal = new RecordingTerminal(20, 3);
 			const tui = new TuiAltScreen(terminal);
-			const image = renderImage(
+			const image = new Image(
 				solidPngBase64(2, 12, [0, 0, 255, 255]),
-				{ widthPx: 2, heightPx: 12 },
-				{ maxWidthCells: 2 },
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3 },
 			);
-			assert.ok(image);
-			assert.strictEqual(image.rows, 3);
 			tui.addChild({
-				render: () => createRenderFrame(["before", image.sequence, "", "", "after", "end"]),
-				invalidate: () => {},
+				render: (width) =>
+					concatRenderFrames([
+						createRenderFrame(["before"]),
+						image.render(width),
+						createRenderFrame(["after", "end"]),
+					]),
+				invalidate: () => image.invalidate(),
 			});
 			tui.start();
 			await terminal.waitForRender();
@@ -1056,7 +1134,7 @@ describe("TuiAltScreen", () => {
 				.filter((event): event is { type: "write"; data: string } => event.type === "write")
 				.map((event) => event.data)
 				.join("");
-			assert.ok(writes.includes(`s=${image.imageId},c=2,r=1,y=8,h=4`));
+			assert.ok(writes.includes("\x1bP0;1;0q"));
 			assert.ok(writes.includes('"1;1;2;4'));
 			tui.stop();
 		} finally {
@@ -1076,15 +1154,14 @@ describe("TuiAltScreen", () => {
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 2, maxHeightCells: 3 },
-				{ widthPx: 2, heightPx: 3 },
 			);
 			tui.setLayoutRoot(image);
 			tui.start();
 			await terminal.waitForRender();
-			assert.strictEqual(getSixelRegistryStats().images, 1);
+			assert.strictEqual(getPreparedImageStats().images, 1);
 
 			tui.stop({ preserveScreen: true });
-			assert.strictEqual(getSixelRegistryStats().images, 0);
+			assert.strictEqual(getPreparedImageStats().images, 0);
 			const eventCount = terminal.events.length;
 
 			tui.start();
@@ -1094,9 +1171,9 @@ describe("TuiAltScreen", () => {
 				.filter((event): event is { type: "write"; data: string } => event.type === "write")
 				.map((event) => event.data)
 				.join("");
-			assert.strictEqual(getSixelRegistryStats().images, 1);
-			assert.match(restartWrites, /\x1b_pi:s=\d+,c=2,r=2,y=0,h=2\x07/);
+			assert.strictEqual(getPreparedImageStats().images, 1);
 			assert.ok(restartWrites.includes("\x1bP0;1;0q"));
+			assert.ok(restartWrites.includes('"1;1;2;2'));
 			tui.stop({ preserveScreen: true });
 		} finally {
 			resetCapabilitiesCache();
@@ -1105,26 +1182,41 @@ describe("TuiAltScreen", () => {
 	});
 
 	it("crops a Kitty image whose first line is above the viewport", async () => {
-		const terminal = new RecordingTerminal(20, 3);
-		const tui = new TuiAltScreen(terminal);
-		const imageId = 123;
-		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
-		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
-		tui.addChild({
-			render: () => createRenderFrame(["before", imageLine, "", "", "after", "end"]),
-			invalidate: () => {},
-		});
-		tui.start();
-		await terminal.waitForRender();
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new RecordingTerminal(20, 3);
+			const tui = new TuiAltScreen(terminal);
+			const image = new Image(
+				solidPngBase64(20, 30),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3, imageId: 123 },
+			);
+			tui.addChild({
+				render: (width) =>
+					concatRenderFrames([
+						createRenderFrame(["before"]),
+						image.render(width),
+						createRenderFrame(["after", "end"]),
+					]),
+				invalidate: () => image.invalidate(),
+			});
+			tui.start();
+			await terminal.waitForRender();
 
-		assert.strictEqual(tui.viewportTop, 3);
-		assert.ok(
-			terminal.events.some(
-				(event) => event.type === "write" && event.data.includes("i=123") && event.data.includes("y=66,h=34,r=1"),
-			),
-		);
+			assert.strictEqual(tui.viewportTop, 3);
+			assert.ok(
+				terminal.events.some(
+					(event) => event.type === "write" && event.data.includes("i=123") && event.data.includes("y=20,h=10"),
+				),
+			);
 
-		tui.stop();
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
 	});
 
 	it("reuses moved Kitty images without dropping HStack siblings", async () => {
@@ -1134,11 +1226,10 @@ describe("TuiAltScreen", () => {
 			const tui = new TuiAltScreen(terminal);
 			const label = new Text("left", 0, 0);
 			const image = new Image(
-				"A".repeat(8192),
+				noisyPngBase64(64, 64),
 				"image/png",
 				{ fallbackColor: (value) => value },
-				{},
-				{ widthPx: 100, heightPx: 100 },
+				{ maxWidthCells: 6, maxHeightCells: 3 },
 			);
 			const header = new Text("header", 0, 0);
 			const row = new HStack([
@@ -1183,12 +1274,11 @@ describe("TuiAltScreen", () => {
 			const terminal = new RecordingTerminal(20, 1);
 			const tui = new TuiAltScreen(terminal);
 			const imageId = 321;
-			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 1, imageId, moveCursor: false });
-			registerKittyImageMetadata({ imageId, columns: 2, rows: 1, widthPx: 100, heightPx: 50 });
+			const placement = syntheticKittyPlacement(imageId);
 			tui.setLayoutRoot(
 				new ScrollView(
 					{
-						render: () => createRenderFrame([imageLine, "after"]),
+						render: () => createRenderFrame(["", "after"], [placement]),
 						invalidate: () => {},
 					},
 					{ primary: true },
@@ -1223,15 +1313,17 @@ describe("TuiAltScreen", () => {
 			const terminal = new RecordingTerminal(20, 1);
 			const tui = new TuiAltScreen(terminal);
 			const firstImageId = 500;
-			const imageLines = Array.from({ length: 18 }, (_, index) => {
-				const imageId = firstImageId + index;
-				registerKittyImageMetadata({ imageId, columns: 2, rows: 1, widthPx: 100, heightPx: 50 });
-				return encodeKitty("AAAA", { columns: 2, rows: 1, imageId, moveCursor: false });
-			});
+			const placements = Array.from({ length: 18 }, (_, index) =>
+				syntheticKittyPlacement(firstImageId + index, { top: index }),
+			);
 			tui.setLayoutRoot(
 				new ScrollView(
 					{
-						render: () => createRenderFrame(imageLines),
+						render: () =>
+							createRenderFrame(
+								Array.from({ length: 18 }, () => ""),
+								placements,
+							),
 						invalidate: () => {},
 					},
 					{ primary: true },
@@ -1239,7 +1331,7 @@ describe("TuiAltScreen", () => {
 			);
 			tui.start();
 			await terminal.waitForRender();
-			for (let index = 1; index < imageLines.length; index++) {
+			for (let index = 1; index < placements.length; index++) {
 				tui.scrollBy(1);
 				await terminal.waitForRender();
 			}
@@ -1270,15 +1362,17 @@ describe("TuiAltScreen", () => {
 			const terminal = new RecordingTerminal(20, 1);
 			const tui = new TuiAltScreen(terminal);
 			const firstImageId = 600;
-			const imageLines = Array.from({ length: 4 }, (_, index) => {
-				const imageId = firstImageId + index;
-				registerKittyImageMetadata({ imageId, columns: 2, rows: 1, widthPx: 3840, heightPx: 2160 });
-				return encodeKitty("AAAA", { columns: 2, rows: 1, imageId, moveCursor: false });
-			});
+			const placements = Array.from({ length: 4 }, (_, index) =>
+				syntheticKittyPlacement(firstImageId + index, { top: index, decodedBytes: 3840 * 2160 * 4 }),
+			);
 			tui.setLayoutRoot(
 				new ScrollView(
 					{
-						render: () => createRenderFrame(imageLines),
+						render: () =>
+							createRenderFrame(
+								Array.from({ length: 4 }, () => ""),
+								placements,
+							),
 						invalidate: () => {},
 					},
 					{ primary: true },
@@ -1286,7 +1380,7 @@ describe("TuiAltScreen", () => {
 			);
 			tui.start();
 			await terminal.waitForRender();
-			for (let index = 1; index < imageLines.length; index++) {
+			for (let index = 1; index < placements.length; index++) {
 				tui.scrollBy(1);
 				await terminal.waitForRender();
 			}
@@ -2413,19 +2507,20 @@ describe("fullscreen row shifts", () => {
 	});
 
 	it("skips shifts for multiplexers, unknown terminals, unchanged rows and visible graphics", () => {
-		const cases: [string, NodeJS.ProcessEnv, string[], string][] = [
-			["unknown", {}, numberedLines, ""],
-			["xterm-256color", { TMUX: "session" }, numberedLines, ""],
-			["xterm", { ZELLIJ: "0" }, numberedLines, ""],
-			["xterm", { STY: "screen" }, numberedLines, ""],
-			["xterm", {}, numberedLines.map(() => "same"), ""],
-			["xterm", {}, numberedLines, "\x1b_Ga=p,i=7;\x1b\\"],
+		const cases: [string, NodeJS.ProcessEnv, string[], RenderFrame][] = [
+			["unknown", {}, numberedLines, createRenderFrame([""])],
+			["xterm-256color", { TMUX: "session" }, numberedLines, createRenderFrame([""])],
+			["xterm", { ZELLIJ: "0" }, numberedLines, createRenderFrame([""])],
+			["xterm", { STY: "screen" }, numberedLines, createRenderFrame([""])],
+			["xterm", {}, numberedLines.map(() => "same"), createRenderFrame([""])],
+			["xterm", {}, numberedLines, createRenderFrame([""], [syntheticKittyPlacement(7)])],
 		];
-		for (const [term, env, lines, header] of cases) {
+		for (const [term, env, lines, headerFrame] of cases) {
 			const terminal = new RecordingTerminal(36, 10);
 			const tui = new TuiAltScreen(terminal);
 			const transcript = new ScrollView(new ListRow(lines), { follow: "end" });
-			tui.setLayoutRoot(new VStack([new ListRow([header]), { component: transcript, basis: 0, grow: 1 }]));
+			const header: Component = { render: () => headerFrame, invalidate: () => {} };
+			tui.setLayoutRoot(new VStack([header, { component: transcript, basis: 0, grow: 1 }]));
 			startWithTerm(tui, term, env);
 			try {
 				tui.renderNow();

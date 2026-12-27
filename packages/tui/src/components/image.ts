@@ -1,14 +1,22 @@
 import { createRenderFrame, type ImagePlacement, type RenderFrame } from "../render-frame.ts";
 import {
 	allocateImageId,
+	calculateImageCellSize,
 	getCapabilities,
 	getCellDimensions,
-	getImageDimensions,
 	getImageRenderGeneration,
+	getRegisteredPreparedImage,
+	getTerminalBackgroundColor,
 	type ImageDimensions,
+	type ImageQuality,
 	imageFallback,
-	releaseSixelImage,
-	renderImage,
+	isNativeImageAvailable,
+	type PreparedTerminalImage,
+	prepareTerminalImageHandle,
+	probeImageBytes,
+	registerPreparedImage,
+	releasePreparedImage,
+	TERMINAL_IMAGE_LIMITS,
 } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 
@@ -22,14 +30,32 @@ export interface ImageOptions {
 	filename?: string;
 	/** Kitty image ID. If provided, reuses this ID (for animations/updates). */
 	imageId?: number;
+	/** Render truecolor Unicode half-block pixels when no native image protocol is available. */
+	trueColorFallback?: boolean;
+	/** Encoding preset (`"balanced"` default for inline display, `"high"` for full-res inspection). */
+	quality?: ImageQuality;
+}
+
+function isWithinTerminalImageLimits(bytesLength: number, dimensions: ImageDimensions): boolean {
+	if (bytesLength <= 0 || bytesLength > TERMINAL_IMAGE_LIMITS.maxInputBytes) return false;
+	if (
+		dimensions.widthPx <= 0 ||
+		dimensions.heightPx <= 0 ||
+		dimensions.widthPx > TERMINAL_IMAGE_LIMITS.maxDecodedDimension ||
+		dimensions.heightPx > TERMINAL_IMAGE_LIMITS.maxDecodedDimension
+	) {
+		return false;
+	}
+	return dimensions.widthPx * dimensions.heightPx <= TERMINAL_IMAGE_LIMITS.maxDecodedPixels;
 }
 
 export class Image implements Component {
-	private base64Data: string;
-	private mimeType: string;
-	private dimensions: ImageDimensions;
-	private theme: ImageTheme;
-	private options: ImageOptions;
+	private readonly sourceBytes: Buffer;
+	private readonly mimeType: string;
+	private readonly probedDimensions: ImageDimensions | undefined;
+	private readonly dimensions: ImageDimensions;
+	private readonly theme: ImageTheme;
+	private readonly options: ImageOptions;
 	private imageId: number | undefined;
 
 	private cachedFrame: RenderFrame | undefined;
@@ -37,34 +63,37 @@ export class Image implements Component {
 	private cachedGeneration: number | undefined;
 
 	constructor(
-		base64Data: string,
+		data: string | Uint8Array,
 		mimeType: string,
 		theme: ImageTheme,
 		options: ImageOptions = {},
 		dimensions?: ImageDimensions,
 	) {
-		this.base64Data = base64Data;
+		this.sourceBytes = typeof data === "string" ? Buffer.from(data, "base64") : Buffer.from(data);
 		this.mimeType = mimeType;
 		this.theme = theme;
 		this.options = options;
-		this.dimensions = dimensions || getImageDimensions(base64Data, mimeType) || { widthPx: 800, heightPx: 600 };
+		const probed = probeImageBytes(this.sourceBytes);
+		this.probedDimensions = probed ? { widthPx: probed.widthPx, heightPx: probed.heightPx } : undefined;
+		this.dimensions = dimensions ?? this.probedDimensions ?? { widthPx: 800, heightPx: 600 };
 		this.imageId = options.imageId;
 	}
 
-	/** Get the Kitty image ID used by this image (if any). */
+	/** Get the Kitty/resource image ID used by this image (if any). */
 	getImageId(): number | undefined {
 		return this.imageId;
 	}
 
 	invalidate(): void {
+		if (this.imageId !== undefined) releasePreparedImage(this.imageId);
 		this.cachedFrame = undefined;
 		this.cachedWidth = undefined;
 		this.cachedGeneration = undefined;
 	}
 
-	/** Release terminal-side preparation retained for this image. Safe to call repeatedly. */
+	/** Release native prepared pixel buffers retained for this image. Safe to call repeatedly. */
 	dispose(): void {
-		if (this.imageId !== undefined) releaseSixelImage(this.imageId);
+		if (this.imageId !== undefined) releasePreparedImage(this.imageId);
 		this.cachedFrame = undefined;
 		this.cachedWidth = undefined;
 		this.cachedGeneration = undefined;
@@ -76,89 +105,130 @@ export class Image implements Component {
 			return this.cachedFrame;
 		}
 
+		// Width or terminal generation changed: drop any stale native preparation.
+		if (this.imageId !== undefined) releasePreparedImage(this.imageId);
+
 		const maxWidth = Math.max(1, Math.min(width - 2, this.options.maxWidthCells ?? 60));
 		const cellDimensions = getCellDimensions();
-		const defaultMaxHeight = Math.max(1, Math.ceil((maxWidth * cellDimensions.widthPx) / cellDimensions.heightPx));
+		const defaultMaxHeight = Math.max(
+			1,
+			Math.ceil((maxWidth * 1.5 * cellDimensions.widthPx) / cellDimensions.heightPx),
+		);
 		const maxHeight = this.options.maxHeightCells ?? defaultMaxHeight;
+		const quality: ImageQuality = this.options.quality ?? "balanced";
 
 		const caps = getCapabilities();
+		const nativeReady = isNativeImageAvailable();
+		const canDecode =
+			nativeReady &&
+			this.probedDimensions !== undefined &&
+			isWithinTerminalImageLimits(this.sourceBytes.byteLength, this.probedDimensions);
+
 		let lines: string[];
 		let imagePlacement: ImagePlacement | undefined;
 
-		if (caps.images) {
-			if ((caps.images === "kitty" || caps.images === "sixel") && this.imageId === undefined) {
-				this.imageId = allocateImageId();
+		if (caps.images && canDecode) {
+			const protocol = caps.images;
+			if (this.imageId === undefined) this.imageId = allocateImageId();
+			const imageId = this.imageId;
+			const sourceDimensions = this.probedDimensions!;
+			const maxTargetPixels =
+				protocol === "sixel"
+					? quality === "high"
+						? TERMINAL_IMAGE_LIMITS.sixelHighMaxPixels
+						: TERMINAL_IMAGE_LIMITS.sixelBalancedMaxPixels
+					: undefined;
+
+			// Compute exact cell footprint from header dimensions without decoding pixels.
+			let { columns, rows } = calculateImageCellSize(
+				sourceDimensions,
+				maxWidth,
+				maxHeight,
+				cellDimensions,
+				maxTargetPixels,
+			);
+			if (protocol === "sixel") {
+				const maxColsByWidth = Math.max(1, Math.ceil(TERMINAL_IMAGE_LIMITS.sixelMaxWidth / cellDimensions.widthPx));
+				const maxRowsByHeight = Math.max(
+					1,
+					Math.ceil(TERMINAL_IMAGE_LIMITS.sixelMaxHeight / cellDimensions.heightPx),
+				);
+				columns = Math.min(columns, maxColsByWidth);
+				rows = Math.min(rows, maxRowsByHeight);
 			}
-			const result = renderImage(this.base64Data, this.dimensions, {
+
+			const background = getTerminalBackgroundColor();
+			const contentKey = `${imageId}:${generation}:${protocol}:${maxWidth}x${maxHeight}:${quality}`;
+			const sourceBytes = this.sourceBytes;
+
+			const ensurePrepared = (): PreparedTerminalImage | null => {
+				const cached = getRegisteredPreparedImage(imageId);
+				if (cached) return cached;
+				const handle = prepareTerminalImageHandle(sourceBytes, {
+					protocol,
+					maxWidthCells: maxWidth,
+					maxHeightCells: maxHeight,
+					cellWidthPx: cellDimensions.widthPx,
+					cellHeightPx: cellDimensions.heightPx,
+					...(background === undefined ? {} : { backgroundRgb: background }),
+					quality,
+				});
+				if (!handle) return null;
+				registerPreparedImage(imageId, handle);
+				return handle;
+			};
+
+			lines = Array.from({ length: rows }, () => "");
+			imagePlacement = {
+				top: 0,
+				left: 0,
+				columns,
+				rows,
+				protocol,
+				imageId,
+				hiddenTopRows: 0,
+				contentKey,
+				transmissionBytes: Math.ceil((sourceBytes.byteLength * 4) / 3),
+				decodedBytes: sourceDimensions.widthPx * sourceDimensions.heightPx * 4,
+				renderSequence: (hiddenTopRows, visibleRows, options) => {
+					const handle = ensurePrepared();
+					if (!handle) return null;
+					const encoded = handle.encode({
+						hiddenTopRows,
+						visibleRows,
+						imageId,
+						placementOnly: options?.placementOnly ?? false,
+						moveCursor: options?.moveCursor ?? false,
+					});
+					return encoded?.sequence ?? null;
+				},
+			};
+		} else if (this.options.trueColorFallback && caps.trueColor && canDecode) {
+			const background = getTerminalBackgroundColor();
+			const handle = prepareTerminalImageHandle(this.sourceBytes, {
+				protocol: "halfblock",
 				maxWidthCells: maxWidth,
 				maxHeightCells: maxHeight,
-				...(this.imageId === undefined ? {} : { imageId: this.imageId }),
-				moveCursor: false,
+				cellWidthPx: cellDimensions.widthPx,
+				cellHeightPx: cellDimensions.heightPx,
+				...(background === undefined ? {} : { backgroundRgb: background }),
+				quality,
 			});
-
-			if (result) {
-				// Store the image ID for later cleanup
-				if (result.imageId) {
-					this.imageId = result.imageId;
-				}
-
-				if (caps.images === "kitty" || caps.images === "sixel") {
-					// Kitty suppresses cursor movement and Sixel saves/restores the cursor.
-					lines = [result.sequence];
-					imagePlacement = {
-						top: 0,
-						anchor: 0,
-						left: 0,
-						columns: result.columns,
-						rows: result.rows,
-						protocol: caps.images,
-						...(result.imageId === undefined ? {} : { imageId: result.imageId }),
-						sequence: result.sequence,
-						exactSequence: true,
-					};
-
-					// Return `rows` lines so TUI accounts for image height.
-					for (let i = 0; i < result.rows - 1; i++) {
-						lines.push("");
-					}
-				} else {
-					// Return `rows` lines so TUI accounts for image height.
-					// First (rows-1) lines are empty and cleared before the image is drawn.
-					// Last line: move cursor back up, draw the image, then move back down
-					// so TUI cursor accounting stays inside the scroll area.
-					lines = [];
-					for (let i = 0; i < result.rows - 1; i++) {
-						lines.push("");
-					}
-					const rowOffset = result.rows - 1;
-					const moveUp = rowOffset > 0 ? `\x1b[${rowOffset}A` : "";
-					const sequence = moveUp + result.sequence;
-					lines.push(sequence);
-					imagePlacement = {
-						top: 0,
-						anchor: rowOffset,
-						left: 0,
-						columns: result.columns,
-						rows: result.rows,
-						protocol: "iterm2",
-						sequence,
-						exactSequence: true,
-					};
-				}
+			const encoded = handle?.encode();
+			handle?.dispose();
+			if (encoded?.lines && encoded.lines.length > 0) {
+				lines = encoded.lines;
 			} else {
-				const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
-				lines = [this.theme.fallbackColor(fallback)];
+				lines = [this.theme.fallbackColor(imageFallback(this.mimeType, this.dimensions, this.options.filename))];
 			}
 		} else {
-			const fallback = imageFallback(this.mimeType, this.dimensions, this.options.filename);
-			lines = [this.theme.fallbackColor(fallback)];
+			lines = [this.theme.fallbackColor(imageFallback(this.mimeType, this.dimensions, this.options.filename))];
 		}
 
 		const frame = createRenderFrame(lines, imagePlacement ? [imagePlacement] : []);
 		this.cachedFrame = frame;
 		this.cachedWidth = width;
 		this.cachedGeneration = generation;
-
 		return frame;
 	}
 }

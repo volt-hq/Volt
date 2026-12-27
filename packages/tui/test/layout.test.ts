@@ -1,56 +1,37 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { encode } from "fast-png";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { getScrollersAt, hitTestBox, type LayoutBox, type LayoutRect, renderLayoutFrame } from "../src/layout.ts";
-import { createRenderFrame } from "../src/render-frame.ts";
-import {
-	encodeKitty,
-	getImageMetadata,
-	registerKittyImageMetadata,
-	renderImage,
-	resetCapabilitiesCache,
-	setCapabilities,
-	setCellDimensions,
-} from "../src/terminal-image.ts";
+import { concatRenderFrames, createRenderFrame, type ImagePlacement } from "../src/render-frame.ts";
+import { resetCapabilitiesCache, setCapabilities, setCellDimensions } from "../src/terminal-image.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
+import { solidPngBase64 } from "./test-png.ts";
 
 function visibleLines(lines: string[]): string[] {
 	return lines.map((line) => stripTerminalSequences(line).trimEnd());
 }
 
-function solidPngBase64(width: number, height: number): string {
-	const data = new Uint8Array(width * height * 4);
-	for (let pixel = 0; pixel < width * height; pixel++) data.set([0, 0, 255, 255], pixel * 4);
-	return Buffer.from(encode({ width, height, channels: 4, depth: 8, data })).toString("base64");
-}
-
-function imageComponent(imageLine: string) {
-	return {
-		render: () => createRenderFrame([imageLine]),
-		invalidate: () => {},
-	};
-}
-
-function assertImageWithRightSibling(imageLine: string): void {
+function assertImageWithRightSibling(image: Image, protocol: "kitty" | "sixel"): void {
 	const stack = new HStack([
-		{ component: imageComponent(imageLine), basis: 6, shrink: 0 },
+		{ component: image, basis: 6, shrink: 0 },
 		{ component: new Text("right", 0, 0), basis: 6, shrink: 0 },
 	]);
-	const directLine = stack.render(12).lines[0] ?? "";
-	const constrainedLine = renderLayoutFrame(stack, 12, 1, () => {}).lines[0] ?? "";
+	const direct = stack.render(12);
+	const constrained = renderLayoutFrame(stack, 12, 1, () => {});
 
-	for (const line of [directLine, constrainedLine]) {
-		assert.ok(getImageMetadata(line));
-		assert.strictEqual(stripTerminalSequences(line).trimEnd(), "      right");
+	for (const frame of [direct, constrained]) {
+		assert.strictEqual(frame.images.length, 1);
+		assert.strictEqual(frame.images[0]?.protocol, protocol);
+		assert.strictEqual(frame.images[0]?.left, 0);
+		assert.strictEqual(stripTerminalSequences(frame.lines[0] ?? "").trimEnd(), "      right");
 	}
 }
 
-function renderHStackTopCrop(image: Image): string {
+function renderHStackTopCrop(image: Image): { line: string; placement: ImagePlacement | undefined } {
 	const row = new HStack([
 		{ component: image, basis: 6, shrink: 0 },
 		{ component: new Text("one\ntwo\nthree\nfour", 0, 0), basis: 6, shrink: 0 },
@@ -58,13 +39,14 @@ function renderHStackTopCrop(image: Image): string {
 	const scrollView = new ScrollView(row);
 	renderLayoutFrame(scrollView, 12, 2, () => {});
 	scrollView.scrollTo(2);
-	return renderLayoutFrame(scrollView, 12, 2, () => {}).lines[0] ?? "";
+	const frame = renderLayoutFrame(scrollView, 12, 2, () => {});
+	return { line: frame.lines[0] ?? "", placement: frame.images[0] };
 }
 
-function renderInsetTopCrop(imageLine: string): string {
+function renderInsetTopCrop(image: Image): { line: string; placement: ImagePlacement | undefined } {
 	const scrollView = new ScrollView({
-		render: () => createRenderFrame([imageLine, "", "", "tail"]),
-		invalidate: () => {},
+		render: (width) => concatRenderFrames([image.render(width), createRenderFrame(["tail"])]),
+		invalidate: () => image.invalidate(),
 	});
 	const root = new HStack([
 		{ component: new Text("L\nL", 0, 0), basis: 3, shrink: 0 },
@@ -73,7 +55,8 @@ function renderInsetTopCrop(imageLine: string): string {
 	]);
 	renderLayoutFrame(root, 12, 2, () => {});
 	scrollView.scrollTo(1);
-	return renderLayoutFrame(root, 12, 2, () => {}).lines[0] ?? "";
+	const frame = renderLayoutFrame(root, 12, 2, () => {});
+	return { line: frame.lines[0] ?? "", placement: frame.images[0] };
 }
 
 describe("viewport layout", () => {
@@ -369,33 +352,18 @@ describe("viewport layout", () => {
 	});
 
 	it("crops Kitty images at a scroll view's lower boundary", () => {
-		const imageId = 124;
-		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
-		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
-		const transcript = new ScrollView({
-			render: () => createRenderFrame(["one", "two", imageLine, "", ""]),
-			invalidate: () => {},
-		});
-		const frame = renderLayoutFrame(
-			new VStack([{ component: transcript, basis: 0, grow: 1 }, new Text("dock", 0, 0)]),
-			20,
-			4,
-			() => {},
-		);
-
-		assert.ok(frame.lines[2]?.includes("y=0,h=34,r=1"));
-	});
-
-	it("re-encodes Sixel images at a scroll view's lower boundary", () => {
-		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
-		setCellDimensions({ widthPx: 1, heightPx: 6 });
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
-			const image = renderImage(solidPngBase64(2, 18), { widthPx: 2, heightPx: 18 }, { maxWidthCells: 2 });
-			assert.ok(image);
-			assert.strictEqual(image.rows, 3);
+			const image = new Image(
+				solidPngBase64(20, 30),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3, imageId: 124 },
+			);
 			const transcript = new ScrollView({
-				render: () => createRenderFrame(["one", "two", image.sequence, "", ""]),
-				invalidate: () => {},
+				render: (width) => concatRenderFrames([createRenderFrame(["one", "two"]), image.render(width)]),
+				invalidate: () => image.invalidate(),
 			});
 			const frame = renderLayoutFrame(
 				new VStack([{ component: transcript, basis: 0, grow: 1 }, new Text("dock", 0, 0)]),
@@ -404,14 +372,55 @@ describe("viewport layout", () => {
 				() => {},
 			);
 
-			assert.deepStrictEqual(getImageMetadata(frame.lines[2] ?? ""), {
-				imageId: image.imageId,
-				columns: 2,
-				rows: 1,
-				sourceY: 0,
-				sourceHeight: 6,
+			const placement = frame.images[0];
+			assert.ok(placement);
+			assert.deepStrictEqual(
+				{ top: placement.top, rows: placement.rows, hiddenTopRows: placement.hiddenTopRows },
+				{ top: 2, rows: 1, hiddenTopRows: 0 },
+			);
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes("i=124"));
+			assert.ok(seq.includes("y=0,h=10"));
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("re-encodes Sixel images at a scroll view's lower boundary", () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 6 });
+		try {
+			const image = new Image(
+				solidPngBase64(2, 18),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3 },
+			);
+			const transcript = new ScrollView({
+				render: (width) => concatRenderFrames([createRenderFrame(["one", "two"]), image.render(width)]),
+				invalidate: () => image.invalidate(),
 			});
-			assert.ok(frame.lines[2]?.includes('"1;1;2;6'));
+			const frame = renderLayoutFrame(
+				new VStack([{ component: transcript, basis: 0, grow: 1 }, new Text("dock", 0, 0)]),
+				20,
+				4,
+				() => {},
+			);
+
+			const placement = frame.images[0];
+			assert.ok(placement);
+			assert.deepStrictEqual(
+				{
+					top: placement.top,
+					columns: placement.columns,
+					rows: placement.rows,
+					hiddenTopRows: placement.hiddenTopRows,
+				},
+				{ top: 2, columns: 2, rows: 1, hiddenTopRows: 0 },
+			);
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes('"1;1;2;6'));
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
@@ -419,21 +428,33 @@ describe("viewport layout", () => {
 	});
 
 	it("preserves HStack text beside a Kitty image", () => {
-		const imageId = 125;
-		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 1, imageId, moveCursor: false });
-		registerKittyImageMetadata({ imageId, columns: 2, rows: 1, widthPx: 100, heightPx: 50 });
-
-		assertImageWithRightSibling(imageLine);
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const image = new Image(
+				solidPngBase64(20, 10),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 1, imageId: 125 },
+			);
+			assertImageWithRightSibling(image, "kitty");
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
 	});
 
 	it("preserves HStack text beside a Sixel image", () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 1 });
 		try {
-			const image = renderImage(solidPngBase64(2, 1), { widthPx: 2, heightPx: 1 }, { maxWidthCells: 2 });
-			assert.ok(image);
-			assert.strictEqual(image.rows, 1);
-			assertImageWithRightSibling(image.sequence);
+			const image = new Image(
+				solidPngBase64(2, 1),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 1 },
+			);
+			assertImageWithRightSibling(image, "sixel");
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
@@ -441,34 +462,56 @@ describe("viewport layout", () => {
 	});
 
 	it("renders a top-cropped Kitty image inside an inset ScrollView", () => {
-		const imageId = 126;
-		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
-		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
-
-		const croppedLine = renderInsetTopCrop(imageLine);
-		assert.ok(croppedLine.includes("i=126"));
-		assert.ok(croppedLine.includes("y=33,h=67,r=2"));
-		assert.strictEqual(stripTerminalSequences(croppedLine).trimEnd(), "L        R");
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const image = new Image(
+				solidPngBase64(20, 30),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3, imageId: 126 },
+			);
+			const { line, placement } = renderInsetTopCrop(image);
+			assert.ok(placement);
+			assert.deepStrictEqual(
+				{ top: placement.top, left: placement.left, rows: placement.rows, hiddenTopRows: placement.hiddenTopRows },
+				{ top: 0, left: 3, rows: 2, hiddenTopRows: 1 },
+			);
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes("i=126"));
+			assert.ok(seq.includes("y=10,h=20"));
+			assert.strictEqual(stripTerminalSequences(line).trimEnd(), "L        R");
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
 	});
 
 	it("renders a top-cropped Sixel image inside an inset ScrollView", () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 4 });
 		try {
-			const image = renderImage(solidPngBase64(2, 12), { widthPx: 2, heightPx: 12 }, { maxWidthCells: 2 });
-			assert.ok(image);
-			assert.strictEqual(image.rows, 3);
-
-			const croppedLine = renderInsetTopCrop(image.sequence);
-			assert.deepStrictEqual(getImageMetadata(croppedLine), {
-				imageId: image.imageId,
-				columns: 2,
-				rows: 2,
-				sourceY: 4,
-				sourceHeight: 8,
-			});
-			assert.ok(croppedLine.includes('"1;1;2;8'));
-			assert.strictEqual(stripTerminalSequences(croppedLine).trimEnd(), "L        R");
+			const image = new Image(
+				solidPngBase64(2, 12),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3 },
+			);
+			const { line, placement } = renderInsetTopCrop(image);
+			assert.ok(placement);
+			assert.deepStrictEqual(
+				{
+					top: placement.top,
+					left: placement.left,
+					columns: placement.columns,
+					rows: placement.rows,
+					hiddenTopRows: placement.hiddenTopRows,
+				},
+				{ top: 0, left: 3, columns: 2, rows: 2, hiddenTopRows: 1 },
+			);
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes('"1;1;2;8'));
+			assert.strictEqual(stripTerminalSequences(line).trimEnd(), "L        R");
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
@@ -480,16 +523,20 @@ describe("viewport layout", () => {
 		setCellDimensions({ widthPx: 1, heightPx: 1 });
 		try {
 			const image = new Image(
-				"AAAA",
+				solidPngBase64(2, 4),
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 2, maxHeightCells: 4 },
-				{ widthPx: 2, heightPx: 4 },
 			);
-			const croppedLine = renderHStackTopCrop(image);
-			assert.ok(getImageMetadata(croppedLine));
-			assert.ok(croppedLine.includes("y=2,h=2,r=2"));
-			assert.strictEqual(stripTerminalSequences(croppedLine).trimEnd(), "      three");
+			const { line, placement } = renderHStackTopCrop(image);
+			assert.ok(placement);
+			assert.deepStrictEqual(
+				{ top: placement.top, left: placement.left, rows: placement.rows, hiddenTopRows: placement.hiddenTopRows },
+				{ top: 0, left: 0, rows: 2, hiddenTopRows: 2 },
+			);
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes("y=2,h=2"));
+			assert.strictEqual(stripTerminalSequences(line).trimEnd(), "      three");
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
@@ -505,21 +552,22 @@ describe("viewport layout", () => {
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 2, maxHeightCells: 4 },
-				{ widthPx: 2, heightPx: 4 },
 			);
-			const croppedLine = renderHStackTopCrop(image);
-			const metadata = getImageMetadata(croppedLine);
-			assert.ok(metadata && "sourceY" in metadata);
+			const { line, placement } = renderHStackTopCrop(image);
+			assert.ok(placement);
 			assert.deepStrictEqual(
 				{
-					columns: metadata.columns,
-					rows: metadata.rows,
-					sourceY: metadata.sourceY,
-					sourceHeight: metadata.sourceHeight,
+					top: placement.top,
+					left: placement.left,
+					columns: placement.columns,
+					rows: placement.rows,
+					hiddenTopRows: placement.hiddenTopRows,
 				},
-				{ columns: 2, rows: 2, sourceY: 2, sourceHeight: 2 },
+				{ top: 0, left: 0, columns: 2, rows: 2, hiddenTopRows: 2 },
 			);
-			assert.strictEqual(stripTerminalSequences(croppedLine).trimEnd(), "      three");
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes('"1;1;2;2'));
+			assert.strictEqual(stripTerminalSequences(line).trimEnd(), "      three");
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });

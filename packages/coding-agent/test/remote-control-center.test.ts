@@ -1445,7 +1445,7 @@ describe("RemoteControlCenterComponent", () => {
 
 			const placement = component.render(80).images[0]!;
 			expect(placement).toMatchObject({ protocol: "kitty", top: 1 });
-			const image = decodeKittyPng(placement.sequence);
+			const image = decodeKittyPng(placement.renderSequence(placement.hiddenTopRows, placement.rows)!);
 			// A canvas that exactly fills its cells is displayed 1:1 instead of being resampled.
 			expect(image.width).toBe(placement.columns * 9);
 			expect(image.height).toBe(placement.rows * 18);
@@ -1486,8 +1486,8 @@ describe("RemoteControlCenterComponent", () => {
 
 	it("falls back to text QR guidance when the terminal cannot draw the pairing image", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
-		// A single 1100 px cell already exceeds the Sixel raster budget, so the image render fails.
-		setCellDimensions({ widthPx: 1100, heightPx: 1100 });
+		// A 16_500 px cell exceeds the terminal image dimension limit (16_384 px), so image rendering falls back.
+		setCellDimensions({ widthPx: 16_500, heightPx: 20 });
 		const ticket = managedRelayTicket();
 		const backend = new FakeBackend({ kind: "online", status: status() });
 		const { component } = createComponent(backend, 24);

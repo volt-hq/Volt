@@ -412,6 +412,38 @@ function assertStagedWorkspaceFsAddon(stageDirectory, target) {
 	root.close();
 }
 
+function copyVoltImageAssets(stageDirectory, target) {
+	const nativeTarget = workspaceFsTarget(target);
+	const packageName = `@hansjm10/volt-image-${nativeTarget}`;
+	const binaryName = `volt-image.${nativeTarget}.node`;
+	let sourceAddon;
+	try {
+		sourceAddon = cjsRequire.resolve(`${packageName}/${binaryName}`);
+	} catch {
+		const wrapperRoot = dirname(cjsRequire.resolve("@hansjm10/volt-image/package.json"));
+		const localCandidate = join(wrapperRoot, binaryName);
+		if (existsSync(localCandidate)) sourceAddon = localCandidate;
+	}
+	if (!sourceAddon) {
+		throw new Error(`Missing native @hansjm10/volt-image binary for ${nativeTarget} (${packageName}/${binaryName})`);
+	}
+	assertRequiredFile(sourceAddon);
+	const destinationAddon = join(stageDirectory, "native", "volt-image", "prebuilds", nativeTarget, binaryName);
+	mkdirSync(dirname(destinationAddon), { recursive: true, mode: 0o755 });
+	copyFileSync(sourceAddon, destinationAddon);
+	chmodSync(destinationAddon, 0o644);
+
+	const wrapperRoot = dirname(cjsRequire.resolve("@hansjm10/volt-image/package.json"));
+	const destinationLicenses = join(stageDirectory, "LICENSES");
+	mkdirSync(destinationLicenses, { recursive: true, mode: 0o755 });
+	for (const licenseFile of ["LICENSE-MIT", "LICENSE-APACHE"]) {
+		const licenseSource = join(wrapperRoot, licenseFile);
+		if (existsSync(licenseSource)) {
+			copyFileSync(licenseSource, join(destinationLicenses, `volt-image-${licenseFile}.txt`));
+		}
+	}
+}
+
 function copyReleaseAssets(stageDirectory, target) {
 	for (const name of [
 		"package.json",
@@ -493,6 +525,7 @@ function copyReleaseAssets(stageDirectory, target) {
 		copyFileSync(helper, join(destination, "win32-console-mode.node"));
 	}
 	copyWorkspaceFsAssets(stageDirectory, target);
+	copyVoltImageAssets(stageDirectory, target);
 	copyQuickjsWasm(stageDirectory);
 }
 
@@ -516,6 +549,8 @@ function assertExternalImports(metafile) {
 			if (
 				externalImport.path === "@hansjm10/volt-iroh" ||
 				externalImport.path.startsWith("@hansjm10/volt-iroh/") ||
+				externalImport.path === "@hansjm10/volt-image" ||
+				externalImport.path.startsWith("@hansjm10/volt-image/") ||
 				ALLOWED_EXTERNAL_PACKAGES.has(externalImport.path)
 			) {
 				continue;
@@ -532,11 +567,18 @@ function assertExternalImports(metafile) {
 	if (bundledIroh.length > 0) {
 		throw new Error(`The standalone bundle embedded @hansjm10/volt-iroh:\n${bundledIroh.join("\n")}`);
 	}
+	const bundledImage = Object.keys(metafile.inputs ?? {}).filter((path) =>
+		path.replaceAll("\\", "/").includes("node_modules/@hansjm10/volt-image/"),
+	);
+	if (bundledImage.length > 0) {
+		throw new Error(`The standalone bundle embedded @hansjm10/volt-image:\n${bundledImage.join("\n")}`);
+	}
 }
 
 function assertStagedBinarySidecars(stageDirectory, target) {
 	const expectedNativeSidecars = [
 		`native/workspace-fs/prebuilds/${workspaceFsTarget(target)}/workspace-fs.node`,
+		`native/volt-image/prebuilds/${workspaceFsTarget(target)}/volt-image.${workspaceFsTarget(target)}.node`,
 	];
 	if (target.startsWith("darwin-")) {
 		expectedNativeSidecars.push(`native/darwin/prebuilds/${target}/darwin-modifiers.node`);
@@ -650,7 +692,13 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 			"import.meta.resolve": "undefined",
 			"import.meta.url": "undefined",
 		},
-		external: ["@hansjm10/volt-iroh", "@hansjm10/volt-iroh/*", ...ALLOWED_EXTERNAL_PACKAGES],
+		external: [
+			"@hansjm10/volt-iroh",
+			"@hansjm10/volt-iroh/*",
+			"@hansjm10/volt-image",
+			"@hansjm10/volt-image/*",
+			...ALLOWED_EXTERNAL_PACKAGES,
+		],
 	});
 	assertExternalImports(result.metafile);
 

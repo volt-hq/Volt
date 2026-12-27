@@ -1,24 +1,39 @@
-import { cropImageLine } from "./terminal-image.ts";
 import { visibleWidth } from "./utils.ts";
+
+export interface ImagePlacementRenderOptions {
+	/** Kitty only: emit a placement-only command (`a=p`) instead of transmitting image bytes. */
+	readonly placementOnly?: boolean;
+	/** Kitty only: allow terminal cursor advance after placement. Defaults to false. */
+	readonly moveCursor?: boolean;
+}
 
 export interface ImagePlacement {
 	/** First row occupied by the image, relative to the rendered lines. */
 	readonly top: number;
-	/** Row containing the terminal image sequence, relative to the rendered lines. */
-	readonly anchor: number;
 	/** First occupied terminal column. */
 	readonly left: number;
 	readonly columns: number;
 	readonly rows: number;
 	readonly protocol: "kitty" | "iterm2" | "sixel";
+	/** Stable identifier used for Kitty placement reuse/cleanup and resource tracking. */
 	readonly imageId?: number;
-	/** Image-only terminal sequence used when layout must relocate or crop the placement. */
-	readonly sequence: string;
-	/** Whether sequence is an exact substring of the anchor line. */
-	readonly exactSequence: boolean;
+	/** Rows clipped off the top of the source image by viewport scrolling or slicing. */
+	readonly hiddenTopRows: number;
+	/** Stable identity token that changes only when source bytes, dimensions, or quality change. */
+	readonly contentKey: unknown;
+	/** Estimated wire payload bytes (used for Kitty offscreen cache eviction). */
+	readonly transmissionBytes?: number;
+	/** Estimated decoded pixel bytes (used for Kitty offscreen cache eviction). */
+	readonly decodedBytes?: number;
+	/** Materialize protocol escape bytes for `[hiddenTopRows, hiddenTopRows + rows)` at terminal write time. */
+	readonly renderSequence: (
+		hiddenTopRows: number,
+		visibleRows: number,
+		options?: ImagePlacementRenderOptions,
+	) => string | null;
 }
 
-/** Complete component render output. Image placements are always explicit. */
+/** Complete component render output. Lines hold plain/styled text; images are always out-of-band. */
 export interface RenderFrame {
 	readonly lines: readonly string[];
 	readonly images: readonly ImagePlacement[];
@@ -28,6 +43,27 @@ export function createRenderFrame(lines: readonly string[], images: readonly Ima
 	return { lines, images };
 }
 
+export function imagePlacementsEqual(a: ImagePlacement, b: ImagePlacement): boolean {
+	return (
+		a.top === b.top &&
+		a.left === b.left &&
+		a.columns === b.columns &&
+		a.rows === b.rows &&
+		a.protocol === b.protocol &&
+		a.imageId === b.imageId &&
+		a.hiddenTopRows === b.hiddenTopRows &&
+		a.contentKey === b.contentKey
+	);
+}
+
+export function imagePlacementListsEqual(a: readonly ImagePlacement[], b: readonly ImagePlacement[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (!imagePlacementsEqual(a[i]!, b[i]!)) return false;
+	}
+	return true;
+}
+
 export function translateRenderFrame(frame: RenderFrame, rows: number, columns: number): RenderFrame {
 	if (rows === 0 && columns === 0) return frame;
 	return createRenderFrame(
@@ -35,7 +71,6 @@ export function translateRenderFrame(frame: RenderFrame, rows: number, columns: 
 		frame.images.map((image) => ({
 			...image,
 			top: image.top + rows,
-			anchor: image.anchor + rows,
 			left: image.left + columns,
 		})),
 	);
@@ -54,15 +89,15 @@ export function concatRenderFrames(frames: readonly RenderFrame[], gap = 0): Ren
 		// A spread passes every line as a call argument and throws RangeError for large frames.
 		for (const line of frame.lines) lines.push(line);
 		for (const image of frame.images) {
-			images.push({ ...image, top: image.top + top, anchor: image.anchor + top });
+			images.push({ ...image, top: image.top + top });
 		}
 	}
 	return createRenderFrame(lines, images);
 }
 
 /**
- * Slice frame rows and retain placements whose anchor and occupied rows remain visible.
- * Callers that can cut through an image should first choose an image-safe boundary.
+ * Slice frame rows and clip placements to the visible range.
+ * iTerm2 placements are dropped when partially clipped because OSC 1337 cannot crop vertically.
  */
 export function sliceRenderFrame(frame: RenderFrame, start: number, end = frame.lines.length): RenderFrame {
 	const safeStart = Math.max(0, Math.min(frame.lines.length, Math.floor(start)));
@@ -72,27 +107,18 @@ export function sliceRenderFrame(frame: RenderFrame, start: number, end = frame.
 	for (const image of frame.images) {
 		const visibleTop = Math.max(safeStart, image.top);
 		const visibleBottom = Math.min(safeEnd, image.top + image.rows);
-		if (visibleBottom <= visibleTop || image.anchor < safeStart || image.anchor >= safeEnd) continue;
+		if (visibleBottom <= visibleTop) continue;
 
-		const hiddenRows = visibleTop - image.top;
+		const hiddenDelta = visibleTop - image.top;
 		const visibleRows = visibleBottom - visibleTop;
-		const partial = hiddenRows > 0 || visibleRows < image.rows;
-		const anchor = image.anchor - safeStart;
-		if (partial && image.protocol === "iterm2") {
-			if (image.exactSequence) lines[anchor] = lines[anchor]?.replace(image.sequence, "") ?? "";
-			continue;
-		}
+		const partial = hiddenDelta > 0 || visibleRows < image.rows;
+		if (partial && image.protocol === "iterm2") continue;
 
-		const sequence = partial ? cropImageLine(image.sequence, hiddenRows, visibleRows) : image.sequence;
-		if (image.exactSequence && sequence !== image.sequence) {
-			lines[anchor] = lines[anchor]?.replace(image.sequence, sequence) ?? sequence;
-		}
 		images.push({
 			...image,
 			top: visibleTop - safeStart,
-			anchor,
 			rows: visibleRows,
-			sequence,
+			hiddenTopRows: image.hiddenTopRows + hiddenDelta,
 		});
 	}
 	return createRenderFrame(lines, images);
@@ -112,7 +138,6 @@ export function spliceRenderFrameRows(
 	const images: ImagePlacement[] = insert.images.map((image) => ({
 		...image,
 		top: image.top + safeStart,
-		anchor: image.anchor + safeStart,
 	}));
 
 	for (const image of frame.images) {
@@ -125,12 +150,10 @@ export function spliceRenderFrameRows(
 			if (safeStart <= image.top && deleteEnd >= imageEnd) continue;
 			throw new Error(`Render-frame row deletion splits an image at rows ${safeStart}-${deleteEnd}`);
 		}
-		images.push(
-			image.top >= deleteEnd ? { ...image, top: image.top + delta, anchor: image.anchor + delta } : { ...image },
-		);
+		images.push(image.top >= deleteEnd ? { ...image, top: image.top + delta } : { ...image });
 	}
 
-	images.sort((left, right) => left.top - right.top || left.anchor - right.anchor || left.left - right.left);
+	images.sort((left, right) => left.top - right.top || left.left - right.left);
 	return createRenderFrame(
 		[...frame.lines.slice(0, safeStart), ...insert.lines, ...frame.lines.slice(deleteEnd)],
 		images,
@@ -139,14 +162,8 @@ export function spliceRenderFrameRows(
 
 /** Replace line text without changing row count or image positions. */
 export function mapRenderFrameLines(frame: RenderFrame, mapLine: (line: string, row: number) => string): RenderFrame {
-	const lines = frame.lines.map(mapLine);
-	for (const image of frame.images) {
-		if (image.exactSequence && !lines[image.anchor]?.includes(image.sequence)) {
-			throw new Error(`Render-frame line transform removed an image sequence at row ${image.anchor}`);
-		}
-	}
 	return createRenderFrame(
-		lines,
+		frame.lines.map(mapLine),
 		frame.images.map((image) => ({ ...image })),
 	);
 }
