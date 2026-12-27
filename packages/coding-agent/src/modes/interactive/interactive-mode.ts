@@ -4334,7 +4334,9 @@ export class InteractiveMode {
 					await this.clientConnected.promise;
 					await this.store.settled();
 					if (this.input.bashRunning()) {
-						this.showWarning("A bash command is already running. Press Esc to cancel it first.");
+						this.showWarning(
+							`A bash command is already running. Press ${keyText("app.interrupt")} to cancel it first.`,
+						);
 						this.putTextInEditor([text]);
 						return;
 					}
