@@ -5846,6 +5846,7 @@ export class InteractiveMode {
 	/** Put `texts` before the editor's draft. */
 	private putTextInEditor(texts: readonly string[]): void {
 		this.editor.setText([...texts, this.editor.getText()].filter((text) => text.trim()).join("\n\n"));
+		this.ui.requestRender();
 	}
 
 	// =========================================================================

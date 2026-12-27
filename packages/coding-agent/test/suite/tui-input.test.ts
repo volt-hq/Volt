@@ -16,13 +16,15 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionFactory } from "../../src/core/extensions/index.ts";
-import { queuedInput } from "../../src/modes/interactive/client/input.ts";
+import { queuedInput, type TuiInput } from "../../src/modes/interactive/client/input.ts";
 import type { CustomEditor } from "../../src/modes/interactive/components/custom-editor.ts";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
+import * as attachments from "../../src/modes/interactive/prompt-image-attachments.ts";
 import { lastAssistantText } from "../utilities/session-reads.ts";
 import { createTuiHarness, type TuiHarness, type TuiHarnessOptions, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = {
+	input: TuiInput;
 	editor: CustomEditor;
 	defaultEditor: CustomEditor;
 	inputDiagnostics: readonly { message: string }[];
@@ -184,6 +186,85 @@ describe("the TUI's input as intents", () => {
 		await tui.store.client.waitForIdle(10_000);
 		expect(userTexts(session)).toEqual(["work on it"]);
 		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+	});
+
+	describe.each(["regular", "fullscreen"] as const)("regression #1897: Escape (%s)", (tuiMode) => {
+		it.each([
+			{ picture: false, draft: "" },
+			{ picture: false, draft: "unsent draft" },
+			{ picture: true, draft: "unsent draft" },
+		])(
+			"shows withdrawn messages after the stopped turn was already drawn (picture: $picture, draft: '$draft')",
+			async ({ picture, draft }) => {
+				const { harness, tui, access } = await start({ tuiMode });
+				const image = join(harness.tempDir, "tiny.png");
+				const steering = picture ? `steer here "${image}"` : "steer here";
+				if (picture) {
+					writeFileSync(image, Buffer.from(TINY_PNG_BASE64, "base64"));
+					// Keep the path on one row even under a long temporary directory.
+					tui.terminal.resize(Math.max(100, steering.length + 20), tui.terminal.rows);
+				}
+				const turn = heldTurn("never");
+				harness.faux.setResponses([turn.response]);
+				submit(tui, "work on it");
+				await turn.started;
+				await runsTurn(tui);
+				submit(tui, "follow this", ALT_ENTER);
+				await vi.waitFor(() => expect(tui.screen()).toContain("Follow-up: follow this"));
+				submit(tui, steering);
+				await vi.waitFor(
+					() => {
+						expect(tui.screen()).toContain("Steering: steer here");
+						if (picture) expect(tui.screen()).toContain("[attached tiny.png as image]");
+					},
+					{ timeout: 10_000 },
+				);
+				if (draft) tui.terminal.sendInput(draft);
+
+				// Let the host stop the turn and empty the queue. Hold only the result for the editor.
+				const interrupt = access.input.interrupt.bind(access.input);
+				const stopped = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				vi.spyOn(access.input, "interrupt").mockImplementationOnce(async (target) => {
+					const withdrawn = await interrupt(target);
+					stopped.resolve();
+					await release.promise;
+					return withdrawn;
+				});
+				tui.terminal.sendInput(ESC);
+				await stopped.promise;
+				await tui.store.client.waitForIdle(10_000);
+
+				// Only drain pending writes: asking the TUI to render would hide a stale editor.
+				const visible = async () => {
+					await tui.terminal.waitForRender();
+					const rows = tui.terminal.getViewport();
+					const top = rows.findIndex((row) => row.startsWith("╭") && row.includes("ASK VOLT"));
+					const bottom = rows.findIndex((row, i) => i > top && row.startsWith("╰"));
+					expect(top).toBeGreaterThanOrEqual(0);
+					expect(bottom).toBeGreaterThan(top);
+					return {
+						transcript: rows.slice(0, top).join("\n").trim(),
+						editor: rows
+							.slice(top + 1, bottom)
+							.map((row) => row.slice(1, -1).trim())
+							.join("\n"),
+					};
+				};
+				const before = await visible();
+				expect(before.transcript).toContain("[aborted]");
+				expect(tui.screen()).not.toMatch(/Working\.\.\.|Steering:|Follow-up:|steer here|follow this/);
+
+				const reads = vi.spyOn(attachments, "collectPromptImageAttachments");
+				release.resolve();
+				const expected = draft ? `${steering}\n\nfollow this\n\n${draft}` : `${steering}\n\nfollow this`;
+				await vi.waitFor(() => expect(access.editor.getText()).toBe(expected));
+				await Promise.all(reads.mock.results.map((read) => read.value));
+				const after = await visible();
+				expect(after.editor).toBe(expected);
+				expect(after.transcript).toBe(before.transcript);
+			},
+		);
 	});
 
 	it("queues what is sent during a compaction on the host, and delivers it once the compaction ends", async () => {
