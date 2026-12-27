@@ -438,12 +438,18 @@ describe("image_gen tool", () => {
 		const cwd = await createTempDir();
 		const outputPath = join(cwd, "existing.png");
 		const original = Buffer.from("existing output");
-		const truncatedPng = Buffer.from(PNG_BASE64, "base64").subarray(0, 32).toString("base64");
+		const validPngBytes = Buffer.from(PNG_BASE64, "base64");
+		const truncatedPng = validPngBytes.subarray(0, 32).toString("base64");
+		const truncatedIendPng = validPngBytes.subarray(0, validPngBytes.length - 4).toString("base64");
+		const corruptIendCrcBytes = Buffer.from(validPngBytes);
+		corruptIendCrcBytes[corruptIendCrcBytes.length - 1] ^= 0xff;
 		const cases = [
 			{ data: "%%%%", error: "invalid base64 image data" },
 			{ data: ` ${PNG_BASE64} `, error: "invalid base64 image data" },
 			{ data: GIF_BASE64, error: "non-PNG image data" },
 			{ data: truncatedPng, error: "malformed PNG image data" },
+			{ data: truncatedIendPng, error: "malformed PNG image data" },
+			{ data: corruptIendCrcBytes.toString("base64"), error: "malformed PNG image data" },
 		];
 
 		for (const testCase of cases) {

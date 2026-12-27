@@ -144,11 +144,7 @@ export function createReadToolDefinition(
 									const resized = await resizeImage(buffer, mimeType);
 									if (aborted) throw new Error("Operation aborted");
 									if (!resized) {
-										const reason =
-											mimeType === "image/webp"
-												? "WebP exceeds the inline limits and Volt does not include a local WebP resize codec."
-												: "Image could not be resized below the inline image size limit.";
-										let textNote = `Read image file [${mimeType}]\n[Image omitted: ${reason}]`;
+										let textNote = `Read image file [${mimeType}]\n[Image omitted: Image could not be resized below the inline image size limit.]`;
 										if (nonVisionImageNote) textNote += `\n${nonVisionImageNote}`;
 										content = [{ type: "text", text: textNote }];
 									} else {

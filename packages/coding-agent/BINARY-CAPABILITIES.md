@@ -31,9 +31,10 @@ Authenticode-signed; verify the release archive against the published
 injection, not Developer ID notarized.
 
 Image resizing, PNG conversion, and inline Kitty, iTerm2, and Sixel terminal
-previews in `volt` decode PNG, JPEG, GIF, static WebP, and BMP via the staged
+previews in `volt` decode PNG, JPEG, GIF, WebP, and BMP via the staged
 `@hansjm10/volt-image` addon (animated GIF/WebP pass through unchanged when
-already within inline limits).
+already within inline limits, or fall back to a resized still frame when
+oversized).
 
 See `THIRD-PARTY-NOTICES.md` and the archive's generated
 `binary-license-manifest.json` for the exact embedded runtime and JavaScript

@@ -14,6 +14,7 @@ import { resizeImage } from "../src/utils/image-resize.ts";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+const TINY_WEBP_BASE64 = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
 
 describe("image resize callers", () => {
 	let testDir: string;
@@ -49,5 +50,21 @@ describe("image resize callers", () => {
 
 		expect(result.images).toHaveLength(0);
 		expect(result.text).toContain("Image omitted");
+	});
+
+	it("does not report obsolete missing-WebP-codec messages when a WebP cannot be resized", async () => {
+		const webpPath = join(testDir, "test.webp");
+		writeFileSync(webpPath, Buffer.from(TINY_WEBP_BASE64, "base64"));
+
+		const tool = createReadTool(testDir);
+		const readResult = await tool.execute("test-read-webp", { path: webpPath });
+		const readText = (readResult.content[0] as { type: "text"; text: string }).text;
+		expect(readText).toContain("Image could not be resized below the inline image size limit.");
+		expect(readText).not.toContain("WebP resize codec");
+
+		const cliResult = await processFileArguments([webpPath]);
+		expect(cliResult.images).toHaveLength(0);
+		expect(cliResult.text).toContain("Image could not be resized below the inline image size limit.");
+		expect(cliResult.text).not.toContain("WebP resize codec");
 	});
 });

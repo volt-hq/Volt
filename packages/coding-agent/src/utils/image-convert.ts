@@ -1,5 +1,10 @@
 import { loadVoltImage } from "./volt-image.ts";
 
+/** Whether the native `@hansjm10/volt-image` codec is available in this installation. */
+export function isImageCodecAvailable(): boolean {
+	return loadVoltImage() !== null;
+}
+
 /**
  * Decode any supported image format (PNG, JPEG, GIF, WebP, BMP) and re-encode as PNG
  * off the main thread via `@hansjm10/volt-image`.

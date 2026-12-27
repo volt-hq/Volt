@@ -1,10 +1,10 @@
 {
 	"schemaVersion": 1,
 	"package": "@hansjm10/volt-image",
-	"version": "0.2.1",
+	"version": "0.2.2",
 	"sourceRepository": "https://github.com/volt-hq/volt-image",
-	"sourceCommit": "14f4f50bc93fb3a2295f0507777f6821b9422b18",
-	"cargoLockSha256": "5680c7212844b2ea87862dc48802a929603550c76373151bbcf48f9951b975ed",
+	"sourceCommit": "5ecc38f2856b6406034f2d323ef2cd7964f2c6b9",
+	"cargoLockSha256": "de99376b166c704ab0cf4193885850418c0d1f46366b9682919bff81cd4b6bb7",
 	"packages": [
 		{
 			"name": "adler2",
@@ -13,15 +13,15 @@
 			"license": "0BSD OR MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/adler2-2.0.1/LICENSE-0BSD",
+					"path": "compliance/volt-image-0.2.2/adler2-2.0.1/LICENSE-0BSD",
 					"sha256": "861399f8c21c042b110517e76dc6b63a2b334276c8cf17412fc3c8908ca8dc17"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/adler2-2.0.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/adler2-2.0.1/LICENSE-APACHE",
 					"sha256": "8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/adler2-2.0.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/adler2-2.0.1/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -33,11 +33,11 @@
 			"license": "Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/autocfg-1.5.2/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/autocfg-1.5.2/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/autocfg-1.5.2/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/autocfg-1.5.2/LICENSE-MIT",
 					"sha256": "27995d58ad5c1145c1a8cd86244ce844886958a35eb2b78c6b772748669999ac"
 				}
 			]
@@ -49,11 +49,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/base64-0.22.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/base64-0.22.1/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/base64-0.22.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/base64-0.22.1/LICENSE-MIT",
 					"sha256": "0dd882e53de11566d50f8e8e2d5a651bcf3fabee4987d70f306233cf39094ba7"
 				}
 			]
@@ -65,11 +65,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/bitflags-2.13.2/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/bitflags-2.13.2/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/bitflags-2.13.2/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/bitflags-2.13.2/LICENSE-MIT",
 					"sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
 				}
 			]
@@ -81,7 +81,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/bitvec-1.1.1/LICENSE.txt",
+					"path": "compliance/volt-image-0.2.2/bitvec-1.1.1/LICENSE.txt",
 					"sha256": "411781fd38700f2357a14126d0ab048164ab881f1dcb335c1bb932e232c9a2f5"
 				}
 			]
@@ -93,11 +93,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/by_address-1.2.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/by_address-1.2.1/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/by_address-1.2.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/by_address-1.2.1/LICENSE-MIT",
 					"sha256": "daa94322de7eab889e055932396160395bd8e3af82f56ae8c419d3049111da72"
 				}
 			]
@@ -109,15 +109,15 @@
 			"license": "Zlib OR Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/bytemuck_derive-1.12.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/bytemuck_derive-1.12.1/LICENSE-APACHE",
 					"sha256": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/bytemuck_derive-1.12.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/bytemuck_derive-1.12.1/LICENSE-MIT",
 					"sha256": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/bytemuck_derive-1.12.1/LICENSE-ZLIB",
+					"path": "compliance/volt-image-0.2.2/bytemuck_derive-1.12.1/LICENSE-ZLIB",
 					"sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
 				}
 			]
@@ -129,15 +129,15 @@
 			"license": "Zlib OR Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/bytemuck-1.25.2/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/bytemuck-1.25.2/LICENSE-APACHE",
 					"sha256": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/bytemuck-1.25.2/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/bytemuck-1.25.2/LICENSE-MIT",
 					"sha256": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/bytemuck-1.25.2/LICENSE-ZLIB",
+					"path": "compliance/volt-image-0.2.2/bytemuck-1.25.2/LICENSE-ZLIB",
 					"sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
 				}
 			]
@@ -149,7 +149,7 @@
 			"license": "Unlicense OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/byteorder-lite-0.1.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/byteorder-lite-0.1.0/LICENSE-MIT",
 					"sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
 				}
 			]
@@ -161,11 +161,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/cfg-if-1.0.5/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/cfg-if-1.0.5/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/cfg-if-1.0.5/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/cfg-if-1.0.5/LICENSE-MIT",
 					"sha256": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397"
 				}
 			]
@@ -177,7 +177,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/color_quant-1.1.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/color_quant-1.1.0/LICENSE",
 					"sha256": "592dc80f1a865d20d61a2006a2d29ce34a2bc28cd7e868ab300fdeed6da154ca"
 				}
 			]
@@ -189,7 +189,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/convert_case-0.12.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/convert_case-0.12.0/LICENSE",
 					"sha256": "aed7b1758e35afa0cd0fde059d61950747ca11cd0e5e169cb21c11608daed772"
 				}
 			]
@@ -201,11 +201,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/crc32fast-1.5.6/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/crc32fast-1.5.6/LICENSE-APACHE",
 					"sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/crc32fast-1.5.6/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/crc32fast-1.5.6/LICENSE-MIT",
 					"sha256": "61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf"
 				}
 			]
@@ -217,11 +217,11 @@
 			"license": "Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/ctor-1.0.15/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/ctor-1.0.15/LICENSE-APACHE",
 					"sha256": "a8ad31b1c3f40dca5a84119351b8fa8ddc868edd77fad8a8ebf6d8f2d16fa4ae"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/ctor-1.0.15/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/ctor-1.0.15/LICENSE-MIT",
 					"sha256": "bccaa8b6c09f94e81f06696e179dbe058464bbdfbc823b6d49cada1d71e84ac3"
 				}
 			]
@@ -233,11 +233,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/document-features-0.2.12/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/document-features-0.2.12/LICENSE-APACHE",
 					"sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/document-features-0.2.12/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/document-features-0.2.12/LICENSE-MIT",
 					"sha256": "aa893340d14b9844625be6a50ac644169a01b52f0211cbf81b09e1874c8cd81d"
 				}
 			]
@@ -249,11 +249,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/fast_image_resize-5.5.0/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/fast_image_resize-5.5.0/LICENSE-APACHE",
 					"sha256": "5caa63b85f1c4683ed495f09991128fd777fda36066e2fcdf0f8533212776ed1"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/fast_image_resize-5.5.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/fast_image_resize-5.5.0/LICENSE-MIT",
 					"sha256": "59c7bec3a007a291de2369c504545cb61b5f4d7ac9893e50d523f2aff4fcc7c6"
 				}
 			]
@@ -265,11 +265,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/fdeflate-0.3.7/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/fdeflate-0.3.7/LICENSE-APACHE",
 					"sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/fdeflate-0.3.7/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/fdeflate-0.3.7/LICENSE-MIT",
 					"sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3"
 				}
 			]
@@ -281,11 +281,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/flate2-1.1.11/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/flate2-1.1.11/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/flate2-1.1.11/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/flate2-1.1.11/LICENSE-MIT",
 					"sha256": "025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112"
 				}
 			]
@@ -297,7 +297,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/funty-2.0.0/LICENSE.txt",
+					"path": "compliance/volt-image-0.2.2/funty-2.0.0/LICENSE.txt",
 					"sha256": "f790cc576999f5998c766d3d26d7d64dc368e805a98461484f65e8d961ec6d9f"
 				}
 			]
@@ -309,11 +309,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-channel-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-channel-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-channel-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-channel-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -325,11 +325,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-core-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-core-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-core-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-core-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -341,11 +341,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-executor-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-executor-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-executor-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-executor-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -357,11 +357,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-io-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-io-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-io-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-io-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -373,11 +373,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-macro-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-macro-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-macro-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-macro-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -389,11 +389,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-sink-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-sink-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-sink-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-sink-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -405,11 +405,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-task-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-task-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-task-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-task-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -421,11 +421,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-util-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-util-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-util-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-util-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -437,11 +437,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/futures-0.3.34/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/futures-0.3.34/LICENSE-APACHE",
 					"sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/futures-0.3.34/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/futures-0.3.34/LICENSE-MIT",
 					"sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
 				}
 			]
@@ -453,11 +453,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/gif-0.14.2/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/gif-0.14.2/LICENSE-APACHE",
 					"sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/gif-0.14.2/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/gif-0.14.2/LICENSE-MIT",
 					"sha256": "77257f3d2181236b1aee78920238062ae64efe13c5d858b2db126e79c9e1b14f"
 				}
 			]
@@ -469,11 +469,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/icy_sixel-0.7.0/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/icy_sixel-0.7.0/LICENSE-APACHE",
 					"sha256": "66aaf920a0396276850341369ef155613b76ee53115eaeca2df61efedeb27043"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/icy_sixel-0.7.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/icy_sixel-0.7.0/LICENSE-MIT",
 					"sha256": "7110f70a51841ce71ec9a2a156db30561aba84d3ad2323ef88ede17c9aa34ba0"
 				}
 			]
@@ -485,11 +485,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/image-webp-0.2.5/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/image-webp-0.2.5/LICENSE-APACHE",
 					"sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/image-webp-0.2.5/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/image-webp-0.2.5/LICENSE-MIT",
 					"sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3"
 				}
 			]
@@ -501,11 +501,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/image-0.25.10/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/image-0.25.10/LICENSE-APACHE",
 					"sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/image-0.25.10/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/image-0.25.10/LICENSE-MIT",
 					"sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3"
 				}
 			]
@@ -517,11 +517,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/libc-0.2.192/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/libc-0.2.192/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/libc-0.2.192/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/libc-0.2.192/LICENSE-MIT",
 					"sha256": "123a331b5dbf04c30097fa43b8f858bc85df671fe776de498d01f3d6b7c1f69e"
 				}
 			]
@@ -533,7 +533,7 @@
 			"license": "ISC",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/libloading-0.9.1/LICENSE",
+					"path": "compliance/volt-image-0.2.2/libloading-0.9.1/LICENSE",
 					"sha256": "b29f8b01452350c20dd1af16ef83b598fea3053578ccc1c7a0ef40e57be2620f"
 				}
 			]
@@ -545,7 +545,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/libm-0.2.16/LICENSE.txt",
+					"path": "compliance/volt-image-0.2.2/libm-0.2.16/LICENSE.txt",
 					"sha256": "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
 				}
 			]
@@ -557,11 +557,11 @@
 			"license": "Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/link-section-0.19.5/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/link-section-0.19.5/LICENSE-APACHE",
 					"sha256": "a8ad31b1c3f40dca5a84119351b8fa8ddc868edd77fad8a8ebf6d8f2d16fa4ae"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/link-section-0.19.5/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/link-section-0.19.5/LICENSE-MIT",
 					"sha256": "bccaa8b6c09f94e81f06696e179dbe058464bbdfbc823b6d49cada1d71e84ac3"
 				}
 			]
@@ -573,11 +573,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/litrs-1.1.0/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/litrs-1.1.0/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/litrs-1.1.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/litrs-1.1.0/LICENSE-MIT",
 					"sha256": "7dc1552e88f49132cb358b1b962fc5e79fa42d70bcbb88c526d33e45b8e98036"
 				}
 			]
@@ -589,11 +589,11 @@
 			"license": "Unlicense OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/memchr-2.8.4/COPYING",
+					"path": "compliance/volt-image-0.2.2/memchr-2.8.4/COPYING",
 					"sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/memchr-2.8.4/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/memchr-2.8.4/LICENSE-MIT",
 					"sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
 				}
 			]
@@ -605,19 +605,19 @@
 			"license": "MIT OR Zlib OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.8.9/LICENSE",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.8.9/LICENSE",
 					"sha256": "4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.8.9/LICENSE-APACHE.md",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.8.9/LICENSE-APACHE.md",
 					"sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.8.9/LICENSE-MIT.md",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.8.9/LICENSE-MIT.md",
 					"sha256": "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.8.9/LICENSE-ZLIB.md",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.8.9/LICENSE-ZLIB.md",
 					"sha256": "0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39"
 				}
 			]
@@ -629,19 +629,19 @@
 			"license": "MIT OR Zlib OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.9.1/LICENSE",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.9.1/LICENSE",
 					"sha256": "4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.9.1/LICENSE-APACHE.md",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.9.1/LICENSE-APACHE.md",
 					"sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.9.1/LICENSE-MIT.md",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.9.1/LICENSE-MIT.md",
 					"sha256": "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/miniz_oxide-0.9.1/LICENSE-ZLIB.md",
+					"path": "compliance/volt-image-0.2.2/miniz_oxide-0.9.1/LICENSE-ZLIB.md",
 					"sha256": "0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39"
 				}
 			]
@@ -653,11 +653,11 @@
 			"license": "BSD-3-Clause OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/moxcms-0.8.2/LICENSE-APACHE.md",
+					"path": "compliance/volt-image-0.2.2/moxcms-0.8.2/LICENSE-APACHE.md",
 					"sha256": "90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/moxcms-0.8.2/LICENSE.md",
+					"path": "compliance/volt-image-0.2.2/moxcms-0.8.2/LICENSE.md",
 					"sha256": "2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff"
 				}
 			]
@@ -669,7 +669,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/napi-build-2.8.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/napi-build-2.8.0/LICENSE",
 					"sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
 					"source": "https://github.com/napi-rs/napi-rs/blob/9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
 				}
@@ -682,7 +682,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/napi-derive-backend-9.0.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/napi-derive-backend-9.0.0/LICENSE",
 					"sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
 					"source": "https://github.com/napi-rs/napi-rs/blob/9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
 				}
@@ -695,7 +695,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/napi-derive-3.9.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/napi-derive-3.9.0/LICENSE",
 					"sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
 					"source": "https://github.com/napi-rs/napi-rs/blob/9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
 				}
@@ -708,7 +708,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/napi-sys-3.4.1/LICENSE",
+					"path": "compliance/volt-image-0.2.2/napi-sys-3.4.1/LICENSE",
 					"sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
 					"source": "https://github.com/napi-rs/napi-rs/blob/9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
 				}
@@ -721,7 +721,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/napi-3.18.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/napi-3.18.0/LICENSE",
 					"sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
 					"source": "https://github.com/napi-rs/napi-rs/blob/9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
 				}
@@ -734,11 +734,11 @@
 			"license": "Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/nohash-hasher-0.2.0/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/nohash-hasher-0.2.0/LICENSE-APACHE",
 					"sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/nohash-hasher-0.2.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/nohash-hasher-0.2.0/LICENSE-MIT",
 					"sha256": "ec353d4fecf7963b4c054384557e5dbc3c7a717997eb4a3815b315721a6aa75a"
 				}
 			]
@@ -750,11 +750,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/num-traits-0.2.19/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/num-traits-0.2.19/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/num-traits-0.2.19/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/num-traits-0.2.19/LICENSE-MIT",
 					"sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
 				}
 			]
@@ -766,7 +766,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/ordered-float-5.4.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/ordered-float-5.4.0/LICENSE-MIT",
 					"sha256": "f7715d38a3fa1b4ac97c5729740752505a39cb92ee83ab5b102aeb5eaa7cdea4"
 				}
 			]
@@ -778,11 +778,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/palette_derive-0.7.7/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/palette_derive-0.7.7/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/palette_derive-0.7.7/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/palette_derive-0.7.7/LICENSE-MIT",
 					"sha256": "be1313a4b07ab509c80083966cdd209a7d81d75cd57fcea24441fc9041ccf184"
 				}
 			]
@@ -794,7 +794,7 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/palette_math-0.7.7/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/palette_math-0.7.7/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				}
 			]
@@ -806,11 +806,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/palette-0.7.7/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/palette-0.7.7/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/palette-0.7.7/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/palette-0.7.7/LICENSE-MIT",
 					"sha256": "be1313a4b07ab509c80083966cdd209a7d81d75cd57fcea24441fc9041ccf184"
 				}
 			]
@@ -822,11 +822,11 @@
 			"license": "Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/pin-project-lite-0.2.19/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/pin-project-lite-0.2.19/LICENSE-APACHE",
 					"sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/pin-project-lite-0.2.19/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/pin-project-lite-0.2.19/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -838,11 +838,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/png-0.18.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/png-0.18.1/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/png-0.18.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/png-0.18.1/LICENSE-MIT",
 					"sha256": "eaf40297c75da471f7cda1f3458e8d91b4b2ec866e609527a13acfa93b638652"
 				}
 			]
@@ -854,11 +854,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/proc-macro2-1.0.109/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/proc-macro2-1.0.109/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/proc-macro2-1.0.109/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/proc-macro2-1.0.109/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -870,11 +870,11 @@
 			"license": "BSD-3-Clause OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/pxfm-0.2.4/LICENSE-APACHE.md",
+					"path": "compliance/volt-image-0.2.2/pxfm-0.2.4/LICENSE-APACHE.md",
 					"sha256": "90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/pxfm-0.2.4/LICENSE.md",
+					"path": "compliance/volt-image-0.2.2/pxfm-0.2.4/LICENSE.md",
 					"sha256": "2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff"
 				}
 			]
@@ -886,12 +886,12 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/quantette-0.6.0/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/quantette-0.6.0/LICENSE-APACHE",
 					"sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
 					"source": "https://github.com/IanManske/quantette/blob/066855ad3efb4143c3b901c812f80b9b17f8f303/LICENSE-APACHE"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/quantette-0.6.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/quantette-0.6.0/LICENSE-MIT",
 					"sha256": "8f2b430687de9562bfac3b9c2e58d5989d2f0b95772928e94c23a942878c919a",
 					"source": "https://github.com/IanManske/quantette/blob/066855ad3efb4143c3b901c812f80b9b17f8f303/LICENSE-MIT"
 				}
@@ -904,11 +904,11 @@
 			"license": "MIT/Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/quick-error-2.0.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/quick-error-2.0.1/LICENSE-APACHE",
 					"sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/quick-error-2.0.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/quick-error-2.0.1/LICENSE-MIT",
 					"sha256": "058f01fe181608d027fcde7e528fc03ea3cf90f30903c407644b0a9bbc54f500"
 				}
 			]
@@ -920,11 +920,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/quote-1.0.47/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/quote-1.0.47/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/quote-1.0.47/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/quote-1.0.47/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -936,7 +936,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/radium-0.7.0/LICENSE.txt",
+					"path": "compliance/volt-image-0.2.2/radium-0.7.0/LICENSE.txt",
 					"sha256": "13f4cc9fbc8d4a447b28aa84019c10ad4abf4b5f6919db061bf6690ccc23bc02"
 				}
 			]
@@ -948,11 +948,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/rand_core-0.10.1/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/rand_core-0.10.1/LICENSE-APACHE",
 					"sha256": "6df43f6f4b5d4587f3d8d71e45532c688fd168afa5fe89d571cb32fa09c4ef51"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/rand_core-0.10.1/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/rand_core-0.10.1/LICENSE-MIT",
 					"sha256": "8b6e9feec03e7c9a5facb26855cecd31662bf989b636bcfe79521bdf8ac863f0"
 				}
 			]
@@ -964,11 +964,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/rand_xoshiro-0.8.2/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/rand_xoshiro-0.8.2/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/rand_xoshiro-0.8.2/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/rand_xoshiro-0.8.2/LICENSE-MIT",
 					"sha256": "31edd94ac845052712d8044ae23c09a451227b522e8215ab4ea4f1ce4741b160"
 				}
 			]
@@ -980,11 +980,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/rand-0.10.5/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/rand-0.10.5/LICENSE-APACHE",
 					"sha256": "35242e7a83f69875e6edeff02291e688c97caafe2f8902e4e19b49d3e78b4cab"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/rand-0.10.5/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/rand-0.10.5/LICENSE-MIT",
 					"sha256": "209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b"
 				}
 			]
@@ -996,11 +996,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/ref-cast-impl-1.0.27/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/ref-cast-impl-1.0.27/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/ref-cast-impl-1.0.27/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/ref-cast-impl-1.0.27/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1012,11 +1012,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/ref-cast-1.0.27/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/ref-cast-1.0.27/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/ref-cast-1.0.27/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/ref-cast-1.0.27/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1028,11 +1028,11 @@
 			"license": "Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/rustc-hash-2.1.5/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/rustc-hash-2.1.5/LICENSE-APACHE",
 					"sha256": "95bd3988beee069fa2848f648dab43cc6e0b2add2ad6bcb17360caf749802bcc"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/rustc-hash-2.1.5/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/rustc-hash-2.1.5/LICENSE-MIT",
 					"sha256": "30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652"
 				}
 			]
@@ -1044,11 +1044,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/semver-1.0.28/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/semver-1.0.28/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/semver-1.0.28/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/semver-1.0.28/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1060,7 +1060,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/simd-adler32-0.3.10/LICENSE.md",
+					"path": "compliance/volt-image-0.2.2/simd-adler32-0.3.10/LICENSE.md",
 					"sha256": "42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d"
 				}
 			]
@@ -1072,7 +1072,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/slab-0.4.12/LICENSE",
+					"path": "compliance/volt-image-0.2.2/slab-0.4.12/LICENSE",
 					"sha256": "8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18"
 				}
 			]
@@ -1084,11 +1084,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/syn-2.0.119/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/syn-2.0.119/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/syn-2.0.119/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/syn-2.0.119/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1100,11 +1100,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/syn-3.0.10/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/syn-3.0.10/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/syn-3.0.10/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/syn-3.0.10/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1116,7 +1116,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/tap-1.0.1/LICENSE.txt",
+					"path": "compliance/volt-image-0.2.2/tap-1.0.1/LICENSE.txt",
 					"sha256": "8b4e95f5cf0dc40269c99f7b787203ffe04ded245ca2427422c196efa2b2f42a"
 				}
 			]
@@ -1128,11 +1128,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/thiserror-impl-2.0.24/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/thiserror-impl-2.0.24/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/thiserror-impl-2.0.24/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/thiserror-impl-2.0.24/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1144,11 +1144,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/thiserror-2.0.24/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/thiserror-2.0.24/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/thiserror-2.0.24/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/thiserror-2.0.24/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				}
 			]
@@ -1160,7 +1160,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/tokio-1.55.0/LICENSE",
+					"path": "compliance/volt-image-0.2.2/tokio-1.55.0/LICENSE",
 					"sha256": "253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552"
 				}
 			]
@@ -1172,15 +1172,15 @@
 			"license": "(MIT OR Apache-2.0) AND Unicode-3.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/unicode-ident-1.0.27/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/unicode-ident-1.0.27/LICENSE-APACHE",
 					"sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/unicode-ident-1.0.27/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/unicode-ident-1.0.27/LICENSE-MIT",
 					"sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/unicode-ident-1.0.27/LICENSE-UNICODE",
+					"path": "compliance/volt-image-0.2.2/unicode-ident-1.0.27/LICENSE-UNICODE",
 					"sha256": "f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1"
 				}
 			]
@@ -1192,11 +1192,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/unicode-segmentation-1.14.0/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/unicode-segmentation-1.14.0/LICENSE-APACHE",
 					"sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/unicode-segmentation-1.14.0/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/unicode-segmentation-1.14.0/LICENSE-MIT",
 					"sha256": "7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0"
 				}
 			]
@@ -1208,11 +1208,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/weezl-0.1.12/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/weezl-0.1.12/LICENSE-APACHE",
 					"sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/weezl-0.1.12/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/weezl-0.1.12/LICENSE-MIT",
 					"sha256": "573f5227db835cd30bbdd3aed3f82615f80119a4d5c82b4daf642dbfe2b6afde"
 				}
 			]
@@ -1224,15 +1224,15 @@
 			"license": "Zlib OR Apache-2.0 OR MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/wide-1.8.0/LICENSE-APACHE.txt",
+					"path": "compliance/volt-image-0.2.2/wide-1.8.0/LICENSE-APACHE.txt",
 					"sha256": "d64ac6ba60c7352115244dcfcb46c24f934603dd92e64835beafe7631c485abc"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/wide-1.8.0/LICENSE-MIT.txt",
+					"path": "compliance/volt-image-0.2.2/wide-1.8.0/LICENSE-MIT.txt",
 					"sha256": "69c62cda6938d510467c134dc0b5c83fb9c8ca847b9cd9d9d2fe9ab427c82100"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/wide-1.8.0/LICENSE-ZLIB.txt",
+					"path": "compliance/volt-image-0.2.2/wide-1.8.0/LICENSE-ZLIB.txt",
 					"sha256": "3c6921f3dfec0bed0cfa2d632616edd7380a875c8ad76c7b23dc59892259f62c"
 				}
 			]
@@ -1244,11 +1244,11 @@
 			"license": "MIT OR Apache-2.0",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/windows-link-0.2.1/license-apache-2.0",
+					"path": "compliance/volt-image-0.2.2/windows-link-0.2.1/license-apache-2.0",
 					"sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/windows-link-0.2.1/license-mit",
+					"path": "compliance/volt-image-0.2.2/windows-link-0.2.1/license-mit",
 					"sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
 				}
 			]
@@ -1260,7 +1260,7 @@
 			"license": "MIT",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/wyz-0.5.1/LICENSE.txt",
+					"path": "compliance/volt-image-0.2.2/wyz-0.5.1/LICENSE.txt",
 					"sha256": "411781fd38700f2357a14126d0ab048164ab881f1dcb335c1bb932e232c9a2f5"
 				}
 			]
@@ -1272,7 +1272,7 @@
 			"license": "Zlib",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/zlib-rs-0.6.10/LICENSE",
+					"path": "compliance/volt-image-0.2.2/zlib-rs-0.6.10/LICENSE",
 					"sha256": "e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba"
 				}
 			]
@@ -1284,15 +1284,15 @@
 			"license": "MIT OR Apache-2.0 OR Zlib",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/zune-core-0.5.6/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/zune-core-0.5.6/LICENSE-APACHE",
 					"sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/zune-core-0.5.6/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/zune-core-0.5.6/LICENSE-MIT",
 					"sha256": "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/zune-core-0.5.6/LICENSE-ZLIB",
+					"path": "compliance/volt-image-0.2.2/zune-core-0.5.6/LICENSE-ZLIB",
 					"sha256": "d201d14804d3bcd3b944147173175e4abfbd838b7c8069b6bd3452496bf13e6c"
 				}
 			]
@@ -1304,15 +1304,15 @@
 			"license": "MIT OR Apache-2.0 OR Zlib",
 			"licenseFiles": [
 				{
-					"path": "compliance/volt-image-0.2.1/zune-jpeg-0.5.19/LICENSE-APACHE",
+					"path": "compliance/volt-image-0.2.2/zune-jpeg-0.5.19/LICENSE-APACHE",
 					"sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/zune-jpeg-0.5.19/LICENSE-MIT",
+					"path": "compliance/volt-image-0.2.2/zune-jpeg-0.5.19/LICENSE-MIT",
 					"sha256": "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745"
 				},
 				{
-					"path": "compliance/volt-image-0.2.1/zune-jpeg-0.5.19/LICENSE-ZLIB",
+					"path": "compliance/volt-image-0.2.2/zune-jpeg-0.5.19/LICENSE-ZLIB",
 					"sha256": "d201d14804d3bcd3b944147173175e4abfbd838b7c8069b6bd3452496bf13e6c"
 				}
 			]

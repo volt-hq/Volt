@@ -6,7 +6,7 @@ import type { Api, ImageContent, Model } from "@hansjm10/volt-ai";
 import { type Static, Type } from "typebox";
 import { getAgentDir, VERSION } from "../../config.ts";
 import { writeDurableAtomicFile } from "../../utils/durable-atomic-write.ts";
-import { convertImageBytesToPng } from "../../utils/image-convert.ts";
+import { convertImageBytesToPng, isImageCodecAvailable } from "../../utils/image-convert.ts";
 import { detectSupportedImageMimeType } from "../../utils/mime.ts";
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -359,6 +359,11 @@ export function createImageGenToolDefinition(
 			}
 			if (!context.apiKey) {
 				throw new Error(`image_gen requires authentication for ${context.model.provider}/${context.model.id}`);
+			}
+			if (!isImageCodecAvailable()) {
+				throw new Error(
+					"image_gen requires the @hansjm10/volt-image native image codec, which is unavailable in this installation",
+				);
 			}
 
 			const requestedPaths = params.referenced_image_paths ?? [];

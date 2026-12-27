@@ -139,3 +139,105 @@ export function decodeRgbaPng(bytes: Uint8Array): { data: Buffer; width: number;
 	}
 	return { data: rgba, width, height };
 }
+
+/** Inject a minimal valid EXIF APP1 segment with the given orientation tag (1..8) into a JPEG. */
+export function injectJpegExifOrientation(jpegBytes: Uint8Array, orientation: number): Buffer {
+	const buf = Buffer.from(jpegBytes);
+	if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+		throw new Error("Expected a valid JPEG starting with FF D8");
+	}
+	const app1 = Buffer.from([
+		0xff,
+		0xe1,
+		0x00,
+		0x22,
+		0x45,
+		0x78,
+		0x69,
+		0x66,
+		0x00,
+		0x00,
+		0x49,
+		0x49,
+		0x2a,
+		0x00,
+		0x08,
+		0x00,
+		0x00,
+		0x00,
+		0x01,
+		0x00,
+		0x12,
+		0x01,
+		0x03,
+		0x00,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		orientation & 0xff,
+		(orientation >> 8) & 0xff,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+		0x00,
+	]);
+	return Buffer.concat([buf.subarray(0, 2), app1, buf.subarray(2)]);
+}
+
+/** Build a valid 2-frame animated GIF89a of `width x height` without external codecs. */
+export function encodeAnimatedGif(width: number, height: number): Buffer {
+	const encodeFrameData = (colorIndex: 0 | 1): Buffer => {
+		// Emit 3-bit LZW codes (Clear=4 before each pixel so code width never exceeds 3 bits, ending with EOI=5).
+		const pixelCount = width * height;
+		const bytes: number[] = [];
+		let bitBuf = 0;
+		let bitCount = 0;
+		const pushCode = (code: number): void => {
+			bitBuf |= code << bitCount;
+			bitCount += 3;
+			while (bitCount >= 8) {
+				bytes.push(bitBuf & 0xff);
+				bitBuf >>>= 8;
+				bitCount -= 8;
+			}
+		};
+		for (let i = 0; i < pixelCount; i++) {
+			pushCode(4);
+			pushCode(colorIndex);
+		}
+		pushCode(5);
+		if (bitCount > 0) bytes.push(bitBuf & 0xff);
+
+		const subblocks: Buffer[] = [Buffer.from([2])]; // LZW min code size = 2
+		for (let offset = 0; offset < bytes.length; offset += 255) {
+			const chunk = bytes.slice(offset, offset + 255);
+			subblocks.push(Buffer.from([chunk.length, ...chunk]));
+		}
+		subblocks.push(Buffer.from([0])); // block terminator
+		return Buffer.concat(subblocks);
+	};
+
+	const header = Buffer.alloc(13);
+	header.write("GIF89a", 0, "ascii");
+	header.writeUInt16LE(width, 6);
+	header.writeUInt16LE(height, 8);
+	header[10] = 0x80; // Global Color Table flag, 2 entries
+	const gct = Buffer.from([255, 0, 0, 0, 255, 0]);
+	const descriptor = Buffer.alloc(10);
+	descriptor[0] = 0x2c;
+	descriptor.writeUInt16LE(width, 5);
+	descriptor.writeUInt16LE(height, 7);
+
+	return Buffer.concat([
+		header,
+		gct,
+		descriptor,
+		encodeFrameData(0),
+		descriptor,
+		encodeFrameData(1),
+		Buffer.from([0x3b]),
+	]);
+}

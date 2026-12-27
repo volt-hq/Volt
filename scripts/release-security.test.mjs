@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
+import esbuild from "esbuild";
 import { RELEASE_NOTICES } from "./changelog.mjs";
 import { collectBinaryLicenses } from "./collect-binary-licenses.mjs";
 import {
@@ -968,9 +970,9 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 	]);
 	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-iroh"], undefined);
-	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-image"], "0.2.1");
+	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-image"], "0.2.2");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
-	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.2.1");
+	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.2.2");
 	assert.equal(tuiManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
 
 	for (const [path, rootPath, tuiPath] of [
@@ -1001,11 +1003,11 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 
 		const tui = lock.packages[tuiPath];
 		const imageWrapper = lock.packages["node_modules/@hansjm10/volt-image"];
-		assert.equal(root.dependencies["@hansjm10/volt-image"], "0.2.1", `${path} requires the volt-image wrapper in coding-agent`);
+		assert.equal(root.dependencies["@hansjm10/volt-image"], "0.2.2", `${path} requires the volt-image wrapper in coding-agent`);
 		assert.equal(root.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper in coding-agent`);
-		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.2.1", `${path} requires the volt-image wrapper`);
+		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.2.2", `${path} requires the volt-image wrapper`);
 		assert.equal(tui.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper`);
-		assert.equal(imageWrapper.version, "0.2.1");
+		assert.equal(imageWrapper.version, "0.2.2");
 		assert.equal(imageWrapper.optional, undefined, `${path} marks volt-image wrapper required`);
 		assert.match(imageWrapper.integrity, /^sha512-/);
 		const imageBindings = Object.entries(lock.packages).filter(([entryPath]) =>
@@ -2278,22 +2280,6 @@ test("published packages and binary build include the repository license and not
 		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("loadOptionalModule("),
 		"standalone SEA must load volt-image exclusively from its sidecar before loadOptionalModule",
 	);
-	const codingAgentVoltImage = readFileSync("packages/coding-agent/src/utils/volt-image.ts", "utf8");
-	const codingAgentLoadStart = codingAgentVoltImage.indexOf("export function loadVoltImage()");
-	assert.ok(codingAgentLoadStart >= 0, "coding-agent volt-image.ts must define loadVoltImage()");
-	const codingAgentLoadSource = codingAgentVoltImage.slice(codingAgentLoadStart);
-	assert.match(
-		codingAgentLoadSource,
-		/if \(isStandalone\) \{[\s\S]*?"native",\s*"volt-image",\s*"prebuilds"[\s\S]*?return cachedVoltImage;\s*\}/,
-	);
-	assert.ok(
-		codingAgentLoadSource.indexOf("if (isStandalone)") < codingAgentLoadSource.indexOf("resolveOptionalModulePath("),
-		"standalone SEA coding-agent must load volt-image exclusively from its sidecar before any node_modules lookup",
-	);
-	assert.ok(
-		codingAgentLoadSource.indexOf("if (isStandalone)") < codingAgentLoadSource.indexOf("loadOptionalModule("),
-		"standalone SEA coding-agent must load volt-image exclusively from its sidecar before loadOptionalModule",
-	);
 	assert.match(standaloneBuild, /git.*ls-files/);
 	assert.match(standaloneBuild, /binary-metafile\.json/);
 	assert.match(standaloneBuild, /binary-license-manifest\.json/);
@@ -2593,7 +2579,7 @@ for (const windows of [false, true]) {
 			"theme/dark.json",
 			"export-html/template.html",
 		];
-		const split = [...files, runtime];
+		const split = [...files.filter((name) => name !== "image-resize-worker.cjs"), runtime];
 		const asset = windows ? `volt-windows-${process.arch}.zip` : "volt-linux-x64.tar.gz";
 		const archive = join(directory, asset);
 		const checksum = (names, options) => `${writeInstallerArchive(archive, names, options)}  ${asset}\n`;
@@ -2721,4 +2707,107 @@ test("fixture git commands are insulated from a hook's inherited GIT_DIR", () =>
 	} finally {
 		rmSync(directory, { force: true, recursive: true });
 	}
+});
+
+test("standalone SEA coding-agent loads volt-image exclusively from its staged sidecar", async (t) => {
+	const tempRoot = mkdtempSync(join(tmpdir(), "volt-standalone-image-test-"));
+	t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+	const appDir = join(tempRoot, "nested", "app");
+	mkdirSync(appDir, { recursive: true });
+	const bundlePath = join(appDir, "volt-image.cjs");
+	await esbuild.build({
+		entryPoints: ["packages/coding-agent/src/utils/volt-image.ts"],
+		outfile: bundlePath,
+		bundle: true,
+		platform: "node",
+		format: "cjs",
+		target: "node22",
+		tsconfigRaw: { compilerOptions: {} },
+		define: {
+			__VOLT_STANDALONE__: "true",
+			"import.meta.url": "undefined",
+		},
+		external: ["@hansjm10/volt-image", "@hansjm10/volt-image/*"],
+	});
+
+	const hostTarget = (() => {
+		if (process.arch !== "x64" && process.arch !== "arm64") return null;
+		if (process.platform === "darwin") return `darwin-${process.arch}`;
+		if (process.platform === "win32") return `win32-${process.arch}-msvc`;
+		if (process.platform === "linux") {
+			const glibc = process.report?.getReport?.()?.header?.glibcVersionRuntime;
+			return `linux-${process.arch}-${glibc ? "gnu" : "musl"}`;
+		}
+		return null;
+	})();
+	assert.ok(hostTarget, `unsupported test host ${process.platform}-${process.arch}`);
+
+	// Plant poisoned ancestor packages and NAPI_RS_NATIVE_LIBRARY_PATH that a standalone
+	// binary must never resolve or load.
+	const poisonWrapperDir = join(tempRoot, "node_modules", "@hansjm10", "volt-image");
+	mkdirSync(poisonWrapperDir, { recursive: true });
+	writeFileSync(
+		join(poisonWrapperDir, "package.json"),
+		JSON.stringify({ name: "@hansjm10/volt-image", version: "0.2.2", main: "index.js" }),
+	);
+	writeFileSync(
+		join(poisonWrapperDir, "index.js"),
+		'module.exports = { resizeImage: async () => "POISONED", convertToPng: async () => "POISONED", isNativeAvailable: () => true };\n',
+	);
+	const poisonPlatformDir = join(tempRoot, "node_modules", "@hansjm10", `volt-image-${hostTarget}`);
+	mkdirSync(poisonPlatformDir, { recursive: true });
+	const binaryName = `volt-image.${hostTarget}.node`;
+	writeFileSync(
+		join(poisonPlatformDir, binaryName),
+		'module.exports = { resizeImage: async () => "POISONED_PLATFORM", convertToPng: async () => "POISONED_PLATFORM" };\n',
+	);
+	const poisonEnvAddon = join(tempRoot, "poison-env.cjs");
+	writeFileSync(
+		poisonEnvAddon,
+		'module.exports = { resizeImage: async () => "POISONED_ENV", convertToPng: async () => "POISONED_ENV" };\n',
+	);
+
+	const fakeExecPath = join(appDir, isWindows ? "volt-runtime.exe" : "volt-runtime");
+	const probeScript = `
+		Object.defineProperty(process, "execPath", { value: ${JSON.stringify(fakeExecPath)}, configurable: true });
+		const { loadVoltImage } = require(${JSON.stringify(bundlePath)});
+		const addon = loadVoltImage();
+		if (!addon) {
+			console.log(JSON.stringify({ loaded: false }));
+			process.exit(0);
+		}
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==", "base64");
+		addon.convertToPng(png).then((out) => {
+			const isPng = Buffer.isBuffer(out) && out.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+			console.log(JSON.stringify({ loaded: true, isPng, rawType: typeof out }));
+		});
+	`;
+	const runProbe = () => {
+		const res = spawnSync(process.execPath, ["-e", probeScript], {
+			cwd: appDir,
+			encoding: "utf8",
+			env: { ...process.env, NAPI_RS_NATIVE_LIBRARY_PATH: poisonEnvAddon },
+		});
+		assert.equal(res.status, 0, res.stderr || res.stdout);
+		return JSON.parse(res.stdout.trim());
+	};
+
+	// Without a staged sidecar, standalone must return null instead of walking ancestor node_modules.
+	assert.deepEqual(runProbe(), { loaded: false });
+
+	// Stage the real native prebuild beside the standalone executable and verify it loads exclusively from there.
+	const cjs = createRequire(import.meta.url);
+	const wrapperPkg = cjs.resolve("@hansjm10/volt-image/package.json");
+	let installedAddon;
+	try {
+		installedAddon = createRequire(wrapperPkg).resolve(`@hansjm10/volt-image-${hostTarget}/${binaryName}`);
+	} catch {
+		installedAddon = cjs.resolve(`@hansjm10/volt-image-${hostTarget}/${binaryName}`);
+	}
+	const sidecarDir = join(appDir, "native", "volt-image", "prebuilds", hostTarget);
+	mkdirSync(sidecarDir, { recursive: true });
+	copyFileSync(installedAddon, join(sidecarDir, binaryName));
+
+	assert.deepEqual(runProbe(), { loaded: true, isPng: true, rawType: "object" });
 });

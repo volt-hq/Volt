@@ -59,11 +59,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			if (autoResizeImages) {
 				const resized = await resizeImage(content, mimeType);
 				if (!resized) {
-					const reason =
-						mimeType === "image/webp"
-							? "WebP exceeds the inline limits and this beta does not include a local WebP resize codec."
-							: "Image could not be resized below the inline image size limit.";
-					text += `<file name="${absolutePath}">[Image omitted: ${reason}]</file>\n`;
+					text += `<file name="${absolutePath}">[Image omitted: Image could not be resized below the inline image size limit.]</file>\n`;
 					continue;
 				}
 				dimensionNote = formatDimensionNote(resized);

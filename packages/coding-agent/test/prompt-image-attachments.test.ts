@@ -7,14 +7,21 @@ import {
 	RPC_CONVERSATION_INPUT_MAX_IMAGES,
 } from "@hansjm10/volt-protocol/wire-limits";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { imageDimensions } from "../src/core/code-mode/images.ts";
 import { normalizeClientInputPayload } from "../src/core/session-entry-codec.ts";
 import {
 	collectPromptImageAttachments,
 	extractPathTokens,
 	mayAttachImages,
 } from "../src/modes/interactive/prompt-image-attachments.ts";
-import { encodeNoiseJpeg, encodeNoisePng } from "./utilities/test-images.ts";
+import { convertImageBytesToPng } from "../src/utils/image-convert.ts";
+import { decodeRgbaPng, encodeNoiseJpeg, encodeNoisePng } from "./utilities/test-images.ts";
+
+async function decodeImageDimensions(base64Data: string): Promise<{ width: number; height: number }> {
+	const png = await convertImageBytesToPng(Buffer.from(base64Data, "base64"));
+	expect(png).not.toBeNull();
+	const decoded = decodeRgbaPng(png!);
+	return { width: decoded.width, height: decoded.height };
+}
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
 const TINY_PNG =
@@ -244,7 +251,7 @@ describe("collectPromptImageAttachments", () => {
 		expect(Buffer.byteLength(attachment.data, "utf8")).toBeLessThanOrEqual(
 			RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES,
 		);
-		expect(imageDimensions(Buffer.from(attachment.data, "base64"))).toEqual({ width: 800, height: 600 });
+		expect(await decodeImageDimensions(attachment.data)).toEqual({ width: 800, height: 600 });
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
 	});
 
@@ -262,7 +269,7 @@ describe("collectPromptImageAttachments", () => {
 			const dataBytes = Buffer.byteLength(image.data, "utf8");
 			expect(dataBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES);
 			totalBytes += dataBytes + Buffer.byteLength(image.mimeType, "utf8");
-			expect(imageDimensions(Buffer.from(image.data, "base64"))).toEqual({ width: 800, height: 600 });
+			expect(await decodeImageDimensions(image.data)).toEqual({ width: 800, height: 600 });
 		}
 		expect(totalBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGES_MAX_UTF8_BYTES);
 		for (const command of ["prompt", "steer", "follow_up"] as const) {

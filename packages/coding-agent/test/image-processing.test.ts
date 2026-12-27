@@ -3,8 +3,15 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { convertToPng } from "../src/utils/image-convert.ts";
+import { convertImageBytesToPng, convertToPng } from "../src/utils/image-convert.ts";
 import { formatDimensionNote, resizeImage } from "../src/utils/image-resize.ts";
+import {
+	decodeRgbaPng,
+	encodeAnimatedGif,
+	encodeNoiseJpeg,
+	encodeSolidPng,
+	injectJpegExifOrientation,
+} from "./utilities/test-images.ts";
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
 const TINY_PNG =
@@ -166,6 +173,69 @@ describe("resizeImage", () => {
 	it("rejects truncated PNG input even when its header fits limits", async () => {
 		const truncatedPng = imageBytes(LARGE_PNG_200x200).subarray(0, 40);
 		await expect(resizeImage(truncatedPng, "image/png")).resolves.toBeNull();
+	});
+
+	it("rejects in-limit PNG and JPEG inputs with truncated trailing containers", async () => {
+		const validPng = imageBytes(TINY_PNG);
+		const missingIend = validPng.subarray(0, validPng.length - 4);
+		await expect(resizeImage(missingIend, "image/png")).resolves.toBeNull();
+		await expect(convertImageBytesToPng(missingIend)).resolves.toBeNull();
+
+		const corruptIend = Buffer.from(validPng);
+		corruptIend[corruptIend.length - 1] ^= 0xff;
+		await expect(resizeImage(corruptIend, "image/png")).resolves.toBeNull();
+		await expect(convertImageBytesToPng(corruptIend)).resolves.toBeNull();
+
+		const validJpeg = imageBytes(TINY_JPEG);
+		const missingEoi = validJpeg.subarray(0, validJpeg.length - 2);
+		await expect(resizeImage(missingEoi, "image/jpeg")).resolves.toBeNull();
+	});
+
+	it("preserves JPEG EXIF orientation when resizing and converting to PNG", async () => {
+		const rawJpeg = await encodeNoiseJpeg(40, 20, 90);
+		const rotatedJpeg = injectJpegExifOrientation(rawJpeg, 6); // 90 deg CW -> upright 20x40
+
+		const converted = await convertToPng(rotatedJpeg.toString("base64"), "image/jpeg");
+		expect(converted?.mimeType).toBe("image/png");
+		const decodedPng = decodeRgbaPng(Buffer.from(converted!.data, "base64"));
+		expect({ width: decodedPng.width, height: decodedPng.height }).toEqual({ width: 20, height: 40 });
+
+		const resized = await resizeImage(rotatedJpeg, "image/jpeg", { maxWidth: 20, maxHeight: 20 });
+		expect(resized).not.toBeNull();
+		expect(resized!.wasResized).toBe(true);
+		expect({ originalWidth: resized!.originalWidth, originalHeight: resized!.originalHeight }).toEqual({
+			originalWidth: 20,
+			originalHeight: 40,
+		});
+		expect({ width: resized!.width, height: resized!.height }).toEqual({ width: 10, height: 20 });
+	});
+
+	it("prefers lossless PNG with alpha when a resized transparent PNG fits the byte budget", async () => {
+		const transparentPng = encodeSolidPng(300, 200, [40, 120, 200, 0]);
+		const resized = await resizeImage(transparentPng, "image/png", {
+			maxWidth: 150,
+			maxHeight: 150,
+			maxBytes: 1024 * 1024,
+		});
+
+		expect(resized).not.toBeNull();
+		expect(resized!.wasResized).toBe(true);
+		expect(resized!.mimeType).toBe("image/png");
+		const decoded = decodeRgbaPng(Buffer.from(resized!.data, "base64"));
+		expect(decoded.data[3]).toBe(0);
+	});
+
+	it("retains a still-image fallback when an animated GIF exceeds limits", async () => {
+		const animatedGif = encodeAnimatedGif(80, 40);
+		const passthrough = await resizeImage(animatedGif, "image/gif", { maxWidth: 200, maxHeight: 200 });
+		expect(passthrough).not.toBeNull();
+		expect(passthrough!.wasResized).toBe(false);
+		expect(passthrough!.mimeType).toBe("image/gif");
+
+		const resized = await resizeImage(animatedGif, "image/gif", { maxWidth: 40, maxHeight: 40 });
+		expect(resized).not.toBeNull();
+		expect(resized!.wasResized).toBe(true);
+		expect({ width: resized!.width, height: resized!.height }).toEqual({ width: 40, height: 20 });
 	});
 
 	it("passes through an in-limit WebP", async () => {

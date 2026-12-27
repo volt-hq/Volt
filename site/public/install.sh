@@ -168,11 +168,14 @@ install_binary() {
         [ -f "$release_dir/$executable" ] && [ -s "$release_dir/$executable" ] || fail "invalid executable volt/$executable"
     done
     for required in \
-        package.json image-resize-worker.cjs binary-metafile.json \
+        package.json binary-metafile.json \
         binary-license-manifest.json standalone-build-manifest.json \
         standalone-file-manifest.json LICENSES/node-v22.23.1-LICENSE.txt; do
         [ -f "$release_dir/$required" ] || fail "release archive is missing volt/$required"
     done
+    if [ "$sums" = "$v095_sums" ]; then
+        [ -f "$release_dir/image-resize-worker.cjs" ] || fail "release archive is missing volt/image-resize-worker.cjs"
+    fi
     [ -d "$release_dir/theme" ] || fail "release archive is missing volt/theme"
     [ -d "$release_dir/export-html" ] || fail "release archive is missing volt/export-html"
     [ -z "$(find "$release_dir" -type l -print -quit)" ] || fail "release archive must not contain symlinks"
