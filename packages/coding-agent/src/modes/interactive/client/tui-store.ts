@@ -110,7 +110,8 @@ export function transcriptOf(branch: readonly ProjectedEntry[]): ProjectedEntry[
 interface ShowingWaiter {
 	/** The conversation waited for; any one the client does not move away from when undefined. */
 	readonly conversation: string | undefined;
-	readonly resolve: () => void;
+	/** Called with whether that conversation shows: not when the move there was given up. */
+	readonly resolve: (shows: boolean) => void;
 	readonly reject: (error: Error) => void;
 }
 
@@ -200,13 +201,27 @@ export class TuiStore {
 	}
 
 	/**
-	 * Resolves once the store shows `conversation`: at once when it does, else
-	 * when the snapshot of the conversation the client moves to reset it.
-	 * Rejects when the subscription ends or the client fails first.
+	 * Resolves true once the store shows `conversation`: at once when it does,
+	 * else when the snapshot of the conversation the client moves to reset it.
+	 * Resolves false when the user gave the move there up (`giveUpMove`).
+	 * Rejects when another conversation shows, the subscription ends, or the
+	 * client fails first.
 	 */
-	showing(conversation: string): Promise<void> {
-		if (this.shown === conversation) return Promise.resolve();
+	showing(conversation: string): Promise<boolean> {
+		if (this.shown === conversation) return Promise.resolve(true);
 		return new Promise((resolve, reject) => this.waiters.add({ conversation, resolve, reject }));
+	}
+
+	/**
+	 * The user gave up the move the client makes, which goes back to the
+	 * conversation it left: who waits for the target to show hears so at once.
+	 */
+	giveUpMove(): void {
+		for (const waiter of [...this.waiters]) {
+			if (waiter.conversation === undefined || waiter.conversation !== this.movingTo) continue;
+			this.waiters.delete(waiter);
+			waiter.resolve(false);
+		}
 	}
 
 	/**
@@ -218,7 +233,9 @@ export class TuiStore {
 	 */
 	settled(): Promise<void> {
 		if (this.movingTo === undefined) return Promise.resolve();
-		return new Promise((resolve, reject) => this.waiters.add({ conversation: undefined, resolve, reject }));
+		return new Promise((resolve, reject) =>
+			this.waiters.add({ conversation: undefined, resolve: () => resolve(), reject }),
+		);
 	}
 
 	/** Have the host project the conversation afresh: a reset follows, with the presentations it presents now. */
@@ -284,7 +301,7 @@ export class TuiStore {
 	private settleWaiters(error?: Error): void {
 		for (const waiter of [...this.waiters]) {
 			if (error !== undefined) waiter.reject(error);
-			else if (waiter.conversation === this.shown || waiter.conversation === undefined) waiter.resolve();
+			else if (waiter.conversation === this.shown || waiter.conversation === undefined) waiter.resolve(true);
 			else waiter.reject(new Error(`The conversation ${waiter.conversation} could not be opened`));
 			this.waiters.delete(waiter);
 		}

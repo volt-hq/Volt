@@ -1,16 +1,113 @@
 import { execSync } from "node:child_process";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
+import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-	decodePngRaster,
-	encodePreparedSixelRange,
-	type IndexedSixelRaster,
-	isSixelTargetSizeAllowed,
-	prepareSixelRaster,
-	resizeRgbaRaster,
-} from "./sixel.ts";
+import type {
+	ImageInfo,
+	ImageLayoutOptions,
+	ImageLayoutResult,
+	ImageQuality,
+	PreparedTerminalImage,
+	PrepareTerminalImageOptions,
+} from "@hansjm10/volt-image";
+import { isStandaloneBinary, loadNativeAddon, loadOptionalModule, resolveOptionalModulePath } from "./native-loader.ts";
 import { terminalEnv, terminalLocal } from "./terminal-context.ts";
+
+interface VoltImageNative {
+	probeImage(input: Buffer | Uint8Array): ImageInfo | null;
+	calculateImageLayout(options: ImageLayoutOptions): ImageLayoutResult;
+	prepareTerminalImageSync(
+		input: Buffer | Uint8Array,
+		options: PrepareTerminalImageOptions,
+	): PreparedTerminalImage | null;
+	isNativeAvailable?: () => boolean;
+}
+
+let cachedVoltImage: VoltImageNative | null | undefined;
+
+function isVoltImageNative(value: unknown): value is VoltImageNative {
+	if (typeof value !== "object" || value === null) return false;
+	const candidate = value as Partial<VoltImageNative>;
+	return (
+		typeof candidate.probeImage === "function" &&
+		typeof candidate.calculateImageLayout === "function" &&
+		typeof candidate.prepareTerminalImageSync === "function"
+	);
+}
+
+function readLinuxGlibcVersionRuntime(): string | undefined {
+	const reportApi = process.report as (typeof process.report & { excludeNetwork?: boolean }) | undefined;
+	if (!reportApi?.getReport) return undefined;
+	const hadExcludeNetwork = "excludeNetwork" in reportApi;
+	const previousExcludeNetwork = reportApi.excludeNetwork;
+	try {
+		if (hadExcludeNetwork) reportApi.excludeNetwork = true;
+		const report = reportApi.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+		return report?.header?.glibcVersionRuntime;
+	} finally {
+		if (hadExcludeNetwork && previousExcludeNetwork !== undefined) reportApi.excludeNetwork = previousExcludeNetwork;
+	}
+}
+
+function voltImagePlatformTargets(): string[] {
+	const { platform, arch } = process;
+	if (arch !== "x64" && arch !== "arm64") return [];
+	if (platform === "darwin") return [`darwin-${arch}`];
+	if (platform === "win32") return [`win32-${arch}-msvc`];
+	if (platform === "linux") {
+		const isMusl = !readLinuxGlibcVersionRuntime();
+		return isMusl ? [`linux-${arch}-musl`, `linux-${arch}-gnu`] : [`linux-${arch}-gnu`, `linux-${arch}-musl`];
+	}
+	return [];
+}
+
+function loadVoltImage(): VoltImageNative | null {
+	if (cachedVoltImage !== undefined) return cachedVoltImage;
+
+	// Standalone SEA binaries must load exclusively from their staged sidecar beside process.execPath
+	// and never walk ancestor node_modules directories or honor NAPI_RS_NATIVE_LIBRARY_PATH.
+	if (isStandaloneBinary) {
+		const targets = voltImagePlatformTargets();
+		const sidecarCandidates = targets.map((target) =>
+			path.join(
+				path.dirname(process.execPath),
+				"native",
+				"volt-image",
+				"prebuilds",
+				target,
+				`volt-image.${target}.node`,
+			),
+		);
+		cachedVoltImage = loadNativeAddon(sidecarCandidates, isVoltImageNative) ?? null;
+		return cachedVoltImage;
+	}
+
+	// On Windows (npm/source), stage the native .node addon outside the install directory before loading so running
+	// processes never hold DLL locks that block npm upgrades or self-updates.
+	if (process.platform === "win32") {
+		const targets = voltImagePlatformTargets();
+		const wrapperPkg = resolveOptionalModulePath("@hansjm10/volt-image/package.json");
+		const winCandidates = new Set<string>();
+		for (const target of targets) {
+			const binaryName = `volt-image.${target}.node`;
+			const nestedResolved = wrapperPkg
+				? resolveOptionalModulePath(`@hansjm10/volt-image-${target}/${binaryName}`, wrapperPkg)
+				: undefined;
+			if (nestedResolved) winCandidates.add(nestedResolved);
+			const pkgResolved = resolveOptionalModulePath(`@hansjm10/volt-image-${target}/${binaryName}`);
+			if (pkgResolved) winCandidates.add(pkgResolved);
+			if (wrapperPkg) winCandidates.add(path.join(path.dirname(wrapperPkg), binaryName));
+		}
+		cachedVoltImage = loadNativeAddon([...winCandidates], isVoltImageNative) ?? null;
+		return cachedVoltImage;
+	}
+
+	const pkg = loadOptionalModule("@hansjm10/volt-image", isVoltImageNative);
+	cachedVoltImage = pkg && (pkg.isNativeAvailable ? pkg.isNativeAvailable() : true) ? pkg : null;
+	return cachedVoltImage;
+}
+
+export type { ImageQuality, PreparedTerminalImage };
 
 export type ImageProtocol = "kitty" | "iterm2" | "sixel" | null;
 
@@ -30,30 +127,66 @@ export interface ImageDimensions {
 	heightPx: number;
 }
 
-export interface ImageRenderOptions {
-	maxWidthCells?: number;
-	maxHeightCells?: number;
-	preserveAspectRatio?: boolean;
-	/** Kitty image ID. If provided, reuses/replaces existing image with this ID. */
-	imageId?: number;
-	/** Whether Kitty should apply its default cursor movement after placement. */
-	moveCursor?: boolean;
+export interface ImageCellSize {
+	columns: number;
+	rows: number;
 }
+
+/** DoS bounds matching `@hansjm10/volt-image`'s native decode limits. */
+export const TERMINAL_IMAGE_LIMITS = {
+	maxInputBytes: 16 * 1024 * 1024,
+	maxDecodedDimension: 16_384,
+	maxDecodedPixels: 16_777_216,
+	sixelBalancedMaxPixels: 550_000,
+	sixelHighMaxPixels: 2_000_000,
+	sixelMaxWidth: 4_096,
+	sixelMaxHeight: 2_048,
+} as const;
+
+interface RegisteredPreparedImage {
+	readonly handle: PreparedTerminalImage;
+	readonly bytes: number;
+}
+
+const MAX_PREPARED_IMAGES = 64;
+const MAX_PREPARED_BYTES = 64 * 1024 * 1024;
 
 const images = terminalLocal(() => ({
 	cachedCapabilities: null as TerminalCapabilities | null,
+	sixelSupportedByDA1: false,
+	terminalBackground: undefined as readonly [number, number, number] | undefined,
 	imageRenderGeneration: 0,
 	cellDimensions: { widthPx: 9, heightPx: 18 },
-	sixelImageMetadata: new Map<number, RegisteredSixelImage>(),
-	registeredSixelBytes: 0,
-	cachedSixelCropBytes: 0,
-	cachedSixelCropCount: 0,
-	kittyImageMetadata: new Map<number, RegisteredKittyImageMetadata>(),
-	kittyTransmissionGeneration: 0,
+	preparedImages: new Map<string, RegisteredPreparedImage>(),
+	preparedBytes: 0,
 }));
 
 export function getImageRenderGeneration(): number {
 	return images().imageRenderGeneration;
+}
+
+export function isSixelSupportedByDA1(): boolean {
+	return images().sixelSupportedByDA1;
+}
+
+export function getTerminalBackgroundColor(): readonly [number, number, number] | undefined {
+	return images().terminalBackground;
+}
+
+export function setTerminalBackgroundColor(rgb: readonly [number, number, number] | undefined): void {
+	const current = images().terminalBackground;
+	if (
+		current === rgb ||
+		(current !== undefined &&
+			rgb !== undefined &&
+			current[0] === rgb[0] &&
+			current[1] === rgb[1] &&
+			current[2] === rgb[2])
+	) {
+		return;
+	}
+	images().terminalBackground = rgb ? [rgb[0], rgb[1], rgb[2]] : undefined;
+	images().imageRenderGeneration++;
 }
 
 export function getCellDimensions(): CellDimensions {
@@ -170,15 +303,16 @@ export function getCapabilities(): TerminalCapabilities {
 }
 
 export function resetCapabilitiesCache(): void {
-	if (images().cachedCapabilities?.images === "sixel") clearSixelImages();
+	clearPreparedImages();
 	images().cachedCapabilities = null;
+	images().sixelSupportedByDA1 = false;
+	images().terminalBackground = undefined;
 	images().imageRenderGeneration++;
 }
 
 /** Override the cached capabilities. Useful in tests to exercise both code paths. */
 export function setCapabilities(caps: TerminalCapabilities): void {
 	const { cachedCapabilities } = images();
-	if (images().cachedCapabilities?.images === "sixel" && caps.images !== "sixel") clearSixelImages();
 	if (
 		cachedCapabilities?.images === caps.images &&
 		cachedCapabilities.trueColor === caps.trueColor &&
@@ -186,16 +320,18 @@ export function setCapabilities(caps: TerminalCapabilities): void {
 	) {
 		return;
 	}
+	if (cachedCapabilities?.images !== caps.images) clearPreparedImages();
 	images().cachedCapabilities = caps;
 	images().imageRenderGeneration++;
 }
 
-/** Enable negotiated Sixel support when Windows Terminal reports DA1 attribute 4. */
+/** Enable negotiated Sixel support when a non-multiplexed terminal reports DA1 attribute 4. */
 export function applyDeviceAttributes(attributes: readonly number[], env: NodeJS.ProcessEnv = terminalEnv()): boolean {
 	const term = env["TERM"]?.toLowerCase() ?? "";
 	if (
-		(!env["WT_SESSION"] && process.platform !== "win32") ||
 		env["TMUX"] ||
+		env["STY"] ||
+		env["ZELLIJ"] ||
 		term.startsWith("tmux") ||
 		term.startsWith("screen") ||
 		!attributes.includes(4)
@@ -203,93 +339,27 @@ export function applyDeviceAttributes(attributes: readonly number[], env: NodeJS
 		return false;
 	}
 
+	images().sixelSupportedByDA1 = true;
 	const capabilities = getCapabilities();
 	if (capabilities.images !== null) return false;
 	setCapabilities({ ...capabilities, images: "sixel" });
 	return true;
 }
 
-const KITTY_PREFIX = "\x1b_G";
-const ITERM2_PREFIX = "\x1b]1337;File=";
-const SIXEL_PREFIX = "\x1bP0;1;0q";
-
-export function isImageLine(line: string): boolean {
-	// Fast path: sequence at line start (single-row images)
-	if (line.startsWith(KITTY_PREFIX) || line.startsWith(ITERM2_PREFIX) || line.startsWith(SIXEL_PREFIX)) {
-		return true;
-	}
-	// Slow path: sequence elsewhere (multi-row images and Sixel cursor saves have prefixes)
-	return line.includes(KITTY_PREFIX) || line.includes(ITERM2_PREFIX) || line.includes(SIXEL_PREFIX);
-}
-
 /**
- * Generate a random image ID for Kitty graphics protocol.
- * Uses random IDs to avoid collisions between different module instances
- * (e.g., main app vs extensions).
+ * Generate a random image ID for Kitty graphics protocol and resource tracking.
+ * Uses random IDs to avoid collisions between different module instances.
  */
 export function allocateImageId(): number {
-	// Use random ID in range [1, 0xffffffff] to avoid collisions
 	return Math.floor(Math.random() * 0xfffffffe) + 1;
 }
 
-export function encodeKitty(
-	base64Data: string,
-	options: {
-		columns?: number;
-		rows?: number;
-		imageId?: number;
-		/** Whether Kitty should apply its default cursor movement after placement. Default: true. */
-		moveCursor?: boolean;
-	} = {},
-): string {
-	const CHUNK_SIZE = 4096;
-
-	const params: string[] = ["a=T", "f=100", "q=2"];
-
-	if (options.moveCursor === false) params.push("C=1");
-	if (options.columns) params.push(`c=${options.columns}`);
-	if (options.rows) params.push(`r=${options.rows}`);
-	if (options.imageId) params.push(`i=${options.imageId}`);
-
-	if (base64Data.length <= CHUNK_SIZE) {
-		return `\x1b_G${params.join(",")};${base64Data}\x1b\\`;
-	}
-
-	const chunks: string[] = [];
-	let offset = 0;
-	let isFirst = true;
-
-	while (offset < base64Data.length) {
-		const chunk = base64Data.slice(offset, offset + CHUNK_SIZE);
-		const isLast = offset + CHUNK_SIZE >= base64Data.length;
-
-		if (isFirst) {
-			chunks.push(`\x1b_G${params.join(",")},m=1;${chunk}\x1b\\`);
-			isFirst = false;
-		} else if (isLast) {
-			chunks.push(`\x1b_Gm=0;${chunk}\x1b\\`);
-		} else {
-			chunks.push(`\x1b_Gm=1;${chunk}\x1b\\`);
-		}
-
-		offset += CHUNK_SIZE;
-	}
-
-	return chunks.join("");
-}
-
-/**
- * Delete a Kitty graphics image by ID.
- * Uses uppercase 'I' to also free the image data.
- */
+/** Delete a Kitty graphics image by ID, freeing terminal-side image data. */
 export function deleteKittyImage(imageId: number): string {
 	return `\x1b_Ga=d,d=I,i=${imageId},q=2\x1b\\`;
 }
 
-/**
- * Delete all visible Kitty graphics images.
- * Uses uppercase 'A' to also free the image data.
- */
+/** Delete all visible Kitty graphics images and free their data. */
 export function deleteAllKittyImages(): string {
 	return "\x1b_Ga=d,d=A,q=2\x1b\\";
 }
@@ -299,331 +369,151 @@ export function deleteAllKittyPlacements(): string {
 	return "\x1b_Ga=d,d=a,q=2\x1b\\";
 }
 
-export function encodeITerm2(
-	base64Data: string,
-	options: {
-		width?: number | string;
-		height?: number | string;
-		name?: string;
-		preserveAspectRatio?: boolean;
-		inline?: boolean;
-	} = {},
-): string {
-	const params: string[] = [
-		`inline=${options.inline !== false ? 1 : 0}`,
-		`size=${Buffer.byteLength(base64Data, "base64")}`,
-	];
-
-	if (options.width !== undefined) params.push(`width=${options.width}`);
-	if (options.height !== undefined) params.push(`height=${options.height}`);
-	if (options.name) {
-		const nameBase64 = Buffer.from(options.name).toString("base64");
-		params.push(`name=${nameBase64}`);
-	}
-	if (options.preserveAspectRatio === false) {
-		params.push("preserveAspectRatio=0");
-	}
-
-	return `\x1b]1337;File=${params.join(";")}:${base64Data}\x07`;
+function estimatedHandleBytes(handle: PreparedTerminalImage): number {
+	// Include native RGBA pixel backing for Sixel in addition to encoded byteSize.
+	const rasterBytes = handle.protocol === "sixel" ? handle.widthPx * handle.heightPx * 4 : 0;
+	return Math.max(1, handle.byteSize + rasterBytes);
 }
 
-export interface ImageCellSize {
+export function registerPreparedImage(key: string, handle: PreparedTerminalImage): void {
+	releasePreparedImage(key);
+	const bytes = estimatedHandleBytes(handle);
+	const state = images();
+	state.preparedImages.set(key, { handle, bytes });
+	state.preparedBytes += bytes;
+	while (state.preparedImages.size > MAX_PREPARED_IMAGES || state.preparedBytes > MAX_PREPARED_BYTES) {
+		const oldestKey = state.preparedImages.keys().next().value;
+		if (oldestKey === undefined || oldestKey === key) break;
+		releasePreparedImage(oldestKey);
+	}
+}
+
+export function getRegisteredPreparedImage(key: string): PreparedTerminalImage | undefined {
+	const state = images();
+	const entry = state.preparedImages.get(key);
+	if (!entry) return undefined;
+	// Refresh LRU recency.
+	state.preparedImages.delete(key);
+	state.preparedImages.set(key, entry);
+	return entry.handle;
+}
+
+export function releasePreparedImage(key: string): void {
+	const state = images();
+	const existing = state.preparedImages.get(key);
+	if (!existing) return;
+	state.preparedBytes = Math.max(0, state.preparedBytes - existing.bytes);
+	state.preparedImages.delete(key);
+	existing.handle.dispose();
+}
+
+export function clearPreparedImages(): void {
+	const state = images();
+	for (const entry of state.preparedImages.values()) {
+		entry.handle.dispose();
+	}
+	state.preparedImages.clear();
+	state.preparedBytes = 0;
+	state.imageRenderGeneration++;
+}
+
+export function getPreparedImageStats(): { images: number; bytes: number } {
+	const state = images();
+	return { images: state.preparedImages.size, bytes: state.preparedBytes };
+}
+
+export function isNativeImageAvailable(): boolean {
+	return loadVoltImage() !== null;
+}
+
+export function probeImageBytes(bytes: Uint8Array): ImageInfo | null {
+	const native = loadVoltImage();
+	if (!native) return null;
+	try {
+		return native.probeImage(bytes);
+	} catch {
+		return null;
+	}
+}
+
+export function prepareTerminalImageHandle(
+	bytes: Uint8Array,
+	options: PrepareTerminalImageOptions,
+): PreparedTerminalImage | null {
+	const native = loadVoltImage();
+	if (!native) return null;
+	try {
+		return native.prepareTerminalImageSync(bytes, options);
+	} catch {
+		return null;
+	}
+}
+
+export function getImageDimensions(base64Data: string, _mimeType?: string): ImageDimensions | null {
+	try {
+		const probed = probeImageBytes(Buffer.from(base64Data, "base64"));
+		return probed ? { widthPx: probed.widthPx, heightPx: probed.heightPx } : null;
+	} catch {
+		return null;
+	}
+}
+
+export interface ImageLayoutMetrics {
 	columns: number;
 	rows: number;
+	displayWidthPx: number;
+	displayHeightPx: number;
 }
 
-export interface KittyImageMetadata extends ImageCellSize {
-	imageId: number;
-	widthPx: number;
-	heightPx: number;
-}
-
-export interface SixelImageMetadata extends ImageCellSize {
-	imageId: number;
-	sourceY: number;
-	sourceHeight: number;
-}
-
-export type TerminalImageMetadata = KittyImageMetadata | SixelImageMetadata;
-
-interface RegisteredSixelImage {
-	prepared: IndexedSixelRaster;
-	preparedBytes: number;
-	cropStreams: Map<string, string>;
-}
-
-const MAX_REGISTERED_SIXEL_IMAGES = 64;
-const MAX_REGISTERED_SIXEL_BYTES = 64 * 1024 * 1024;
-const MAX_CACHED_SIXEL_CROPS = 128;
-const MAX_CACHED_SIXEL_CROP_BYTES = 8 * 1024 * 1024;
-
-function removeRegisteredSixelImage(imageId: number): void {
-	const existing = images().sixelImageMetadata.get(imageId);
-	if (!existing) return;
-	images().registeredSixelBytes -= existing.preparedBytes;
-	for (const stream of existing.cropStreams.values()) {
-		images().cachedSixelCropBytes -= Buffer.byteLength(stream);
-		images().cachedSixelCropCount--;
-	}
-	images().sixelImageMetadata.delete(imageId);
-}
-
-export function releaseSixelImage(imageId: number): void {
-	removeRegisteredSixelImage(imageId);
-}
-
-export function clearSixelImages(): void {
-	images().sixelImageMetadata.clear();
-	images().registeredSixelBytes = 0;
-	images().cachedSixelCropBytes = 0;
-	images().cachedSixelCropCount = 0;
-	images().imageRenderGeneration++;
-}
-
-export function getSixelRegistryStats(): {
-	images: number;
-	preparedBytes: number;
-	cropStreams: number;
-	cropStreamBytes: number;
-} {
-	return {
-		images: images().sixelImageMetadata.size,
-		preparedBytes: images().registeredSixelBytes,
-		cropStreams: images().cachedSixelCropCount,
-		cropStreamBytes: images().cachedSixelCropBytes,
-	};
-}
-
-function registerSixelImage(imageId: number, prepared: IndexedSixelRaster): void {
-	removeRegisteredSixelImage(imageId);
-	const preparedBytes = prepared.indexes.byteLength + prepared.colors.length * 3;
-	images().sixelImageMetadata.set(imageId, { prepared, preparedBytes, cropStreams: new Map() });
-	images().registeredSixelBytes += preparedBytes;
-	while (
-		images().sixelImageMetadata.size > MAX_REGISTERED_SIXEL_IMAGES ||
-		images().registeredSixelBytes > MAX_REGISTERED_SIXEL_BYTES
-	) {
-		const oldestImageId = images().sixelImageMetadata.keys().next().value;
-		if (oldestImageId === undefined) break;
-		removeRegisteredSixelImage(oldestImageId);
-	}
-}
-
-function cacheSixelCrop(imageId: number, key: string, stream: string): void {
-	const registered = images().sixelImageMetadata.get(imageId);
-	if (!registered || Buffer.byteLength(stream) > MAX_CACHED_SIXEL_CROP_BYTES) return;
-	registered.cropStreams.set(key, stream);
-	images().cachedSixelCropCount++;
-	images().cachedSixelCropBytes += Buffer.byteLength(stream);
-	while (
-		images().cachedSixelCropCount > MAX_CACHED_SIXEL_CROPS ||
-		images().cachedSixelCropBytes > MAX_CACHED_SIXEL_CROP_BYTES
-	) {
-		let removed = false;
-		for (const entry of images().sixelImageMetadata.values()) {
-			const oldestKey = entry.cropStreams.keys().next().value;
-			if (oldestKey === undefined) continue;
-			const oldestStream = entry.cropStreams.get(oldestKey);
-			entry.cropStreams.delete(oldestKey);
-			if (oldestStream !== undefined) images().cachedSixelCropBytes -= Buffer.byteLength(oldestStream);
-			images().cachedSixelCropCount--;
-			removed = true;
-			break;
-		}
-		if (!removed) break;
-	}
-}
-
-function sixelMarker(metadata: SixelImageMetadata): string {
-	return `\x1b_pi:s=${metadata.imageId},c=${metadata.columns},r=${metadata.rows},y=${metadata.sourceY},h=${metadata.sourceHeight}\x07`;
-}
-
-export function getSixelImageMetadata(line: string): SixelImageMetadata | undefined {
-	const match = /\x1b_pi:s=(\d+),c=(\d+),r=(\d+),y=(\d+),h=(\d+)\x07/.exec(line);
-	if (!match) return undefined;
-	const values = match.slice(1).map((value) => Number.parseInt(value ?? "", 10));
-	if (values.some((value) => !Number.isInteger(value) || value < 0)) return undefined;
-	const [imageId, columns, rows, sourceY, sourceHeight] = values;
-	if (!imageId || !columns || !rows || sourceY === undefined || !sourceHeight) return undefined;
-	return { imageId, columns, rows, sourceY, sourceHeight };
-}
-
-interface RegisteredKittyImageMetadata extends KittyImageMetadata {
-	transmissionGeneration: number;
-}
-
-export interface KittyImagePlacement {
-	imageId: number;
-	transmissionGeneration: number;
-	transmissionBytes: number;
-	estimatedDecodedBytes: number;
-	sequence: string;
-	replacementLine: string;
-}
-
-export function registerKittyImageMetadata(metadata: KittyImageMetadata): void {
-	images().kittyTransmissionGeneration += 1;
-	images().kittyImageMetadata.delete(metadata.imageId);
-	images().kittyImageMetadata.set(metadata.imageId, {
-		...metadata,
-		transmissionGeneration: images().kittyTransmissionGeneration,
-	});
-	if (images().kittyImageMetadata.size > 1000) {
-		const oldestImageId = images().kittyImageMetadata.keys().next().value;
-		if (oldestImageId !== undefined) images().kittyImageMetadata.delete(oldestImageId);
-	}
-}
-
-function getRegisteredKittyImageMetadata(line: string): RegisteredKittyImageMetadata | undefined {
-	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
-	if (!controls) return undefined;
-	const imageId = /(?:^|,)i=(\d+)(?:,|$)/.exec(controls)?.[1];
-	return imageId === undefined ? undefined : images().kittyImageMetadata.get(Number.parseInt(imageId, 10));
-}
-
-export function getKittyImageMetadata(line: string): KittyImageMetadata | undefined {
-	const metadata = getRegisteredKittyImageMetadata(line);
-	if (!metadata) return undefined;
-	return {
-		imageId: metadata.imageId,
-		columns: metadata.columns,
-		rows: metadata.rows,
-		widthPx: metadata.widthPx,
-		heightPx: metadata.heightPx,
-	};
-}
-
-const KITTY_PLACEMENT_CONTROL_KEYS = new Set([
-	"i",
-	"p",
-	"x",
-	"y",
-	"w",
-	"h",
-	"X",
-	"Y",
-	"c",
-	"r",
-	"C",
-	"U",
-	"z",
-	"P",
-	"Q",
-	"H",
-	"V",
-]);
-
-/** Build a placement-only command for an image line emitted by {@link renderImage}. */
-export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
-	const match = /\x1b_G([^;]*);/.exec(line);
-	const metadata = getRegisteredKittyImageMetadata(line);
-	if (!match || !metadata) return undefined;
-
-	const initialControls = match[1];
-	if (initialControls === undefined) return undefined;
-	let commandStart = match.index;
-	let commandControls = initialControls;
-	let transmissionEnd: number;
-	while (true) {
-		const terminator = line.indexOf("\x1b\\", commandStart + KITTY_PREFIX.length);
-		if (terminator === -1) return undefined;
-		transmissionEnd = terminator + 2;
-		if (!/(?:^|,)m=1(?:,|$)/.test(commandControls)) break;
-		commandStart = transmissionEnd;
-		if (!line.startsWith(KITTY_PREFIX, commandStart)) return undefined;
-		const controlsEnd = line.indexOf(";", commandStart + KITTY_PREFIX.length);
-		if (controlsEnd === -1) return undefined;
-		commandControls = line.slice(commandStart + KITTY_PREFIX.length, controlsEnd);
+export function calculateImageLayout(
+	imageDimensions: ImageDimensions,
+	maxWidthCells: number,
+	maxHeightCells?: number,
+	cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 },
+	maxTargetPixels?: number,
+): ImageLayoutMetrics {
+	const native = loadVoltImage();
+	if (native) {
+		const layout = native.calculateImageLayout({
+			widthPx: Math.max(1, Math.floor(imageDimensions.widthPx)),
+			heightPx: Math.max(1, Math.floor(imageDimensions.heightPx)),
+			maxWidthCells: Math.max(1, Math.floor(maxWidthCells)),
+			...(maxHeightCells === undefined ? {} : { maxHeightCells: Math.max(1, Math.floor(maxHeightCells)) }),
+			cellWidthPx: Math.max(1, Math.floor(cellDimensions.widthPx)),
+			cellHeightPx: Math.max(1, Math.floor(cellDimensions.heightPx)),
+			...(maxTargetPixels === undefined ? {} : { maxTargetPixels: Math.max(1, Math.floor(maxTargetPixels)) }),
+		});
+		return {
+			columns: layout.columns,
+			rows: layout.rows,
+			displayWidthPx: layout.displayWidthPx,
+			displayHeightPx: layout.displayHeightPx,
+		};
 	}
 
-	const controls = initialControls
-		.split(",")
-		.filter((control) => KITTY_PLACEMENT_CONTROL_KEYS.has(control.split("=", 1)[0] ?? ""));
-	const sequence = `\x1b_Ga=p,q=2,${controls.join(",")}\x1b\\`;
-	return {
-		imageId: metadata.imageId,
-		transmissionGeneration: metadata.transmissionGeneration,
-		transmissionBytes: transmissionEnd - match.index,
-		estimatedDecodedBytes: metadata.widthPx * metadata.heightPx * 4,
-		sequence,
-		replacementLine: `${line.slice(0, match.index)}${sequence}${line.slice(transmissionEnd)}`,
-	};
-}
-
-export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows: number): string {
-	const metadata = getKittyImageMetadata(line);
-	const match = /\x1b_G([^;]*);/.exec(line);
-	if (!metadata || !match || hiddenRows < 0 || hiddenRows >= metadata.rows || visibleRows <= 0) return line;
-	const croppedRows = Math.min(visibleRows, metadata.rows - hiddenRows);
-	if (hiddenRows === 0 && croppedRows === metadata.rows) return line;
-	const sourceY = Math.floor((metadata.heightPx * hiddenRows) / metadata.rows);
-	const sourceEnd = Math.ceil((metadata.heightPx * (hiddenRows + croppedRows)) / metadata.rows);
-	const sourceHeight = Math.max(1, Math.min(metadata.heightPx, sourceEnd) - sourceY);
-	const imageControls = match[1];
-	if (imageControls === undefined) return line;
-	const controls = imageControls.split(",").filter((control) => !/^[yhr]=/.test(control));
-	controls.push(`y=${sourceY}`, `h=${sourceHeight}`, `r=${croppedRows}`);
-	return `${line.slice(0, match.index)}\x1b_G${controls.join(",")};${line.slice(match.index + match[0].length)}`;
-}
-
-export function getImageMetadata(line: string): TerminalImageMetadata | undefined {
-	return getKittyImageMetadata(line) ?? getSixelImageMetadata(line);
-}
-
-function removeSixelImage(line: string, markerIndex: number): string {
-	const sequenceEnd = line.indexOf("\x1b8", markerIndex);
-	return sequenceEnd === -1 ? line.slice(0, markerIndex) : line.slice(0, markerIndex) + line.slice(sequenceEnd + 2);
-}
-
-export function cropSixelImageLine(line: string, hiddenRows: number, visibleRows: number): string {
-	const metadata = getSixelImageMetadata(line);
-	const markerIndex = line.indexOf("\x1b_pi:s=");
-	if (!metadata || markerIndex === -1 || hiddenRows < 0 || hiddenRows >= metadata.rows || visibleRows <= 0) {
-		return line;
+	const maxWidth = Math.max(1, Math.floor(maxWidthCells));
+	const maxHeight = maxHeightCells === undefined ? undefined : Math.max(1, Math.floor(maxHeightCells));
+	const imageWidth = Math.max(1, imageDimensions.widthPx);
+	const imageHeight = Math.max(1, imageDimensions.heightPx);
+	const cellWidth = Math.max(1, cellDimensions.widthPx);
+	const cellHeight = Math.max(1, cellDimensions.heightPx);
+	const widthScale = (maxWidth * cellWidth) / imageWidth;
+	const heightScale = maxHeight === undefined ? Number.POSITIVE_INFINITY : (maxHeight * cellHeight) / imageHeight;
+	let scale = Math.min(1, widthScale, heightScale);
+	if (maxTargetPixels !== undefined) {
+		const area = imageWidth * scale * (imageHeight * scale);
+		if (area > maxTargetPixels) scale *= Math.sqrt(maxTargetPixels / area);
 	}
-	const croppedRows = Math.min(visibleRows, metadata.rows - hiddenRows);
-	if (hiddenRows === 0 && croppedRows === metadata.rows) return line;
-	const registered = images().sixelImageMetadata.get(metadata.imageId);
-	if (!registered) return removeSixelImage(line, markerIndex);
-	// Refresh registry recency so actively cropped transcript images are not evicted.
-	images().sixelImageMetadata.delete(metadata.imageId);
-	images().sixelImageMetadata.set(metadata.imageId, registered);
-
-	const sourceY = metadata.sourceY + Math.floor((metadata.sourceHeight * hiddenRows) / metadata.rows);
-	const sourceEnd = metadata.sourceY + Math.ceil((metadata.sourceHeight * (hiddenRows + croppedRows)) / metadata.rows);
-	const sourceHeight = Math.max(1, sourceEnd - sourceY);
-	if (sourceY < 0 || sourceY + sourceHeight > registered.prepared.height) {
-		return removeSixelImage(line, markerIndex);
-	}
-	const nextMetadata: SixelImageMetadata = {
-		imageId: metadata.imageId,
-		columns: metadata.columns,
-		rows: croppedRows,
-		sourceY,
-		sourceHeight,
-	};
-	const cacheKey = `${sourceY}:${sourceHeight}`;
-	let stream = registered.cropStreams.get(cacheKey);
-	if (stream) {
-		registered.cropStreams.delete(cacheKey);
-		registered.cropStreams.set(cacheKey, stream);
-	} else {
-		try {
-			stream = encodePreparedSixelRange(registered.prepared, sourceY, sourceHeight);
-		} catch {
-			return removeSixelImage(line, markerIndex);
-		}
-		cacheSixelCrop(metadata.imageId, cacheKey, stream);
-	}
-	const sequenceEnd = line.indexOf("\x1b8", markerIndex);
-	const suffix = sequenceEnd === -1 ? "" : line.slice(sequenceEnd + 2);
-	return `${line.slice(0, markerIndex)}${sixelMarker(nextMetadata)}${stream}${suffix}`;
-}
-
-export function cropImageLine(line: string, hiddenRows: number, visibleRows: number): string {
-	if (getKittyImageMetadata(line)) return cropKittyImageLine(line, hiddenRows, visibleRows);
-	if (getSixelImageMetadata(line)) return cropSixelImageLine(line, hiddenRows, visibleRows);
-	return line;
+	const displayWidthPx = Math.max(1, imageWidth * scale);
+	const displayHeightPx = Math.max(1, imageHeight * scale);
+	const columns = Math.max(1, Math.min(maxWidth, Math.ceil(displayWidthPx / cellWidth)));
+	const rows = Math.max(
+		1,
+		maxHeight === undefined
+			? Math.ceil(displayHeightPx / cellHeight)
+			: Math.min(maxHeight, Math.ceil(displayHeightPx / cellHeight)),
+	);
+	return { columns, rows, displayWidthPx, displayHeightPx };
 }
 
 export function calculateImageCellSize(
@@ -631,25 +521,10 @@ export function calculateImageCellSize(
 	maxWidthCells: number,
 	maxHeightCells?: number,
 	cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 },
+	maxTargetPixels?: number,
 ): ImageCellSize {
-	const maxWidth = Math.max(1, Math.floor(maxWidthCells));
-	const maxHeight = maxHeightCells === undefined ? undefined : Math.max(1, Math.floor(maxHeightCells));
-	const imageWidth = Math.max(1, imageDimensions.widthPx);
-	const imageHeight = Math.max(1, imageDimensions.heightPx);
-
-	const widthScale = (maxWidth * cellDimensions.widthPx) / imageWidth;
-	const heightScale = maxHeight === undefined ? widthScale : (maxHeight * cellDimensions.heightPx) / imageHeight;
-	const scale = Math.min(widthScale, heightScale);
-
-	const scaledWidthPx = imageWidth * scale;
-	const scaledHeightPx = imageHeight * scale;
-	const columns = Math.ceil(scaledWidthPx / cellDimensions.widthPx);
-	const rows = Math.ceil(scaledHeightPx / cellDimensions.heightPx);
-
-	return {
-		columns: Math.max(1, Math.min(maxWidth, columns)),
-		rows: Math.max(1, maxHeight === undefined ? rows : Math.min(maxHeight, rows)),
-	};
+	const layout = calculateImageLayout(imageDimensions, maxWidthCells, maxHeightCells, cellDimensions, maxTargetPixels);
+	return { columns: layout.columns, rows: layout.rows };
 }
 
 export function calculateImageRows(
@@ -660,248 +535,9 @@ export function calculateImageRows(
 	return calculateImageCellSize(imageDimensions, targetWidthCells, undefined, cellDimensions).rows;
 }
 
-export function getPngDimensions(base64Data: string): ImageDimensions | null {
-	try {
-		const buffer = Buffer.from(base64Data, "base64");
-
-		if (buffer.length < 24) {
-			return null;
-		}
-
-		if (buffer[0] !== 0x89 || buffer[1] !== 0x50 || buffer[2] !== 0x4e || buffer[3] !== 0x47) {
-			return null;
-		}
-
-		const width = buffer.readUInt32BE(16);
-		const height = buffer.readUInt32BE(20);
-
-		return { widthPx: width, heightPx: height };
-	} catch {
-		return null;
-	}
-}
-
-export function getJpegDimensions(base64Data: string): ImageDimensions | null {
-	try {
-		const buffer = Buffer.from(base64Data, "base64");
-
-		if (buffer.length < 2) {
-			return null;
-		}
-
-		if (buffer[0] !== 0xff || buffer[1] !== 0xd8) {
-			return null;
-		}
-
-		let offset = 2;
-		while (offset < buffer.length - 9) {
-			if (buffer[offset] !== 0xff) {
-				offset++;
-				continue;
-			}
-
-			const marker = buffer[offset + 1];
-			if (marker === undefined) return null;
-
-			if (marker >= 0xc0 && marker <= 0xc2) {
-				const height = buffer.readUInt16BE(offset + 5);
-				const width = buffer.readUInt16BE(offset + 7);
-				return { widthPx: width, heightPx: height };
-			}
-
-			if (offset + 3 >= buffer.length) {
-				return null;
-			}
-			const length = buffer.readUInt16BE(offset + 2);
-			if (length < 2) {
-				return null;
-			}
-			offset += 2 + length;
-		}
-
-		return null;
-	} catch {
-		return null;
-	}
-}
-
-export function getGifDimensions(base64Data: string): ImageDimensions | null {
-	try {
-		const buffer = Buffer.from(base64Data, "base64");
-
-		if (buffer.length < 10) {
-			return null;
-		}
-
-		const sig = buffer.slice(0, 6).toString("ascii");
-		if (sig !== "GIF87a" && sig !== "GIF89a") {
-			return null;
-		}
-
-		const width = buffer.readUInt16LE(6);
-		const height = buffer.readUInt16LE(8);
-
-		return { widthPx: width, heightPx: height };
-	} catch {
-		return null;
-	}
-}
-
-export function getWebpDimensions(base64Data: string): ImageDimensions | null {
-	try {
-		const buffer = Buffer.from(base64Data, "base64");
-
-		if (buffer.length < 30) {
-			return null;
-		}
-
-		const riff = buffer.slice(0, 4).toString("ascii");
-		const webp = buffer.slice(8, 12).toString("ascii");
-		if (riff !== "RIFF" || webp !== "WEBP") {
-			return null;
-		}
-
-		const chunk = buffer.slice(12, 16).toString("ascii");
-		if (chunk === "VP8 ") {
-			if (buffer.length < 30) return null;
-			const width = buffer.readUInt16LE(26) & 0x3fff;
-			const height = buffer.readUInt16LE(28) & 0x3fff;
-			return { widthPx: width, heightPx: height };
-		} else if (chunk === "VP8L") {
-			if (buffer.length < 25) return null;
-			const bits = buffer.readUInt32LE(21);
-			const width = (bits & 0x3fff) + 1;
-			const height = ((bits >> 14) & 0x3fff) + 1;
-			return { widthPx: width, heightPx: height };
-		} else if (chunk === "VP8X") {
-			if (buffer.length < 30) return null;
-			const width = buffer.readUIntLE(24, 3) + 1;
-			const height = buffer.readUIntLE(27, 3) + 1;
-			return { widthPx: width, heightPx: height };
-		}
-
-		return null;
-	} catch {
-		return null;
-	}
-}
-
-export function getImageDimensions(base64Data: string, mimeType: string): ImageDimensions | null {
-	if (mimeType === "image/png") {
-		return getPngDimensions(base64Data);
-	}
-	if (mimeType === "image/jpeg") {
-		return getJpegDimensions(base64Data);
-	}
-	if (mimeType === "image/gif") {
-		return getGifDimensions(base64Data);
-	}
-	if (mimeType === "image/webp") {
-		return getWebpDimensions(base64Data);
-	}
-	return null;
-}
-
-export function renderImage(
-	base64Data: string,
-	imageDimensions: ImageDimensions,
-	options: ImageRenderOptions = {},
-): { sequence: string; columns: number; rows: number; imageId?: number } | null {
-	const caps = getCapabilities();
-
-	if (!caps.images) {
-		return null;
-	}
-
-	const maxWidth = options.maxWidthCells ?? 80;
-	const size = calculateImageCellSize(imageDimensions, maxWidth, options.maxHeightCells, getCellDimensions());
-
-	if (caps.images === "kitty") {
-		if (options.imageId !== undefined) {
-			registerKittyImageMetadata({
-				imageId: options.imageId,
-				columns: size.columns,
-				rows: size.rows,
-				widthPx: imageDimensions.widthPx,
-				heightPx: imageDimensions.heightPx,
-			});
-		}
-		const sequence = encodeKitty(base64Data, {
-			columns: size.columns,
-			rows: size.rows,
-			...(options.imageId === undefined ? {} : { imageId: options.imageId }),
-			...(options.moveCursor === undefined ? {} : { moveCursor: options.moveCursor }),
-		});
-		return {
-			sequence,
-			columns: size.columns,
-			rows: size.rows,
-			...(options.imageId === undefined ? {} : { imageId: options.imageId }),
-		};
-	}
-
-	if (caps.images === "iterm2") {
-		const sequence = encodeITerm2(base64Data, {
-			width: size.columns,
-			height: "auto",
-			preserveAspectRatio: options.preserveAspectRatio ?? true,
-		});
-		return { sequence, columns: size.columns, rows: size.rows };
-	}
-
-	if (caps.images === "sixel") {
-		try {
-			const source = decodePngRaster(base64Data);
-			if (!source) return null;
-			const cells = calculateImageCellSize(
-				{ widthPx: source.width, heightPx: source.height },
-				maxWidth,
-				options.maxHeightCells,
-				getCellDimensions(),
-			);
-			const cellSize = getCellDimensions();
-			const scale = Math.min(
-				(cells.columns * cellSize.widthPx) / source.width,
-				(cells.rows * cellSize.heightPx) / source.height,
-			);
-			const widthPx = Math.max(1, Math.min(cells.columns * cellSize.widthPx, Math.round(source.width * scale)));
-			const heightPx = Math.max(1, Math.min(cells.rows * cellSize.heightPx, Math.round(source.height * scale)));
-			if (!isSixelTargetSizeAllowed(widthPx, heightPx)) return null;
-			const raster = resizeRgbaRaster(source, widthPx, heightPx);
-			const prepared = prepareSixelRaster(raster);
-			const sequence = encodePreparedSixelRange(prepared);
-			const imageId = options.imageId ?? allocateImageId();
-			const metadata: SixelImageMetadata = {
-				imageId,
-				columns: Math.max(1, Math.ceil(widthPx / cellSize.widthPx)),
-				rows: Math.max(1, Math.ceil(heightPx / cellSize.heightPx)),
-				sourceY: 0,
-				sourceHeight: heightPx,
-			};
-			registerSixelImage(imageId, prepared);
-			return {
-				sequence: `${sixelMarker(metadata)}${sequence}`,
-				columns: metadata.columns,
-				rows: metadata.rows,
-				imageId,
-			};
-		} catch {
-			return null;
-		}
-	}
-
-	return null;
-}
-
 /**
  * Wrap text in an OSC 8 hyperlink sequence.
- * The text is rendered as a clickable hyperlink in terminals that support OSC 8
- * (Ghostty, Kitty, WezTerm, iTerm2, VSCode, and others).
- * In terminals that do not support OSC 8, the escape sequences are ignored
- * and only the plain text is displayed.
- *
- * @param text - The visible text to display
- * @param url - The URL to link to
+ * The text is rendered as a clickable hyperlink in terminals that support OSC 8.
  */
 export function hyperlink(text: string, url: string): string {
 	return `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
@@ -925,7 +561,7 @@ export function imageFallback(mimeType: string, dimensions?: ImageDimensions, fi
 	const parts: string[] = [];
 	if (filename) {
 		const display = shortenImagePath(filename);
-		if (getCapabilities().hyperlinks && isAbsolute(filename)) {
+		if (getCapabilities().hyperlinks && path.isAbsolute(filename)) {
 			parts.push(hyperlink(display, pathToFileURL(filename).href));
 		} else {
 			parts.push(display);

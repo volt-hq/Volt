@@ -549,6 +549,165 @@
 				"node": ">=22.19.0"
 			}
 		},
+		"node_modules/@hansjm10/volt-image": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image/-/volt-image-0.1.0.tgz",
+			"integrity": "sha512-eh6c2BCcbJ4Y4UMGSCbPDTUN0yAe3P58DE5nlzDqTXIbEDZx8R9TzEG871uBZOau/p4wSdi5BaatOA6gWw/G4Q==",
+			"license": "MIT OR Apache-2.0",
+			"optionalDependencies": {
+				"@hansjm10/volt-image-darwin-arm64": "0.1.0",
+				"@hansjm10/volt-image-darwin-x64": "0.1.0",
+				"@hansjm10/volt-image-linux-arm64-gnu": "0.1.0",
+				"@hansjm10/volt-image-linux-arm64-musl": "0.1.0",
+				"@hansjm10/volt-image-linux-x64-gnu": "0.1.0",
+				"@hansjm10/volt-image-linux-x64-musl": "0.1.0",
+				"@hansjm10/volt-image-win32-arm64-msvc": "0.1.0",
+				"@hansjm10/volt-image-win32-x64-msvc": "0.1.0"
+			},
+			"engines": {
+				"node": ">=22.0.0"
+			}
+		},
+		"node_modules/@hansjm10/volt-image-darwin-arm64": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-darwin-arm64/-/volt-image-darwin-arm64-0.1.0.tgz",
+			"integrity": "sha512-27dG3j8hjF+mz4lF23T7WTkm6TMwlvKjZX2goWgo8xmiMHKBZBKPMT1UJwr/mAGB2wAzV+zT4xq+c0teehosrw==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"darwin"
+			],
+			"cpu": [
+				"arm64"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-darwin-x64": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-darwin-x64/-/volt-image-darwin-x64-0.1.0.tgz",
+			"integrity": "sha512-maggqmH8meYUdAgwKIMgniGIk59HGYZQpJkNpBJKp7+IzTIijjsKLqPmlrDhp7PLTXT/nuWX75yAoJnIK97zAg==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"darwin"
+			],
+			"cpu": [
+				"x64"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-linux-arm64-gnu": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-arm64-gnu/-/volt-image-linux-arm64-gnu-0.1.0.tgz",
+			"integrity": "sha512-pAWEfGeSCCcpeD/f8eH8KOQbaf+uUmn3ygu3/0Y2ZCGqU8t2Ez5XZN02L2lwxQNQjG3I7FgylKvEeiQjZVFjTQ==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"linux"
+			],
+			"cpu": [
+				"arm64"
+			],
+			"libc": [
+				"glibc"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-linux-arm64-musl": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-arm64-musl/-/volt-image-linux-arm64-musl-0.1.0.tgz",
+			"integrity": "sha512-fUf6nm6zMb+//EUmT1LeQS0YUYGatChdhEiqUJou7uRNLcNsBfe1eiVnMy3JhskrCZth9iDCE48YNGm+SRA7Og==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"linux"
+			],
+			"cpu": [
+				"arm64"
+			],
+			"libc": [
+				"musl"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-linux-x64-gnu": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-x64-gnu/-/volt-image-linux-x64-gnu-0.1.0.tgz",
+			"integrity": "sha512-dUkwYFKCoS/IALOmnWnXokraLQlrd+dEJOOG5zNK9vadUnr1ln2sFUKWVCAMSR9cqJgpDN6Oob3hMlhNZf2+sg==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"linux"
+			],
+			"cpu": [
+				"x64"
+			],
+			"libc": [
+				"glibc"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-linux-x64-musl": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-x64-musl/-/volt-image-linux-x64-musl-0.1.0.tgz",
+			"integrity": "sha512-ERkhxtToJbs2loU5fP48adBxSZJ3s2v0JzguS/SfNxOVUzMlTeuUUT314MTDH9j+JqW3VWetxTdFcwRO29Ja8g==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"linux"
+			],
+			"cpu": [
+				"x64"
+			],
+			"libc": [
+				"musl"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-win32-arm64-msvc": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-win32-arm64-msvc/-/volt-image-win32-arm64-msvc-0.1.0.tgz",
+			"integrity": "sha512-k0XxCYnKyN+L61NCxKzyWQFE3xQeA3EHihyXkBJ/hqCPx2hl0MW/cWdhWS2j4os2wNx2e8TOr2Dtn2QT69qq1w==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"win32"
+			],
+			"cpu": [
+				"arm64"
+			],
+			"optional": true
+		},
+		"node_modules/@hansjm10/volt-image-win32-x64-msvc": {
+			"version": "0.1.0",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-win32-x64-msvc/-/volt-image-win32-x64-msvc-0.1.0.tgz",
+			"integrity": "sha512-1qIkynK8jc2xTlze+81H+MnSedBBgDu9ShiSnUqBEOn46RwEje6N37GDkk6IUdQfW/ns9grDEeMEvx9VIvQkcQ==",
+			"license": "MIT OR Apache-2.0",
+			"engines": {
+				"node": ">=22.0.0"
+			},
+			"os": [
+				"win32"
+			],
+			"cpu": [
+				"x64"
+			],
+			"optional": true
+		},
 		"node_modules/@hansjm10/volt-iroh": {
 			"version": "1.1.1-volt.7",
 			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh/-/volt-iroh-1.1.1-volt.7.tgz",
@@ -782,7 +941,7 @@
 			"resolved": "https://registry.npmjs.org/@hansjm10/volt-tui/-/volt-tui-0.9.5.tgz",
 			"license": "MIT",
 			"dependencies": {
-				"fast-png": "8.0.0",
+				"@hansjm10/volt-image": "0.1.0",
 				"get-east-asian-width": "1.6.0",
 				"marked": "18.0.5"
 			},
@@ -1534,16 +1693,6 @@
 			"integrity": "sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==",
 			"license": "MIT"
 		},
-		"node_modules/fast-png": {
-			"version": "8.0.0",
-			"resolved": "https://registry.npmjs.org/fast-png/-/fast-png-8.0.0.tgz",
-			"integrity": "sha512-gCysNasJ8KEMgfdYIKd/wTDo6ENK1PWT0RJO7O+0pgmuHPw2O6tA1WvdxFRJoLf9V8yFYpG0FA1YgI8X97OhJA==",
-			"license": "MIT",
-			"dependencies": {
-				"fflate": "^0.8.2",
-				"iobuffer": "^6.0.1"
-			}
-		},
 		"node_modules/fetch-blob": {
 			"version": "3.2.0",
 			"resolved": "https://registry.npmjs.org/fetch-blob/-/fetch-blob-3.2.0.tgz",
@@ -1566,12 +1715,6 @@
 					"url": "https://paypal.me/jimmywarting"
 				}
 			]
-		},
-		"node_modules/fflate": {
-			"version": "0.8.3",
-			"resolved": "https://registry.npmjs.org/fflate/-/fflate-0.8.3.tgz",
-			"integrity": "sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==",
-			"license": "MIT"
 		},
 		"node_modules/file-type": {
 			"version": "21.3.4",
@@ -1834,12 +1977,6 @@
 			"version": "16.9.1",
 			"resolved": "https://registry.npmjs.org/@types/node/-/node-16.9.1.tgz",
 			"integrity": "sha512-QpLcX9ZSsq3YYUUnD3nFDY8H7wctAhQj/TFKL8Ya8v5fMm3CFXxo8zStsLAl780ltoYoo1WvKUVGBQK+1ifr7g==",
-			"license": "MIT"
-		},
-		"node_modules/iobuffer": {
-			"version": "6.0.1",
-			"resolved": "https://registry.npmjs.org/iobuffer/-/iobuffer-6.0.1.tgz",
-			"integrity": "sha512-SZWYkWNfjIXIBYSDpXDYIgshqtbOPsi4lviawAEceR1Kqk+sHDlcQjWrzNQsii80AyBY0q5c8HCTNjqo74ul+Q==",
 			"license": "MIT"
 		},
 		"node_modules/isexe": {

@@ -19,6 +19,7 @@ import * as path from "node:path";
 import type { AssistantMessage, ImageContent, SubscriptionUsageError } from "@hansjm10/volt-ai";
 import {
 	type AuthProvider,
+	type BuiltinIntentName,
 	type ClientQueuedInput,
 	type ClientState,
 	type ClientWorkItem,
@@ -372,6 +373,18 @@ const WORK_SUMMARY_IDLE_MS = 60_000;
 const STDOUT_FLUSH_TIMEOUT_MS = 1000;
 /** How long the loading screen shows at least: until the bolt's first snap has joined its halves and rested. */
 const LOADING_MIN_VISIBLE_MS = 1100;
+/**
+ * How long a move holds rendering before the loading screen shows over it: longer than an ordinary one takes, which the
+ * screen would hold up for as long as it shows at least.
+ */
+const OPENING_SCREEN_DELAY_MS = 1000;
+/** What the status says of a move the user gave up, by the intent that made it. */
+const GIVEN_UP_MOVES = new Map<string, string>([
+	["switch_session", "Resume cancelled"],
+	["fork", "Fork cancelled"],
+	["clone", "Clone cancelled"],
+	["import_session", "Import cancelled"],
+] satisfies ReadonlyArray<readonly [BuiltinIntentName, string]>);
 /** How long a quit that stops a turn or a goal waits for the running turn to settle before the TUI quits anyway. */
 const STOP_TURN_WAIT_MS = 60_000;
 /**
@@ -653,11 +666,21 @@ export class InteractiveMode {
 	private transcriptViewer:
 		| { readonly returnView: ActiveViewDescriptor; readonly returnFocus: Component | null }
 		| undefined;
-	/** The full-screen loading animation: while the TUI starts, moves to a new session, or reloads. */
+	/** The full-screen loading animation: while the TUI starts, moves for long or to a new session, or reloads. */
 	private readonly loadingScreen: LoadingScreenComponent;
 	private readonly loadingView: ActiveViewDescriptor;
 	/** The load the loading screen shows for, with when it showed: none while it does not show. */
 	private loading: { readonly since: number } | undefined;
+	/** The load that covers a move which takes long (`showOpeningScreen`), and what ends it: once, when the move ends. */
+	private opening: { readonly load: object; readonly end: () => Promise<void>; ending: boolean } | undefined;
+	/** Shows the opening screen once a move held rendering for long. */
+	private openingTimer: ReturnType<typeof setTimeout> | undefined;
+	/** When the client began to move, until a conversation shows, be it the one it left. */
+	private movingSince: number | undefined;
+	/** Gives the client's move up and leads it back: none while it does not move, once the target is open, and on the way back. */
+	private giveUpMove: (() => void) | undefined;
+	/** The lines sent while the client moves, in order: they go to the target once it shows, else back to the editor. */
+	private readonly heldLines: Array<{ readonly text: string }> = [];
 	private planStatus: PlanStatusComponent;
 	private planDetails: PlanDetailsComponent | undefined;
 	private planInspector: PlanInspectorComponent;
@@ -749,7 +772,8 @@ export class InteractiveMode {
 
 	private signalCleanupHandlers: Array<() => void> = [];
 	private scratchDirectories = new Set<string>();
-	private clipboardScratchFiles = new Map<string, string>();
+	/** Only the files this terminal pasted can attach without delimiters, including when text comes back to the editor. */
+	private readonly pastedImagePaths = new Set<string>();
 	private lspTraceScratchDirectory: string | undefined;
 	/** Whether `/lsp trace` traces language server traffic. */
 	private lspTracing = false;
@@ -1401,10 +1425,13 @@ export class InteractiveMode {
 				hostRequests: TUI_HOST_REQUESTS,
 				requestTimeoutMs: TUI_REQUEST_TIMEOUT_MS,
 				onClient: (client) => this.store.attach(client),
-				// What the connector says about a conversation it opened, such as options its host did not apply.
+				onMoving: (giveUp) => this.setGiveUpMove(giveUp),
 				onOpened: (opened) => {
+					this.setGiveUpMove(undefined);
+					// What the connector says about a conversation it opened, such as options its host did not apply.
 					for (const notice of opened.notices) this.showWarning(notice);
 				},
+				onNotice: (notice) => this.showWarning(notice),
 				onShutdownRequested: () => this.onShutdownRequested(),
 				onLost: (error) => {
 					this.lostCause = error;
@@ -1417,6 +1444,7 @@ export class InteractiveMode {
 				onReconnecting: (attempt) => {
 					// On the way back from a move, rendering waits for a conversation that may take long to show.
 					this.releaseRendering();
+					this.endOpeningScreen();
 					this.showHostWait({
 						reconnect:
 							attempt.reason === "shutdown"
@@ -1425,7 +1453,10 @@ export class InteractiveMode {
 					});
 				},
 				onReconnected: () => this.showHostWait({ reconnect: undefined }),
-				onMoveFailed: (error) => this.showError(`Could not open the conversation: ${error.message}`),
+				onMoveFailed: (error) => {
+					this.setGiveUpMove(undefined);
+					this.showError(`Could not open the conversation: ${error.message}`);
+				},
 				onStopped: (error) => {
 					this.showHostWait({ reconnect: undefined });
 					// A TUI that stopped (it quits, or its startup benchmark ended) let go of its conversation itself.
@@ -1464,7 +1495,7 @@ export class InteractiveMode {
 		this.connected = true;
 		this.clientConnected.resolve();
 		this.showConversation({ afresh: false });
-		this.showLoadReports("start");
+		this.showLoadReports("start", this.keybindings.getError());
 		this.showModelScope(models);
 	}
 
@@ -2141,7 +2172,8 @@ export class InteractiveMode {
 	 * conversation. The commands and shortcuts the TUI's own commands and keys
 	 * take join the extensions' issues, except after a move.
 	 */
-	private showLoadReports(when: "start" | "reload" | "move"): void {
+	private showLoadReports(when: "start" | "reload" | "move", keybindingsError?: string): void {
+		if (keybindingsError !== undefined) this.showError(keybindingsError);
 		const resources = this.resources;
 		if (!resources) return;
 		const known = when === "reload" ? new Set<string>() : this.reported;
@@ -2188,16 +2220,27 @@ export class InteractiveMode {
 	 * long it has waited: what an open waits for (the daemon starting, which
 	 * can take minutes while a previous daemon's conversations stop; a worker
 	 * starting), else the lost connection it resumes. Nothing once it waits
-	 * for neither.
+	 * for neither. The opening screen always says how long the move takes, and
+	 * how to go back while that is possible.
 	 */
 	private showHostWait(change: { open?: string | undefined; reconnect?: string | undefined }): void {
 		this.hostWait = { ...this.hostWait, ...change };
 		const shown = this.hostWaitLoader;
 		const text = (): string | undefined => {
-			const label = this.hostWait.open ?? this.hostWait.reconnect;
+			const movingSince = this.coversMove() ? this.movingSince : undefined;
+			const label =
+				this.hostWait.open ??
+				this.hostWait.reconnect ??
+				(movingSince === undefined ? undefined : "Opening the conversation");
 			if (label === undefined) return undefined;
-			const waited = Date.now() - (this.hostWaitLoader?.startedAt ?? Date.now());
-			return `${label}...${waited >= 2_000 ? ` (${formatDuration(waited, { wholeSeconds: true })})` : ""}`;
+			const waited = Date.now() - (movingSince ?? this.hostWaitLoader?.startedAt ?? Date.now());
+			const shownWait =
+				movingSince !== undefined || waited >= 2_000 ? ` (${formatDuration(waited, { wholeSeconds: true })})` : "";
+			const hint =
+				movingSince !== undefined && this.giveUpMove !== undefined
+					? ` · ${keyText("app.interrupt")} to go back`
+					: "";
+			return `${label}...${shownWait}${hint}`;
 		};
 		// The loading screen covers the status area: it shows the wait under its message.
 		const show = (loader: Loader): void => {
@@ -2247,7 +2290,7 @@ export class InteractiveMode {
 	/**
 	 * Ask what opening a conversation waits on, drawn even during a move: a
 	 * move holds rendering until its conversation shows, and a question asked
-	 * meanwhile must be seen.
+	 * meanwhile must be seen. One asked over the loading screen returns to it.
 	 */
 	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
 		this.releaseRendering();
@@ -2536,6 +2579,7 @@ export class InteractiveMode {
 				// The live state and the catalog of the conversation the client left are not its own anymore.
 				this.liveView.apply({ reset: true, items: [] });
 				this.input.clear();
+				this.movingSince ??= Date.now();
 				this.leaveConversation();
 				return;
 			case "changed":
@@ -2590,6 +2634,7 @@ export class InteractiveMode {
 	 * Rendering resumes once it shows.
 	 */
 	private showConversation(options: { afresh: boolean }): void {
+		this.movingSince = undefined;
 		const said = this.rowsBeforeOpening === undefined ? [] : this.chatContainer.takeAfter(this.rowsBeforeOpening);
 		this.rowsBeforeOpening = undefined;
 		this.quitConfirmation = undefined;
@@ -2620,6 +2665,8 @@ export class InteractiveMode {
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
 		this.releaseRendering();
+		this.showHostWait({});
+		this.endOpeningScreen();
 	}
 
 	/**
@@ -2646,19 +2693,38 @@ export class InteractiveMode {
 		this.resetExtensionUI();
 		// Before the client connected, nothing shows yet: all that was said since the start stays.
 		if (this.connected) this.rowsBeforeOpening = this.chatContainer.children.length;
+		// What is said from here on starts a line of its own: the last one goes with the history above it.
+		this.lastStatusSpacer = undefined;
+		this.lastStatusText = undefined;
 	}
 
 	/**
 	 * Hold rendering until the next conversation shows, so the one the TUI
 	 * leaves is not drawn half released. The loading screen covers it instead,
-	 * and goes on animating.
+	 * and goes on animating: the one that shows already, or, when the move
+	 * takes long, the opening screen. One that shows already and ends before
+	 * the move does holds rendering from then on (`showLoadingScreen`).
 	 */
 	private holdRendering(): void {
-		if (this.loading === undefined) this.sessionRenderSuspension ??= this.ui.suspendRendering();
+		if (this.coversMove()) {
+			// The client moves on while the opening screen ends: it stays.
+			if (this.opening?.ending) this.showOpeningScreen();
+			return;
+		}
+		if (this.loading !== undefined) return;
+		this.sessionRenderSuspension ??= this.ui.suspendRendering();
+		this.openingTimer ??= setTimeout(() => {
+			this.openingTimer = undefined;
+			if (this.store.moving !== undefined && this.loading === undefined && !this.isShuttingDown) {
+				this.showOpeningScreen();
+			}
+		}, OPENING_SCREEN_DELAY_MS).unref();
 	}
 
 	/** Draw again, when `holdRendering` holds it. */
 	private releaseRendering(): void {
+		clearTimeout(this.openingTimer);
+		this.openingTimer = undefined;
 		const suspension = this.sessionRenderSuspension;
 		this.sessionRenderSuspension = undefined;
 		suspension?.release();
@@ -2688,9 +2754,72 @@ export class InteractiveMode {
 			this.loading = undefined;
 			this.loadingScreen.stop();
 			if (this.activeView === this.loadingView) {
+				// The client still moves, so the conversation is half released. Where the opening screen itself ends that
+				// early, the status area is to show.
+				if (this.store.moving !== undefined && this.opening?.load !== load) this.holdRendering();
 				this.activateView(this.conversationView, restoreFocus ?? this.editor);
 			}
 		};
+	}
+
+	/** Whether the loading screen shows for a move that takes long. */
+	private coversMove(): boolean {
+		return this.opening !== undefined && this.loading === this.opening.load;
+	}
+
+	/**
+	 * A move takes long: show the loading screen until a conversation shows. It
+	 * says how long the move takes and that the interrupt key leads back
+	 * (`showHostWait`); the editor keeps the keyboard. A dialog the user has
+	 * open stays in front, and returns to the screen.
+	 */
+	private showOpeningScreen(): void {
+		// The transcript viewer has a renderer of its own, which regular mode returns to only from there.
+		this.closeTranscriptViewer();
+		const front = { view: this.activeView, focus: this.ui.getFocusedComponent() };
+		const end = this.showLoadingScreen("Switching conversations", this.editor);
+		if (this.loading !== undefined) this.opening = { load: this.loading, end, ending: false };
+		if (front.view !== this.conversationView && front.view !== this.loadingView) {
+			this.activateView(front.view, front.focus);
+		}
+		// Only now that the screen covers the conversation, which is half released.
+		this.releaseRendering();
+		this.showHostWait({});
+	}
+
+	/**
+	 * End the opening screen, when it shows: the move ended, or the status area says what the client waits for. A ready
+	 * plan is offered only over the conversation, so again once that shows.
+	 */
+	private endOpeningScreen(): void {
+		const opening = this.opening;
+		if (opening === undefined || opening.ending) return;
+		opening.ending = true;
+		void opening.end().then(() => {
+			// The next move took the screen over, or the TUI stopped.
+			if (this.opening !== opening) return;
+			this.opening = undefined;
+			if (this.activeView === this.conversationView && this.store.moving === undefined && !this.isShuttingDown) {
+				this.refreshPlanningUi();
+			}
+		});
+	}
+
+	/** What gives the client's move up, when it can be; the opening screen says so. */
+	private setGiveUpMove(giveUp: (() => void) | undefined): void {
+		this.giveUpMove = giveUp;
+		this.showHostWait({});
+	}
+
+	/** The interrupt key on the opening screen: give the move up and go back to the conversation left, while that is possible. */
+	private goBackFromMove(): void {
+		const giveUp = this.giveUpMove;
+		if (giveUp === undefined) return;
+		const intent = this.store.client.moveCause?.intent;
+		this.setGiveUpMove(undefined);
+		this.showStatus(GIVEN_UP_MOVES.get(intent ?? "") ?? "Opening the conversation was cancelled");
+		this.store.giveUpMove();
+		giveUp();
 	}
 
 	/**
@@ -3691,32 +3820,13 @@ export class InteractiveMode {
 			if (this.lspTraceScratchDirectory === directoryPath) {
 				this.lspTraceScratchDirectory = undefined;
 			}
-			for (const [filePath, scratchDirectory] of this.clipboardScratchFiles) {
-				if (scratchDirectory === directoryPath) {
-					this.clipboardScratchFiles.delete(filePath);
-				}
-			}
 		} catch {
 			// Cleanup is retried during shutdown.
 		}
 	}
 
-	private cleanupClipboardScratchFilesInText(text: string): void {
-		this.cleanupClipboardScratchFiles(
-			[...this.clipboardScratchFiles.keys()].filter((filePath) => text.includes(filePath)),
-		);
-	}
-
-	private cleanupClipboardScratchFiles(filePaths: readonly string[]): void {
-		for (const filePath of filePaths) {
-			const directoryPath = this.clipboardScratchFiles.get(filePath);
-			if (directoryPath) {
-				this.removeScratchDirectory(directoryPath);
-			}
-		}
-	}
-
 	private cleanupAllScratchDirectories(): void {
+		this.pastedImagePaths.clear();
 		for (const directoryPath of [...this.scratchDirectories]) {
 			this.removeScratchDirectory(directoryPath);
 		}
@@ -3726,7 +3836,10 @@ export class InteractiveMode {
 	private async closeLspTrace(): Promise<void> {
 		if (this.lspTracing) {
 			this.lspTracing = false;
-			await this.store.client.intent("lsp.set_trace", { path: null }).catch(() => undefined);
+			// A client that moves would hold it until it is connected again.
+			if (this.movingSince === undefined) {
+				await this.store.client.intent("lsp.set_trace", { path: null }).catch(() => undefined);
+			}
 		}
 		if (this.lspTraceScratchDirectory) {
 			this.removeScratchDirectory(this.lspTraceScratchDirectory);
@@ -3741,7 +3854,8 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			// The client moves: nothing runs here to stop, and the conversation it moves to shows soon.
+			// The client moves: nothing runs here to stop. A move that takes long is given up on its screen
+			// (`setupGlobalInputRouting`).
 			if (this.store.moving !== undefined) return;
 			const target = this.connected ? this.input.interruptible() : undefined;
 			if (target !== undefined) {
@@ -3833,6 +3947,17 @@ export class InteractiveMode {
 	private setupGlobalInputRouting(): void {
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = this.ui.addInputListener((data) => {
+			// The opening screen takes the interrupt key before the editor it covers, whose completions would take it first.
+			// It is taken as long as the screen shows, so it stops nothing in a conversation not seen yet.
+			if (
+				this.coversMove() &&
+				this.activeView === this.loadingView &&
+				!this.ui.hasOverlay() &&
+				this.keybindings.matches(data, "app.interrupt")
+			) {
+				if (!isKeyRelease(data) && !isKeyRepeat(data)) this.goBackFromMove();
+				return { consume: true };
+			}
 			// Tab from an empty editor goes to the extension panels' actions, forms, and trees.
 			if (
 				this.keybindings.matches(data, "tui.focus.next") &&
@@ -3917,11 +4042,11 @@ export class InteractiveMode {
 			const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 			const filePath = path.join(scratchDirectory, `image.${ext}`);
 			writePrivateNewFileSync(filePath, Buffer.from(image.bytes));
-			this.clipboardScratchFiles.set(filePath, scratchDirectory);
 
 			// Insert file path directly
 			this.editor.insertTextAtCursor?.(filePath);
 			this.ui.requestRender();
+			this.pastedImagePaths.add(filePath);
 		} catch {
 			if (scratchDirectory) {
 				this.removeScratchDirectory(scratchDirectory);
@@ -3936,37 +4061,36 @@ export class InteractiveMode {
 	 * text), which the conversation's model in the `models` catalog says.
 	 */
 	private async collectPromptImages(text: string): Promise<ImageContent[] | undefined> {
-		if (!mayAttachImages(text)) return undefined;
+		if (!mayAttachImages(text, this.pastedImagePaths)) return undefined;
 		let result: Awaited<ReturnType<typeof collectPromptImageAttachments>>;
 		try {
-			result = await collectPromptImageAttachments(text, process.cwd(), await this.input.model());
+			result = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				await this.input.model(),
+				this.pastedImagePaths,
+			);
 		} catch {
 			return undefined;
 		}
 		if (!result) {
 			return undefined;
 		}
-		try {
-			if (result.attachedPaths.length > 0) {
-				const names = result.attachedPaths.map((filePath) => path.basename(filePath));
-				this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
-			}
-			if (result.cappedPaths.length > 0) {
-				this.showWarning(
-					`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
-				);
-			}
-			if (result.failedPaths.length > 0) {
-				this.showWarning(
-					`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
-				);
-			}
-			return result.images.length > 0 ? result.images : undefined;
-		} finally {
-			// Attached images have already been copied into the model payload. Capped
-			// or failed paths remain available as plain-text file references.
-			this.cleanupClipboardScratchFiles(result.attachedPaths);
+		if (result.attachedPaths.length > 0) {
+			const names = result.attachedPaths.map((filePath) => path.basename(filePath));
+			this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
 		}
+		if (result.cappedPaths.length > 0) {
+			this.showWarning(
+				`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
+			);
+		}
+		if (result.failedPaths.length > 0) {
+			this.showWarning(
+				`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
+			);
+		}
+		return result.images.length > 0 ? result.images : undefined;
 	}
 
 	private setupEditorSubmitHandler(): void {
@@ -4044,28 +4168,28 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/export" || text.startsWith("/export ")) {
-				await this.handleExportCommand(text);
 				this.editor.setText("");
+				await this.handleExportCommand(text);
 				return;
 			}
 			if (text === "/import" || text.startsWith("/import ")) {
-				await this.handleImportCommand(text);
 				this.editor.setText("");
+				await this.handleImportCommand(text);
 				return;
 			}
 			if (text === "/share") {
-				await this.handleShareCommand();
 				this.editor.setText("");
+				await this.handleShareCommand();
 				return;
 			}
 			if (text === "/copy") {
-				await this.handleCopyCommand();
 				this.editor.setText("");
+				await this.handleCopyCommand();
 				return;
 			}
 			if (text === "/name" || text.startsWith("/name ")) {
-				await this.handleNameCommand(text);
 				this.editor.setText("");
+				await this.handleNameCommand(text);
 				return;
 			}
 			if (text === "/session") {
@@ -4079,13 +4203,13 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/lsp" || text.startsWith("/lsp ")) {
-				await this.handleLspCommand(text.startsWith("/lsp ") ? text.slice(5).trim() : undefined);
 				this.editor.setText("");
+				await this.handleLspCommand(text.startsWith("/lsp ") ? text.slice(5).trim() : undefined);
 				return;
 			}
 			if (text === "/mcp" || text.startsWith("/mcp ")) {
-				await this.handleMcpCommand(text.startsWith("/mcp ") ? text.slice(5).trim() : undefined);
 				this.editor.setText("");
+				await this.handleMcpCommand(text.startsWith("/mcp ") ? text.slice(5).trim() : undefined);
 				return;
 			}
 			if (text === "/changelog") {
@@ -4223,8 +4347,10 @@ export class InteractiveMode {
 					await this.clientConnected.promise;
 					await this.store.settled();
 					if (this.input.bashRunning()) {
-						this.showWarning("A bash command is already running. Press Esc to cancel it first.");
-						this.editor.setText(text);
+						this.showWarning(
+							`A bash command is already running. Press ${keyText("app.interrupt")} to cancel it first.`,
+						);
+						this.putTextInEditor([text]);
 						return;
 					}
 					this.editor.addToHistory?.(text);
@@ -4246,11 +4372,42 @@ export class InteractiveMode {
 		};
 		this.defaultEditor.onSubmit = async (text: string) => {
 			try {
-				await submit(text);
+				const target = this.store.moving;
+				// Quitting waits for no conversation.
+				if (target === undefined || text.trim() === "/quit") {
+					await submit(text);
+					return;
+				}
+				if (!(await this.holdForMove(text, target))) return;
+				// A command empties the editor as it starts, which holds what was typed since the line was sent.
+				const draft = this.editor.getText();
+				const submitted = submit(text);
+				if (this.editor.getText() !== draft) this.editor.setText(draft);
+				await submitted;
 			} catch (error: unknown) {
 				this.showError(error instanceof Error ? error.message : String(error));
 			}
 		};
+	}
+
+	/**
+	 * Hold a line sent while the client moves to `target` until a conversation
+	 * shows; resolves whether that is the target, where the line goes then.
+	 * When it is not, or none shows anymore, every held line returns to the
+	 * editor: none was meant for the conversation the client left.
+	 */
+	private async holdForMove(text: string, target: string): Promise<boolean> {
+		const line = { text };
+		this.heldLines.push(line);
+		await this.store.settled().catch(() => undefined);
+		const index = this.heldLines.indexOf(line);
+		if (index === -1) return false;
+		if (this.store.conversation === target) {
+			this.heldLines.splice(index, 1);
+			return true;
+		}
+		this.putTextInEditor(this.heldLines.splice(0).map((held) => held.text));
+		return false;
 	}
 
 	/**
@@ -4863,8 +5020,11 @@ export class InteractiveMode {
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
 		await this.ui.terminal.drainInput(1000);
 		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
-		// hint names both.
-		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
+		// hint names both. A client that moves would ask only once it is connected again, and quitting waits for no move.
+		const info =
+			this.connected && this.movingSince === undefined
+				? await this.sessions.info().catch(() => undefined)
+				: undefined;
 		const profile = this.catalogs.settings?.profile;
 
 		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
@@ -5074,8 +5234,9 @@ export class InteractiveMode {
 	 * Send what the user wrote: an extension command runs at once; other text
 	 * goes out with the images it names, as a prompt while the conversation is
 	 * idle, else queued as steering (or `followUp`) until the host delivers it.
-	 * Text sent while the client moves waits, in order, for the conversation
-	 * it moves to, and goes out as that conversation's state calls for.
+	 * Text sent before the TUI is connected waits, in order, for its first
+	 * conversation; what is sent while the client moves waited already
+	 * (`holdForMove`).
 	 */
 	private async sendText(text: string, options: { followUp: boolean }): Promise<void> {
 		await this.clientConnected.promise;
@@ -5468,8 +5629,8 @@ export class InteractiveMode {
 			}
 			this.closePlanDetails();
 			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
-			// A plan executed in a new session moves the TUI there: the status shows in it.
-			if (accepted.conversation !== undefined) await this.store.showing(accepted.conversation);
+			// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
+			if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
 			this.showStatus(
 				accepted.conversation !== undefined
 					? `Executing plan in session ${accepted.conversation}`
@@ -5578,7 +5739,6 @@ export class InteractiveMode {
 	// =========================================================================
 
 	clearEditor(): void {
-		this.cleanupClipboardScratchFilesInText(this.editor.getText());
 		this.editor.setText("");
 		this.ui.requestRender();
 	}
@@ -5678,11 +5838,36 @@ export class InteractiveMode {
 
 	/** Put withdrawn queued text before the editor's draft; the count of inputs it put back. */
 	private putQueuedTextInEditor(withdrawn: readonly WithdrawnInput[]): number {
-		if (withdrawn.length === 0) return 0;
-		const queuedText = withdrawn.map((input) => input.text).join("\n\n");
-		const combinedText = [queuedText, this.editor.getText()].filter((t) => t.trim()).join("\n\n");
-		this.editor.setText(combinedText);
+		if (withdrawn.length > 0) this.putTextInEditor(withdrawn.map((input) => input.text));
+		this.runKeyAction(() => this.warnOfMissingImages(withdrawn));
 		return withdrawn.length;
+	}
+
+	/**
+	 * Say how many images of the withdrawn input its returned text no longer leads to, for example because another client
+	 * queued them, or a terminal closed since.
+	 */
+	private async warnOfMissingImages(withdrawn: readonly WithdrawnInput[]): Promise<void> {
+		let missing = 0;
+		for (const { text, images } of withdrawn) {
+			if (images === undefined) continue;
+			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
+			const found = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				{ input: ["image"] },
+				this.pastedImagePaths,
+			);
+			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
+		}
+		if (missing === 0) return;
+		this.showWarning(`${missing} image${missing > 1 ? "s" : ""} could not be restored.`);
+	}
+
+	/** Put `texts` before the editor's draft. */
+	private putTextInEditor(texts: readonly string[]): void {
+		this.editor.setText([...texts, this.editor.getText()].filter((text) => text.trim()).join("\n\n"));
+		this.ui.requestRender();
 	}
 
 	// =========================================================================
@@ -5832,8 +6017,12 @@ export class InteractiveMode {
 	}
 
 	private activateView(view: ActiveViewDescriptor, focus: Component | null, forceRender = true): void {
-		// A dialog that opened over the loading screen returns to the conversation once the load ended.
+		// A dialog that opened over the loading screen returns to the conversation once the load ended, and one that opened
+		// before a move took long returns to the screen that covers the move.
 		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
+		else if (view === this.conversationView && this.movingSince !== undefined && this.coversMove()) {
+			view = this.loadingView;
+		}
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
 		if (focus === this.workInspector || focus === this.workTabBar) focus = this.editor;
 		this.leaveWorkViews();
@@ -6781,7 +6970,10 @@ export class InteractiveMode {
 		});
 	}
 
-	/** `/fork`: the user messages of the conversation; a fork taken before one moves the client there, its text in the editor. */
+	/**
+	 * `/fork`: the user messages of the conversation; a fork taken before one moves the client there, its text in the
+	 * editor, above what was typed since.
+	 */
 	private showUserMessageSelector(): void {
 		const userMessages = forkableMessages(this.store.state);
 
@@ -6796,18 +6988,16 @@ export class InteractiveMode {
 			const selector = new UserMessageSelectorComponent(
 				userMessages.map((m) => ({ id: m.entryId, text: m.text })),
 				async (entryId) => {
+					done();
 					try {
 						const outcome = await this.sessions.fork(entryId);
 						if (!outcome.moved) {
-							done();
 							this.ui.requestRender();
 							return;
 						}
-						this.editor.setText(outcome.text);
-						done();
+						this.putTextInEditor([outcome.text]);
 						this.showStatus("Forked to new session");
 					} catch (error: unknown) {
-						done();
 						this.showError(`Failed to fork session: ${errorText(error)}`);
 					}
 				},
@@ -6832,7 +7022,6 @@ export class InteractiveMode {
 				this.ui.requestRender();
 				return;
 			}
-			this.editor.setText("");
 			this.showStatus("Cloned to new session");
 		} catch (error: unknown) {
 			this.showError(`Failed to clone session: ${errorText(error)}`);
@@ -7350,6 +7539,7 @@ export class InteractiveMode {
 			this.resources = resources;
 			if (scope === undefined || !this.followSettings(scope)) await this.settingsManager.reload();
 			this.keybindings.reload();
+			const keybindingsError = this.keybindings.getError();
 			if (isExpandable(this.builtInHeader)) {
 				this.builtInHeader.setExpanded(this.toolOutputExpanded);
 			}
@@ -7378,13 +7568,13 @@ export class InteractiveMode {
 			this.showHeldNotices();
 			await showEditor(this.editor as Component);
 			this.showLoadedResources({ force: false });
-			this.showLoadReports("reload");
+			this.showLoadReports("reload", keybindingsError);
 			const savedImplicitProjectTrust = await this.maybeSaveImplicitProjectTrustAfterReload();
+			const keybindings = keybindingsError === undefined ? "keybindings, " : "";
+			const trust = savedImplicitProjectTrust ? "; saved project trust" : "";
 			this.showStatus(
 				options?.successMessage?.(savedImplicitProjectTrust) ??
-					(savedImplicitProjectTrust
-						? "Reloaded keybindings, extensions, skills, prompts, themes; saved project trust"
-						: "Reloaded keybindings, extensions, skills, prompts, themes"),
+					`Reloaded ${keybindings}extensions, skills, prompts, themes${trust}`,
 			);
 			return true;
 		} catch (error) {
@@ -8821,8 +9011,9 @@ export class InteractiveMode {
 		this.openingRunOutcome = workRunOutcome("completed");
 		try {
 			const opened = await this.store.client.intent("review_open_session", { runId: workId });
-			if (opened.conversation !== undefined) await this.store.showing(opened.conversation);
-			else this.showStatus("Opening the review's findings was cancelled; open them from /work.");
+			if (opened.conversation === undefined || !(await this.store.showing(opened.conversation))) {
+				this.showStatus("Opening the review's findings was cancelled; open them from /work.");
+			}
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 		} finally {
@@ -8877,6 +9068,9 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		this.opening = undefined;
+		clearTimeout(this.openingTimer);
+		this.openingTimer = undefined;
 		this.composerBorder.stop();
 		if (this.builtInHeader instanceof StartupHeaderComponent) {
 			this.builtInHeader.stopAnimation();

@@ -9,6 +9,7 @@ import {
 	VStack,
 } from "@hansjm10/volt-tui";
 import { describe, expect, it, vi } from "vitest";
+import { solidPngBase64 } from "../../tui/test/test-png.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
@@ -142,11 +143,10 @@ describe("createInteractiveTui", () => {
 			terminal,
 		});
 		const image = new Image(
-			"AAAA",
+			solidPngBase64(20, 20),
 			"image/png",
 			{ fallbackColor: (value) => value },
 			{ maxWidthCells: 2 },
-			{ widthPx: 20, heightPx: 20 },
 		);
 		const temporary = { render: () => createRenderFrame(["settings"]), invalidate: () => {} } satisfies Component;
 		const conversationView: { regularComponents: Component[]; fullscreenRoot: Component } = {
@@ -360,11 +360,10 @@ describe("createInteractiveTui", () => {
 		});
 		const chatContainer = new TranscriptRows({ render: () => createRenderFrame(["HEADER"]), invalidate: () => {} });
 		const image = new Image(
-			"AAAA",
+			solidPngBase64(20, 20),
 			"image/png",
 			{ fallbackColor: (value) => value },
 			{ maxWidthCells: 2 },
-			{ widthPx: 20, heightPx: 20 },
 		);
 		// Transcript rows such as tool cards cache their frame: fullscreen caches the image fallback.
 		let cached: { width: number; frame: ReturnType<Component["render"]> } | undefined;

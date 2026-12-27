@@ -26,10 +26,10 @@ import {
 import { terminalEnv } from "./terminal-context.ts";
 import {
 	applyDeviceAttributes,
-	clearSixelImages,
+	clearPreparedImages,
 	getCapabilities,
-	isImageLine,
 	setCellDimensions,
+	setTerminalBackgroundColor,
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
 import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
@@ -323,8 +323,6 @@ export function compositeTuiLine(
 	overlayWidth: number,
 	totalWidth: number,
 ): string {
-	if (isImageLine(baseLine)) return baseLine;
-
 	const afterStart = startCol + overlayWidth;
 	const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
 	const overlay = sliceWithWidth(overlayLine, 0, overlayWidth, true);
@@ -1133,7 +1131,7 @@ export abstract class TuiBase extends Container implements TUI {
 			this.previousTerminalDeviceAttributes = undefined;
 			this.afterTerminalStop(options);
 		} finally {
-			clearSixelImages();
+			clearPreparedImages();
 		}
 	}
 
@@ -1323,7 +1321,9 @@ export abstract class TuiBase extends Container implements TUI {
 			return true;
 		}
 
-		if (!query.settled) this.settleOsc11BackgroundQuery(query, parseOsc11BackgroundColor(data));
+		const rgb = parseOsc11BackgroundColor(data);
+		if (rgb) setTerminalBackgroundColor([rgb.r, rgb.g, rgb.b]);
+		if (!query.settled) this.settleOsc11BackgroundQuery(query, rgb);
 		return true;
 	}
 
@@ -1516,7 +1516,7 @@ export abstract class TuiBase extends Container implements TUI {
 	protected compositeOverlays(frame: RenderFrame, termWidth: number, termHeight: number): RenderFrame {
 		if (this.overlayStack.length === 0) return frame;
 		const result = [...frame.lines];
-		const images = frame.images.map((image) => ({ ...image }));
+		let images = frame.images.map((image) => ({ ...image }));
 
 		// Pre-render all visible overlays and calculate positions
 		const rendered: {
@@ -1556,19 +1556,31 @@ export abstract class TuiBase extends Container implements TUI {
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
 		for (const { overlayFrame, row, col, w } of rendered) {
+			const overlayTop = viewportStart + row;
+			const overlayBottom = overlayTop + overlayFrame.lines.length;
+			const overlayRight = col + w;
 			for (const [index, overlayLine] of overlayFrame.lines.entries()) {
-				const targetRow = viewportStart + row + index;
+				const targetRow = overlayTop + index;
 				const baseLine = result[targetRow];
 				if (baseLine === undefined) continue;
 				const truncatedOverlayLine =
 					visibleWidth(overlayLine) > w ? sliceByColumn(overlayLine, 0, w, true) : overlayLine;
 				result[targetRow] = this.compositeLineAt(baseLine, truncatedOverlayLine, col, w, termWidth);
 			}
+			// Occlude underlying images intersecting this overlay so terminal graphics do not bleed over modal content.
+			if (overlayBottom > overlayTop && overlayRight > col) {
+				images = images.filter(
+					(image) =>
+						image.top >= overlayBottom ||
+						image.top + image.rows <= overlayTop ||
+						image.left >= overlayRight ||
+						image.left + image.columns <= col,
+				);
+			}
 			for (const image of overlayFrame.images) {
 				images.push({
 					...image,
-					top: image.top + viewportStart + row,
-					anchor: image.anchor + viewportStart + row,
+					top: image.top + overlayTop,
 					left: image.left + col,
 				});
 			}
@@ -1579,7 +1591,6 @@ export abstract class TuiBase extends Container implements TUI {
 
 	protected applyLineResets(frame: RenderFrame, maxWidth?: number): RenderFrame {
 		return mapRenderFrameLines(frame, (line) => {
-			if (isImageLine(line)) return line;
 			const text = normalizeTerminalOutput(line);
 			// Clip before closing styles and links: the next row written may be anywhere on screen.
 			const clipped = maxWidth !== undefined && visibleWidth(text) > maxWidth;

@@ -9,11 +9,12 @@
  * answered decides nothing. Only the asked TUI connection answers.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
+import { fauxAssistantMessage } from "@hansjm10/volt-ai";
+import type { BuiltinIntentName, HostPromptRequest, HostResponse, IntentInput } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectThrough } from "../src/client/conversation-connector.ts";
 import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
@@ -21,7 +22,7 @@ import { createLoopbackClient, ProtocolClient } from "../src/client/protocol-cli
 import type { ProjectTrustContext } from "../src/core/extensions/index.ts";
 import type { HostClient } from "../src/core/host/targets.ts";
 import { projectTrustPath } from "../src/core/project-trust.ts";
-import { getDefaultSessionDirPath } from "../src/core/session-manager.ts";
+import { getDefaultSessionDirPath, SessionManager } from "../src/core/session-manager.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import type { ControlEvent, WorkerAgentConfig } from "../src/daemon/control-protocol.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
@@ -65,9 +66,16 @@ function setDefaultProjectTrust(harness: DaemonHarness, value: "ask" | "always" 
 	writeFileSync(path, `${JSON.stringify({ ...settings, defaultProjectTrust: value })}\n`);
 }
 
-/** A project in the harness's workspace holding what needs trust (its `.volt/settings.json`), and its trust path. */
-function project(harness: DaemonHarness, name: string): { readonly cwd: string; readonly trustPath: string } {
-	const cwd = join(harness.workspacePath, name);
+/**
+ * A project in `parent` (the harness's workspace by default) holding what needs trust (its `.volt/settings.json`), and
+ * its trust path.
+ */
+function project(
+	harness: DaemonHarness,
+	name: string,
+	parent = harness.workspacePath,
+): { readonly cwd: string; readonly trustPath: string } {
+	const cwd = join(parent, name);
 	mkdirSync(join(cwd, ".volt"), { recursive: true });
 	writeFileSync(join(cwd, ".volt", "settings.json"), "{}\n");
 	const trustPath = projectTrustPath(harness.agentDir, cwd);
@@ -93,29 +101,41 @@ function harnessDaemon(agentDir: string): DaemonConnectorDaemon {
 	};
 }
 
-/** A TUI in `cwd` started with `config` (its `--approve`/`--no-approve` as `trust`), and the questions it was asked. */
+interface Tui {
+	readonly client: ProtocolClient;
+	/** The questions it was asked. */
+	readonly asked: HostPromptRequest[];
+	/** What it told its user as conversations opened. */
+	readonly notices: string[];
+}
+
+/** A TUI in `cwd` started with `config` (its `--approve`/`--no-approve` as `trust`). */
 async function startTui(
 	harness: DaemonHarness,
 	cwd: string,
 	answer: (request: HostPromptRequest) => HostResponse | undefined,
 	config: WorkerAgentConfig = {},
-): Promise<{ client: ProtocolClient; asked: HostPromptRequest[] }> {
+	options: { readonly persist?: boolean; readonly sessionDir?: string } = {},
+): Promise<Tui> {
 	const asked: HostPromptRequest[] = [];
+	const notices: string[] = [];
 	const tui = new DaemonConnector({
 		agentDir: harness.agentDir,
 		startup: { target: { kind: "new" }, cwd },
-		spawn: { env: {}, config, cwd, persist: true, session: {} },
+		spawn: { env: {}, config, cwd, persist: options.persist ?? true, session: {} },
+		...(options.sessionDir === undefined ? {} : { sessionDir: options.sessionDir }),
 		daemon: harnessDaemon(harness.agentDir),
 	});
 	cleanups.push(() => tui.dispose());
 	const client = await connectThrough(tui, {
+		onOpened: (opened) => notices.push(...opened.notices),
 		askHostRequest: async (request) => {
 			asked.push(request);
 			return answer(request);
 		},
 	});
 	cleanups.push(() => client.stop());
-	return { client, asked };
+	return { client, asked, notices };
 }
 
 async function trusted(client: ProtocolClient): Promise<boolean> {
@@ -129,10 +149,8 @@ function pick(label: string): (request: HostPromptRequest) => HostResponse | und
 
 const unanswered = (): undefined => undefined;
 
-/** Resolves once `client` shows a new conversation of its own, after `new_session`. */
-async function newSession(client: ProtocolClient): Promise<string> {
-	const { conversation } = await client.intent("new_session");
-	if (conversation === undefined) throw new Error("The intent moved the client nowhere");
+/** Resolves once `client` shows `conversation`. */
+async function shows(client: ProtocolClient, conversation: string): Promise<void> {
 	await vi.waitFor(
 		() => {
 			expect(client.moving).toBeUndefined();
@@ -141,7 +159,23 @@ async function newSession(client: ProtocolClient): Promise<string> {
 		{ timeout: 15_000 },
 	);
 	await client.caughtUp();
+}
+
+/** Resolves with the conversation the session change `intent` led `client` to, once it shows it. */
+async function change<N extends BuiltinIntentName>(
+	client: ProtocolClient,
+	intent: N,
+	input?: IntentInput<N>,
+): Promise<string> {
+	const { conversation } = await client.intent(intent, input);
+	if (conversation === undefined) throw new Error("The intent moved the client nowhere");
+	await shows(client, conversation);
 	return conversation;
+}
+
+/** Resolves once `client` shows a new conversation of its own, after `new_session`. */
+function newSession(client: ProtocolClient): Promise<string> {
+	return change(client, "new_session");
 }
 
 describe("project trust a worker decides for a TUI's conversation", () => {
@@ -317,6 +351,252 @@ describe("project trust a worker decides for a TUI's conversation", () => {
 		expect(workers).toHaveLength(3);
 		expect(new Set(workers.map((worker) => worker.workerId)).size).toBe(3);
 	}, 90_000);
+});
+
+describe("regression #1868: --approve and --no-approve of a --no-session terminal that resumes other projects", () => {
+	const inMemory = { persist: false };
+
+	/** A project whose own extension leaves a file there once it runs. */
+	function projectWithExtension(harness: DaemonHarness, name: string, parent?: string) {
+		const made = project(harness, name, parent);
+		const mark = join(made.cwd, "ran.txt");
+		mkdirSync(join(made.cwd, ".volt", "extensions"));
+		writeFileSync(
+			join(made.cwd, ".volt", "extensions", "mark.ts"),
+			[
+				'import { appendFileSync } from "node:fs";',
+				'export const manifest = { id: "mark", displayName: "Mark" };',
+				`export default () => appendFileSync(${JSON.stringify(mark)}, "ran\\n");`,
+				"",
+			].join("\n"),
+		);
+		return { ...made, extensionRan: () => existsSync(mark) };
+	}
+
+	/** A conversation of `cwd` with a turn that idles in its worker: its TUI stopped, the trust question unanswered. */
+	async function idleConversation(harness: DaemonHarness, cwd: string): Promise<string> {
+		harness.faux.setResponses([fauxAssistantMessage("hello")]);
+		const { client, asked } = await startTui(harness, cwd, unanswered);
+		await client.promptAndWait("hello from here");
+		const sessionId = client.conversation;
+		await client.stop();
+		expect(asked).toHaveLength(1);
+		if (sessionId === undefined) throw new Error("The TUI is on no conversation");
+		return sessionId;
+	}
+
+	/** An empty conversation of `cwd`, stored and open nowhere. */
+	async function closedConversation(harness: DaemonHarness, cwd: string): Promise<string> {
+		const manager = await SessionManager.create(cwd, getDefaultSessionDirPath(harness.agentDir));
+		const sessionId = manager.getSessionId();
+		await manager.closePersistence();
+		return sessionId;
+	}
+
+	async function workerOf(harness: DaemonHarness, sessionId: string): Promise<string | undefined> {
+		return (await harness.status()).workers.find((worker) => worker.sessionIds.includes(sessionId))?.workerId;
+	}
+
+	/** The CLI options the worker that has `sessionId` open was sent; not for a `--no-session` TUI's own worker. */
+	async function configOf(harness: DaemonHarness, sessionId: string): Promise<WorkerAgentConfig | undefined> {
+		const workspaceName = harness.workers.workspaceHosting(sessionId) ?? "";
+		const workspaceGeneration = harness.services.state
+			.getHostState()
+			.workspaceGenerations.find((candidate) => candidate.workspaceName === workspaceName)?.generation;
+		if (workspaceGeneration === undefined) throw new Error("The conversation is not open");
+		const spec = await harness.workers.open(
+			{ workspaceName, workspaceGeneration, sessionId },
+			{
+				compatibility: { origin: "tui", config: {} },
+				client: "probe",
+				prepare: () => Promise.reject(new Error("The worker is live")),
+				attach: (worker) => worker.spec,
+			},
+		);
+		return spec.origin === "tui" ? spec.config : undefined;
+	}
+
+	/** The conversation `tui` is on was sent no override and decided its trust itself. */
+	async function expectOwnDecision(harness: DaemonHarness, tui: Tui, decided: boolean): Promise<void> {
+		expect(await trusted(tui.client)).toBe(decided);
+		expect(await configOf(harness, tui.client.conversation ?? "")).toEqual({});
+	}
+
+	/** The conversation `tui` is on asked about `about`, the last of `questions` so far; unanswered, it runs untrusted. */
+	async function expectAsked(
+		harness: DaemonHarness,
+		tui: Tui,
+		about: ReturnType<typeof projectWithExtension>,
+		questions: number,
+	): Promise<void> {
+		expect(about.extensionRan()).toBe(false);
+		expect(tui.asked).toHaveLength(questions);
+		const question = tui.asked.at(-1);
+		expect(question?.kind === "select" ? question.title.split("\n").slice(0, 2) : []).toEqual([
+			"Trust project folder?",
+			about.trustPath,
+		]);
+		await expectOwnDecision(harness, tui, false);
+	}
+
+	it.each([
+		["--approve", true],
+		["--no-approve", false],
+	])(
+		"keeps %s to the startup project after it joined another project's open conversation",
+		async (_flag, trust) => {
+			const harness = await startHarness();
+			const p = projectWithExtension(harness, "p");
+			const q = projectWithExtension(harness, "q");
+			const saved = projectWithExtension(harness, "saved");
+			new ProjectTrustStore(harness.agentDir).set(saved.trustPath, !trust);
+			const otherWorkspace = join(dirname(harness.workspacePath), "other");
+			mkdirSync(otherWorkspace);
+			await harness.control.request({ type: "workspace_register", name: "other", path: otherWorkspace });
+			const elsewhere = projectWithExtension(harness, "elsewhere", otherWorkspace);
+			const inP = await closedConversation(harness, p.cwd);
+			const inSaved = await closedConversation(harness, saved.cwd);
+			const inElsewhere = await closedConversation(harness, elsewhere.cwd);
+			const inQ = await idleConversation(harness, q.cwd);
+
+			const tui = await startTui(harness, p.cwd, unanswered, { trust }, inMemory);
+			const { client, asked } = tui;
+			expect(await trusted(client)).toBe(trust);
+			// Where the project is trusted, its extension does run.
+			expect(p.extensionRan()).toBe(trust);
+
+			await change(client, "switch_session", { sessionId: inQ });
+			expect(asked).toEqual([]);
+			await newSession(client);
+			await expectAsked(harness, tui, q, 1);
+
+			await change(client, "switch_session", { sessionId: inQ });
+			await change(client, "clone");
+			await expectAsked(harness, tui, q, 2);
+
+			await change(client, "switch_session", { sessionId: inQ });
+			const entryId = client.state.entries.find(
+				(entry) => entry.type === "message" && entry.payload?.message.role === "user",
+			)?.id;
+			if (entryId === undefined) throw new Error("The conversation has no user message");
+			await change(client, "fork", { entryId });
+			await expectAsked(harness, tui, q, 3);
+
+			// A third project, in the same workspace: its saved decision holds, not the flag, which says the opposite.
+			await change(client, "switch_session", { sessionId: inSaved });
+			expect(asked).toHaveLength(3);
+			await expectOwnDecision(harness, tui, !trust);
+			expect(saved.extensionRan()).toBe(!trust);
+
+			// One in another workspace, which nobody decided about.
+			await change(client, "switch_session", { sessionId: inElsewhere });
+			expect(harness.workers.workspaceHosting(inElsewhere)).toBe("other");
+			await expectAsked(harness, tui, elsewhere, 4);
+
+			// Back in the startup project, the flag decides again.
+			await change(client, "switch_session", { sessionId: inP });
+			expect(asked).toHaveLength(4);
+			expect(await trusted(client)).toBe(trust);
+			expect(await configOf(harness, inP)).toEqual({ trust });
+		},
+		120_000,
+	);
+
+	it.each([
+		["--approve", "idle in another worker", true, idleConversation],
+		["--approve", "closed", true, closedConversation],
+		["--no-approve", "idle in another worker", false, idleConversation],
+		["--no-approve", "closed", false, closedConversation],
+	])(
+		"keeps %s to the startup project when the worker of another project's conversation, resumed %s, exits",
+		async (_flag, _where, trust, conversationOf) => {
+			const harness = await startHarness();
+			const p = projectWithExtension(harness, "p");
+			const q = projectWithExtension(harness, "q");
+			const inQ = await conversationOf(harness, q.cwd);
+			const tui = await startTui(harness, p.cwd, unanswered, { trust }, inMemory);
+			const { client, asked, notices } = tui;
+			const own = await workerOf(harness, client.conversation ?? "");
+
+			await change(client, "switch_session", { sessionId: inQ });
+			const before = await workerOf(harness, inQ);
+			// A closed one opens in the TUI's own worker, which was started with the flag.
+			expect(before === own).toBe(conversationOf === closedConversation);
+			expect(asked).toEqual([]);
+			expect(await trusted(client)).toBe(false);
+			expect(q.extensionRan()).toBe(false);
+
+			await harness.workers.retireWorker(before ?? "", "retention");
+			await vi.waitFor(
+				async () => {
+					const after = await workerOf(harness, inQ);
+					expect(after).toBeDefined();
+					expect(after).not.toBe(before);
+					expect(client.disconnected).toBe(false);
+				},
+				{ timeout: 30_000 },
+			);
+			expect(client.conversation).toBe(inQ);
+			await expectAsked(harness, tui, q, 1);
+			// Nor did it warn of an option a worker ignored.
+			expect(notices).toEqual([]);
+		},
+		90_000,
+	);
+
+	it("keeps --approve to the startup project also when the terminal was given a session store of its own", async () => {
+		const harness = await startHarness();
+		const p = projectWithExtension(harness, "p");
+		const q = projectWithExtension(harness, "q");
+		const inQ = await idleConversation(harness, q.cwd);
+		const sessionDir = join(dirname(harness.workspacePath), "empty-store");
+		mkdirSync(sessionDir);
+		const tui = await startTui(harness, p.cwd, unanswered, { trust: true }, { ...inMemory, sessionDir });
+
+		await change(tui.client, "switch_session", { sessionId: inQ });
+		await newSession(tui.client);
+		await expectAsked(harness, tui, q, 1);
+	}, 60_000);
+
+	it("opens every conversation in its own worker, with the flag, while it joined none", async () => {
+		const harness = await startHarness();
+		harness.faux.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("second reply")]);
+		const p = projectWithExtension(harness, "p");
+		const { client, asked, notices } = await startTui(harness, p.cwd, unanswered, { trust: true }, inMemory);
+		const startup = client.conversation ?? "";
+		const next = await newSession(client);
+		expect(await trusted(client)).toBe(true);
+		await client.promptAndWait("first");
+		const clone = await change(client, "clone");
+		expect(await trusted(client)).toBe(true);
+
+		// A move whose target does not open leads back to the conversation left.
+		const open = vi.spyOn(DaemonConnector.prototype, "open");
+		cleanups.push(() => open.mockRestore());
+		open.mockRejectedValueOnce(new Error("The target does not open"));
+		const target = (await client.intent("new_session")).conversation;
+		await vi.waitFor(
+			() =>
+				expect(open.mock.calls.map(([opened]) => (opened.kind === "session" ? opened.sessionId : ""))).toEqual([
+					target,
+					clone,
+				]),
+			{ timeout: 15_000 },
+		);
+		await shows(client, clone);
+		await client.promptAndWait("second");
+		expect(
+			client.state.entries.filter(
+				(entry) => entry.type === "message" && entry.payload?.message.role === "assistant",
+			),
+		).toHaveLength(2);
+		expect(await trusted(client)).toBe(true);
+
+		expect([...asked, ...notices]).toEqual([]);
+		const { workers } = await harness.status();
+		expect(workers).toHaveLength(1);
+		expect(workers[0]?.sessionIds).toEqual(expect.arrayContaining([startup, next, clone]));
+	}, 60_000);
 });
 
 describe("who answers a worker's question", () => {

@@ -2041,7 +2041,11 @@ export class AgentSession {
 			),
 			validate,
 			...(signal === undefined ? {} : { signal }),
-			createSession,
+			createSession: async (options) => {
+				const checker = await createSession(options);
+				checker.session._compaction.isGoalChecker = true;
+				return checker;
+			},
 			cwd: this.workDirectory,
 			agentDir: this._agentDir,
 			modelRegistry: this._modelRegistry,

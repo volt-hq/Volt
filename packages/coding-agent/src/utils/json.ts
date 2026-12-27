@@ -9,11 +9,18 @@ export function jsonFileErrorReason(error: unknown): string {
 	return message.endsWith(" is not valid JSON") ? "Invalid JSON" : message;
 }
 
-/** Strip `//` line comments and trailing commas from JSON, leaving string literals untouched. */
+/** Blank `//` comments and trailing commas without moving JSON.parse diagnostics or changing strings. */
 export function stripJsonComments(input: string): string {
-	return input
-		.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, (m) => (m[0] === '"' ? m : ""))
-		.replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (m, tail) => tail ?? (m[0] === '"' ? m : ""));
+	const json = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*/g, (token) =>
+		token[0] === '"' ? token : " ".repeat(token.length),
+	);
+	return json.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (token, offset: number) => {
+		if (token !== ",") return token;
+		// A comma where a member or value is missing, as in {,} or [,], isn't trailing.
+		let previous = offset - 1;
+		while (previous >= 0 && /\s/.test(json[previous])) previous--;
+		return previous >= 0 && !"[{,:".includes(json[previous]) ? " " : ",";
+	});
 }
 
 /** `T` with each property that may be `undefined` made optional and its `undefined` removed from the type. */
