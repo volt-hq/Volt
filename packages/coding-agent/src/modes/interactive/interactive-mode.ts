@@ -227,7 +227,11 @@ import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
+import {
+	OTHER_FOLDER_DELETE_REFUSAL,
+	SessionSelectorComponent,
+	type SessionSelectorItem,
+} from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
@@ -6985,9 +6989,10 @@ export class InteractiveMode {
 	/**
 	 * `/resume`: the stored sessions of the conversation's workspace, or of
 	 * every session directory, as the `sessions` query lists and searches
-	 * them; picking one moves the client there. Renaming and deleting go
-	 * through their intents; the host deletes only sessions of this
-	 * workspace, so the picker refuses the others.
+	 * them, without the open conversation while it has no messages; picking
+	 * one moves the client there. Renaming and deleting go through their
+	 * intents; the host deletes only sessions of this workspace, so the
+	 * picker refuses the others.
 	 */
 	private showSessionSelector(): void {
 		const current = this.store.conversation;
@@ -7000,7 +7005,7 @@ export class InteractiveMode {
 				if (scope === "workspace" && !query?.trim()) {
 					workspace = new Set(sessions.map((session) => session.sessionId));
 				}
-				return sessions.map(sessionItem);
+				return sessions.filter((session) => !session.current || session.messageCount > 0).map(sessionItem);
 			};
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
@@ -7025,9 +7030,7 @@ export class InteractiveMode {
 					keybindings: this.keybindings,
 					deleteSession: (session) => this.sessions.deleteSession(session.id),
 					deleteRefusal: (session) =>
-						workspace === undefined || workspace.has(session.id)
-							? undefined
-							: "Only sessions of this folder can be deleted here",
+						workspace === undefined || workspace.has(session.id) ? undefined : OTHER_FOLDER_DELETE_REFUSAL,
 				},
 				current,
 			);

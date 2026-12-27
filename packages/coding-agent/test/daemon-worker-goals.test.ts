@@ -167,6 +167,28 @@ describe("a goal in a worker", () => {
 		expect(conversations.list()).toEqual([]);
 	}, 60_000);
 
+	it("refuses to rename or delete its conversation from another while it waits, and goes on (#1844)", async () => {
+		// The TTL does not run out here.
+		const harness = await startHarness({ detachedRuntimeTtlMs: 600_000 });
+		const tui = await harness.connect("tui");
+		const { sessionId, client } = await openTui(harness, tui);
+		await waitingGoal(harness, client);
+		await leaveRunning(harness, sessionId, client);
+
+		const other = await openTui(harness, tui);
+		const inUse = { reason: { code: "unavailable", message: expect.stringContaining("is in use") } };
+		await expect(other.client.intent("set_session_name", { name: "Renamed", sessionId })).rejects.toMatchObject(
+			inUse,
+		);
+		await expect(other.client.intent("delete_session", { sessionId })).rejects.toMatchObject(inUse);
+		expect(hosted(harness)).toContain(sessionId);
+		expect(closes(harness)).toEqual([]);
+
+		const attached = await openTui(harness, tui, { kind: "session", sessionId });
+		expect(goalStatus(attached.client)).toBe("active");
+		expect(attached.client.state.name).not.toBe("Renamed");
+	}, 60_000);
+
 	it("keeps the computer awake for as long as each goal is active, and leaves the user's setting alone", async () => {
 		/** The processes that keep the computer awake, in the order they started. */
 		const awake: Array<{ killed: boolean }> = [];

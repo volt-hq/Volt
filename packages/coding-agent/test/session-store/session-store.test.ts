@@ -20,7 +20,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Worker } from "node:worker_threads";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SessionInfo } from "../../src/core/session-manager.ts";
+import { rankSessions } from "../../src/core/session-search.ts";
 import {
 	acquireSharedSQLiteSessionStore,
 	digestSessionStoreTransactionPayload,
@@ -37,7 +37,6 @@ import {
 	type SQLiteSessionStoreLease,
 } from "../../src/core/session-store/index.ts";
 import { SESSION_STORE_SCHEMA_SQL } from "../../src/core/session-store/schema.ts";
-import { matchSession, parseSearchQuery } from "../../src/modes/interactive/components/session-selector-search.ts";
 import { createClientInputSemanticDigest } from "../utilities/client-input-digest.ts";
 import type { OpenStoreChildRequest, OpenStoreChildResponse } from "./open-store-child.ts";
 import { foreignOpenPreservesWalIndex } from "./wal-index-probe.ts";
@@ -1261,21 +1260,6 @@ describe("SQLite session store", () => {
 			});
 			await client.applyTransaction(transaction(document.id, 0, `commit-${document.id}`, payload));
 		}
-		const sessions: SessionInfo[] = documents.map((document) => ({
-			ref: {
-				sessionDirectory: "/sessions",
-				storeId: "store",
-				sessionId: document.id,
-				sessionGeneration: generationFor(document.id),
-			},
-			id: document.id,
-			cwd: "/workspace/project",
-			...(document.name === undefined ? {} : { name: document.name }),
-			created: new Date(CREATED_AT),
-			modified: new Date(document.updatedAt),
-			messageCount: 0,
-			firstMessage: document.chunks.join(" "),
-		}));
 		const queryCharacters = fc.constantFrom(...'abcdefghijklmnopqrstuvwxyz0123456789 "[]()+*?.^-$\\'.split(""));
 		const query = fc.oneof(
 			fc.array(queryCharacters, { maxLength: 24 }).map((characters) => characters.join("")),
@@ -1285,18 +1269,16 @@ describe("SQLite session store", () => {
 
 		await fc.assert(
 			fc.asyncProperty(query, async (value) => {
-				const parsed = parseSearchQuery(value);
-				const expected = sessions
-					.map((session) => ({ session, match: matchSession(session, parsed) }))
-					.filter(({ match }) => match.matches)
-					.sort((left, right) =>
-						left.match.score !== right.match.score
-							? left.match.score - right.match.score
-							: right.session.modified.getTime() - left.session.modified.getTime(),
-					);
+				const expected = rankSessions(documents, value, (document) => ({
+					id: document.id,
+					name: document.name ?? "",
+					messages: document.chunks.join(" "),
+					cwd: "/workspace/project",
+					modified: new Date(document.updatedAt),
+				}));
 				const actual = await client.searchSessionSummaries(value);
 				expect(actual.map(({ summary, score }) => ({ id: summary.id, score }))).toEqual(
-					expected.map(({ session, match }) => ({ id: session.id, score: match.score })),
+					expected.map(({ session, score }) => ({ id: session.id, score })),
 				);
 			}),
 			{ seed: 329_004, numRuns: 50 },

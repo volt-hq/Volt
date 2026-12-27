@@ -23,9 +23,11 @@ volt --session <id|path> # Resume by partial ID, or import a JSONL snapshot by p
 volt --fork <id|path>    # Fork by partial ID, or import a JSONL snapshot as a new session
 ```
 
+Volt looks up a partial ID among this directory's sessions first, and only when none of them fits, among all sessions of the store. When exactly one session of this directory fits, Volt opens it, even if sessions of other directories fit too. When several fit, Volt opens none of them: it lists up to ten, newest first, each with its whole ID and its name or first message, and exits with code 1. Give more of the ID, or choose the session with `volt -r`.
+
 `volt -c` continues your most recent session of the directory and not a subagent's, even when the subagent wrote last. If the directory has only subagents' sessions, it starts a new one. Reopen a subagent's session with `volt -r`, `/resume`, or `volt --session <id>`. A copy made with `/fork` or `/clone` in a subagent's session, or imported from a snapshot of one (`/import`, or a path given to `--session` or `--fork`), still counts as a subagent's and is reopened the same way. A copy made with `volt --fork <id>` counts as yours, and `volt -c` continues it.
 
-In interactive Volt, `--session` with the ID of a session from another directory offers to fork it into the current directory.
+In interactive Volt, `--session` with the ID of a session from another directory offers to fork it into the current directory. `volt -p` started with a keyboard asks the same. Where standard input is no terminal, as in a script, a cron job, or a pipe, Volt does not ask and does not take the input as an answer: it prints an error that names the session's directory and exits with code 1. To go on, run Volt in that directory, or copy the session into the current one with `--fork <id>`. `volt -r` without a terminal also prints an error and exits with code 1; use `--session <id>` or `-c` instead.
 
 Use `/session` in interactive mode to see the session's name, store directory (`In-memory` with `--no-session`), session ID, message counts, tokens, and cost.
 
@@ -75,7 +77,7 @@ Session <id> is open in another Volt process. Quit that session there (or switch
 - Paired phones receive the `conversation_locked` handshake outcome.
 - Interactive Volt attaches to a session a worker has open. When another process, such as `volt -p`, has it open, interactive Volt waits up to 75 seconds for that process to close it, then reports that the conversation is open in another Volt process.
 
-Listing and searching read store summaries, and exporting and forking from a session open it read-only: none of them take the lock, so they keep working while the session is open elsewhere. SDK code reads a session the same way with `SessionManager.openReadOnly(ref)`; every write through a read-only manager throws. Renaming or deleting another session from the picker takes its lock briefly, so it fails while that session is open anywhere, including while its worker still keeps it open after its last client left.
+Listing and searching read store summaries, and exporting and forking from a session open it read-only: none of them take the lock, so they keep working while the session is open elsewhere. SDK code reads a session the same way with `SessionManager.openReadOnly(ref)`; every write through a read-only manager throws. Renaming or deleting another session from `/resume` takes its lock briefly. A conversation that no terminal or phone shows and nothing runs in is closed first. The change is refused while a terminal or phone shows the conversation, while a turn, goal, or background work runs in it, when it does not close within 15 seconds, or when another process such as `volt -p` has it open; see [Resuming and Deleting Sessions](#resuming-and-deleting-sessions).
 
 ### When a Session Stops
 
@@ -110,11 +112,11 @@ Background jobs, subagents, reviews, host actions, and extension work are work i
 
 ## Resuming and Deleting Sessions
 
-`/resume` opens an interactive session picker for the current folder. `volt -r` opens the same picker at startup. The current folder is exactly the directory Volt runs in: a session started in one of its subdirectories, or in a worktree checkout, is listed under All.
+`/resume` opens an interactive session picker for the current folder. `volt -r` opens the same picker at startup. The current folder is exactly the directory Volt runs in: a session started in one of its subdirectories, or in a worktree checkout, is listed under All. `/resume` lists the conversation you are in once it has a message.
 
 In the picker you can:
 
-- search by typing
+- search by typing: lists the sessions that hold every typed word, those with it in the name first, then in the messages, then in the folder; only if there are none, those that have its letters in order. The first 8 or more characters of a session ID find that session
 - switch between the current folder's sessions and all sessions of the store with Tab
 - toggle path display with Ctrl+P
 - toggle sort mode with Ctrl+S
@@ -122,7 +124,20 @@ In the picker you can:
 - rename with Ctrl+R
 - delete with Ctrl+D, then confirm
 
-Volt deletes only sessions of the current folder's workspace that no conversation has open: in the All view, another folder's sessions cannot be deleted from here, and a session that is open anywhere is refused or fails at its lock, including one its worker still keeps open after its last client left (see [When a Conversation Closes](#when-a-conversation-closes)). Before deleting a session from SQLite, volt exports it as a JSONL recovery snapshot into `deleted-session-snapshots/` under its session directory, and moves the snapshot to the system trash when a `trash` command is available. Protocol clients delete with the `delete_session` intent and list sessions with the `sessions` query ([RPC](rpc.md#built-in-intents)).
+Volt deletes only sessions of the current folder: in the All view, another folder's sessions can be renamed but not deleted from here.
+
+A worker keeps a conversation open for a while after its last client left (see [When a Conversation Closes](#when-a-conversation-closes)). When you delete or rename such a session from `/resume`, and no terminal or phone shows it and nothing runs in it, Volt closes it first: its extensions receive `session_shutdown`. Volt refuses the change, and the session stays as it is:
+
+- while a terminal or phone shows it
+- while a turn, a [goal](usage.md#goals), or background work runs in it
+- while the conversation that started it is in use, if it is a subagent's session: it stays open with that conversation
+- when it does not close within 15 seconds, for example because an extension's `session_shutdown` handler takes longer; it goes on closing, so try again later
+- when another process, such as `volt -p`, has it open
+- while it is open at all, if it belongs to another workspace: it can be renamed only once it has closed
+
+The picker that `volt -r` opens at startup closes no conversation: deleting or renaming a session there fails while the session is open anywhere.
+
+Before deleting a session from SQLite, volt exports it as a JSONL recovery snapshot into `deleted-session-snapshots/` under its session directory. Once the session is deleted, the snapshot moves to the system trash when a `trash` command is available. A refused delete leaves no snapshot. Protocol clients delete with the `delete_session` intent and list sessions with the `sessions` query ([RPC](rpc.md#built-in-intents)).
 
 ## Naming Sessions
 

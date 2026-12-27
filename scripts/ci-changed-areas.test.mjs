@@ -158,10 +158,10 @@ test("CI gates each job on its area and pushes to main select every area", () =>
 	const checkout = changes.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
 	assert.deepEqual(checkout.with, { "fetch-depth": 2, "persist-credentials": false });
 	const select = changes.steps.find((step) => step.id === "areas");
-	assert.equal(select.env.EVENT_NAME, "${{ github.event_name }}");
+	assert.deepEqual(workflow.on.push.branches, ["main", "boards-try/**"], "a pull request Volt Boards tries with main is checked as one");
 	assert.match(
 		select.run,
-		/if \[ "\$EVENT_NAME" = pull_request \]; then\s+node scripts\/ci-changed-areas\.mjs --base HEAD\^1\s+else\s+node scripts\/ci-changed-areas\.mjs --all\s+fi/,
+		/if \[ "\$GITHUB_REF" = refs\/heads\/main \]; then\s+node scripts\/ci-changed-areas\.mjs --all\s+else\s+node scripts\/ci-changed-areas\.mjs --base HEAD\^1\s+fi/,
 	);
 
 	const gates = {
