@@ -10,7 +10,15 @@ import {
 } from "../src/core/mcp/config.ts";
 import { McpMetadataCache } from "../src/core/mcp/metadata-cache.ts";
 import { McpServerSupervisor } from "../src/core/mcp/server-supervisor.ts";
-import type { McpClientConnection, McpClientFactory, McpLifecycle, McpRequestOptions } from "../src/core/mcp/types.ts";
+import type {
+	McpClientConnection,
+	McpClientFactory,
+	McpLifecycle,
+	McpMetadataCategory,
+	McpRequestOptions,
+	McpServerMetadata,
+} from "../src/core/mcp/types.ts";
+import { HeldMcpServer } from "./utilities/held-mcp-server.ts";
 
 function createFixture(lifecycle: McpLifecycle = "lazy") {
 	vi.useFakeTimers();
@@ -72,7 +80,7 @@ function createFixture(lifecycle: McpLifecycle = "lazy") {
 		clientFactory: { connect },
 		metadataCache: new McpMetadataCache({ agentDir: directory }),
 	});
-	return { directory, supervisor, connection, connect, close, started, pending };
+	return { directory, supervisor, connection, connect, close, started, pending, wait };
 }
 
 const fixtures: ReturnType<typeof createFixture>[] = [];
@@ -244,5 +252,250 @@ describe("MCP disconnects while a request waits", () => {
 		await rejected;
 		expect(fixture.supervisor.status).toBe("error");
 		expect(fixture.supervisor.lastError).toBe("listing failed");
+	});
+});
+
+function createDiscoveryFixture() {
+	const fixture = createFixture();
+	fixtures.push(fixture);
+	const { connection, supervisor, wait } = fixture;
+	const listings: McpMetadataCategory[] = [];
+	// Replace the replies on the same connection object without changing an already pending reply.
+	function serve(names: string[], held?: McpMetadataCategory) {
+		connection.listTools = async (options) => {
+			listings.push("tools");
+			if (held === "tools") await wait(options);
+			return { tools: names.map((name) => ({ name, inputSchema: { type: "object" as const } })) };
+		};
+		connection.listResources = async (_params, options) => {
+			listings.push("resources");
+			if (held === "resources") await wait(options);
+			return { resources: names.map((name) => ({ name, uri: `fake://${name}` })) };
+		};
+		connection.listPrompts = async (_params, options) => {
+			listings.push("prompts");
+			if (held === "prompts") await wait(options);
+			return { prompts: names.map((name) => ({ name })) };
+		};
+	}
+	function expectCatalog(expected: McpServerMetadata | undefined) {
+		expect(supervisor.cachedMetadata).toEqual(expected);
+		expect(new McpMetadataCache({ agentDir: fixture.directory }).get("fake")).toEqual(expected);
+	}
+	async function expectSuperseded(
+		refresh: Promise<McpServerMetadata>,
+		outcome: string,
+		expected: McpServerMetadata | undefined,
+	) {
+		const summary = supervisor.getSummary();
+		const changed = vi.fn();
+		supervisor.setStateChangedListener(changed);
+		listings.length = 0;
+		if (outcome === "fails") fixture.pending.reject(new Error("Connection closed"));
+		else fixture.pending.resolve();
+		await expect(refresh).rejects.toThrow();
+		expect(listings).toEqual([]);
+		expect(changed).not.toHaveBeenCalled();
+		expect(supervisor.lastError).toBeUndefined();
+		expect(supervisor.getSummary()).toEqual(summary);
+		expectCatalog(expected);
+	}
+	return { ...fixture, listings, serve, expectCatalog, expectSuperseded };
+}
+
+describe("MCP metadata refresh validity", () => {
+	for (const category of ["resources", "prompts"] as const) {
+		for (const outcome of ["fails", "answers late"]) {
+			it.each([
+				{ action: "disconnect", seeded: true },
+				{ action: "disconnect", seeded: false },
+				{ action: "disable", seeded: true },
+				{ action: "disable", seeded: false },
+			])(
+				`preserves the catalog after $action when the ${category} listing ${outcome} (seeded: $seeded)`,
+				async ({ action, seeded }) => {
+					const { supervisor, serve, started, expectSuperseded } = createDiscoveryFixture();
+					serve(["seed"]);
+					const before = seeded ? await supervisor.refreshMetadata() : undefined;
+					const counts = supervisor.getSummary().toolCounts;
+					vi.advanceTimersByTime(100);
+					serve(["old", "extra"], category);
+					const refresh = supervisor.refreshMetadata();
+					await started.promise;
+					if (action === "disconnect") await supervisor.disconnect();
+					else await supervisor.setEnabled(false);
+					const after = supervisor.getSummary();
+					expect(after.status).toBe(action === "disconnect" ? "disconnected" : "disabled");
+					expect(after.toolCounts).toEqual(counts);
+					await expectSuperseded(refresh, outcome, before);
+				},
+			);
+
+			it(`preserves the disposed manager's state when the ${category} listing ${outcome}`, async () => {
+				const directory = mkdtempSync(join(tmpdir(), "volt-mcp-dispose-"));
+				const server = new HeldMcpServer();
+				try {
+					const manager = await server.connectManager(directory);
+					const before = new McpMetadataCache({ agentDir: directory }).get("fake");
+					server.readOnlyHint = true;
+					const listing = server.holdNextListing(category);
+					const refresh = manager.connectServer("fake");
+					await listing.started;
+					await manager.dispose();
+					const after = manager.getServer("fake");
+					expect(after.status).toBe("disconnected");
+					const changed = vi.fn();
+					manager.subscribe(changed);
+					server.listings.length = 0;
+					if (outcome === "fails") listing.reject(new Error("Connection closed"));
+					else listing.resolve({ nextCursor: "more" });
+					await expect(refresh).rejects.toThrow();
+					expect(server.listings).toEqual([]);
+					expect(changed).not.toHaveBeenCalled();
+					expect(manager.getServer("fake")).toEqual(after);
+					expect(manager.getDirectToolCandidates()[0].metadataHash).toBe(before?.metadataHash);
+					expect(new McpMetadataCache({ agentDir: directory }).get("fake")).toEqual(before);
+				} finally {
+					server.releaseAll();
+					rmSync(directory, { recursive: true, force: true });
+				}
+			});
+		}
+
+		it.each([false, true])(`handles a genuine ${category} failure (strict: %s)`, async (strict) => {
+			const { supervisor, serve, started, pending, expectCatalog } = createDiscoveryFixture();
+			serve(["current"], category);
+			const refresh = supervisor.refreshMetadata(undefined, { strict });
+			await started.promise;
+			pending.reject(new Error("listing failed"));
+			if (strict) {
+				await expect(refresh).rejects.toThrow("listing failed");
+				expect(supervisor.lastError).toBe("listing failed");
+				expect(supervisor.status).toBe("error");
+				expectCatalog(undefined);
+			} else {
+				const metadata = await refresh;
+				expect(metadata).toMatchObject({
+					tools: [{ name: "current" }],
+					resources: category === "resources" ? [] : [{ name: "current" }],
+					prompts: category === "prompts" ? [] : [{ name: "current" }],
+				});
+				expect(supervisor.lastError).toBeUndefined();
+				expect(supervisor.status).toBe("ready");
+				expectCatalog(metadata);
+			}
+		});
+	}
+
+	for (const outcome of ["fails", "answers late"]) {
+		it.each([
+			{ category: "resources", options: {} },
+			{ category: "prompts", options: {} },
+			{ category: "tools", options: { strict: true, resources: false, prompts: false } },
+			{ category: "resources", options: { strict: true, tools: false, prompts: false } },
+		] as const)(
+			`keeps a newer connection's catalog when the $category listing ${outcome} ($options)`,
+			async ({ category, options }) => {
+				const { supervisor, serve, started, expectSuperseded } = createDiscoveryFixture();
+				serve(["old", "extra"], category);
+				const refresh = supervisor.refreshMetadata(undefined, options);
+				await started.promise;
+				await supervisor.setEnabled(false);
+				await supervisor.setEnabled(true);
+				serve(["fresh"]);
+				const fresh = await supervisor.refreshMetadata();
+				const after = supervisor.getSummary();
+				expect(after).toMatchObject({
+					status: "ready",
+					toolCounts: { live: 1, cached: 1 },
+					resourceCount: 1,
+					promptCount: 1,
+				});
+				vi.advanceTimersByTime(100);
+				await expectSuperseded(refresh, outcome, fresh);
+			},
+		);
+	}
+
+	it("does not start discovery if a reconnect reuses the connection during handoff", async () => {
+		const { supervisor, serve, listings, expectCatalog } = createDiscoveryFixture();
+		serve(["old"]);
+		const connected = Promise.withResolvers<void>();
+		const states: string[] = [];
+		supervisor.setStateChangedListener(({ status }) => {
+			states.push(status);
+			if (status === "connected") connected.resolve();
+		});
+		const refresh = supervisor.refreshMetadata();
+		await connected.promise;
+		await supervisor.disconnect();
+		await supervisor.connect();
+		await expect(refresh).rejects.toThrow();
+		expect(states).toEqual(["connecting", "connected", "disconnecting", "disconnected", "connecting", "connected"]);
+		expect(listings).toEqual([]);
+		expectCatalog(undefined);
+	});
+
+	it("rejects cancellation before the queued commit even with an older generation still listing", async () => {
+		const { supervisor, connection, serve, started, expectSuperseded } = createDiscoveryFixture();
+		serve(["old"], "resources");
+		const obsolete = supervisor.refreshMetadata();
+		await started.promise;
+		await supervisor.disconnect();
+
+		const controller = new AbortController();
+		serve(["current"]);
+		connection.getServerVersion = () => {
+			void Promise.resolve().then(() => controller.abort());
+			return { name: "fake", version: "1" };
+		};
+		await expect(supervisor.refreshMetadata(controller.signal)).rejects.toThrow();
+		expect(supervisor.getSummary().toolCounts).toEqual({ cached: 0, enabled: 0 });
+		expect(supervisor.status).toBe("connected");
+		expect(supervisor.lastError).toBeUndefined();
+		await expectSuperseded(obsolete, "answers late", undefined);
+	});
+
+	it("keeps discovering when one of two active refreshes cancels", async () => {
+		const { supervisor, connect, expectCatalog } = createDiscoveryFixture();
+		const server = new HeldMcpServer();
+		connect.mockImplementation(server.clientFactory.connect);
+		await supervisor.connect();
+		const states: string[] = [];
+		supervisor.setStateChangedListener(({ status }) => states.push(status));
+		const controller = new AbortController();
+		const first = server.holdNextListing("resources");
+		const cancelled = supervisor.refreshMetadata(controller.signal);
+		await first.started;
+		const second = server.holdNextListing("resources");
+		const remaining = supervisor.refreshMetadata();
+		await second.started;
+
+		controller.abort();
+		first.resolve({});
+		await expect(cancelled).rejects.toThrow();
+		expect(states).toEqual(["discovering"]);
+		expect(supervisor.status).toBe("discovering");
+		expect(supervisor.getSummary().toolCounts).toEqual({ cached: 0, enabled: 0 });
+		expectCatalog(undefined);
+
+		server.releaseAll();
+		const metadata = await remaining;
+		expect(states).toEqual(["discovering", "ready"]);
+		expect(supervisor.getSummary().toolCounts).toEqual({ cached: 1, enabled: 1, live: 1 });
+		expectCatalog(metadata);
+	});
+
+	it("does not undo a concurrent refresh when an older caller cancels", async () => {
+		const { supervisor, serve, started, expectSuperseded } = createDiscoveryFixture();
+		const controller = new AbortController();
+		serve(["old", "extra"], "resources");
+		const refresh = supervisor.refreshMetadata(controller.signal);
+		await started.promise;
+		serve(["current"]);
+		const current = await supervisor.refreshMetadata();
+		expect(supervisor.status).toBe("ready");
+		controller.abort();
+		await expectSuperseded(refresh, "answers late", current);
 	});
 });

@@ -71,6 +71,12 @@ export class McpServerAuthRequiredError extends Error {
 	}
 }
 
+function connectionCancelled(server: string): Error {
+	const error = new Error(`MCP connection cancelled: ${server}`);
+	error.name = "AbortError";
+	return error;
+}
+
 function isAbortError(error: unknown): boolean {
 	return error instanceof Error && (error.name === "AbortError" || /aborted/i.test(error.message));
 }
@@ -114,6 +120,7 @@ export class McpServerSupervisor {
 	private connecting: Promise<McpClientConnection> | undefined;
 	private metadataCommitQueue: Promise<void> = Promise.resolve();
 	private connectGeneration = 0;
+	private activeDiscoveries = 0;
 	private recentCallsValue: McpRecentCallSummary[] = [];
 	private onStateChanged: ((supervisor: McpServerSupervisor) => void) | undefined;
 
@@ -208,9 +215,7 @@ export class McpServerSupervisor {
 			.then(async (connection) => {
 				if (generation !== this.connectGeneration) {
 					await connection.close().catch(() => undefined);
-					const error = new Error(`MCP connection cancelled: ${this.server.id}`);
-					error.name = "AbortError";
-					throw error;
+					throw connectionCancelled(this.server.id);
 				}
 				this.connection = connection;
 				this.connecting = undefined;
@@ -258,6 +263,7 @@ export class McpServerSupervisor {
 	async disconnect(): Promise<void> {
 		this.clearIdleTimer();
 		this.connectGeneration++;
+		this.activeDiscoveries = 0;
 		this.connecting = undefined;
 		if (!this.connection) {
 			this.setState({ status: this.server.enabled ? "disconnected" : "disabled" });
@@ -286,27 +292,40 @@ export class McpServerSupervisor {
 		if (refreshedCategories.length === 0) {
 			throw new Error(`MCP metadata refresh requires at least one category: ${this.server.id}`);
 		}
-		return this.withConnection(signal, async (connection) => {
-			const generation = this.connectGeneration;
-			this.setState({ status: "discovering" });
+		return this.withConnection(signal, async (connection, generation) => {
+			const ownsConnection = () => connection === this.connection && generation === this.connectGeneration;
+			const checkCurrent = () => {
+				if (!ownsConnection()) throw connectionCancelled(this.server.id);
+				signal?.throwIfAborted();
+			};
+			const listingOptions = () => {
+				checkCurrent();
+				return this.metadataRequestOptions(signal);
+			};
+			const optionalListingFailed = (error: unknown): never[] => {
+				if (options.strict) throw error;
+				checkCurrent();
+				return [];
+			};
+
+			checkCurrent();
+			this.activeDiscoveries++;
 			try {
-				const tools = refreshTools
-					? (await connection.listTools(this.metadataRequestOptions(signal))).tools
-					: undefined;
+				this.setState({ status: "discovering" });
+				const tools = refreshTools ? (await connection.listTools(listingOptions())).tools : undefined;
 				const resources = refreshResources
-					? options.strict
-						? await this.listAllResources(connection, signal)
-						: await this.listAllResources(connection, signal).catch((): Resource[] => [])
+					? await this.listAllResources(connection, listingOptions).catch(optionalListingFailed)
 					: undefined;
 				const prompts = refreshPrompts
-					? options.strict
-						? await this.listAllPrompts(connection, signal)
-						: await this.listAllPrompts(connection, signal).catch((): Prompt[] => [])
+					? await this.listAllPrompts(connection, listingOptions).catch(optionalListingFailed)
 					: undefined;
+				checkCurrent();
 				const serverVersion = connection.getServerVersion();
 				const metadata = await this.commitMetadata(() => {
+					// The refresh may have been overtaken while waiting to commit. Publish the cache and live state together.
+					checkCurrent();
 					const cached = this.cachedMetadata;
-					return this.metadataCache.set(
+					const updated = this.metadataCache.set(
 						this.server.id,
 						{
 							server: this.server.id,
@@ -320,19 +339,27 @@ export class McpServerSupervisor {
 						},
 						refreshedCategories,
 					);
+					checkCurrent();
+					if (refreshTools) this.liveToolCountValue = updated.tools.length;
+					this.setState({ status: "ready" });
+					return updated;
 				});
-				if (refreshTools) {
-					this.liveToolCountValue = metadata.tools.length;
-				}
-				this.setState({ status: "ready" });
+				checkCurrent();
 				return metadata;
 			} catch (error) {
-				// A disconnect that ended the listing is no failure of the server, and has set the state.
-				if (generation === this.connectGeneration) {
+				if (ownsConnection() && !signal?.aborted) {
 					this.lastErrorValue = messageFromError(error);
 					this.setState({ status: isAbortError(error) ? "disconnected" : "error" });
 				}
 				throw error;
+			} finally {
+				if (ownsConnection()) {
+					this.activeDiscoveries--;
+					// Cancellation must not hide a concurrent discovery or undo its result.
+					if (signal?.aborted && this.activeDiscoveries === 0 && this.statusValue === "discovering") {
+						this.setState({ status: "connected" });
+					}
+				}
 			}
 		});
 	}
@@ -435,17 +462,20 @@ export class McpServerSupervisor {
 
 	private async listAllResources(
 		connection: McpClientConnection,
-		signal: AbortSignal | undefined,
+		listingOptions: () => McpRequestOptions,
 	): Promise<Resource[]> {
 		return this.listAllPages("resources", async (cursor) => {
-			const { resources, nextCursor } = await connection.listResources(cursor, this.metadataRequestOptions(signal));
+			const { resources, nextCursor } = await connection.listResources(cursor, listingOptions());
 			return { items: resources, nextCursor };
 		});
 	}
 
-	private async listAllPrompts(connection: McpClientConnection, signal: AbortSignal | undefined): Promise<Prompt[]> {
+	private async listAllPrompts(
+		connection: McpClientConnection,
+		listingOptions: () => McpRequestOptions,
+	): Promise<Prompt[]> {
 		return this.listAllPages("prompts", async (cursor) => {
-			const { prompts, nextCursor } = await connection.listPrompts(cursor, this.metadataRequestOptions(signal));
+			const { prompts, nextCursor } = await connection.listPrompts(cursor, listingOptions());
 			return { items: prompts, nextCursor };
 		});
 	}
@@ -482,13 +512,16 @@ export class McpServerSupervisor {
 
 	private async withConnection<T>(
 		signal: AbortSignal | undefined,
-		request: (connection: McpClientConnection) => Promise<T>,
+		request: (connection: McpClientConnection, generation: number) => Promise<T>,
 	): Promise<T> {
 		// Count requests before connecting so concurrent callers cannot arm an idle timer.
 		this.activeRequests++;
 		this.clearIdleTimer();
 		try {
-			return await request(await this.connect(signal));
+			// connect starts or joins a generation synchronously. A disconnect can overtake the await.
+			const connecting = this.connect(signal);
+			const generation = this.connectGeneration;
+			return await request(await connecting, generation);
 		} finally {
 			this.activeRequests--;
 			this.resetIdleTimer();
