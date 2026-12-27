@@ -31,6 +31,7 @@ import {
 	type McpClientFactory,
 	type McpRequestOptions,
 	type McpResolvedServerConfig,
+	resolveMcpStdioCwd,
 } from "./types.ts";
 
 type McpSdkTransport = Transport & {
@@ -318,12 +319,16 @@ export class DefaultMcpClientFactory implements McpClientFactory {
 		}
 	}
 
+	[resolveMcpStdioCwd](server: McpResolvedServerConfig): string {
+		return resolvePath(server.cwd ?? this.cwd, this.cwd);
+	}
+
 	private createTransport(server: McpResolvedServerConfig): McpSdkTransport {
 		if (server.transport === "stdio") {
 			if (!server.command) {
 				throw new Error(`MCP stdio server ${server.id} is missing command`);
 			}
-			const cwd = resolvePath(server.cwd ?? this.cwd, this.cwd);
+			const cwd = this[resolveMcpStdioCwd](server);
 			const env = buildStdioEnvironment(server, this.env);
 			// The SDK starts it with cross-spawn, which on Windows would take a file of `cwd` for a bare name.
 			const program =

@@ -139,7 +139,8 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 			})
 			.catch((error) => {
 				exitCode = 1;
-				terminal.write(`Volt: ${error instanceof Error ? error.message : String(error)}\r\n`);
+				const message = error instanceof Error ? error.message : String(error);
+				terminal.write(`Volt: ${message}\n`.replaceAll("\n", "\r\n"));
 			})
 			.finally(() => {
 				send(socket, "Q", Buffer.from([exitCode]));

@@ -16,7 +16,7 @@ type ShutdownThis = {
 	connector: { stopServing: () => void; dispose: () => Promise<void> };
 	ui: { terminal: { drainInput: (ms: number) => Promise<void> } };
 	stop: () => void;
-	flushStdout: () => Promise<void>;
+	flushOutput: (stream: NodeJS.WritableStream) => Promise<void>;
 	settingsManager: { rememberActiveProfile: () => void; flush: () => Promise<void> };
 	closeLspTrace: () => Promise<void>;
 	cleanupAllScratchDirectories: () => void;
@@ -86,7 +86,7 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 			stop: vi.fn(() => {
 				order.push("stop");
 			}),
-			flushStdout: vi.fn(async () => {}),
+			flushOutput: vi.fn(async () => {}),
 			settingsManager: {
 				rememberActiveProfile: vi.fn(),
 				flush: vi.fn(async () => {}),

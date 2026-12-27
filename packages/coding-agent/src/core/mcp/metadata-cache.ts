@@ -32,6 +32,23 @@ export interface McpMetadataCacheOptions {
 	now?: () => number;
 }
 
+type CategoryTimestamps = Pick<McpServerMetadata, `${McpMetadataCategory}LastSeenAt`>;
+
+function categorySeenAt(metadata: CategoryTimestamps, category: McpMetadataCategory): number | undefined {
+	const seenAt = Date.parse(metadata[`${category}LastSeenAt`]);
+	return Number.isFinite(seenAt) && seenAt !== 0 ? seenAt : undefined;
+}
+
+/** Expired categories can be used offline. Reset ones may still contain another configuration's data in v3 files. */
+export function metadataForCategory<T extends CategoryTimestamps & Pick<McpServerMetadata, "configHash">>(
+	metadata: T | undefined,
+	configHash: string | undefined,
+	category: McpMetadataCategory,
+): T | undefined {
+	if (!metadata || configHash === undefined || metadata.configHash !== configHash) return undefined;
+	return categorySeenAt(metadata, category) === undefined ? undefined : metadata;
+}
+
 export type McpDiscoveryTool = Pick<SdkTool, "name" | "title" | "description"> & {
 	annotations?: Pick<NonNullable<SdkTool["annotations"]>, "readOnlyHint" | "destructiveHint">;
 };
@@ -49,6 +66,8 @@ export interface McpDiscoveryMetadata
 		| "promptsLastSeenAt"
 	> {
 	tools: McpDiscoveryTool[];
+	resourceCount?: number;
+	promptCount?: number;
 }
 
 export function toMcpDiscoveryMetadata(metadata: McpServerMetadata): McpDiscoveryMetadata {
@@ -60,6 +79,8 @@ export function toMcpDiscoveryMetadata(metadata: McpServerMetadata): McpDiscover
 		toolsLastSeenAt: metadata.toolsLastSeenAt,
 		resourcesLastSeenAt: metadata.resourcesLastSeenAt,
 		promptsLastSeenAt: metadata.promptsLastSeenAt,
+		resourceCount: metadata.resources.length,
+		promptCount: metadata.prompts.length,
 		tools: metadata.tools.map((tool) => ({
 			name: tool.name,
 			...(tool.title !== undefined ? { title: tool.title } : {}),
@@ -170,7 +191,7 @@ export class McpMetadataCache {
 	 * stamps refreshes. Missing metadata and reset or unparseable timestamps are stale.
 	 */
 	isStale(
-		metadata: Pick<McpServerMetadata, "toolsLastSeenAt" | "resourcesLastSeenAt" | "promptsLastSeenAt"> | undefined,
+		metadata: CategoryTimestamps | undefined,
 		refreshMs: number,
 		categories: readonly McpMetadataCategory[],
 	): boolean {
@@ -179,14 +200,8 @@ export class McpMetadataCache {
 		}
 		const now = this.now();
 		return categories.some((category) => {
-			const value =
-				category === "tools"
-					? metadata.toolsLastSeenAt
-					: category === "resources"
-						? metadata.resourcesLastSeenAt
-						: metadata.promptsLastSeenAt;
-			const seenAt = Date.parse(value);
-			return !Number.isFinite(seenAt) || now - seenAt > refreshMs;
+			const seenAt = categorySeenAt(metadata, category);
+			return seenAt === undefined || now - seenAt > refreshMs;
 		});
 	}
 
@@ -214,37 +229,31 @@ export class McpMetadataCache {
 		}
 		const refreshed = new Set(refreshedCategories);
 		const current = this.entry(server);
-		const identityMatches =
-			current !== undefined &&
-			current.serverVersion === metadata.serverVersion &&
-			current.configHash === metadata.configHash;
+		const { serverVersion, configHash } = metadata;
+		const previous = current?.serverVersion === serverVersion ? current : undefined;
 		const refreshedAtMs = this.now();
 		const refreshedAt = new Date(refreshedAtMs).toISOString();
+		// Untouched categories come from the latest commit, never the caller's snapshot.
+		const merge = <K extends McpMetadataCategory>(category: K) => {
+			if (refreshed.has(category)) return { items: metadata[category], seenAt: refreshedAt };
+			const cached = metadataForCategory(previous, configHash, category);
+			return {
+				items: cached?.[category] ?? [],
+				seenAt: cached?.[`${category}LastSeenAt`] ?? RESET_METADATA_FRESHNESS,
+			};
+		};
+		const tools = merge("tools");
+		const resources = merge("resources");
+		const prompts = merge("prompts");
+		const catalog = { tools: tools.items, resources: resources.items, prompts: prompts.items };
 		const next: McpServerMetadata = {
 			...metadata,
 			server,
-			metadataHash: hashMcpMetadata({
-				tools: metadata.tools,
-				resources: metadata.resources,
-				prompts: metadata.prompts,
-				serverVersion: metadata.serverVersion,
-				configHash: metadata.configHash,
-			}),
-			toolsLastSeenAt: refreshed.has("tools")
-				? refreshedAt
-				: identityMatches
-					? current.toolsLastSeenAt
-					: RESET_METADATA_FRESHNESS,
-			resourcesLastSeenAt: refreshed.has("resources")
-				? refreshedAt
-				: identityMatches
-					? current.resourcesLastSeenAt
-					: RESET_METADATA_FRESHNESS,
-			promptsLastSeenAt: refreshed.has("prompts")
-				? refreshedAt
-				: identityMatches
-					? current.promptsLastSeenAt
-					: RESET_METADATA_FRESHNESS,
+			...catalog,
+			metadataHash: hashMcpMetadata({ ...catalog, serverVersion, configHash }),
+			toolsLastSeenAt: tools.seenAt,
+			resourcesLastSeenAt: resources.seenAt,
+			promptsLastSeenAt: prompts.seenAt,
 		};
 		this.servers.set(server, next);
 		this.discovery.delete(server);

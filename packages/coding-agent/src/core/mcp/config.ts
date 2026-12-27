@@ -13,7 +13,7 @@ import type {
 	McpTransportKind,
 } from "./types.ts";
 
-/** Calls from code mode scripts that may run at once per server, across the process (section 5.13 of docs/code-mode-design.md). */
+/** Concurrent calls and independent discovery per MCP server across the process (section 5.13 of docs/code-mode-design.md). */
 export const DEFAULT_MCP_MAX_CONCURRENT_CALLS = 4;
 
 export const DEFAULT_MCP_SETTINGS: McpSettings = {

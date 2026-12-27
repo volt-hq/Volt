@@ -17,7 +17,7 @@ import { Type } from "typebox";
 import { defineTool } from "./extensions/types.ts";
 import type { GoalGap, GoalState } from "./goal.ts";
 import type { ModelRegistry } from "./model-registry.ts";
-import { collectSessionUsage, createReviewResourceLoader } from "./review.ts";
+import { createReviewResourceLoader } from "./review.ts";
 import type { createAgentSession } from "./sdk.ts";
 import { type SessionEntry, SessionManager } from "./session-manager.ts";
 import type { SessionUsageTotals } from "./session-usage.ts";
@@ -249,6 +249,8 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 	});
 	const sessionManager = SessionManager.inMemory(options.cwd);
 	await sessionManager.logWriter.appendSessionInfo(GOAL_CHECK_SESSION_NAME);
+	// Compaction requests leave no assistant message. Count every request by its latest cumulative snapshot.
+	const requests: (SessionUsageTotals | undefined)[] = [];
 	const { session } = await options.createSession({
 		cwd: options.cwd,
 		agentDir: options.agentDir,
@@ -262,6 +264,20 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		customTools: [reportTool],
 		tools: [...options.tools, REPORT_TOOL_NAME],
 		disableMcp: true,
+		async inferenceAccounting() {
+			const slot = requests.push(undefined) - 1;
+			return {
+				async observe(usage) {
+					if (!usage || usage.availability === "unavailable") return;
+					const { input, output, cacheRead, cacheWrite } = usage;
+					const cost = usage.cost?.total;
+					// Bad telemetry must neither erase a usable partial nor invalidate the tool result.
+					if (![input, output, cacheRead, cacheWrite].every((n) => Number.isSafeInteger(n) && n >= 0)) return;
+					if (!Number.isFinite(cost) || cost < 0) return;
+					requests[slot] = { input, output, cacheRead, cacheWrite, cost };
+				},
+			};
+		},
 	});
 	const onAbort = (): void => {
 		void session.abort();
@@ -289,7 +305,15 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		};
 		let failure = await ask(JSON.stringify(document, undefined, 1));
 		if (failure === undefined && reported === undefined) failure = await ask(ASK_AGAIN);
-		const usage = collectSessionUsage(session);
+		const usage: SessionUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+		for (const snapshot of requests) {
+			if (!snapshot) continue;
+			usage.input += snapshot.input;
+			usage.output += snapshot.output;
+			usage.cacheRead += snapshot.cacheRead;
+			usage.cacheWrite += snapshot.cacheWrite;
+			usage.cost += snapshot.cost;
+		}
 		if (failure !== undefined) return { usage, failure };
 		return reported === undefined ? { usage, failure: "the checker did not report" } : { usage, gaps: reported };
 	} finally {

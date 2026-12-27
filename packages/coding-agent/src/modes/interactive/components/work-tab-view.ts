@@ -40,17 +40,16 @@ import {
 	styledWorkState,
 	type WorkConversation,
 	type WorkItemView,
+	type WorkOutputTail,
 	type WorkSource,
 	workDisplayText,
+	workOutputNotice,
 	workTitle,
 } from "./work-inspector.ts";
 import { workNoun } from "./work-tab-strip.ts";
 
 /** The work a tab reads: its items, the conversations they open, and their newest output. */
-export interface WorkTabSource extends Pick<WorkSource, "items" | "subscribe" | "open"> {
-	/** The newest output of `view` as last read; the listeners hear when a read ends. */
-	newestOutput(view: WorkItemView): string | undefined;
-}
+export type WorkTabSource = Pick<WorkSource, "items" | "subscribe" | "open" | "newestOutputTail">;
 
 export interface WorkTabViewOptions {
 	readonly source: WorkTabSource;
@@ -112,8 +111,8 @@ export class WorkTabView extends VStack {
 	private failure: string | undefined;
 	/** The work's `updatedOrdinal` when its conversation was last opened. */
 	private openedOrdinal: number | undefined;
-	/** The output shown. */
-	private output: string | undefined;
+	/** The tail shared by the output row and the notice in the heading. */
+	private displayedOutput: WorkOutputTail | undefined;
 
 	constructor(options: WorkTabViewOptions) {
 		super();
@@ -225,7 +224,7 @@ export class WorkTabView extends VStack {
 	/** Give the list what changed since its last layout. */
 	private syncRows(): void {
 		// The newest output is a window that slides over the text: scrolled up, the lines in view stay what they are.
-		if (!this.stale || (this.output !== undefined && !this.list.isFollowingEnd)) return;
+		if (!this.stale || (!this.list.isFollowingEnd && this.rows.has("output"))) return;
 		const view = this.item();
 		if (!view) return;
 		this.stale = false;
@@ -249,12 +248,17 @@ export class WorkTabView extends VStack {
 				addNotice(this.conversation ? "No messages yet." : "Opening the conversation…", "muted");
 			}
 		} else {
-			const output = workDisplayText(this.options.source.newestOutput(view) ?? "").trimEnd();
-			this.output = output || undefined;
+			this.displayedOutput = this.options.source.newestOutputTail(this.workId);
+			const output = workDisplayText(this.displayedOutput?.text ?? "").trimEnd();
 			if (output) add("output", [output], (width) => textLines(output, "toolOutput", width));
 			else {
-				const none = view.item.outcome === undefined ? "No output yet." : "No output was produced.";
-				addNotice([none, progressText(view)].filter(Boolean).join("\n"), "muted");
+				const lines: string[] = [];
+				if (!workOutputNotice(this.displayedOutput)) {
+					lines.push(view.item.outcome === undefined ? "No output yet." : "No output was produced.");
+				}
+				const progress = progressText(view);
+				if (progress) lines.push(progress);
+				if (lines.length > 0) addNotice(lines.join("\n"), "muted");
 			}
 		}
 		this.list.setRows(rows);
@@ -286,11 +290,15 @@ export class WorkTabView extends VStack {
 	private renderHeading(width: number): RenderFrame {
 		const view = this.options.pill();
 		if (!view) return createRenderFrame([""]);
+		// The heading can draw before the list lays out, including on the first frame after resuming.
+		if (!this.conversational) this.syncRows();
+		const notice = workOutputNotice(this.displayedOutput);
 		const separator = theme.fg("dim", " · ");
 		const state = [
 			styledWorkState(view),
 			theme.fg("dim", "read-only"),
 			theme.fg("dim", this.list.isFollowingEnd ? "Following latest" : "Scroll paused"),
+			...(notice ? [theme.fg("dim", notice)] : []),
 		].join(separator);
 		const room = width - visibleWidth(state) - visibleWidth(separator);
 		const title = theme.bold(theme.fg("accent", truncateToWidth(workTitle(view.item), Math.max(0, room), "…")));

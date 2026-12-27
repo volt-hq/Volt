@@ -14,8 +14,12 @@ import {
 } from "@hansjm10/volt-ai";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import type { ExtensionOperationOrigin } from "../extensions/index.ts";
-import { DEFAULT_MCP_MAX_CONCURRENT_CALLS } from "../mcp/config.ts";
-import { callToolResultToText, McpToolUnavailableError } from "../mcp/manager.ts";
+import {
+	callToolResultToText,
+	type McpServerOperation,
+	McpToolUnavailableError,
+	prepareScriptToolCall,
+} from "../mcp/manager.ts";
 import type { SessionToolRuntime } from "../session/tool-runtime.ts";
 import {
 	reduceToolCall,
@@ -27,7 +31,7 @@ import { withoutBackgroundJobs } from "../tools/background.ts";
 import type { CodeModeBindingSpec, CodeModeBindingTarget } from "./bindings.ts";
 import { projectMcpResult, projectToolResult } from "./projections.ts";
 import { type CodeModeCall, CodeModeCallError } from "./runtime.ts";
-import { CodeModeCallScheduler, schedulingClassFor } from "./scheduler.ts";
+import { CodeModeCallNotStartedError, CodeModeCallScheduler, schedulingClassFor } from "./scheduler.ts";
 
 /** A tool result as the tool-result policy receives and returns it. */
 export interface CodeModeToolResultEvent {
@@ -66,20 +70,16 @@ export interface CodeModeDispatchHost {
 		origin: ExtensionOperationOrigin,
 	): Promise<Omit<CodeModeToolResultEvent, "toolName" | "toolCallId" | "input"> | undefined>;
 	/**
-	 * Calls an MCP tool through the session's MCP manager, as the model's call to it would be, limited to trusted
-	 * reads while a grant profile restricts the session. Resolves with the result as the server sent it. A failure
-	 * before the request is sent, including a session without MCP, rejects with `McpToolUnavailableError`. The MCP
-	 * audit entry names `parentToolCallId`, the code-mode tool call running the script.
+	 * Binds a call to the current manager and server before it waits. The call checks the grant profile when it
+	 * runs and returns the result as the server sent it. Its audit entry names `parentToolCallId`.
 	 */
-	callMcpTool(
+	prepareMcpTool(
 		server: string,
 		tool: string,
 		args: JsonObject,
 		parentToolCallId: string,
 		signal: AbortSignal,
-	): Promise<CallToolResult>;
-	/** Calls to the MCP server that may run at once, across the process, from scripts or not. */
-	mcpServerLimit(server: string): number;
+	): McpServerOperation<{ result: CallToolResult }>;
 }
 
 /** A session's tools and turn policy as nested-call dispatch uses them. */
@@ -99,27 +99,23 @@ export function codeModeDispatchHostOf(
 		},
 		toolCallPolicies: (signal, origin) => turnPolicy.toolCallPolicies(signal, origin),
 		toolResult: (event, signal, origin) => turnPolicy.toolResult(event, { signal, origin }),
-		callMcpTool: async (server, tool, args, parentToolCallId, signal) => {
+		prepareMcpTool: (server, tool, args, parentToolCallId, signal) => {
 			const manager = tools.getMcpManager();
 			if (!manager) throw new McpToolUnavailableError("MCP is not available in this session");
-			// Read at call time, as the gateway reads it: the session may have entered a restricted mode since.
-			const restricted = tools.isOperationRestricted();
-			const called = await manager.callToolRaw(
+			return prepareScriptToolCall(
+				manager,
 				server,
 				tool,
 				args,
-				{
+				() => ({
 					surface: "model",
 					caller: "model",
 					parentToolCallId,
-					...(restricted ? { restrictedTrustedRead: true } : {}),
-				},
+					...(tools.isOperationRestricted() ? { restrictedTrustedRead: true } : {}),
+				}),
 				signal,
 			);
-			return called.result;
 		},
-		mcpServerLimit: (server) =>
-			tools.getMcpManager()?.getMaxConcurrentCalls(server) ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS,
 	};
 }
 
@@ -248,28 +244,26 @@ export function createCodeModeCallHandler(
 			throw error;
 		}
 		const { registered, input } = checked;
-		let started = false;
-		const schedule = async <T>(serverLimit: number, start: () => Promise<T>): Promise<T> => {
-			try {
-				return await scheduler.schedule(
-					schedulingClassFor(target, toolExecutionMode(registered.tool, input), serverLimit),
-					() => {
-						started = true;
-						return start();
-					},
-					call.signal,
-				);
-			} catch (error) {
-				if (!started && call.signal.aborted) throw notStarted();
-				throw error;
-			}
-		};
-
+		if (call.signal.aborted) throw notStarted();
 		if (target.kind === "mcp") {
 			const args = isGatewayRoute(target) ? objectField(input, "arguments") : input;
-			const outcome = await schedule(host.mcpServerLimit(target.server), () =>
-				callMcp(host, target.server, target.tool, args, parentToolCallId, call.signal),
-			);
+			let outcome: McpCallOutcome;
+			try {
+				const operation = host.prepareMcpTool(target.server, target.tool, args, parentToolCallId, call.signal);
+				outcome = await scheduler.schedule(
+					schedulingClassFor({ ...target, server: operation.server }, undefined, operation.limit),
+					() => withoutBackgroundJobs(operation.run),
+					operation.signal,
+				);
+			} catch (error) {
+				if (error instanceof CodeModeCallNotStartedError) {
+					if (call.signal.aborted) throw notStarted();
+					// The manager or server retired while the script itself is still running.
+					outcome = { error: new McpToolUnavailableError(error.message, { cause: error }) };
+				} else {
+					outcome = { error };
+				}
+			}
 			// Hooks see the complete result as text; its images and structured content reach the value only unchanged. An
 			// error rejects with that text, structured content included, as the hooks left it.
 			const event = {
@@ -307,10 +301,19 @@ export function createCodeModeCallHandler(
 		}
 
 		// The server limit applies only to MCP targets.
-		const executed = await schedule(0, () => {
-			options.onToolStart?.(call.seq, toolName, input);
-			return run(registered.tool, toolCallId, input, call.signal, options.parentOrigin);
-		});
+		const executed = await scheduler
+			.schedule(
+				schedulingClassFor(target, toolExecutionMode(registered.tool, input), 0),
+				() => {
+					options.onToolStart?.(call.seq, toolName, input);
+					return run(registered.tool, toolCallId, input, call.signal, options.parentOrigin);
+				},
+				call.signal,
+			)
+			.catch((error: unknown) => {
+				if (error instanceof CodeModeCallNotStartedError) throw notStarted();
+				throw error;
+			});
 		const reviewed = await host.toolResult(
 			{
 				toolName,
@@ -346,24 +349,6 @@ function isGatewayRoute(
 
 /** An MCP tool call's result as the server sent it, or the error the call failed with. */
 type McpCallOutcome = { result: CallToolResult } | { error: unknown };
-
-/** Calls an MCP tool for a nested call; a failure becomes the outcome, as a tool's thrown error becomes its result. */
-async function callMcp(
-	host: CodeModeDispatchHost,
-	server: string,
-	tool: string,
-	args: JsonObject,
-	parentToolCallId: string,
-	signal: AbortSignal,
-): Promise<McpCallOutcome> {
-	try {
-		return {
-			result: await withoutBackgroundJobs(() => host.callMcpTool(server, tool, args, parentToolCallId, signal)),
-		};
-	} catch (error) {
-		return { error };
-	}
-}
 
 /** The object `input[key]`, or an empty object when it holds anything else. */
 function objectField(input: JsonObject, key: string): JsonObject {

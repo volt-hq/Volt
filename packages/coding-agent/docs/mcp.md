@@ -221,11 +221,13 @@ Common fields:
 - `excludeTools?: string[]`
 - `directTools?: boolean | string[]`
 - `trustedReads?: { resources?: boolean; tools?: string[] }`
-- `connectTimeoutMs?: number`: 15 seconds by default. A stdio server that ignores the [version check](#protocol-versions) can take half as long again.
+- `connectTimeoutMs?: number`: inherits `settings.connectTimeoutMs` (15 seconds by default). Connect, explicit refresh, and eager or keep-alive startup each wait up to this long for a free slot. If none opens, Volt reports a timeout for an explicit request and skips that server at startup or reload. Once a slot opens, the connection has its own full timeout. A stdio server that ignores the [version check](#protocol-versions) can take half as long again.
 - `callTimeoutMs?: number`
 - `idleTimeoutMs?: number`
 - `metadataRefreshMs?: number`: how long the server's tools, resources, and prompts are used before Volt asks for them again. A lifetime the server gives its own listings (`ttlMs`) does not change this, and `connect` always asks again.
-- `maxConcurrentCalls?: number`: how many calls to the server may run at once, 4 by default. It counts calls through the `mcp` tool and direct tools, calls from [scripts](code-mode.md#mcp-tools), and resource and prompt requests, across every conversation in the process.
+- `maxConcurrentCalls?: number`: a request can start when the number of running requests for that server ID in the process is below its manager's limit (default `4`). All managers share the count, not the setting. A manager set to `4` can start requests while a request from a manager set to `1` is running. To serialize requests, set `1` for that server in every manager.
+
+  Calls through `mcp`, direct tools, [scripts](code-mode.md#mcp-tools) and the [Volt SDK](#raw-tool-calls-in-the-volt-sdk) share slots with resource and prompt requests and discovery that contacts the server. A tool call uses one slot even when it refreshes metadata. Search and inspection served from cache use none.
 
 Stdio fields:
 
@@ -267,6 +269,10 @@ Volt reads up to 1000 pages of a server's tools. A server that lists more fails 
 - `null` removes an inherited field.
 - Arrays replace rather than append.
 - Server ids are normalized to a safe stable id and collisions are diagnostics.
+
+### Mistakes in a file
+
+A file that cannot be read, for example because of a comma too many, loses all its servers. An enabled server without a `command` or a `url` is left out alone. Both show as an error with the reason and the file's path at the start and after `/reload`, and `/mcp` shows them too, below the servers that remain. After you correct the file, `/reload` loads its servers.
 
 ### Trust rules
 
@@ -412,11 +418,11 @@ Startup:
 5. Start eager/keep-alive servers from trusted config. Restricted startup starts only servers with trusted resources or configured, normally filtered trusted tools, and refreshes only those authorized metadata categories without listing prompts. Subagent sessions skip eager/keep-alive startup: they connect to a server the first time they use it and build direct tools from cached metadata.
 6. Lazy servers remain cold. A later transition to Build awaits unrestricted eager/keep-alive startup and rebuilds direct tools from fresh metadata before exposing Build.
 
-Search/describe:
+Search and tool inspection:
 
-1. Use cached metadata first.
-2. If metadata is missing or stale, return a clear result with suggested `connect`/`refresh` action.
-3. Do not start arbitrary stdio processes merely because the model searched, unless config permits background discovery.
+1. Search uses only cached metadata, even when returning a schema. It reports missing or stale catalogs.
+2. `list_tools`, `describe` and RPC tool inspection use fresh cached metadata when unrestricted. Otherwise they wait for a server slot and refresh tool metadata.
+3. Unrestricted inspection can fall back to cached metadata on discovery failure, but not when the request is cancelled or withdrawn.
 
 Call:
 
@@ -434,6 +440,23 @@ Shutdown:
 - Close clients.
 - Stop stdio processes gracefully.
 - Emit final status.
+
+## Raw tool calls in the Volt SDK
+
+Use `McpManager.callToolRaw(server, tool, args, context, signal?)` for the full server result, including structured content and images. The manager schedules the call using its [`maxConcurrentCalls`](#server-fields) setting for that server. It applies the same tool filters, trusted-read checks, events, recent-call tracking and audit as `callTool`, but neither truncates the result nor writes it to the output cache.
+
+```ts check
+import type { McpManager } from "@hansjm10/volt-coding-agent";
+
+export async function readNote(manager: McpManager, id: string, signal?: AbortSignal) {
+	const { result, risk, metadataHash } = await manager.callToolRaw(
+		"notes", "read_note", { id }, { surface: "local" }, signal,
+	);
+	return { result, risk, metadataHash };
+}
+```
+
+`manager.getMaxConcurrentCalls(server)` returns 4 for an unknown name. A call to an unknown or disabled server rejects before waiting for a slot. Aborting the signal, disconnecting or disabling the server, or disposing the manager rejects a waiting call without sending it. Re-enabling the server allows new calls, not withdrawn ones.
 
 ## Native `mcp` tool contract
 

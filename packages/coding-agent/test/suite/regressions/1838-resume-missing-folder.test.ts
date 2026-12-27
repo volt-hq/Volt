@@ -3,22 +3,33 @@
  * only once the user said so. Through a daemon, `/resume` used to run it in
  * the terminal's folder without a word. Now the host asks first, the answer
  * travels with the move, a conversation still open is joined where it runs,
- * and it goes on there after a lost connection.
+ * and it goes on there after a lost connection. #1871: when the folder is gone
+ * by then, the terminal that shows the conversation asks too, instead of
+ * quitting, and offers the folder it was started in.
  */
 
-import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
+import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { connectThrough } from "../../../src/client/conversation-connector.ts";
+import {
+	type ConnectorOpenOptions,
+	ConversationUnavailableError,
+	connectThrough,
+} from "../../../src/client/conversation-connector.ts";
 import type { ProtocolClient } from "../../../src/client/protocol-client.ts";
 import type { HostClient } from "../../../src/core/host/targets.ts";
 import { MissingSessionCwdError } from "../../../src/core/session-cwd.ts";
 import { getDefaultSessionDirPath, SessionManager, type SessionReference } from "../../../src/core/session-manager.ts";
+import type { DaemonClient } from "../../../src/daemon/control-client.ts";
+import type { ConversationOpenTarget } from "../../../src/daemon/control-protocol.ts";
 import { probeDaemon } from "../../../src/daemon/spawn.ts";
 import { getWorktreesRoot } from "../../../src/daemon/worktree-manager.ts";
+import { formatCwdForFooter } from "../../../src/modes/interactive/components/footer.ts";
 import { DaemonConnector } from "../../../src/modes/interactive/daemon-connector.ts";
+import { OPEN_QUESTION_TYPING_GUARD_MS } from "../../../src/modes/interactive/interactive-mode.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
 import { createHostHarness } from "../host-harness.ts";
 import { choose, createTuiHarness, renderedScreen, type TuiModeFixture } from "../tui-harness.ts";
@@ -71,10 +82,14 @@ async function store(
 	return ref;
 }
 
-function daemonConnector(harness: DaemonHarness, cwd: string): DaemonConnector {
+function daemonConnector(
+	harness: DaemonHarness,
+	cwd: string,
+	startup: { target: ConversationOpenTarget; cwd: string } = { target: { kind: "new" }, cwd },
+): DaemonConnector {
 	const connector = new DaemonConnector({
 		agentDir: harness.agentDir,
-		startup: { target: { kind: "new" }, cwd },
+		startup,
 		spawn: { env: {}, config: {}, cwd, persist: true, session: {} },
 		daemon: {
 			ensure: async () => ({ ...(await probeDaemon(harness.agentDir)), spawned: false }),
@@ -87,10 +102,23 @@ function daemonConnector(harness: DaemonHarness, cwd: string): DaemonConnector {
 	return connector;
 }
 
-/** A terminal on a new conversation in `cwd`: its client, without a screen. */
-async function openTerminal(harness: DaemonHarness, cwd: string) {
-	const heard = { moveFailed: vi.fn(), reconnected: vi.fn(), stopped: vi.fn() };
-	const client = await connectThrough(daemonConnector(harness, cwd), {
+/** A terminal in `cwd`, on a new conversation unless its `connector` opens another: its client, without a screen. */
+async function openTerminal(
+	harness: DaemonHarness,
+	cwd: string,
+	askHostRequest?: ConnectorOpenOptions["askHostRequest"],
+	connector = daemonConnector(harness, cwd),
+) {
+	const heard = {
+		moveFailed: vi.fn(),
+		reconnected: vi.fn(),
+		stopped: vi.fn(),
+		/** Asked for a folder no workspace holds that is sensitive: the agent directory, or one that holds it. */
+		askedToRegister: vi.fn(async () => "local" as const),
+	};
+	const client = await connectThrough(connector, {
+		...(askHostRequest === undefined ? {} : { askHostRequest }),
+		askWorkspaceRegistration: heard.askedToRegister,
 		onMoveFailed: heard.moveFailed,
 		onReconnected: heard.reconnected,
 		onStopped: heard.stopped,
@@ -98,7 +126,7 @@ async function openTerminal(harness: DaemonHarness, cwd: string) {
 	cleanups.push(() => client.stop());
 	const source = client.conversation;
 	if (source === undefined) throw new Error("The terminal is on no conversation");
-	return { client, source, ...heard };
+	return { connector, client, source, ...heard };
 }
 
 /** The TUI on a new conversation in the harness's workspace, through the daemon. */
@@ -111,6 +139,8 @@ async function openTui(harness: DaemonHarness, tuiMode: "regular" | "fullscreen"
 	const tui = await host.startMode({ connector, connect: false, tuiMode, columns: 200, rows: 40 });
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.agentDir);
 	await tui.connect();
+	// Stop the client before disposing its connector, or it tries to reconnect during teardown.
+	cleanups.push(() => tui.store.client.stop());
 	return tui;
 }
 
@@ -384,6 +414,242 @@ describe("regression #1838: resuming a conversation whose folder is gone, throug
 			await resume(confirmed.client, sessionId);
 			expect(await cwdOf(confirmed.client)).toBe(folder);
 			for (const terminal of [confirmed, joined]) expect(terminal.moveFailed).not.toHaveBeenCalled();
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
+
+describe("regression #1871: the folder of the conversation a terminal shows is gone when its worker exits", () => {
+	type Ask = NonNullable<ConnectorOpenOptions["askHostRequest"]>;
+
+	/** Answers every question with `response`. */
+	const answering = (response: HostResponse | undefined) => vi.fn<Ask>(async () => response);
+
+	/** The daemon asked whether to continue a conversation of the folder `missing` in `current`. */
+	function expectQuestion(request: HostPromptRequest | undefined, missing: string, current: string): void {
+		expect(request).toMatchObject({ kind: "confirm", title: QUESTION });
+		const message = request?.kind === "confirm" ? request.message : "";
+		expect(message).toContain(missing);
+		expect(message).toContain(`continue in current cwd\n${current}`);
+	}
+
+	/** The terminal stopped once, and said of the conversation of `missing` what to do; no worker opened it. */
+	async function expectClosed(
+		harness: DaemonHarness,
+		{ stopped, reconnected }: Awaited<ReturnType<typeof openTerminal>>,
+		sessionId: string,
+		missing: string,
+	): Promise<void> {
+		await vi.waitFor(() => expect(stopped).toHaveBeenCalled(), WAIT);
+		expect(stopped).toHaveBeenCalledOnce();
+		const error: unknown = stopped.mock.calls[0]?.[0];
+		expect(error).toBeInstanceOf(ConversationUnavailableError);
+		for (const text of [missing, "The conversation is kept", "`volt -r` in another folder"]) {
+			expect(String(error)).toContain(text);
+		}
+		expect(reconnected).not.toHaveBeenCalled();
+		expect(await workerOf(harness, sessionId)).toBeUndefined();
+	}
+
+	/** The folder `folder` is renamed, and the worker that has its conversation `sessionId` open exits. */
+	async function renameAndEndWorker(harness: DaemonHarness, folder: string, sessionId: string): Promise<void> {
+		renameSync(folder, `${folder}-renamed`);
+		await endWorker(harness, sessionId);
+	}
+
+	it.each(["regular", "fullscreen"] as const)(
+		"asks, opens nothing before the answer, and shows it going on in the folder Volt was started in after Yes (%s)",
+		async (tuiMode) => {
+			const { harness, p } = await start();
+			const folder = join(dirname(p), "shown-folder");
+			const ref = await store(harness, folder);
+			const tui = await openTui(harness, tuiMode);
+			const footer = async (): Promise<string> =>
+				(await renderedScreen(tui)).trimEnd().split("\n").slice(-4).join("\n");
+			const inFooter = (cwd: string): string => formatCwdForFooter(cwd, process.env.HOME || process.env.USERPROFILE);
+			await tui.resume(ref);
+			await expectAnswers(tui.store.client);
+			await vi.waitFor(async () => expect(await footer()).toContain(inFooter(folder)), WAIT);
+
+			await renameAndEndWorker(harness, folder, ref.sessionId);
+			await expectShown(tui, QUESTION, folder, "continue in current cwd", p);
+			expect(await workerOf(harness, ref.sessionId)).toBeUndefined();
+
+			// Keys pressed as a question of an open appears do not answer it.
+			await new Promise((resolve) => setTimeout(resolve, OPEN_QUESTION_TYPING_GUARD_MS + 100));
+			await choose(tui, "Yes");
+			await vi.waitFor(async () => {
+				const shown = await footer();
+				expect(shown).toContain(inFooter(p));
+				expect(shown).not.toContain(inFooter(folder));
+			}, WAIT);
+			expect(tui.store.conversation).toBe(ref.sessionId);
+			expect(await cwdOf(tui.store.client)).toBe(p);
+			await expectShown(tui, "stored question", "are you there?", "answered");
+			await expectAnswers(tui.store.client);
+
+			const before = await workerOf(harness, ref.sessionId);
+			await endWorker(harness, ref.sessionId);
+			// A question would hold the open: nobody answers one here.
+			await vi.waitFor(async () => {
+				const after = await workerOf(harness, ref.sessionId);
+				expect(after).toBeDefined();
+				expect(after).not.toBe(before);
+			}, WAIT);
+			await expectAnswers(tui.store.client);
+			expect(await cwdOf(tui.store.client)).toBe(p);
+			expect(await footer()).toContain(inFooter(p));
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.each<[string, HostResponse | undefined]>([
+		["No", { confirmed: false }],
+		["Escape", { cancelled: true }],
+		["no answer", undefined],
+	])(
+		"stops after %s, says what to do, and opens it nowhere",
+		async (_answer, response) => {
+			const { harness, p } = await start();
+			const folder = join(dirname(p), "shown-folder");
+			const { sessionId } = await store(harness, folder);
+			const asked = answering(response);
+			const terminal = await openTerminal(harness, p, asked);
+			await resume(terminal.client, sessionId);
+
+			await renameAndEndWorker(harness, folder, sessionId);
+			await expectClosed(harness, terminal, sessionId, folder);
+			expect(asked).toHaveBeenCalledOnce();
+			expectQuestion(asked.mock.calls[0]?.[0], folder, p);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"stops with the same words, unasked, when the folder Volt was started in is the one that is gone",
+		async () => {
+			const { harness, p } = await start();
+			const folder = join(dirname(p), "started-in");
+			mkdirSync(folder);
+			const asked = answering({ confirmed: true });
+			const terminal = await openTerminal(harness, folder, asked);
+			await expectAnswers(terminal.client);
+
+			await renameAndEndWorker(harness, folder, terminal.source);
+			await expectClosed(harness, terminal, terminal.source, folder);
+			expect(asked).not.toHaveBeenCalled();
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"asks every terminal that shows it about its own folder, and they all go on where the first Yes opened it",
+		async () => {
+			const { harness, p, q } = await start();
+			const folder = join(dirname(p), "shown-folder");
+			const { sessionId } = await store(harness, folder);
+			const terminals = [];
+			for (const cwd of [p, q]) {
+				const answer = Promise.withResolvers<HostResponse>();
+				const asked = vi.fn<Ask>(() => answer.promise);
+				const terminal = await openTerminal(harness, cwd, asked);
+				await resume(terminal.client, sessionId);
+				expect(await cwdOf(terminal.client)).toBe(folder);
+				terminals.push({ ...terminal, cwd, asked, answer });
+			}
+
+			await renameAndEndWorker(harness, folder, sessionId);
+			for (const { asked, cwd } of terminals) {
+				await vi.waitFor(() => expect(asked).toHaveBeenCalled(), WAIT);
+				expectQuestion(asked.mock.calls[0]?.[0], folder, cwd);
+			}
+			expect(await workerOf(harness, sessionId)).toBeUndefined();
+
+			let worker: string | undefined;
+			for (const terminal of terminals) {
+				terminal.answer.resolve({ confirmed: true });
+				await expectGoesOn(terminal, sessionId, p);
+				worker ??= await workerOf(harness, sessionId);
+				const hosting = (await harness.status()).workers.filter(({ sessionIds }) => sessionIds.includes(sessionId));
+				expect(hosting.map(({ workerId }) => workerId)).toEqual([worker]);
+			}
+
+			for (const { reconnected } of terminals) reconnected.mockClear();
+			await endWorker(harness, sessionId);
+			for (const terminal of terminals) {
+				await expectGoesOn(terminal, sessionId, p);
+				expect(terminal.asked).toHaveBeenCalledOnce();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"asks again when the daemon goes away during the question, and goes on after Yes",
+		async () => {
+			const { harness, p } = await start();
+			const folder = join(dirname(p), "shown-folder");
+			const { sessionId } = await store(harness, folder);
+			const asked = answering({ confirmed: true }).mockImplementationOnce(
+				(_request, signal) =>
+					new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true })),
+			);
+			const terminal = await openTerminal(harness, p, asked);
+			await resume(terminal.client, sessionId);
+			await renameAndEndWorker(harness, folder, sessionId);
+			await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce(), WAIT);
+
+			// As the connector notices a daemon that went away.
+			await (terminal.connector as unknown as { control: DaemonClient }).control.close();
+			expect(asked.mock.calls[0]?.[1].aborted).toBe(true);
+			await expectGoesOn(terminal, sessionId, p);
+			expect(asked).toHaveBeenCalledTimes(2);
+			for (const [request] of asked.mock.calls) expectQuestion(request, folder, p);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"asks once when the folder Volt was started in has to be registered after Yes",
+		async () => {
+			const { harness, p } = await start();
+			const folder = join(dirname(p), "shown-folder");
+			const { sessionId, sessionDirectory: sessionDir } = await store(harness, folder);
+			// It holds the agent directory, and Volt was started there on the other folder's conversation.
+			const startedIn = dirname(p);
+			const asked = answering({ confirmed: true });
+			const target = { kind: "session", sessionId, sessionDir } as const;
+			const connector = daemonConnector(harness, startedIn, { target, cwd: folder });
+			const terminal = await openTerminal(harness, startedIn, asked, connector);
+			expect(terminal.source).toBe(sessionId);
+			expect(terminal.askedToRegister).not.toHaveBeenCalled();
+
+			await renameAndEndWorker(harness, folder, sessionId);
+			await expectGoesOn(terminal, sessionId, startedIn);
+			expect(terminal.askedToRegister).toHaveBeenCalledOnce();
+			expect(terminal.askedToRegister).toHaveBeenCalledWith(startedIn);
+			expect(asked).toHaveBeenCalledOnce();
+			expectQuestion(asked.mock.calls[0]?.[0], folder, startedIn);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"never offers another folder for one of a managed worktree that cannot be restored",
+		async () => {
+			const { harness, p } = await start();
+			const checkout = join(getWorktreesRoot(harness.agentDir), "ws", "removed");
+			const { sessionId } = await store(harness, checkout);
+			const asked = answering({ confirmed: true });
+			const terminal = await openTerminal(harness, p, asked);
+			await resume(terminal.client, sessionId);
+			expect(await cwdOf(terminal.client)).toBe(checkout);
+
+			await renameAndEndWorker(harness, checkout, sessionId);
+			await vi.waitFor(() => expect(terminal.stopped).toHaveBeenCalledOnce(), WAIT);
+			expect(String(terminal.stopped.mock.calls[0]?.[0])).toContain("Cannot restore the session's managed worktree");
+			expect(asked).not.toHaveBeenCalled();
+			expect(await workerOf(harness, sessionId)).toBeUndefined();
 		},
 		TEST_TIMEOUT_MS,
 	);
