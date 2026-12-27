@@ -59,9 +59,11 @@ function epoch(timestamp: string | undefined): number | undefined {
 	return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/** What a work row tracks of an item to know when its output may have changed. */
-function outputKey(view: WorkItemView): string {
-	return `${view.live?.output?.bytes ?? ""}:${view.item.outcome ?? view.item.state}`;
+interface CachedOutput {
+	readonly key: string;
+	readonly tail?: WorkOutputTail;
+	readonly version?: number;
+	readonly status: "reading" | "ready" | "failed";
 }
 
 /**
@@ -77,8 +79,8 @@ export class ConversationWork implements WorkSource {
 	private viewsCache:
 		| { work: ClientState["work"]; values: LiveFoldState["values"]; views: WorkItemView[] }
 		| undefined;
-	/** The newest output of items tool calls show, by work id, what it was read after, and when. */
-	private readonly outputs = new Map<string, { key: string; text?: string; version?: number; reading?: boolean }>();
+	/** One newest tail per work item, shared by the inspector, tabs and tool cards. */
+	private readonly outputs = new Map<string, CachedOutput>();
 	private outputReads = 0;
 
 	constructor(options: ConversationWorkOptions) {
@@ -162,43 +164,48 @@ export class ConversationWork implements WorkSource {
 
 	/** Whether a read of `workId`'s newest output is under way: what {@link newestOutput} returns may be older. */
 	readingOutput(workId: string): boolean {
-		return this.outputs.get(workId)?.reading === true;
+		return this.outputs.get(workId)?.status === "reading";
 	}
 
-	/**
-	 * The newest output of `view` as last read, for a tool call's card; reading
-	 * it again when it may have changed. The listeners hear of the end of every
-	 * read; one that failed keeps the text held before.
-	 *
-	 * The record of interrupted work holds nothing it printed. So text held of
-	 * such work stays: it is not read again, and a final answer replaces it only
-	 * once the work is known to have ended another way.
-	 */
 	newestOutput(view: WorkItemView): string | undefined {
-		const { workId, outcome } = view.item;
-		const key = outputKey(view);
+		return this.newestOutputTail(view.item.workId)?.text;
+	}
+
+	/** The last successful read. A failed revision waits for an explicit retry, not the render its notification causes. */
+	newestOutputTail(workId: string, options?: { retryFailed?: boolean }): WorkOutputTail | undefined {
+		const item = this.item(workId);
+		if (!item) return undefined;
 		const held = this.outputs.get(workId);
-		if (held?.key === key || held?.reading) return held.text;
-		if (held?.text !== undefined && outcome === "interrupted") return held.text;
-		const reading = { ...held, key, reading: true };
+		if (held?.status === "reading") return held.tail;
+		// An interruption can lose printed output, but a silent job may have output only in its record.
+		const printed = held?.tail?.text.trim() ? held.tail : undefined;
+		if (printed && item.outcome === "interrupted") return printed;
+		// A grouped row can report another item's progress. Use this item's own last line for equal-byte job
+		// replacements. Once finished, removing the live value does not change the recorded output.
+		const live = workValue(this.options.holder.live.values.get(`work/${workId}`));
+		const progress = item.kind === "job" ? live?.progress?.text : undefined;
+		const key = item.outcome ?? `${item.state}:${live?.output?.bytes ?? ""}:${progress ?? ""}`;
+		if (held?.key === key && !(held.status === "failed" && options?.retryFailed)) return held.tail;
+		const reading: CachedOutput = { ...held, key, status: "reading" };
 		this.outputs.set(workId, reading);
-		const end = (text: string | undefined): void => {
+		const end = (tail?: WorkOutputTail): void => {
 			if (this.outputs.get(workId) !== reading) return;
-			this.outputs.set(workId, { key, text, version: ++this.outputReads });
+			// A final answer can arrive before the fold tells us whether the work was interrupted.
+			const latest = this.item(workId)?.outcome;
+			const keep = tail?.final && printed && (latest === undefined || latest === "interrupted");
+			this.outputs.set(workId, {
+				key,
+				tail: keep ? printed : (tail ?? held?.tail),
+				version: ++this.outputReads,
+				status: tail ? "ready" : "failed",
+			});
 			this.notify();
 		};
-		void this.output(workId).then(
-			(tail) => {
-				const latest = this.item(workId)?.outcome;
-				const keep = tail.final && held?.text !== undefined && (latest === undefined || latest === "interrupted");
-				end(keep ? held.text : tail.text);
-			},
-			() => end(held?.text),
-		);
-		return held?.text;
+		void this.output(workId).then(end, () => end());
+		return held?.tail;
 	}
 
-	async output(workId: string): Promise<WorkOutputTail> {
+	private async output(workId: string): Promise<WorkOutputTail> {
 		const client = this.options.client();
 		const first = await client.query("work_output", { workId }, this.queryOptions);
 		if (first.nextOffset === null) {

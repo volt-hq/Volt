@@ -268,6 +268,10 @@ Volt reads up to 1000 pages of a server's tools. A server that lists more fails 
 - Arrays replace rather than append.
 - Server ids are normalized to a safe stable id and collisions are diagnostics.
 
+### Mistakes in a file
+
+A file that cannot be read, for example because of a comma too many, loses all its servers. An enabled server without a `command` or a `url` is left out alone. Both show as an error with the reason and the file's path at the start and after `/reload`, and `/mcp` shows them too, below the servers that remain. After you correct the file, `/reload` loads its servers.
+
 ### Trust rules
 
 Project MCP files are executable configuration because stdio servers can spawn local commands. Loading `.mcp.json` or `.volt/mcp.json` requires project trust.

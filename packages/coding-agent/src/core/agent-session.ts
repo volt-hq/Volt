@@ -64,8 +64,8 @@ import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
-import type { McpManager } from "./mcp/manager.ts";
-import type { McpManagerEvent } from "./mcp/types.ts";
+import type { McpManager, McpSetup } from "./mcp/manager.ts";
+import type { McpConfigDiagnostic, McpManagerEvent } from "./mcp/types.ts";
 import { type CustomMessageInput, orderToolCallArguments, withoutClientMessageId } from "./messages.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { Personality } from "./personality.ts";
@@ -328,8 +328,10 @@ export interface AgentSessionConfig {
 	subagentToolManager?: SubagentToolManager;
 	/** Optional manager enabling the native MCP gateway tool when configured. */
 	mcpManager?: McpManager;
+	/** What reading the MCP configuration reported, also when it left no manager. */
+	mcpDiagnostics?: readonly McpConfigDiagnostic[];
 	/** Factory used to rebuild the default MCP manager on session reload. */
-	mcpManagerFactory?: () => Promise<McpManager | undefined> | McpManager | undefined;
+	mcpManagerFactory?: () => Promise<McpSetup> | McpSetup;
 	/** Language servers shared with other sessions of the same delegation tree. Private per session when omitted. */
 	lspServerPool?: LspServerPool;
 	/** The daemon's managed worktrees, which a daemon-hosted session's extensions create and list. */
@@ -785,6 +787,7 @@ export class AgentSession {
 				lspServerPool: config.lspServerPool,
 				subagentToolManager: config.subagentToolManager,
 				mcpManager: config.mcpManager,
+				mcpDiagnostics: config.mcpDiagnostics,
 				mcpManagerFactory: config.mcpManagerFactory,
 			},
 		);
@@ -1939,6 +1942,12 @@ export class AgentSession {
 	getMcpManager(): McpManager | undefined {
 		this._assertNotDisposed();
 		return this._tools.getMcpManager();
+	}
+
+	/** What reading the MCP configuration reported when the session last loaded it, also when no server is left. */
+	getMcpDiagnostics(): readonly McpConfigDiagnostic[] {
+		this._assertNotDisposed();
+		return this._tools.getMcpDiagnostics();
 	}
 
 	/**

@@ -464,11 +464,16 @@ export const mergePullRequestIntent = defineIntent({
 // MCP servers
 // ============================================================================
 
-/** The MCP manager of the conversation's host, or an error when MCP is not configured. */
+/**
+ * The MCP manager of the conversation's host, or an error when MCP is not configured, or no configured server could be
+ * loaded. A paired device gets the error too, so it names no file.
+ */
 export function mcpManagerOf(ctx: IntentContext): McpManager {
-	const manager = ctx.target?.session.getMcpManager();
-	if (!manager) throw new Error("MCP is not configured");
-	return manager;
+	const session = ctx.target?.session;
+	const manager = session?.getMcpManager();
+	if (manager) return manager;
+	const failed = session?.getMcpDiagnostics().some(({ severity }) => severity === "error");
+	throw new Error(failed ? "No MCP server could be loaded" : "MCP is not configured");
 }
 
 const mcp = {

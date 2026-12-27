@@ -14,6 +14,7 @@ import {
 	reportDiagnostics,
 	resolveSessionDir,
 	type StartupContext,
+	unreadSettings,
 } from "./cli/startup.ts";
 import {
 	type AgentSessionDiagnostic,
@@ -873,11 +874,15 @@ export async function runInProcess(parsed: Args, appMode: AppMode, context: Star
 		const stdinContent = appMode !== "rpc" ? await readPipedStdin() : undefined;
 		time("readPipedStdin");
 
-		const { initialMessage, initialImages } = await prepareInitialMessage(
-			parsed,
-			settingsManager.getImageAutoResize(),
-			stdinContent,
+		// The global file was named before the conversation opened. Report the project's even if an @file fails.
+		reportDiagnostics(unreadSettings(settingsManager, "project"));
+		const initial = await prepareInitialMessage(parsed, settingsManager.getImageAutoResize(), stdinContent).catch(
+			(error: unknown) => {
+				console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+				process.exitCode = 1;
+			},
 		);
+		if (!initial) return;
 		time("prepareInitialMessage");
 		initTheme(settingsManager.getTheme(), false);
 		time("initTheme");
@@ -915,8 +920,7 @@ export async function runInProcess(parsed: Args, appMode: AppMode, context: Star
 		const exitCode = await runPrintMode(host, conversation, {
 			mode: toPrintOutputMode(appMode),
 			messages: parsed.messages,
-			initialMessage,
-			initialImages,
+			...initial,
 		});
 		stopThemeWatcher();
 		restoreStdout();

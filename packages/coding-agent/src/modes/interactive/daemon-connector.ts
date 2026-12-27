@@ -69,11 +69,13 @@ import {
 	WorkspaceConfirmationRequiredError,
 } from "../../client/daemon-conversation.ts";
 import { VERSION } from "../../config.ts";
+import { settingsJsonErrorText } from "../../core/host/host-notices.ts";
 import { sameFilesystemLocation } from "../../core/host/session-summaries.ts";
 import { projectTrustPath } from "../../core/project-trust.ts";
 import type { RpcTransport } from "../../core/protocol/transport/transport.ts";
 import { findSessionByExactId } from "../../core/session-lookup.ts";
 import { findSessionInfoById } from "../../core/session-manager.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
 import { time } from "../../core/timings.ts";
 import { createDaemonClient, type DaemonClient } from "../../daemon/control-client.ts";
 import {
@@ -730,6 +732,17 @@ export class DaemonConnector implements ConversationConnector {
 			throw new ConversationUnavailableError(
 				`${ensured.error ?? "The Volt daemon's state is invalid"}. Run \`volt daemon regenerate-state\`, then start volt again.`,
 			);
+		}
+		if (ensured.state === "not-running") {
+			// The daemon reads what paired devices may do from the global settings, so it does not start without them.
+			const settings = SettingsManager.create(this.agentDir, this.agentDir, { projectTrusted: false });
+			const unread = settings.getLoadError("global");
+			// Not final: a terminal that lost its daemon goes on once the file is repaired.
+			if (unread !== null) {
+				throw new Error(
+					`The Volt daemon does not start while the global settings cannot be read. ${settingsJsonErrorText(unread)}`,
+				);
+			}
 		}
 		throw new Error(
 			`The Volt daemon is not available (${ensured.error ?? ensured.state}). Check the daemon log: ${logPath}`,
