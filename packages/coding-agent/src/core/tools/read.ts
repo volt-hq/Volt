@@ -66,7 +66,6 @@ export function createReadToolDefinition(
 	cwd: string,
 	options?: ReadToolOptions,
 ): ToolDefinition<typeof readSchema, ReadToolDetails | undefined> {
-	const autoResizeImages = options?.autoResizeImages ?? true;
 	const customOps = options?.operations;
 	const ops = customOps ?? defaultReadOperations;
 	const shell: ToolPathShell = { shellPath: options?.shellPath };
@@ -139,7 +138,7 @@ export function createReadToolDefinition(
 								// Read image as binary.
 								const buffer = await ops.readFile(readPath);
 								if (aborted) throw new Error("Operation aborted");
-								if (autoResizeImages) {
+								if (options?.autoResizeImages ?? true) {
 									// Resize image if needed before sending it back to the model.
 									const resized = await resizeImage(buffer, mimeType);
 									if (aborted) throw new Error("Operation aborted");

@@ -94,6 +94,7 @@ describe("regression #3592: no-builtin-tools keeps extension tools enabled", () 
 			"lsp",
 			"read",
 			"run_code",
+			"video_read",
 			"web_fetch",
 			"web_search",
 			"worktree",

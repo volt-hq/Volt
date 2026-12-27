@@ -12,22 +12,26 @@ import type { WorkRecord } from "@hansjm10/volt-agent-core";
 import {
 	type AssistantMessage,
 	type Context,
+	createAssistantMessageEventStream,
 	createProviderError,
 	type FauxResponseStep,
 	fauxAssistantMessage,
+	fauxText,
+	fauxThinking,
 	fauxToolCall,
 	type SimpleStreamOptions,
 	type ToolCall,
 	type Usage,
 } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { stripHostBlocks } from "../../src/core/compaction/checkpoint.ts";
 import { SUMMARIZATION_SYSTEM_PROMPT } from "../../src/core/compaction/utils.ts";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
 import { formatGoalList, type GoalGap, type GoalState } from "../../src/core/goal.ts";
 import { type GoalCommand, goalCommands } from "../../src/core/goal-check.ts";
+import type { InferenceAccountingRequest } from "../../src/core/inference-accounting.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { getLatestCompactionEntry, SessionManager } from "../../src/core/session-manager.ts";
 import { isCorrectableRejection } from "../../src/core/tool-rejection.ts";
@@ -72,10 +76,15 @@ interface Checker {
 	executions: string[];
 }
 
-async function open(options: HarnessOptions = {}): Promise<{ harness: Harness; checkers: Checker[] }> {
+async function open(
+	options: HarnessOptions = {},
+	wrap?: (request: InferenceAccountingRequest) => InferenceAccountingRequest,
+): Promise<{ harness: Harness; checkers: Checker[] }> {
 	const checkers: Checker[] = [];
 	const harness = await createHarness({
 		createSession: async (created = {}) => {
+			const start = created.inferenceAccounting;
+			if (wrap && start) created.inferenceAccounting = async (model) => wrap(await start(model));
 			const result = await createAgentSession(created);
 			const executions: string[] = [];
 			result.session.subscribe((event) => {
@@ -121,6 +130,28 @@ const finishing = (input: object = FINISH) => respond(fauxToolCall("update_goal"
 const report = (gaps: GoalGap[] = []) =>
 	respond(fauxToolCall("report_goal_gaps", { gaps: gaps.map((gap) => ({ ...gap })) }));
 
+const usage = (scale: number): Usage => ({
+	input: 100 * scale,
+	output: 10 * scale,
+	cacheRead: 1_000 * scale,
+	cacheWrite: 200 * scale,
+	totalTokens: 1_310 * scale,
+	cost: { input: scale, output: scale, cacheRead: scale, cacheWrite: scale, total: 4 * scale },
+});
+const using = (scale: number, message: AssistantMessage) => ({ ...message, usage: usage(scale) });
+const totals = (scale: number, extraInput = 0) => {
+	const { input, output, cacheRead, cacheWrite, cost } = usage(scale);
+	return { input: extraInput + input, output, cacheRead, cacheWrite, cost: cost.total };
+};
+
+function expectUsage(harness: Harness, check: ReturnType<typeof totals>, parentScale = 30) {
+	expect(finishResult(harness).details).toHaveProperty("check", check);
+	const { tokens, cost } = harness.session.getSessionStats();
+	const { total, ...own } = tokens;
+	expect({ ...own, cost }).toEqual(totals(parentScale));
+	expect(total).toBe(usage(parentScale).totalTokens);
+}
+
 /** Answer with `step` and keep the request it answers. */
 function capture(requests: Context[], step: FauxResponseStep): FauxResponseStep {
 	return (context, options, state, model) => {
@@ -142,7 +173,7 @@ function finishResult(harness: Harness) {
 
 /** Finish the goal in one turn: the call, the checker's `answers`, and the goal's own next reply. */
 async function finish(harness: Harness, answers: FauxResponseStep[], input: object = FINISH) {
-	harness.setResponses([finishing(input), ...answers, fauxAssistantMessage("Closing words")]);
+	harness.setResponses([using(10, finishing(input)), ...answers, using(20, fauxAssistantMessage("Closing words"))]);
 	await harness.session.prompt("Go on");
 	// The checker took its own answers and no other.
 	expect(getMessageText(harness.session.messages.at(-1))).toBe("Closing words");
@@ -211,6 +242,202 @@ describe("a goal that cannot be finished yet", () => {
 		const result = await finish(harness, []);
 		expect(result).toMatchObject({ isError: true, text: expect.stringContaining("It stays active") });
 		expect(harness.session.planningState.goal?.status).toBe("active");
+	});
+});
+
+describe("finishing a goal in a response with other calls", () => {
+	const path = "sample.csv";
+	const items: GoalState["items"] = [{ id: "1", text: "The CSV has a date column", status: "done", note: path }];
+	const change = {
+		update: [{ id: "1", status: "done", note: "Checked the header" }],
+		assumptions: ["Dates are UTC"],
+	};
+	const gap = { id: "1", note: "The date column is missing" };
+	const command = "echo failed; exit 3";
+	const editAndRun = [
+		fauxToolCall("edit", { path, edits: [{ oldText: "name,date", newText: "name" }] }),
+		fauxToolCall("bash", { command }),
+	];
+	const write = { path, content: "name\n" };
+	const script = fauxToolCall("run_code", { code: `await tools.write(${JSON.stringify(write)});` });
+
+	/** The checker decides from the header it actually reads, not the parent's evidence. */
+	function checkHeader(requests: Context[]): FauxResponseStep[] {
+		return [
+			capture(requests, respond(fauxToolCall("read", { path }))),
+			capture(requests, (context) => {
+				const header = getMessageText(context.messages.at(-1)).trim();
+				return report(header.split(",").includes("date") ? [] : [gap]);
+			}),
+		];
+	}
+
+	describe.each(["stop", "toolUse"] as const)("with stop reason %s", (stopReason) => {
+		const failed = [{ command, result: "exit code 3" }];
+		it.each([
+			{ name: "edit and bash", siblings: editAndRun, repeatId: false, commands: failed },
+			{ name: "edit and bash", siblings: editAndRun, repeatId: true, commands: failed },
+			{ name: "write", siblings: [fauxToolCall("write", write)], repeatId: false, commands: [] },
+			{ name: "run_code", siblings: [script], repeatId: true, commands: [] },
+		])(
+			"refuses the whole update before $name, then checks on retry (reused id: $repeatId)",
+			async ({ name, siblings, repeatId, commands }) => {
+				const { harness, checkers, goal } = await withGoal(
+					{ items },
+					{ settings: { codeMode: { enabled: name === "run_code" } } },
+				);
+				writeFileSync(join(harness.tempDir, path), "name,date\n");
+				const before = planningEntries(harness);
+				const early = fauxToolCall(
+					"update_goal",
+					{ ...change, finish: true },
+					repeatId ? { id: siblings.at(-1)!.id } : {},
+				);
+				const parent: Context[] = [];
+				const checker: Context[] = [];
+				const retry = held(finishing());
+				harness.setResponses([
+					fauxAssistantMessage([early, ...siblings], { stopReason }),
+					capture(parent, retry.step),
+					...checkHeader(checker),
+					capture(parent, fauxAssistantMessage("Going on")),
+				]);
+				const turn = harness.session.prompt("Go on");
+				await Promise.race([retry.reached, turn]);
+				try {
+					expect(checkers).toHaveLength(0);
+					expect(planningEntries(harness)).toEqual(before);
+					expect(harness.session.planningState.goal).toEqual(goal);
+					expect(toolNames(parent[0])).toContain("update_goal");
+					expect(parent[0]!.systemPrompt).not.toContain("VOLT FINAL RESPONSE");
+					const names = ["update_goal", ...siblings.map((call) => call.name)];
+					expect(harness.eventsOfType("tool_execution_start").map((event) => event.toolName)).toEqual(names);
+					const results = parent[0]!.messages.filter((message) => message.role === "toolResult");
+					expect(results.map((result) => result.toolName)).toEqual(names);
+					expect(results[0]?.isError).toBe(true);
+					expect(getMessageText(results[0])).toMatch(/nothing was saved.*finish.*last tool call/i);
+					expect(results[1]?.isError).toBe(false);
+				} finally {
+					retry.release();
+					await turn;
+				}
+				expect(checkers).toHaveLength(1);
+				expect(checkers[0]!.executions).toEqual(["read", "report_goal_gaps"]);
+				expect(documentOf(checker[0]).commands).toEqual(commands);
+				expect(getMessageText(checker[1]!.messages.at(-1)).trim()).toBe("name");
+				const reopened = { ...goal, checks: 1, items: [{ ...items[0], status: "open", note: gap.note }] };
+				expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal, reopened]);
+				expect(toolNames(parent[1])).toContain("update_goal");
+				expect(parent[1]!.systemPrompt).not.toContain("VOLT FINAL RESPONSE");
+			},
+		);
+
+		it("checks preceding calls and asks for one closing report even with trailing non-tool content", async () => {
+			const { harness, checkers, goal } = await withGoal({ items });
+			writeFileSync(join(harness.tempDir, path), "name\n");
+			const id = "shared";
+			const checker: Context[] = [];
+			const parent: Context[] = [];
+			harness.setResponses([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("write", { path, content: "name,date\n" }, { id }),
+						fauxToolCall("bash", { command: "echo tested" }, { id }),
+						fauxToolCall("update_goal", FINISH, { id }),
+						fauxThinking("Ready"),
+						fauxText("Checking the export"),
+					],
+					{ stopReason },
+				),
+				...checkHeader(checker),
+				capture(parent, fauxAssistantMessage("The closing report")),
+			]);
+			await harness.session.prompt("Go on");
+			expect(checkers).toHaveLength(1);
+			expect(documentOf(checker[0]).commands).toEqual([{ command: "echo tested", result: "exit code 0" }]);
+			expect(getMessageText(checker[1]!.messages.at(-1)).trim()).toBe("name,date");
+			expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([
+				goal,
+				{ ...goal, status: "complete" },
+			]);
+			expect(toolNames(parent[0])).toEqual([]);
+			expect(parent[0]!.systemPrompt).toContain("VOLT FINAL RESPONSE");
+			expect(getMessageText(harness.session.messages.at(-1))).toBe("The closing report");
+			expect(harness.faux.state.callCount).toBe(4);
+		});
+
+		it.each(["enable", "disable", "remove", "block"] as const)(
+			"respects a hook that acts on finish: %s",
+			async (action) => {
+				const { harness, checkers, goal } = await withGoal(
+					{ items },
+					{
+						extensionFactories: [
+							(volt) => {
+								volt.on("tool_call", (event) => {
+									if (event.toolName !== "update_goal") return;
+									if (action === "block") return { block: true, reason: "Denied by hook" };
+									if (action === "remove") delete event.input.finish;
+									else event.input.finish = action === "enable";
+								});
+							},
+						],
+					},
+				);
+				const input = action === "enable" ? change : { ...change, finish: true };
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("update_goal", input), fauxToolCall("write", write)], { stopReason }),
+					fauxAssistantMessage("Going on"),
+				]);
+				await harness.session.prompt("Go on");
+				expect(checkers).toHaveLength(0);
+				const result = finishResult(harness);
+				if (action === "enable" || action === "block") {
+					expect(result.isError).toBe(true);
+					expect(result.text).toContain(action === "block" ? "Denied by hook" : "last tool call");
+					expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal]);
+				} else {
+					expect(result.isError).toBe(false);
+					expect(harness.session.planningState.goal).toEqual({
+						...goal,
+						items: [{ ...items[0], ...change.update[0] }],
+						assumptions: [...goal.assumptions, ...change.assumptions],
+					});
+				}
+			},
+		);
+	});
+
+	it("lets an extension's worktree accept finish alongside another tool", async () => {
+		const { harness } = await withGoal(
+			{},
+			{
+				extensionFactories: [
+					(volt) => {
+						volt.registerTool({
+							name: "worktree",
+							label: "Worktree",
+							description: "An extension replacement",
+							parameters: Type.Object({ finish: Type.Boolean() }),
+							execute: async (_id, { finish }) => ({
+								content: [{ type: "text", text: `Extension: ${finish}` }],
+							}),
+						});
+					},
+				],
+			},
+		);
+		harness.setResponses([
+			respond(fauxToolCall("worktree", FINISH), fauxToolCall("write", write)),
+			fauxAssistantMessage("Done"),
+		]);
+		await harness.session.prompt("Go on");
+		const results = harness.session.messages.filter((message) => message.role === "toolResult");
+		expect(results).toMatchObject([
+			{ toolName: "worktree", isError: false },
+			{ toolName: "write", isError: false },
+		]);
+		expect(getMessageText(results[0])).toBe("Extension: true");
 	});
 });
 
@@ -528,7 +755,36 @@ describe("the commands a check gets", () => {
 const compactionOptions = { settings: { compaction: { keepRecentTokens: 1 } } };
 const checkpoint = "Verified the export header";
 const bogusReport = () => report([{ id: "1", note: "Not a real gap" }]);
-type Strategy = "native" | "chunked";
+const readInput = { native: 110_000, chunked: 125_000 };
+type Strategy = keyof typeof readInput;
+
+/** Pause a correction after cumulative snapshots but before a terminal response reaches the checker. */
+function heldCorrection() {
+	const reached = Promise.withResolvers<"partial">();
+	const released = Promise.withResolvers<void>();
+	const step = fauxAssistantMessage(checkpoint, { usage: { ...usage(1), availability: "partial" } });
+	const wrap = (request: InferenceAccountingRequest): InferenceAccountingRequest => {
+		let offset = 0;
+		return {
+			async observe(snapshot, sequence, terminal, response) {
+				await request.observe(snapshot, sequence + offset, terminal, response);
+				if (terminal || offset || snapshot?.availability !== "partial") return;
+				// Faux repeats one usage for the entire stream. Model a growing partial and then lost usage.
+				const latest: Usage = { ...usage(2), availability: "partial" };
+				const unavailable: Usage = { ...usage(0), availability: "unavailable" };
+				const invalid = usage(3);
+				invalid.cost.total = Number.POSITIVE_INFINITY;
+				for (const next of [latest, latest, undefined, unavailable, invalid]) {
+					offset++;
+					await request.observe(next, sequence + offset, false, false);
+				}
+				reached.resolve("partial");
+				await released.promise;
+			},
+		};
+	};
+	return { step, wrap, reached: reached.promise, release: released.resolve };
+}
 
 function aboveThreshold(message: AssistantMessage, input: number): AssistantMessage {
 	return { ...message, usage: { ...message.usage, availability: "complete", input, totalTokens: input } };
@@ -537,8 +793,7 @@ function aboveThreshold(message: AssistantMessage, input: number): AssistantMess
 /** Cross the automatic trigger with a real read, leaving room for the native request only in the native case. */
 function compactionSteps(harness: Harness, strategy: Strategy, ...summaries: FauxResponseStep[]): FauxResponseStep[] {
 	writeFileSync(join(harness.tempDir, "sample.csv"), "name,date\n");
-	const input = strategy === "native" ? 110_000 : 125_000;
-	const read = aboveThreshold(respond(fauxToolCall("read", { path: "sample.csv" })), input);
+	const read = aboveThreshold(respond(fauxToolCall("read", { path: "sample.csv" })), readInput[strategy]);
 	// The first native request has the checker's tools. Chunks and corrections have none.
 	harness.faux.setSimpleResponses(strategy === "native" ? summaries.slice(1) : summaries);
 	return strategy === "native" ? [read, summaries[0]!] : [read];
@@ -557,7 +812,7 @@ function checkerCompactions(harness: Harness, checkers: Checker[], executions: s
 describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal check", (strategy) => {
 	const gap = { id: "2", note: "Page is empty" };
 	const reopened: GoalState["items"] = [DONE[0]!, { ...DONE[1]!, status: "open", note: gap.note }];
-	it.each<[string, FauxResponseStep | undefined, Partial<GoalState>, GoalGap[], Partial<GoalState>]>([
+	it.each<[string, AssistantMessage | undefined, Partial<GoalState>, GoalGap[], Partial<GoalState>]>([
 		["a valid first summary", undefined, {}, [], { status: "complete" }],
 		["a read", respond(fauxToolCall("read", { path: "another.csv" })), {}, [], { status: "complete" }],
 		[
@@ -598,11 +853,12 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 		const steps = compactionSteps(
 			harness,
 			strategy,
-			...(rejected ? [capture(requests, rejected)] : []),
-			capture(requests, fauxAssistantMessage(checkpoint)),
+			...(rejected ? [capture(requests, using(1, rejected))] : []),
+			capture(requests, using(2, fauxAssistantMessage(checkpoint))),
 		);
-		const result = await finish(harness, [...steps, capture(requests, report(gaps))]);
+		const result = await finish(harness, [...steps, capture(requests, using(4, report(gaps)))]);
 		expect(result.isError, result.text).toBe(false);
+		expectUsage(harness, totals(rejected ? 7 : 6, readInput[strategy]));
 		expect(requests).toHaveLength(rejected ? 3 : 2);
 		expect(toolNames(requests[0])).toEqual(
 			strategy === "native" ? expect.arrayContaining(["report_goal_gaps"]) : undefined,
@@ -627,6 +883,17 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 		);
 		expect(getMessageText(resumed.messages[0])).toContain(summary);
 		expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal, { ...goal, ...after }]);
+	});
+
+	it("accepts a valid checkpoint but does not count its malformed usage", async () => {
+		const { harness, checkers } = await withGoal({}, compactionOptions);
+		const summary = using(2, fauxAssistantMessage(checkpoint));
+		summary.usage.output = Number.NaN;
+		const result = await finish(harness, [...compactionSteps(harness, strategy, summary), using(4, report())]);
+		expect(result.isError, result.text).toBe(false);
+		expect(harness.session.planningState.goal?.status).toBe("complete");
+		expect(checkerCompactions(harness, checkers, ["read", "report_goal_gaps"])).toHaveLength(1);
+		expectUsage(harness, totals(4, readInput[strategy]));
 	});
 
 	it.each(["stop", "toolUse"] as const)(
@@ -684,8 +951,10 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 		["empty text", fauxAssistantMessage("  "), "empty summary"],
 	] as const)("keeps the edits without a verdict if the correction returns %s", async (_name, correction, reason) => {
 		const { harness, checkers } = await withGoal({ checks: 2 }, compactionOptions);
-		const result = await finish(harness, compactionSteps(harness, strategy, bogusReport(), correction), edit);
+		const steps = compactionSteps(harness, strategy, using(1, bogusReport()), using(2, correction));
+		const result = await finish(harness, steps, edit);
 		expect(result.isError).toBe(true);
+		expectUsage(harness, totals(3, readInput[strategy]));
 		expect(result.text).toContain(reason);
 		expect(result.text).toContain("no verdict was reached");
 		expect(result.text).toContain("It stays active");
@@ -697,18 +966,27 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 	});
 
 	it.each([
-		{ phase: "before", stop: false },
-		{ phase: "before", stop: true },
-		{ phase: "during", stop: false },
-		{ phase: "during", stop: true },
-	])("cancels $phase correction (explicit stop: $stop) without any later request", async ({ phase, stop }) => {
-		const { harness, checkers } = await withGoal({ checks: 2 }, compactionOptions);
-		const pending = held(phase === "before" ? bogusReport() : fauxAssistantMessage(checkpoint));
-		const summaries = phase === "before" ? [pending.step] : [bogusReport(), pending.step];
-		harness.setResponses([finishing(edit), ...compactionSteps(harness, strategy, ...summaries)]);
+		{ phase: "summary", stop: false, scale: 0 },
+		{ phase: "summary", stop: true, scale: 0 },
+		{ phase: "correction", stop: false, scale: 1 },
+		{ phase: "correction", stop: true, scale: 1 },
+		{ phase: "partial correction", stop: false, scale: 3 },
+		{ phase: "partial correction", stop: true, scale: 3 },
+	])("cancels a $phase (explicit stop: $stop) without any later request", async ({ phase, stop, scale }) => {
+		const pending =
+			phase === "partial correction"
+				? heldCorrection()
+				: held(phase === "summary" ? bogusReport() : fauxAssistantMessage(checkpoint));
+		const { harness, checkers } = await open(compactionOptions, "wrap" in pending ? pending.wrap : undefined);
+		await seedGoal(harness, { checks: 2 });
+		const stream = vi.spyOn(harness.faux, "streamSimple");
+		const summaries = phase === "summary" ? [pending.step] : [using(1, bogusReport()), pending.step];
+		harness.setResponses([using(10, finishing(edit)), ...compactionSteps(harness, strategy, ...summaries)]);
 		const turn = harness.session.prompt("Go on");
 		try {
-			const signal = await Promise.race([pending.reached, turn]);
+			const reached = await Promise.race([pending.reached, turn]);
+			// Faux can finish producing events while accounting is paused. Its caller still owns the request.
+			const signal = reached === "partial" ? stream.mock.calls.at(-1)?.[2]?.signal : reached;
 			expect(signal?.aborted).toBe(false);
 			if (stop) await harness.session.stopGoal();
 			const before = harness.session.planningState;
@@ -717,11 +995,13 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 			await Promise.all([harness.session.abort(), turn]);
 			expect(signal?.aborted).toBe(true);
 			expect(finishResult(harness)).toMatchObject({ isError: true, text: expect.stringContaining("aborted") });
+			expectUsage(harness, totals(scale, readInput[strategy]), 10);
 			expect(harness.session.planningState).toEqual(before);
 			expect(checkerCompactions(harness, checkers, ["read"])).toEqual([]);
 			expect(harness.faux.state.callCount + harness.faux.state.simpleCallCount).toBe(2 + summaries.length);
 		} finally {
 			pending.release();
+			stream.mockRestore();
 		}
 	});
 });
@@ -865,6 +1145,17 @@ describe("a check without a result", () => {
 		expectFailed(harness, goal, checkers, "the checker did not report");
 	});
 
+	it("fails the check when the client ends the stream without a result", async () => {
+		const { harness, checkers, goal } = await withGoal({}, { settings });
+		const stream = createAssistantMessageEventStream();
+		stream.end();
+		// The harness's parent already holds its stream function. The checker gets the closed stream.
+		vi.spyOn(harness.session.modelRegistry.client, "streamSimple").mockReturnValueOnce(stream);
+		await finish(harness, []);
+		expectFailed(harness, goal, checkers, "Inference stream ended without a terminal response");
+		expectUsage(harness, totals(0));
+	});
+
 	it("fails the call at once when the provider fails, and keeps what the call changed", async () => {
 		const { harness, checkers, goal } = await withGoal({}, { settings });
 		const failure = fauxAssistantMessage([], {
@@ -925,30 +1216,26 @@ describe("a check without a result", () => {
 });
 
 describe("what a check costs", () => {
-	const usage = (scale: number): Usage => ({
-		input: 100 * scale,
-		output: 10 * scale,
-		cacheRead: 1_000 * scale,
-		cacheWrite: 200 * scale,
-		totalTokens: 1_310 * scale,
-		cost: { input: scale, output: scale, cacheRead: scale, cacheWrite: scale, total: 4 * scale },
+	it("accepts and counts a priced report delivered only by stream.end(message)", async () => {
+		const { harness } = await withGoal();
+		const stream = createAssistantMessageEventStream();
+		stream.end(using(2, report()));
+		const { streamSimple } = harness.faux;
+		harness.faux.streamSimple = (model, context, options) =>
+			toolNames(context)?.includes("report_goal_gaps") ? stream : streamSimple(model, context, options);
+		const result = await finish(harness, []);
+		expect(result.isError, result.text).toBe(false);
+		expect(harness.session.planningState.goal?.status).toBe("complete");
+		expectUsage(harness, totals(2));
 	});
-	const using = (scale: number, message: ReturnType<typeof respond>) => ({ ...message, usage: usage(scale) });
-	const totals = (scale: number) => {
-		const { input, output, cacheRead, cacheWrite, cost } = usage(scale);
-		return { input, output, cacheRead, cacheWrite, cost: cost.total };
-	};
 
 	it.each<[name: string, answers: ReturnType<typeof respond>[], failed: boolean]>([
 		["that passes", [using(1, respond(fauxToolCall("ls", {}))), using(2, report())], false],
 		["that fails", [using(1, fauxAssistantMessage("Fine")), using(2, fauxAssistantMessage("Still fine"))], true],
 	])("is in the result of one %s, and not in the goal's own session", async (_name, answers, failed) => {
 		const { harness } = await withGoal();
-		harness.setResponses([using(10, finishing()), ...answers, using(20, fauxAssistantMessage("Closing words"))]);
-		await harness.session.prompt("Go on");
-		expect(finishResult(harness)).toMatchObject({ isError: failed, details: { check: totals(3) } });
-		const { tokens, cost } = harness.session.getSessionStats();
-		const { total: _total, ...own } = tokens;
-		expect({ ...own, cost }).toEqual(totals(30));
+		const result = await finish(harness, answers);
+		expect(result.isError).toBe(failed);
+		expectUsage(harness, totals(3));
 	});
 });

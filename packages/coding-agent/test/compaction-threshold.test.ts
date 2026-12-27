@@ -170,7 +170,7 @@ describe("per-model compaction thresholds", () => {
 			});
 		});
 
-		it("retries only dirty model entries after a failed write", async () => {
+		it("saves a rejected threshold only on an explicit retry", async () => {
 			const { storage, second, readSaved } = setup({ [otherReference]: 200_000 });
 			let failWrite = false;
 			const first = SettingsManager.fromStorage(
@@ -194,11 +194,23 @@ describe("per-model compaction thresholds", () => {
 			failWrite = false;
 			first.setTheme("light");
 			await first.flush();
+			expect(first.getCompactionThresholdTokens(reference)).toBe(350_000);
+			expect(readSaved().theme).toBe("light");
+			expect(readSaved().compaction?.modelThresholds).toEqual({ [otherReference]: 500_000 });
+
+			first.setCompactionThresholdTokens("openai/third", 400_000);
+			await first.flush();
+			expect(readSaved().compaction?.modelThresholds).toEqual({
+				[otherReference]: 500_000,
+				"openai/third": 400_000,
+			});
+			first.setCompactionThresholdTokens(reference, 350_000);
+			await first.flush();
 			expect(readSaved().compaction?.modelThresholds).toEqual({
 				[reference]: 350_000,
 				[otherReference]: 500_000,
+				"openai/third": 400_000,
 			});
-			expect(readSaved().theme).toBe("light");
 		});
 	});
 

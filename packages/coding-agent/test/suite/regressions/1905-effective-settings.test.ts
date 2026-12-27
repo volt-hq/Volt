@@ -14,6 +14,7 @@ import {
 } from "../../../src/core/settings-manager.ts";
 import { getCurrentThemeName } from "../../../src/core/theme/runtime.ts";
 import type { TranscriptRows } from "../../../src/modes/interactive/client/transcript-rows.ts";
+import { ResumingConnector } from "../resuming-connector.ts";
 import {
 	choose,
 	createTuiHarness,
@@ -48,7 +49,12 @@ afterEach(async () => {
 	resetCapabilitiesCache();
 });
 
-async function start(tuiMode: TuiMode, project?: Settings, global: Settings = {}, withImage = false) {
+async function start(
+	tuiMode: TuiMode,
+	project?: Settings,
+	global: Settings = {},
+	options: { withImage?: boolean; separateHost?: boolean } = {},
+) {
 	const harness = await createTuiHarness({
 		globalSettings: { quietStartup: true, theme: "dark", lsp: { enabled: false }, ...global },
 		models: [{ id: "faux-1", input: ["text", "image"] }, { id: "faux-2" }],
@@ -60,7 +66,7 @@ async function start(tuiMode: TuiMode, project?: Settings, global: Settings = {}
 		},
 		startup: {
 			async seed(writer) {
-				if (!withImage) return;
+				if (!options.withImage) return;
 				// A wide image header lets the transcript use its configured width without upscaling.
 				const header = Buffer.from(PNG.data, "base64");
 				header.writeUInt32BE(1000, 16);
@@ -80,7 +86,8 @@ async function start(tuiMode: TuiMode, project?: Settings, global: Settings = {}
 		},
 	});
 	harnesses.push(harness);
-	const tui = await harness.startMode({ tuiMode, columns: 130, rows: 40 });
+	const connector = options.separateHost ? new ResumingConnector(harness.connector) : harness.connector;
+	const tui = await harness.startMode({ tuiMode, columns: 130, rows: 40, connector });
 	const access = tui.mode as unknown as ModeAccess;
 	const { client } = tui.store;
 	const saved = (): Settings => JSON.parse(readFileSync(join(harness.tempDir, "settings.json"), "utf8"));
@@ -402,6 +409,36 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			await row(tui, ANTHROPIC, "false");
 			expect(destination()).toEqual({ contextTokens: 0, anthropicExtraUsage: false });
 		});
+	});
+
+	it("does not send a queued global edit to a newly active profile on a separate host", async () => {
+		const work = { editorPaddingX: 2, warnings: { contextTokens: 0 } };
+		const { harness, tui, access, saved, press, open } = await start(
+			mode,
+			undefined,
+			{ profiles: { work } },
+			{ separateHost: true },
+		);
+		await open("Warnings");
+		press(ENTER);
+		const first = deferAcknowledgement(tui);
+		press(ENTER);
+		await first.accepted;
+		press(DOWN);
+		press(ENTER);
+		await waitForScreen(tui, "Checking Context usage");
+		press(ESC);
+		press(ESC);
+		const other = await harness.connect();
+		await other.intent("set_profile", { name: "work" });
+		await vi.waitFor(() => expect(access.defaultEditor.getPaddingX()).toBe(work.editorPaddingX));
+		first.release();
+		await open("Warnings");
+		press(ENTER);
+		expect(first.writes).toHaveBeenCalledTimes(1);
+		expect(saved().warnings).toStrictEqual({ anthropicExtraUsage: false });
+		expect(saved().profiles?.work?.warnings).toStrictEqual(work.warnings);
+		await row(tui, ANTHROPIC, "false", "off");
 	});
 
 	it("keeps the global destination when another terminal remembers a profile before the edit", async () => {
@@ -891,7 +928,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 			mode,
 			{ terminal: { showImages: true, imageWidthCells: 60 } },
 			{},
-			true,
+			{ withImage: true },
 		);
 		const show = label === "Show images";
 		const value = () =>

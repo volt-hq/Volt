@@ -324,7 +324,7 @@ export default function (volt) {
 			).toEqual(["locks"]);
 			expect(runtime.conversation.session.getActiveToolNames()).toEqual(
 				DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").filter(
-					(name) => name !== "subagent_registry" && name !== "image_gen" && name !== "run_code",
+					(name) => !["subagent_registry", "image_gen", "video_read", "run_code"].includes(name),
 				),
 			);
 		} finally {
@@ -367,7 +367,7 @@ export default function (volt) {
 			expect(runtime.conversation.session.getActiveToolNames()).toEqual(
 				expect.arrayContaining([
 					...DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").filter(
-						(name) => name !== "subagent_registry" && name !== "image_gen" && name !== "run_code",
+						(name) => !["subagent_registry", "image_gen", "video_read", "run_code"].includes(name),
 					),
 					"remote_extension_tool",
 				]),
@@ -1002,7 +1002,7 @@ export default function (volt) {
 
 	it("keeps a policy's denied tool names out of a phone conversation and its subagents (#1533)", async () => {
 		const { restore } = writeTwoModelConfig();
-		const denied = ["bash", "deploy"];
+		const denied = ["bash", "deploy", "video_read"];
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
 		writeFileSync(
 			join(agentDir, "extensions", "deploy-tools.ts"),
@@ -1161,6 +1161,33 @@ export default function (volt) {
 		} finally {
 			errorSpy.mockRestore();
 			await runtime?.host.close(runtime.conversation);
+		}
+	});
+
+	it.each([
+		{ grant: DEFAULT_IROH_REMOTE_ALLOW_TOOLS, expected: true },
+		{ grant: "read,subagent,video_read", expected: true },
+		{ grant: "read,subagent", expected: false },
+	])("limits video_read for a phone and its researcher to the grant $grant", async ({ grant, expected }) => {
+		const { restore } = writeTwoModelConfig();
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				toolPolicy: resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: grant }),
+			});
+			const { session } = runtime.conversation;
+			expect(session.getActiveToolNames().includes("video_read")).toBe(expected);
+			const child = await subagentManagerOf(session).startByName("researcher");
+			try {
+				expect(child.conversation.session.getActiveToolNames().includes("video_read")).toBe(expected);
+			} finally {
+				await child.dispose();
+			}
+		} finally {
+			await runtime?.host.close(runtime.conversation);
+			restore();
 		}
 	});
 

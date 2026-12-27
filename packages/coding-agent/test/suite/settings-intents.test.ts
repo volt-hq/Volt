@@ -9,16 +9,18 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type HostFrame, REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient, type LoopbackClient, ProtocolRejectedError } from "../../src/client/protocol-client.ts";
-import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../../src/core/http-dispatcher.ts";
+import * as http from "../../src/core/http-dispatcher.ts";
 import { type IntentContext, IntentRejectedError, intentRegistry } from "../../src/core/protocol/intents/index.ts";
 import { queryRegistry } from "../../src/core/protocol/queries/index.ts";
 import { createIrohRemoteRpcGrant } from "../../src/core/remote/iroh/access-grant.ts";
+import { FileSettingsStorage, SettingsManager } from "../../src/core/settings-manager.ts";
 import { createHostHarness, type HostHarness } from "./host-harness.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
+	vi.restoreAllMocks();
 	while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
@@ -60,7 +62,7 @@ describe("settings the host reads", () => {
 			reviewVerifierModel: null,
 			imageAutoResize: true,
 			blockImages: false,
-			httpIdleTimeoutMs: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+			httpIdleTimeoutMs: http.DEFAULT_HTTP_IDLE_TIMEOUT_MS,
 		});
 
 		await client.intent("set_settings", {
@@ -102,6 +104,42 @@ describe("settings the host reads", () => {
 		await client.intent("set_settings", { warnings: { anthropicExtraUsage: false, contextTokens: 100_000 } });
 		expect(session.settingsManager.getWarnings()).toEqual({ anthropicExtraUsage: false, contextTokens: 100_000 });
 		expect((await client.query("settings")).warnings).toEqual({ anthropicExtraUsage: false, contextTokens: 100_000 });
+	});
+
+	it.each([1, 2])("rejects set_settings when write %i of two fails, applying only on success", async (failed) => {
+		const { harness, client } = await connect();
+		const session = harness.host.list()[0]!.session;
+		const apply = vi.spyOn(session, "applySettings");
+		const configure = vi.spyOn(http, "configureHttpDispatcher");
+		const withLock = FileSettingsStorage.prototype.withLock;
+		let write = 0;
+		vi.spyOn(FileSettingsStorage.prototype, "withLock").mockImplementation(function (
+			this: FileSettingsStorage,
+			scope,
+			update,
+		) {
+			if (++write === failed) throw new Error("settings write failed");
+			withLock.call(this, scope, update);
+		});
+		const values = { transport: "sse", httpIdleTimeoutMs: 120_000 } as const;
+		expect(await rejection(client.intent("set_settings", values))).toMatchObject({
+			code: "failed",
+			message: "settings write failed",
+		});
+		expect(apply).not.toHaveBeenCalled();
+		expect(configure).not.toHaveBeenCalled();
+		expect(await client.query("settings")).toMatchObject(values);
+		const other = SettingsManager.create(harness.tempDir, harness.tempDir);
+		expect(other.getTransport()).toBe(failed === 1 ? "auto" : "sse");
+		expect(other.getHttpIdleTimeoutMs()).toBe(failed === 2 ? http.DEFAULT_HTTP_IDLE_TIMEOUT_MS : 120_000);
+
+		other.setDefaultProjectTrust("never");
+		await other.flush();
+		await client.intent("set_settings", values);
+		expect(apply).toHaveBeenCalledOnce();
+		expect(configure).toHaveBeenCalledWith(120_000);
+		await other.reload();
+		expect(other.getGlobalSettings()).toMatchObject({ ...values, defaultProjectTrust: "never" });
 	});
 
 	it("accepts only the closed set of keys, and only models the host knows", async () => {

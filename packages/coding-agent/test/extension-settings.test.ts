@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXTENSION_SETTINGS_MAX_SERIALIZED_BYTES, type ExtensionSettings } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import { defineManifest, ExtensionManifestError, validateManifest } from "../src/core/extensions/manifest.ts";
@@ -368,6 +368,134 @@ describe("extension settings storage", () => {
 		expect(readJson(globalPath)).toEqual({
 			extensions: { demo: { settings: { organization: "base", verbose: true } } },
 			profiles: { work: { extensions: { demo: { settings: { organization: "work", verbose: null } } } } },
+		});
+	});
+
+	describe.each(["global", "project"] as const)("after a failed %s base clear", (scope) => {
+		it.each<Record<string, string | boolean> | undefined>([
+			{ mode: "fast" },
+			{ mode: "fast", verbose: false },
+			undefined,
+		])("replaces the profile settings with %j and notifies once", async (replacement) => {
+			const storage = new InMemorySettingsStorage();
+			const work = replacement === undefined ? { extensions: { demo: { settings: { mode: "careful" } } } } : {};
+			storage.withLock(scope, () =>
+				JSON.stringify({ extensions: { demo: { settings: { verbose: true } } }, profiles: { work } }),
+			);
+			const manager = SettingsManager.fromStorage(storage);
+			vi.spyOn(storage, "withLock").mockImplementationOnce(() => {
+				throw new Error("clear failed");
+			});
+			manager.setExtensionSettings("demo", scope, undefined);
+			await expect(manager.flush()).rejects.toThrow("clear failed");
+			expect(manager.getExtensionSettings("demo", scope)).toBeUndefined();
+
+			manager.setActiveProfile("work");
+			const savedProfile = () =>
+				SettingsManager.fromStorage(storage, { profile: "work" }).getExtensionSettings("demo", scope);
+			const observed: unknown[] = [];
+			manager.subscribeExtensionSettings(() => observed.push(savedProfile()));
+			manager.setExtensionSettings("demo", scope, replacement);
+			await manager.flush();
+			expect(SettingsManager.fromStorage(storage).getExtensionSettings("demo", scope)).toEqual({ verbose: true });
+			expect(manager.getExtensionSettings("demo", scope)).toEqual(replacement);
+			expect(savedProfile()).toEqual(replacement ?? {});
+			expect(observed).toEqual([replacement ?? {}]);
+		});
+	});
+
+	it.each(["global", "project"] as const)(
+		"drops an emptied %s profile entry without clearing inherited enablement",
+		async (scope) => {
+			const storage = new InMemorySettingsStorage();
+			storage.withLock(scope, () =>
+				JSON.stringify({
+					extensions: {
+						demo: { enabled: false, ...(scope === "global" ? { remoteSafeCommands: ["status"] } : {}) },
+					},
+					profiles: { work: { extensions: { demo: { settings: { verbose: true } } } } },
+				}),
+			);
+			const manager = SettingsManager.fromStorage(storage, { profile: "work" });
+			await storeExtensionSettings(manager, "demo", SETTINGS, scope, {});
+			const check = () => {
+				const settings = scope === "global" ? manager.getGlobalSettings() : manager.getProjectSettings();
+				expect(settings.profiles?.work?.extensions).not.toHaveProperty("demo");
+				expect(manager.getExtensionSettings("demo", scope)).toBeUndefined();
+				expect(manager.getExtensionEnabled("demo")).toBe(false);
+				expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual(scope === "global" ? ["status"] : []);
+			};
+			check();
+			await manager.reload();
+			check();
+		},
+	);
+
+	it.each([undefined, { verbose: true }])(
+		"keeps explicit profile clears when removing extension settings over %j",
+		async (inherited) => {
+			const storage = new InMemorySettingsStorage();
+			const base = { enabled: false, remoteSafeCommands: ["status"] };
+			storage.withLock("global", () =>
+				JSON.stringify({
+					extensions: { demo: { ...base, settings: inherited }, other: { ...base, settings: { verbose: true } } },
+					profiles: {
+						work: { extensions: { demo: null, other: { remoteSafeCommands: null, settings: { mode: "fast" } } } },
+					},
+				}),
+			);
+			const manager = SettingsManager.fromStorage(storage, { profile: "work" });
+			await storeExtensionSettings(manager, "demo", SETTINGS, "global", {});
+			await storeExtensionSettings(manager, "other", SETTINGS, "global", {});
+			const check = () => {
+				expect(manager.getGlobalSettings().profiles?.work?.extensions).toEqual({
+					demo: null,
+					other: { remoteSafeCommands: null, settings: { verbose: null } },
+				});
+				expect(manager.getExtensionEnabled("demo")).toBe(true);
+				expect(manager.getExtensionEnabled("other")).toBe(false);
+				expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual([]);
+				expect(manager.getExtensionRemoteSafeCommands("other")).toEqual([]);
+				expect(manager.getExtensionSettings("other", "global")?.verbose).toBeUndefined();
+			};
+			check();
+			await manager.reload();
+			check();
+		},
+	);
+
+	describe.each(["settings", "enabled"])("writing %s over an explicit profile clear", (member) => {
+		it.each([false, true])("keeps untouched members cleared (rejected grant: %s)", async (rejectedGrant) => {
+			const storage = new InMemorySettingsStorage();
+			storage.withLock("global", () =>
+				JSON.stringify({
+					extensions: { demo: { enabled: false, settings: { mode: "fast" }, remoteSafeCommands: ["status"] } },
+					profiles: { work: { extensions: { demo: null } } },
+				}),
+			);
+			const manager = SettingsManager.fromStorage(storage, { profile: "work" });
+			if (rejectedGrant) {
+				vi.spyOn(storage, "withLock").mockImplementationOnce(() => {
+					throw new Error("grant failed");
+				});
+				manager.setExtensionRemoteSafeCommands("demo", ["status"]);
+				await expect(manager.flush()).rejects.toThrow("grant failed");
+			}
+
+			if (member === "settings") manager.setExtensionSettings("demo", "global", { verbose: true });
+			else manager.setExtensionEnabled("demo", "global", true);
+			await manager.flush();
+			const check = (reader: SettingsManager, commands: string[]) => {
+				expect(reader.getExtensionRemoteSafeCommands("demo")).toEqual(commands);
+				expect(reader.getStoredExtensionEnabled("demo", "global")).toBe(member === "enabled" ? true : undefined);
+				expect(reader.getExtensionSettings("demo", "global")).toEqual(
+					member === "settings" ? { verbose: true } : undefined,
+				);
+			};
+			check(manager, rejectedGrant ? ["status"] : []);
+			check(SettingsManager.fromStorage(storage, { profile: "work" }), []);
+			await manager.reload();
+			check(manager, []);
 		});
 	});
 

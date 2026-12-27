@@ -6,6 +6,7 @@ import { REVIEW_SNAPSHOT_TOOL_NAMES } from "./review-tools.ts";
 /** Tools a review never uses: they read or change the live workspace, not the review's immutable snapshot. */
 export const MUTABLE_WORKSPACE_REVIEW_TOOLS: ReadonlySet<string> = new Set([
 	"read",
+	"video_read",
 	"grep",
 	"find",
 	"ls",

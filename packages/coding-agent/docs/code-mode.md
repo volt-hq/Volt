@@ -59,7 +59,7 @@ Each tool active in the conversation that scripts may call has a binding under `
 | `tools.mcp.<server>.<tool>(args)` | `{ text, structured?, images }` |
 | Any other tool, such as `edit`, `write`, `grep`, `web_fetch`, `lsp`, or an extension tool | The result's text |
 
-Scripts can call `read`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `inspect`, `lsp`, `edit`, `write`, `bash`, `image_gen`, extension tools, and MCP tools, but only those the conversation has active. They cannot call `display_image` (scripts show images with [`image(ref)`](#output)), `request_user_input`, `jobs`, `subagent`, the planning tools, `run_code` itself, or the `mcp` gateway, whose MCP tools get bindings of their own. Nested calls cannot start background jobs, and a nested `bash` command that goes silent is killed instead of moving to the background.
+Scripts can call `read`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `inspect`, `lsp`, `edit`, `write`, `bash`, `image_gen`, extension tools, and MCP tools, but only those the conversation has active. They cannot call [`video_read`](usage.md#inspecting-screen-recordings), `display_image` (scripts show images with [`image(ref)`](#output)), `request_user_input`, `jobs`, `subagent`, the planning tools, `run_code` itself, or the `mcp` gateway, whose MCP tools get bindings of their own. Nested calls cannot start background jobs, and a nested `bash` command that goes silent is killed instead of moving to the background.
 
 Write shell commands with `String.raw` and `$VAR` rather than `${VAR}`, so JavaScript does not interpolate or unescape them:
 
@@ -82,7 +82,9 @@ MCP tools are bound at `tools.mcp.<server>.<tool>` while the `mcp` gateway or a 
 
 Search includes this with `includeSchema: true` only when the complete schemas and guidance fit its discovery budget; otherwise it directs the model to `describe`. Reuse complete, current schemas already returned rather than rediscovering them. If schemas are missing or stale, use the direct `mcp` tool's `search` or `describe` actions. Discovery is not available inside scripts: `tools.mcp` is a namespace, not a callable gateway. Scripts call the individual `tools.mcp.<server>.<tool>(args)` bindings instead. No script hint appears for tools code mode cannot call, including untrusted MCP tools in Plan mode.
 
-At most 4 calls to a server run at a time, across the process. The limit covers calls from scripts, calls the model makes through the `mcp` tool or a direct tool, and resource and prompt requests. The server's [`maxConcurrentCalls`](mcp.md#server-fields) configuration changes it; `1` serializes calls to a server that does not handle concurrent requests well.
+Volt counts running requests by server ID across all MCP managers in the process. Scripts share this count with `mcp`, direct tools, [raw Volt SDK calls](mcp.md#raw-tool-calls-in-the-volt-sdk), resource and prompt requests, and discovery that contacts the server. Each request uses its own manager's [`maxConcurrentCalls`](mcp.md#server-fields) setting (default `4`). A manager set to `4` can start another request even if a manager set to `1` is already using the server. To serialize requests, set `1` for that server in every manager.
+
+The script schedules each call once and checks the current permissions when its slot opens. A call that refreshes its tool metadata still uses only one slot. Cached inspection and search use none. Connect, explicit refresh and eager startup wait at most `connectTimeoutMs` for a slot.
 
 ### Errors
 
@@ -134,7 +136,7 @@ A key is a string of 1 to 256 characters. A value is at most 256 KiB as JSON, an
 | Tool calls per script | 200 |
 | Memory per script | 64 MiB |
 | Tool calls a script runs at once | 10 |
-| MCP calls at once per server: from scripts, the `mcp` tool, and direct tools, and resource and prompt requests | 4, or the server's [`maxConcurrentCalls`](mcp.md#server-fields) |
+| Concurrent requests per MCP server, including tool calls, resources, prompts and discovery | The calling manager's [`maxConcurrentCalls`](mcp.md#server-fields) for that server (default 4) |
 | Wall-clock limit | None by default; a call may set `timeoutMs`, up to 30 minutes |
 | Images a script shows | 10 |
 | Stored values | 256 KiB each, 1 MiB in all |

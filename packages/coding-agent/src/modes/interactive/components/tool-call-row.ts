@@ -225,9 +225,14 @@ export class ToolCallRow implements Component {
 	/** The result's images, passed directly to the TUI image pipeline. */
 	private images(): ToolCardImage[] {
 		if (this.current.state !== "done") return [];
-		return (this.current.content ?? []).flatMap((block): ToolCardImage[] => {
+		const images = (this.current.content ?? []).flatMap((block): ToolCardImage[] => {
 			if (block.type !== "image" || !IMAGE_MIME_TYPES.has(block.mimeType)) return [];
 			return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
 		});
+		// Only presentVideoRead supplies a timestamp list in place of a multi-frame gallery.
+		const frameList =
+			this.toolName === "video_read" &&
+			this.presentation?.body?.some((node) => node.key === "video_read:timestamps");
+		return frameList && images.length > 1 ? [] : images;
 	}
 }

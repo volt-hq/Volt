@@ -427,7 +427,7 @@ function expectCommitted(lines: readonly string[], status: string, output?: stri
 	expect(lines.filter((line) => line.includes("Run focused integration checks"))).toHaveLength(2);
 }
 
-/** Wait for both the job's coalesced progress and the read it triggers, even with the inspector paused. */
+/** Wait for both the job's coalesced progress and the read it triggers, even with the view paused. */
 async function publishOutput({ access, job, update, terminal }: Fixture, text: string, totalBytes?: number) {
 	const version = access.work.outputVersion(job.id);
 	update({
@@ -457,75 +457,81 @@ function inspectorOutput(terminal: VirtualTerminal) {
 	return { heading: range[0], rows };
 }
 
+const dropped = " · older output dropped";
+const partial = " · newest part";
+// Four digits, padding and a newline: 5, 100 or 40 scalars. The 100-scalar lines wrap into two rows.
+const padding = `${"x".repeat(34)}𐐀`;
+const outputWindows = [
+	{
+		shape: "line retention",
+		pad: "",
+		start: 2100,
+		end: 4300,
+		first: 101,
+		rows: 2000,
+		notice: dropped,
+		next: dropped,
+	},
+	{
+		shape: "byte retention with wrapping",
+		pad: "x".repeat(95),
+		start: 600,
+		end: 1200,
+		first: 481,
+		rows: 240,
+		notice: dropped,
+		next: dropped,
+	},
+	{
+		shape: "sliding scalar window",
+		pad: padding,
+		start: 400,
+		end: 800,
+		first: 101,
+		rows: 300,
+		notice: partial,
+		next: partial,
+	},
+	{
+		shape: "complete to partial",
+		pad: padding,
+		start: 80,
+		end: 400,
+		first: 1,
+		rows: 80,
+		notice: "",
+		next: partial,
+	},
+	{
+		shape: "partial to truncated",
+		pad: padding,
+		start: 400,
+		end: 1400,
+		first: 101,
+		rows: 300,
+		notice: partial,
+		next: dropped,
+	},
+	{ shape: "complete to complete", pad: "", start: 80, end: 120, first: 1, rows: 80, notice: "", next: "" },
+];
+
+const lineNumber = (n: number) => String(n).padStart(4, "0");
+
+function publishWindow(fixture: Fixture, count: number, pad: string) {
+	const text = Array.from({ length: count }, (_, i) => `${lineNumber(i + 1)}${pad}\n`).join("");
+	return publishOutput(fixture, text, Buffer.byteLength(text));
+}
+
 describe.each(["regular", "fullscreen"] as const)("%s /work output", (tuiMode) => {
 	describe.each([
 		["Page Up", "\x1b[5~"],
 		["Home", "\x1b[H"],
 	])("paused with %s", (_name, key) => {
-		const dropped = " · older output dropped";
-		const partial = " · newest part";
-		// Four digits, padding and a newline: 5, 100 or 40 scalars. The 100-scalar lines wrap into two rows.
-		const padding = `${"x".repeat(34)}𐐀`;
-		it.each([
-			{
-				shape: "line retention",
-				pad: "",
-				start: 2100,
-				end: 4300,
-				first: 101,
-				rows: 2000,
-				notice: dropped,
-				next: dropped,
-			},
-			{
-				shape: "byte retention with wrapping",
-				pad: "x".repeat(95),
-				start: 600,
-				end: 1200,
-				first: 481,
-				rows: 240,
-				notice: dropped,
-				next: dropped,
-			},
-			{
-				shape: "sliding scalar window",
-				pad: padding,
-				start: 400,
-				end: 800,
-				first: 101,
-				rows: 300,
-				notice: partial,
-				next: partial,
-			},
-			{
-				shape: "complete to partial",
-				pad: padding,
-				start: 80,
-				end: 400,
-				first: 1,
-				rows: 80,
-				notice: "",
-				next: partial,
-			},
-			{
-				shape: "partial to truncated",
-				pad: padding,
-				start: 400,
-				end: 1400,
-				first: 101,
-				rows: 300,
-				notice: partial,
-				next: dropped,
-			},
-		])("keeps the displayed rows and range across $shape", async ({ pad, start, end, first, rows, notice, next }) => {
+		it.each(outputWindows)("keeps the displayed rows and range across $shape", async (sample) => {
+			const { pad, start, end, first, rows, notice, next } = sample;
 			const fixture = await createFixture(tuiMode);
 			const { access, terminal } = fixture;
-			const number = (n: number) => String(n).padStart(4, "0");
-			const publish = (n: number) => {
-				const text = Array.from({ length: n }, (_, i) => `${number(i + 1)}${pad}\n`).join("");
-				return publishOutput(fixture, text, Buffer.byteLength(text));
-			};
-			await publish(start);
+			await publishWindow(fixture, start, pad);
 			const query = vi.spyOn(access.store.client, "query");
 			await access.defaultEditor.onSubmit?.("/work");
 			await terminal.waitForRender();
@@ -537,21 +543,21 @@ describe.each(["regular", "fullscreen"] as const)("%s /work output", (tuiMode) =
 			const initial = await press("\r");
 			expect(initial.heading).toContain(`Following latest${notice} · lines `);
 			expect(initial.heading).toContain(`-${rows} / ${rows}`);
-			expect(initial.rows.join("")).toContain(number(start));
+			expect(initial.rows.join("")).toContain(lineNumber(start));
 			const before = await press(key);
 			expect(before.heading).toContain(`Scroll paused${notice} · lines `);
 			expect(before.rows).not.toEqual(initial.rows);
-			await publish(end);
-			expect(terminal.getViewport().join("\n")).toContain(number(end));
+			await publishWindow(fixture, end, pad);
+			expect(terminal.getViewport().join("\n")).toContain(lineNumber(end));
 			expect(inspectorOutput(terminal)).toEqual(before);
 
 			const top = await press("\x1b[H");
 			expect(top.heading).toContain(`Scroll paused${notice} · lines 1-`);
-			expect(top.rows[0]).toMatch(new RegExp(`^${number(first)}`));
+			expect(top.rows[0]).toMatch(new RegExp(`^${lineNumber(first)}`));
 			expect((await press("\x1b[B")).rows[0]).toBe(top.rows[1]);
 			const resumed = await press("\x1b[F");
 			expect(resumed.heading).toContain(`Following latest${next} · lines `);
-			expect(resumed.rows.join("")).toContain(number(end));
+			expect(resumed.rows.join("")).toContain(lineNumber(end));
 			// Opening, scrolling and resuming share the launch row's read, including the newest-offset query.
 			expect(query.mock.calls.filter(([name]) => name === "work_output")).toHaveLength(pad ? 2 : 1);
 		});
@@ -581,6 +587,87 @@ describe.each(["regular", "fullscreen"] as const)("%s /work output", (tuiMode) =
 		await terminal.waitForRender();
 		expect(inspectorOutput(terminal).rows.at(-1)).toBe("tool edit started");
 		expect(query.mock.calls.filter(([name]) => name === "work_output")).toHaveLength(2);
+	});
+});
+
+describe("fullscreen job tab output", () => {
+	/** Only the tab, not the strip, status, or the launch card on Main. */
+	function tabOutput(terminal: VirtualTerminal) {
+		const screen = terminal.getViewport();
+		const index = screen.findIndex((row) => row.includes(" · read-only · "));
+		const strip = screen.findIndex((row) => row.startsWith("[ Main ]"));
+		if (index < 0 || strip <= index) throw new Error(`Missing job tab:\n${screen.join("\n")}`);
+		return { heading: screen[index]!.split(" · read-only · ")[1], rows: screen.slice(index + 1, strip) };
+	}
+
+	async function press(terminal: VirtualTerminal, data: string) {
+		terminal.sendInput(data);
+		await terminal.waitForRender();
+		return tabOutput(terminal);
+	}
+
+	it.each(outputWindows)(
+		"keeps the displayed rows and notice across $shape",
+		async ({ pad, start, end, first, notice, next }) => {
+			const fixture = await createFixture("fullscreen");
+			const { access, terminal, jobs, job } = fixture;
+			await publishWindow(fixture, start, pad);
+			const query = vi.spyOn(access.store.client, "query");
+			const reads = () => query.mock.calls.filter(([name]) => name === "work_output").map(([, params]) => params);
+			const initial = await press(terminal, "\x1bj");
+			expect(initial.heading).toBe(`Following latest${notice}`);
+			expect(initial.rows.join("")).toContain(`${lineNumber(start)}${pad}`);
+			const top = await press(terminal, "\x1b[H");
+			expect(top.heading).toBe(`Scroll paused${notice}`);
+			expect(top.rows[1]).toMatch(new RegExp(`^${lineNumber(first)}`));
+			expect(reads()).toEqual([]);
+
+			await publishWindow(fixture, end, pad);
+			expect(tabOutput(terminal)).toEqual(top);
+			terminal.sendInput("\x1b");
+			await terminal.waitForRender();
+			expect(access.ui.getFocusedComponent()).toBe(access.editor);
+			expect(await press(terminal, "\x1bj")).toEqual(top);
+			const resumed = await press(terminal, "f");
+			expect(resumed.heading).toBe(`Following latest${next}`);
+			expect(resumed.rows.join("")).toContain(`${lineNumber(end)}${pad}`);
+			const workId = job.id;
+			const offset = Array.from(jobs.get(workId).output).length - 12_000;
+			expect(reads()).toEqual(offset > 0 ? [{ workId }, { workId, offset }] : [{ workId }]);
+		},
+	);
+
+	it("shares a pending read, keeps the last good tail on failure and recovers on the next revision", async () => {
+		const fixture = await createFixture("fullscreen");
+		const { access, terminal, job, update } = fixture;
+		await publishWindow(fixture, 400, padding);
+		const version = access.work.outputVersion(job.id);
+		const pending = Promise.withResolvers<never>();
+		const query = vi.spyOn(access.store.client, "query").mockReturnValueOnce(pending.promise);
+		update({ content: [{ type: "text", text: "unavailable output" }] });
+		await vi.waitFor(() => {
+			access.workRowsCoalescer.flush();
+			expect(access.work.readingOutput(job.id)).toBe(true);
+		});
+		const held = await press(terminal, "\x1bj");
+		expect(held.heading).toBe(`Following latest${partial}`);
+		expect(held.rows.join("")).toContain("0400");
+		expect(query).toHaveBeenCalledOnce();
+		pending.reject(new Error("Read failed"));
+		await vi.waitFor(() => {
+			expect(access.work.outputVersion(job.id)).not.toBe(version);
+			expect(access.work.readingOutput(job.id)).toBe(false);
+		});
+		access.workRowsCoalescer.flush();
+		await terminal.waitForRender();
+		expect(tabOutput(terminal)).toEqual(held);
+		expect(query).toHaveBeenCalledOnce();
+
+		await publishWindow(fixture, 1400, padding);
+		const recovered = tabOutput(terminal);
+		expect(recovered.heading).toBe(`Following latest${dropped}`);
+		expect(recovered.rows.join("")).toContain("1400");
+		expect(query).toHaveBeenCalledTimes(3);
 	});
 });
 
