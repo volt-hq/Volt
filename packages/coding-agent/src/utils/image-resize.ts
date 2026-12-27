@@ -52,8 +52,11 @@ export async function resizeImage(
 	_mimeType: string,
 	options?: ImageResizeOptions,
 ): Promise<ResizedImage | null> {
-	const opts = { ...DEFAULT_OPTIONS, ...options };
-	const maxRawBytes = maxRawBytesForBase64Budget(opts.maxBytes);
+	const maxWidth = options?.maxWidth ?? DEFAULT_OPTIONS.maxWidth;
+	const maxHeight = options?.maxHeight ?? DEFAULT_OPTIONS.maxHeight;
+	const maxBytes = options?.maxBytes ?? DEFAULT_OPTIONS.maxBytes;
+	const jpegQuality = options?.jpegQuality ?? DEFAULT_OPTIONS.jpegQuality;
+	const maxRawBytes = maxRawBytesForBase64Budget(maxBytes);
 	if (maxRawBytes <= 0 || inputBytes.byteLength === 0) {
 		return null;
 	}
@@ -65,10 +68,10 @@ export async function resizeImage(
 
 	try {
 		const resized = await voltImage.resizeImage(inputBytes, {
-			maxWidth: clampU32Dimension(opts.maxWidth),
-			maxHeight: clampU32Dimension(opts.maxHeight),
+			maxWidth: clampU32Dimension(maxWidth),
+			maxHeight: clampU32Dimension(maxHeight),
 			maxBytes: maxRawBytes,
-			jpegQuality: Math.min(100, Math.max(1, Math.round(opts.jpegQuality))),
+			jpegQuality: Math.min(100, Math.max(1, Math.round(jpegQuality))),
 		});
 		if (!resized) return null;
 		return {

@@ -1,4 +1,4 @@
-﻿# Volt installer for Windows — https://volt-cli.dev
+# Volt installer for Windows — https://volt-cli.dev
 #
 # Usage:
 #   irm https://volt-cli.dev/install.ps1 | iex

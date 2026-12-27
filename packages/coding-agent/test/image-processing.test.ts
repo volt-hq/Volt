@@ -5,10 +5,10 @@
 import { describe, expect, it } from "vitest";
 import { convertImageBytesToPng, convertToPng } from "../src/utils/image-convert.ts";
 import { formatDimensionNote, resizeImage } from "../src/utils/image-resize.ts";
+import { encodeRgbaPng } from "../src/utils/png-encode.ts";
 import {
 	decodeRgbaPng,
 	encodeAnimatedGif,
-	encodeNoiseJpeg,
 	encodeSolidPng,
 	injectJpegExifOrientation,
 } from "./utilities/test-images.ts";
@@ -191,14 +191,76 @@ describe("resizeImage", () => {
 		await expect(resizeImage(missingEoi, "image/jpeg")).resolves.toBeNull();
 	});
 
-	it("preserves JPEG EXIF orientation when resizing and converting to PNG", async () => {
-		const rawJpeg = await encodeNoiseJpeg(40, 20, 90);
-		const rotatedJpeg = injectJpegExifOrientation(rawJpeg, 6); // 90 deg CW -> upright 20x40
+	it("applies defaults when optional SDK resize options are explicitly undefined", async () => {
+		const result = await resizeImage(imageBytes(MEDIUM_PNG_100x100), "image/png", {
+			maxWidth: undefined,
+			maxHeight: undefined,
+			maxBytes: undefined,
+			jpegQuality: undefined,
+		});
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(false);
+		expect(result!.width).toBe(100);
+		expect(result!.height).toBe(100);
+	});
+
+	it("preserves JPEG EXIF orientation and pixel placement when resizing and converting to PNG", async () => {
+		// Build a 40x20 image with top-left quadrant red and the other three quadrants blue,
+		// with slight deterministic pixel variation so PNG stays larger than JPEG.
+		const width = 40;
+		const height = 20;
+		const pixels = Buffer.allocUnsafe(width * height * 4);
+		let seed = 0x123456;
+		for (let y = 0; y < height; y++) {
+			for (let x = 0; x < width; x++) {
+				seed = (seed * 1664525 + 1013904223) >>> 0;
+				const jitter = ((seed >>> 24) & 0x1f) - 16;
+				const inTopLeft = x < 20 && y < 10;
+				const off = (y * width + x) * 4;
+				pixels[off] = Math.min(255, Math.max(0, (inTopLeft ? 225 : 20) + jitter));
+				pixels[off + 1] = Math.min(255, Math.max(0, 20 + jitter));
+				pixels[off + 2] = Math.min(255, Math.max(0, (inTopLeft ? 20 : 225) + jitter));
+				pixels[off + 3] = 255;
+			}
+		}
+		const sourcePng = encodeRgbaPng(width, height, pixels);
+		const jpegResult = await resizeImage(sourcePng, "image/png", {
+			maxWidth: width,
+			maxHeight: height,
+			maxBytes: Math.ceil(sourcePng.length / 3) * 4 - 4,
+			jpegQuality: 90,
+		});
+		expect(jpegResult?.mimeType).toBe("image/jpeg");
+		const rotatedJpeg = injectJpegExifOrientation(Buffer.from(jpegResult!.data, "base64"), 6); // 90 deg CW -> upright 20x40
+
+		const expectTopRightRed = (decoded: { data: Buffer; width: number; height: number }): void => {
+			const px = (x: number, y: number): [number, number, number] => {
+				const off = (y * decoded.width + x) * 4;
+				return [decoded.data[off]!, decoded.data[off + 1]!, decoded.data[off + 2]!];
+			};
+			const [trR, , trB] = px(Math.floor(decoded.width * 0.75), Math.floor(decoded.height * 0.25));
+			const [tlR, , tlB] = px(Math.floor(decoded.width * 0.25), Math.floor(decoded.height * 0.25));
+			const [blR, , blB] = px(Math.floor(decoded.width * 0.25), Math.floor(decoded.height * 0.75));
+			const [brR, , brB] = px(Math.floor(decoded.width * 0.75), Math.floor(decoded.height * 0.75));
+			// Raw top-left rotates 90 deg CW to upright top-right; the other three quadrants remain blue.
+			expect(trR).toBeGreaterThan(150);
+			expect(trB).toBeLessThan(80);
+			for (const [r, b] of [
+				[tlR, tlB],
+				[blR, blB],
+				[brR, brB],
+			]) {
+				expect(b).toBeGreaterThan(150);
+				expect(r).toBeLessThan(80);
+			}
+		};
 
 		const converted = await convertToPng(rotatedJpeg.toString("base64"), "image/jpeg");
 		expect(converted?.mimeType).toBe("image/png");
 		const decodedPng = decodeRgbaPng(Buffer.from(converted!.data, "base64"));
 		expect({ width: decodedPng.width, height: decodedPng.height }).toEqual({ width: 20, height: 40 });
+		expectTopRightRed(decodedPng);
 
 		const resized = await resizeImage(rotatedJpeg, "image/jpeg", { maxWidth: 20, maxHeight: 20 });
 		expect(resized).not.toBeNull();
@@ -208,6 +270,11 @@ describe("resizeImage", () => {
 			originalHeight: 40,
 		});
 		expect({ width: resized!.width, height: resized!.height }).toEqual({ width: 10, height: 20 });
+		const resizedPng = await convertImageBytesToPng(Buffer.from(resized!.data, "base64"));
+		expect(resizedPng).not.toBeNull();
+		const decodedResized = decodeRgbaPng(resizedPng!);
+		expect({ width: decodedResized.width, height: decodedResized.height }).toEqual({ width: 10, height: 20 });
+		expectTopRightRed(decodedResized);
 	});
 
 	it("prefers lossless PNG with alpha when a resized transparent PNG fits the byte budget", async () => {
@@ -235,7 +302,15 @@ describe("resizeImage", () => {
 		const resized = await resizeImage(animatedGif, "image/gif", { maxWidth: 40, maxHeight: 40 });
 		expect(resized).not.toBeNull();
 		expect(resized!.wasResized).toBe(true);
+		expect(resized!.mimeType).toBe("image/png");
+		expect(resized!.data).not.toBe(animatedGif.toString("base64"));
 		expect({ width: resized!.width, height: resized!.height }).toEqual({ width: 40, height: 20 });
+		const decodedStill = decodeRgbaPng(Buffer.from(resized!.data, "base64"));
+		expect({ width: decodedStill.width, height: decodedStill.height }).toEqual({ width: 40, height: 20 });
+		// Frame 0 of encodeAnimatedGif is solid red [255, 0, 0, 255].
+		expect(decodedStill.data[0]).toBeGreaterThan(200);
+		expect(decodedStill.data[1]).toBeLessThan(50);
+		expect(decodedStill.data[2]).toBeLessThan(50);
 	});
 
 	it("passes through an in-limit WebP", async () => {

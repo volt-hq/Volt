@@ -2586,7 +2586,13 @@ for (const windows of [false, true]) {
 		const singleSums = checksum(files);
 		const singleBytes = readFileSync(archive);
 		const installer = windows ? "install.ps1" : "install.sh";
-		const production = readFileSync(join("site/public", installer), "utf8");
+		const productionRaw = readFileSync(join("site/public", installer));
+		assert.equal(
+			productionRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])),
+			false,
+			`${installer} must not start with a UTF-8 BOM (breaks irm | iex)`,
+		);
+		const production = productionRaw.toString("utf8");
 		// Only this private copy trusts the fixture. Neither installer exposes a pin override.
 		const fixturePin = createHash("sha256").update(singleSums).digest("hex");
 		writeFileSync(join(directory, installer), production.replace(V095_SUMS_SHA256, fixturePin));
@@ -2743,8 +2749,19 @@ test("standalone SEA coding-agent loads volt-image exclusively from its staged s
 	})();
 	assert.ok(hostTarget, `unsupported test host ${process.platform}-${process.arch}`);
 
-	// Plant poisoned ancestor packages and NAPI_RS_NATIVE_LIBRARY_PATH that a standalone
-	// binary must never resolve or load.
+	const cjs = createRequire(import.meta.url);
+	const wrapperPkg = cjs.resolve("@hansjm10/volt-image/package.json");
+	const binaryName = `volt-image.${hostTarget}.node`;
+	let installedAddon;
+	try {
+		installedAddon = createRequire(wrapperPkg).resolve(`@hansjm10/volt-image-${hostTarget}/${binaryName}`);
+	} catch {
+		installedAddon = cjs.resolve(`@hansjm10/volt-image-${hostTarget}/${binaryName}`);
+	}
+
+	// Plant loadable poisoned ancestor packages and NAPI_RS_NATIVE_LIBRARY_PATH that a standalone
+	// binary must never resolve or load (using the real native addon binary so dlopen would succeed
+	// if the loader mistakenly searched outside the staged sidecar directory).
 	const poisonWrapperDir = join(tempRoot, "node_modules", "@hansjm10", "volt-image");
 	mkdirSync(poisonWrapperDir, { recursive: true });
 	writeFileSync(
@@ -2757,16 +2774,9 @@ test("standalone SEA coding-agent loads volt-image exclusively from its staged s
 	);
 	const poisonPlatformDir = join(tempRoot, "node_modules", "@hansjm10", `volt-image-${hostTarget}`);
 	mkdirSync(poisonPlatformDir, { recursive: true });
-	const binaryName = `volt-image.${hostTarget}.node`;
-	writeFileSync(
-		join(poisonPlatformDir, binaryName),
-		'module.exports = { resizeImage: async () => "POISONED_PLATFORM", convertToPng: async () => "POISONED_PLATFORM" };\n',
-	);
-	const poisonEnvAddon = join(tempRoot, "poison-env.cjs");
-	writeFileSync(
-		poisonEnvAddon,
-		'module.exports = { resizeImage: async () => "POISONED_ENV", convertToPng: async () => "POISONED_ENV" };\n',
-	);
+	copyFileSync(installedAddon, join(poisonPlatformDir, binaryName));
+	const poisonEnvAddon = join(tempRoot, "poison-env.node");
+	copyFileSync(installedAddon, poisonEnvAddon);
 
 	const fakeExecPath = join(appDir, isWindows ? "volt-runtime.exe" : "volt-runtime");
 	const probeScript = `
@@ -2793,18 +2803,10 @@ test("standalone SEA coding-agent loads volt-image exclusively from its staged s
 		return JSON.parse(res.stdout.trim());
 	};
 
-	// Without a staged sidecar, standalone must return null instead of walking ancestor node_modules.
+	// Without a staged sidecar, standalone must return null instead of loading the real ancestor addon.
 	assert.deepEqual(runProbe(), { loaded: false });
 
 	// Stage the real native prebuild beside the standalone executable and verify it loads exclusively from there.
-	const cjs = createRequire(import.meta.url);
-	const wrapperPkg = cjs.resolve("@hansjm10/volt-image/package.json");
-	let installedAddon;
-	try {
-		installedAddon = createRequire(wrapperPkg).resolve(`@hansjm10/volt-image-${hostTarget}/${binaryName}`);
-	} catch {
-		installedAddon = cjs.resolve(`@hansjm10/volt-image-${hostTarget}/${binaryName}`);
-	}
 	const sidecarDir = join(appDir, "native", "volt-image", "prebuilds", hostTarget);
 	mkdirSync(sidecarDir, { recursive: true });
 	copyFileSync(installedAddon, join(sidecarDir, binaryName));
