@@ -139,6 +139,8 @@ async function openTui(harness: DaemonHarness, tuiMode: "regular" | "fullscreen"
 	const tui = await host.startMode({ connector, connect: false, tuiMode, columns: 200, rows: 40 });
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.agentDir);
 	await tui.connect();
+	// Stop the client before disposing its connector, or it tries to reconnect during teardown.
+	cleanups.push(() => tui.store.client.stop());
 	return tui;
 }
 
