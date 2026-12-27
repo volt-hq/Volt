@@ -41,9 +41,10 @@ export class Input implements Component, Focusable {
 		return this.value;
 	}
 
+	/** Replace the text and put the cursor at its end. */
 	setValue(value: string): void {
 		this.value = value;
-		this.cursor = Math.min(this.cursor, value.length);
+		this.cursor = value.length;
 	}
 
 	handleInput(data: string): void {

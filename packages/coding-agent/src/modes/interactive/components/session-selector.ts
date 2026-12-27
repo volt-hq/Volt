@@ -8,11 +8,13 @@ import {
 	Input,
 	type RenderFrame,
 	Spacer,
+	sliceByColumn,
 	Text,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import { CONVERSATION_STILL_OPEN } from "../../../core/conversation-log/conversation-lock.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -30,6 +32,9 @@ type SessionScope = "current" | "all";
 
 /** The most sessions the list shows (one line each). */
 const MOST_SESSIONS = 10;
+
+/** Why a session of another folder is not deleted, in every picker. */
+export const OTHER_FOLDER_DELETE_REFUSAL = "Only sessions of this folder can be deleted here";
 
 /** One session the selector lists. */
 export interface SessionSelectorItem extends SearchableSession {
@@ -53,6 +58,13 @@ function shortenPath(path: string): string {
 		return `~${path.slice(home.length)}`;
 	}
 	return path;
+}
+
+/** The path in at most `width` columns, cut from its start so that its last folder stays. */
+function cutPathStart(path: string, width: number): string {
+	const pathWidth = visibleWidth(path);
+	if (pathWidth <= width) return path;
+	return width < 1 ? "" : `…${sliceByColumn(path, pathWidth - width + 1, width - 1)}`;
 }
 
 function formatSessionDate(date: Date): string {
@@ -487,16 +499,20 @@ class SessionList implements Component, Focusable {
 			const age = formatSessionDate(session.modified);
 			const msgCount = String(session.messageCount);
 			let rightPart = `${msgCount} ${age}`;
+			const location = this.showPath && session.location ? `${shortenPath(session.location)} ` : "";
+			const prefixWidth = visibleWidth(prefix);
 			if (this.showCwd && session.cwd) {
-				rightPart = `${shortenPath(session.cwd)} ${rightPart}`;
+				// The name keeps at least half of what it shares with the path (-4 for cursor and spacing)
+				const shared = width - 4 - prefixWidth - visibleWidth(`${location} ${rightPart}`);
+				const nameWidth = Math.min(visibleWidth(normalizedMessage), Math.max(10, Math.ceil(shared / 2)));
+				rightPart = `${cutPathStart(shortenPath(session.cwd), shared - nameWidth)} ${rightPart}`;
 			}
-			if (this.showPath && session.location) rightPart = `${shortenPath(session.location)} ${rightPart}`;
+			rightPart = `${location}${rightPart}`;
 
 			// Cursor
 			const cursor = isSelected ? theme.fg("accent", "› ") : "  ";
 
 			// Calculate available width for message
-			const prefixWidth = visibleWidth(prefix);
 			const rightWidth = visibleWidth(rightPart) + 2; // +2 for spacing
 			const availableForMsg = width - 2 - prefixWidth - rightWidth; // -2 for cursor
 
@@ -606,14 +622,8 @@ class SessionList implements Component, Focusable {
 		}
 
 		// Ctrl+Backspace: non-invasive convenience alias for delete
-		// Only triggers deletion when the query is empty; otherwise it is forwarded to the input
-		if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
-			if (this.searchInput.getValue().length > 0) {
-				this.searchInput.handleInput(keyData);
-				this.filterSessions(this.searchInput.getValue());
-				return;
-			}
-
+		// Only triggers deletion when the query is empty; otherwise it goes to the input as any other key
+		if (kb.matches(keyData, "app.session.deleteNoninvasive") && this.searchInput.getValue().length === 0) {
 			this.startDeleteConfirmationForSelectedSession();
 			return;
 		}
@@ -650,8 +660,12 @@ class SessionList implements Component, Focusable {
 			const previousQuery = this.searchInput.getValue();
 			this.searchInput.handleInput(keyData);
 			const query = this.searchInput.getValue();
+			if (query === previousQuery) return;
+			// The best match is the first row, and what the last search answered was for another text.
+			this.selectedIndex = 0;
+			this.sessionsAlreadyMatchQuery = false;
 			this.filterSessions(query);
-			if (query !== previousQuery) this.onSearchQueryChange?.(query);
+			this.onSearchQueryChange?.(query);
 		}
 	}
 }
@@ -712,6 +726,8 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	private mode: "list" | "rename" = "list";
 	private renameInput = new Input();
 	private renameTarget: SessionSelectorItem | null = null;
+	/** A rename is being saved: a second one would be refused by the lock the first holds. */
+	private renaming = false;
 
 	// Focusable implementation - propagate to sessionList for IME cursor positioning
 	private _focused = false;
@@ -858,13 +874,14 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	private queueSearch(query: string): void {
 		if (this.searchTimer) clearTimeout(this.searchTimer);
 		this.searchLoadSeq += 1;
+		const loaded = this.scope === "all" ? this.allSessions : this.currentSessions;
 		if (!query.trim()) {
-			this.header.setLoading(false);
-			const sessions = this.scope === "all" ? (this.allSessions ?? []) : (this.currentSessions ?? []);
-			this.sessionList.setSessions(sessions, this.scope === "all");
-			this.requestRender();
+			this.showScope();
 			return;
 		}
+		// Until the search answers, the list shows what it finds in the loaded sessions, not in those the last
+		// search found.
+		if (loaded) this.sessionList.setSessions(loaded, this.scope === "all");
 		const seq = this.searchLoadSeq;
 		this.searchTimer = setTimeout(() => {
 			this.searchTimer = undefined;
@@ -894,7 +911,10 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 
 	private showFailure(action: "delete" | "rename", error: unknown): void {
 		const message = error instanceof Error ? error.message : String(error);
-		this.header.setStatusMessage({ type: "error", message: `Failed to ${action}: ${message}` }, 3000);
+		this.header.setStatusMessage(
+			{ type: "error", message: `Failed to ${action}: ${message}` },
+			message === CONVERSATION_STILL_OPEN ? 6000 : 3000,
+		);
 	}
 
 	private enterRenameMode(session: SessionSelectorItem): void {
@@ -930,6 +950,7 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	}
 
 	private async confirmRename(value: string): Promise<void> {
+		if (this.renaming) return;
 		const next = value.trim();
 		if (!next) return;
 		const target = this.renameTarget;
@@ -945,12 +966,14 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 			return;
 		}
 
+		this.renaming = true;
 		try {
 			await renameSession(target, next);
 			await this.refreshSessionsAfterMutation();
 		} catch (error) {
 			this.showFailure("rename", error);
 		} finally {
+			this.renaming = false;
 			this.exitRenameMode();
 		}
 	}
@@ -1046,37 +1069,23 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 	}
 
 	private toggleScope(): void {
-		const query = this.sessionList.getSearchQuery();
-		if (this.scope === "current") {
-			this.scope = "all";
-			this.header.setScope(this.scope);
-			if (query.trim()) {
-				this.queueSearch(query);
-				return;
-			}
-
-			if (this.allSessions !== null) {
-				this.header.setLoading(false);
-				this.sessionList.setSessions(this.allSessions, true);
-				this.requestRender();
-				return;
-			}
-
-			if (!this.allLoading) {
-				void this.loadScope("all", "toggle");
-			}
-			return;
-		}
-
-		this.scope = "current";
+		this.scope = this.scope === "current" ? "all" : "current";
 		this.header.setScope(this.scope);
-		if (query.trim()) {
-			this.queueSearch(query);
-			return;
-		}
-		this.header.setLoading(this.currentLoading);
-		this.sessionList.setSessions(this.currentSessions ?? [], false);
+		const query = this.sessionList.getSearchQuery();
+		if (query.trim()) this.queueSearch(query);
+		else this.showScope();
+	}
+
+	/** With nothing typed, list the scope's sessions, and load them unless they are loaded or being loaded. */
+	private showScope(): void {
+		const all = this.scope === "all";
+		const loaded = all ? this.allSessions : this.currentSessions;
+		const loading = all ? this.allLoading : this.currentLoading;
+		this.header.setLoading(loading);
+		// Rows already there may stay until All has come, but the current folder never shows another folder's.
+		if (loaded || !all) this.sessionList.setSessions(loaded ?? [], all);
 		this.requestRender();
+		if (!loaded && !loading) void this.loadScope(this.scope, "toggle");
 	}
 
 	showEntries(count: number): void {

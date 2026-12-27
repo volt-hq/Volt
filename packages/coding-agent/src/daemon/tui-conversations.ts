@@ -15,7 +15,10 @@
  * trust, in the TUI's `--session-dir`, else in the store the conversation's
  * settings name with that trust, and reports it when it is open, #1127; or a
  * `--no-session` worker keeps it in memory), a stored one is found in its session directory or in
- * the worker hosting it, and a fork's copy is written by the open. The
+ * the worker hosting it, and a fork's copy is written by the open. One a
+ * worker hosts outside its own directory's workspace (the user continued it
+ * in another directory, its own being gone) is joined in the workspace it
+ * runs in, whatever directory the open names (#1838). The
  * registry then attaches the TUI to the live worker hosting it, opens it in
  * a live worker spawned with the same environment and spawn-only options
  * (the same compatibility key) that has room (D11 revised), or spawns one
@@ -108,6 +111,7 @@ import {
 	splitWorkerEnvironment,
 } from "./worker-spawn-options.ts";
 import { findStoredSessionLocation, type SessionPlacement, type WorkspaceSessions } from "./workspace-sessions.ts";
+import { isPathUnderWorktreesRoot } from "./worktree-manager.ts";
 
 type ConversationOpenRequest = Extract<ControlRequest, { type: "conversation_open" }>;
 type ProjectTrustPreflightRequest = Extract<ControlRequest, { type: "project_trust_preflight" }>;
@@ -640,17 +644,27 @@ export class TuiConversations {
 		if (target.kind === "session") {
 			const directory = target.sessionDir ?? defaultDirectory;
 			const stored = await findStoredSessionLocation(directory, target.sessionId);
-			if (stored !== undefined) return this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
-			// Not stored there: a conversation a worker hosts (a `--no-session` one, or one a move led to).
 			const hostingWorkspace = this.options.workers.workspaceHosting(target.sessionId);
 			const workspace = this.options.workspaces().find((candidate) => candidate.name === hostingWorkspace);
+			if (stored !== undefined && (workspace === undefined || (await this.belongsTo(workspace, stored.cwd)))) {
+				return this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
+			}
 			if (workspace === undefined) throw new TuiOpenError("session_not_found", "No such conversation");
+			// A conversation a worker hosts, joined where it runs: one not stored there (a `--no-session` one, or one a
+			// move led to), or one that runs in another workspace than its own directory's.
 			return {
 				placement: { workspace, root: workspace.path },
 				sessionId: target.sessionId,
 				selection: "resumed",
 				inMemory: false,
-				prepare: () => Promise.reject(new TuiOpenError("session_not_found", "The conversation is not stored")),
+				// Its worker exited meanwhile: a stored one opens again, in the directory the open names.
+				prepare: async (generation) => {
+					if (stored === undefined) {
+						throw new TuiOpenError("session_not_found", "The conversation is not stored");
+					}
+					const reopened = await this.resolveStored(stored.ref, stored.cwd, target.cwdOverride, request);
+					return reopened.prepare(generation);
+				},
 			};
 		}
 		const cwd = await realDirectory(spawn.cwd);
@@ -725,6 +739,16 @@ export class TuiConversations {
 					SessionManager.forkFrom(source, cwd, sessionDir, { id: sessionId }),
 				),
 		};
+	}
+
+	/**
+	 * Whether a conversation stored for the directory `cwd` runs in `workspace` when it runs in its own directory:
+	 * not when that is gone, or in another workspace or none. One of a managed worktree never runs elsewhere.
+	 */
+	private async belongsTo(workspace: IrohRemoteWorkspace, cwd: string): Promise<boolean> {
+		if (isPathUnderWorktreesRoot(this.options.agentDir, cwd)) return true;
+		const directory = await realPathOrUndefined(cwd);
+		return directory !== undefined && (await this.registeredPlacement(directory))?.workspace.name === workspace.name;
 	}
 
 	/** A stored conversation, run in (the real path of) its own working directory or `cwdOverride`. */

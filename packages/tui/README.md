@@ -390,6 +390,8 @@ input.setValue("initial");
 input.getValue();
 ```
 
+`setValue` replaces the text and puts the cursor at its end, as `Editor.setText` does.
+
 **Key Bindings:**
 - `Enter` - Submit
 - `Ctrl+A` / `Ctrl+E` - Line start/end

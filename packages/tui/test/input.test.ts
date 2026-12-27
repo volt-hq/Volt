@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import { Input } from "../src/components/input.ts";
+import { CURSOR_MARKER } from "../src/tui.ts";
 import { visibleWidth } from "../src/utils.ts";
 
 describe("Input component", () => {
@@ -34,6 +35,25 @@ describe("Input component", () => {
 		assert.strictEqual(input.getValue(), "\\x");
 	});
 
+	it("puts the cursor at the end of the text it is given", () => {
+		const input = new Input();
+		input.setValue("mark");
+
+		input.handleInput("\x7f"); // Backspace
+		input.handleInput("X");
+		assert.strictEqual(input.getValue(), "marX");
+
+		input.handleInput("\x1b[D"); // Left
+		input.handleInput("Y");
+		assert.strictEqual(input.getValue(), "marYX");
+
+		// Wherever the cursor was, new text puts it at the end again
+		input.handleInput("\x01"); // Ctrl+A
+		input.setValue("longer text");
+		input.handleInput("Z");
+		assert.strictEqual(input.getValue(), "longer textZ");
+	});
+
 	describe("render", () => {
 		it("does not overflow with wide CJK and fullwidth text", () => {
 			const width = 93;
@@ -44,7 +64,7 @@ describe("Input component", () => {
 				"ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ０１２３４５６７８９ａｂｃｄｅｆｇｈｉｊｋｌｍ",
 			];
 			const cursorPositions = [
-				{ label: "start", move: (_input: Input) => {} },
+				{ label: "start", move: (input: Input) => input.handleInput("\x01") },
 				{
 					label: "middle",
 					move: (input: Input) => {
@@ -80,6 +100,25 @@ describe("Input component", () => {
 			const [line] = input.render(width).lines;
 			assert.ok(line);
 			assert.ok(visibleWidth(line) <= width);
+		});
+
+		it("shows the end of long text and the cursor before any key is pressed", () => {
+			const width = 20;
+			const render = (text: string): string => {
+				const input = new Input();
+				input.setValue(text);
+				input.focused = true;
+				return input.render(width).lines[0]!;
+			};
+			const cursorAtEnd = `${CURSOR_MARKER}\x1b[7m \x1b[27m`;
+
+			const ascii = render("abcdefghijklmnopqrstuvwxyz0123456789");
+			assert.strictEqual(ascii, `> tuvwxyz0123456789${cursorAtEnd}`);
+			assert.strictEqual(visibleWidth(ascii), width);
+
+			const wide = render("가나다라마바사아자차카타파하");
+			assert.ok(wide.trimEnd().endsWith(`하${cursorAtEnd}`), wide);
+			assert.ok(visibleWidth(wide) <= width);
 		});
 	});
 

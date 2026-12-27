@@ -27,20 +27,24 @@ import {
 	retainLocalSessionWorktree,
 	type SessionWorktreeDaemon,
 } from "../../daemon/session-worktree.ts";
+import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { resolvePath } from "../../utils/paths.ts";
+import { ConversationLock } from "../conversation-log/conversation-lock.ts";
 import type {
 	ExtensionMode,
 	ProjectTrustContext,
 	ReplacedSessionContext,
 	SessionStartEvent,
 } from "../extensions/index.ts";
-import { assertSessionCwdExists, MissingSessionCwdError } from "../session-cwd.ts";
+import { assertSessionCwdExists, getMissingSessionCwdIssue, MissingSessionCwdError } from "../session-cwd.ts";
 import {
 	assertCurrentSessionSnapshot,
+	findSessionInfoById,
 	importSessionFromJsonlInMemory,
 	loadEntriesFromFile,
 	type NewSessionOptions,
 	SessionManager,
+	type SessionReference,
 } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { ClientScope } from "./client-scope.ts";
@@ -841,9 +845,11 @@ export class ConversationHost {
 	 * stays open for its other clients (a phone relayed through a TUI). The log
 	 * is written through the catalog writer and closed again, so whichever host
 	 * the client reconnects through opens it: no conversation opens here and no
-	 * `session_start` fires. A `session` target writes nothing. The source's
-	 * extensions see `session_before_switch` or `session_before_fork` first and
-	 * may cancel; the source may be busy, since it stays open. `beforeMove` runs
+	 * `session_start` fires. A `session` target writes nothing, and a local
+	 * client's is refused when it would open in a folder that is gone, for the
+	 * client to ask its user (`assertStoredCwdExists`). Then the source's
+	 * extensions see `session_before_switch` or `session_before_fork` and may
+	 * cancel; the source may be busy, since it stays open. `beforeMove` runs
 	 * once the log is written and `publish` with the written log before it
 	 * closes; a failure there, or before, keeps the client where it was.
 	 */
@@ -864,6 +870,9 @@ export class ConversationHost {
 			if (from.lifetime === "owner") throw new PinnedConversationError();
 			if (target.kind === "import" && !existsSync(resolvePath(target.path))) {
 				throw new SessionImportFileNotFoundError(resolvePath(target.path));
+			}
+			if (target.kind === "session" && target.cwdOverride === undefined && client.remote !== true) {
+				await this.assertStoredCwdExists(target.ref, from.cwd);
 			}
 			if (await this.emitBeforeLeave(from, target)) return { cancelled: true };
 			if (from.closed) throw new Error("The source conversation is closed");
@@ -925,6 +934,22 @@ export class ConversationHost {
 			if (errors.length > 1) throw new AggregateError(errors, "Conversation redirect did not complete");
 			return { cancelled: false, sessionId, ...(selectedText === undefined ? {} : { selectedText }) };
 		});
+	}
+
+	/**
+	 * Throws `MissingSessionCwdError` when the stored conversation `ref` would
+	 * open in a folder that is gone. One that is open anywhere (its lock is
+	 * held) is joined where it runs, and the daemon restores a managed
+	 * worktree's checkout.
+	 */
+	private async assertStoredCwdExists(ref: SessionReference, fallbackCwd: string): Promise<void> {
+		const cwd = (await findSessionInfoById(ref.sessionDirectory, ref.sessionId))?.cwd ?? "";
+		const issue = getMissingSessionCwdIssue({ getCwd: () => cwd, getSessionRef: () => ref }, fallbackCwd);
+		if (issue === undefined || isPathUnderWorktreesRoot(this.agentDir, cwd)) return;
+		const probe = ConversationLock.tryAcquire(ref.sessionDirectory, ref.sessionId);
+		if (probe.status === "held") return;
+		probe.lock.close();
+		throw new MissingSessionCwdError(issue);
 	}
 
 	/** Close `conversation`, detaching its clients. Every caller joins one close. */

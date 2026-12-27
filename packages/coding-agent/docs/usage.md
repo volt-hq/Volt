@@ -214,6 +214,8 @@ volt --session <id|path> # Resume by partial ID, or import a JSONL snapshot by p
 volt --fork <id|path>    # Fork by partial ID, or import a JSONL snapshot as a new session
 ```
 
+Volt looks up a partial ID among this directory's sessions first, and only when none of them fits, among all sessions of the store. When exactly one session of this directory fits, Volt opens it, even if sessions of other directories fit too. When several fit, Volt opens none of them: it lists up to ten, newest first, each with its whole ID and its name or first message, and exits with code 1. Give more of the ID, or choose the session with `volt -r`.
+
 A path argument is always a one-time JSONL snapshot import; Volt never uses that file as live storage. Imports require the current `snapshotVersion: 1` format.
 
 Useful session commands:
@@ -579,8 +581,8 @@ cat README.md | volt -p "Summarize this text"
 |--------|-------------|
 | `-c`, `--continue` | Continue the most recent session |
 | `-r`, `--resume` | Browse and select a session |
-| `--session <id\|path>` | Resume by partial session ID, or import a JSONL snapshot path |
-| `--fork <id\|path>` | Fork by partial session ID, or import a JSONL snapshot as a new session |
+| `--session <id\|path>` | Resume by partial session ID ([when it fits several](#sessions)), or import a JSONL snapshot path |
+| `--fork <id\|path>` | Fork by partial session ID ([when it fits several](#sessions)), or import a JSONL snapshot as a new session |
 | `--session-dir <dir>` | Directory containing the authoritative `sessions.sqlite` store |
 | `--no-session` | Ephemeral mode; do not save |
 | `--name <name>`, `-n <name>` | Set session display name at startup |
