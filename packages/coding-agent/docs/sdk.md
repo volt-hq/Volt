@@ -749,8 +749,8 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 Specify which built-in tools to enable:
 
-- Built-in tool names: `read`, `bash`, `jobs`, `edit`, `write`, `image_gen`, `display_image`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp`, `subagent`, child-only `subagent_registry`, `mcp`, and `run_code`
-- Default built-ins: `read`, `bash`, `jobs`, `edit`, `write`, `display_image` (not in subagents or the CLI's text print mode), `web_search`, `web_fetch`, `lsp` (status remains available when LSP is disabled), `image_gen` when an OpenAI Codex model is selected, `subagent` when spawning is available, `subagent_registry` when the manager belongs to a child runtime, and `run_code` when the [`codeMode.enabled`](settings.md#code-mode) setting is on (pass it in `tools` to enable it without the setting)
+- Built-in tool names: `read`, `bash`, `jobs`, `edit`, `write`, `image_gen`, `display_image`, `video_read`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp`, `subagent`, child-only `subagent_registry`, `mcp`, and `run_code`
+- Default built-ins: `read`, `bash`, `jobs`, `edit`, `write`, `display_image` (not in subagents or the CLI's text print mode), `video_read` when `model.input` includes `"image"`, `web_search`, `web_fetch`, `lsp` (status remains available when LSP is disabled), `image_gen` when an OpenAI Codex model is selected, `subagent` when spawning is available, `subagent_registry` when the manager belongs to a child runtime, and `run_code` when the [`codeMode.enabled`](settings.md#code-mode) setting is on (pass it in `tools` to enable it without the setting)
 - `noTools: "all"` disables all tools
 - `noTools: "builtin"` disables default built-ins, including `subagent`, while keeping extension and custom tools enabled
 - `excludeTools` disables specific built-in, extension, or custom tool names after any `tools` allowlist is applied. The CLI excludes `display_image` this way in text print mode (`volt -p`), where the user sees only the reply's text. `runPrintMode` itself excludes nothing, so do the same in an SDK program that shows only text
@@ -763,10 +763,15 @@ import { createAgentSession, type CreateAgentSessionOptions } from "@hansjm10/vo
 // Pick one tool policy for the session.
 const readOnly: CreateAgentSessionOptions = { tools: ["read", "grep", "find", "ls"] };
 const selected: CreateAgentSessionOptions = { tools: ["read", "bash", "grep"] };
+const recordings: CreateAgentSessionOptions = { tools: ["read", "video_read"] };
 const withoutBash: CreateAgentSessionOptions = { excludeTools: ["bash"] };
 
 const { session } = await createAgentSession(readOnly);
 ```
+
+[`video_read`](usage.md#inspecting-screen-recordings) is a direct function tool, not a provider-specific video API. Include it in an explicit `tools` list to allow the model to inspect trusted local recordings using FFmpeg and FFprobe on the host's `PATH`. Plan mode requires both `workspace.read` and `process.inspect`. Subagents can use it within their grants; immutable reviews and `run_code` scripts cannot.
+
+A path-only call returns JSON text. With `start_seconds` and `end_seconds`, the result alternates a numbered timestamp and a PNG `ImageContent` for each frame. Keep these blocks in order when rendering or forwarding a result. `details` contains `metadata`, output `width` and `height`, and `timestamps` in seconds (empty for metadata). The session retains the images even when a client hides previews. `images.blockImages` prevents frame extraction and filters earlier images from model requests while set.
 
 #### Tools with Custom cwd
 

@@ -35,10 +35,12 @@ import {
 	activityOf,
 	codeLines,
 	codeNode,
+	count,
 	errorNode,
 	isFailed,
 	isRecord,
 	moreLines,
+	numberArg,
 	oneLine,
 	plainText,
 	presentationOf,
@@ -407,6 +409,44 @@ export const presentDisplayImage: ToolPresenter = (input) => {
 	});
 };
 
+/** Show the sampling request and output size together. Expanding reveals the actual presentation times. */
+export const presentVideoRead: ToolPresenter = (input) => {
+	const { args, result } = input;
+	const title = titleOf("video_read", stringArg(args, "path"));
+	const start = numberArg(args, "start_seconds");
+	const end = numberArg(args, "end_seconds");
+	const fps = isRecord(args.frames) ? numberArg(args.frames, "fps") : undefined;
+	const range =
+		start === undefined || end === undefined
+			? undefined
+			: `[${start}, ${end}) s · ${fps === undefined ? "every frame" : `${fps} fps`}`;
+	const request = range ? [textNode("range", range, "muted")] : [];
+	const activity = activityOf(input, "Choosing recording", range ? "Extracting frames" : "Reading metadata");
+	if (activity) return presentationOf(title, { activity, summary: request });
+	if (isFailed(input)) return presentationOf(title, { summary: [...request, ...errorNode(input)] });
+	const details = result?.details;
+	const text = resultText(result);
+	if (!isRecord(details) || !Array.isArray(details.timestamps) || !isRecord(details.metadata)) {
+		return presentationOf(title, { summary: request, body: text ? [textNode("output", text)] : [] });
+	}
+	const size = `${numberArg(details, "width") ?? "?"}x${numberArg(details, "height") ?? "?"}`;
+	const frames = details.timestamps.length;
+	if (!frames) {
+		const duration = numberArg(details.metadata, "duration_seconds");
+		const rate = numberArg(details.metadata, "source_fps");
+		const audio = details.metadata.has_audio;
+		const metadata = [
+			size,
+			duration === undefined ? "unknown duration" : `${duration} s`,
+			rate === undefined ? "unknown fps" : `${rate} fps`,
+			audio === true ? "audio" : audio === false ? "no audio" : "unknown audio",
+		];
+		return presentationOf(title, { summary: [textNode("metadata", metadata.join(" · "), "muted")] });
+	}
+	const summary = [textNode("frames", [range, count(frames, "frame"), size].filter(Boolean).join(" · "), "muted")];
+	return presentationOf(title, { summary, body: [...summary, textNode("timestamps", text)] });
+};
+
 // ============================================================================
 // write
 // ============================================================================
@@ -671,6 +711,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["write", presentWrite],
 	["edit", presentEdit],
 	["display_image", presentDisplayImage],
+	["video_read", presentVideoRead],
 	["grep", presentGrep],
 	["find", presentFind],
 	["ls", presentLs],

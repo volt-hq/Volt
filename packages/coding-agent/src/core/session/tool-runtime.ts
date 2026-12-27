@@ -640,6 +640,8 @@ export class SessionToolRuntime {
 		}
 		// A child's images stay in its own conversation: its parent gets only the final text.
 		if (name === "display_image" && isBuiltin && this.isSubagent) return false;
+		if (name === "video_read" && this.isTrustedBuiltin(name))
+			return this.host.model()?.input.includes("image") === true;
 		return name !== "image_gen" || isCodexImageGenerationModel(this.host.model());
 	}
 
@@ -1294,6 +1296,12 @@ export class SessionToolRuntime {
 						outputRoot: join(this.host.agentDir, "generated_images", this.host.sessionManager.getSessionId()),
 					},
 					displayImage: { shellPath },
+					videoRead: {
+						shellPath,
+						get blockImages() {
+							return settingsManager.getBlockImages();
+						},
+					},
 					webSearch: {
 						operations: createDefaultWebSearchOperations({
 							fallbackBraveApiKey: () =>
@@ -1381,7 +1389,7 @@ export class SessionToolRuntime {
 
 		if (!this.baseToolsOverride) {
 			// Both direct model calls and run_code prepare arguments before hooks, authorization and execution.
-			for (const name of ["read", "write", "edit", "display_image"] as const) {
+			for (const name of ["read", "write", "edit", "display_image", "video_read"] as const) {
 				const definition = baseToolDefinitions[name];
 				const prepare = definition.prepareArguments;
 				definition.prepareArguments = (input) => {

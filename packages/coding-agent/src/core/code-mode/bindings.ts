@@ -26,6 +26,8 @@ const BUILTIN_TOOL_ELIGIBILITY = {
 	image_gen: "bindable",
 	// Scripts show images with image(ref).
 	display_image: "never",
+	// Keep frame labels and images together in the direct tool result.
+	video_read: "never",
 	// Questions for the user belong in the conversation.
 	request_user_input: "never",
 	// Background jobs belong to model turns and their completion wake-ups.

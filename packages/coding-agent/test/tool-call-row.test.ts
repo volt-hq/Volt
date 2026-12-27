@@ -5,7 +5,14 @@ import { resetCapabilitiesCache, setCapabilities, setCellDimensions, type TUI, v
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CustomMessage } from "../src/core/messages.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
-import { presentBackground, presentBash, presentRead, presentWrite } from "../src/core/tools/presenters.ts";
+import {
+	presentBackground,
+	presentBash,
+	presentDisplayImage,
+	presentRead,
+	presentVideoRead,
+	presentWrite,
+} from "../src/core/tools/presenters.ts";
 import {
 	HOST_UI_POLICY,
 	presentToolCall,
@@ -172,6 +179,43 @@ describe("host-presented tool rows", () => {
 		component.setShowImages(false);
 		expect(component.render(80).images.length).toBe(0);
 		component.dispose();
+	});
+
+	it("expands video timestamps without a gallery and previews only isolated frames", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+		const frames = (timestamps: number[]): Omit<ToolPresentInput, "cwd"> => ({
+			args: { path: "flash.webm", start_seconds: 0, end_seconds: 0.05 },
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: timestamps.flatMap((s, i) => [
+					{ type: "text" as const, text: `Frame ${i + 1} at ${s} s (1x1)` },
+					{ type: "image" as const, data: PNG, mimeType: "image/png" },
+				]),
+				details: { metadata: {}, width: 1, height: 1, timestamps },
+				isError: false,
+				partial: false,
+			},
+		});
+		const multiple = frames([0, 0.033]);
+		const { component } = row("video_read", presentVideoRead, multiple);
+		expect(text(component)).toContain("[0, 0.05) s · every frame · 2 frames · 1x1");
+		expect(text(component)).not.toContain("Frame 2");
+		expect(component.render(80).images).toHaveLength(0);
+		component.setExpanded(true);
+		expect(text(component)).toContain("Frame 2 at 0.033 s");
+		expect(component.render(80).images).toHaveLength(0);
+		update(component, presentVideoRead, frames([0.033]));
+		expect(component.render(80).images).toHaveLength(1);
+		component.setShowImages(false);
+		expect(component.render(80).images).toHaveLength(0);
+		component.dispose();
+		const display = row("display_image", presentDisplayImage, {
+			...multiple,
+			args: { paths: ["a.png", "b.png"] },
+		}).component;
+		expect(display.render(80).images).toHaveLength(2);
+		display.dispose();
 	});
 
 	it("shows the work its call started, live, and its output", () => {
