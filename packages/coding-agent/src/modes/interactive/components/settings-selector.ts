@@ -60,6 +60,12 @@ function formatContextWarningTokens(tokens: number): string {
 	return String(tokens);
 }
 
+function contextWarningChoices(warnings: WarningSettings): string[] {
+	return [...new Set([...CONTEXT_WARNING_TOKEN_PRESETS, warnings.contextTokens ?? 350_000])]
+		.sort((a, b) => a - b)
+		.map(formatContextWarningTokens);
+}
+
 function parseContextWarningTokens(value: string): number {
 	if (value === "off") return 0;
 	if (value.endsWith("k")) return Math.floor(Number(value.slice(0, -1)) * 1000);
@@ -261,6 +267,12 @@ function settingsList(
 					}
 					for (const row of kind === "warnings" ? items : [item]) {
 						const value = row === item ? effective : snapshot && row.read(snapshot);
+						// Until a row has its own edits, cycle and retry from the latest verified value.
+						if (row.issued === 0 && snapshot && value !== undefined) {
+							if (row.id === "context-tokens") row.values = contextWarningChoices(snapshot.warnings);
+							list.updateValue(row.id, value);
+							row.accepted.value = value;
+						}
 						row.effective = value ?? "unverified";
 						row.currentValue = row.effective;
 					}
@@ -278,21 +290,14 @@ function settingsList(
 }
 
 function warningSettings(config: SettingsConfig, callbacks: SettingsCallbacks, onCancel: () => void): SettingsList {
-	// set_settings replaces both fields. Build each write from the last accepted draft, not a pending edit or readback.
-	let draft = config.warnings;
 	let pending: Promise<void> | undefined;
 	const change = (patch: WarningSettings) => {
-		const write = async () => {
-			const next = { ...draft, ...patch };
-			await callbacks.onWarningsChange(next);
-			draft = next;
-		};
+		const write = async () => callbacks.onWarningsChange(patch);
 		const result = pending ? pending.then(write) : write();
 		// Report a refusal to its row, but let the next write proceed.
 		pending = result.catch(() => {});
 		return result;
 	};
-	const contextWarningTokens = draft.contextTokens ?? 350_000;
 	return settingsList(
 		[
 			{
@@ -309,9 +314,7 @@ function warningSettings(config: SettingsConfig, callbacks: SettingsCallbacks, o
 				description: "Warn in the footer at this context token count. The default is 350k.",
 				read: ({ warnings }) => formatContextWarningTokens(warnings.contextTokens ?? 350_000),
 				write: (value) => change({ contextTokens: parseContextWarningTokens(value) }),
-				values: [...new Set([...CONTEXT_WARNING_TOKEN_PRESETS, contextWarningTokens])]
-					.sort((a, b) => a - b)
-					.map(formatContextWarningTokens),
+				values: contextWarningChoices(config.warnings),
 			},
 		],
 		config,

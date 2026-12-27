@@ -554,6 +554,11 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	}
 }
 
+/** @internal Read the saved global scope without reloading the conversation or exposing its storage through the SDK. */
+export let readGlobalSettingsSnapshot: (
+	manager: SettingsManager,
+) => Promise<Pick<SettingsManager, "getGlobalSettings" | "getLoadError">>;
+
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
@@ -762,6 +767,13 @@ export class SettingsManager {
 			projectTrusted,
 			options.profile,
 		);
+	}
+
+	static {
+		readGlobalSettingsSnapshot = async (manager) => {
+			await manager.writeQueue;
+			return SettingsManager.fromStorage(manager.storage, { projectTrusted: false });
+		};
 	}
 
 	/** Create an in-memory SettingsManager (no file I/O) */

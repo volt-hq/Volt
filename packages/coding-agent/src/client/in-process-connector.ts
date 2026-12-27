@@ -28,11 +28,13 @@ import type { HostedRedirect } from "../core/host/targets.ts";
 import { terminalProfile } from "../core/protocol/profiles.ts";
 import { serveConnection } from "../core/protocol/server/connection.ts";
 import { createLoopbackRpcTransportPair } from "../core/protocol/transport/loopback-transport.ts";
-import type {
-	ConnectorOpenOptions,
-	ConnectorTarget,
-	ConversationConnector,
-	OpenedConversation,
+import { readGlobalSettingsSnapshot } from "../core/settings-manager.ts";
+import {
+	type ConnectorOpenOptions,
+	type ConnectorTarget,
+	type ConversationConnector,
+	type OpenedConversation,
+	readInProcessSettings,
 } from "./conversation-connector.ts";
 
 export interface InProcessConnectorOptions {
@@ -72,6 +74,20 @@ export class InProcessConnector implements ConversationConnector {
 	/** The conversation the client shows: the one it is on, the one a move redirected it to, or the last one it was on. */
 	get conversation(): HostedConversation {
 		return this.shown;
+	}
+
+	/** Read the store backing this conversation, including a settings manager supplied by an embedder. */
+	async [readInProcessSettings](sessionId: string) {
+		const conversation = this.host.get(sessionId);
+		if (!conversation) throw new Error(`Conversation ${sessionId} is not open in this host`);
+		const settings = conversation.session.settingsManager;
+		const snapshot = await readGlobalSettingsSnapshot(settings);
+		return {
+			getGlobalSettings: snapshot.getGlobalSettings.bind(snapshot),
+			getLoadError: snapshot.getLoadError.bind(snapshot),
+			// The host writes to its live profile, not a default another terminal may just have saved.
+			getActiveProfile: settings.getActiveProfile.bind(settings),
+		};
 	}
 
 	/** A process exit stops the language server traces of the conversations the host serves, synchronously. */

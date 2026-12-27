@@ -43,6 +43,7 @@
 
 import type { BuiltinIntentName, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import type { RpcTransport } from "../core/protocol/transport/transport.ts";
+import type { SettingsManager } from "../core/settings-manager.ts";
 import type { WorkspaceRegistration } from "../daemon/control-protocol.ts";
 import type { DaemonProbeResult, EnsureDaemonResult, WaitForDaemonExitOptions } from "../daemon/spawn.ts";
 import { ProtocolClient, type ProtocolClientDisconnected, type ProtocolClientOptions } from "./protocol-client.ts";
@@ -165,7 +166,13 @@ export interface ConnectorDaemon {
 	waitForExit(options: WaitForDaemonExitOptions): Promise<"exited" | "timeout">;
 }
 
+/** Internal to the terminal and loopback connector: an embedded host need not use the terminal's settings file. */
+export const readInProcessSettings = Symbol("readInProcessSettings");
+
 export interface ConversationConnector {
+	[readInProcessSettings]?(
+		sessionId: string,
+	): Promise<Pick<SettingsManager, "getGlobalSettings" | "getLoadError" | "getActiveProfile">>;
 	/**
 	 * Whether the client's conversations keep running after it quits (daemon
 	 * workers): quitting while a turn runs offers to leave it running.

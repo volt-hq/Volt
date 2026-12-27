@@ -91,7 +91,11 @@ import {
 } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { spawn, spawnSync } from "child_process";
-import { type ConversationConnector, connectThrough } from "../../client/conversation-connector.ts";
+import {
+	type ConversationConnector,
+	connectThrough,
+	readInProcessSettings,
+} from "../../client/conversation-connector.ts";
 import { answerHostPrompt, type HostPromptDialogs, type HostPromptOutcome } from "../../client/host-prompt.ts";
 import {
 	completeIntentCommand,
@@ -6340,7 +6344,7 @@ export class InteractiveMode {
 		const inScope = () =>
 			this.store.conversation === conversation && this.settingsManager === settingsManager && !this.isShuttingDown;
 		const current = () => this.settingsOpening === opening && inScope();
-		// Don't seed a new Warnings draft before the previous selector's queued writes reach the host.
+		// Don't reopen Warnings before the previous selector's queued writes reach the host.
 		const pending = this.pendingWarningWrite;
 		if (pending?.inScope()) {
 			// The edit reports its own failure. Reopen from what actually applies either way.
@@ -6595,9 +6599,23 @@ export class InteractiveMode {
 						this.finishedTurnsExpanded = false;
 						this.transcript.refold();
 					},
-					onWarningsChange: (warnings) => {
+					onWarningsChange: async (patch) => {
 						// A whole-object write queued behind another must not follow a conversation or profile change.
-						if (inScope()) return setHostSettings({ warnings });
+						if (!inScope() || conversation === undefined) return;
+						// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
+						const fresh = this.connector[readInProcessSettings]
+							? await this.connector[readInProcessSettings](conversation)
+							: this.createDisplaySettings();
+						if (!inScope()) return;
+						const error = fresh.getLoadError("global");
+						if (error) throw error;
+						const { profile } = initialSettings;
+						if (this.connector[readInProcessSettings] && (fresh.getActiveProfile() ?? "") !== profile) {
+							throw new Error("The active profile changed. Reopen /settings and try again.");
+						}
+						const raw = fresh.getGlobalSettings();
+						const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
+						return setHostSettings({ warnings: { ...saved, ...patch } });
 					},
 					onCancel: () => {
 						done();

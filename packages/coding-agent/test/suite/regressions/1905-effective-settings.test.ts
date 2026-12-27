@@ -1,10 +1,17 @@
 /** /settings distinguishes the preference just written from what this conversation actually uses. */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, type ImageContent } from "@hansjm10/volt-ai";
+import { fauxAssistantMessage, fauxToolCall, getModels, type ImageContent } from "@hansjm10/volt-ai";
 import { resetCapabilitiesCache, setCapabilities, type TuiMode } from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FileSettingsStorage, type Settings, type SettingsManager } from "../../../src/core/settings-manager.ts";
+import { usesAnthropicSubscription } from "../../../src/core/host/host-notices.ts";
+import {
+	FileSettingsStorage,
+	InMemorySettingsStorage,
+	type Settings,
+	SettingsManager,
+	type WarningSettings,
+} from "../../../src/core/settings-manager.ts";
 import { getCurrentThemeName } from "../../../src/core/theme/runtime.ts";
 import type { TranscriptRows } from "../../../src/modes/interactive/client/transcript-rows.ts";
 import {
@@ -149,6 +156,308 @@ function deferReadback(tui: TuiModeFixture) {
 
 const projectBlock: Settings = { images: { blockImages: false } };
 const profiled = (settings: Settings): Settings => ({ defaultProfile: "work", profiles: { work: settings } });
+
+const ANTHROPIC = "Anthropic extra usage";
+const CONTEXT = "Context usage";
+const projectWarnings = { anthropicExtraUsage: true, contextTokens: 425_123 };
+const singleEdits: { label: string; initial?: WarningSettings; sibling: string }[] = [
+	{ label: CONTEXT, initial: { anthropicExtraUsage: false }, sibling: "false" },
+	{ label: CONTEXT, initial: { anthropicExtraUsage: true }, sibling: "true" },
+	{ label: CONTEXT, sibling: "true" },
+	{ label: ANTHROPIC, initial: { contextTokens: 0 }, sibling: "off" },
+	{ label: ANTHROPIC, sibling: "350k" },
+];
+
+function outsideSettings(harness: TuiHarness, profile?: string) {
+	const cwd = join(harness.tempDir, "outside");
+	mkdirSync(cwd, { recursive: true });
+	return SettingsManager.create(cwd, harness.tempDir, { profile });
+}
+
+describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mode", (mode) => {
+	describe.each(["global", "profile"])("editing the %s destination", (scope) => {
+		const profile = scope === "profile" ? "work" : undefined;
+
+		async function warningsSelector(initial?: WarningSettings, override = false, root?: WarningSettings) {
+			const project = override ? { warnings: projectWarnings } : undefined;
+			const settings = profile ? profiled(project ?? {}) : project;
+			const global = profile ? { warnings: root, profiles: { work: { warnings: initial } } } : { warnings: initial };
+			const { harness, tui, client, saved, press, open } = await start(mode, settings, global);
+			const destination = () => (profile ? saved().profiles?.work : saved())?.warnings;
+			const show = async () => {
+				await open("Warnings");
+				press(ENTER);
+			};
+			const reopen = async (anthropic: string, context: string) => {
+				press(ESC);
+				press(ESC);
+				await show();
+				await row(tui, ANTHROPIC, anthropic);
+				press(DOWN);
+				await row(tui, CONTEXT, context);
+			};
+			await show();
+			return { harness, tui, client, saved, press, destination, reopen, settings };
+		}
+
+		it.each(singleEdits)("changes only $label with $initial saved", async ({ label, initial, sibling }) => {
+			const { tui, client, press, destination, reopen } = await warningsSelector(initial);
+			const context = label === CONTEXT;
+			if (context) press(DOWN);
+			press(ENTER);
+			const screen = await row(tui, label, context ? "500k" : "false");
+			expect(screen).not.toContain("does not apply here");
+			expect(destination()).toStrictEqual(
+				context ? { ...initial, contextTokens: 500_000 } : { ...initial, anthropicExtraUsage: false },
+			);
+			expect((await client.query("settings")).warnings).toEqual(destination());
+			await reopen(context ? sibling : "false", context ? "500k" : sibling);
+		});
+
+		it.each(singleEdits)(
+			"keeps project overrides out of $label edits with $initial saved",
+			async ({ label, initial }) => {
+				const root = { anthropicExtraUsage: true, contextTokens: 250_000 };
+				const { harness, tui, client, press, saved, destination, reopen, settings } = await warningsSelector(
+					initial,
+					true,
+					root,
+				);
+				const { modelRegistry } = harness.startup.session;
+				modelRegistry.authStorage.set("anthropic", {
+					type: "oauth",
+					access: "test",
+					refresh: "test",
+					expires: Date.now() + 86_400_000,
+				});
+				const subscriptionWarning = (settingsManager: SettingsManager) =>
+					usesAnthropicSubscription({ settingsManager, modelRegistry }, getModels("anthropic")[0]);
+				const enabled = initial?.anthropicExtraUsage !== false;
+				expect(await subscriptionWarning(outsideSettings(harness, profile))).toBe(enabled);
+
+				const context = label === CONTEXT;
+				if (context) press(DOWN);
+				press(ENTER);
+				await row(
+					tui,
+					label,
+					context ? "425123" : "true",
+					context ? "saved 500k" : "saved false",
+					"does not apply here",
+				);
+				const expected = context
+					? { ...initial, contextTokens: 500_000 }
+					: { ...initial, anthropicExtraUsage: false };
+				expect(destination()).toStrictEqual(expected);
+				if (profile) expect(saved().warnings).toEqual(root);
+				expect(readFileSync(join(harness.startup.cwd, ".volt", "settings.json"), "utf8")).toBe(
+					JSON.stringify(settings),
+				);
+				expect((await client.query("settings")).warnings).toEqual(projectWarnings);
+				press(DOWN);
+				await row(tui, context ? ANTHROPIC : CONTEXT, context ? "true" : "425123");
+				await reopen("true", "425123");
+
+				const outside = outsideSettings(harness, profile);
+				expect(outside.getWarnings()).toEqual(profile ? { ...root, ...expected } : expected);
+				expect(await subscriptionWarning(outside)).toBe(context && enabled);
+			},
+		);
+
+		it.each([
+			{ tokens: 425_123, shown: "425123", next: 500_000, retry: false },
+			{ tokens: 500_000, shown: "500k", next: 750_000, retry: false },
+			{ tokens: 425_123, shown: "425123", next: 500_000, retry: true },
+		])("cycles from another client's $tokens threshold (retry: $retry)", async ({ tokens, shown, next, retry }) => {
+			const { harness, tui, client, press, destination, reopen } = await warningsSelector({
+				anthropicExtraUsage: true,
+				contextTokens: 350_000,
+			});
+			await row(tui, ANTHROPIC, "true", "350k");
+			const other = await harness.connect();
+			await other.intent("set_settings", { warnings: { contextTokens: tokens } });
+			// The host still replaces the whole object, even when one field is omitted.
+			expect(destination()).toStrictEqual({ contextTokens: tokens });
+			const writes = vi.spyOn(client, "intent");
+			press(ENTER);
+			await row(tui, ANTHROPIC, "false");
+			const first = { contextTokens: tokens, anthropicExtraUsage: false };
+			expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings: first });
+			expect(destination()).toEqual(first);
+			press(DOWN);
+			await row(tui, CONTEXT, shown);
+			const warnings = { contextTokens: next, anthropicExtraUsage: false };
+			if (retry) {
+				writes.mockRejectedValueOnce(new Error("refused threshold"));
+				press(ENTER);
+				await row(tui, CONTEXT, shown, "refused threshold");
+				expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings });
+				expect(destination()).toEqual(first);
+			}
+			press(ENTER);
+			const value = `${next / 1000}k`;
+			await row(tui, CONTEXT, value);
+			expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings });
+			expect(destination()).toEqual(warnings);
+			await reopen("false", value);
+		});
+
+		it("cycles Anthropic from another client's saved false after a Context edit", async () => {
+			const { harness, tui, client, press, destination, reopen } = await warningsSelector();
+			await row(tui, ANTHROPIC, "true");
+			const other = await harness.connect();
+			await other.intent("set_settings", { warnings: { anthropicExtraUsage: false } });
+			const writes = vi.spyOn(client, "intent");
+			press(DOWN);
+			press(ENTER);
+			await row(tui, CONTEXT, "500k");
+			const warnings = { contextTokens: 500_000, anthropicExtraUsage: false };
+			expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings });
+			expect(destination()).toEqual(warnings);
+			press(DOWN);
+			await row(tui, ANTHROPIC, "false");
+			press(ENTER);
+			await row(tui, ANTHROPIC, "true");
+			expect(writes).toHaveBeenLastCalledWith("set_settings", {
+				warnings: { ...warnings, anthropicExtraUsage: true },
+			});
+			expect(destination()).toEqual({ ...warnings, anthropicExtraUsage: true });
+			await reopen("true", "500k");
+		});
+
+		it("preserves an opt-out saved in the in-process host's store, not the terminal's", async () => {
+			const storage = new InMemorySettingsStorage();
+			const host = SettingsManager.fromStorage(storage, { profile });
+			// Only the host uses the injected store. The terminal still reads its own settings file.
+			vi.spyOn(SettingsManager, "create").mockReturnValueOnce(host);
+			const { tui, client, press, saved, reopen } = await warningsSelector();
+			await row(tui, ANTHROPIC, "true", "350k");
+			const local = saved();
+			const other = SettingsManager.fromStorage(storage, { profile });
+			other.setWarnings({ anthropicExtraUsage: false });
+			await other.flush();
+
+			const writes = vi.spyOn(client, "intent");
+			press(DOWN);
+			press(ENTER);
+			await row(tui, CONTEXT, "500k");
+			const warnings = { anthropicExtraUsage: false, contextTokens: 500_000 };
+			expect(writes).toHaveBeenCalledWith("set_settings", { warnings });
+			const raw = SettingsManager.fromStorage(storage).getGlobalSettings();
+			expect((profile ? raw.profiles?.work : raw)?.warnings).toStrictEqual(warnings);
+			expect(saved()).toStrictEqual(local);
+			await reopen("false", "500k");
+		});
+
+		it("reads the destination when a queued warning write runs", async () => {
+			const { harness, tui, press, destination } = await warningsSelector();
+			const other = await harness.connect();
+			const first = deferAcknowledgement(tui);
+			press(ENTER);
+			await first.accepted;
+			press(DOWN);
+			press(ENTER);
+			await waitForScreen(tui, "Checking Context usage");
+			expect(first.writes).toHaveBeenCalledTimes(1);
+			await other.intent("set_settings", { warnings: { anthropicExtraUsage: true } });
+			first.release();
+			await row(tui, CONTEXT, "500k");
+			const warnings = { anthropicExtraUsage: true, contextTokens: 500_000 };
+			expect(first.writes).toHaveBeenLastCalledWith("set_settings", { warnings });
+			expect(destination()).toEqual(warnings);
+		});
+
+		it("retains the last verified custom threshold and choices when readback fails", async () => {
+			const { harness, tui, press, destination } = await warningsSelector();
+			const other = await harness.connect();
+			await other.intent("set_settings", { warnings: { contextTokens: 575_123 } });
+			press(ENTER);
+			await row(tui, ANTHROPIC, "false", "575123");
+			const readback = failSettingsReads(tui);
+			press(ENTER);
+			await row(tui, ANTHROPIC, "unverified", "Could not verify");
+			readback.mockRestore();
+			press(DOWN);
+			await row(tui, CONTEXT, "unverified");
+			press(ENTER);
+			await row(tui, CONTEXT, "750k");
+			expect(destination()).toEqual({ anthropicExtraUsage: true, contextTokens: 750_000 });
+		});
+
+		it("sends no intent for an unreadable destination and retries after repair", async () => {
+			const { harness, tui, client, press, destination } = await warningsSelector({ contextTokens: 0 });
+			const file = join(harness.tempDir, "settings.json");
+			const original = readFileSync(file);
+			const malformed = '{"warnings":';
+			writeFileSync(file, malformed);
+			const writes = vi.spyOn(client, "intent");
+			press(ENTER);
+			await waitForScreen(tui, "Could not save");
+			expect(writes).not.toHaveBeenCalledWith("set_settings", expect.anything());
+			expect(readFileSync(file, "utf8")).toBe(malformed);
+			expect(harness.startup.session.settingsManager.getLoadError("global")).toBeNull();
+			await row(tui, ANTHROPIC, "true");
+			writeFileSync(file, original);
+			press(ENTER);
+			await row(tui, ANTHROPIC, "false");
+			expect(destination()).toEqual({ contextTokens: 0, anthropicExtraUsage: false });
+		});
+	});
+
+	it("keeps the global destination when another terminal remembers a profile before the edit", async () => {
+		const { harness, tui, client, saved, press, open } = await start(mode, undefined, { profiles: { work: {} } });
+		await open("Warnings");
+		press(ENTER);
+		await row(tui, ANTHROPIC, "true", "350k");
+		const other = outsideSettings(harness);
+		other.setWarnings({ anthropicExtraUsage: false });
+		other.setActiveProfile("work");
+		other.rememberActiveProfile();
+		await other.flush();
+		expect(saved().defaultProfile).toBe("work");
+		expect((await client.query("settings")).profile).toBe("");
+		press(DOWN);
+		press(ENTER);
+		await row(tui, CONTEXT, "500k");
+		expect((await client.query("settings")).profile).toBe("");
+		expect(saved().warnings).toStrictEqual({ anthropicExtraUsage: false, contextTokens: 500_000 });
+		expect(saved().defaultProfile).toBe("work");
+		expect(saved().profiles?.work).toEqual({});
+	});
+
+	it.each([CONTEXT, ANTHROPIC])("keeps the sibling inherited after editing %s in a profile", async (label) => {
+		const context = label === CONTEXT;
+		const initial = context ? { anthropicExtraUsage: false } : { contextTokens: 0 };
+		const { harness, tui, client, saved, press, open } = await start(
+			mode,
+			{ defaultProfile: "work" },
+			{ warnings: initial, profiles: { work: {} } },
+		);
+		await open("Warnings");
+		press(ENTER);
+		await row(tui, ANTHROPIC, context ? "false" : "true", context ? "350k" : "off");
+		if (context) press(DOWN);
+		press(ENTER);
+		await row(tui, label, context ? "500k" : "false");
+		const edited = context ? { contextTokens: 500_000 } : { anthropicExtraUsage: false };
+		expect(saved().profiles?.work?.warnings).toStrictEqual(edited);
+		expect(saved().warnings).toEqual(initial);
+		press(ESC);
+		press(ESC);
+		const other = outsideSettings(harness);
+		const changed = context ? { anthropicExtraUsage: true } : { contextTokens: 425_123 };
+		other.setWarnings(changed);
+		await other.flush();
+		await harness.startup.session.settingsManager.reload();
+		await open("Warnings");
+		press(ENTER);
+		await row(tui, ANTHROPIC, context ? "true" : "false");
+		press(DOWN);
+		await row(tui, CONTEXT, context ? "500k" : "425123");
+		expect((await client.query("settings")).warnings).toEqual({ ...edited, ...changed });
+		expect(saved().profiles?.work?.warnings).toStrictEqual(edited);
+	});
+});
 
 describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %s mode", (mode) => {
 	it.each([
