@@ -2,9 +2,11 @@
 
 All keyboard shortcuts can be customized via `~/.volt/agent/keybindings.json`. Each action can be bound to one or more keys.
 
-The config file uses the same namespaced keybinding ids that volt uses internally.
+Write a JSON object using the keybinding ids listed below. Volt accepts `//` line comments and trailing commas in objects and arrays. Run `/reload` to apply changes without restarting the session.
 
-After editing `keybindings.json`, run `/reload` in volt to apply the changes without restarting the session.
+If `keybindings.json` is unreadable, empty, invalid JSON, or not an object, Volt uses the default shortcuts at startup and keeps your current shortcuts on reload. Volt shows the reason and the full file path at startup and when you run `/reload`. Profile switches and extension reloads keep your shortcuts without showing the error.
+
+Fix the file and run `/reload` to apply your changes, or delete it and run `/reload` to restore the defaults. A missing file isn't an error.
 
 Extension shortcuts are actions too: each is named after the intent it invokes, such as `extension.intent.presets.cycle`, with the extension's key as its default. Bind that id to other keys, or to `[]` to turn the shortcut off. `/hotkeys` lists them under Extensions.
 
