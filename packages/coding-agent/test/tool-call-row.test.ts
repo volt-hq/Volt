@@ -16,7 +16,6 @@ import { PresentedMessageComponent } from "../src/modes/interactive/components/p
 import { ToolCallRow, type ToolCallRowOptions } from "../src/modes/interactive/components/tool-call-row.ts";
 import type { ToolCardWork } from "../src/modes/interactive/ui-node/tool-card.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
-import * as imageConvert from "../src/utils/image-convert.ts";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
@@ -344,10 +343,10 @@ describe("host-presented tool rows", () => {
 		component.dispose();
 	});
 
-	it("converts a non-PNG result image before Sixel shows it", async () => {
+	it("renders a non-PNG result image directly in Sixel", () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
-		const { component, requestRender } = row("custom_tool", undefined, {
+		const { component } = row("custom_tool", undefined, {
 			args: {},
 			argsComplete: true,
 			state: "done",
@@ -360,17 +359,18 @@ describe("host-presented tool rows", () => {
 			},
 		});
 		try {
-			expect(component.render(120).lines.join("\n")).not.toContain("\x1bP0;1;0q");
-			requestRender.mockClear();
-			await vi.waitFor(() => expect(component.render(120).lines.join("\n")).toContain("\x1bP0;1;0q"));
-			expect(requestRender).toHaveBeenCalled();
+			const frame = component.render(120);
+			expect(frame.images).toHaveLength(1);
+			const placement = frame.images[0]!;
+			expect(placement.protocol).toBe("sixel");
+			expect(placement.renderSequence(0, placement.rows)).toContain("\x1bP0;1;0q");
 		} finally {
 			component.dispose();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
 
-	it("describes an image it cannot convert where the terminal places PNG only", async () => {
+	it("renders WebP inline and describes an unrenderable image", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		const { component } = row("custom_tool", undefined, {
 			args: {},
@@ -380,45 +380,37 @@ describe("host-presented tool rows", () => {
 				content: [
 					{ type: "image", mimeType: "image/png", data: PNG },
 					{ type: "image", mimeType: "image/webp", data: WEBP },
+					{ type: "image", mimeType: "image/webp", data: Buffer.from("not-a-valid-webp").toString("base64") },
 				],
 				isError: false,
 				partial: false,
 			},
 		});
 		try {
-			await vi.waitFor(() => expect(component.settled).toBe(true));
-			expect(component.render(80).images).toHaveLength(1);
-			expect(text(component)).toContain("[Image: [image/webp] 1x1]");
+			expect(component.settled).toBe(true);
+			expect(component.render(80).images).toHaveLength(2);
+			expect(text(component)).toContain("[Image: [image/webp]]");
 		} finally {
 			component.dispose();
 		}
 	});
 
-	it("does not apply or render-request a conversion after disposal", async () => {
+	it("renders empty after disposal", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
-		const conversion = Promise.withResolvers<{ data: string; mimeType: string } | null>();
-		vi.spyOn(imageConvert, "convertToPng").mockReturnValue(conversion.promise);
-		try {
-			const { component, requestRender } = row("custom_tool", undefined, {
-				args: {},
-				argsComplete: true,
-				state: "done",
-				result: {
-					content: [{ type: "image", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP8=" }],
-					isError: false,
-					partial: false,
-				},
-			});
-			requestRender.mockClear();
-			component.dispose();
-			conversion.resolve({ data: PNG, mimeType: "image/png" });
-			await conversion.promise;
-			await Promise.resolve();
-			expect(requestRender).not.toHaveBeenCalled();
-			expect(component.render(80).lines).toEqual([]);
-		} finally {
-			vi.restoreAllMocks();
-		}
+		const { component, requestRender } = row("custom_tool", undefined, {
+			args: {},
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [{ type: "image", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP8=" }],
+				isError: false,
+				partial: false,
+			},
+		});
+		requestRender.mockClear();
+		component.dispose();
+		expect(requestRender).not.toHaveBeenCalled();
+		expect(component.render(80).lines).toEqual([]);
 	});
 });
 
