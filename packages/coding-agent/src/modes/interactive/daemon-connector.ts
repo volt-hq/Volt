@@ -297,9 +297,12 @@ export class DaemonConnector implements ConversationConnector {
 						...(this.projectTrust === undefined ? {} : { projectTrust: this.projectTrust }),
 					});
 					time(opened.spawned ? "daemon.conversationOpen(spawned)" : "daemon.conversationOpen(attached)");
-					if (this.stopped) {
+					// Given up meanwhile, it is not where the client is: nothing of it is tracked.
+					if (this.stopped || options.signal?.aborted) {
 						await transport.close();
-						throw new ConversationUnavailableError("The TUI stopped");
+						throw new ConversationUnavailableError(
+							this.stopped ? "The TUI stopped" : "The TUI went back to the conversation it left",
+						);
 					}
 					this.opened(located, opened.sessionId, opened.sessionDir, opened.workspaceName, transport);
 					const { storedCwd } = located;
