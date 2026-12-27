@@ -277,9 +277,9 @@ const LISTS: ReadonlyArray<{
 		command: "/resume",
 		pointer: "›",
 		most: 10,
-		// The conversation the TUI shows is the twentieth. A session is listed once it has a message.
+		// A session is listed once it has a message; the conversation the TUI shows has none.
 		prepare: async (harness) => {
-			for (const [index, content] of numbered("session", 19).entries()) {
+			for (const [index, content] of numbered("session", 20).entries()) {
 				const manager = await SessionManager.create(harness.startup.cwd, harness.sessionDir);
 				await manager.logWriter.appendMessage({ role: "user", content, timestamp: Date.UTC(2026, 0, 1, 0, index) });
 				await manager.closePersistence();
@@ -287,7 +287,8 @@ const LISTS: ReadonlyArray<{
 		},
 		entries: async (tui) => {
 			const { sessions } = await tui.store.client.query("sessions");
-			return [...sessions]
+			return sessions
+				.filter((session) => !session.current)
 				.sort((left, right) => Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt))
 				.map((session) => session.sessionName ?? session.firstMessage);
 		},

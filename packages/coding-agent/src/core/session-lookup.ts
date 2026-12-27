@@ -18,6 +18,11 @@ import {
 	type SessionReference,
 } from "./session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME } from "./session-store/index.ts";
+import { oneLine } from "./tools/present-utils.ts";
+import { stripTerminalControls } from "./ui/ansi-tokens.ts";
+
+/** How many of the sessions a prefix fits its error lists. */
+const MAX_LISTED_SESSIONS = 10;
 
 /** A session argument resolved: a JSONL file to import, a session of this project or of another, or none. */
 export type ResolvedSession =
@@ -57,8 +62,8 @@ async function findExactSessionInfoInStore(
 /**
  * The stored session `sessionId`: in `sessionDir` when given, else in the
  * directories in `first`, then in the default store. A store that cannot be
- * read is skipped; when none could be read, the lookup fails with their
- * errors.
+ * read is skipped; when none could be read, the lookup fails with the error
+ * of the only one, or with those of all.
  */
 export async function findSessionByExactId(
 	sessionId: string,
@@ -93,6 +98,7 @@ export async function findSessionByExactId(
 		if (info) return { ref: info.ref, cwd: info.cwd };
 	}
 	if (readableStores === 0 && storeErrors.length > 0) {
+		if (storeErrors.length === 1) throw storeErrors[0];
 		throw new AggregateError(storeErrors, "Could not look up an exact session ID in any session store");
 	}
 	return undefined;
@@ -111,9 +117,27 @@ export async function findLocalSessionByExactId(
 }
 
 /**
+ * The session whose id starts with `prefix`, if any. When several do, throws
+ * an error that lists them in the order given.
+ */
+function findByIdPrefix(sessions: readonly SessionInfo[], prefix: string): SessionInfo | undefined {
+	const matches = sessions.filter((session) => session.id.startsWith(prefix));
+	if (matches.length <= 1) return matches[0];
+
+	const lines = matches.slice(0, MAX_LISTED_SESSIONS).map((session) => {
+		const title = oneLine(stripTerminalControls(session.name ?? session.firstMessage));
+		return `  ${session.id}  ${title}${session.origin === "subagent" ? " (subagent)" : ""}`;
+	});
+	if (matches.length > MAX_LISTED_SESSIONS) lines.push(`  and ${matches.length - MAX_LISTED_SESSIONS} more`);
+	throw new Error([`'${prefix}' fits ${matches.length} sessions. Give more of the ID:`, ...lines].join("\n"));
+}
+
+/**
  * Resolve a `--session`/`--fork` argument: a file path is a JSONL file to
  * import; an exact id is looked up by index; a prefix matches this
- * project's sessions first, then every project's.
+ * project's sessions first, then, when none fits, every project's. A prefix
+ * must fit only one session where it is looked up; otherwise this throws an
+ * error that lists those it fits, newest first.
  */
 export async function resolveSessionArgument(
 	sessionArg: string,
@@ -135,11 +159,11 @@ export async function resolveSessionArgument(
 
 	// Prefix matching intentionally remains visible-session enumeration.
 	const localSessions = await SessionManager.list(cwd, sessionDir);
-	const localPrefixMatch = localSessions.find((session) => session.id.startsWith(sessionArg));
+	const localPrefixMatch = findByIdPrefix(localSessions, sessionArg);
 	if (localPrefixMatch) return { type: "local", ref: localPrefixMatch.ref };
 
 	const allSessions = await SessionManager.listAll(sessionDir);
-	const globalMatch = allSessions.find((session) => session.id.startsWith(sessionArg));
+	const globalMatch = findByIdPrefix(allSessions, sessionArg);
 	if (globalMatch) return { type: "global", ref: globalMatch.ref, cwd: globalMatch.cwd };
 
 	return { type: "not_found", arg: sessionArg };

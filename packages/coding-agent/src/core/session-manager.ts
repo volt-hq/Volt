@@ -2208,10 +2208,17 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const resolvedPath = resolvePath(inputPath);
 		if (persist && sessionDir !== undefined) ensurePrivateDirectorySync(normalizePath(sessionDir));
-		if (existsSync(resolvedPath)) hardenPrivateRegularFileSync(resolvedPath);
-		const sourceEntries = loadEntriesFromFile(resolvedPath);
-		if (sourceEntries.length === 0) throw new Error(`Cannot import invalid session JSONL: ${resolvedPath}`);
-		const header = assertCurrentSessionSnapshot(sourceEntries);
+		if (!existsSync(resolvedPath)) throw new Error(`File not found: ${resolvedPath}`);
+		let sourceEntries: FileEntry[];
+		let header: SessionSnapshotHeader;
+		try {
+			if (hardenPrivateRegularFileSync(resolvedPath).size === 0) throw new Error("the file is empty");
+			sourceEntries = loadEntriesFromFile(resolvedPath);
+			if (sourceEntries.length === 0) throw new Error("it is not a session exported by Volt");
+			header = assertCurrentSessionSnapshot(sourceEntries);
+		} catch (error) {
+			throw new Error(`Cannot import ${resolvedPath}: ${errorMessage(error)}`, { cause: error });
+		}
 		const cwd = targetCwd ?? header.cwd;
 
 		// The snapshot as a session of its own, in memory: the source of the imported branch.
