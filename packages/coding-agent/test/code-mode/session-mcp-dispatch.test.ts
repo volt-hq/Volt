@@ -52,6 +52,7 @@ describe("code mode MCP dispatch in a session", () => {
 	let seen: SeenEvent[];
 	let serverCalls: Array<{ name: string; arguments: unknown }>;
 	let heldServer: HeldMcpServer;
+	let heldMetadata: McpMetadataCache;
 
 	beforeEach(() => {
 		tempDir = join(tmpdir(), `volt-code-mode-mcp-dispatch-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -60,6 +61,7 @@ describe("code mode MCP dispatch in a session", () => {
 		seen = [];
 		serverCalls = [];
 		heldServer = new HeldMcpServer();
+		heldMetadata = new McpMetadataCache({ agentDir });
 	});
 
 	afterEach(async () => {
@@ -129,7 +131,7 @@ describe("code mode MCP dispatch in a session", () => {
 		const manager = new McpManager({
 			config: finalizeMcpConfig(merged),
 			clientFactory: heldLimit === undefined ? noteServer : heldServer.clientFactory,
-			metadataCache: new McpMetadataCache({ agentDir }),
+			metadataCache: heldLimit === undefined ? new McpMetadataCache({ agentDir }) : heldMetadata,
 			outputStore: new McpOutputStore({ agentDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
 			auditLogger: new McpAuditLogger(agentDir),
 		});
@@ -297,6 +299,39 @@ describe("code mode MCP dispatch in a session", () => {
 		await heldServer.expectArrivals(["first", "second"]);
 		heldServer.release("second");
 		expect(await both).toMatchObject([{ text: "first done" }, { text: "second done" }]);
+		expect(heldServer.peak).toBe(1);
+	});
+
+	it("keeps one slot from a script's cold listing through invocation, shared with independent discovery", async () => {
+		const session = await createSession({ agentMode: "build", heldLimit: 1 });
+		const call = scriptCalls(session);
+		const path = ["mcp", "fake", "wait"];
+		// A running script keeps the bindings it captured before this cache entry went away.
+		heldMetadata.delete("fake");
+		heldServer.holdNextListing = "script metadata";
+		const first = call(path, { label: "first" });
+		await heldServer.expectArrivals(["script metadata"]);
+		heldServer.holdNextListing = "discovery";
+		const discovery = session.getMcpManager()!.connectServer("FAKE");
+		await heldServer.expectArrivals(["script metadata"]);
+		heldServer.release("script metadata");
+		await heldServer.expectArrivals(["script metadata", "first"]);
+		heldServer.release("first");
+		expect(await first).toMatchObject({ text: "first done" });
+		await heldServer.expectArrivals(["script metadata", "first", "discovery"]);
+		const second = call(path, { label: "second" });
+		await vi.waitFor(() =>
+			expect(seen.map((event) => event.type)).toEqual(["tool_call", "tool_result", "tool_call"]),
+		);
+		await heldServer.expectArrivals(["script metadata", "first", "discovery"]);
+		heldServer.release("discovery");
+		expect(await discovery).toMatchObject({ server: { status: "ready" } });
+		await heldServer.expectArrivals(["script metadata", "first", "discovery", "second"]);
+		heldServer.release("second");
+		expect(await second).toMatchObject({ text: "second done" });
+		const full = ["fake.tools", "fake.resources", "fake.prompts"];
+		expect(heldServer.listings).toEqual([...full, "fake.tools", ...full]);
+		expect(heldServer.connections).toEqual(["fake"]);
 		expect(heldServer.peak).toBe(1);
 	});
 

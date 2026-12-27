@@ -111,12 +111,13 @@ describe("a frame that waits for something outside Volt", () => {
 		{ harness, conversation }: Fixture,
 		servers: Record<string, unknown>,
 		clientFactory: McpClientFactory,
+		settings: Record<string, unknown> = {},
 	): McpManager {
 		const agentDir = harness.tempDir;
 		const merged = createEmptyMcpMergedConfig();
 		mergeMcpConfigFile(
 			merged,
-			{ servers },
+			{ servers, settings },
 			sourceForMcpConfigPath(join(agentDir, "mcp.json"), {
 				scope: "user",
 				label: "test",
@@ -148,12 +149,15 @@ describe("a frame that waits for something outside Volt", () => {
 	}
 
 	/** Servers that run one call at a time; a read of the resource `slot` holds the first one's until the test releases it. */
-	async function holdSlot(fixture: Fixture, servers: string[]): Promise<HeldMcpServer> {
+	async function holdSlot(fixture: Fixture, servers: string[], connectTimeoutMs?: number): Promise<HeldMcpServer> {
 		const held = new HeldMcpServer();
 		const manager = useMcpServers(
 			fixture,
-			Object.fromEntries(servers.map((id) => [id, { command: "fake-mcp", maxConcurrentCalls: 1 }])),
+			Object.fromEntries(
+				servers.map((id) => [id, { command: "fake-mcp", maxConcurrentCalls: 1, connectTimeoutMs }]),
+			),
 			held.clientFactory,
+			{ connectTimeoutMs: 3000 },
 		);
 		cleanups.push(() => held.releaseAll());
 		void manager.readResource(servers[0]!, "slot", { surface: "local" });
@@ -217,7 +221,17 @@ describe("a frame that waits for something outside Volt", () => {
 		expect(answered).toBe(false);
 	}
 
+	const inspections: { query: QueryName; params: object; answer: object }[] = [
+		{ query: "mcp.tools", params: {}, answer: { tools: [{ name: "wait", inputSchema: { type: "object" } }] } },
+		{
+			query: "mcp.tool",
+			params: { tool: "wait" },
+			answer: { tool: { name: "wait", inputSchema: { type: "object" } } },
+		},
+	];
+
 	it.each<{ query: QueryName; params: object; request?: string; answer: object }>([
+		...inspections,
 		{ query: "mcp.resources", params: {}, answer: { action: "list_resources", resources: [] } },
 		{
 			query: "mcp.resource",
@@ -234,12 +248,14 @@ describe("a frame that waits for something outside Volt", () => {
 		},
 	])("$query at the server's limit holds nothing back, and is answered once the slot frees", async (testCase) => {
 		const fixture = await setup();
-		const server = await holdSlot(fixture, ["busy"]);
+		const server = await holdSlot(fixture, ["busy", "idle"]);
 		const client = await connect(fixture);
 
 		const waiting = client.query(testCase.query, { server: "busy", ...testCase.params } as QueryParams<QueryName>);
 		await expectNothingHeld(client, waiting);
+		await expect(client.query("mcp.tools", { server: "idle" })).resolves.toMatchObject({ tools: [{ name: "wait" }] });
 		await server.expectArrivals(["slot"]);
+		expect(server.listings).toEqual(["idle.tools"]);
 
 		server.release("slot");
 		if (testCase.request !== undefined) {
@@ -247,11 +263,14 @@ describe("a frame that waits for something outside Volt", () => {
 			server.release(testCase.request);
 		}
 		await expect(waiting).resolves.toMatchObject(testCase.answer);
+		if (testCase.query === "mcp.tools" || testCase.query === "mcp.tool") {
+			expect(server.listings).toEqual(["idle.tools", "busy.tools"]);
+		}
 		expect(server.peak).toBe(1);
 	});
 
-	it.each(["mcp.disconnect", "mcp.set_enabled", "reload"])(
-		"%s can overtake a waiting read without letting it reconnect",
+	it.each(["mcp.disconnect", "mcp.set_enabled", "reload", "eager reload"])(
+		"%s can overtake a waiting read and inspection without letting them reconnect",
 		async (intent) => {
 			const server = new HeldMcpServer();
 			const factory = vi
@@ -281,46 +300,75 @@ describe("a frame that waits for something outside Volt", () => {
 				if (frame.type === "query_error") errors.push(frame);
 			});
 			const waiting = client.query("mcp.resource", { server: "busy", resourceUri: "obsolete" });
+			const inspection = client.query("mcp.tools", { server: "busy" });
+			const withdrawn = Promise.allSettled([waiting, inspection]);
 			await expectNothingHeld(client, waiting);
 			await client.waitForIdle();
 			await expect(client.query("mcp.resources", { server: "idle" })).resolves.toMatchObject({ server: "idle" });
 			await server.expectArrivals(["slot"]);
-			if (intent === "reload") {
-				await client.intent("reload");
+			expect(server.listings).toEqual(["idle.resources"]);
+			if (intent === "reload" || intent === "eager reload") {
+				if (intent === "eager reload") {
+					const busy = { ...lazy, lifecycle: "eager", connectTimeoutMs: 2000 };
+					writeFileSync(
+						join(fixture.harness.tempDir, "mcp.json"),
+						JSON.stringify({ servers: { busy, idle: lazy } }),
+					);
+					const startup = vi.spyOn(McpManager.prototype, "startEagerServers");
+					cleanups.push(() => startup.mockRestore());
+					vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+					cleanups.push(() => vi.useRealTimers());
+					const reload = client.intent("reload");
+					await vi.waitFor(() => expect(startup).toHaveBeenCalled());
+					expect(fixture.conversation.session.getMcpManager()).toBe(manager);
+					await vi.advanceTimersByTimeAsync(2000);
+					await reload;
+				} else await client.intent("reload");
 				expect(fixture.conversation.session.getMcpManager()).not.toBe(manager);
 			} else if (intent === "mcp.set_enabled") {
 				await client.intent(intent, { server: "busy", enabled: false });
 				await client.intent(intent, { server: "busy", enabled: true });
 			} else await client.intent(intent, { server: "busy" });
-			await expect(waiting).rejects.toThrow("cancelled before it ran");
+			for (const result of await withdrawn) {
+				expect(result).toMatchObject({
+					status: "rejected",
+					reason: { message: expect.stringContaining("cancelled before it ran") },
+				});
+			}
+			expect(errors).toHaveLength(2);
 			server.releaseAll();
 			await holder;
 			await server.expectArrivals(["slot"]);
 			expect(server.connections).toEqual(["busy", "idle"]);
+			expect(server.listings).toEqual(["idle.resources"]);
+			await expect(client.query("mcp.tools", { server: "busy" })).resolves.toMatchObject({
+				tools: [{ name: "wait" }],
+			});
+			expect(server.listings).toEqual(["idle.resources", "busy.tools"]);
 			await expect(client.query("mcp.resource", { server: "busy", resourceUri: "fresh" })).resolves.toMatchObject({
 				result: { content: expect.stringContaining("fresh done") },
 			});
 			expect(server.connections).toEqual(["busy", "idle", "busy"]);
 			expect(server.arrivals).toEqual(["slot", "fresh"]);
-			expect(errors).toHaveLength(1);
+			expect(errors).toHaveLength(2);
 		},
 	);
 
-	it.each<{ query: QueryName; params: object; answer: object }>([
-		{ query: "mcp.tools", params: {}, answer: { tools: [{ name: "wait" }] } },
-		{ query: "mcp.tool", params: { tool: "wait" }, answer: { tool: { name: "wait" } } },
-	])("$query of a server that does not answer holds nothing back", async ({ query, params, answer }) => {
-		const fixture = await setup();
-		const answers = gate();
-		useMcpServers(fixture, { silent: { command: "fake-mcp" } }, { connect: connectAfter(answers.opened) });
-		const client = await connect(fixture);
+	it.each(inspections)(
+		"$query of a server that does not answer holds nothing back",
+		async ({ query, params, answer }) => {
+			const fixture = await setup();
+			const answers = gate();
+			useMcpServers(fixture, { silent: { command: "fake-mcp" } }, { connect: connectAfter(answers.opened) });
+			const client = await connect(fixture);
 
-		const waiting = client.query(query, { server: "silent", ...params } as QueryParams<QueryName>);
-		await expectNothingHeld(client, waiting);
+			const waiting = client.query(query, { server: "silent", ...params } as QueryParams<QueryName>);
+			await expectNothingHeld(client, waiting);
 
-		answers.open();
-		await expect(waiting).resolves.toMatchObject(answer);
-	});
+			answers.open();
+			await expect(waiting).resolves.toMatchObject(answer);
+		},
+	);
 
 	it("subscription_usage of a provider that does not answer holds nothing back", async () => {
 		const answers = gate();
@@ -397,6 +445,71 @@ describe("a frame that waits for something outside Volt", () => {
 
 		server.release("slot");
 		await expect(waiting).resolves.toMatchObject({ server: "busy" });
+	});
+
+	describe.each([
+		{ intent: "mcp.connect", override: 1500, deadline: 1500 },
+		{ intent: "mcp.refresh", override: undefined, deadline: 3000 },
+	])("ordered $intent", ({ intent, override, deadline }) => {
+		async function queueRefresh() {
+			const fixture = await setup();
+			const server = await holdSlot(fixture, ["busy"], override);
+			const client = await connectRaw(fixture);
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			cleanups.push(() => vi.useRealTimers());
+			const send = (intentId: string) => client.send({ type: intent, intentId, input: { server: "BUSY" } });
+			const answers = () => client.frames.filter((frame) => "intentId" in frame || "queryId" in frame);
+			send("first");
+			client.query("after", "settings");
+			await vi.advanceTimersByTimeAsync(deadline - 1);
+			expect(answers()).toEqual([]);
+			expect(server.connections).toEqual(["busy"]);
+			expect(server.listings).toEqual([]);
+			return { server, send, answers };
+		}
+
+		it("withdraws an expired wait, answers the following query and permits a retry", async () => {
+			const { server, send, answers } = await queueRefresh();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(answers()).toMatchObject([
+				{
+					type: "rejected",
+					intentId: "first",
+					reason: { message: `Timed out after ${deadline} ms waiting for a slot on MCP server busy` },
+				},
+				{ type: "result", queryId: "after" },
+			]);
+			server.release("slot");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(server.connections).toEqual(["busy"]);
+			expect(server.listings).toEqual([]);
+			send("retry");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(answers()).toHaveLength(3);
+			expect(answers().at(-1)).toMatchObject({
+				type: "accepted",
+				intentId: "retry",
+				result: { server: { status: "ready" } },
+			});
+			expect(server.listings).toEqual(["busy.tools", "busy.resources", "busy.prompts"]);
+		});
+
+		it("keeps an admitted listing running past the deadline and answers in order", async () => {
+			const { server, answers } = await queueRefresh();
+			server.holdNextListing = "listing";
+			server.release("slot");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(server.arrivals).toEqual(["slot", "listing"]);
+			await vi.advanceTimersByTimeAsync(deadline);
+			expect(answers()).toEqual([]);
+			server.release("listing");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(answers()).toMatchObject([
+				{ type: "accepted", intentId: "first", result: { server: { status: "ready" } } },
+				{ type: "result", queryId: "after" },
+			]);
+			expect(server.listings).toEqual(["busy.tools", "busy.resources", "busy.prompts"]);
+		});
 	});
 
 	it("still starts after an mcp.connect sent before it", async () => {

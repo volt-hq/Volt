@@ -457,12 +457,7 @@ export class McpManager {
 				(supervisor.server.lifecycle === "eager" || supervisor.server.lifecycle === "keep-alive"),
 		);
 		await Promise.allSettled(
-			eager.map((supervisor) =>
-				supervisor.refreshMetadata(
-					signal,
-					options.trustedReadsOnly ? getRestrictedMetadataRefresh(supervisor.server) : undefined,
-				),
-			),
+			eager.map((supervisor) => this.refreshForConnect(supervisor, signal, options.trustedReadsOnly)),
 		);
 	}
 
@@ -481,7 +476,7 @@ export class McpManager {
 		return server?.enabled === true && serverTrustsResourceReads(server);
 	}
 
-	/** Tool calls and resource and prompt requests of the server that may run at once, across the process. */
+	/** Concurrent tool calls, resource and prompt requests, and independent discovery per server across the process. */
 	getMaxConcurrentCalls(serverId: string): number {
 		return this.getSupervisor(serverId).server.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
 	}
@@ -495,7 +490,7 @@ export class McpManager {
 	/** Bind the wait to this manager and this server's current lifetime, not to the connection's idle timer. */
 	private prepareServerOperation<T>(
 		supervisor: McpServerSupervisor,
-		run: (supervisor: McpServerSupervisor) => Promise<T>,
+		run: (supervisor: McpServerSupervisor, lifetime: AbortSignal) => Promise<T>,
 		caller: AbortSignal | undefined,
 	): McpServerOperation<T> {
 		let admission = this.admissions.get(supervisor);
@@ -513,7 +508,7 @@ export class McpManager {
 			run: () => {
 				// A scheduler can reserve several calls before starting the first one.
 				if (signal.aborted) throw new CodeModeCallNotStartedError(signal.reason);
-				return run(supervisor);
+				return run(supervisor, signal);
 			},
 		};
 	}
@@ -521,7 +516,7 @@ export class McpManager {
 	/** Scripts submit their prepared operation to their own scheduler instead, taking the same slot exactly once. */
 	private withServerSlot<T>(
 		supervisor: McpServerSupervisor,
-		request: (supervisor: McpServerSupervisor) => Promise<T>,
+		request: (supervisor: McpServerSupervisor, lifetime: AbortSignal) => Promise<T>,
 		caller: AbortSignal | undefined,
 	): Promise<T> {
 		const { server, limit, run, signal } = this.prepareServerOperation(supervisor, request, caller);
@@ -642,11 +637,42 @@ export class McpManager {
 		if (options.restrictedTrustedRead && !serverHasTrustedReads(supervisor.server)) {
 			throw new Error(`MCP server has no configured trusted reads: ${serverId}`);
 		}
-		await supervisor.refreshMetadata(
-			signal,
-			options.restrictedTrustedRead ? getRestrictedMetadataRefresh(supervisor.server) : undefined,
-		);
+		await this.refreshForConnect(supervisor, signal, options.restrictedTrustedRead);
 		return { action: "connect", server: supervisor.getSummary() };
+	}
+
+	/** Ordered intents and startup must not wait indefinitely for capacity. Transport timeouts start separately. */
+	private async refreshForConnect(
+		supervisor: McpServerSupervisor,
+		signal: AbortSignal | undefined,
+		restricted: boolean | undefined,
+	): Promise<void> {
+		const timeoutMs = getServerTimeoutMs(supervisor.server, this.config.settings, "connect");
+		const expiresAt = performance.now() + timeoutMs;
+		const deadline = new AbortController();
+		const timeoutError = () =>
+			new Error(`Timed out after ${timeoutMs} ms waiting for a slot on MCP server ${supervisor.server.id}`);
+		const timer = setTimeout(() => deadline.abort(timeoutError()), timeoutMs);
+		try {
+			await this.withServerSlot(
+				supervisor,
+				(server) => {
+					clearTimeout(timer);
+					// A slot can be handed off before the event loop runs an overdue timer.
+					if (performance.now() >= expiresAt) throw timeoutError();
+					return server.refreshMetadata(
+						signal,
+						restricted ? getRestrictedMetadataRefresh(server.server) : undefined,
+					);
+				},
+				signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
+			);
+		} catch (error) {
+			if (error instanceof CodeModeCallNotStartedError) deadline.signal.throwIfAborted();
+			throw error;
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	async disconnectServer(serverId: string): Promise<{ action: "disconnect"; server: McpServerSummary }> {
@@ -821,13 +847,8 @@ export class McpManager {
 		metadataHash?: string;
 		stale: boolean;
 	}> {
-		const supervisor = this.getEnabledSupervisor(serverId);
-		if (options.restrictedTrustedRead && !serverHasTrustedToolReads(supervisor.server)) {
-			throw new Error(`MCP server has no configured trusted tool reads: ${serverId}`);
-		}
-		const metadata = options.restrictedTrustedRead
-			? await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH)
-			: await this.getFreshToolMetadata(supervisor, signal).catch(() => supervisor.cachedMetadata);
+		const supervisor = this.getInspectionSupervisor(serverId, options.restrictedTrustedRead);
+		const metadata = await this.inspectTools(supervisor, signal, options.restrictedTrustedRead);
 		if (!metadata) {
 			return { action: "list_tools", server: supervisor.server.id, tools: [], stale: true };
 		}
@@ -960,11 +981,11 @@ export class McpManager {
 		context: McpGatewayExecutionContext,
 		signal?: AbortSignal,
 	): Promise<unknown> {
-		const supervisor = this.getEnabledSupervisor(requireString(input.server, "server"));
+		const supervisor = this.getInspectionSupervisor(
+			requireString(input.server, "server"),
+			context.restrictedTrustedRead,
+		);
 		const server = supervisor.server;
-		if (context.restrictedTrustedRead && !serverHasTrustedToolReads(server)) {
-			throw new Error(`MCP server has no configured trusted tool reads: ${server.id}`);
-		}
 		if (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit <= 0)) {
 			throw new Error("MCP list_tools limit must be a positive integer");
 		}
@@ -975,12 +996,9 @@ export class McpManager {
 			context.restrictedTrustedRead ||
 			this.isSupervisorMetadataStale(supervisor, metadata, TOOL_METADATA_CATEGORIES)
 		) {
-			try {
-				metadata = toMcpDiscoveryMetadata(await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH));
-			} catch (error) {
-				if (context.restrictedTrustedRead || signal?.aborted) throw error;
-				if (metadata?.configHash !== hashMcpServerConfig(server)) metadata = undefined;
-			}
+			const refreshed = await this.refreshInspectedTools(supervisor, signal, context.restrictedTrustedRead);
+			metadata = refreshed ? toMcpDiscoveryMetadata(refreshed) : this.metadataCache.getDiscovery(server.id);
+			if (metadata?.configHash !== hashMcpServerConfig(server)) metadata = undefined;
 		}
 		const tools = (metadata?.tools ?? [])
 			.filter((tool) => serverMatchesToolFilters(server, tool.name))
@@ -1055,13 +1073,8 @@ export class McpManager {
 		signal?: AbortSignal,
 		options: { restrictedTrustedRead?: boolean } = {},
 	): Promise<unknown> {
-		const supervisor = this.getEnabledSupervisor(serverId);
-		if (options.restrictedTrustedRead && !serverHasTrustedToolReads(supervisor.server)) {
-			throw new Error(`MCP server has no configured trusted tool reads: ${serverId}`);
-		}
-		const metadata = options.restrictedTrustedRead
-			? await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH)
-			: await this.getFreshToolMetadata(supervisor, signal).catch(() => supervisor.cachedMetadata);
+		const supervisor = this.getInspectionSupervisor(serverId, options.restrictedTrustedRead);
+		const metadata = await this.inspectTools(supervisor, signal, options.restrictedTrustedRead);
 		if (!metadata) {
 			return {
 				action: "describe",
@@ -1389,9 +1402,9 @@ export class McpManager {
 	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string; shaped: S }> {
 		let metadata: McpServerMetadata;
 		try {
-			metadata = context.restrictedTrustedRead
-				? await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH)
-				: await this.getFreshToolMetadata(supervisor, signal);
+			// Gateway, direct and script calls already hold their slot through revalidation and invocation.
+			const cached = context.restrictedTrustedRead ? undefined : this.freshToolMetadata(supervisor);
+			metadata = cached ?? (await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH));
 		} catch (error) {
 			throw toolUnavailable(error);
 		}
@@ -1524,15 +1537,53 @@ export class McpManager {
 		);
 	}
 
-	private async getFreshToolMetadata(
-		supervisor: McpServerSupervisor,
-		signal?: AbortSignal,
-	): Promise<McpServerMetadata> {
+	private freshToolMetadata(supervisor: McpServerSupervisor): McpServerMetadata | undefined {
 		const cached = supervisor.cachedMetadata;
-		if (cached && !this.isSupervisorMetadataStale(supervisor, cached, TOOL_METADATA_CATEGORIES)) {
-			return cached;
+		return this.isSupervisorMetadataStale(supervisor, cached, TOOL_METADATA_CATEGORIES) ? undefined : cached;
+	}
+
+	private getInspectionSupervisor(serverId: string, restricted: boolean | undefined): McpServerSupervisor {
+		const supervisor = this.getEnabledSupervisor(serverId);
+		if (restricted && !serverHasTrustedToolReads(supervisor.server)) {
+			throw new Error(`MCP server has no configured trusted tool reads: ${serverId}`);
 		}
-		return supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH);
+		return supervisor;
+	}
+
+	private async inspectTools(
+		supervisor: McpServerSupervisor,
+		signal: AbortSignal | undefined,
+		restricted: boolean | undefined,
+	): Promise<McpServerMetadata | undefined> {
+		const cached = restricted ? undefined : this.freshToolMetadata(supervisor);
+		if (cached) return cached;
+		return (await this.refreshInspectedTools(supervisor, signal, restricted)) ?? supervisor.cachedMetadata;
+	}
+
+	/** Return the refresh result, or undefined to read the current cache. Never catch a withdrawn wait. */
+	private refreshInspectedTools(
+		supervisor: McpServerSupervisor,
+		signal: AbortSignal | undefined,
+		restricted: boolean | undefined,
+	): Promise<McpServerMetadata | undefined> {
+		return this.withServerSlot(
+			supervisor,
+			async (server, lifetime) => {
+				// Another request may have filled the cache while this one waited. Check without cloning schemas.
+				if (!restricted) {
+					const cached = this.metadataCache.getDiscovery(server.server.id);
+					if (!this.isSupervisorMetadataStale(server, cached, TOOL_METADATA_CATEGORIES)) return undefined;
+				}
+				try {
+					return await server.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH);
+				} catch (error) {
+					// A shared handshake can fail because a different caller aborted it.
+					if (restricted || lifetime.aborted) throw error;
+					return undefined;
+				}
+			},
+			signal,
+		);
 	}
 
 	private findSupervisor(serverId: string): McpServerSupervisor | undefined {

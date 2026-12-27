@@ -26,6 +26,8 @@ export class HeldMcpServer {
 	readonly connections: string[] = [];
 	readonly listings: string[] = [];
 	readOnlyHint: boolean | undefined;
+	/** When set, hold just the next tools listing under this label, like a tool call. */
+	holdNextListing: string | undefined;
 	/** The most requests the server ran at once. */
 	peak = 0;
 	private running = 0;
@@ -38,8 +40,13 @@ export class HeldMcpServer {
 			this.connections.push(id);
 			return {
 				getServerVersion: () => ({ name: "held", version: "1.0.0" }),
-				listTools: async () => {
+				listTools: async ({ signal }) => {
 					this.listings.push(`${id}.tools`);
+					const label = this.holdNextListing;
+					if (label !== undefined) {
+						this.holdNextListing = undefined;
+						await this.hold(label, signal);
+					}
 					return {
 						tools: [
 							{

@@ -221,11 +221,11 @@ Common fields:
 - `excludeTools?: string[]`
 - `directTools?: boolean | string[]`
 - `trustedReads?: { resources?: boolean; tools?: string[] }`
-- `connectTimeoutMs?: number`: 15 seconds by default. A stdio server that ignores the [version check](#protocol-versions) can take half as long again.
+- `connectTimeoutMs?: number`: inherits `settings.connectTimeoutMs` (15 seconds by default). Connect, explicit refresh, and eager or keep-alive startup each wait up to this long for a free slot. If none opens, Volt reports a timeout for an explicit request and skips that server at startup or reload. Once a slot opens, the connection has its own full timeout. A stdio server that ignores the [version check](#protocol-versions) can take half as long again.
 - `callTimeoutMs?: number`
 - `idleTimeoutMs?: number`
 - `metadataRefreshMs?: number`: how long the server's tools, resources, and prompts are used before Volt asks for them again. A lifetime the server gives its own listings (`ttlMs`) does not change this, and `connect` always asks again.
-- `maxConcurrentCalls?: number`: how many calls to the server may run at once, 4 by default. It counts calls through the `mcp` tool and direct tools, calls from [scripts](code-mode.md#mcp-tools), and resource and prompt requests, across every conversation in the process.
+- `maxConcurrentCalls?: number`: how many requests to the server may run at once across all conversations in the process, 4 by default. Calls through `mcp`, direct tools and [scripts](code-mode.md#mcp-tools) share slots with resource and prompt requests and discovery that contacts the server. A tool call uses one slot even when it refreshes metadata. Search and inspection served from cache use none.
 
 Stdio fields:
 
@@ -416,11 +416,11 @@ Startup:
 5. Start eager/keep-alive servers from trusted config. Restricted startup starts only servers with trusted resources or configured, normally filtered trusted tools, and refreshes only those authorized metadata categories without listing prompts. Subagent sessions skip eager/keep-alive startup: they connect to a server the first time they use it and build direct tools from cached metadata.
 6. Lazy servers remain cold. A later transition to Build awaits unrestricted eager/keep-alive startup and rebuilds direct tools from fresh metadata before exposing Build.
 
-Search/describe:
+Search and tool inspection:
 
-1. Use cached metadata first.
-2. If metadata is missing or stale, return a clear result with suggested `connect`/`refresh` action.
-3. Do not start arbitrary stdio processes merely because the model searched, unless config permits background discovery.
+1. Search uses only cached metadata, even when returning a schema. It reports missing or stale catalogs.
+2. `list_tools`, `describe` and RPC tool inspection use fresh cached metadata when unrestricted. Otherwise they wait for a server slot and refresh tool metadata.
+3. Unrestricted inspection can fall back to cached metadata on discovery failure, but not when the request is cancelled or withdrawn.
 
 Call:
 
