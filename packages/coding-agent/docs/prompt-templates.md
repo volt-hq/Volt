@@ -31,6 +31,7 @@ Review the staged changes (`git diff --cached`). Focus on:
 - The filename becomes the command name. `review.md` becomes `/review`.
 - `description` is optional. If missing, the first non-empty line is used.
 - `argument-hint` is optional. When set, the hint is displayed before the description in the autocomplete dropdown.
+- The frontmatter is YAML. Text that contains a colon followed by a space needs quotes: `description: "Fix: repair a failing test"`.
 
 ### Argument Hints
 
@@ -43,7 +44,16 @@ argument-hint: "<PR-URL>"
 ---
 ```
 
-This renders in the autocomplete dropdown as:
+```markdown
+---
+description: Finish the current task end-to-end
+argument-hint: [instructions]
+---
+```
+
+A hint with more than one group in square brackets needs quotes: `argument-hint: "[file] [instructions]"`.
+
+Hints render in the autocomplete dropdown as:
 
 ```
 → pr   <PR-URL>       — Review PRs from URLs with structured issue and code analysis
@@ -106,3 +116,4 @@ Usage: `/component Button "onClick handler" "disabled support"`
 
 - Template discovery in `prompts/` is non-recursive.
 - If you want templates in subdirectories, add them explicitly via `prompts` settings or a package manifest.
+- A template file that cannot be read, or whose frontmatter is not valid YAML, is skipped. Volt names it with the reason under `[Prompt conflicts]`, at the start and after `/reload`.

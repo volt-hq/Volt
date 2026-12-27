@@ -8,7 +8,8 @@
  * A command that moves the client resolves once the store shows the
  * conversation it moved to: the host answers `accepted{conversation}`, ends
  * the subscription `moved`, and the client subscribes to the target from a
- * snapshot. A session whose working directory is gone is rejected
+ * snapshot. One whose move the user gave up resolves at once, as one the host
+ * cancelled does. A session whose working directory is gone is rejected
  * `unavailable`; the TUI asks, then sends the intent again with a
  * `cwdOverride`.
  */
@@ -212,8 +213,9 @@ export class TuiSessions {
 	/** Continue in a new session from before the user message `entryId`. */
 	async fork(entryId: string): Promise<ForkOutcome> {
 		const accepted = await this.store.client.intent("fork", { entryId });
-		if (accepted.conversation === undefined) return { moved: false };
-		await this.store.showing(accepted.conversation);
+		if (accepted.conversation === undefined || !(await this.store.showing(accepted.conversation))) {
+			return { moved: false };
+		}
 		const result = accepted.result;
 		return {
 			moved: true,
@@ -278,14 +280,15 @@ export class TuiSessions {
 		await this.store.client.intent("reload");
 	}
 
-	/** Send a structural intent; resolves once the store shows the conversation it moved the client to. */
+	/** Send a structural intent; resolves once the store shows the conversation it moved the client to, or the move was given up. */
 	private async move<N extends "new_session" | "switch_session" | "clone" | "import_session">(
 		name: N,
 		input: IntentInput<N>,
 	): Promise<MoveOutcome> {
 		const accepted = await this.store.client.intent(name, input);
-		if (accepted.conversation === undefined) return { moved: false };
-		await this.store.showing(accepted.conversation);
+		if (accepted.conversation === undefined || !(await this.store.showing(accepted.conversation))) {
+			return { moved: false };
+		}
 		return { moved: true, conversation: accepted.conversation };
 	}
 }
