@@ -1,3 +1,21 @@
+import { loadVoltImage } from "./volt-image.ts";
+
+/**
+ * Decode any supported image format (PNG, JPEG, GIF, WebP, BMP) and re-encode as PNG
+ * off the main thread via `@hansjm10/volt-image`.
+ */
+export async function convertImageBytesToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
+	if (bytes.byteLength === 0) return null;
+	try {
+		const voltImage = loadVoltImage();
+		if (!voltImage) return null;
+		const pngBuffer = await voltImage.convertToPng(bytes);
+		return pngBuffer ?? null;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Convert image to PNG format for terminal display.
  * Kitty graphics protocol requires PNG format (f=100).
@@ -11,18 +29,11 @@ export async function convertToPng(
 		return { data: base64Data, mimeType };
 	}
 
-	try {
-		const bytes = new Uint8Array(Buffer.from(base64Data, "base64"));
-		// Load Jimp only for input that actually needs decoding.
-		const { decodeImageToPng } = await import("./image-codec.ts");
-		const pngBuffer = await decodeImageToPng(bytes);
-		if (!pngBuffer) return null;
-		return {
-			data: Buffer.from(pngBuffer).toString("base64"),
-			mimeType: "image/png",
-		};
-	} catch {
-		// Conversion failed
-		return null;
-	}
+	const bytes = new Uint8Array(Buffer.from(base64Data, "base64"));
+	const pngBuffer = await convertImageBytesToPng(bytes);
+	if (!pngBuffer) return null;
+	return {
+		data: Buffer.from(pngBuffer).toString("base64"),
+		mimeType: "image/png",
+	};
 }

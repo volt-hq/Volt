@@ -1,5 +1,5 @@
 /**
- * Tests for pure-JavaScript image processing utilities.
+ * Tests for native image processing utilities backed by `@hansjm10/volt-image`.
  */
 
 import { describe, expect, it } from "vitest";
@@ -57,8 +57,10 @@ describe("convertToPng", () => {
 		expect(buffer[3]).toBe(0x47); // 'G'
 	});
 
-	it("returns null when WebP conversion is unavailable", async () => {
-		await expect(convertToPng(TINY_WEBP, "image/webp")).resolves.toBeNull();
+	it("converts WebP to PNG", async () => {
+		const result = await convertToPng(TINY_WEBP, "image/webp");
+		expect(result?.mimeType).toBe("image/png");
+		expect(Buffer.from(result?.data ?? "", "base64").subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 	});
 
 	it("converts GIF to PNG", async () => {
@@ -161,7 +163,12 @@ describe("resizeImage", () => {
 		await expect(resizeImage(imageBytes(MALFORMED_JPEG), "image/jpeg")).resolves.toBeNull();
 	});
 
-	it("passes through an in-limit WebP without a decoder", async () => {
+	it("rejects truncated PNG input even when its header fits limits", async () => {
+		const truncatedPng = imageBytes(LARGE_PNG_200x200).subarray(0, 40);
+		await expect(resizeImage(truncatedPng, "image/png")).resolves.toBeNull();
+	});
+
+	it("passes through an in-limit WebP", async () => {
 		const result = await resizeImage(imageBytes(TINY_WEBP), "image/webp", {
 			maxWidth: 100,
 			maxHeight: 100,
@@ -177,6 +184,27 @@ describe("resizeImage", () => {
 			height: 1,
 			wasResized: false,
 		});
+	});
+
+	it("resizes an oversized static WebP within limits", async () => {
+		const tinyWebp = imageBytes(TINY_WEBP);
+		const paddedWebp = Buffer.alloc(4096);
+		Buffer.from(tinyWebp).copy(paddedWebp);
+		paddedWebp.writeUInt32LE(paddedWebp.length - 8, 4);
+		paddedWebp.write("JUNK", tinyWebp.length);
+		paddedWebp.writeUInt32LE(paddedWebp.length - tinyWebp.length - 8, tinyWebp.length + 4);
+
+		const result = await resizeImage(paddedWebp, "image/webp", {
+			maxWidth: 100,
+			maxHeight: 100,
+			maxBytes: 512,
+		});
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(true);
+		expect(result!.originalWidth).toBe(1);
+		expect(result!.originalHeight).toBe(1);
+		expect(result!.data.length).toBeLessThan(512);
 	});
 
 	it("fails cleanly when WebP exceeds the byte limit", async () => {

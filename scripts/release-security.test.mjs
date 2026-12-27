@@ -968,7 +968,9 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 	]);
 	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-iroh"], undefined);
-	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.1.0");
+	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-image"], "0.2.1");
+	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
+	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.2.1");
 	assert.equal(tuiManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
 
 	for (const [path, rootPath, tuiPath] of [
@@ -999,9 +1001,11 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 
 		const tui = lock.packages[tuiPath];
 		const imageWrapper = lock.packages["node_modules/@hansjm10/volt-image"];
-		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.1.0", `${path} requires the volt-image wrapper`);
+		assert.equal(root.dependencies["@hansjm10/volt-image"], "0.2.1", `${path} requires the volt-image wrapper in coding-agent`);
+		assert.equal(root.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper in coding-agent`);
+		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.2.1", `${path} requires the volt-image wrapper`);
 		assert.equal(tui.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper`);
-		assert.equal(imageWrapper.version, "0.1.0");
+		assert.equal(imageWrapper.version, "0.2.1");
 		assert.equal(imageWrapper.optional, undefined, `${path} marks volt-image wrapper required`);
 		assert.match(imageWrapper.integrity, /^sha512-/);
 		const imageBindings = Object.entries(lock.packages).filter(([entryPath]) =>
@@ -2273,6 +2277,22 @@ test("published packages and binary build include the repository license and not
 	assert.ok(
 		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("loadOptionalModule("),
 		"standalone SEA must load volt-image exclusively from its sidecar before loadOptionalModule",
+	);
+	const codingAgentVoltImage = readFileSync("packages/coding-agent/src/utils/volt-image.ts", "utf8");
+	const codingAgentLoadStart = codingAgentVoltImage.indexOf("export function loadVoltImage()");
+	assert.ok(codingAgentLoadStart >= 0, "coding-agent volt-image.ts must define loadVoltImage()");
+	const codingAgentLoadSource = codingAgentVoltImage.slice(codingAgentLoadStart);
+	assert.match(
+		codingAgentLoadSource,
+		/if \(isStandalone\) \{[\s\S]*?"native",\s*"volt-image",\s*"prebuilds"[\s\S]*?return cachedVoltImage;\s*\}/,
+	);
+	assert.ok(
+		codingAgentLoadSource.indexOf("if (isStandalone)") < codingAgentLoadSource.indexOf("resolveOptionalModulePath("),
+		"standalone SEA coding-agent must load volt-image exclusively from its sidecar before any node_modules lookup",
+	);
+	assert.ok(
+		codingAgentLoadSource.indexOf("if (isStandalone)") < codingAgentLoadSource.indexOf("loadOptionalModule("),
+		"standalone SEA coding-agent must load volt-image exclusively from its sidecar before loadOptionalModule",
 	);
 	assert.match(standaloneBuild, /git.*ls-files/);
 	assert.match(standaloneBuild, /binary-metafile\.json/);

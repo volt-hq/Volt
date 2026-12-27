@@ -6,6 +6,7 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
 import { programPath } from "./find-program.ts";
+import { convertImageBytesToPng } from "./image-convert.ts";
 
 export type ClipboardImage = {
 	bytes: Uint8Array;
@@ -62,16 +63,6 @@ function selectPreferredImageMimeType(mimeTypes: string[]): string | null {
 function isSupportedImageMimeType(mimeType: string): boolean {
 	const base = baseMimeType(mimeType);
 	return SUPPORTED_IMAGE_MIME_TYPES.some((t) => t === base);
-}
-
-/**
- * Convert unsupported image formats to PNG using the pure-JavaScript image codecs.
- * Returns null if conversion is unavailable or fails.
- */
-async function convertToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
-	// Load Jimp only for input that actually needs decoding.
-	const { decodeImageToPng } = await import("./image-codec.ts");
-	return decodeImageToPng(bytes);
 }
 
 function runCommand(
@@ -290,7 +281,7 @@ export async function readClipboardImage(options?: {
 
 	// Convert unsupported formats (e.g., BMP from WSLg) to PNG
 	if (!isSupportedImageMimeType(image.mimeType)) {
-		const pngBytes = await convertToPng(image.bytes);
+		const pngBytes = await convertImageBytesToPng(image.bytes);
 		if (!pngBytes) {
 			return null;
 		}

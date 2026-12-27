@@ -42,7 +42,6 @@ it("keeps the conversation host and daemon out of the interactive terminal's sta
 	expect(inputs).toContain("src/modes/interactive/daemon-connector.ts");
 	for (const hostModule of [
 		"src/main-runtime.ts",
-		"src/utils/image-codec.ts",
 		"src/cli/agent-options.ts",
 		"src/modes/interactive/components/remote-control-center.ts",
 		"src/daemon/main.ts",

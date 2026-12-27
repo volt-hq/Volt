@@ -6,17 +6,15 @@ import {
 	RPC_CONVERSATION_INPUT_IMAGES_MAX_UTF8_BYTES,
 	RPC_CONVERSATION_INPUT_MAX_IMAGES,
 } from "@hansjm10/volt-protocol/wire-limits";
-import { createJimp } from "@jimp/core";
-import jpeg from "@jimp/js-jpeg";
-import png from "@jimp/js-png";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { imageDimensions } from "../src/core/code-mode/images.ts";
 import { normalizeClientInputPayload } from "../src/core/session-entry-codec.ts";
 import {
 	collectPromptImageAttachments,
 	extractPathTokens,
 	mayAttachImages,
 } from "../src/modes/interactive/prompt-image-attachments.ts";
-import { decodeImage } from "../src/utils/image-codec.ts";
+import { encodeNoiseJpeg, encodeNoisePng } from "./utilities/test-images.ts";
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
 const TINY_PNG =
@@ -47,23 +45,13 @@ beforeAll(async () => {
 
 	// Deterministic, poorly compressible pixels reproduce a screenshot that is
 	// within the dimension limits but exceeds the prompt's base64 byte budget.
-	const pixels = Buffer.alloc(800 * 600 * 4);
-	let seed = 123456;
-	for (let index = 0; index < pixels.length; index++) {
-		seed ^= seed << 13;
-		seed ^= seed >>> 17;
-		seed ^= seed << 5;
-		pixels[index] = index % 4 === 3 ? 255 : seed & 255;
-	}
-	const Image = createJimp({ formats: [png, jpeg], plugins: [] });
-	const image = Image.fromBitmap({ width: 800, height: 600, data: pixels });
-	noisyPng = await image.getBuffer("image/png");
-	noisyJpeg = await image.getBuffer("image/jpeg", { quality: 80 });
+	noisyPng = encodeNoisePng(800, 600);
+	noisyJpeg = await encodeNoiseJpeg(800, 600, 80);
 	await writeFile(path.join(dir, "large.png"), noisyPng);
 	await writeFile(path.join(dir, "large.jpeg"), noisyJpeg);
 	await writeFile(path.join(dir, "large-copy.jpeg"), noisyJpeg);
 
-	// A valid 1x1 WebP with a large ancillary chunk: WebP has no local resize codec.
+	// A valid 1x1 WebP with a large ancillary chunk: static WebP is resized natively.
 	const tinyWebp = Buffer.from(TINY_WEBP, "base64");
 	const largeWebp = Buffer.alloc((RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES * 3) / 4 + 64);
 	tinyWebp.copy(largeWebp);
@@ -71,6 +59,9 @@ beforeAll(async () => {
 	largeWebp.write("JUNK", tinyWebp.length);
 	largeWebp.writeUInt32LE(largeWebp.length - tinyWebp.length - 8, tinyWebp.length + 4);
 	await writeFile(path.join(dir, "large.webp"), largeWebp);
+
+	// Valid PNG header with truncated IDAT body: passes MIME sniffing but fails decode/resize.
+	await writeFile(path.join(dir, "corrupt.png"), noisyPng.subarray(0, 48));
 });
 
 afterAll(async () => {
@@ -253,7 +244,7 @@ describe("collectPromptImageAttachments", () => {
 		expect(Buffer.byteLength(attachment.data, "utf8")).toBeLessThanOrEqual(
 			RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES,
 		);
-		expect(await decodeImage(Buffer.from(attachment.data, "base64"))).toMatchObject({ width: 800, height: 600 });
+		expect(imageDimensions(Buffer.from(attachment.data, "base64"))).toEqual({ width: 800, height: 600 });
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
 	});
 
@@ -271,7 +262,7 @@ describe("collectPromptImageAttachments", () => {
 			const dataBytes = Buffer.byteLength(image.data, "utf8");
 			expect(dataBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES);
 			totalBytes += dataBytes + Buffer.byteLength(image.mimeType, "utf8");
-			expect(await decodeImage(Buffer.from(image.data, "base64"))).toMatchObject({ width: 800, height: 600 });
+			expect(imageDimensions(Buffer.from(image.data, "base64"))).toEqual({ width: 800, height: 600 });
 		}
 		expect(totalBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGES_MAX_UTF8_BYTES);
 		for (const command of ["prompt", "steer", "follow_up"] as const) {
@@ -294,10 +285,22 @@ describe("collectPromptImageAttachments", () => {
 		},
 	);
 
-	it("reports an image that cannot fit without blocking other attachments", async () => {
-		const message = "compare large.webp shot.png";
+	it("resizes oversized static WebP attachments natively", async () => {
+		const message = "inspect large.webp";
 		const result = await collectPromptImageAttachments(message, dir, visionModel);
-		expect(result?.failedPaths).toEqual([path.join(dir, "large.webp")]);
+		expect(result?.failedPaths).toEqual([]);
+		expect(result?.attachedPaths).toEqual([path.join(dir, "large.webp")]);
+		expect(result?.images).toHaveLength(1);
+		expect(Buffer.byteLength(result!.images[0].data, "utf8")).toBeLessThanOrEqual(
+			RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES,
+		);
+		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
+	});
+
+	it("reports an image that cannot fit without blocking other attachments", async () => {
+		const message = "compare corrupt.png shot.png";
+		const result = await collectPromptImageAttachments(message, dir, visionModel);
+		expect(result?.failedPaths).toEqual([path.join(dir, "corrupt.png")]);
 		expect(result?.attachedPaths).toEqual([path.join(dir, "shot.png")]);
 		expect(result?.images).toEqual([{ type: "image", mimeType: "image/png", data: TINY_PNG }]);
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();

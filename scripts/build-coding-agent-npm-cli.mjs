@@ -92,7 +92,7 @@ function assertProcessIsolation({ outputs }) {
 			}
 			if (role === "Terminal") {
 				for (const [input, size] of Object.entries(outputs[chunk].inputs)) {
-					if (size.bytesInOutput && /^(?:packages\/ai\/dist\/models\.generated\.js|node_modules\/(?:undici|@jimp|highlight\.js)\/)/.test(input)) {
+					if (size.bytesInOutput && /^(?:packages\/ai\/dist\/models\.generated\.js|node_modules\/(?:undici|highlight\.js)\/)/.test(input)) {
 						throw new Error(`Terminal unexpectedly loads ${input} through ${chunk}`);
 					}
 				}
@@ -109,7 +109,7 @@ function assertProcessIsolation({ outputs }) {
 	const inventory = "daemon/worker/extension-inventory-process";
 	const extensions = "core/extensions/virtual-modules";
 	check("Terminal", ["main-interactive", "modes/interactive/terminal-host"], [
-		...server, worker, inventory, extensions, "cli/agent-options", "core/model-registry", "utils/image-codec",
+		...server, worker, inventory, extensions, "cli/agent-options", "core/model-registry",
 	]);
 	check("Worker", [worker], [...server, inventory, extensions, "sdk-exports"]);
 	check("Worker with extensions", [worker, extensions], ["index", "modes/interactive/interactive-mode", "utils/syntax-highlight"]);
@@ -119,7 +119,7 @@ function assertProcessIsolation({ outputs }) {
 	const conversationRuntime = [
 		worker, inventory, extensions, "sdk-exports", "core/sdk", "core/agent-session", "core/review-replay",
 		"core/tools/run-code", "core/mcp/manager", "core/lsp/manager", "core/subagents/manager", "core/tools/web-search",
-		"utils/image-codec", "utils/syntax-highlight",
+		"utils/syntax-highlight",
 	];
 	check("Daemon", foreground, [
 		...conversationRuntime, "core/extensions/loader", "core/host/conversation-host", "core/protocol/server/connection",
@@ -153,7 +153,6 @@ async function build() {
 		{ in: join(codingAgentRoot, "dist", "cli", "windows-terminal.js"), out: "windows-terminal" },
 		// Jiti's synchronous InteractiveMode getter needs a stable path to the terminal's shared chunks.
 		{ in: join(codingAgentRoot, "dist", "modes", "interactive", "interactive-mode.js"), out: "interactive-mode" },
-		{ in: join(codingAgentRoot, "dist", "utils", "image-resize-worker.js"), out: "image-resize-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "session-store", "worker.js"), out: "session-store-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "extensions", "thread-worker.js"), out: "extension-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "extensions", "thread-compiler.js"), out: "extension-compiler" },

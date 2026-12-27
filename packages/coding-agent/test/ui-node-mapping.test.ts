@@ -18,7 +18,6 @@ import {
 	type TuiMode,
 	visibleWidth,
 } from "@hansjm10/volt-tui";
-import jpeg from "@jimp/js-jpeg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProtocolClient } from "../src/client/protocol-client.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
@@ -32,11 +31,10 @@ import { panelSlot, UiPanels } from "../src/modes/interactive/ui-node/panels.ts"
 import { createUiNodeView } from "../src/modes/interactive/ui-node/registry.ts";
 import { ToolCard, type ToolCardProps } from "../src/modes/interactive/ui-node/tool-card.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { TINY_JPEG_1X1 } from "./utilities/test-images.ts";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
-const JPEG_1X1 = jpeg()
-	.encode({ data: Buffer.from([255, 0, 0, 255]), width: 1, height: 1 })
-	.toString("base64");
+const JPEG_1X1 = TINY_JPEG_1X1;
 const ENTER = "\r";
 const RIGHT = "\x1b[C";
 

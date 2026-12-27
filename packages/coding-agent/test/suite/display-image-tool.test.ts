@@ -8,32 +8,28 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type ImageContent, type JsonObject } from "@hansjm10/volt-ai";
 import { type QueryResult, REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
-import { createJimp } from "@jimp/core";
-import jpeg from "@jimp/js-jpeg";
-import png from "@jimp/js-png";
 import { afterEach, describe, expect, it } from "vitest";
 import { serveIrohRemoteConnection } from "../../src/core/remote/iroh/connection.ts";
 import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
 import { createDisplayImageToolDefinition } from "../../src/core/tools/display-image.ts";
 import { createIrohStreamPair } from "../utilities/iroh-stream-pair.ts";
 import { connectRemotePhone } from "../utilities/remote-phone.ts";
+import { encodeNoiseJpeg, encodeNoisePng, encodeSolidPng, TINY_JPEG_2X2 } from "../utilities/test-images.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 import { createHostHarness } from "./host-harness.ts";
 
 const MAX_BASE64 = 3 * 1024 * 1024;
 
-const Image = createJimp({ formats: [png, jpeg], plugins: [] });
-
-function encode(width: number, height: number, mimeType: "image/png" | "image/jpeg", data?: Buffer): Promise<Buffer> {
-	const pixels = data ?? Buffer.alloc(width * height * 4, 255);
-	return Image.fromBitmap({ width, height, data: pixels }).getBuffer(mimeType);
+async function encode(width: number, height: number, mimeType: "image/png" | "image/jpeg"): Promise<Buffer> {
+	if (mimeType === "image/png") return encodeSolidPng(width, height);
+	if (width === 2 && height === 2) return Buffer.from(TINY_JPEG_2X2, "base64");
+	return encodeNoiseJpeg(width, height);
 }
 
-// Valid 1x1 images: Volt has no encoder for these types.
 const TINY_WEBP = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64");
 const TINY_GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
 
-/** A valid 1x1 WebP over the size limit: an ancillary chunk pads it, and Volt cannot resize WebP. */
+/** A valid 1x1 WebP padded above the byte limit with an ancillary chunk. */
 function largeWebp(): Buffer {
 	const webp = Buffer.alloc((MAX_BASE64 * 3) / 4 + 64);
 	TINY_WEBP.copy(webp);
@@ -43,18 +39,14 @@ function largeWebp(): Buffer {
 	return webp;
 }
 
+/** Valid PNG signature/IHDR with truncated IDAT so MIME sniffing accepts it but decoding fails. */
+function corruptPng(): Buffer {
+	return encodeNoisePng(16, 16).subarray(0, 48);
+}
+
 /** A PNG of seeded noise, which hardly compresses: over 4 MiB as base64. */
-function noisePng(): Promise<Buffer> {
-	const [width, height] = [1100, 1000];
-	const pixels = Buffer.alloc(width * height * 4);
-	let seed = 123456;
-	for (let index = 0; index < pixels.length; index++) {
-		seed ^= seed << 13;
-		seed ^= seed >>> 17;
-		seed ^= seed << 5;
-		pixels[index] = index % 4 === 3 ? 255 : seed & 255;
-	}
-	return encode(width, height, "image/png", pixels);
+function noisePng(): Buffer {
+	return encodeNoisePng(1100, 1000);
 }
 
 const cleanups: Array<() => unknown> = [];
@@ -153,10 +145,20 @@ describe("display_image", () => {
 		await expect(display(cwd, { paths: ["shot.png"] }, AbortSignal.abort())).rejects.toThrow("Operation aborted");
 	});
 
+	it("resizes an oversized static WebP to fit within the size limit", async () => {
+		const cwd = tempDirectory();
+		writeFileSync(join(cwd, "large.webp"), largeWebp());
+
+		const shown = await display(cwd, { paths: ["large.webp"] });
+
+		expect(shown.images).toHaveLength(1);
+		expect(shown.images[0]!.data.length).toBeLessThanOrEqual(MAX_BASE64);
+	});
+
 	it.each([
 		{ name: "a missing file", file: "missing.png", bytes: undefined },
 		{ name: "a file that is no image", file: "notes.png", bytes: () => Buffer.from("just text") },
-		{ name: "an image that cannot be made small enough", file: "large.webp", bytes: largeWebp },
+		{ name: "a corrupt image that cannot be decoded", file: "corrupt.png", bytes: corruptPng },
 	])("names $name among several and shows none", async ({ file, bytes }) => {
 		const harness = await session();
 		writeFileSync(join(harness.tempDir, "valid.png"), await encode(2, 2, "image/png"));
@@ -270,7 +272,7 @@ describe("display_image", () => {
 		});
 		cleanups.push(() => harness.cleanup());
 		const conversation = await harness.openStartup();
-		const large = await noisePng();
+		const large = noisePng();
 		expect(large.toString("base64").length).toBeGreaterThan(4 * 1024 * 1024);
 		writeFileSync(join(harness.tempDir, "large.png"), large);
 		harness.faux.setResponses([

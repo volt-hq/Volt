@@ -8,7 +8,6 @@ import {
 	type TerminalCapabilities,
 	visibleWidth,
 } from "@hansjm10/volt-tui";
-import png from "@jimp/js-png";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIrohRemotePresetAccess, type IrohRemoteAccessPresetName } from "../src/core/remote/iroh/access-grant.ts";
 import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS, IROH_REMOTE_ALPN } from "../src/core/remote/iroh/protocol.ts";
@@ -30,6 +29,7 @@ import {
 	type RemotePairingHandle,
 } from "../src/modes/interactive/components/remote-control-center.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { decodeRgbaPng } from "./utilities/test-images.ts";
 
 type RemoteStatus = Extract<ControlResponse, { type: "status_result" }>;
 type PairingProgress = Extract<ControlEvent, { type: "pairing_progress" }>;
@@ -353,7 +353,7 @@ function decodeKittyPng(sequence: string): { data: Buffer; width: number; height
 		.filter((chunk) => chunk.startsWith("\x1b_G"))
 		.map((chunk) => chunk.slice(chunk.indexOf(";") + 1))
 		.join("");
-	return png().decode(Buffer.from(base64, "base64"));
+	return decodeRgbaPng(Buffer.from(base64, "base64"));
 }
 
 describe("RemoteControlCenterComponent", () => {

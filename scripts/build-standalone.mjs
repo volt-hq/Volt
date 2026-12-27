@@ -426,10 +426,12 @@ function assertStagedVoltImageAddon(stageDirectory, target) {
 	const addon = cjsRequire(addonPath);
 	const exports = Object.keys(addon).sort();
 	const expectedExports = [
+		"ConvertToPngTask",
 		"PrepareTerminalImageTask",
 		"PreparedTerminalImage",
 		"ResizeImageTask",
 		"calculateImageLayout",
+		"convertToPng",
 		"prepareTerminalImage",
 		"prepareTerminalImageSync",
 		"probeImage",
@@ -785,7 +787,6 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 		absWorkingDir: repoRoot,
 		entryPoints: {
 			volt: entryPoint,
-			"image-resize-worker": join(codingAgentRoot, "src", "utils", "image-resize-worker.ts"),
 			"session-store-worker": join(codingAgentRoot, "src", "core", "session-store", "worker.ts"),
 			"extension-worker": join(codingAgentRoot, "src", "core", "extensions", "thread-worker.ts"),
 			"extension-compiler": join(codingAgentRoot, "src", "core", "extensions", "thread-compiler.ts"),
@@ -836,7 +837,6 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 
 	const metafilePath = join(stageDirectory, "binary-metafile.json");
 	writeFileSync(metafilePath, `${JSON.stringify(result.metafile, null, 2)}\n`, { mode: 0o644 });
-	copyFileSync(join(scratchDirectory, "image-resize-worker.cjs"), join(stageDirectory, "image-resize-worker.cjs"));
 	copyFileSync(join(scratchDirectory, "session-store-worker.cjs"), join(stageDirectory, "session-store-worker.cjs"));
 	copyFileSync(join(scratchDirectory, "extension-worker.cjs"), join(stageDirectory, "extension-worker.cjs"));
 	copyFileSync(join(scratchDirectory, "extension-compiler.cjs"), join(stageDirectory, "extension-compiler.cjs"));

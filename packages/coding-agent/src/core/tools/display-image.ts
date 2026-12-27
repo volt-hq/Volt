@@ -50,11 +50,7 @@ async function loadImage(
 	const image = await resizeImage(buffer, mimeType, { maxBytes: MAX_IMAGE_BASE64_BYTES });
 	assertNotAborted(signal);
 	if (!image) {
-		throw new Error(
-			mimeType === "image/webp"
-				? "the WebP is invalid or too large, and Volt cannot resize WebP; convert it to PNG or JPEG"
-				: "the image could not be decoded or made small enough",
-		);
+		throw new Error("the image could not be decoded or made small enough");
 	}
 	return image;
 }
