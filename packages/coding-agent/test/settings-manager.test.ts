@@ -3,7 +3,44 @@ import { homedir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
-import { SettingsManager, type SettingsStorage } from "../src/core/settings-manager.ts";
+import {
+	InMemorySettingsStorage,
+	type Settings,
+	SettingsManager,
+	type SettingsScope,
+	type SettingsStorage,
+} from "../src/core/settings-manager.ts";
+
+function failWriteStorage(failAt: number | number[], global?: string, project?: string): SettingsStorage {
+	const failures = new Set(Array.isArray(failAt) ? failAt : [failAt]);
+	const stored = { global, project };
+	let writes = 0;
+	return {
+		readCurrent: (scope) => stored[scope],
+		withLock(scope, update) {
+			const next = update(stored[scope]);
+			if (next === undefined) return;
+			if (failures.has(++writes)) throw new Error("injected settings write failure");
+			stored[scope] = next;
+		},
+	};
+}
+
+function observeWrites(storage: SettingsStorage, family: string) {
+	const manager = SettingsManager.fromStorage(storage);
+	const observed: Settings[] = [];
+	const listener = () => observed.push(SettingsManager.fromStorage(storage).getGlobalSettings());
+	const compaction = family === "compaction";
+	if (compaction) manager.subscribeCompactionSettings(listener);
+	else manager.subscribeExtensionSettings(listener);
+	const edit = (count: number) =>
+		compaction
+			? manager.setCompactionThresholdTokens("faux/demo", count)
+			: manager.setExtensionSettings("demo", "global", { count });
+	const disable = () =>
+		compaction ? manager.setCompactionEnabled(false) : manager.setExtensionEnabled("demo", "global", false);
+	return { manager, observed, compaction, edit, disable };
+}
 
 describe("SettingsManager", () => {
 	const testDir = join(process.cwd(), "test-settings-tmp");
@@ -391,6 +428,23 @@ describe("SettingsManager", () => {
 
 			expect(existsSync(settingsPath)).toBe(false);
 		});
+
+		it.each([undefined, JSON.stringify({ defaultProfile: "work", profiles: { work: {} } })])(
+			"does not remember a project-only profile after a failed global edit (global: %s)",
+			async (global) => {
+				const project = JSON.stringify({ defaultProfile: "project-only", profiles: { "project-only": {} } });
+				const storage = failWriteStorage(1, global, project);
+				const manager = SettingsManager.fromStorage(storage);
+				expect(manager.getActiveProfile()).toBe("project-only");
+				manager.setEditorPaddingX(2);
+				await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+				expect(manager.getEditorPaddingX()).toBe(2);
+				manager.rememberActiveProfile();
+				await manager.flush();
+				expect(storage.readCurrent("global")).toBe(global);
+				expect(storage.readCurrent("project")).toBe(project);
+			},
+		);
 
 		it("should persist active profile setting updates into the profile overlay", async () => {
 			const settingsPath = join(agentDir, "settings.json");
@@ -816,26 +870,297 @@ describe("SettingsManager", () => {
 		});
 	});
 
-	describe("error tracking", () => {
-		function failFirstWriteStorage(globalSettings?: string): SettingsStorage {
-			let failNextWrite = true;
-			return {
-				readCurrent: (scope) => (scope === "global" ? globalSettings : undefined),
-				withLock(scope, update) {
-					const current = scope === "global" ? globalSettings : undefined;
-					const next = update(current);
-					if (next === undefined) return;
-					if (failNextWrite) {
-						failNextWrite = false;
-						throw new Error("injected settings write failure");
-					}
-					if (scope === "global") globalSettings = next;
-				},
-			};
+	describe.each([true, false])("failed edits (next save queued: %s)", (queued) => {
+		async function saveAfterFailure(manager: SettingsManager, scope: SettingsScope, save: () => void) {
+			const failed = manager.flush();
+			if (queued) save();
+			await expect(failed).rejects.toThrow("injected settings write failure");
+			if (!queued) save();
+			await manager.flush();
+			expect(manager.drainErrors()).toMatchObject([
+				{ kind: "write", scope, error: { message: "injected settings write failure" } },
+			]);
 		}
 
+		describe.each([undefined, "work"])("profile: %s", (profile) => {
+			const seed = JSON.stringify({ profiles: { work: {} } });
+			it("keeps a rejected scalar live but saves only the model and provider", async () => {
+				const storage = failWriteStorage(1, seed);
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				manager.setTheme("light");
+				await saveAfterFailure(manager, "global", () => manager.setDefaultModelAndProvider("faux", "one"));
+				expect(manager.getTheme()).toBe("light");
+				const saved = SettingsManager.fromStorage(storage, { profile });
+				expect(saved.getTheme()).toBeUndefined();
+				expect(saved.getGlobalEffectiveSettings()).toMatchObject({ defaultProvider: "faux", defaultModel: "one" });
+			});
+
+			it("keeps rejected project packages out of a project resource save", async () => {
+				const storage = failWriteStorage(1, undefined, seed);
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				manager.setProjectPackages(["npm:rejected"]);
+				await saveAfterFailure(manager, "project", () => manager.setProjectSkillPaths(["skills"]));
+				expect(manager.getPackages()).toEqual(["npm:rejected"]);
+				expect(storage.readCurrent("global")).toBeUndefined();
+				const saved = SettingsManager.fromStorage(storage, { profile });
+				expect(saved.getPackages()).toEqual([]);
+				expect(saved.getSkillPaths()).toEqual(["skills"]);
+			});
+
+			it.each(["terminal", "images"] as const)("saves only the edited %s member", async (field) => {
+				const storage = failWriteStorage(1, seed);
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				if (field === "terminal") manager.setShowImages(false);
+				else manager.setBlockImages(true);
+				await saveAfterFailure(manager, "global", () => {
+					if (field === "terminal") manager.setImageWidthCells(80);
+					else manager.setImageAutoResize(false);
+				});
+				if (field === "terminal") expect(manager.getShowImages()).toBe(false);
+				else expect(manager.getBlockImages()).toBe(true);
+				const saved = SettingsManager.fromStorage(storage).getGlobalSettings();
+				const target = profile ? saved.profiles?.[profile] : saved;
+				expect(target?.[field]).toEqual(field === "terminal" ? { imageWidthCells: 80 } : { autoResize: false });
+			});
+
+			it.each(["global", "project"] as const)("isolates %s extension settings from enablement", async (scope) => {
+				const storage = failWriteStorage(1, seed, seed);
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				manager.setExtensionEnabled("demo", scope, false);
+				await saveAfterFailure(manager, scope, () => manager.setExtensionSettings("demo", scope, { mode: "fast" }));
+				expect(manager.getExtensionEnabled("demo")).toBe(false);
+				const saved = SettingsManager.fromStorage(storage, { profile });
+				expect(saved.getStoredExtensionEnabled("demo", scope)).toBeUndefined();
+				expect(saved.getExtensionSettings("demo", scope)).toEqual({ mode: "fast" });
+				saved.setExtensionSettings("demo", scope, { other: 1 });
+				await saved.flush();
+				manager.setExtensionEnabled("demo", scope, false);
+				await manager.flush();
+				await saved.reload();
+				expect(saved.getExtensionEnabled("demo")).toBe(false);
+				expect(saved.getExtensionSettings("demo", scope)).toEqual({ other: 1 });
+			});
+
+			it("preserves stored extension settings when granting commands after a failed clear", async () => {
+				const storage = failWriteStorage(
+					1,
+					JSON.stringify({ extensions: { demo: { settings: { mode: "safe" } } }, profiles: { work: {} } }),
+				);
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				manager.setExtensionSettings("demo", "global", undefined);
+				await saveAfterFailure(manager, "global", () => manager.setExtensionRemoteSafeCommands("demo", ["status"]));
+				const saved = SettingsManager.fromStorage(storage, { profile });
+				expect(saved.getExtensionSettings("demo", "global")).toEqual({ mode: "safe" });
+				expect(saved.getExtensionRemoteSafeCommands("demo")).toEqual(["status"]);
+				manager.setExtensionSettings("demo", "global", undefined);
+				await manager.flush();
+				await saved.reload();
+				expect(saved.getExtensionSettings("demo", "global")?.mode).toBeUndefined();
+				expect(saved.getExtensionRemoteSafeCommands("demo")).toEqual(["status"]);
+			});
+
+			it("does not persist a rejected remote command grant through the same extension", async () => {
+				const storage = failWriteStorage(1, seed);
+				const manager = SettingsManager.fromStorage(storage, { profile });
+				manager.setExtensionRemoteSafeCommands("demo", ["run"]);
+				await saveAfterFailure(manager, "global", () => manager.setExtensionEnabled("demo", "global", true));
+				expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual(["run"]);
+				const saved = SettingsManager.fromStorage(storage, { profile });
+				expect(saved.getExtensionRemoteSafeCommands("demo")).toEqual([]);
+				expect(saved.getStoredExtensionEnabled("demo", "global")).toBe(true);
+			});
+		});
+
+		it.each(["compaction", "extensions"])("only notifies on a successful retry of %s", async (family) => {
+			const storage = failWriteStorage(1);
+			const { manager, observed, compaction, disable } = observeWrites(storage, family);
+			disable();
+			await saveAfterFailure(manager, "global", () => manager.setTransport("sse"));
+			expect(compaction ? manager.getCompactionEnabled() : manager.getExtensionEnabled("demo")).toBe(false);
+			expect(SettingsManager.fromStorage(storage).getGlobalSettings()).toEqual({ transport: "sse" });
+			expect(observed).toEqual([]);
+			disable();
+			await manager.flush();
+			expect(observed).toEqual([
+				{
+					transport: "sse",
+					...(compaction ? { compaction: { enabled: false } } : { extensions: { demo: { enabled: false } } }),
+				},
+			]);
+		});
+
+		it.each(["compaction", "extensions"])(
+			"keeps a failed %s edit separate from sibling notifications",
+			async (family) => {
+				const sibling = (count: number): Settings =>
+					family === "compaction"
+						? { compaction: { modelThresholds: { "faux/other": count } } }
+						: { extensions: { other: { settings: { count } } } };
+				const storage = failWriteStorage(1, JSON.stringify(sibling(1)));
+				const { manager, observed, compaction } = observeWrites(storage, family);
+				const edit = () =>
+					compaction
+						? manager.setCompactionThresholdTokens("faux/demo", 3)
+						: manager.setExtensionEnabled("demo", "global", false);
+				const editSibling = (count: number) =>
+					compaction
+						? manager.setCompactionThresholdTokens("faux/other", count)
+						: manager.setExtensionSettings("other", "global", { count });
+				edit();
+				await saveAfterFailure(manager, "global", () => editSibling(1));
+				expect(observed).toEqual([]);
+				editSibling(2);
+				await manager.flush();
+				expect(observed).toEqual([sibling(2)]);
+				edit();
+				await manager.flush();
+				expect(observed).toEqual([
+					sibling(2),
+					compaction
+						? { compaction: { modelThresholds: { "faux/other": 2, "faux/demo": 3 } } }
+						: { extensions: { other: { settings: { count: 2 } }, demo: { enabled: false } } },
+				]);
+				edit();
+				await manager.flush();
+				expect(observed).toHaveLength(2);
+			},
+		);
+	});
+
+	describe.each(["extensions", "compaction"])("queued %s notifications", (family) => {
+		const saved = (count: number, enabled: boolean): Settings =>
+			family === "compaction"
+				? { compaction: { enabled, modelThresholds: { "faux/demo": count } } }
+				: { extensions: { demo: { enabled, settings: { count } } } };
+
+		it("publishes a withheld value only on a successful return to it", async () => {
+			const storage = failWriteStorage([2, 4], JSON.stringify(saved(3, false)));
+			const { manager, observed, edit, disable } = observeWrites(storage, family);
+			edit(1);
+			edit(2);
+			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			expect(SettingsManager.fromStorage(storage).getGlobalSettings()).toEqual(saved(1, false));
+			expect(observed).toEqual([]);
+
+			disable(); // Already disabled: a successful but unchanged sibling cannot release the count.
+			await manager.flush();
+			expect(observed).toEqual([]);
+			edit(1);
+			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			expect(observed).toEqual([]);
+			edit(1);
+			await manager.flush();
+			expect(observed).toEqual([saved(1, false)]);
+			edit(1);
+			await manager.flush();
+			expect(observed).toHaveLength(1);
+		});
+
+		it.each([1, 3])("retires the withheld count when disabling, then saves %i", async (count) => {
+			const storage = failWriteStorage(2, JSON.stringify(saved(3, true)));
+			const { manager, observed, edit, disable } = observeWrites(storage, family);
+			edit(1);
+			edit(2);
+			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			expect(observed).toEqual([]);
+			disable();
+			await manager.flush();
+			expect(observed).toEqual([saved(1, false)]);
+			edit(count);
+			await manager.flush();
+			expect(observed).toEqual(count === 1 ? [saved(1, false)] : [saved(1, false), saved(3, false)]);
+		});
+
+		it.each(["duplicate", "sibling", "superseding"])(
+			"checks the durable value after a failed %s edit",
+			async (kind) => {
+				const storage = failWriteStorage(2);
+				const { manager, observed, compaction, edit, disable } = observeWrites(storage, family);
+				edit(1);
+				if (kind === "sibling") disable();
+				else edit(kind === "duplicate" ? 1 : 2);
+				const failed = manager.flush();
+				manager.setTransport("sse");
+				await expect(failed).rejects.toThrow("injected settings write failure");
+				await manager.flush();
+				const saved = (count: number) => ({
+					transport: "sse",
+					...(compaction
+						? { compaction: { modelThresholds: { "faux/demo": count } } }
+						: { extensions: { demo: { settings: { count } } } }),
+				});
+				expect(SettingsManager.fromStorage(storage).getGlobalSettings()).toEqual(saved(1));
+				if (kind === "superseding") {
+					expect(observed).toEqual([]);
+					edit(2);
+					await manager.flush();
+					expect(observed).toEqual([saved(2)]);
+				} else expect(observed).toEqual([saved(1)]);
+			},
+		);
+	});
+
+	it.each([false, true])(
+		"publishes both durable observer changes once at the last unrelated write (fails: %s)",
+		async (fails) => {
+			const storage = fails ? failWriteStorage(3) : new InMemorySettingsStorage();
+			const manager = SettingsManager.fromStorage(storage);
+			const compactions: Settings[] = [];
+			const extensions: Settings[] = [];
+			manager.subscribeCompactionSettings(() =>
+				compactions.push(SettingsManager.fromStorage(storage).getGlobalSettings()),
+			);
+			manager.subscribeExtensionSettings(() =>
+				extensions.push(SettingsManager.fromStorage(storage).getGlobalSettings()),
+			);
+			manager.setCompactionEnabled(false);
+			manager.setExtensionEnabled("demo", "global", false);
+			manager.setTransport("sse");
+			if (fails) await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			else await manager.flush();
+			const expected = {
+				compaction: { enabled: false },
+				extensions: { demo: { enabled: false } },
+				...(fails ? {} : { transport: "sse" }),
+			};
+			expect(compactions).toEqual([expected]);
+			expect(extensions).toEqual([expected]);
+		},
+	);
+
+	it.each([true, false])("only persists a rejected tracking ID on explicit opt-in (retry: %s)", async (retry) => {
+		const storage = failWriteStorage(1);
+		const manager = SettingsManager.fromStorage(storage);
+		manager.setEnableAnalytics(true);
+		await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+		const id = manager.getTrackingId();
+		expect(id).toBeTruthy();
+		manager.setTransport("sse");
+		await manager.flush();
+		const saved = SettingsManager.fromStorage(storage);
+		expect(saved.getEnableAnalytics()).toBe(false);
+		expect(saved.getTrackingId()).toBeUndefined();
+		manager.setEnableAnalytics(retry);
+		await manager.flush();
+		await saved.reload();
+		expect(saved.getEnableAnalytics()).toBe(retry);
+		expect(saved.getTrackingId()).toBe(retry ? id : undefined);
+	});
+
+	it("keeps a tracking ID already saved by a second writer", async () => {
+		const storage = new InMemorySettingsStorage();
+		const first = SettingsManager.fromStorage(storage);
+		const second = SettingsManager.fromStorage(storage);
+		first.setEnableAnalytics(true);
+		await first.flush();
+		second.setEnableAnalytics(true);
+		await second.flush();
+		expect(SettingsManager.fromStorage(storage).getTrackingId()).toBe(first.getTrackingId());
+	});
+
+	describe("error tracking", () => {
 		it("should reject a failed write watermark while allowing a later settings write", async () => {
-			const storage = failFirstWriteStorage();
+			const storage = failWriteStorage(1);
 			const manager = SettingsManager.fromStorage(storage);
 
 			manager.setTheme("first");
@@ -857,7 +1182,7 @@ describe("SettingsManager", () => {
 		])(
 			"does not retry a failed Fast default on a steering save ($profile, queued: $queued)",
 			async ({ profile, queued }) => {
-				const storage = failFirstWriteStorage(JSON.stringify({ profiles: { work: {} } }));
+				const storage = failWriteStorage(1, JSON.stringify({ profiles: { work: {} } }));
 				const manager = SettingsManager.fromStorage(storage, { profile });
 				manager.setDefaultFastMode(true);
 				const fastWrite = manager.flush();

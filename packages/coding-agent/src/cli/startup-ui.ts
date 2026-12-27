@@ -10,7 +10,7 @@ import {
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
-import type { SettingsManager } from "../core/settings-manager.ts";
+import { type SettingsManager, settleSettingsWrites } from "../core/settings-manager.ts";
 import { detectTerminalBackgroundTheme, initTheme, setTheme } from "../core/theme/runtime.ts";
 import { ExtensionInputComponent } from "../modes/interactive/components/extension-input.ts";
 import { ExtensionSelectorComponent } from "../modes/interactive/components/extension-selector.ts";
@@ -242,22 +242,24 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 		const ui = createStartupTui(settingsManager);
 
 		const disconnected = terminalView()?.disconnected;
-		const cancel = () => void finish(undefined);
+		const cancel = () => finish(undefined);
 		let settled = false;
-		const finish = async (result: FirstTimeSetupResult | undefined) => {
-			if (settled) {
-				return;
-			}
+		const finish = (result: FirstTimeSetupResult | undefined) => {
+			if (settled) return;
 			settled = true;
 			disconnected?.removeEventListener("abort", cancel);
-			if (result) {
-				settingsManager.setTheme(result.theme);
-				settingsManager.setEnableAnalytics(result.shareAnalytics);
-				await settingsManager.flush();
-			}
-			await clearStartupTui(ui);
-			ui.stop();
-			resolve();
+			const saved = result
+				? settleSettingsWrites(settingsManager, [
+						() => settingsManager.setTheme(result.theme),
+						() => settingsManager.setEnableAnalytics(result.shareAnalytics),
+					])
+				: Promise.resolve();
+			resolve(
+				saved.finally(async () => {
+					await clearStartupTui(ui);
+					ui.stop();
+				}),
+			);
 		};
 
 		const showSetup = async () => {
@@ -273,8 +275,8 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 					setTheme(themeName);
 					ui.requestRender();
 				},
-				onSubmit: (result) => void finish(result),
-				onCancel: () => void finish(undefined),
+				onSubmit: finish,
+				onCancel: cancel,
 			});
 			ui.addChild(component);
 			ui.setFocus(component);

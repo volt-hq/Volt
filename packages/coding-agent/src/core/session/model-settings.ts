@@ -18,7 +18,7 @@ import type { AgentSessionEvent } from "../agent-session.ts";
 import type { ExtensionRunner } from "../extensions/index.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { SessionManager } from "../session-manager.ts";
-import type { SettingsManager } from "../settings-manager.ts";
+import { type SettingsManager, settleSettingsWrites } from "../settings-manager.ts";
 
 /** Standard thinking levels */
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -181,14 +181,17 @@ export class ModelSettings {
 		const thinkingLevel = this.thinkingLevelForModelSwitch(model);
 		await this.commitModelAndThinkingLevel(model, thinkingLevel);
 		this.host.assertActive();
+		const settings = this.host.settingsManager;
+		const writes: Array<() => void> = [];
 		if (persistDefault) {
-			this.host.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+			writes.push(() => settings.setDefaultModelAndProvider(model.provider, model.id));
 			if (this.supportsThinking() || thinkingLevel !== "off") {
-				this.host.settingsManager.setDefaultThinkingLevel(thinkingLevel);
+				writes.push(() => settings.setDefaultThinkingLevel(thinkingLevel));
 			}
 		}
+		const saved = persistDefault ? settleSettingsWrites(settings, writes) : settings.flush();
 		this.publishThinkingLevelChange(thinkingLevel, previousThinkingLevel);
-		await this.host.settingsManager.flush();
+		await saved;
 		this.host.assertActive();
 
 		await this.emitModelSelect(model, previousModel, options?.source ?? "set");
