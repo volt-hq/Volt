@@ -28,10 +28,10 @@
  * looks, and the decision goes with the TUI's later opens. A new
  * conversation's worker reports where it created its log. A move
  * leads the client to a conversation by id: the connector finds where it is
- * stored (read-only; a conversation only a worker holds, such as a
- * `--no-session` one, has no store) and opens it there, saying why when a
- * session change of the client's own led there (its `session_start` reason,
- * and the conversation it left). When the conversation's own working
+ * stored (read-only; a conversation only a worker holds, such as the one a
+ * `--no-session` TUI starts on, has no store) and opens it there, saying why
+ * when a session change of the client's own led there (its `session_start`
+ * reason, and the conversation it left). When the conversation's own working
  * directory is gone, it runs in the one the user confirmed before the move,
  * in the TUI's once the daemon asked the user, or where it is open already:
  * the connector never chooses one (#1838). When it stays where it is open
@@ -142,6 +142,7 @@ export interface DaemonConnectorOptions {
 	/**
 	 * The store the TUI resolved (`--session-dir`, `VOLT_SESSION_DIR`, or the user settings'): where it looks for the
 	 * stored conversations its moves lead to, else every project's, until a worker reports the store its project uses.
+	 * The moves of a `--no-session` TUI never look there (`locate`).
 	 */
 	readonly sessionDir?: string;
 	readonly daemon?: DaemonConnectorDaemon;
@@ -464,8 +465,8 @@ export class DaemonConnector implements ConversationConnector {
 	/**
 	 * Why the client opens a conversation a session change of its own led it
 	 * to: the change's reason, and the conversation it left with the session
-	 * directory that holds it as far as the connector knows (in no store for
-	 * a `--no-session` TUI), which the daemon checks.
+	 * directory that holds it as far as the connector knows, which the daemon
+	 * checks. A `--no-session` TUI names no conversation it left.
 	 */
 	private openCause(cause: SessionChangeCause): ConversationOpenCause {
 		if (!this.spawn.persist) return { reason: cause.reason };
@@ -534,8 +535,8 @@ export class DaemonConnector implements ConversationConnector {
 	 * joins it there, or asks the user to continue in the folder of the
 	 * conversation the client is on. That folder is then the `cwd` its spawn
 	 * options are chosen by, until its host says where it runs (`ranIn`). A
-	 * conversation no store holds only its worker has. A `--no-session` TUI's
-	 * conversations are all in memory.
+	 * conversation no store holds only its worker has, such as the one a
+	 * `--no-session` TUI starts on; what that TUI resumes is stored.
 	 */
 	private async locate(moved: Extract<ConnectorTarget, { kind: "session" }>): Promise<LocatedSession> {
 		const { sessionId, cwdOverride: confirmed } = moved;
@@ -545,13 +546,12 @@ export class DaemonConnector implements ConversationConnector {
 		if (known !== undefined && moved.resume === true) return known;
 		const here = this.current ?? { target: { kind: "session", sessionId }, cwd: this.spawn.cwd };
 		const currentDir = here.target.sessionDir;
-		const found = this.spawn.persist
-			? await findSessionByExactId(
-					sessionId,
-					known?.target.sessionDir ?? this.sessionDir,
-					currentDir === undefined ? [] : [currentDir],
-				).catch(() => undefined)
-			: undefined;
+		const found = await findSessionByExactId(
+			sessionId,
+			// A `--no-session` TUI's host finds what it resumes in the store of its conversation, else the default one.
+			known?.target.sessionDir ?? (this.spawn.persist ? this.sessionDir : undefined),
+			currentDir === undefined ? [] : [currentDir],
+		).catch(() => undefined);
 		if (found === undefined) {
 			const hosted: LocatedSession = known ?? { target: { kind: "session", sessionId }, cwd: here.cwd };
 			if (confirmed !== undefined) {
