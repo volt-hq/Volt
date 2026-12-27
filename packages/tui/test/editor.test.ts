@@ -2126,6 +2126,280 @@ describe("Editor component", () => {
 	});
 
 	describe("Autocomplete", () => {
+		describe("suggestions after editing (#1895)", () => {
+			async function openCommandMenu(draft: string, delayRefresh?: Promise<void>) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const commands = new CombinedAutocompleteProvider(
+					[{ name: "settings" }, { name: "skill:probe-skill" }, { name: "model" }],
+					import.meta.dirname,
+				);
+				const submitted: string[] = [];
+				const applied: string[] = [];
+				const refreshes: AbortSignal[] = [];
+				editor.onSubmit = (text) => submitted.push(text);
+				editor.setAutocompleteProvider({
+					shouldTriggerFileCompletion: () => false,
+					async getSuggestions(lines, line, col, options) {
+						const suggestions = await commands.getSuggestions(lines, line, col, options);
+						if (delayRefresh && suggestions?.prefix !== draft) {
+							refreshes.push(options.signal);
+							await delayRefresh;
+						}
+						return suggestions;
+					},
+					applyCompletion(lines, line, col, item, prefix) {
+						applied.push(prefix);
+						return commands.applyCompletion(lines, line, col, item, prefix);
+					},
+				});
+				for (const char of draft) editor.handleInput(char);
+				await flushAutocomplete();
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+				const menu = editor.render(80).lines.slice(3).join("\n");
+				assert.match(menu, draft.startsWith("/skill") ? /skill:probe-skill/ : /settings/);
+				return { editor, applied, submitted, refreshes };
+			}
+
+			for (const draft of ["/settings", "/skill:probe-skill"]) {
+				for (const { name, clear, key, expected } of [
+					{ name: "Ctrl+U then Enter", clear: "\x15", key: "\r", expected: [""] },
+					{ name: "Ctrl+U then Tab", clear: "\x15", key: "\t", expected: [] },
+					{ name: "undo then Enter", clear: "\x1b[45;5u", key: "\r", expected: [""] },
+					{ name: "undo then Tab", clear: "\x1b[45;5u", key: "\t", expected: [] },
+				]) {
+					it(`${name} never restores ${draft}`, async () => {
+						for (const settle of [false, true]) {
+							const { editor, applied, submitted } = await openCommandMenu(draft);
+							editor.handleInput(clear);
+							if (settle) await flushAutocomplete();
+							assert.strictEqual(editor.getText(), "");
+							assert.strictEqual(editor.isShowingAutocomplete(), false);
+							editor.handleInput(key);
+							await flushAutocomplete();
+							assert.deepStrictEqual(submitted, expected);
+							assert.strictEqual(editor.getText(), "");
+							assert.deepStrictEqual(applied, []);
+							assert.strictEqual(editor.isShowingAutocomplete(), false);
+						}
+					});
+				}
+			}
+
+			for (const { name, setup, key, prefix, suffix } of [
+				{ name: "Ctrl+W", key: "\x17", prefix: "/skill:probe-", suffix: "" },
+				{ name: "Ctrl+Y after Ctrl+W", setup: "\x17", key: "\x19", prefix: "/skill:probe-sk", suffix: "" },
+				{ name: "Home", key: "\x1b[H", prefix: "", suffix: "/skill:probe-sk" },
+				{ name: "Alt+B", key: "\x1bb", prefix: "/skill:probe-", suffix: "sk" },
+				{ name: "Delete after Left", setup: "\x1b[D", key: "\x1b[3~", prefix: "/skill:probe-s", suffix: "" },
+			]) {
+				it(`${name} leaves Tab only the current prefix and preserves the suffix`, async () => {
+					const { editor, applied } = await openCommandMenu("/skill:probe-sk");
+					if (setup) {
+						editor.handleInput(setup);
+						await flushAutocomplete();
+						assert.strictEqual(editor.isShowingAutocomplete(), true);
+					}
+					editor.handleInput(key);
+					assert.doesNotMatch(editor.render(80).lines.join("\n"), /skill:probe-skill/);
+					editor.handleInput("\t");
+					assert.deepStrictEqual(applied, []);
+					assert.strictEqual(editor.getText(), prefix + suffix);
+					assert.deepStrictEqual(editor.getCursor(), { line: 0, col: prefix.length });
+
+					await flushAutocomplete();
+					assert.strictEqual(editor.isShowingAutocomplete(), Boolean(prefix));
+					editor.handleInput("\t");
+					const completed = prefix ? "/skill:probe-skill " : "";
+					assert.deepStrictEqual(applied, prefix ? [prefix] : []);
+					assert.strictEqual(editor.getText(), completed + suffix);
+					assert.deepStrictEqual(editor.getCursor(), { line: 0, col: completed.length });
+				});
+			}
+
+			for (const { name, key, draft, completed } of [
+				{ name: "Backspace", key: "\x7f", draft: "/set", completed: "/settings " },
+				{ name: "Left", key: "\x1b[D", draft: "/sett", completed: "/settings t" },
+			]) {
+				it(`Enter submits the draft while the replacement after ${name} is pending`, async () => {
+					const delay = Promise.withResolvers<void>();
+					const { editor, submitted, applied, refreshes } = await openCommandMenu("/sett", delay.promise);
+					editor.handleInput(key);
+					await flushAutocomplete();
+					assert.strictEqual(refreshes.length, 1);
+					editor.handleInput("\r");
+					delay.resolve();
+					await flushAutocomplete();
+					assert.deepStrictEqual(submitted, [draft]);
+					assert.deepStrictEqual(applied, []);
+					assert.strictEqual(editor.getText(), "");
+					assert.strictEqual(editor.isShowingAutocomplete(), false);
+				});
+
+				it(`Tab only applies the replacement after ${name} when it arrives`, async () => {
+					const delay = Promise.withResolvers<void>();
+					const { editor, applied } = await openCommandMenu("/sett", delay.promise);
+					editor.handleInput(key);
+					editor.handleInput("\t");
+					await flushAutocomplete();
+					assert.deepStrictEqual(applied, []);
+					assert.strictEqual(editor.getText(), draft);
+					delay.resolve();
+					await flushAutocomplete();
+					editor.handleInput("\t");
+					assert.deepStrictEqual(applied, ["/set"]);
+					assert.strictEqual(editor.getText(), completed);
+					assert.deepStrictEqual(editor.getCursor(), { line: 0, col: "/settings ".length });
+				});
+			}
+
+			it("consumes a printable Tab binding without restarting a pending refresh", async (t) => {
+				const original = getKeybindings();
+				t.after(() => setKeybindings(original));
+				setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.input.tab": ";" }));
+				const delay = Promise.withResolvers<void>();
+				const { editor, applied, refreshes } = await openCommandMenu("/sett", delay.promise);
+				editor.handleInput("\x7f");
+				editor.handleInput(";");
+				assert.strictEqual(editor.getText(), "/set");
+				await flushAutocomplete();
+				editor.handleInput(";");
+				assert.strictEqual(refreshes[0]?.aborted, false);
+				assert.deepStrictEqual(applied, []);
+
+				delay.resolve();
+				await flushAutocomplete();
+				editor.handleInput(";");
+				assert.deepStrictEqual(applied, ["/set"]);
+				assert.strictEqual(editor.getText(), "/settings ");
+			});
+
+			for (const { name, key, draft } of [
+				{ name: "Escape", key: "\x1b", draft: "/set" },
+				{ name: "Ctrl+U", key: "\x15", draft: "" },
+			]) {
+				it(`ignores a late replacement after ${name}`, async () => {
+					const delay = Promise.withResolvers<void>();
+					const { editor, applied, refreshes } = await openCommandMenu("/sett", delay.promise);
+					editor.handleInput("\x7f");
+					await flushAutocomplete();
+					assert.strictEqual(refreshes[0]?.aborted, false);
+					editor.handleInput(key);
+					delay.resolve();
+					await flushAutocomplete();
+					assert.strictEqual(refreshes[0]?.aborted, true);
+					assert.strictEqual(editor.isShowingAutocomplete(), false);
+					assert.strictEqual(editor.getText(), draft);
+					assert.deepStrictEqual(applied, []);
+				});
+			}
+
+			it("offers a new slash command after clearing the old one", async () => {
+				const { editor, applied } = await openCommandMenu("/settings");
+				editor.handleInput("\x15");
+				for (const char of "/mod") editor.handleInput(char);
+				await flushAutocomplete();
+				assert.match(editor.render(80).lines.join("\n"), /model/);
+				editor.handleInput("\t");
+				assert.deepStrictEqual(applied, ["/mod"]);
+				assert.strictEqual(editor.getText(), "/model ");
+			});
+
+			for (const start of ["open ", "open="]) {
+				it(`submits the remaining text when Ctrl+W removes the file prefix in ${start}ed`, async () => {
+					const editor = new Editor(createTestTUI(), defaultEditorTheme);
+					const submitted: string[] = [];
+					editor.onSubmit = (text) => submitted.push(text);
+					editor.setAutocompleteProvider(new CombinedAutocompleteProvider([], import.meta.dirname));
+					editor.setText(`${start}ed`);
+					editor.handleInput("\t");
+					await flushAutocomplete();
+					assert.match(editor.render(80).lines.join("\n"), /editor\.test\.ts/);
+
+					editor.handleInput("\x17");
+					assert.strictEqual(editor.getText(), start);
+					assert.strictEqual(editor.isShowingAutocomplete(), false);
+					await flushAutocomplete();
+					editor.handleInput("\r");
+					assert.deepStrictEqual(submitted, [start.trim()]);
+
+					editor.setText(start);
+					editor.handleInput("\t");
+					await flushAutocomplete();
+					assert.match(editor.render(80).lines.join("\n"), /\.test\.ts/);
+				});
+			}
+
+			it("does not complete a slash command after paging down from an empty argument", async () => {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const submitted: string[] = [];
+				editor.onSubmit = (text) => submitted.push(text);
+				editor.setAutocompleteProvider(
+					new CombinedAutocompleteProvider(
+						[
+							{ name: "model", getArgumentCompletions: () => [{ value: "probe", label: "probe" }] },
+							{ name: "settings" },
+						],
+						import.meta.dirname,
+					),
+				);
+				editor.setText("\n/set");
+				editor.handleInput("\x1b[5~"); // PageUp
+				for (const char of "/model") editor.handleInput(char);
+				await flushAutocomplete();
+				editor.handleInput(" ");
+				await flushAutocomplete();
+				assert.match(editor.render(80).lines.join("\n"), /probe/);
+
+				editor.handleInput("\x1b[6~"); // PageDown
+				await flushAutocomplete();
+				assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 4 });
+				editor.handleInput("\r");
+				assert.deepStrictEqual(submitted, ["/model \n/set"]);
+			});
+
+			it("still refreshes attachments on later lines", async (t) => {
+				t.mock.timers.enable({ apis: ["setTimeout"] });
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				editor.setAutocompleteProvider({
+					async getSuggestions(lines, line, col) {
+						const prefix = lines[line]!.slice(0, col);
+						return { prefix, items: [{ value: "@file", label: "file" }] };
+					},
+					applyCompletion,
+				});
+				editor.setText("first\n");
+				editor.handleInput("@");
+				t.mock.timers.runAll();
+				await flushAutocomplete();
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+				editor.handleInput("f");
+				t.mock.timers.runAll();
+				await flushAutocomplete();
+				editor.handleInput("\t");
+				assert.strictEqual(editor.getText(), "first\n@file");
+			});
+
+			it("switches from forced file completion to slash commands while typing", async () => {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "model" }], import.meta.dirname));
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+				assert.match(editor.render(80).lines.join("\n"), /\.test\.ts/);
+
+				editor.handleInput("/");
+				await flushAutocomplete();
+				assert.match(editor.render(80).lines.join("\n"), /model/);
+				for (const char of "mod") editor.handleInput(char);
+				await flushAutocomplete();
+				assert.strictEqual(editor.getText(), "/mod");
+				assert.match(editor.render(80).lines.join("\n"), /model/);
+				editor.handleInput("\t");
+				assert.strictEqual(editor.getText(), "/model ");
+				assert.strictEqual(editor.isShowingAutocomplete(), false);
+			});
+		});
+
 		it("auto-applies single force-file suggestion without showing menu", async () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 

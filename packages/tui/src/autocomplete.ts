@@ -91,6 +91,36 @@ function extractQuotedPrefix(text: string): string | null {
 	return text.slice(quoteStart);
 }
 
+/** @internal Shared with the editor so refreshes use the same path delimiters and quoting as Tab. */
+export function extractPathPrefix(text: string, forceExtract: boolean = false): string | null {
+	const quotedPrefix = extractQuotedPrefix(text);
+	if (quotedPrefix) {
+		return quotedPrefix;
+	}
+
+	const lastDelimiterIndex = findLastDelimiter(text);
+	const pathPrefix = lastDelimiterIndex === -1 ? text : text.slice(lastDelimiterIndex + 1);
+
+	// For forced extraction (Tab key), always return something
+	if (forceExtract) {
+		return pathPrefix;
+	}
+
+	// For natural triggers, return if it looks like a path, ends with /, starts with ~/, .
+	// Only return empty string if the text looks like it's starting a path context
+	if (pathPrefix.includes("/") || pathPrefix.startsWith(".") || pathPrefix.startsWith("~/")) {
+		return pathPrefix;
+	}
+
+	// Return empty string only after a space (not for completely empty text)
+	// Empty text should not trigger file suggestions - that's for forced Tab completion
+	if (pathPrefix === "" && text.endsWith(" ")) {
+		return pathPrefix;
+	}
+
+	return null;
+}
+
 function parsePathPrefix(prefix: string): { rawPrefix: string; isAtPrefix: boolean; isQuotedPrefix: boolean } {
 	if (prefix.startsWith('@"')) {
 		return { rawPrefix: prefix.slice(2), isAtPrefix: true, isQuotedPrefix: true };
@@ -358,7 +388,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			};
 		}
 
-		const pathMatch = this.extractPathPrefix(textBeforeCursor, options.force ?? false);
+		const pathMatch = extractPathPrefix(textBeforeCursor, options.force ?? false);
 		if (pathMatch === null) {
 			return null;
 		}
@@ -471,36 +501,6 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 
 		if (text[tokenStart] === "@") {
 			return text.slice(tokenStart);
-		}
-
-		return null;
-	}
-
-	// Extract a path-like prefix from the text before cursor
-	private extractPathPrefix(text: string, forceExtract: boolean = false): string | null {
-		const quotedPrefix = extractQuotedPrefix(text);
-		if (quotedPrefix) {
-			return quotedPrefix;
-		}
-
-		const lastDelimiterIndex = findLastDelimiter(text);
-		const pathPrefix = lastDelimiterIndex === -1 ? text : text.slice(lastDelimiterIndex + 1);
-
-		// For forced extraction (Tab key), always return something
-		if (forceExtract) {
-			return pathPrefix;
-		}
-
-		// For natural triggers, return if it looks like a path, ends with /, starts with ~/, .
-		// Only return empty string if the text looks like it's starting a path context
-		if (pathPrefix.includes("/") || pathPrefix.startsWith(".") || pathPrefix.startsWith("~/")) {
-			return pathPrefix;
-		}
-
-		// Return empty string only after a space (not for completely empty text)
-		// Empty text should not trigger file suggestions - that's for forced Tab completion
-		if (pathPrefix === "" && text.endsWith(" ")) {
-			return pathPrefix;
 		}
 
 		return null;
