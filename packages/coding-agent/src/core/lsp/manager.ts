@@ -25,9 +25,11 @@ import {
 	SEVERITY_NAMES,
 } from "./config.ts";
 import {
+	DIAGNOSTIC_LIMIT_ADVICE,
 	type DiagnosticFeedbackSnapshot,
 	LspDiagnosticFeedback,
 	MAX_AUTOMATIC_REPORT_BYTES,
+	reportableDiagnostics,
 } from "./diagnostic-feedback.ts";
 import { isManagedLspObservation, recordManagedLspLocations, recordManagedLspSymbols } from "./managed-observation.ts";
 import {
@@ -919,6 +921,10 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 						});
 				}
 			}
+			// The mapper warning can be suppressed independently of cross-file findings.
+			const mapperWarning = diagnostics.reason.startsWith("content-mapper-")
+				? `${diagnostics.text}; diagnostics not verified.`
+				: "";
 			const diagnosticsText = this.feedback.render(
 				key,
 				sequence,
@@ -926,6 +932,7 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 				this.config.maxSeverity,
 				this.config.maxDiagnostics,
 				contextWarning,
+				mapperWarning ? Buffer.byteLength(mapperWarning) + 1 : 0,
 			);
 			if (diagnosticsText && baseline.findings) {
 				this.reportBaselines.set(sequence, { path: absolutePath, findings: baseline.findings });
@@ -938,8 +945,8 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 				baseline: baseline.evidence,
 				diagnosticsText,
 				...(diagnosticsText ? { reportId: sequence } : {}),
-				text: evidence.reason.startsWith("content-mapper-")
-					? [`${evidence.text}; diagnostics not verified.`, diagnosticsText].filter(Boolean).join("\n")
+				text: mapperWarning
+					? [mapperWarning, diagnosticsText].filter(Boolean).join("\n")
 					: diagnosticsText ||
 						(lspSucceeded(evidence) ? "" : "Diagnostics not verified; use a build/check for confirmation."),
 			};
@@ -1999,9 +2006,7 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	}
 
 	private formatDiagnostics(absolutePath: string, diagnostics: LspDiagnostic[]): string | undefined {
-		const filtered = diagnostics
-			.filter((diagnostic) => (diagnostic.severity ?? 1) <= this.config.maxSeverity)
-			.sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1) || a.range.start.line - b.range.start.line);
+		const filtered = reportableDiagnostics(diagnostics, this.config.maxSeverity);
 		if (filtered.length === 0) {
 			return undefined;
 		}
@@ -2018,8 +2023,11 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 			const message = diagnostic.message.replace(/\s+/g, " ").trim();
 			return `${displayPath}(${line},${column}): ${severity}: ${message}${code}`;
 		});
-		if (filtered.length > shown.length) {
-			lines.push(`... and ${filtered.length - shown.length} more`);
+		const remaining = filtered.length - shown.length;
+		if (remaining > 0) {
+			lines.push(
+				`... and ${remaining} more diagnostic${remaining === 1 ? "" : "s"} omitted (limit: ${shown.length} per file). ${DIAGNOSTIC_LIMIT_ADVICE}`,
+			);
 		}
 		return lines.join("\n");
 	}

@@ -8,6 +8,12 @@ export const MAX_FEEDBACK_FILES = 256;
 export const MAX_FEEDBACK_FINGERPRINTS = 4096;
 export const MAX_AUTOMATIC_REPORT_BYTES = 8 * 1024;
 const MAX_CROSS_FILE_REPORTS = 5;
+export const DIAGNOSTIC_LIMIT_ADVICE = "Run the project's build or type check.";
+const AUTOMATIC_LIMITS = {
+	count: "shared diagnostic limit across files",
+	bytes: `${MAX_AUTOMATIC_REPORT_BYTES / 1024} KiB limit`,
+	files: `limit of ${MAX_CROSS_FILE_REPORTS} other files`,
+};
 /** Reports whose emitted findings stay retractable; the oldest is forgotten first. */
 const MAX_RETRACTABLE_REPORTS = 64;
 
@@ -33,6 +39,17 @@ interface Delivery {
 	/** The one-line count of pre-existing findings was delivered. */
 	summarized: boolean;
 	fingerprints: Map<string, string>;
+}
+
+export function reportableDiagnostics(diagnostics: LspDiagnostic[], maxSeverity: number): LspDiagnostic[] {
+	return diagnostics
+		.filter((item) => (item.severity ?? 1) <= maxSeverity)
+		.sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1) || a.range.start.line - b.range.start.line);
+}
+
+function omissionNotice(count: number, limits: Iterable<string>, advice: Iterable<string>): string {
+	const entries = count === 1 ? "entry" : "entries";
+	return `... and ${count} more ${entries} omitted (automatic report truncated: ${[...limits].join(", ")}). ${[...advice].join(" ")}`;
 }
 
 function fingerprint(diagnostic: LspDiagnostic): string {
@@ -125,26 +142,36 @@ export class LspDiagnosticFeedback {
 		maxSeverity: number,
 		maxDiagnostics: number,
 		prefix = "",
+		reservedBytes = 0,
 	): string {
+		const advice = {
+			overLimit: `Explicit lsp diagnostics share the same count limit (${maxDiagnostics} per file). ${DIAGNOSTIC_LIMIT_ADVICE}`,
+			withinLimit: `Use lsp diagnostics for current findings in each file with at most ${plural(maxDiagnostics, "reportable diagnostic")}.`,
+			recovery: "File queries do not replay recovery notices.",
+		};
+		const limitsHit = new Set<string>();
+		const suggestions = new Set<string>();
+		let omitted = 0;
+		const omit = (limit: string, suggestion: string, count = 1) => {
+			omitted += count;
+			limitsHit.add(limit);
+			suggestions.add(suggestion);
+		};
+		// Reserve the separator and the longest mixed-file notice before marking anything delivered.
+		const footer = omissionNotice(Number.MAX_SAFE_INTEGER, Object.values(AUTOMATIC_LIMITS), Object.values(advice));
 		const lines: string[] = [];
-		let bytes = 0;
+		let bytes = reservedBytes + Buffer.byteLength(`\n${footer}`);
 		let emitted = 0;
 		let otherFiles = 0;
-		let omitted = 0;
 		const delivered: Array<{ key: string; hash: string; confidence: string }> = [];
 		const summarized: string[] = [];
 		const append = (text: string): boolean => {
 			const size = Buffer.byteLength(text) + (lines.length ? 1 : 0);
-			// Reserve space for an explicit truncation notice, regardless of message/path size.
-			if (bytes + size > MAX_AUTOMATIC_REPORT_BYTES - 128) return false;
+			if (bytes + size > MAX_AUTOMATIC_REPORT_BYTES) return false;
 			lines.push(text);
 			bytes += size;
 			return true;
 		};
-		const reportable = (diagnostics: LspDiagnostic[]) =>
-			diagnostics
-				.filter((item) => (item.severity ?? 1) <= maxSeverity)
-				.sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1) || a.range.start.line - b.range.start.line);
 		if (prefix) append(prefix);
 		for (const snapshot of snapshots) {
 			if (snapshot.freshness !== "fresh" && snapshot.freshness !== "unverified") continue;
@@ -163,7 +190,10 @@ export class LspDiagnosticFeedback {
 			// Touch LRU before reconciliation, keeping both files and fixed-size hashes bounded.
 			this.files.delete(key);
 			this.files.set(key, delivery);
-			const items = reportable(snapshot.diagnostics);
+			const items = reportableDiagnostics(snapshot.diagnostics, maxSeverity);
+			// An explicit lookup counts the whole file, including duplicates and suppressed findings.
+			const overLimit = items.length > maxDiagnostics;
+			const lookup = overLimit ? advice.overLimit : advice.withinLimit;
 			const current = new Map(items.map((item) => [fingerprint(item), item]));
 			const confidence = `${snapshot.freshness}:${snapshot.projectContext ?? ""}`;
 			const baseline = snapshot.baseline;
@@ -172,7 +202,7 @@ export class LspDiagnosticFeedback {
 			let summary = "";
 			if (baseline) {
 				const comparison = compareWithBaseline(
-					reportable(baseline.diagnostics),
+					reportableDiagnostics(baseline.diagnostics, maxSeverity),
 					baseline.before,
 					items,
 					baseline.after,
@@ -185,8 +215,12 @@ export class LspDiagnosticFeedback {
 				delivery.fingerprints = new Map([...current.keys()].map((hash) => [hash, confidence]));
 				if (comparison.resolved && snapshot.freshness === "fresh")
 					recovery = `${snapshot.displayPath}: ${plural(comparison.resolved, "diagnostic")} present before this edit no longer reported (fresh snapshot; not a build check).`;
-				if (comparison.preexisting && !delivery.summarized)
-					summary = `${snapshot.displayPath}: ${plural(comparison.preexisting, "pre-existing diagnostic")} not shown (present before this edit; use lsp diagnostics for the full list).`;
+				if (comparison.preexisting && !delivery.summarized) {
+					const hint = overLimit
+						? `${plural(items.length, "current diagnostic")} in this file`
+						: "use lsp diagnostics for the full list";
+					summary = `${snapshot.displayPath}: ${plural(comparison.preexisting, "pre-existing diagnostic")} not shown (present before this edit; ${hint}).`;
+				}
 			} else {
 				let removed = 0;
 				for (const hash of delivery.fingerprints.keys()) {
@@ -203,14 +237,19 @@ export class LspDiagnosticFeedback {
 			let header = label(snapshot, snapshot.otherFile ? "other" : baseline ? "new" : "unbaselined");
 			if (snapshot.otherFile && (changed.length || recovery)) {
 				if (otherFiles >= MAX_CROSS_FILE_REPORTS) {
-					omitted += changed.length || 1;
+					if (changed.length) omit(AUTOMATIC_LIMITS.files, lookup, changed.length);
+					if (recovery) omit(AUTOMATIC_LIMITS.files, advice.recovery);
 					continue;
 				}
 				otherFiles++;
 			}
 			// Without a baseline, recovery leads; with one, the introduced findings do.
-			if (!baseline && recovery && !append(recovery)) omitted++;
+			if (!baseline && recovery && !append(recovery)) omit(AUTOMATIC_LIMITS.bytes, advice.recovery);
 			for (const [hash, diagnostic] of changed) {
+				if (emitted >= Math.max(0, maxDiagnostics)) {
+					omit(AUTOMATIC_LIMITS.count, lookup);
+					continue;
+				}
 				const severity = SEVERITY_NAMES[diagnostic.severity ?? 1] ?? "error";
 				const code =
 					diagnostic.code !== undefined
@@ -218,8 +257,8 @@ export class LspDiagnosticFeedback {
 						: "";
 				const message = diagnostic.message.replace(/\s+/g, " ").trim();
 				const line = `${snapshot.displayPath}(${diagnostic.range.start.line + 1},${diagnostic.range.start.character + 1}): ${severity}: ${message}${code}`;
-				if (emitted >= Math.max(0, maxDiagnostics) || !append(`${header ? `${header}\n` : ""}${line}`)) {
-					omitted++;
+				if (!append(`${header ? `${header}\n` : ""}${line}`)) {
+					omit(AUTOMATIC_LIMITS.bytes, lookup);
 					continue;
 				}
 				header = "";
@@ -229,14 +268,15 @@ export class LspDiagnosticFeedback {
 				delivery.fingerprints.set(hash, confidence);
 				delivered.push({ key, hash, confidence });
 			}
-			if (baseline && recovery && !append(recovery)) omitted++;
+			if (baseline && recovery && !append(recovery)) omit(AUTOMATIC_LIMITS.bytes, advice.recovery);
 			// After a report for the mutated file, every current finding was listed,
 			// summarized, or covered by a truncation notice; later edits summarize nothing.
 			if (!snapshot.otherFile) {
+				if (summary && overLimit && !suggestions.has(lookup)) summary += ` ${lookup}`;
 				if (!summary || append(summary)) {
 					if (!delivery.summarized) summarized.push(key);
 					delivery.summarized = true;
-				} else omitted++;
+				} else omit(AUTOMATIC_LIMITS.bytes, lookup);
 			}
 		}
 		if (delivered.length || summarized.length) {
@@ -246,10 +286,7 @@ export class LspDiagnosticFeedback {
 		while (this.files.size > MAX_FEEDBACK_FILES || this.fingerprintCount > MAX_FEEDBACK_FINGERPRINTS) {
 			this.remove(this.files.keys().next().value!);
 		}
-		if (omitted)
-			lines.push(
-				`... and ${omitted} more diagnostic/recovery entries omitted (automatic report truncated; use lsp diagnostics for a full report).`,
-			);
+		if (omitted) lines.push(omissionNotice(omitted, limitsHit, suggestions));
 		return lines.join("\n");
 	}
 }
