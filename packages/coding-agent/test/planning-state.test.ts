@@ -143,6 +143,7 @@ describe("native planning state", () => {
 			"edit",
 			"write",
 			"display_image",
+			"video_read",
 			"web_search",
 			"web_fetch",
 			"grep",

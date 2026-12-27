@@ -78,6 +78,7 @@ const STATIC_RESOLVERS = new Map<string, ToolOperationResolver>([
 	["find", staticResolver("workspace.read")],
 	["ls", staticResolver("workspace.read")],
 	["display_image", staticResolver("workspace.read")],
+	["video_read", staticResolver("workspace.read", "process.inspect")],
 	["web_search", staticResolver("network.read")],
 	["web_fetch", staticResolver("network.read")],
 	["edit", staticResolver("workspace.write")],

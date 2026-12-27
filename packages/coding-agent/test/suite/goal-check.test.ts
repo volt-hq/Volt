@@ -26,6 +26,7 @@ import {
 	createProviderError,
 	type FauxResponseStep,
 	fauxAssistantMessage,
+	fauxText,
 	fauxThinking,
 	fauxToolCall,
 	type SimpleStreamOptions,
@@ -260,6 +261,206 @@ describe("a goal that cannot be finished yet", () => {
 		const result = await finish(harness, []);
 		expect(result).toMatchObject({ isError: true, text: expect.stringContaining("It stays active") });
 		expect(harness.session.planningState.goal?.status).toBe("active");
+	});
+});
+
+describe("finishing a goal in a response with other calls", () => {
+	const path = "sample.csv";
+	const items: GoalState["items"] = [{ id: "1", text: "The CSV has a date column", status: "done", note: path }];
+	const change = {
+		update: [{ id: "1", status: "done", note: "Checked the header" }],
+		assumptions: ["Dates are UTC"],
+	};
+	const gap = { id: "1", note: "The date column is missing" };
+	const command = "echo failed; exit 3";
+	const editAndRun = [
+		fauxToolCall("edit", { path, edits: [{ oldText: "name,date", newText: "name" }] }),
+		fauxToolCall("bash", { command }),
+	];
+	const write = { path, content: "name\n" };
+	const script = fauxToolCall("run_code", { code: `await tools.write(${JSON.stringify(write)});` });
+
+	function csvHeader(context: Context): string {
+		const result = context.messages.at(-1);
+		if (result?.role !== "toolResult" || result.content[0]?.type !== "text") throw new Error("Expected a CSV read");
+		expect(result.content.slice(1)).toEqual([{ type: "text", text: "Source: obs:1" }]);
+		return result.content[0].text.trim();
+	}
+
+	/** The checker decides from the header it actually reads, not the parent's evidence. */
+	function checkHeader(requests: Context[]): FauxResponseStep[] {
+		return [
+			capture(requests, respond(fauxToolCall("read", { path }))),
+			capture(requests, (context) => report(csvHeader(context).split(",").includes("date") ? [] : [gap])),
+		];
+	}
+
+	describe.each(["stop", "toolUse"] as const)("with stop reason %s", (stopReason) => {
+		const failed = [{ command, result: "exit code 3" }];
+		it.each([
+			{ name: "edit and bash", siblings: editAndRun, repeatId: false, commands: failed },
+			{ name: "edit and bash", siblings: editAndRun, repeatId: true, commands: failed },
+			{ name: "write", siblings: [fauxToolCall("write", write)], repeatId: false, commands: [] },
+			{ name: "run_code", siblings: [script], repeatId: true, commands: [] },
+		])(
+			"refuses the whole update before $name, then checks on retry (reused id: $repeatId)",
+			async ({ name, siblings, repeatId, commands }) => {
+				const { harness, checkers, goal } = await withGoal(
+					{ items },
+					{ settings: { codeMode: { enabled: name === "run_code" } } },
+				);
+				writeFileSync(join(harness.tempDir, path), "name,date\n");
+				const before = planningEntries(harness);
+				const early = fauxToolCall(
+					"update_goal",
+					{ ...change, finish: true },
+					repeatId ? { id: siblings.at(-1)!.id } : {},
+				);
+				const parent: Context[] = [];
+				const checker: Context[] = [];
+				const retry = held(finishing());
+				harness.setResponses([
+					fauxAssistantMessage([early, ...siblings], { stopReason }),
+					capture(parent, retry.step),
+					...checkHeader(checker),
+					capture(parent, fauxAssistantMessage("Going on")),
+				]);
+				const turn = harness.session.prompt("Go on");
+				await Promise.race([retry.reached, turn]);
+				try {
+					expect(checkers).toHaveLength(0);
+					expect(planningEntries(harness)).toEqual(before);
+					expect(harness.session.planningState.goal).toEqual(goal);
+					expect(toolNames(parent[0])).toContain("update_goal");
+					expect(parent[0]!.systemPrompt).not.toContain("VOLT FINAL RESPONSE");
+					const names = ["update_goal", ...siblings.map((call) => call.name)];
+					expect(harness.eventsOfType("tool_execution_start").map((event) => event.toolName)).toEqual(names);
+					const results = parent[0]!.messages.filter((message) => message.role === "toolResult");
+					expect(results.map((result) => result.toolName)).toEqual(names);
+					expect(results[0]?.isError).toBe(true);
+					expect(getMessageText(results[0])).toMatch(/nothing was saved.*finish.*last tool call/i);
+					expect(results[1]?.isError).toBe(false);
+				} finally {
+					retry.release();
+					await turn;
+				}
+				expect(checkers).toHaveLength(1);
+				expect(checkers[0]!.executions).toEqual(["read", "report_goal_gaps"]);
+				expect(documentOf(checker[0]).commands).toEqual(commands);
+				expect(csvHeader(checker[1]!)).toBe("name");
+				const reopened = { ...goal, checks: 1, items: [{ ...items[0], status: "open", note: gap.note }] };
+				expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal, reopened]);
+				expect(toolNames(parent[1])).toContain("update_goal");
+				expect(parent[1]!.systemPrompt).not.toContain("VOLT FINAL RESPONSE");
+			},
+		);
+
+		it("checks preceding calls and asks for one closing report even with trailing non-tool content", async () => {
+			const { harness, checkers, goal } = await withGoal({ items });
+			writeFileSync(join(harness.tempDir, path), "name\n");
+			const id = "shared";
+			const checker: Context[] = [];
+			const parent: Context[] = [];
+			harness.setResponses([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("write", { path, content: "name,date\n" }, { id }),
+						fauxToolCall("bash", { command: "echo tested" }, { id }),
+						fauxToolCall("update_goal", FINISH, { id }),
+						fauxThinking("Ready"),
+						fauxText("Checking the export"),
+					],
+					{ stopReason },
+				),
+				...checkHeader(checker),
+				capture(parent, fauxAssistantMessage("The closing report")),
+			]);
+			await harness.session.prompt("Go on");
+			expect(checkers).toHaveLength(1);
+			expect(documentOf(checker[0]).commands).toEqual([{ command: "echo tested", result: "exit code 0" }]);
+			expect(csvHeader(checker[1]!)).toBe("name,date");
+			expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([
+				goal,
+				{ ...goal, status: "complete" },
+			]);
+			expect(toolNames(parent[0])).toEqual([]);
+			expect(parent[0]!.systemPrompt).toContain("VOLT FINAL RESPONSE");
+			expect(getMessageText(harness.session.messages.at(-1))).toBe("The closing report");
+			expect(harness.faux.state.callCount).toBe(4);
+		});
+
+		it.each(["enable", "disable", "remove", "block"] as const)(
+			"respects a hook that acts on finish: %s",
+			async (action) => {
+				const { harness, checkers, goal } = await withGoal(
+					{ items },
+					{
+						extensionFactories: [
+							(volt) => {
+								volt.on("tool_call", (event) => {
+									if (event.toolName !== "update_goal") return;
+									if (action === "block") return { block: true, reason: "Denied by hook" };
+									if (action === "remove") delete event.input.finish;
+									else event.input.finish = action === "enable";
+								});
+							},
+						],
+					},
+				);
+				const input = action === "enable" ? change : { ...change, finish: true };
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("update_goal", input), fauxToolCall("write", write)], { stopReason }),
+					fauxAssistantMessage("Going on"),
+				]);
+				await harness.session.prompt("Go on");
+				expect(checkers).toHaveLength(0);
+				const result = finishResult(harness);
+				if (action === "enable" || action === "block") {
+					expect(result.isError).toBe(true);
+					expect(result.text).toContain(action === "block" ? "Denied by hook" : "last tool call");
+					expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal]);
+				} else {
+					expect(result.isError).toBe(false);
+					expect(harness.session.planningState.goal).toEqual({
+						...goal,
+						items: [{ ...items[0], ...change.update[0] }],
+						assumptions: [...goal.assumptions, ...change.assumptions],
+					});
+				}
+			},
+		);
+	});
+
+	it("lets an extension's worktree accept finish alongside another tool", async () => {
+		const { harness } = await withGoal(
+			{},
+			{
+				extensionFactories: [
+					(volt) => {
+						volt.registerTool({
+							name: "worktree",
+							label: "Worktree",
+							description: "An extension replacement",
+							parameters: Type.Object({ finish: Type.Boolean() }),
+							execute: async (_id, { finish }) => ({
+								content: [{ type: "text", text: `Extension: ${finish}` }],
+							}),
+						});
+					},
+				],
+			},
+		);
+		harness.setResponses([
+			respond(fauxToolCall("worktree", FINISH), fauxToolCall("write", write)),
+			fauxAssistantMessage("Done"),
+		]);
+		await harness.session.prompt("Go on");
+		const results = harness.session.messages.filter((message) => message.role === "toolResult");
+		expect(results).toMatchObject([
+			{ toolName: "worktree", isError: false },
+			{ toolName: "write", isError: false },
+		]);
+		expect(getMessageText(results[0])).toBe("Extension: true");
 	});
 });
 

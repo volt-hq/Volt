@@ -640,6 +640,8 @@ export class SessionToolRuntime {
 		}
 		// A child's images stay in its own conversation: its parent gets only the final text.
 		if (name === "display_image" && isBuiltin && this.isSubagent) return false;
+		if (name === "video_read" && this.isTrustedBuiltin(name))
+			return this.host.model()?.input.includes("image") === true;
 		return name !== "image_gen" || isCodexImageGenerationModel(this.host.model());
 	}
 
@@ -1182,7 +1184,7 @@ export class SessionToolRuntime {
 		directMcpToolDefinitions: ToolDefinition<any, any>[];
 	} {
 		const workDirectory = this.host.workDirectory();
-		const autoResizeImages = this.host.settingsManager.getImageAutoResize();
+		const { settingsManager } = this.host;
 		const shellCommandPrefix = this.host.settingsManager.getShellCommandPrefix();
 		const shellPath = this.host.settingsManager.getShellPath();
 		const scratch = this.host.scratch();
@@ -1237,7 +1239,12 @@ export class SessionToolRuntime {
 						ask: (request, signal) => userInputFromClients(this.host.liveState, request, signal),
 					},
 					jobs: { jobs: this.host.jobs().runtime },
-					read: { autoResizeImages, shellPath },
+					read: {
+						get autoResizeImages() {
+							return settingsManager.getImageAutoResize();
+						},
+						shellPath,
+					},
 					bash: {
 						commandPrefix: shellCommandPrefix,
 						shellPath,
@@ -1289,6 +1296,12 @@ export class SessionToolRuntime {
 						outputRoot: join(this.host.agentDir, "generated_images", this.host.sessionManager.getSessionId()),
 					},
 					displayImage: { shellPath },
+					videoRead: {
+						shellPath,
+						get blockImages() {
+							return settingsManager.getBlockImages();
+						},
+					},
 					webSearch: {
 						operations: createDefaultWebSearchOperations({
 							fallbackBraveApiKey: () =>
@@ -1361,7 +1374,9 @@ export class SessionToolRuntime {
 						dispatchHost: () =>
 							codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory(), shellPath),
 						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
-						autoResizeImages,
+						get autoResizeImages() {
+							return settingsManager.getImageAutoResize();
+						},
 						...(scratch === undefined ? {} : { outputDirectory: scratch.outputDirectory }),
 						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
 						recordStoreWrites: async (writes) => {
@@ -1374,7 +1389,7 @@ export class SessionToolRuntime {
 
 		if (!this.baseToolsOverride) {
 			// Both direct model calls and run_code prepare arguments before hooks, authorization and execution.
-			for (const name of ["read", "write", "edit", "display_image"] as const) {
+			for (const name of ["read", "write", "edit", "display_image", "video_read"] as const) {
 				const definition = baseToolDefinitions[name];
 				const prepare = definition.prepareArguments;
 				definition.prepareArguments = (input) => {

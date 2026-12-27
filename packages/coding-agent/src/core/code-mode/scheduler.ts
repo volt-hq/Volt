@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolExecutionMode } from "@hansjm10/volt-agent-core";
 import type { CodeModeBindingTarget } from "./bindings.ts";
 import { MAX_CONCURRENT_NESTED_CALLS } from "./limits.ts";
@@ -149,7 +150,8 @@ export class CodeModeCallScheduler {
 			}
 			const call: QueuedCall = {
 				cls,
-				run,
+				// Another conversation freeing a server slot can start this call and the calls behind it.
+				run: AsyncLocalStorage.bind(run),
 				resolve: resolve as (value: unknown) => void,
 				reject,
 				signal,

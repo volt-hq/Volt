@@ -14,6 +14,7 @@ import {
 	presentDisplayImage,
 	presentEdit,
 	presentRead,
+	presentVideoRead,
 	presentWrite,
 } from "../src/core/tools/presenters.ts";
 import { createReadTool } from "../src/core/tools/read.ts";
@@ -706,6 +707,38 @@ describe("display_image presenter", () => {
 	);
 });
 
+describe("video_read presenter", () => {
+	it("describes the recording while probing and reports metadata on replay", () => {
+		const args = { path: "out/test.mov" };
+		expect(present(presentVideoRead, input({}, "pending")).activity).toBe("Choosing recording");
+		expect(present(presentVideoRead, input(args, "running")).activity).toBe("Reading metadata");
+		const details = {
+			metadata: { duration_seconds: 2, source_fps: null, has_audio: false },
+			width: 640,
+			height: 480,
+			timestamps: [],
+		};
+		const replay = presentToolCall(
+			BUILTIN_PRESENTERS.tool("video_read"),
+			"video_read",
+			input(args, "done", { details }),
+			PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
+		);
+		expect(title(replay)).toBe("video_read out/test.mov");
+		expect(plain(replay.summary)).toBe("640x480 · 2 s · unknown fps · no audio");
+		expect(replay.body).toBeUndefined();
+	});
+
+	it("keeps sampling and recovery advice visible", () => {
+		const args = { path: "clip.webm", start_seconds: 0, end_seconds: 12, frames: { fps: 3 } };
+		const running = present(presentVideoRead, input(args, "running"));
+		expect(running.activity).toBe("Extracting frames");
+		expect(plain(running.summary)).toBe("[0, 12) s · 3 fps");
+		const failed = present(presentVideoRead, input(args, "done", { text: "Reduce range or fps.", isError: true }));
+		expect(plain(failed.summary)).toBe("[0, 12) s · 3 fps\nReduce range or fps.");
+	});
+});
+
 describe("background calls", () => {
 	const background = presentBackground(presentBash);
 
@@ -850,6 +883,7 @@ describe("presenting calls", () => {
 			"write",
 			"edit",
 			"display_image",
+			"video_read",
 			"grep",
 			"find",
 			"ls",

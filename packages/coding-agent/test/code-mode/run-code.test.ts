@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { AgentTool, AgentToolResult } from "@hansjm10/volt-agent-core";
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
 	CodeModeActiveTool,
 	CodeModeBindingSources,
@@ -14,11 +14,14 @@ import type { CodeModeDispatchHost } from "../../src/core/code-mode/dispatch.ts"
 import { CodeModeWorkerPool } from "../../src/core/code-mode/pool.ts";
 import type { CodeModeRenderCall } from "../../src/core/code-mode/render.ts";
 import type { CodeModeScriptResult, CodeModeStoreWrites } from "../../src/core/code-mode/runtime.ts";
+import { CodeModeCallScheduler, getCodeModeServerLimiter } from "../../src/core/code-mode/scheduler.ts";
+import { ClientScope } from "../../src/core/host/client-scope.ts";
 import {
 	getTrustedToolOperationResolver,
 	type IntegrationReadAuthority,
 	RESEARCH_OPERATION_GRANT_PROFILE,
 } from "../../src/core/operation-authorization.ts";
+import { createBashTool } from "../../src/core/tools/bash.ts";
 import {
 	buildRunCodeDetails,
 	createRunCodeTool,
@@ -27,6 +30,8 @@ import {
 	type RunCodeDetails,
 	type RunCodeProgress,
 } from "../../src/core/tools/run-code.ts";
+import type { WorkerSpawnSpec } from "../../src/daemon/control-protocol.ts";
+import { terminalEnvironment, withConversationEnvironment } from "../../src/utils/conversation-environment.ts";
 
 const cwd = mkdtempSync(join(tmpdir(), "volt-run-code-"));
 const pool = new CodeModeWorkerPool();
@@ -249,9 +254,17 @@ const EXTENSION_TOOLS = new Set(["broken", "wait", "slow"]);
 /** The stand-in session's stored values, and the writes each script recorded. */
 const storeState = { values: new Map<string, string>(), recorded: [] as CodeModeStoreWrites[] };
 
-/** A `run_code` tool over a session stand-in with every policy allowing every call. */
-function runCode(target: CodeModeWorkerPool = pool) {
-	const tools = new Map(TOOLS.map((registered) => [registered.name, registered]));
+interface RunOptions {
+	timeoutMs?: number;
+	pool?: CodeModeWorkerPool;
+	tools?: AgentTool[];
+	host?: Partial<CodeModeDispatchHost>;
+}
+
+/** A `run_code` tool over a session stand-in with every policy allowing every call by default. */
+function runCode(options: RunOptions = {}) {
+	const registeredTools = options.tools ?? TOOLS;
+	const tools = new Map(registeredTools.map((registered) => [registered.name, registered]));
 	const host: CodeModeDispatchHost = {
 		cwd,
 		isToolActive: (name) => tools.has(name),
@@ -261,13 +274,18 @@ function runCode(target: CodeModeWorkerPool = pool) {
 		},
 		*toolCallPolicies() {},
 		toolResult: async () => undefined,
-		callMcpTool: async () => ({ content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] }),
-		mcpServerLimit: () => 4,
+		prepareMcpTool: (server, _tool, _args, _parent, signal) => ({
+			server,
+			limit: 4,
+			signal,
+			run: async () => ({ result: { content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] } }),
+		}),
+		...options.host,
 	};
 	return createRunCodeTool({
 		bindingSources: () =>
 			sources({
-				activeTools: TOOLS.map(
+				activeTools: registeredTools.map(
 					({ name }): CodeModeActiveTool => (EXTENSION_TOOLS.has(name) ? { name, kind: "other" } : builtin(name)),
 				),
 				mcpTools: [{ server: "browser", tool: "screenshot", trustedRead: false }],
@@ -282,12 +300,12 @@ function runCode(target: CodeModeWorkerPool = pool) {
 			for (const [key, value] of writes.set) storeState.values.set(key, value);
 			for (const key of writes.delete) storeState.values.delete(key);
 		},
-		pool: target,
+		pool: options.pool ?? pool,
 	});
 }
 
-async function run(code: string, options: { timeoutMs?: number; pool?: CodeModeWorkerPool } = {}) {
-	const result = await runCode(options.pool).execute(
+async function run(code: string, options: RunOptions = {}) {
+	const result = await runCode(options).execute(
 		"call-1",
 		{ code, ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }) },
 		undefined,
@@ -495,6 +513,163 @@ describe("run_code", () => {
 		expect(reading.output).toMatch(/Return value: 3$/);
 		expect(storeState.recorded).toHaveLength(2);
 	});
+});
+
+describe("run_code conversation context", () => {
+	const command = `printf "%s|%s|%s" "\${WT_SESSION-unset}" "\${TERM_SESSION_ID-unset}" "\${ITERM_SESSION_ID-unset}"`;
+	const bashCall = `tools.bash(${JSON.stringify({ command, description: "Read terminal IDs" })})`;
+	const hostIds = () => [process.env.WT_SESSION, process.env.TERM_SESSION_ID, process.env.ITERM_SESSION_ID];
+	const terminalIds = (id: string) => ({
+		WT_SESSION: `wt-${id}`,
+		TERM_SESSION_ID: `term-${id}`,
+		ITERM_SESSION_ID: `iterm-${id}`,
+	});
+
+	function submit<T>(client: string | undefined, operation: () => T): T {
+		const terminalEnv = client === undefined ? undefined : terminalIds(client);
+		return withConversationEnvironment({ origin: "tui", terminalEnv } as WorkerSpawnSpec, () =>
+			client === undefined ? ClientScope.exit(operation) : ClientScope.run(client, operation),
+		);
+	}
+
+	function singleWorkerPool() {
+		const pool = new CodeModeWorkerPool({ maxWorkers: 1 });
+		extraPools.push(pool);
+		const acquired = vi.spyOn(pool, "acquire");
+		const released = vi.spyOn(pool, "release");
+		function expectRuns(count: number) {
+			expect(acquired.mock.settledResults).toHaveLength(count);
+			expect(released.mock.calls).toHaveLength(count);
+			const first = released.mock.calls[0][0];
+			for (const { value } of acquired.mock.settledResults) expect(value).toBe(first);
+			for (const [worker] of released.mock.calls) expect(worker).toBe(first);
+		}
+		return { pool, expectRuns };
+	}
+
+	function observeHooks() {
+		const original = hostIds();
+		const hooks: [string, string | undefined][] = [];
+		function record(event: string) {
+			expect(hostIds()).toStrictEqual(original);
+			hooks.push([event, ClientScope.current()]);
+		}
+		const host: Partial<CodeModeDispatchHost> = {
+			*toolCallPolicies() {
+				yield ({ toolName }) => {
+					record(`call ${toolName}`);
+					return undefined;
+				};
+			},
+			async toolResult({ toolName }) {
+				record(`result ${toolName}`);
+				return undefined;
+			},
+		};
+		return { host, hooks, original };
+	}
+
+	it("uses the submitting terminal and client on every attachment, including one with neither", async () => {
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		// A conversation without terminal IDs inherits the worker's environment, which starts without them.
+		vi.stubEnv("WT_SESSION", undefined);
+		vi.stubEnv("TERM_SESSION_ID", undefined);
+		vi.stubEnv("ITERM_SESSION_ID", undefined);
+
+		const { pool, expectRuns } = singleWorkerPool();
+		const tools = [createBashTool(cwd)];
+		for (const [client, expected] of [
+			["a", "wt-a|term-a|iterm-a"],
+			["a", "wt-a|term-a|iterm-a"],
+			["b", "wt-b|term-b|iterm-b"],
+			[undefined, "unset|unset|unset"],
+		] as const) {
+			const { host, hooks, original } = observeHooks();
+			const { output, isError } = await submit(client, () =>
+				run(`return (await ${bashCall}).output;`, { pool, tools, host }),
+			);
+			expect(isError, output).toBe(false);
+			expect.soft(output.split("\n").at(-1)).toBe(`Return value: ${expected}`);
+			expect.soft(hooks).toStrictEqual([
+				["call bash", client],
+				["result bash", client],
+			]);
+			expect(hostIds()).toStrictEqual(original);
+		}
+		expectRuns(4);
+	});
+
+	it.each(["fresh", "reused"])(
+		"keeps the waiter's context across an MCP slot handoff on a %s worker",
+		async (worker) => {
+			const { pool, expectRuns } = singleWorkerPool();
+			if (worker === "reused") {
+				const warmup = await submit("creator", () => run("return 1;", { pool }));
+				expect(warmup.isError, warmup.output).toBe(false);
+			}
+			const { host, hooks, original } = observeHooks();
+			const starts: [string, string | undefined, ReturnType<typeof terminalEnvironment>][] = [];
+			host.prepareMcpTool = (server, _tool, _args, _parent, signal) => ({
+				server,
+				limit: 1,
+				signal,
+				run: async () => {
+					starts.push(["mcp", ClientScope.current(), terminalEnvironment()]);
+					return { result: { content: [] } };
+				},
+			});
+			const queued = Promise.withResolvers<void>();
+			const bash = createBashTool(cwd, {
+				spawnHook(context) {
+					starts.push(["bash", ClientScope.current(), terminalEnvironment()]);
+					return context;
+				},
+			});
+			bash.executionMode = () => {
+				queued.resolve();
+				return "sequential";
+			};
+
+			const release = Promise.withResolvers<void>();
+			const limiter = getCodeModeServerLimiter();
+			const holder = submit("holder", () =>
+				new CodeModeCallScheduler().schedule(
+					{ kind: "server", server: "browser", limit: 1 },
+					() => release.promise,
+				),
+			);
+			try {
+				const code = `const [, shell] = await Promise.all([tools.mcp.browser.screenshot({}), ${bashCall}]); return shell.output;`;
+				const waiting = submit("waiter", () => run(code, { pool, tools: [gateway(), bash], host }));
+				// Scheduling is synchronous after the execution-mode decision, so both calls are queued by this continuation.
+				expect(await Promise.race([queued.promise, waiting])).toBeUndefined();
+				expect(limiter.runningCalls("browser")).toBe(1);
+				expect(starts).toStrictEqual([]);
+				release.resolve();
+				const { output, isError } = await waiting;
+				expect(isError, output).toBe(false);
+				expect.soft(starts).toStrictEqual([
+					["mcp", "waiter", terminalIds("waiter")],
+					["bash", "waiter", terminalIds("waiter")],
+				]);
+				expect.soft(output.split("\n").at(-1)).toBe("Return value: wt-waiter|term-waiter|iterm-waiter");
+				expect.soft(hooks).toStrictEqual([
+					["call mcp", "waiter"],
+					["call bash", "waiter"],
+					["result mcp", "waiter"],
+					["result bash", "waiter"],
+				]);
+				expect(limiter.runningCalls("browser")).toBe(0);
+				expect(hostIds()).toStrictEqual(original);
+				expectRuns(worker === "reused" ? 2 : 1);
+			} finally {
+				release.resolve();
+				await holder;
+			}
+		},
+	);
 });
 
 /** Runs a script, recording the partial results the live card receives and when each arrived. */

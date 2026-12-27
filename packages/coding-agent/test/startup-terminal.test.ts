@@ -8,10 +8,10 @@ import { flushTuiProfiles } from "../../tui/src/tui-profile.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { selectConfig } from "../src/cli/config-selector.ts";
 import { selectSession } from "../src/cli/session-picker.ts";
-import { StartupTerminal } from "../src/cli/startup-ui.ts";
+import { StartupTerminal, showFirstTimeSetup } from "../src/cli/startup-ui.ts";
 import { answerHostPrompt } from "../src/client/host-prompt.ts";
 import { ENV_AGENT_DIR, getAgentDir } from "../src/config.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 import { HOST_PROMPT_CASES } from "./utilities/host-prompt-cases.ts";
 
 interface RecordingTerminal extends VirtualTerminal {
@@ -114,6 +114,36 @@ it("writes startup prompt, resume and config profiles to the same expanded agent
 		vi.unstubAllEnvs();
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+describe("showFirstTimeSetup", () => {
+	it.each(["theme", "analytics", "success", "cancel"])("stops before settling: %s", async (outcome) => {
+		const storage = new InMemorySettingsStorage();
+		const withLock = storage.withLock.bind(storage);
+		const writes = vi.spyOn(storage, "withLock").mockImplementation((scope, update) => {
+			const field = writes.mock.calls.length === 1 ? "theme" : "analytics";
+			if (outcome === field) throw new Error(`${field} save failed`);
+			withLock(scope, update);
+		});
+		const setup = showFirstTimeSetup(SettingsManager.fromStorage(storage));
+		const terminal = await shown(0);
+		await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Pick a theme."));
+		if (outcome === "cancel") {
+			terminal.sendInput(ESCAPE);
+		} else {
+			terminal.sendInput("\x1b[B"); // Light
+			terminal.sendInput(ENTER);
+			await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Share anonymous usage data"));
+			terminal.sendInput(ENTER);
+		}
+		if (outcome === "success" || outcome === "cancel") await setup;
+		else await expect(setup).rejects.toThrow(`${outcome} save failed`);
+		expect(events).toEqual(["start 0", "stop 0"]);
+		expect(writes).toHaveBeenCalledTimes(outcome === "cancel" ? 0 : 2);
+		const saved = SettingsManager.fromStorage(storage);
+		expect(saved.getTheme()).toBe(outcome === "success" || outcome === "analytics" ? "light" : undefined);
+		expect(saved.getEnableAnalytics()).toBe(outcome === "success" || outcome === "theme");
+	});
 });
 
 describe("StartupTerminal", () => {

@@ -22,7 +22,6 @@ import { createProviderStream, type StopReasonMapping } from "../stream/runner.t
 import type {
 	CacheRetention,
 	Context,
-	ImageContent,
 	Message,
 	Model,
 	OpenAICompletionsCompat,
@@ -75,10 +74,6 @@ function isThinkingContentBlock(block: { type: string }): block is ThinkingConte
 
 function isToolCallBlock(block: { type: string }): block is ToolCall {
 	return block.type === "toolCall";
-}
-
-function isImageContentBlock(block: { type: string }): block is ImageContent {
-	return block.type === "image";
 }
 
 export interface OpenAICompletionsOptions extends StreamOptions {
@@ -901,18 +896,32 @@ export function convertMessages(
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
-			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+			const imageBlocks: ChatCompletionContentPart[] = [];
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
 
-				// Extract text and image content
-				const textResult = toolMsg.content
-					.filter(isTextContentBlock)
-					.map((block) => block.text)
-					.join("\n");
-				const hasImages = toolMsg.content.some((c) => c.type === "image");
+				// Tool replies must stay together. Match each deferred image to its position
+				// without copying any tool-provided text or identifiers into the user role.
+				const text: string[] = [];
+				let ordinal = 0;
+				for (const block of toolMsg.content) {
+					if (block.type === "text") {
+						text.push(block.text);
+					} else if (model.input.includes("image")) {
+						const label = `[Tool result ${j - i + 1}, image ${++ordinal}]`;
+						text.push(label);
+						imageBlocks.push(
+							{ type: "text", text: label },
+							{
+								type: "image_url",
+								image_url: { url: `data:${block.mimeType};base64,${block.data}` },
+							},
+						);
+					}
+				}
+				const textResult = text.join("\n");
 
 				// Always send tool result with text (or placeholder if only images)
 				const hasText = textResult.length > 0;
@@ -926,19 +935,6 @@ export function convertMessages(
 					(toolResultMsg as any).name = toolMsg.toolName;
 				}
 				params.push(toolResultMsg);
-
-				if (hasImages && model.input.includes("image")) {
-					for (const block of toolMsg.content) {
-						if (isImageContentBlock(block)) {
-							imageBlocks.push({
-								type: "image_url",
-								image_url: {
-									url: `data:${block.mimeType};base64,${block.data}`,
-								},
-							});
-						}
-					}
-				}
 			}
 
 			i = j - 1;
@@ -953,13 +949,7 @@ export function convertMessages(
 
 				params.push({
 					role: "user",
-					content: [
-						{
-							type: "text",
-							text: "Attached image(s) from tool result:",
-						},
-						...imageBlocks,
-					],
+					content: imageBlocks,
 				});
 				lastRole = "user";
 			} else {

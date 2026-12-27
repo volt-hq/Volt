@@ -20,7 +20,6 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Model,
 	ProviderPrefix,
 	ServiceTier,
@@ -277,27 +276,17 @@ export function convertResponsesMessages<TApi extends Api>(
 			if (output.length === 0) continue;
 			messages.push(...output);
 		} else if (msg.role === "toolResult") {
-			const textResult = msg.content
-				.filter((c): c is TextContent => c.type === "text")
-				.map((c) => c.text)
-				.join("\n");
-			const hasImages = msg.content.some((c): c is ImageContent => c.type === "image");
-			const hasText = textResult.length > 0;
+			const hasImages = msg.content.some((c) => c.type === "image");
 			const [callId] = msg.toolCallId.split("|");
 
 			let output: string | ResponseFunctionCallOutputItemList;
 			if (hasImages && model.input.includes("image")) {
 				const contentParts: ResponseFunctionCallOutputItemList = [];
-
-				if (hasText) {
-					contentParts.push({
-						type: "input_text",
-						text: sanitizeSurrogates(textResult),
-					});
-				}
-
+				// A text block can label the image immediately after it.
 				for (const block of msg.content) {
-					if (block.type === "image") {
+					if (block.type === "text") {
+						if (block.text) contentParts.push({ type: "input_text", text: sanitizeSurrogates(block.text) });
+					} else {
 						contentParts.push({
 							type: "input_image",
 							detail: "auto",
@@ -308,7 +297,11 @@ export function convertResponsesMessages<TApi extends Api>(
 
 				output = contentParts;
 			} else {
-				output = sanitizeSurrogates(hasText ? textResult : "(see attached image)");
+				const text = msg.content
+					.filter((c) => c.type === "text")
+					.map((c) => c.text)
+					.join("\n");
+				output = sanitizeSurrogates(text || "(see attached image)");
 			}
 
 			messages.push({
