@@ -455,7 +455,10 @@ export class TuiConversations {
 	 * Count the TUI's stream as attached to `worker`, in the turn the registry
 	 * looked it up in, and issue its end of the relay. A conversation this
 	 * open opened (in a worker it spawned, or one it was routed into) was
-	 * built with the open's options; one it found open keeps its own.
+	 * built with the open's options; one it found open keeps its own. The
+	 * worker of a `--no-session` TUI has that TUI's own options: only the
+	 * `--approve`/`--no-approve` left out for another project can differ,
+	 * which ignores nothing.
 	 */
 	private issueTicket(
 		connection: ControlConnection,
@@ -506,7 +509,10 @@ export class TuiConversations {
 			ticket,
 			outcome,
 			spawned: outcome === "spawned",
-			ignoredOptions: attached ? differingSpawnOnlyOptions(request.spawn.config, worker.spec) : [],
+			ignoredOptions:
+				attached && !("inMemory" in worker.spec.session)
+					? differingSpawnOnlyOptions(request.spawn.config, worker.spec)
+					: [],
 			sessionRef: worker.sessionRef,
 		};
 	}

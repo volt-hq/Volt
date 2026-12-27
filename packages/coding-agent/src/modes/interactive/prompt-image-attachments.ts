@@ -38,10 +38,11 @@ export interface PromptImageAttachments {
 /**
  * Extract candidate path tokens from prompt text: double- or single-quoted
  * segments (with optional `@` prefix, as inserted by autocomplete for paths
- * containing spaces) and whitespace-separated bare tokens.
+ * containing spaces), whitespace-separated bare tokens, and this terminal's
+ * pasted pictures, which the editor inserts without delimiters.
  */
-export function extractPathTokens(text: string): string[] {
-	const tokens: string[] = [];
+export function extractPathTokens(text: string, pastedImagePaths?: ReadonlySet<string>): string[] {
+	const tokens: { start: number; token: string }[] = [];
 	let i = 0;
 	while (i < text.length) {
 		if (/\s/.test(text[i])) {
@@ -56,7 +57,7 @@ export function extractPathTokens(text: string): string[] {
 		if (quote) {
 			const end = text.indexOf(quote, i + 1);
 			if (end !== -1) {
-				tokens.push(text.slice(i + 1, end));
+				tokens.push({ start, token: text.slice(i + 1, end) });
 				i = end + 1;
 				continue;
 			}
@@ -69,11 +70,22 @@ export function extractPathTokens(text: string): string[] {
 		// keeping tokens clean makes the path-likeness check below reliable.
 		const token = text.slice(start === i ? start : start + 1, j);
 		if (token) {
-			tokens.push(token);
+			tokens.push({ start, token });
 		}
 		i = j;
 	}
-	return tokens;
+
+	// Look for complete, literal paste paths in the original text. Splitting around
+	// them would turn adjoining prose into new file references. Only the first
+	// occurrence matters: attachments are deduplicated by resolved path.
+	if (pastedImagePaths?.size) {
+		for (const token of pastedImagePaths) {
+			const start = text.indexOf(token);
+			if (start !== -1) tokens.push({ start, token });
+		}
+		tokens.sort((a, b) => a.start - b.start);
+	}
+	return tokens.map(({ token }) => token);
 }
 
 /**
@@ -92,8 +104,8 @@ function isPathLikeToken(token: string): boolean {
 }
 
 /** Whether prompt text names anything an image attachment could load from: a path-like token. */
-export function mayAttachImages(text: string): boolean {
-	return extractPathTokens(text).some(isPathLikeToken);
+export function mayAttachImages(text: string, pastedImagePaths?: ReadonlySet<string>): boolean {
+	return extractPathTokens(text, pastedImagePaths).some(isPathLikeToken);
 }
 
 /**
@@ -106,6 +118,7 @@ export async function collectPromptImageAttachments(
 	text: string,
 	cwd: string,
 	model: Pick<Model<Api>, "input"> | undefined | null,
+	pastedImagePaths?: ReadonlySet<string>,
 ): Promise<PromptImageAttachments | null> {
 	if (!model?.input.includes("image")) {
 		return null;
@@ -115,7 +128,7 @@ export async function collectPromptImageAttachments(
 	const candidates: { path: string; mimeType: string; requestedBytes: number }[] = [];
 	const result: PromptImageAttachments = { images: [], attachedPaths: [], cappedPaths: [], failedPaths: [] };
 
-	for (const token of extractPathTokens(text)) {
+	for (const token of extractPathTokens(text, pastedImagePaths)) {
 		if (!isPathLikeToken(token)) {
 			continue;
 		}

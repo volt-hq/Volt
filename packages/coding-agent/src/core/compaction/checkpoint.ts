@@ -31,6 +31,7 @@ import {
 	userMessagesMaxChars,
 } from "./budget.ts";
 import type { SummarizationRetryOptions } from "./compaction.ts";
+import { SUMMARIZATION_SYSTEM_PROMPT } from "./utils.ts";
 
 // ============================================================================
 // Shared checkpoint rules
@@ -123,6 +124,13 @@ export function checkpointLengthRules(target: CheckpointTarget): string {
 
 export type CheckpointPurpose = "native" | "history" | "turn_prefix";
 
+class CheckpointToolCallError extends Error {
+	constructor() {
+		super("Compaction returned a tool call instead of a summary");
+		this.name = "CheckpointToolCallError";
+	}
+}
+
 /** A checkpoint candidate longer than its request's limit. */
 export class CheckpointOversizedError extends Error {
 	readonly observedChars: number;
@@ -197,7 +205,7 @@ export async function readCheckpointResponse(
 			if (event.type === "text_delta") textChars += event.delta.length;
 			options.onEvent?.(event, textChars);
 			if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
-				throw new Error("Compaction returned a tool call instead of a summary");
+				throw new CheckpointToolCallError();
 			}
 			if (event.type === "text_delta" && textChars > options.maxChars) {
 				throw new CheckpointOversizedError(textChars, options.maxChars, "characters");
@@ -241,7 +249,7 @@ export function checkpointText(response: AssistantMessage, maxChars: number, ope
 	}
 	if (response.stopReason === "aborted") throw abortError(`${operation} cancelled`);
 	if (response.stopReason === "toolUse" || response.content.some((block) => block.type === "toolCall")) {
-		throw new Error("Compaction returned a tool call instead of a summary");
+		throw new CheckpointToolCallError();
 	}
 	const oversized = oversizedCheckpoint(response, maxChars);
 	if (oversized) throw oversized;
@@ -269,6 +277,8 @@ export interface CheckpointRequest {
 export interface CheckpointRequester {
 	/** Send one request and return its terminal response, read under the request's character limit. */
 	send(request: CheckpointRequest): Promise<AssistantMessage>;
+	/** Consume the compaction's allowance to regenerate a tool call as text. */
+	takeToolCallCorrection?(): boolean;
 	/** The last request failed transiently and is retried after `delayMs`. */
 	retrying?(delayMs: number): void;
 }
@@ -327,7 +337,8 @@ export async function generateCheckpoint(
 	let retries = 0;
 	let corrections = 0;
 	let correction: CheckpointTarget["correction"];
-	for (;;) {
+	let summaryOnly = false;
+	for (let attempts = 1; ; attempts++) {
 		if (signal?.aborted) throw abortError(`${operation} cancelled`);
 		const target: CheckpointTarget = {
 			targetChars: checkpointTargetChars(maxChars, corrections, generation.purpose),
@@ -336,10 +347,11 @@ export async function generateCheckpoint(
 		};
 		let response: AssistantMessage | undefined;
 		try {
+			const context = generation.context(target);
 			response = await requester.send({
 				purpose: generation.purpose,
 				model: generation.model,
-				context: generation.context(target),
+				context: summaryOnly ? { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: context.messages } : context,
 				options: generation.options,
 				targetChars: target.targetChars,
 				maxChars,
@@ -351,7 +363,11 @@ export async function generateCheckpoint(
 			if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
 				throw abortError(`${operation} cancelled`);
 			}
-			const attempts = retries + corrections + 1;
+			if (error instanceof CheckpointToolCallError && requester.takeToolCallCorrection?.()) {
+				// Keep subsequent length corrections and transient retries tool-free too.
+				summaryOnly = true;
+				continue;
+			}
 			if (error instanceof CheckpointOversizedError) {
 				if (corrections < MAX_CHECKPOINT_CORRECTIONS) {
 					corrections++;

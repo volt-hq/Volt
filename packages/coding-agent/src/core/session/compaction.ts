@@ -159,6 +159,8 @@ export interface SessionCompactionHost {
 }
 
 export class SessionCompaction {
+	/** Only the isolated final checker may correct a tool call during automatic compaction. */
+	isGoalChecker = false;
 	private readonly host: SessionCompactionHost;
 	/** The turn operation that made a provider request; compaction before it checks the context's tail. */
 	private requestedOperationId: string | undefined;
@@ -374,8 +376,7 @@ export class SessionCompaction {
 		messages: readonly AgentMessage[],
 		retainedCount: number,
 		footprint: CompactionFootprint,
-		operation: { readonly stream: StreamFn; readonly signal: AbortSignal },
-		customInstructions?: string,
+		request: ConversationCompactionRequest,
 	): Promise<CompactionResult<CompactionDetails> & { details: CompactionDetails }> {
 		// Keep the full rebuilt conversation warm, including the latest response.
 		// Describe the retained suffix only in the appended checkpoint instruction. The history gets the
@@ -401,12 +402,13 @@ export class SessionCompaction {
 					messages: llmMessages,
 				};
 			},
-			streamFn: withInferenceSpeed(operation.stream, () => this.host.fastModeEnabled()),
-			signal: operation.signal,
+			streamFn: withInferenceSpeed(request.stream, () => this.host.fastModeEnabled()),
+			signal: request.signal,
+			allowToolCallCorrection: this.isGoalChecker && request.cause !== "manual",
 			thinkingLevel: this.host.thinkingLevel(),
 			thinkingBudgets: this.host.modelSettings.streamOptions.thinkingBudgets,
 			retry: this.summarizationRetryOptions(),
-			customInstructions,
+			customInstructions: request.instructions,
 			onFailure: (report) => this.captureFailure(report),
 		});
 	}
@@ -422,13 +424,12 @@ export class SessionCompaction {
 			// A turn whose automatic compaction fails reports the failure to its prompt.
 			if (request.cause !== "manual" && !request.signal.aborted) {
 				const message = error instanceof Error ? error.message : String(error);
+				const failure =
+					request.cause === "overflow"
+						? `Context overflow recovery failed: ${message}`
+						: `Auto-compaction failed: ${message}`;
 				this.host.recordTurnFatalError(
-					new Error(
-						request.cause === "overflow"
-							? `Context overflow recovery failed: ${message}`
-							: `Auto-compaction failed: ${message}`,
-						{ cause: error },
-					),
+					new Error(this.isGoalChecker ? `no verdict was reached. ${failure}` : failure, { cause: error }),
 				);
 			}
 			throw error;
@@ -593,8 +594,7 @@ export class SessionCompaction {
 					: branchMessages,
 				prepared.retainedCount,
 				prepared,
-				{ stream: request.stream, signal: request.signal },
-				request.instructions,
+				request,
 			);
 			compaction = { ...generated, summary: composeCheckpoint(generated.summary, hostBlocks) };
 			builtInDetails = generated.details;
@@ -767,6 +767,17 @@ export class SessionCompaction {
 		if (this.host.isDisposed()) return undefined;
 		const operationId = this.host.conversation().operation?.id;
 		const requested = operationId !== undefined && this.requestedOperationId === operationId;
+		// A "stop" response is checked before its tools run, a "toolUse" response after.
+		// Continuing batches get their own threshold check; a final report needs no more room.
+		if (
+			this.isGoalChecker &&
+			requested &&
+			!check.continuing &&
+			cause === "threshold" &&
+			check.message.content.some((block) => block.type === "toolCall")
+		) {
+			return undefined;
+		}
 		// Trigger early enough that the native compaction request fits beside the conversation.
 		const configured = this.host.settingsManager.getCompactionSettings(check.model);
 		const settings = {
