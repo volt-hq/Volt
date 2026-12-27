@@ -19,6 +19,7 @@ import { ClientScope } from "../../core/host/client-scope.ts";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
 import { resolveCliModel } from "../../core/model-resolver.ts";
+import type { IntentServices } from "../../core/protocol/intents/types.ts";
 import { terminalProfile } from "../../core/protocol/profiles.ts";
 import {
 	type ProtocolConnection,
@@ -47,6 +48,8 @@ export interface ServeLocalRelayOptions {
 	/** The worker's own admission of the TUI's intents. */
 	readonly admit?: ServeConnectionOptions["admit"];
 	readonly reviewDiscussions?: ReviewDiscussionService;
+	/** Closes a stored session nobody uses before the TUI renames or deletes it. */
+	readonly withStoredSession?: IntentServices["withStoredSession"];
 	/** The pull request the daemon linked a conversation to, by its id, while it is on that change's branch. */
 	readonly changePullRequest?: (sessionId: string) => Promise<CodeHostLinkedPullRequest | undefined>;
 	/** The connection serving the TUI, once it exists: the worker ends it on shutdown. */
@@ -120,6 +123,7 @@ export async function serveLocalRelay(options: ServeLocalRelayOptions): Promise<
 				abortRun: (session) => session.abort("keyboard_interrupt"),
 				...(preamble.modelScopePatterns === undefined ? {} : { modelScopePatterns: preamble.modelScopePatterns }),
 				...(options.reviewDiscussions === undefined ? {} : { reviewDiscussions: options.reviewDiscussions }),
+				...(options.withStoredSession === undefined ? {} : { withStoredSession: options.withStoredSession }),
 				...linkedPullRequestService(served, options.changePullRequest),
 			}),
 			beforeServing: async (served) => {

@@ -840,6 +840,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 					},
 					admit: (intent) => admitRemoteIntent(intent, { shuttingDown: stopping !== undefined, subagent: false }),
 					reviewDiscussions: hosted.reviewDiscussions(conversation),
+					withStoredSession: (sessionId, change) => hosted.withStoredSession(conversation, sessionId, change),
 					changePullRequest: (sessionId) => client.changePullRequest(sessionId),
 					onConnection,
 				});
