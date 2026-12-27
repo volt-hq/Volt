@@ -6,10 +6,20 @@
  * options, a second TUI attaches to it, moves reconnect through the daemon,
  * the working directory's workspace is found or registered (D17), a
  * `--no-session` conversation stays with its opener (D15), and settings and
- * credentials other processes write reach the worker (D12).
+ * credentials other processes write reach the worker (D12). A conversation
+ * nobody uses closes for a rename or a delete from another one (#1844).
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,13 +42,19 @@ import {
 } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import { getDefaultSessionDirPath, SessionManager } from "../src/core/session-manager.ts";
+import {
+	findSessionInfoById,
+	getDefaultSessionDir,
+	getDefaultSessionDirPath,
+	SessionManager,
+} from "../src/core/session-manager.ts";
 import type { DaemonClient } from "../src/daemon/control-client.ts";
 import type { WorkerSpawnOptions } from "../src/daemon/control-protocol.ts";
+import { WorkerDaemonClient } from "../src/daemon/worker/daemon-client.ts";
 import { WORKER_CLOSE_TIMEOUT_MS, WorkerOpenError } from "../src/daemon/worker-registry.ts";
-import { holdShutdowns } from "./fixtures/held-shutdown-extension.ts";
+import { holdShutdowns, shutdownRecord } from "./fixtures/held-shutdown-extension.ts";
 import { spawnFlagRecord } from "./fixtures/spawn-flag-extension.ts";
-import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
+import { createDaemonHarness, type DaemonHarness, type DaemonHarnessOptions } from "./suite/daemon-harness.ts";
 
 const SPAWN_FLAG_EXTENSION_PATH = realpathSync.native(
 	fileURLToPath(new URL("./fixtures/spawn-flag-extension.ts", import.meta.url)),
@@ -880,5 +896,285 @@ describe("conversations TUIs open in workers", () => {
 			expect.objectContaining({ details: expect.objectContaining({ path: home, visibility: "shared" }) }),
 			expect.objectContaining({ details: expect.objectContaining({ path: root, visibility: "local" }) }),
 		]);
+	}, 60_000);
+});
+
+describe("renaming and deleting a conversation left in its worker (#1844)", () => {
+	const WAIT = { timeout: 15_000 };
+
+	/** Wait until no client is on `sessionId`, as the daemon has it, and it is `activity`. */
+	async function detached(harness: DaemonHarness, sessionId: string, activity: "idle" | "running"): Promise<void> {
+		await vi.waitFor(
+			() =>
+				expect(harness.workers.runtimeStates("ws").get(sessionId)).toEqual({
+					runtimeState: "detached",
+					runtimeActivity: activity,
+				}),
+			WAIT,
+		);
+	}
+
+	/** A TUI that asked "first question" in the conversation `left`, and is on a new one since. */
+	async function leaveConversation(options: DaemonHarnessOptions = {}) {
+		const harness = await createDaemonHarness(options);
+		cleanups.push(() => harness.dispose());
+		harness.faux.setResponses([fauxAssistantMessage("first reply")]);
+		const tui = await harness.connect("tui");
+		const connector = new TestDaemonConnector(tui, { kind: "new" }, spawnOptions(harness.workspacePath), "tui-1");
+		const client = await connectThrough(connector);
+		cleanups.push(() => client.stop());
+		await client.promptAndWait("first question");
+		const left = client.conversation;
+		if (left === undefined) throw new Error("The TUI is on no conversation");
+		await shows(client, (await client.intent("new_session", {})).conversation);
+		await detached(harness, left, "idle");
+		return { harness, client, left };
+	}
+
+	const rename = (client: ProtocolClient, sessionId: string) =>
+		client.intent("set_session_name", { name: "Renamed at once", sessionId });
+	const remove = (client: ProtocolClient, sessionId: string) => client.intent("delete_session", { sessionId });
+
+	/** `sessionId` as the list of every folder's sessions shows it to `client`. */
+	async function listed(client: ProtocolClient, sessionId: string) {
+		const { sessions } = await client.query("sessions", { scope: "all" });
+		return sessions.find((session) => session.sessionId === sessionId);
+	}
+
+	function recoveryCopies(harness: DaemonHarness): string[] {
+		const directory = join(getDefaultSessionDirPath(harness.agentDir), "deleted-session-snapshots");
+		return existsSync(directory) ? readdirSync(directory) : [];
+	}
+
+	/** The closes of `sessionId` the audit log holds, asked for or done. */
+	function closesOf(harness: DaemonHarness, sessionId: string) {
+		return harness.audit().filter(({ type, details }) => type === "worker_close" && details?.sessionId === sessionId);
+	}
+
+	/** Expect a rename and a delete of `sessionId` from `client` to be refused as it is in use, and to do nothing. */
+	async function expectInUse(harness: DaemonHarness, client: ProtocolClient, sessionId: string): Promise<void> {
+		const { sessionName } = (await listed(client, sessionId)) ?? {};
+		for (const change of [rename, remove]) {
+			await expect(change(client, sessionId)).rejects.toMatchObject({
+				reason: { code: "unavailable", message: expect.stringContaining("is in use") },
+			});
+		}
+		// The audit log is written in order: a close would be in it before the refusal.
+		await vi.waitFor(
+			() =>
+				expect(harness.audit()).toContainEqual(
+					expect.objectContaining({
+						type: "worker_hosts",
+						error: "claimed",
+						details: expect.objectContaining({ sessionId, kind: "sibling" }),
+					}),
+				),
+			WAIT,
+		);
+		expect(closesOf(harness, sessionId)).toEqual([]);
+		expect(harness.workers.hosts("ws", sessionId)).toBe(true);
+		const after = await listed(client, sessionId);
+		expect(after).toBeDefined();
+		expect(after?.sessionName).toBe(sessionName);
+		expect(recoveryCopies(harness)).toEqual([]);
+	}
+
+	it("deletes it at the first try, with one recovery copy", async () => {
+		const { harness, client, left } = await leaveConversation();
+		const exported = vi.spyOn(SessionManager, "exportJsonlSnapshot");
+		const { result } = await remove(client, left);
+		expect(exported).toHaveBeenCalledTimes(1);
+		expect(recoveryCopies(harness)).toHaveLength(result?.trashed ? 0 : 1);
+		expect(await listed(client, left)).toBeUndefined();
+		expect(await SessionManager.findForResume(getDefaultSessionDirPath(harness.agentDir), left)).toBeUndefined();
+		expect(harness.workers.hosts("ws", left)).toBe(false);
+	}, 60_000);
+
+	it("renames it at the first try, and resumes it whole under the new name", async () => {
+		const { client, left } = await leaveConversation();
+		await rename(client, left);
+		expect(await listed(client, left)).toMatchObject({ sessionName: "Renamed at once" });
+
+		await shows(client, (await client.intent("switch_session", { sessionId: left })).conversation);
+		expect(client.conversation).toBe(left);
+		expect(client.state.name).toBe("Renamed at once");
+		expect(JSON.stringify(client.state.entries)).toContain("first question");
+		expect(assistantTexts(client)).toEqual(["first reply"]);
+	}, 60_000);
+
+	it("refuses one another terminal shows, which notices nothing", async () => {
+		const { harness, client, left } = await leaveConversation();
+		const other = await openTui(await harness.connect("tui"), {
+			target: { kind: "session", sessionId: left },
+			spawn: spawnOptions(harness.workspacePath),
+			clientKey: "tui-2",
+		});
+		const frames: HostFrame[] = [];
+		other.client.onFrame((frame) => frames.push(frame));
+
+		await expectInUse(harness, client, left);
+		harness.faux.setResponses([fauxAssistantMessage("still here")]);
+		await other.client.promptAndWait("still there?");
+		expect(assistantTexts(other.client)).toEqual(["first reply", "still here"]);
+		expect(frames.filter((frame) => frame.type === "ended" || frame.type === "fatal")).toEqual([]);
+	}, 60_000);
+
+	it("refuses one a phone shows, which stays attached", async () => {
+		const { harness, client, left } = await leaveConversation();
+		const release = await harness.workers.open(
+			{ workspaceName: "ws", workspaceGeneration: harness.generation(), sessionId: left },
+			{
+				compatibility: PHONE_COMPATIBILITY,
+				prepare: () => Promise.reject(new Error("The conversation is open: nothing is prepared")),
+				attach: (worker) => worker.attach("remote"),
+			},
+		);
+		cleanups.push(async () => release());
+
+		await expectInUse(harness, client, left);
+		expect(harness.workers.runtimeStates("ws").get(left)?.runtimeState).toBe("attached");
+		expect(harness.workers.list()).toMatchObject([{ clients: { local: 1, remote: 1 } }]);
+	}, 60_000);
+
+	it.each([
+		{
+			work: "a turn",
+			// The conversation that runs the held model call.
+			start: async (client: ProtocolClient, sessionId: string) => {
+				await client.prompt("take your time");
+				return sessionId;
+			},
+		},
+		{
+			work: "a subagent",
+			start: async (client: ProtocolClient) => {
+				const started = await client.intent("start_subagent", { agent: "researcher", prompt: "take your time" });
+				const child = started.result?.conversation;
+				if (child === undefined) throw new Error("No subagent started");
+				return child;
+			},
+		},
+	])(
+		"refuses one in which $work runs, which goes on",
+		async ({ start }) => {
+			const { harness, client, left } = await leaveConversation();
+			const calls: AbortSignal[] = [];
+			const reply = Promise.withResolvers<AssistantMessage>();
+			cleanups.push(async () => reply.resolve(fauxAssistantMessage("the test ended")));
+			harness.faux.setResponses([
+				(_context, options) => {
+					if (options?.signal) calls.push(options.signal);
+					return reply.promise;
+				},
+				fauxAssistantMessage("noted"),
+			]);
+			const worked = await openTui(await harness.connect("tui"), {
+				target: { kind: "session", sessionId: left },
+				spawn: spawnOptions(harness.workspacePath),
+				clientKey: "tui-2",
+			});
+			const working = await start(worked.client, left);
+			await vi.waitFor(() => expect(calls).toHaveLength(1), WAIT);
+			await vi.waitFor(
+				() => expect(harness.workers.runtimeStates("ws").get(left)?.runtimeActivity).toBe("running"),
+				WAIT,
+			);
+			await worked.client.stop();
+			await detached(harness, left, "running");
+
+			await expectInUse(harness, client, left);
+			expect(calls.map(({ aborted }) => aborted)).toEqual([false]);
+			reply.resolve(fauxAssistantMessage("finished later"));
+			const directory = getDefaultSessionDirPath(harness.agentDir);
+			await vi.waitFor(async () => {
+				const ref = await SessionManager.findForResume(directory, working);
+				if (ref === undefined) throw new Error("The conversation is not stored");
+				const log = await SessionManager.openReadOnly(ref);
+				try {
+					expect(JSON.stringify(log.getEntries())).toContain("finished later");
+				} finally {
+					await log.closePersistence();
+				}
+			}, WAIT);
+		},
+		60_000,
+	);
+
+	it("has its extensions receive session_shutdown once, before the change", async () => {
+		const { harness, client, left } = await leaveConversation({ workerExtensions: [HELD_SHUTDOWN_EXTENSION_PATH] });
+		const directory = getDefaultSessionDirPath(harness.agentDir);
+		const release = holdShutdowns();
+		cleanups.push(async () => release());
+		const settled = vi.fn();
+		const renaming = rename(client, left);
+		void renaming.then(settled, settled);
+		await vi.waitFor(() => expect(shutdownRecord()).toContain(left), WAIT);
+		// Read from the store: the TUI's own queries wait behind its rename.
+		const stored = await findSessionInfoById(directory, left);
+		expect(stored?.id).toBe(left);
+		expect(stored?.name).toBeUndefined();
+		expect(settled).not.toHaveBeenCalled();
+
+		release();
+		await renaming;
+		expect((await listed(client, left))?.sessionName).toBe("Renamed at once");
+		expect(shutdownRecord().filter((sessionId) => sessionId === left)).toHaveLength(1);
+	}, 60_000);
+
+	it("refuses the change with a reason once it has not closed within 15 seconds, and makes it after it closed", async () => {
+		const { harness, client, left } = await leaveConversation({ workerExtensions: [HELD_SHUTDOWN_EXTENSION_PATH] });
+		const release = holdShutdowns();
+		cleanups.push(async () => release());
+		// The claim's deadline and its retries run on a fake clock; sockets stay real.
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+		const claims = vi.spyOn(WorkerDaemonClient.prototype, "hosts");
+		for (const change of [rename, remove]) {
+			claims.mockClear();
+			const settled = vi.fn();
+			const refused = expect(change(client, left).finally(settled)).rejects.toMatchObject({
+				reason: { code: "unavailable", message: expect.stringContaining("did not close within 15 seconds") },
+			});
+			// Its 15 seconds run once it asked the daemon for the conversation.
+			await vi.waitFor(() => expect(claims).toHaveBeenCalled(), WAIT);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(settled).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(5_000);
+			await refused;
+			expect(await listed(client, left)).toBeDefined();
+			expect((await listed(client, left))?.sessionName).toBeUndefined();
+		}
+		expect(recoveryCopies(harness)).toEqual([]);
+
+		release();
+		await rename(client, left);
+		expect((await listed(client, left))?.sessionName).toBe("Renamed at once");
+		expect(shutdownRecord().filter((sessionId) => sessionId === left)).toHaveLength(1);
+	}, 60_000);
+
+	it("still refuses to delete another folder's, closing nothing, and renames a closed one no workspace has", async () => {
+		const { harness, client } = await leaveConversation();
+		const nested = join(harness.workspacePath, "packages");
+		mkdirSync(nested);
+		const other = await openTui(await harness.connect("tui"), {
+			target: { kind: "new" },
+			spawn: spawnOptions(nested),
+			clientKey: "tui-2",
+		});
+		const { sessionId } = other.opened;
+		await other.client.stop();
+		await detached(harness, sessionId, "idle");
+		await expect(remove(client, sessionId)).rejects.toMatchObject({ reason: { code: "invalid_input" } });
+		expect(harness.workers.runtimeStates("ws").get(sessionId)?.runtimeState).toBe("detached");
+		expect(closesOf(harness, sessionId)).toEqual([]);
+
+		// No worker may claim a session outside its workspace: its log's lock alone decides.
+		const outside = join(harness.agentDir, "..", "elsewhere");
+		mkdirSync(outside);
+		const manager = await SessionManager.create(outside, getDefaultSessionDir(harness.agentDir));
+		const stored = manager.getSessionId();
+		await manager.logWriter.appendMessage({ role: "user", content: "outside", timestamp: Date.now() });
+		await manager.closePersistence();
+		await rename(client, stored);
+		expect(await listed(client, stored)).toMatchObject({ sessionName: "Renamed at once" });
 	}, 60_000);
 });

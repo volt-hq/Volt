@@ -77,7 +77,7 @@ Session <id> is open in another Volt process. Quit that session there (or switch
 - Paired phones receive the `conversation_locked` handshake outcome.
 - Interactive Volt attaches to a session a worker has open. When another process, such as `volt -p`, has it open, interactive Volt waits up to 75 seconds for that process to close it, then reports that the conversation is open in another Volt process. When you move to such a conversation from another one, the screen says that Volt is opening it and for how long, and Escape goes back to the conversation you left. A line you send meanwhile goes to the conversation once it opens; otherwise it returns to the input field.
 
-Listing and searching read store summaries, and exporting and forking from a session open it read-only: none of them take the lock, so they keep working while the session is open elsewhere. SDK code reads a session the same way with `SessionManager.openReadOnly(ref)`; every write through a read-only manager throws. Renaming or deleting another session from the picker takes its lock briefly, so it fails while that session is open anywhere, including while its worker still keeps it open after its last client left.
+Listing and searching read store summaries, and exporting and forking from a session open it read-only: none of them take the lock, so they keep working while the session is open elsewhere. SDK code reads a session the same way with `SessionManager.openReadOnly(ref)`; every write through a read-only manager throws. Renaming or deleting another session from `/resume` takes its lock briefly. A conversation that no terminal or phone shows and nothing runs in is closed first. The change is refused while a terminal or phone shows the conversation, while a turn, goal, or background work runs in it, when it does not close within 15 seconds, or when another process such as `volt -p` has it open; see [Resuming and Deleting Sessions](#resuming-and-deleting-sessions).
 
 ### When a Session Stops
 
@@ -124,7 +124,20 @@ In the picker you can:
 - rename with Ctrl+R
 - delete with Ctrl+D, then confirm
 
-Volt deletes only sessions of the current folder's workspace that no conversation has open: in the All view, another folder's sessions cannot be deleted from here, and a session that is open anywhere is refused or fails at its lock, including one its worker still keeps open after its last client left (see [When a Conversation Closes](#when-a-conversation-closes)). Before deleting a session from SQLite, volt exports it as a JSONL recovery snapshot into `deleted-session-snapshots/` under its session directory. Once the session is deleted, the snapshot moves to the system trash when a `trash` command is available. A refused delete leaves no snapshot. Protocol clients delete with the `delete_session` intent and list sessions with the `sessions` query ([RPC](rpc.md#built-in-intents)).
+Volt deletes only sessions of the current folder: in the All view, another folder's sessions can be renamed but not deleted from here.
+
+A worker keeps a conversation open for a while after its last client left (see [When a Conversation Closes](#when-a-conversation-closes)). When you delete or rename such a session from `/resume`, and no terminal or phone shows it and nothing runs in it, Volt closes it first: its extensions receive `session_shutdown`. Volt refuses the change, and the session stays as it is:
+
+- while a terminal or phone shows it
+- while a turn, a [goal](usage.md#goals), or background work runs in it
+- while the conversation that started it is in use, if it is a subagent's session: it stays open with that conversation
+- when it does not close within 15 seconds, for example because an extension's `session_shutdown` handler takes longer; it goes on closing, so try again later
+- when another process, such as `volt -p`, has it open
+- while it is open at all, if it belongs to another workspace: it can be renamed only once it has closed
+
+The picker that `volt -r` opens at startup closes no conversation: deleting or renaming a session there fails while the session is open anywhere.
+
+Before deleting a session from SQLite, volt exports it as a JSONL recovery snapshot into `deleted-session-snapshots/` under its session directory. Once the session is deleted, the snapshot moves to the system trash when a `trash` command is available. A refused delete leaves no snapshot. Protocol clients delete with the `delete_session` intent and list sessions with the `sessions` query ([RPC](rpc.md#built-in-intents)).
 
 ## Naming Sessions
 
