@@ -6,7 +6,7 @@ use crate::{
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     process,
     time::{SystemTime, UNIX_EPOCH},
@@ -42,11 +42,11 @@ pub fn file() -> OpenOptions {
     options
 }
 
-pub fn publish(path: &Path, value: &Value) -> io::Result<()> {
+pub fn publish(path: &Path, value: &impl std::fmt::Display) -> io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", proof::uuid()?));
     let mut out = file().create_new(true).open(&temp)?;
     let result = (|| {
-        writeln!(out, "{value}")?;
+        wire::write_snapshot(&mut out, value)?;
         out.sync_all()?;
         drop(out);
         fs::rename(&temp, path)
@@ -66,10 +66,16 @@ pub fn now() -> i64 {
 
 pub fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_string(&Sha256::digest(bytes))
+}
+
+pub fn hex_string(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
 }
 
 #[cfg(unix)]

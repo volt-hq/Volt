@@ -95,7 +95,8 @@ mod tests {
         });
         thread::spawn(move || {
             started.send(()).unwrap();
-            while writer.write_all(&[0; 65536]).is_ok() {}
+            let block = vec![0; 65536];
+            while writer.write_all(&block).is_ok() {}
             done.send(true).unwrap();
         });
         let timeout = Duration::from_secs(5);

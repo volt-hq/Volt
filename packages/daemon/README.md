@@ -54,9 +54,48 @@ Live Iroh pairing and phone connections, relay credential exchange, notification
 
 ```sh
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --no-deps -- -D warnings
 cargo test --locked -- --include-ignored --test-threads=3
 cargo package --locked --allow-dirty --target-dir target/package-check
 ```
 
-Native tests cover stuck closes and retention races (#1490), authority escalation (#1495), orphan survival (#1616), extension process fallback and handoff, and offline authority records. The process regressions in `tests/daemon.rs` run the actual Cargo binary with temporary profiles. They include the stranded checkout binding (#83), stored fork lineage (#585), trusted and untrusted project stores (#1127), a real terminal reconnecting after the daemon stops during a held move (#1814), renaming a detached sibling (#1844) and restart recovery of an archived checkout. `--include-ignored` also runs source-only session-store tests in `src/checkout/tests/recovery.rs` and `src/workers/tests.rs`, including an exclusive worker claiming a stored session and creating a worktree with its exact reference. Use `cargo test --locked --bin voltd` without that flag for native tests outside the monorepo. `tests/client.mjs` drives the existing Volt clients; `tests/probe.mjs` uses Volt's control proofs to test concurrent startup. Both require the surrounding checkout. No provider requests are made. Keep the package verification target separate so artifacts built from the extracted archive cannot be reused as the daemon under test. The archive contains the Rust sources and native unit tests, not the checkout-dependent peer.
+Native tests cover stuck closes and retention races (#1490), authority escalation (#1495), orphan survival (#1616), extension process fallback and handoff, and offline authority records. The process regressions in `tests/daemon.rs` run the actual Cargo binary with temporary profiles. They include the stranded checkout binding (#83), stored fork lineage (#585), trusted and untrusted project stores (#1127), a real terminal reconnecting after the daemon stops during a held move (#1814), renaming a detached sibling (#1844) and restart recovery of an archived checkout. `--include-ignored` also runs source-only session-store tests in `src/checkout/tests/recovery.rs` and `src/workers/tests.rs`, including an exclusive worker claiming a stored session and creating a worktree with its exact reference. Use `cargo test --locked --bin voltd` without that flag for native tests outside the monorepo. `tests/client.mjs` drives the existing Volt clients; `tests/probe.mjs` uses Volt's control proofs to test concurrent startup. Both require the surrounding checkout. No provider requests are made. Keep the package verification target separate so artifacts built from the extracted archive cannot be reused as the daemon under test. The archive contains the Rust sources and native unit tests, not the checkout-dependent peer or benchmark drivers.
+
+## Performance checks (from `packages/daemon` in a Volt checkout)
+
+CI uses Rust 1.98.0 on Linux and Windows. It checks rustfmt and Clippy (including the allocation and stack lints in `Cargo.toml`), runs native tests, and smoke-tests both benchmark drivers. Tests bound the number of writes for fixed inputs and verify exact JSON and error propagation. Timing and memory are diagnostic, not pass/fail thresholds on shared runners.
+
+For a before/after comparison, run on the same machine, toolchain and Node version, without competing builds. Keep the baseline executable and Criterion data under `target/`:
+
+```sh
+# Before editing
+cargo build --locked --release --target-dir target/before
+cargo bench --locked --bench workspace -- --save-baseline before
+
+# After editing
+cargo bench --locked --bench workspace -- --baseline before
+cargo build --locked --release
+node --conditions=volt-source benchmarks/process.mjs --binary target/before/release/voltd --runs 5
+node --conditions=volt-source benchmarks/process.mjs --runs 5
+```
+
+Append `.exe` to the explicit binary path on Windows. Criterion measures parsing and writing JSON snapshots for 1 and 1,024 workspaces. The writer targets the OS null device to include write calls but exclude disk sync, atomic rename and storage variability. Criterion is a dev dependency, not linked into `voltd`.
+
+The process driver emits JSON samples and medians. Each run starts a new temporary profile, times spawn through the first authenticated status response, samples the daemon's resident set with no workers, then times creation through connection to a real, offline TypeScript worker. Worker RSS is reported separately. RSS (Windows working set) includes shared pages; it is not private RAM. No prompts or real provider requests are made. To smoke-test locally, run `cargo build --locked` and `node --test benchmarks/process.test.mjs`.
+
+### Optional profiling
+
+On x86-64 Linux with `cargo-bloat` 0.12.1, Valgrind's DHAT, `perf` and `flamegraph` 0.6.15 on PATH, run these separately from timing comparisons. Use a kernel that permits user-space perf sampling. Profiles include benchmark setup, not a running user's daemon.
+
+```sh
+cargo bloat --locked --release --bin voltd --crates
+export CARGO_PROFILE_BENCH_DEBUG=line-tables-only
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='valgrind --tool=dhat --dhat-out-file=target/dhat-%p.json' \
+  cargo bench --locked --bench workspace -- --test
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='perf record -F 199 -e cpu-clock:u --call-graph dwarf -o target/workspace.perf' \
+  cargo bench --locked --bench workspace -- workspace/write/1024 --profile-time 5
+flamegraph --perfdata target/workspace.perf -o target/workspace.svg
+unset CARGO_PROFILE_BENCH_DEBUG
+```
+
+Inspect the benchmark process's `dhat-<pid>.json` in Valgrind's DHAT viewer. Compare the code-size report, allocation sites and flamegraph separately: a smaller binary does not imply lower resident memory.

@@ -152,11 +152,21 @@ fn only_tuis_open_and_only_with_absolute_paths() {
     f.stopped();
 }
 
+fn lock_name(key: impl AsRef<[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut name = String::with_capacity(69);
+    for byte in Sha256::digest(key) {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    name.push_str(".lock");
+    name
+}
+
 // daemon-worker-process.test.ts: the new daemon must not serve while
 // workers of a previous generation still own the shared gate.
 #[test]
 fn waits_for_previous_workers_before_serving() {
-    use sha2::{Digest, Sha256};
     let mut f = Fixture::new("gate");
     f.start();
     f.client("lifecycle");
@@ -169,11 +179,7 @@ fn waits_for_previous_workers_before_serving() {
     }
     #[cfg(windows)]
     fs::create_dir_all(&dir).unwrap();
-    let hash: String = Sha256::digest(b"conversation-workers")
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let gate = dir.join(format!("{hash}.lock"));
+    let gate = dir.join(lock_name("conversation-workers"));
     let orphan = fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -749,7 +755,6 @@ fn theme_and_keep_awake_broadcast_and_persist() {
 
 #[test]
 fn sweep_only_expired_unleased_session_scratch() {
-    use sha2::{Digest, Sha256};
     let mut f = Fixture::new("scratch");
     f.start();
     f.client("lifecycle");
@@ -788,11 +793,7 @@ fn sweep_only_expired_unleased_session_scratch() {
                 .unwrap();
         }
     }
-    let digest: String = Sha256::digest(held)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let lease = fs::File::create(locks.join(format!("{digest}.lock"))).unwrap();
+    let lease = fs::File::create(locks.join(lock_name(held))).unwrap();
     lease.try_lock_shared().unwrap();
     fs::write(
         agent.join("settings.json"),

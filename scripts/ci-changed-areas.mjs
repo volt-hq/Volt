@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-export const CI_AREAS = ["tests", "workspace-fs-native", "iroh-native", "relay-credential-broker"];
+export const CI_AREAS = ["tests", "workspace-fs-native", "iroh-native", "relay-credential-broker", "daemon-rust"];
 
 /** Changing how CI selects work reruns everything. */
 const SELECTION_INPUTS = new Set([".github/workflows/ci.yml", "scripts/ci-changed-areas.mjs"]);
@@ -39,6 +39,7 @@ const AREA_INPUTS = {
 		/^scripts\/check-iroh-native-load\.mjs$/,
 	],
 	"relay-credential-broker": [SERVICE_RE],
+	"daemon-rust": [/^packages\/daemon\/(?!README\.md$)/],
 };
 
 function allAreas(selected) {

@@ -595,10 +595,7 @@ mod tests {
 
         fn checkout(&self, id: &str) -> PathBuf {
             let path = self.repo.to_str().unwrap();
-            let hash: String = Sha256::digest(path)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let hash = crate::instance::digest(path.as_bytes());
             self.root
                 .join("worktrees")
                 .join(format!("source repo-{}", &hash[..8]))

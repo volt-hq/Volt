@@ -1,7 +1,7 @@
 //! Host-only change associations. A worker may observe only a hosted session;
 //! neither a checkout path nor a remote URL comes from that worker.
 use crate::{
-    instance::{digest, now, publish},
+    instance::{digest, hex_string, now, publish},
     proof,
     wire::{self, Value, object},
 };
@@ -443,17 +443,32 @@ impl Store {
             });
         }
     }
-    fn data(&self) -> Value {
-        object! {"version":1,"repositoryHashSalt":self.salt.as_str(),"repositories":self.repos.clone(),"bindings":self.bindings.clone(),"changes":self.changes.clone()}
+    fn snapshot(&self) -> String {
+        // Keep Value's sorted field order and escaping, but borrow all three tables.
+        format!(
+            r#"{{"bindings":{},"changes":{},"repositories":{},"repositoryHashSalt":{},"version":1}}"#,
+            wire::Array(&self.bindings),
+            wire::Array(&self.changes),
+            wire::Array(&self.repos),
+            Value::from(self.salt.as_str()),
+        )
     }
     fn save(&mut self, protected: Option<&Value>) -> io::Result<()> {
         self.trim_counts(protected);
-        let data = self.data();
-        let mut bytes = data.to_string().len() + 1; // publish appends a newline
-        let mut values = value_count(&data);
+        let snapshot = self.snapshot();
+        let mut bytes = snapshot.len() + 1; // publish appends a newline
+        // Root object, three arrays, salt and version, followed by each row's subtree.
+        let mut values = 6 + self
+            .repos
+            .iter()
+            .chain(&self.bindings)
+            .chain(&self.changes)
+            .map(value_count)
+            .sum::<usize>();
         if bytes <= LIMIT && values <= MAX_VALUES {
-            return publish(&self.path, &data);
+            return publish(&self.path, &snapshot);
         }
+        drop(snapshot);
         // Drop unused repositories, then unbound changes, then old bindings.
         // Count references so each eviction can expose a new unused record
         // without repeatedly serializing or rebuilding the entire store.
@@ -485,7 +500,7 @@ impl Store {
             bytes -= row.to_string().len() + comma;
             values -= value_count(&row);
         }
-        publish(&self.path, &self.data())
+        publish(&self.path, &self.snapshot())
     }
     fn observe(&mut self, o: Observation<'_>) -> Option<Value> {
         if !text(o.name, 256)
@@ -503,10 +518,7 @@ impl Store {
             .step_by(2)
             .map(|i| u8::from_str_radix(&self.salt[i..i + 2], 16).unwrap())
             .collect::<Vec<_>>();
-        let hash = proof::hmac(&key, o.common.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let hash = hex_string(&proof::hmac(&key, o.common.as_bytes()));
         let scope = |v: &Value| {
             v.string("workspaceName") == Some(o.name)
                 && number(v, "workspaceGeneration") == Some(o.generation)
@@ -1361,6 +1373,23 @@ mod tests {
             "number":n,"title":"Review","status":status,"matchedHeadOid":OID
         }}
     }
+    #[test]
+    fn persisted_snapshot_preserves_the_exact_json_encoding() {
+        let f = Fixture::new();
+        let mut store = Store::load(&f.0).unwrap();
+        store
+            .observe(observation("one", "feature/\"café\""))
+            .unwrap();
+        let original = object! {
+            "version":1, "repositoryHashSalt":store.salt,
+            "repositories":store.repos, "bindings":store.bindings, "changes":store.changes,
+        };
+        assert_eq!(
+            fs::read_to_string(store.path).unwrap(),
+            format!("{original}\n")
+        );
+    }
+
     // change-association.test.ts: store identity, branch sharing and privacy.
     #[test]
     fn shares_feature_but_not_base_branches_and_never_saves_checkout_paths() {

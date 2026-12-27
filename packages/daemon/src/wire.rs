@@ -90,20 +90,47 @@ impl Value {
 
 fn quote(s: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_char('"')?;
-    for c in s.chars() {
-        match c {
-            '"' => f.write_str("\\\""),
-            '\\' => f.write_str("\\\\"),
-            '\n' => f.write_str("\\n"),
-            '\r' => f.write_str("\\r"),
-            '\t' => f.write_str("\\t"),
-            '\x08' => f.write_str("\\b"),
-            '\x0c' => f.write_str("\\f"),
-            '\0'..='\x1f' => write!(f, "\\u{:04x}", c as u32),
-            _ => f.write_char(c),
+    let mut start = 0;
+    for (i, byte) in s.bytes().enumerate() {
+        // Only ASCII bytes need escaping, so both slice ends are UTF-8 boundaries.
+        if byte >= b' ' && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        if start < i {
+            f.write_str(&s[start..i])?;
+        }
+        match byte {
+            b'"' => f.write_str("\\\""),
+            b'\\' => f.write_str("\\\\"),
+            b'\n' => f.write_str("\\n"),
+            b'\r' => f.write_str("\\r"),
+            b'\t' => f.write_str("\\t"),
+            b'\x08' => f.write_str("\\b"),
+            b'\x0c' => f.write_str("\\f"),
+            _ => write!(f, "\\u{byte:04x}"),
         }?;
+        start = i + 1;
+    }
+    if start < s.len() {
+        f.write_str(&s[start..])?;
     }
     f.write_char('"')
+}
+
+// A borrowed array lets a snapshot reuse its records without cloning a Value tree.
+pub struct Array<'a>(pub &'a [Value]);
+
+impl fmt::Display for Array<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('[')?;
+        for (i, v) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_char(',')?;
+            }
+            v.fmt(f)?;
+        }
+        f.write_char(']')
+    }
 }
 
 impl fmt::Display for Value {
@@ -125,16 +152,7 @@ impl fmt::Display for Value {
                 }
                 f.write_char('}')
             }
-            Self::Array(values) => {
-                f.write_char('[')?;
-                for (i, v) in values.iter().enumerate() {
-                    if i != 0 {
-                        f.write_char(',')?;
-                    }
-                    v.fmt(f)?;
-                }
-                f.write_char(']')
-            }
+            Self::Array(values) => Array(values).fmt(f),
         }
     }
 }
@@ -307,6 +325,14 @@ pub fn parse(input: &str) -> Option<Value> {
     parser.rest.is_empty().then_some(value)
 }
 
+pub fn write_snapshot(writer: impl io::Write, value: &impl fmt::Display) -> io::Result<()> {
+    use io::Write;
+    let mut out = io::BufWriter::new(writer);
+    writeln!(out, "{value}")?;
+    // Drop ignores flush errors. The caller must not sync or rename a partial snapshot.
+    out.flush()
+}
+
 pub fn send(writer: &mut impl io::Write, value: &Value) -> io::Result<()> {
     let mut line = value.to_string();
     if line.len() > MAX_LINE {
@@ -346,9 +372,74 @@ pub fn frame(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<Value
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[test]
+    fn quotes_unicode_runs_in_bulk_and_escapes_json_controls() {
+        use super::*;
+        #[derive(Default)]
+        struct Text {
+            encoded: String,
+            writes: usize,
+        }
+        impl fmt::Write for Text {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.writes += 1;
+                self.encoded.push_str(text);
+                Ok(())
+            }
+        }
+        let run = "源/café/𐀀".repeat(512);
+        let input = Value::String(format!("{run}\"\\\n\r\t\x08\x0c\0\x1f{run}"));
+        let mut out = Text::default();
+        write!(out, "{input}").unwrap();
+        assert_eq!(
+            out.encoded,
+            format!(r#""{run}\"\\\n\r\t\b\f\u0000\u001f{run}""#)
+        );
+        assert!(parse(&out.encoded).unwrap() == input);
+        assert!(out.writes < 32, "{} formatter writes", out.writes);
+    }
+
+    #[test]
+    fn snapshot_batches_small_writes_and_propagates_flush_failures() {
+        use super::*;
+        #[derive(Default)]
+        struct Output {
+            bytes: Vec<u8>,
+            writes: usize,
+            fail_flush: bool,
+        }
+        impl io::Write for Output {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_flush {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(())
+            }
+        }
+        let state = object! {"workspaces":vec![object! {"name":"café", "path":"C:\\test"}; 1024]};
+        let mut out = Output::default();
+        write_snapshot(&mut out, &state).unwrap();
+        assert_eq!(out.bytes, format!("{state}\n").as_bytes());
+        assert!(
+            out.writes <= out.bytes.len().div_ceil(4096),
+            "{} writes",
+            out.writes
+        );
+        out.fail_flush = true;
+        assert_eq!(
+            write_snapshot(&mut out, &state).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
+
     #[test]
     fn bounds_lines_and_leaves_opaque_bytes() {
+        use super::frame;
         let mut data = &b"\r\n{}\n\xff\x00"[..];
         assert!(frame(&mut data, 2).unwrap().unwrap() == object! {});
         assert_eq!(data, b"\xff\x00");
@@ -357,6 +448,7 @@ mod tests {
     }
     #[test]
     fn finite_settings_decimals_do_not_coerce_integer_control_fields() {
+        use super::{Value, parse};
         for text in ["0.5", "1.25e-3", "1E+2", "-1.000", "-0.125", "123456789.75"] {
             let value = parse(text).unwrap();
             assert_eq!(value.to_string(), text);
@@ -369,6 +461,7 @@ mod tests {
 
     #[test]
     fn strings_and_structure() {
+        use super::parse;
         let data =
             parse(r#"{"path":"C:\\dir\n\ud800\udc00", "items":[false,null,{},42]}"#).unwrap();
         assert_eq!(data.string("path"), Some("C:\\dir\n\u{10000}"));

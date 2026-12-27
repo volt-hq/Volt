@@ -78,7 +78,7 @@ fn serving(stopping: Option<Duration>, has_workers: bool) -> bool {
 }
 
 fn needed_now(state: &state::State, active: bool) -> bool {
-    active || !state.devices.clients().is_empty()
+    active || state.devices.has_clients()
 }
 
 impl Host {

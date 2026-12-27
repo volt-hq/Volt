@@ -384,6 +384,10 @@ impl Devices {
         state.set("revokedClients", self.revoked.clone());
     }
 
+    pub fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
     pub fn clients(&self) -> Vec<Value> {
         self.clients.iter().map(status).collect()
     }

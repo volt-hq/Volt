@@ -27,8 +27,20 @@ for (const name of [
 
 const script = fileURLToPath(new URL("./ci-changed-areas.mjs", import.meta.url));
 const workflow = parse(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
-const none = { tests: false, "workspace-fs-native": false, "iroh-native": false, "relay-credential-broker": false };
-const all = { tests: true, "workspace-fs-native": true, "iroh-native": true, "relay-credential-broker": true };
+const none = {
+	tests: false,
+	"workspace-fs-native": false,
+	"iroh-native": false,
+	"relay-credential-broker": false,
+	"daemon-rust": false,
+};
+const all = {
+	tests: true,
+	"workspace-fs-native": true,
+	"iroh-native": true,
+	"relay-credential-broker": true,
+	"daemon-rust": true,
+};
 
 test("documentation-only changes select no test shard or native job", () => {
 	assert.deepEqual(
@@ -38,6 +50,7 @@ test("documentation-only changes select no test shard or native job", () => {
 			"docs/github-release-automation.md",
 			"packages/agent/docs/events.md",
 			"packages/coding-agent/README.md",
+			"packages/daemon/README.md",
 			"packages/coding-agent/docs/docs.json",
 			"packages/coding-agent/docs/images/tree-view.png",
 		]),
@@ -66,6 +79,19 @@ test("any other change selects the test shards", () => {
 		{ ...none, tests: true },
 		"a document a Vitest suite reads is not documentation-only",
 	);
+});
+
+test("daemon sources, Cargo inputs, tests and benchmarks select the Rust checks", () => {
+	for (const path of [
+		"src/main.rs",
+		"Cargo.toml",
+		"Cargo.lock",
+		"tests/daemon.rs",
+		"benchmarks/workspace.rs",
+		"benchmarks/process.mjs",
+	]) {
+		assert.deepEqual(selectAreas([`packages/daemon/${path}`]), { ...none, tests: true, "daemon-rust": true }, path);
+	}
 });
 
 test("native and broker jobs run only when their inputs change", () => {
@@ -127,7 +153,7 @@ test("the CLI diffs without rename detection and writes GitHub step outputs", (t
 	assert.equal(moved.status, 0, moved.stderr);
 	assert.equal(
 		readFileSync(output, "utf8"),
-		"tests=true\nworkspace-fs-native=true\niroh-native=false\nrelay-credential-broker=false\n",
+		"tests=true\nworkspace-fs-native=true\niroh-native=false\nrelay-credential-broker=false\ndaemon-rust=false\n",
 		"moving a native source into docs still selects the jobs for its old path",
 	);
 
@@ -171,6 +197,7 @@ test("CI gates each job on its area and pushes to main select every area", () =>
 		"workspace-fs-musl-load": "workspace-fs-native",
 		"iroh-native-darwin-arm64": "iroh-native",
 		"relay-credential-broker": "relay-credential-broker",
+		"daemon-rust": "daemon-rust",
 	};
 	for (const [name, job] of Object.entries(workflow.jobs)) {
 		if (name in gates) {
@@ -191,9 +218,9 @@ test("build-check runs the release security suite after npm run check", () => {
 	assert.ok(releaseSecurity > check, "build-check runs npm run check:release-security after npm run check");
 });
 
-test("the required check fails closed unless change detection, build-check, and selected Linux shards pass", () => {
+test("the required check fails closed unless build, change detection and selected Linux and daemon checks pass", () => {
 	const job = workflow.jobs["build-check-test"];
-	assert.deepEqual(job.needs, ["changes", "build-check", "test-linux"]);
+	assert.deepEqual(job.needs, ["changes", "build-check", "test-linux", "daemon-rust"]);
 	assert.equal(job.if, "always()");
 	const [step] = job.steps;
 	assert.deepEqual(step.env, {
@@ -201,12 +228,27 @@ test("the required check fails closed unless change detection, build-check, and 
 		BUILD_RESULT: "${{ needs.build-check.result }}",
 		TEST_RESULT: "${{ needs.test-linux.result }}",
 		TESTS_SELECTED: "${{ needs.changes.outputs.tests }}",
+		DAEMON_RESULT: `\${{ needs.daemon-rust.result }}`,
+		DAEMON_SELECTED: `\${{ needs.changes.outputs.daemon-rust }}`,
 	});
 	const passes = (env) =>
 		spawnSync("bash", ["-e", "-c", step.run], {
-			env: { PATH: process.env.PATH, CHANGES_RESULT: "success", BUILD_RESULT: "success", ...env },
+			env: {
+				PATH: process.env.PATH,
+				CHANGES_RESULT: "success",
+				BUILD_RESULT: "success",
+				DAEMON_SELECTED: "false",
+				DAEMON_RESULT: "skipped",
+				...env,
+			},
 		}).status === 0;
 
+	const selected = { TESTS_SELECTED: "true", TEST_RESULT: "success", DAEMON_SELECTED: "true" };
+	assert.equal(passes({ ...selected, DAEMON_RESULT: "success" }), true);
+	for (const status of ["skipped", "failure", "cancelled"]) {
+		assert.equal(passes({ ...selected, DAEMON_RESULT: status }), false);
+	}
+	assert.equal(passes({ ...selected, DAEMON_SELECTED: "" }), false);
 	assert.equal(passes({ TESTS_SELECTED: "true", TEST_RESULT: "success" }), true);
 	assert.equal(passes({ TESTS_SELECTED: "false", TEST_RESULT: "skipped" }), true);
 	assert.equal(passes({ TESTS_SELECTED: "true", TEST_RESULT: "failure" }), false);
