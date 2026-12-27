@@ -6,9 +6,10 @@ import {
 	TUI_KEYBINDINGS,
 	KeybindingsManager as TuiKeybindingsManager,
 } from "@hansjm10/volt-tui";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { readFileSync } from "fs";
+import { join, resolve } from "path";
 import { getAgentDir } from "../config.ts";
+import { stripJsonComments } from "../utils/json.ts";
 
 export interface AppKeybindings {
 	"app.interrupt": true;
@@ -269,7 +270,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function toKeybindingsConfig(value: unknown): KeybindingsConfig {
-	if (!isRecord(value)) return {};
+	if (!isRecord(value)) throw new Error("Expected a JSON object");
 
 	const config: KeybindingsConfig = {};
 	for (const [key, binding] of Object.entries(value)) {
@@ -284,43 +285,48 @@ function toKeybindingsConfig(value: unknown): KeybindingsConfig {
 	return config;
 }
 
-function loadRawConfig(path: string): Record<string, unknown> | undefined {
-	if (!existsSync(path)) return undefined;
-	try {
-		const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-		return isRecord(parsed) ? parsed : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 export class KeybindingsManager extends TuiKeybindingsManager {
-	private configPath: string | undefined;
+	private readonly configPath: string | undefined;
+	private loadError: string | undefined;
 
 	constructor(userBindings: KeybindingsConfig = {}, configPath?: string) {
 		super(KEYBINDINGS, userBindings);
-		this.configPath = configPath;
+		this.configPath = configPath ? resolve(configPath) : undefined;
 	}
 
 	static create(agentDir: string = getAgentDir()): KeybindingsManager {
-		const configPath = join(agentDir, "keybindings.json");
-		const userBindings = KeybindingsManager.loadFromFile(configPath);
-		return new KeybindingsManager(userBindings, configPath);
+		const manager = new KeybindingsManager({}, join(agentDir, "keybindings.json"));
+		manager.reload();
+		return manager;
 	}
 
+	/** Keep the current bindings on a failed read. Removing the file restores the defaults. */
 	reload(): void {
 		if (!this.configPath) return;
-		this.setUserBindings(KeybindingsManager.loadFromFile(this.configPath));
+		let userBindings: KeybindingsConfig;
+		try {
+			const contents = readFileSync(this.configPath, "utf-8");
+			userBindings = toKeybindingsConfig(JSON.parse(stripJsonComments(contents)));
+		} catch (error) {
+			if (isRecord(error) && error.code === "ENOENT") {
+				userBindings = {};
+			} else {
+				const action = error instanceof SyntaxError ? "parse" : "load";
+				const reason = error instanceof Error ? error.message : String(error);
+				this.loadError = `Failed to ${action} keybindings.json: ${reason}\n\nFile: ${this.configPath}`;
+				return;
+			}
+		}
+		this.loadError = undefined;
+		this.setUserBindings(userBindings);
+	}
+
+	getError(): string | undefined {
+		return this.loadError;
 	}
 
 	getEffectiveConfig(): KeybindingsConfig {
 		return this.getResolvedBindings();
-	}
-
-	private static loadFromFile(path: string): KeybindingsConfig {
-		const rawConfig = loadRawConfig(path);
-		if (!rawConfig) return {};
-		return toKeybindingsConfig(rawConfig);
 	}
 }
 

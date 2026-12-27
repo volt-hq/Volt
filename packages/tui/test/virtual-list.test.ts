@@ -1,17 +1,19 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
+import { Image } from "../src/components/image.ts";
 import { VirtualList, type VirtualListRow } from "../src/components/virtual-list.ts";
 import { HeightIndex } from "../src/height-index.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
 import {
-	encodeKitty,
 	getCellDimensions,
-	registerKittyImageMetadata,
+	resetCapabilitiesCache,
+	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
 import type { Component } from "../src/tui.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
+import { solidPngBase64 } from "./test-png.ts";
 
 /** A row of `lines` lines that wraps to `ceil(text / width)` lines per line when `wrap` is set. */
 class TestRow implements Component {
@@ -600,19 +602,41 @@ describe("VirtualList", () => {
 	});
 
 	it("crops an image row that starts above the viewport", () => {
-		const imageId = 1163;
-		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
-		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
-		const image: Component = { render: () => createRenderFrame([imageLine, "", ""]), invalidate: () => {} };
-		const list = new VirtualList([
-			{ key: "image", component: image },
-			{ key: "text", component: new TestRow("text", 3) },
-		]);
-		renderLayoutFrame(list, 12, 2, () => {});
-		list.scrollTo(1);
-		const firstLine = renderLayoutFrame(list, 12, 2, () => {}).lines[0] ?? "";
-		assert.ok(firstLine.includes("i=1163"));
-		assert.ok(firstLine.includes("y=33,h=67,r=2"));
-		list.dispose();
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const image = new Image(
+				solidPngBase64(20, 30),
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 2, maxHeightCells: 3, imageId: 1163 },
+			);
+			const list = new VirtualList([
+				{ key: "image", component: image },
+				{ key: "text", component: new TestRow("text", 3) },
+			]);
+			renderLayoutFrame(list, 12, 2, () => {});
+			list.scrollTo(1);
+			const frame = renderLayoutFrame(list, 12, 2, () => {});
+			const placement = frame.images[0];
+			assert.ok(placement);
+			assert.deepStrictEqual(
+				{
+					top: placement.top,
+					left: placement.left,
+					rows: placement.rows,
+					hiddenTopRows: placement.hiddenTopRows,
+					imageId: placement.imageId,
+				},
+				{ top: 0, left: 0, rows: 2, hiddenTopRows: 1, imageId: 1163 },
+			);
+			const seq = placement.renderSequence(placement.hiddenTopRows, placement.rows) ?? "";
+			assert.ok(seq.includes("i=1163"));
+			assert.ok(seq.includes("y=10,h=20"));
+			list.dispose();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
 	});
 });

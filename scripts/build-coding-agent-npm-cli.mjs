@@ -19,6 +19,8 @@ const allowedExternalPackages = [
 	"@hansjm10/volt-tui/*",
 	"@hansjm10/volt-iroh",
 	"@hansjm10/volt-iroh/*",
+	"@hansjm10/volt-image",
+	"@hansjm10/volt-image/*",
 	"bufferutil",
 	"supports-color",
 	"utf-8-validate",
@@ -60,6 +62,13 @@ function assertBundleMetafile(metafile) {
 	);
 	if (bundledIroh.length > 0) {
 		throw new Error(`The npm CLI bundle embedded @hansjm10/volt-iroh:\n${bundledIroh.join("\n")}`);
+	}
+
+	const bundledImage = Object.keys(metafile.inputs ?? {}).filter((path) =>
+		path.replaceAll("\\", "/").includes("node_modules/@hansjm10/volt-image/"),
+	);
+	if (bundledImage.length > 0) {
+		throw new Error(`The npm CLI bundle embedded @hansjm10/volt-image:\n${bundledImage.join("\n")}`);
 	}
 }
 

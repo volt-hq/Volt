@@ -631,7 +631,7 @@ const spacer = new Spacer(2); // 2 empty lines (default: 1)
 
 ### Image
 
-Renders images inline for terminals that support the Kitty graphics protocol (Kitty, Ghostty, WezTerm), iTerm2 inline images, or Sixel (Windows Terminal 1.22+). Sixel is enabled only after Windows Terminal reports DA1 attribute `4`; an environment variable alone is not treated as support. Unsupported terminals fall back to a text placeholder.
+Renders images inline via `@hansjm10/volt-image` for terminals that support the Kitty graphics protocol (Kitty, Ghostty, WezTerm, Warp), iTerm2 inline images, or Sixel (any non-multiplexed terminal that reports DA1 attribute `4`, such as Windows Terminal 1.22+). Terminals without a graphics protocol fall back to a text placeholder, or to true-color Unicode half-block rows when `trueColorFallback: true` is set.
 
 ```typescript
 interface ImageTheme {
@@ -642,10 +642,13 @@ interface ImageOptions {
   maxWidthCells?: number;
   maxHeightCells?: number;
   filename?: string;
+  imageId?: number;
+  trueColorFallback?: boolean;
+  quality?: "balanced" | "high";
 }
 
 const image = new Image(
-  base64Data,       // base64-encoded image data
+  base64Data,       // base64 string or Uint8Array image bytes
   "image/png",      // MIME type
   theme,            // ImageTheme
   options           // optional ImageOptions
@@ -653,13 +656,13 @@ const image = new Image(
 tui.addChild(image);
 ```
 
-Supported formats for Kitty and iTerm2 are PNG, JPEG, GIF, and WebP. Sixel rendering requires PNG input so it can decode pixels synchronously; applications should convert other formats before creating the component. Sixel output uses a deterministic adaptive palette of up to 256 colors without dithering. Dimensions are parsed from image headers automatically.
+Supported formats across Kitty, iTerm2, Sixel, and half-block fallback are PNG, JPEG, GIF, WebP, and BMP. Image placements are returned out-of-band in `RenderFrame.images[]`, with dimensions probed from headers and native pixel decoding deferred until first visible emission. Sixel output uses adaptive palette quantization with dithering and composites transparency against the detected terminal background (OSC 11).
 
 #### Alternate-screen image compatibility
 
-`TuiAltScreen` supports inline images and partial viewport cropping with Kitty and Sixel. Kitty placements can be updated independently. Sixel has no placement IDs or deletion command, so a changed, removed, scrolled, or resized Sixel image causes the terminal-height viewport to be cleared and repainted; text-only frames keep differential rendering. iTerm2's inline-image protocol cannot delete an existing placement or crop its source while scrolling, so `TuiAltScreen` renders image components as text placeholders there. `TuiMainScreen` continues to render iTerm2 inline images normally.
+`TuiAltScreen` supports inline images and partial viewport cropping with Kitty and Sixel. Kitty placements reuse uploaded image data across frames via placement-only commands (`a=p`) with bounded off-screen eviction. Sixel has no placement IDs or deletion command, so a changed, removed, scrolled, or resized Sixel image clears and repaints the viewport; edits strictly to the right of a Sixel image (such as a scrollbar) update only the right-side suffix without resending Sixel data. iTerm2's inline-image protocol cannot delete an existing placement or crop its source while scrolling, so `TuiAltScreen` renders image components as text placeholders there. `TuiMainScreen` continues to render iTerm2 inline images normally.
 
-Sixel is disabled inside tmux and GNU screen because these sessions do not reliably forward the required graphics and capability negotiation. Run the application directly in Windows Terminal to use Sixel.
+Sixel is disabled inside tmux, GNU screen, and Zellij because multiplexers do not reliably forward graphics and DA1 capability negotiation. Run the application directly in a Sixel-capable terminal to use Sixel.
 
 ## Autocomplete
 

@@ -9,11 +9,11 @@ import { createTuiHarness, renderedScreen, type TuiHarness, waitForScreen } from
 type KeybindingsExample = Record<string, string | string[]>;
 
 /** The JSON of the keybindings doc's Vim Example, as a user copies it into keybindings.json. */
-function vimExample(): KeybindingsExample {
+function vimExample(): string {
 	const doc = readFileSync(new URL("../../../docs/keybindings.md", import.meta.url), "utf-8");
 	const block = /### Vim Example\n\n```json\n([\s\S]*?)\n```/.exec(doc);
 	if (!block?.[1]) throw new Error("keybindings.md has no Vim Example");
-	return JSON.parse(block[1]) as KeybindingsExample;
+	return block[1];
 }
 
 /** The legacy terminal input for the `alt+<letter>` key the example binds to `action`. */
@@ -29,7 +29,9 @@ function altLetterInput(example: KeybindingsExample, action: string): string {
  * tabs and the work inspector claim by default, and the work inspector opens on
  * the key the example moves it to.
  */
-describe("regression #792: the keybindings doc's Vim Example", () => {
+describe.each(["at startup", "after /reload"])("regression #792: the keybindings doc's Vim Example %s", (when) => {
+	const json = vimExample();
+	const example = JSON.parse(json) as KeybindingsExample;
 	let harness: TuiHarness | undefined;
 
 	afterEach(async () => {
@@ -37,13 +39,23 @@ describe("regression #792: the keybindings doc's Vim Example", () => {
 		harness = undefined;
 	});
 
-	it("moves the editor cursor on every key it binds and opens the work inspector on its own key", async () => {
-		const example = vimExample();
+	it.each([
+		["as written", json],
+		["with a trailing object comma", json.replace(/\s*}$/, ",\n}")],
+		["with a trailing list comma", json.replace("]", ",]")],
+		["with a line comment", json.replace("{", "{ // Vim keys")],
+	])("moves the cursor and opens the work inspector %s", async (_variant, contents) => {
 		harness = await createTuiHarness({
 			globalSettings: { theme: "dark", quietStartup: true, lsp: { enabled: false }, retry: { enabled: false } },
 		});
-		writeFileSync(join(harness.tempDir, "keybindings.json"), `${JSON.stringify(example, null, 2)}\n`, "utf-8");
+		const path = join(harness.tempDir, "keybindings.json");
+		if (when === "at startup") writeFileSync(path, contents);
 		const tui = await harness.startMode({ columns: 100, rows: 30 });
+		if (when === "after /reload") {
+			writeFileSync(path, contents);
+			await tui.submit("/reload");
+		}
+		expect(await renderedScreen(tui)).not.toContain("keybindings.json");
 		const editor = (tui.mode as unknown as { defaultEditor: CustomEditor }).defaultEditor;
 
 		// The key that moves the cursor down is one the TUI handles before the editor, unless the example takes it away.
