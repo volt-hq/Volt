@@ -286,6 +286,20 @@ export class SessionTurnPolicy {
 					{ type: "tool_call", toolCallId: toolCall.id, toolName: toolCall.name, input: args },
 					this.toolCallPolicies(signal),
 				);
+				// The check must see every other call's result. Compare blocks, since providers can reuse call IDs.
+				if (
+					!decision.block &&
+					toolCall.name === "update_goal" &&
+					this.host.tools().isTrustedBuiltin("update_goal") &&
+					(input ?? args).finish &&
+					assistantMessage.content.findLast((block) => block.type === "toolCall") !== toolCall
+				) {
+					return {
+						block: true,
+						reason:
+							"Nothing was saved by this update: update_goal with finish: true must be the last tool call in your response. Retry it after the other calls have run.",
+					};
+				}
 				return { ...decision, ...(input === undefined ? {} : { args: input }) };
 			},
 			afterToolCall: async ({ toolCall, args, result, isError }, signal) => {
