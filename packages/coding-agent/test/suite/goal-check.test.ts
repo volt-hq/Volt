@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkRecord } from "@hansjm10/volt-agent-core";
 import {
+	type AssistantMessage,
 	type Context,
 	createProviderError,
 	type FauxResponseStep,
@@ -22,11 +23,13 @@ import {
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
+import { stripHostBlocks } from "../../src/core/compaction/checkpoint.ts";
+import { SUMMARIZATION_SYSTEM_PROMPT } from "../../src/core/compaction/utils.ts";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
 import { formatGoalList, type GoalGap, type GoalState } from "../../src/core/goal.ts";
 import { type GoalCommand, goalCommands } from "../../src/core/goal-check.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
-import { SessionManager } from "../../src/core/session-manager.ts";
+import { getLatestCompactionEntry, SessionManager } from "../../src/core/session-manager.ts";
 import { isCorrectableRejection } from "../../src/core/tool-rejection.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
@@ -66,6 +69,7 @@ function temporaryDirectory(): string {
 interface Checker {
 	options: CreateAgentSessionOptions;
 	session: AgentSession;
+	executions: string[];
 }
 
 async function open(options: HarnessOptions = {}): Promise<{ harness: Harness; checkers: Checker[] }> {
@@ -73,7 +77,11 @@ async function open(options: HarnessOptions = {}): Promise<{ harness: Harness; c
 	const harness = await createHarness({
 		createSession: async (created = {}) => {
 			const result = await createAgentSession(created);
-			checkers.push({ options: created, session: result.session });
+			const executions: string[] = [];
+			result.session.subscribe((event) => {
+				if (event.type === "tool_execution_start") executions.push(event.toolName);
+			});
+			checkers.push({ options: created, session: result.session, executions });
 			return result;
 		},
 		...options,
@@ -147,10 +155,10 @@ function planningEntries(harness: Harness) {
 
 /** A held answer: `reached` once the model is asked, and given on `release`. */
 function held(answer: FauxResponseStep) {
-	const reached = Promise.withResolvers<void>();
+	const reached = Promise.withResolvers<AbortSignal | undefined>();
 	const released = Promise.withResolvers<void>();
 	const step: FauxResponseStep = async (context, options, state, model) => {
-		reached.resolve();
+		reached.resolve(options?.signal);
 		await released.promise;
 		return typeof answer === "function" ? answer(context, options, state, model) : answer;
 	};
@@ -517,6 +525,218 @@ describe("the commands a check gets", () => {
 	});
 });
 
+const compactionOptions = { settings: { compaction: { keepRecentTokens: 1 } } };
+const checkpoint = "Verified the export header";
+const bogusReport = () => report([{ id: "1", note: "Not a real gap" }]);
+type Strategy = "native" | "chunked";
+
+function aboveThreshold(message: AssistantMessage, input: number): AssistantMessage {
+	return { ...message, usage: { ...message.usage, availability: "complete", input, totalTokens: input } };
+}
+
+/** Cross the automatic trigger with a real read, leaving room for the native request only in the native case. */
+function compactionSteps(harness: Harness, strategy: Strategy, ...summaries: FauxResponseStep[]): FauxResponseStep[] {
+	writeFileSync(join(harness.tempDir, "sample.csv"), "name,date\n");
+	const input = strategy === "native" ? 110_000 : 125_000;
+	const read = aboveThreshold(respond(fauxToolCall("read", { path: "sample.csv" })), input);
+	// The first native request has the checker's tools. Chunks and corrections have none.
+	harness.faux.setSimpleResponses(strategy === "native" ? summaries.slice(1) : summaries);
+	return strategy === "native" ? [read, summaries[0]!] : [read];
+}
+
+/** The one parent call and its one checker, closed after running just the expected tools. */
+function checkerCompactions(harness: Harness, checkers: Checker[], executions: string[]) {
+	expect(harness.eventsOfType("tool_execution_start").map((event) => event.toolName)).toEqual(["update_goal"]);
+	expect(checkers).toHaveLength(1);
+	const checker = checkers[0]!;
+	expect(() => checker.session.state).toThrow("disposed");
+	expect(checker.executions).toEqual(executions);
+	return checker.session.sessionManager.getEntries().filter((entry) => entry.type === "compaction");
+}
+
+describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal check", (strategy) => {
+	const gap = { id: "2", note: "Page is empty" };
+	const reopened: GoalState["items"] = [DONE[0]!, { ...DONE[1]!, status: "open", note: gap.note }];
+	it.each<[string, FauxResponseStep | undefined, Partial<GoalState>, GoalGap[], Partial<GoalState>]>([
+		["a valid first summary", undefined, {}, [], { status: "complete" }],
+		["a read", respond(fauxToolCall("read", { path: "another.csv" })), {}, [], { status: "complete" }],
+		[
+			"a bogus report",
+			bogusReport(),
+			{ items: WITH_UNFINISHED },
+			[],
+			{
+				status: "incomplete",
+				reason: "1 of 2 outcomes could not be finished",
+			},
+		],
+		[
+			"a terminal toolUse",
+			fauxAssistantMessage("discard", { stopReason: "toolUse" }),
+			{},
+			[gap],
+			{
+				checks: 1,
+				items: reopened,
+			},
+		],
+		[
+			"a bogus report before the third gap",
+			bogusReport(),
+			{ checks: 2 },
+			[gap],
+			{
+				status: "incomplete",
+				checks: 3,
+				items: reopened,
+				reason: "3 final checks found gaps",
+			},
+		],
+	])("resumes after %s and commits only the independent report", async (_name, rejected, before, gaps, after) => {
+		const { harness, checkers, goal } = await withGoal(before, compactionOptions);
+		const requests: Context[] = [];
+		const steps = compactionSteps(
+			harness,
+			strategy,
+			...(rejected ? [capture(requests, rejected)] : []),
+			capture(requests, fauxAssistantMessage(checkpoint)),
+		);
+		const result = await finish(harness, [...steps, capture(requests, report(gaps))]);
+		expect(result.isError, result.text).toBe(false);
+		expect(requests).toHaveLength(rejected ? 3 : 2);
+		expect(toolNames(requests[0])).toEqual(
+			strategy === "native" ? expect.arrayContaining(["report_goal_gaps"]) : undefined,
+		);
+		if (rejected) {
+			expect(requests[1]!.systemPrompt).toBe(SUMMARIZATION_SYSTEM_PROMPT);
+			expect(requests[1]!.tools).toBeUndefined();
+			expect(requests[1]!.messages).toEqual(requests[0]!.messages);
+		}
+		const resumed = requests.at(-1)!;
+		expect(toolNames(resumed)).toContain("report_goal_gaps");
+		expect(getMessageText(resumed.messages.at(-1))).toContain("name,date");
+		const entries = checkerCompactions(harness, checkers, ["read", "report_goal_gaps"]);
+		expect(entries).toHaveLength(1);
+		const summary = entries[0]!.summary;
+		expect(summary).toContain("<user-messages>");
+		expect(summary).toContain(OBJECTIVE);
+		expect(stripHostBlocks(summary)).toBe(
+			strategy === "native"
+				? checkpoint
+				: `No prior history.\n\n---\n\n**Turn Context (split turn):**\n\n${checkpoint}`,
+		);
+		expect(getMessageText(resumed.messages[0])).toContain(summary);
+		expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal, { ...goal, ...after }]);
+	});
+
+	it.each(["stop", "toolUse"] as const)(
+		"commits a %s report above the threshold after recovery without another summary request",
+		async (stopReason) => {
+			const { harness, checkers, goal } = await withGoal({}, compactionOptions);
+			const result = await finish(harness, [
+				...compactionSteps(harness, strategy, bogusReport(), fauxAssistantMessage(checkpoint)),
+				() => {
+					// Usage at or before the checkpoint is ignored as stale.
+					const entry = getLatestCompactionEntry(checkers[0]!.session.sessionManager.getBranch())!;
+					const verdict = aboveThreshold(report([gap]), 125_000);
+					verdict.stopReason = stopReason;
+					verdict.timestamp = Date.parse(entry.timestamp) + 1;
+					return verdict;
+				},
+			]);
+			expect(result.isError, result.text).toBe(false);
+			expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([
+				goal,
+				{ ...goal, checks: 1, items: reopened },
+			]);
+			expect(checkerCompactions(harness, checkers, ["read", "report_goal_gaps"])).toHaveLength(1);
+			// Parent finish and reply, checker read and report, rejected summary and correction.
+			expect(harness.faux.state.callCount + harness.faux.state.simpleCallCount).toBe(6);
+		},
+	);
+
+	it("still reminds a silent checker once after correcting its checkpoint", async () => {
+		const { harness, checkers } = await withGoal({}, compactionOptions);
+		const requests: Context[] = [];
+		await finish(harness, [
+			...compactionSteps(harness, strategy, bogusReport(), fauxAssistantMessage(checkpoint)),
+			fauxAssistantMessage("Looks fine"),
+			capture(requests, report()),
+		]);
+		expect(getMessageText(requests[0]?.messages.at(-1))).toContain("without calling report_goal_gaps");
+		expect(checkerCompactions(harness, checkers, ["read", "report_goal_gaps"])).toHaveLength(1);
+		expect(harness.session.planningState.goal?.status).toBe("complete");
+	});
+
+	const edit = {
+		update: [{ id: "1", status: "done", note: "sample.csv matches" }],
+		assumptions: ["Dates are UTC"],
+		finish: true,
+	};
+	const saved = {
+		items: [{ ...DONE[0], ...edit.update[0] }, DONE[1]],
+		assumptions: ["The separator stays a comma", "Dates are UTC"],
+		checks: 2,
+	};
+
+	it.each([
+		["another tool call", bogusReport(), "tool call"],
+		["empty text", fauxAssistantMessage("  "), "empty summary"],
+	] as const)("keeps the edits without a verdict if the correction returns %s", async (_name, correction, reason) => {
+		const { harness, checkers } = await withGoal({ checks: 2 }, compactionOptions);
+		const result = await finish(harness, compactionSteps(harness, strategy, bogusReport(), correction), edit);
+		expect(result.isError).toBe(true);
+		expect(result.text).toContain(reason);
+		expect(result.text).toContain("no verdict was reached");
+		expect(result.text).toContain("It stays active");
+		expect(harness.session.planningState.goal).toMatchObject({ ...saved, status: "active" });
+		expect(planningEntries(harness)).toHaveLength(2);
+		expect(checkerCompactions(harness, checkers, ["read"])).toEqual([]);
+		// Parent finish and reply, one read, and exactly two compaction requests.
+		expect(harness.faux.state.callCount + harness.faux.state.simpleCallCount).toBe(5);
+	});
+
+	it.each([
+		{ phase: "before", stop: false },
+		{ phase: "before", stop: true },
+		{ phase: "during", stop: false },
+		{ phase: "during", stop: true },
+	])("cancels $phase correction (explicit stop: $stop) without any later request", async ({ phase, stop }) => {
+		const { harness, checkers } = await withGoal({ checks: 2 }, compactionOptions);
+		const pending = held(phase === "before" ? bogusReport() : fauxAssistantMessage(checkpoint));
+		const summaries = phase === "before" ? [pending.step] : [bogusReport(), pending.step];
+		harness.setResponses([finishing(edit), ...compactionSteps(harness, strategy, ...summaries)]);
+		const turn = harness.session.prompt("Go on");
+		try {
+			const signal = await Promise.race([pending.reached, turn]);
+			expect(signal?.aborted).toBe(false);
+			if (stop) await harness.session.stopGoal();
+			const before = harness.session.planningState;
+			expect(before.goal).toMatchObject({ ...saved, status: stop ? "stopped" : "active" });
+			// Even a provider that has not settled cannot hold up cancellation.
+			await Promise.all([harness.session.abort(), turn]);
+			expect(signal?.aborted).toBe(true);
+			expect(finishResult(harness)).toMatchObject({ isError: true, text: expect.stringContaining("aborted") });
+			expect(harness.session.planningState).toEqual(before);
+			expect(checkerCompactions(harness, checkers, ["read"])).toEqual([]);
+			expect(harness.faux.state.callCount + harness.faux.state.simpleCallCount).toBe(2 + summaries.length);
+		} finally {
+			pending.release();
+		}
+	});
+});
+
+it("does not correct a compaction tool call in the goal's own conversation", async () => {
+	const { harness } = await withGoal({}, compactionOptions);
+	harness.setResponses(compactionSteps(harness, "native", bogusReport(), fauxAssistantMessage(checkpoint)));
+	await expect(harness.session.prompt("Check the export")).rejects.toThrow(
+		"Auto-compaction failed: Compaction returned a tool call",
+	);
+	expect(harness.faux.state.simpleCallCount).toBe(0);
+	expect(harness.eventsOfType("tool_execution_start").map((event) => event.toolName)).toEqual(["read"]);
+	expect(harness.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+});
+
 describe("what a check decides", () => {
 	it("reopens an outcome with a gap, adds a missing one, and counts the check", async () => {
 		const { harness, goal } = await withGoal();
@@ -668,29 +888,39 @@ describe("a check without a result", () => {
 		expectFailed(harness, goal, checkers, "aborted");
 	});
 
-	it.each<[name: string, change: (session: AgentSession) => Promise<unknown>, after: Partial<GoalState>]>([
-		["was stopped", (session) => session.stopGoal(), { objective: OBJECTIVE, status: "stopped" }],
-		[
-			"was replaced",
-			(session) => session.startGoal("Fix the import"),
-			{ objective: "Fix the import", status: "active" },
-		],
-	])("does not count for a goal that %s meanwhile", async (_name, change, after) => {
-		const { harness } = await withGoal();
-		const checker = held(report());
-		harness.setResponses([finishing(), checker.step, fauxAssistantMessage("Going on")]);
-		const turn = harness.session.prompt("Go on");
-		await checker.reached;
-		// The check holds no transition back: this resolves while the checker still works.
-		await change(harness.session);
-		const before = harness.session.planningState;
-		expect(before.goal).toMatchObject(after);
-		checker.release();
-		await turn;
-		const result = finishResult(harness);
-		expect(result).toMatchObject({ isError: true, text: expect.stringContaining("the check does not count") });
-		expect(result.text).toContain("It is no longer active");
-		expect(harness.session.planningState).toEqual(before);
+	describe.each(["direct", "recovered"])("a %s report", (kind) => {
+		it.each<[name: string, change: (session: AgentSession) => Promise<unknown>, after: Partial<GoalState>]>([
+			["was stopped", (session) => session.stopGoal(), { objective: OBJECTIVE, status: "stopped" }],
+			[
+				"was replaced",
+				(session) => session.startGoal("Fix the import"),
+				{ objective: "Fix the import", status: "active" },
+			],
+		])("does not count for a goal that %s meanwhile", async (_name, change, after) => {
+			const { harness, checkers } = await withGoal({}, compactionOptions);
+			const checker = held(report());
+			const steps =
+				kind === "direct"
+					? []
+					: compactionSteps(harness, "native", bogusReport(), fauxAssistantMessage(checkpoint));
+			harness.setResponses([finishing(), ...steps, checker.step, fauxAssistantMessage("Going on")]);
+			const turn = harness.session.prompt("Go on");
+			await checker.reached;
+			// The check holds no transition back: this resolves while the checker still works.
+			await change(harness.session);
+			const before = harness.session.planningState;
+			expect(before.goal).toMatchObject(after);
+			const entries = planningEntries(harness);
+			checker.release();
+			await turn;
+			const result = finishResult(harness);
+			expect(result).toMatchObject({ isError: true, text: expect.stringContaining("the check does not count") });
+			expect(result.text).toContain("It is no longer active");
+			expect(harness.session.planningState).toEqual(before);
+			expect(planningEntries(harness)).toEqual(entries);
+			if (kind === "recovered")
+				expect(checkerCompactions(harness, checkers, ["read", "report_goal_gaps"])).toHaveLength(1);
+		});
 	});
 });
 
