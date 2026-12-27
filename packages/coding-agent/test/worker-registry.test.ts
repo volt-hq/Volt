@@ -602,7 +602,7 @@ describe("worker registry", () => {
 		expect(
 			await send(a, { type: "worker_hosts", sessionId: "other-workspace", kind: "moved", parentSessionId: "s1" }),
 		).toMatchObject({ code: "not_found" });
-		// What the worker hosts already is never claimed again, into its group or another's.
+		// What the claimant's own group holds already is never claimed again.
 		for (const sessionId of ["s1", "s2"]) {
 			expect(
 				await send(a, { type: "worker_hosts", sessionId, kind: "sibling", parentSessionId: "s1" }),
@@ -658,6 +658,56 @@ describe("worker registry", () => {
 		expect(await claimSource()).toMatchObject({ type: "ok" });
 		expect(registry.host("ws", "s1")).toMatchObject({ workerId: claimant.request.workerId, kind: "sibling" });
 		expect(stops(source)).toMatchObject([{ reason: "retention", force: false }]);
+	});
+
+	it("closes a detached idle conversation of the claiming worker for a sibling claim from another group only (#1844)", async () => {
+		const { registry, open, start, ready, send, stops, closes, launched } = setup();
+		const opened = open("s1", "remote", "ws", "shared");
+		const worker = await start(0);
+		const { release } = await opened;
+		const routed = open("s2", undefined, "ws", "shared");
+		await ready(worker, "s2");
+		await routed;
+		expect(launched).toHaveLength(1);
+		const claim = (sessionId: string, kind: string, parentSessionId: string) =>
+			send(worker, { type: "worker_hosts", sessionId, kind, parentSessionId });
+
+		// In use: shown by a client, then active.
+		expect(await claim("s1", "sibling", "s2")).toMatchObject({ code: "claimed" });
+		release();
+		await send(worker, { type: "worker_activity", activeSessionIds: ["s1"] });
+		expect(await claim("s1", "sibling", "s2")).toMatchObject({ code: "claimed" });
+		await send(worker, { type: "worker_activity", activeSessionIds: [] });
+
+		// Detached and idle, both groups: other kinds of claims close nothing, and no claim closes its own group.
+		expect(await claim("s3", "child", "s1")).toMatchObject({ type: "ok" });
+		expect(await claim("s1", "child", "s2")).toMatchObject({ code: "claimed" });
+		expect(await claim("s1", "moved", "s2")).toMatchObject({ code: "claimed" });
+		for (const sessionId of ["s1", "s3"]) {
+			expect(await claim(sessionId, "sibling", "s1")).toMatchObject({ code: "claimed" });
+		}
+		expect(closes(worker)).toEqual([]);
+
+		// A sibling claim from the other group has the whole group closed, as its TTL would, and is granted after.
+		expect(await claim("s3", "sibling", "s2")).toMatchObject({ code: "retiring" });
+		expect(await claim("s1", "sibling", "s2")).toMatchObject({ code: "retiring" });
+		expect(closes(worker)).toMatchObject([{ sessionId: "s1", reason: "retention", force: false }]);
+		await send(worker, { type: "worker_close_result", closeId: closes(worker)[0]!.closeId, outcome: "closed" });
+		expect(await send(worker, { type: "worker_released", sessionId: "s3" })).toMatchObject({ type: "ok" });
+		expect(await claim("s1", "sibling", "s2")).toMatchObject({ code: "retiring" });
+		expect(await send(worker, { type: "worker_released", sessionId: "s1" })).toMatchObject({ type: "ok" });
+		expect(await claim("s1", "sibling", "s2")).toMatchObject({ type: "ok" });
+		expect(registry.host("ws", "s1")).toMatchObject({ workerId: worker.request.workerId, kind: "sibling" });
+		expect(closes(worker)).toHaveLength(1);
+		expect(stops(worker)).toEqual([]);
+		expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s2", "s1"] }]);
+
+		// One the workspace's sessions no longer include is closed too: the worker hosts it, so it is not unknown.
+		const gone = open("gone", undefined, "ws", "shared");
+		await ready(worker, "gone");
+		await gone;
+		expect(await claim("gone", "sibling", "s2")).toMatchObject({ code: "retiring" });
+		expect(closes(worker).map(({ sessionId }) => sessionId)).toEqual(["s1", "gone"]);
 	});
 
 	it("leaves a detached idle conversation of another workspace alone for a sibling claim", async () => {
