@@ -346,7 +346,7 @@ describe("regression #1849: a conversation whose project folder was renamed whil
 
 	it(
 		"says below its history that it still runs in the renamed folder, when another terminal shows it",
-		async () => {
+		async ({ onTestFinished }) => {
 			const harness = await start();
 			const oldname = folder(harness, "oldname", false);
 			const newname = join(dirname(oldname), "newname");
@@ -364,6 +364,13 @@ describe("regression #1849: a conversation whose project folder was renamed whil
 			expect(screen.indexOf("remember me")).toBeGreaterThanOrEqual(0);
 			expect(screen.indexOf(line)).toBeGreaterThan(screen.indexOf("remember me"));
 			expect(tui.store.conversation).toBe(source);
+
+			// A disconnect during teardown would start a reconnect against the disposed connector.
+			const disconnected = vi.fn();
+			tui.store.client.onChange((change) => {
+				if (change?.type === "disconnected") disconnected(change);
+			});
+			onTestFinished(() => expect(disconnected).not.toHaveBeenCalled());
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -775,6 +782,8 @@ async function openTui(
 	const tui = await host.startMode({ connector, connect: false, tuiMode, columns: 200, rows: 40 });
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.agentDir);
 	await tui.connect();
+	// Stop the client before disposing its connector, or it tries to reconnect during teardown.
+	cleanups.push(() => tui.store.client.stop());
 	return tui;
 }
 
