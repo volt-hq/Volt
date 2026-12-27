@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -11,7 +11,11 @@ import jpeg from "@jimp/js-jpeg";
 import png from "@jimp/js-png";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { normalizeClientInputPayload } from "../src/core/session-entry-codec.ts";
-import { collectPromptImageAttachments, extractPathTokens } from "../src/modes/interactive/prompt-image-attachments.ts";
+import {
+	collectPromptImageAttachments,
+	extractPathTokens,
+	mayAttachImages,
+} from "../src/modes/interactive/prompt-image-attachments.ts";
 import { decodeImage } from "../src/utils/image-codec.ts";
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
@@ -21,6 +25,9 @@ const TINY_PNG =
 // Small 2x2 blue JPEG image (base64) - generated with ImageMagick
 const TINY_JPEG =
 	"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAGCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AD3VTB3/2Q==";
+
+const TINY_GIF = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+const TINY_WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
 
 const visionModel = { input: ["text", "image"] as ("text" | "image")[] };
 const textOnlyModel = { input: ["text"] as ("text" | "image")[] };
@@ -57,7 +64,7 @@ beforeAll(async () => {
 	await writeFile(path.join(dir, "large-copy.jpeg"), noisyJpeg);
 
 	// A valid 1x1 WebP with a large ancillary chunk: WebP has no local resize codec.
-	const tinyWebp = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64");
+	const tinyWebp = Buffer.from(TINY_WEBP, "base64");
 	const largeWebp = Buffer.alloc((RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES * 3) / 4 + 64);
 	tinyWebp.copy(largeWebp);
 	largeWebp.writeUInt32LE(largeWebp.length - 8, 4);
@@ -93,6 +100,74 @@ describe("extractPathTokens", () => {
 
 	it("treats an unterminated quote as a bare token", () => {
 		expect(extractPathTokens('hello "world')).toEqual(["hello", '"world']);
+	});
+});
+
+describe("#1896: pasted pictures in the middle of a token", () => {
+	let first: string;
+	let second: string;
+	let third: string;
+	let fourth: string;
+	let foreign: string;
+	let otherScratch: string;
+	let pastedImagePaths: Set<string>;
+
+	beforeAll(async () => {
+		const parent = await mkdtemp(path.join(dir, "temp [folder] "));
+		async function picture(folder: string, extension: string, data: string): Promise<string> {
+			const directory = path.join(parent, folder);
+			await mkdir(directory);
+			const file = path.join(directory, `image.${extension}`);
+			await writeFile(file, Buffer.from(data, "base64"));
+			return file;
+		}
+		first = await picture("volt-clipboard-Ab12Cd", "png", TINY_PNG);
+		second = await picture("volt-clipboard-Ef34Gh", "jpg", TINY_JPEG);
+		third = await picture("volt-clipboard-Ij56Kl", "gif", TINY_GIF);
+		fourth = await picture("volt-clipboard-Mn78Op", "webp", TINY_WEBP);
+		foreign = await picture("volt-clipboard-Ab12Ce", "png", TINY_PNG);
+		otherScratch = await picture("volt-editor-Ab12Cd", "png", TINY_PNG);
+		pastedImagePaths = new Set([fourth, third, second, first]);
+	});
+
+	it("finds adjacent pasted paths even when no word looks like an image", async () => {
+		const text = `before${first}${second}after`;
+		expect(mayAttachImages(text)).toBe(false);
+		expect(mayAttachImages(text, pastedImagePaths)).toBe(true);
+		const result = await collectPromptImageAttachments(text, dir, visionModel, pastedImagePaths);
+		expect(result?.attachedPaths).toEqual([first, second]);
+		expect(result?.images.map((image) => image.data)).toEqual([TINY_PNG, TINY_JPEG]);
+	});
+
+	it("merges paste groups with ordinary references at their first eligible positions", async () => {
+		const text = `shot.png (${first}${second}) @"with space.png" ${third}${fourth}again photo.jpeg "${first}" @shot.png`;
+		const result = await collectPromptImageAttachments(text, dir, visionModel, pastedImagePaths);
+		expect(result?.attachedPaths).toEqual([
+			path.join(dir, "shot.png"),
+			first,
+			second,
+			path.join(dir, "with space.png"),
+			third,
+			fourth,
+			path.join(dir, "photo.jpeg"),
+		]);
+	});
+
+	it("does not promote adjoining filenames, foreign pastes or other scratch files to attachments", async () => {
+		const text = `see${foreign}here (${otherScratch}) shot.png${first}photo.jpeg`;
+		const result = await collectPromptImageAttachments(text, dir, visionModel, pastedImagePaths);
+		expect(result?.attachedPaths).toEqual([first]);
+		const named = await collectPromptImageAttachments(
+			`${text} shot.png "${foreign}"`,
+			dir,
+			visionModel,
+			pastedImagePaths,
+		);
+		expect(named?.attachedPaths).toEqual([first, path.join(dir, "shot.png"), foreign]);
+	});
+
+	it("leaves embedded pastes as plain text for a text-only model", async () => {
+		expect(await collectPromptImageAttachments(`(${first})`, dir, textOnlyModel, pastedImagePaths)).toBeNull();
 	});
 });
 

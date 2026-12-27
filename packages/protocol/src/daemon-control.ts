@@ -402,7 +402,10 @@ export const WorkerSpawnOptionsSchema = Type.Object(
 			closed,
 		),
 		config: WorkerAgentConfigSchema,
-		/** The opener's working directory: a new or forked conversation's, and where a session directory defaults from. */
+		/**
+		 * The opener's working directory: a new or forked conversation's, where a session directory defaults from, and
+		 * where a `/resume` continues a conversation whose own directory is gone, once the user confirms it.
+		 */
 		cwd: PathSchema,
 		/** False for `--no-session`: the conversation lives in the worker's memory only (D15). */
 		persist: Type.Boolean(),
@@ -1525,8 +1528,10 @@ export const CONTROL_EVENT_SCHEMAS = {
 	daemon_shutdown: event("daemon_shutdown", {}),
 	/**
 	 * To a TUI: a question the worker opening its conversation asks (the
-	 * project trust prompt, or a `project_trust` hook's dialog), sent only to
-	 * the connection whose `conversation_open` that is. Answer it with
+	 * project trust prompt, or a `project_trust` hook's dialog), or the
+	 * daemon's own (whether to continue a conversation whose working directory
+	 * is gone in the TUI's), sent only to the connection whose
+	 * `conversation_open` that is. Answer it with
 	 * `conversation_host_response`; it ends with that open.
 	 */
 	conversation_host_request: event("conversation_host_request", {

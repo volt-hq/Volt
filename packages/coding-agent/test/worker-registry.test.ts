@@ -725,6 +725,110 @@ describe("worker registry", () => {
 		expect(closes(owner)).toEqual([]);
 	});
 
+	describe("closing an unused conversation before it opens elsewhere (#1849)", () => {
+		const { signal } = new AbortController();
+
+		/** A worker with the idle conversation s1, which one client shows until `release`. */
+		async function hosted(options: Parameters<typeof setup>[0] = {}) {
+			const h = setup(options);
+			const opened = h.open("s1", "remote");
+			const worker = await h.start(0);
+			const { release } = await opened;
+			const released = async () => {
+				await h.send(worker, {
+					type: "worker_close_result",
+					closeId: h.closes(worker)[0]!.closeId,
+					outcome: "closed",
+				});
+				expect(await h.send(worker, { type: "worker_released", sessionId: "s1" })).toMatchObject({ type: "ok" });
+			};
+			/** Ask for the close; `settled` says whether it was answered yet. */
+			const closeUnused = () => {
+				const asked = { settled: false, closed: h.registry.closeUnused("s1", signal) };
+				void asked.closed.finally(() => {
+					asked.settled = true;
+				});
+				return asked;
+			};
+			return { ...h, worker, release, released, closeUnused };
+		}
+		const turn = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+		it("has nothing to close when no worker hosts it", async () => {
+			const { registry } = setup();
+			expect(await registry.closeUnused("s1", signal)).toBe(true);
+			expect(registry.workingDirectoryOf("s1")).toBeUndefined();
+		});
+
+		it("leaves one alone that a client shows, or work runs in", async () => {
+			const { registry, send, closes, worker, release, closeUnused } = await hosted();
+			expect(registry.workingDirectoryOf("s1")).toBe("/ws");
+			expect(await closeUnused().closed).toBe(false);
+			release();
+			await send(worker, { type: "worker_activity", activeSessionIds: ["s1"] });
+			expect(await closeUnused().closed).toBe(false);
+			expect(closes(worker)).toEqual([]);
+		});
+
+		it("closes an idle one as its TTL would, once for all who ask, and resolves when it was released", async () => {
+			const { registry, closes, worker, release, released, closeUnused } = await hosted();
+			release();
+			const first = closeUnused();
+			const second = closeUnused();
+			expect(closes(worker)).toMatchObject([{ sessionId: "s1", reason: "retention", force: false }]);
+			await turn();
+			expect([first.settled, second.settled]).toEqual([false, false]);
+			await released();
+			expect(await Promise.all([first.closed, second.closed])).toEqual([true, true]);
+			expect(closes(worker)).toHaveLength(1);
+			expect(registry.workspaceHosting("s1")).toBeUndefined();
+		});
+
+		it("resolves that it stays when its worker refuses, since it turned active", async () => {
+			const { registry, send, closes, worker, release, closeUnused } = await hosted();
+			release();
+			const asked = closeUnused();
+			await send(worker, {
+				type: "worker_close_result",
+				closeId: closes(worker)[0]!.closeId,
+				outcome: "refused_active",
+			});
+			expect(await asked.closed).toBe(false);
+			expect(closes(worker)).toHaveLength(1);
+			expect(registry.workspaceHosting("s1")).toBe("ws");
+		});
+
+		it("waits for a close under way, and for a retiring worker's exit", async () => {
+			const closing = await hosted({ ttlMs: 1 });
+			closing.release();
+			await waitUntil(() => closing.closes(closing.worker).length === 1);
+			const asked = closing.closeUnused();
+			await turn();
+			expect(asked.settled).toBe(false);
+			await closing.released();
+			expect(await asked.closed).toBe(true);
+			expect(closing.closes(closing.worker)).toHaveLength(1);
+
+			const retiring = await hosted();
+			retiring.registry.onConnectionClosed(retiring.worker.connectionId);
+			const waiting = retiring.closeUnused();
+			await turn();
+			expect(waiting.settled).toBe(false);
+			retiring.worker.exit({ reason: "daemon_lost" });
+			expect(await waiting.closed).toBe(true);
+			expect(retiring.closes(retiring.worker)).toEqual([]);
+		});
+
+		it("gives up once its signal aborts", async () => {
+			const { registry, release } = await hosted();
+			release();
+			const stopping = new AbortController();
+			const asked = registry.closeUnused("s1", stopping.signal);
+			stopping.abort(new Error("the daemon stops"));
+			await expect(asked).rejects.toThrow("the daemon stops");
+		});
+	});
+
 	it("closes a detached idle conversation after its TTL, unless it refuses because it turned active, then retires the empty worker", async () => {
 		const { registry, open, start, send, stops, closes, audits } = setup({ ttlMs: 5 });
 		const opened = open("s1", "remote");

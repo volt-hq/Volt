@@ -5,6 +5,8 @@
  * without its picture, and nothing said so. A pasted file now stays until the
  * terminal that pasted it closes, and a message taken back whose picture this
  * terminal has no file for says that the picture is missing.
+ * Issue #1896: the paste key inserts no spaces. A picture touching text or
+ * another picture must go out on the first send and after withdrawal.
  */
 
 import { existsSync, writeFileSync } from "node:fs";
@@ -16,7 +18,7 @@ import {
 	type ImageContent,
 	type Message,
 } from "@hansjm10/volt-ai";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CustomEditor } from "../../../src/modes/interactive/components/custom-editor.ts";
 import * as attachments from "../../../src/modes/interactive/prompt-image-attachments.ts";
 import * as clipboardImage from "../../../src/utils/clipboard-image.ts";
@@ -41,6 +43,15 @@ const PASTE_IMAGE = process.platform === "win32" ? "\x1bv" : "\x16";
 /** A 1x1 PNG image, small enough to be sent as it is. */
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 const PASTED: ImageContent = { type: "image", mimeType: "image/png", data: PNG };
+const SECOND_PASTED: ImageContent = {
+	...PASTED,
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==",
+};
+const GIF: ImageContent = {
+	type: "image",
+	mimeType: "image/gif",
+	data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+};
 /** Pictures of another client, which this terminal has no file for. */
 const FOREIGN: ImageContent = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
 const FOREIGN_TOO: ImageContent = { type: "image", mimeType: "image/png", data: "cGhvdG8=" };
@@ -54,13 +65,6 @@ const TWO_MISSING = "Warning: 2 images could not be restored.";
 const WAIT = { timeout: 10_000 };
 
 const harnesses: TuiHarness[] = [];
-
-beforeEach(() => {
-	vi.spyOn(clipboardImage, "readClipboardImage").mockImplementation(async () => ({
-		bytes: Buffer.from(PNG, "base64"),
-		mimeType: "image/png",
-	}));
-});
 
 afterEach(async () => {
 	for (const harness of harnesses.splice(0)) await harness.cleanup();
@@ -80,6 +84,7 @@ async function start(options: TuiHarnessOptions & { tuiMode?: "regular" | "fulls
 		...harnessOptions,
 	});
 	harnesses.push(harness);
+	const clipboard = vi.spyOn(clipboardImage, "readClipboardImage").mockResolvedValue(null);
 	const reads = vi.spyOn(attachments, "collectPromptImageAttachments");
 	const tui = await harness.startMode({ tuiMode: tuiMode ?? "regular", columns: 100, rows: 50 });
 	const { editor } = tui.mode as unknown as { editor: CustomEditor };
@@ -88,11 +93,13 @@ async function start(options: TuiHarnessOptions & { tuiMode?: "regular" | "fulls
 		tui,
 		editor,
 		/** Type `text` and paste the clipboard's picture after it; the path of the pasted file. */
-		async paste(text: string): Promise<string> {
-			tui.terminal.sendInput(text);
+		async paste(text: string, image = PASTED): Promise<string> {
+			if (text) tui.terminal.sendInput(text);
+			const start = editor.getText().length;
+			clipboard.mockResolvedValueOnce({ bytes: Buffer.from(image.data, "base64"), mimeType: image.mimeType });
 			tui.terminal.sendInput(PASTE_IMAGE);
-			await vi.waitFor(() => expect(editor.getText()).toContain("volt-clipboard-"), WAIT);
-			const pasted = editor.getText().slice(text.length);
+			await vi.waitFor(() => expect(editor.getText().slice(start)).toContain("volt-clipboard-"), WAIT);
+			const pasted = editor.getText().slice(start);
 			expect(basename(pasted)).toBe("image.png");
 			expect(existsSync(pasted)).toBe(true);
 			return pasted;
@@ -116,7 +123,11 @@ type Started = Awaited<ReturnType<typeof start>>;
 
 const times = (screen: string, text: string): number => screen.split(text).length - 1;
 
-const withPicture = (text: string): Message["content"] => [{ type: "text", text }, PASTED];
+const withPicture = (text: string, ...others: ImageContent[]): Message["content"] => [
+	{ type: "text", text },
+	PASTED,
+	...others,
+];
 
 /** Have the model answer the first prompt only once it is released, or its request aborted, and any later one at once. */
 async function runTurn({ harness, tui }: Started): Promise<{ release(): void }> {
@@ -146,8 +157,77 @@ function submit(tui: TuiModeFixture, text: string): void {
 	tui.terminal.sendInput(ENTER);
 }
 
+describe.each(["regular", "fullscreen"] as const)(
+	"regression #1896: pasted pictures (%s)",
+	{ timeout: 60_000 },
+	(tuiMode) => {
+		it.each([
+			["before", ""],
+			["", "after"],
+			["before", "after"],
+			["see:", ","],
+			["(", ")"],
+			["`", "`"],
+		])("attaches %s<picture>%s without changing the text", async (before, after) => {
+			const { harness, tui, editor, paste, stored } = await start({ tuiMode });
+			harness.faux.setResponses([fauxAssistantMessage("I see it")]);
+			const pasted = await paste(before);
+			if (after) tui.terminal.sendInput(after);
+			const text = `${before}${pasted}${after}`;
+			expect(editor.getText()).toBe(text);
+			tui.terminal.sendInput(ENTER);
+			await untilShown(tui, "I see it");
+			await tui.store.client.waitForIdle(10_000);
+			expect(stored()).toEqual([withPicture(text)]);
+		});
+
+		it("sends adjacent pastes and an ordinary picture once each in prompt order", async () => {
+			const { harness, tui, editor, paste, stored } = await start({ tuiMode });
+			harness.faux.setResponses([fauxAssistantMessage("I see them")]);
+			const file = join(harness.tempDir, "own picture.gif");
+			writeFileSync(file, Buffer.from(GIF.data, "base64"));
+			const before = `compare @"${file}" with (`;
+			const first = await paste(before);
+			const second = await paste("", SECOND_PASTED);
+			const after = `) and "${first}"`;
+			tui.terminal.sendInput(after);
+			const text = `${before}${first}${second}${after}`;
+			expect(editor.getText()).toBe(text);
+			tui.terminal.sendInput(ENTER);
+			await untilShown(tui, "I see them");
+			await tui.store.client.waitForIdle(10_000);
+			expect(stored()).toEqual([[{ type: "text", text }, GIF, PASTED, SECOND_PASTED]]);
+		});
+
+		it("attaches a sibling of the pasted picture only when explicitly named", async () => {
+			const { harness, tui, paste, stored } = await start({ tuiMode });
+			harness.faux.setResponses([fauxAssistantMessage("I see the PNG"), fauxAssistantMessage("I see the GIF")]);
+			const pasted = await paste("compare (");
+			const sibling = join(dirname(pasted), "image.gif");
+			writeFileSync(sibling, Buffer.from(GIF.data, "base64"));
+			const after = `) with ${sibling}.json`;
+			submit(tui, after);
+			await untilShown(tui, "I see the PNG");
+			await tui.store.client.waitForIdle(10_000);
+			const first = withPicture(`compare (${pasted}${after}`);
+			expect(stored()).toEqual([first]);
+
+			const explicit = `now show "${sibling}"`;
+			submit(tui, explicit);
+			await untilShown(tui, "I see the GIF");
+			await tui.store.client.waitForIdle(10_000);
+			expect(stored()).toEqual([first, [{ type: "text", text: explicit }, GIF]]);
+		});
+	},
+);
+
 describe("regression #1875: a pasted picture lasts as long as the terminal", { timeout: 60_000 }, () => {
-	describe.each(["regular", "fullscreen"] as const)("A: a queued message is sent again with it (%s)", (tuiMode) => {
+	describe.each([
+		{ tuiMode: "regular", adjacent: false },
+		{ tuiMode: "fullscreen", adjacent: false },
+		{ tuiMode: "regular", adjacent: true },
+		{ tuiMode: "fullscreen", adjacent: true },
+	] as const)("A: resending a queued message ($tuiMode, adjacent paste: $adjacent)", ({ tuiMode, adjacent }) => {
 		it.each([
 			{ queued: "Enter", queueKey: ENTER, label: "Steering:", takenBackWith: "Alt+Up", takeBackKey: ALT_UP },
 			{ queued: "Enter", queueKey: ENTER, label: "Steering:", takenBackWith: "Escape", takeBackKey: ESC },
@@ -165,14 +245,21 @@ describe("regression #1875: a pasted picture lasts as long as the terminal", { t
 			const { client } = tui.store;
 			const turn = await runTurn(started);
 			const pasted = await paste("compare with ");
-			const text = `compare with ${pasted}`;
+			const second = adjacent ? await paste("", SECOND_PASTED) : "";
+			const text = `compare with ${pasted}${second}`;
+			const attached = adjacent ? "[attached image.png, image.png as images]" : ATTACHED;
 			tui.terminal.sendInput(queueKey);
-			await untilShown(tui, label, ATTACHED);
+			await untilShown(tui, label);
+			expect(tui.store.state.queue).toMatchObject([
+				{ state: "accepted", message: text, imageCount: adjacent ? 2 : 1 },
+			]);
+			expect(await renderedScreen(tui)).toContain(attached);
 			expect(editor.getText()).toBe("");
 
 			tui.terminal.sendInput(takeBackKey);
 			await vi.waitFor(() => expect(editor.getText()).toBe(text), WAIT);
 			expect(existsSync(pasted)).toBe(true);
+			if (adjacent) expect(existsSync(second)).toBe(true);
 			if (takeBackKey === ESC) await client.waitForIdle(10_000);
 			await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain(label), WAIT);
 			const takenBack = await settledScreen();
@@ -180,14 +267,15 @@ describe("regression #1875: a pasted picture lasts as long as the terminal", { t
 
 			tui.terminal.sendInput(ENTER);
 			await vi.waitFor(
-				async () => expect(times(await renderedScreen(tui), ATTACHED)).toBe(times(takenBack, ATTACHED) + 1),
+				async () => expect(times(await renderedScreen(tui), attached)).toBe(times(takenBack, attached) + 1),
 				WAIT,
 			);
 			if (takeBackKey === ALT_UP) await untilShown(tui, "Steering:");
 			turn.release();
 			await untilShown(tui, "I looked at it");
 			await client.waitForIdle(10_000);
-			expect(stored()).toEqual([[{ type: "text", text: "Work on it" }], withPicture(text)]);
+			const sent = adjacent ? withPicture(text, SECOND_PASTED) : withPicture(text);
+			expect(stored()).toEqual([[{ type: "text", text: "Work on it" }], sent]);
 			expect(await settledScreen()).not.toContain(MISSING);
 		});
 	});

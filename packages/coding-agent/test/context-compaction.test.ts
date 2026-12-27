@@ -5,6 +5,7 @@ import {
 	createAssistantMessageEventStream,
 	createProviderError,
 	fauxAssistantMessage,
+	fauxToolCall,
 	type Model,
 	type ProviderError,
 	type SimpleStreamOptions,
@@ -19,6 +20,7 @@ import {
 	type CompactionFailureReport,
 	compactContext,
 } from "../src/core/compaction/context-compaction.ts";
+import { SUMMARIZATION_SYSTEM_PROMPT } from "../src/core/compaction/utils.ts";
 
 const model: Model<"anthropic-messages"> = {
 	id: "summary-test",
@@ -725,17 +727,7 @@ describe("cache-preserving compaction", () => {
 		let requestSignal: AbortSignal | undefined;
 		const stream: StreamFn = (_model, _request, opts) => {
 			requestSignal = opts?.signal;
-			const output = createAssistantMessageEventStream();
-			output.push({
-				type: "toolcall_start",
-				seq: 1,
-				contentIndex: 0,
-				id: "never-execute",
-				name: "bash",
-				snapshot: fauxAssistantMessage(""),
-				toolState: [],
-			});
-			return output;
+			return toolCallStream();
 		};
 		await expect(compactContext(preparation(), model, options(stream))).rejects.toThrow("tool call");
 		expect(requestSignal?.aborted).toBe(true);
@@ -988,7 +980,210 @@ function runawayStream(chars: number) {
 	return output;
 }
 
+/** A tool call whose arguments and terminal message never arrive. */
+function toolCallStream() {
+	const output = createAssistantMessageEventStream();
+	output.push({
+		type: "toolcall_start",
+		seq: 1,
+		contentIndex: 0,
+		id: "never-execute",
+		name: "bash",
+		snapshot: fauxAssistantMessage(""),
+		toolState: [],
+	});
+	return output;
+}
+
 describe("bounded checkpoint recovery", () => {
+	it.each(["streamed call", "terminal toolUse", "mixed terminal message"])(
+		"discards a %s and asks for text alone from the same native source",
+		async (failure) => {
+			const source: Context = {
+				...context,
+				providerPrefix: { systemPrompt: "old policy", tools: context.tools!, controls: [] },
+				messages: [...context.messages, fauxAssistantMessage("retained work")],
+			};
+			const caller = new AbortController();
+			const calls: Context[] = [];
+			let firstSignal: AbortSignal | undefined;
+			let cancelledBeforeCorrection: boolean | undefined;
+			const result = await compactContext(preparation(), model, {
+				...options((_model, request, opts) => {
+					calls.push(request);
+					if (calls.length > 1) {
+						cancelledBeforeCorrection = firstSignal?.aborted;
+						return streamResponse("accepted");
+					}
+					firstSignal = opts?.signal;
+					if (failure === "streamed call") return toolCallStream();
+					if (failure === "terminal toolUse") return streamResponse("discard", "toolUse");
+					const stream = createAssistantMessageEventStream();
+					const message = fauxAssistantMessage([{ type: "text", text: "discard" }, fauxToolCall("read", {})]);
+					stream.push({ type: "done", seq: 1, reason: "stop", message });
+					return stream;
+				}, caller.signal),
+				context: async () => source,
+				sourceMessageCount: source.messages.length,
+				retainedMessageCount: 1,
+				allowToolCallCorrection: true,
+			});
+			if (failure === "streamed call") expect(cancelledBeforeCorrection).toBe(true);
+			expect(caller.signal.aborted).toBe(false);
+			expect(calls).toHaveLength(2);
+			expect(calls[0]).toMatchObject({ ...source, messages: [...source.messages, expect.anything()] });
+			expect(calls[0].messages.at(-1)?.content).toContain("retained work");
+			expect(calls[1]).toStrictEqual({ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: calls[0].messages });
+			expect(result.details.requests).toMatchObject([nativeLimits, nativeLimits]);
+			expect(result.summary).toBe("accepted");
+		},
+	);
+
+	it.each(["history", "turn_prefix"])("regenerates only the rejected %s chunk", async (purpose) => {
+		const prepared = preparation();
+		prepared.messagesToSummarize = [
+			{ role: "user", content: `first ${"a".repeat(3000)}`, timestamp: 1 },
+			{ role: "user", content: `second ${"b".repeat(3000)}`, timestamp: 2 },
+		];
+		prepared.isSplitTurn = true;
+		prepared.turnPrefixMessages = [{ role: "user", content: "prefix task", timestamp: 3 }];
+		const rejected = purpose === "history" ? 1 : 2;
+		const calls: Context[] = [];
+		const result = await compactContext(
+			prepared,
+			{ ...model, contextWindow: 16_384 },
+			{
+				...options((_model, request) => {
+					const index = calls.push(request) - 1;
+					return index === rejected ? toolCallStream() : streamResponse(`accepted ${index}`);
+				}),
+				allowToolCallCorrection: true,
+			},
+		);
+		expect(calls).toHaveLength(4);
+		expect(chunkPrompt(calls[0])).toContain("first ");
+		expect(chunkPrompt(calls[0])).toContain("Prior constraint");
+		expect(chunkPrompt(calls[1])).toContain("second ");
+		expect(chunkPrompt(calls[1])).toContain("<previous-summary>\naccepted 0\n</previous-summary>");
+		expect(chunkPrompt(calls[3])).toContain("prefix task");
+		expect(calls[rejected + 1]).toStrictEqual(calls[rejected]);
+		expect(result.details.requests?.map((request) => request.purpose)).toEqual([
+			"history",
+			"history",
+			purpose,
+			"turn_prefix",
+		]);
+		expect(result.summary).toContain(`accepted ${purpose === "history" ? 2 : 1}`);
+		expect(result.summary).toContain("accepted 3");
+	});
+
+	it.each(["another chunk", "native overflow"])(
+		"shares one correction across %s, not across compactions",
+		async (path) => {
+			const prepared = preparation();
+			prepared.isSplitTurn = true;
+			prepared.turnPrefixMessages = [{ role: "user", content: "prefix task", timestamp: 2 }];
+			const calls: Context[] = [];
+			const opts = {
+				...options((_model, request) => {
+					calls.push(request);
+					if (calls.length === 2)
+						return path === "another chunk"
+							? streamResponse("accepted history")
+							: streamResponse("", "error", createProviderError("context_overflow", "input too long"));
+					return toolCallStream();
+				}),
+				estimatedContextTokens: path === "another chunk" ? model.contextWindow : 100,
+				allowToolCallCorrection: true,
+			};
+			for (let i = 0; i < 2; i++) {
+				calls.length = 0;
+				await expect(compactContext(prepared, model, opts)).rejects.toThrow("tool call");
+				expect(calls).toHaveLength(3);
+				expect(chunkPrompt(calls[2])).toContain(path === "another chunk" ? "prefix task" : "Original goal");
+			}
+		},
+	);
+
+	it.each(["oversized", "transient"])(
+		"keeps the %s limit across tool correction and never restores tools",
+		async (last) => {
+			const calls: Context[] = [];
+			const oversized = () => streamResponse("x".repeat(16_385));
+			const transient = () => streamResponse("", "error", createProviderError("overloaded", "service unavailable"));
+			const responses = [
+				oversized,
+				transient,
+				toolCallStream,
+				transient,
+				oversized,
+				last === "oversized" ? oversized : transient,
+			];
+			await expect(
+				compactContext(preparation(), model, {
+					...options((_model, request) => {
+						calls.push(request);
+						return responses.shift()!();
+					}),
+					allowToolCallCorrection: true,
+				}),
+			).rejects.toThrow("after 6 attempts");
+			expect(calls).toHaveLength(6);
+			expect(calls[2].tools).toEqual(context.tools);
+			expect(calls[2].messages.at(-1)?.content).toContain("6,553 characters");
+			expect(calls[3].messages).toEqual(calls[2].messages);
+			expect(calls[4]).toEqual(calls[3]);
+			expect(calls[5].messages.at(-1)?.content).toContain("4,096 characters");
+			for (const call of calls.slice(3)) {
+				expect(call.systemPrompt).toBe(SUMMARIZATION_SYSTEM_PROMPT);
+				expect(call.tools).toBeUndefined();
+			}
+		},
+	);
+
+	it.each(["request", "overall"])("bounds a held tool correction by the %s deadline", async (deadline) => {
+		vi.useFakeTimers();
+		const signals: AbortSignal[] = [];
+		const attempts = deadline === "request" ? 2 : 4;
+		const promise = compactContext(preparation(), model, {
+			...options((_model, _context, opts) => {
+				signals.push(opts!.signal!);
+				if (signals.length === attempts) return createAssistantMessageEventStream();
+				return delayedResponse(
+					9 * MINUTE,
+					fauxAssistantMessage("partial", {
+						stopReason: signals.length === attempts - 1 ? "toolUse" : "length",
+					}),
+				);
+			}),
+			allowToolCallCorrection: true,
+		});
+		const assertion = expect(promise).rejects.toThrow(
+			deadline === "request"
+				? "native request 2 timed out after 10 minutes"
+				: "timed out after 30 minutes (native request 4 in progress)",
+		);
+		const limit = deadline === "request" ? 9 * MINUTE + COMPACTION_REQUEST_TIMEOUT_MS : COMPACTION_TOTAL_TIMEOUT_MS;
+		await Promise.all([assertion, vi.advanceTimersByTimeAsync(limit)]);
+		expect(signals).toHaveLength(attempts);
+		expect(signals.at(-1)?.aborted).toBe(true);
+	});
+
+	it("does not start a correction if the caller cancels as the rejected stream stops", async () => {
+		const controller = new AbortController();
+		const stream = vi.fn((_model, _context, opts) => {
+			opts.signal.addEventListener("abort", () => controller.abort());
+			return toolCallStream();
+		});
+		await expect(
+			compactContext(preparation(), model, {
+				...options(stream, controller.signal),
+				allowToolCallCorrection: true,
+			}),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(stream).toHaveBeenCalledTimes(1);
+	});
+
 	it("recovers the incident: a fourth chunk that overruns its limit is regenerated alone", async () => {
 		// openai-codex/gpt-6-astra: a 272k window ~265k tokens full, which the native request cannot fit.
 		const astra = { ...model, contextWindow: 272_000, maxTokens: 128_000 };
