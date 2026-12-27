@@ -409,6 +409,10 @@ export const presentDisplayImage: ToolPresenter = (input) => {
 	});
 };
 
+export function videoFrameLabel(index: number, seconds: number, size: string): string {
+	return `Frame ${index + 1} at ${seconds} s (${size})`;
+}
+
 /** Show the sampling request and output size together. Expanding reveals the actual presentation times. */
 export const presentVideoRead: ToolPresenter = (input) => {
 	const { args, result } = input;
@@ -443,8 +447,21 @@ export const presentVideoRead: ToolPresenter = (input) => {
 		];
 		return presentationOf(title, { summary: [textNode("metadata", metadata.join(" · "), "muted")] });
 	}
+	// A replacement without a presenter inherits this one. Only substitute a compact list for actual labeled frames.
+	const labeled =
+		result?.content.length === frames * 2 &&
+		details.timestamps.every((seconds: unknown, i) => {
+			const label = result.content[2 * i];
+			return (
+				typeof seconds === "number" &&
+				label.type === "text" &&
+				label.text === videoFrameLabel(i, seconds, size) &&
+				result.content[2 * i + 1].type === "image"
+			);
+		});
+	if (!labeled) return presentationOf(title, { summary: request, body: text ? [textNode("output", text)] : [] });
 	const summary = [textNode("frames", [range, count(frames, "frame"), size].filter(Boolean).join(" · "), "muted")];
-	return presentationOf(title, { summary, body: [...summary, textNode("timestamps", text)] });
+	return presentationOf(title, { summary, body: [...summary, textNode("video_read:timestamps", text)] });
 };
 
 // ============================================================================

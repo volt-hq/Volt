@@ -68,14 +68,18 @@ export function checkDimensions(width: number, height: number): void {
 
 function localPath(value: string): void {
 	const path = value.trim().replace(/^@/, "").trim().replaceAll("\\", "/");
+	const drive = /^[a-z]:\/(?!\/)/i.test(path);
+	const windows = process.platform === "win32" || drive;
 	if (
 		!path ||
 		path.includes("\0") ||
 		path.startsWith("//") ||
 		/^\/(?:\?\?|device|dev|proc|sys)(?:\/|$)/i.test(path) ||
-		path.replace(/^[a-z]:\/(?!\/)/i, "").includes(":") ||
+		(!drive && /^[a-z][a-z\d+.-]*:/i.test(path)) ||
 		/(?:\$\{?|%)VOLT_SCRATCH_DIR/i.test(path) ||
-		/(?:^|\/)(?:con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|\/|$)/i.test(path)
+		(windows &&
+			(path.includes(":", drive ? 2 : 0) ||
+				/(?:^|\/)(?:con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|\/|$)/i.test(path)))
 	) {
 		throw new Error(
 			"video_read requires a local file path, not a URL, device, UNC path or unresolved scratch alias.",

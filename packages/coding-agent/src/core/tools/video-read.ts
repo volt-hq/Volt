@@ -1,6 +1,6 @@
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { presentVideoRead } from "./presenters.ts";
+import { presentVideoRead, videoFrameLabel } from "./presenters.ts";
 import { type VideoRange, type VideoSource, videoReadSchema, withVideoInput } from "./video-input.ts";
 import { probeVideo, type VideoInfo, videoManifest } from "./video-timeline.ts";
 
@@ -174,7 +174,7 @@ export async function readVideo(
 		bytes += image.length;
 		if (bytes > MAX_BASE64) throw new Error("Frames exceed 3 MiB base64. Reduce frames.size, fps or range.");
 		content.push(
-			{ type: "text", text: `Frame ${i + 1} at ${frame.seconds} s (${width}x${height})` },
+			{ type: "text", text: videoFrameLabel(i, frame.seconds, `${width}x${height}`) },
 			{ type: "image", mimeType: "image/png", data: image },
 		);
 		pos = end;

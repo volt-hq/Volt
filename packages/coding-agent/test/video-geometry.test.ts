@@ -16,7 +16,7 @@ const stream = {
 function source(extra: object = {}, stdout: Buffer = Buffer.alloc(0), pts = 0) {
 	const info = JSON.stringify({ streams: [{ ...stream, ...extra }], format: { start_time: "0", duration: "1" } });
 	return {
-		probe: vi.fn().mockResolvedValueOnce(info).mockResolvedValueOnce("packet|pts=0\nframe|pts=0|width=2|height=2\n"),
+		probe: vi.fn().mockResolvedValueOnce(info).mockResolvedValue("packet|pts=0\nframe|pts=0|width=2|height=2\n"),
 		decode: vi.fn().mockResolvedValue({
 			stdout,
 			stderr: `[Parsed_showinfo_1 @ 123] config in time_base: 1/10, frame_rate: 10/1\n[Parsed_showinfo_1 @ 123] n: 0 pts: ${pts} pts_time:0`,
@@ -34,6 +34,58 @@ it("rejects unsupported transforms, oversized intermediates and out-of-display c
 		readVideo(source(), { ...range, frames: { crop: { x: 1, y: 0, width: 2, height: 1 } } }),
 	).rejects.toThrow(/outside/);
 });
+
+it("accepts exactly the translations that return a rotated track to the display origin", async () => {
+	for (const [rotation, linear, x, y] of [
+		[90, "0 -65536 0 65536 0 0", 0, 96],
+		[180, "-65536 0 0 0 -65536 0", 96, 64],
+		[-90, "0 65536 0 -65536 0 0", 64, 0],
+	] as const) {
+		const track = (dx: number, dy: number, sar = "1:1") =>
+			source({
+				width: 96,
+				height: 64,
+				sample_aspect_ratio: sar,
+				side_data_list: [{ rotation, displaymatrix: `${linear} ${dx * 65536} ${dy * 65536} 1073741824` }],
+			});
+		const { details } = await readVideo(track(x, y));
+		expect([details.width, details.height]).toEqual(rotation === 180 ? [96, 64] : [64, 96]);
+		await expect(readVideo(track(x + 1, y))).rejects.toThrow(/transform/);
+		await expect(readVideo(track(x, y - 1))).rejects.toThrow(/transform/);
+		const displayX = rotation === 180 ? 192 : x;
+		const displayY = rotation === 90 ? 192 : y;
+		const wide = await readVideo(track(displayX, displayY, "2:1"));
+		expect([wide.details.width, wide.details.height]).toEqual(rotation === 180 ? [192, 64] : [64, 192]);
+		await expect(readVideo(track(displayX + 1, displayY, "2:1"))).rejects.toThrow(/transform/);
+	}
+});
+
+it.runIf(mediaAvailable("libx264"))(
+	"rejects frame-only H.264 orientation before reporting or cropping pixels",
+	async () => {
+		await withRecording(async (dir) => {
+			const path = "frame-orientation.mp4";
+			ffmpeg(
+				dir,
+				"-f",
+				"lavfi",
+				"-i",
+				"color=black:size=96x64:rate=5,drawbox=x=0:y=0:w=32:h=24:color=red:t=fill,drawbox=x=64:y=0:w=32:h=24:color=white:t=fill",
+				"-c:v",
+				"libx264",
+				"-frames:v",
+				"3",
+				"-bsf:v",
+				"h264_metadata=display_orientation=insert:rotate=90",
+				path,
+			);
+			const crop = { x: 0, y: 0, width: 16, height: 16 };
+			for (const input of [{ path }, { ...range, path }, { ...range, path, frames: { crop } }]) {
+				await expect(read(dir, input)).rejects.toThrow(/transform/);
+			}
+		});
+	},
+);
 
 it("never returns partial, extra, mistimed or over-budget images", async () => {
 	const image = png().encode({ data: Buffer.alloc(16), width: 2, height: 2 });

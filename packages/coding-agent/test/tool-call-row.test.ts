@@ -218,6 +218,34 @@ describe("host-presented tool rows", () => {
 		display.dispose();
 	});
 
+	it("shows multiple images from a replacement named video_read with its own or generic presentation", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+		const custom: ToolPresenter = () => ({
+			title: "Comparison",
+			body: [{ type: "text", key: "timestamps", text: "Before and after" }],
+		});
+		// A replacement without its own presenter can inherit presentVideoRead, including during replay.
+		for (const present of [custom, undefined, presentVideoRead]) {
+			const { component } = row("video_read", present, {
+				args: {},
+				argsComplete: true,
+				state: "done",
+				result: {
+					content: [PNG, PNG].map((data) => ({ type: "image", data, mimeType: "image/png" })),
+					details: { metadata: { name: "comparison" }, timestamps: [0, 0.5] },
+					isError: false,
+					partial: false,
+				},
+			});
+			expect(component.render(80).images).toHaveLength(2);
+			component.setExpanded(true);
+			expect(component.render(80).images).toHaveLength(2);
+			component.setShowImages(false);
+			expect(component.render(80).images).toHaveLength(0);
+			component.dispose();
+		}
+	});
+
 	it("shows the work its call started, live, and its output", () => {
 		let work: ToolCardWork[] = [];
 		const { component } = row(

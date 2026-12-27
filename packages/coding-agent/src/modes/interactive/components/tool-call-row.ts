@@ -229,7 +229,10 @@ export class ToolCallRow implements Component {
 			if (block.type !== "image" || !IMAGE_MIME_TYPES.has(block.mimeType)) return [];
 			return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
 		});
-		// Preview an isolated frame, but leave multi-frame reads as a compact list of timestamps.
-		return this.toolName === "video_read" && images.length > 1 ? [] : images;
+		// Only presentVideoRead supplies a timestamp list in place of a multi-frame gallery.
+		const frameList =
+			this.toolName === "video_read" &&
+			this.presentation?.body?.some((node) => node.key === "video_read:timestamps");
+		return frameList && images.length > 1 ? [] : images;
 	}
 }

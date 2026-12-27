@@ -14,7 +14,7 @@ const info: VideoInfo = {
 	stream,
 	squareWidth: 96,
 	rotation: 0,
-	start: 0,
+	start: [0n, 1n],
 	metadata: { width: 96, height: 64, duration_seconds: 1, has_audio: false, source_fps: null },
 };
 const range: VideoRange = { path: "recording.mov", start_seconds: 0, end_seconds: 0.1 };
@@ -50,14 +50,15 @@ describe("video metadata", () => {
 					streams: [cover, stream, selected, audio],
 					format: { duration: "1.25", start_time: "-0.1" },
 				}),
+				decoded(0),
 			),
 		);
 		expect(result).toMatchObject({
-			start: -0.1,
+			start: [-1n, 10n],
 			stream: { index: 2 },
 			metadata: { width: 64, height: 192, duration_seconds: 1.25, source_fps: 60, has_audio: true },
 		});
-		const fallback = await probeVideo(source(JSON.stringify({ streams: [cover, stream], format: {} })));
+		const fallback = await probeVideo(source(JSON.stringify({ streams: [cover, stream], format: {} }), decoded(0)));
 		expect(fallback.stream.index).toBe(1);
 		expect(fallback.metadata).toEqual({ ...info.metadata, duration_seconds: null });
 		await expect(videoManifest(source(""), fallback, range)).rejects.toThrow(/timestamps/);
@@ -66,6 +67,19 @@ describe("video metadata", () => {
 });
 
 describe("verified presentation timeline", () => {
+	it("preserves an earlier audio origin across time bases instead of zeroing the first video PTS", async () => {
+		const video = { ...stream, start_pts: 10500, time_base: "1/90000" };
+		const audio = { ...stream, index: 0, codec_type: "audio", start_pts: 800, time_base: "1/48000" };
+		const metadata = { streams: [video, audio], format: { start_time: "0.016667", duration: "1" } };
+		const parsed = await probeVideo(source(JSON.stringify(metadata), decoded(10500)));
+		await expect(videoManifest(source(decoded(10500)), parsed, range)).rejects.toThrow(/No frames/);
+		const result = await videoManifest(source(decoded(10500)), parsed, {
+			...range,
+			start_seconds: 0.1,
+			end_seconds: 0.11,
+		});
+		expect(result.frames).toEqual([{ pts: 10500, seconds: 0.1 }]);
+	});
 	it("tolerates WebM rounding at targets but not range boundaries", async () => {
 		const output = decoded(0, 17, 33, 50, 67, 83, 100);
 		for (const frames of [undefined, { fps: 60 }, { fps: 10000 }]) {
@@ -84,7 +98,7 @@ describe("verified presentation timeline", () => {
 	it("skips VFR gaps without backfilling or relabeling and handles nonzero container starts", async () => {
 		const result = await videoManifest(
 			source(decoded(2000, 2010, 2150, 2650, 2660, 2700, 2900)),
-			{ ...info, start: 2 },
+			{ ...info, start: [2n, 1n] },
 			{ ...range, start_seconds: 0.01, end_seconds: 0.9, frames: { fps: 10 } },
 		);
 		expect(result.frames.map((f) => f.seconds)).toEqual([0.01, 0.15, 0.65]);
@@ -96,6 +110,21 @@ describe("verified presentation timeline", () => {
 			{ ...range, start_seconds: 0.0333666 },
 		);
 		expect(result.frames.map((f) => f.pts)).toEqual([1, 2]);
+	});
+	it("retries a covered start through EOF from the same seek even if duration is overstated", async () => {
+		const tail = decoded(3597000, 3599900, 3599950);
+		const src = source(tail, tail);
+		const result = await videoManifest(
+			src,
+			{ ...info, metadata: { ...info.metadata, duration_seconds: 3700 } },
+			{ ...range, start_seconds: 3599.9, end_seconds: 3600 },
+		);
+		expect(vi.mocked(src.probe).mock.calls.map(([args]) => args[args.indexOf("-read_intervals") + 1])).toEqual([
+			"3597%3601",
+			"3597%",
+		]);
+		expect(result.seek).toBe(3597);
+		expect(result.frames.map((f) => f.seconds)).toEqual([3599.9, 3599.95]);
 	});
 	it("retries sequentially on overshoot and requires a decoded witness before flush or an uncut EOF", async () => {
 		const src = source(
@@ -115,6 +144,12 @@ describe("verified presentation timeline", () => {
 				{ pts: 3050, seconds: 3.05 },
 			],
 		});
+	});
+	it("rejects changes in frame geometry after a valid opening frame", async () => {
+		for (const field of ["sample_aspect_ratio=2:1", "side_datum/3x3_displaymatrix:rotation=90"]) {
+			const output = `${decoded(0, 17).trim()}|${field}\n`;
+			await expect(videoManifest(source(output), info, range)).rejects.toThrow(/aspect|transform/);
+		}
 	});
 	it("rejects missing, synthesized, unmatched, ambiguous or decreasing timestamps", async () => {
 		for (const bad of [

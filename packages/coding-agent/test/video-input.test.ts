@@ -1,9 +1,12 @@
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import * as childProcess from "node:child_process";
+import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as paths from "../src/core/tools/path-utils.ts";
 import { checkDimensions, mediaProgram, runMedia, withVideoInput } from "../src/core/tools/video-input.ts";
+
+vi.mock("node:child_process", async (importOriginal) => ({ ...(await importOriginal<typeof childProcess>()) }));
 
 const shell = { shellPath: undefined };
 const range = { path: "movie.mp4", start_seconds: 0, end_seconds: 1 };
@@ -36,6 +39,8 @@ describe("video input boundary", () => {
 				"//host/share",
 				"@\\\\.\\pipe\\x",
 				"C:\\NUL.mp4",
+				"C:\\clips\\clip.mp4:stream",
+				...(process.platform === "win32" ? ["aux/clip.mov", "movie.mp4:stream"] : []),
 				"\\??\\C:\\a",
 				"@/dev/zero",
 				"pipe:0",
@@ -69,7 +74,17 @@ describe("video input boundary", () => {
 		expect(await readdir(cwd)).toEqual([name]);
 	});
 
-	it("handles literal names, snapshots one file and cleans up after missing executables", async () => {
+	it.skipIf(process.platform === "win32")("accepts POSIX clock names and Windows-reserved components", async () => {
+		const dir = join(cwd, "aux", "recordings:today");
+		await mkdir(dir, { recursive: true });
+		const file = "12:34:56.mp4";
+		await writeFile(join(dir, file), "0000ftypfake");
+		for (const path of [file, join(dir, file)]) {
+			await expect(withVideoInput(dir, shell, { path }, undefined, false, async () => true)).resolves.toBe(true);
+		}
+	});
+
+	it("handles literal names and cleans up after missing executables", async () => {
 		vi.stubEnv("PATH", cwd);
 		await writeFile(join(cwd, name), "0000ftypfake");
 		for (const program of ["ffprobe", "ffmpeg"] as const) expect(() => mediaProgram(program)).toThrow(/not found/);
@@ -80,6 +95,36 @@ describe("video input boundary", () => {
 			}),
 		).rejects.toThrow(/ffprobe not found/);
 		expect(await readdir(cwd)).toEqual([name]);
+	});
+
+	it("gives both programs the same snapshot even when the original is replaced after probing", async () => {
+		const file = join(cwd, name);
+		const original = "0000ftyporiginal";
+		await writeFile(file, original);
+		vi.stubEnv("PATH", cwd);
+		for (const program of ["ffprobe", "ffmpeg"]) {
+			await writeFile(join(cwd, process.platform === "win32" ? `${program}.exe` : program), "", { mode: 0o700 });
+		}
+		const spawn = childProcess.spawn;
+		const inputs: string[] = [];
+		const echo = "process.stdout.write(require('fs').readFileSync(process.argv[1]))";
+		// Stand in for each binary with a child that echoes the contents of its actual -i argument.
+		vi.spyOn(childProcess, "spawn").mockImplementation((_exe, args, options) => {
+			expect(args).toContain("-i");
+			const input = args[args.indexOf("-i") + 1];
+			inputs.push(input);
+			return spawn(process.execPath, ["-e", echo, input], options);
+		});
+		await withVideoInput(cwd, shell, { ...range, path: name }, undefined, false, async (source) => {
+			expect(await source.probe([], 128)).toBe(original);
+			await rename(file, join(cwd, "old.mp4"));
+			await writeFile(file, "0000ftypreplacement");
+			expect((await source.decode([], [], 128)).stdout.toString()).toBe(original);
+		});
+		expect(inputs).toHaveLength(2);
+		expect(inputs[1]).toBe(inputs[0]);
+		expect(inputs[0]).not.toBe(file);
+		await expect(readdir(cwd)).resolves.not.toContainEqual(expect.stringMatching(/^volt-video-/));
 	});
 
 	it("caps active reads and isolates the post-hook input", async () => {

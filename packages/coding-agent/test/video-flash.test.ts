@@ -98,6 +98,41 @@ it.runIf(h264)("matches sequential MP4 pixels for a mid-GOP seek ending just aft
 		const frames = images(result);
 		expect(frames.map((i) => i.data[0] > 230)).toEqual([false, false, true]);
 		expect(Buffer.concat(frames.map((i) => i.data)).equals(pixels)).toBe(true);
+		const [, start_seconds, end_seconds] = result.details.timestamps;
+		const isolated = await read(dir, { path, start_seconds, end_seconds });
+		expect(isolated.details.timestamps).toEqual([start_seconds]);
+		expect(images(isolated)[0].data.equals(frames[1].data)).toBe(true);
+		const tail = await read(dir, { path, start_seconds: 5.9, end_seconds: 6 });
+		expect(tail.details.timestamps).toEqual([5.9, 178 / 30, 179 / 30]);
+	});
+});
+
+it.runIf(h264)("keeps the opening flash when the container rounds its start up to 0.016667 s", async () => {
+	await withRecording(async (dir) => {
+		const path = "offset.mp4";
+		ffmpeg(
+			dir,
+			"-f",
+			"lavfi",
+			"-i",
+			`${black}60${flash}0)'`,
+			"-vf",
+			"setpts=PTS+1",
+			"-fps_mode",
+			"passthrough",
+			"-c:v",
+			"libx264",
+			"-frames:v",
+			"5",
+			"-movie_timescale",
+			"90000",
+			"-video_track_timescale",
+			"90000",
+			path,
+		);
+		const first = await read(dir, { path, start_seconds: 0, end_seconds: 0.01 });
+		expect(first.details.timestamps).toEqual([0]);
+		expect(images(first)[0].data[0]).toBeGreaterThan(230);
 	});
 });
 
