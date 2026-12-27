@@ -12,6 +12,7 @@ import {
 	emptyLiveFold,
 	type LiveFoldState,
 	type ProjectedEntry,
+	type QueryResult,
 } from "@hansjm10/volt-protocol";
 import { setKeybindings } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -123,7 +124,184 @@ function observingClient(conversation: string, state: ClientState, older: Projec
 	return { client, observation, query, intent };
 }
 
+type OutputPage = QueryResult<"work_output">;
+
+function page(text: string, overrides: Partial<OutputPage> = {}): OutputPage {
+	return {
+		workId: "w1",
+		text,
+		offset: 0,
+		nextOffset: null,
+		totalScalars: Array.from(text).length,
+		truncated: false,
+		final: false,
+		...overrides,
+	};
+}
+
+/** One job whose fold, live value and work_output replies can advance independently. */
+function outputSource() {
+	const listeners = new Set<() => void>();
+	const source = {
+		state: stateWith([item("w1")]),
+		live: emptyLiveFold(),
+		subscribe(listener: () => void) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	};
+	const query = vi.fn<() => Promise<OutputPage>>();
+	const work = new ConversationWork({ holder: source, client: () => ({ query }) as unknown as ProtocolClient });
+	return {
+		work,
+		query,
+		publish(text?: string, outcome?: ClientWorkItem["outcome"]) {
+			source.state = stateWith([item("w1", { outcome })]);
+			source.live = emptyLiveFold();
+			if (text !== undefined) {
+				const value = {
+					kind: "work" as const,
+					workId: "w1",
+					progress: { text: text.split("\n").at(-1)! },
+					output: { bytes: Buffer.byteLength(text) },
+				};
+				source.live = { ...source.live, values: new Map([["work/w1", value]]) };
+			}
+			for (const listener of listeners) listener();
+		},
+		settled: () => vi.waitFor(() => expect(work.readingOutput("w1")).toBe(false)),
+	};
+}
+
+function inspectOutput(work: ConversationWork) {
+	const inspector = new WorkInspector(work, {
+		workId: "w1",
+		getHeight: () => 24,
+		requestRender: () => {},
+		onClose: () => {},
+	});
+	return { inspector, shown: () => stripAnsi(inspector.render(80).lines.join("\n")) };
+}
+
 describe("the TUI's work from its client", () => {
+	it("shares equal-byte replacements and reads the latest revision after a pending read", async () => {
+		const { work, query, publish, settled } = outputSource();
+		const first = "starting\ntool read started";
+		const second = "starting\ntool bash started";
+		const third = "starting\ntool edit started";
+		publish(first);
+		const pending = Promise.withResolvers<OutputPage>();
+		query.mockResolvedValueOnce(page(first)).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(page(third));
+		const text = () => work.newestOutput(work.items()[0]!);
+		work.subscribe(text);
+		expect(text()).toBeUndefined();
+		expect(work.newestOutputTail("w1")).toBeUndefined();
+		await settled();
+		expect(text()).toBe(first);
+		expect(work.newestOutputTail("w1")).toEqual({ text: first, truncated: false, partial: false, final: false });
+		// A grouped row can take its state and progress from a different item.
+		const view = work.items()[0]!;
+		expect(work.newestOutput({ ...view, item: { ...view.item, state: "cancelling" }, live: undefined })).toBe(first);
+		expect(query).toHaveBeenCalledOnce();
+		publish(second);
+		expect(work.readingOutput("w1")).toBe(true);
+		expect(work.newestOutputTail("w1")?.text).toBe(first);
+		publish(third);
+		expect(text()).toBe(first);
+		expect(query).toHaveBeenCalledTimes(2);
+		pending.resolve(page(second));
+		await settled();
+		expect(text()).toBe(third);
+		expect(work.newestOutputTail("w1")?.text).toBe(third);
+		expect(query).toHaveBeenCalledTimes(3);
+	});
+
+	it.each(["before", "after"])("shares a paged final read when live metadata clears %s it resolves", async (when) => {
+		const { work, query, publish, settled } = outputSource();
+		publish("printing");
+		const pending = Promise.withResolvers<OutputPage>();
+		query
+			.mockResolvedValueOnce(page("printing"))
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(page("b𐐀c", { offset: 2, totalScalars: 5, final: true }));
+		const text = () => work.newestOutput(work.items()[0]!);
+		expect(text()).toBeUndefined();
+		await settled();
+		const previous = work.outputVersion("w1")!;
+		const { inspector, shown } = inspectOutput(work);
+		try {
+			publish("printing", "completed");
+			expect(shown()).toContain("printing");
+			expect(work.readingOutput("w1")).toBe(true);
+			if (when === "before") publish(undefined, "completed");
+			expect(text()).toBe("printing");
+			expect(work.newestOutputTail("w1")?.final).toBe(false);
+			expect(query).toHaveBeenCalledTimes(2);
+			pending.resolve(page("𐐀ab", { nextOffset: 3, totalScalars: 5, final: true }));
+			await settled();
+			expect(query).toHaveBeenLastCalledWith("work_output", { workId: "w1", offset: 2 }, {});
+			expect(shown()).toContain("Following latest · newest part");
+			expect(text()).toBe("b𐐀c");
+			if (when === "after") publish(undefined, "completed");
+			expect(work.newestOutputTail("w1")).toEqual({ text: "b𐐀c", truncated: false, partial: true, final: true });
+			expect(shown()).toContain("b𐐀c");
+			expect(text()).toBe("b𐐀c");
+			expect(query).toHaveBeenCalledTimes(3);
+			expect(work.readingOutput("w1")).toBe(false);
+			expect(work.outputVersion("w1")).toBe(previous + 1);
+		} finally {
+			inspector.dispose();
+		}
+	});
+
+	it.each(["resume", "reopen", "new revision"])(
+		"keeps the last good tail on failure and retries on %s",
+		async (retry) => {
+			const { work, query, publish, settled } = outputSource();
+			const failure = Promise.withResolvers<OutputPage>();
+			query
+				.mockResolvedValueOnce(page("still here", { truncated: true }))
+				.mockReturnValueOnce(failure.promise)
+				.mockResolvedValueOnce(page("recovered"));
+			const heard = vi.fn(() => work.newestOutput(work.items()[0]!));
+			work.subscribe(heard);
+			const { inspector, shown } = inspectOutput(work);
+			try {
+				publish("still here");
+				await settled();
+				expect(shown()).toContain("still here");
+				const previous = work.outputVersion("w1")!;
+				if (retry === "resume") inspector.handleInput("\x1b[H");
+				publish("next");
+				expect(work.readingOutput("w1")).toBe(true);
+				heard.mockClear();
+				failure.reject(new Error("Read failed"));
+				await settled();
+				expect(heard).toHaveBeenCalledOnce();
+				expect(work.outputVersion("w1")).toBe(previous + 1);
+				expect(work.newestOutputTail("w1")).toEqual({
+					text: "still here",
+					truncated: true,
+					partial: false,
+					final: false,
+				});
+				expect(shown()).toContain("older output dropped");
+				expect(shown()).toContain("still here");
+				expect(query).toHaveBeenCalledTimes(2);
+				if (retry === "resume") inspector.handleInput("\x1b[F");
+				else if (retry === "reopen") inspector.show("w1");
+				else publish("recovered");
+				expect(shown()).toContain("still here");
+				await settled();
+				expect(shown()).toContain("Following latest · lines 1-1 / 1");
+				expect(shown()).toContain("recovered");
+				expect(query).toHaveBeenCalledTimes(3);
+			} finally {
+				inspector.dispose();
+			}
+		},
+	);
+
 	it("derives what a client may do with each item from its fold and live values", () => {
 		const running = item("running");
 		const suspended = item("suspended", { kind: "subagent", resume: true, cancellable: false, opens: true });
@@ -200,6 +378,37 @@ describe("the TUI's work from its client", () => {
 		expect(returned(finished, asked, toolResult(3, "call-1"), message(7, "e3", "user", "go on"))).toBe(false);
 		expect(returned(item("sa-1", { toolCallId: "call-1" }), asked, toolResult(6, "call-1"))).toBe(false);
 		expect(returned({ ...finished, toolCallId: undefined }, asked, toolResult(6, "call-1"))).toBe(false);
+	});
+
+	it.each([
+		["before", ""],
+		["after", ""],
+		["before", "\n"],
+		["after", "\n"],
+	])("accepts shutdown output %s interruption when the live tail was %j", async (when, live) => {
+		const { work, query, publish, settled } = outputSource();
+		const recorded = "last line\nCommand aborted";
+		query.mockResolvedValueOnce(page(live)).mockResolvedValueOnce(page(recorded, { final: true }));
+		const { inspector, shown } = inspectOutput(work);
+		try {
+			publish(live);
+			shown();
+			await settled();
+			expect(work.newestOutput(work.items()[0]!)).toBe(live);
+			publish(undefined, when === "before" ? undefined : "interrupted");
+			shown();
+			await settled();
+			expect(work.newestOutputTail("w1")).toMatchObject({ text: recorded, final: true });
+			if (when === "before") publish(undefined, "interrupted");
+			expect(shown()).toContain("interrupted");
+			expect(shown()).toContain("last line");
+			inspector.show("w1");
+			expect(shown()).toContain("Command aborted");
+			expect(work.newestOutput(work.items()[0]!)).toBe(recorded);
+			expect(query).toHaveBeenCalledTimes(2);
+		} finally {
+			inspector.dispose();
+		}
 	});
 
 	it.each([

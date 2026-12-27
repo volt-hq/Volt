@@ -42,10 +42,12 @@
  * Connections can end unannounced (a worker exited, the daemon restarted):
  * the client resumes on a connection the connector opens again
  * (`reconnects`), unless the conversation's workspace was unregistered
- * meanwhile. When the daemon announced its shutdown (`daemon_shutdown`,
- * D16), the connector waits 10 s for a restart before it starts the daemon
- * itself. Quitting the TUI detaches it; its conversations keep running in
- * their workers (`runsInBackground`, D6).
+ * meanwhile. When the conversation's folder is gone by then, the connector
+ * opens it as a `/resume` does, so the daemon asks the user whether to go on
+ * in the folder Volt was started in (#1871). When the daemon announced its
+ * shutdown (`daemon_shutdown`, D16), the connector waits 10 s for a restart
+ * before it starts the daemon itself. Quitting the TUI detaches it; its
+ * conversations keep running in their workers (`runsInBackground`, D6).
  */
 
 import { randomUUID } from "node:crypto";
@@ -274,7 +276,9 @@ export class DaemonConnector implements ConversationConnector {
 	}
 
 	/**
-	 * Open `target` in a worker: the startup conversation, or one by id. A
+	 * Open `target` in a worker: the startup conversation, or one by id. One
+	 * the client lost its connection to, refused because its folder is gone, is
+	 * opened once more for the daemon to ask the user where it goes on. A
 	 * refusal that another try does not change rejects with
 	 * `ConversationUnavailableError`.
 	 */
@@ -282,15 +286,19 @@ export class DaemonConnector implements ConversationConnector {
 		this.openings.push(options);
 		try {
 			if (this.stopped) throw new ConversationUnavailableError("The TUI stopped");
-			const located = target.kind === "startup" ? this.startup : await this.locate(target);
+			let located = target.kind === "startup" ? this.startup : await this.locate(target);
 			if (located === undefined) throw new Error("The TUI's startup conversation is not resolved");
-			const openTarget = located.target;
-			const cause =
-				target.kind === "session" && target.cause !== undefined ? this.openCause(target.cause) : undefined;
-			/** The folder of the conversation the TUI is on: where the user continues one whose own is gone. */
-			const here = this.current?.cwd ?? this.spawn.cwd;
+			let cause = target.kind === "session" && target.cause !== undefined ? this.openCause(target.cause) : undefined;
+			/**
+			 * Where the user continues a conversation whose own folder is gone: in the folder of the one the TUI is on, or,
+			 * when that is the conversation to continue, where Volt was started.
+			 */
+			let here = this.current?.cwd ?? this.spawn.cwd;
+			/** The conversation opened again although its folder is gone, as it opens once the user confirmed `here`. */
+			let continuedHere: LocatedSession | undefined;
 			let workspaceRegistration: WorkspaceRegistration | undefined;
 			for (;;) {
+				const openTarget = located.target;
 				const control = await this.connect(options);
 				if (target.kind === "session" && target.resume === true) await this.assertWorkspaceKept(control);
 				await this.restoreCheckout(control, located);
@@ -349,6 +357,36 @@ export class DaemonConnector implements ConversationConnector {
 								}),
 					};
 				} catch (error) {
+					if (
+						error instanceof DaemonConversationOpenError &&
+						error.code === "invalid_cwd" &&
+						target.kind === "session" &&
+						target.resume === true
+					) {
+						if (cause === undefined) {
+							const again = await this.locate({ kind: "session", sessionId: target.sessionId });
+							if (again.storedCwd === undefined) throw error;
+							const { cwdOverride: _gone, ...unconfirmed } = again.target;
+							here = this.spawn.cwd;
+							// The daemon asks for a `/resume` only.
+							cause = { reason: "resume" };
+							if (existsSync(again.storedCwd)) {
+								located = { ...again, target: unconfirmed, cwd: again.storedCwd };
+							} else {
+								located = { ...again, target: unconfirmed, cwd: here };
+								continuedHere = { ...located, target: { ...unconfirmed, cwdOverride: here } };
+							}
+							continue;
+						}
+						if (located.storedCwd !== undefined && !existsSync(located.storedCwd)) {
+							// The user did not confirm it, or the folder Volt was started in is gone too.
+							throw new ConversationUnavailableError(
+								`The conversation's folder ${located.storedCwd} no longer exists. ` +
+									"The conversation is kept: run `volt -r` in another folder to go on with it there.",
+								{ cause: error },
+							);
+						}
+					}
 					if (!(error instanceof WorkspaceConfirmationRequiredError) || workspaceRegistration !== undefined) {
 						throw error;
 					}
@@ -361,6 +399,8 @@ export class DaemonConnector implements ConversationConnector {
 						);
 					}
 					workspaceRegistration = answer;
+					// The daemon got to registering `here` after the user's Yes: it does not ask for that again.
+					located = continuedHere ?? located;
 				}
 			}
 		} catch (error) {

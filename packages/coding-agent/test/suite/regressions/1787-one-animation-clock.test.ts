@@ -55,7 +55,7 @@ function turnAtWork(ui: TUI, call: { startedAt?: number } = {}) {
 		source: () => ({
 			items: () => work,
 			subscribe: () => () => undefined,
-			output: unused,
+			newestOutputTail: () => undefined,
 			cancel: unused,
 			resume: unused,
 			open: unused,

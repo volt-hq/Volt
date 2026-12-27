@@ -1452,7 +1452,10 @@ export class InteractiveMode {
 								: `Reconnecting${attempt.error === undefined ? "" : ` (${attempt.error.message})`}`,
 					});
 				},
-				onReconnected: () => this.showHostWait({ reconnect: undefined }),
+				onReconnected: () => {
+					this.showHostWait({ reconnect: undefined });
+					void this.followReopenedFolder();
+				},
 				onMoveFailed: (error) => {
 					this.setGiveUpMove(undefined);
 					this.showError(`Could not open the conversation: ${error.message}`);
@@ -2628,6 +2631,22 @@ export class InteractiveMode {
 		this.applyConfiguredTheme();
 		if (resources !== undefined) this.showLoadReports("move");
 		this.ui.requestRender();
+	}
+
+	/**
+	 * The conversation is open again after a lost connection, which resets nothing the TUI read of it. When it goes
+	 * on in another folder, its own being gone (#1871), the TUI reads again what depends on the folder: the catalogs
+	 * its status reads, the commands, and its own settings.
+	 */
+	private async followReopenedFolder(): Promise<void> {
+		const { conversation, client } = this.store;
+		const known = this.catalogs.conversationInfo;
+		if (!this.connected || known === undefined) return;
+		const info = await client.query("conversation_info").catch(() => undefined);
+		if (info === undefined || info.cwd === known.cwd || this.store.conversation !== conversation) return;
+		this.catalogs.refresh("models", "settings", "conversation_info");
+		void this.refreshInput();
+		void this.loadConversationScope();
 	}
 
 	/**
