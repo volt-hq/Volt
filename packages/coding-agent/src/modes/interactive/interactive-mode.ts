@@ -767,8 +767,8 @@ export class InteractiveMode {
 	private finishedTurnsExpanded = false;
 
 	private signalCleanupHandlers: Array<() => void> = [];
+	/** Pasted images stay here until the terminal closes: the text that names them can come back and be sent again. */
 	private scratchDirectories = new Set<string>();
-	private clipboardScratchFiles = new Map<string, string>();
 	private lspTraceScratchDirectory: string | undefined;
 	/** Whether `/lsp trace` traces language server traffic. */
 	private lspTracing = false;
@@ -3813,28 +3813,8 @@ export class InteractiveMode {
 			if (this.lspTraceScratchDirectory === directoryPath) {
 				this.lspTraceScratchDirectory = undefined;
 			}
-			for (const [filePath, scratchDirectory] of this.clipboardScratchFiles) {
-				if (scratchDirectory === directoryPath) {
-					this.clipboardScratchFiles.delete(filePath);
-				}
-			}
 		} catch {
 			// Cleanup is retried during shutdown.
-		}
-	}
-
-	private cleanupClipboardScratchFilesInText(text: string): void {
-		this.cleanupClipboardScratchFiles(
-			[...this.clipboardScratchFiles.keys()].filter((filePath) => text.includes(filePath)),
-		);
-	}
-
-	private cleanupClipboardScratchFiles(filePaths: readonly string[]): void {
-		for (const filePath of filePaths) {
-			const directoryPath = this.clipboardScratchFiles.get(filePath);
-			if (directoryPath) {
-				this.removeScratchDirectory(directoryPath);
-			}
 		}
 	}
 
@@ -4054,7 +4034,6 @@ export class InteractiveMode {
 			const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 			const filePath = path.join(scratchDirectory, `image.${ext}`);
 			writePrivateNewFileSync(filePath, Buffer.from(image.bytes));
-			this.clipboardScratchFiles.set(filePath, scratchDirectory);
 
 			// Insert file path directly
 			this.editor.insertTextAtCursor?.(filePath);
@@ -4083,27 +4062,21 @@ export class InteractiveMode {
 		if (!result) {
 			return undefined;
 		}
-		try {
-			if (result.attachedPaths.length > 0) {
-				const names = result.attachedPaths.map((filePath) => path.basename(filePath));
-				this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
-			}
-			if (result.cappedPaths.length > 0) {
-				this.showWarning(
-					`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
-				);
-			}
-			if (result.failedPaths.length > 0) {
-				this.showWarning(
-					`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
-				);
-			}
-			return result.images.length > 0 ? result.images : undefined;
-		} finally {
-			// Attached images have already been copied into the model payload. Capped
-			// or failed paths remain available as plain-text file references.
-			this.cleanupClipboardScratchFiles(result.attachedPaths);
+		if (result.attachedPaths.length > 0) {
+			const names = result.attachedPaths.map((filePath) => path.basename(filePath));
+			this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
 		}
+		if (result.cappedPaths.length > 0) {
+			this.showWarning(
+				`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
+			);
+		}
+		if (result.failedPaths.length > 0) {
+			this.showWarning(
+				`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
+			);
+		}
+		return result.images.length > 0 ? result.images : undefined;
 	}
 
 	private setupEditorSubmitHandler(): void {
@@ -5750,7 +5723,6 @@ export class InteractiveMode {
 	// =========================================================================
 
 	clearEditor(): void {
-		this.cleanupClipboardScratchFilesInText(this.editor.getText());
 		this.editor.setText("");
 		this.ui.requestRender();
 	}
@@ -5851,7 +5823,24 @@ export class InteractiveMode {
 	/** Put withdrawn queued text before the editor's draft; the count of inputs it put back. */
 	private putQueuedTextInEditor(withdrawn: readonly WithdrawnInput[]): number {
 		if (withdrawn.length > 0) this.putTextInEditor(withdrawn.map((input) => input.text));
+		this.runKeyAction(() => this.warnOfMissingImages(withdrawn));
 		return withdrawn.length;
+	}
+
+	/**
+	 * Say how many images of the withdrawn input its returned text no longer leads to, for example because another client
+	 * queued them, or a terminal closed since.
+	 */
+	private async warnOfMissingImages(withdrawn: readonly WithdrawnInput[]): Promise<void> {
+		let missing = 0;
+		for (const { text, images } of withdrawn) {
+			if (images === undefined) continue;
+			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
+			const found = await collectPromptImageAttachments(text, process.cwd(), { input: ["image"] });
+			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
+		}
+		if (missing === 0) return;
+		this.showWarning(`${missing} image${missing > 1 ? "s" : ""} could not be restored.`);
 	}
 
 	/** Put `texts` before the editor's draft. */
