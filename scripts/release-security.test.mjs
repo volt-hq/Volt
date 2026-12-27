@@ -1609,7 +1609,7 @@ test("release preparation is owner-triggered and can only open a reviewed releas
 	assert.doesNotMatch(workflow, /gh workflow run|createWorkflowDispatch/);
 	assert.doesNotMatch(workflow, /git push origin (?:main|"?(?:HEAD:)?refs\/heads\/main)/);
 
-	assert.match(ciTriggers, /^  push:\s+branches: \[main\]/m);
+	assert.match(ciTriggers, /^  push:\s+branches: \[main, 'boards-try\/\*\*'\]/m);
 	assert.match(ciTriggers, /^  pull_request:\s+branches: \[main, 'boards\/\*\*'\]/m);
 	assert.doesNotMatch(ciTriggers, /workflow_dispatch|workflow_call|pull_request_target/);
 	assert.match(ciWorkflow, /permissions: \{\}/);
