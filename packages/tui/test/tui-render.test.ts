@@ -546,6 +546,57 @@ describe("TUI Kitty image cleanup", () => {
 		secondTui.stop();
 	});
 
+	it("fullRender keys Kitty reuse by contentKey and avoids nested DECSC around already-wrapped Sixel sequences", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 3);
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+
+		const makeTallKitty = (top: number, key: string, payload: string): ImagePlacement => ({
+			top,
+			left: 0,
+			columns: 2,
+			rows: 4,
+			protocol: "kitty",
+			imageId: 913,
+			hiddenTopRows: 0,
+			contentKey: key,
+			renderSequence: (hidden, visible, opts) =>
+				opts?.placementOnly
+					? `\x1b_Ga=p,q=2,C=1,i=913,y=${hidden},r=${visible};\x1b\\`
+					: `\x1b_Ga=T,f=100,q=2,C=1,i=913,y=${hidden},r=${visible};${payload}\x1b\\`,
+		});
+		const wrappedSixel: ImagePlacement = {
+			top: 8,
+			left: 4,
+			columns: 2,
+			rows: 1,
+			protocol: "sixel",
+			hiddenTopRows: 0,
+			contentKey: "sixel-wrapped",
+			renderSequence: () => "\x1b7\x1bP0;1;0q#0;2;0;0;0#0~~\x1b\\\x1b8",
+		};
+		component.setFrame(
+			createRenderFrame(
+				["0", "1", "2", "3", "4", "5", "6", "7", "8"],
+				[makeTallKitty(0, "kA", "AAAA"), makeTallKitty(4, "kB", "BBBB"), wrappedSixel],
+			),
+		);
+		tui.start();
+		await terminal.waitForRender();
+
+		const writes = terminal.getWrites();
+		assert.ok(writes.includes("a=T,f=100,q=2,C=1,i=913,y=0,r=3;AAAA"));
+		assert.ok(writes.includes("a=p,q=2,C=1,i=913,y=3,r=1;"));
+		assert.ok(
+			writes.includes("a=T,f=100,q=2,C=1,i=913,y=0,r=3;BBBB"),
+			"second tall Kitty with different contentKey must transmit a=T",
+		);
+		assert.ok(writes.includes("\r\x1b[4C\x1b7\x1bP0;1;0q"), "wrapped Sixel should move right then emit single DECSC");
+		assert.ok(!writes.includes("\x1b7\x1b[4C\x1b7"), "must not emit nested DECSC around already-wrapped Sixel");
+		tui.stop();
+	});
+
 	it("re-emits a Sixel image when a lower HStack sibling row changes", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 1, heightPx: 1 });

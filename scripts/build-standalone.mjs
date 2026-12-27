@@ -494,10 +494,17 @@ function copyVoltImageAssets(stageDirectory, target) {
 	const nativeTarget = workspaceFsTarget(target);
 	const packageName = `@hansjm10/volt-image-${nativeTarget}`;
 	const binaryName = `volt-image.${nativeTarget}.node`;
+	const wrapperRequire = createRequire(wrapperPackageJsonPath);
 	let sourceAddon;
-	try {
-		sourceAddon = cjsRequire.resolve(`${packageName}/${binaryName}`);
-	} catch {
+	for (const resolver of [wrapperRequire, cjsRequire]) {
+		try {
+			sourceAddon = resolver.resolve(`${packageName}/${binaryName}`);
+			break;
+		} catch {
+			// Fall back to the next resolution root.
+		}
+	}
+	if (!sourceAddon) {
 		const localCandidate = join(wrapperRoot, binaryName);
 		if (existsSync(localCandidate)) sourceAddon = localCandidate;
 	}

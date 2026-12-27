@@ -3468,4 +3468,150 @@ describe("TuiAltScreen component mouse events", () => {
 			resetCapabilitiesCache();
 		}
 	});
+
+	it("preserves cell-backed Kitty images on right-side edits with EL0 and re-places via a=p on overlapping row edits", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(16, 3);
+			const tui = new TuiAltScreen(terminal);
+			let row0 = "    right-1";
+			const placement = {
+				top: 0,
+				left: 0,
+				columns: 4,
+				rows: 2,
+				protocol: "kitty" as const,
+				imageId: 910,
+				hiddenTopRows: 0,
+				contentKey: "kitty-cell-backed",
+				renderSequence: (_hidden: number, _visible: number, opts?: { placementOnly?: boolean }) =>
+					opts?.placementOnly
+						? "\x1b_Ga=p,q=2,C=1,c=4,r=2,i=910;\x1b\\"
+						: "\x1b_Ga=T,f=100,q=2,C=1,c=4,r=2,i=910;AAAA\x1b\\",
+			};
+			tui.setLayoutRoot({
+				render: () => createRenderFrame([row0, "    ", "bottom"], [placement]),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			// Edit strictly to the right of the Kitty image: should use \x1b[0K without \x1b[2K or Kitty redraw.
+			let eventCount = terminal.events.length;
+			row0 = "    right-2";
+			tui.requestRender();
+			await terminal.waitForRender();
+			const rightEditWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(rightEditWrites.includes("\x1b[1;5H\x1b[0m\x1b[0Kright-2"));
+			assert.ok(!rightEditWrites.includes("\x1b[2K"), "right-side edit must not erase Kitty cells with EL2");
+			assert.ok(!rightEditWrites.includes("i=910"), "right-side edit should not need Kitty re-placement");
+
+			// Edit intersecting columns < rightCol: must re-place via cheap a=p (without \x1b[2J or a=T re-upload).
+			eventCount = terminal.events.length;
+			row0 = "X   right-2";
+			tui.requestRender();
+			await terminal.waitForRender();
+			const overlapEditWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(
+				overlapEditWrites.includes("a=p,q=2,C=1,c=4,r=2,i=910;"),
+				"overlapping edit must re-place Kitty via a=p",
+			);
+			assert.ok(!overlapEditWrites.includes("a=T,"), "overlapping edit must not re-upload Kitty payload");
+			assert.ok(!overlapEditWrites.includes("\x1b[2J"), "Kitty-only re-placement must not clear the screen");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("does not treat a bare OSC 8 close as an SGR reset when normalizing image row prefixes", async () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 1, heightPx: 1 });
+		try {
+			const terminal = new RecordingTerminal(16, 2);
+			const tui = new TuiAltScreen(terminal);
+			let row0 = "\x1b[41m\x1b]8;;https://example.com\x07hi\x1b[0m\x1b]8;;\x07  ok";
+			const placement = {
+				top: 0,
+				left: 4,
+				columns: 4,
+				rows: 1,
+				protocol: "sixel" as const,
+				imageId: 911,
+				hiddenTopRows: 0,
+				contentKey: "sixel-osc8-prefix",
+				renderSequence: () => "\x1b7\x1bP0;1;0q#0;2;0;0;0#0~~\x1b\\\x1b8",
+			};
+			tui.setLayoutRoot({
+				render: () => createRenderFrame([row0, "bottom"], [placement]),
+				invalidate: () => {},
+			});
+			tui.start();
+			await terminal.waitForRender();
+
+			const eventCount = terminal.events.length;
+			// Remove \x1b[0m before OSC 8 close so spaces after hyperlink now inherit red background (\x1b[41m).
+			row0 = "\x1b[41m\x1b]8;;https://example.com\x07hi\x1b]8;;\x07  ok";
+			tui.requestRender();
+			await terminal.waitForRender();
+			const writes = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(
+				writes.includes("\x1b[2J"),
+				"SGR background change after bare OSC 8 close must trigger Sixel redraw",
+			);
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("formatExitFrame transmits a=T when two placements reuse an imageId with different contentKeys", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		await terminal.waitForRender();
+
+		const eventCount = terminal.events.length;
+		const makePlacement = (top: number, key: string, payload: string) => ({
+			top,
+			left: 0,
+			columns: 2,
+			rows: 1,
+			protocol: "kitty" as const,
+			imageId: 912,
+			hiddenTopRows: 0,
+			contentKey: key,
+			renderSequence: (_hidden: number, _visible: number, opts?: { placementOnly?: boolean }) =>
+				opts?.placementOnly
+					? "\x1b_Ga=p,q=2,C=1,c=2,r=1,i=912;\x1b\\"
+					: `\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=912;${payload}\x1b\\`,
+		});
+		tui.stop({
+			exitTranscript: () => [
+				createRenderFrame(["r0", "r1"], [makePlacement(0, "exit-A", "AAAA"), makePlacement(1, "exit-B", "BBBB")]),
+			],
+		});
+
+		const writes = terminal.events
+			.slice(eventCount)
+			.filter((event): event is { type: "write"; data: string } => event.type === "write")
+			.map((event) => event.data)
+			.join("");
+		assert.ok(writes.includes("a=T,f=100,q=2,C=1,c=2,r=1,i=912;AAAA"));
+		assert.ok(writes.includes("a=T,f=100,q=2,C=1,c=2,r=1,i=912;BBBB"));
+		assert.ok(!writes.includes("a=p,"), "different contentKey with same imageId must not reuse via a=p");
+	});
 });

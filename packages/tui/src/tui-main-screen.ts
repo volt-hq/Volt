@@ -14,6 +14,12 @@ import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { tuiProfiles } from "./tui-profile.ts";
 import { visibleWidth } from "./utils.ts";
 
+function formatPositionedImage(protocol: ImagePlacement["protocol"], left: number, seq: string): string {
+	const colMove = left > 0 ? `\x1b[${left}C` : "";
+	if (protocol === "kitty" || seq.startsWith("\x1b7")) return `\r${colMove}${seq}`;
+	return `\r${colMove}\x1b7${seq}\x1b8`;
+}
+
 function isTermuxSession(): boolean {
 	return Boolean(process.env["TERMUX_VERSION"]);
 }
@@ -224,8 +230,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			if (visibleRows <= 0) continue;
 			const seq = image.renderSequence(image.hiddenTopRows, visibleRows, { moveCursor: false });
 			if (!seq) continue;
-			const colMove = image.left > 0 ? `\x1b[${image.left}C` : "";
-			buffer += image.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+			buffer += formatPositionedImage(image.protocol, image.left, seq);
 		}
 		return buffer;
 	}
@@ -488,7 +493,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				buffer += "\r\n".repeat(skippedRows);
 			}
 			const imagesByTop = this.groupImagesByTop(newImages, newLines.length);
-			const uploadedKittyIds = new Set<number>();
+			const uploadedKittyKeys = new Map<number, unknown>();
 			for (let i = renderStart; i < newLines.length; i++) {
 				if (i > renderStart) buffer += "\r\n";
 				const line = newLines[i];
@@ -513,14 +518,25 @@ export class TuiMainScreen extends TuiBase implements TUI {
 							for (const img of imagesByTop.get(r) ?? []) {
 								const visibleRows = Math.min(img.rows, newLines.length - img.top);
 								if (visibleRows <= 0) continue;
-								const seq = img.renderSequence(img.hiddenTopRows, visibleRows, { moveCursor: false });
+								const placementOnly =
+									img.protocol === "kitty" &&
+									img.imageId !== undefined &&
+									uploadedKittyKeys.has(img.imageId) &&
+									uploadedKittyKeys.get(img.imageId) === img.contentKey;
+								const seq = img.renderSequence(img.hiddenTopRows, visibleRows, {
+									placementOnly,
+									moveCursor: false,
+								});
 								if (!seq) continue;
-								const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+								if (img.protocol === "kitty" && img.imageId !== undefined) {
+									uploadedKittyKeys.set(img.imageId, img.contentKey);
+								}
 								if (img.protocol === "iterm2") {
+									const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
 									buffer += `\r${colMove}${seq}`;
 									coveredUntil = Math.max(coveredUntil, img.top + visibleRows - 1);
 								} else {
-									buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+									buffer += formatPositionedImage(img.protocol, img.left, seq);
 								}
 							}
 						}
@@ -548,15 +564,17 @@ export class TuiMainScreen extends TuiBase implements TUI {
 									const placementOnly =
 										img.protocol === "kitty" &&
 										img.imageId !== undefined &&
-										uploadedKittyIds.has(img.imageId);
+										uploadedKittyKeys.has(img.imageId) &&
+										uploadedKittyKeys.get(img.imageId) === img.contentKey;
 									const seq = img.renderSequence(img.hiddenTopRows + hiddenOffset, visibleRows, {
 										placementOnly,
 										moveCursor: false,
 									});
 									if (!seq) continue;
-									if (img.protocol === "kitty" && img.imageId !== undefined) uploadedKittyIds.add(img.imageId);
-									const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
-									buffer += img.protocol === "kitty" ? `\r${colMove}${seq}` : `\r\x1b7${colMove}${seq}\x1b8`;
+									if (img.protocol === "kitty" && img.imageId !== undefined) {
+										uploadedKittyKeys.set(img.imageId, img.contentKey);
+									}
+									buffer += formatPositionedImage(img.protocol, img.left, seq);
 								}
 								if (r < chunkEnd) buffer += "\x1b[1B";
 							}
