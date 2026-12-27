@@ -950,9 +950,10 @@ test("release package versions and the product changelog must match the tag", ()
 	assert.throws(() => verifyReleasePackageMetadata("v1.2.3", (path) => files.get(path)), /expected @hansjm10\/volt-ai/);
 });
 
-test("npm policy requires the exact Iroh wrapper while quarantining third-party releases", () => {
+test("npm policy requires the exact Iroh and image wrappers while quarantining third-party releases", () => {
 	const rootManifest = JSON.parse(readFileSync("package.json", "utf8"));
 	const codingAgentManifest = JSON.parse(readFileSync("packages/coding-agent/package.json", "utf8"));
+	const tuiManifest = JSON.parse(readFileSync("packages/tui/package.json", "utf8"));
 	assert.equal(rootManifest.packageManager, "npm@11.17.0");
 	assert.deepEqual(rootManifest.devEngines?.packageManager, {
 		name: "npm",
@@ -963,13 +964,16 @@ test("npm policy requires the exact Iroh wrapper while quarantining third-party 
 		"save-exact=true",
 		"min-release-age=2",
 		"min-release-age-exclude[]=@hansjm10/volt-iroh*",
+		"min-release-age-exclude[]=@hansjm10/volt-image*",
 	]);
 	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-iroh"], undefined);
+	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.1.0");
+	assert.equal(tuiManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
 
-	for (const [path, rootPath] of [
-		["package-lock.json", "packages/coding-agent"],
-		["packages/coding-agent/npm-shrinkwrap.json", ""],
+	for (const [path, rootPath, tuiPath] of [
+		["package-lock.json", "packages/coding-agent", "packages/tui"],
+		["packages/coding-agent/npm-shrinkwrap.json", "", "node_modules/@hansjm10/volt-tui"],
 	]) {
 		const lock = JSON.parse(readFileSync(path, "utf8"));
 		const root = lock.packages[rootPath];
@@ -989,6 +993,22 @@ test("npm policy requires the exact Iroh wrapper while quarantining third-party 
 		);
 		assert.ok(bindings.length > 0, `${path} includes platform bindings`);
 		for (const [entryPath, entry] of bindings) {
+			assert.equal(entry.optional, true, `${path} keeps ${entryPath} optional`);
+			assert.match(entry.integrity, /^sha512-/);
+		}
+
+		const tui = lock.packages[tuiPath];
+		const imageWrapper = lock.packages["node_modules/@hansjm10/volt-image"];
+		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.1.0", `${path} requires the volt-image wrapper`);
+		assert.equal(tui.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper`);
+		assert.equal(imageWrapper.version, "0.1.0");
+		assert.equal(imageWrapper.optional, undefined, `${path} marks volt-image wrapper required`);
+		assert.match(imageWrapper.integrity, /^sha512-/);
+		const imageBindings = Object.entries(lock.packages).filter(([entryPath]) =>
+			/^node_modules\/@hansjm10\/volt-image-(?!$)/.test(entryPath),
+		);
+		assert.equal(imageBindings.length, 8, `${path} includes all 8 volt-image platform bindings`);
+		for (const [entryPath, entry] of imageBindings) {
 			assert.equal(entry.optional, true, `${path} keeps ${entryPath} optional`);
 			assert.match(entry.integrity, /^sha512-/);
 		}
@@ -1155,8 +1175,11 @@ test("release tooling publishes only the canonical Volt package identities under
 	assert.equal(publishScript.match(/historicalBeta: pkg\.historicalBeta/g)?.length, 3);
 	for (const { directory, name } of RELEASE_PACKAGE_IDENTITIES) {
 		const manifest = JSON.parse(readFileSync(`${directory}/package.json`, "utf8"));
-		for (const dependency of Object.keys(manifest.dependencies ?? {}).filter((dependencyName) =>
-			dependencyName.startsWith("@hansjm10/volt-") && dependencyName !== "@hansjm10/volt-iroh",
+		for (const dependency of Object.keys(manifest.dependencies ?? {}).filter(
+			(dependencyName) =>
+				dependencyName.startsWith("@hansjm10/volt-") &&
+				dependencyName !== "@hansjm10/volt-iroh" &&
+				dependencyName !== "@hansjm10/volt-image",
 		)) {
 			assert.ok(
 				publishedNames.indexOf(dependency) < publishedNames.indexOf(name),
@@ -1609,7 +1632,7 @@ test("release preparation is owner-triggered and can only open a reviewed releas
 	assert.doesNotMatch(workflow, /gh workflow run|createWorkflowDispatch/);
 	assert.doesNotMatch(workflow, /git push origin (?:main|"?(?:HEAD:)?refs\/heads\/main)/);
 
-	assert.match(ciTriggers, /^  push:\s+branches: \[main\]/m);
+	assert.match(ciTriggers, /^  push:\s+branches: \[main, 'boards-try\/\*\*'\]/m);
 	assert.match(ciTriggers, /^  pull_request:\s+branches: \[main, 'boards\/\*\*'\]/m);
 	assert.doesNotMatch(ciTriggers, /workflow_dispatch|workflow_call|pull_request_target/);
 	assert.match(ciWorkflow, /permissions: \{\}/);
@@ -2193,6 +2216,64 @@ test("published packages and binary build include the repository license and not
 	assert.match(standaloneBuild, /Workspace filesystem addon checksum mismatch/);
 	assert.match(standaloneBuild, /Workspace filesystem Rust license tree does not exactly match inventory\.json/);
 	assert.match(standaloneBuild, /Standalone workspace filesystem addon fingerprint does not match its manifest/);
+
+	const voltImageCompliance = JSON.parse(readFileSync("compliance/volt-image.json", "utf8"));
+	assert.equal(voltImageCompliance.schemaVersion, 1);
+	assert.equal(voltImageCompliance.package, "@hansjm10/volt-image");
+	assert.equal(
+		JSON.parse(readFileSync("node_modules/@hansjm10/volt-image/package.json", "utf8")).version,
+		voltImageCompliance.version,
+	);
+	assert.match(voltImageCompliance.sourceCommit, /^[0-9a-f]{40}$/);
+	assert.match(voltImageCompliance.cargoLockSha256, /^[0-9a-f]{64}$/);
+	assert.ok(Array.isArray(voltImageCompliance.packages) && voltImageCompliance.packages.length > 0);
+	const voltImageLicenseRoot = `compliance/volt-image-${voltImageCompliance.version}`;
+	const expectedVoltImageLicenses = [];
+	for (const dependency of voltImageCompliance.packages) {
+		assert.ok(Array.isArray(dependency.licenseFiles) && dependency.licenseFiles.length > 0);
+		for (const license of dependency.licenseFiles) {
+			assert.ok(license.path.startsWith(`${voltImageLicenseRoot}/`));
+			assert.equal(createHash("sha256").update(readFileSync(license.path)).digest("hex"), license.sha256);
+			if (license.source !== undefined) assert.match(license.source, /^https:\/\/github\.com\//);
+			expectedVoltImageLicenses.push(license.path);
+		}
+	}
+	const actualVoltImageLicenses = [];
+	const walkVoltImageLicenses = (dir) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const child = `${dir}/${entry.name}`;
+			if (entry.isDirectory()) walkVoltImageLicenses(child);
+			else actualVoltImageLicenses.push(child);
+		}
+	};
+	walkVoltImageLicenses(voltImageLicenseRoot);
+	assert.deepEqual(actualVoltImageLicenses.sort(), expectedVoltImageLicenses.sort());
+	assert.match(standaloneBuild, /compliance", "volt-image\.json"/);
+	assert.match(standaloneBuild, /copyVoltImageAssets/);
+	assert.match(standaloneBuild, /assertStagedVoltImageAddon/);
+	assert.match(standaloneBuild, /volt-image license checksum mismatch/);
+	assert.match(standaloneBuild, /does not exactly match compliance\/volt-image\.json/);
+	assert.match(standaloneBuild, /"volt-image-rust"/);
+	assert.match(standaloneBuild, /native\/volt-image\/prebuilds/);
+	const tuiNativeLoader = readFileSync("packages/tui/src/native-loader.ts", "utf8");
+	const tuiTerminalImage = readFileSync("packages/tui/src/terminal-image.ts", "utf8");
+	const loadVoltImageStart = tuiTerminalImage.indexOf("function loadVoltImage()");
+	assert.ok(loadVoltImageStart >= 0, "terminal-image.ts must define loadVoltImage()");
+	const loadVoltImageSource = tuiTerminalImage.slice(loadVoltImageStart);
+	assert.match(tuiNativeLoader, /export const isStandaloneBinary =/);
+	assert.match(tuiNativeLoader, /__VOLT_STANDALONE__/);
+	assert.match(
+		loadVoltImageSource,
+		/if \(isStandaloneBinary\) \{[\s\S]*?"native",\s*"volt-image",\s*"prebuilds"[\s\S]*?return cachedVoltImage;\s*\}/,
+	);
+	assert.ok(
+		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("resolveOptionalModulePath("),
+		"standalone SEA must load volt-image exclusively from its sidecar before any node_modules lookup",
+	);
+	assert.ok(
+		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("loadOptionalModule("),
+		"standalone SEA must load volt-image exclusively from its sidecar before loadOptionalModule",
+	);
 	assert.match(standaloneBuild, /git.*ls-files/);
 	assert.match(standaloneBuild, /binary-metafile\.json/);
 	assert.match(standaloneBuild, /binary-license-manifest\.json/);

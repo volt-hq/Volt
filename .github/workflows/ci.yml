@@ -1,8 +1,11 @@
 name: CI
 
 on:
+  # Before it merges a pull request whose files main has changed since its checks ran, Volt Boards
+  # pushes the two merged to boards-try/<pull request>/<main commit>. A push to the pull request
+  # itself would withdraw its approval.
   push:
-    branches: [main]
+    branches: [main, 'boards-try/**']
   # Volt Boards builds a part of a stack on the branch of the part below it. Checking only what
   # goes into main left every part but the first unchecked until the stack was finished.
   pull_request:
@@ -37,7 +40,8 @@ jobs:
             test "$TEST_RESULT" = success
           fi
 
-  # Pull requests run only the jobs whose inputs changed (scripts/ci-changed-areas.mjs);
+  # Pull requests, and those Volt Boards tries with main as it is now, run only the jobs whose
+  # inputs changed (scripts/ci-changed-areas.mjs): HEAD^1 is main in the merges of both;
   # build-check always runs. Pushes to main run every job as the full cross-platform
   # checkpoint: main runs cancel each other, so a diff against the previous push could
   # skip work that no completed run covered.
@@ -67,13 +71,11 @@ jobs:
 
       - name: Select changed areas
         id: areas
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "$EVENT_NAME" = pull_request ]; then
-            node scripts/ci-changed-areas.mjs --base HEAD^1
-          else
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
             node scripts/ci-changed-areas.mjs --all
+          else
+            node scripts/ci-changed-areas.mjs --base HEAD^1
           fi
 
   build-check:

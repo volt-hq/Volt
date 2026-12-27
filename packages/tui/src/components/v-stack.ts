@@ -30,11 +30,14 @@ export class VStack extends Stack {
 			const childRows = Math.min(frame.lines.length, childSize);
 			for (let row = 0; row < childRows; row++) lines.push(frame.lines[row]!);
 			for (const image of frame.images) {
-				if (image.anchor >= childSize || image.top >= childSize) continue;
+				if (image.top >= childSize) continue;
+				const visibleRows = Math.min(image.rows, childSize - image.top);
+				if (visibleRows <= 0) continue;
+				if (visibleRows < image.rows && image.protocol === "iterm2") continue;
 				images.push({
 					...image,
 					top: image.top + top,
-					anchor: image.anchor + top,
+					rows: visibleRows,
 				});
 			}
 			for (let padding = childRows; padding < childSize; padding++) lines.push("");

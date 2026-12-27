@@ -47,7 +47,7 @@ export default defineConfig({
 		maxWorkers: process.env.CI && process.env.CI !== "false" ? 8 : "50%",
 		server: {
 			deps: {
-				external: [/@silvia-odwyer\/photon-node/],
+				external: [/@silvia-odwyer\/photon-node/, /@hansjm10\/volt-image/],
 			},
 		},
 	},

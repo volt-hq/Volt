@@ -7,6 +7,7 @@ import { Text } from "../src/components/text.ts";
 import {
 	concatRenderFrames,
 	createRenderFrame,
+	type ImagePlacement,
 	mapRenderFrameLines,
 	padRenderFrameRows,
 	prefixRenderFrame,
@@ -16,63 +17,65 @@ import {
 	translateRenderFrame,
 } from "../src/render-frame.ts";
 import { resetCapabilitiesCache, setCapabilities, setCellDimensions } from "../src/terminal-image.ts";
+import { solidPngBase64 } from "./test-png.ts";
 
-const sequence = "\x1b[2A\x1b]1337;File=inline=1:AAAA\x07";
-const imageFrame = createRenderFrame(
-	["", "", sequence],
-	[
-		{
-			top: 0,
-			anchor: 2,
-			left: 0,
-			columns: 4,
-			rows: 3,
-			protocol: "iterm2",
-			sequence,
-			exactSequence: true,
-		},
-	],
-);
+const sequence = "\x1b]1337;File=inline=1:AAAA\x07";
+const itermPlacement: ImagePlacement = {
+	top: 0,
+	left: 0,
+	columns: 4,
+	rows: 3,
+	protocol: "iterm2",
+	hiddenTopRows: 0,
+	contentKey: "iterm-test",
+	renderSequence: (hiddenTopRows, visibleRows) => (hiddenTopRows === 0 && visibleRows === 3 ? sequence : null),
+};
+const imageFrame = createRenderFrame(["", "", ""], [itermPlacement]);
 
 function expectITermPlacement(
 	frame: RenderFrame,
-	expected: { top: number; anchor: number; left: number; rows: number },
+	expected: { top: number; left: number; rows: number; hiddenTopRows: number },
 ): void {
 	const placement = frame.images.find((image) => image.protocol === "iterm2");
 	assert.ok(placement);
 	assert.deepStrictEqual(
-		{ top: placement.top, anchor: placement.anchor, left: placement.left, rows: placement.rows },
+		{
+			top: placement.top,
+			left: placement.left,
+			rows: placement.rows,
+			hiddenTopRows: placement.hiddenTopRows,
+		},
 		expected,
 	);
-	assert.ok(frame.lines[placement.anchor]?.includes("\x1b]1337;File="));
+	assert.ok(placement.renderSequence(placement.hiddenTopRows, placement.rows)?.includes("\x1b]1337;File="));
+	assert.ok(frame.lines.every((line) => !line.includes("\x1b]1337;File=")));
 }
 
 describe("render-frame composition", () => {
-	it("composes real iTerm2 Image output through stacks and frame transforms", () => {
+	it("composes real iTerm2 Image output out-of-band through stacks and frame transforms", () => {
 		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
 			const image = new Image(
-				"AAAA",
+				solidPngBase64(20, 30),
 				"image/png",
 				{ fallbackColor: (value) => value },
 				{ maxWidthCells: 2, maxHeightCells: 3 },
-				{ widthPx: 20, heightPx: 30 },
 			);
 			const horizontal = new HStack([
 				{ component: image, basis: 6, shrink: 0 },
 				{ component: new Text("right", 0, 0), basis: 6, shrink: 0 },
 			]).render(12);
-			expectITermPlacement(horizontal, { top: 0, anchor: 2, left: 0, rows: 3 });
+			expectITermPlacement(horizontal, { top: 0, left: 0, rows: 3, hiddenTopRows: 0 });
 
 			const vertical = concatRenderFrames([createRenderFrame(["header"]), horizontal]);
-			expectITermPlacement(vertical, { top: 1, anchor: 3, left: 0, rows: 3 });
+			expectITermPlacement(vertical, { top: 1, left: 0, rows: 3, hiddenTopRows: 0 });
 			const prefixed = prefixRenderFrame(vertical, "│ ");
-			expectITermPlacement(prefixed, { top: 1, anchor: 3, left: 2, rows: 3 });
+			expectITermPlacement(prefixed, { top: 1, left: 2, rows: 3, hiddenTopRows: 0 });
 			const spliced = spliceRenderFrameRows(prefixed, 1, 0, createRenderFrame(["inserted"]));
-			expectITermPlacement(spliced, { top: 2, anchor: 4, left: 2, rows: 3 });
+			expectITermPlacement(spliced, { top: 2, left: 2, rows: 3, hiddenTopRows: 0 });
 			const sliced = sliceRenderFrame(spliced, 1, 5);
-			expectITermPlacement(sliced, { top: 1, anchor: 3, left: 2, rows: 3 });
+			expectITermPlacement(sliced, { top: 1, left: 2, rows: 3, hiddenTopRows: 0 });
 		} finally {
 			resetCapabilitiesCache();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
@@ -82,40 +85,63 @@ describe("render-frame composition", () => {
 	it("translates placements through vertical, horizontal, slice, splice, and padding transforms", () => {
 		const stacked = concatRenderFrames([createRenderFrame(["header"]), imageFrame, createRenderFrame(["tail"])]);
 		assert.deepStrictEqual(
-			stacked.images.map(({ top, anchor, left, rows }) => ({ top, anchor, left, rows })),
-			[{ top: 1, anchor: 3, left: 0, rows: 3 }],
+			stacked.images.map(({ top, left, rows, hiddenTopRows }) => ({ top, left, rows, hiddenTopRows })),
+			[{ top: 1, left: 0, rows: 3, hiddenTopRows: 0 }],
 		);
 
 		const prefixed = prefixRenderFrame(stacked, "│ ");
 		assert.strictEqual(prefixed.images[0]?.left, 2);
-		assert.ok(prefixed.lines[3]?.includes(sequence));
 
 		const sliced = sliceRenderFrame(stacked, 1, 4);
 		assert.deepStrictEqual(
-			sliced.images.map(({ top, anchor, rows }) => ({ top, anchor, rows })),
-			[{ top: 0, anchor: 2, rows: 3 }],
+			sliced.images.map(({ top, rows, hiddenTopRows }) => ({ top, rows, hiddenTopRows })),
+			[{ top: 0, rows: 3, hiddenTopRows: 0 }],
 		);
 		const partialITerm = sliceRenderFrame(imageFrame, 1);
 		assert.deepStrictEqual(partialITerm.images, []);
-		assert.ok(partialITerm.lines.every((line) => !line.includes("\x1b]1337;File=")));
+
+		const kittyPlacement: ImagePlacement = {
+			top: 0,
+			left: 2,
+			columns: 4,
+			rows: 3,
+			protocol: "kitty",
+			imageId: 9,
+			hiddenTopRows: 0,
+			contentKey: "kitty-test",
+			renderSequence: (hidden, vis) => `kitty:${hidden}:${vis}`,
+		};
+		const clippedKitty = sliceRenderFrame(createRenderFrame(["", "", ""], [kittyPlacement]), 1, 3);
+		assert.deepStrictEqual(
+			clippedKitty.images.map(({ top, left, rows, hiddenTopRows }) => ({ top, left, rows, hiddenTopRows })),
+			[{ top: 0, left: 2, rows: 2, hiddenTopRows: 1 }],
+		);
+		assert.strictEqual(clippedKitty.images[0]?.renderSequence(1, 2), "kitty:1:2");
 
 		const spliced = spliceRenderFrameRows(stacked, 1, 0, createRenderFrame(["inserted"]));
 		assert.deepStrictEqual(
-			spliced.images.map(({ top, anchor }) => ({ top, anchor })),
-			[{ top: 2, anchor: 4 }],
+			spliced.images.map(({ top }) => top),
+			[2],
 		);
 
 		const padded = padRenderFrameRows(imageFrame, 2, 1);
 		assert.deepStrictEqual(
-			padded.images.map(({ top, anchor }) => ({ top, anchor })),
-			[{ top: 2, anchor: 4 }],
+			padded.images.map(({ top }) => top),
+			[2],
 		);
 
 		const translated = translateRenderFrame(imageFrame, 3, 5);
 		assert.deepStrictEqual(
-			translated.images.map(({ top, anchor, left }) => ({ top, anchor, left })),
-			[{ top: 3, anchor: 5, left: 5 }],
+			translated.images.map(({ top, left }) => ({ top, left })),
+			[{ top: 3, left: 5 }],
 		);
+	});
+
+	it("preserves out-of-band placements across mapRenderFrameLines", () => {
+		const mapped = mapRenderFrameLines(imageFrame, (line) => `prefix:${line}`);
+		assert.deepStrictEqual(mapped.lines, ["prefix:", "prefix:", "prefix:"]);
+		assert.strictEqual(mapped.images.length, 1);
+		assert.strictEqual(mapped.images[0]?.top, 0);
 	});
 
 	it("invalidates Box caches when placement metadata changes without line changes", () => {
@@ -130,11 +156,7 @@ describe("render-frame composition", () => {
 		assert.strictEqual(box.render(20).images[0]?.left, 4);
 	});
 
-	it("rejects transforms that silently remove or split an image", () => {
-		assert.throws(
-			() => mapRenderFrameLines(imageFrame, (line) => line.replace(sequence, "")),
-			/removed an image sequence/,
-		);
+	it("rejects row splices that split an image", () => {
 		assert.throws(() => spliceRenderFrameRows(imageFrame, 1, 0, createRenderFrame(["inserted"])), /splits an image/);
 	});
 });

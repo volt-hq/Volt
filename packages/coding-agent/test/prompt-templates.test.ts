@@ -8,10 +8,10 @@
  * - Edge cases and integration between parsing and substitution
  */
 
-import { mkdirSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "vitest";
 import { getAgentDir } from "../src/config.ts";
 import {
 	expandPromptTemplate,
@@ -506,7 +506,7 @@ argument-hint: "<PR-URL>"
 You are given one or more GitHub PR URLs: $@`,
 		);
 
-		const templates = loadPromptTemplates({
+		const { prompts: templates } = loadPromptTemplates({
 			cwd: process.cwd(),
 			agentDir: getAgentDir(),
 			promptPaths: [testDir],
@@ -529,7 +529,7 @@ argument-hint: "[instructions]"
 Wrap it. Additional instructions: $ARGUMENTS`,
 		);
 
-		const templates = loadPromptTemplates({
+		const { prompts: templates } = loadPromptTemplates({
 			cwd: process.cwd(),
 			agentDir: getAgentDir(),
 			promptPaths: [testDir],
@@ -551,7 +551,7 @@ description: Audit changelog entries before release
 Audit changelog entries for all commits since the last release.`,
 		);
 
-		const templates = loadPromptTemplates({
+		const { prompts: templates } = loadPromptTemplates({
 			cwd: process.cwd(),
 			agentDir: getAgentDir(),
 			promptPaths: [testDir],
@@ -573,7 +573,7 @@ argument-hint: ""
 Do something`,
 		);
 
-		const templates = loadPromptTemplates({
+		const { prompts: templates } = loadPromptTemplates({
 			cwd: process.cwd(),
 			agentDir: getAgentDir(),
 			promptPaths: [testDir],
@@ -595,7 +595,7 @@ argument-hint: "<issue>"
 Analyze GitHub issue(s): $ARGUMENTS`,
 		);
 
-		const templates = loadPromptTemplates({
+		const { prompts: templates } = loadPromptTemplates({
 			cwd: process.cwd(),
 			agentDir: getAgentDir(),
 			promptPaths: [testDir],
@@ -612,4 +612,101 @@ Analyze GitHub issue(s): $ARGUMENTS`,
 			rmSync(testDir, { recursive: true, force: true });
 		} catch {}
 	});
+});
+
+// ============================================================================
+// loadPromptTemplates - values that are not text, and files that cannot be loaded
+// ============================================================================
+
+describe("loadPromptTemplates - frontmatter that is not plain text", () => {
+	let dir: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "volt-test-prompts-"));
+	});
+
+	afterEach(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	function writeTemplate(name: string, content: string): string {
+		const path = join(dir, `${name}.md`);
+		writeFileSync(path, content);
+		return path;
+	}
+
+	function load() {
+		return loadPromptTemplates({ cwd: dir, agentDir: dir, promptPaths: [dir], includeDefaults: false });
+	}
+
+	test.each(["[file]", "5", "[a|b]", "2026", "true", "[wip]", "false", "0", "{a: b}"])(
+		"should take %s as it is written",
+		(value) => {
+			writeTemplate("value", `---\ndescription: ${value} # a comment\nargument-hint: ${value}\n---\nBody`);
+
+			const { prompts, diagnostics } = load();
+			expect(diagnostics).toEqual([]);
+			expect(prompts).toMatchObject([{ description: value, argumentHint: value, content: "Body" }]);
+		},
+	);
+
+	test("should take a list over several lines without the line end after it", () => {
+		writeTemplate("list", "---\nargument-hint:\n  - a\n  - b\ndescription: Two\n---\nBody");
+
+		expect(load().prompts).toMatchObject([{ description: "Two", argumentHint: "- a\n  - b" }]);
+	});
+
+	test.each(["other: x", "description:", "description: null", 'description: ""'])(
+		"should describe a template with `%s` by the first line of its text, without a hint",
+		(field) => {
+			writeTemplate("undescribed", `---\n${field}\nargument-hint:\n---\n\nFirst line\nSecond line`);
+
+			const { prompts, diagnostics } = load();
+			expect(diagnostics).toEqual([]);
+			expect(prompts).toMatchObject([{ description: "First line" }]);
+			expect(prompts[0]).not.toHaveProperty("argumentHint");
+		},
+	);
+
+	test.each([
+		{
+			mistake: "a colon in the description",
+			content: "---\ndescription: Fix: repair a failing test\n---\nBody",
+			reason: "Nested mappings are not allowed in compact mappings at line 2, column 14:",
+		},
+		{
+			mistake: "two lists as the hint",
+			content: "---\r\ndescription: Compare\r\nargument-hint: [a] [b]\r\n---\r\nBody",
+			reason: "at line 3, column 20:",
+		},
+		{
+			mistake: "a colon in the description, and a space after the opening dashes",
+			content: "--- \ndescription: Fix: repair a failing test\n---\nBody",
+			reason: "at line 2, column 14:",
+		},
+	])("should skip a file with $mistake and name it with its own line", ({ content, reason }) => {
+		const path = writeTemplate("broken", content);
+		writeTemplate("sibling", "---\ndescription: Fine\n---\nBody");
+
+		const { prompts, diagnostics } = load();
+		expect(prompts.map((prompt) => prompt.name)).toEqual(["sibling"]);
+		expect(diagnostics).toEqual([{ type: "warning", path, message: expect.stringContaining(reason) }]);
+	});
+
+	// Windows has no such modes, and root reads everything.
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"should skip a file it may not read and name it with the reason",
+		() => {
+			const path = writeTemplate("locked", "Body");
+			writeTemplate("sibling", "Body");
+			chmodSync(path, 0o000);
+			try {
+				const { prompts, diagnostics } = load();
+				expect(prompts.map((prompt) => prompt.name)).toEqual(["sibling"]);
+				expect(diagnostics).toEqual([{ type: "warning", path, message: expect.stringContaining("EACCES") }]);
+			} finally {
+				chmodSync(path, 0o600);
+			}
+		},
+	);
 });
