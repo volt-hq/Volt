@@ -37,6 +37,7 @@ interface SeenEvent {
 	toolCallId: string;
 	input: unknown;
 	origin: unknown;
+	isError?: boolean;
 }
 
 type SessionInternals = {
@@ -171,6 +172,7 @@ describe("code mode MCP dispatch in a session", () => {
 					volt.on("tool_result", (event) => {
 						seen.push({
 							type: "tool_result",
+							isError: event.isError,
 							toolName: event.toolName,
 							toolCallId: event.toolCallId,
 							input: event.input,
@@ -243,7 +245,7 @@ describe("code mode MCP dispatch in a session", () => {
 		const input = { action: "call", server: "fake", tool: "read_note", arguments: { id: 1 } };
 		expect(seen).toStrictEqual([
 			{ type: "tool_call", toolName: "mcp", toolCallId: "run-1:cm:1", input, origin },
-			{ type: "tool_result", toolName: "mcp", toolCallId: "run-1:cm:1", input, origin },
+			{ type: "tool_result", toolName: "mcp", toolCallId: "run-1:cm:1", input, origin, isError: false },
 		]);
 		expect(serverCalls).toStrictEqual([{ name: "read_note", arguments: { id: 1 } }]);
 		expect(auditEntries()).toEqual([
@@ -267,7 +269,7 @@ describe("code mode MCP dispatch in a session", () => {
 		const toolName = "mcp__fake__read_note";
 		expect(seen).toStrictEqual([
 			{ type: "tool_call", toolName, toolCallId: "run-1:cm:1", input: { id: 1 }, origin },
-			{ type: "tool_result", toolName, toolCallId: "run-1:cm:1", input: { id: 1 }, origin },
+			{ type: "tool_result", toolName, toolCallId: "run-1:cm:1", input: { id: 1 }, origin, isError: false },
 		]);
 		expect(serverCalls).toStrictEqual([{ name: "read_note", arguments: { id: 1 } }]);
 	});
@@ -361,6 +363,30 @@ describe("code mode MCP dispatch in a session", () => {
 		expect(await script).toMatchObject({ text: "script done" });
 		for (const result of [await model, await nextModel]) expect(result.isError).not.toBe(true);
 		expect(heldServer.peak).toBe(1);
+	});
+
+	it("checks the current grant profile when a script call queued in Build mode starts in Plan mode", async () => {
+		const session = await createSession({ agentMode: "build", heldLimit: 1 });
+		const manager = session.getMcpManager()!;
+		const holder = manager.callToolRaw("fake", "wait", { label: "held" }, { surface: "local" });
+		await heldServer.expectArrivals(["held"]);
+		const waiting = scriptCalls(session)(["mcp", "fake", "wait"], { label: "untrusted" });
+		await vi.waitFor(() => expect(seen.map((event) => event.type)).toEqual(["tool_call"]));
+		await heldServer.expectArrivals(["held"]);
+		await session.setAgentMode("plan");
+		heldServer.releaseAll();
+		await holder;
+		await expect(waiting).rejects.toMatchObject({
+			kind: "failed",
+			reason: "unavailable",
+			message: expect.stringContaining("not an effectively trusted read"),
+		});
+		expect(seen).toMatchObject([
+			{ type: "tool_call", toolName: "mcp", origin },
+			{ type: "tool_result", toolName: "mcp", origin, isError: true },
+		]);
+		expect(heldServer.arrivals).toEqual(["held"]);
+		expect(auditEntries().map((entry) => entry.arguments)).toEqual([{ label: "held" }]);
 	});
 
 	it("withdraws a script call on disconnect before the model frees the slot", async () => {

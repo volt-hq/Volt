@@ -305,6 +305,22 @@ function getPromptResultToText(result: GetPromptResult): string {
 	return lines.join("\n\n").trim();
 }
 
+type RawToolCallResult = { result: CallToolResult; risk: McpRisk; metadataHash: string };
+
+let prepareScriptToolCallImpl: typeof prepareScriptToolCall;
+
+/** @internal Only script dispatch schedules its own raw calls. Not exported by the SDK. */
+export function prepareScriptToolCall(
+	manager: McpManager,
+	serverId: string,
+	toolName: string,
+	args: Record<string, unknown>,
+	context: () => McpGatewayExecutionContext,
+	signal: AbortSignal,
+): McpServerOperation<RawToolCallResult> {
+	return prepareScriptToolCallImpl(manager, serverId, toolName, args, context, signal);
+}
+
 export class McpManager {
 	private config: McpResolvedConfig;
 	private supervisors: Map<string, McpServerSupervisor>;
@@ -476,9 +492,12 @@ export class McpManager {
 		return server?.enabled === true && serverTrustsResourceReads(server);
 	}
 
-	/** Concurrent tool calls, resource and prompt requests, and independent discovery per server across the process. */
+	/**
+	 * This manager's limit for the server, or 4 for an unknown name. Each request checks its manager's limit
+	 * against the process-wide count for the server ID. To serialize requests, every manager must use 1.
+	 */
 	getMaxConcurrentCalls(serverId: string): number {
-		return this.getSupervisor(serverId).server.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
+		return this.findSupervisor(serverId)?.server.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
 	}
 
 	private retireWaits(supervisor: McpServerSupervisor): void {
@@ -1333,35 +1352,42 @@ export class McpManager {
 		};
 	}
 
-	/** The script schedules this operation once. Its grant profile is read only after admission. */
-	prepareToolCallRaw(
+	/**
+	 * Calls an MCP tool under the same server limit, checks, events, recent-call record and audit as `callTool`.
+	 * Returns the result as the server sent it, without truncating it or writing it to the output store.
+	 */
+	async callToolRaw(
 		serverId: string,
 		toolName: string,
 		args: Record<string, unknown>,
-		context: () => McpGatewayExecutionContext,
+		context: McpGatewayExecutionContext,
 		signal?: AbortSignal,
-	): McpServerOperation<{ result: CallToolResult; risk: McpRisk; metadataHash: string }> {
-		return this.prepareServerOperation(
+	): Promise<RawToolCallResult> {
+		return this.withServerSlot(
 			this.getToolSupervisor(serverId),
-			(supervisor) => this.callToolRaw(supervisor, serverId, toolName, args, context(), signal),
+			(supervisor) => this.runToolCallRaw(supervisor, serverId, toolName, args, context, signal),
 			signal,
 		);
 	}
 
-	/**
-	 * Calls an MCP tool for a code mode script and returns its result as the server sent it, with the checks, events,
-	 * recent-call record, and audit entry of `callTool`. The output is neither bounded nor written to the output
-	 * store. A failure before the request is sent throws `McpToolUnavailableError`; a server that needs
-	 * authentication is reported with how to sign in.
-	 */
-	private async callToolRaw(
+	static {
+		// A script takes its slot through its own scheduler. Read its grant profile only once admitted.
+		prepareScriptToolCallImpl = (manager, serverId, toolName, args, context, signal) =>
+			manager.prepareServerOperation(
+				manager.getToolSupervisor(serverId),
+				(supervisor) => manager.runToolCallRaw(supervisor, serverId, toolName, args, context(), signal),
+				signal,
+			);
+	}
+
+	private async runToolCallRaw(
 		supervisor: McpServerSupervisor,
 		serverId: string,
 		toolName: string,
 		args: Record<string, unknown>,
 		context: McpGatewayExecutionContext,
 		signal?: AbortSignal,
-	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string }> {
+	): Promise<RawToolCallResult> {
 		try {
 			const { result, risk, metadataHash } = await this.runToolCall(
 				supervisor,
@@ -1402,7 +1428,7 @@ export class McpManager {
 	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string; shaped: S }> {
 		let metadata: McpServerMetadata;
 		try {
-			// Gateway, direct and script calls already hold their slot through revalidation and invocation.
+			// Every caller already holds its slot through revalidation and invocation.
 			const cached = context.restrictedTrustedRead ? undefined : this.freshToolMetadata(supervisor);
 			metadata = cached ?? (await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH));
 		} catch (error) {

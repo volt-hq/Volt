@@ -225,7 +225,9 @@ Common fields:
 - `callTimeoutMs?: number`
 - `idleTimeoutMs?: number`
 - `metadataRefreshMs?: number`: how long the server's tools, resources, and prompts are used before Volt asks for them again. A lifetime the server gives its own listings (`ttlMs`) does not change this, and `connect` always asks again.
-- `maxConcurrentCalls?: number`: how many requests to the server may run at once across all conversations in the process, 4 by default. Calls through `mcp`, direct tools and [scripts](code-mode.md#mcp-tools) share slots with resource and prompt requests and discovery that contacts the server. A tool call uses one slot even when it refreshes metadata. Search and inspection served from cache use none.
+- `maxConcurrentCalls?: number`: a request can start when the number of running requests for that server ID in the process is below its manager's limit (default `4`). All managers share the count, not the setting. A manager set to `4` can start requests while a request from a manager set to `1` is running. To serialize requests, set `1` for that server in every manager.
+
+  Calls through `mcp`, direct tools, [scripts](code-mode.md#mcp-tools) and the [Volt SDK](#raw-tool-calls-in-the-volt-sdk) share slots with resource and prompt requests and discovery that contacts the server. A tool call uses one slot even when it refreshes metadata. Search and inspection served from cache use none.
 
 Stdio fields:
 
@@ -438,6 +440,23 @@ Shutdown:
 - Close clients.
 - Stop stdio processes gracefully.
 - Emit final status.
+
+## Raw tool calls in the Volt SDK
+
+Use `McpManager.callToolRaw(server, tool, args, context, signal?)` for the full server result, including structured content and images. The manager schedules the call using its [`maxConcurrentCalls`](#server-fields) setting for that server. It applies the same tool filters, trusted-read checks, events, recent-call tracking and audit as `callTool`, but neither truncates the result nor writes it to the output cache.
+
+```ts check
+import type { McpManager } from "@hansjm10/volt-coding-agent";
+
+export async function readNote(manager: McpManager, id: string, signal?: AbortSignal) {
+	const { result, risk, metadataHash } = await manager.callToolRaw(
+		"notes", "read_note", { id }, { surface: "local" }, signal,
+	);
+	return { result, risk, metadataHash };
+}
+```
+
+`manager.getMaxConcurrentCalls(server)` returns 4 for an unknown name. A call to an unknown or disabled server rejects before waiting for a slot. Aborting the signal, disconnecting or disabling the server, or disposing the manager rejects a waiting call without sending it. Re-enabling the server allows new calls, not withdrawn ones.
 
 ## Native `mcp` tool contract
 

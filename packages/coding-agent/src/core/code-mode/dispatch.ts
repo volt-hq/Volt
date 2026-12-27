@@ -14,7 +14,12 @@ import {
 } from "@hansjm10/volt-ai";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import type { ExtensionOperationOrigin } from "../extensions/index.ts";
-import { callToolResultToText, type McpServerOperation, McpToolUnavailableError } from "../mcp/manager.ts";
+import {
+	callToolResultToText,
+	type McpServerOperation,
+	McpToolUnavailableError,
+	prepareScriptToolCall,
+} from "../mcp/manager.ts";
 import type { SessionToolRuntime } from "../session/tool-runtime.ts";
 import {
 	reduceToolCall,
@@ -97,7 +102,8 @@ export function codeModeDispatchHostOf(
 		prepareMcpTool: (server, tool, args, parentToolCallId, signal) => {
 			const manager = tools.getMcpManager();
 			if (!manager) throw new McpToolUnavailableError("MCP is not available in this session");
-			return manager.prepareToolCallRaw(
+			return prepareScriptToolCall(
+				manager,
 				server,
 				tool,
 				args,

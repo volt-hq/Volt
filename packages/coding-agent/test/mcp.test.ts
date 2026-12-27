@@ -91,17 +91,6 @@ function createGatewayContext(): McpGatewayExecutionContext {
 	};
 }
 
-/** Run an already admitted script call as dispatch does, returning its raw result. */
-async function callToolRaw(
-	manager: McpManager,
-	server: string,
-	tool: string,
-	args: Record<string, unknown>,
-	context: McpGatewayExecutionContext,
-) {
-	return manager.prepareToolCallRaw(server, tool, args, () => context).run();
-}
-
 interface Deferred<T> {
 	promise: Promise<T>;
 	resolve(value: T): void;
@@ -1202,6 +1191,7 @@ describe("MCP support", () => {
 					{ action: "call", server: "fake", tool: "wait", arguments: { label: "old" } },
 					createGatewayContext(),
 				),
+				manager.callToolRaw("fake", "wait", { label: "old raw" }, createGatewayContext()),
 				manager.listResources("fake", undefined),
 				manager.readResource("fake", "old resource", createGatewayContext()),
 				manager.listPrompts("fake", undefined),
@@ -1223,6 +1213,7 @@ describe("MCP support", () => {
 				await server.expectArrivals(labels);
 				const connections = [...server.connections];
 				const listings = [...server.listings];
+				expect(target.getMaxConcurrentCalls("fake")).toBe(4);
 				const message = state === "absent" ? "MCP server not found: fake" : "MCP server is disabled: fake";
 				const results = await Promise.allSettled([
 					...requests(target),
@@ -1232,7 +1223,9 @@ describe("MCP support", () => {
 					target.connectServer("fake"),
 				]);
 				for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { message } });
-				expect(results[0]).toMatchObject({ reason: expect.any(McpToolUnavailableError) });
+				for (const result of results.slice(0, 2)) {
+					expect(result).toMatchObject({ reason: expect.any(McpToolUnavailableError) });
+				}
 				if (state === "disabled") await target.setServerEnabled("fake", true);
 				server.releaseAll();
 				await running;
@@ -1287,15 +1280,19 @@ describe("MCP support", () => {
 				expect(server.arrivals).toEqual(["held", "survivor"]);
 				expect(server.connections).toEqual(["fake", "fake"]);
 				expect(server.listings).toEqual([...fullListing, ...fullListing, ...fullListing]);
-				expect(events.filter(({ type }) => type === "mcp_call_start" || type === "mcp_call_end")).toEqual([]);
+				expect(events.filter(({ type }) => type.startsWith("mcp_call_"))).toEqual([]);
 				expect(manager.getServer("fake").recentCalls).toEqual([]);
 				expect(auditEntries().filter(({ kind }) => kind === "tool")).toEqual([]);
+				const freshRaw = () =>
+					manager.callToolRaw(" FAKE ", "wait", { label: "fresh raw" }, createGatewayContext());
 				if (transition === "dispose") {
+					await expect(freshRaw()).rejects.toThrow(/disposed/);
 					await expect(callWait(manager, "disposed")).rejects.toThrow(/disposed/);
 					expect(server.connections).toHaveLength(2);
 				} else {
 					expect(await manager.listTools("fake")).toMatchObject({ stale: false, tools: [{ name: "wait" }] });
 					expect(await callWait(manager, "fresh")).toMatchObject({ content: "fresh done" });
+					expect((await freshRaw()).result.content).toEqual([{ type: "text", text: "fresh raw done" }]);
 					expect(server.connections).toHaveLength(3);
 				}
 			},
@@ -1677,6 +1674,56 @@ describe("MCP support", () => {
 			expect(server.arrivals).toEqual(["cold"]);
 		});
 
+		describe.each([1, 2, undefined])("maxConcurrentCalls: %s", (maxConcurrentCalls) => {
+			it.each(["cold", "warm"])(
+				"shares slots across raw, gateway and direct calls with %s SDK metadata",
+				async (state) => {
+					const config = maxConcurrentCalls === undefined ? {} : { maxConcurrentCalls };
+					const limit = maxConcurrentCalls ?? 4;
+					const tools = await connectManager({ ...config, directTools: true });
+					const sdk = state === "cold" ? createManager(config) : await connectManager(config);
+					const gateway = createMcpTool({ manager: tools });
+					const direct = wrapToolDefinition(createMcpDirectToolDefinitions(tools)[0]);
+					const holders = Array.from({ length: limit }, (_, i) => `holder ${i}`);
+					const running = Promise.all(holders.map((label) => callWait(tools, label)));
+					await server.expectArrivals(holders);
+
+					const raw = Array.from({ length: limit + 1 }, (_, i) => `raw ${i}`);
+					const calls = Promise.all(
+						raw.map((label, i) =>
+							sdk.callToolRaw(i % 2 ? "FAKE" : " fake ", "wait", { label }, createGatewayContext()),
+						),
+					);
+					const viaGateway = gateway.execute("gateway", {
+						action: "call",
+						server: "FAKE",
+						tool: "wait",
+						arguments: { label: "gateway" },
+					});
+					const viaDirect = direct.execute("direct", { label: "direct" });
+					await server.expectArrivals(holders);
+					expect(server.connections).toHaveLength(state === "cold" ? 1 : 2);
+					expect(server.listings).toEqual(state === "cold" ? fullListing : [...fullListing, ...fullListing]);
+
+					// Hand off one slot at a time, including a full batch of raw calls blocking the tools.
+					const labels = [...holders, ...raw, "gateway", "direct"];
+					for (const [index, label] of labels.entries()) {
+						await server.expectArrivals(labels.slice(0, index + limit));
+						server.release(label);
+					}
+					expect((await running).map(({ content }) => content)).toEqual(holders.map((label) => `${label} done`));
+					expect((await calls).map(({ result }) => result.content)).toEqual(
+						raw.map((label) => [{ type: "text", text: `${label} done` }]),
+					);
+					expect(await viaGateway).toMatchObject({ details: { result: { content: "gateway done" } } });
+					expect(await viaDirect).toMatchObject({ details: { result: { content: "direct done" } } });
+					expect(server.arrivals).toEqual(labels);
+					expect(server.peak).toBe(limit);
+					expect(server.listings).toEqual([...fullListing, ...(state === "cold" ? ["fake.tools"] : fullListing)]);
+				},
+			);
+		});
+
 		it("runs at most 4 calls at once when the server sets no limit", async () => {
 			const manager = await connectManager();
 			const labels = ["1", "2", "3", "4", "5", "6"];
@@ -1742,6 +1789,7 @@ describe("MCP support", () => {
 
 		it("never sends or records a call cancelled while it waits, and keeps its slot free for later calls", async () => {
 			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const other = await connectManager({ maxConcurrentCalls: 1 });
 			const events: McpManagerEvent[] = [];
 			manager.subscribe((event) => events.push(event));
 			const running = callWait(manager, "running");
@@ -1753,14 +1801,26 @@ describe("MCP support", () => {
 				{ action: "call", server: "fake", tool: "wait", arguments: { label: "waiting" } },
 				controller.signal,
 			);
+			const raw = manager.callToolRaw(
+				"FAKE",
+				"wait",
+				{ label: "cancelled" },
+				createGatewayContext(),
+				controller.signal,
+			);
+			const survivor = callWait(other, "survivor");
 			await server.expectArrivals(["running"]);
 			controller.abort();
 			await expect(waiting).rejects.toThrow("Operation aborted");
+			await expect(raw).rejects.toThrow("cancelled before it ran");
 
 			server.release("running");
 			await running;
 			const later = callWait(manager, "later");
-			await server.expectArrivals(["running", "later"]);
+			await server.expectArrivals(["running", "survivor"]);
+			server.release("survivor");
+			expect(await survivor).toMatchObject({ status: "completed", content: "survivor done" });
+			await server.expectArrivals(["running", "survivor", "later"]);
 			server.release("later");
 			expect(await later).toMatchObject({ status: "completed", content: "later done" });
 
@@ -1772,6 +1832,11 @@ describe("MCP support", () => {
 			]);
 			expect(manager.getServer("fake").recentCalls).toHaveLength(2);
 			expect(auditEntries().map((entry) => entry.arguments)).toEqual([{ label: "running" }, { label: "later" }]);
+
+			const fresh = manager.callToolRaw("fake", "wait", { label: "fresh" }, createGatewayContext());
+			await server.expectArrivals(["running", "survivor", "later", "fresh"]);
+			server.release("fresh");
+			expect((await fresh).result.content).toEqual([{ type: "text", text: "fresh done" }]);
 		});
 
 		it("never sends a resource read cancelled while it waits, and audits it as cancelled", async () => {
@@ -1825,8 +1890,8 @@ describe("MCP support", () => {
 		});
 		const script: McpGatewayExecutionContext = { surface: "model", caller: "model", parentToolCallId: "call-7" };
 
-		await callToolRaw(manager, "fake", "read_note", {}, script);
-		await expect(callToolRaw(manager, "fake", "read_note", { fail: true }, script)).rejects.toThrow("server failed");
+		await manager.callToolRaw("fake", "read_note", {}, script);
+		await expect(manager.callToolRaw("fake", "read_note", { fail: true }, script)).rejects.toThrow("server failed");
 		await manager.callTool(
 			{ action: "call", server: "fake", tool: "read_note" },
 			{ surface: "model", caller: "model" },
@@ -1891,8 +1956,7 @@ describe("MCP support", () => {
 		const outputDir = join(tempDir, "mcp", "output");
 		const cacheFiles = () => (existsSync(outputDir) ? readdirSync(outputDir) : []);
 
-		const called = await callToolRaw(
-			manager,
+		const called = await manager.callToolRaw(
 			"fake",
 			"read_note",
 			{ value: 1 },
@@ -1982,11 +2046,11 @@ describe("MCP support", () => {
 
 		const filtered = createManager({ excludeTools: ["update_note"] });
 		await expectUnavailable(
-			callToolRaw(filtered, "fake", "update_note", {}, context),
+			filtered.callToolRaw("fake", "update_note", {}, context),
 			"MCP tool not available: fake.update_note",
 		);
 		await expectUnavailable(
-			callToolRaw(filtered, "missing", "read_note", {}, context),
+			filtered.callToolRaw("missing", "read_note", {}, context),
 			"MCP server not found: missing",
 		);
 		await filtered.dispose();
@@ -1994,7 +2058,7 @@ describe("MCP support", () => {
 		const disabled = createManager({});
 		await disabled.connectServer("fake");
 		await disabled.setServerEnabled("fake", false);
-		await expectUnavailable(callToolRaw(disabled, "fake", "read_note", {}, context), "MCP server is disabled: fake");
+		await expectUnavailable(disabled.callToolRaw("fake", "read_note", {}, context), "MCP server is disabled: fake");
 		await disabled.dispose();
 
 		// Fresh metadata lets the call start; the server it would be sent to cannot be reached.
@@ -2002,7 +2066,7 @@ describe("MCP support", () => {
 		await unreachable.connectServer("fake");
 		await unreachable.disconnectServer("fake");
 		reachable = false;
-		await expectUnavailable(callToolRaw(unreachable, "fake", "read_note", {}, context), "connection refused");
+		await expectUnavailable(unreachable.callToolRaw("fake", "read_note", {}, context), "connection refused");
 		expect(unreachable.getServer("fake").recentCalls[0]).toMatchObject({ tool: "read_note", status: "failed" });
 		reachable = true;
 		await unreachable.dispose();
@@ -2013,7 +2077,7 @@ describe("MCP support", () => {
 			auth: { type: "oauth", flow: "device", clientId: "volt-test" },
 		});
 		await expectUnavailable(
-			callToolRaw(oauth, "fake", "read_note", {}, context),
+			oauth.callToolRaw("fake", "read_note", {}, context),
 			"MCP server needs authentication: fake. Sign in with `volt mcp auth fake`.",
 		);
 		// The gateway's message is unchanged.
@@ -2025,7 +2089,7 @@ describe("MCP support", () => {
 
 		const environment = createManager({ auth: { type: "env", env: "VOLT_TEST_UNSET_MCP_TOKEN" } });
 		await expectUnavailable(
-			callToolRaw(environment, "fake", "read_note", {}, context),
+			environment.callToolRaw("fake", "read_note", {}, context),
 			"MCP server needs authentication: fake. Set the credentials its configuration reads from the environment.",
 		);
 		await environment.dispose();
@@ -2616,7 +2680,7 @@ describe("MCP support", () => {
 					call: () => gateway.execute("gateway-1", { action: "call", ...target, arguments: args }),
 				},
 				{ toolCallId: "direct-1", call: () => direct.execute("direct-1", args) },
-				{ call: () => callToolRaw(manager, target.server, target.tool, args, script) },
+				{ call: () => manager.callToolRaw(target.server, target.tool, args, script) },
 				{ call: () => manager.callTool({ action: "call", ...target, arguments: args }, createGatewayContext()) },
 			]) {
 				events.length = 0;
