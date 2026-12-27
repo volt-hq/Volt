@@ -227,6 +227,8 @@ async function openDaemonTui(
 	});
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.agentDir);
 	await tui.connect();
+	// Stop the client before disposing its connector, or it tries to reconnect during teardown.
+	cleanups.push(() => tui.store.client.stop());
 	await expectAnswer(tui, "first question");
 	const source = tui.store.conversation;
 	if (source === undefined) throw new Error("The terminal is on no conversation");
@@ -310,6 +312,8 @@ describe(
 			await tui.store.client.waitForIdle();
 			accessOf(tui).defaultEditor.setText("");
 			expect(await tui.resume({ ...busy.ref, sessionId: source })).toMatchObject({ cancelled: false });
+			// Resume resolves at the snapshot. Let the queries it starts reach the worker before closing the relay.
+			expect((await tui.store.client.query("conversation_info")).id).toBe(source);
 			expect(texts(tui, "user")).toEqual(["first question"]);
 			expect(tui.store.state.entries).toHaveLength(before);
 		});
