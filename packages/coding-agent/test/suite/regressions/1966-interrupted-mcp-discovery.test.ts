@@ -58,7 +58,7 @@ describe("interrupting an MCP connect during discovery", () => {
 				});
 				server.readOnlyHint = true;
 				server.listings.length = 0;
-				const listing = server.holdNextListing(category);
+				const listing = server.holdNextListingPage(category);
 				const turn = connect("interrupt");
 				const signal = await listing.started;
 				if (!signal) throw new Error("Missing model cancellation signal");

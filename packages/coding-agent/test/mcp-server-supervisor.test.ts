@@ -338,7 +338,7 @@ describe("MCP metadata refresh validity", () => {
 					const manager = await server.connectManager(directory);
 					const before = new McpMetadataCache({ agentDir: directory }).get("fake");
 					server.readOnlyHint = true;
-					const listing = server.holdNextListing(category);
+					const listing = server.holdNextListingPage(category);
 					const refresh = manager.connectServer("fake");
 					await listing.started;
 					await manager.dispose();
@@ -464,10 +464,10 @@ describe("MCP metadata refresh validity", () => {
 		const states: string[] = [];
 		supervisor.setStateChangedListener(({ status }) => states.push(status));
 		const controller = new AbortController();
-		const first = server.holdNextListing("resources");
+		const first = server.holdNextListingPage("resources");
 		const cancelled = supervisor.refreshMetadata(controller.signal);
 		await first.started;
-		const second = server.holdNextListing("resources");
+		const second = server.holdNextListingPage("resources");
 		const remaining = supervisor.refreshMetadata();
 		await second.started;
 

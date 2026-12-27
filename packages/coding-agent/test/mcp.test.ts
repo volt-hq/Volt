@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CallToolResult, Tool as SdkTool } from "@modelcontextprotocol/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
 import { cloneCanonicalData } from "../src/core/canonical-data.ts";
 import { McpAuditLogger } from "../src/core/mcp/audit.ts";
@@ -89,17 +89,6 @@ function createGatewayContext(): McpGatewayExecutionContext {
 	return {
 		surface: "local",
 	};
-}
-
-/** Run an already admitted script call as dispatch does, returning its raw result. */
-async function callToolRaw(
-	manager: McpManager,
-	server: string,
-	tool: string,
-	args: Record<string, unknown>,
-	context: McpGatewayExecutionContext,
-) {
-	return manager.prepareToolCallRaw(server, tool, args, () => context).run();
 }
 
 interface Deferred<T> {
@@ -1126,8 +1115,11 @@ describe("MCP support", () => {
 		let server: HeldMcpServer;
 		let tempDir: string;
 		let managers: McpManager[];
+		let cacheNow: number;
+		const fullListing = ["fake.tools", "fake.resources", "fake.prompts"];
 
 		beforeEach(() => {
+			cacheNow = Date.now();
 			server = new HeldMcpServer();
 			tempDir = makeTempDir();
 			tempDirs.push(tempDir);
@@ -1135,18 +1127,23 @@ describe("MCP support", () => {
 		});
 
 		afterEach(async () => {
+			vi.useRealTimers();
 			server.releaseAll();
 			await Promise.all(managers.map((manager) => manager.dispose()));
 		});
 
-		function createManager(serverOverrides: Record<string, unknown> = {}, absent = false): McpManager {
+		function createManager(
+			serverOverrides: Record<string, unknown> = {},
+			options: { absent?: boolean; siblings?: string[] } = {},
+		): McpManager {
 			const agentDir = managers.length === 0 ? tempDir : makeTempDir();
 			if (agentDir !== tempDir) tempDirs.push(agentDir);
 			const config = createTestConfig(agentDir, serverOverrides, { prompts: "model" });
+			for (const id of options.siblings ?? []) config.servers[id] = { ...config.servers.fake, id, displayName: id };
 			const manager = new McpManager({
-				config: absent ? { ...config, servers: {} } : config,
+				config: options.absent ? { ...config, servers: {} } : config,
 				clientFactory: server.clientFactory,
-				metadataCache: new McpMetadataCache({ agentDir }),
+				metadataCache: new McpMetadataCache({ agentDir, now: () => cacheNow }),
 				outputStore: new McpOutputStore({ agentDir, maxOutputBytes: 1024, maxOutputLines: 10 }),
 				auditLogger: new McpAuditLogger(agentDir),
 				configWriter: new McpConfigWriter({ cwd: agentDir, agentDir, projectTrusted: true }),
@@ -1173,12 +1170,28 @@ describe("MCP support", () => {
 				.split("\n")
 				.map((line) => JSON.parse(line) as Record<string, unknown>);
 
+		const inspections = ["list_tools", "describe", "listTools"] as const;
+		function inspect(
+			manager: McpManager,
+			action: (typeof inspections)[number],
+			restrictedTrustedRead = false,
+			signal?: AbortSignal,
+		) {
+			if (action === "listTools") return manager.listTools("FAKE", signal, { restrictedTrustedRead });
+			return manager.handleGatewayInput(
+				{ action, server: "FAKE", tool: "wait" },
+				{ surface: "model", restrictedTrustedRead },
+				signal,
+			);
+		}
+
 		function requests(manager: McpManager) {
 			return [
 				manager.handleGatewayInput(
 					{ action: "call", server: "fake", tool: "wait", arguments: { label: "old" } },
 					createGatewayContext(),
 				),
+				manager.callToolRaw("fake", "wait", { label: "old raw" }, createGatewayContext()),
 				manager.listResources("fake", undefined),
 				manager.readResource("fake", "old resource", createGatewayContext()),
 				manager.listPrompts("fake", undefined),
@@ -1190,7 +1203,7 @@ describe("MCP support", () => {
 			"rejects an %s server before waiting for another manager's four slots",
 			async (state) => {
 				const holder = await connectManager();
-				const target = createManager({}, state === "absent");
+				const target = createManager({}, { absent: state === "absent" });
 				if (state === "disabled") {
 					await target.connectServer("fake"); // Inspection cannot fall back to the cached catalog.
 					await target.setServerEnabled("fake", false);
@@ -1200,15 +1213,19 @@ describe("MCP support", () => {
 				await server.expectArrivals(labels);
 				const connections = [...server.connections];
 				const listings = [...server.listings];
+				expect(target.getMaxConcurrentCalls("fake")).toBe(4);
 				const message = state === "absent" ? "MCP server not found: fake" : "MCP server is disabled: fake";
 				const results = await Promise.allSettled([
 					...requests(target),
 					target.listTools("fake"),
 					target.handleGatewayInput({ action: "list_tools", server: "fake" }, createGatewayContext()),
 					target.describe("fake", "wait"),
+					target.connectServer("fake"),
 				]);
 				for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { message } });
-				expect(results[0]).toMatchObject({ reason: expect.any(McpToolUnavailableError) });
+				for (const result of results.slice(0, 2)) {
+					expect(result).toMatchObject({ reason: expect.any(McpToolUnavailableError) });
+				}
 				if (state === "disabled") await target.setServerEnabled("fake", true);
 				server.releaseAll();
 				await running;
@@ -1221,7 +1238,7 @@ describe("MCP support", () => {
 		it.each(["disconnect", "disable", "dispose"])(
 			"withdraws only this server's waiting requests on %s",
 			async (transition) => {
-				const manager = await connectManager({ maxConcurrentCalls: 1, directTools: true });
+				const manager = await connectManager({ maxConcurrentCalls: 1, directTools: true, metadataRefreshMs: 1000 });
 				const other = await connectManager({ maxConcurrentCalls: 1 });
 				const holder = transition === "disconnect" ? manager : other;
 				const running = holder.readResource("fake", "held", createGatewayContext());
@@ -1229,42 +1246,413 @@ describe("MCP support", () => {
 				const events: McpManagerEvent[] = [];
 				manager.subscribe((event) => events.push(event));
 				const direct = wrapToolDefinition(createMcpDirectToolDefinitions(manager)[0]);
-				const waiting = [...requests(manager), direct.execute("direct", { label: "old direct" })];
+				cacheNow += 1001;
+				const waiting = [
+					...requests(manager),
+					...inspections.map((action) => inspect(manager, action)),
+					manager.connectServer("FAKE"),
+					direct.execute("direct", { label: "old direct" }),
+				];
 				const settled: number[] = [];
+				const startup = manager.startEagerServers().finally(() => settled.push(-1));
 				const results = Promise.allSettled(
 					waiting.map((request, index) => request.finally(() => settled.push(index))),
 				);
 				const survivor = callWait(other, "survivor", "FAKE");
+				const survivingRefresh = other.connectServer("fake");
 				await server.expectArrivals(["held"]);
 				expect(settled).toEqual([]);
-				const listings = [...server.listings];
+				expect(server.listings).toEqual([...fullListing, ...fullListing]);
 				if (transition === "disconnect") await manager.disconnectServer("FAKE");
 				else if (transition === "disable") {
 					await manager.setServerEnabled("fake", false);
 					await manager.setServerEnabled("fake", true);
 				} else await manager.dispose();
 
+				await startup;
 				const withdrawn = await results;
 				for (const result of withdrawn.slice(0, -1)) expect(result.status).toBe("rejected");
 				expect(withdrawn.at(-1)).toMatchObject({ status: "fulfilled", value: { isError: true } });
 				server.releaseAll();
 				await running;
 				expect(await survivor).toMatchObject({ content: "survivor done" });
+				expect(await survivingRefresh).toMatchObject({ server: { status: "ready" } });
 				expect(server.arrivals).toEqual(["held", "survivor"]);
 				expect(server.connections).toEqual(["fake", "fake"]);
-				expect(server.listings).toEqual(listings);
-				expect(events.filter(({ type }) => type === "mcp_call_start" || type === "mcp_call_end")).toEqual([]);
+				expect(server.listings).toEqual([...fullListing, ...fullListing, ...fullListing]);
+				expect(events.filter(({ type }) => type.startsWith("mcp_call_"))).toEqual([]);
 				expect(manager.getServer("fake").recentCalls).toEqual([]);
 				expect(auditEntries().filter(({ kind }) => kind === "tool")).toEqual([]);
+				const freshRaw = () =>
+					manager.callToolRaw(" FAKE ", "wait", { label: "fresh raw" }, createGatewayContext());
 				if (transition === "dispose") {
+					await expect(freshRaw()).rejects.toThrow(/disposed/);
 					await expect(callWait(manager, "disposed")).rejects.toThrow(/disposed/);
 					expect(server.connections).toHaveLength(2);
 				} else {
+					expect(await manager.listTools("fake")).toMatchObject({ stale: false, tools: [{ name: "wait" }] });
 					expect(await callWait(manager, "fresh")).toMatchObject({ content: "fresh done" });
+					expect((await freshRaw()).result.content).toEqual([{ type: "text", text: "fresh raw done" }]);
 					expect(server.connections).toHaveLength(3);
 				}
 			},
 		);
+
+		it("queues gateway, direct, resource and prompt requests behind another manager's discovery", async () => {
+			const manager = await connectManager({ maxConcurrentCalls: 1, directTools: true });
+			const other = createManager({ maxConcurrentCalls: 1 });
+			server.holdNextListing = "listing";
+			const listing = other.listTools("FAKE");
+			await server.expectArrivals(["listing"]);
+			const direct = wrapToolDefinition(createMcpDirectToolDefinitions(manager)[0]);
+			const calls = Promise.all([
+				callWait(manager, "gateway"),
+				direct.execute("direct", { label: "direct" }),
+				other.readResource("fake", "resource", createGatewayContext()),
+				manager.getPrompt("fake", "prompt", { action: "get_prompt" }, createGatewayContext()),
+			]);
+			const labels = ["listing", "gateway", "direct", "resource", "prompt"];
+			for (const [index, label] of labels.entries()) {
+				await server.expectArrivals(labels.slice(0, index + 1));
+				server.release(label);
+			}
+			expect(await listing).toMatchObject({ tools: [{ name: "wait" }] });
+			expect(await calls).toMatchObject([
+				{ content: "gateway done" },
+				{ details: { result: { content: "direct done" } } },
+				{ content: expect.stringContaining("resource done") },
+				{ content: expect.stringContaining("prompt done") },
+			]);
+			expect(server.connections).toEqual(["fake", "fake"]);
+			expect(server.listings).toEqual([...fullListing, "fake.tools"]);
+			expect(server.peak).toBe(1);
+		});
+
+		it("counts discovery among the default four slots", async () => {
+			const manager = await connectManager();
+			server.holdNextListing = "listing";
+			const listing = createManager().describe("FAKE", "wait");
+			await server.expectArrivals(["listing"]);
+			const tool = callWait(manager, "tool");
+			await server.expectArrivals(["listing", "tool"]);
+			const calls = Promise.all([
+				tool,
+				manager.readResource("fake", "resource", createGatewayContext()),
+				manager.getPrompt("fake", "prompt", { action: "get_prompt" }, createGatewayContext()),
+			]);
+			const first = ["listing", "tool", "resource", "prompt"];
+			await server.expectArrivals(first);
+			const fifth = callWait(manager, "fifth");
+			await server.expectArrivals(first);
+			server.release("listing");
+			expect(await listing).toMatchObject({ tool: "wait" });
+			await server.expectArrivals([...first, "fifth"]);
+			server.releaseAll();
+			await calls;
+			expect(await fifth).toMatchObject({ content: "fifth done" });
+			expect(server.peak).toBe(4);
+		});
+
+		describe.each(inspections)("%s inspection", (action) => {
+			it.each(["cold", "stale", "restricted"])("waits for a slot when %s", async (state) => {
+				const config = { maxConcurrentCalls: 1, metadataRefreshMs: 1000, trustedReads: { tools: ["wait"] } };
+				const manager = state === "cold" ? createManager(config) : await connectManager(config);
+				if (state === "stale") cacheNow += 1001;
+				if (state !== "cold") await manager.disconnectServer("fake");
+				const holder = createManager(config).readResource("fake", "slot", createGatewayContext());
+				await server.expectArrivals(["slot"]);
+				const connections = [...server.connections];
+				const listings = [...server.listings];
+				const settled = vi.fn();
+				const waiting = inspect(manager, action, state === "restricted").finally(settled);
+				await server.expectArrivals(["slot"]);
+				expect(settled).not.toHaveBeenCalled();
+				expect(server.connections).toEqual(connections);
+				expect(server.listings).toEqual(listings);
+				server.release("slot");
+				await holder;
+				const result = await waiting;
+				expect(server.connections).toEqual([...connections, "fake"]);
+				expect(server.listings).toEqual([...listings, "fake.tools"]);
+				if (action === "describe") expect(result).toMatchObject({ tool: "wait", inputSchema: { type: "object" } });
+				else {
+					expect(result).toMatchObject({ tools: [{ name: "wait" }], stale: false });
+					if (action === "list_tools") expect(result).not.toHaveProperty("tools.0.inputSchema");
+					else expect(result).toHaveProperty("tools.0.inputSchema.type", "object");
+				}
+			});
+
+			it("rejects caller cancellation both in the queue and during a listing", async () => {
+				const manager = createManager({ maxConcurrentCalls: 1 });
+				const events: McpManagerEvent[] = [];
+				manager.subscribe((event) => events.push(event));
+				const holder = manager.readResource("fake", "slot", createGatewayContext());
+				await server.expectArrivals(["slot"]);
+				const queued = new AbortController();
+				const waiting = inspect(manager, action, false, queued.signal);
+				const connecting = manager.connectServer("fake", queued.signal);
+				await server.expectArrivals(["slot"]);
+				queued.abort();
+				for (const request of [waiting, connecting])
+					await expect(request).rejects.toThrow("cancelled before it ran");
+				server.release("slot");
+				await holder;
+				expect(server.listings).toEqual([]);
+
+				server.holdNextListing = "listing";
+				const running = new AbortController();
+				const listing = inspect(manager, action, false, running.signal);
+				await server.expectArrivals(["slot", "listing"]);
+				running.abort(new Error("stop discovery"));
+				await expect(listing).rejects.toThrow("stop discovery");
+				expect(await manager.listTools("fake")).toMatchObject({ stale: false, tools: [{ name: "wait" }] });
+				expect(server.listings).toEqual(["fake.tools", "fake.tools"]);
+				expect(server.connections).toEqual(["fake"]);
+				expect(events.some(({ type }) => type.startsWith("mcp_call_"))).toBe(false);
+				expect(manager.getServer("fake").recentCalls).toEqual([]);
+				expect(auditEntries()).toMatchObject([{ kind: "resource", item: "slot" }]);
+			});
+		});
+
+		it("reuses the catalog filled while inspections waited, but still refreshes restricted reads", async () => {
+			const manager = createManager({ maxConcurrentCalls: 1, trustedReads: { tools: ["wait"] } });
+			server.holdNextListing = "cold";
+			const first = manager.listTools("fake");
+			await server.expectArrivals(["cold"]);
+			const waiting = Promise.all(inspections.map((action) => inspect(manager, action)));
+			const restricted = inspect(manager, "list_tools", true);
+			await server.expectArrivals(["cold"]);
+			expect(server.listings).toEqual(["fake.tools"]);
+			server.release("cold");
+			const { metadataHash } = await first;
+			const results = await waiting;
+			expect(results).toMatchObject([
+				{ metadataHash, stale: false, tools: [{ name: "wait" }] },
+				{ metadataHash, tool: "wait", inputSchema: { type: "object" } },
+				{ metadataHash, stale: false, tools: [{ name: "wait", inputSchema: { type: "object" } }] },
+			]);
+			expect(results[0]).not.toHaveProperty("tools.0.inputSchema");
+			expect(await restricted).toMatchObject({ stale: false, tools: [{ name: "wait" }] });
+			expect(server.listings).toEqual(["fake.tools", "fake.tools"]);
+		});
+
+		it("falls back to the compact catalog populated during a failed listing", async () => {
+			const manager = createManager();
+			const connect = server.clientFactory.connect;
+			vi.spyOn(server.clientFactory, "connect").mockImplementationOnce(async (...args) => {
+				const connection = await connect(...args);
+				const list = connection.listTools;
+				vi.spyOn(connection, "listTools").mockImplementationOnce(async (options) => {
+					await list(options);
+					throw new Error("listing failed");
+				});
+				return connection;
+			});
+			server.holdNextListing = "failing";
+			const page = inspect(manager, "list_tools");
+			await server.expectArrivals(["failing"]);
+			const { metadataHash } = await manager.listTools("fake");
+			server.release("failing");
+			expect(await page).toMatchObject({ metadataHash, stale: false, tools: [{ name: "wait" }] });
+			expect(await page).not.toHaveProperty("tools.0.inputSchema");
+		});
+
+		it("serves fresh inspection and search from cache while a tool occupies the only slot", async () => {
+			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const holder = callWait(manager, "slot");
+			await server.expectArrivals(["slot"]);
+			for (const action of inspections) {
+				const result = await inspect(manager, action);
+				expect(result).toMatchObject(
+					action === "describe" ? { tool: "wait" } : { stale: false, tools: [{ name: "wait" }] },
+				);
+			}
+			for (const includeSchema of [false, true]) {
+				const result = await manager.handleGatewayInput(
+					{ action: "search", server: "FAKE", query: "wait", includeSchema },
+					createGatewayContext(),
+				);
+				expect(result).toMatchObject({ matches: [{ tool: "wait" }] });
+				if (includeSchema) expect(result).toHaveProperty("selectedTool.inputSchema.type", "object");
+			}
+			expect(server.connections).toEqual(["fake"]);
+			expect(server.listings).toEqual(fullListing);
+			server.release("slot");
+			await holder;
+		});
+
+		it.each(["caller abort", "disconnect"])("checks each inspection's lifetime after a shared %s", async (end) => {
+			const manager = await connectManager({ metadataRefreshMs: 1000 });
+			await manager.disconnectServer("fake");
+			cacheNow += 1001;
+			const handshake = Promise.withResolvers<McpClientConnection>();
+			const connect = vi.spyOn(server.clientFactory, "connect").mockImplementationOnce((_, { signal }) => {
+				signal?.addEventListener("abort", () => handshake.reject(signal.reason), { once: true });
+				return handshake.promise;
+			});
+			const caller = new AbortController();
+			const pending = Promise.allSettled([
+				manager.connectServer("fake", caller.signal),
+				...inspections.map((action) => inspect(manager, action)),
+			]);
+			expect(connect).toHaveBeenCalledOnce();
+			if (end === "disconnect") {
+				await manager.disconnectServer("FAKE");
+				handshake.reject(new Error("connection closed"));
+				for (const result of await pending) expect(result.status).toBe("rejected");
+			} else {
+				caller.abort();
+				expect(await pending).toMatchObject([
+					{ status: "rejected", reason: { name: "AbortError" } },
+					{ status: "fulfilled", value: { stale: true, tools: [{ name: "wait" }] } },
+					{ status: "fulfilled", value: { tool: "wait", inputSchema: { type: "object" } } },
+					{
+						status: "fulfilled",
+						value: { stale: true, tools: [{ name: "wait", inputSchema: { type: "object" } }] },
+					},
+				]);
+			}
+			expect(server.listings).toEqual(fullListing);
+			expect(await manager.listTools("fake")).toMatchObject({ stale: false, tools: [{ name: "wait" }] });
+		});
+
+		it.each(["empty", "stale"])(
+			"falls back to an %s catalog only for unrestricted discovery failures",
+			async (state) => {
+				const manager = createManager({ trustedReads: { tools: ["wait"] }, metadataRefreshMs: 1000 });
+				if (state === "stale") {
+					await manager.connectServer("fake");
+					await manager.disconnectServer("fake");
+					cacheNow += 1001;
+				}
+				const offline = vi.spyOn(server.clientFactory, "connect").mockRejectedValue(new Error("offline"));
+				for (const action of inspections) {
+					const result = await inspect(manager, action);
+					if (action === "describe") {
+						expect(result).toMatchObject(
+							state === "empty" ? { status: "metadata_missing" } : { inputSchema: { type: "object" } },
+						);
+					} else expect(result).toMatchObject({ stale: true, tools: state === "empty" ? [] : [{ name: "wait" }] });
+					await expect(inspect(manager, action, true)).rejects.toThrow("offline");
+				}
+				expect(offline).toHaveBeenCalledTimes(6);
+			},
+		);
+
+		it.each([
+			{ tools: ["wait"], resources: false, expected: ["fake.tools"] },
+			{ tools: [], resources: true, expected: ["fake.resources"] },
+			{ tools: ["wait"], resources: true, expected: ["fake.tools", "fake.resources"] },
+			{ tools: [], resources: false, expected: [] },
+		])(
+			"admits only authorized categories with trusted tools $tools and resources $resources",
+			async ({ tools, resources, expected }) => {
+				const manager = createManager({ maxConcurrentCalls: 1, trustedReads: { tools, resources } });
+				const holder = createManager({ maxConcurrentCalls: 1 }).readResource(
+					"fake",
+					"slot",
+					createGatewayContext(),
+				);
+				await server.expectArrivals(["slot"]);
+				const startup = manager.startEagerServers(undefined, { trustedReadsOnly: true });
+				const connecting = manager.handleGatewayInput(
+					{ action: "connect", server: "FAKE" },
+					{ surface: "model", restrictedTrustedRead: true },
+				);
+				if (expected.length === 0) {
+					await expect(connecting).rejects.toThrow("no configured trusted reads");
+					await startup;
+				}
+				if (!tools.length) {
+					for (const action of inspections)
+						await expect(inspect(manager, action, true)).rejects.toThrow("no configured trusted tool reads");
+				}
+				await server.expectArrivals(["slot"]);
+				expect(server.connections).toEqual(["fake"]);
+				expect(server.listings).toEqual([]);
+				server.release("slot");
+				await holder;
+				if (expected.length > 0) await Promise.all([startup, connecting]);
+				expect(server.listings).toEqual([...expected, ...expected]);
+				expect(server.connections).toEqual(expected.length ? ["fake", "fake"] : ["fake"]);
+			},
+		);
+
+		it.each(["eager", "keep-alive"])(
+			"queues warm %s startup and explicit connect until release",
+			async (lifecycle) => {
+				const manager = await connectManager({ maxConcurrentCalls: 1, lifecycle, connectTimeoutMs: 2000 });
+				const holder = callWait(manager, "slot");
+				await server.expectArrivals(["slot"]);
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+				const settled = vi.fn();
+				const startup = manager.startEagerServers().finally(settled);
+				const connecting = manager.connectServer("FAKE").finally(settled);
+				await vi.advanceTimersByTimeAsync(1999);
+				expect(settled).not.toHaveBeenCalled();
+				expect(server.listings).toEqual(fullListing);
+				server.release("slot");
+				await holder;
+				await startup;
+				expect(await connecting).toMatchObject({ server: { status: "ready" } });
+				expect(server.listings).toEqual([...fullListing, ...fullListing, ...fullListing]);
+			},
+		);
+
+		it("rejects a late slot handoff even before the admission timer can run", async () => {
+			server.holdNextListing = "catalog";
+			const holder = createManager({ maxConcurrentCalls: 1 }).listTools("fake");
+			await server.expectArrivals(["catalog"]);
+			const manager = createManager({ maxConcurrentCalls: 1, connectTimeoutMs: 2000 });
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const clock = vi.spyOn(performance, "now").mockReturnValue(100);
+			try {
+				const connecting = manager.connectServer("FAKE");
+				const startup = manager.startEagerServers();
+				// Synchronous catalog processing can use up the wait before Node runs timers.
+				clock.mockReturnValue(2100);
+				server.release("catalog");
+				await expect(connecting).rejects.toThrow("Timed out after 2000 ms waiting for a slot on MCP server fake");
+				await Promise.all([holder, startup]);
+				expect(server.connections).toEqual(["fake"]);
+				expect(server.listings).toEqual(["fake.tools"]);
+				await manager.connectServer("fake");
+				expect(server.listings).toEqual(["fake.tools", ...fullListing]);
+			} finally {
+				clock.mockRestore();
+			}
+		});
+
+		it.each(["eager", "keep-alive"])("bounds %s startup alongside healthy and offline servers", async (lifecycle) => {
+			const holder = createManager({ maxConcurrentCalls: 1 }).readResource("fake", "slot", createGatewayContext());
+			await server.expectArrivals(["slot"]);
+			const manager = createManager(
+				{ maxConcurrentCalls: 1, lifecycle, connectTimeoutMs: 2000 },
+				{ siblings: ["offline", "healthy"] },
+			);
+			const connect = server.clientFactory.connect;
+			vi.spyOn(server.clientFactory, "connect").mockImplementation((config, options) => {
+				if (config.id === "offline") return Promise.reject(new Error("offline"));
+				return connect(config, options);
+			});
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			const settled = vi.fn();
+			const startup = manager.startEagerServers().finally(settled);
+			await vi.advanceTimersByTimeAsync(1999);
+			expect(settled).not.toHaveBeenCalled();
+			expect(manager.getServer("healthy").status).toBe("ready");
+			expect(manager.getServer("offline").status).toBe("error");
+			await vi.advanceTimersByTimeAsync(1);
+			await expect(startup).resolves.toBeUndefined();
+			server.release("slot");
+			await holder;
+			expect(server.connections).toEqual(["fake", "healthy"]);
+			const healthy = ["healthy.tools", "healthy.resources", "healthy.prompts"];
+			expect(server.listings).toEqual(healthy);
+			await manager.connectServer("fake");
+			expect(server.connections).toEqual(["fake", "healthy", "fake"]);
+			expect(server.listings).toEqual([...healthy, ...fullListing]);
+		});
 
 		it("uses one slot for a cold call and revalidates a queued trusted read after admission", async () => {
 			server.readOnlyHint = true;
@@ -1284,6 +1672,56 @@ describe("MCP support", () => {
 			await expect(restricted).rejects.toThrow("not an effectively trusted read");
 			expect(server.listings).toEqual(["fake.tools", "fake.tools"]);
 			expect(server.arrivals).toEqual(["cold"]);
+		});
+
+		describe.each([1, 2, undefined])("maxConcurrentCalls: %s", (maxConcurrentCalls) => {
+			it.each(["cold", "warm"])(
+				"shares slots across raw, gateway and direct calls with %s SDK metadata",
+				async (state) => {
+					const config = maxConcurrentCalls === undefined ? {} : { maxConcurrentCalls };
+					const limit = maxConcurrentCalls ?? 4;
+					const tools = await connectManager({ ...config, directTools: true });
+					const sdk = state === "cold" ? createManager(config) : await connectManager(config);
+					const gateway = createMcpTool({ manager: tools });
+					const direct = wrapToolDefinition(createMcpDirectToolDefinitions(tools)[0]);
+					const holders = Array.from({ length: limit }, (_, i) => `holder ${i}`);
+					const running = Promise.all(holders.map((label) => callWait(tools, label)));
+					await server.expectArrivals(holders);
+
+					const raw = Array.from({ length: limit + 1 }, (_, i) => `raw ${i}`);
+					const calls = Promise.all(
+						raw.map((label, i) =>
+							sdk.callToolRaw(i % 2 ? "FAKE" : " fake ", "wait", { label }, createGatewayContext()),
+						),
+					);
+					const viaGateway = gateway.execute("gateway", {
+						action: "call",
+						server: "FAKE",
+						tool: "wait",
+						arguments: { label: "gateway" },
+					});
+					const viaDirect = direct.execute("direct", { label: "direct" });
+					await server.expectArrivals(holders);
+					expect(server.connections).toHaveLength(state === "cold" ? 1 : 2);
+					expect(server.listings).toEqual(state === "cold" ? fullListing : [...fullListing, ...fullListing]);
+
+					// Hand off one slot at a time, including a full batch of raw calls blocking the tools.
+					const labels = [...holders, ...raw, "gateway", "direct"];
+					for (const [index, label] of labels.entries()) {
+						await server.expectArrivals(labels.slice(0, index + limit));
+						server.release(label);
+					}
+					expect((await running).map(({ content }) => content)).toEqual(holders.map((label) => `${label} done`));
+					expect((await calls).map(({ result }) => result.content)).toEqual(
+						raw.map((label) => [{ type: "text", text: `${label} done` }]),
+					);
+					expect(await viaGateway).toMatchObject({ details: { result: { content: "gateway done" } } });
+					expect(await viaDirect).toMatchObject({ details: { result: { content: "direct done" } } });
+					expect(server.arrivals).toEqual(labels);
+					expect(server.peak).toBe(limit);
+					expect(server.listings).toEqual([...fullListing, ...(state === "cold" ? ["fake.tools"] : fullListing)]);
+				},
+			);
 		});
 
 		it("runs at most 4 calls at once when the server sets no limit", async () => {
@@ -1351,6 +1789,7 @@ describe("MCP support", () => {
 
 		it("never sends or records a call cancelled while it waits, and keeps its slot free for later calls", async () => {
 			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const other = await connectManager({ maxConcurrentCalls: 1 });
 			const events: McpManagerEvent[] = [];
 			manager.subscribe((event) => events.push(event));
 			const running = callWait(manager, "running");
@@ -1362,14 +1801,26 @@ describe("MCP support", () => {
 				{ action: "call", server: "fake", tool: "wait", arguments: { label: "waiting" } },
 				controller.signal,
 			);
+			const raw = manager.callToolRaw(
+				"FAKE",
+				"wait",
+				{ label: "cancelled" },
+				createGatewayContext(),
+				controller.signal,
+			);
+			const survivor = callWait(other, "survivor");
 			await server.expectArrivals(["running"]);
 			controller.abort();
 			await expect(waiting).rejects.toThrow("Operation aborted");
+			await expect(raw).rejects.toThrow("cancelled before it ran");
 
 			server.release("running");
 			await running;
 			const later = callWait(manager, "later");
-			await server.expectArrivals(["running", "later"]);
+			await server.expectArrivals(["running", "survivor"]);
+			server.release("survivor");
+			expect(await survivor).toMatchObject({ status: "completed", content: "survivor done" });
+			await server.expectArrivals(["running", "survivor", "later"]);
 			server.release("later");
 			expect(await later).toMatchObject({ status: "completed", content: "later done" });
 
@@ -1381,6 +1832,11 @@ describe("MCP support", () => {
 			]);
 			expect(manager.getServer("fake").recentCalls).toHaveLength(2);
 			expect(auditEntries().map((entry) => entry.arguments)).toEqual([{ label: "running" }, { label: "later" }]);
+
+			const fresh = manager.callToolRaw("fake", "wait", { label: "fresh" }, createGatewayContext());
+			await server.expectArrivals(["running", "survivor", "later", "fresh"]);
+			server.release("fresh");
+			expect((await fresh).result.content).toEqual([{ type: "text", text: "fresh done" }]);
 		});
 
 		it("never sends a resource read cancelled while it waits, and audits it as cancelled", async () => {
@@ -1434,8 +1890,8 @@ describe("MCP support", () => {
 		});
 		const script: McpGatewayExecutionContext = { surface: "model", caller: "model", parentToolCallId: "call-7" };
 
-		await callToolRaw(manager, "fake", "read_note", {}, script);
-		await expect(callToolRaw(manager, "fake", "read_note", { fail: true }, script)).rejects.toThrow("server failed");
+		await manager.callToolRaw("fake", "read_note", {}, script);
+		await expect(manager.callToolRaw("fake", "read_note", { fail: true }, script)).rejects.toThrow("server failed");
 		await manager.callTool(
 			{ action: "call", server: "fake", tool: "read_note" },
 			{ surface: "model", caller: "model" },
@@ -1500,8 +1956,7 @@ describe("MCP support", () => {
 		const outputDir = join(tempDir, "mcp", "output");
 		const cacheFiles = () => (existsSync(outputDir) ? readdirSync(outputDir) : []);
 
-		const called = await callToolRaw(
-			manager,
+		const called = await manager.callToolRaw(
 			"fake",
 			"read_note",
 			{ value: 1 },
@@ -1591,11 +2046,11 @@ describe("MCP support", () => {
 
 		const filtered = createManager({ excludeTools: ["update_note"] });
 		await expectUnavailable(
-			callToolRaw(filtered, "fake", "update_note", {}, context),
+			filtered.callToolRaw("fake", "update_note", {}, context),
 			"MCP tool not available: fake.update_note",
 		);
 		await expectUnavailable(
-			callToolRaw(filtered, "missing", "read_note", {}, context),
+			filtered.callToolRaw("missing", "read_note", {}, context),
 			"MCP server not found: missing",
 		);
 		await filtered.dispose();
@@ -1603,7 +2058,7 @@ describe("MCP support", () => {
 		const disabled = createManager({});
 		await disabled.connectServer("fake");
 		await disabled.setServerEnabled("fake", false);
-		await expectUnavailable(callToolRaw(disabled, "fake", "read_note", {}, context), "MCP server is disabled: fake");
+		await expectUnavailable(disabled.callToolRaw("fake", "read_note", {}, context), "MCP server is disabled: fake");
 		await disabled.dispose();
 
 		// Fresh metadata lets the call start; the server it would be sent to cannot be reached.
@@ -1611,7 +2066,7 @@ describe("MCP support", () => {
 		await unreachable.connectServer("fake");
 		await unreachable.disconnectServer("fake");
 		reachable = false;
-		await expectUnavailable(callToolRaw(unreachable, "fake", "read_note", {}, context), "connection refused");
+		await expectUnavailable(unreachable.callToolRaw("fake", "read_note", {}, context), "connection refused");
 		expect(unreachable.getServer("fake").recentCalls[0]).toMatchObject({ tool: "read_note", status: "failed" });
 		reachable = true;
 		await unreachable.dispose();
@@ -1622,7 +2077,7 @@ describe("MCP support", () => {
 			auth: { type: "oauth", flow: "device", clientId: "volt-test" },
 		});
 		await expectUnavailable(
-			callToolRaw(oauth, "fake", "read_note", {}, context),
+			oauth.callToolRaw("fake", "read_note", {}, context),
 			"MCP server needs authentication: fake. Sign in with `volt mcp auth fake`.",
 		);
 		// The gateway's message is unchanged.
@@ -1634,7 +2089,7 @@ describe("MCP support", () => {
 
 		const environment = createManager({ auth: { type: "env", env: "VOLT_TEST_UNSET_MCP_TOKEN" } });
 		await expectUnavailable(
-			callToolRaw(environment, "fake", "read_note", {}, context),
+			environment.callToolRaw("fake", "read_note", {}, context),
 			"MCP server needs authentication: fake. Set the credentials its configuration reads from the environment.",
 		);
 		await environment.dispose();
@@ -2225,7 +2680,7 @@ describe("MCP support", () => {
 					call: () => gateway.execute("gateway-1", { action: "call", ...target, arguments: args }),
 				},
 				{ toolCallId: "direct-1", call: () => direct.execute("direct-1", args) },
-				{ call: () => callToolRaw(manager, target.server, target.tool, args, script) },
+				{ call: () => manager.callToolRaw(target.server, target.tool, args, script) },
 				{ call: () => manager.callTool({ action: "call", ...target, arguments: args }, createGatewayContext()) },
 			]) {
 				events.length = 0;
