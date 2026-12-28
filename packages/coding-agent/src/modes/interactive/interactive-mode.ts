@@ -4281,6 +4281,18 @@ export class InteractiveMode {
 			}
 			if (text === "/transcript") {
 				this.editor.setText("");
+				const renderer = this.renderer;
+				if (renderer.mode === "regular") {
+					// Paint the cleared editor before the viewer saves the screen. Removing the suggestion
+					// must not clear shell scrollback that the transcript cannot replay.
+					const clearOnShrink = renderer.getClearOnShrink();
+					renderer.setClearOnShrink(false);
+					try {
+						renderer.renderNow();
+					} finally {
+						renderer.setClearOnShrink(clearOnShrink);
+					}
+				}
 				this.openTranscriptViewer();
 				return;
 			}

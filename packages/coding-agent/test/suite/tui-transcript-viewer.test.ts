@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
 import { stripAnsi } from "../../src/utils/ansi.ts";
+import { seedSession } from "../utilities/seed-log.ts";
 import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
 
 type ModeAccess = {
@@ -32,32 +33,6 @@ afterEach(async () => {
 	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
 });
-
-/** A conversation of `count` questions, each with a three-line answer. */
-async function seed(session: AgentSession, count: number): Promise<void> {
-	const model = session.model;
-	if (!model) throw new Error("The session has no model");
-	for (let index = 1; index <= count; index++) {
-		await session.sessionWriter.appendMessage({ role: "user", content: `question ${index}`, timestamp: Date.now() });
-		await session.sessionWriter.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: `answer ${index} line one\n\nanswer ${index} line two` }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-	}
-}
 
 /** A bash call whose 40 lines of output show only once tool output is expanded. */
 async function seedShellCall(session: AgentSession): Promise<void> {
@@ -95,11 +70,61 @@ async function start(
 	count: number,
 	seedMore?: (session: AgentSession) => Promise<void>,
 ): Promise<TuiModeFixture> {
-	const harness = await createTuiHarness({ globalSettings: SETTINGS });
+	const harness = await createTuiHarness({
+		globalSettings: SETTINGS,
+		startup: {
+			// Commit the history in one batch, not two SQLite commits per exchange on long transcripts.
+			seed: async ({ sessionManager }) => {
+				await seedSession(sessionManager, (log) => {
+					for (let index = 1; index <= count; index++) {
+						log.user(`question ${index}`).assistant(`answer ${index} line one\n\nanswer ${index} line two`, {
+							usage: { input: 1, output: 1, totalTokens: 2 },
+						});
+					}
+				});
+			},
+		},
+	});
 	harnesses.push(harness);
-	await seed(harness.startup.session, count);
 	await seedMore?.(harness.startup.session);
-	return harness.startMode({ tuiMode, columns: 80, rows: 20 });
+	const tui = await harness.startMode({ tuiMode, columns: 80, rows: 20, connect: false });
+	tui.terminal.write(`${shellOutput}\r\n`);
+	await tui.connect();
+	return tui;
+}
+
+const shellOutput = "Printed by the shell before Volt";
+const reply = "Completed reply";
+const thought = "Checking the rows";
+const barText = "Transcript · escape/ctrl+c close";
+
+async function startWithTools(): Promise<TuiModeFixture> {
+	return start("regular", 12, async (session) => {
+		await session.sessionWriter.appendMessage({ role: "user", content: "print rows", timestamp: Date.now() });
+		await seedShellCall(session);
+		await session.sessionWriter.appendMessage(fauxAssistantMessage([fauxThinking(thought), fauxText(reply)]));
+	});
+}
+
+/** Leave the command and its completion painted before pressing Enter. */
+async function typeTranscript(tui: TuiModeFixture, text = "/transcript", tab = false): Promise<void> {
+	for (const char of text) tui.terminal.sendInput(char);
+	await waitForScreen(tui, text, "Open the transcript");
+	if (tab) {
+		tui.terminal.sendInput("\t");
+		await waitForScreen(tui, "/transcript");
+	}
+}
+
+function scrollback(tui: TuiModeFixture): string {
+	return tui.terminal.getScrollBuffer().slice(0, -tui.terminal.rows).join("\n");
+}
+
+function expectCleanConversation(screen: string, completedReply: string): void {
+	expect(screen).toContain(completedReply);
+	expect(screen).not.toContain("/trans");
+	expect(screen).not.toContain("Open the transcript");
+	expect(screen).not.toContain("Transcript ·");
 }
 
 describe("the transcript's rows", () => {
@@ -171,29 +196,87 @@ describe("the transcript's rows", () => {
 		expect(shown).not.toContain("Transcript ·");
 	});
 
-	it("#2009 enters with a reply and navigation bar on every route and restores regular scrollback", async () => {
-		const reply = "Completed reply";
-		const thought = "Checking the rows";
-		const tui = await start("regular", 12, async (session) => {
-			await session.sessionWriter.appendMessage({ role: "user", content: "print rows", timestamp: Date.now() });
-			await seedShellCall(session);
-			await session.sessionWriter.appendMessage(fauxAssistantMessage([fauxThinking(thought), fauxText(reply)]));
-		});
-		const access = tui.mode as unknown as ModeAccess;
-		const history = () => tui.terminal.getScrollBuffer().slice(0, -tui.terminal.rows).join("\n");
+	it.each([
+		{ route: "full command" },
+		{ route: "matching prefix", text: "/trans" },
+		{ route: "Tab completion", text: "/trans", tab: true },
+		{ route: "viewer toggles", toggle: true },
+		{ route: "smaller viewer", size: [72, 18] },
+		{ route: "larger viewer", size: [100, 24] },
+	] as const)("#2019 restores a clean conversation before redraw: $route", async ({ text, tab, toggle, size }) => {
+		const tui = await startWithTools();
+		const markers = () =>
+			tui.terminal
+				.getScrollBuffer()
+				.join("\n")
+				.match(/question \d+|answer \d+ line (?:one|two)/g);
 		await waitForScreen(tui, reply);
-		expect(history()).toContain("answer 1 line one");
+		const history = markers();
+		expect(history).toHaveLength(12 * 3);
+		await typeTranscript(tui, text, tab);
+		tui.terminal.sendInput("\r");
+		await waitForScreen(tui, reply, barText);
+		if (toggle) {
+			tui.terminal.sendInput(EXPAND_TURNS);
+			await waitForScreen(tui, barText, "ctrl+o to expand", thought);
+			tui.terminal.sendInput(TOGGLE_TOOL_OUTPUT);
+			await waitForScreen(tui, barText, "out 40");
+			tui.terminal.sendInput(TOGGLE_THINKING);
+			await waitForScreen(tui, barText, reply, "Thinking blocks: hidden");
+		}
+		if (size) {
+			tui.terminal.resize(size[0], size[1]);
+			await waitForScreen(tui, reply, barText);
+			expect(tui.terminal.getViewport().at(-1)).toContain(barText);
+		}
+
 		const writes = vi.spyOn(tui.terminal, "write");
-		const barText = "Transcript · escape/ctrl+c close";
+		tui.terminal.sendInput(ESC);
+		// Hold the replacement renderer before yielding: only the terminal's restored screen can be visible.
+		const lease = tui.ui.suspendRendering();
+		try {
+			await tui.terminal.flush();
+			expect(writes).toHaveBeenCalledWith(expect.stringContaining("\x1b[?1049l"));
+			expect(tui.ui.mode).toBe("regular");
+			expect(tui.ui.getRenderMetrics().frames).toBe(0);
+			expectCleanConversation(tui.screen(), reply);
+			expect(markers()).toEqual(history);
+		} finally {
+			lease.release();
+		}
+
+		await vi.waitFor(() => expect(tui.ui.getRenderMetrics().frames).toBeGreaterThan(0));
+		const restored = await waitForScreen(tui, reply);
+		expectCleanConversation(restored, reply);
+		if (toggle) expect(restored).toContain("Thinking blocks: hidden");
+		expect(markers()).toEqual(history);
+		expect(tui.ui.getFocusedComponent()).toBe((tui.mode as unknown as ModeAccess).editor);
+		for (const char of "next draft") tui.terminal.sendInput(char);
+		expectCleanConversation(await waitForScreen(tui, "next draft"), reply);
+	});
+
+	it("#2009 enters with a reply and navigation bar on every route and restores regular scrollback", async () => {
+		const tui = await startWithTools();
+		const access = tui.mode as unknown as ModeAccess;
+		await waitForScreen(tui, reply);
+		expect(scrollback(tui)).toContain("answer 1 line one");
+		const writes = vi.spyOn(tui.terminal, "write");
+		const draft = "unsubmitted draft";
+		for (const char of draft) tui.terminal.sendInput(char);
+		await waitForScreen(tui, draft);
 		for (const [route, ...visible] of [
 			[EXPAND_TURNS, "$ seq 40", thought, "Finished turns: expanded"],
 			[TOGGLE_TOOL_OUTPUT, "out 40", thought],
 			[TOGGLE_THINKING, "out 40", "Thinking...", "Thinking blocks: hidden"],
 			["/transcript", "out 40", "Thinking..."],
 		] as const) {
+			if (route === "/transcript") {
+				tui.mode.clearEditor();
+				await typeTranscript(tui);
+			}
 			writes.mockClear();
-			if (route === "/transcript") await tui.submit(route);
-			else tui.terminal.sendInput(route);
+			tui.terminal.sendInput(route === "/transcript" ? "\r" : route);
+			expect(writes).not.toHaveBeenCalledWith(expect.stringContaining("\x1b[?1049h"));
 			const shown = await waitForScreen(tui, reply, barText, ...visible);
 			expect(access.renderer.mode).toBe("fullscreen");
 			const bar = tui.ui.getFocusedComponent();
@@ -220,27 +303,34 @@ describe("the transcript's rows", () => {
 			tui.terminal.sendInput(ESC);
 			await vi.waitFor(() => expect(access.renderer.mode).toBe("regular"));
 			expect(tui.ui.getFocusedComponent()).toBe(access.editor);
-			expect(await waitForScreen(tui, reply)).not.toContain("Transcript ·");
-			expect(history()).toContain("answer 1 line one");
+			const restored = await waitForScreen(tui, reply);
+			expect(restored).not.toContain("Transcript ·");
+			if (route !== "/transcript") expect(restored).toContain(draft);
+			expect(scrollback(tui)).toContain("answer 1 line one");
 		}
 	});
 
-	it("exits from the /transcript viewer as regular mode does, without starting the terminal again", async () => {
-		const tui = await start("regular", 2);
-		const access = tui.mode as unknown as ModeAccess;
-		await waitForScreen(tui, "answer 2 line two");
-		await tui.submit("/transcript");
-		await waitForScreen(tui, "Transcript", "answer 2 line two");
-		const terminalStart = vi.spyOn(tui.terminal, "start");
+	it.each([false, true])(
+		"exits from the /transcript viewer without clearing scrollback or restarting input (clearOnShrink: %s)",
+		async (clearOnShrink) => {
+			const tui = await start("regular", 2);
+			await waitForScreen(tui, "answer 2 line two");
+			tui.ui.setClearOnShrink(clearOnShrink);
+			await typeTranscript(tui);
+			expect(scrollback(tui)).toContain(shellOutput);
+			tui.terminal.sendInput("\r");
+			await waitForScreen(tui, barText, "answer 2 line two");
+			const terminalStart = vi.spyOn(tui.terminal, "start");
 
-		tui.mode.stop("resume-hint");
-		await tui.terminal.flush();
-		expect(terminalStart).not.toHaveBeenCalled();
-		expect(access.renderer.mode).toBe("regular");
-		const left = tui.screen();
-		expect(left).toContain("answer 2 line two");
-		expect(left).not.toContain("Transcript ·");
-	});
+			tui.mode.stop("resume-hint");
+			await tui.terminal.flush();
+			expect(terminalStart).not.toHaveBeenCalled();
+			expect(tui.ui.mode).toBe("regular");
+			expect(tui.ui.getClearOnShrink()).toBe(clearOnShrink);
+			expectCleanConversation(tui.screen(), "answer 2 line two");
+			expect(scrollback(tui)).toContain(shellOutput);
+		},
+	);
 
 	it("toggles tool output and thinking blocks from the /transcript viewer, which stays open", async () => {
 		const tui = await start("regular", 1, seedShellCall);
