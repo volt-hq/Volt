@@ -54,7 +54,14 @@ import { WorkerDaemonClient } from "../src/daemon/worker/daemon-client.ts";
 import { WORKER_CLOSE_TIMEOUT_MS, WorkerOpenError } from "../src/daemon/worker-registry.ts";
 import { holdShutdowns, shutdownRecord } from "./fixtures/held-shutdown-extension.ts";
 import { spawnFlagRecord } from "./fixtures/spawn-flag-extension.ts";
-import { createDaemonHarness, type DaemonHarness, type DaemonHarnessOptions } from "./suite/daemon-harness.ts";
+import {
+	connectHeadlessTui,
+	createDaemonHarness,
+	type DaemonClientHarness,
+	type DaemonHarness,
+	type DaemonHarnessOptions,
+	daemonImplementations,
+} from "./suite/daemon-harness.ts";
 
 const SPAWN_FLAG_EXTENSION_PATH = realpathSync.native(
 	fileURLToPath(new URL("./fixtures/spawn-flag-extension.ts", import.meta.url)),
@@ -87,6 +94,26 @@ async function startHarness(): Promise<DaemonHarness> {
 
 function spawnOptions(cwd: string, overrides: Partial<WorkerSpawnOptions> = {}): WorkerSpawnOptions {
 	return { env: {}, config: {}, cwd, persist: true, session: {}, ...overrides };
+}
+
+/** Client-only cases use the same isolated terminal environment for either daemon. */
+function forDaemon(
+	name: string,
+	run: (harness: DaemonClientHarness, spawn: WorkerSpawnOptions) => Promise<void>,
+	options: { detachedRuntimeTtlMs?: number; timeoutMs?: number } = {},
+): void {
+	it.each(daemonImplementations())(
+		`[%s] ${name}`,
+		async (implementation) => {
+			const harness = await createDaemonHarness({
+				implementation,
+				detachedRuntimeTtlMs: options.detachedRuntimeTtlMs,
+			});
+			cleanups.push(() => harness.dispose());
+			await run(harness, spawnOptions(harness.workspacePath, { env: harness.workerEnv }));
+		},
+		options.timeoutMs ?? 60_000,
+	);
 }
 
 /** Open `request` as a TUI and connect a protocol client on its stream. */
@@ -316,15 +343,10 @@ describe("conversations TUIs open in workers", () => {
 		}
 	}, 30000);
 
-	it("serves a TUI's new conversation from the worker its open spawned, on the local profile", async () => {
-		const harness = await startHarness();
+	forDaemon("serves and persists a new TUI conversation on the local profile", async (harness, spawn) => {
 		harness.faux.setResponses([fauxAssistantMessage("hello from the TUI's worker")]);
-		const tui = await harness.connect("tui");
-		const { opened, client } = await openTui(tui, {
-			target: { kind: "new" },
-			spawn: spawnOptions(harness.workspacePath),
-			clientKey: "tui-1",
-		});
+		const tui = await connectHeadlessTui(harness);
+		const { opened, client } = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
 		expect(opened).toMatchObject({ selection: "created", workspaceName: "ws", spawned: true, ignoredOptions: [] });
 		expect(client.conversation).toBe(opened.sessionId);
 
@@ -354,7 +376,7 @@ describe("conversations TUIs open in workers", () => {
 		await client.stop();
 		await expect.poll(async () => (await harness.status()).workers[0]?.clients.local, { timeout: 10_000 }).toBe(0);
 		expect((await harness.status()).workers).toHaveLength(1);
-	}, 60_000);
+	});
 
 	it("resolves a stored conversation from its summary and leaves transcript loading to its worker", async () => {
 		const harness = await startHarness();
@@ -384,14 +406,9 @@ describe("conversations TUIs open in workers", () => {
 		expect(readOnly).not.toHaveBeenCalled();
 	}, 60_000);
 
-	it("tells its TUI the host shut down when the daemon stops", async () => {
-		const harness = await startHarness();
-		const tui = await harness.connect("tui");
-		const { client } = await openTui(tui, {
-			target: { kind: "new" },
-			spawn: spawnOptions(harness.workspacePath),
-			clientKey: "tui-1",
-		});
+	forDaemon("tells its TUI the host shut down when the daemon stops", async (harness, spawn) => {
+		const tui = await connectHeadlessTui(harness);
+		const { client } = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
 		const frames: HostFrame[] = [];
 		client.onFrame((frame) => frames.push(frame));
 		expect(await harness.shutdown()).toBe(0);
@@ -400,25 +417,21 @@ describe("conversations TUIs open in workers", () => {
 			() => expect(frames).toContainEqual(expect.objectContaining({ type: "ended", reason: "shutdown" })),
 			{ timeout: 10_000 },
 		);
-	}, 60_000);
+	});
 
-	it("attaches a second TUI to the live worker: its session-level options apply, and the spawn-only ones it kept are named", async () => {
-		const harness = await startHarness();
-		const first = await harness.connect("tui");
+	forDaemon("applies a second TUI's session options and names ignored spawn options", async (harness, spawn) => {
+		const first = await connectHeadlessTui(harness);
 		const opener = await openTui(first, {
 			target: { kind: "new" },
-			spawn: spawnOptions(harness.workspacePath, { config: { tools: ["read", "bash"] } }),
+			spawn: { ...spawn, config: { tools: ["read", "bash"] } },
 			clientKey: "tui-1",
 		});
 		expect(opener.client.state.planning?.mode ?? "build").toBe("build");
 
-		const second = await harness.connect("tui");
+		const second = await connectHeadlessTui(harness);
 		const attached = await openTui(second, {
 			target: { kind: "session", sessionId: opener.opened.sessionId },
-			spawn: spawnOptions(harness.workspacePath, {
-				config: { tools: ["read"], trust: true },
-				session: { plan: true },
-			}),
+			spawn: { ...spawn, config: { tools: ["read"], trust: true }, session: { plan: true } },
 			clientKey: "tui-2",
 		});
 		expect(attached.opened).toMatchObject({
@@ -435,11 +448,43 @@ describe("conversations TUIs open in workers", () => {
 		await vi.waitFor(() => expect(opener.client.state.planning?.mode).toBe("plan"), { timeout: 10_000 });
 		const [worker] = (await harness.status()).workers;
 		expect(worker).toMatchObject({ sessionIds: [opener.opened.sessionId], clients: { local: 2, remote: 0 } });
-	}, 60_000);
+	});
 
-	it("lets only a TUI open a conversation, with absolute paths", async () => {
-		const harness = await startHarness();
-		const request = { target: { kind: "new" as const }, spawn: spawnOptions(harness.workspacePath), clientKey: "c" };
+	forDaemon("renames a sibling only after detach and resumes its transcript", async (harness, spawn) => {
+		harness.faux.setResponses([fauxAssistantMessage("first reply")]);
+		const first = await openTui(await connectHeadlessTui(harness), {
+			target: { kind: "new" },
+			spawn,
+			clientKey: "tui-1",
+		});
+		const { sessionId } = first.opened;
+		await first.client.promptAndWait("first question");
+		const tui = await connectHeadlessTui(harness);
+		const sibling = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-2" });
+		expect(sibling.opened.spawned).toBe(false);
+		const rename = () => sibling.client.intent("set_session_name", { sessionId, name: "Renamed" });
+		await expect(rename()).rejects.toMatchObject({
+			reason: { code: "unavailable", message: expect.stringContaining("is in use") },
+		});
+
+		await first.client.stop();
+		await expect
+			.poll(async () => (await harness.status()).workers, { timeout: 10_000 })
+			.toMatchObject([{ sessionIds: [sessionId, sibling.opened.sessionId], clients: { local: 1 } }]);
+		await rename();
+		const resumed = await openTui(await connectHeadlessTui(harness), {
+			target: { kind: "session", sessionId },
+			spawn,
+			clientKey: "tui-3",
+		});
+		expect(resumed.opened).toMatchObject({ selection: "resumed", sessionId });
+		expect(resumed.client.state.name).toBe("Renamed");
+		expect(JSON.stringify(resumed.client.state.entries)).toContain("first question");
+		expect(assistantTexts(resumed.client)).toEqual(["first reply"]);
+	});
+
+	forDaemon("lets only a TUI open a conversation, with absolute paths", async (harness, spawn) => {
+		const request = { target: { kind: "new" as const }, spawn, clientKey: "c" };
 		expect(await harness.control.request({ type: "conversation_open", ...request })).toMatchObject({
 			type: "error",
 			code: "forbidden",
@@ -448,14 +493,14 @@ describe("conversations TUIs open in workers", () => {
 		await expect(
 			openDaemonConversation(tui, {
 				...request,
-				spawn: spawnOptions(harness.workspacePath, { config: { extensions: ["./relative.ts"] } }),
+				spawn: { ...spawn, config: { extensions: ["./relative.ts"] } },
 			}),
 		).rejects.toMatchObject({ code: "invalid_request" });
-		await expect(openDaemonConversation(tui, { ...request, spawn: spawnOptions("relative/cwd") })).rejects.toThrow(
-			DaemonConversationOpenError,
-		);
+		await expect(
+			openDaemonConversation(tui, { ...request, spawn: { ...spawn, cwd: "relative/cwd" } }),
+		).rejects.toThrow(DaemonConversationOpenError);
 		expect((await harness.status()).workers).toEqual([]);
-	}, 60_000);
+	});
 
 	it("finds the workspace of the working directory, and registers one no workspace contains (D17)", async () => {
 		const harness = await startHarness();
@@ -533,98 +578,102 @@ describe("conversations TUIs open in workers", () => {
 		expect(phone.worker.workerId).not.toBe(worker?.workerId);
 	}, 60_000);
 
-	it("shares one worker among a TUI's conversations up to six, and keeps differing environments and options apart (D11)", async () => {
-		const harness = await startHarness();
-		const tui = await harness.connect("tui");
-		const spawn = spawnOptions(harness.workspacePath, { env: { VOLT_TEST_TERMINAL: "a" } });
-		const opened: ConversationOpened[] = [];
-		for (let index = 0; index < 7; index++) {
-			opened.push((await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" })).opened);
-		}
-		// Six top-level conversations fill a worker; the seventh spawns beside it.
-		expect(opened.map((open) => [open.spawned, open.ignoredOptions])).toEqual([
-			[true, []],
-			[false, []],
-			[false, []],
-			[false, []],
-			[false, []],
-			[false, []],
-			[true, []],
-		]);
-		expect((await harness.status()).workers.map((worker) => worker.sessionIds)).toEqual([
-			opened.slice(0, 6).map((open) => open.sessionId),
-			[opened[6]?.sessionId],
-		]);
+	forDaemon(
+		"shares up to six conversations per compatible worker (D11)",
+		async (harness, base) => {
+			const tui = await connectHeadlessTui(harness);
+			const spawn = { ...base, env: { ...base.env, VOLT_TEST_TERMINAL: "a" } };
+			const opened: ConversationOpened[] = [];
+			for (let index = 0; index < 7; index++) {
+				opened.push((await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" })).opened);
+			}
+			// Six top-level conversations fill a worker; the seventh spawns beside it.
+			expect(opened.map((open) => [open.spawned, open.ignoredOptions])).toEqual([
+				[true, []],
+				[false, []],
+				[false, []],
+				[false, []],
+				[false, []],
+				[false, []],
+				[true, []],
+			]);
+			expect((await harness.status()).workers.map((worker) => worker.sessionIds)).toEqual([
+				opened.slice(0, 6).map((open) => open.sessionId),
+				[opened[6]?.sessionId],
+			]);
 
-		// Another terminal's environment, or other spawn-only options, never share a worker.
-		const terminal = await openTui(tui, {
-			target: { kind: "new" },
-			spawn: spawnOptions(harness.workspacePath, { env: { VOLT_TEST_TERMINAL: "b" } }),
-			clientKey: "tui-2",
-		});
-		const tools = await openTui(tui, {
-			target: { kind: "new" },
-			spawn: { ...spawn, config: { tools: ["read"] } },
-			clientKey: "tui-1",
-		});
-		expect([terminal.opened.spawned, tools.opened.spawned]).toEqual([true, true]);
-		expect((await harness.status()).workers).toHaveLength(4);
-	}, 90_000);
+			// Another terminal's environment, or other spawn-only options, never share a worker.
+			const terminal = await openTui(tui, {
+				target: { kind: "new" },
+				spawn: { ...base, env: { ...base.env, VOLT_TEST_TERMINAL: "b" } },
+				clientKey: "tui-2",
+			});
+			const tools = await openTui(tui, {
+				target: { kind: "new" },
+				spawn: { ...spawn, config: { tools: ["read"] } },
+				clientKey: "tui-1",
+			});
+			expect([terminal.opened.spawned, tools.opened.spawned]).toEqual([true, true]);
+			expect((await harness.status()).workers).toHaveLength(4);
+		},
+		{ timeoutMs: 180_000 },
+	);
 
-	it("closes a detached idle conversation after the TTL while its neighbour serves on, and retires the worker once it hosts nothing (D11)", async () => {
-		const harness = await createDaemonHarness({ detachedRuntimeTtlMs: 300 });
-		cleanups.push(() => harness.dispose());
-		harness.faux.setResponses([fauxAssistantMessage("still here")]);
-		const tui = await harness.connect("tui");
-		const spawn = spawnOptions(harness.workspacePath);
-		const first = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
-		const second = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
-		expect(second.opened.spawned).toBe(false);
-		const [worker] = (await harness.status()).workers;
-		expect(worker?.sessionIds).toEqual([first.opened.sessionId, second.opened.sessionId]);
+	forDaemon(
+		"expires detached sessions and retires the empty worker (D11)",
+		async (harness, spawn) => {
+			harness.faux.setResponses([fauxAssistantMessage("still here")]);
+			const tui = await connectHeadlessTui(harness);
+			const first = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
+			const second = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
+			expect(second.opened.spawned).toBe(false);
+			const [worker] = (await harness.status()).workers;
+			expect(worker?.sessionIds).toEqual([first.opened.sessionId, second.opened.sessionId]);
 
-		// The second conversation's client left: it closes after the TTL, and the first serves on.
-		await second.client.stop();
-		await expect
-			.poll(async () => (await harness.status()).workers.map((candidate) => candidate.sessionIds), {
-				timeout: 15_000,
-			})
-			.toEqual([[first.opened.sessionId]]);
-		// The audit log is appended after the registry dropped the conversation.
-		await vi.waitFor(() =>
-			expect(harness.audit()).toContainEqual(
-				expect.objectContaining({
-					type: "worker_close",
-					success: true,
-					details: expect.objectContaining({ sessionId: second.opened.sessionId, reason: "retention" }),
-				}),
-			),
-		);
-		await first.client.promptAndWait("hi");
-		expect(assistantTexts(first.client)).toEqual(["still here"]);
+			// The second conversation's client left: it closes after the TTL, and the first serves on.
+			await second.client.stop();
+			await expect
+				.poll(async () => (await harness.status()).workers.map((candidate) => candidate.sessionIds), {
+					timeout: 15_000,
+				})
+				.toEqual([[first.opened.sessionId]]);
+			// The audit log is appended after the registry dropped the conversation.
+			await vi.waitFor(() =>
+				expect(harness.audit()).toContainEqual(
+					expect.objectContaining({
+						type: "worker_close",
+						success: true,
+						details: expect.objectContaining({ sessionId: second.opened.sessionId, reason: "retention" }),
+					}),
+				),
+			);
+			await first.client.promptAndWait("hi");
+			expect(assistantTexts(first.client)).toEqual(["still here"]);
 
-		// Its log is free again: reopening it opens it beside the first once more.
-		const reopened = await openTui(tui, {
-			target: { kind: "session", sessionId: second.opened.sessionId },
-			spawn,
-			clientKey: "tui-1",
-		});
-		expect(reopened.opened).toMatchObject({ selection: "resumed", spawned: false });
-		expect((await harness.status()).workers.map((candidate) => candidate.workerId)).toEqual([worker?.workerId]);
+			// Its log is free again: reopening it opens it beside the first once more.
+			const reopened = await openTui(tui, {
+				target: { kind: "session", sessionId: second.opened.sessionId },
+				spawn,
+				clientKey: "tui-1",
+			});
+			expect(reopened.opened).toMatchObject({ selection: "resumed", spawned: false });
+			expect((await harness.status()).workers.map((candidate) => candidate.workerId)).toEqual([worker?.workerId]);
 
-		// Every client left: the worker hosts nothing after the TTL, and retires.
-		await first.client.stop();
-		await reopened.client.stop();
-		await expect.poll(async () => (await harness.status()).workers, { timeout: 15_000 }).toEqual([]);
-		await vi.waitFor(() =>
-			expect(harness.audit()).toContainEqual(
-				expect.objectContaining({
-					type: "worker_stop",
-					details: expect.objectContaining({ workerId: worker?.workerId, reason: "retention", force: false }),
-				}),
-			),
-		);
-	}, 60_000);
+			// Every client left: the worker hosts nothing after the TTL, and retires.
+			await first.client.stop();
+			await reopened.client.stop();
+			await expect.poll(async () => (await harness.status()).workers, { timeout: 15_000 }).toEqual([]);
+			await vi.waitFor(() =>
+				expect(harness.audit()).toContainEqual(
+					expect.objectContaining({
+						type: "worker_stop",
+						details: expect.objectContaining({ workerId: worker?.workerId, reason: "retention", force: false }),
+					}),
+				),
+			);
+		},
+		{ detachedRuntimeTtlMs: 300 },
+	);
 
 	it("opens a conversation again whose close after the TTL hangs: its worker is retired, and its neighbour's running turn still finishes (#1490)", async () => {
 		const { harness, open, worker, sessionId, turns, retire, releaseShutdowns } = await hangingClose(1);

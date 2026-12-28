@@ -63,17 +63,21 @@ Native tests cover stuck closes and retention races (#1490), authority escalatio
 
 ### Shared daemon integration tests
 
-From `packages/daemon`, build `voltd` once and run the same client scenarios against both daemons:
+From `packages/daemon` in Bash, build `voltd` once. Run the five files in default mode, then just the 18 shared cases per daemon (36 total):
 
-```sh
+```bash
 cargo build --locked
 cd ../coding-agent
-VOLT_TEST_DAEMON_IMPL=both node ../../node_modules/vitest/dist/cli.js --run test/daemon-harness.test.ts test/daemon-connector.test.ts
+files=(test/daemon-{harness,connector,tui-workers,workspace-control,worker-process}.test.ts)
+node ../../node_modules/vitest/dist/cli.js --run "${files[@]}"
+VOLT_TEST_DAEMON_IMPL=both node ../../node_modules/vitest/dist/cli.js --run "${files[@]}" -t '\[(typescript|rust)\]'
 ```
 
-`VOLT_TEST_DAEMON_IMPL` selects `typescript` (default), `rust`, or `both` for parameterized cases only. Tests that drive TypeScript internals stay in process. Set `VOLT_TEST_RUST_VOLTD` to an absolute executable path to use a different build. Each Rust case gets a fresh private profile and launches the TypeScript source worker with the harness's faux provider.
+`VOLT_TEST_DAEMON_IMPL` selects `typescript` (default), `rust`, or `both` for parameterized cases only. The name filter excludes TypeScript-only tests. Set `VOLT_TEST_RUST_VOLTD` to an absolute executable path to use a different build.
 
-To share another scenario, use `it.each(daemonImplementations())` and `createDaemonHarness({ implementation })` from `test/suite/daemon-harness.ts`. Use `harness.workerEnv` for `conversation_open`'s `spawn.env` and dispose the harness after the test.
+The shared cases cover the control connection, connector and TUI sessions, workspace registration, Git worktrees, and resuming a persisted conversation after its worker crashes. Each case has a private profile. Rust starts TypeScript source workers; the crash test also uses a separate worker process on the TypeScript daemon. All turns use the harness's faux provider.
+
+To share another scenario, use `it.each(daemonImplementations())` with a `[%s]` label and `createDaemonHarness({ implementation })` from `test/suite/daemon-harness.ts`. For direct TUI opens, use `connectHeadlessTui(harness)` to dismiss startup questions and `harness.workerEnv` for `conversation_open`'s `spawn.env`. Dispose the harness after the test.
 
 ## Performance checks (from `packages/daemon` in a Volt checkout)
 

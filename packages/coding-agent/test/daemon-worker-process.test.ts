@@ -1,7 +1,7 @@
 /**
  * Conversation workers as processes of their own (`ProcessWorkerLauncher`,
  * `volt daemon worker`), started from this checkout's source by a harness
- * daemon in this process: the worker holds its conversation's lock and its
+ * daemon: the worker holds its conversation's lock and its
  * share of the worker gate from another process, keeps its token out of its
  * argv, environment, and log, writes a private log, is replaced after it is
  * killed, finishes its turn and exits when it loses its daemon, and stops
@@ -28,17 +28,23 @@ import { dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
+import { type ConversationOpenRequest, openDaemonConversation } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
 import { ConversationLockedError } from "../src/core/conversation-log/conversation-lock.ts";
-import { SessionManager, type SessionReference } from "../src/core/session-manager.ts";
+import { getDefaultSessionDirPath, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
 import { createDaemonClient } from "../src/daemon/control-client.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
 import { runVoltDaemon } from "../src/daemon/main.ts";
+import { getWorkerLogDirectory } from "../src/daemon/paths.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
 import { holdWorkerGate, waitForWorkerGate } from "../src/daemon/worker-gate.ts";
 import { type LaunchedWorker, ProcessWorkerLauncher, type WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
-import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
+import {
+	connectHeadlessTui,
+	createDaemonHarness,
+	type DaemonHarness,
+	daemonImplementations,
+} from "./suite/daemon-harness.ts";
 import { useBundledDaemonCli } from "./utilities/bundled-daemon-cli.ts";
 import { nativeIrohAvailable, pairPhone } from "./utilities/daemon-phone.ts";
 import {
@@ -360,7 +366,109 @@ describe("a worker's process tree", () => {
 	);
 });
 
+function transcript(client: ProtocolClient) {
+	return client.state.entries.flatMap((entry) => {
+		const message = entry.type === "message" ? entry.payload?.message : undefined;
+		if (message?.role !== "user" && message?.role !== "assistant") return [];
+		const text =
+			typeof message.content === "string"
+				? message.content
+				: message.content.map((block) => ("text" in block ? block.text : "")).join("");
+		return [{ role: message.role, text }];
+	});
+}
+
 describe("a TUI's conversation in a worker process", () => {
+	it.each(daemonImplementations())(
+		"[%s] resumes the persisted TUI conversation on the same daemon after its worker crashes",
+		async (implementation) => {
+			const harness =
+				implementation === "typescript"
+					? await createDaemonHarness({ implementation, workerLauncher: new ProcessWorkerLauncher() })
+					: await createDaemonHarness({ implementation });
+			cleanups.push(() => harness.dispose());
+			harness.faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer")]);
+			const tui = await connectHeadlessTui(harness);
+			const open = async (target: ConversationOpenRequest["target"]) => {
+				const { opened, transport } = await openDaemonConversation(tui, {
+					target,
+					spawn: { cwd: harness.workspacePath, env: harness.workerEnv, config: {}, persist: true, session: {} },
+					clientKey: "tui-1",
+				});
+				const client = new ProtocolClient({ followMoves: "reconnect" });
+				cleanups.push(() => client.stop());
+				await client.connect(transport);
+				expect(client.conversation).toBe(opened.sessionId);
+				return { opened, client };
+			};
+
+			const first = await open({ kind: "new" });
+			const { sessionId } = first.opened;
+			await first.client.promptAndWait("first question", { timeoutMs: 30_000 });
+			const original = transcript(first.client);
+			expect(original).toEqual([
+				{ role: "user", text: "first question" },
+				{ role: "assistant", text: "first answer" },
+			]);
+			const directory = getDefaultSessionDirPath(harness.agentDir);
+			const ref = await SessionManager.findForResume(directory, sessionId);
+			if (!ref) throw new Error("No persisted session to recover");
+			expect(await lockIsFree(ref)).toBe(false);
+
+			// Only signal the process identified by both this private profile's log and its live control endpoint.
+			const before = await harness.status();
+			const live = {
+				state: "live",
+				origin: "tui",
+				workspaceName: harness.workspaceName,
+				sessionIds: [sessionId],
+				clients: { local: 1, remote: 0 },
+			};
+			expect(before.workers).toMatchObject([live]);
+			const [worker] = before.workers;
+			if (!worker?.logPath) throw new Error("No worker process log");
+			const { pid, workerId, logPath } = worker;
+			if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid || pid === before.pid) {
+				throw new Error("Refusing to signal an invalid worker PID");
+			}
+			expect(dirname(logPath)).toBe(getWorkerLogDirectory(harness.agentDir));
+			expect(realpathSync.native(logPath)).toBe(join(getWorkerLogDirectory(harness.agentDir), `${workerId}.log`));
+			expect(readFileSync(logPath, "utf8").includes(`worker ${workerId} pid ${pid} started`)).toBe(true);
+			expect(processIsAlive(pid)).toBe(true);
+			process.kill(pid, "SIGKILL");
+
+			await expect.poll(async () => (await harness.status()).workers, { timeout: 30_000 }).toEqual([]);
+			await expect
+				.poll(() => harness.audit(), { timeout: 10_000 })
+				.toContainEqual(
+					expect.objectContaining({
+						type: "worker_exited",
+						success: false,
+						details: expect.objectContaining({ workerId, reason: "crashed" }),
+					}),
+				);
+			await expect.poll(() => lockIsFree(ref), { timeout: 10_000 }).toBe(true);
+			await first.client.stop();
+
+			const resumed = await open({ kind: "session", sessionId });
+			expect(resumed.opened).toMatchObject({ selection: "resumed", spawned: true, sessionId });
+			const after = await harness.status();
+			expect(after).toMatchObject({ pid: before.pid, startedAtMs: before.startedAtMs, workers: [live] });
+			expect(after.workers[0]?.workerId).not.toBe(workerId);
+			expect(after.workers[0]?.pid).not.toBe(pid);
+			expect(await SessionManager.findForResume(directory, sessionId)).toEqual(ref);
+			expect(await lockIsFree(ref)).toBe(false);
+			expect(transcript(resumed.client)).toEqual(original);
+			await resumed.client.promptAndWait("second question", { timeoutMs: 30_000 });
+			expect(transcript(resumed.client)).toEqual([
+				...original,
+				{ role: "user", text: "second question" },
+				{ role: "assistant", text: "second answer" },
+			]);
+		},
+		PROCESS_TEST_TIMEOUT_MS,
+	);
+
 	it(
 		"runs with the TUI's environment, less the daemon's credentials, and streams the TUI's turn across the processes",
 		async () => {

@@ -99,6 +99,18 @@ export interface DaemonClientHarness {
 	dispose(): Promise<void>;
 }
 
+/** Like DaemonConnector without a UI, dismiss startup questions rather than leaving the open pending. */
+export async function connectHeadlessTui(harness: DaemonClientHarness): Promise<DaemonClient> {
+	const tui = await harness.connect("tui", {
+		onEvent(event) {
+			if (event.type === "conversation_host_request") {
+				void tui.request({ type: "conversation_host_response", requestId: event.requestId }).catch(() => undefined);
+			}
+		},
+	});
+	return tui;
+}
+
 /** Only tests running the daemon in this process have access to its internals. */
 export interface DaemonHarness extends DaemonClientHarness {
 	readonly services: VoltdRuntimeServices;
