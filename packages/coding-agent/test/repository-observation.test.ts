@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import * as readFileOperations from "fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFindTool } from "../src/core/tools/find.ts";
 import { createGrepTool } from "../src/core/tools/grep.ts";
+import { createLsTool } from "../src/core/tools/ls.ts";
 import { createReadTool, type ReadOperations } from "../src/core/tools/read.ts";
 import { withRepositoryObservation } from "../src/core/tools/repository-observation.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH } from "../src/core/tools/truncate.ts";
@@ -45,12 +46,12 @@ class SearchProcess extends EventEmitter {
 	}
 }
 
-function prepareProcess(onStart?: (child: SearchProcess) => void) {
+function prepareProcess(onStart?: (child: SearchProcess, separator: string) => void) {
 	const started = deferred<SearchProcess>();
-	vi.mocked(spawnProcess).mockImplementation(() => {
+	vi.mocked(spawnProcess).mockImplementation((_command, args) => {
 		const child = new SearchProcess();
 		started.resolve(child);
-		if (onStart) queueMicrotask(() => onStart(child));
+		if (onStart) queueMicrotask(() => onStart(child, args.includes("--print0") ? "\0" : "\n"));
 		return child as unknown as ReturnType<typeof spawnProcess>;
 	});
 	return started.promise;
@@ -499,7 +500,12 @@ describe("private repository observations", () => {
 		const managed = await withRepositoryObservation(() => tool.execute("managed", { pattern: "literal" }));
 		expect(ensureTool).not.toHaveBeenCalled();
 		expect(getToolPath).toHaveBeenCalledExactlyOnceWith("rg");
+		expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).not.toContain("--no-config");
 		expect(managed.result).toEqual(await tool.execute("foreground", { pattern: "literal" }));
+		expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).not.toContain("--no-config");
+		const goal = await withRepositoryObservation(() => tool.execute("goal", { pattern: "literal" }), "goal-check");
+		expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).toContain("--no-config");
+		expect(goal.result).toEqual(managed.result);
 		expect(managed.observation).toEqual({
 			kind: "grep",
 			matches: [{ path: join(cwd, "a:12: source.ts"), line: 7, text: "literal:42: [No matches found]" }],
@@ -555,6 +561,205 @@ describe("private repository observations", () => {
 		expect(observation.matches.length).toBeGreaterThan(0);
 		expect(observation.matches.every((match) => match.text === '"'.repeat(GREP_MAX_LINE_LENGTH))).toBe(true);
 		expect(observation.truncated).toBe(true);
+	});
+
+	it.each(["find", "grep"] as const)(
+		"fingerprints complete %s results as a multiset only for goal checks",
+		async (kind) => {
+			const tool = kind === "find" ? createFindTool(cwd) : createGrepTool(cwd);
+			const row = (name: string, line = 2, text = "matched") =>
+				kind === "find" ? join(cwd, name) : matchEvent(join(cwd, name), line, text);
+			const a = row("a.txt");
+			const b = row("b.txt");
+			let output = [a, b, a];
+			let exit = 0;
+			prepareProcess((child, separator) => {
+				if (kind === "find")
+					child.stdout.write(
+						output
+							.filter(Boolean)
+							.map((path) => path + separator)
+							.join(""),
+					);
+				else child.stdout.write(output.join("") + SUMMARY_EVENT);
+				child.close(exit);
+			});
+			const run = (limit = 100) => tool.execute("search", { pattern: "matched", limit });
+			const check = (limit?: number) => withRepositoryObservation(() => run(limit), "goal-check");
+			const managed = await withRepositoryObservation(() => run());
+			const original = await check();
+			expect(managed).not.toHaveProperty("goalQuery");
+			expect(original).toEqual({ ...managed, goalQuery: expect.stringMatching(/^[a-f0-9]{64}$/) });
+			output = [b, a, a];
+			expect((await check()).goalQuery).toBe(original.goalQuery);
+			expect((await check(1)).goalQuery).toBeUndefined();
+			exit = 2;
+			expect((await check()).goalQuery).toBeUndefined();
+			exit = 0;
+			const changes = kind === "find" ? [a + sep] : [row("a.txt", 3), row("a.txt", 2, "matched!")];
+			for (const change of ["", row("c.txt"), ...changes]) {
+				output = [a, b, change];
+				const changed = await check();
+				expect(changed.goalQuery).toBeDefined();
+				expect(changed.goalQuery).not.toBe(original.goalQuery);
+			}
+			output = [];
+			expect((await check()).goalQuery).toBeDefined();
+			expect(ensureTool).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["empty", "nonempty"])(
+		"withholds the find fingerprint on traversal errors even when fd exits successfully (%s)",
+		async (kind) => {
+			let diagnostic = "";
+			prepareProcess((child, separator) => {
+				if (kind === "nonempty") child.stdout.write(join(cwd, "export.md") + separator);
+				if (diagnostic) child.stderr.write(diagnostic);
+				child.close(0);
+			});
+			const tool = createFindTool(cwd);
+			const run = () => tool.execute("find", { pattern: "*.md" });
+			const managed = await withRepositoryObservation(run);
+			expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).not.toContain("--show-errors");
+			const complete = await withRepositoryObservation(run, "goal-check");
+			expect(complete.goalQuery).toBeDefined();
+			diagnostic = `[fd error]: ${join(cwd, "locked")}: Permission denied (os error 13)\n`;
+			const partial = await withRepositoryObservation(run, "goal-check");
+			expect(partial.result).toEqual(managed.result);
+			expect(partial.observation).toMatchObject({ truncated: true });
+			expect(partial.goalQuery).toBeUndefined();
+			expect(vi.mocked(spawnProcess).mock.lastCall?.[1]).toContain("--show-errors");
+			expect(ensureTool).not.toHaveBeenCalled();
+		},
+	);
+
+	it("fingerprints only complete fd entries accepted by the path filter across chunk boundaries", async () => {
+		const tool = createFindTool(cwd);
+		const check = (pattern = "docs/*.md") =>
+			withRepositoryObservation(() => tool.execute("find", { pattern }), "goal-check");
+		let other = "outside";
+		let suffix = "\0";
+		prepareProcess((child) => {
+			child.stdout.write(`${join(cwd, other, "notes.md")}\0${join(cwd, "docs", "exp")}`);
+			child.stdout.write(`ort.md${suffix}`);
+			child.close();
+		});
+		const original = await check();
+		expect(original.goalQuery).toBeDefined();
+		expect(original.observation).toMatchObject({ paths: [join(cwd, "docs", "export.md")] });
+		other = "unrelated";
+		expect((await check()).goalQuery).toBe(original.goalQuery);
+		other = join("docs", "nested\nfolder");
+		expect((await check()).goalQuery).toBe(original.goalQuery);
+		const recursive = await check("docs/**/*.md");
+		expect(recursive.observation).toMatchObject({
+			paths: [join(cwd, other, "notes.md"), join(cwd, "docs", "export.md")],
+		});
+		expect(recursive.goalQuery).toBeDefined();
+		expect(recursive.goalQuery).not.toBe(original.goalQuery);
+		suffix = "";
+		expect((await check()).goalQuery).toBeUndefined();
+	});
+
+	it.each(["find", "grep"] as const)(
+		"hashes %s records beyond the structured JSON budget, not truncated output",
+		async (kind) => {
+			const tool = kind === "find" ? createFindTool(cwd) : createGrepTool(cwd);
+			let tail = "original";
+			prepareProcess((child, separator) => {
+				for (let i = 0; i < 1500; i++) {
+					const path = join(cwd, `${i}.txt`);
+					child.stdout.write(kind === "find" ? path + separator : matchEvent(path, 1, "matched"));
+				}
+				const last = join(cwd, tail);
+				child.stdout.write(kind === "find" ? last + separator : matchEvent(last, 1, "matched"));
+				child.close();
+			});
+			const check = () =>
+				withRepositoryObservation(() => tool.execute("search", { pattern: "matched", limit: 2000 }), "goal-check");
+			const original = await check();
+			expect(original.observation).toMatchObject({ truncated: true });
+			expect(original.goalQuery).toBeDefined();
+			tail = "changed";
+			const changed = await check();
+			expect(changed.observation).toEqual(original.observation);
+			expect(changed.goalQuery).toBeDefined();
+			expect(changed.goalQuery).not.toBe(original.goalQuery);
+			tail = "x".repeat(DEFAULT_MAX_BYTES);
+			expect((await check()).goalQuery).toBeUndefined();
+			expect(ensureTool).not.toHaveBeenCalled();
+		},
+	);
+
+	it("includes the rg match and displayed context but not undisplayed lines or clipped excerpts", async () => {
+		const path = join(cwd, "source.txt");
+		let match = "needle";
+		prepareProcess((child) => {
+			child.stdout.write(matchEvent(path, 2, match));
+			child.close();
+		});
+		const check = async (before: string, last: string) => {
+			await writeFile(path, `${before}\nneedle\nafter\n${last}`);
+			return withRepositoryObservation(
+				() => createGrepTool(cwd).execute("grep", { pattern: "needle", context: 1 }),
+				"goal-check",
+			);
+		};
+		const original = await check("before", "last");
+		expect(original.goalQuery).toBeDefined();
+		expect((await check("before", "unrelated")).goalQuery).toBe(original.goalQuery);
+		const changed = await check("changed", "last");
+		expect(changed.observation).toEqual(original.observation);
+		expect(changed.goalQuery).toBeDefined();
+		expect(changed.goalQuery).not.toBe(original.goalQuery);
+		match = "needle changed before the context read";
+		const sameDisplay = await check("before", "last");
+		expect(sameDisplay.result).toEqual(original.result);
+		expect(sameDisplay.observation).toEqual(original.observation);
+		expect(sameDisplay.goalQuery).toBeDefined();
+		expect(sameDisplay.goalQuery).not.toBe(original.goalQuery);
+		expect((await check("x".repeat(GREP_MAX_LINE_LENGTH + 1), "last")).goalQuery).toBeUndefined();
+		expect(ensureTool).not.toHaveBeenCalled();
+	});
+
+	it("distinguishes listing entries, directories and embedded newlines and skips incomplete listings", async () => {
+		let entries: string[] = [];
+		let directory = false;
+		const tool = createLsTool(cwd, {
+			operations: {
+				exists: () => true,
+				readdir: () => [...entries],
+				stat: (path) => {
+					if (path === join(cwd, "gone")) throw new Error("gone");
+					return { isDirectory: () => path === cwd || directory };
+				},
+			},
+		});
+		const check = (limit = 500) => withRepositoryObservation(() => tool.execute("ls", { limit }), "goal-check");
+		const empty = await check();
+		expect(empty.goalQuery).toBeDefined();
+		entries = ["gone"];
+		expect(await check()).toEqual({ result: empty.result });
+		entries = ["a", "b"];
+		const original = await check();
+		expect(original.goalQuery).toBeDefined();
+		expect(await withRepositoryObservation(() => tool.execute("ls", {}))).toEqual({ result: original.result });
+		expect((await check(1)).goalQuery).toBeUndefined();
+		directory = true;
+		const directories = await check();
+		expect(directories.goalQuery).toBeDefined();
+		expect(directories.goalQuery).not.toBe(original.goalQuery);
+		directory = false;
+		entries = ["a\nb"];
+		const single = await check();
+		expect(single.result).toEqual(original.result);
+		expect(single.goalQuery).toBeDefined();
+		expect(single.goalQuery).not.toBe(original.goalQuery);
+		entries = ["a", "gone"];
+		expect((await check()).goalQuery).toBeUndefined();
+		entries = ["x".repeat(DEFAULT_MAX_BYTES + 1)];
+		expect((await check()).goalQuery).toBeUndefined();
 	});
 
 	it.each(["find", "grep"] as const)("returns structured empty %s results", async (kind) => {

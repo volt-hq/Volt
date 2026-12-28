@@ -5,6 +5,7 @@ import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { pathExists, resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentLs } from "./query-presenters.ts";
+import { getRepositoryObservationContext } from "./repository-observation.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
 
@@ -68,6 +69,7 @@ export function createLsToolDefinition(
 			_onUpdate?,
 			_ctx?,
 		) {
+			const observation = getRepositoryObservationContext();
 			return new Promise((resolve, reject) => {
 				if (signal?.aborted) {
 					reject(new Error("Operation aborted"));
@@ -110,7 +112,9 @@ export function createLsToolDefinition(
 						// Format entries with directory indicators.
 						const results: string[] = [];
 						let entryLimitReached = false;
+						let skipped = false;
 						for (const entry of entries) {
+							if (signal?.aborted) return;
 							if (results.length >= effectiveLimit) {
 								entryLimitReached = true;
 								break;
@@ -122,7 +126,8 @@ export function createLsToolDefinition(
 								const entryStat = await ops.stat(fullPath);
 								if (entryStat.isDirectory()) suffix = "/";
 							} catch {
-								// Skip entries we cannot stat.
+								// Skip entries we cannot stat, but do not certify a partial listing.
+								skipped = true;
 								continue;
 							}
 							results.push(entry + suffix);
@@ -130,14 +135,14 @@ export function createLsToolDefinition(
 
 						signal?.removeEventListener("abort", onAbort);
 
+						const rawOutput = results.join("\n");
+						// Apply byte truncation. There is no separate line limit because entry count is already capped.
+						const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+						if (!skipped && !entryLimitReached && !truncation.truncated) observation?.captureGoalQuery?.(results);
 						if (results.length === 0) {
 							resolve({ content: [{ type: "text", text: "(empty directory)" }] });
 							return;
 						}
-
-						const rawOutput = results.join("\n");
-						// Apply byte truncation. There is no separate line limit because entry count is already capped.
-						const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
 						let output = truncation.content;
 						const details: LsToolDetails = {};
 						// Build actionable notices for truncation and entry limits.

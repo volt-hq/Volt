@@ -5,6 +5,8 @@
 
 import { execFileSync } from "node:child_process";
 import {
+	appendFileSync,
+	chmodSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -55,6 +57,7 @@ import { BUILTIN_PRESENTERS } from "../../src/core/tools/presenters.ts";
 import { createReadToolDefinition } from "../../src/core/tools/read.ts";
 import * as truncate from "../../src/core/tools/truncate.ts";
 import { presentToolCall } from "../../src/core/ui/presentation.ts";
+import * as toolsManager from "../../src/utils/tools-manager.ts";
 import { appendsEntryType } from "../utilities/faulty-log.ts";
 import { encodeSolidPng } from "../utilities/test-images.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
@@ -683,6 +686,7 @@ describe("the session that checks a goal", () => {
 		["every read-only tool with bash", ["deploy"], undefined, ["read", "grep", "find", "ls", "inspect"]],
 		["only its own tools without bash", ["deploy"], ["read", "edit", "deploy"], ["read"]],
 		["no tool an extension replaced", ["bash", "read"], ["bash", "read"], []],
+		["no replaced query", ["grep", "find", "ls"], ["read", "grep", "find", "ls"], ["read"]],
 	])("may use %s", async (_name, extensions, active, offered) => {
 		const { harness } = await withGoal({}, { extensionFactories: extensions.map(extensionTool) });
 		if (active) harness.session.setActiveToolsByName(active);
@@ -1010,7 +1014,47 @@ function expectNotCounted(harness: Harness, goal: GoalState) {
 	expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal]);
 }
 
+const queries: { name: string; args: ToolCall["arguments"] }[] = [
+	{ name: "grep", args: { path: "docs", pattern: "CSV" } },
+	{ name: "find", args: { path: "docs", pattern: "*.md" } },
+	{ name: "ls", args: { path: "docs" } },
+];
+
 describe.each(["first", "replacement"])("file evidence on a %s check", (attempt) => {
+	describe.each(queries)("a cited $name", ({ name, args }) => {
+		it.each([
+			{ verdict: "complete", empty: false },
+			{ verdict: "complete", empty: true },
+			{ verdict: "gap", empty: false },
+			{ verdict: "gap", empty: true },
+			{ verdict: "third gap", empty: false },
+			{ verdict: "third gap", empty: true },
+		])("refuses a stale $verdict (initially empty: $empty)", async ({ verdict, empty }) => {
+			const { harness, checkers, goal } = await withGoal({ checks: verdict === "third gap" ? 2 : 0 });
+			mkdirSync(join(harness.tempDir, "docs"));
+			const path = join(harness.tempDir, "docs", "export.md");
+			if (!empty) writeFileSync(path, "CSV export");
+			if (attempt === "replacement") {
+				writeFileSync(join(harness.tempDir, "sample.csv"), "name");
+				await interrupt(harness, read("sample.csv"), record("1", "Exported"));
+			}
+			const gap = verdict === "complete" ? undefined : { id: "2", note: "Missing column list" };
+			const requests: Context[] = [];
+			await finish(harness, [
+				capture(requests, respond(fauxToolCall(name, args))),
+				record("2", privateNote, ["obs:1"], gap?.note),
+				() => {
+					if (empty) writeFileSync(path, "CSV columns: name");
+					else unlinkSync(path);
+					return report(gap ? [gap] : []);
+				},
+			]);
+			expect(documentOf(requests[0]).priorReview?.remaining).toEqual(attempt === "replacement" ? ["2"] : undefined);
+			expect(recordResults(checkers.at(-1)!)).toEqual([currentOnly]);
+			expectNotCounted(harness, goal);
+		});
+	});
+
 	it.each([
 		{ source: "missing", verdict: "complete", change: "cited" },
 		{ source: "missing", verdict: "gap", change: "cited" },
@@ -1025,6 +1069,9 @@ describe.each(["first", "replacement"])("file evidence on a %s check", (attempt)
 		{ source: "command:1", verdict: "third gap", change: "unrelated" },
 		{ source: "ls", verdict: "complete", change: "unchanged" },
 		{ source: "find", verdict: "complete", change: "unrelated" },
+		{ source: "find", verdict: "complete", change: "matching" },
+		{ source: "ls", verdict: "gap", change: "matching" },
+		{ source: "grep", verdict: "third gap", change: "matching" },
 		{ source: "grep", verdict: "gap", change: "unchanged" },
 	])("read ($source), $verdict, $change file", async ({ source, verdict, change }) => {
 		const { harness, goal, checkers } = await withGoal({ checks: verdict === "third gap" ? 2 : 0 });
@@ -1050,7 +1097,7 @@ describe.each(["first", "replacement"])("file evidence on a %s check", (attempt)
 			expect(documentOf(requests[0]).priorReview?.remaining).toEqual(attempt === "replacement" ? ["2"] : undefined);
 			expect(recordResults(checkers.at(-1)!)).toEqual([currentOnly]);
 			if (change !== "unchanged") {
-				const path = change === "cited" ? "docs.md" : "other.md";
+				const path = change === "cited" ? "docs.md" : change === "matching" ? "other.md" : "other.txt";
 				const content = gap ? "CSV columns: name" : "No export";
 				writer.setResponses([respond(fauxToolCall("write", { path, content })), fauxAssistantMessage("Written")]);
 				await writer.session.prompt("Revise documentation");
@@ -1061,7 +1108,7 @@ describe.each(["first", "replacement"])("file evidence on a %s check", (attempt)
 			pending.release();
 			await turn;
 		}
-		if (change === "cited") return expectNotCounted(harness, goal);
+		if (change === "cited" || change === "matching") return expectNotCounted(harness, goal);
 		expect(finishResult(harness).isError).toBe(false);
 		const after = gap
 			? {
@@ -1072,6 +1119,497 @@ describe.each(["first", "replacement"])("file evidence on a %s check", (attempt)
 				}
 			: { ...goal, status: "complete" };
 		expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal, after]);
+	});
+});
+
+/** Count host probes separately from the model's inspections of the same workspace. */
+function queryProbes(onProbe?: (signal?: AbortSignal) => Promise<void>, create = createAgentSession) {
+	const probes: { name: string; args: unknown }[] = [];
+	const createSession: typeof createAgentSession = async (options) => {
+		const checker = await create(options);
+		for (const name of ["grep", "find", "ls", "inspect"]) {
+			const tool = checker.session.getToolDefinition(name);
+			if (!tool) continue;
+			const execute = tool.execute.bind(tool);
+			tool.execute = async (...args) => {
+				if (args[0] === "verify") {
+					probes.push({ name, args: args[1] });
+					await onProbe?.(args[2]);
+				}
+				return execute(...args);
+			};
+		}
+		return checker;
+	};
+	return { probes, createSession };
+}
+
+describe.each(queries)("verification of a cited $name", ({ name, args }) => {
+	it.each(["empty", "unchanged", "originally limited", "newly limited"])("%s result", async (kind) => {
+		const { probes, createSession } = queryProbes();
+		const { harness, goal, checkers } = await withGoal({}, { createSession });
+		const docs = join(harness.tempDir, "docs");
+		mkdirSync(docs);
+		const add = () => {
+			writeFileSync(join(docs, "second.md"), "CSV");
+			writeFileSync(join(docs, "third.md"), "CSV");
+		};
+		if (kind !== "empty") writeFileSync(join(docs, "first.md"), "CSV");
+		if (kind === "originally limited") add();
+		const request = { ...args, limit: 2 };
+		const result = await finish(harness, [
+			respond(fauxToolCall(name, request)),
+			record("2", privateNote),
+			() => {
+				if (kind === "newly limited") add();
+				else if (kind === "originally limited") unlinkSync(join(docs, "first.md"));
+				else writeFileSync(join(harness.tempDir, "outside.md"), "CSV");
+				return report();
+			},
+		]);
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+		expect(probes).toEqual(kind === "originally limited" ? [] : [{ name, args: request }]);
+		if (kind === "newly limited") return expectNotCounted(harness, goal);
+		expect(result.isError).toBe(false);
+		expect(harness.session.planningState.goal).toEqual({ ...goal, status: "complete" });
+	});
+});
+
+describe("the queries supporting accepted findings", () => {
+	// Windows has no such modes and root can still traverse the directory.
+	const itWithModes = it.skipIf(process.platform === "win32" || process.getuid?.() === 0);
+	itWithModes.each(["empty", "nonempty", "originally partial"])(
+		"checks only complete find results when fd skips an unreadable directory (%s)",
+		async (kind) => {
+			const { probes, createSession } = queryProbes();
+			const { harness, goal, checkers } = await withGoal({}, { createSession });
+			const locked = join(harness.tempDir, "locked");
+			mkdirSync(locked);
+			if (kind === "nonempty") writeFileSync(join(harness.tempDir, "other.md"), "Unchanged");
+			const partial = kind === "originally partial";
+			if (partial) chmodSync(locked, 0o000);
+			try {
+				const result = await finish(harness, [
+					respond(fauxToolCall("find", { pattern: "*.md" })),
+					record("2", privateNote),
+					() => {
+						if (partial) chmodSync(locked, 0o700);
+						writeFileSync(join(locked, "export.md"), "CSV");
+						if (!partial) chmodSync(locked, 0o000);
+						return report();
+					},
+				]);
+				expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+				expect(probes).toHaveLength(partial ? 0 : 1);
+				if (!partial) return expectNotCounted(harness, goal);
+				expect(result.isError).toBe(false);
+			} finally {
+				chmodSync(locked, 0o700);
+			}
+		},
+	);
+
+	const itWithPosixNames = it.skipIf(process.platform === "win32");
+	itWithPosixNames.each([
+		{ kind: "literal backslash", before: join("docs", "export.md"), after: "docs\\export.md" },
+		{ kind: "embedded line break", before: "docs\nexport.md", after: "docs\rexport.md" },
+	])("distinguishes find entries before display normalization ($kind)", async ({ before, after }) => {
+		const { harness, goal, checkers } = await withGoal();
+		mkdirSync(join(harness.tempDir, "docs"));
+		const original = join(harness.tempDir, before);
+		writeFileSync(original, "CSV");
+		const requests: Context[] = [];
+		await finish(harness, [
+			respond(fauxToolCall("find", { pattern: "*.md" })),
+			capture(requests, record("2", privateNote)),
+			() => {
+				renameSync(original, join(harness.tempDir, after));
+				return report();
+			},
+		]);
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+		expectNotCounted(harness, goal);
+		expect(getMessageText(requests[0]!.messages.at(-1))).toContain(before);
+	});
+
+	itWithPosixNames.each(["docs\rarchive", "docs\narchive"])(
+		"rejects a recursive find after a matching addition under %j",
+		async (directory) => {
+			const { probes, createSession } = queryProbes();
+			const { harness, goal, checkers } = await withGoal({}, { createSession });
+			const docs = join(harness.tempDir, directory);
+			mkdirSync(docs);
+			const args = { pattern: "**/*.md" };
+			await finish(harness, [
+				respond(fauxToolCall("find", args)),
+				record("2", privateNote),
+				() => {
+					writeFileSync(join(docs, "export.md"), "CSV");
+					return report();
+				},
+			]);
+			expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+			expect(probes).toEqual([{ name: "find", args }]);
+			expectNotCounted(harness, goal);
+		},
+	);
+
+	it.each(["--max-count=1", "--quiet"])("rejects a new grep match despite inherited %s", async (option) => {
+		const { probes, createSession } = queryProbes();
+		const { harness, goal, checkers } = await withGoal({}, { createSession });
+		const path = join(harness.tempDir, "docs.md");
+		writeFileSync(path, option === "--quiet" ? "unrelated\n" : "CSV header\n");
+		const config = join(harness.tempDir, "ripgreprc");
+		writeFileSync(config, `${option}\n`);
+		const args = { pattern: "^CSV", path: "docs.md" };
+		vi.stubEnv("RIPGREP_CONFIG_PATH", config);
+		try {
+			await finish(harness, [
+				respond(fauxToolCall("grep", args)),
+				record("2", privateNote),
+				() => {
+					appendFileSync(path, "CSV export\n");
+					return report();
+				},
+			]);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+		expect(probes).toEqual([{ name: "grep", args }]);
+		expectNotCounted(harness, goal);
+	});
+
+	it.each([false, true])(
+		"keeps an unterminated grep match valid when a nonmatching line is appended (bytes: %s)",
+		async (bytes) => {
+			const { probes, createSession } = queryProbes();
+			const { harness, goal, checkers } = await withGoal({}, { createSession });
+			const path = join(harness.tempDir, "docs.md");
+			writeFileSync(path, bytes ? "CSV\xff" : "CSV", "latin1");
+			const args = { pattern: "^CSV", path: "docs.md", context: 0 };
+			const result = await finish(harness, [
+				respond(fauxToolCall("grep", args)),
+				record("2", privateNote),
+				() => {
+					appendFileSync(path, "\nunrelated");
+					return report();
+				},
+			]);
+			expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+			expect(probes).toEqual([{ name: "grep", args }]);
+			expect(result.isError, result.text).toBe(false);
+			expect(harness.session.planningState.goal).toEqual({ ...goal, status: "complete" });
+		},
+	);
+
+	it.each([
+		{ state: "enabled", bytes: false },
+		{ state: "enabled", bytes: true },
+		{ state: "disabled", bytes: false },
+		{ state: "disabled", bytes: true },
+	])(
+		"checks the actual grep match when carriage returns shift displayed context (CSV $state, bytes: $bytes)",
+		async ({ state, bytes }) => {
+			const { probes, createSession } = queryProbes();
+			const { harness, goal, checkers } = await withGoal({}, { createSession });
+			const path = join(harness.tempDir, "docs.md");
+			// rg counts LF, but the context reader also splits on bare CR. Its second line stays the same.
+			const prefix = "progress\rCSV enabled\rdone\n";
+			// For non-UTF-8 lines rg supplies bytes instead of text.
+			const end = bytes ? "\xff\n" : "\n";
+			writeFileSync(path, `${prefix}CSV enabled${end}`, "latin1");
+			const result = await finish(harness, [
+				respond(fauxToolCall("grep", { pattern: "^CSV", path: "docs.md", context: 1 })),
+				record("2", privateNote),
+				() => {
+					writeFileSync(path, `${prefix}CSV ${state}${end}`, "latin1");
+					return report();
+				},
+			]);
+			expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+			expect(probes).toHaveLength(1);
+			if (state === "disabled") return expectNotCounted(harness, goal);
+			expect(result.isError).toBe(false);
+			expect(harness.session.planningState.goal?.status).toBe("complete");
+		},
+	);
+
+	it.each(["unavailable", "launch failure"])(
+		"rejects an unchanged grep on %s without claiming a change",
+		async (kind) => {
+			const { harness, checkers, goal } = await fixture();
+			const lookup = vi.spyOn(toolsManager, "getToolPath");
+			try {
+				const result = await finish(harness, [
+					respond(fauxToolCall("grep", { pattern: "CSV", path: "docs.md" })),
+					record("2", privateNote),
+					() => {
+						lookup.mockReturnValue(kind === "unavailable" ? null : join(harness.tempDir, "missing-rg"));
+						return report();
+					},
+				]);
+				expect(lookup.mock.calls.filter(([name]) => name === "rg")).toHaveLength(2);
+				expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+				expectNotCounted(harness, goal);
+				expect(result.details).toMatchObject({
+					finish: {
+						failure: {
+							reason: "prior evidence changed or could not be verified, so the check does not count",
+							active: true,
+						},
+					},
+				});
+			} finally {
+				lookup.mockRestore();
+			}
+		},
+	);
+
+	it.each(["context", "clipped context", "newly clipped context"])("checks the displayed grep %s", async (change) => {
+		const { probes, createSession } = queryProbes();
+		const { harness, goal, checkers } = await withGoal({}, { createSession });
+		const path = join(harness.tempDir, "docs.md");
+		const clipped = "x".repeat(truncate.GREP_MAX_LINE_LENGTH + 1);
+		const partial = change === "clipped context";
+		writeFileSync(path, `CSV\n${partial ? clipped : "Columns: name"}`);
+		const result = await finish(harness, [
+			respond(fauxToolCall("grep", { pattern: "CSV", path: "docs.md", context: 1 })),
+			record("2", privateNote),
+			() => {
+				writeFileSync(path, `CSV\n${change === "newly clipped context" ? clipped : "Columns: date"}`);
+				return report();
+			},
+		]);
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+		expect(probes).toHaveLength(partial ? 0 : 1);
+		if (!partial) return expectNotCounted(harness, goal);
+		expect(result.isError).toBe(false);
+	});
+
+	it.each(["directory", "skipped", "newly skipped"])("counts a %s listing entry correctly", async (kind) => {
+		const { probes, createSession } = queryProbes();
+		const { harness, goal, checkers } = await withGoal({}, { createSession });
+		const docs = join(harness.tempDir, "docs");
+		mkdirSync(docs);
+		const entry = join(docs, "export");
+		const dangling = () =>
+			symlinkSync(join(harness.tempDir, "absent"), entry, process.platform === "win32" ? "junction" : "dir");
+		if (kind === "directory") writeFileSync(entry, "CSV");
+		if (kind === "skipped") dangling();
+		const result = await finish(harness, [
+			respond(fauxToolCall("ls", { path: "docs" })),
+			record("2", privateNote),
+			() => {
+				if (kind === "newly skipped") dangling();
+				else {
+					unlinkSync(entry);
+					mkdirSync(entry);
+				}
+				return report();
+			},
+		]);
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+		expect(probes).toHaveLength(kind === "skipped" ? 0 : 1);
+		if (kind !== "skipped") return expectNotCounted(harness, goal);
+		expect(result.isError).toBe(false);
+	});
+
+	it.each(["uncited", "replaced", "rejected replacement", "shared"])(
+		"retires only superseded requests (%s)",
+		async (kind) => {
+			const { probes, createSession } = queryProbes();
+			const { harness, goal, checkers } = await fixture({ createSession });
+			const cited = kind !== "uncited";
+			const rejected = kind === "rejected replacement";
+			const result = await finish(harness, [
+				respond(fauxToolCall("find", { pattern: "*.md" })),
+				...(cited ? [record("2", privateNote)] : []),
+				...(kind === "shared" ? [record("1", "Also depends on this result")] : []),
+				() => {
+					writeFileSync(join(harness.tempDir, "other.md"), "More docs");
+					return cited ? read("docs.md") : report();
+				},
+				...(cited ? [record("2", rejected ? " " : "Checked directly", ["obs:2"]), report()] : []),
+			]);
+			const records = recordResults(checkers[0]!);
+			if (cited) {
+				expect(records.slice(0, -1)).toEqual(Array(kind === "shared" ? 2 : 1).fill(currentOnly));
+				expect(records.at(-1)).toMatchObject({ isError: rejected });
+			} else expect(records).toEqual([]);
+			if (rejected || kind === "shared") {
+				expect(probes).toEqual([{ name: "find", args: { pattern: "*.md" } }]);
+				return expectNotCounted(harness, goal);
+			}
+			expect(probes).toEqual([]);
+			expect(result.isError).toBe(false);
+		},
+	);
+
+	it.each(["first", "last"])("compares every citation when only the %s observation agrees", async (same) => {
+		const { probes, createSession } = queryProbes();
+		const { harness, goal, checkers } = await withGoal({}, { createSession });
+		const added = join(harness.tempDir, "other.md");
+		await finish(harness, [
+			respond(fauxToolCall("ls", {})),
+			record("1", privateNote),
+			() => {
+				writeFileSync(added, "New");
+				return respond(fauxToolCall("ls", {}));
+			},
+			record("2", "Newer listing", ["obs:2"]),
+			() => {
+				if (same === "first") unlinkSync(added);
+				return report();
+			},
+		]);
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly, currentOnly]);
+		expect(probes).toEqual([{ name: "ls", args: {} }]);
+		expectNotCounted(harness, goal);
+	});
+
+	it("checks distinct options once before disposal, never during planning or by repeating commands or inspect", async () => {
+		const closing = holdCheckerClose();
+		const { probes, createSession } = queryProbes(undefined, closing.createSession);
+		const { harness, checkers } = await fixture({ createSession });
+		execFileSync("git", ["init", "-q"], { cwd: harness.tempDir });
+		await checkHeader(harness);
+		const args = { pattern: "CSV", path: "docs.md" };
+		const literal = { ...args, literal: true };
+		const expected = [
+			{ name: "grep", args },
+			{ name: "grep", args: literal },
+		];
+		const turn = finish(harness, [
+			respond(fauxToolCall("grep", args)),
+			respond(fauxToolCall("grep", { path: "docs.md", pattern: "CSV" })),
+			record("1", privateNote, ["obs:1", "obs:2"]),
+			respond(fauxToolCall("grep", literal)),
+			respond(fauxToolCall("inspect", { operation: "git.status" })),
+			record("2", privateNote, ["obs:1", "obs:3", "obs:4", "command:1"]),
+			report(),
+		]);
+		try {
+			await Promise.race([closing.reached, turn]);
+			expect(recordResults(checkers[0]!)).toEqual([currentOnly, currentOnly]);
+			expect(probes).toEqual(expected);
+		} finally {
+			closing.release();
+			await turn;
+		}
+		expect(probes).toEqual(expected);
+		expect(harness.session.planningState.goal?.status).toBe("complete");
+		expect(harness.eventsOfType("tool_execution_start").map((event) => event.toolName)).toEqual([
+			"bash",
+			"update_goal",
+		]);
+	});
+
+	it("does not probe after a query grant is withdrawn", async () => {
+		const { probes, createSession } = queryProbes();
+		const { harness, goal, checkers } = await withGoal({}, { createSession, initialActiveToolNames: ["ls"] });
+		const requests: Context[] = [];
+		await finish(harness, [
+			capture(requests, respond(fauxToolCall("ls", {}))),
+			record("2", privateNote),
+			() => {
+				harness.session.setActiveToolsByName(["read"]);
+				return report();
+			},
+		]);
+		expect(toolNames(requests[0])).toEqual(["ls", "record_goal_outcome", "report_goal_gaps"]);
+		expect(recordResults(checkers[0]!)).toEqual([currentOnly]);
+		expect(probes).toEqual([]);
+		expectNotCounted(harness, goal);
+	});
+
+	it("cancels a held query probe, starts no later probe, then allows a fresh check", async () => {
+		const entered = Promise.withResolvers<AbortSignal | undefined>();
+		const resume = Promise.withResolvers<void>();
+		const { probes, createSession } = queryProbes(async (signal) => {
+			entered.resolve(signal);
+			await resume.promise;
+		});
+		const { harness, goal } = await withGoal({ checks: 2 }, { createSession });
+		mkdirSync(join(harness.tempDir, "docs"));
+		const check = () => [
+			using(1, respond(fauxToolCall("ls", { path: "docs" }))),
+			using(2, respond(fauxToolCall("ls", {}))),
+			using(3, record("2", privateNote, ["obs:1", "obs:2"])),
+			using(4, report()),
+		];
+		harness.setResponses([using(10, finishing()), ...check()]);
+		const turn = harness.session.prompt("Check");
+		try {
+			const signal = await Promise.race([entered.promise, turn]);
+			expect(signal?.aborted).toBe(false);
+			expect(progress(harness).at(-1)).toEqual({ activity: "verifying", completedTools: 2, cost: 40 });
+			const aborted = harness.session.abort();
+			resume.resolve();
+			await Promise.all([aborted, turn]);
+			expect(signal?.aborted).toBe(true);
+		} finally {
+			resume.resolve();
+		}
+		expect(probes).toEqual([{ name: "ls", args: { path: "docs" } }]);
+		expect(finishResult(harness)).toMatchObject({ isError: true, text: expect.stringContaining("aborted") });
+		expectUsage(harness, totals(10), 10);
+		expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal]);
+		expect((await finish(harness, check())).isError).toBe(false);
+		expect(probes).toHaveLength(3);
+		expect(harness.session.planningState.goal).toEqual({ ...goal, status: "complete" });
+	});
+
+	it("keeps saved edits, usage and only the independent read when a listing changes", async () => {
+		const { harness, goal, checkers } = await withGoal({ checks: 2 }, { log: "sqlite" });
+		writeFileSync(join(harness.tempDir, "sample.csv"), "name");
+		const path = "PRIVATE-DOCS";
+		mkdirSync(join(harness.tempDir, path));
+		writeFileSync(join(harness.tempDir, path, "PRIVATE-EXPORT.md"), "CSV");
+		const edit = { assumptions: ["Dates are UTC"], finish: true };
+		const saved = { ...goal, assumptions: [...goal.assumptions, ...edit.assumptions] };
+		const list = () => respond(fauxToolCall("ls", { path }));
+		const result = await finish(
+			harness,
+			[
+				using(1, read("sample.csv")),
+				using(2, record("1", privateNote)),
+				using(3, list()),
+				using(4, record("2", "PRIVATE-LISTING", ["obs:2"])),
+				() => {
+					writeFileSync(join(harness.tempDir, path, "other.md"), "new");
+					return using(5, report());
+				},
+			],
+			edit,
+		);
+		expect(recordResults(checkers[0]!)).toEqual([
+			{ isError: false, text: "Recorded. Continue checking." },
+			currentOnly,
+		]);
+		expect(harness.session.planningState.goal).toEqual(saved);
+		expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal, saved]);
+		expect(harness.session.messages.filter((message) => message.role === "toolResult")).toMatchObject([
+			{ toolName: "update_goal", isError: true, details: { goal: saved } },
+		]);
+		expect(result.text).toContain("no verdict was reached");
+		expect(result.text).toContain("It stays active");
+		expect(result.text).toContain("Assumption: Dates are UTC");
+		expectUsage(harness, totals(15));
+		expect(harness.faux.state.callCount).toBe(7);
+		expect(progress(harness).at(-1)).toEqual({ activity: "verifying", completedTools: 2, cost: 60 });
+		const requests: Context[] = [];
+		const retry = await finish(harness, [capture(requests, list()), record("2", "Rechecked docs"), report()]);
+		expect(documentOf(requests[0]).priorReview).toEqual({
+			records: [{ id: "1", note: privateNote, sources: [{ path: "sample.csv" }] }],
+			remaining: ["2"],
+		});
+		expect(retry.isError).toBe(false);
+		expect(harness.session.planningState.goal).toEqual({ ...saved, status: "complete" });
+		const exported = harness.session.exportToJsonl(join(harness.tempDir, "export.jsonl"));
+		expect(JSON.stringify([harness.session.messages, progress(harness), readFileSync(exported, "utf8")])).not.toMatch(
+			/PRIVATE|sample\.csv|goalQuery|priorReview|obs:\d|[a-f0-9]{64}/,
+		);
 	});
 });
 
@@ -1533,7 +2071,7 @@ describe("the files supporting the accepted records", () => {
 		expect(harness.session.planningState.goal).toEqual({ ...goal, status: "complete" });
 	});
 
-	it("withholds an over-budget missing-file label after a successful read", async () => {
+	it.each(["missing-file", "query"])("withholds an over-budget %s label after a successful read", async (kind) => {
 		const { harness, checkers } = await fixture({ models: [{ id: "wide", contextWindow: 1_000_000 }] });
 		// Each request fits the argument limit even with escaped Windows separators. Together they exceed the file pool.
 		const padding = `.${sep}`.repeat(340_000);
@@ -1541,7 +2079,10 @@ describe("the files supporting the accepted records", () => {
 		await interrupt(
 			harness,
 			read(`${padding}sample.csv`),
-			capture(requests, read(`${padding}missing.csv`)),
+			capture(
+				requests,
+				kind === "query" ? respond(fauxToolCall("ls", { path: `${padding}.` })) : read(`${padding}missing.csv`),
+			),
 			capture(requests, record("1", privateNote, ["obs:1", "obs:2"])),
 		);
 		expect(getMessageText(requests[0]!.messages.at(-1))).toContain("Source: obs:1");
