@@ -15,6 +15,7 @@ import {
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { CONVERSATION_STILL_OPEN } from "../../../core/conversation-log/conversation-lock.ts";
+import { goalCheckpointObjective } from "../../../core/goal.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -490,9 +491,8 @@ class SessionList implements Component, Focusable {
 			// Build tree prefix
 			const prefix = this.buildTreePrefix(node);
 
-			// Session display text (name or first message)
 			const hasName = !!session.name;
-			const displayText = session.name ?? session.firstMessage;
+			const displayText = session.name ?? goalCheckpointObjective(session.firstMessage) ?? session.firstMessage;
 			const normalizedMessage = displayText.replace(/[\x00-\x1f\x7f]/g, " ").trim();
 
 			// Right side: message count and age
