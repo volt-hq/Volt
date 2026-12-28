@@ -36,7 +36,7 @@ import type { TLocalizedValidationError } from "typebox/error";
 import { getAgentDir } from "../config.ts";
 import { stripJsonComments } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
-import type { AuthStatus, AuthStorage } from "./auth-storage.ts";
+import type { AuthStatus, AuthStorage, AuthStorageChange } from "./auth-storage.ts";
 import { withOwnMessages } from "./extension-provider.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "./provider-display-names.ts";
 import {
@@ -902,12 +902,12 @@ export class ModelRegistry {
 	/**
 	 * Log in to an OAuth provider registered on this registry's client and store its credentials.
 	 */
-	async login(providerId: string, callbacks: OAuthLoginCallbacks): Promise<void> {
+	async login(providerId: string, callbacks: OAuthLoginCallbacks): Promise<AuthStorageChange> {
 		const provider = this.client.getOAuthProvider(providerId);
 		if (!provider) {
 			throw new Error(`Unknown OAuth provider: ${providerId}`);
 		}
-		await this.authStorage.login(provider, callbacks);
+		return this.authStorage.login(provider, callbacks);
 	}
 
 	/**

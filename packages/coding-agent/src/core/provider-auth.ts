@@ -13,6 +13,7 @@
 import { type Api, getProviders, type Model, type OAuthSelectPrompt } from "@hansjm10/volt-ai";
 import type { AuthProvider, HostRequest, HostResponse, ProviderAuthMethod } from "@hansjm10/volt-protocol";
 import type { AgentSession } from "./agent-session.ts";
+import type { AuthStorageChange } from "./auth-storage.ts";
 import type { LiveState } from "./host/live-state.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { defaultModelPerProvider } from "./model-resolver.ts";
@@ -87,6 +88,22 @@ export class ProviderLoginError extends Error {
 	}
 }
 
+function requireSaved(change: AuthStorageChange): ProviderAuthMethod | undefined {
+	if (change.ok) return change.removed;
+	if (change.reason === "unconfirmed") {
+		throw new ProviderLoginError(
+			"failed",
+			"Could not confirm that credential changes were saved to auth.json. Check the file and its permissions before retrying.",
+		);
+	}
+	const guidance = {
+		invalid: "Repair the JSON object and retry.",
+		locked: "The file is locked. Wait for the other writer to finish and retry.",
+		storage: "Check the file and directory permissions and retry.",
+	};
+	throw new ProviderLoginError("failed", `Could not save credential changes to auth.json. ${guidance[change.reason]}`);
+}
+
 export type ProviderLoginOutcome =
 	| { readonly cancelled: true }
 	| { readonly cancelled: false; readonly model?: Model<Api>; readonly warning?: string };
@@ -144,7 +161,7 @@ async function saveApiKey(registry: ModelRegistry, client: ProviderLoginClient, 
 	if (outcome.status !== "answered" || !("value" in outcome.response)) return true;
 	const key = outcome.response.value.trim();
 	if (key.length === 0) throw new ProviderLoginError("invalid_input", "The API key is empty");
-	registry.authStorage.set(provider, { type: "api_key", key });
+	requireSaved(registry.authStorage.setApiKey(provider, key));
 	return false;
 }
 
@@ -216,7 +233,7 @@ async function signIn(registry: ModelRegistry, client: ProviderLoginClient, prov
 	});
 	void stopped.catch(() => undefined);
 	try {
-		await Promise.race([
+		const change = await Promise.race([
 			registry.login(provider, {
 				onAuth: (info) =>
 					show({
@@ -249,6 +266,7 @@ async function signIn(registry: ModelRegistry, client: ProviderLoginClient, prov
 			}),
 			stopped,
 		]);
+		requireSaved(change);
 	} catch (error) {
 		if (cancelled) return true;
 		throw error;
@@ -299,11 +317,8 @@ async function selectProviderModel(
 
 /** Remove a provider's stored credentials: how they signed in. Environment variables and `models.json` stay. */
 export function logoutProvider(registry: ModelRegistry, provider: string): ProviderAuthMethod {
-	const stored = Object.hasOwn(registry.authStorage.getAll(), provider)
-		? registry.authStorage.get(provider)
-		: undefined;
-	if (!stored) throw new ProviderLoginError("invalid_input", `No stored credentials for provider ${provider}`);
-	registry.authStorage.logout(provider);
+	const removed = requireSaved(registry.authStorage.logout(provider));
+	if (!removed) throw new ProviderLoginError("invalid_input", `No stored credentials for provider ${provider}`);
 	registry.refresh();
-	return stored.type;
+	return removed;
 }

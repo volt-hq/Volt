@@ -18,6 +18,7 @@ import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { getAgentDir } from "../config.ts";
 import { writeDurableAtomicFileSync } from "../utils/durable-atomic-write.ts";
+import { jsonFileErrorReason } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
 import {
 	ensurePrivateDirectorySync,
@@ -27,7 +28,7 @@ import {
 	writePrivateNewFileSync,
 } from "../utils/private-files.ts";
 import { findEnvKeys, getEnvApiKey } from "./env-api-keys.ts";
-import { resolveConfigValue } from "./resolve-config-value.ts";
+import { getSingleConfigValuePart, resolveConfigValue } from "./resolve-config-value.ts";
 
 export type ApiKeyCredential = {
 	type: "api_key";
@@ -42,6 +43,12 @@ export type OAuthCredential = {
 export type AuthCredential = ApiKeyCredential | OAuthCredential;
 
 export type AuthStorageData = Record<string, AuthCredential>;
+
+export type AuthStorageChange =
+	| { ok: true; removed?: AuthCredential["type"] }
+	| { ok: false; reason: "invalid" | "locked" | "storage" | "unconfirmed" };
+
+class InvalidAuthFileError extends SyntaxError {}
 
 export type AuthStatus = {
 	configured: boolean;
@@ -229,12 +236,15 @@ function isErrnoException(error: unknown, code: string): error is NodeJS.ErrnoEx
 
 export class InMemoryAuthStorageBackend implements AuthStorageBackend {
 	private value: string | undefined;
+	private asyncLock?: Promise<void>;
 
 	readCurrent(): string | undefined {
 		return this.value;
 	}
 
 	withLock<T>(fn: (current: string | undefined) => LockResult<T>): T {
+		// A synchronous edit cannot wait for a refresh to commit its snapshot.
+		if (this.asyncLock) throw Object.assign(new Error("Auth storage is locked"), { code: "ELOCKED" });
 		const { result, next } = fn(this.value);
 		if (next !== undefined) {
 			this.value = next;
@@ -243,11 +253,19 @@ export class InMemoryAuthStorageBackend implements AuthStorageBackend {
 	}
 
 	async withLockAsync<T>(fn: (current: string | undefined) => Promise<LockResult<T>>): Promise<T> {
-		const { result, next } = await fn(this.value);
-		if (next !== undefined) {
-			this.value = next;
+		while (this.asyncLock) await this.asyncLock;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.asyncLock = promise;
+		try {
+			const { result, next } = await fn(this.value);
+			if (next !== undefined) {
+				this.value = next;
+			}
+			return result;
+		} finally {
+			this.asyncLock = undefined;
+			resolve();
 		}
-		return result;
 	}
 }
 
@@ -267,7 +285,6 @@ export class AuthStorage {
 	private data: AuthStorageData = {};
 	private runtimeOverrides: Map<string, string> = new Map();
 	private fallbackResolver?: (provider: string) => string | undefined;
-	private loadError: Error | null = null;
 	private errors: Error[] = [];
 	private storage: AuthStorageBackend;
 
@@ -313,16 +330,38 @@ export class AuthStorage {
 		this.fallbackResolver = resolver;
 	}
 
-	private recordError(error: unknown): void {
-		const normalizedError = error instanceof Error ? error : new Error(String(error));
-		this.errors.push(normalizedError);
+	private recordError(error: unknown, fallback: string): AuthStorageChange {
+		if (error instanceof InvalidAuthFileError) {
+			this.errors.push(error);
+			return { ok: false, reason: "invalid" };
+		}
+		if (isErrnoException(error, "ELOCKED")) {
+			this.errors.push(new Error("Lock file is already being held"));
+			return { ok: false, reason: "locked" };
+		}
+		// Keep private-file refusals, but never retain arbitrary backend messages or causes.
+		const refusal =
+			error instanceof Error &&
+			error.message.match(
+				/^Refusing to use (?:non-regular private file|multiply-linked private file|non-directory private path):/,
+			);
+		this.errors.push(new Error(refusal ? `${refusal[0]} auth.json` : fallback));
+		return { ok: false, reason: "storage" };
 	}
 
 	private parseStorageData(content: string | undefined): AuthStorageData {
-		if (!content) {
-			return {};
+		if (content === undefined) return {};
+		let data: unknown;
+		try {
+			data = JSON.parse(content);
+		} catch (error) {
+			// The original parser error can quote credentials. Do not keep it as a cause.
+			throw new InvalidAuthFileError(`Invalid JSON in auth.json: ${jsonFileErrorReason(error)}`);
 		}
-		return JSON.parse(content) as AuthStorageData;
+		if (typeof data !== "object" || data === null || Array.isArray(data)) {
+			throw new InvalidAuthFileError("auth.json must be a JSON object");
+		}
+		return data as AuthStorageData;
 	}
 
 	/**
@@ -336,35 +375,50 @@ export class AuthStorage {
 				options.preserveMissingFileFromBackup &&
 				this.storage.hasRecognizedTemporaryBackup?.()
 			) {
-				this.loadError = null;
 				return;
 			}
 			this.data = this.parseStorageData(content);
-			this.loadError = null;
 		} catch (error) {
-			this.loadError = error as Error;
-			this.recordError(error);
+			this.recordError(error, "Could not read auth.json");
 		}
 	}
 
-	private persistProviderChange(provider: string, credential: AuthCredential | undefined): void {
-		if (this.loadError) {
-			return;
-		}
-
+	/** Derive the edit from the locked file, and publish the snapshot only after the write succeeds. */
+	private editProvider(
+		provider: string,
+		edit: (stored: AuthCredential | undefined) => AuthCredential | undefined,
+	): AuthStorageChange {
+		let writeRequested = false;
 		try {
-			this.storage.withLock((current) => {
-				const currentData = this.parseStorageData(current);
-				const merged: AuthStorageData = { ...currentData };
+			const { data, removed } = this.storage.withLock((current) => {
+				let data = this.parseStorageData(current);
+				const stored = Object.hasOwn(data, provider) ? data[provider] : undefined;
+				const credential = edit(stored);
+				let removed: AuthCredential["type"] | undefined;
 				if (credential) {
-					merged[provider] = credential;
+					data = { ...data, [provider]: credential };
 				} else {
-					delete merged[provider];
+					if (stored === undefined) return { result: { data, removed } };
+					if (stored?.type !== "api_key" && stored?.type !== "oauth") {
+						throw new InvalidAuthFileError("Invalid credential type in auth.json");
+					}
+					removed = stored.type;
+					delete data[provider];
 				}
-				return { result: undefined, next: JSON.stringify(merged, null, 2) };
+				const next = JSON.stringify(data, null, 2);
+				writeRequested = true;
+				return { result: { data, removed }, next };
 			});
+			this.data = data;
+			return removed ? { ok: true, removed } : { ok: true };
 		} catch (error) {
-			this.recordError(error);
+			if (writeRequested) {
+				// A directory sync or unlock can fail after the atomic replacement.
+				this.reload();
+				this.errors.push(new Error("Could not confirm that changes were saved to auth.json"));
+				return { ok: false, reason: "unconfirmed" };
+			}
+			return this.recordError(error, "Could not save auth.json");
 		}
 	}
 
@@ -383,20 +437,31 @@ export class AuthStorage {
 		return cred?.type === "api_key" && cred.env ? { ...cred.env } : undefined;
 	}
 
-	/**
-	 * Set credential for a provider.
-	 */
-	set(provider: string, credential: AuthCredential): void {
-		this.data[provider] = credential;
-		this.persistProviderChange(provider, credential);
+	/** Replace the whole credential, including any provider settings. */
+	set(provider: string, credential: AuthCredential): AuthStorageChange {
+		return this.editProvider(provider, () => credential);
 	}
 
-	/**
-	 * Remove credential for a provider.
-	 */
-	remove(provider: string): void {
-		delete this.data[provider];
-		this.persistProviderChange(provider, undefined);
+	/** Change only the key of an existing API-key login, keeping its provider settings. */
+	setApiKey(provider: string, key: string): AuthStorageChange {
+		return this.editProvider(provider, (stored) => {
+			if (stored?.type !== "api_key" || !stored.env) return { type: "api_key", key };
+			const { env } = stored;
+			const source = typeof stored.key === "string" ? getSingleConfigValuePart(stored.key) : undefined;
+			if (source?.type === "env" && Object.hasOwn(env, source.name) && env[source.name]) {
+				// Headers may use this same variable. Only a literal can move into env unchanged.
+				const replacement = getSingleConfigValuePart(key);
+				if (replacement?.type === "literal" && replacement.value === key) {
+					return { type: "api_key", key: stored.key, env: { ...env, [source.name]: key } };
+				}
+			}
+			return { type: "api_key", key, env };
+		});
+	}
+
+	/** Remove the credential for a provider, if present. */
+	remove(provider: string): AuthStorageChange {
+		return this.editProvider(provider, () => undefined);
 	}
 
 	/**
@@ -466,18 +531,18 @@ export class AuthStorage {
 	 * Login to an OAuth provider and store its credentials under the provider id.
 	 * A login cancelled through its signal stores nothing, even when the provider finishes.
 	 */
-	async login(provider: OAuthProviderInterface, callbacks: OAuthLoginCallbacks): Promise<void> {
+	async login(provider: OAuthProviderInterface, callbacks: OAuthLoginCallbacks): Promise<AuthStorageChange> {
 		const callbackHost = callbacks.callbackHost ?? process.env.VOLT_OAUTH_CALLBACK_HOST;
 		const credentials = await provider.login(callbackHost ? { ...callbacks, callbackHost } : callbacks);
 		callbacks.signal?.throwIfAborted();
-		this.set(provider.id, { type: "oauth", ...credentials });
+		return this.set(provider.id, { type: "oauth", ...credentials });
 	}
 
 	/**
 	 * Logout from a provider.
 	 */
-	logout(provider: string): void {
-		this.remove(provider);
+	logout(provider: string): AuthStorageChange {
+		return this.remove(provider);
 	}
 
 	/**
@@ -488,7 +553,6 @@ export class AuthStorage {
 		const result = await this.storage.withLockAsync(async (current) => {
 			const currentData = this.parseStorageData(current);
 			this.data = currentData;
-			this.loadError = null;
 
 			const cred = currentData[provider.id];
 			if (cred?.type !== "oauth") {
@@ -511,7 +575,6 @@ export class AuthStorage {
 				[provider.id]: { type: "oauth", ...refreshed },
 			};
 			this.data = merged;
-			this.loadError = null;
 			return { result: refreshed, next: JSON.stringify(merged, null, 2) };
 		});
 
@@ -533,7 +596,7 @@ export class AuthStorage {
 		try {
 			return (await this.refreshOAuthTokenWithLock(provider)) ?? undefined;
 		} catch (error) {
-			this.recordError(error);
+			this.recordError(error, "Failed to refresh OAuth token");
 			this.reload();
 			const updatedCredential = this.data[provider.id];
 			return updatedCredential?.type === "oauth" && Date.now() < updatedCredential.expires

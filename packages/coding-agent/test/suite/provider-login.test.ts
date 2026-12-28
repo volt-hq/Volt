@@ -6,17 +6,29 @@
  * key, and the models and providers catalogs follow. Test providers only.
  */
 
+import { mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@hansjm10/volt-ai";
 import type { HostFrame, HostRequest } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveCloudflareBaseUrl } from "../../../ai/src/providers/cloudflare.ts";
 import { createLoopbackClient, type LoopbackClient, ProtocolRejectedError } from "../../src/client/protocol-client.ts";
+import {
+	type AuthCredential,
+	AuthStorage,
+	type AuthStorageData,
+	FileAuthStorageBackend,
+} from "../../src/core/auth-storage.ts";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
-import { createHostHarness, type HostHarness } from "./host-harness.ts";
+import { ModelRegistry } from "../../src/core/model-registry.ts";
+import { createHostHarness, type HostHarness, type HostHarnessOptions } from "./host-harness.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()?.();
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
 });
 
 const SECRET = "sk-test-not-a-real-key";
@@ -45,10 +57,11 @@ interface Setup {
 	setLogin(login: (callbacks: OAuthLoginCallbacks) => Promise<OAuthCredentials>): void;
 }
 
-async function setup(): Promise<Setup> {
+async function setup(options: Pick<HostHarnessOptions, "createAuthStorage"> = {}): Promise<Setup> {
 	let login: (callbacks: OAuthLoginCallbacks) => Promise<OAuthCredentials> = () =>
 		Promise.reject(new Error("No login set"));
 	const harness = await createHostHarness({
+		...options,
 		extension: (volt: ExtensionAPI) => {
 			// A key provider the host has no credentials for.
 			volt.registerProvider("test-keyed", {
@@ -99,6 +112,26 @@ async function setup(): Promise<Setup> {
 	};
 }
 
+async function fileSetup(auth: AuthStorageData | string, models?: string) {
+	let backend!: FileAuthStorageBackend;
+	const test = await setup({
+		createAuthStorage(dir) {
+			const path = join(dir, "auth.json");
+			writeFileSync(path, typeof auth === "string" ? auth : JSON.stringify(auth));
+			if (models) writeFileSync(join(dir, "models.json"), models);
+			backend = new FileAuthStorageBackend(path);
+			return AuthStorage.fromStorage(backend);
+		},
+	});
+	return {
+		...test,
+		backend,
+		authPath: join(test.harness.tempDir, "auth.json"),
+		modelsPath: join(test.harness.tempDir, "models.json"),
+		registry: test.conversation.session.modelRegistry,
+	};
+}
+
 /** The host requests a client holds, oldest first. */
 function requests(client: LoopbackClient): Array<{ requestId: string; request: HostRequest }> {
 	return [...client.live.values.values()].flatMap((value) =>
@@ -127,6 +160,259 @@ async function rejection(promise: Promise<unknown>): Promise<ProtocolRejectedErr
 	if (!(error instanceof ProtocolRejectedError)) throw new Error(`Expected a rejection, got ${String(error)}`);
 	return error.reason;
 }
+
+async function enterKey(invoker: LoopbackClient, provider: string, whilePrompted?: () => void) {
+	const login = invoker.intent("auth.login", { provider, method: "api_key" });
+	const { requestId, request } = await nextRequest(invoker, "input");
+	expect(request).toMatchObject({ secret: true });
+	whilePrompted?.();
+	invoker.answer(requestId, { value: SECRET });
+	return login;
+}
+
+const tokens = { access: "marker-access", refresh: "marker-refresh", expires: Date.now() + 3_600_000 };
+const storedKey = { type: "api_key", key: "$OLD", env: { OLD: "marker-old", SETTING: "marker-setting" } } as const;
+
+describe("file-backed provider changes", () => {
+	for (const [provider, endpoint] of [
+		["cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/account/gateway/anthropic"],
+		["cloudflare-workers-ai", "https://api.cloudflare.com/client/v4/accounts/account/ai/v1"],
+	]) {
+		it.each(["literal", "$CLOUDFLARE_API_KEY", "$" + "{CLOUDFLARE_API_KEY}"])(
+			`rotates ${provider} from %s`,
+			async (key) => {
+				vi.stubEnv("CLOUDFLARE_ACCOUNT_ID", undefined);
+				vi.stubEnv("CLOUDFLARE_GATEWAY_ID", undefined);
+				vi.stubEnv("CLOUDFLARE_API_KEY", undefined);
+				const env = {
+					CLOUDFLARE_ACCOUNT_ID: "account",
+					CLOUDFLARE_GATEWAY_ID: "gateway",
+					CLOUDFLARE_API_KEY: "old",
+					EXTRA: "kept",
+				};
+				const models = JSON.stringify({
+					providers: { [provider]: { headers: { "X-Key": "$CLOUDFLARE_API_KEY" } } },
+				});
+				const { invoker, registry, authPath, modelsPath } = await fileSetup(
+					{ [provider]: { type: "api_key", key, env } },
+					models,
+				);
+				expect((await enterKey(invoker, provider)).result).toEqual({});
+				const expected =
+					key === "literal"
+						? { type: "api_key", key: SECRET, env }
+						: { type: "api_key", key, env: { ...env, CLOUDFLARE_API_KEY: SECRET } };
+				expect(JSON.parse(readFileSync(authPath, "utf8"))).toStrictEqual({ [provider]: expected });
+				for (const reader of [registry, ModelRegistry.create(AuthStorage.create(authPath), modelsPath)]) {
+					expect(reader.authStorage.get(provider)).toStrictEqual(expected);
+					const model = reader
+						.getAll()
+						.find(
+							(m) =>
+								m.provider === provider &&
+								(provider === "cloudflare-workers-ai" || m.api === "anthropic-messages"),
+						)!;
+					const auth = await reader.getApiKeyAndHeaders(model);
+					if (!auth.ok) throw new Error(auth.error);
+					expect(auth.apiKey).toBe(SECRET);
+					expect(auth.headers?.["X-Key"]).toBe(expected.env.CLOUDFLARE_API_KEY);
+					expect(auth.env).toStrictEqual(expected.env);
+					expect(resolveCloudflareBaseUrl(model, auth.env)).toBe(endpoint);
+				}
+			},
+		);
+	}
+
+	it.each([{}, { key: null }])("fills in a missing Cloudflare key (%j) without dropping settings", async (entry) => {
+		const provider = "cloudflare-ai-gateway";
+		const env = { CLOUDFLARE_ACCOUNT_ID: "account", CLOUDFLARE_GATEWAY_ID: "gateway" };
+		const { invoker, registry, authPath } = await fileSetup(
+			JSON.stringify({ [provider]: { type: "api_key", env, ...entry } }),
+		);
+		expect((await enterKey(invoker, provider)).type).toBe("accepted");
+		const expected = { type: "api_key", key: SECRET, env };
+		expect(registry.authStorage.get(provider)).toStrictEqual(expected);
+		expect(AuthStorage.create(authPath).get(provider)).toStrictEqual(expected);
+	});
+
+	it.each<{ edit: string; before?: AuthCredential; latest?: AuthCredential }>([
+		{
+			edit: "adds env",
+			before: { type: "api_key", key: "first" },
+			latest: { type: "api_key", key: "second", env: { A: "added" } },
+		},
+		{ edit: "changes env", latest: { type: "api_key", key: "second", env: { A: "changed", B: "new" } } },
+		{ edit: "empties env", latest: { type: "api_key", key: "second", env: {} } },
+		{ edit: "removes env", latest: { type: "api_key", key: "second" } },
+		{ edit: "changes reference", latest: { type: "api_key", key: "$NEW", env: { OLD: "kept", NEW: "changed" } } },
+		{ edit: "uses interpolation", latest: { type: "api_key", key: "prefix-$OLD", env: { OLD: "kept" } } },
+		{ edit: "deletes credential" },
+		{ edit: "switches to OAuth", latest: { type: "oauth", ...tokens } },
+	])("uses the locked entry when another writer $edit at the prompt", async ({ before = storedKey, latest }) => {
+		const { invoker, registry, authPath } = await fileSetup({ openai: before });
+		const other = { type: "api_key", key: "unrelated" } as const;
+		await enterKey(invoker, "openai", () => {
+			const writer = AuthStorage.create(authPath);
+			if (latest) writer.set("openai", latest);
+			else writer.remove("openai");
+			writer.set("another", other);
+		});
+		const openai =
+			latest?.type !== "api_key"
+				? { type: "api_key", key: SECRET }
+				: latest.key === "$NEW"
+					? { ...latest, env: { OLD: "kept", NEW: SECRET } }
+					: { ...latest, key: SECRET };
+		const expected = { openai, another: other };
+		expect(registry.authStorage.getAll()).toStrictEqual(expected);
+		expect(AuthStorage.create(authPath).getAll()).toStrictEqual(expected);
+	});
+
+	it("reports the locked logout type and rejects an already removed credential", async () => {
+		const { invoker, registry, authPath } = await fileSetup({ openai: storedKey, another: storedKey });
+		const writer = AuthStorage.create(authPath);
+		writer.set("openai", { type: "oauth", ...tokens });
+		expect((await invoker.intent("auth.logout", { provider: "openai" })).result).toEqual({ removed: "oauth" });
+		expect(registry.authStorage.getAll()).toEqual({ another: storedKey });
+		writer.remove("another");
+		expect(await rejection(invoker.intent("auth.logout", { provider: "another" }))).toMatchObject({
+			code: "invalid_input",
+		});
+		expect(registry.authStorage.getAll()).toEqual({});
+		expect(AuthStorage.create(authPath).getAll()).toEqual({});
+	});
+
+	it("rejects an unconfirmed logout but reflects a replacement that reached disk", async () => {
+		const { invoker, backend, registry, authPath, frames } = await fileSetup({
+			openai: storedKey,
+			another: storedKey,
+		});
+		const withLock = backend.withLock.bind(backend);
+		vi.spyOn(backend, "withLock").mockImplementationOnce((edit) => {
+			// A parent directory sync can fail after the atomic rename.
+			withLock(edit);
+			throw new Error("marker-after-replacement");
+		});
+
+		const reason = await rejection(invoker.intent("auth.logout", { provider: "openai" }));
+		expect(reason.code).toBe("failed");
+		expect(registry.authStorage.getAll()).toStrictEqual({ another: storedKey });
+		expect(AuthStorage.create(authPath).getAll()).toStrictEqual(registry.authStorage.getAll());
+		expect(reason.message).toMatch(/could not confirm.*save.*auth\.json/i);
+		expect(reason.message).toMatch(/check.*retry/i);
+		expect(frames).not.toContainEqual({ type: "changed", catalog: "models" });
+		expect(JSON.stringify([frames, reason, registry.authStorage.drainErrors().map(String)])).not.toContain("marker-");
+	});
+
+	it("retains a runtime override and falls back to unchanged models.json after logout", async () => {
+		vi.stubEnv("OPENAI_API_KEY", undefined);
+		const models = JSON.stringify({ providers: { openai: { apiKey: "fallback", headers: { "X-Test": "value" } } } });
+		const { invoker, registry, modelsPath, authPath } = await fileSetup({}, models);
+		registry.authStorage.setRuntimeApiKey("openai", "runtime");
+		await enterKey(invoker, "openai");
+		expect(await registry.getApiKeyForProvider("openai")).toBe("runtime");
+		expect(await AuthStorage.create(authPath).getApiKey("openai")).toBe(SECRET);
+		await invoker.intent("auth.logout", { provider: "openai" });
+		expect(await registry.getApiKeyForProvider("openai")).toBe("runtime");
+		registry.authStorage.removeRuntimeApiKey("openai");
+		expect(await registry.getApiKeyForProvider("openai")).toBe("fallback");
+		expect(readFileSync(modelsPath, "utf8")).toBe(models);
+	});
+});
+
+describe.each(["api_key", "oauth", "logout"] as const)("%s persistence failures", (operation) => {
+	it.each(["malformed at startup", "malformed after load", "read", "lock", "write"])(
+		"rejects %s safely and accepts an explicit retry",
+		async (failure) => {
+			vi.stubEnv("OPENAI_API_KEY", undefined);
+			const provider = operation === "oauth" ? "test-sub" : "openai";
+			const initial = { [provider]: storedKey, another: storedKey };
+			const incomplete = '{"openai":{"key":"marker-incomplete"';
+			const malformed = '{"key":marker-excerpt}';
+			const atStartup = failure === "malformed at startup";
+			const { invoker, conversation, frames, registry, authPath, backend, setLogin } = await fileSetup(
+				atStartup ? incomplete : initial,
+			);
+			setLogin(async () => tokens);
+			vi.spyOn(conversation.session, "model", "get").mockReturnValue(undefined);
+			const select = vi.spyOn(conversation.session, "setModel");
+			const lock = `${authPath}.lock`;
+			const backup = `${authPath}.saved`;
+			if (failure === "malformed after load") writeFileSync(authPath, malformed);
+			if (failure === "read") {
+				renameSync(authPath, backup);
+				mkdirSync(authPath);
+			}
+			if (failure === "lock") mkdirSync(lock);
+			if (failure === "write") {
+				const withLock = backend.withLock.bind(backend);
+				vi.spyOn(backend, "withLock").mockImplementationOnce((edit) =>
+					withLock((current) => {
+						const { next } = edit(current);
+						throw new Error(`marker-backend: ${next}`);
+					}),
+				);
+			}
+			const submit = () => {
+				if (operation === "logout") return invoker.intent("auth.logout", { provider });
+				if (operation === "oauth") return invoker.intent("auth.login", { provider, method: "oauth" });
+				return enterKey(invoker, provider);
+			};
+
+			const reason = await rejection(submit());
+			expect(reason.code).toBe("failed");
+			expect(reason.message).toMatch(/save.*auth\.json/i);
+			expect(reason.message).toMatch(failure.startsWith("malformed") ? /repair.*JSON/i : /retry|try again/i);
+			expect(select).not.toHaveBeenCalled();
+			expect(frames).not.toContainEqual({ type: "changed", catalog: "models" });
+			expect(registry.authStorage.getAll()).toStrictEqual(atStartup ? {} : initial);
+			const prior = atStartup
+				? incomplete
+				: failure === "malformed after load"
+					? malformed
+					: JSON.stringify(initial);
+			expect(readFileSync(failure === "read" ? backup : authPath, "utf8")).toBe(prior);
+			expect((await invoker.query("models")).models.some((m) => m.provider === provider)).toBe(!atStartup);
+			if (failure === "lock") expect(AuthStorage.create(authPath).get(provider)).toEqual(storedKey);
+
+			if (failure.startsWith("malformed")) writeFileSync(authPath, JSON.stringify(initial));
+			if (failure === "read") {
+				rmdirSync(authPath);
+				renameSync(backup, authPath);
+			}
+			if (failure === "lock") rmdirSync(lock);
+			const retry = await submit();
+			expect(retry.type).toBe("accepted");
+			if (operation === "api_key") {
+				expect(retry.result).toMatchObject({ model: { provider } });
+				expect(select).toHaveBeenCalledOnce();
+			} else {
+				expect(select).not.toHaveBeenCalled();
+				if (operation === "logout") expect(retry.result).toEqual({ removed: "api_key" });
+			}
+			const credential =
+				operation === "oauth"
+					? { type: "oauth", ...tokens }
+					: { ...storedKey, env: { ...storedKey.env, OLD: SECRET } };
+			const expected =
+				operation === "logout" ? { another: storedKey } : { another: storedKey, [provider]: credential };
+			expect(registry.authStorage.getAll()).toStrictEqual(expected);
+			expect(AuthStorage.create(authPath).getAll()).toStrictEqual(expected);
+			expect(frames).toContainEqual({ type: "changed", catalog: "models" });
+			const status = (await invoker.query("auth.providers")).providers.find((p) => p.id === provider);
+			expect(status?.stored).toBe(operation === "logout" ? undefined : operation);
+			expect((await invoker.query("models")).models.some((m) => m.provider === provider)).toBe(
+				operation !== "logout",
+			);
+			const errors = registry.authStorage.drainErrors();
+			expect(errors.length).toBeGreaterThan(0);
+			for (const error of errors) expect(error.cause).toBeUndefined();
+			const exposed = JSON.stringify([frames, reason, errors.map(String)]);
+			expect(exposed).not.toContain(SECRET);
+			expect(exposed).not.toContain("marker-");
+		},
+	);
+});
 
 describe("auth.login with an API key", () => {
 	it("asks only the invoking client for the key, stores it, and never sends it in a frame", async () => {
