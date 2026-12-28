@@ -23,7 +23,7 @@ import {
 	type NumberedPlanLeaf,
 	PlanSummaryView,
 	planBodyRestarts,
-	planHandoffText,
+	planHandoffLabel,
 	planSizeText,
 	renderPlanBadge,
 	renderPlanBody,
@@ -139,7 +139,7 @@ export class PlanStatusComponent implements Component {
 				break;
 			case "handed_off":
 				if (plan.execution) {
-					lines.push(footer([planHandoffText(plan.execution), "/plan-close to close"]));
+					lines.push(footer([planHandoffLabel(plan), "/plan-close to close"]));
 				}
 				break;
 			default:

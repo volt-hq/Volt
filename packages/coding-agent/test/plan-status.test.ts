@@ -59,7 +59,7 @@ function finishedPlan(phase: "completed" | "handed_off", stepCount = 12): PlanSt
 			approvedRevision: plan.revision,
 			strategy: "new_session",
 			sourceSessionId: "source-session",
-			targetSessionId: "target-session",
+			targetSessionId: "eacb67d8-5b44-43c7-afeb-3d434d9f008f",
 		},
 	};
 }
@@ -730,16 +730,12 @@ describe("Plan TUI components", () => {
 			expect(plain(lines)).toMatch(/PLAN · COMPLETE {2}Native Plan Mode +\S+ 12\/12\n/);
 			expect(plain(lines)).toMatch(/^ {3}All steps complete · \/plan-close to close$/m);
 		}
-
-		const handedOff = new PlanStatusComponent({ mode: "build", plan: finishedPlan("handed_off") });
-		expect(plain(handedOff.render(80).lines)).toContain("Sent to session target-session · /plan-close to close");
 	});
 
 	it.each(["pending", "partial"])("shows a %s handoff as a snapshot in the strip and details", (progress) => {
 		initTheme("dark");
-		const target = "01a2b963-ab87-7803-8cfd-77c87514f45d";
 		const plan = finishedPlan("handed_off", 3);
-		plan.execution!.targetSessionId = target;
+		const target = plan.execution!.targetSessionId;
 		plan.steps = plan.steps.map((step) => ({ ...step, status: "pending" }));
 		if (progress === "partial") {
 			plan.steps[0] = { ...plan.steps[0]!, status: "completed", note: "Checked before handoff" };
@@ -800,6 +796,26 @@ describe("Plan TUI components", () => {
 		expect(after).toMatch(/Snapshot at handoff +rows (?!1–)\d+–/);
 		expect(after).not.toMatch(/Plan step 1\b|[⠒⠂]/);
 		expect(after).toContain("Plan step 10");
+	});
+
+	it.each([76, 80, 120])("keeps the handoff target and /plan-close visible at %i columns", (width) => {
+		initTheme("dark");
+		const handoff = finishedPlan("handed_off");
+		const target = handoff.execution!.targetSessionId;
+		for (const [plan, label] of [
+			[handoff, `Steps done · ${target}`],
+			[{ ...handoff, steps: readyPlan().steps }, `Sent to session ${target}`],
+		] as const) {
+			const strip = new PlanStatusComponent({ mode: "build", plan }).render(width).lines;
+			const details = createDetails(plan).render(width).lines;
+			const hint = plan === handoff || width >= 80 ? "/plan-close to close" : "/plan-close";
+			expect(plain(strip)).toContain(`${label} · ${hint}`);
+			expect(plain(details)).toContain(label);
+			for (const lines of [strip, details]) {
+				expect(plain(lines)).toContain("Snapshot at handoff · 12 steps");
+				expect(plain(lines)).not.toMatch(/Executing in session|[⠒⠂]|\d+\/12 complete/);
+			}
+		}
 	});
 
 	it("renders Unicode markers in plan details", () => {

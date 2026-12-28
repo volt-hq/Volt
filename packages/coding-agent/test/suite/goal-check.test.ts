@@ -34,6 +34,7 @@ import {
 	type ToolCall,
 	type Usage,
 } from "@hansjm10/volt-ai";
+import { PRESENTATION_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import { STATE_GLYPHS } from "@hansjm10/volt-tui";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -48,9 +49,11 @@ import { type CreateAgentSessionOptions, createAgentSession } from "../../src/co
 import { getLatestCompactionEntry, SessionManager } from "../../src/core/session-manager.ts";
 import { isCorrectableRejection } from "../../src/core/tool-rejection.ts";
 import * as paths from "../../src/core/tools/path-utils.ts";
-import { isRecord } from "../../src/core/tools/present-utils.ts";
+import { isRecord, plainText } from "../../src/core/tools/present-utils.ts";
+import { BUILTIN_PRESENTERS } from "../../src/core/tools/presenters.ts";
 import { createReadToolDefinition } from "../../src/core/tools/read.ts";
 import * as truncate from "../../src/core/tools/truncate.ts";
+import { presentToolCall } from "../../src/core/ui/presentation.ts";
 import { appendsEntryType } from "../utilities/faulty-log.ts";
 import { encodeSolidPng } from "../utilities/test-images.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
@@ -266,6 +269,7 @@ describe("a goal that cannot be finished yet", () => {
 		const result = await finish(harness, [], input);
 		expect(result).toMatchObject({ isError: true, text: expect.stringContaining(error) });
 		expect(result.text).toMatch(/^Nothing was changed: /);
+		expect(result.text).not.toMatch(/saved|verdict|final check/i);
 		expect(isCorrectableRejection(result.details)).toBe(true);
 		expect({ entries: planningEntries(harness), planning: harness.session.planningState }).toEqual(before);
 		expect(checkers).toEqual([]);
@@ -283,11 +287,16 @@ describe("a goal that cannot be finished yet", () => {
 		expect(harness.session.planningState.goal?.status).toBe("complete");
 	});
 
-	it("is refused where no session can be opened to check it", async () => {
-		const { harness } = await withGoal({}, { createSession: undefined });
+	it("has no verdict or usage when the session cannot open a checker", async () => {
+		const { harness, goal } = await withGoal({ checks: 2 }, { createSession: undefined });
 		const result = await finish(harness, []);
 		expect(result).toMatchObject({ isError: true, text: expect.stringContaining("It stays active") });
-		expect(harness.session.planningState.goal?.status).toBe("active");
+		expect(result.text).toContain("no verdict was reached");
+		expect(result.text).toContain("this session cannot open the one that checks a goal");
+		expect(result.text).toContain("No edits or assumptions saved");
+		expect(result.text).not.toMatch(/retry|finish again/i);
+		expect(result.details).not.toHaveProperty("check");
+		expect(harness.session.planningState.goal).toEqual(goal);
 	});
 });
 
@@ -306,6 +315,16 @@ describe("finishing a goal in a response with other calls", () => {
 	];
 	const write = { path, content: "name\n" };
 	const script = fauxToolCall("run_code", { code: `await tools.write(${JSON.stringify(write)});` });
+
+	/** The transcript pairs the original arguments with the result after extension hooks. */
+	function replay(args: Record<string, unknown>, result: ReturnType<typeof finishResult>) {
+		return presentToolCall(
+			BUILTIN_PRESENTERS.tool("update_goal"),
+			"update_goal",
+			{ args, argsComplete: true, state: "done", result: { ...result, partial: false }, cwd: process.cwd() },
+			PRESENTATION_MAX_SERIALIZED_BYTES,
+		);
+	}
 
 	function csvHeader(context: Context): string {
 		const result = context.messages.at(-1);
@@ -442,12 +461,17 @@ describe("finishing a goal in a response with other calls", () => {
 				await harness.session.prompt("Go on");
 				expect(checkers).toHaveLength(0);
 				const result = finishResult(harness);
+				const card = replay(input, result);
 				if (action === "enable" || action === "block") {
 					expect(result.isError).toBe(true);
 					expect(result.text).toContain(action === "block" ? "Denied by hook" : "last tool call");
+					expect(plainText(card.title)).toBe("update goal");
+					expect(card.summary).toMatchObject([{ text: result.text }]);
 					expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal]);
 				} else {
 					expect(result.isError).toBe(false);
+					expect(card.summary).toMatchObject([{ steps: [{ detail: "Checked the header" }] }]);
+					expect(plainText(card.title)).not.toContain("final check");
 					expect(progress(harness)).toEqual([]);
 					expect(harness.session.planningState.goal).toEqual({
 						...goal,
@@ -457,6 +481,42 @@ describe("finishing a goal in a response with other calls", () => {
 				}
 			},
 		);
+	});
+
+	it("shows a tool_result error instead of promising the suppressed closing report", async () => {
+		const error = "Result rejected by extension";
+		const { harness } = await withGoal(
+			{ items },
+			{
+				extensionFactories: [
+					(volt) => {
+						volt.on("tool_result", (event) =>
+							event.toolName === "update_goal"
+								? { isError: true, content: [{ type: "text", text: error }] }
+								: undefined,
+						);
+					},
+				],
+			},
+		);
+		const parent: Context[] = [];
+		harness.setResponses([finishing(), using(1, report()), capture(parent, fauxAssistantMessage("Going on"))]);
+		await harness.session.prompt("Go on");
+		const result = finishResult(harness);
+		expect(result).toMatchObject({
+			isError: true,
+			text: error,
+			details: { finish: { edits: [] }, check: totals(1) },
+		});
+		expect(parent[0]!.systemPrompt).not.toContain("VOLT FINAL RESPONSE");
+		expect(toolNames(parent[0])).toContain("read");
+		const card = replay(FINISH, result);
+		expect(card.showsDuration).toBe(true);
+		expect(card.summary).toMatchObject([
+			{ text: error, token: "error" },
+			{ text: "Final check · 1.3k tokens · $4.0000" },
+		]);
+		expect(JSON.stringify(card)).not.toMatch(/closing report|continuing|finish again|Outcomes:/i);
 	});
 
 	it("lets an extension's worktree accept finish alongside another tool", async () => {
@@ -1267,7 +1327,11 @@ it("keeps a finishing edit and charges one failed check, then retries with only 
 	expect(harness.session.messages.filter((message) => message.role === "toolResult")).toMatchObject([
 		{ toolName: "update_goal", isError: true, details: { goal: saved } },
 	]);
-	expect(finishResult(harness).text).toContain("the check does not count. It stays active");
+	const { text } = finishResult(harness);
+	expect(text).toContain("no verdict was reached");
+	expect(text).toContain("the check does not count");
+	expect(text).toContain("The goal was not finished. It stays active.");
+	expect(text).toContain("Assumption: Dates are UTC");
 	expectUsage(harness, totals(36));
 	expect(harness.faux.state.callCount).toBe(answers.length + 2);
 	expect(progress(harness).slice(-2)).toEqual([
@@ -2767,18 +2831,69 @@ describe("what a check decides", () => {
 		expect(result.isError).toBe(false);
 		expect(result.content[0]).toEqual({ type: "text", text: formatGoalList(after) });
 		expect(result.content[1]).toMatchObject({ text: expect.stringContaining("check 1 of 3") });
+		expect(result.text).toContain("Reopened #1: The export writes every column — The date column is not written");
+		expect(result.text).toContain("New requirement #3: The export has tests — There is no export.test.ts");
 		// The goal goes on with its tools.
 		expect(toolNames(requests[0])).toContain("update_goal");
 		expect(requests[0]!.systemPrompt).not.toContain("VOLT FINAL RESPONSE");
 	});
 
-	it("reopens a listed outcome that the checker names by its text", async () => {
-		const { harness } = await withGoal();
-		await finish(harness, [report([{ outcome: ` ${DONE[1]!.text} `, note: "The page is empty" }])]);
-		expect(harness.session.planningState.goal?.items).toEqual([
+	it("distinguishes a listed outcome named by text from the same final list with a new requirement", async () => {
+		const listed = await withGoal();
+		const absent = await withGoal({ items: [DONE[0]!] });
+		const check = () => report([{ outcome: ` ${DONE[1]!.text} `, note: "The page is empty" }]);
+		const reopened = await finish(listed.harness, [check()]);
+		const added = await finish(absent.harness, [check()]);
+		expect(listed.harness.session.planningState.goal?.items).toEqual([
 			DONE[0],
 			{ ...DONE[1], status: "open", note: "The page is empty" },
 		]);
+		expect(added.content[0]).toEqual(reopened.content[0]);
+		expect(reopened.text).toContain("Reopened #2: The docs describe the export — The page is empty");
+		expect(reopened.text).not.toContain("New requirement");
+		expect(added.text).toContain("New requirement #2: The docs describe the export — The page is empty");
+		expect(added.text).not.toContain("Reopened");
+	});
+
+	it.each([0, 1, 2])("explains mixed findings and the next action after %i prior gaps", async (checks) => {
+		const { harness } = await withGoal({ items: WITH_UNFINISHED, checks });
+		const requests: Context[] = [];
+		const input = {
+			add: ["The export  writes every column", "Date column"],
+			update: [{ id: "3", status: "done", note: "Header checked" }],
+			finish: true,
+		};
+		const gaps = [
+			{ outcome: " Date  column ", note: "No values" },
+			{ outcome: "CSV tests", note: "Not covered" },
+		];
+		harness.setResponses([finishing(input), report(gaps), capture(requests, fauxAssistantMessage("Next"))]);
+		await harness.session.prompt("Go on");
+		const goal = harness.session.planningState.goal!;
+		expect(goal.checks).toBe(checks + 1);
+		const result = finishResult(harness);
+		expect(result.isError).toBe(false);
+		expect(result.content[0]).toEqual({ type: "text", text: formatGoalList(goal) });
+		expect(result.text).toContain("The final check found gaps.");
+		expect(result.text).toContain("Saved: 1 added (#3 done)");
+		expect(result.text).toContain("Still blocked #2: The docs describe the export — The docs do not build");
+		expect(result.text).toContain("Reopened #3: Date column — No values");
+		expect(result.text).toContain("New requirement #4: CSV tests — Not covered");
+		expect(result.text).not.toContain("New requirement #3");
+		if (checks === 2) {
+			expect(goal.status).toBe("incomplete");
+			expect(result.text).toContain("ended as incomplete: 3 final checks found gaps");
+			expect(result.text).toContain("Write the closing report");
+			expect(result.text).not.toContain("finish again");
+			expect(toolNames(requests[0])).toEqual([]);
+			expect(requests[0]!.systemPrompt).toContain("VOLT FINAL RESPONSE");
+		} else {
+			expect(goal.status).toBe("active");
+			expect(result.text).toContain(`check ${checks + 1} of 3 that found gaps`);
+			expect(result.text).toContain("then finish again with update_goal when none is open");
+			expect(result.text).not.toContain("Write the closing report");
+			expect(toolNames(requests[0])).toContain("update_goal");
+		}
 	});
 
 	it("ends the goal as incomplete with the third check that finds gaps", async () => {
@@ -2831,7 +2946,18 @@ describe("what a check decides", () => {
 		const requests: Context[] = [];
 		harness.setResponses([finishing(), report(), capture(requests, fauxAssistantMessage("The closing report"))]);
 		await harness.session.prompt("Go on");
-		expect(harness.session.planningState).toEqual({ mode: "build", plan: null, goal: { ...goal, ...ending } });
+		const after = { ...goal, ...ending };
+		expect(harness.session.planningState).toEqual({ mode: "build", plan: null, goal: after });
+		const result = finishResult(harness);
+		expect(result.content[0]).toEqual({ type: "text", text: formatGoalList(after) });
+		expect(result.text).toContain("The final check found no gaps.");
+		if (after.status === "complete") expect(result.text).toContain("The goal is complete.");
+		else {
+			expect(result.text).toContain("The goal ended as incomplete");
+			expect(result.text).toContain("Still blocked #2: The docs describe the export — The docs do not build");
+		}
+		expect(result.text).toContain("Write the closing report");
+		expect(result.text).not.toMatch(/finish again|check \d of 3/);
 		// The model writes one report without tools, and the turn ends with it.
 		expect(toolNames(requests[0])).toEqual([]);
 		expect(requests[0]!.systemPrompt).toContain("VOLT FINAL RESPONSE");
@@ -2847,7 +2973,9 @@ describe("a check without a result", () => {
 	function expectFailed(harness: Harness, goal: GoalState, checkers: Checker[], reason: string): void {
 		const result = finishResult(harness);
 		expect(result).toMatchObject({ isError: true, text: expect.stringContaining(reason) });
+		expect(result.text).toContain("no verdict was reached");
 		expect(result.text).toContain("It stays active");
+		expect(result.text).not.toMatch(/retry|finish again|closing report/i);
 		expect(harness.session.planningState.goal).toEqual(goal);
 		expect(checkers).toHaveLength(1);
 		expect(() => checkers[0]!.session.state).toThrow("disposed");
@@ -2883,15 +3011,33 @@ describe("a check without a result", () => {
 		expectUsage(harness, totals(0));
 	});
 
-	it("fails the call at once when the provider fails, and keeps what the call changed", async () => {
-		const { harness, checkers, goal } = await withGoal({}, { settings });
+	it.each([false, true])("reports only edits saved before provider failure (changed: %s)", async (changed) => {
+		const { harness, checkers, goal } = await withGoal({ checks: 2 }, { settings });
 		const failure = fauxAssistantMessage([], {
 			stopReason: "error",
 			error: createProviderError("unknown", "No quota left"),
 		});
-		await finish(harness, [failure], { assumptions: ["No menu entry"], finish: true });
-		const assumptions = [...goal.assumptions, "No menu entry"];
-		expectFailed(harness, { ...goal, assumptions }, checkers, "No quota left");
+		const revised = { ...DONE[0]!, note: "6 passed" };
+		const added = { id: "3", text: "Dates", status: "done", note: "Checked in CSV" } as const;
+		const input = {
+			add: [" The export  writes every column ", ...(changed ? ["Dates", " Dates "] : [])],
+			update: [DONE[1]!, ...(changed ? [revised, added] : [])].map(({ id, status, note }) => ({ id, status, note })),
+			assumptions: [" The separator  stays a comma ", ...(changed ? ["Use UTC", "Use  UTC"] : [])],
+			finish: true,
+		};
+		const result = await finish(harness, [using(1, failure)], input);
+		const after = changed
+			? { ...goal, items: [revised, DONE[1]!, added], assumptions: [...goal.assumptions, "Use UTC"] }
+			: goal;
+		expectFailed(harness, after, checkers, "No quota left");
+		expectUsage(harness, totals(1));
+		expect(result.text).not.toMatch(/#2|The separator|docs describe/);
+		if (changed) {
+			expect(result.text).toContain("Saved: 1 added (#3 done) · 1 note updated (#1) · 1 assumption");
+			expect(result.text).toContain("#1: The export writes every column — 6 passed");
+			expect(result.text).toContain("#3: Dates — Checked in CSV");
+			expect(result.text).toContain("Assumption: Use UTC");
+		} else expect(result.text).toContain("No edits or assumptions saved");
 		expect(progress(harness).map(({ activity }) => activity)).not.toContain("retrying");
 	});
 
@@ -2935,7 +3081,13 @@ describe("a check without a result", () => {
 				kind === "direct"
 					? []
 					: compactionSteps(harness, "native", bogusReport(), fauxAssistantMessage(checkpoint));
-			harness.setResponses([finishing(), ...steps, checker.step, fauxAssistantMessage("Going on")]);
+			const update = { id: "1", status: "done", note: "6 passed" };
+			harness.setResponses([
+				finishing({ update: [update], finish: true }),
+				...steps,
+				checker.step,
+				fauxAssistantMessage("Going on"),
+			]);
 			const turn = harness.session.prompt("Go on");
 			await checker.reached;
 			// The check holds no transition back: this resolves while the checker still works.
@@ -2947,6 +3099,11 @@ describe("a check without a result", () => {
 			await turn;
 			const result = finishResult(harness);
 			expect(result).toMatchObject({ isError: true, text: expect.stringContaining("the check does not count") });
+			expect(result.details).toMatchObject({ goal: { ...goal, items: [{ ...DONE[0], ...update }, DONE[1]] } });
+			expect(result.text).toContain("no verdict was reached");
+			expect(result.text).toContain("Saved: 1 note updated (#1)");
+			expect(result.text).toContain("6 passed");
+			expect(result.text).not.toMatch(/Fix the import|Now ASCII|retry|finish again/i);
 			expect(result.text).toContain(
 				before.goal?.id === goal.id && before.goal.status === "active"
 					? "It stays active"

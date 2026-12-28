@@ -373,6 +373,7 @@ function isDeadTerminalError(error: unknown): boolean {
 	return code !== undefined && DEAD_TERMINAL_ERROR_CODES.has(code);
 }
 
+const PLAN_COMPLETE_STATUS = "Plan complete · /plan-details to view";
 const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 /** Idle time after settlement before the transcript records when work finished. */
 const WORK_SUMMARY_IDLE_MS = 60_000;
@@ -697,7 +698,7 @@ export class InteractiveMode {
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
-	/** Last observed plan identity/phase, used to announce a live active-to-completed transition once. */
+	/** Last observed plan identity/phase, used to announce live completion once. */
 	private lastObservedPlan: { id: string; phase: PlanPhase } | undefined;
 	/** Completed plans stay in the client fold but are only shown on request. */
 	private revealedCompletedPlanId: string | undefined;
@@ -5410,8 +5411,12 @@ export class InteractiveMode {
 	private handlePlanningStateChanged(planning: PlanningState): void {
 		const previous = this.lastObservedPlan;
 		const plan = planning.plan;
-		if (plan?.phase === "completed" && previous?.id === plan.id && previous.phase === "active") {
-			this.showStatus("Plan complete · /plan-details to view");
+		if (
+			plan?.phase === "completed" &&
+			previous?.id === plan.id &&
+			(previous.phase === "active" || previous.phase === "ready")
+		) {
+			this.showStatus(PLAN_COMPLETE_STATUS);
 		}
 		this.refreshPlanningUi(planning);
 	}
@@ -5681,6 +5686,18 @@ export class InteractiveMode {
 			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
 			// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
 			if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
+			const approved = this.planning().plan;
+			if (
+				approved?.id !== plan.id ||
+				approved.execution?.approvedRevision !== plan.revision ||
+				approved.execution.strategy !== action ||
+				approved.execution.targetSessionId !== this.store.conversation
+			)
+				return;
+			// In place, the live transition announces completion. A new session opens on the completed snapshot.
+			if (approved.phase === "completed" && accepted.conversation !== undefined)
+				this.showStatus(PLAN_COMPLETE_STATUS);
+			if (approved.phase !== "active") return;
 			this.showStatus(
 				accepted.conversation !== undefined
 					? `Executing plan in session ${accepted.conversation}`
