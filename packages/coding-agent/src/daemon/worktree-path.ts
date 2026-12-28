@@ -1,6 +1,14 @@
 import { realpathSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import type { IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import { isPathInside } from "./workspace-directory.ts";
+
+/** The exact recorded checkout, not just its reusable name. */
+export type WorktreeLocation = Pick<IrohRemoteWorkspaceWorktree, "workspaceName" | "id" | "path">;
+
+export function worktreeKey({ workspaceName, id, path }: WorktreeLocation): string {
+	return `${workspaceName}\0${id}\0${path}`;
+}
 
 /** join(agentDir, "worktrees") — sibling of sessions/, daemon/, trust.json. */
 export function getWorktreesRoot(agentDir: string): string {

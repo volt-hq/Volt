@@ -27,6 +27,7 @@ import {
 	WorktreeManager,
 	WorktreeRetentionSweeper,
 } from "../src/daemon/worktree-manager.ts";
+import { checkoutTimers } from "./utilities/checkout-timers.ts";
 import { createIrohRemoteHostStateFixture } from "./utilities/iroh-host-state.ts";
 
 const realpathSync = nodeRealpathSync.native;
@@ -791,19 +792,47 @@ describe("worktree manager (fake git)", () => {
 			return { ok: true, stdout: statusCalls === 2 ? "!! .env\0" : "" };
 		});
 		const manager = createManager(git.runGit);
-		await manager.create(workspace, { id: "retried" });
-		mkdirSync(getWorktreeCheckoutPath(agentDir, workspaceDir, "retried"), { recursive: true });
+		const created = await manager.create(workspace, { id: "retried" });
+		if (!created.ok) throw new Error(created.error);
+		mkdirSync(created.worktree.path, { recursive: true });
+		let now = created.worktree.createdAt;
+		const timers = checkoutTimers(() => now);
+		const sweeper = new WorktreeRetentionSweeper({
+			manager,
+			stateManager,
+			getRetentionPolicy: () => ({ enabled: true, ttlMs: 60_000 }),
+			...timers.options,
+		});
+		await sweeper.reconcile();
+		now += 60_000;
+		timers.pending()[0].fire();
+		await vi.waitFor(() => expect(timers.pending()).toHaveLength(1));
+		const retry = timers.pending()[0];
+		expect((await manager.list(workspace))[0].cleanupSkipped).toBe("pending_launch");
+		statusCalls = 0;
 		await expect(manager.remove(workspace, "retried")).resolves.toMatchObject({
 			ok: false,
 			error: "worktree_dirty",
 		});
 		expect(await manager.listRecoveryCheckouts()).toHaveLength(32);
+		expect(timers.pending()).toEqual([]);
 
 		await expect(manager.remove(workspace, "retried")).resolves.toEqual({ ok: true });
 		const recoveries = await manager.listRecoveryCheckouts();
 		expect(recoveries).toHaveLength(32);
 		expect(recoveries).toContain(clean);
 		expect(await stateManager.listWorktrees("repo")).toEqual([]);
+
+		// The fixture's fixed nonce reuses the original location, not the recovery path.
+		expect(await manager.create(workspace, { id: "retried" })).toMatchObject({
+			worktree: { path: created.worktree.path },
+		});
+		mkdirSync(created.worktree.path, { recursive: true });
+		now += 60_000;
+		retry.fire();
+		expect((await manager.list(workspace))[0].cleanupSkipped).toBeUndefined();
+		expect(timers.pending()).toEqual([]);
+		await sweeper.dispose();
 	});
 
 	it("refuses to remove an active worktree even when forced", async () => {
@@ -1117,11 +1146,13 @@ describe("worktree manager (fake git)", () => {
 			.spyOn(manager, "archiveDisposable")
 			.mockImplementation((_workspaceName, id) => manager.removeIfCleanAndMerged(workspace, id));
 		const timers: Array<{ callback: () => void; ttlMs: number }> = [];
+		let now = 1_751_900_010_000;
 		let policy: { enabled: boolean; ttlMs: number } | undefined = { enabled: true, ttlMs: 60_000 };
 		const sweeper = new WorktreeRetentionSweeper({
 			manager,
 			stateManager,
 			getRetentionPolicy: () => policy,
+			now: () => now,
 			setTimer: (callback, ttlMs) => {
 				timers.push({ callback, ttlMs });
 				return { unref() {} } as unknown as NodeJS.Timeout;
@@ -1129,19 +1160,23 @@ describe("worktree manager (fake git)", () => {
 			clearTimer: () => {},
 		});
 
-		expect((await manager.create(workspace, { id: "sweep", baseRef: "main" })).ok).toBe(true);
+		const created = await manager.create(workspace, { id: "sweep", baseRef: "main" });
+		if (!created.ok) throw new Error(created.error);
 		mkdirSync(getWorktreeCheckoutPath(agentDir, workspaceDir, "sweep"), { recursive: true });
 
 		// Disabled policy: no timer scheduled.
 		policy = undefined;
-		sweeper.onRuntimeDisposed("repo", "sweep");
+		sweeper.onRuntimeDisposed(created.worktree);
+		expect((await stateManager.listWorktrees("repo"))[0].inactiveAt).toBeUndefined();
 		expect(timers).toHaveLength(0);
 
 		// Dirty at expiry: skipped, checkout untouched, and retried after another TTL.
 		policy = { enabled: true, ttlMs: 60_000 };
 		behaviors.dirty = true;
-		sweeper.onRuntimeDisposed("repo", "sweep");
-		expect(timers).toHaveLength(1);
+		sweeper.onRuntimeDisposed(created.worktree);
+		await vi.waitFor(() => expect(timers).toHaveLength(1));
+		expect((await stateManager.listWorktrees("repo"))[0].inactiveAt).toBe(now);
+		now += 60_000;
 		expect(timers[0]?.ttlMs).toBe(60_000);
 		timers[0]?.callback();
 		await vi.waitFor(() => expect(timers).toHaveLength(2));
@@ -1150,15 +1185,22 @@ describe("worktree manager (fake git)", () => {
 
 		// Clean + merged when that retry fires: removed, and not scheduled again.
 		behaviors.dirty = false;
+		now += 60_000;
 		timers[1]?.callback();
 		await vi.waitFor(async () => expect(await stateManager.listWorktrees("repo")).toHaveLength(0));
 		expect(await archive.mock.results.at(-1)?.value).toEqual({ removed: true });
 		expect(timers).toHaveLength(2);
 		vi.restoreAllMocks();
 
-		sweeper.dispose();
+		const retained = await manager.create(workspace, { id: "retained" });
+		if (!retained.ok) throw new Error(retained.error);
+		mkdirSync(retained.worktree.path, { recursive: true });
+		await sweeper.dispose();
 		timers.length = 0;
-		sweeper.onRuntimeDisposed("repo", "sweep");
+		sweeper.onRuntimeDisposed(retained.worktree);
+		// Queue behind any attempted inactivity write rather than inspecting timers synchronously.
+		await stateManager.runWorkspaceWorktreeLifecycle("repo", async () => ({ result: undefined }));
+		expect(await stateManager.listWorktrees("repo")).toEqual([retained.worktree]);
 		expect(timers).toHaveLength(0);
 	});
 
@@ -1526,7 +1568,7 @@ describe("worktree manager (real git integration)", () => {
 			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: false, reason: "dirty" });
 			expect(await listOne()).toMatchObject({ cleanupSkipped: "dirty" });
 			expect(await manager.remove(workspace, "reused", { force: true })).toEqual({ ok: true });
-			now += 1;
+			now -= 1; // A clock rollback must not carry a skip over to the new checkout.
 			// The removed worktree's branch, volt/reused, outlives it.
 			const recreated = await manager.create(workspace, { id: "reused", branch: "volt/again" });
 			if (!recreated.ok) throw new Error(recreated.detail ?? recreated.error);

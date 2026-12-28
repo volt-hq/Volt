@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PrReviewLaunch } from "../src/core/pr-review-placement.ts";
 import type { IrohRemoteWorkspaceWorktree } from "../src/core/remote/iroh/state.ts";
 import { getDefaultSessionDir, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
@@ -22,6 +22,7 @@ import type { LaunchedWorker, WorkerExit, WorkerLauncher, WorkerLaunchRequest } 
 import { tryAcquireWorktreeLock } from "../src/daemon/worktree-lock.ts";
 import { getWorktreesRoot, WorktreeManager } from "../src/daemon/worktree-manager.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
+import { checkoutTimers } from "./utilities/checkout-timers.ts";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 
@@ -107,11 +108,12 @@ type FixtureStore = "default" | "custom" | "none";
 /** A daemon whose workspace is a Git checkout on `main`, and a worker the test plays serving a conversation of it. */
 async function fixture(
 	store: FixtureStore = "default",
+	worktreeRetention?: ReturnType<typeof checkoutTimers>["options"],
 ): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string; ref: SessionReference | undefined }> {
 	const launcher = new ScriptedWorkerLauncher();
 	const harness = await createDaemonHarness({
 		workerLauncher: launcher,
-		extensions: [createIrohDaemonService({ relayMode: "disabled" })],
+		extensions: [createIrohDaemonService({ relayMode: "disabled" }, { worktreeRetention })],
 	});
 	cleanups.push(() => harness.dispose());
 	commitRepository(harness.workspacePath);
@@ -516,6 +518,79 @@ describe("a worker's managed worktrees", () => {
 		).toMatchObject({ type: "error", code: "not_hosted" });
 		expect(git(cwd, "branch", "--list", "volt/stranger")).toBe("");
 	}, 60_000);
+
+	it.each(["before publication", "after publication", "before a newer close"])(
+		"retains the last close when the creator exits %s during worktree creation (#2055)",
+		async (phase) => {
+			let now = Date.now();
+			const timers = checkoutTimers(() => now);
+			const { harness, worker, sessionId, ref } = await fixture("custom", timers.options);
+			const { state, stateManager } = harness.services;
+			const ttlMs = 60_000;
+			state.updateSettings({ worktreeCleanup: { retention: { enabled: true, ttlMs } } });
+			const unpublished = phase === "before publication";
+			const saving = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const persist = state.persistHostState.bind(state);
+			const save = vi.spyOn(state, "persistHostState").mockImplementation(async (next) => {
+				if (!next.worktrees.some((entry) => entry.id === "creating")) return persist(next);
+				if (!unpublished) await persist(next);
+				saving.resolve();
+				await resume.promise;
+				if (unpublished) await persist(next);
+			});
+			const request = worker
+				.request({
+					type: "worker_worktree_create",
+					cwd: harness.workspacePath,
+					worktreeName: "creating",
+					sessionId,
+				})
+				.catch(() => undefined);
+			try {
+				await saving.promise;
+				expect(state.state.worktrees).toHaveLength(unpublished ? 0 : 1);
+				if (phase === "before a newer close") {
+					const creator = harness.workers.host(harness.workspaceName, sessionId)!;
+					await harness.workers.retireWorker(creator.workerId, "authority");
+					now += 2_000;
+					await harness.openWorker(ref!);
+				}
+				await harness.workers.stopAll();
+				expect(harness.workers.size).toBe(0);
+			} finally {
+				save.mockRestore();
+				resume.resolve();
+			}
+			const closed = now;
+			now += 500;
+			await request;
+			await vi.waitFor(() => expect(timers.pending()).toHaveLength(1), { timeout: 10_000 });
+			const [created] = await stateManager.listWorktrees(harness.workspaceName);
+			expect(created).toMatchObject({
+				id: "creating",
+				createdBySessionRef: ref,
+				sessionIds: [],
+				inactiveAt: closed,
+			});
+			expect(existsSync(created.path)).toBe(true);
+			now = closed + ttlMs;
+			const [deadline] = timers.pending();
+			expect(deadline.at).toBe(now);
+			deadline.fire();
+			await vi.waitFor(
+				async () => {
+					await harness.services.auditLogger.flush();
+					expect(harness.audit().filter((e) => e.type.startsWith("worktree_retention_"))).toMatchObject([
+						{ type: "worktree_retention_removed", details: { worktreeId: created.id } },
+					]);
+				},
+				{ timeout: 10_000 },
+			);
+			expect(existsSync(created.path)).toBe(false);
+		},
+		60_000,
+	);
 
 	it.each(["child", "sibling", "moved", "in-memory"] as const)(
 		"reclaims the %s creator's checkout after its worker closes",

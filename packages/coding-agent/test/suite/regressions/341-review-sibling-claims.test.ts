@@ -128,7 +128,10 @@ async function fixture() {
 		currentGeneration: (workspaceName: string) => generations.get(workspaceName),
 		detachedRuntimeTtlMs: () => 60_000,
 		// Every claim here names a session of the workspace's store.
-		sessionInWorkspace: (_workspace, sessionId) => SessionManager.findForResume(sessionDir, sessionId),
+		sessionInWorkspace: async (_workspace, sessionId) => {
+			const ref = await SessionManager.findForResume(sessionDir, sessionId);
+			return ref && { ref, placement: {} };
+		},
 		audit: () => {},
 	};
 	const registry = new WorkerRegistry(registryOptions);
@@ -223,6 +226,7 @@ async function fixture() {
 	};
 	const client = {
 		hosts: vi.fn(claim),
+		ready: vi.fn((sessionId: string) => send(launch.connectionId, { type: "worker_ready", sessionId })),
 		released: vi.fn(release),
 		changeObserve: vi.fn(async (): Promise<ControlResponse> => ({ type: "ok", id: "observed" })),
 	};
@@ -322,6 +326,7 @@ describe("Regression #341 review siblings claimed in the source's worker", () =>
 		const ids = result.results.map((row) => row.discussion!.sessionId);
 		const [status] = f.registry.list();
 		expect(status!.sessionIds).toHaveLength(5);
+		expect(f.registry.openedSessions("ws").map(({ sessionId }) => sessionId)).toEqual(status!.sessionIds);
 		expect(status!.sessionIds).toEqual(expect.arrayContaining([f.source.conversation.id, ...ids]));
 		for (const row of result.results) {
 			const id = row.discussion!.sessionId;
@@ -418,6 +423,7 @@ describe("Regression #341 review siblings claimed in the source's worker", () =>
 		expect(result.results[0]!.outcome).toBe("failed");
 		const id = result.results[0]!.discussion!.sessionId;
 		expect(f.client.released).toHaveBeenCalledWith(id);
+		expect(f.client.ready).not.toHaveBeenCalled();
 		expect(f.hosted.get(id)).toBeUndefined();
 		expect(f.registry.host("ws", id)).toBeUndefined();
 		f.harness.setResponses([fauxAssistantMessage("retry")]);
@@ -541,6 +547,7 @@ describe("Regression #341 review siblings claimed in the source's worker", () =>
 		proceed.resolve();
 		await recorded;
 		expect(f.client.released).toHaveBeenCalledWith(originalId);
+		expect(f.client.ready).not.toHaveBeenCalled();
 		expect(f.registry.host("ws", originalId)).toBeUndefined();
 		expect(
 			(await getCanonicalReviewRun(f.source.conversation.session.sessionManager, "cold-run"))?.result?.findings[0]

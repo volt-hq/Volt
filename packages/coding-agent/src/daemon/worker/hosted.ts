@@ -425,6 +425,8 @@ export class WorkerConversations {
 		});
 		this.pendingClaims.delete(sessionId);
 		this.hosted.set(sessionId, hosted);
+		// Only committed claims open a conversation. Temporary log edits never reach track.
+		if (hosted.kind !== "conversation") void this.client.ready(sessionId).catch(() => undefined);
 		const stopObserving = observeSessionCheckout(session, (checkout) => {
 			if (this.hosted.get(sessionId) !== hosted) return;
 			void this.client.changeObserve(this.workspaceName, sessionId, checkout).catch(() => undefined);

@@ -84,6 +84,7 @@ import {
 import { TREE_SWEEP_TIMEOUT_MS } from "./process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher } from "./worker-launcher.ts";
 import { splitWorkerEnvironment, type WorkerCompatibility, workerCompatibilityKey } from "./worker-spawn-options.ts";
+import { type WorktreeLocation, worktreeKey } from "./worktree-path.ts";
 
 /** How long a forced stop may take before the daemon kills the worker: its 60 s turn cap, and margin. */
 export const WORKER_FORCED_STOP_TIMEOUT_MS = 75_000;
@@ -224,7 +225,7 @@ export interface WorkerRegistryOptions {
 	/** The daemon's `detachedRuntimeTtlMs` state setting, read whenever a detached idle group arms its timer. */
 	detachedRuntimeTtlMs(): number;
 	/**
-	 * The log of `sessionId` when `workspaceName` owns it, found in
+	 * The log and placement of `sessionId` when `workspaceName` owns it, found in
 	 * the session directory of the claiming group's top-level conversation (a
 	 * custom store) or the default store: a worker claims only its own
 	 * workspace's sessions.
@@ -233,12 +234,29 @@ export interface WorkerRegistryOptions {
 		workspaceName: string,
 		sessionId: string,
 		sessionDirectory?: string,
-	): Promise<SessionReference | undefined>;
+	): Promise<{ ref: SessionReference; placement: { worktree?: WorktreeLocation } } | undefined>;
 	audit(event: WorkerRegistryAuditEvent): void;
 	log?(level: "info" | "warn" | "error", message: string, details?: Record<string, unknown>): void;
 }
 
+/** Retention follows actual conversations, not every reservation of a log. */
+export interface OpenedWorkerSession {
+	readonly sessionId: string;
+	readonly sessionRef: SessionReference | null;
+	readonly worktree: WorktreeLocation | undefined;
+}
+
+type HostsListener = (
+	workspaceName: string,
+	sessionId: string,
+	hosted: boolean,
+	released?: OpenedWorkerSession,
+) => void;
+
 interface HostedSession {
+	worktree?: WorktreeLocation;
+	/** A committed claim, as distinct from a pending open or a temporary write. */
+	claimOpened?: boolean;
 	/** `conversation`: a top-level conversation, heading its group. */
 	readonly kind: "conversation" | WorkerHostKind;
 	readonly parentSessionId?: string;
@@ -380,7 +398,9 @@ export class WorkerRegistry {
 	private readonly retireListeners = new Set<
 		(workerId: string, reason: WorkerStopReason, sessionIds: readonly string[]) => void
 	>();
-	private readonly hostsListeners = new Set<(workspaceName: string, sessionId: string, hosted: boolean) => void>();
+	private readonly hostsListeners = new Set<HostsListener>();
+	/** Locations retired while each claim's placement and log are being resolved. */
+	private readonly claimLookups = new Set<Set<string>>();
 	private closed = false;
 	private stopped: Promise<void> | undefined;
 
@@ -411,6 +431,8 @@ export class WorkerRegistry {
 		options: {
 			/** What the worker this open spawns runs every conversation with; also who opens (its `origin`). */
 			readonly compatibility: WorkerCompatibility;
+			/** Selected by this opener. An attachment never changes the original placement. */
+			readonly worktree?: WorktreeLocation;
 			readonly prepare: () => Promise<WorkerSpawnInput>;
 			readonly attach: (worker: LiveWorker, outcome: WorkerOpenOutcome) => T;
 			/**
@@ -487,10 +509,7 @@ export class WorkerRegistry {
 				const record =
 					shared ??
 					this.reserve(key, origin, compatibilityKey, options.exclusive === true ? options.client : undefined);
-				const conversation = shared
-					? this.reserveConversation(shared, key.sessionId)
-					: record.conversations.get(key.sessionId);
-				if (!conversation) throw new Error("A reserved worker has no conversation");
+				const conversation = this.reserveConversation(record, key.sessionId, options.worktree);
 				conversation.ask = options.ask;
 				if (compatibility.origin === "tui" && compatibility.terminalEnv)
 					conversation.admission = Promise.withResolvers<void>();
@@ -632,10 +651,7 @@ export class WorkerRegistry {
 		exclusiveTo: string | undefined,
 	): WorkerRecord {
 		const record = this.newRecord(key, origin, compatibilityKey, exclusiveTo, undefined);
-		record.hosts.set(key.sessionId, { kind: "conversation", top: key.sessionId });
-		record.conversations.set(key.sessionId, newConversation());
 		this.workers.set(record.workerId, record);
-		this.hostsChanged(record.workspaceName, key.sessionId, true);
 		return record;
 	}
 
@@ -730,16 +746,25 @@ export class WorkerRegistry {
 	}
 
 	/** Register `sessionId` as a top-level conversation `record` opens, synchronously, so concurrent opens wait for it. */
-	private reserveConversation(record: WorkerRecord, sessionId: string): TopLevelConversation {
+	private reserveConversation(
+		record: WorkerRecord,
+		sessionId: string,
+		worktree?: WorktreeLocation,
+	): TopLevelConversation {
 		const conversation = newConversation();
 		record.conversations.set(sessionId, conversation);
-		record.hosts.set(sessionId, { kind: "conversation", top: sessionId });
+		record.hosts.set(sessionId, { kind: "conversation", top: sessionId, worktree });
 		this.hostsChanged(record.workspaceName, sessionId, true);
 		return conversation;
 	}
 
-	private hostsChanged(workspaceName: string, sessionId: string, hosted: boolean): void {
-		for (const listener of [...this.hostsListeners]) listener(workspaceName, sessionId, hosted);
+	private hostsChanged(
+		workspaceName: string,
+		sessionId: string,
+		hosted: boolean,
+		released?: OpenedWorkerSession,
+	): void {
+		for (const listener of [...this.hostsListeners]) listener(workspaceName, sessionId, hosted, released);
 	}
 
 	/** Why `input` cannot be the conversation `record` opens as `sessionId` (in `env`); undefined when it can be. */
@@ -1063,11 +1088,12 @@ export class WorkerRegistry {
 		clearTimeout(conversation.readyTimer);
 		conversation.questions.abort();
 		conversation.retention = undefined;
+		const released = this.openedSession(record, sessionId);
 		record.conversations.delete(sessionId);
 		record.hosts.delete(sessionId);
 		record.active.delete(sessionId);
 		conversation.close?.done.resolve();
-		this.hostsChanged(record.workspaceName, sessionId, false);
+		this.hostsChanged(record.workspaceName, sessionId, false, released);
 	}
 
 	/** The registered worker hosting `sessionId`, in any workspace. */
@@ -1220,6 +1246,12 @@ export class WorkerRegistry {
 				};
 			}
 			case "worker_ready": {
+				const hosted = record.hosts.get(request.sessionId);
+				if (hosted && hosted.kind !== "conversation" && !hosted.claimOpened && request.sessionRef === undefined) {
+					// The verified log is already held by the claim. Readiness changes no group state.
+					hosted.claimOpened = true;
+					return ok;
+				}
 				const conversation = record.conversations.get(request.sessionId);
 				// A conversation its worker created once it decided the trust reports its log, and only such a one does.
 				const spec = conversation?.spec;
@@ -1321,24 +1353,35 @@ export class WorkerRegistry {
 				// conversations in its memory, which only its client reaches.
 				const session = parentTop?.conversation.spec?.session;
 				let ref: SessionReference | null | undefined;
+				let worktree: WorktreeLocation | undefined;
 				if (hosted !== undefined) {
 					// Its workspace is the worker's. `claim` grants nothing while it is hosted, so no log is kept.
 					ref = null;
 				} else if (request.inMemory === true) {
 					if (record.exclusiveTo !== undefined) ref = null;
 				} else {
-					ref = await this.options
-						.sessionInWorkspace(
-							record.workspaceName,
-							request.sessionId,
-							session !== undefined && "sessionDirectory" in session ? session.sessionDirectory : undefined,
-						)
-						.catch(() => undefined);
+					// The placement index can predate a prune even though the log lookup finishes later.
+					const retired = new Set<string>();
+					this.claimLookups.add(retired);
+					try {
+						const stored = await this.options
+							.sessionInWorkspace(
+								record.workspaceName,
+								request.sessionId,
+								session !== undefined && "sessionDirectory" in session ? session.sessionDirectory : undefined,
+							)
+							.catch(() => undefined);
+						ref = stored?.ref;
+						worktree = stored?.placement.worktree;
+						if (worktree && retired.has(worktreeKey(worktree))) worktree = undefined;
+					} finally {
+						this.claimLookups.delete(retired);
+					}
 				}
 				const refused =
 					ref === undefined
 						? { code: "not_found", message: "no such session in the worker's workspace" }
-						: this.claim(record, request.sessionId, request.kind, request.parentSessionId, ref);
+						: this.claim(record, request.sessionId, request.kind, request.parentSessionId, ref, worktree);
 				const repeated = refused !== undefined && record.refusedClaims.has(request.sessionId);
 				if (refused !== undefined && record.refusedClaims.size < MAX_WORKER_HOSTED_SESSIONS) {
 					record.refusedClaims.add(request.sessionId);
@@ -1363,9 +1406,10 @@ export class WorkerRegistry {
 				const hosted = record.hosts.get(request.sessionId);
 				if (!hosted) return refuse("not_hosted", "the worker does not host that conversation");
 				if (hosted.kind !== "conversation") {
+					const released = this.openedSession(record, request.sessionId);
 					record.hosts.delete(request.sessionId);
 					record.active.delete(request.sessionId);
-					this.hostsChanged(record.workspaceName, request.sessionId, false);
+					this.hostsChanged(record.workspaceName, request.sessionId, false, released);
 					this.updateRetention(record);
 					return ok;
 				}
@@ -1411,6 +1455,7 @@ export class WorkerRegistry {
 							compatibility: { origin: "tui", config: spec.config },
 							client: spec.clientKey,
 							env: { ...record.isolatedEnv, ...terminalEnv },
+							worktree: hosted.worktree,
 							prepare: async () => resume,
 							attach: () => undefined,
 						},
@@ -1504,6 +1549,7 @@ export class WorkerRegistry {
 		kind: WorkerHostKind,
 		parentSessionId: string,
 		claimedRef: SessionReference | null,
+		worktree: WorktreeLocation | undefined,
 	): { code: string; message: string } | undefined {
 		if (record.state !== "live" || record.forced || record.connectionId === undefined) {
 			return { code: "not_live", message: "the worker is not live" };
@@ -1541,7 +1587,7 @@ export class WorkerRegistry {
 		if (record.hosts.size >= MAX_WORKER_HOSTED_SESSIONS) {
 			return { code: "too_many", message: "the worker hosts too many conversations" };
 		}
-		record.hosts.set(sessionId, { kind, parentSessionId, top: parent.id, claimedRef });
+		record.hosts.set(sessionId, { kind, parentSessionId, top: parent.id, claimedRef, worktree });
 		this.hostsChanged(record.workspaceName, sessionId, true);
 		return undefined;
 	}
@@ -1966,6 +2012,38 @@ export class WorkerRegistry {
 			);
 	}
 
+	private openedSession(record: WorkerRecord, sessionId: string): OpenedWorkerSession | undefined {
+		const hosted = record.hosts.get(sessionId);
+		if (!hosted || !(hosted.claimOpened || record.conversations.get(sessionId)?.opened)) return undefined;
+		const sessionRef = this.sessionRefOf(record.workerId, sessionId);
+		return sessionRef === undefined ? undefined : { sessionId, sessionRef, worktree: hosted.worktree };
+	}
+
+	/** Includes detached conversations, but not claims held only for a stored-log edit. */
+	openedSessions(workspaceName: string): OpenedWorkerSession[] {
+		const sessions: OpenedWorkerSession[] = [];
+		for (const record of this.workers.values()) {
+			if (record.workspaceName !== workspaceName) continue;
+			for (const sessionId of record.hosts.keys()) {
+				const opened = this.openedSession(record, sessionId);
+				if (opened) sessions.push(opened);
+			}
+		}
+		return sessions;
+	}
+
+	/** Pruning can outlive a checkout's directory but not its hosted conversations. Forget only their placement. */
+	retireWorktree(worktree: WorktreeLocation): void {
+		const key = worktreeKey(worktree);
+		for (const retired of this.claimLookups) retired.add(key);
+		for (const record of this.workers.values()) {
+			if (record.workspaceName !== worktree.workspaceName) continue;
+			for (const hosted of record.hosts.values()) {
+				if (hosted.worktree && worktreeKey(hosted.worktree) === key) hosted.worktree = undefined;
+			}
+		}
+	}
+
 	/** The hosted conversation's exact log, null for in-memory, undefined when not yet known. */
 	sessionRefOf(workerId: string, sessionId: string): SessionReference | null | undefined {
 		const record = this.workers.get(workerId);
@@ -2049,6 +2127,7 @@ export class WorkerRegistry {
 	private finish(record: WorkerRecord, exit: WorkerExit, cause?: unknown): void {
 		if (this.workers.get(record.workerId) !== record) return;
 		clearTimeout(record.readyTimer);
+		const hosted = [...record.hosts.keys()].map((id) => [id, this.openedSession(record, id)] as const);
 		this.workers.delete(record.workerId);
 		const failure =
 			cause instanceof Error
@@ -2074,11 +2153,10 @@ export class WorkerRegistry {
 				details: { workerId: record.workerId, reason: exit.reason, sessionIds: [...record.hosts.keys()] },
 			});
 		}
-		const hosted = [...record.hosts.keys()];
 		record.hosts.clear();
 		record.conversations.clear();
 		record.active.clear();
-		for (const sessionId of hosted) this.hostsChanged(record.workspaceName, sessionId, false);
+		for (const [sessionId, released] of hosted) this.hostsChanged(record.workspaceName, sessionId, false, released);
 		record.exited.resolve(exit);
 		this.notifyChanged(record);
 		for (const listener of [...this.exitListeners]) listener(record.workerId, exit);
@@ -2093,7 +2171,7 @@ export class WorkerRegistry {
 	}
 
 	/** A registered worker started or stopped hosting a session (spawn, route, claim, release, exit). */
-	onHostsChanged(listener: (workspaceName: string, sessionId: string, hosted: boolean) => void): () => void {
+	onHostsChanged(listener: HostsListener): () => void {
 		this.hostsListeners.add(listener);
 		return () => {
 			this.hostsListeners.delete(listener);

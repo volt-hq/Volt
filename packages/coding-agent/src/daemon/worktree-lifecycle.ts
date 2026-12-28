@@ -16,7 +16,7 @@ import { DEFAULT_REGENERABLE_IGNORED } from "./state.ts";
 import { isDaemonCreatedWorktree } from "./workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 import type { WorktreeGitRunner } from "./worktree-manager.ts";
-import { isGeneratedCheckout } from "./worktree-path.ts";
+import { isGeneratedCheckout, type WorktreeLocation, worktreeKey } from "./worktree-path.ts";
 
 /**
  * Whether the record holds a checkout on disk, the unit of worktree capacity.
@@ -188,6 +188,7 @@ export interface WorktreeLifecycleOptions {
 	sourcePath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): Promise<string | undefined>;
 	isPreparing(workspaceName: string, id: string): boolean;
 	hasActiveSession?: (workspaceName: string, sessionId: string) => boolean;
+	hasHostedWorktreeUser?: (record: IrohRemoteWorkspaceWorktree) => boolean;
 	reserveSessions?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
 	/**
 	 * Stored sessions whose working directory is in the checkout, with that
@@ -254,13 +255,16 @@ export function worktreeBindings(
 /** Restoration rejected before any checkout mutation was attempted. */
 export class WorktreeRestorePreflightError extends Error {}
 
+export type WorktreeArchiveResult = { removed: true } | { removed: false; reason: string };
+export type RetentionEligibility = (record: IrohRemoteWorkspaceWorktree) => boolean;
+
 /** A checkout is expendable; its binding, branch and exact commit are not. */
 export class WorktreeLifecycle {
 	private readonly options: WorktreeLifecycleOptions;
 	private readonly runGit: WorktreeGitRunner;
 	private readonly now: () => number;
-	/** The last skipped cleanup of each checkout since the daemon started, by workspace and worktree id. */
-	private readonly skippedCleanups = new Map<string, { reason: string; at: number }>();
+	/** The last skipped cleanup of each exact checkout since the daemon started. */
+	private readonly skippedCleanups = new Map<string, string>();
 
 	constructor(options: WorktreeLifecycleOptions) {
 		this.options = options;
@@ -375,13 +379,22 @@ export class WorktreeLifecycle {
 		return tracked;
 	}
 
-	async archive(workspaceName: string, id: string): Promise<{ removed: true } | { removed: false; reason: string }> {
+	/** A timer that is no longer eligible makes no attempt and produces no cleanup result. */
+	async archive(
+		workspaceName: string,
+		id: string,
+		eligible?: RetentionEligibility,
+	): Promise<WorktreeArchiveResult | undefined> {
+		let inspected: IrohRemoteWorkspaceWorktree | undefined;
 		let release: (() => void) | undefined;
 		let removalLock: NativeFileLock | undefined;
 		let preserved = false;
 		try {
-			await this.options.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
+			const state = this.options.stateManager;
+			const attempted = await state.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
 				const record = current.worktrees.find((entry) => entry.id === id);
+				if (eligible && (!record || !eligible(record))) return { result: false };
+				inspected = record;
 				if (!record) throw new Error("worktree_not_found");
 				if (record.checkoutArchive)
 					throw new Error(hasRetainedWorktreeCheckout(record) ? "recovery_required" : "already_archived");
@@ -396,7 +409,12 @@ export class WorktreeLifecycle {
 					record.createdBySessionId === undefined || sessionIds.includes(record.createdBySessionId)
 						? sessionIds
 						: [...sessionIds, record.createdBySessionId];
-				if (holders.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)))
+				// An unbound custom-store resume releases its shared lock before the daemon hears
+				// its final close. Its placement still protects it from the previous deadline.
+				if (
+					holders.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)) ||
+					(eligible && this.options.hasHostedWorktreeUser?.(record))
+				)
 					throw new Error("busy");
 				// An unbound checkout can still be awaiting its first agent attach, and a reused one its review.
 				if (
@@ -455,6 +473,8 @@ export class WorktreeLifecycle {
 					const path = join(record.path, link);
 					directories.add(resolve(dirname(path), await readlink(path), directory.slice(link.length + 1)));
 				}
+				// A newer release can supersede this timer while Git inspection is in flight.
+				if (eligible && !eligible(record)) return { result: false };
 				// Merge state does not matter: the branch and this ref keep the exact commit,
 				// and resume restores the checkout at it.
 				await this.git(
@@ -476,8 +496,9 @@ export class WorktreeLifecycle {
 						quarantinePath,
 					},
 				};
+				if (eligible && !eligible(record)) return { result: false };
 				return {
-					result: undefined,
+					result: true,
 					worktree: archived,
 					afterPersistWhileLocked: async () => {
 						// Detach the advertised path BEFORE the final inspection. Writes through
@@ -502,13 +523,15 @@ export class WorktreeLifecycle {
 					},
 				};
 			});
+			if (!attempted) return undefined;
 			if (preserved) {
-				await this.audit(workspaceName, id, false, "recovery_required");
+				await this.audit(workspaceName, id, inspected, "recovery_required");
 				return { removed: false, reason: "recovery_required" };
 			}
-			await this.audit(workspaceName, id, true);
+			await this.audit(workspaceName, id, inspected);
 			return { removed: true };
 		} catch (error) {
+			if (eligible && inspected && !eligible(inspected)) return undefined;
 			const allowed = new Set([
 				"worktree_not_found",
 				"already_archived",
@@ -527,7 +550,7 @@ export class WorktreeLifecycle {
 				"git_failed",
 			]);
 			const reason = error instanceof Error && allowed.has(error.message) ? error.message : "inspection_failed";
-			await this.audit(workspaceName, id, false, reason);
+			await this.audit(workspaceName, id, inspected, reason);
 			return { removed: false, reason };
 		} finally {
 			try {
@@ -619,18 +642,26 @@ export class WorktreeLifecycle {
 	 * is gone, and for a skip of an earlier worktree with the same id.
 	 */
 	cleanupSkipReason(record: IrohRemoteWorkspaceWorktree): string | undefined {
-		const skipped = this.skippedCleanups.get(`${record.workspaceName}\0${record.id}`);
-		return skipped !== undefined && skipped.at >= record.createdAt && hasRetainedWorktreeCheckout(record)
-			? skipped.reason
-			: undefined;
+		const reason = this.skippedCleanups.get(worktreeKey(record));
+		return reason !== undefined && hasRetainedWorktreeCheckout(record) ? reason : undefined;
 	}
 
-	private async audit(workspace: string, worktreeId: string, success: boolean, reason?: string): Promise<void> {
+	clearCleanupSkip(record: WorktreeLocation): void {
+		this.skippedCleanups.delete(worktreeKey(record));
+	}
+
+	private async audit(
+		workspace: string,
+		worktreeId: string,
+		inspected: WorktreeLocation | undefined,
+		reason?: string,
+	): Promise<void> {
 		// Before the log write, so that a skip in the log is already in the list.
-		const key = `${workspace}\0${worktreeId}`;
-		if (reason === undefined || reason === "already_archived" || reason === "worktree_not_found")
-			this.skippedCleanups.delete(key);
-		else this.skippedCleanups.set(key, { reason, at: this.now() });
+		const success = reason === undefined;
+		if (inspected) {
+			if (success || reason === "already_archived") this.clearCleanupSkip(inspected);
+			else this.skippedCleanups.set(worktreeKey(inspected), reason);
+		}
 		await this.options.auditLogger
 			.log({
 				type: success ? "worktree_retention_removed" : "worktree_retention_skipped",
