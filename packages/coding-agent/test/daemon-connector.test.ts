@@ -36,7 +36,7 @@ import { probeDaemon } from "../src/daemon/spawn.ts";
 import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
 import { DaemonConnector, type DaemonConnectorDaemon } from "../src/modes/interactive/daemon-connector.ts";
 import { createTestSocketEndpoint } from "./socket-test-helpers.ts";
-import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
+import { createDaemonHarness, type DaemonClientHarness, daemonImplementations } from "./suite/daemon-harness.ts";
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 
@@ -46,12 +46,23 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await Promise.resolve(cleanup()).catch(() => undefined);
 });
 
-async function startHarness(): Promise<DaemonHarness> {
-	const harness = await createDaemonHarness();
+function trackHarness<T extends DaemonClientHarness>(harness: T): T {
 	cleanups.push(() => harness.dispose());
 	// Moves look for stored conversations under the agent directory's sessions.
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.agentDir);
 	return harness;
+}
+
+// Only client-facing tests run against both daemons. Registry tests keep the in-process harness.
+function forDaemon(name: string, run: (harness: DaemonClientHarness) => Promise<void>): void {
+	it.each(daemonImplementations())(
+		`[%s] ${name}`,
+		async (implementation) => {
+			const harness = trackHarness(await createDaemonHarness({ implementation }));
+			await run(harness);
+		},
+		60_000,
+	);
 }
 
 /** The harness's daemon, reached as the connector reaches one: running already. */
@@ -64,19 +75,19 @@ function harnessDaemon(agentDir: string): DaemonConnectorDaemon {
 	};
 }
 
-function spawnOptions(cwd: string): WorkerSpawnOptions {
-	return { env: {}, config: {}, cwd, persist: true, session: {} };
+function spawnOptions(cwd: string, env: WorkerSpawnOptions["env"] = {}): WorkerSpawnOptions {
+	return { env, config: {}, cwd, persist: true, session: {} };
 }
 
 function connector(
-	harness: DaemonHarness,
+	harness: DaemonClientHarness,
 	cwd: string,
 	target: ConversationOpenTarget = { kind: "new" },
 ): DaemonConnector {
 	const created = new DaemonConnector({
 		agentDir: harness.agentDir,
 		startup: { target, cwd },
-		spawn: spawnOptions(cwd),
+		spawn: spawnOptions(cwd, harness.workerEnv),
 		daemon: harnessDaemon(harness.agentDir),
 	});
 	cleanups.push(() => created.dispose());
@@ -143,7 +154,7 @@ function overlappingTurns(count: number, waitMs = 15_000): { steps: FauxResponse
 
 describe("the daemon connector", () => {
 	it("opens the TUI's conversation in a worker, and resumes it on a new worker after the old one exited", async () => {
-		const harness = await startHarness();
+		const harness = trackHarness(await createDaemonHarness());
 		harness.faux.setResponses([fauxAssistantMessage("first reply"), fauxAssistantMessage("second reply")]);
 		const attempts: ReconnectAttempt[] = [];
 		const reconnected = vi.fn();
@@ -176,8 +187,7 @@ describe("the daemon connector", () => {
 		expect(after[0]?.workerId).not.toBe(before.workerId);
 	}, 60_000);
 
-	it("reattaches without rereading checkout metadata when the working directory exists", async () => {
-		const harness = await startHarness();
+	forDaemon("reattaches without rereading checkout metadata when the working directory exists", async (harness) => {
 		const stored = await harness.createSession();
 		const metadata = vi.spyOn(sessionMetadata, "findSessionInfoById");
 		const tui = connector(harness, harness.workspacePath, {
@@ -189,7 +199,7 @@ describe("the daemon connector", () => {
 		const client = await connect(tui);
 		expect(client.conversation).toBe(stored.sessionId);
 		expect(metadata).not.toHaveBeenCalled();
-	}, 60_000);
+	});
 
 	it.each([false, true])("checks a managed checkout only when it is missing (missing=%s)", async (missing) => {
 		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "volt-connector-checkout-")));
@@ -244,8 +254,7 @@ describe("the daemon connector", () => {
 		if (missing) expect(requests[0]).toMatchObject({ type: "worktree_restore", path: cwd, sessionRef: ref });
 	});
 
-	it("opens a stored conversation a move leads to where it is stored, another project's session directory", async () => {
-		const harness = await startHarness();
+	forDaemon("opens a moved conversation from another project's session directory", async (harness) => {
 		const other = join(harness.workspacePath, "other");
 		mkdirSync(other);
 		const stored = await SessionManager.create(other, getDefaultSessionDirPath(harness.agentDir));
@@ -267,10 +276,9 @@ describe("the daemon connector", () => {
 		await client.caughtUp();
 		expect(messageTexts(client, "user")).toEqual(["stored elsewhere"]);
 		expect((await harness.status()).workers.flatMap((worker) => worker.sessionIds)).toContain(storedId);
-	}, 60_000);
+	});
 
-	it("asks before registering a sensitive directory, and opens nothing without an answer (D17)", async () => {
-		const harness = await startHarness();
+	forDaemon("requires confirmation before registering a sensitive directory (D17)", async (harness) => {
 		// The harness's root holds its agent directory.
 		const root = realpathSync.native(dirname(harness.agentDir));
 		const unanswered = connector(harness, root);
@@ -288,10 +296,9 @@ describe("the daemon connector", () => {
 		expect((await harness.status()).workspaces).toContainEqual(
 			expect.objectContaining({ path: root, localOnly: true }),
 		);
-	}, 60_000);
+	});
 
-	it("waits for the daemon after its announced shutdown instead of quitting (D16)", async () => {
-		const harness = await startHarness();
+	forDaemon("waits for the daemon after its announced shutdown instead of quitting (D16)", async (harness) => {
 		const attempts: ReconnectAttempt[] = [];
 		const shutdownRequested = vi.fn();
 		const tui = connector(harness, harness.workspacePath);
@@ -306,12 +313,11 @@ describe("the daemon connector", () => {
 		expect(await tui.hostRestarting()).toBe(true);
 		expect(shutdownRequested).not.toHaveBeenCalled();
 		expect(client.disconnected).toBe(true);
-	}, 60_000);
+	});
 });
 
 describe("a daemon connector per pane, two in one process", () => {
-	it("serves both panes' conversations at once, each client hearing only its own turn", async () => {
-		const harness = await startHarness();
+	forDaemon("serves both panes' conversations at once, each client hearing only its own turn", async (harness) => {
 		const turns = overlappingTurns(2);
 		harness.faux.setResponses(turns.steps);
 		const left = await connect(connector(harness, harness.workspacePath));
@@ -331,10 +337,9 @@ describe("a daemon connector per pane, two in one process", () => {
 		expect((await harness.status()).workers.flatMap((worker) => worker.sessionIds)).toEqual(
 			expect.arrayContaining([left.conversation, right.conversation]),
 		);
-	}, 60_000);
+	});
 
-	it("moves one pane to a new session and closes it, leaving the other pane's conversation serving", async () => {
-		const harness = await startHarness();
+	forDaemon("moves and closes one pane without interrupting the other pane's conversation", async (harness) => {
 		harness.faux.setResponses([fauxAssistantMessage("the right pane still serves")]);
 		const leftPane = connector(harness, harness.workspacePath);
 		const left = await connect(leftPane);
@@ -364,12 +369,12 @@ describe("a daemon connector per pane, two in one process", () => {
 			.toBe(1);
 		await right.promptAndWait("still there?");
 		expect(messageTexts(right, "assistant")).toEqual(["the right pane still serves"]);
-	}, 60_000);
+	});
 });
 
 describe("the daemon connector's trust and workspace bounds", () => {
 	it("passes --approve only to a worker of its startup conversation's project", async () => {
-		const harness = await startHarness();
+		const harness = trackHarness(await createDaemonHarness());
 		const other = join(harness.workspacePath, "other");
 		mkdirSync(other);
 		const stored = await SessionManager.create(other, getDefaultSessionDirPath(harness.agentDir));
@@ -379,7 +384,7 @@ describe("the daemon connector's trust and workspace bounds", () => {
 		const tui = new DaemonConnector({
 			agentDir: harness.agentDir,
 			startup: { target: { kind: "new" }, cwd: harness.workspacePath },
-			spawn: { ...spawnOptions(harness.workspacePath), config: { trust: true } },
+			spawn: { ...spawnOptions(harness.workspacePath, harness.workerEnv), config: { trust: true } },
 			daemon: harnessDaemon(harness.agentDir),
 		});
 		cleanups.push(() => tui.dispose());
@@ -406,7 +411,7 @@ describe("the daemon connector's trust and workspace bounds", () => {
 	}, 60_000);
 
 	it("does not reopen a conversation whose workspace was unregistered while it was away", async () => {
-		const harness = await startHarness();
+		const harness = trackHarness(await createDaemonHarness());
 		const stopped = vi.fn();
 		const tui = connector(harness, harness.workspacePath);
 		await connect(tui, { onStopped: stopped });

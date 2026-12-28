@@ -61,6 +61,20 @@ cargo package --locked --allow-dirty --target-dir target/package-check
 
 Native tests cover stuck closes and retention races (#1490), authority escalation (#1495), orphan survival (#1616), extension process fallback and handoff, and offline authority records. The process regressions in `tests/daemon.rs` run the actual Cargo binary with temporary profiles. They include the stranded checkout binding (#83), stored fork lineage (#585), trusted and untrusted project stores (#1127), a real terminal reconnecting after the daemon stops during a held move (#1814), renaming a detached sibling (#1844) and restart recovery of an archived checkout. `--include-ignored` also runs source-only session-store tests in `src/checkout/tests/recovery.rs` and `src/workers/tests.rs`, including an exclusive worker claiming a stored session and creating a worktree with its exact reference. Use `cargo test --locked --bin voltd` without that flag for native tests outside the monorepo. `tests/client.mjs` drives the existing Volt clients; `tests/probe.mjs` uses Volt's control proofs to test concurrent startup. Both require the surrounding checkout. No provider requests are made. Keep the package verification target separate so artifacts built from the extracted archive cannot be reused as the daemon under test. The archive contains the Rust sources and native unit tests, not the checkout-dependent peer or benchmark drivers.
 
+### Shared daemon integration tests
+
+From `packages/daemon`, build `voltd` once and run the same client scenarios against both daemons:
+
+```sh
+cargo build --locked
+cd ../coding-agent
+VOLT_TEST_DAEMON_IMPL=both node ../../node_modules/vitest/dist/cli.js --run test/daemon-harness.test.ts test/daemon-connector.test.ts
+```
+
+`VOLT_TEST_DAEMON_IMPL` selects `typescript` (default), `rust`, or `both` for parameterized cases only. Tests that drive TypeScript internals stay in process. Set `VOLT_TEST_RUST_VOLTD` to an absolute executable path to use a different build. Each Rust case gets a fresh private profile and launches the TypeScript source worker with the harness's faux provider.
+
+To share another scenario, use `it.each(daemonImplementations())` and `createDaemonHarness({ implementation })` from `test/suite/daemon-harness.ts`. Use `harness.workerEnv` for `conversation_open`'s `spawn.env` and dispose the harness after the test.
+
 ## Performance checks (from `packages/daemon` in a Volt checkout)
 
 CI uses Rust 1.98.0 on Linux and Windows. It checks rustfmt and Clippy (including the allocation and stack lints in `Cargo.toml`), runs native tests, and smoke-tests both benchmark drivers. Tests bound the number of writes for fixed inputs and verify exact JSON and error propagation. Timing and memory are diagnostic, not pass/fail thresholds on shared runners.
