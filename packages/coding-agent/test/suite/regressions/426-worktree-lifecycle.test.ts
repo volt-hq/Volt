@@ -85,7 +85,7 @@ async function fixture(maxWorktreesPerWorkspace = 16) {
 	const create = async (id: string) => {
 		const result = await manager.create(workspace, { id });
 		if (!result.ok) throw new Error(result.error);
-		await manager.bindSession(workspace.name, id, `session-${id}`);
+		await manager.bindSession(workspace.name, result.worktree, `session-${id}`);
 		return result.worktree;
 	};
 	return {
@@ -252,7 +252,7 @@ describe("#426 disposable checkout lifecycle", () => {
 		const record = await f.create("binding");
 		expect(await f.manager.findWorktree(f.workspace.name, record.id)).toBeDefined();
 		await f.manager.archiveDisposable(f.workspace.name, record.id);
-		await expect(f.manager.bindSession(f.workspace.name, record.id, "tui")).rejects.toThrow("unavailable");
+		await expect(f.manager.bindSession(f.workspace.name, record, "tui")).rejects.toThrow("unavailable");
 		expect((await f.state.listWorktrees())[0].sessionIds).not.toContain("tui");
 	});
 
@@ -363,8 +363,7 @@ describe("#426 disposable checkout lifecycle", () => {
 		}
 		if (kind === "active") f.active.add("session-protected");
 		if (kind === "pending-attach") f.reserved.add("session-protected");
-		if (kind === "preparing")
-			release = (await f.manager.beginRuntimePreparation(f.workspace.name, record.id)).release;
+		if (kind === "preparing") release = (await f.manager.beginRuntimePreparation(f.workspace.name, record)).release;
 		if (kind === "wrong-branch") git(record.path, "checkout", "-b", "user-branch");
 		if (kind === "unknown-directory") {
 			renameSync(record.path, `${record.path}-saved`);
@@ -458,7 +457,7 @@ describe("#426 disposable checkout lifecycle", () => {
 		await f.create("other");
 		expect(await f.manager.archiveDisposable(f.workspace.name, old.id)).toEqual({ removed: true });
 		const [preparation, created] = await Promise.all([
-			f.manager.beginRuntimePreparation(f.workspace.name, old.id, "session-old"),
+			f.manager.beginRuntimePreparation(f.workspace.name, old, "session-old"),
 			f.manager.create(f.workspace, { id: "new" }),
 		]);
 		try {

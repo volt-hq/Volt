@@ -7,7 +7,7 @@
  */
 
 import { EventEmitter } from "node:events";
-import { type AssistantMessage, fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	type ConversationOpened,
@@ -19,6 +19,7 @@ import type { DaemonClient } from "../src/daemon/control-client.ts";
 import { KeepAwakeController, type KeepAwakeControllerOptions } from "../src/daemon/keep-awake.ts";
 import { WorkerConversations } from "../src/daemon/worker/hosted.ts";
 import { createDaemonHarness, type DaemonHarness, type DaemonHarnessOptions } from "./suite/daemon-harness.ts";
+import { overloaded } from "./suite/daemon-planning.ts";
 import { InProcessWorkerLauncher } from "./suite/in-process-worker-launcher.ts";
 
 const TTL_MS = 300;
@@ -54,13 +55,6 @@ async function openTui(
 	await client.caughtUp();
 	return { sessionId: opened.sessionId, client };
 }
-
-/** A response that fails and is not repeated: the goal waits a minute, and the turn does not count against it. */
-const overloaded = (): AssistantMessage =>
-	fauxAssistantMessage("", {
-		stopReason: "error",
-		error: { kind: "overloaded", retryable: false, message: "overloaded_error" },
-	});
 
 const goalStatus = (client: ProtocolClient) => client.state.planning?.goal?.status;
 

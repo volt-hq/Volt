@@ -16,6 +16,7 @@ import { QueueClearPersistenceError } from "../../session/client-inputs.ts";
 import { MissingSessionCwdError } from "../../session-cwd.ts";
 import { renameStoredSession } from "../../session-rename.ts";
 import type { SessionWriter } from "../../session-writer.ts";
+import { terminalProfile } from "../profiles.ts";
 import {
 	agentModeState,
 	ambiguousInputAvailability,
@@ -587,7 +588,16 @@ export const planDiscardIntent = defineIntent({
 	presentation: { kind: "detail", group: "Plan", priority: 80 },
 	run(ctx, input) {
 		ctx.assertCurrent?.();
-		return targetOf(ctx).session.discardPlan(input.planId, input.expectedRevision);
+		const { session } = targetOf(ctx);
+		// The terminal may not have seen the start of the turn when it confirmed the draft.
+		if (
+			ctx.subscriber === terminalProfile &&
+			session.operation === "turn" &&
+			session.planningState.plan?.phase === "draft"
+		) {
+			throw new IntentRejectedError("busy", "Wait for the current run to finish before discarding the draft");
+		}
+		return session.discardPlan(input.planId, input.expectedRevision);
 	},
 });
 

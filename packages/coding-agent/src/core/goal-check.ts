@@ -453,7 +453,8 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		if (reported === undefined) return { usage, failure: "the checker did not report" };
 		const verified = await review.stillVerified();
 		if (signal?.aborted) return { usage, failure: "the check was aborted" };
-		if (!verified) return { usage, failure: "prior evidence changed, so the check does not count" };
+		if (!verified)
+			return { usage, failure: "prior evidence changed or could not be verified, so the check does not count" };
 		return { usage, checked: reported, current: review.current };
 	} finally {
 		inferenceClosed = true;

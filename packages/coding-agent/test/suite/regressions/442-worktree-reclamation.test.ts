@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { githubCliCodeHostProvider } from "../../../src/core/code-host/index.ts";
 import {
@@ -85,7 +85,7 @@ async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitR
 	const create = async (id: string) => {
 		const result = await manager.create(workspace, { id });
 		if (!result.ok) throw new Error(result.error);
-		await manager.bindSession(workspace.name, id, `session-${id}`);
+		await manager.bindSession(workspace.name, result.worktree, `session-${id}`);
 		return result.worktree;
 	};
 	const reviews = new PrReviewCheckoutManager({
@@ -237,7 +237,7 @@ describe("#442 worktree reclamation", () => {
 		} finally {
 			lock.close();
 		}
-		expect((await f.manager.prune(f.workspace)).orphanCheckouts).toEqual([record.id]);
+		expect((await f.manager.prune(f.workspace)).orphanCheckouts).toEqual([basename(record.path)]);
 	});
 
 	it.each(["normalized", "duplicate", "different-checkout"])(

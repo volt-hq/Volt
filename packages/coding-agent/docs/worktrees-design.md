@@ -79,10 +79,16 @@ Storage layout:
 ```
 ~/.volt/agent/worktrees/                      (0700)
   <workspace-basename>-<sha256-8>/            (folder name + hash of the full workspace path)
-    <worktreeId>/                             (the git worktree checkout)
+    <worktreeId>@<nonce>/                     (one daemon-created checkout)
 ```
 
 Keying the directory by workspace *path* rather than workspace *name* survives workspace renames and name collisions. The folder name keeps it readable; the path hash keeps workspaces that share a folder name apart.
+
+**Checkout identity (#2036).** A name and branch are reusable. For each creation the host allocates a fresh path with a random 16-hex-digit suffix, stores it in the existing record, and uses that path for the Git checkout and any PR launch receipt. The suffix is not part of the public ID or display name. Reclamation preserves the record, path and commit; restore never allocates another path. Explicit removal drops the record. Stores outside the checkout survive, but `--force` can delete a checkout-local session store: back it up before forcing removal. No session migration or extra identifier is needed.
+
+For a stored session, `WorkspacePlacementIndex.placeSession` checks the indexed canonical cwd, including subdirectories, against the current records. Under the managed root a missing record never falls through to a containing workspace. Older releases could reuse an unsuffixed path. When the session predates a known daemon-created checkout, it does not belong there, even with a binding. Equal timestamps do not establish replacement; adopted checkouts can legitimately predate registration. This is negative evidence, not a test of the current branch. A valid unbound session can still be placed and its binding repaired.
+
+If the original store is still available and the conversation can be forked, the terminal suggests `volt --fork <session-id> --session-dir '<original session directory>'`. The quoted source directory is explicit even for the default store, since the destination project can select a different one. The chosen checkout becomes the fork's home, not necessarily its active directory (§6). A phone receives `session_unavailable` without local recovery instructions, even when waiting on a terminal's worker open.
 
 ---
 
@@ -100,8 +106,8 @@ import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/r
 /** join(agentDir, "worktrees") — sibling of sessions/, daemon/, trust.json. */
 export function getWorktreesRoot(agentDir: string): string;
 
-/** Deterministic checkout path; never accepts a caller-supplied path. */
-export function getWorktreeCheckoutPath(agentDir: string, workspacePath: string, worktreeId: string): string;
+/** Host nonce for creation; omit only for the unsuffixed layout used in ownership checks. */
+export function getWorktreeCheckoutPath(agentDir: string, workspacePath: string, worktreeId: string, nonce?: string): string;
 
 export const WORKTREE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -247,7 +253,7 @@ Parse/serialize/clone changes (all five sites are field-enumerating today, so ea
    ```
    `unregisterWorkspace` (state-manager.ts:123-137) checks `state.worktrees` for the workspace inside the same exclusive state mutation. If any child exists it throws the structured `workspace_has_worktrees` conflict without changing the workspace, worktree records, pending tickets, or filesystem. The user must explicitly remove each worktree first; unregister never owns checkout deletion (§5.1.6).
 
-Durability rule: `create` persists via `VoltdStateStore.flush()` (state.ts:306-315 pattern, as used for the freshly minted iroh key at `iroh-service.ts:513-521`) **after** `git worktree add` succeeds, so a crash window leaves at worst an orphan checkout (reconciled by `prune`), never a record pointing at nothing that a subsequent create could double-book. Bindings (`bindWorktreeSession`) also use `flush()` — low-frequency, and a lost binding degrades to a resume in the wrong cwd.
+Durability rule: `create` persists via `VoltdStateStore.flush()` (state.ts:306-315 pattern, as used for the freshly minted iroh key at `iroh-service.ts:513-521`) **after** `git worktree add` succeeds, so a crash window leaves at worst an orphan checkout (reconciled by `prune`), never a record pointing at nothing that a subsequent create could double-book. Bindings (`bindWorktreeSession`) also use `flush()`, but cannot override stored placement.
 
 #### 5.1.3 Management-stream RPCs
 
@@ -333,7 +339,7 @@ export type IrohRemoteConversationTarget =
 `parseConversationTarget` changes (handshake.ts:438-462):
 
 - Widen the allowlist: `expectKnownFields(target, "handshake conversation", ["target", "sessionId", "worktreeId"])`.
-- `worktreeId` is permitted **only** when `target === "new"`; on `"last"`/`"session"` it throws `invalid_conversation_target` ("… must not include worktreeId") — resume targets derive the worktree from the persisted binding, never from the client, so a client cannot re-point an existing session at a different checkout.
+- `worktreeId` is permitted **only** when `target === "new"`; on `"last"`/`"session"` it throws `invalid_conversation_target` ("… must not include worktreeId") — resume targets derive the worktree from stored placement, never from the client, so a client cannot re-point an existing session at a different checkout.
 - `worktreeId` must be a string matching `WORKTREE_ID_PATTERN` (add `expectWorktreeId` beside `expectRemoteSessionId`, handshake.ts:513-522).
 
 Success-response metadata (`IrohRemoteConversationHandshakeMetadata`, handshake.ts:32-37) gains optional `worktreeId?: string`, and the response-side allowlist in `parseOptionalHandshakeSuccessMode`'s `conversation` check (`expectKnownResponseFields`) is widened to include it. Old clients that parse responses strictly never see the field because they never send worktree hellos (the daemon echoes `worktreeId` only for worktree-bound conversations, and only worktree-capable clients can create those).
@@ -348,7 +354,7 @@ Exact touch points:
    - `IntegratedRuntimeRegistryOptions` gains `resolveWorktree: (workspaceName: string, hello: IrohRemoteHello, targetSessionId: string | undefined) => Promise<IrohRemoteWorkspaceWorktree | undefined>` and `bindWorktreeSession(...)` seams, wired to the `WorktreeManager` in `IrohDaemonService` (constructor wiring at `iroh-service.ts:349-366`).
    - `createEntry` (lines 218-260): before building the runtime, resolve the worktree —
      - `hello.conversation.target === "new"` with `worktreeId` → `resolveWorktree` must return that record (available on disk) or throw `createConversationOpenError("invalid_conversation_target", …)`;
-     - `target === "session"` / `"last"` with a resolved id → `findWorktreeForSession(workspaceName, targetSessionId)`.
+     - `target === "session"` / `"last"` with a resolved id → `resolveSessionWorktree` with the stored session's placement (or `null` if unowned).
    - The factory call becomes:
      ```ts
      const runtimeResult = await (this.options.createRuntime ?? createIrohRemoteAgentRuntimeWithSessionSelection)({
@@ -373,7 +379,7 @@ Exact touch points:
 
 - **Workspace unregister:** refuse before changing state when any persisted child worktree exists. The stable conflict is `workspace_has_worktrees`; clients show the worktrees and require explicit `remove_worktree` operations. Dirty, unmerged, busy, missing-checkout, and clean records all block equally, so the state layer never needs to infer whether data is disposable. Per-worktree `force:true` remains the only destructive opt-in and stops bound runtimes first. Once no records remain, unregister may close streams/runtimes and workspace-scoped relays, but it never removes the workspace worktrees directory or unknown/orphan checkout directories. The retained `cleanupUnregisteredWorkspace` compatibility guard is inspection/audit-only and performs no git or filesystem mutation.
 - **Detached-runtime retention** (`integrated-runtimes.ts:735-760` sweep): Phase 1 does **not** delete worktrees when a runtime is swept — the checkout may hold uncommitted work; the sessionId→worktree binding persists so the session can be resumed later into the same worktree. Cleanup policy is Phase 3.
-- **`lastSessionIdByWorkspace`** (`state.ts:57`, consumed at `integrated-runtimes.ts:100-116`): unchanged. `target:"last"` may resolve to a worktree-bound session; the binding lookup in §5.1.5(1) makes that resume land in the worktree. This is by design (last means last).
+- **`lastSessionIdByWorkspace`** (`state.ts:57`, consumed at `integrated-runtimes.ts:100-116`): unchanged. `target:"last"` may resolve to a worktree-bound session; the placement check in §5.1.5(1) makes that resume land in the original worktree. An unowned last session follows the missing-session rule, never a resume in a replacement.
 - **Push notifications:** keyed `{workspaceName, sessionId}` — no change needed.
 
 #### 5.1.7 Session-dir keying decision (normative)
@@ -383,7 +389,7 @@ Exact touch points:
 Rationale:
 
 - `list_sessions` uses `SessionManager.list(workspace.path, getDefaultSessionDir(workspace.path, agentDir))` (`conversation-commands.ts:984-990`); because that dir equals `getDefaultSessionDirPath(workspace.path)` when `agentDir` matches the env-aware default, `filterCwd` is false and worktree sessions **appear in the workspace's session list with zero changes**. The alternative (letting `getDefaultSessionDirPath` encode the worktree cwd) makes worktree sessions permanently invisible to the app.
-- `target:"session"` resume works: the daemon consults the persisted binding first, then opens with `SessionManager.open(path, parentDir, worktree.path)` — never trusting the header alone, so a deleted-then-recreated worktree at the same path is fine, and a *missing* worktree fails deterministically instead of resurrecting a dead cwd (which is what bare `SessionManager.open`'s header-cwd default would do, session-manager.ts:1477).
+- `target:"session"` requires the original placement (§4). The daemon checks it before restoring or preparing a runtime and rechecks the selected record's path under the lifecycle lock. Neither a matching name nor an ID-only binding can redirect an old log.
 - `lastSessionIdByWorkspace` and lease/registry keys stay `(workspaceName, sessionId)`.
 - No wire change: `RemoteSessionListEntry` carries no paths (`conversation-commands.ts:953-970`). Worktree attribution in the list UI comes from `list_worktrees.sessionIds`, not from the session list (a `worktreeId` field on the session summary is a compatible later addition since the summary is host-constructed).
 
@@ -453,7 +459,7 @@ Implementation surface: the TUI's runtime today uses its own process cwd. `Sessi
 
 > **Amended by the [daemon-hosted conversations design](daemon-hosted-conversations-design.md)** (architecture rewrite Phase 7, [#585](https://github.com/volt-hq/Volt/issues/585)): lease takeover became worker attach. The daemon resolves a TUI's working directory in `conversation_open` (the managed worktree's parent workspace first), and registers a directory only when no workspace holds it, asking first for a sensitive one. A TUI resuming a worktree session attaches to the worker hosting it, or the worker opens it in the checkout, which the daemon restores first when it was archived. There is no TUI relay serving and no `worktrees` control capability.
 
-`createDaemonAttach.resolveWorkspace` (daemon-attach.ts:192-229) prefix-matches the TUI cwd against workspace paths and otherwise **auto-registers a new workspace**. A TUI launched inside `~/.volt/agent/worktrees/<name>-<hash>/fix-login` would silently mint a bogus workspace, splitting lease keys from the daemon's worktree conversations.
+`createDaemonAttach.resolveWorkspace` (daemon-attach.ts:192-229) prefix-matches the TUI cwd against workspace paths and otherwise **auto-registers a new workspace**. A TUI launched inside `~/.volt/agent/worktrees/<name>-<hash>/fix-login@<nonce>` would silently mint a bogus workspace, splitting lease keys from the daemon's worktree conversations.
 
 Fix: add control request `{ type: "worktree_resolve"; id: string; path: string }` → `{ workspaceName, worktreeId } | not_found`. `resolveWorkspace` calls it before the auto-register fallback; on a hit, it uses the **parent workspace name** for `lease_acquire`, so lease keys stay `(parentWorkspaceName, sessionId)` and co-attach/relay work identically to main-checkout sessions.
 
@@ -461,7 +467,7 @@ Fix: add control request `{ type: "worktree_resolve"; id: string; path: string }
 
 > **Superseded** (see the §5.2.2 note): workers serve relays with the worktree sanitizer roots (`src/daemon/worker/serve-phone.ts`).
 
-- **Session file reload (warm/cold handoff, `interactive-mode.ts:1824-1841`):** the session header cwd *is* the worktree path, so `SessionManager.open` without override already yields the worktree cwd. The TUI must additionally verify the checkout exists and refuse takeover with a clear error when it does not (rather than resurrecting a ghost cwd — session-manager.ts:1477 behavior).
+- **Session file reload (warm/cold handoff, `interactive-mode.ts:1824-1841`):** the session header cwd *is* the worktree path, so `SessionManager.open` without override already yields the worktree cwd. The daemon verifies stored placement even when the directory exists, before worker selection or workspace registration. A missing managed checkout cannot be redirected via a cwd override.
 - **Relay serving after takeover:** the TUI builds its serving authorization from `RelayPreamble.authorization` and passes `workspacePath` into `runIrohRemoteRpcMode` (interactive-mode.ts:1973-1990, 2027-2033) — sanitization would use the parent path while the runtime emits worktree paths, leaking host paths to the phone. Extend `RelayPreamble` (`control-protocol.ts:219-244`):
   ```ts
   authorization: { clientNodeId: string; workspaceName: string; workspacePath: string;
@@ -502,13 +508,13 @@ Fix: add control request `{ type: "worktree_resolve"; id: string; path: string }
 | **Workspace unregister with child worktrees** | Refuse atomically with `workspace_has_worktrees`. Preserve the workspace record, every child record, all runtimes/checkouts, and unknown directories. The user lists and removes children individually; only per-worktree `force:true` can discard dirty or busy work. |
 | **Worktree deleted out-of-band** | `list_worktrees` reports `available:false`. Conversation open referencing it → `invalid_conversation_target` (new) / `session_unavailable` (resume). `prune` drops the record and runs `git worktree prune` to clear the stale gitdir entry. Session files remain (parent dir) and can be viewed read-only. |
 | **Daemon crash mid-create** | Order is: git add (idempotent-checkable) → state record → `flush()`. Crash before flush leaves an orphan checkout + branch, reconciled by `pruneOnStart` (which detects checkouts with no record and quarantines/adopts per policy). Crash after flush is fully consistent. |
-| **Debounced-write loss** | Bindings written debounced could lose ≤250 ms on hard kill (`DEFAULT_STATE_DEBOUNCE_MS`, state.ts:180); a lost binding degrades to "resume lands in the parent cwd" — wrong but safe. Mitigation: `bindWorktreeSession` uses `flush()`, since it's low-frequency. |
-| **Windows** | Checkout paths under `%USERPROFILE%\.volt\agent\worktrees\<name>-<hash>\<id>` stay short because the workspace segment caps the folder name at 48 characters plus an 8-character path hash. Use `spawnProcess` (cross-spawn on win32). `git worktree` requires `core.longpaths` for deep repos — surface the git error verbatim in `detail`. Path-containment checks must compare case-insensitively on win32 and use `path.sep`-aware prefix checks. The sanitizer already generates both separator variants (outbound-filter.ts:131-140). |
+| **Lost binding** | Reconstruct it from a valid stored placement (§4). Never default a removed worktree's conversation to the parent cwd. |
+| **Windows** | Checkout paths under `%USERPROFILE%\.volt\agent\worktrees\<name>-<hash>\<id>@<nonce>` stay short because the workspace segment caps the folder name at 48 characters plus an 8-character path hash. Use `spawnProcess` (cross-spawn on win32). `git worktree` requires `core.longpaths` for deep repos — surface the git error verbatim in `detail`. Path-containment checks must compare case-insensitively on win32 and use `path.sep`-aware prefix checks. The sanitizer already generates both separator variants (outbound-filter.ts:131-140). |
 | **Untracked deps (`node_modules`, venvs, build caches)** | Worktrees share git objects but not untracked files: a fresh worktree has no `node_modules`. Phase 1: documented limitation + `create_worktree` response is fast precisely because we do **not** bootstrap. Phase 3 open question: optional post-create hook (`.volt/worktree-init` script) — deliberately *not* proposed now because it executes repo-controlled code and interacts with trust (§7). |
 | **Concurrent creates, same id** | State-manager operation queue (`runExclusive`) serializes record insertion; second create sees the record → `worktree_exists` before touching git. |
 | **`git` missing / launchd PATH** | A service-installed daemon may have a minimal PATH. `WorktreeManager` resolves git once at first use (`spawnProcess("git", ["--version"])`), caches the result, and returns `git_failed` with a "git not found on daemon PATH; see docs/daemon.md" detail. Verification item for Phase 1: test under `launchctl`-spawned voltd (`service-install.ts` env). |
 | **Worktree of a worktree / registered workspace is itself a worktree** | `--git-common-dir` resolves to the main repo; git handles this natively. No special-casing, but add a test. |
-| **Session forked/branched (`SessionManager.forkFrom`)** | Fork rewrites header cwd to the target cwd (session-manager.ts:1509-1560); a fork of a worktree session into the parent cwd detaches from the worktree by construction — acceptable. |
+| **Session forked/branched (`SessionManager.forkFrom`)** | The fork's home is the target cwd, but a recorded move in its history can make another worktree active. Check the footer before editing and, if necessary, ask the agent to use `worktree exit` to return home. The terminal omits the fork command for missing stores, source-linked review discussions and IDs ending in `.jsonl` (parsed as files). |
 
 ---
 

@@ -28,6 +28,14 @@ interface ReadSource {
 type NegativeOutcome = "ENOENT" | "ENOTDIR" | "ELOOP" | "non-regular";
 type FileSource = ReadSource | { path: string; outcome: NegativeOutcome };
 
+interface QuerySource {
+	tool: "grep" | "find" | "ls";
+	args: Record<string, unknown>;
+	digest: string;
+}
+
+type VerdictSource = FileSource | QuerySource;
+
 function negativeOutcome(error: Error): NegativeOutcome | undefined {
 	if (!("code" in error)) return undefined;
 	switch (error.code) {
@@ -150,20 +158,29 @@ function matchesProof(path: string, proof: FileProof, { cwd, settingsManager }: 
 }
 
 /** Probe each prepared request once, then compare every citation, including conflicting ones. */
-async function verified<T extends { sources: FileSource[] }>(
+async function verified<T extends { sources: VerdictSource[] }>(
 	records: T[],
-	read: AgentTool | undefined,
+	tools: ReadonlyMap<string, AgentTool>,
 	current: () => boolean,
 	options: GoalCheckOptions,
 	proof?: Map<string, FileProof>,
 ): Promise<T[]> {
 	const requests = new Map<string, FileSource>();
+	const queries = new Map<string, QuerySource[]>();
 	for (const { sources } of records) {
 		for (const source of sources) {
+			if ("tool" in source) {
+				const key = JSON.stringify([source.tool, source.args]);
+				const citations = queries.get(key);
+				if (citations) citations.push(source);
+				else queries.set(key, [source]);
+				continue;
+			}
 			// A stale negative citation must not prevent another finding's revision from being verified for retry.
 			if ("revision" in source || !requests.has(source.path)) requests.set(source.path, source);
 		}
 	}
+	const read = tools.get("read");
 	const files = new Map<string, ReadSource | NegativeOutcome>();
 	for (const [path, source] of requests) {
 		if (!read || !current()) return [];
@@ -189,8 +206,27 @@ async function verified<T extends { sources: FileSource[] }>(
 			// A missing, unreadable or unsupported input is outstanding, not a failure of the new check.
 		}
 	}
+	const confirmed = new Set<QuerySource>();
+	for (const citations of queries.values()) {
+		if (!current()) return [];
+		const { tool, args } = citations[0]!;
+		const query = tools.get(tool);
+		if (!query) continue;
+		try {
+			const { result, goalQuery } = await withRepositoryObservation(
+				() => query.execute("verify", args, options.signal),
+				"goal-check",
+			);
+			if (!current()) return [];
+			if (result.isError || !goalQuery) continue;
+			for (const source of citations) if (source.digest === goalQuery) confirmed.add(source);
+		} catch {
+			// An unavailable or failed query cannot confirm any citation. Keep independent file findings.
+		}
+	}
 	return records.filter(({ sources }) =>
 		sources.every((source) => {
+			if ("tool" in source) return confirmed.has(source);
 			const file = files.get(source.path);
 			if ("outcome" in source) return file === source.outcome;
 			return typeof file === "object" && file.canonical === source.canonical && file.revision === source.revision;
@@ -204,19 +240,19 @@ export class GoalReview {
 	private readonly onVerify: () => void;
 	private readonly lease: ReturnType<GoalCheckEvidence["begin"]>;
 	private records: Finding[] = [];
-	private read?: AgentTool;
+	private readonly tools = new Map<string, AgentTool>();
 	/** Snapshot of the references behind the findings actually shown to this checker. */
 	private readonly priorSources = new Map<string, ReadSource[]>();
 	/** One set per listed outcome, referencing only the bounded handoff and observation windows. */
-	private readonly dependencies = new Map<string, FileSource[]>();
+	private readonly dependencies = new Map<string, VerdictSource[]>();
 	/** Final probes, keyed by prepared request. Survives checker disposal until planning authorizes the write. */
 	private readonly proof = new Map<string, FileProof>();
 	private readonly remaining = new Set<string>();
 	/** Keep the last gap's cutoff even after resolution: a replacement must still cite contrary evidence. */
 	private readonly gaps = new Map<string, { at: number; open: boolean }>();
-	/** File labels can be cited again even after falling out of the reusable observation window. */
-	private readonly files = new Map<number, FileSource>();
-	private fileBytes = 0;
+	/** Verdict sources remain citable even after falling out of the reusable observation window. */
+	private readonly observations = new Map<number, VerdictSource>();
+	private sourceBytes = 0;
 	private readonly reusableObservations = new Set<number>();
 	private observationBytes = 0;
 	private last = 0;
@@ -241,9 +277,9 @@ export class GoalReview {
 
 	async prepare(session: AgentSession) {
 		const { goal, tools } = this.options;
-		this.read = session.state.tools.find((tool) => tool.name === "read");
+		for (const tool of session.state.tools) if (tools.includes(tool.name)) this.tools.set(tool.name, tool);
 		if (this.lease.records.length) this.onVerify();
-		const valid = await verified(this.lease.records, this.read, this.lease.current, this.options);
+		const valid = await verified(this.lease.records, this.tools, this.lease.current, this.options);
 		// Keep canonical targets and revision hashes private to the host. Count the exact serialized
 		// form sent to the checker, including escaping, indentation, the field name and all remaining IDs.
 		const handoff = (records: Finding[]) => ({
@@ -281,12 +317,12 @@ export class GoalReview {
 		return priorReview;
 	}
 
-	/** Even files the checker reread may have changed before it reported. */
+	/** Recheck live citations before disposal. Only file proofs have a synchronous commit guard. */
 	async stillVerified(): Promise<boolean> {
 		if (!this.dependencies.size || !this.lease.current()) return true; // The commit guard handles obsolete attempts.
 		this.onVerify();
 		const required = Array.from(this.dependencies, ([id, sources]) => ({ id, sources }));
-		const valid = await verified(required, this.read, this.lease.current, this.options, this.proof);
+		const valid = await verified(required, this.tools, this.lease.current, this.options, this.proof);
 		if (valid.length === required.length) return true;
 		const ids = new Set(valid.map(({ id }) => id));
 		this.lease.replace(this.records.filter(({ id }) => ids.has(id)));
@@ -300,7 +336,7 @@ export class GoalReview {
 			// Host revalidation already runs in an observation scope. It is not another model read.
 			if (getRepositoryObservationContext()) return run();
 			if (!this.lease.current()) throw new Error("This check is no longer current");
-			let file: FileSource | undefined;
+			let source: VerdictSource | undefined;
 			let reusable = false;
 			let result: AgentToolResult;
 			if (tool.name === "read") {
@@ -312,7 +348,7 @@ export class GoalReview {
 					result = captured.result;
 					const { observation, goalRead } = captured;
 					if (goalRead && !result.isError) {
-						file = { path: params.path, canonical: goalRead.path, revision: goalRead.revision };
+						source = { path: params.path, canonical: goalRead.path, revision: goalRead.revision };
 						// Non-text reads and excerpts that lost every line are current-check-only.
 						reusable =
 							observation?.kind === "read" &&
@@ -323,20 +359,34 @@ export class GoalReview {
 					if (!(error instanceof Error)) throw error;
 					const outcome = negativeOutcome(error);
 					if (!outcome) throw error;
-					file = { path: params.path, outcome };
+					source = { path: params.path, outcome };
 					result = { isError: true, content: [{ type: "text", text: error.message }] };
+				}
+			} else if (tool.name === "grep" || tool.name === "find" || tool.name === "ls") {
+				const params = args[1];
+				if (!isRecord(params)) throw new Error("Cannot verify this query observation");
+				const captured = await withRepositoryObservation(run, "goal-check");
+				result = captured.result;
+				if (!result.isError && captured.goalQuery) {
+					// These native schemas are flat. Snapshot the prepared request in stable key order.
+					const prepared = Object.fromEntries(
+						Object.keys(params)
+							.sort()
+							.map((key) => [key, params[key]]),
+					);
+					source = { tool: tool.name, args: prepared, digest: captured.goalQuery };
 				}
 			} else result = await run();
 			if (this.closed || !this.lease.current() || args[2]?.aborted) return result;
 			const index = this.last + 1;
 			const label = `obs:${index}`;
-			if (file) {
-				const size = bytes([label, file]) + 1;
-				// Pool one window per possible outcome. Never issue a file label we cannot verify later.
-				if (this.fileBytes + size > RPC_GOAL_ITEMS_MAX * MAX_BYTES)
+			if (source) {
+				const size = bytes([label, source]) + 1;
+				// Pool one window per possible outcome. Never issue a label we cannot verify later.
+				if (this.sourceBytes + size > RPC_GOAL_ITEMS_MAX * MAX_BYTES)
 					throw new Error("Too many file sources for one goal check");
-				this.files.set(index, file);
-				this.fileBytes += size;
+				this.observations.set(index, source);
+				this.sourceBytes += size;
 				if (reusable && this.observationBytes + size >= MAX_BYTES) {
 					this.reusableObservations.clear();
 					this.observationBytes = 0;
@@ -383,7 +433,7 @@ export class GoalReview {
 		if (!this.options.goal.items.some((item) => item.id === id)) throw new Error("Use a listed outcome id");
 		const note = parseGoalNote(input.note, "note");
 		const gap = input.gap === undefined ? undefined : parseGoalNote(input.gap, "gap");
-		const sources = new Set<FileSource>();
+		const sources = new Set<VerdictSource>();
 		const cited = new Set(input.sources);
 		if (cited.size !== input.sources.length) throw new Error("Cite each source once");
 		let reusable = !this.uncertain;
@@ -398,8 +448,8 @@ export class GoalReview {
 			if (label === `obs:${index}` && Number.isInteger(index) && index > 0 && index <= this.last) {
 				if (index > this.visible) throw new Error("Review the observation before recording it");
 				latestObservation = Math.max(latestObservation, index);
-				const file = this.files.get(index);
-				if (file) sources.add(file);
+				const source = this.observations.get(index);
+				if (source) sources.add(source);
 				if (!this.reusableObservations.has(index)) reusable = false;
 			} else {
 				const command = Number(label.slice(8));
@@ -424,13 +474,13 @@ export class GoalReview {
 		this.remaining.delete(id);
 		if (gap) this.gaps.set(id, { at: this.last, open: true });
 		else if (lastGap) lastGap.open = false;
-		// Even a current-only finding must stand on its files. Only an accepted replacement retires them.
-		const files = [...sources];
-		if (files.length) this.dependencies.set(id, files);
+		// Only an accepted replacement retires a finding's file and query dependencies.
+		const required = [...sources];
+		if (required.length) this.dependencies.set(id, required);
 		else this.dependencies.delete(id);
 		const others = this.records.filter((record) => record.id !== id);
-		if (reusable && files.every((file) => "canonical" in file)) {
-			const updated = [...others, { id, note, ...(gap && { gap }), sources: files }];
+		if (reusable && required.every((source) => "canonical" in source)) {
+			const updated = [...others, { id, note, ...(gap && { gap }), sources: required }];
 			if (this.lease.replace(updated)) {
 				this.records = updated;
 				return true;
@@ -453,7 +503,7 @@ export class GoalReview {
 
 	close(): void {
 		this.closed = true;
-		this.files.clear();
+		this.observations.clear();
 		this.reusableObservations.clear();
 	}
 }

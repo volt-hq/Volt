@@ -449,11 +449,10 @@ describe("Plan TUI components", () => {
 			expect(headerRow()).toBe("");
 		}
 
-		// The view is as tall with the step as without it, down to its shortest, which leaves the step out.
-		const paused: PlanState = { ...active, phase: "draft" };
+		// At its shortest the executing view keeps two header, two body and three footer rows, without the step.
 		for (const rows of [30, 24, 15, 14, 8]) {
 			const lines = createDetails(active, rows).render(80).lines;
-			expect(lines).toHaveLength(createDetails(paused, rows).render(80).lines.length);
+			expect(lines).toHaveLength(Math.max(7, rows - 7));
 			expect(plain(lines).includes(" ⠊⠱ 5 Render")).toBe(rows >= 15);
 		}
 
@@ -685,6 +684,57 @@ describe("Plan TUI components", () => {
 		expect(actions).toEqual(["new_session", "change"]);
 	});
 
+	it("offers Discard Draft on Enter only while the plan is a draft", () => {
+		initTheme("dark");
+		const actions: PlanDetailsAction[] = [];
+		const plan = readyPlan(40);
+		const details = createDetails({ ...plan, phase: "draft" }, 24, (action) => actions.push(action));
+		const draft = plain(details.render(80).lines);
+		expect(draft).toContain("[ Discard Draft ]");
+		expect(draft).toContain("enter discard draft");
+		expect(draft).not.toMatch(/Close Plan|Execute Plan/);
+		details.handleInput("\x1b[B");
+		expect(plain(details.render(80).lines)).toContain("rows 2–");
+		details.handleInput("\r");
+		expect(actions).toEqual(["discard"]);
+		details.setPlan({ ...plan, phase: "active" });
+		expect(plain(details.render(80).lines)).not.toContain("Discard Draft");
+		details.handleInput("\r");
+		expect(actions).toEqual(["discard"]);
+	});
+
+	it.each(["regular", "fullscreen"])("waits for changed plan actions to render in %s mode", (mode) => {
+		initTheme("dark");
+		const actions: PlanDetailsAction[] = [];
+		const ready = readyPlan();
+		const details = createDetails({ ...ready, phase: "draft" }, 24, (action) => actions.push(action));
+		details.setFullscreenActive(mode === "fullscreen");
+		const view = mode === "fullscreen" ? details.getFullscreenLayout() : details;
+		expect(plain(view.render(80).lines)).toContain("[ Discard Draft ]");
+		const update = (plan: PlanState) => {
+			details.setPlan(plan);
+			details.handleInput("\r");
+			expect(actions).toEqual([]);
+		};
+		update(ready);
+		expect(plain(view.render(80).lines)).toContain("[ Execute Plan ]");
+		details.handleInput("\r");
+		expect(actions.splice(0)).toEqual(["retain_context"]);
+
+		details.handleInput("\x1b[C");
+		ready.revision++;
+		update(ready);
+		expect(plain(view.render(80).lines)).toContain("[ Execute Plan & Clear Context ]");
+		details.handleInput("\r");
+		expect(actions.splice(0)).toEqual(["new_session"]);
+
+		update({ ...ready, id: "another" });
+		details.handleInput("\x1b[D");
+		expect(plain(view.render(80).lines)).toContain("[ Change Plan ]");
+		details.handleInput("\r");
+		expect(actions).toEqual(["change"]);
+	});
+
 	it("scrolls a completed plan with the vertical keys and closes it with Enter", () => {
 		initTheme("dark");
 		const actions: PlanDetailsAction[] = [];
@@ -717,6 +767,7 @@ describe("Plan TUI components", () => {
 		details.handleInput("\u001b[C");
 		details.handleInput("\u001b[C");
 		details.setPlan(finishedPlan("handed_off"));
+		expect(plain(details.render(80).lines)).toContain("[ Close Plan ]");
 		details.handleInput("\r");
 		expect(actions).toEqual(["close"]);
 	});

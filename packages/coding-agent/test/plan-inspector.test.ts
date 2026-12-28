@@ -251,6 +251,23 @@ describe("PlanInspectorComponent", () => {
 		expect(state.plan?.phase).toBe("ready");
 	});
 
+	it("does not execute a newly ready plan over the fullscreen pane's displayed Discard Draft", () => {
+		const actions: PlanDetailsAction[] = [];
+		const inspector = createInspector(planning("draft"), { actions });
+		inspector.setFullscreenActive(true);
+		const render = () => inspector.getFullscreenLayout().render(72).lines.map(stripAnsi).join("\n");
+		expect(render()).toContain("[ Discard Draft ]");
+		inspector.setPlanning(planning("ready"));
+		inspector.handleInput("\r");
+		expect(actions).toEqual([]);
+		for (const label of ["Execute Plan", "Execute Plan & Clear Context", "Change Plan"]) {
+			expect(render()).toContain(`[ ${label} ]`);
+			inspector.handleInput("\r");
+			inspector.handleInput("\x1b[C");
+		}
+		expect(actions).toEqual(["retain_context", "new_session", "change"]);
+	});
+
 	it("keeps the selected ready action visible before accepting confirmation", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("ready"), { actions });
@@ -875,15 +892,19 @@ describe("PlanInspectorComponent", () => {
 			expect(actions).toEqual(["close"]);
 		}
 
-		for (const phase of ["draft", "active"] as const) {
-			const actions: PlanDetailsAction[] = [];
-			const inspector = createInspector(planning(phase), { actions });
-			const output = text(inspector);
-			expect(output).not.toContain("Close Plan");
-			expect(output).not.toContain("Execute Plan");
-			inspector.handleInput("\r");
-			expect(actions).toEqual([]);
-		}
+		const actions: PlanDetailsAction[] = [];
+		const inspector = createInspector(planning("draft"), { actions });
+		const draft = text(inspector);
+		expect(draft).not.toMatch(/Close Plan|Execute Plan/);
+		expect(draft).toContain("[ Discard Draft ]");
+		expect(draft).toContain("enter discard draft");
+		inspector.handleInput("\r");
+		expect(actions).toEqual(["discard"]);
+
+		inspector.setPlanning(planning("active"));
+		expect(text(inspector)).not.toMatch(/Close Plan|Execute Plan|Discard Draft/);
+		inspector.handleInput("\r");
+		expect(actions).toEqual(["discard"]);
 	});
 
 	it("selects Close Plan when a ready plan with another action selected completes", () => {
@@ -901,18 +922,21 @@ describe("PlanInspectorComponent", () => {
 		expect(actions).toEqual(["close"]);
 	});
 
-	it("ignores Close Plan confirmation while the action footer is hidden", () => {
+	it.each([
+		["completed", "Close Plan", "close"],
+		["draft", "Discard Draft", "discard"],
+	] as const)("ignores confirmation for a %s plan while the action footer is hidden", (phase, label, action) => {
 		const actions: PlanDetailsAction[] = [];
-		const inspector = createInspector(planning("completed"), { actions });
+		const inspector = createInspector(planning(phase), { actions });
 		inspector.setViewportRows(2);
-		expect(text(inspector, 48)).not.toContain("Close Plan");
+		expect(text(inspector, 48)).not.toContain(label);
 		inspector.handleInput("\r");
 		expect(actions).toEqual([]);
 
 		inspector.setViewportRows(4);
-		expect(text(inspector, 48)).toContain("[ Close Plan ]");
+		expect(text(inspector, 48)).toContain(`[ ${label} ]`);
 		inspector.handleInput("\r");
-		expect(actions).toEqual(["close"]);
+		expect(actions).toEqual([action]);
 	});
 
 	it("scrolls long wrapped content and reports page position", () => {

@@ -291,6 +291,36 @@ describe("worktree intents on a manage_worktrees stream", () => {
 		]);
 	});
 
+	it("rejects a refused forced removal without backend detail and audits the failure once", async () => {
+		const stream = await worktreeStream({
+			backend: {
+				...createBackend(),
+				removeWorktree: async () => ({
+					ok: false,
+					error: "git_failed",
+					detail: `private Git diagnostic: ${HOST_WORKSPACE_PATH} refused ${HOST_CHECKOUT_PATH}`,
+				}),
+			},
+		});
+		expect(await stream.intent("remove_worktree", { worktreeId: "fix-login", force: true })).toMatchObject({
+			type: "rejected",
+			reason: { code: "failed", message: "git_failed" },
+		});
+		assertNoFilesystemPaths(stream.phone.frames);
+		expect(JSON.stringify(stream.phone.frames)).not.toContain("private Git diagnostic");
+		expect(stream.auditEvents).toEqual([
+			{
+				timestamp: expect.any(Number),
+				type: "worktree_removed",
+				clientNodeId: "n-phone",
+				workspace: "ws",
+				success: false,
+				error: "git_failed",
+				details: { source: "remote_workspace_management_stream", worktreeId: "fix-login", force: true },
+			},
+		]);
+	});
+
 	it("returns wire summaries with no filesystem paths on create/list/remove", async () => {
 		const stream = await worktreeStream();
 		const create = await stream.intent("create_worktree", { worktreeName: "fix-login", baseRef: "main" });

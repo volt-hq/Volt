@@ -13,6 +13,7 @@ import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
 import { isGitWorktreeRoot } from "../core/git-repository.ts";
+import { sameFilesystemLocation } from "../core/host/session-summaries.ts";
 import {
 	type IntentContext,
 	IntentRejectedError,
@@ -200,7 +201,7 @@ import {
 	type WorkerRegistry,
 } from "./worker-registry.ts";
 import type { WorkspaceDirectoryResolution } from "./workspace-directory.ts";
-import type { SessionPlacement, WorkspaceSession } from "./workspace-sessions.ts";
+import { type SessionPlacement, sameStoredSession, type WorkspaceSession } from "./workspace-sessions.ts";
 import {
 	getConversationProject,
 	getWorkspaceWorktreesDir,
@@ -220,6 +221,7 @@ const WORKER_RELAY_AUTHORITY_CLOSE_MS = 2_000;
 export const WORKSPACE_UNREGISTERED_CLOSE_REASON = "workspace_unregistered";
 const ACTIVE_REPLACE_CLOSE_REASON = "replaced";
 const DUPLICATE_CONVERSATION_RETRY_AFTER_MS = 500;
+const SESSION_UNAVAILABLE_PHONE_MESSAGE = "The session is unavailable.";
 /** Longest conversation title a refused worktree removal shows whole. */
 const WORKTREE_HOLDER_TITLE_MAX_CHARS = 60;
 const RELAY_OFFER_RETRY_AFTER_MS = 1000;
@@ -4098,7 +4100,7 @@ class IrohDaemonService {
 		workspaceName: string,
 		hello: IrohRemoteHello,
 		targetSessionId: string | undefined,
-		placement: SessionPlacement | null,
+		placement: SessionPlacement | "missing" | null,
 	): Promise<IrohRemoteWorkspaceWorktree | undefined> {
 		if (hello.mode !== "conversation") {
 			return undefined;
@@ -4243,12 +4245,17 @@ class IrohDaemonService {
 			error instanceof Error ? error.message : typeof record.message === "string" ? record.message : String(error);
 		// A worker's session_exists answers a TUI's open; a phone waiting on that open knows no such outcome.
 		const outcome = isIrohRemoteHostHandshakeFailureOutcome(record.outcome) ? record.outcome : undefined;
+		// A phone can be waiting on a terminal's open. Keep the worker's local recovery command off the wire.
+		const phoneMessage =
+			error instanceof WorkerOpenError && outcome === "session_unavailable"
+				? SESSION_UNAVAILABLE_PHONE_MESSAGE
+				: message;
 		const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
 		const sessionId = typeof record.sessionId === "string" ? record.sessionId : undefined;
 		const retryAfterMs = typeof record.retryAfterMs === "number" ? record.retryAfterMs : undefined;
 		await this.writeTerminalHandshakeResponse(
 			stream,
-			createIrohRemoteHandshakeFailure(message, {
+			createIrohRemoteHandshakeFailure(phoneMessage, {
 				hostNodeId: this.hostNodeId,
 				...(outcome === undefined ? {} : { outcome }),
 				...(workspace === undefined ? {} : { workspace }),
@@ -4390,12 +4397,12 @@ class IrohDaemonService {
 			resolveWorktree: (workspaceName, hello, targetSessionId, placement) =>
 				this.resolveConversationWorktree(workspaceName, hello, targetSessionId, placement),
 			resolveWorkingDirectory: (options) => this.resolveConversationWorkingDirectory(options),
-			prepareWorktreeRuntime: (workspaceName, worktreeId, sessionId) =>
-				this.worktrees.beginRuntimePreparation(workspaceName, worktreeId, sessionId),
+			prepareWorktreeRuntime: (workspaceName, worktree, sessionId) =>
+				this.worktrees.beginRuntimePreparation(workspaceName, worktree, sessionId),
 			preparePrReviewSession: (authorization, hello, signal) =>
 				this.prReviewCheckouts.prepareSession(authorization, hello, this.prReviewAuthority(authorization, signal)),
-			bindWorktreeSession: (workspaceName, worktreeId, sessionId) =>
-				this.worktrees.bindSession(workspaceName, worktreeId, sessionId),
+			bindWorktreeSession: (workspaceName, worktree, sessionId) =>
+				this.worktrees.bindSession(workspaceName, worktree, sessionId),
 		};
 	}
 
@@ -4517,6 +4524,17 @@ class IrohDaemonService {
 						if (!admission.isCurrent()) throw new Error("daemon admission closed");
 						if (getIrohRemoteAuthorizationLoss(this.services.state.getHostState(), authorization) !== undefined) {
 							throw new Error("client or workspace authority changed during conversation attach; reconnect");
+						}
+						// The registry routes by ID, including claims. A live namesake in a custom store is
+						// neither the selected log nor a concurrent creation in the phone's default store.
+						const hosted = this.workers.sessionRefOf(worker.workerId, sessionId);
+						if (
+							!hosted ||
+							(resolved.storedRef
+								? !sameStoredSession(resolved.storedRef, hosted)
+								: !sameFilesystemLocation(this.services.workspaceSessions.sessionDir, hosted.sessionDirectory))
+						) {
+							throw createConversationOpenError("session_unavailable", SESSION_UNAVAILABLE_PHONE_MESSAGE);
 						}
 						// A TUI-opened worker keeps its own tools for every client (#50).
 						if (

@@ -51,12 +51,7 @@ import { getResolvedTargetSessionId } from "./conversation-open.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
 import { listWorkspaceDirectories } from "./workspace-directory.ts";
 import { isWorktreeLocked } from "./worktree-lock.ts";
-import {
-	getWorktreeCheckoutPath,
-	WorktreeCapacityError,
-	type WorktreeGitRunner,
-	type WorktreeManager,
-} from "./worktree-manager.ts";
+import { WorktreeCapacityError, type WorktreeGitRunner, type WorktreeManager } from "./worktree-manager.ts";
 
 export interface PrReviewSource {
 	workingDirectory?: string;
@@ -635,7 +630,7 @@ export class PrReviewCheckoutManager {
 		)
 			throw new PrReviewCheckoutError("review_preparation_stale");
 		authority.assertCurrent();
-		const placement = (worktree: IrohRemoteWorkspaceWorktree): PrReviewPlacement => ({
+		const placement = (worktree: Pick<IrohRemoteWorkspaceWorktree, "id" | "path">): PrReviewPlacement => ({
 			workspaceName: workspace.name,
 			workspaceGeneration: authority.workspaceGeneration,
 			worktreeId: worktree.id,
@@ -712,28 +707,17 @@ export class PrReviewCheckoutManager {
 		)
 			throw new PrReviewCheckoutError("review_preparation_stale");
 		authority.assertCurrent();
-		const candidate: IrohRemoteWorkspaceWorktree = {
-			id,
-			workspaceName: workspace.name,
-			path: getWorktreeCheckoutPath(this.options.agentDir, workspace.path, id),
-			branch: `volt/${id}`,
-			createdAt: Date.now(),
-			sessionIds: [],
-			sourceRootRelativePath: source.rootRelativePath,
-		};
-		const launch: PrReviewLaunch = {
-			sessionId: request.sessionId,
-			requestFingerprint: fingerprint,
-			placement: placement(candidate),
-			disposition: "created",
-		};
 		const created = await this.options.worktrees.create(workspace, {
 			id,
-			branch: candidate.branch,
 			baseRef: target.pullRequest.headRefOid,
 			workingDirectory: source.rootRelativePath,
 			signal: authority.signal,
-			prReviewLaunch: launch,
+			prReviewLaunch: (path) => ({
+				sessionId: request.sessionId,
+				requestFingerprint: fingerprint,
+				placement: placement({ id, path }),
+				disposition: "created",
+			}),
 			assertCurrent: authority.assertCurrent,
 		});
 		if (!created.ok)
@@ -741,6 +725,7 @@ export class PrReviewCheckoutManager {
 				created.error === "worktree_limit_reached" ? created.error : "review_preparation_failed",
 			);
 		authority.assertCurrent();
+		const launch = created.worktree.prReviewLaunches![0];
 		await this.validatePlacement(workspace, launch.placement, authority);
 		return this.response(launch);
 	}

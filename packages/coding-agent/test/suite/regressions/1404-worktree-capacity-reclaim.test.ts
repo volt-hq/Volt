@@ -86,7 +86,7 @@ async function fixture(
 	const create = async (id: string) => {
 		const result = await manager.create(workspace, { id });
 		if (!result.ok) throw new Error(result.error);
-		await manager.bindSession(workspace.name, id, `session-${id}`);
+		await manager.bindSession(workspace.name, result.worktree, `session-${id}`);
 		return result.worktree;
 	};
 	/** A disposable checkout the daemon made under an older per-workspace folder name. */
@@ -105,7 +105,7 @@ async function fixture(
 			sessionIds: [],
 		};
 		await state.upsertWorktree(record);
-		await manager.bindSession(workspace.name, id, `session-${id}`);
+		await manager.bindSession(workspace.name, record, `session-${id}`);
 		return record;
 	};
 	/** A stored session working in `cwd`, as a conversation opened there leaves it. */

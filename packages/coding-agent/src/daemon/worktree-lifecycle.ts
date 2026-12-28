@@ -6,14 +6,17 @@ import ignore from "ignore";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
+import type { SessionReference } from "../core/session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/types.ts";
 import { WorkspaceRoot } from "../core/workspace-fs/index.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../utils/pr-review-git-paths.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
 import { DEFAULT_REGENERABLE_IGNORED } from "./state.ts";
+import { isDaemonCreatedWorktree } from "./workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 import type { WorktreeGitRunner } from "./worktree-manager.ts";
+import { isGeneratedCheckout } from "./worktree-path.ts";
 
 /**
  * Whether the record holds a checkout on disk, the unit of worktree capacity.
@@ -193,7 +196,7 @@ export interface WorktreeLifecycleOptions {
 	storedSessions(
 		workspace: IrohRemoteWorkspace,
 		record: IrohRemoteWorkspaceWorktree,
-	): Promise<Array<{ id: string; cwd: string; store: "default" | "custom" }>>;
+	): Promise<StoredWorktreeSession[]>;
 	/** The named path on the creator's active branch, even when the session is bound elsewhere. */
 	creatorWorkDirectory?: (
 		ref: NonNullable<IrohRemoteWorkspaceWorktree["createdBySessionRef"]>,
@@ -202,6 +205,50 @@ export interface WorktreeLifecycleOptions {
 	/** Ignored content that does not keep a checkout from being archived (default {@link DEFAULT_REGENERABLE_IGNORED}). */
 	regenerableIgnored?: () => readonly string[];
 	now?: () => number;
+}
+
+export interface StoredWorktreeSession {
+	id: string;
+	cwd: string;
+	store: "default" | SessionReference;
+	/** An association disproved by the session's creation time, not a holder of this checkout. */
+	stale: boolean;
+}
+
+/** A stale binding in one store doesn't disprove another store's binding with the same id. */
+export function worktreeBindings(
+	record: IrohRemoteWorkspaceWorktree,
+	discovered: StoredWorktreeSession[],
+	purpose: "list" | "archive",
+) {
+	const staleIds = new Set<string>();
+	const staleDefaults = new Set<string>();
+	const staleCustom = new Set<string>();
+	for (const { id, store, stale } of discovered) {
+		if (!stale) continue;
+		staleIds.add(id);
+		if (store === "default") staleDefaults.add(id);
+		else staleCustom.add(`${store.storeId}\0${id}`);
+	}
+	const defaults = new Set(record.defaultSessionIds?.filter((id) => !staleDefaults.has(id)));
+	const customSessionRefs = record.customSessionRefs?.filter(
+		(ref) => !staleCustom.has(`${ref.storeId}\0${ref.sessionId}`),
+	);
+	const qualified = new Set([...defaults, ...(customSessionRefs ?? []).map((ref) => ref.sessionId)]);
+	const ids = new Set(record.sessionIds.filter((id) => !staleIds.has(id) || qualified.has(id)));
+	// Only archival adopts unbound default-store sessions. Listing never adds a binding.
+	if (purpose === "archive") {
+		for (const { id, store, stale } of discovered) {
+			if (stale) continue;
+			if (store === "default" && !ids.has(id)) defaults.add(id);
+			ids.add(id);
+		}
+	}
+	return {
+		sessionIds: [...ids],
+		...(record.defaultSessionIds || defaults.size ? { defaultSessionIds: [...defaults] } : {}),
+		...(customSessionRefs ? { customSessionRefs } : {}),
+	};
 }
 
 /** Restoration rejected before any checkout mutation was attempted. */
@@ -229,14 +276,15 @@ export class WorktreeLifecycle {
 
 	/**
 	 * The record's checkout path when the daemon manages it: today's layout, or
-	 * an older per-workspace folder name, `<worktrees root>/<folder>/<id>`;
+	 * an older per-workspace folder name (for example after the source moved);
 	 * undefined when the daemon does not own that path.
 	 */
 	private ownedCheckoutPath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string | undefined {
 		const expected = this.options.checkoutPath(workspace, record.id);
-		if (record.path === expected) return expected;
+		if (record.path === expected || isGeneratedCheckout(record.path, expected)) return record.path;
 		const folder = dirname(record.path);
-		return basename(record.path) === record.id &&
+		const name = basename(record.path);
+		return (name === record.id || isGeneratedCheckout(name, record.id)) &&
 			dirname(folder) === dirname(dirname(expected)) &&
 			basename(folder) !== "recovery"
 			? record.path
@@ -337,26 +385,11 @@ export class WorktreeLifecycle {
 				if (!record) throw new Error("worktree_not_found");
 				if (record.checkoutArchive)
 					throw new Error(hasRetainedWorktreeCheckout(record) ? "recovery_required" : "already_archived");
-				if (
-					record.disposable !== true &&
-					!(
-						record.disposable === undefined &&
-						record.branch === `volt/${record.id}` &&
-						record.prReviewLaunches?.some(
-							(launch) => launch.disposition === "created" && launch.placement.worktreeId === record.id,
-						)
-					)
-				)
-					throw new Error("not_disposable");
+				if (!isDaemonCreatedWorktree(record)) throw new Error("not_disposable");
 				if (this.options.isPreparing(workspaceName, id)) throw new Error("busy");
-				const storedSessions = await this.options.storedSessions(current.workspace, record);
-				const sessionIds = [...new Set([...record.sessionIds, ...storedSessions.map((session) => session.id)])];
-				// The archived record binds the default store's unbound sessions here. Record that
-				// store, as binding there would, so deleting one later still accounts for it.
-				// An existing ID-only binding keeps its unknown store.
-				const adopted = storedSessions
-					.filter((session) => session.store === "default" && !record.sessionIds.includes(session.id))
-					.map((session) => session.id);
+				const discovered = await this.options.storedSessions(current.workspace, record);
+				const bindings = worktreeBindings(record, discovered, "archive");
+				const { sessionIds } = bindings;
 				// The conversation that created the checkout from elsewhere counts as one of its sessions,
 				// but is no binding: its cwd lives elsewhere, so the archived record does not bind it.
 				const holders =
@@ -391,7 +424,7 @@ export class WorktreeLifecycle {
 				const tracked = await this.clean(record.path, unknownCreator);
 				// Restore recreates only directories that hold tracked files. Keep a checkout
 				// rather than lose an existing directory a session works in.
-				const directories = new Set(storedSessions.map((session) => session.cwd));
+				const directories = new Set(discovered.filter((session) => !session.stale).map((session) => session.cwd));
 				if (ref) {
 					if (ref.sessionId !== record.createdBySessionId || !this.options.creatorWorkDirectory)
 						throw new Error("session_directory");
@@ -435,10 +468,7 @@ export class WorktreeLifecycle {
 				const quarantinePath = join(dirname(record.path), `.${record.id}.reclaim-${randomUUID()}`);
 				const archived = {
 					...record,
-					sessionIds,
-					...(adopted.length === 0
-						? {}
-						: { defaultSessionIds: [...new Set([...(record.defaultSessionIds ?? []), ...adopted])] }),
+					...bindings,
 					checkoutArchive: {
 						head: identity.head,
 						commonDirectory: identity.commonDirectory,

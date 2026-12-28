@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { RPC_GIT_CONTEXT_REPOSITORY_MAX_CHARS } from "@hansjm10/volt-protocol";
 import { canonicalizePath } from "../utils/paths.ts";
@@ -25,7 +25,7 @@ function readSmallTextFile(path: string): string | null {
 	}
 }
 
-function resolveGitDirectory(worktreeRoot: string, markerPath: string): string | null {
+function resolveGitDirectory(worktreeRoot: string, markerPath: string, requireExactPointer = false): string | null {
 	try {
 		if (statSync(markerPath).isDirectory()) return markerPath;
 	} catch {
@@ -33,8 +33,12 @@ function resolveGitDirectory(worktreeRoot: string, markerPath: string): string |
 	}
 
 	const marker = readSmallTextFile(markerPath);
-	const match = marker?.match(/^gitdir:\s*(.+?)\s*$/i);
+	// Git writes the path literally, including any embedded line breaks.
+	const match = marker?.match(/^gitdir:\s*(.+?)\s*$/is);
 	if (!match?.[1]) return null;
+	// Discovery tolerates whitespace. For deletion, neither trimming nor lossy decoding may change the target.
+	if (requireExactPointer && (marker?.replace(/\r?\n$/, "") !== `gitdir: ${match[1]}` || match[1].includes("\uFFFD")))
+		return null;
 	return resolve(worktreeRoot, match[1]);
 }
 
@@ -98,6 +102,21 @@ export function isGitWorktreeRoot(path: string): boolean {
 	// Git writes a relative pointer from the folder's real location.
 	const root = resolve(canonicalizePath(path));
 	return discoverGitWorktree(root)?.worktreeRoot === root;
+}
+
+/** Only an absent marker or a pointer to a deleted worktree admin directory proves Git metadata is gone. */
+export function hasRelinquishedGitDirectory(worktreeRoot: string, commonGitDir: string): boolean {
+	if (isGitWorktreeRoot(worktreeRoot)) return false;
+	const markerPath = join(worktreeRoot, ".git");
+	const marker = lstatSync(markerPath, { throwIfNoEntry: false });
+	if (!marker) return true;
+	if (!marker.isFile()) return false;
+	const gitDir = resolveGitDirectory(worktreeRoot, markerPath, true);
+	return (
+		gitDir !== null &&
+		relative(join(commonGitDir, "worktrees"), dirname(gitDir)) === "" &&
+		lstatSync(gitDir, { throwIfNoEntry: false }) === undefined
+	);
 }
 
 function isUnsafeDisplayName(value: string): boolean {

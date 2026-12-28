@@ -101,7 +101,11 @@ Configure delivery in [Settings](settings.md) with `steeringMode` and `followUpM
 
 An objective has at most 8,000 characters. The agent lists the outcomes that must hold for it to be met, works through them, and records what shows that each one holds. It decides instead of asking, and records those decisions as assumptions. Whenever a turn ends and the goal is still active, Volt starts the next one.
 
-A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded. A refused objective goes back into the editor.
+A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded. A refused objective goes back into the editor unless you have already started typing something else.
+
+If a draft blocks your goal, leave the restored command in the editor. Press Alt+P (`app.plan.togglePane`) and choose **Discard Draft**. Check the title and revision, then choose **Discard Draft** again to confirm, or **Keep draft** (the default) or Escape to cancel. After discarding, press Enter in the editor to start the goal in the same conversation.
+
+You can also open the plan with `/plan-details` or go straight to confirmation with `/plan-close`. A ready plan needs **Change Plan** first; for an active plan, use `/plan` to return it to draft. Wait for any running turn to finish. Discarding preserves the current mode and history. Neither `/build` nor `/goal` discards a draft.
 
 - **Steer**: messages you send go to the running turn, or run between two turns. They do not stop the goal.
 - **Stop**: Escape stops the goal, also while it waits between two turns. A `!` command that runs between them is cancelled first. `/clear` stops the goal too, before it starts the new session.
@@ -429,7 +433,12 @@ If no extension or saved decision applies, `defaultProjectTrust` controls the fa
 
 `volt config` and package commands use the same project trust flow, except `volt update` never prompts. Pass `--approve` to trust project-local settings for one command or `--no-approve` to ignore them.
 
-Use `/trust` in interactive mode to save a project trust decision for future sessions, including trust for the immediate parent folder. It writes `~/.volt/agent/trust.json` only; the current session is not reloaded, so restart volt for changes to take effect.
+Use `/trust` in interactive mode to save a trust decision for this project or grant trust to its immediate parent folder. It writes only `~/.volt/agent/trust.json`. The conversation keeps its current trust while its worker holds it open, even if you quit and reattach.
+
+- **Start fresh:** Run `volt` in this project without resuming to open a new conversation.
+- **Keep the history:** For a saved conversation, detach all clients (including phones) and wait for the worker to [release it](daemon.md#retention-and-background), normally after 30 idle minutes with no work running. Then run `volt -r` from your shell in this project and select the conversation. A `--no-session` conversation isn't saved for reopening.
+
+In either case, Volt checks trust again. It uses the saved decision when trust is needed and no command-line override or extension decides first. If changing trust selects a different `sessionDir` in the project, use `volt -r --session-dir <original-directory>` to select the store containing the original history.
 
 
 ## Exporting and Sharing Sessions

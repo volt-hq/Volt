@@ -18,7 +18,6 @@
  * computer stays awake while it keeps a goal going.
  */
 
-import { basename } from "node:path";
 import { RpcSessionWorktreeSchema } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
 import { bounded } from "../../core/extensions/registry.ts";
@@ -38,6 +37,7 @@ import type { ControlRequest, WorkerHostKind, WorkerSpawnSpec } from "../control
 import type { KeepAwakeController } from "../keep-awake.ts";
 import type { DaemonLogger } from "../log.ts";
 import { isPathInside } from "../workspace-directory.ts";
+import { worktreeDisplayName } from "../worktree-path.ts";
 import { observeCompactionFailures } from "./compaction-failure-log.ts";
 import type { IrohRemoteAgentRuntime, IrohRemoteSubagentRuntimeCreatedEvent } from "./conversation-factory.ts";
 import { type WorkerDaemonClient, WorkerRequestError } from "./daemon-client.ts";
@@ -79,7 +79,7 @@ export function observeSessionCheckout(
 				state?.worktreeRoot === undefined
 					? undefined
 					: {
-							name: basename(state.worktreeRoot),
+							name: worktreeDisplayName(state.worktreeRoot, state.worktreeId),
 							...(state.worktreeId === undefined ? {} : { id: state.worktreeId }),
 						};
 			if (worktree && !worktreeValidator.Check(worktree)) return report(null);
