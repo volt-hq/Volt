@@ -267,7 +267,18 @@ const reportSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+/** The only live information shared with the goal's session. No checker content or tool inputs. */
+export interface GoalCheckProgress {
+	activity: "verifying" | "waiting" | "inspecting" | "compacting" | "retrying";
+	completedTools: number;
+	/** Omitted until a request reports usable accounting, which may include a cost of zero. */
+	cost?: number;
+}
+
+export type GoalCheckProgressCallback = (progress: GoalCheckProgress) => void;
+
 export interface GoalCheckOptions {
+	onProgress?: GoalCheckProgressCallback;
 	goal: GoalState;
 	commands: GoalCommands;
 	evidence: GoalCheckEvidence;
@@ -295,8 +306,8 @@ export interface GoalCheckOptions {
 
 /** Check `goal` in a session of its own, which closes before this resolves. */
 export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
-	const { goal, signal } = options;
-	const review = new GoalReview(options);
+	const { goal, signal, onProgress } = options;
+	const review = new GoalReview(options, () => publish("verifying"));
 	let reported: GoalState | undefined;
 	const reportTool = defineTool({
 		name: REPORT_TOOL_NAME,
@@ -315,8 +326,31 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 	});
 	const sessionManager = SessionManager.inMemory(options.cwd);
 	await sessionManager.logWriter.appendSessionInfo(GOAL_CHECK_SESSION_NAME);
-	// Compaction requests leave no assistant message. Count every request by its latest cumulative snapshot.
-	const requests: (SessionUsageTotals | undefined)[] = [];
+	const totals: SessionUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+	let hasCost = false;
+	let activeTools = 0;
+	let completedTools = 0;
+	let last: GoalCheckProgress | undefined;
+	let inferenceClosed = false;
+	function publish(activity: GoalCheckProgress["activity"]): void {
+		if (!onProgress || signal?.aborted) return;
+		const cost = hasCost ? totals.cost : undefined;
+		if (last?.activity === activity && last.completedTools === completedTools && last.cost === cost) return;
+		last = { activity, completedTools, ...(cost === undefined ? {} : { cost }) };
+		try {
+			void Promise.resolve(onProgress(last)).catch(() => {});
+		} catch {
+			// A display observer must not fail an inference request.
+		}
+	}
+
+	function publishSessionProgress(): void {
+		if (activeTools > 0) publish("inspecting");
+		else if (session.isCompacting) publish("compacting");
+		else if (session.retryAttempt > 0) publish("retrying");
+		else publish("waiting");
+	}
+
 	const { session } = await options.createSession({
 		cwd: options.cwd,
 		agentDir: options.agentDir,
@@ -330,21 +364,57 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		customTools: [review.tool, reportTool],
 		tools: [...options.tools, RECORD_TOOL_NAME, REPORT_TOOL_NAME],
 		disableMcp: true,
+		// Includes compaction requests, which leave no assistant message. Each request replaces only its own
+		// cumulative contribution; after it ends we need nothing but the totals.
 		async inferenceAccounting() {
-			const slot = requests.push(undefined) - 1;
+			let previous: SessionUsageTotals | undefined;
 			return {
 				async observe(usage) {
-					if (!usage || usage.availability === "unavailable") return;
+					// Cancellation stops the display, but the aborted response can be the first to report usage.
+					if (inferenceClosed || !usage || usage.availability === "unavailable") return;
 					const { input, output, cacheRead, cacheWrite } = usage;
 					const cost = usage.cost?.total;
 					// Bad telemetry must neither erase a usable partial nor invalidate the tool result.
 					if (![input, output, cacheRead, cacheWrite].every((n) => Number.isSafeInteger(n) && n >= 0)) return;
 					if (!Number.isFinite(cost) || cost < 0) return;
-					requests[slot] = { input, output, cacheRead, cacheWrite, cost };
+					totals.input += input - (previous?.input ?? 0);
+					totals.output += output - (previous?.output ?? 0);
+					totals.cacheRead += cacheRead - (previous?.cacheRead ?? 0);
+					totals.cacheWrite += cacheWrite - (previous?.cacheWrite ?? 0);
+					totals.cost += cost - (previous?.cost ?? 0);
+					previous = { input, output, cacheRead, cacheWrite, cost };
+					hasCost = true;
+					publishSessionProgress();
 				},
 			};
 		},
 	});
+	const unsubscribe = session.subscribe(
+		(event) => {
+			if (inferenceClosed) return;
+			switch (event.type) {
+				case "tool_execution_start":
+				case "tool_execution_end":
+					if (!options.tools.includes(event.toolName)) return;
+					if (event.type === "tool_execution_start") activeTools++;
+					else {
+						activeTools--;
+						completedTools++;
+					}
+					break;
+				case "turn_start":
+				case "compaction_start":
+				case "compaction_end":
+				case "auto_retry_start":
+				case "auto_retry_end":
+					break;
+				default:
+					return;
+			}
+			publishSessionProgress();
+		},
+		{ monitorGitContext: false },
+	);
 	// A mixed batch does not stop by disposition alone: every result would have to request it.
 	session.registerTurnPolicy({
 		nextAction: () => (reported || !review.current() ? { type: "stop" } : undefined),
@@ -376,15 +446,8 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		};
 		let failure = await ask(JSON.stringify(document, undefined, 1));
 		if (failure === undefined && reported === undefined && review.current()) failure = await ask(ASK_AGAIN);
-		const usage: SessionUsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-		for (const snapshot of requests) {
-			if (!snapshot) continue;
-			usage.input += snapshot.input;
-			usage.output += snapshot.output;
-			usage.cacheRead += snapshot.cacheRead;
-			usage.cacheWrite += snapshot.cacheWrite;
-			usage.cost += snapshot.cost;
-		}
+		inferenceClosed = true;
+		const usage = { ...totals };
 		if (failure !== undefined) return { usage, failure };
 		if (!review.current()) return { usage, failure: "the goal or its inputs changed, so the check does not count" };
 		if (reported === undefined) return { usage, failure: "the checker did not report" };
@@ -393,6 +456,8 @@ export async function checkGoal(options: GoalCheckOptions): Promise<GoalCheck> {
 		if (!verified) return { usage, failure: "prior evidence changed, so the check does not count" };
 		return { usage, checked: reported, current: review.current };
 	} finally {
+		inferenceClosed = true;
+		unsubscribe();
 		review.close();
 		signal?.removeEventListener("abort", onAbort);
 		session.dispose();

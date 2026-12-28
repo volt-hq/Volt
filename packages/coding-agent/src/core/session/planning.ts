@@ -30,7 +30,7 @@ import {
 	stoppedGoal,
 	updatedGoal,
 } from "../goal.ts";
-import type { GoalCheck } from "../goal-check.ts";
+import type { GoalCheck, GoalCheckProgressCallback } from "../goal-check.ts";
 import type { CustomMessage } from "../messages.ts";
 import { type OperationGrantProfile, RESEARCH_OPERATION_GRANT_PROFILE } from "../operation-authorization.ts";
 import {
@@ -86,6 +86,7 @@ export interface SessionPlanningHost {
 		goal: GoalState,
 		validate: (gaps: readonly GoalGap[]) => GoalState,
 		signal?: AbortSignal,
+		onProgress?: GoalCheckProgressCallback,
 	): Promise<GoalCheck>;
 	/** Track work that must settle before the session's resources close. */
 	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
@@ -407,12 +408,21 @@ export class SessionPlanning {
 	 * Have `goal` checked and commit what the check decided, once it did. The check holds no transition back, so its
 	 * result counts only if the same goal is still active.
 	 */
-	async finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
+	async finishGoal(
+		goal: GoalState,
+		signal?: AbortSignal,
+		onProgress?: GoalCheckProgressCallback,
+	): Promise<GoalFinish> {
 		// A stop and resume can put identical values back. Only this committed snapshot owns the check.
 		const initial = this.state.goal;
 		const stale = new Error("the goal or its inputs changed, so the check does not count");
 		if (initial?.status !== "active" || !isDeepStrictEqual(initial, goal)) throw stale;
-		const check = await this.host.checkGoal(initial, (gaps) => this.parsedGoal(checkedGoal(initial, gaps)), signal);
+		const check = await this.host.checkGoal(
+			initial,
+			(gaps) => this.parsedGoal(checkedGoal(initial, gaps)),
+			signal,
+			onProgress,
+		);
 		if ("failure" in check) return check;
 		const { usage, checked } = check;
 		return this.enqueue(async () => {
