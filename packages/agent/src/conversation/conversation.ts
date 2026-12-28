@@ -168,6 +168,9 @@ const HOST_INPUT: ClientInputPayload = { message: "", images: [] };
 /** Fenced turns remembered for host input that arrives after its turn was fenced; the oldest is forgotten first. */
 const FENCED_TURNS_MAX = 32;
 
+/** An interrupted final reply must still be tool-free if a later turn compacts and retries it. */
+const FINAL_RESPONSE_DIAGNOSTIC = "runtime_final_response";
+
 interface DeliveryMeta {
 	readonly kind: AgentDeliveryKind;
 	readonly clientMessageId?: string;
@@ -1396,7 +1399,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				return undefined;
 			}
 			run.retryRequest = true;
-			return this.retryStart(run);
+			return this.retryStart(followUp.message);
 		}
 		return await this.compactAndResume(run, followUp.compaction);
 	}
@@ -1418,7 +1421,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			run.retryRequest = true;
 			run.holdPrompts = at === "start";
 			if (lengthStop) run.dropEntryId = compaction.entryId;
-			return this.retryStart(run);
+			return this.retryStart(message);
 		}
 		return resume === undefined ? undefined : this.continueStart();
 	}
@@ -1429,14 +1432,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		return this.publish({ type: "retry_end", attempt, success, ...(error === undefined ? {} : { error }) });
 	}
 
-	private retryStart(run: TurnRun): DispatchStart {
+	private retryStart(message: AssistantMessage): DispatchStart {
 		return {
 			firstDecision: true,
-			// Only a scheduled retry repeats a dispatched final request. Queued input starts fresh.
-			requestAuthority:
-				run.request?.boundary.requestAuthority === "final_response"
-					? "final_response"
-					: (this.continuation?.requestAuthority ?? "provider"),
+			// Only a scheduled retry repeats the failed request. Queued input starts fresh.
+			requestAuthority: message.diagnostics?.some((d) => d.type === FINAL_RESPONSE_DIAGNOSTIC)
+				? "final_response"
+				: (this.continuation?.requestAuthority ?? "provider"),
 			providerRequestPending: true,
 			drainFollowUpsFirst: false,
 		};
@@ -2226,6 +2228,15 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 						}
 						message = this.withAbortDiagnostic(replacement, run);
 					}
+				}
+				// Record the actual request after message hooks. A pre-prompt retry has no live request
+				// and compaction may discard the tool result that requested the final reply.
+				if (message.role === "assistant" && message.stopReason !== "stop" && message.stopReason !== "toolUse") {
+					const diagnostics = message.diagnostics?.filter((d) => d.type !== FINAL_RESPONSE_DIAGNOSTIC) ?? [];
+					if (run.request?.boundary.requestAuthority === "final_response") {
+						diagnostics.push({ type: FINAL_RESPONSE_DIAGNOSTIC, timestamp: message.timestamp });
+					}
+					if (message.diagnostics || diagnostics.length) message = { ...message, diagnostics };
 				}
 				const [entry] = await this.commit((drafts) => drafts.add(this.messageEntryBody(message)));
 				if (message.role === "assistant") run.lastAssistantEntryId = entry?.id;

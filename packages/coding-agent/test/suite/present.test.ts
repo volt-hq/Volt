@@ -5,6 +5,9 @@ import { applyReplayPolicy, type Context, fauxAssistantMessage, fauxToolCall } f
 import { expect, it } from "vitest";
 import type { ToolResultEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
+import { localProfile } from "../../src/core/protocol/profiles.ts";
+import { sessionProjectionSource } from "../../src/core/protocol/projection/entries.ts";
+import { projectTranscriptItem } from "../../src/core/protocol/projection/transcript.ts";
 import { policyTimeline } from "../../src/core/session/provider-policy.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
@@ -155,6 +158,15 @@ it.each(["details", "content", "failed call", "marked error", "non-object detail
 			await h.session.prompt("Continue");
 			const final = change !== "failed call" && change !== "marked error";
 			expect(frames[0].systemPrompt?.includes(FINAL_RESPONSE_POLICY)).toBe(final);
+			if (change === "failed call") {
+				const source = sessionProjectionSource(h.sessionManager);
+				const result = h.sessionManager
+					.getBranch()
+					.findLast((e) => e.type === "message" && e.message.role === "toolResult");
+				const view = projectTranscriptItem(source.entry(result!.id)!, source, localProfile.projection);
+				expect(view).toMatchObject({ status: "completed", imageCount: 1 });
+				expect(view?.finalImages).toBeUndefined();
+			}
 			const controls = frames[0].providerPrefix!.controls;
 			expect(controls.at(-1)!.active).toEqual(final ? [] : h.session.getActiveToolNames());
 			if (change === "non-object details") {
@@ -164,6 +176,64 @@ it.each(["details", "content", "failed call", "marked error", "non-object detail
 			const replay = frames[1].providerPrefix!.controls;
 			expect(final ? replay.slice(0, -1) : replay).toEqual(controls);
 			expect(replay.at(-1)!.active).toEqual(h.session.getActiveToolNames());
+		} finally {
+			await h.cleanup();
+		}
+	},
+);
+
+it.each([true, false])(
+	"restores the saved request across pre-prompt overflow recovery (present succeeded: %s)",
+	async (success) => {
+		const h = await createHostHarness({ globalSettings: { compaction: { enabled: false } } });
+		try {
+			const conversation = await h.openStartup();
+			const path = "preview.png";
+			if (success) writeFileSync(join(h.tempDir, path), encodeSolidPng(3, 2));
+			h.faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("present", { images: [{ path }] }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind: "context_overflow", retryable: false, message: "prompt is too long" },
+				}),
+			]);
+			await conversation.session.prompt("Show me");
+			const ref = conversation.session.sessionRef!;
+			await h.host.close(conversation);
+			const reopened = await createHarness({
+				sessionManager: await SessionManager.open(ref),
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(volt) => {
+						volt.on("session_before_compact", ({ preparation }) => ({
+							compaction: {
+								summary: "Show the preview",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+							},
+						}));
+					},
+				],
+			});
+			try {
+				const requests: Context[] = [];
+				reopened.setResponses(
+					["recovered", "next"].map((text) => (ctx: Context) => {
+						requests.push(ctx);
+						return fauxAssistantMessage(text);
+					}),
+				);
+				await reopened.session.prompt("New work");
+				expect(reopened.eventsOfType("compaction_end")).toMatchObject([{ reason: "overflow", willRetry: true }]);
+				expect(requests).toHaveLength(2);
+				expect(requests[0].messages.some((m) => getMessageText(m) === "New work")).toBe(false);
+				expect(requests[0].tools?.length === 0).toBe(success);
+				expect(requests[0].systemPrompt?.includes(FINAL_RESPONSE_POLICY)).toBe(success);
+				expect(getMessageText(requests[1].messages.at(-1))).toBe("New work");
+				expect(requests[1].tools?.map(({ name }) => name)).toContain("present");
+			} finally {
+				await reopened.cleanup();
+			}
 		} finally {
 			await h.cleanup();
 		}

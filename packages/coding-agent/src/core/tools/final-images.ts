@@ -10,6 +10,8 @@ export function selectedFinalImages(
 	if (message.toolName !== "present" || message.isError || !imageCount) return undefined;
 	const { details } = message;
 	if (!details || typeof details !== "object" || !("finalImages" in details)) return undefined;
+	// Hooks can make a failed selection look successful without triggering a final reply.
+	if ("finalResponse" in details && details.finalResponse === false) return undefined;
 	const images = details.finalImages;
 	return Check(FinalImagesSchema, images) && images.length === imageCount ? images : undefined;
 }
