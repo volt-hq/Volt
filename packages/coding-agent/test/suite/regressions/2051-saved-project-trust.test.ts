@@ -108,6 +108,17 @@ async function resumeBeforeScope(tui: TuiModeFixture, original: SessionReference
 		expect(await tui.resume(original)).toMatchObject({ cancelled: false, sessionId: original.sessionId });
 		const pending = await waitForScreen(tui, "Original answer", "Resumed session");
 		expectResumeWarning(pending, UNCONFIRMED);
+		if (failScope) {
+			release.resolve();
+			const mode = tui.mode as unknown as { waitForSettings(): Promise<void> };
+			await mode.waitForSettings();
+			// Keep settings unavailable through the redraw: a watcher can trigger another lookup after resume.
+			await tui.submit("/session");
+			expectResumeWarning(
+				await waitForScreen(tui, "Session Info", "Original answer", "Resumed session"),
+				UNCONFIRMED,
+			);
+		}
 		return pending;
 	} finally {
 		release.resolve();
@@ -263,14 +274,7 @@ describe.each(["regular", "fullscreen"] as const)("#2051 saved trust in %s mode"
 			await waitForScreen(tui, WARNING, SAVE);
 			const pending = await resumeBeforeScope(tui, original, lookup === "fails");
 			await expectProject(tui, true);
-			if (lookup === "fails") {
-				await tui.submit("/session");
-				expectResumeWarning(
-					await waitForScreen(tui, "Session Info", "Original answer", "Resumed session"),
-					UNCONFIRMED,
-				);
-				return;
-			}
+			if (lookup === "fails") return;
 			// Only the warning and its blank line disappear, not the resume notice's own spacing.
 			const gap = (text: string) =>
 				text.slice(text.indexOf("Original answer"), text.indexOf("Resumed session")).split("\n").length;
