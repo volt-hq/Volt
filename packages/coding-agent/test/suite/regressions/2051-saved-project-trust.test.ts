@@ -108,6 +108,10 @@ async function resumeBeforeScope(tui: TuiModeFixture, original: SessionReference
 		expect(await tui.resume(original)).toMatchObject({ cancelled: false, sessionId: original.sessionId });
 		const pending = await waitForScreen(tui, "Original answer", "Resumed session");
 		expectResumeWarning(pending, UNCONFIRMED);
+		release.resolve();
+		// A settings notification can restart the resume check. Keep the mock until the last lookup settles.
+		const mode = tui.mode as unknown as { waitForSettings(): Promise<void> };
+		await mode.waitForSettings();
 		return pending;
 	} finally {
 		release.resolve();
