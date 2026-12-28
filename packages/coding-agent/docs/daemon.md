@@ -172,11 +172,18 @@ registers as a new workspace. Then it:
 The TUI shows its window and accepts typing while the daemon and the worker
 start; prompts you send before the conversation is ready wait in the TUI and
 are sent once it is. When the conversation was already open in a worker, the
-TUI's model, thinking level, and `--plan` apply to it as if you had chosen
-them after attaching. Options a worker fixes when it starts (extensions,
-tools, the system prompt, resource paths, `--approve`/`--no-approve`, and
-the like) stay as that worker has them, and the TUI shows a warning naming
-the options it did not apply.
+TUI's model and thinking level apply to it as if you had chosen them after
+attaching.
+
+`--plan` requests Plan mode only for the conversation you open at startup.
+If it's already open, the usual mode-switch restrictions apply. For example,
+if a background job is running in Build mode, the terminal attaches without
+changing the mode. Switching conversations or reconnecting does not reapply
+`--plan`.
+
+Options a worker fixes when it starts (extensions, tools, the system prompt,
+resource paths, `--approve`/`--no-approve`, and the like) stay as that worker
+has them, and the TUI shows a warning naming the options it did not apply.
 
 **Renamed or moved folders.** When a conversation's folder no longer exists,
 `-r` and `/resume` ask whether to continue it in your current folder. If a

@@ -83,7 +83,12 @@ import {
 } from "./control-protocol.ts";
 import { TREE_SWEEP_TIMEOUT_MS } from "./process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher } from "./worker-launcher.ts";
-import { splitWorkerEnvironment, type WorkerCompatibility, workerCompatibilityKey } from "./worker-spawn-options.ts";
+import {
+	sessionOptionsAfterStartup,
+	splitWorkerEnvironment,
+	type WorkerCompatibility,
+	workerCompatibilityKey,
+} from "./worker-spawn-options.ts";
 
 /** How long a forced stop may take before the daemon kills the worker: its 60 s turn cap, and margin. */
 export const WORKER_FORCED_STOP_TIMEOUT_MS = 75_000;
@@ -1400,7 +1405,7 @@ export class WorkerRegistry {
 				) {
 					// Reserve synchronously after writer release, before any reconnect can claim the session.
 					// This is a resume, even if the original open created a new log or fork.
-					const { workerId: _worker, sessionStart: _cause, terminalEnv, ...resume } = spec;
+					const { workerId: _worker, sessionStart: _cause, terminalEnv, sessionOptions, ...resume } = spec;
 					void this.open(
 						{
 							workspaceName: record.workspaceName,
@@ -1411,7 +1416,7 @@ export class WorkerRegistry {
 							compatibility: { origin: "tui", config: spec.config },
 							client: spec.clientKey,
 							env: { ...record.isolatedEnv, ...terminalEnv },
-							prepare: async () => resume,
+							prepare: async () => ({ ...resume, sessionOptions: sessionOptionsAfterStartup(sessionOptions) }),
 							attach: () => undefined,
 						},
 					).catch(() =>

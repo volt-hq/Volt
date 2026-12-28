@@ -250,7 +250,7 @@ describe("worker registry", () => {
 					root: "/ws",
 					projectCwd: "/ws",
 					config,
-					sessionOptions: {},
+					sessionOptions: { plan: true },
 					clientKey: "owner",
 				};
 			},
@@ -271,7 +271,9 @@ describe("worker registry", () => {
 		first.exit({ reason: "failed" });
 		const second = await h.start(1);
 		expect(second.request.env).toEqual({ WT_SESSION: "opener" });
-		expect(await h.spawnOf(second)).not.toHaveProperty("terminalEnv");
+		const retry = await h.spawnOf(second);
+		expect(retry).not.toHaveProperty("terminalEnv");
+		expect(retry).toHaveProperty("sessionOptions.plan", true);
 		expect((await pending).workerId).toBe(second.request.workerId);
 		expect((await follower).worker.workerId).toBe(second.request.workerId);
 		expect(preparations).toBe(1);
@@ -281,6 +283,7 @@ describe("worker registry", () => {
 	it("moves only after idle and writer release, retaining the opener through reconnect", async () => {
 		const h = setup();
 		const config = { trust: false };
+		const retained = { provider: "faux", model: "test-model", thinking: "low" } as const;
 		const pending = h.registry.open(
 			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
 			{
@@ -295,7 +298,7 @@ describe("worker registry", () => {
 					root: "/ws",
 					projectCwd: "/ws",
 					config,
-					sessionOptions: {},
+					sessionOptions: { ...retained, plan: true },
 					clientKey: "owner",
 				}),
 				attach: (worker) => worker,
@@ -304,7 +307,7 @@ describe("worker registry", () => {
 		await waitUntil(() => h.launched.length === 1);
 		const first = h.launched[0]!;
 		expect(h.hello(first)).toBe(true);
-		await h.spawnOf(first);
+		expect(await h.spawnOf(first)).toHaveProperty("sessionOptions.plan", true);
 		await h.send(first, { type: "worker_ready", sessionId: "s1", sessionRef: ref("s1") });
 		const worker = await pending;
 		const leave = worker.attach("remote");
@@ -322,7 +325,9 @@ describe("worker registry", () => {
 		await h.send(first, { type: "worker_released", sessionId: "s1" });
 		const second = await h.start(1);
 		expect(second.request.env).toEqual({ WT_SESSION: "original", PATH: "base" });
-		expect(await h.spawnOf(second)).toMatchObject({ clientKey: "owner", session: ref("s1") });
+		const replacement = await h.spawnOf(second);
+		expect(replacement).toMatchObject({ clientKey: "owner", session: ref("s1"), sessionOptions: retained });
+		expect(replacement).not.toHaveProperty("sessionOptions.plan");
 		expect((await reconnect).worker.workerId).toBe(second.request.workerId);
 		expect(JSON.stringify(h.audits)).not.toContain("original");
 		first.exit();
