@@ -336,7 +336,6 @@ async function sendWithRetry<TPayload, TBody>(
 	describeFailure: (error: unknown) => ProviderFailure,
 	recover: (error: unknown) => Promise<ProviderSendResult<TBody>>,
 ): Promise<ProviderSendResult<TBody>> {
-	const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
 	const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
 	for (let attempt = 0; ; attempt++) {
 		if (options.signal.aborted) throw new Error(ABORT_MESSAGE);
@@ -344,6 +343,8 @@ async function sendWithRetry<TPayload, TBody>(
 			return await request.send(payload, { index: attempt, signal: options.signal });
 		} catch (error) {
 			if (!options.signal.aborted && attempt === 0 && request.prefixRejected?.(error)) return recover(error);
+			// An immediate recovery inside send can spend a retry from the runner's per-stream options copy.
+			const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
 			if (options.signal.aborted || attempt >= maxRetries) throw error;
 			const failure = describeFailure(error);
 			if (!failure.error.retryable) throw error;
