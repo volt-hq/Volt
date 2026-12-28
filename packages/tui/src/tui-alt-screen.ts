@@ -375,6 +375,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private selectionAutoScrollDirection: -1 | 0 | 1 = 0;
 	private selectionAutoScrollTimer: NodeJS.Timeout | undefined;
 	private selectionPressActive = false;
+	private popupPress: Component | undefined;
 	private scrollbarDrag: ScrollbarDrag | undefined;
 	private scrollbarHover: Scrollable | undefined;
 	private activeSearch: ActiveSearch | undefined;
@@ -1067,6 +1068,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private cancelPointerInteraction(): void {
+		this.popupPress = undefined;
 		const hadActiveSelection = this.selectionPressActive;
 		const hadNonEmptyActiveSelection = hadActiveSelection && this.getSelectionBounds() !== undefined;
 		this.selectionPressActive = false;
@@ -1088,12 +1090,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
 		const wheelEvent = this.parseWheelEvent(data);
 		if (wheelEvent) {
+			if (this.dispatchPopupMouse(wheelEvent)) return { consume: true };
 			if (this.shouldDeferViewportInputToOverlay()) return undefined;
 			this.routeWheel(wheelEvent);
 			return { consume: true };
 		}
 		const mouseEvent = this.parseSgrMouseEvent(data);
 		if (mouseEvent) {
+			if (this.dispatchPopupMouse(mouseEvent)) return { consume: true };
 			if (this.handleRightClickPaste(mouseEvent)) return { consume: true };
 			const handled = this.handleScrollbarMouseEvent(mouseEvent);
 			if (!this.scrollbarDrag) this.updateScrollbarHover(mouseEvent.x, mouseEvent.y);
@@ -1322,13 +1326,42 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.scrollbarDrag = undefined;
 	}
 
-	/** Offer a mouse event to the component under the pointer, then to its parents, until one handles it. */
-	private dispatchMouseEvent(event: SgrMouseEvent): boolean {
-		// A selection in progress keeps the mouse. Buttons from 64 on are wheel steps and extra buttons.
-		if (this.selectionPressActive || event.button >= 64 || this.hasOverlay() || !this.currentLayout) return false;
-		const kind = event.release ? "up" : (event.button & 32) !== 0 ? "move" : "down";
-		const shared: Omit<MouseEvent, "x" | "y"> = {
-			kind,
+	/** A focused popup owns even the outside press that closes it, including the subsequent release. */
+	private dispatchPopupMouse(event: SgrMouseEvent | WheelEvent): boolean {
+		if (this.selectionPressActive || this.scrollbarDrag) return false;
+		const target = this.focusedPopup();
+		if ("button" in event && this.popupPress) {
+			const pressed = this.popupPress;
+			if (event.release || !(event.button & 32)) this.popupPress = undefined;
+			if (pressed !== target?.component && (event.release || (event.button & 32) !== 0)) return true;
+		}
+		if (!target) return false;
+		const { bounds, popup, component } = target;
+		if (!bounds || !this.currentLayout || !this.previousScreenWidth) return true;
+		const x = event.x - bounds.x;
+		const y = event.y - bounds.y;
+		const inside = x >= 0 && x < bounds.width && y >= 0 && y < bounds.height;
+		if ("direction" in event) {
+			if (inside) {
+				popup.onWheel?.(event.direction);
+				this.requestRender();
+			}
+		} else if (event.button < 64) {
+			const mouse = this.mouseFields(event);
+			if (mouse.kind === "down") {
+				this.clearSelection();
+				this.popupPress = component;
+				if (!inside) popup.onDismiss();
+			}
+			if (inside) component.handleMouse?.({ ...mouse, x, y });
+			if (mouse.kind !== "move") this.requestRender();
+		}
+		return true;
+	}
+
+	private mouseFields(event: SgrMouseEvent): Omit<MouseEvent, "x" | "y"> {
+		return {
+			kind: event.release ? "up" : (event.button & 32) !== 0 ? "move" : "down",
 			button: (["left", "middle", "right", "none"] as const)[event.button & 3]!,
 			screenX: event.x,
 			screenY: event.y,
@@ -1336,6 +1369,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			alt: (event.button & 8) !== 0,
 			ctrl: (event.button & 16) !== 0,
 		};
+	}
+
+	/** Offer a mouse event to the component under the pointer, then to its parents, until one handles it. */
+	private dispatchMouseEvent(event: SgrMouseEvent): boolean {
+		// A selection in progress keeps the mouse. Buttons from 64 on are wheel steps and extra buttons.
+		if (this.selectionPressActive || event.button >= 64 || this.hasOverlay() || !this.currentLayout) return false;
+		const shared = this.mouseFields(event);
 		// Follow the parents rather than the other hits, which can include boxes covered by a higher layer.
 		let box: LayoutBox | undefined = hitTestBox(this.currentLayout.root, event.x, event.y)[0];
 		for (; box; box = box.parent) {
@@ -1344,8 +1384,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const x = event.x - box.rect.x;
 			const y = event.y - box.rect.y + lineOffset;
 			if (box.component.handleMouse?.({ ...shared, x, y }) !== true) continue;
-			if (kind === "down") this.clearSelection();
-			if (kind !== "move") this.requestRender();
+			if (shared.kind === "down") this.clearSelection();
+			if (shared.kind !== "move") this.requestRender();
 			return true;
 		}
 		return false;
@@ -1922,7 +1962,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			line.replace(OSC133_ZONE_PREFIX, ""),
 		);
 		screenFrame = this.applySearchHighlights(screenFrame, nextLayout);
-		screenFrame = this.compositeOverlays(screenFrame, width, height);
+		screenFrame = this.compositeOverlays(screenFrame, width, height, nextLayout.root);
 		if (screenFrame.lines.length > height) {
 			screenFrame = sliceRenderFrame(screenFrame, screenFrame.lines.length - height);
 		}

@@ -23,6 +23,7 @@ import type {
 	UiNodeToken,
 } from "@hansjm10/volt-protocol";
 import { goalProgress } from "../goal.ts";
+import type { GoalCheckProgress } from "../goal-check.ts";
 import { type MessagePresenter, resultText, serializedBytes, type ToolPresenter } from "../ui/presentation.ts";
 import {
 	type Args,
@@ -219,6 +220,26 @@ function changedItems(args: Args, goal: GoalState): GoalItem[] {
 	);
 }
 
+const CHECK_ACTIVITIES: Record<GoalCheckProgress["activity"], string> = {
+	verifying: "Verifying",
+	waiting: "Waiting for model",
+	inspecting: "Inspecting",
+	compacting: "Compacting",
+	retrying: "Retrying",
+};
+
+/** Only the checker's fixed vocabulary and numeric totals may appear in either view. */
+function checkActivity(details: unknown): string | undefined {
+	if (!isRecord(details)) return undefined;
+	const { activity } = details;
+	const completed = numberArg(details, "completedTools");
+	if (typeof activity !== "string" || !Object.hasOwn(CHECK_ACTIVITIES, activity)) return undefined;
+	if (completed === undefined || !Number.isSafeInteger(completed) || completed < 0) return undefined;
+	const cost = numberArg(details, "cost");
+	const label = CHECK_ACTIVITIES[activity as GoalCheckProgress["activity"]];
+	return `${label} · ${count(completed, "tool")} done${cost !== undefined && cost >= 0 ? ` · $${cost.toFixed(4)}` : ""}`;
+}
+
 /** What the session of the final check used, when the call ran one. */
 function checkNodes(details: unknown): UiNode[] {
 	const check = isRecord(details) ? details.check : undefined;
@@ -233,17 +254,20 @@ function checkNodes(details: unknown): UiNode[] {
 
 /** update_goal: what the call changes, then what it left of the goal. */
 export const presentGoalUpdate: ToolPresenter = (input) => {
-	const detail = callDetail(input.args);
+	const details = input.result?.details;
+	const activity = input.state === "running" && input.result?.partial ? checkActivity(details) : undefined;
+	const detail = activity === undefined ? callDetail(input.args) : "final check";
 	const title: StyledSpans = [
 		{ text: "update goal", bold: true },
 		...(detail === "" ? [] : [{ text: ` · ${detail}`, token: "muted" as const }]),
 	];
+	if (activity !== undefined) return { title, activity, showsDuration: true };
 	if (input.state !== "done") return { title };
-	const details = input.result?.details;
 	const check = checkNodes(details);
+	const timing = check.length > 0 ? { showsDuration: true } : {};
 	if (isFailed(input)) {
 		const error = clip(resultText(input.result), ERROR_MAX_CHARS) || "The goal was not updated";
-		return { title, summary: [textNode("error", error, "error"), ...check] };
+		return { title, ...timing, summary: [textNode("error", error, "error"), ...check] };
 	}
 	const goal = goalOf(details);
 	const changes = changedItems(input.args, goal).map(
@@ -258,10 +282,13 @@ export const presentGoalUpdate: ToolPresenter = (input) => {
 		...(goal.reason === undefined ? [] : [textNode("reason", lineWithin(goal.reason, REASON_MAX_BYTES), "warning")]),
 		...check,
 	];
-	return goalCard(goal, [...title, ...stateSpans(goal)], {
-		summary: [...listNodes("changes", changes, "outcome"), ...tail],
-		tail,
-	});
+	return {
+		...timing,
+		...goalCard(goal, [...title, ...stateSpans(goal)], {
+			summary: [...listNodes("changes", changes, "outcome"), ...tail],
+			tail,
+		}),
+	};
 };
 
 /** A `volt-goal` message: the objective of a goal that starts or resumes, or the host's sentence about its end. */

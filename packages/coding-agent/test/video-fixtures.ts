@@ -2,9 +2,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import png from "@jimp/js-png";
 import { mediaProgram, type VideoReadInput, withVideoInput } from "../src/core/tools/video-input.ts";
 import { readVideo } from "../src/core/tools/video-read.ts";
+import { decodeRgbaPng } from "./utilities/test-images.ts";
 
 export function mediaAvailable(encoder: string): boolean {
 	try {
@@ -42,6 +42,6 @@ export function read(cwd: string, input: VideoReadInput) {
 
 export function images(result: Awaited<ReturnType<typeof readVideo>>) {
 	return result.content.flatMap((part) =>
-		part.type === "image" ? [png().decode(Buffer.from(part.data, "base64"))] : [],
+		part.type === "image" ? [decodeRgbaPng(Buffer.from(part.data, "base64"))] : [],
 	);
 }
