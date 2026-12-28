@@ -1,4 +1,5 @@
 import type { ToolResultMessage } from "@hansjm10/volt-ai";
+import type { GoalItem, GoalItemStatus } from "@hansjm10/volt-protocol";
 import {
 	RPC_GOAL_ASSUMPTIONS_MAX,
 	RPC_GOAL_ITEM_TEXT_MAX_CHARS,
@@ -12,6 +13,7 @@ import type { GoalCheckProgress, GoalCheckProgressCallback } from "../goal-check
 import type { PlanningState } from "../planning.ts";
 import type { GoalFinish } from "../session/planning.ts";
 import type { SessionUsageTotals } from "../session-usage.ts";
+import { count, ellipsize, oneLine } from "./present-utils.ts";
 
 // The limits are only described here. The goal's parser enforces them, so that a call over one is a rejection the
 // model corrects.
@@ -57,12 +59,23 @@ const updateGoalSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-/** The planning state after the call and, when it finished the goal, what the check's session used. */
-export type UpdateGoalDetails = PlanningState & { check?: SessionUsageTotals };
+/** Longest error shown for a failed call, including a check that never started. */
+export const GOAL_ERROR_MAX_CHARS = 2_000;
+
+/** Facts the result's goal alone cannot tell us. A reopened outcome has lost its accepted status and note. */
+export interface GoalFinishReport {
+	edits: { id: string; kind: "added" | "updated" | "note"; status: GoalItemStatus }[];
+	assumptions: number;
+	newRequirements: string[];
+	failure?: { reason: string; active: boolean };
+}
+
+/** On failure the goal is the list accepted for checking, even if another goal has since taken its place. */
+export type UpdateGoalDetails = PlanningState & { check?: SessionUsageTotals; finish?: GoalFinishReport };
 
 /**
  * Whether a tool result is of the `update_goal` call that ended its goal, which the closing report answers. A failed
- * check is an error, and one that found gaps left the goal active.
+ * check is an error, and one that found gaps before the last allowed check left the goal active.
  */
 export function endedGoal(message: Pick<ToolResultMessage, "toolName" | "isError" | "details">): boolean {
 	if (message.toolName !== "update_goal" || message.isError) return false;
@@ -81,11 +94,89 @@ export interface GoalToolController {
 const CLOSING_REPORT =
 	"Write the closing report for the user now: what was done and what shows it, the assumptions you made, and anything left unfinished with its reason.";
 
-/** What a check decided about the goal it left, as the model reads it after the list. */
-function formatCheck(goal: GoalState): string {
-	if (goal.status === "complete") return `The final check found no gaps, and the goal is complete. ${CLOSING_REPORT}`;
-	if (goal.status === "incomplete") return `The goal ended as incomplete: ${goal.reason}. ${CLOSING_REPORT}`;
-	return `The final check found gaps. Each is an open outcome above, with what is missing as its note: close them, then finish again. This was check ${goal.checks} of ${GOAL_CHECKS_MAX} that found gaps; the last one ends the goal as incomplete.`;
+/** Outcomes cannot be removed or reworded, and assumptions can only be appended. */
+function finishReport(before: GoalState, accepted: GoalState, checked?: GoalState): GoalFinishReport {
+	const prior = new Map(before.items.map((item) => [item.id, item]));
+	const edits: GoalFinishReport["edits"] = [];
+	for (const { id, status, note } of accepted.items) {
+		const was = prior.get(id);
+		if (!was) edits.push({ id, status, kind: "added" });
+		else if (was.status !== status) edits.push({ id, status, kind: "updated" });
+		else if (was.note !== note) edits.push({ id, status, kind: "note" });
+	}
+	const listed = new Set(accepted.items.map((item) => item.id));
+	return {
+		edits,
+		assumptions: accepted.assumptions.length - before.assumptions.length,
+		newRequirements: checked?.items.flatMap(({ id }) => (listed.has(id) ? [] : [id])) ?? [],
+	};
+}
+
+/** Both audiences see the accepted edits separately from what the checker subsequently reopened or added. */
+export function savedSummary({ edits, assumptions }: GoalFinishReport): string {
+	const parts: string[] = [];
+	for (const kind of ["added", "updated", "note"] as const) {
+		const group = edits.filter((edit) => edit.kind === kind);
+		if (!group.length) continue;
+		const label = kind === "note" ? `${count(group.length, "note")} updated` : `${group.length} ${kind}`;
+		const ids = group.map(({ id, status }) =>
+			kind === "note" ? `#${id}` : `#${id} ${status === "unfinished" ? "blocked" : status}`,
+		);
+		parts.push(`${label} (${ids.join(", ")})`);
+	}
+	if (assumptions) parts.push(count(assumptions, "assumption"));
+	return parts.length ? `Saved: ${parts.join(" · ")}` : "No edits or assumptions saved";
+}
+
+/** A finish cannot start with open outcomes. Old results did not record which open IDs the check added. */
+export function goalFinding(item: GoalItem, report?: GoalFinishReport): string | undefined {
+	if (item.status === "done") return undefined;
+	if (item.status === "unfinished") return "Still blocked";
+	if (!report) return "Open";
+	return report.newRequirements.includes(item.id) ? "New requirement" : "Reopened";
+}
+
+/** A clean check after earlier gaps still leaves the historical count on the goal. */
+export function foundGaps(goal: GoalState): boolean {
+	return goal.items.some((item) => item.status === "open");
+}
+
+/** The model-only block of a finishing call, separate from its canonical list on success. */
+export function formatCheck(goal: GoalState, report: GoalFinishReport): string {
+	const saved = savedSummary(report);
+	if (report.failure) {
+		const { reason, active } = report.failure;
+		const changed = new Set(report.edits.map((edit) => edit.id));
+		return [
+			`Final check: no verdict was reached. Reason: ${reason}`,
+			`The goal was not finished. ${active ? "It stays active" : "It is no longer active"}.`,
+			saved,
+			...goal.items.filter((item) => changed.has(item.id)).map(formatOutcome),
+			...goal.assumptions
+				.slice(goal.assumptions.length - report.assumptions)
+				.map((text) => `Assumption: ${oneLine(text, Infinity)}`),
+		].join("\n");
+	}
+	const lines = [foundGaps(goal) ? "The final check found gaps." : "The final check found no gaps.", saved];
+	for (const item of goal.items) {
+		const finding = goalFinding(item, report);
+		if (finding) lines.push(`${finding} ${formatOutcome(item)}`);
+	}
+	if (goal.status === "active") {
+		lines.push(
+			`This was check ${goal.checks} of ${GOAL_CHECKS_MAX} that found gaps; the last one ends the goal as incomplete. Address the open outcomes above, then finish again with update_goal when none is open.`,
+		);
+	} else {
+		lines.push(
+			goal.status === "complete" ? "The goal is complete." : `The goal ended as incomplete: ${goal.reason}.`,
+			CLOSING_REPORT,
+		);
+	}
+	return lines.join("\n");
+}
+
+function formatOutcome(item: GoalItem): string {
+	return `#${item.id}: ${oneLine(item.text, Infinity)}${item.note ? ` — ${oneLine(item.note, Infinity)}` : ""}`;
 }
 
 export function createUpdateGoalToolDefinition(
@@ -101,6 +192,7 @@ export function createUpdateGoalToolDefinition(
 		// Later calls of the response must see the goal it commits.
 		executionMode: "sequential",
 		async execute(_toolCallId, input, signal, onUpdate) {
+			const before = input.finish ? controller.getPlanningState().goal : undefined;
 			const goal = await controller.updateGoal(input);
 			if (!input.finish) {
 				return {
@@ -114,13 +206,16 @@ export function createUpdateGoalToolDefinition(
 				usage: undefined,
 				failure: error instanceof Error ? error.message : String(error),
 			}));
+			// updateGoal refuses a call without an active goal before any check can start.
+			const finish = finishReport(before!, goal, "goal" in finished ? finished.goal : undefined);
 			if ("failure" in finished) {
-				const planning = controller.getPlanningState();
-				const active = planning.goal?.id === goal.id && planning.goal.status === "active";
-				const text = `The goal was not finished: ${finished.failure}. ${active ? "It stays active" : "It is no longer active"}, and what this call changed in its list was kept.`;
+				const current = controller.getPlanningState().goal;
+				const active = current?.id === goal.id && current.status === "active";
+				const reason = finished.failure.trim().replace(/^no verdict was reached\.\s*/i, "") || "unknown error";
+				finish.failure = { reason: ellipsize(reason, GOAL_ERROR_MAX_CHARS), active };
 				return {
-					content: [{ type: "text", text }],
-					details: { ...planning, ...(finished.usage && { check: finished.usage }) },
+					content: [{ type: "text", text: formatCheck(goal, finish) }],
+					details: { mode: "build", plan: null, goal, finish, ...(finished.usage && { check: finished.usage }) },
 					isError: true,
 				};
 			}
@@ -129,9 +224,9 @@ export function createUpdateGoalToolDefinition(
 			return {
 				content: [
 					{ type: "text", text: formatGoalList(finished.goal) },
-					{ type: "text", text: formatCheck(finished.goal) },
+					{ type: "text", text: formatCheck(finished.goal, finish) },
 				],
-				details: { mode: "build", plan: null, goal: finished.goal, check: finished.usage },
+				details: { mode: "build", plan: null, goal: finished.goal, finish, check: finished.usage },
 				isError: false,
 				...(ended ? { disposition: "final_response" as const } : {}),
 			};
