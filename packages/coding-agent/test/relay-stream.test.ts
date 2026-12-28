@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
-import { PassThrough } from "node:stream";
+import { once } from "node:events";
+import { duplexPair, PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
@@ -737,7 +738,116 @@ describe("relay worker exit (D19)", () => {
 	});
 });
 
+describe("graceful local relay closure", () => {
+	const move = Buffer.from(
+		'{"type":"accepted","intentId":"switch","conversation":"s-2"}\n' +
+			'{"type":"ended","subscriptionId":"old","reason":"moved","target":"s-2"}\n',
+	);
+
+	async function pendingMove() {
+		const { registry, socketPath } = await startRelayHarness();
+		const [socket, terminal] = duplexPair({ allowHalfOpen: true, autoDestroy: false, writableHighWaterMark: 1 });
+		cleanups.push(() => {
+			socket.destroy();
+			terminal.destroy();
+		});
+		const received: Buffer[] = [];
+		terminal.on("data", (chunk: Buffer) => received.push(chunk));
+		const stream = adaptRelaySocketToIrohStream(socket);
+		const admitted = Promise.withResolvers<void>();
+		const write = stream.send.writeAll;
+		stream.send.writeAll = (bytes) => {
+			admitted.resolve();
+			return write(bytes);
+		};
+		const onSettled = vi.fn();
+		const physical: Promise<unknown>[] = [];
+		const relay = registry.mint({
+			workspaceName: "ws",
+			sessionId: "s-1",
+			clientNodeId: "tui",
+			connectionId: "conn-1",
+			streamId: "st-1",
+			stream,
+			preamble: { kind: "local", sessionId: "s-1", clientKey: "terminal" },
+			rejectPending: () => stream.close(),
+			onSettled,
+			observePhysicalTask: (task) => physical.push(task),
+		});
+		// Hold the admitted bytes in the real DuplexWriteGate until after worker EOF.
+		socket.cork();
+		const worker = connectRawRelayClient(socketPath, {
+			relayId: relay.relayId,
+			relayToken: relay.relayToken,
+			trailing: move,
+		});
+		await admitted.promise;
+		const reading = stream.recv.read(64);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		worker.socket.end();
+		expect(await relay.settled).toMatchObject({ reason: "worker_disconnected", bytesUp: move.length, bytesDown: 0 });
+		expect(registry.get(relay.relayId)).toBeUndefined();
+		expect(onSettled).toHaveBeenCalledTimes(1);
+		expect(socket.destroyed).toBe(false);
+		expect(await reading).toBeUndefined();
+		expect(socket.writableEnded).toBe(false);
+		return { relay, socket, terminal, received, stream, onSettled, physical, worker };
+	}
+
+	it("fences input at worker EOF but sends the admitted move before FIN and waits for peer EOF", async () => {
+		const { relay, socket, terminal, received, stream, onSettled, physical, worker } = await pendingMove();
+		await relay.close("host_shutdown");
+		terminal.write("late search\n");
+		expect(await stream.recv.read(64)).toBeUndefined();
+		const fin = once(terminal, "end");
+		socket.uncork();
+		await fin;
+		expect(Buffer.concat(received)).toEqual(move);
+		expect(socket.destroyed).toBe(false);
+		terminal.end();
+		await Promise.all([worker.closed, stream.closed, ...physical]);
+		expect(socket.destroyed).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(worker.rawReceived()).toEqual(Buffer.alloc(0));
+		expect(onSettled).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["peer stays open", "output stalls"])("bounds retirement when %s", async (condition) => {
+		const { socket, terminal, stream, physical, onSettled } = await pendingMove();
+		await vi.advanceTimersByTimeAsync(1_000);
+		if (condition === "peer stays open") {
+			const fin = once(terminal, "end");
+			socket.uncork();
+			await fin;
+		}
+		await vi.advanceTimersByTimeAsync(999);
+		terminal.write("still typing\n");
+		expect(socket.destroyed).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(socket.destroyed).toBe(true);
+		await stream.closed;
+		await Promise.allSettled(physical);
+		expect(onSettled).toHaveBeenCalledTimes(1);
+	});
+});
+
 describe("relay socket adapter", () => {
+	it("discards buffered local input and drains through peer EOF even when paused at the bound", async () => {
+		const [socket, terminal] = duplexPair({ allowHalfOpen: true });
+		const stream = adaptRelaySocketToIrohStream(socket);
+		const paused = once(socket, "pause");
+		terminal.write(Buffer.alloc(RELAY_SOCKET_BUFFER_BYTES));
+		await paused;
+		const retired = stream.retireLocal();
+		expect(await stream.recv.read(64)).toBeUndefined();
+		terminal.end("late\n");
+		terminal.resume();
+		await stream.send.finish?.();
+		await retired;
+		expect(socket.readableEnded).toBe(true);
+		expect(await stream.recv.read(64)).toBeUndefined();
+	});
+
 	it("stops reading its socket while a megabyte waits unread, and reads again as it is consumed", async () => {
 		const socket = new PassThrough();
 		const stream = adaptRelaySocketToIrohStream(socket);
