@@ -614,10 +614,11 @@ export class WorktreeManager {
 	 * never makes room.
 	 */
 	private async quarantineCheckout(
-		checkoutPath: string,
-		worktreeId: string,
+		record: IrohRemoteWorkspaceWorktree,
 		records: readonly IrohRemoteWorkspaceWorktree[],
-	): Promise<string> {
+		authorized?: (record: IrohRemoteWorkspaceWorktree) => boolean,
+	): Promise<string | undefined> {
+		const { path: checkoutPath, id: worktreeId } = record;
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
 		ensurePrivateDirectorySync(recoveryRoot);
 		if (realpathSync.native(recoveryRoot) !== recoveryRoot) throw new Error("Invalid worktree recovery directory");
@@ -632,8 +633,10 @@ export class WorktreeManager {
 					`worktree recovery quota of ${MAX_RECOVERY_CHECKOUTS} checkouts is full of checkouts that preserve data; inspect them under worktrees/recovery`,
 				);
 			}
-			for (const recoveryPath of purgeable.slice(0, excess))
+			for (const recoveryPath of purgeable.slice(0, excess)) {
+				if (authorized?.(record) === false) return undefined;
 				await rm(recoveryPath, { recursive: true, force: true });
+			}
 		}
 		for (let attempt = 0; attempt < 10; attempt += 1) {
 			const recoveryPath = join(
@@ -641,6 +644,7 @@ export class WorktreeManager {
 				`${worktreeId}-${this.now()}-${randomInt(0x1000000).toString(16).padStart(6, "0")}`,
 			);
 			if (existsSync(recoveryPath)) continue;
+			if (authorized?.(record) === false) return undefined;
 			await rename(checkoutPath, recoveryPath);
 			return recoveryPath;
 		}
@@ -1481,6 +1485,8 @@ export class WorktreeManager {
 			/** Explicit removal rechecks the checkout and its users under the lifecycle lock. */
 			reservation?: {
 				expected: WorktreeLocation;
+				/** Tool cleanup requires the same hosted creator until the checkout moves. */
+				authorized?(record: IrohRemoteWorkspaceWorktree): boolean;
 				reserve(
 					record: IrohRemoteWorkspaceWorktree,
 					allWorktrees: readonly IrohRemoteWorkspaceWorktree[],
@@ -1499,7 +1505,11 @@ export class WorktreeManager {
 					let cleanRecoveryPath: string | undefined;
 					const record = current.worktrees.find((entry) => entry.id === worktreeId);
 					const { reservation } = options;
-					if (!record || (reservation && worktreeKey(record) !== worktreeKey(reservation.expected))) {
+					if (
+						!record ||
+						(reservation && worktreeKey(record) !== worktreeKey(reservation.expected)) ||
+						reservation?.authorized?.(record) === false
+					) {
 						return { result: { ok: false, error: "worktree_not_found" } };
 					}
 					if (record.checkoutArchive && existsSync(record.checkoutArchive.quarantinePath)) {
@@ -1527,6 +1537,9 @@ export class WorktreeManager {
 						releaseSessionRemoval = reservation
 							? await reservation.reserve(record, current.allWorktrees)
 							: this.reserveSessionsForRemoval?.(current.workspace.name, record.sessionIds);
+						if (reservation?.authorized?.(record) === false) {
+							return { result: { ok: false, error: "worktree_not_found" } };
+						}
 						if (!releaseSessionRemoval) {
 							return { result: { ok: false, error: "worktree_busy" } };
 						}
@@ -1567,10 +1580,11 @@ export class WorktreeManager {
 						} else {
 							try {
 								const recoveryPath = await this.quarantineCheckout(
-									record.path,
-									record.id,
+									record,
 									current.allWorktrees,
+									reservation?.authorized,
 								);
+								if (recoveryPath === undefined) return { result: { ok: false, error: "worktree_not_found" } };
 								const finalClassification = await this.classifyCheckoutStatus(recoveryPath, sourceRootPath);
 								if (
 									!finalClassification?.clean ||
@@ -1602,6 +1616,8 @@ export class WorktreeManager {
 							}
 							await this.runGit(["worktree", "prune"], sourceRootPath).catch(() => undefined);
 						}
+					} else if (reservation?.authorized?.(record) === false) {
+						return { result: { ok: false, error: "worktree_not_found" } };
 					} else if (sourceRootPath !== undefined) {
 						// Checkout vanished out-of-band: clear the stale gitdir entry best-effort.
 						await this.runGit(["worktree", "prune"], sourceRootPath).catch(() => undefined);

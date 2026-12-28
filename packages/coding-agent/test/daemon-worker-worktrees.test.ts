@@ -19,6 +19,7 @@ import { createDaemonClient, type DaemonClient } from "../src/daemon/control-cli
 import type { WorkerHostKind, WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher, WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
+import * as sessions from "../src/daemon/workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "../src/daemon/worktree-lock.ts";
 import { getWorktreesRoot, WorktreeManager } from "../src/daemon/worktree-manager.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
@@ -244,14 +245,19 @@ describe("a worker's managed worktrees", () => {
 	}, 60_000);
 
 	it("creates, lists, and removes only the worktrees of the repository the conversation works in", async () => {
-		const { harness, worker } = await fixture();
+		const { harness, worker, sessionId } = await fixture();
 		const workspace = harness.workspacePath;
 		// A repository of its own inside the workspace's.
 		const nested = join(workspace, "vendor", "project");
 		mkdirSync(nested, { recursive: true });
 		commitRepository(nested);
 
-		const outer = await worker.request({ type: "worker_worktree_create", cwd: workspace, worktreeName: "outer-1" });
+		const outer = await worker.request({
+			type: "worker_worktree_create",
+			cwd: workspace,
+			worktreeName: "outer-1",
+			sessionId,
+		});
 		const inner = await worker.request({ type: "worker_worktree_create", cwd: nested, worktreeName: "nested-1" });
 		if (outer.type !== "worktree_result" || inner.type !== "worktree_result") {
 			throw new Error(`not created: ${JSON.stringify([outer, inner])}`);
@@ -279,6 +285,14 @@ describe("a worker's managed worktrees", () => {
 		if (sibling.type !== "worktree_result") throw new Error(`not created: ${JSON.stringify(sibling)}`);
 		expect(commonGitDir(sibling.worktree.path)).toBe(commonGitDir(nested));
 
+		// Even a confirmed creator cannot clean up across repositories.
+		const cleanup = { sessionId };
+		expect(await worker.request({ type: "worker_worktree_list", cwd: nested, cleanup })).toMatchObject({
+			worktrees: [],
+		});
+		expect(
+			await worker.request({ type: "worker_worktree_remove", cwd: nested, worktreeId: "outer-1", cleanup }),
+		).toMatchObject({ type: "error", code: "worktree_not_found" });
 		// Another repository's worktree is not found, and stays.
 		expect(
 			await worker.request({ type: "worker_worktree_remove", cwd: nested, worktreeId: "outer-1" }),
@@ -501,9 +515,22 @@ describe("a worker's managed worktrees", () => {
 		const unclaimed = await worker.request({ type: "worker_worktree_create", cwd, worktreeName: "extension" });
 		if (unclaimed.type !== "worktree_result") throw new Error(`not created: ${JSON.stringify(unclaimed)}`);
 		expect(unclaimed.worktree.createdBySessionId).toBeUndefined();
-		expect(await worker.request({ type: "worker_worktree_list", cwd })).toMatchObject({
+		const listed = await worker.request({ type: "worker_worktree_list", cwd });
+		expect(listed).toMatchObject({
 			type: "worktrees_result",
 			worktrees: [{ id: "own", createdBySessionId: sessionId }, { id: "extension" }],
+		});
+		const cleanup = { sessionId };
+		const owned = await worker.request({ type: "worker_worktree_list", cwd, cleanup });
+		expect(owned).toMatchObject({ type: "worktrees_result", worktrees: [{ id: "own" }] });
+		for (const response of [created, listed, owned])
+			expect(JSON.stringify(response)).not.toContain("createdBySessionRef");
+		expect(
+			await worker.request({ type: "worker_worktree_remove", cwd, worktreeId: "extension", cleanup }),
+		).toMatchObject({ type: "error", code: "worktree_not_found" });
+		expect(existsSync(unclaimed.worktree.path)).toBe(true);
+		expect(await worker.request({ type: "worker_worktree_remove", cwd, worktreeId: "extension" })).toMatchObject({
+			type: "ok",
 		});
 
 		// A stored conversation of the workspace the worker does not host is not recorded, and nothing is created.
@@ -517,7 +544,135 @@ describe("a worker's managed worktrees", () => {
 			}),
 		).toMatchObject({ type: "error", code: "not_hosted" });
 		expect(git(cwd, "branch", "--list", "volt/stranger")).toBe("");
+		const absent = { sessionId: stranger.sessionId };
+		expect(await worker.request({ type: "worker_worktree_list", cwd, cleanup: absent })).toMatchObject({
+			code: "not_hosted",
+		});
+		expect(
+			await worker.request({ type: "worker_worktree_remove", cwd, worktreeId: "own", cleanup: absent }),
+		).toMatchObject({ code: "not_hosted" });
 	}, 60_000);
+
+	it.each(["custom", "none"] as const)(
+		"rechecks creator evidence on removal for a %s store worker",
+		async (store) => {
+			const { harness, worker, sessionId, ref } = await fixture(store);
+			const cwd = harness.workspacePath;
+			const cleanup = { sessionId };
+			const worktreeId = "own";
+			const { stateManager } = harness.services;
+			await worker.request({ type: "worker_worktree_create", cwd, worktreeName: worktreeId, sessionId });
+			const [record] = await stateManager.listWorktrees(harness.workspaceName);
+			expect(record.createdBySessionRef).toEqual(ref ?? null);
+			const list = () => worker.request({ type: "worker_worktree_list", cwd, cleanup });
+			expect(await list()).toMatchObject({ worktrees: [{ id: worktreeId }] });
+
+			// A previous qualifying list is not permission to remove. Change just the creator evidence.
+			const other = await harness.createSession();
+			const { createdBySessionRef: _creator, ...older } = record;
+			// Lose the proof after selection but before the lifecycle lock, without changing the checkout.
+			const remove = WorktreeManager.prototype.remove;
+			const pending = vi.spyOn(WorktreeManager.prototype, "remove").mockImplementationOnce(async function (
+				this: WorktreeManager,
+				...args
+			) {
+				await stateManager.upsertWorktree(older);
+				return remove.call(this, ...args);
+			});
+			try {
+				expect(await worker.request({ type: "worker_worktree_remove", cwd, worktreeId, cleanup })).toMatchObject({
+					type: "error",
+					code: "worktree_not_found",
+				});
+			} finally {
+				pending.mockRestore();
+			}
+			expect(await stateManager.listWorktrees(harness.workspaceName)).toEqual([older]);
+			expect(existsSync(record.path)).toBe(true);
+			const mismatches = ref
+				? [
+						null,
+						{ ...ref, storeId: other.storeId },
+						{ ...ref, sessionGeneration: other.sessionGeneration },
+						{ ...ref, sessionDirectory: other.sessionDirectory },
+					]
+				: [{ ...other, sessionId }];
+			for (const changed of [
+				older,
+				...mismatches.map((createdBySessionRef) => ({ ...record, createdBySessionRef })),
+			]) {
+				await stateManager.upsertWorktree(changed);
+				expect(await list()).toMatchObject({ type: "worktrees_result", worktrees: [] });
+				expect(await worker.request({ type: "worker_worktree_remove", cwd, worktreeId, cleanup })).toMatchObject({
+					type: "error",
+					code: "worktree_not_found",
+				});
+				expect(existsSync(record.path)).toBe(true);
+				expect(await stateManager.listWorktrees(harness.workspaceName)).toEqual([changed]);
+			}
+			// The explicit extension route still permits a non-creator to remove a clean checkout.
+			expect(await worker.request({ type: "worker_worktree_remove", cwd, worktreeId })).toMatchObject({
+				type: "ok",
+			});
+			expect(existsSync(record.path)).toBe(false);
+		},
+		60_000,
+	);
+
+	it.each(["moved", "sibling"] as const)(
+		"requires the %s creator to be open through holder qualification",
+		async (kind) => {
+			const { harness, worker, sessionId: parentSessionId } = await fixture();
+			const cwd = harness.workspacePath;
+			const creator = await harness.createSession();
+			const { sessionId } = creator;
+			const cleanup = { sessionId };
+			const worktreeId = "claimed";
+			expect(await worker.request({ type: "worker_hosts", kind, parentSessionId, sessionId })).toMatchObject({
+				type: "ok",
+			});
+			expect(await worker.request({ type: "worker_worktree_list", cwd, cleanup })).toMatchObject({
+				code: "not_hosted",
+			});
+			expect(
+				await worker.request({
+					type: "worker_ready",
+					sessionId,
+					...(kind === "moved" ? { sessionRef: creator } : {}),
+				}),
+			).toMatchObject({ type: "ok" });
+			await worker.request({ type: "worker_worktree_create", cwd, worktreeName: worktreeId, sessionId });
+			const [record] = await harness.services.stateManager.listWorktrees(harness.workspaceName);
+			expect(record.createdBySessionRef).toEqual(creator);
+			expect(await worker.request({ type: "worker_worktree_list", cwd, cleanup })).toMatchObject({
+				worktrees: [{ id: worktreeId }],
+			});
+
+			const held = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const read = sessions.findStoredSessionLocation;
+			const lookup = vi.spyOn(sessions, "findStoredSessionLocation").mockImplementation(async (directory, id) => {
+				const location = await read(directory, id);
+				if (id === sessionId) {
+					held.resolve();
+					await resume.promise;
+				}
+				return location;
+			});
+			const removal = worker.request({ type: "worker_worktree_remove", cwd, worktreeId, cleanup });
+			try {
+				expect(await Promise.race([held.promise, removal])).toBeUndefined();
+				expect(await worker.request({ type: "worker_released", sessionId })).toMatchObject({ type: "ok" });
+			} finally {
+				lookup.mockRestore();
+				resume.resolve();
+			}
+			expect(await removal).toMatchObject({ type: "error", code: "worktree_not_found" });
+			expect(existsSync(record.path)).toBe(true);
+			expect(await harness.services.stateManager.listWorktrees(harness.workspaceName)).toMatchObject([record]);
+		},
+		60_000,
+	);
 
 	it.each(["before publication", "after publication", "before a newer close"])(
 		"retains the last close when the creator exits %s during worktree creation (#2055)",

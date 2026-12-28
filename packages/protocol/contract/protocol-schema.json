@@ -3354,6 +3354,9 @@
 					"type": "string",
 					"maxLength": 4096,
 					"pattern": "^[\\s\\S]{1,4096}$"
+				},
+				"cleanup": {
+					"$ref": "#/$defs/IntentInput.delete_session"
 				}
 			},
 			"additionalProperties": false
@@ -3405,6 +3408,9 @@
 					"type": "string",
 					"minLength": 1,
 					"maxLength": 128
+				},
+				"cleanup": {
+					"$ref": "#/$defs/IntentInput.delete_session"
 				}
 			},
 			"additionalProperties": false

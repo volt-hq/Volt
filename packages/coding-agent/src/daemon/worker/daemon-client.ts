@@ -7,6 +7,7 @@
 
 import type { Duplex } from "node:stream";
 import type { ControlRelayFrame, ControlRelayOutcome, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
+import type { WorkerWorktreeCleanup } from "@hansjm10/volt-protocol/daemon-control";
 import { VERSION } from "../../config.ts";
 import type { CodeHostLinkedPullRequest } from "../../core/code-host/types.ts";
 import type { ReviewFindingsChatRun, ReviewFindingsChatSlot } from "../../core/host/review-handoff.ts";
@@ -445,15 +446,15 @@ export class WorkerDaemonClient {
 		return response.worktree;
 	}
 
-	/** Remove a managed worktree of the repository a conversation in `cwd` works in, for its extensions, keeping its branch. */
-	async removeWorktree(cwd: string, id: string): Promise<void> {
-		const response = await this.request({ type: "worker_worktree_remove", cwd, worktreeId: id });
+	/** Remove a managed worktree, requiring its creator for tool cleanup, keeping its branch. */
+	async removeWorktree(cwd: string, id: string, cleanup?: WorkerWorktreeCleanup): Promise<void> {
+		const response = await this.request({ type: "worker_worktree_remove", cwd, worktreeId: id, cleanup });
 		if (response.type !== "ok") throw new Error(`Unexpected ${response.type}`);
 	}
 
-	/** The managed worktrees of the repository a conversation in `cwd` works in, for its extensions. */
-	async listWorktrees(cwd: string): Promise<ControlWorktreeStatus[]> {
-		const response = await this.request({ type: "worker_worktree_list", cwd });
+	/** The repository's managed worktrees, restricted to the creator for tool cleanup. */
+	async listWorktrees(cwd: string, cleanup?: WorkerWorktreeCleanup): Promise<ControlWorktreeStatus[]> {
+		const response = await this.request({ type: "worker_worktree_list", cwd, cleanup });
 		if (response.type !== "worktrees_result") throw new Error(`Unexpected ${response.type}`);
 		return response.worktrees;
 	}

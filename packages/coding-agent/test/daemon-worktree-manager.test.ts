@@ -715,13 +715,29 @@ describe("worktree manager (fake git)", () => {
 		for (let index = 0; index < 30; index += 1) recovery(`clean-${index}`, 2_000 + index);
 		const oldest = recovery("clean-oldest", 1_000);
 		const checkout = getWorktreeCheckoutPath(agentDir, workspaceDir, "full-recovery");
+		let creatorHosted = true;
 		const git = createFakeGit((args) => {
 			if (args[0] === "worktree" && args[1] === "add") mkdirSync(checkout, { recursive: true });
+			// The creator closes during the clean check, after the removal reservation.
+			if (args.includes("status")) creatorHosted = false;
 			return { ok: true };
 		});
 		const manager = createManager(git.runGit);
-		await manager.create(workspace, { id: "full-recovery" });
-		expect(await manager.listRecoveryCheckouts()).toHaveLength(32);
+		const created = await manager.create(workspace, { id: "full-recovery" });
+		if (!created.ok) throw new Error(created.error);
+		const before = await manager.listRecoveryCheckouts();
+		expect(before).toHaveLength(32);
+
+		const release = vi.fn();
+		await expect(
+			manager.remove(workspace, "full-recovery", {
+				reservation: { expected: created.worktree, reserve: async () => release, authorized: () => creatorHosted },
+			}),
+		).resolves.toEqual({ ok: false, error: "worktree_not_found" });
+		expect(release).toHaveBeenCalledOnce();
+		expect(await manager.listRecoveryCheckouts()).toEqual(before);
+		expect(existsSync(checkout)).toBe(true);
+		expect(await stateManager.listWorktrees(workspace.name)).toEqual([created.worktree]);
 
 		await expect(manager.remove(workspace, "full-recovery")).resolves.toEqual({ ok: true });
 		const recoveries = await manager.listRecoveryCheckouts();

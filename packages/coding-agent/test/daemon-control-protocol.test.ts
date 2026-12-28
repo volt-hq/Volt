@@ -762,6 +762,24 @@ describe("daemon control contract", () => {
 		checkFamily(REQUESTS, INVALID_REQUESTS, admitControlRequest, { correlated: true });
 	});
 
+	it("admits worktree cleanup only from workers and with just a valid session ID", () => {
+		for (const request of [REQUESTS.worker_worktree_list, REQUESTS.worker_worktree_remove]) {
+			expect(isRequestAllowedFor("worker", request.type)).toBe(true);
+			expect(isRequestAllowedFor("cli", request.type)).toBe(false);
+			expect(isRequestAllowedFor("tui", request.type)).toBe(false);
+			expect(admitControlRequest(mutate(request, { cleanup: { sessionId: "s-1" } }))).toBe(true);
+			for (const cleanup of [
+				null,
+				{},
+				{ sessionId: "" },
+				{ sessionId: "s 1" },
+				{ sessionId: "s-1", sessionRef: REQUESTS.worker_ready.sessionRef },
+			]) {
+				expect(admitControlRequest(mutate(request, { cleanup }))).toBe(false);
+			}
+		}
+	});
+
 	it("accepts every response type and rejects mutated responses", () => {
 		checkFamily(RESPONSES, INVALID_RESPONSES, (value) => ControlValidators.response.Check(value), {
 			correlated: true,

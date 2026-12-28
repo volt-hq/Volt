@@ -294,16 +294,19 @@ function conversationKey(workspaceName: string, sessionId: string): string {
 }
 
 /** A tool-created checkout belongs to the creator's exact log, but is not its binding. */
+function createdWorktree(session: OpenedWorkerSession, record: IrohRemoteWorkspaceWorktree): boolean {
+	const creator = record.createdBySessionRef;
+	if (record.createdBySessionId !== session.sessionId || creator === undefined) return false;
+	return creator === null
+		? session.sessionRef === null
+		: session.sessionRef !== null && sameStoredSession(creator, session.sessionRef);
+}
+
 function usesWorktree(session: OpenedWorkerSession, record: IrohRemoteWorkspaceWorktree): boolean {
 	if (session.worktree && worktreeKey(session.worktree) === worktreeKey(record)) return true;
-	if (record.createdBySessionId !== session.sessionId) return false;
-	const creator = record.createdBySessionRef;
-	return (
-		creator === undefined ||
-		(creator === null
-			? session.sessionRef === null
-			: session.sessionRef !== null && sameStoredSession(creator, session.sessionRef))
-	);
+	// An older ID-only record can protect a checkout from retention, never authorize tool cleanup.
+	if (record.createdBySessionRef === undefined) return record.createdBySessionId === session.sessionId;
+	return createdWorktree(session, record);
 }
 
 function parseConversationKey(key: string): { readonly workspaceName: string; readonly sessionId: string } {
@@ -4099,10 +4102,11 @@ class IrohDaemonService {
 		workspace: IrohRemoteWorkspace,
 		worktreeId: string,
 		force: boolean,
+		authorized?: (record: IrohRemoteWorkspaceWorktree) => boolean,
 	): Promise<WorktreeResult<{ stoppedRuntimeCount: number; closedStreamCount: number }>> {
 		const worktrees = await this.stateManager.listWorktrees();
 		const record = worktrees.find((entry) => entry.workspaceName === workspace.name && entry.id === worktreeId);
-		if (!record) return { ok: false, error: "worktree_not_found" };
+		if (!record || authorized?.(record) === false) return { ok: false, error: "worktree_not_found" };
 		let stoppedRuntimeCount = 0;
 		let closedStreamCount = 0;
 		if (force) {
@@ -4137,6 +4141,7 @@ class IrohDaemonService {
 			force,
 			reservation: {
 				expected: record,
+				authorized,
 				reserve: async (current, allWorktrees) => {
 					const qualify = await this.qualifyWorktreeRemoval(current, allWorktrees);
 					const { busy, unhosted } = qualify();
@@ -6078,12 +6083,27 @@ class IrohDaemonService {
 			case "worker_worktree_create":
 			case "worker_worktree_list":
 			case "worker_worktree_remove": {
-				// For its extensions, while it serves its workspace: the workspace's worktrees of the repository
+				// While it serves its workspace: the workspace's worktrees of the repository
 				// the worker's conversation in `cwd` works in.
 				const workerId = this.workers.workerOf(connection.connectionId);
 				const key = workerId === undefined ? undefined : this.workers.keyOf(workerId);
 				if (workerId === undefined || key === undefined || !this.workers.isServing(workerId)) {
 					return refuse("not_current", "the worker no longer serves its workspace");
+				}
+				let authorized: ((record: IrohRemoteWorkspaceWorktree) => boolean) | undefined;
+				if (request.type !== "worker_worktree_create" && request.cleanup) {
+					// Capture the opened conversation before any awaits. A provisional claim is not a creator.
+					const { sessionId } = request.cleanup;
+					const opened = () =>
+						this.workers.workerHosts(workerId, sessionId)
+							? this.workers.openedSessions(key.workspaceName).find((session) => session.sessionId === sessionId)
+							: undefined;
+					const creator = opened();
+					if (!creator) return refuse("not_hosted", "the worker does not host that conversation");
+					authorized = (record) =>
+						createdWorktree(creator, record) &&
+						this.workers.isServing(workerId) &&
+						opened()?.sessionRef === creator.sessionRef;
 				}
 				const workspace = (await this.stateManager.getState()).workspaces.find(
 					(candidate) => candidate.name === key.workspaceName,
@@ -6098,7 +6118,7 @@ class IrohDaemonService {
 						return refuse("worktree_not_found", "no such worktree of the conversation's repository");
 					}
 					// Never forced: a dirty checkout, or one a conversation still holds, stays.
-					const removed = await this.removeWorkspaceWorktree(workspace, request.worktreeId, false);
+					const removed = await this.removeWorkspaceWorktree(workspace, request.worktreeId, false, authorized);
 					if (!removed.ok) return refuse(removed.error, removed.detail ?? removed.error);
 					connection.send({ type: "ok", id: request.id });
 					return;
@@ -6108,7 +6128,9 @@ class IrohDaemonService {
 					connection.send({
 						type: "worktrees_result",
 						id: request.id,
-						worktrees: worktrees.map((status) => toControlWorktreeStatus(status, status.available, status.dirty)),
+						worktrees: (authorized ? worktrees.filter(authorized) : worktrees).map((status) =>
+							toControlWorktreeStatus(status, status.available, status.dirty),
+						),
 					});
 					return;
 				}
