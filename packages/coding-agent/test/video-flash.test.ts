@@ -136,6 +136,51 @@ it.runIf(h264)("keeps the opening flash when the container rounds its start up t
 	});
 });
 
+it.runIf(h264)("keeps distinct MP4 frames 16 ms apart across variable-rate gaps", async () => {
+	await withRecording(async (dir) => {
+		const path = "sparse.mp4";
+		ffmpeg(
+			dir,
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc2=size=160x90:rate=1000:duration=1.001",
+			"-vf",
+			"select=eq(n\\,0)+eq(n\\,202)+eq(n\\,218)+eq(n\\,1000)",
+			"-c:v",
+			"libx264",
+			"-bf",
+			"0",
+			"-fps_mode",
+			"vfr",
+			"-enc_time_base:v",
+			"1/1000",
+			path,
+		);
+		const range = { path, start_seconds: 0, end_seconds: 1.001 };
+		const result = await read(dir, range);
+		const times = [0, 0.202, 0.218, 1];
+		expect(result.details.timestamps).toEqual(times);
+		expect(result.content.map((c) => (c.type === "text" ? c.text : c.mimeType))).toEqual(
+			times.flatMap((t, i) => [`Frame ${i + 1} at ${t} s (160x90)`, "image/png"]),
+		);
+		// Ignore input timing for an independent sequential pixel reference.
+		const pixels = ffmpeg(dir, "-r", "1", "-i", path, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1");
+		const frames = images(result);
+		expect(Buffer.concat(frames.map((i) => i.data)).equals(pixels)).toBe(true);
+		expect(frames[1].data.equals(frames[2].data)).toBe(false);
+
+		const isolated = await read(dir, { path, start_seconds: 0.202, end_seconds: 0.218 });
+		expect(isolated.details.timestamps).toEqual([0.202]);
+		const single = images(isolated);
+		expect(single).toHaveLength(1);
+		expect(single[0].data.equals(frames[1].data)).toBe(true);
+		const sampled = await read(dir, { ...range, frames: { fps: 5 } });
+		expect(sampled.details.timestamps).toEqual([0, 0.202, 1]);
+		expect(images(sampled)).toEqual([frames[0], frames[1], frames[3]]);
+	});
+});
+
 it.runIf(h264)("reads a VFR MOV through EOF and keeps real timestamps across gaps", async () => {
 	await withRecording(async (dir) => {
 		const path = "variable.mov";

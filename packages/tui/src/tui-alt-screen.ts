@@ -29,7 +29,7 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import type { Terminal } from "./terminal.ts";
+import { deferredKeyboardProtocols, type Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
 	deleteAllKittyPlacements,
@@ -362,7 +362,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly implicitDocument: Component;
 	private readonly implicitScrollView: ScrollView;
 	private readonly flashes: AltScreenFlashContainer;
-	private altScreenActive = false;
+	private altScreen: "inactive" | "pending" | "active" = "inactive";
+	private mouseSequence = "";
 	private imageProtocol: ImageProtocol = null;
 	private savedCapabilities: TerminalCapabilities | undefined;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
@@ -466,7 +467,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.stopScrollbarHover();
 		this.stopScrollbarDrag();
 		this.flashes.dispose();
-		this.altScreenActive = true;
+		this.altScreen = "pending";
+		deferredKeyboardProtocols.set(this.terminal, {});
 		const capabilities = getCapabilities();
 		this.imageProtocol = capabilities.images;
 		this.uploadedKittyImages.clear();
@@ -483,7 +485,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.pressedUrl = undefined;
 		this.selectionDragged = false;
 		this.resetRenderState();
-		this.terminal.write(`${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}\x1b[2J\x1b[H\x1b[?25l`);
 	}
 
 	protected override afterTerminalStart(): void {
@@ -498,12 +499,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.canShiftRows =
 			!multiplexed && TERM_PROGRAM !== "tmux" && /^(?:xterm|kitty|ghostty|wezterm|foot|alacritty)(?:-|$)/.test(term);
 		if (!this.mouseEnabled) return;
-		// Windows console input initialization can disable mouse forwarding. Request
-		// reporting only after raw mode and VT input are configured, including on restart.
 		// Multiplexers can lag when every pointer movement is forwarded. Button-motion
 		// tracking preserves clicks, wheel events, selections, and scrollbar dragging.
-		const mouseSequence = multiplexed ? ENABLE_BUTTON_MOTION_MOUSE : ENABLE_ALL_MOTION_MOUSE;
-		this.terminal.write(mouseSequence);
+		this.mouseSequence = multiplexed ? ENABLE_BUTTON_MOTION_MOUSE : ENABLE_ALL_MOTION_MOUSE;
 	}
 
 	protected override beforeTerminalStop(_options: TuiStopOptions): void {
@@ -518,7 +516,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 		}
 		this.previousTerminalFocusChange = undefined;
-		if (!this.altScreenActive) return;
+		if (this.altScreen === "pending") deferredKeyboardProtocols.delete(this.terminal);
+		if (this.altScreen !== "active") return;
 		this.terminal.write(
 			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
 		);
@@ -526,11 +525,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override afterTerminalStop(options: TuiStopOptions): void {
-		if (!this.altScreenActive) return;
-		this.altScreenActive = false;
+		if (this.altScreen === "inactive") return;
+		const entered = this.altScreen === "active";
+		this.altScreen = "inactive";
 
 		if (options.exitTranscript && !options.preserveScreen) {
-			this.writeExitTranscript(options.exitTranscript);
+			this.writeExitTranscript(options.exitTranscript, entered);
 			return;
 		}
 
@@ -553,13 +553,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		let outputError: unknown;
 		let outputFailed = false;
 		try {
-			let buffer = `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}`;
+			let buffer = entered ? `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}` : "";
 			if (exitContent !== undefined) {
 				buffer += `${DISABLE_AUTOWRAP}${exitContent}\x1b[0m${ENABLE_AUTOWRAP}`;
 				if (exitContent.length === 0) buffer += "\r\n";
 			}
-			buffer += `\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
-			this.terminal.write(buffer);
+			if (entered) buffer += `\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
+			if (entered || exitContent) this.terminal.write(buffer);
 		} catch (error) {
 			outputError = error;
 			outputFailed = true;
@@ -699,7 +699,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	/** Leave the alternate screen, then write the transcript's frames to the main screen one write per frame. */
-	private writeExitTranscript(transcript: (width: number) => Iterable<RenderFrame>): void {
+	private writeExitTranscript(transcript: (width: number) => Iterable<RenderFrame>, entered: boolean): void {
 		let transcriptError: unknown;
 		let transcriptFailed = false;
 		let outputError: unknown;
@@ -707,9 +707,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		let capabilityRestore: { failed: true; error: unknown } | undefined;
 		try {
 			try {
-				this.terminal.write(
-					`${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${END_SYNCHRONIZED_OUTPUT}${DISABLE_AUTOWRAP}`,
-				);
+				const exit = entered ? `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${END_SYNCHRONIZED_OUTPUT}` : "";
+				this.terminal.write(exit + DISABLE_AUTOWRAP);
 			} finally {
 				// The transcript goes to the main screen: render it with the capabilities the alternate screen overrode.
 				capabilityRestore = this.restoreSavedCapabilities();
@@ -1950,7 +1949,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override doRender(): void {
-		if (this.stopped || !this.altScreenActive) return;
+		if (this.stopped || this.altScreen === "inactive") return;
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
@@ -2007,6 +2006,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				: { previouslyUploadedKeys: new Map<number, unknown>(), evictedImageDeletion: "" };
 
 		let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
+		// Even terminals that ignore synchronized output should receive entry and the prepared frame together.
+		if (this.altScreen === "pending") buffer += ENTER_ALT_SCREEN + DISABLE_AUTOWRAP;
 		const screenCleared = fullRedraw || (imagesNeedRedraw && hasRasterClearProtocol);
 		if (fullRedraw) {
 			this.fullRedrawCount += 1;
@@ -2076,7 +2077,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			buffer += "\x1b[?25l";
 		}
 		buffer += END_SYNCHRONIZED_OUTPUT;
+		// A component or image callback may have stopped the TUI while preparing this frame.
+		if (this.stopped) return;
 		this.writeRenderBuffer(buffer);
+		if (this.altScreen === "pending") {
+			this.altScreen = "active";
+			const deferred = deferredKeyboardProtocols.get(this.terminal);
+			deferredKeyboardProtocols.delete(this.terminal);
+			deferred?.negotiate?.();
+			// On Windows, raw mode and VT input setup can disable mouse forwarding. Enable it last.
+			if (this.mouseSequence) this.terminal.write(this.mouseSequence);
+		}
 
 		this.previousScreen = screen;
 		this.previousImages = screenFrame.images.map((image) => ({ ...image }));
