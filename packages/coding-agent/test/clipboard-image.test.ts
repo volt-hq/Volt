@@ -112,15 +112,19 @@ describe("readClipboardImage", () => {
 
 			// By its full path when the tests run on Windows.
 			if (/(?:^|\\)powershell\.exe$/i.test(command)) {
-				const spawnOptions = options as { env?: NodeJS.ProcessEnv };
+				const spawnOptions = options as { env?: NodeJS.ProcessEnv; windowsHide?: boolean };
 				// It inherits Volt's own environment.
 				expect(spawnOptions.env).toBeUndefined();
-				expect(args[2]).toContain("$path = 'C:\\Users\\O''Hare\\clip.png'");
+				expect(spawnOptions.windowsHide).toBe(true);
+				expect(args[0]).toBe("-NoProfile");
+				expect(args[1]).toBe("-NonInteractive");
+				expect(args[2]).toBe("-Command");
+				expect(args[3]).toContain("$path = 'C:\\Users\\O''Hare\\clip.png'");
 				if (!tmpFile) {
 					throw new Error("wslpath should be called before powershell.exe");
 				}
 				writeFileSync(tmpFile, Buffer.from([4, 5, 6]));
-				return spawnOk(Buffer.from("ok\n", "utf-8"));
+				return spawnOk(Buffer.from("ok:png\n", "utf-8"));
 			}
 
 			throw new Error(`Unexpected spawnSync call: ${command} ${args.join(" ")}`);
@@ -172,25 +176,94 @@ describe("readClipboardImage", () => {
 		expect(existsSync(directory)).toBe(false);
 	});
 
-	test("Windows: reads PNG via PowerShell without WSL path translation", async () => {
+	test("Windows: uses native reader without spawning PowerShell when available", async () => {
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({
+			platform: "win32",
+			env: {},
+			nativeWindowsReader: async () => ({ bytes: new Uint8Array([8, 6, 7]), mimeType: "image/png" }),
+		});
+		expect(result).not.toBeNull();
+		expect(result?.mimeType).toBe("image/png");
+		expect(Array.from(result?.bytes ?? [])).toEqual([8, 6, 7]);
+		expect(mocks.spawnSync).not.toHaveBeenCalled();
+	});
+
+	test("Windows: returns null without PowerShell fallback when native reader reports empty clipboard", async () => {
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({
+			platform: "win32",
+			env: {},
+			nativeWindowsReader: async () => null,
+		});
+		expect(result).toBeNull();
+		expect(mocks.spawnSync).not.toHaveBeenCalled();
+	});
+
+	test("Windows: falls back to PowerShell when native reader throws", async () => {
 		let tmpFile: string | undefined;
-		mocks.spawnSync.mockImplementation((command, args) => {
+		mocks.spawnSync.mockImplementation((_command, args) => {
+			const match = args[3]?.match(/\$path = '([^']+)'/);
+			tmpFile = match?.[1];
+			if (!tmpFile) throw new Error("PowerShell output path was not present");
+			writeFileSync(tmpFile, Buffer.from([1, 2, 3]));
+			return spawnOk(Buffer.from("ok:png\n", "utf-8"));
+		});
+
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({
+			platform: "win32",
+			env: {},
+			nativeWindowsReader: async () => {
+				throw new Error("native failure");
+			},
+		});
+		expect(Array.from(result?.bytes ?? [])).toEqual([1, 2, 3]);
+		expect(result?.mimeType).toBe("image/png");
+		expect(mocks.spawnSync).toHaveBeenCalledTimes(1);
+	});
+
+	test("Windows: reads PNG via PowerShell fallback without WSL path translation", async () => {
+		let tmpFile: string | undefined;
+		mocks.spawnSync.mockImplementation((command, args, options) => {
 			// On Windows by its full path, never by a name the current folder could answer to.
 			expect(command).toMatch(process.platform === "win32" ? /^[A-Z]:\\.*\\powershell\.exe$/i : /^powershell\.exe$/);
-			expect(args[2]).toContain("$path = '");
-			const match = args[2]?.match(/\$path = '([^']+)'/);
+			expect((options as { windowsHide?: boolean }).windowsHide).toBe(true);
+			expect(args[1]).toBe("-NonInteractive");
+			expect(args[3]).toContain("$path = '");
+			const match = args[3]?.match(/\$path = '([^']+)'/);
 			tmpFile = match?.[1];
 			if (!tmpFile) {
 				throw new Error("PowerShell output path was not present");
 			}
 			writeFileSync(tmpFile, Buffer.from([2, 4, 6]));
-			return spawnOk(Buffer.from("ok\n", "utf-8"));
+			return spawnOk(Buffer.from("ok:png\n", "utf-8"));
 		});
 
 		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
-		const result = await readClipboardImage({ platform: "win32", env: {} });
+		const result = await readClipboardImage({ platform: "win32", env: {}, nativeWindowsReader: null });
 		expect(Array.from(result?.bytes ?? [])).toEqual([2, 4, 6]);
 		expect(result?.mimeType).toBe("image/png");
 		expect(mocks.spawnSync).toHaveBeenCalledTimes(1);
+	});
+
+	test("Windows: falls back to copied FileDrop image files and skips non-images", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "volt-clipboard-filedrop-"));
+		const textFile = join(directory, "notes.txt");
+		const pngFile = join(directory, "shot.png");
+		const pngBytes = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAQMAAABIeJ9nAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGUExURf8AAP///0EdNBEAAAABYktHRAH/Ai3eAAAAB3RJTUUH6gEOADM5Ddoh/wAAAAxJREFUCNdjYGBgAAAABAABJzQnCgAAACV0RVh0ZGF0ZTpjcmVhdGUAMjAyNi0wMS0xNFQwMDo1MTo1NyswMDowMOnKzHgAAAAldEVYdGRhdGU6bW9kaWZ5ADIwMjYtMDEtMTRUMDA6NTE6NTcrMDA6MDCYl3TEAAAAKHRFWHRkYXRlOnRpbWVzdGFtcAAyMDI2LTAxLTE0VDAwOjUxOjU3KzAwOjAwz4JVGwAAAABJRU5ErkJggg==",
+			"base64",
+		);
+		writeFileSync(textFile, "hello");
+		writeFileSync(pngFile, pngBytes);
+
+		mocks.spawnSync.mockImplementation(() => spawnOk(Buffer.from(`file:${textFile}\nfile:${pngFile}\n`, "utf-8")));
+
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({ platform: "win32", env: {}, nativeWindowsReader: null });
+		expect(result).not.toBeNull();
+		expect(result?.mimeType).toBe("image/png");
+		expect(Buffer.from(result!.bytes)).toEqual(pngBytes);
 	});
 });

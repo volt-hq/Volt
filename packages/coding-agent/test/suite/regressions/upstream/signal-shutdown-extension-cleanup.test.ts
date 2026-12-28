@@ -1,5 +1,6 @@
 // Upstream Pi regression: https://github.com/earendil-works/pi/issues/5080
 
+import { join } from "node:path";
 import type { ConversationInfo } from "@hansjm10/volt-protocol";
 import chalk from "chalk";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -55,9 +56,9 @@ class ProcessExitError extends Error {}
 function conversationInfo(options: { persisted?: boolean } = {}): ConversationInfo {
 	return {
 		id: "test-session",
-		cwd: "/tmp/project",
+		cwd: process.cwd(),
 		projectTrusted: true,
-		sessionDir: "/tmp/volt-sessions",
+		sessionDir: join(process.cwd(), "volt-sessions"),
 		persisted: options.persisted ?? false,
 		defaultSessionDir: true,
 	};

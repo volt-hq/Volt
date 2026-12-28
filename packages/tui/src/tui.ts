@@ -205,6 +205,8 @@ export interface OverlayOptions {
 	width?: SizeValue;
 	/** Minimum width in columns */
 	minWidth?: number;
+	/** Shrink overlay width to the widest rendered line (up to resolved `width`) before horizontal anchoring. */
+	fitContentWidth?: boolean;
 	/** Maximum height in rows, or percentage of terminal height (e.g., "50%") */
 	maxHeight?: SizeValue;
 
@@ -1402,6 +1404,7 @@ export abstract class TuiBase extends Container implements TUI {
 		overlayHeight: number,
 		termWidth: number,
 		termHeight: number,
+		contentWidth?: number,
 	): { width: number; row: number; col: number; maxHeight: number | undefined } {
 		const opt = options ?? {};
 
@@ -1427,6 +1430,10 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		// Clamp to available space
 		width = Math.max(1, Math.min(width, availWidth));
+		if (contentWidth !== undefined && opt.fitContentWidth) {
+			const minWidth = Math.max(1, Math.min(opt.minWidth ?? 1, width));
+			width = Math.max(minWidth, Math.min(width, Math.ceil(contentWidth)));
+		}
 
 		// === Resolve maxHeight ===
 		let maxHeight = parseSizeValue(opt.maxHeight, termHeight);
@@ -1579,6 +1586,7 @@ export abstract class TuiBase extends Container implements TUI {
 				layout = {
 					...(options.width !== undefined && { width: options.width }),
 					...(options.minWidth !== undefined && { minWidth: options.minWidth }),
+					...(options.fitContentWidth !== undefined && { fitContentWidth: options.fitContentWidth }),
 					maxHeight: options.maxHeight ?? rect.y,
 					anchor: "bottom-right",
 					margin: { left: rect.x, right: termWidth - rect.x - rect.width, bottom: termHeight - rect.y },
@@ -1592,17 +1600,26 @@ export abstract class TuiBase extends Container implements TUI {
 				overlayFrame = sliceRenderFrame(overlayFrame, 0, maxHeight);
 			}
 
-			// Get final row/col with actual overlay height
-			const { row, col } = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight);
-			if (popup) {
-				if (overlayFrame.lines.length === 0) {
-					popup.onDismiss();
-					continue;
-				}
-				entry.popupBounds = { x: col, y: row, width, height: overlayFrame.lines.length };
+			if (popup && overlayFrame.lines.length === 0) {
+				popup.onDismiss();
+				continue;
 			}
 
-			rendered.push({ overlayFrame, row, col, w: width });
+			let measuredWidth: number | undefined;
+			if (layout?.fitContentWidth && overlayFrame.lines.length > 0) {
+				const lineWidth = overlayFrame.lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 1);
+				measuredWidth = overlayFrame.images.reduce((max, img) => Math.max(max, img.left + img.columns), lineWidth);
+			}
+
+			// Get final row/col (and fitted width, when requested) with actual overlay size
+			const {
+				width: finalWidth,
+				row,
+				col,
+			} = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
+			if (popup) entry.popupBounds = { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length };
+
+			rendered.push({ overlayFrame, row, col, w: finalWidth });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayFrame.lines.length);
 		}
 

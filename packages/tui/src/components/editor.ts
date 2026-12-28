@@ -42,21 +42,46 @@ function segmentWithMarkers(
 	text: string,
 	baseSegmenter: Intl.Segmenter,
 	validIds: Set<number>,
+	atomicMarkers: ReadonlySet<string>,
 ): Iterable<Intl.SegmentData> {
-	// Fast path: no paste markers in the text or no valid IDs.
-	if (validIds.size === 0 || !text.includes("[paste #")) {
+	// Fast path: no markers configured.
+	if (validIds.size === 0 && atomicMarkers.size === 0) {
 		return baseSegmenter.segment(text);
 	}
 
-	// Find all marker spans with valid IDs.
+	// Find all marker spans with valid paste IDs or registered atomic markers.
 	const markers: Array<{ start: number; end: number }> = [];
-	for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
-		const id = Number.parseInt(m[1]!, 10);
-		if (!validIds.has(id)) continue;
-		markers.push({ start: m.index, end: m.index + m[0].length });
+	if (validIds.size > 0 && text.includes("[paste #")) {
+		for (const m of text.matchAll(PASTE_MARKER_REGEX)) {
+			const id = Number.parseInt(m[1]!, 10);
+			if (!validIds.has(id)) continue;
+			markers.push({ start: m.index, end: m.index + m[0].length });
+		}
+	}
+	if (atomicMarkers.size > 0) {
+		for (const marker of atomicMarkers) {
+			if (!marker || !text.includes(marker)) continue;
+			let searchFrom = 0;
+			while (searchFrom <= text.length - marker.length) {
+				const index = text.indexOf(marker, searchFrom);
+				if (index === -1) break;
+				markers.push({ start: index, end: index + marker.length });
+				searchFrom = index + marker.length;
+			}
+		}
 	}
 	if (markers.length === 0) {
 		return baseSegmenter.segment(text);
+	}
+
+	// Sort spans earliest-first (preferring longer spans on equal start) and drop overlaps.
+	markers.sort((a, b) => a.start - b.start || b.end - a.end);
+	const mergedMarkers: Array<{ start: number; end: number }> = [];
+	let lastEnd = -1;
+	for (const span of markers) {
+		if (span.start < lastEnd) continue;
+		mergedMarkers.push(span);
+		lastEnd = span.end;
 	}
 
 	// Build merged segment list.
@@ -66,11 +91,11 @@ function segmentWithMarkers(
 
 	for (const seg of baseSegments) {
 		// Skip past markers that are entirely before this segment.
-		while (markerIdx < markers.length && markers[markerIdx]!.end <= seg.index) {
+		while (markerIdx < mergedMarkers.length && mergedMarkers[markerIdx]!.end <= seg.index) {
 			markerIdx++;
 		}
 
-		const marker = markerIdx < markers.length ? markers[markerIdx]! : null;
+		const marker = markerIdx < mergedMarkers.length ? mergedMarkers[markerIdx]! : null;
 
 		if (marker && seg.index >= marker.start && seg.index < marker.end) {
 			// This segment falls inside a marker.
@@ -113,7 +138,12 @@ export interface TextChunk {
  *                       When omitted the default Intl.Segmenter is used.
  * @returns Array of chunks with text and position information
  */
-export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl.SegmentData[]): TextChunk[] {
+export function wordWrapLine(
+	line: string,
+	maxWidth: number,
+	preSegmented?: Intl.SegmentData[],
+	isAtomicSegment: (segment: string) => boolean = isPasteMarker,
+): TextChunk[] {
 	if (!line || maxWidth <= 0) {
 		return [{ text: "", startIndex: 0, endIndex: 0 }];
 	}
@@ -139,7 +169,7 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		const grapheme = seg.segment;
 		const gWidth = visibleWidth(grapheme);
 		const charIndex = seg.index;
-		const isWs = !isPasteMarker(grapheme) && isWhitespaceChar(grapheme);
+		const isWs = !isAtomicSegment(grapheme) && isWhitespaceChar(grapheme);
 
 		// Overflow check before advancing.
 		if (currentWidth + gWidth > maxWidth) {
@@ -188,12 +218,12 @@ export function wordWrapLine(line: string, maxWidth: number, preSegmented?: Intl
 		// or at a boundary where either side is CJK (CJK allows breaking
 		// between any adjacent characters).
 		const next = segments[i + 1];
-		if (isWs && next && (isPasteMarker(next.segment) || !isWhitespaceChar(next.segment))) {
+		if (isWs && next && (isAtomicSegment(next.segment) || !isWhitespaceChar(next.segment))) {
 			wrapOppIndex = next.index;
 			wrapOppWidth = currentWidth;
 		} else if (!isWs && next && !isWhitespaceChar(next.segment)) {
-			const isCjk = !isPasteMarker(grapheme) && cjkBreakRegex.test(grapheme);
-			const nextIsCjk = !isPasteMarker(next.segment) && cjkBreakRegex.test(next.segment);
+			const isCjk = !isAtomicSegment(grapheme) && cjkBreakRegex.test(grapheme);
+			const nextIsCjk = !isAtomicSegment(next.segment) && cjkBreakRegex.test(next.segment);
 			if (isCjk || nextIsCjk) {
 				wrapOppIndex = next.index;
 				wrapOppWidth = currentWidth;
@@ -297,6 +327,7 @@ export class Editor implements Component, Focusable {
 	// Paste tracking for large pastes
 	private pastes: Map<number, string> = new Map();
 	private pasteCounter: number = 0;
+	private atomicMarkers: Set<string> = new Set();
 
 	// Bracketed paste mode buffering
 	private pasteBuffer: string = "";
@@ -329,6 +360,8 @@ export class Editor implements Component, Focusable {
 
 	public onSubmit?: (text: string) => void;
 	public onChange?: EditorComponent["onChange"];
+	/** Optional paste interceptor (e.g. dropped image paths). Return true to consume the paste. */
+	public onPaste?: (text: string) => boolean | undefined;
 	public disableSubmit: boolean = false;
 
 	constructor(tui: TUI, theme: EditorTheme, options: EditorOptions = {}) {
@@ -351,14 +384,31 @@ export class Editor implements Component, Focusable {
 		}
 	}
 
+	/** Register literal strings (such as `[Image #1]`) treated as atomic units for cursor motion, deletion, and wrapping. */
+	setAtomicMarkers(markers: Iterable<string>): void {
+		this.atomicMarkers.clear();
+		for (const marker of markers) {
+			if (marker.length > 0) this.atomicMarkers.add(marker);
+		}
+	}
+
 	/** Set of currently valid paste IDs, for marker-aware segmentation. */
 	private validPasteIds(): Set<number> {
 		return new Set(this.pastes.keys());
 	}
 
-	/** Segment text with paste-marker awareness, only merging markers with valid IDs. */
+	private isAtomicSegment(segment: string): boolean {
+		return isPasteMarker(segment) || this.atomicMarkers.has(segment);
+	}
+
+	/** Segment text with paste-marker and custom atomic-marker awareness. */
 	private segment(text: string, mode: "word" | "grapheme"): Iterable<Intl.SegmentData> {
-		return segmentWithMarkers(text, mode === "word" ? wordSegmenter : graphemeSegmenter, this.validPasteIds());
+		return segmentWithMarkers(
+			text,
+			mode === "word" ? wordSegmenter : graphemeSegmenter,
+			this.validPasteIds(),
+			this.atomicMarkers,
+		);
 	}
 
 	getPaddingX(): number {
@@ -670,6 +720,8 @@ export class Editor implements Component, Focusable {
 				const pasteContent = this.pasteBuffer.substring(0, endIndex);
 				if (pasteContent.length > 0) {
 					this.handlePaste(pasteContent);
+				} else {
+					this.onPaste?.("");
 				}
 				this.isInPaste = false;
 				const remaining = this.pasteBuffer.substring(endIndex + 6);
@@ -909,8 +961,22 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 
-		// Regular characters
+		// Regular characters (or unbracketed multi-char drag/drop path chunk)
 		if (data.charCodeAt(0) >= 32) {
+			if (
+				data.length >= 5 &&
+				!data.includes("\x1b") &&
+				this.onPaste &&
+				(/[\\/]/.test(data) || data.includes("file://"))
+			) {
+				const normalized = this.normalizeText(data)
+					.split("")
+					.filter((char) => char === "\n" || char.charCodeAt(0) >= 32)
+					.join("");
+				if (this.onPaste(normalized) === true) {
+					return;
+				}
+			}
 			this.insertCharacter(data);
 		}
 	}
@@ -950,7 +1016,9 @@ export class Editor implements Component, Focusable {
 				}
 			} else {
 				// Line needs wrapping - use word-aware wrapping
-				const chunks = wordWrapLine(line, contentWidth, [...this.segment(line, "grapheme")]);
+				const chunks = wordWrapLine(line, contentWidth, [...this.segment(line, "grapheme")], (segment) =>
+					this.isAtomicSegment(segment),
+				);
 
 				for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
 					const chunk = chunks[chunkIndex];
@@ -1169,8 +1237,6 @@ export class Editor implements Component, Focusable {
 		this.exitHistoryBrowsing();
 		this.lastAction = null;
 
-		this.pushUndoSnapshot();
-
 		// Some terminals (e.g. tmux popups with extended-keys-format=csi-u) re-encode
 		// control bytes inside bracketed paste as CSI-u Ctrl+<letter> sequences
 		// (ESC [ <codepoint> ; 5 u). Decode those back to their literal byte so the
@@ -1191,6 +1257,12 @@ export class Editor implements Component, Focusable {
 			.split("")
 			.filter((char) => char === "\n" || char.charCodeAt(0) >= 32)
 			.join("");
+
+		if (this.onPaste?.(filteredText) === true) {
+			return;
+		}
+
+		this.pushUndoSnapshot();
 
 		// If pasting a file path (starts with /, ~, or .) and the character before
 		// the cursor is a word character, prepend a space for better readability
@@ -1702,7 +1774,9 @@ export class Editor implements Component, Focusable {
 				visualLines.push({ logicalLine: i, startCol: 0, length: line.length });
 			} else {
 				// Line needs wrapping - use word-aware wrapping
-				const chunks = wordWrapLine(line, width, [...this.segment(line, "grapheme")]);
+				const chunks = wordWrapLine(line, width, [...this.segment(line, "grapheme")], (segment) =>
+					this.isAtomicSegment(segment),
+				);
 				for (const chunk of chunks) {
 					visualLines.push({
 						logicalLine: i,
@@ -1831,7 +1905,7 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(
 			findWordBackward(currentLine, this.state.cursorCol, {
 				segment: (text) => this.segment(text, "word"),
-				isAtomicSegment: isPasteMarker,
+				isAtomicSegment: (segment) => this.isAtomicSegment(segment),
 			}),
 		);
 	}
@@ -2023,7 +2097,7 @@ export class Editor implements Component, Focusable {
 		this.setCursorCol(
 			findWordForward(currentLine, this.state.cursorCol, {
 				segment: (text) => this.segment(text, "word"),
-				isAtomicSegment: isPasteMarker,
+				isAtomicSegment: (segment) => this.isAtomicSegment(segment),
 			}),
 		);
 	}

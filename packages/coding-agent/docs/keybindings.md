@@ -140,7 +140,7 @@ This routing remains configurable through the ordinary action bindings. For exam
 | `app.mode.toggle` | `shift+tab` | Toggle Build and Plan mode |
 | `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and the plan panel (fullscreen: the plan pane); in a smaller terminal, open or close the plan's checklist viewer |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`$VISUAL` or `$EDITOR`) |
-| `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows) | Paste image from clipboard |
+| `app.clipboard.pasteImage` | `ctrl+v` (`alt+v`, `ctrl+v` on Windows) | Paste image from clipboard |
 
 While work is active, quitting with `Ctrl+D`, double `Ctrl+C`, or `/quit` first shows a warning. Repeat the quit action within three seconds to confirm. Resuming editing or starting another operation requires a new confirmation. `Ctrl+C` always clears a nonempty editor first. Idle exit works immediately (`Ctrl+C` still needs two presses).
 
@@ -215,6 +215,7 @@ Plain PageUp/PageDown also scroll the question in regular mode. In fullscreen mo
 |--------|---------|-------------|
 | `app.tools.expand` | `ctrl+o` | Collapse or expand tool output and review details. In regular mode, once rows are in terminal scrollback, also opens the `/transcript` viewer |
 | `app.turns.expand` | `alt+o` | Expand or collapse every finished turn that fullscreen mode and the `/transcript` viewer fold into a summary row (see `collapseFinishedTurns`). In regular mode, once rows are in terminal scrollback, also opens the `/transcript` viewer |
+| `app.images.inspect` | `alt+i` | Inspect attached and transcript images in a high-quality lightbox overlay |
 | `app.message.followUp` | `alt+enter` | Queue follow-up message |
 | `app.message.dequeue` | `alt+up` | Restore queued messages to editor |
 

@@ -26,6 +26,7 @@ export interface AppKeybindings {
 	"app.tools.expand": true;
 	"app.thinking.toggle": true;
 	"app.turns.expand": true;
+	"app.images.inspect": true;
 	"app.session.toggleNamedFilter": true;
 	"app.editor.external": true;
 	"app.message.followUp": true;
@@ -120,6 +121,10 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+o",
 		description: "Expand or collapse finished turns",
 	},
+	"app.images.inspect": {
+		defaultKeys: "alt+i",
+		description: "Inspect images in high quality",
+	},
 	"app.session.toggleNamedFilter": {
 		defaultKeys: "ctrl+n",
 		description: "Toggle named session filter",
@@ -137,7 +142,7 @@ export const KEYBINDINGS = {
 		description: "Restore queued messages",
 	},
 	"app.clipboard.pasteImage": {
-		defaultKeys: process.platform === "win32" ? "alt+v" : "ctrl+v",
+		defaultKeys: process.platform === "win32" ? ["alt+v", "ctrl+v"] : "ctrl+v",
 		description: "Paste image from clipboard",
 	},
 	"app.session.new": { defaultKeys: [], description: "Start a new session" },

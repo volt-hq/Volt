@@ -538,4 +538,32 @@ describe("InteractiveMode right-click paste", () => {
 		expect(requestRender).toHaveBeenCalledOnce();
 		readClipboardText.mockRestore();
 	});
+
+	it("falls back to clipboard image paste when clipboard has no text and the editor is focused", async () => {
+		const clipboard = await import("../src/utils/clipboard.ts");
+		const readClipboardText = vi.spyOn(clipboard, "readClipboardText").mockResolvedValue(null);
+		const handleInput = vi.fn<(data: string) => void>();
+		const editor = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
+		const other = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
+		const handleClipboardImagePaste = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+		let focused: Component = editor;
+		const context = {
+			editor,
+			renderer: { getFocusedComponent: () => focused },
+			ui: { requestRender: vi.fn() },
+			handleClipboardImagePaste,
+		};
+		const prototype = InteractiveMode.prototype as unknown as {
+			handleRightClickPaste(this: typeof context): Promise<void>;
+		};
+
+		await prototype.handleRightClickPaste.call(context);
+		expect(handleClipboardImagePaste).toHaveBeenCalledOnce();
+		expect(handleInput).not.toHaveBeenCalled();
+
+		focused = other;
+		await prototype.handleRightClickPaste.call(context);
+		expect(handleClipboardImagePaste).toHaveBeenCalledOnce();
+		readClipboardText.mockRestore();
+	});
 });

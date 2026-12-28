@@ -4,12 +4,13 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ResizedImageResult, ResizeImageOptions } from "@hansjm10/volt-image";
+import type { ClipboardImageResult, ResizedImageResult, ResizeImageOptions } from "@hansjm10/volt-image";
 import { isStandaloneBinary } from "../config.ts";
 
 export interface VoltImageNative {
 	resizeImage(bytes: Buffer | Uint8Array, options?: ResizeImageOptions): Promise<ResizedImageResult | null>;
 	convertToPng(bytes: Buffer | Uint8Array): Promise<Buffer | null>;
+	readClipboardImage?: () => Promise<ClipboardImageResult | null>;
 	isNativeAvailable?: () => boolean;
 }
 

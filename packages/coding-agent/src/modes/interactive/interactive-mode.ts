@@ -76,6 +76,7 @@ import {
 	Loader,
 	Markdown,
 	ProcessTerminal,
+	probeImageBytes,
 	renderStyledText,
 	Spacer,
 	sanitizeText,
@@ -169,7 +170,7 @@ import {
 import type { ThemeColor } from "../../core/theme/types.ts";
 import { formatDuration } from "../../core/tools/render-utils.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
-import { stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
+import { escapedControl, stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
 import type { UserInputResponse } from "../../core/user-input.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
@@ -217,6 +218,8 @@ import { FittedDialog } from "./components/fitted-dialog.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
+import { ImageAttachmentStrip } from "./components/image-attachment-strip.ts";
+import { collectLightboxImages, ImageLightbox } from "./components/image-lightbox.ts";
 import {
 	editorTopBorderLabelForState,
 	formatKeyText,
@@ -268,12 +271,19 @@ import { WorkStatus, WorkTabStatus } from "./components/work-status.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "./components/work-tab-strip.ts";
 import { WorkTabBar, WorkTabView } from "./components/work-tab-view.ts";
 import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
+import {
+	type DraftImageAttachment,
+	DraftImageStore,
+	type DroppedImageFile,
+	probeDraftAttachmentDimensions,
+	resolveDroppedImageFiles,
+} from "./draft-image-attachments.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
 import { type LiveViewHost, TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
-import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
+import { programResumeOf, resumeCommandOf } from "./program-resume.ts";
 import {
 	blockedKindOf,
 	PROGRAM_STATUS_APP,
@@ -373,6 +383,11 @@ interface ResolvedSettingsScope extends TuiSettingsScope {
 	readonly trustPath: string | undefined;
 }
 
+interface SettingsCheck {
+	reason: "settings" | "resources" | "move" | "reconnect" | "offline";
+	readonly done: PromiseWithResolvers<void>;
+}
+
 interface ConversationDisplayOptions {
 	readonly afresh: boolean;
 	/** A move draws the transcript before the host confirms the destination's project trust. */
@@ -456,7 +471,8 @@ function quoteIfNeeded(value: string): string {
 	if (value.length > 0 && !/[^a-zA-Z0-9_\-./~:@]/.test(value)) {
 		return value;
 	}
-	return `'${value.replace(/'/g, `'\\''`)}'`;
+	const visible = value.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, escapedControl);
+	return `'${visible.replace(/'/g, `'\\''`)}'`;
 }
 
 /**
@@ -465,7 +481,21 @@ function quoteIfNeeded(value: string): string {
  */
 export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
 	if (!terminalView() && !process.stdout.isTTY) return undefined;
-	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
+	const resume = resumeCommandOf(info, profile);
+	if (!resume) return undefined;
+	// A worker can still report the old folder after a rename. Only the picker can resume it from here.
+	const missing = resume.differentDirectory && !fs.existsSync(resume.cwd);
+	const argv = missing ? [APP_NAME, "-r", ...resume.options] : resume.argv;
+	const command = argv.map(quoteIfNeeded).join(" ");
+	const shell =
+		process.platform === "win32" && (resume.differentDirectory || command.includes("'")) ? "in Git Bash, " : "";
+	if (missing) {
+		// A quoted search also matches IDs too short for the picker's prefix search.
+		const key = keyDisplayText("tui.input.tab");
+		return `${shell}from the current folder, run ${command} — switch to All${key ? ` (${key})` : ""} and search for "${quoteIfNeeded(info.id)}" (include the quotes).`;
+	}
+	const from = resume.differentDirectory ? `from ${quoteIfNeeded(resume.cwd)}, ` : "";
+	return from || shell ? `${shell}${from}run ${command}` : command;
 }
 
 /**
@@ -767,6 +797,11 @@ export class InteractiveMode {
 	private workOverlay: OverlayHandle | undefined;
 	private subagentOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
+	private imageLightbox: ImageLightbox | undefined;
+	private imageLightboxOverlay: OverlayHandle | undefined;
+	private dismissImageLightbox: (() => void) | undefined;
+	private readonly draftImages = new DraftImageStore();
+	private readonly imageAttachmentStrip: ImageAttachmentStrip;
 	/** Fullscreen's tabs of open work and the selected tab, above the editor. */
 	private readonly workTabStrip = new WorkTabStrip({
 		source: () => this.work,
@@ -921,8 +956,16 @@ export class InteractiveMode {
 	 */
 	private settingsManager: SettingsManager;
 	private settingsOpening = 0;
+	/** Escape ends an opening, but only a change of destination invalidates its outstanding edits. */
+	private settingsGeneration = 0;
+	private settingsModel: ClientState["model"] = null;
+	private settingsView:
+		| { selector: SettingsSelectorComponent; themes: string[]; dismiss(): void; retired: boolean }
+		| undefined;
+	private settingsCheck: SettingsCheck | undefined;
+	private settingsUnverified = false;
 	private pendingWarningWrite: { inScope(): boolean; write: Promise<void> } | undefined;
-	/** Only a newer edit of the same setting supersedes feedback, not reopening the selector. */
+	/** Only a newer edit of the same setting supersedes a pending choice or its feedback, not reopening. */
 	private readonly latestSettingsEdits = new Map<string, symbol>();
 	/** Where the TUI's settings were read: the conversation's cwd, project trust, and settings profile. */
 	private settingsScope: TuiSettingsScope;
@@ -1040,6 +1083,10 @@ export class InteractiveMode {
 		this.workTabStrip.count.onOpen = () => this.toggleSubagentPicker();
 		this.editorContainer = new WorkEditorContainer(this.workTabStrip.count);
 		this.editorContainer.addChild(this.editor as Component);
+		this.imageAttachmentStrip = new ImageAttachmentStrip({
+			getAttachments: () => this.draftImages.activeInText(this.editor.getText()),
+			isVisible: () => this.offersImageAttachments(),
+		});
 		this.planStatus = new PlanStatusComponent(this.planning(), { getTerminalRows: () => this.ui.terminal.rows });
 		this.planStatusContainer.addChild(this.planStatus);
 		this.planInspector = new PlanInspectorComponent({
@@ -1094,6 +1141,12 @@ export class InteractiveMode {
 				visible: () => !this.mainView.isTerminalSplit(),
 			},
 			{ component: this.workTabStrip, shrink: 2, minSize: 0, visible: () => this.offersWorkTabs() },
+			{
+				component: this.imageAttachmentStrip,
+				shrink: 2,
+				minSize: 0,
+				visible: () => this.imageAttachmentStrip.hasAttachments(),
+			},
 			{ component: this.editorContainer, shrink: 1, minSize: 1 },
 			{ component: this.widgetContainerBelow, shrink: 3, minSize: 0 },
 		]);
@@ -1122,7 +1175,7 @@ export class InteractiveMode {
 			transcript: this.chatContainer,
 			abovePlan: [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove],
 			compactPlan: [this.planStatusContainer, this.planDetailsContainer],
-			belowPlan: [this.editorContainer, this.widgetContainerBelow],
+			belowPlan: [this.imageAttachmentStrip, this.editorContainer, this.widgetContainerBelow],
 			fullscreenConversation: this.fullscreenConversationRoot,
 			inspector: this.planInspector,
 			footer: this.footerContainer,
@@ -1368,6 +1421,7 @@ export class InteractiveMode {
 				hint("app.message.followUp", "to queue follow-up"),
 				hint("app.message.dequeue", "to edit all queued messages"),
 				hint("app.clipboard.pasteImage", "to paste image"),
+				hint("app.images.inspect", "to inspect images"),
 				rawKeyHint("drop files", "to attach"),
 			].join("\n");
 			const compactInstructions = [
@@ -1476,6 +1530,7 @@ export class InteractiveMode {
 				askHostRequest: (request, signal) =>
 					this.blockedWhile("permission", () => this.askOpenRequest(request, signal)),
 				onReconnecting: (attempt) => {
+					this.refreshSettings("offline");
 					// On the way back from a move, rendering waits for a conversation that may take long to show.
 					this.releaseRendering();
 					this.endOpeningScreen();
@@ -1488,6 +1543,8 @@ export class InteractiveMode {
 				},
 				onReconnected: () => {
 					this.showHostWait({ reconnect: undefined });
+					// The resumed log need not include a snapshot or replay missed catalog notifications.
+					this.refreshSettings("reconnect");
 					void this.followReopenedFolder();
 				},
 				onMoveFailed: (error) => {
@@ -2419,8 +2476,9 @@ export class InteractiveMode {
 			requested !== undefined && getAvailableThemes().includes(requested)
 				? requested
 				: this.settingsManager.getTheme();
-		if (themeName === undefined || getCurrentThemeName() === themeName) return;
-		setTheme(themeName, true);
+		if (themeName === undefined) return;
+		this.settingsView?.selector.releaseThemePreview();
+		if (getCurrentThemeName() !== themeName) setTheme(themeName, true);
 	}
 
 	/** An extension asked the TUI to show a theme (`set_theme`): shown unless the user picked one here. */
@@ -2437,8 +2495,9 @@ export class InteractiveMode {
 	 * picked a theme in this TUI session.
 	 */
 	private applyDaemonThemeSnapshot(themeName: string): void {
-		if (this.localThemeOverride || getCurrentThemeName() === themeName) return;
-		setTheme(themeName, true);
+		if (this.localThemeOverride) return;
+		this.settingsView?.selector.releaseThemePreview();
+		if (getCurrentThemeName() !== themeName) setTheme(themeName, true);
 	}
 
 	/**
@@ -2528,18 +2587,26 @@ export class InteractiveMode {
 	 * Read the TUI's settings again when the conversation changes its cwd, project trust, or profile.
 	 * A profile change uses the same files: keep the manager so a reload cannot hide a failed save from flush().
 	 */
-	private async followSettings(scope: TuiSettingsScope): Promise<boolean> {
+	private async followSettings(scope: TuiSettingsScope, check?: SettingsCheck): Promise<boolean> {
 		const current = this.settingsScope;
 		const sameProject = current.cwd === scope.cwd && current.projectTrusted === scope.projectTrusted;
-		if (sameProject && current.profile === scope.profile) return false;
+		if (
+			sameProject &&
+			current.profile === scope.profile &&
+			this.settingsManager.getRequestedProfile() === scope.profile
+		)
+			return false;
 
+		// Even a settings-only notification now needs the full display refresh, including if another check takes over.
+		if (check) check.reason = !sameProject || check.reason === "move" ? "move" : "resources";
+		this.retireSettings();
 		if (sameProject) {
 			const settings = this.settingsManager;
 			// An explicit profile overrides an invalid default on disk. Clear it only after reading any repair,
 			// since setActiveProfile(undefined) immediately applies the cached default.
 			if (scope.profile !== undefined) settings.setActiveProfile(scope.profile);
 			await settings.reload();
-			if (settings !== this.settingsManager) return false;
+			if (settings !== this.settingsManager || (check && check !== this.settingsCheck)) return false;
 			if (scope.profile === undefined) settings.setActiveProfile(undefined);
 		} else {
 			this.settingsManager = this.createDisplaySettings(scope);
@@ -2548,32 +2615,72 @@ export class InteractiveMode {
 		return true;
 	}
 
-	/** The host's settings changed: in another settings profile, the TUI reads that profile's display settings. */
-	private async rereadSettings(): Promise<void> {
-		const conversation = this.store.conversation;
-		const scope = await this.readSettingsScope();
-		if (scope === undefined || this.store.conversation !== conversation || !(await this.followSettings(scope)))
-			return;
-		this.applyRuntimeSettings();
-		this.ui.requestRender();
+	/** A covering question keeps its own focus. It will dismiss the retired view on return. */
+	private retireSettings(): void {
+		this.settingsGeneration++;
+		const view = this.settingsView;
+		if (!view || view.retired) return;
+		view.retired = true;
+		const restore = view.selector.releaseThemePreview();
+		if (restore !== undefined) setTheme(restore, true);
+		if (this.activeView.regularComponents.includes(view.selector)) view.dismiss();
 	}
 
-	/**
-	 * The conversation reloaded (its resources, extensions, and settings, as
-	 * `/reload` or an extension's `ctx.reload()` do): the TUI reads its own
-	 * settings, keybindings, and themes again and applies them.
-	 */
-	private async reloadTuiResources(): Promise<void> {
-		const [scope, resources] = await Promise.all([
-			this.readSettingsScope(),
-			this.store.client.query("resources").catch(() => undefined),
-		]);
-		if (scope === undefined || !(await this.followSettings(scope))) await this.settingsManager.reload();
+	/** A newer check takes over the wait as well as the result; an old connection may never answer. */
+	private refreshSettings(reason: SettingsCheck["reason"]): void {
+		// Don't install a selector built from a catalog request made before a reload or lost connection.
+		if (!this.settingsView && (reason === "resources" || reason === "offline")) this.settingsOpening++;
+		const previous = this.settingsCheck;
+		if (previous && (reason === "settings" || (reason === "resources" && previous.reason === "move")))
+			reason = previous.reason;
+		const check = { reason, done: Promise.withResolvers<void>() };
+		this.settingsCheck = check;
+		previous?.done.resolve();
+		if (reason === "offline") return;
+		void this.updateSettings(check).finally(() => {
+			if (this.settingsCheck === check) this.settingsCheck = undefined;
+			check.done.resolve();
+		});
+	}
+
+	private async updateSettings(check: SettingsCheck): Promise<void> {
+		const readResources = () => this.store.client.query("resources").catch(() => undefined);
+		const readingScope = this.readSettingsScope();
+		const readingResources = check.reason === "settings" ? undefined : readResources();
+		// Retire old controls as soon as the destination is known, independently of resource discovery.
+		const scope = await readingScope;
+		if (this.settingsCheck !== check) return;
+		// An ordinary edit announces settings, too. Let its readback report a failure on the row,
+		// but require another scope check before writing again. A lost or reloaded scope ends the view.
+		this.settingsUnverified = !scope;
+		if (!scope && check.reason !== "settings") this.retireSettings();
+		const changed = scope !== undefined && (await this.followSettings(scope, check));
+		const { reason } = check;
+		if (this.settingsCheck !== check || reason === "settings") return;
+		if (changed) this.applyRuntimeSettings();
+		// A settings-only change (e.g. a remembered default profile) may have no subsequent reload.
+		const resources = await (readingResources ?? readResources());
+		if (this.settingsCheck !== check) return;
+		if (resources !== undefined || changed) this.resources = resources;
+		if (reason === "move") {
+			if (scope && (changed || this.trustWarning)) this.renderProjectTrustWarningIfNeeded(scope);
+			this.registerThemes();
+			this.applyConfiguredTheme();
+			if (resources !== undefined) this.showLoadReports("move");
+			this.ui.requestRender();
+			return;
+		}
+		if (!changed && reason === "resources") await this.settingsManager.reload();
+		if (this.settingsCheck !== check) return;
 		this.keybindings.reload();
-		if (resources !== undefined) this.resources = resources;
 		this.registerThemes();
+		// The registry can announce the profile before the reload discovers its actual themes.
+		if (this.settingsView && JSON.stringify(this.settingsView.themes) !== JSON.stringify(getAvailableThemes()))
+			this.retireSettings();
+		if (reason === "reconnect") return;
 		const themeName = this.settingsManager.getTheme();
 		if (themeName !== undefined) {
+			this.settingsView?.selector.releaseThemePreview();
 			const result = setTheme(themeName, true);
 			if (!result.success) {
 				this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to dark theme.`);
@@ -2582,7 +2689,7 @@ export class InteractiveMode {
 			// The rows name keys, which the reload may have changed; a theme redraws them itself.
 			this.ui.invalidate();
 		}
-		this.applyRuntimeSettings();
+		if (!changed) this.applyRuntimeSettings();
 		this.setupAutocompleteProvider();
 		this.updateEditorBorderColor();
 		this.ui.requestRender();
@@ -2590,6 +2697,21 @@ export class InteractiveMode {
 
 	/** What the store changed: draw it. */
 	private onStoreChange(change: TuiStoreChange): void {
+		// Only a committed fold or a real snapshot chooses a model. Resync temporarily clears the fold.
+		if (change.type === "entries" || change.type === "reset") {
+			const { model } = this.store.state;
+			const previous = this.settingsModel;
+			this.settingsModel = model;
+			if (
+				(change.type === "reset" && !change.sameLog) ||
+				previous?.provider !== model?.provider ||
+				previous?.modelId !== model?.modelId
+			) {
+				// Also reject a command still waiting for the display settings, before it has read the model.
+				this.settingsOpening++;
+				this.retireSettings();
+			}
+		}
 		switch (change.type) {
 			case "live":
 				this.liveView.apply(change);
@@ -2621,7 +2743,7 @@ export class InteractiveMode {
 					// Nothing the TUI drew of another log holds for this one, even under the same conversation id.
 					this.showConversation({ afresh: true });
 					void this.refreshInput();
-					void this.loadConversationScope();
+					this.refreshSettings("move");
 				}
 				return;
 			case "moving":
@@ -2629,51 +2751,27 @@ export class InteractiveMode {
 				this.liveView.apply({ reset: true, items: [] });
 				this.input.clear();
 				this.movingSince ??= Date.now();
-				this.leaveConversation();
+				this.leaveConversation("move");
 				return;
 			case "changed":
 				if (change.catalog === "resources") {
 					this.refreshExtensionContributions();
-					if (this.connected) void this.reloadTuiResources();
+					if (this.connected) this.refreshSettings("resources");
 				} else if (change.catalog === "intents" && this.connected) {
 					void this.refreshInput();
 				} else if (change.catalog === "settings" && this.connected) {
-					void this.rereadSettings();
+					this.refreshSettings("settings");
 				}
 				return;
 			case "ended":
+				this.retireSettings();
+				this.settingsCheck?.done.resolve();
+				this.settingsCheck = undefined;
 				this.liveView.apply({ reset: true, items: [] });
 				this.syncStatus();
 				if (change.reason === "lost") void this.endLostConversation();
 				return;
 		}
-	}
-
-	/**
-	 * The TUI shows another log: of a conversation its client moved to, or of
-	 * one recreated under the same id. Once the client tells where it runs and
-	 * what it loaded, the TUI reads its own settings there (with the project
-	 * trust warning they call for), registers its themes, and shows what loading
-	 * it reported. A later move follows its own conversation.
-	 */
-	private async loadConversationScope(): Promise<void> {
-		const conversation = this.store.conversation;
-		const [scope, resources] = await Promise.all([
-			this.readSettingsScope(),
-			this.store.client.query("resources").catch(() => undefined),
-		]);
-		if (conversation === undefined || this.store.conversation !== conversation) return;
-		if (resources !== undefined) this.resources = resources;
-		if (scope !== undefined) {
-			const changed = await this.followSettings(scope);
-			if (this.store.conversation !== conversation) return;
-			if (changed) this.applyRuntimeSettings();
-			if (changed || this.trustWarning) this.renderProjectTrustWarningIfNeeded(scope);
-		}
-		this.registerThemes();
-		this.applyConfiguredTheme();
-		if (resources !== undefined) this.showLoadReports("move");
-		this.ui.requestRender();
 	}
 
 	/**
@@ -2689,7 +2787,7 @@ export class InteractiveMode {
 		if (info === undefined || info.cwd === known.cwd || this.store.conversation !== conversation) return;
 		this.catalogs.refresh("models", "settings", "conversation_info");
 		void this.refreshInput();
-		void this.loadConversationScope();
+		this.refreshSettings("move");
 	}
 
 	/**
@@ -2742,8 +2840,12 @@ export class InteractiveMode {
 	 * showed for the conversation's extensions and work is released. What is
 	 * said from here on goes below the next conversation's history.
 	 */
-	private leaveConversation(): void {
+	private leaveConversation(reason: "move" | "dispose"): void {
 		this.holdRendering();
+		// While moving, settings stay in front but have no conversation to edit. The next snapshot retires them.
+		if (reason === "dispose") this.retireSettings();
+		this.settingsCheck?.done.resolve();
+		this.settingsCheck = undefined;
 		this.leaveWorkViews();
 		this.closeWorkTabs();
 		this.unsubscribeWorkSource?.();
@@ -3887,6 +3989,9 @@ export class InteractiveMode {
 	}
 
 	private cleanupAllScratchDirectories(): void {
+		this.dismissImageLightbox?.();
+		this.draftImages.clear();
+		this.syncEditorAtomicMarkers();
 		this.pastedImagePaths.clear();
 		for (const directoryPath of [...this.scratchDirectories]) {
 			this.removeScratchDirectory(directoryPath);
@@ -3999,6 +4104,9 @@ export class InteractiveMode {
 			}
 		};
 
+		// Handle dropped local image paths in pasted text
+		this.defaultEditor.onPaste = (text) => this.handleEditorPaste(text);
+
 		// Handle clipboard image paste (triggered on Ctrl+V)
 		this.defaultEditor.onPasteImage = () => {
 			this.handleClipboardImagePaste();
@@ -4059,6 +4167,13 @@ export class InteractiveMode {
 				}
 				return { consume: true };
 			}
+			if (this.keybindings.matches(data, "app.images.inspect")) {
+				if (!isKeyRelease(data) && !isKeyRepeat(data)) {
+					if (this.imageLightboxOverlay?.isFocused()) this.dismissImageLightbox?.();
+					else if (!this.ui.hasOverlay() && this.activeView === this.conversationView) this.showImageLightbox();
+				}
+				return { consume: true };
+			}
 			if (!this.keybindings.matches(data, "app.debug")) return undefined;
 			if (!isKeyRelease(data) && !isKeyRepeat(data)) {
 				this.runKeyAction(() => this.handleDebugCommand());
@@ -4097,12 +4212,53 @@ export class InteractiveMode {
 		if (!target || !handleInput) return;
 		try {
 			const text = await readClipboardText();
-			if (!text || this.renderer.getFocusedComponent() !== target) return;
-			handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
-			this.ui.requestRender();
+			if (this.renderer.getFocusedComponent() !== target) return;
+			if (text) {
+				handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
+				this.ui.requestRender();
+				return;
+			}
+			if (target === this.editor) {
+				await this.handleClipboardImagePaste();
+			}
 		} catch {
 			// Clipboard paste is best-effort.
 		}
+	}
+
+	private syncEditorAtomicMarkers(): void {
+		const markers = this.draftImages.allMarkers();
+		this.defaultEditor.setAtomicMarkers(markers);
+		if (this.editor !== this.defaultEditor) {
+			this.editor.setAtomicMarkers?.(markers);
+		}
+	}
+
+	private insertImageMarkers(markers: readonly string[]): void {
+		if (markers.length === 0) return;
+		this.editor.insertTextAtCursor?.(markers.join(" "));
+	}
+
+	private handleEditorPaste(text: string): boolean {
+		if (text === "") {
+			void this.handleClipboardImagePaste();
+			return true;
+		}
+		const cwd = this.input.catalog.cwd ?? process.cwd();
+		const files = resolveDroppedImageFiles(text, cwd);
+		if (!files || files.length === 0) return false;
+		this.attachDroppedImages(files);
+		return true;
+	}
+
+	private attachDroppedImages(files: readonly DroppedImageFile[]): void {
+		const attachments = files.map((file) => this.draftImages.addFile(file));
+		this.syncEditorAtomicMarkers();
+		this.insertImageMarkers(attachments.map((attachment) => attachment.marker));
+		for (const attachment of attachments) {
+			probeDraftAttachmentDimensions(attachment, () => this.ui.requestRender());
+		}
+		this.ui.requestRender();
 	}
 
 	private async handleClipboardImagePaste(): Promise<void> {
@@ -4116,12 +4272,21 @@ export class InteractiveMode {
 			scratchDirectory = this.createScratchDirectory("volt-clipboard-");
 			const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 			const filePath = path.join(scratchDirectory, `image.${ext}`);
-			writePrivateNewFileSync(filePath, Buffer.from(image.bytes));
+			const bytes = Buffer.from(image.bytes);
+			writePrivateNewFileSync(filePath, bytes);
 
-			// Insert file path directly
-			this.editor.insertTextAtCursor?.(filePath);
-			this.ui.requestRender();
+			const probed = probeImageBytes(bytes);
+			const attachment = this.draftImages.addFile({
+				filePath,
+				label: `clipboard.${ext}`,
+				mimeType: image.mimeType,
+				sizeBytes: bytes.byteLength,
+				...(probed ? { dimensions: { widthPx: probed.widthPx, heightPx: probed.heightPx } } : {}),
+			});
+			this.syncEditorAtomicMarkers();
+			this.insertImageMarkers([attachment.marker]);
 			this.pastedImagePaths.add(filePath);
+			this.ui.requestRender();
 		} catch {
 			if (scratchDirectory) {
 				this.removeScratchDirectory(scratchDirectory);
@@ -4131,19 +4296,23 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Scan submitted prompt text for image file paths and load them as
-	 * attachments. Returns undefined for text-only models (paths stay plain
-	 * text), which the conversation's model in the `models` catalog says.
+	 * Scan submitted prompt text for draft image markers and image file paths
+	 * and load them as attachments. Returns undefined for text-only models.
 	 */
-	private async collectPromptImages(text: string): Promise<ImageContent[] | undefined> {
-		if (!mayAttachImages(text, this.pastedImagePaths)) return undefined;
+	private async collectPromptImages(
+		text: string,
+		model: RpcCatalogModel | undefined,
+		draftImages?: ReadonlyMap<string, DraftImageAttachment>,
+	): Promise<ImageContent[] | undefined> {
+		if (!mayAttachImages(text, this.pastedImagePaths, draftImages)) return undefined;
 		let result: Awaited<ReturnType<typeof collectPromptImageAttachments>>;
 		try {
 			result = await collectPromptImageAttachments(
 				text,
-				process.cwd(),
-				await this.input.model(),
+				this.input.catalog.cwd ?? process.cwd(),
+				model,
 				this.pastedImagePaths,
+				draftImages,
 			);
 		} catch {
 			return undefined;
@@ -5066,7 +5235,7 @@ export class InteractiveMode {
 	 */
 	private disposeRuntimeHost(): Promise<void> {
 		// Extension UI is released before the conversation closes or the TUI detaches.
-		return this.connector.dispose({ beforeDispose: () => this.leaveConversation() });
+		return this.connector.dispose({ beforeDispose: () => this.leaveConversation("dispose") });
 	}
 
 	private flushOutput(stream: NodeJS.WritableStream): Promise<void> {
@@ -5348,11 +5517,22 @@ export class InteractiveMode {
 			await this.input.runCommand(command);
 			return;
 		}
-		const images = await this.collectPromptImages(text);
+		const draftImages = this.draftImages.snapshotForText(text);
+		let outboundText = text;
+		let images: ImageContent[] | undefined;
+		if (draftImages.size > 0 || mayAttachImages(text, this.pastedImagePaths)) {
+			const model = await this.input.model();
+			if (draftImages.size > 0 && !model?.input.includes("image")) {
+				outboundText = this.draftImages.expandMarkersToPaths(text, draftImages);
+				this.showWarning("Current model does not support image attachments; sent image paths as text.");
+			} else {
+				images = await this.collectPromptImages(text, model, draftImages);
+			}
+		}
 		const operation = this.store.phase?.operation;
 		let delivery: Delivery;
 		try {
-			delivery = await this.input.send(text, {
+			delivery = await this.input.send(outboundText, {
 				followUp: options.followUp,
 				...(images === undefined ? {} : { images }),
 			});
@@ -6021,9 +6201,10 @@ export class InteractiveMode {
 			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
 			const found = await collectPromptImageAttachments(
 				text,
-				process.cwd(),
+				this.input.catalog.cwd ?? process.cwd(),
 				{ input: ["image"] },
 				this.pastedImagePaths,
+				this.draftImages.snapshotForText(text),
 			);
 			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
 		}
@@ -6061,6 +6242,7 @@ export class InteractiveMode {
 	}
 
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
+		this.dismissImageLightbox?.();
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			// The transcript's rows, not the view that shows, go to the main screen one at a time.
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
@@ -6185,6 +6367,11 @@ export class InteractiveMode {
 	}
 
 	private activateView(view: ActiveViewDescriptor, focus: Component | null, forceRender = true): void {
+		const settings = this.settingsView;
+		if (settings?.retired && view.regularComponents.includes(settings.selector)) {
+			settings.dismiss();
+			return;
+		}
 		// A dialog that opened over the loading screen returns to the conversation once the load ended, and one that opened
 		// before a move took long returns to the screen that covers the move.
 		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
@@ -6194,7 +6381,14 @@ export class InteractiveMode {
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
 		if (focus === this.workInspector || focus === this.workTabBar || focus instanceof SubagentPicker)
 			focus = this.editor;
-		this.leaveWorkViews();
+		// A work inspector over retiring settings keeps the keyboard; only its return target changes.
+		const covered =
+			(this.workOverlay || this.subagentOverlay) &&
+			view === this.conversationView &&
+			this.activeView.regularComponents.some(
+				(component) => component instanceof SettingsSelectorComponent && this.ui.retargetFocus(component, focus),
+			);
+		if (!covered) this.leaveWorkViews();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
 		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
 		this.ui.clear();
@@ -6207,7 +6401,7 @@ export class InteractiveMode {
 		if (view === this.conversationView && this.fullscreenTranscript) {
 			this.fullscreenTranscript.setPrimary(focus !== this.planInspector && this.planDetails === undefined);
 		}
-		this.ui.setFocus(focus);
+		if (!covered) this.ui.setFocus(focus);
 		if (this.builtInHeader instanceof StartupHeaderComponent) {
 			if (view === this.conversationView) {
 				this.builtInHeader.startAnimation();
@@ -6268,7 +6462,13 @@ export class InteractiveMode {
 	private leaveWorkViews(): void {
 		this.closeSubagentPicker();
 		this.dismissWorkInspector?.();
+		this.dismissImageLightbox?.();
 		this.showMainTab();
+	}
+
+	/** Whether the draft image attachment strip can show: only while the normal editor is mounted. */
+	private offersImageAttachments(): boolean {
+		return this.editorContainer.children[0] === this.editor;
 	}
 
 	/** The work of the pill `workId` as it shows it. */
@@ -6482,6 +6682,58 @@ export class InteractiveMode {
 		this.dismissWorkInspector = close;
 	}
 
+	/** Open the high-quality image lightbox over the conversation, or focus it when open. */
+	private showImageLightbox(): void {
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		if (this.imageLightboxOverlay) {
+			this.imageLightboxOverlay.focus();
+			return;
+		}
+		const items = collectLightboxImages(
+			this.store.transcript(),
+			this.draftImages.activeInText(this.editor.getText()),
+		);
+		if (items.length === 0) {
+			this.showStatus("No images in this conversation or draft to inspect");
+			return;
+		}
+		let closed = false;
+		let overlay: OverlayHandle | undefined;
+		const lightbox = new ImageLightbox({
+			items,
+			getMaxHeight: () => Math.max(6, Math.floor(this.ui.terminal.rows * 0.92) - 2),
+			requestRender: () => this.ui.requestRender(),
+			onClose: () => close(),
+		});
+		const close = () => {
+			if (closed) return;
+			closed = true;
+			lightbox.dispose();
+			overlay?.hide();
+			if (this.imageLightbox === lightbox) {
+				this.imageLightbox = undefined;
+				this.imageLightboxOverlay = undefined;
+				this.dismissImageLightbox = undefined;
+			}
+			this.ui.requestRender();
+		};
+		try {
+			overlay = this.ui.showOverlay(lightbox, {
+				width: "92%",
+				maxHeight: "92%",
+				anchor: "center",
+				margin: 1,
+				fitContentWidth: true,
+			});
+		} catch (error) {
+			lightbox.dispose();
+			throw error;
+		}
+		this.imageLightbox = lightbox;
+		this.imageLightboxOverlay = overlay;
+		this.dismissImageLightbox = close;
+	}
+
 	/** `/remote`: the daemon's control center, for the conversation the TUI shows. */
 	private async showRemoteControlCenter(): Promise<void> {
 		const daemon = this.connector.daemon;
@@ -6510,6 +6762,21 @@ export class InteractiveMode {
 		});
 	}
 
+	/** The replacement snapshot and the scope query can arrive in either order. */
+	private async waitForSettings(): Promise<void> {
+		const { client, conversation } = this.store;
+		while (conversation !== undefined && conversation === this.store.conversation && !this.isShuttingDown) {
+			if (this.settingsCheck) await this.settingsCheck.done.promise;
+			else if (client.sessionGeneration === undefined && !client.disconnected) {
+				try {
+					await client.caughtUp();
+				} catch {
+					if (!this.settingsCheck) return;
+				}
+			} else return;
+		}
+	}
+
 	/**
 	 * `/settings`: the settings the host reads change through its intents
 	 * (`set_settings` and the conversation's setting intents) and show as its
@@ -6517,32 +6784,83 @@ export class InteractiveMode {
 	 * own settings manager.
 	 */
 	private async showSettingsSelector(): Promise<void> {
+		const view = this.activeView;
+		const focus = this.ui.getFocusedComponent();
 		await this.clientConnected.promise;
-		const client = this.store.client;
+		const { client, conversation } = this.store;
+		if (this.settingsView || conversation === undefined || client.disconnected) return;
 		const opening = ++this.settingsOpening;
-		const conversation = this.store.conversation;
-		// A profile switch changes the scope but keeps the same display settings manager.
-		const { settingsManager, settingsScope } = this;
-		const inScope = () =>
-			this.store.conversation === conversation && this.settingsScope === settingsScope && !this.isShuttingDown;
+		const ownsOpening = () =>
+			this.settingsOpening === opening &&
+			view === this.activeView &&
+			focus === this.ui.getFocusedComponent() &&
+			this.store.conversation === conversation;
+		if (this.settingsUnverified && !this.settingsCheck) this.refreshSettings("reconnect");
+		// An ordinary edit also announces settings. The opening's own read can verify the profile independently.
+		if (this.settingsCheck?.reason !== "settings") await this.waitForSettings();
+		if (!ownsOpening() || this.settingsUnverified || client.disconnected) return;
+		const { settingsManager, settingsScope, settingsGeneration } = this;
+		const ref = this.store.state.model;
+		const live = () => this.settingsGeneration === settingsGeneration && !this.isShuttingDown;
+		const inScope = () => live() && this.store.conversation === conversation;
 		const current = () => this.settingsOpening === opening && inScope();
+		const matchesProfile = (profile: string) => {
+			if (profile === (settingsScope.profile ?? "")) return true;
+			// The host can activate a profile before announcing its reload.
+			if (current()) {
+				this.settingsUnverified = true;
+				this.retireSettings();
+			}
+			return false;
+		};
+		const connected = () => !client.disconnected && this.hostWait.reconnect === undefined;
+		const ready = () =>
+			connected() && client.sessionGeneration !== undefined && !this.settingsCheck && !this.settingsUnverified;
+		const assertReady = () => {
+			if (!inScope() || !ready()) throw new Error("Settings are no longer available");
+		};
+		// The in-process getter follows the host's live profile, so display edits can still apply synchronously.
+		// A separate terminal's settings file only knows the default, not the host's current destination.
+		let inProcess: Pick<SettingsManager, "getActiveProfile"> | undefined;
+		const writeIfCurrent = async <T>(write: () => Promise<T>, isLatest = inScope): Promise<T> => {
+			// If a scope check starts during the query, wait for it and recheck before writing.
+			do {
+				if (connected() && inScope() && !ready()) await this.waitForSettings();
+				assertReady();
+				const profile = inProcess ? (inProcess.getActiveProfile() ?? "") : (await client.query("settings")).profile;
+				if (!isLatest()) throw new Error("Settings edit was superseded");
+				if (!matchesProfile(profile)) throw new Error("The active profile changed");
+			} while (!ready());
+			return write();
+		};
 		// Don't reopen Warnings before the previous selector's queued writes reach the host.
 		const pending = this.pendingWarningWrite;
 		if (pending?.inScope()) {
 			// The edit reports its own failure. Reopen from what actually applies either way.
 			await pending.write.catch(() => {});
-			if (!current()) return;
+			if (!ownsOpening() || !inScope()) return;
 		}
 		let initialSettings: QueryResult<"settings">;
 		let models: readonly RpcCatalogModel[];
 		try {
-			[initialSettings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
+			[initialSettings, { models }, inProcess] = await Promise.all([
+				client.query("settings"),
+				client.query("models"),
+				this.connector[readInProcessSettings]?.(conversation),
+			]);
 		} catch (error) {
-			if (current()) this.showError(`Could not read settings: ${errorText(error)}`);
+			if (ownsOpening() && inScope()) this.showError(`Could not read settings: ${errorText(error)}`);
 			return;
 		}
-		if (!current()) return;
-		const ref = this.store.state.model;
+		if (
+			!ownsOpening() ||
+			!inScope() ||
+			!matchesProfile(initialSettings.profile) ||
+			!connected() ||
+			client.sessionGeneration === undefined ||
+			(this.settingsCheck && this.settingsCheck.reason !== "settings")
+		)
+			return;
 		const model = ref === null ? undefined : models.find((m) => m.provider === ref.provider && m.id === ref.modelId);
 		const currentModel = ref === null ? undefined : `${ref.provider}/${ref.modelId}`;
 		const availableModels = models.map((candidate) => `${candidate.provider}/${candidate.id}`);
@@ -6602,6 +6920,7 @@ export class InteractiveMode {
 		this.showSelector((done) => {
 			let closed = false;
 			const onEdit = async (edit: SettingsEdit): Promise<void> => {
+				if (closed || !current()) return;
 				const { id, label, requested } = edit;
 				const generation = Symbol(id);
 				this.latestSettingsEdits.set(id, generation);
@@ -6609,24 +6928,38 @@ export class InteractiveMode {
 				let intent: Promise<void> | undefined;
 				let failure: string | undefined;
 				try {
-					intent = edit.write() ?? undefined;
-					if (edit.list === "warnings" && intent) this.pendingWarningWrite = { inScope, write: intent };
-					await (intent ?? settingsManager.flush());
+					// Don't queue behind an older edit's slow background scope read. Check the destination anew.
+					if (this.settingsUnverified && !this.settingsCheck) this.refreshSettings("reconnect");
+					else if (this.settingsCheck?.reason === "settings") this.refreshSettings("settings");
+					const write = () => {
+						intent = edit.write() ?? undefined;
+						if (edit.list === "warnings" && intent) this.pendingWarningWrite = { inScope, write: intent };
+						return intent ?? settingsManager.flush();
+					};
+					// Warnings queue immediately; they and Thinking check at each delayed write instead.
+					if (edit.list === "warnings" || id === "thinking") await write();
+					else await writeIfCurrent(write, isLatest);
 				} catch (error) {
 					failure = `Could not save ${label}: ${errorText(error)}`;
 				}
 				if (intent && this.pendingWarningWrite?.write === intent) this.pendingWarningWrite = undefined;
+				if (inScope() && !ready()) await this.waitForSettings();
 				// Even a superseded write can be the last accepted choice if the next write fails.
 				if (!closed && current()) edit.settleWrite(failure === undefined);
 				if (!isLatest()) return;
 
-				// Even a rejected intent may leave a different effective value. Never replace its reason with a read error.
+				// After a failed check the opening value may be stale; a rejected intent can also change the live value.
 				let snapshot: SettingsConfig | undefined;
 				let effective: string | undefined;
 				try {
-					snapshot = project(intent ? await client.query("settings") : initialSettings);
+					const settings = intent || failure ? await client.query("settings") : initialSettings;
+					if (!isLatest() || !matchesProfile(settings.profile)) return;
+					if (!ready()) await this.waitForSettings();
+					if (!isLatest()) return;
+					snapshot = project(settings);
 					effective = edit.read(snapshot);
 				} catch (error) {
+					if (isLatest() && !ready()) await this.waitForSettings();
 					failure = `${failure ? `${failure}. ` : ""}Could not verify ${label}: ${errorText(error)}`;
 				}
 				if (!isLatest()) return;
@@ -6637,8 +6970,8 @@ export class InteractiveMode {
 					feedback = theme.fg("error", failure);
 					this.showError(failure);
 				} else if (effective !== requested) {
-					let warning = `${label}: saved ${requested}, but it does not apply here. Current value: ${effective}.`;
-					if (id === "block-images" && effective === "false") warning += " Images can still reach the model.";
+					let warning = `${label}: saved ${requested}, but it does not apply here. Effective value when checked: ${effective}.`;
+					if (id === "block-images" && effective === "false") warning += "\nImages can still reach the model.";
 					feedback = theme.fg("warning", warning);
 					this.showWarning(warning);
 				} else if (["personality", "review-model", "http-idle-timeout", "tui-mode"].includes(id)) {
@@ -6652,6 +6985,14 @@ export class InteractiveMode {
 			const selector = new SettingsSelectorComponent(
 				project(initialSettings),
 				{
+					allowInput: (data) =>
+						!closed &&
+						(this.keybindings.matches(data, "tui.select.cancel")
+							? live()
+							: current() &&
+								connected() &&
+								client.sessionGeneration !== undefined &&
+								(!this.settingsCheck || this.settingsCheck.reason === "settings")),
 					onEdit,
 					onAutoCompactChange: async (enabled) => {
 						await client.intent("set_auto_compaction", {
@@ -6693,7 +7034,10 @@ export class InteractiveMode {
 					onTransportChange: (transport) => setHostSettings({ transport }),
 					onHttpIdleTimeoutMsChange: (httpIdleTimeoutMs) => setHostSettings({ httpIdleTimeoutMs }),
 					onThinkingLevelChange: async (level) => {
-						await this.input.selectThinkingLevel(level);
+						const generation = this.latestSettingsEdits.get("thinking");
+						await this.input.selectThinkingLevel(level, (write) =>
+							writeIfCurrent(write, () => inScope() && this.latestSettingsEdits.get("thinking") === generation),
+						);
 						this.updateEditorBorderColor();
 					},
 					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
@@ -6781,24 +7125,23 @@ export class InteractiveMode {
 						this.finishedTurnsExpanded = false;
 						this.transcript.refold();
 					},
-					onWarningsChange: async (patch) => {
-						// A whole-object write queued behind another must not follow a conversation or profile change.
-						if (!inScope() || conversation === undefined) return;
-						// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
-						const fresh = this.connector[readInProcessSettings]
-							? await this.connector[readInProcessSettings](conversation)
-							: this.createDisplaySettings(settingsScope);
-						if (!inScope()) return;
-						const error = fresh.getLoadError("global");
-						if (error) throw error;
-						const { profile } = initialSettings;
-						if (this.connector[readInProcessSettings] && (fresh.getActiveProfile() ?? "") !== profile) {
-							throw new Error("The active profile changed. Reopen /settings and try again.");
-						}
-						const raw = fresh.getGlobalSettings();
-						const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
-						return setHostSettings({ warnings: { ...saved, ...patch } });
-					},
+					onWarningsChange: (patch) =>
+						writeIfCurrent(async () => {
+							// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
+							const fresh = this.connector[readInProcessSettings]
+								? await this.connector[readInProcessSettings](conversation)
+								: this.createDisplaySettings(settingsScope);
+							assertReady();
+							const error = fresh.getLoadError("global");
+							if (error) throw error;
+							const { profile } = initialSettings;
+							if (this.connector[readInProcessSettings] && !matchesProfile(fresh.getActiveProfile() ?? "")) {
+								throw new Error("The active profile changed. Reopen /settings and try again.");
+							}
+							const raw = fresh.getGlobalSettings();
+							const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
+							return setHostSettings({ warnings: { ...saved, ...patch } });
+						}),
 					onCancel: () => {
 						done();
 						this.ui.requestRender();
@@ -6806,10 +7149,12 @@ export class InteractiveMode {
 				},
 				this.ui.terminal.rows,
 			);
+			this.settingsView = { selector, themes: availableThemes, dismiss: done, retired: false };
 			return {
 				component: selector,
-				focus: selector.getSettingsList(),
+				focus: selector,
 				dispose: () => {
+					this.settingsView = undefined;
 					closed = true;
 				},
 			};
@@ -8467,6 +8812,7 @@ export class InteractiveMode {
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
+		const inspectImages = this.getAppKeyDisplay("app.images.inspect");
 		const pickSubagent = this.getAppKeyDisplay("app.work.subagents");
 		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
@@ -8545,6 +8891,7 @@ export class InteractiveMode {
 					{ key: followUp, action: "Queue follow-up message" },
 					{ key: dequeue, action: "Restore queued messages" },
 					{ key: pasteImage, action: "Paste image from clipboard" },
+					{ key: inspectImages, action: "Inspect images in high quality" },
 					{ key: `${openWork} / /work`, action: "Inspect work without interrupting it" },
 					{ key: cancelWorkTab, action: "In a work tab: cancel its work, after confirmation" },
 					{ key: showWorkTabDetail, action: "In a work tab: show its details in the work inspector" },

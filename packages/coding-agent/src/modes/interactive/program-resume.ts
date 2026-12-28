@@ -9,6 +9,8 @@ import { join } from "node:path";
 import type { ConversationInfo } from "@hansjm10/volt-protocol";
 import { isInsideTerminalMultiplexer, type ProgramResume } from "@hansjm10/volt-tui";
 import { APP_NAME, CONFIG_DIR_NAME } from "../../config.ts";
+import { sameFilesystemLocation } from "../../core/host/session-summaries.ts";
+import { sessionResumeFlag } from "../../core/session-resume.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 
 function samePath(left: string, right: string): boolean {
@@ -36,20 +38,19 @@ export function programResumeToken(
 	return token;
 }
 
-/**
- * The arguments that resume the conversation `info` describes in the
- * settings profile `profile` (`""`: none), when its log is stored: the
- * profile and a session directory that is not the default go in explicitly.
- */
-export function resumeCommandArgs(info: ConversationInfo, profile: string | undefined): string[] | undefined {
+/** The raw command and directory shared by the terminal's restore record and the quit hint. */
+export function resumeCommandOf(info: ConversationInfo, profile: string | undefined) {
 	if (!info.persisted) return undefined;
-	return [
-		APP_NAME,
+	const differentDirectory = !sameFilesystemLocation(process.cwd(), info.cwd);
+	const flag = sessionResumeFlag(info.id);
+	// Another project may select a different store. Pin it even on later local resumes with
+	// --session-id, which would create a new conversation if the ID were missing there.
+	const includeStore = !info.defaultSessionDir || differentDirectory || flag === "--session-id";
+	const options = [
 		...(profile ? ["--profile", profile] : []),
-		...(info.defaultSessionDir ? [] : ["--session-dir", info.sessionDir]),
-		"--session",
-		info.id,
+		...(includeStore ? ["--session-dir", info.sessionDir] : []),
 	];
+	return { argv: [APP_NAME, ...options, flag, info.id], options, cwd: info.cwd, differentDirectory };
 }
 
 /** What the TUI reports: nothing new yet, a clear, or the command. */
@@ -70,7 +71,7 @@ export function programResumeOf(input: {
 }): ProgramResumeUpdate {
 	const { info, settings, token } = input;
 	if (info === undefined || settings === undefined) return { type: "keep" };
-	const argv = resumeCommandArgs(info, settings.profile);
-	if (argv === undefined) return { type: "clear" };
-	return { type: "report", resume: { argv, cwd: info.cwd, token } };
+	const command = resumeCommandOf(info, settings.profile);
+	if (command === undefined) return { type: "clear" };
+	return { type: "report", resume: { argv: command.argv, cwd: command.cwd, token } };
 }

@@ -9,7 +9,7 @@ import type { Component, MouseEvent } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
-function fixture() {
+function fixture({ fitContentWidth = false } = {}) {
 	const terminal = new VirtualTerminal(24, 7);
 	let pastes = 0;
 	const tui = new TuiAltScreen(terminal, false, undefined, { onRightClickPaste: () => pastes++ });
@@ -42,6 +42,7 @@ function fixture() {
 	};
 	const handle = tui.showOverlay(popup, {
 		width: 10,
+		fitContentWidth,
 		popup: {
 			anchor: () => anchor,
 			onHeight: (rows) => {
@@ -75,6 +76,19 @@ describe("fullscreen anchored popups", () => {
 		tui.renderNow();
 		assert.equal(tui.hasOverlay(), false);
 		assert.equal(tui.getFocusedComponent(), anchor);
+	});
+
+	it("anchors a fitted popup at the pane's right edge and limits clicks to its rendered width", async (t) => {
+		const { tui, terminal, events } = fixture({ fitContentWidth: true });
+		t.after(() => tui.stop());
+		await terminal.waitForRender();
+		// Six columns of content end at column 18, just before the other pane.
+		assert.equal(terminal.getViewport()[3]?.indexOf("rows 6"), 12);
+		terminal.sendInput("\x1b[<0;18;4M");
+		assert.equal(events[0]?.x, 5);
+		terminal.sendInput("\x1b[<0;19;4M");
+		assert.equal(tui.hasOverlay(), false);
+		assert.equal(events.length, 1);
 	});
 
 	it("routes local presses, hover and wheel only to the front popup; outside press never clicks through", (t) => {
