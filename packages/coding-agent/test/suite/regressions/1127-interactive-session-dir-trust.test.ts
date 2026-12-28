@@ -121,6 +121,24 @@ describe("#1127 an interactive TUI's new conversation", () => {
 		expect(await stored(getDefaultSessionDirPath(harness.agentDir), opened.opened.sessionId)).toBe(false);
 	}, 60_000);
 
+	it("creates a new --session-id in the trusted store despite a removed checkout's default-store namesake", async () => {
+		const harness = await startHarness();
+		const trusted = project(harness, "trusted", "yes");
+		const directory = getDefaultSessionDirPath(harness.agentDir);
+		const removed = join(harness.agentDir, "worktrees", "old", "release");
+		const old = await SessionManager.create(removed, directory);
+		const sessionId = old.getSessionId();
+		await old.closePersistence();
+		const tui = connector(harness, trusted.cwd);
+		expect(await tui.preflightProjectTrust(trusted.cwd)).toBe(trusted.store);
+		tui.start({ target: { kind: "new", sessionId }, cwd: trusted.cwd });
+		const client = await connectThrough(tui, {});
+		cleanups.push(() => client.stop());
+		expect(client.conversation).toBe(sessionId);
+		expect((await findStoredSessionLocation(trusted.store, sessionId))?.cwd).toBe(trusted.cwd);
+		expect((await findStoredSessionLocation(directory, sessionId))?.cwd).toBe(removed);
+	}, 60_000);
+
 	it("is created in a trusted project's relative store under its own directory, not the worker's", async () => {
 		const harness = await startHarness();
 		const trusted = project(harness, "relative", "yes", join(".volt", "sessions"));

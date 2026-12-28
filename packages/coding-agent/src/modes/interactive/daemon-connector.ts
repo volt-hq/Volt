@@ -74,7 +74,6 @@ import { sameFilesystemLocation } from "../../core/host/session-summaries.ts";
 import { projectTrustPath } from "../../core/project-trust.ts";
 import type { RpcTransport } from "../../core/protocol/transport/transport.ts";
 import { findSessionByExactId } from "../../core/session-lookup.ts";
-import { findSessionInfoById } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { time } from "../../core/timings.ts";
 import { createDaemonClient, type DaemonClient } from "../../daemon/control-client.ts";
@@ -89,6 +88,7 @@ import {
 } from "../../daemon/control-protocol.ts";
 import { getDaemonPaths } from "../../daemon/paths.ts";
 import { isDaemonServiceProcess } from "../../daemon/service-install.ts";
+import { localWorktreePlacements, unavailableWorktreeMessage } from "../../daemon/session-worktree.ts";
 import {
 	type DaemonProbeResult,
 	describeDaemonAccessDenied,
@@ -646,15 +646,17 @@ export class DaemonConnector implements ConversationConnector {
 		const { target, cwd } = located;
 		if (target.kind !== "session" || target.sessionDir === undefined || target.cwdOverride !== undefined) return;
 		if (this.restored.has(target.sessionId)) return;
-		// Resolution already found the cwd: only a missing managed checkout needs another store lookup.
-		if (!isPathUnderWorktreesRoot(this.agentDir, cwd) || existsSync(cwd)) return;
-		const info = await findSessionInfoById(target.sessionDir, target.sessionId).catch(() => undefined);
-		if (info === undefined || !info.cwd || existsSync(info.cwd)) return;
-		if (!isPathUnderWorktreesRoot(this.agentDir, info.cwd)) return;
+		if (!isPathUnderWorktreesRoot(this.agentDir, cwd)) return;
+		// A checkout interrupted after `git worktree add --no-checkout` exists but isn't ready.
+		const placements = await localWorktreePlacements(this.agentDir);
+		if (existsSync(cwd) && !placements.place(cwd)?.worktree?.checkoutArchive) return;
+		const info = await findSessionByExactId(target.sessionId, target.sessionDir).catch(() => undefined);
+		if (!info?.cwd || !isPathUnderWorktreesRoot(this.agentDir, info.cwd)) return;
+		if (existsSync(info.cwd) && !placements.place(info.cwd)?.worktree?.checkoutArchive) return;
 		const response = await control.request({ type: "worktree_restore", path: info.cwd, sessionRef: info.ref });
 		if (response.type !== "ok") {
 			throw new ConversationUnavailableError(
-				`Cannot restore the session's managed worktree at ${info.cwd}: ${response.type === "error" ? response.message : response.type}`,
+				`${await unavailableWorktreeMessage(info.ref)} ${response.type === "error" ? response.message : response.type}`,
 			);
 		}
 		this.restored.add(target.sessionId);

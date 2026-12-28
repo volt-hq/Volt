@@ -97,13 +97,13 @@ export interface ConversationOpenServices {
 	/**
 	 * The worktree the conversation runs in. `placement` is where the stored
 	 * session `targetSessionId` runs for the workspace, read from its summary;
-	 * null when the workspace owns no such session or the lookup failed.
+	 * "missing" for a confirmed miss on last or new, null for an ineligible or failed lookup.
 	 */
 	resolveWorktree(
 		workspaceName: string,
 		hello: IrohRemoteHello,
 		targetSessionId: string | undefined,
-		placement: SessionPlacement | null,
+		placement: SessionPlacement | "missing" | null,
 	): Promise<IrohRemoteWorkspaceWorktree | undefined>;
 	resolveWorkingDirectory(options: {
 		workspace: IrohRemoteWorkspace;
@@ -113,7 +113,7 @@ export interface ConversationOpenServices {
 	}): Promise<WorkspaceDirectoryResolution>;
 	prepareWorktreeRuntime(
 		workspaceName: string,
-		worktreeId: string,
+		worktree: IrohRemoteWorkspaceWorktree,
 		sessionId?: string,
 	): Promise<WorktreeRuntimePreparation>;
 	/** Validate a prepared pull request review; its binding is recorded in the log before the worker opens it. */
@@ -122,12 +122,14 @@ export interface ConversationOpenServices {
 		hello: IrohRemoteHello,
 		signal?: AbortSignal,
 	): Promise<((writer: SessionWriter) => Promise<void>) | undefined>;
-	bindWorktreeSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void>;
+	bindWorktreeSession(workspaceName: string, worktree: IrohRemoteWorkspaceWorktree, sessionId: string): Promise<void>;
 }
 
 /** A phone's conversation, resolved read-only. */
 export interface ResolvedConversationOpen {
 	readonly sessionId: string;
+	/** The exact log selected for resume, absent when the open will create one in the default store. */
+	readonly storedRef: SessionReference | undefined;
 	readonly selection: IntegratedConversationSessionSelection;
 	readonly worktree?: IrohRemoteWorkspaceWorktree;
 	/** The working directory echoed to the phone, relative to the registered workspace. */
@@ -191,15 +193,17 @@ export async function resolveConversationOpen(
 	const sessions = services.workspaceSessions;
 	const requestedTarget = getResolvedTargetSessionId(hello, authorization);
 	// The stored session the open names is read once, from its summary.
-	const located: StoredTarget =
-		requestedTarget !== undefined && isIrohRemoteSessionId(requestedTarget)
-			? await placeStoredTarget(sessions, workspace.name, () => sessions.locate(requestedTarget))
-			: { ok: true };
+	const lookup = requestedTarget !== undefined && isIrohRemoteSessionId(requestedTarget);
+	const located: StoredTarget = lookup
+		? await placeStoredTarget(sessions, workspace.name, () => sessions.locate(requestedTarget))
+		: { ok: true };
 	const worktree = await services.resolveWorktree(
 		workspace.name,
 		hello,
 		requestedTarget,
-		(located.ok ? located.owned?.placement : undefined) ?? null,
+		lookup && located.ok && !located.location && hello.conversation.target !== "session"
+			? "missing"
+			: ((located.ok ? located.owned?.placement : undefined) ?? null),
 	);
 	signal?.throwIfAborted();
 	// Placed again: resolving the worktree may have restored its checkout.
@@ -279,14 +283,11 @@ export async function resolveConversationOpen(
 		resolved.selection === "created"
 			? { kind: "created", sessionId }
 			: { kind: resolved.selection, requestedSessionId: resolved.requestedSessionId ?? sessionId, sessionId };
-	let storedRef: SessionReference | undefined;
-	let cwd: WorkspaceDirectoryResolution;
-	if ("deferred" in resolved.sessionManager) {
-		cwd = initialDirectory;
-	} else {
-		storedRef = resolved.sessionManager.getSessionRef();
-		cwd = await resolveInsideRoot(rootPath, resolved.sessionManager.cwd);
-	}
+	const storedRef = resolved.sessionRef;
+	const cwd =
+		"deferred" in resolved.sessionManager
+			? initialDirectory
+			: await resolveInsideRoot(rootPath, resolved.sessionManager.cwd);
 	signal?.throwIfAborted();
 	const remoteWorkingDirectory =
 		worktree === undefined ? cwd.relativePath : getRegisteredWorkingDirectoryForWorktree(worktree, cwd.relativePath);
@@ -315,6 +316,7 @@ export async function resolveConversationOpen(
 
 	return {
 		sessionId,
+		storedRef,
 		selection,
 		...(worktree === undefined ? {} : { worktree }),
 		...(echoedWorkingDirectory === undefined ? {} : { workingDirectory: echoedWorkingDirectory }),
@@ -325,7 +327,7 @@ export async function resolveConversationOpen(
 			const preparation =
 				worktree === undefined
 					? undefined
-					: await services.prepareWorktreeRuntime(workspace.name, worktree.id, sessionId);
+					: await services.prepareWorktreeRuntime(workspace.name, worktree, sessionId);
 			try {
 				prepareSignal?.throwIfAborted();
 				let ref = storedRef;
@@ -345,7 +347,7 @@ export async function resolveConversationOpen(
 				if (ref === undefined) throw new Error("The conversation's log has no reference");
 				// Every session created under a worktree stays bound to it across daemon restarts (#83).
 				if (worktree !== undefined && created) {
-					await services.bindWorktreeSession(workspace.name, worktree.id, sessionId);
+					await services.bindWorktreeSession(workspace.name, worktree, sessionId);
 				}
 				await preparation?.publish(() => undefined);
 				return {

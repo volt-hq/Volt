@@ -1,20 +1,52 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { VERSION } from "../config.ts";
-import type { SessionManager, SessionReference } from "../core/session-manager.ts";
+import { resumedSessionLocation, type SessionManager, type SessionReference } from "../core/session-manager.ts";
+import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { createDaemonClient } from "./control-client.ts";
 import type { ControlWorktreeStatus } from "./control-protocol.ts";
+import { getDaemonPaths } from "./paths.ts";
 import { ensureDaemonRunning } from "./spawn.ts";
+import { readVoltdWorktreeRecords } from "./state.ts";
+import { WorkspacePlacementIndex } from "./workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
-import { getWorktreesRoot, isPathUnderWorktreesRoot } from "./worktree-manager.ts";
+import { getWorktreesRoot, isPathUnderWorktreesRoot } from "./worktree-path.ts";
+
+/** A local client can tell whether an existing directory still needs daemon restoration. */
+export function localWorktreePlacements(agentDir: string): Promise<WorkspacePlacementIndex> {
+	const state = readVoltdWorktreeRecords(getDaemonPaths(agentDir).statePath);
+	return WorkspacePlacementIndex.build(state.workspaces, state.worktrees, agentDir);
+}
+
+/** Only on a local failure: don't suggest a file import, a different store, or a source-linked fork. */
+export async function unavailableWorktreeMessage(ref: SessionReference): Promise<string> {
+	const message = "Cannot restore the session's managed worktree: the original checkout is unavailable.";
+	const { sessionId, sessionDirectory, sessionGeneration } = ref;
+	if (sessionId.endsWith(".jsonl") || !existsSync(join(sessionDirectory, SESSION_STORE_DATABASE_FILENAME)))
+		return message;
+	try {
+		const store = await SQLiteSessionStoreClient.open(sessionDirectory);
+		try {
+			if (store.info.storeId !== ref.storeId) return message;
+			// A discussion's first entry is its permanent link, even if the source has since reset it.
+			const first = await store.readEntries({ sessionId, sessionGeneration, afterOrdinal: 0, limit: 1 });
+			if (!first || first.entries[0]?.type === "review_discussion_link") return message;
+		} finally {
+			await store.close();
+		}
+	} catch {
+		return message;
+	}
+	const quoted = sessionDirectory.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
+	return `${message} To copy its history, run \`volt --fork ${sessionId} --session-dir '${quoted}'\` from the checkout you want as the fork's home. A recorded move can make another worktree active. Check the footer before editing. If needed, ask the agent to use \`worktree exit\` to return home.`;
+}
 
 export class LocalSessionWorktreeRestoreError extends Error {
-	constructor(cwd: string, cause: unknown) {
-		super(
-			`Cannot restore the session's managed worktree at ${cwd}: ${cause instanceof Error ? cause.message : String(cause)}`,
-			{ cause },
-		);
+	readonly outcome = "session_unavailable";
+
+	constructor(message: string, cause: unknown) {
+		super(`${message} ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
 		this.name = "LocalSessionWorktreeRestoreError";
 	}
 }
@@ -81,6 +113,8 @@ export function markConversationWorkerProcess(): void {
 export function retainLocalSessionWorktree(source: SessionManager, target: SessionManager): void {
 	const ownership = localWorktrees.get(source);
 	if (!ownership || localWorktrees.has(target) || source.getCwd() !== target.getCwd()) return;
+	// A shared cwd is not authorization to resume a stored session. Only new sessions inherit the lock.
+	if (resumedSessionLocation(target)) return;
 	ownership.owners.add(target);
 	localWorktrees.set(target, ownership);
 }
@@ -110,7 +144,7 @@ export async function closeLocalSessionManager(manager: SessionManager): Promise
 /**
  * Restore through the daemon, then retain process-owned protection through
  * teardown. A conversation worker passes its own route to its daemon
- * (`daemon`): it asks only for a checkout that is not there.
+ * (`daemon`): it asks only for a missing or archived checkout.
  */
 export async function restoreLocalSessionWorktree(
 	sessionManager: SessionManager,
@@ -119,38 +153,64 @@ export async function restoreLocalSessionWorktree(
 ): Promise<void> {
 	const cwd = sessionManager.getCwd();
 	const sessionRef = sessionManager.getSessionRef();
-	if (!isPathUnderWorktreesRoot(agentDir, cwd) || localWorktrees.has(sessionManager)) return;
+	if (localWorktrees.has(sessionManager)) return;
+	const stored = resumedSessionLocation(sessionManager);
+	const managedHome = stored && isPathUnderWorktreesRoot(agentDir, stored.cwdKey) ? stored : undefined;
+	if (!managedHome && !isPathUnderWorktreesRoot(agentDir, cwd)) return;
 
 	try {
+		if (
+			managedHome &&
+			cwd !== managedHome.cwdKey &&
+			(existsSync(cwd) ? realpathSync.native(cwd) !== managedHome.cwdKey : cwd !== managedHome.cwd)
+		) {
+			throw new Error("A managed conversation cannot be redirected to another directory");
+		}
+		const placements = await localWorktreePlacements(agentDir);
+		const selected = (managedHome ? placements.placeSession(managedHome) : placements.place(cwd))?.worktree;
+		if (daemon && managedHome && !selected && existsSync(cwd))
+			throw new Error("Stored session does not belong to this checkout");
+		// Use the registered checkout itself, including nested adoptions. An ephemeral or
+		// daemon-pinned checkout without a local state snapshot uses the managed layout.
 		const root = getWorktreesRoot(agentDir);
-		const segments = relative(root, cwd).split(sep);
-		if (segments.length < 2) throw new Error("The session cwd is not inside a managed checkout");
-		const checkoutPath = join(root, segments[0], segments[1]);
-		const retain = (release?: () => Promise<void>) => {
+		const segments = relative(root, managedHome?.cwdKey ?? cwd).split(sep);
+		if (!selected && segments.length < 2) throw new Error("The session cwd is not inside a managed checkout");
+		const checkoutPath = selected?.path ?? join(root, segments[0], segments[1]);
+		const retain = async (release?: () => Promise<void>) => {
 			const lock = tryAcquireWorktreeLock(agentDir, checkoutPath, true);
 			if (!lock) throw new Error("Managed checkout is being reclaimed; retry the session.");
-			if (!existsSync(cwd)) {
+			try {
+				if (!existsSync(cwd)) throw new Error("The session's managed checkout is unavailable; retry the session.");
+				if (managedHome && realpathSync.native(cwd) !== managedHome.cwdKey)
+					throw new Error("The session's managed checkout moved");
+				if (daemon && managedHome) {
+					// Recheck the selected record while protected against reclamation.
+					const worktree = (await localWorktreePlacements(agentDir)).placeSession(managedHome)?.worktree;
+					if (worktree?.path !== checkoutPath || worktree.checkoutArchive)
+						throw new Error("Stored session does not belong to this checkout");
+				}
+				localWorktrees.set(sessionManager, { lock, release, owners: new Set([sessionManager]) });
+			} catch (error) {
 				lock.close();
-				throw new Error("The session's managed checkout is unavailable; retry the session.");
+				throw error;
 			}
-			localWorktrees.set(sessionManager, { lock, release, owners: new Set([sessionManager]) });
 		};
 		// Ephemeral sessions cannot request durable restoration, but must still
 		// hold checkout protection before running in an existing managed cwd.
 		if (!sessionRef) {
-			retain();
+			await retain();
 			return;
 		}
 		if (daemon) {
-			// The daemon prepared the checkout of the conversation the worker opened for, and the
-			// worker's hosting protects it: only an archived checkout needs the daemon.
-			if (existsSync(cwd)) {
-				retain();
+			// Never re-enter exclusive preparation. But an interrupted restore can leave a
+			// directory on disk before the daemon has populated its tracked files.
+			if (existsSync(cwd) && !selected?.checkoutArchive) {
+				await retain();
 				return;
 			}
 			const release = await daemon.restore(sessionRef, cwd);
 			try {
-				retain(release);
+				await retain(release);
 			} catch (error) {
 				await release().catch(() => undefined);
 				throw error;
@@ -185,12 +245,15 @@ export async function restoreLocalSessionWorktree(
 			// The connection reservation bridges restoration into process-owned
 			// protection. If disconnect raced reclamation, exclusive ownership or
 			// the missing cwd rejects startup instead of publishing an unsafe runtime.
-			retain(() => client.close());
+			await retain(() => client.close());
 		} catch (error) {
 			await client.close();
 			throw error;
 		}
 	} catch (error) {
-		throw new LocalSessionWorktreeRestoreError(cwd, error);
+		const message = sessionRef
+			? await unavailableWorktreeMessage(sessionRef)
+			: "Cannot restore the session's managed worktree.";
+		throw new LocalSessionWorktreeRestoreError(message, error);
 	}
 }

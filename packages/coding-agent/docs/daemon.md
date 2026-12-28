@@ -184,7 +184,8 @@ worker still has the conversation open somewhere else, but no terminal or phone
 shows it and nothing runs in it, the daemon closes it first, and it opens in
 the folder you confirm. If it is in use, the TUI joins it where it runs and
 shows a warning naming that folder. `/resume` joins a conversation that is open
-in another folder that exists without asking.
+in another folder that exists without asking. This does not move a conversation
+started in a removed [managed worktree](#git-worktrees).
 
 **Sensitive directories.** The daemon never registers these as a workspace
 without asking: a filesystem root, your home directory or a directory
@@ -726,7 +727,7 @@ changes no selection, provisions no worktree, and does not mutate host
 defaults.
 
 Clients own configured-agent setup. They keep one caller-generated session ID
-for the retry intent, optionally provision a deterministic worktree through
+for the retry intent, optionally provision a named worktree through
 `create_worktree`, then open a normal conversation with `target:"new"`, that
 session ID, and the chosen placement. The first attach creates the exact
 session identity; identical retries resume it, including after daemon restart,
@@ -850,11 +851,27 @@ and a `worktreeId`.
 
 Key behaviors:
 
-- **Sessions stay with the parent workspace.** Worktree sessions use the
-  parent workspace's SQLite store and remain listed there; push
-  notifications and `list_sessions` are unchanged. The daemon persists a
-  session→worktree binding so resumes (a phone reattaching, a daemon restart,
-  a TUI resuming the session) land back in the worktree checkout.
+- **Resume returns to the original checkout.** Conversations started in a
+  managed worktree belong to its parent workspace. You can change branches in
+  that checkout. If Volt automatically reclaims it, resuming restores it at
+  the recorded commit (see Cleanup policies below).
+- **Removal ends the checkout.** After `volt remote worktree remove` (with or
+  without `--force`), a new worktree with the same name or branch gets a
+  different folder. Phones no longer list the old conversations. Volt won't
+  resume them in the new checkout or offer to run them in your current folder.
+  **Back up any session store inside the checkout before using `--force`**:
+  forced removal can delete the store along with the checkout.
+- **Recovering history requires the original session store.** If you still
+  have the store and the conversation can be forked, change to the checkout
+  you want as the fork's home and run
+  `volt --fork <session-id> --session-dir '<original session directory>'`.
+  Include the quoted original directory even for the default store: the new
+  project might use another one. The fork leaves the original log untouched
+  and doesn't run its queued input. A recorded move can make a different
+  worktree active. Check the footer before editing. If needed, ask the agent
+  to use `worktree exit` to return to the fork's home. Source-linked review
+  discussions can't be forked, and `--fork` treats names ending in `.jsonl`
+  as files, not session IDs.
 - **Policy inheritance.** A worktree conversation uses exactly the parent
   workspace's trust decision and tool policy — never wider. Trust is never
   prompted for or persisted on worktree paths. A pull-request review checkout
@@ -1066,9 +1083,7 @@ checkout of a worktree the conversation created if retention reclaimed it
 meanwhile. If the worktree is gone otherwise, the conversation works where it
 started again and a notice says so to the agent and every client.
 
-Limitations: extensions still see the starting directory as `ctx.cwd`, and the
-footer's path and the terminal title show the starting directory; only the
-branch follows the move.
+Extensions still see the starting directory as `ctx.cwd`.
 
 ## Optional: theme token push (experimental)
 

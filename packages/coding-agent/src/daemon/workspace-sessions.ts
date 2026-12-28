@@ -23,6 +23,7 @@
 import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { sameFilesystemLocation } from "../core/host/session-summaries.ts";
 import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import {
 	findSessionLocation,
@@ -30,6 +31,7 @@ import {
 	listSessionLocations,
 	type SessionListOptions,
 	type SessionLocation,
+	type SessionReference,
 } from "../core/session-manager.ts";
 import {
 	acquireSharedSQLiteSessionStore,
@@ -37,6 +39,34 @@ import {
 	type SQLiteSessionStoreLease,
 } from "../core/session-store/index.ts";
 import { isPathInside } from "./workspace-directory.ts";
+import { getWorktreesRoot } from "./worktree-path.ts";
+
+/** The same generation of the same log, allowing different spellings of its store directory. */
+export function sameStoredSession(left: SessionReference, right: SessionReference): boolean {
+	return (
+		left.sessionId === right.sessionId &&
+		left.storeId === right.storeId &&
+		left.sessionGeneration === right.sessionGeneration &&
+		sameFilesystemLocation(left.sessionDirectory, right.sessionDirectory)
+	);
+}
+
+/** Adopted checkouts can be older than their records. Older created reviews have a launch receipt instead of a flag. */
+export function isDaemonCreatedWorktree(record: IrohRemoteWorkspaceWorktree): boolean {
+	return (
+		record.disposable === true ||
+		(record.disposable === undefined &&
+			record.branch === `volt/${record.id}` &&
+			record.prReviewLaunches?.some(
+				(launch) => launch.disposition === "created" && launch.placement.worktreeId === record.id,
+			) === true)
+	);
+}
+
+/** Only negative evidence, after locating a session inside a checkout. Older daemons reused paths on removal. */
+export function predatesCheckout(record: IrohRemoteWorkspaceWorktree, created: Date): boolean {
+	return created.getTime() < record.createdAt && isDaemonCreatedWorktree(record);
+}
 
 /** Where a directory runs: its workspace, and the root it stays inside. */
 export interface SessionPlacement {
@@ -89,7 +119,14 @@ export class WorkspacePlacementIndex {
 	/** The worktrees of registered workspaces, with their workspace. */
 	private readonly worktrees: readonly Required<SessionPlacement>[];
 
-	constructor(workspaces: readonly SessionPlacement[], worktrees: readonly Required<SessionPlacement>[]) {
+	private readonly worktreesRoot: string;
+
+	private constructor(
+		workspaces: readonly SessionPlacement[],
+		worktrees: readonly Required<SessionPlacement>[],
+		agentDir: string,
+	) {
+		this.worktreesRoot = getWorktreesRoot(agentDir);
 		this.workspaces = workspaces;
 		this.worktrees = worktrees;
 	}
@@ -97,6 +134,7 @@ export class WorkspacePlacementIndex {
 	static async build(
 		workspaces: readonly IrohRemoteWorkspace[],
 		worktrees: readonly IrohRemoteWorkspaceWorktree[],
+		agentDir: string,
 	): Promise<WorkspacePlacementIndex> {
 		const byName = new Map(workspaces.map((workspace) => [workspace.name, workspace]));
 		return new WorkspacePlacementIndex(
@@ -111,6 +149,7 @@ export class WorkspacePlacementIndex {
 						: [canonicalPath(worktree.path).then((root) => ({ workspace, root, worktree }))];
 				}),
 			),
+			agentDir,
 		);
 	}
 
@@ -130,10 +169,21 @@ export class WorkspacePlacementIndex {
 	 * innermost registered root containing the directory. Every workspace
 	 * registered at that root owns it, where `place` picks the first.
 	 */
-	placeFor(workspaceName: string, directory: string): SessionPlacement | undefined {
+	placeSession(
+		location: Pick<SessionLocation, "cwdKey" | "created">,
+		workspaceName?: string,
+	): SessionPlacement | undefined {
+		const directory = location.cwdKey;
 		const worktree = innermost(this.worktrees, directory);
-		if (worktree !== undefined) return worktree.workspace.name === workspaceName ? worktree : undefined;
-		const root = innermost(this.workspaces, directory)?.root;
+		if (worktree !== undefined) {
+			if (workspaceName !== undefined && worktree.workspace.name !== workspaceName) return undefined;
+			return predatesCheckout(worktree.worktree, location.created) ? undefined : worktree;
+		}
+		// A removed checkout belongs to no workspace, even one containing the agent directory.
+		if (isPathInside(this.worktreesRoot, directory)) return undefined;
+		const containing = this.workspaceContaining(directory);
+		if (workspaceName === undefined) return containing;
+		const root = containing?.root;
 		return root === undefined
 			? undefined
 			: this.workspaces.find((placement) => placement.workspace.name === workspaceName && placement.root === root);
@@ -218,7 +268,11 @@ export class WorkspaceSessions {
 
 	/** The placements of what is registered now. */
 	async placements(): Promise<WorkspacePlacementIndex> {
-		return WorkspacePlacementIndex.build(this.options.workspaces(), await this.options.worktrees());
+		return WorkspacePlacementIndex.build(
+			this.options.workspaces(),
+			await this.options.worktrees(),
+			this.options.agentDir,
+		);
 	}
 
 	/** The sessions of the default store `workspaceName` owns, most recently modified first. */
@@ -229,7 +283,7 @@ export class WorkspaceSessions {
 		if (roots.length === 0 || !existsSync(join(this.sessionDir, SESSION_STORE_DATABASE_FILENAME))) return [];
 		const owned: WorkspaceSession[] = [];
 		for (const location of await listSessionLocations(this.sessionDir, roots, options)) {
-			const placement = placements.placeFor(workspaceName, location.cwdKey);
+			const placement = placements.placeSession(location, workspaceName);
 			if (placement !== undefined) owned.push({ ...location, placement });
 		}
 		return owned;
@@ -250,8 +304,9 @@ export class WorkspaceSessions {
 		const directories = new Set([sessionDirectory, this.sessionDir].flatMap((dir) => (dir ? [resolve(dir)] : [])));
 		for (const directory of directories) {
 			const location = await findStoredSessionLocation(directory, sessionId);
-			const placement = location === undefined ? undefined : placements.placeFor(workspaceName, location.cwdKey);
-			if (location !== undefined && placement !== undefined) return { ...location, placement };
+			if (!location) continue;
+			const placement = placements.placeSession(location, workspaceName);
+			return placement === undefined ? undefined : { ...location, placement };
 		}
 		return undefined;
 	}
@@ -264,7 +319,7 @@ export class WorkspaceSessions {
 
 	/** The stored session `location` with where it runs, when `workspaceName` owns it now. */
 	async place(workspaceName: string, location: SessionLocation): Promise<WorkspaceSession | undefined> {
-		const placement = (await this.placements()).placeFor(workspaceName, location.cwdKey);
+		const placement = (await this.placements()).placeSession(location, workspaceName);
 		return placement === undefined ? undefined : { ...location, placement };
 	}
 
@@ -275,7 +330,7 @@ export class WorkspaceSessions {
 		const owned = new Set<string>();
 		for (const sessionId of sessionIds) {
 			const location = await findStoredSessionLocation(this.sessionDir, sessionId);
-			if (location !== undefined && placements.placeFor(workspaceName, location.cwdKey) !== undefined) {
+			if (location !== undefined && placements.placeSession(location, workspaceName) !== undefined) {
 				owned.add(sessionId);
 			}
 		}
