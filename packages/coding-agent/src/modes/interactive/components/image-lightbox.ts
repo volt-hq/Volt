@@ -260,8 +260,8 @@ export class ImageLightbox implements Component {
 
 	render(width: number): RenderFrame {
 		const border = (text: string) => theme.fg("borderAccent", text);
-		const safeWidth = Math.max(4, Math.floor(width));
-		const innerWidth = Math.max(1, safeWidth - 4);
+		const safeMaxWidth = Math.max(4, Math.floor(width));
+		const maxInnerWidth = Math.max(1, safeMaxWidth - 4);
 		const maxTotalRows = Math.max(6, Math.floor(this.options.getMaxHeight()));
 		// Chrome rows: top border (1) + metadata (1) + footer (1) + bottom border (1) = 4 rows.
 		const maxImageRows = Math.max(1, maxTotalRows - 4);
@@ -277,27 +277,33 @@ export class ImageLightbox implements Component {
 		const renderMode = caps.images ? "High quality" : caps.trueColor ? "Half-block preview" : "Text fallback";
 
 		const titleCore = `─ Image ${this.index + 1}/${this.items.length} · ${item.label} `;
-		const titleText = truncateToWidth(titleCore, Math.max(1, safeWidth - 2), "…");
-		const topFill = Math.max(0, safeWidth - 2 - visibleWidth(titleText));
-		const topBorder = border(`╭${titleText}${"─".repeat(topFill)}╮`);
-
 		const metaParts = [item.mimeType, ...(dims ? [`${dims.widthPx}×${dims.heightPx}`] : []), renderMode];
-		const metaContent = theme.fg("muted", truncateToWidth(metaParts.join(" · "), innerWidth, "…"));
-		const metaRow = `${border("│")} ${padRight(metaContent, innerWidth)} ${border("│")}`;
+		const metaRaw = metaParts.join(" · ");
 
-		const bodyLines: string[] = [];
-		const placements: ImagePlacement[] = [];
-		const headerRowCount = 2;
+		const footerParts: string[] = [];
+		if (this.items.length > 1) {
+			footerParts.push(
+				`${theme.fg("dim", `${keyDisplayText("tui.select.left")}/${keyDisplayText("tui.select.right")}`)} ${theme.fg("muted", "prev/next")}`,
+			);
+		}
+		footerParts.push(`${theme.fg("dim", keyDisplayText("tui.select.cancel"))} ${theme.fg("muted", "close")}`);
+		const footerRaw = footerParts.join(theme.fg("dim", " · "));
+
+		const chromeInnerWidth = Math.max(visibleWidth(titleCore) - 2, visibleWidth(metaRaw), visibleWidth(footerRaw));
 
 		const loadError = this.loadErrors.get(this.index);
+		let statusMessage: string | undefined;
+		let imageFrame: RenderFrame | undefined;
+		let bodyContentWidth = 0;
+
 		if (loadError) {
-			const msg = theme.fg("error", `Failed to load image: ${loadError}`);
-			bodyLines.push(`${border("│")} ${centerText(msg, innerWidth)} ${border("│")}`);
+			statusMessage = theme.fg("error", `Failed to load image: ${loadError}`);
+			bodyContentWidth = visibleWidth(statusMessage);
 		} else if (data === undefined) {
-			const msg = theme.fg("muted", `Loading ${item.label}…`);
-			bodyLines.push(`${border("│")} ${centerText(msg, innerWidth)} ${border("│")}`);
+			statusMessage = theme.fg("muted", `Loading ${item.label}…`);
+			bodyContentWidth = visibleWidth(statusMessage);
 		} else {
-			const key = `${this.index}:${innerWidth}x${maxImageRows}`;
+			const key = `${this.index}:${maxInnerWidth}x${maxImageRows}`;
 			if (this.activeImage === undefined || this.activeImageKey !== key) {
 				this.disposeActiveImage();
 				this.activeImage = new Image(
@@ -305,7 +311,7 @@ export class ImageLightbox implements Component {
 					item.mimeType,
 					{ fallbackColor: (text) => theme.fg("muted", text) },
 					{
-						maxWidthCells: innerWidth,
+						maxWidthCells: maxInnerWidth,
 						maxHeightCells: maxImageRows,
 						quality: "high",
 						trueColorFallback: true,
@@ -315,8 +321,33 @@ export class ImageLightbox implements Component {
 				);
 				this.activeImageKey = key;
 			}
-			// Image.render(w) reserves 2 columns of margin internally; add 2 so maxWidth reaches innerWidth.
-			const imageFrame = this.activeImage.render(innerWidth + 2);
+			// Image.render(w) reserves 2 columns of margin internally; add 2 so maxWidth reaches maxInnerWidth.
+			imageFrame = this.activeImage.render(maxInnerWidth + 2);
+			if (imageFrame.images.length > 0) {
+				bodyContentWidth = imageFrame.images.reduce((max, p) => Math.max(max, p.left + p.columns), 0);
+			} else {
+				bodyContentWidth = imageFrame.lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
+			}
+		}
+
+		// Adapt box width tightly to the rendered image (while keeping header/footer chrome legible).
+		const innerWidth = Math.max(1, Math.min(maxInnerWidth, Math.max(bodyContentWidth, chromeInnerWidth)));
+		const boxWidth = Math.min(safeMaxWidth, innerWidth + 4);
+
+		const titleText = truncateToWidth(titleCore, Math.max(1, boxWidth - 2), "…");
+		const topFill = Math.max(0, boxWidth - 2 - visibleWidth(titleText));
+		const topBorder = border(`╭${titleText}${"─".repeat(topFill)}╮`);
+
+		const metaContent = theme.fg("muted", truncateToWidth(metaRaw, innerWidth, "…"));
+		const metaRow = `${border("│")} ${padRight(metaContent, innerWidth)} ${border("│")}`;
+
+		const bodyLines: string[] = [];
+		const placements: ImagePlacement[] = [];
+		const headerRowCount = 2;
+
+		if (statusMessage !== undefined) {
+			bodyLines.push(`${border("│")} ${centerText(statusMessage, innerWidth)} ${border("│")}`);
+		} else if (imageFrame) {
 			if (imageFrame.images.length > 0) {
 				const blankInner = " ".repeat(innerWidth);
 				for (let row = 0; row < imageFrame.lines.length; row++) {
@@ -337,16 +368,9 @@ export class ImageLightbox implements Component {
 			}
 		}
 
-		const footerParts: string[] = [];
-		if (this.items.length > 1) {
-			footerParts.push(
-				`${theme.fg("dim", `${keyDisplayText("tui.select.left")}/${keyDisplayText("tui.select.right")}`)} ${theme.fg("muted", "prev/next")}`,
-			);
-		}
-		footerParts.push(`${theme.fg("dim", keyDisplayText("tui.select.cancel"))} ${theme.fg("muted", "close")}`);
-		const footerText = truncateToWidth(footerParts.join(theme.fg("dim", " · ")), innerWidth, "…");
+		const footerText = truncateToWidth(footerRaw, innerWidth, "…");
 		const footerRow = `${border("│")} ${padRight(footerText, innerWidth)} ${border("│")}`;
-		const bottomBorder = border(`╰${"─".repeat(Math.max(0, safeWidth - 2))}╯`);
+		const bottomBorder = border(`╰${"─".repeat(Math.max(0, boxWidth - 2))}╯`);
 
 		return createRenderFrame([topBorder, metaRow, ...bodyLines, footerRow, bottomBorder], placements);
 	}

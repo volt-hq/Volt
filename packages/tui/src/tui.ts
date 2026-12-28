@@ -193,6 +193,8 @@ export interface OverlayOptions {
 	width?: SizeValue;
 	/** Minimum width in columns */
 	minWidth?: number;
+	/** Shrink overlay width to the widest rendered line (up to resolved `width`) before horizontal anchoring. */
+	fitContentWidth?: boolean;
 	/** Maximum height in rows, or percentage of terminal height (e.g., "50%") */
 	maxHeight?: SizeValue;
 
@@ -1381,6 +1383,7 @@ export abstract class TuiBase extends Container implements TUI {
 		overlayHeight: number,
 		termWidth: number,
 		termHeight: number,
+		contentWidth?: number,
 	): { width: number; row: number; col: number; maxHeight: number | undefined } {
 		const opt = options ?? {};
 
@@ -1406,6 +1409,10 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		// Clamp to available space
 		width = Math.max(1, Math.min(width, availWidth));
+		if (contentWidth !== undefined && opt.fitContentWidth) {
+			const minWidth = Math.max(1, Math.min(opt.minWidth ?? 1, width));
+			width = Math.max(minWidth, Math.min(width, Math.ceil(contentWidth)));
+		}
 
 		// === Resolve maxHeight ===
 		let maxHeight = parseSizeValue(opt.maxHeight, termHeight);
@@ -1541,10 +1548,20 @@ export abstract class TuiBase extends Container implements TUI {
 				overlayFrame = sliceRenderFrame(overlayFrame, 0, maxHeight);
 			}
 
-			// Get final row/col with actual overlay height
-			const { row, col } = this.resolveOverlayLayout(options, overlayFrame.lines.length, termWidth, termHeight);
+			let measuredWidth: number | undefined;
+			if (options?.fitContentWidth && overlayFrame.lines.length > 0) {
+				const lineWidth = overlayFrame.lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 1);
+				measuredWidth = overlayFrame.images.reduce((max, img) => Math.max(max, img.left + img.columns), lineWidth);
+			}
 
-			rendered.push({ overlayFrame, row, col, w: width });
+			// Get final row/col (and fitted width, when requested) with actual overlay size
+			const {
+				width: finalWidth,
+				row,
+				col,
+			} = this.resolveOverlayLayout(options, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
+
+			rendered.push({ overlayFrame, row, col, w: finalWidth });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayFrame.lines.length);
 		}
 

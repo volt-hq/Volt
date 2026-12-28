@@ -6461,6 +6461,7 @@ export class InteractiveMode {
 				maxHeight: "92%",
 				anchor: "center",
 				margin: 1,
+				fitContentWidth: true,
 			});
 		} catch (error) {
 			lightbox.dispose();

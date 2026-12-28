@@ -129,11 +129,14 @@ describe("ImageLightbox", () => {
 		});
 
 		expect(lightbox.currentIndex).toBe(1);
-		const frame = lightbox.render(60);
+		const frame = lightbox.render(180);
 		const plain = frame.lines.map((line) => stripAnsi(line));
 		expect(plain[0]).toContain("Image 2/2 · second.jpg");
 		expect(plain[1]).toContain("image/jpeg");
 		expect(plain[1]).toContain("High quality");
+		// Border adapts tightly to the image and chrome instead of spanning the full 180-column viewport.
+		expect(plain[0]!.length).toBeLessThan(80);
+		expect(plain.every((line) => line.length === plain[0]!.length)).toBe(true);
 		expect(frame.images).toHaveLength(1);
 		expect(frame.images[0]!.top).toBe(2);
 		expect(frame.images[0]!.left).toBeGreaterThanOrEqual(2);
