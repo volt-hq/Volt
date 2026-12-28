@@ -8,6 +8,7 @@ import {
 import { Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { formatGoalList, GOAL_CHECKS_MAX, type GoalState, type GoalUpdate } from "../goal.ts";
+import type { GoalCheckProgress, GoalCheckProgressCallback } from "../goal-check.ts";
 import type { PlanningState } from "../planning.ts";
 import type { GoalFinish } from "../session/planning.ts";
 import type { SessionUsageTotals } from "../session-usage.ts";
@@ -74,7 +75,7 @@ export interface GoalToolController {
 	/** Change the active goal's list; resolves with the goal once it commits. */
 	updateGoal(change: GoalUpdate): Promise<GoalState>;
 	/** Have the goal checked, and commit what the check decided if the goal is still active then. */
-	finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish>;
+	finishGoal(goal: GoalState, signal?: AbortSignal, onProgress?: GoalCheckProgressCallback): Promise<GoalFinish>;
 }
 
 const CLOSING_REPORT =
@@ -89,7 +90,7 @@ function formatCheck(goal: GoalState): string {
 
 export function createUpdateGoalToolDefinition(
 	controller: GoalToolController,
-): ToolDefinition<typeof updateGoalSchema, UpdateGoalDetails> {
+): ToolDefinition<typeof updateGoalSchema, UpdateGoalDetails | GoalCheckProgress> {
 	return {
 		name: "update_goal",
 		label: "update goal",
@@ -99,7 +100,7 @@ export function createUpdateGoalToolDefinition(
 		parameters: updateGoalSchema,
 		// Later calls of the response must see the goal it commits.
 		executionMode: "sequential",
-		async execute(_toolCallId, input, signal) {
+		async execute(_toolCallId, input, signal, onUpdate) {
 			const goal = await controller.updateGoal(input);
 			if (!input.finish) {
 				return {
@@ -108,7 +109,8 @@ export function createUpdateGoalToolDefinition(
 					isError: false,
 				};
 			}
-			const finished = await controller.finishGoal(goal, signal).catch((error: unknown) => ({
+			const progress = onUpdate && ((details: GoalCheckProgress) => onUpdate({ content: [], details }));
+			const finished = await controller.finishGoal(goal, signal, progress).catch((error: unknown) => ({
 				usage: undefined,
 				failure: error instanceof Error ? error.message : String(error),
 			}));
