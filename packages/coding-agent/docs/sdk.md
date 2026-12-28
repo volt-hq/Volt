@@ -371,7 +371,7 @@ When the built-in `subagent` tool's manager implements the atomic spawn-confirma
 Every child of a `SubagentManager` has these limits, whatever its conversation factory passes on:
 
 - `web_fetch` reads only URLs from the child's own successful `web_search` results. It never reads a URL from the child's task, because the parent's model writes the task and could put data into the URL.
-- The built-in `display_image` and `request_user_input` tools are not offered. An extension's own tool of either name is.
+- The built-in `display_image`, `present`, and `request_user_input` tools are not offered. An extension's own tool of any of these names is.
 - LSP diagnostics that arrive once the child is idle start no further turn.
 
 Custom conversation factories that support nested delegation must construct each child session's manager with the `subagentContext` passed to the `ConversationFactory`, and pass that manager as `subagentToolManager`. Two more things depend on it. With the context, a child connects to eager MCP servers only on first use; without it, the child starts every one of them itself. With the context, a child whose new log names no model leaves the user's default Fast mode aside; without it, the child takes that default. When a start supplies no `sessionManager` and the manager has a `parentSessionManager` whose log names a model, the child's new log starts with the parent's current model, thinking level, and Fast mode. A log the start supplies keeps what it names, and without a `parentSessionManager` (as in the example above) the new log names no model, so the child starts with whatever its factory configures for a new conversation. Pass `subagentContext.unlistedModel` as the child's `model` so a model its log names that the registry does not list, such as a custom model id, runs as the parent runs it instead of falling back; the field is set only when the manager starting the child belongs to a conversation (was passed as `subagentToolManager`). Explicit `tools` and `excludeTools` policies treat `subagent` and `subagent_registry` as separate names; omitting the registry name from an explicit child allowlist disables direct registry calls and its snapshot guidance, but not the spawn tool's internal registry preflight.
@@ -749,11 +749,11 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 Specify which built-in tools to enable:
 
-- Built-in tool names: `read`, `bash`, `jobs`, `edit`, `write`, `image_gen`, `display_image`, `video_read`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp`, `subagent`, child-only `subagent_registry`, `mcp`, and `run_code`
-- Default built-ins: `read`, `bash`, `jobs`, `edit`, `write`, `display_image` (not in subagents or the CLI's text print mode), `video_read` when `model.input` includes `"image"`, `web_search`, `web_fetch`, `lsp` (status remains available when LSP is disabled), `image_gen` when an OpenAI Codex model is selected, `subagent` when spawning is available, `subagent_registry` when the manager belongs to a child runtime, and `run_code` when the [`codeMode.enabled`](settings.md#code-mode) setting is on (pass it in `tools` to enable it without the setting)
+- Built-in tool names: `read`, `bash`, `jobs`, `edit`, `write`, `image_gen`, `display_image`, `present`, `video_read`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp`, `subagent`, child-only `subagent_registry`, `mcp`, and `run_code`
+- Default built-ins: `read`, `bash`, `jobs`, `edit`, `write`, `display_image` (not in subagents or the CLI's text print mode), `present` (ordinary top-level Build turns only), `video_read` when `model.input` includes `"image"`, `web_search`, `web_fetch`, `lsp` (status remains available when LSP is disabled), `image_gen` when an OpenAI Codex model is selected, `subagent` when spawning is available, `subagent_registry` when the manager belongs to a child runtime, and `run_code` when the [`codeMode.enabled`](settings.md#code-mode) setting is on (pass it in `tools` to enable it without the setting)
 - `noTools: "all"` disables all tools
 - `noTools: "builtin"` disables default built-ins, including `subagent`, while keeping extension and custom tools enabled
-- `excludeTools` disables specific built-in, extension, or custom tool names after any `tools` allowlist is applied. The CLI excludes `display_image` this way in text print mode (`volt -p`), where the user sees only the reply's text. `runPrintMode` itself excludes nothing, so do the same in an SDK program that shows only text
+- `excludeTools` disables specific built-in, extension, or custom tool names after any `tools` allowlist is applied. The CLI excludes `display_image` and `present` this way in text print mode (`volt -p`), where the user sees only the reply's text. `runPrintMode` itself excludes nothing, so do the same in an SDK program that shows only text
 
 The `edit` tool returns `details.diff` for Volt's TUI display and `details.patch` as a standard unified patch for SDK consumers. The Codex-only `image_gen` tool can read and upload local reference images and write generated PNG files; include it in an explicit `tools` allowlist when an SDK session should retain that authority.
 
@@ -768,6 +768,8 @@ const withoutBash: CreateAgentSessionOptions = { excludeTools: ["bash"] };
 
 const { session } = await createAgentSession(readOnly);
 ```
+
+`display_image` shows progress. After verification, the model may call [`present`](usage.md#final-images) alone with `{ images: [{ path, caption? }] }` to show 1–5 final images. Success triggers `final_response`: one final reply with tools disabled. If the call fails, the model can retry. Include `present` separately in an explicit `tools` allowlist. It is unavailable in Plan mode, during approved plan execution or an active goal, in subagents, in CLI text print mode, and in `run_code` scripts.
 
 [`video_read`](usage.md#inspecting-screen-recordings) is a direct function tool, not a provider-specific video API. Include it in an explicit `tools` list to allow the model to inspect trusted local recordings using FFmpeg and FFprobe on the host's `PATH`. Plan mode requires both `workspace.read` and `process.inspect`. Subagents can use it within their grants; immutable reviews and `run_code` scripts cannot.
 

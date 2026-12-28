@@ -9,9 +9,18 @@
  */
 
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
-import type { ToolPresentation } from "@hansjm10/volt-protocol";
-import { type Component, createRenderFrame, onAnimationTick, type RenderFrame, type TUI } from "@hansjm10/volt-tui";
+import type { ToolPresentation, TranscriptItem, UiNode } from "@hansjm10/volt-protocol";
+import {
+	type Component,
+	concatRenderFrames,
+	createRenderFrame,
+	onAnimationTick,
+	type RenderFrame,
+	type TUI,
+	type ViewReconciler,
+} from "@hansjm10/volt-tui";
 import type { UiIntentSink } from "../ui-node/intents.ts";
+import { createUiNodeView } from "../ui-node/registry.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
 import { runningOrbitAnimates } from "./art/running-orbit.ts";
 
@@ -35,6 +44,7 @@ export interface ToolCallRowUpdate {
 	readonly isError?: boolean;
 	/** The result's content: its images show under the card once the call is done. */
 	readonly content?: readonly (TextContent | ImageContent)[];
+	readonly finalImages?: TranscriptItem["finalImages"];
 	/** When the host started the call, in Unix epoch milliseconds: a running call's time counts from it. */
 	readonly startedAt?: number;
 	/** When the host ended the call, in Unix epoch milliseconds. */
@@ -57,6 +67,7 @@ export class ToolCallRow implements Component {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private card: ToolCard;
+	private gallery: ViewReconciler<UiNode> | undefined;
 	private ticker: ReturnType<typeof setInterval> | undefined;
 	/** Ends the redraws of the running call's mark as it orbits. */
 	private endOrbit: (() => void) | undefined;
@@ -97,9 +108,15 @@ export class ToolCallRow implements Component {
 		return presentation?.hidden !== true && (presentation?.body?.length ?? 0) > 0;
 	}
 
+	/** The same captioned images draw beneath the card or stand for it in a folded turn. */
+	get finalGallery(): Component | undefined {
+		return this.gallery;
+	}
+
 	update(update: ToolCallRowUpdate): void {
 		if (this.disposed) return;
 		this.current = update;
+		this.updateGallery();
 		// A running call's time ticks from when the host started it.
 		if (update.state !== "running" || update.startedAt === undefined) {
 			this.stopTicker();
@@ -149,6 +166,7 @@ export class ToolCallRow implements Component {
 	/** Re-read the call's work: it changed. */
 	invalidate(): void {
 		this.card.invalidate();
+		this.gallery?.invalidate();
 		this.sync();
 	}
 
@@ -158,11 +176,13 @@ export class ToolCallRow implements Component {
 		this.stopTicker();
 		this.stopOrbit();
 		this.card.dispose();
+		this.gallery?.dispose();
 	}
 
 	render(width: number): RenderFrame {
 		if (this.disposed) return createRenderFrame([]);
-		return this.card.render(width);
+		const card = this.card.render(width);
+		return this.gallery ? concatRenderFrames([card, this.gallery.render(width)]) : card;
 	}
 
 	private stopTicker(): void {
@@ -186,6 +206,7 @@ export class ToolCallRow implements Component {
 	private replaceCard(): void {
 		if (this.disposed) return;
 		this.card.dispose();
+		this.updateGallery();
 		this.card = this.createCard();
 		this.options.onChange?.();
 	}
@@ -208,7 +229,7 @@ export class ToolCallRow implements Component {
 			expandHint: this.expandHint,
 			shellTitle: this.toolName === "bash",
 			...(elapsedMs === undefined ? {} : { elapsedMs }),
-			images: this.showImages ? this.images() : [],
+			images: this.showImages && !this.gallery ? this.images() : [],
 			...(work.length === 0 ? {} : { work }),
 		};
 	}
@@ -220,6 +241,26 @@ export class ToolCallRow implements Component {
 		if (startedAt === undefined) return undefined;
 		if (endedAt !== undefined) return Math.max(0, endedAt - startedAt);
 		return state === "running" ? Math.max(0, Date.now() - startedAt) : undefined;
+	}
+
+	private updateGallery(): void {
+		this.gallery?.dispose();
+		this.gallery = undefined;
+		const { finalImages } = this.current;
+		if (!finalImages) return;
+		const images = this.images();
+		const nodes: UiNode[] = [];
+		for (const [index, { caption }] of finalImages.entries()) {
+			if (caption) nodes.push({ type: "text", key: `caption:${index}`, text: caption });
+			const image = images[index];
+			nodes.push(
+				image?.data
+					? { type: "image", key: `image:${index}`, ...image }
+					: { type: "text", key: `missing:${index}`, text: `[Image ${index + 1} unavailable]`, token: "muted" },
+			);
+		}
+		this.gallery = createUiNodeView({ showImages: this.showImages, imageWidthCells: this.imageWidthCells });
+		this.gallery.update(nodes);
 	}
 
 	/** The result's images, passed directly to the TUI image pipeline. */

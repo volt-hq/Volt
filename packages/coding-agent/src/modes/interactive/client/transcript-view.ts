@@ -421,6 +421,9 @@ export class TranscriptView {
 		this.container.invalidate();
 		// While no turn folds, the rows do not hold the replies kept for the folds.
 		for (const reply of this.replies.values()) reply.invalidate();
+		// Image settings can replace the gallery a fold shows in place of a tool card.
+		this.foldedFor = undefined;
+		this.placeFolds();
 		this.container.recutCommitPoint();
 		this.host.ui.requestRender();
 		return true;
@@ -465,6 +468,7 @@ export class TranscriptView {
 			return;
 		}
 		for (const entry of next.slice(0, this.rendered.length)) this.represent(entry);
+		this.foldedFor = undefined;
 		for (const entry of next.slice(this.rendered.length)) this.append(entry, false);
 		this.rendered = [...next];
 		this.showLive([]);
@@ -521,7 +525,8 @@ export class TranscriptView {
 				}
 				for (const block of message.content) {
 					const row = block.type === "toolCall" ? this.tools.get(block.id) : undefined;
-					if (row !== undefined) hidden.push(row);
+					if (row?.finalGallery) replaced.set(row, row.finalGallery);
+					else if (row !== undefined) hidden.push(row);
 				}
 			}
 			for (const entryId of turn.diagnostics) {
@@ -727,6 +732,7 @@ export class TranscriptView {
 					state: "done",
 					isError: message.isError,
 					content: message.content,
+					finalImages: entry.view?.finalImages,
 					...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
 				});
 				return;
@@ -938,6 +944,7 @@ export class TranscriptView {
 			state: "done",
 			isError: result.isError,
 			content: result.content,
+			finalImages: entry.view?.finalImages,
 			...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
 		});
 	}

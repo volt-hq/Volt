@@ -45,6 +45,24 @@ const closed = { additionalProperties: false } as const;
 // Transcript item
 // ============================================================================
 
+/** Final image metadata follows the result's image blocks in order. Bytes stay in those blocks. */
+export const FINAL_IMAGE_COUNT_MAX = 5;
+export const FINAL_IMAGE_CAPTION_MAX = 256;
+export const FinalImageSchema = Type.Object(
+	{
+		caption: Type.Optional(
+			Type.String({
+				description: "Short, single-line caption for this image",
+				maxLength: FINAL_IMAGE_CAPTION_MAX,
+				// Bound Unicode scalars even in validators that count grapheme clusters for maxLength.
+				pattern: `^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]{0,${FINAL_IMAGE_CAPTION_MAX}}$`,
+			}),
+		),
+	},
+	closed,
+);
+export const FinalImagesSchema = Type.Array(FinalImageSchema, { minItems: 1, maxItems: FINAL_IMAGE_COUNT_MAX });
+
 /** One text or thinking block of an assistant transcript item, bounded by the profile. */
 export const TranscriptAssistantPartSchema = Type.Union([
 	Type.Object({ type: Type.Literal("text"), text: Type.String(), truncated: Type.Boolean() }, closed),
@@ -87,6 +105,8 @@ export const TranscriptItemSchema = Type.Object(
 		clientMessageId: Type.Optional(RpcClientMessageIdSchema),
 		/** Image blocks on the message; fetched with the `content` query. */
 		imageCount: Type.Optional(Type.Integer({ minimum: 0 })),
+		/** Keep this result with the final reply. One record per image, in content-query order. */
+		finalImages: Type.Optional(FinalImagesSchema),
 		toolCallId: Type.Optional(Type.String()),
 		toolName: Type.Optional(Type.String()),
 		status: Type.Optional(stringEnum(["completed", "failed"])),

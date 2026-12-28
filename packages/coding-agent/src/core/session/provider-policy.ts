@@ -13,6 +13,7 @@ import {
 } from "@hansjm10/volt-ai";
 import { estimateMessagesTokens } from "../compaction/index.ts";
 import { type ProviderMode, providerMode } from "../planning.ts";
+import { selectedFinalImages } from "../tools/final-images.ts";
 import { endedGoal } from "../tools/goal.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
 
@@ -60,7 +61,12 @@ export function policyTimeline(
 			const message = entry.payload.message;
 			if (message.role === "user") completing = false;
 			// A goal the host ended has the same planning entry, but no closing report.
-			else if (message.role === "toolResult" && endedGoal(message)) completing = true;
+			else if (
+				message.role === "toolResult" &&
+				(endedGoal(message) ||
+					selectedFinalImages(message, message.content.filter((block) => block.type === "image").length))
+			)
+				completing = true;
 			if (
 				message.role !== "assistant" ||
 				id === dropEntryId ||

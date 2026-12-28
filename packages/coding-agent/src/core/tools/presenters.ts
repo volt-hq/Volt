@@ -409,6 +409,12 @@ export const presentDisplayImage: ToolPresenter = (input) => {
 	});
 };
 
+/** The client pairs each image with its projected caption, including outside the card when folded. */
+export const presentFinalImages: ToolPresenter = (input) => {
+	const title = titleOf("present", "Final images");
+	return isFailed(input) ? presentationOf(title, { summary: errorNode(input) }) : presentationOf(title, {});
+};
+
 export function videoFrameLabel(index: number, seconds: number, size: string): string {
 	return `Frame ${index + 1} at ${seconds} s (${size})`;
 }
@@ -728,6 +734,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["write", presentWrite],
 	["edit", presentEdit],
 	["display_image", presentDisplayImage],
+	["present", presentFinalImages],
 	["video_read", presentVideoRead],
 	["grep", presentGrep],
 	["find", presentFind],

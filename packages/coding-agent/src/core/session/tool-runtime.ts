@@ -128,12 +128,22 @@ function expandScratchAlias(path: unknown, directory: string | undefined): unkno
 	return join(directory, suffix);
 }
 
-/** Expand the alias in a call's `path` and in each of its `paths`; validation, which runs later, refuses malformed arguments. */
+/** Expand file and image paths before validation, leaving malformed arguments for the validator. */
 function expandScratchPath(input: unknown, directory: string | undefined): unknown {
 	if (!input || typeof input !== "object") return input;
 	if ("path" in input) return { ...input, path: expandScratchAlias(input.path, directory) };
 	if ("paths" in input && Array.isArray(input.paths))
 		return { ...input, paths: input.paths.map((path) => expandScratchAlias(path, directory)) };
+	if ("images" in input && Array.isArray(input.images)) {
+		return {
+			...input,
+			images: input.images.map((image: unknown) =>
+				image && typeof image === "object" && "path" in image
+					? { ...image, path: expandScratchAlias(image.path, directory) }
+					: image,
+			),
+		};
+	}
 	return input;
 }
 
@@ -632,7 +642,7 @@ export class SessionToolRuntime {
 		return { scratchDirectory: this.host.scratch()?.scratchDirectory };
 	}
 
-	private isToolAvailableToCurrentModel(name: string): boolean {
+	private isToolAvailableToCurrentModel(name: string, mode?: ProviderMode): boolean {
 		const isBuiltin = this.toolDefinitions.get(name)?.sourceInfo.source === "builtin";
 		if (name === "request_user_input" && isBuiltin) {
 			// Offered while an attached client answers its questions, whatever mode the session was bound in.
@@ -640,6 +650,8 @@ export class SessionToolRuntime {
 		}
 		// A child's images stay in its own conversation: its parent gets only the final text.
 		if (name === "display_image" && isBuiltin && this.isSubagent) return false;
+		if (name === "present" && this.isTrustedBuiltin(name))
+			return !this.isSubagent && (mode ?? providerMode(this.host.planningState())) === "build";
 		if (name === "video_read" && this.isTrustedBuiltin(name))
 			return this.host.model()?.input.includes("image") === true;
 		return name !== "image_gen" || isCodexImageGenerationModel(this.host.model());
@@ -730,7 +742,7 @@ export class SessionToolRuntime {
 	private modeToolNames(mode: ProviderMode): string[] {
 		if (mode === "plan") return this.planToolNames();
 		const build = this.requestedBuildToolNames.filter(
-			(name) => this.toolRegistry.has(name) && this.isToolAvailableToCurrentModel(name),
+			(name) => this.toolRegistry.has(name) && this.isToolAvailableToCurrentModel(name, mode),
 		);
 		switch (mode) {
 			case "build":
@@ -753,7 +765,7 @@ export class SessionToolRuntime {
 		const names = Array.from(this.toolRegistry.keys());
 		const shown = names.filter(
 			(name) =>
-				this.isToolAvailableToCurrentModel(name) &&
+				this.isToolAvailableToCurrentModel(name, "plan") &&
 				isToolVisibleUnderGrant(this.trustedOperationResolver(name), RESEARCH_OPERATION_GRANT_PROFILE),
 		);
 		if (!this.requestedBuildToolNames.includes("run_code") || !this.isTrustedBuiltin("run_code")) return shown;
@@ -776,7 +788,7 @@ export class SessionToolRuntime {
 			goal: this.modeToolNames("goal"),
 		};
 		const tools: Tool[] = [];
-		for (const name of new Set([...selections.approved, ...selections.plan, ...selections.goal])) {
+		for (const name of new Set(Object.values(selections).flat())) {
 			const tool = this.toolRegistry.get(name);
 			if (
 				!tool ||
@@ -1389,7 +1401,7 @@ export class SessionToolRuntime {
 
 		if (!this.baseToolsOverride) {
 			// Both direct model calls and run_code prepare arguments before hooks, authorization and execution.
-			for (const name of ["read", "write", "edit", "display_image", "video_read"] as const) {
+			for (const name of ["read", "write", "edit", "display_image", "present", "video_read"] as const) {
 				const definition = baseToolDefinitions[name];
 				const prepare = definition.prepareArguments;
 				definition.prepareArguments = (input) => {

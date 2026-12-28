@@ -282,6 +282,14 @@ export class SessionTurnPolicy {
 					const conflict = worktreeCallConflict(assistantMessage);
 					if (conflict !== undefined) return { block: true, reason: conflict };
 				}
+				// A successful selection disables all tools for the reply, so no sibling may still need a follow-up.
+				if (
+					toolCall.name === "present" &&
+					this.host.tools().isTrustedBuiltin("present") &&
+					assistantMessage.content.filter((block) => block.type === "toolCall").length !== 1
+				) {
+					return { block: true, reason: "Call present alone after all work and verification are complete." };
+				}
 				const { input, ...decision } = await reduceToolCall<TurnToolCall>(
 					{ type: "tool_call", toolCallId: toolCall.id, toolName: toolCall.name, input: args },
 					this.toolCallPolicies(signal),
