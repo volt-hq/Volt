@@ -134,6 +134,9 @@ export async function readVideo(
 				[`select=${select}`, ...filters, "showinfo=checksum=0"].join(","),
 				"-fps_mode",
 				"passthrough",
+				// Keep the time base validated by videoManifest: passthrough alone can round nearby PTS to one encoder tick.
+				"-enc_time_base:v",
+				info.stream.time_base!,
 				"-threads",
 				"1",
 				"-frames:v",

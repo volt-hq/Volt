@@ -21,6 +21,7 @@ import { probeDaemon } from "../../../src/daemon/spawn.ts";
 import { DaemonConnector } from "../../../src/modes/interactive/daemon-connector.ts";
 import { type HeldLoads, holdLoads } from "../../fixtures/held-load-extension.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
+import { goalWithOutcome, move, planningSnapshot, resumeGoal } from "../daemon-planning.ts";
 import { InProcessWorkerLauncher } from "../in-process-worker-launcher.ts";
 
 const HELD_LOAD_EXTENSION_PATH = realpathSync.native(
@@ -73,12 +74,18 @@ async function startDaemon({ agentDir }: DaemonHarness): Promise<{ stop(): Promi
 }
 
 /** A terminal on a new conversation of the harness's workspace, and what it heard of its connection. */
-async function startTerminal(harness: DaemonHarness, options: { persist?: boolean } = {}) {
+async function startTerminal(harness: DaemonHarness, options: { persist?: boolean; plan?: boolean } = {}) {
 	const cwd = harness.workspacePath;
 	const connector = new DaemonConnector({
 		agentDir: harness.agentDir,
 		startup: { target: { kind: "new" }, cwd },
-		spawn: { env: {}, config: {}, cwd, persist: options.persist ?? true, session: {} },
+		spawn: {
+			env: {},
+			config: {},
+			cwd,
+			persist: options.persist ?? true,
+			session: options.plan ? { plan: true } : {},
+		},
 		daemon: {
 			ensure: async () => ({ ...(await probeDaemon(harness.agentDir)), spawned: false }),
 			probe: (agentDir) => probeDaemon(agentDir),
@@ -134,6 +141,28 @@ const moves: ReadonlyArray<{
 		input: async (harness) => ({ sessionId: (await harness.createSession()).sessionId }),
 	},
 ];
+
+it.each(["initial", "later"])(
+	"#2032: restarting the daemon preserves the %s conversation's incomplete Build goal after --plan",
+	async (which) => {
+		const harness = await startHarness();
+		const { client, source, reconnected } = await startTerminal(harness, { plan: true });
+		await client.intent("set_agent_mode", { mode: "build" });
+		const sessionId = which === "initial" ? source : await move(client);
+		if (which === "later") expect(sessionId).not.toBe(source);
+		const goal = await goalWithOutcome(harness, client, "incomplete");
+		const before = planningSnapshot(client);
+
+		expect(await harness.shutdown()).toBe(0);
+		await startDaemon(harness);
+		await vi.waitFor(() => expect(reconnected).toHaveBeenCalledOnce(), WAIT);
+		await client.caughtUp();
+		expect(client.conversation).toBe(sessionId);
+		expect(planningSnapshot(client)).toEqual(before);
+		await resumeGoal(harness, client, goal);
+	},
+	TEST_TIMEOUT_MS,
+);
 
 describe("regression #1814: a daemon that stops while a conversation is opening", () => {
 	it.each(moves)(
@@ -225,17 +254,26 @@ describe("regression #1814: a daemon that stops while a conversation is opening"
 	);
 
 	it(
-		"still goes back at once from a target whose extension does not load, with that reason",
+		"goes back at once with the extension load error, without reapplying --plan (#2032)",
 		async () => {
 			const harness = await startHarness();
-			const { client, source, attempts, moveFailed, stopped, asked } = await startTerminal(harness);
+			const { client, source, attempts, moveFailed, stopped, asked } = await startTerminal(harness, { plan: true });
+			await client.intent("set_agent_mode", { mode: "build" });
+			await vi.waitFor(() => expect(client.state.planning?.mode).toBe("build"), WAIT);
+			const before = planningSnapshot(client);
 			const loads = hold();
 			const target = (await client.intent("new_session", {})).conversation;
 			await vi.waitFor(() => expect(loads.waiting).toBe(1), WAIT);
 			loads.fail(new Error("held-load broke"));
 
-			await vi.waitFor(() => expect(client.conversation).toBe(source), WAIT);
+			await vi.waitFor(() => {
+				expect(moveFailed).toHaveBeenCalledOnce();
+				expect(client.conversation).toBe(source);
+				expect(client.moving).toBeUndefined();
+			}, WAIT);
+			await client.caughtUp();
 			await client.promptAndWait("second");
+			expect(planningSnapshot(client)).toEqual(before);
 			expect(assistantTexts(client)).toEqual(["first reply", "second reply"]);
 			expect(moveFailed).toHaveBeenCalledOnce();
 			const [error, failed] = moveFailed.mock.calls[0] ?? [];

@@ -36,6 +36,7 @@ export interface AppKeybindings {
 	"app.session.tree": true;
 	"app.session.fork": true;
 	"app.session.resume": true;
+	"app.work.subagents": true;
 	"app.work.tab.next": true;
 	"app.work.tab.follow": true;
 	"app.work.tab.cancel": true;
@@ -148,6 +149,7 @@ export const KEYBINDINGS = {
 	"app.session.tree": { defaultKeys: [], description: "Open session tree" },
 	"app.session.fork": { defaultKeys: [], description: "Fork current session" },
 	"app.session.resume": { defaultKeys: [], description: "Resume a session" },
+	"app.work.subagents": { defaultKeys: "alt+a", description: "Toggle the live subagent picker in fullscreen mode" },
 	"app.work.tab.next": { defaultKeys: "alt+j", description: "Switch to the next work tab in fullscreen mode" },
 	"app.work.tab.follow": { defaultKeys: "f", description: "Pause or follow the latest text of the work tab" },
 	"app.work.tab.cancel": { defaultKeys: "c", description: "Cancel the work of the work tab (with confirmation)" },

@@ -241,6 +241,9 @@ export interface Terminal {
 	onDeviceAttributes?: (attributes: readonly number[]) => void;
 }
 
+/** @internal Fullscreen starts input immediately but pushes keyboard flags on the alternate screen's own stack. */
+export const deferredKeyboardProtocols = new WeakMap<Terminal, { negotiate?: () => void }>();
+
 /**
  * Terminal protocol shared by a local TTY and a hosted terminal stream.
  */
@@ -277,6 +280,7 @@ export class ProcessTerminal implements Terminal {
 	public onDeviceAttributes?: (attributes: readonly number[]) => void;
 	private keyboardProtocolPushed = false;
 	private keyboardProtocolNegotiationBuffer = "";
+	private bufferedBeforeKeyboardQuery = false;
 	private keyboardProtocolBufferFlushTimer: ReturnType<typeof setTimeout> | undefined;
 	private stdinBuffer: StdinBuffer | undefined;
 	private stdinDataHandler: ((data: string) => void) | undefined;
@@ -352,9 +356,12 @@ export class ProcessTerminal implements Terminal {
 		// since that resets console mode flags.
 		if (this.input === process.stdin) this.enableWindowsVTInput();
 
-		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
-		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
-		this.queryAndEnableKittyProtocol();
+		this.clearKeyboardProtocolNegotiationBuffer();
+		this.setupStdinBuffer();
+		this.input.on("data", this.stdinDataHandler!);
+		const deferred = deferredKeyboardProtocols.get(this);
+		if (deferred) deferred.negotiate = () => this.queryAndEnableKittyProtocol();
+		else this.queryAndEnableKittyProtocol();
 	}
 
 	/**
@@ -375,15 +382,17 @@ export class ProcessTerminal implements Terminal {
 				this.scheduleKeyboardProtocolNegotiationBufferFlush();
 				return; // Wait briefly for the rest of a split Kitty response.
 			}
-			if (this.handleKeyboardProtocolNegotiationSequence(negotiationSequence)) {
-				return;
+			const fromCurrentQuery = this.keyboardProtocolPushed && !this.bufferedBeforeKeyboardQuery;
+			if (this.keyboardProtocolNegotiationBuffer || this.bufferedBeforeKeyboardQuery) {
+				this.clearKeyboardProtocolNegotiationBuffer();
 			}
-
-			this.forwardInputSequence(sequence);
+			if (!negotiationSequence) this.forwardInputSequence(sequence);
+			else if (fromCurrentQuery) this.handleKeyboardProtocolNegotiationSequence(negotiationSequence);
 		});
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
 		this.stdinBuffer.on("paste", (content) => {
+			if (!this.keyboardProtocolNegotiationBuffer) this.bufferedBeforeKeyboardQuery = false;
 			if (this.inputHandler) {
 				this.inputHandler(`\x1b[200~${content}\x1b[201~`);
 			}
@@ -409,18 +418,15 @@ export class ProcessTerminal implements Terminal {
 	 * - 4 = report alternate keys (shifted key, base layout key)
 	 */
 	private queryAndEnableKittyProtocol(): void {
-		this.setupStdinBuffer();
-		this.input.on("data", this.stdinDataHandler!);
+		// A reply already underway in either buffer belongs to the previous screen. Finish parsing
+		// it so its tail isn't typed as input, but don't let it answer this query.
+		const prefix = this.keyboardProtocolNegotiationBuffer || this.stdinBuffer?.getBuffer() || "";
+		this.bufferedBeforeKeyboardQuery = prefix === "\x1b" || isKeyboardProtocolNegotiationSequencePrefix(prefix);
 		this.keyboardProtocolPushed = true;
-		this.clearKeyboardProtocolNegotiationBuffer();
 		this.output.write(KITTY_KEYBOARD_PROTOCOL_QUERY);
 	}
 
-	private handleKeyboardProtocolNegotiationSequence(
-		negotiationSequence: KeyboardProtocolNegotiationSequence | undefined,
-	): boolean {
-		if (!negotiationSequence) return false;
-		this.clearKeyboardProtocolNegotiationBuffer();
+	private handleKeyboardProtocolNegotiationSequence(negotiationSequence: KeyboardProtocolNegotiationSequence): void {
 		if (negotiationSequence.type === "kitty-flags") {
 			if (negotiationSequence.flags !== 0) {
 				this.disableModifyOtherKeys();
@@ -431,14 +437,13 @@ export class ProcessTerminal implements Terminal {
 			} else {
 				this.enableModifyOtherKeys();
 			}
-			return true;
+			return;
 		}
 
 		this.onDeviceAttributes?.(negotiationSequence.attributes);
 		if (!this._kittyProtocolActive) {
 			this.enableModifyOtherKeys();
 		}
-		return true;
 	}
 
 	private readKeyboardProtocolNegotiationSequence(
@@ -447,10 +452,7 @@ export class ProcessTerminal implements Terminal {
 		if (this.keyboardProtocolNegotiationBuffer) {
 			const bufferedSequence = this.keyboardProtocolNegotiationBuffer + sequence;
 			const negotiationSequence = parseKeyboardProtocolNegotiationSequence(bufferedSequence);
-			if (negotiationSequence) {
-				this.clearKeyboardProtocolNegotiationBuffer();
-				return negotiationSequence;
-			}
+			if (negotiationSequence) return negotiationSequence;
 			if (isKeyboardProtocolNegotiationSequencePrefix(bufferedSequence)) {
 				this.setKeyboardProtocolNegotiationBuffer(bufferedSequence);
 				return "pending";
@@ -475,6 +477,7 @@ export class ProcessTerminal implements Terminal {
 	private clearKeyboardProtocolNegotiationBuffer(): void {
 		this.clearKeyboardProtocolNegotiationBufferFlushTimer();
 		this.keyboardProtocolNegotiationBuffer = "";
+		this.bufferedBeforeKeyboardQuery = false;
 	}
 
 	private flushKeyboardProtocolNegotiationBufferAsInput(): void {
@@ -571,6 +574,7 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	async drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
+		deferredKeyboardProtocols.delete(this);
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
 		if (shouldDisableKittyProtocol) {

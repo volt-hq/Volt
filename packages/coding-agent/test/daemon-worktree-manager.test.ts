@@ -18,8 +18,8 @@ import type { IrohRemoteHostState, IrohRemoteWorkspace } from "../src/core/remot
 import { IrohRemoteHostStateManager } from "../src/core/remote/iroh/state-manager.ts";
 import { getDefaultSessionDir, getDefaultSessionDirPath, SessionManager } from "../src/core/session-manager.ts";
 import {
+	getWorktreeCheckoutPath as checkoutPathForNonce,
 	getWorkspaceWorktreesDir,
-	getWorktreeCheckoutPath,
 	getWorktreesRoot,
 	isValidGitRefSyntax,
 	WORKTREE_ID_PATTERN,
@@ -30,6 +30,9 @@ import {
 import { createIrohRemoteHostStateFixture } from "./utilities/iroh-host-state.ts";
 
 const realpathSync = nodeRealpathSync.native;
+const checkoutNonce = () => "0123456789abcdef";
+const getWorktreeCheckoutPath = (agentDir: string, workspace: string, id: string) =>
+	checkoutPathForNonce(agentDir, workspace, id, checkoutNonce());
 
 interface RecordedGitCall {
 	args: string[];
@@ -112,6 +115,7 @@ describe("worktree manager (fake git)", () => {
 			runGit,
 			flushState,
 			now: () => 1_751_900_000_000,
+			checkoutNonce,
 			...extra,
 		});
 	}
@@ -155,8 +159,9 @@ describe("worktree manager (fake git)", () => {
 			return { ok: true };
 		});
 		const manager = createManager(git.runGit);
-		await manager.create(workspace, { id: "preparing-runtime" });
-		const preparation = await manager.beginRuntimePreparation("repo", "preparing-runtime");
+		const created = await manager.create(workspace, { id: "preparing-runtime" });
+		if (!created.ok) throw new Error(created.error);
+		const preparation = await manager.beginRuntimePreparation("repo", created.worktree);
 
 		await expect(manager.remove(workspace, "preparing-runtime", { force: true })).resolves.toMatchObject({
 			ok: false,
@@ -526,6 +531,9 @@ describe("worktree manager (fake git)", () => {
 		expect(() => getWorktreeCheckoutPath(agentDir, workspaceDir, "..")).toThrow("invalid worktree id");
 		expect(() => getWorktreeCheckoutPath(agentDir, workspaceDir, "a/b")).toThrow("invalid worktree id");
 		expect(() => getWorktreeCheckoutPath(agentDir, workspaceDir, "")).toThrow("invalid worktree id");
+		for (const nonce of ["", "0123456789abcdefx", "../escape", "0123456789abcdeg"]) {
+			expect(() => checkoutPathForNonce(agentDir, workspaceDir, "valid", nonce)).toThrow("invalid checkout nonce");
+		}
 		expect(WORKTREE_ID_PATTERN.test("fix-login")).toBe(true);
 		expect(WORKTREE_ID_PATTERN.test("-leading")).toBe(false);
 		const path = getWorktreeCheckoutPath(agentDir, workspaceDir, "fine.1_a-b");
@@ -805,8 +813,8 @@ describe("worktree manager (fake git)", () => {
 			hasActiveRuntimeForSession: (_workspaceName, sessionId) => busySessions.has(sessionId),
 		});
 		const created = await manager.create(workspace, { id: "busy" });
-		expect(created.ok).toBe(true);
-		await manager.bindSession("repo", "busy", "s-live");
+		if (!created.ok) throw new Error(created.error);
+		await manager.bindSession("repo", created.worktree, "s-live");
 		mkdirSync(getWorktreeCheckoutPath(agentDir, workspaceDir, "busy"), { recursive: true });
 
 		expect(await manager.remove(workspace, "busy")).toEqual({ ok: false, error: "worktree_busy" });
@@ -928,7 +936,7 @@ describe("worktree manager (fake git)", () => {
 			mkdirSync(checkout, { recursive: true });
 			writeFileSync(join(checkout, `${id}.txt`), `${id} work must survive\n`);
 		}
-		await manager.bindSession("repo", "busy", "s-live");
+		await manager.bindSession("repo", (await manager.findWorktree("repo", "busy"))!, "s-live");
 		const strayCheckout = join(getWorkspaceWorktreesDir(agentDir, workspaceDir), "unknown-checkout");
 		mkdirSync(strayCheckout, { recursive: true });
 		writeFileSync(join(strayCheckout, "keep.txt"), "unknown work must survive\n");
@@ -1062,8 +1070,9 @@ describe("worktree manager (fake git)", () => {
 			hasActiveRuntimeForSession: (_workspaceName, sessionId) => busySessions.has(sessionId),
 			reserveSessionsForRemoval: () => () => {},
 		});
-		expect((await manager.create(workspace, { id: "ttl", baseRef: "main" })).ok).toBe(true);
-		await manager.bindSession("repo", "ttl", "s-ttl");
+		const created = await manager.create(workspace, { id: "ttl", baseRef: "main" });
+		if (!created.ok) throw new Error(created.error);
+		await manager.bindSession("repo", created.worktree, "s-ttl");
 
 		// Missing checkout: never touched.
 		expect(await manager.removeIfCleanAndMerged(workspace, "ttl")).toEqual({
@@ -1155,9 +1164,10 @@ describe("worktree manager (fake git)", () => {
 
 	it("binds sessions durably and resolves them", async () => {
 		const manager = createManager(okGit().runGit);
-		expect((await manager.create(workspace, { id: "bind" })).ok).toBe(true);
+		const created = await manager.create(workspace, { id: "bind" });
+		if (!created.ok) throw new Error(created.error);
 		flushState.mockClear();
-		await manager.bindSession("repo", "bind", "s-abc");
+		await manager.bindSession("repo", created.worktree, "s-abc");
 		expect(flushState).toHaveBeenCalledTimes(1);
 		expect((await manager.resolveSessionWorktree("repo", "s-abc"))?.id).toBe("bind");
 		expect(await manager.resolveSessionWorktree("repo", "s-unknown")).toBeUndefined();
@@ -1488,7 +1498,7 @@ describe("worktree manager (real git integration)", () => {
 
 			const created = await manager.create(workspace, { id: "reused" });
 			if (!created.ok) throw new Error(created.detail ?? created.error);
-			await manager.bindSession("repo", "reused", "s-1");
+			await manager.bindSession("repo", created.worktree, "s-1");
 			expect(await listOne()).not.toHaveProperty("cleanupSkipped");
 
 			const scratch = join(created.worktree.path, "scratch.txt");

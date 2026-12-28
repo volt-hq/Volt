@@ -160,7 +160,7 @@ describe("worktree conversation placement (conversation open)", () => {
 		const hello = createConversationHello({ target: "new", worktreeId: "fix-login" });
 
 		const opened = await resolveConversationOpen(hello, authorization, services);
-		expect(resolveWorktree).toHaveBeenCalledExactlyOnceWith("ws", hello, "new-session-1", null);
+		expect(resolveWorktree).toHaveBeenCalledExactlyOnceWith("ws", hello, "new-session-1", "missing");
 		expect(opened).toMatchObject({
 			sessionId: "new-session-1",
 			selection: { kind: "created", sessionId: "new-session-1" },
@@ -188,8 +188,8 @@ describe("worktree conversation placement (conversation open)", () => {
 		// Trust is the registered (parent) workspace's, for the resources the checkout holds (#1034).
 		expect(projectTrusted).toHaveBeenCalledWith(authorization.workspace, worktreePath);
 		expect(await isStored("new-session-1")).toBe(true);
-		expect(bindWorktreeSession).toHaveBeenCalledExactlyOnceWith("ws", "fix-login", "new-session-1");
-		expect(prepareWorktreeRuntime).toHaveBeenCalledExactlyOnceWith("ws", "fix-login", "new-session-1");
+		expect(bindWorktreeSession).toHaveBeenCalledExactlyOnceWith("ws", worktree, "new-session-1");
+		expect(prepareWorktreeRuntime).toHaveBeenCalledExactlyOnceWith("ws", worktree, "new-session-1");
 		expect(preparations).toEqual([{ published: true, released: false }]);
 
 		// A reattach to the same conversation must not re-bind.
@@ -379,7 +379,7 @@ describe("worktree conversation placement (conversation open)", () => {
 		});
 		expect(bindWorktreeSession).not.toHaveBeenCalled();
 		// The checkout is pinned (and restored if archived) for the spawn.
-		expect(prepareWorktreeRuntime).toHaveBeenCalledExactlyOnceWith("ws", "fix-login", "s-resume");
+		expect(prepareWorktreeRuntime).toHaveBeenCalledExactlyOnceWith("ws", worktree, "s-resume");
 	});
 
 	it("target last resolves the binding via the client's last session id", async () => {
@@ -387,7 +387,7 @@ describe("worktree conversation placement (conversation open)", () => {
 		const { services } = createServices({ resolveWorktree });
 		const hello = createConversationHello({ target: "last" });
 		await resolveConversationOpen(hello, authorization, services);
-		expect(resolveWorktree).toHaveBeenCalledExactlyOnceWith("ws", hello, "s-last", null);
+		expect(resolveWorktree).toHaveBeenCalledExactlyOnceWith("ws", hello, "s-last", "missing");
 	});
 
 	it("created_after_missing under a resolved worktree binds the replacement session id (#83)", async () => {
@@ -398,11 +398,11 @@ describe("worktree conversation placement (conversation open)", () => {
 
 		const opened = await resolveConversationOpen(hello, authorization, services);
 
-		expect(resolveWorktree).toHaveBeenCalledExactlyOnceWith("ws", hello, "s-last", null);
+		expect(resolveWorktree).toHaveBeenCalledExactlyOnceWith("ws", hello, "s-last", "missing");
 		expect(opened.selection).toMatchObject({ kind: "created_after_missing", requestedSessionId: "s-last" });
 		expect(opened.sessionId).not.toBe("s-last");
 		await opened.prepare(1);
-		expect(bindWorktreeSession).toHaveBeenCalledExactlyOnceWith("ws", "fix-login", opened.sessionId);
+		expect(bindWorktreeSession).toHaveBeenCalledExactlyOnceWith("ws", worktree, opened.sessionId);
 	});
 
 	it("fails the spawn of a new worktree session whose binding fails, releasing the worktree pin", async () => {

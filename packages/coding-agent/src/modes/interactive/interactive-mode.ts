@@ -235,7 +235,12 @@ import { StartupHeaderComponent } from "./components/logo.ts";
 import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
-import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import {
+	DISCARD_DRAFT,
+	type PlanDetailsAction,
+	PlanDetailsComponent,
+	PlanStatusComponent,
+} from "./components/plan-status.ts";
 import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
@@ -247,6 +252,7 @@ import {
 } from "./components/session-selector.ts";
 import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
+import { SubagentPicker, WorkEditorContainer } from "./components/subagent-picker.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
@@ -372,6 +378,24 @@ export interface TuiSettingsScope {
 	readonly profile?: string;
 }
 
+/** The trust path can differ from the directory a worktree loads its resources from. */
+interface ResolvedSettingsScope extends TuiSettingsScope {
+	readonly trustPath: string | undefined;
+}
+
+interface ConversationDisplayOptions {
+	readonly afresh: boolean;
+	/** A move draws the transcript before the host confirms the destination's project trust. */
+	readonly scope?: ResolvedSettingsScope | undefined;
+}
+
+const SAVED_TRUST_GUIDANCE =
+	"This conversation keeps its current trust while its worker holds it open, even if you quit and reattach.\n" +
+	"For a fresh conversation, run volt in this project without resuming.\n" +
+	"For a saved conversation, detach all clients and wait for the worker to release it (normally after 30 idle minutes with no work running). Then run volt -r from your shell to reopen it.\n" +
+	"If trust selects a different sessionDir, add --session-dir <original-directory> to use the original store.\n" +
+	"In either case, Volt checks trust again. It uses the saved decision when trust is needed and no override or extension decides first.";
+
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN"]);
 
 function isDeadTerminalError(error: unknown): boolean {
@@ -382,6 +406,7 @@ function isDeadTerminalError(error: unknown): boolean {
 	return code !== undefined && DEAD_TERMINAL_ERROR_CODES.has(code);
 }
 
+const PLAN_COMPLETE_STATUS = "Plan complete · /plan-details to view";
 const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 /** Idle time after settlement before the transcript records when work finished. */
 const WORK_SUMMARY_IDLE_MS = 60_000;
@@ -706,7 +731,7 @@ export class InteractiveMode {
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
-	/** Last observed plan identity/phase, used to announce a live active-to-completed transition once. */
+	/** Last observed plan identity/phase, used to announce live completion once. */
 	private lastObservedPlan: { id: string; phase: PlanPhase } | undefined;
 	/** Completed plans stay in the client fold but are only shown on request. */
 	private revealedCompletedPlanId: string | undefined;
@@ -714,7 +739,7 @@ export class InteractiveMode {
 	private editor: EditorComponent;
 	private readonly composerBorder: ComposerBorderAnimator;
 	private fdPath: string | undefined;
-	private editorContainer: Container;
+	private editorContainer: WorkEditorContainer;
 	private footer: FooterComponent;
 	// Stored so the same manager can be injected into the editor, selectors, and dialogs.
 	private keybindings: KeybindingsManager;
@@ -750,20 +775,20 @@ export class InteractiveMode {
 	private workTicker: ReturnType<typeof setInterval> | undefined;
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
+	private subagentOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
 	private imageLightbox: ImageLightbox | undefined;
 	private imageLightboxOverlay: OverlayHandle | undefined;
 	private dismissImageLightbox: (() => void) | undefined;
 	private readonly draftImages = new DraftImageStore();
 	private readonly imageAttachmentStrip: ImageAttachmentStrip;
-	/** Fullscreen's tabs of open and unread work, above the editor. */
+	/** Fullscreen's tabs of open work and the selected tab, above the editor. */
 	private readonly workTabStrip = new WorkTabStrip({
 		source: () => this.work,
 		activeTab: () => this.workTab?.workId ?? MAIN_WORK_TAB,
-		callReturned: (item) => this.work.callReturned(item),
+		editor: () => this.editorContainer,
 		requestRender: () => this.ui.requestRender(),
 		onSelect: (tabId) => this.selectWorkTab(tabId),
-		onDismiss: () => this.pruneWorkTabs(),
 		onOpenInspector: () => this.showWorkInspector(),
 	});
 	/** The work tab shown in place of the transcript, with its bar in place of the editor; undefined on `Main`. */
@@ -866,7 +891,6 @@ export class InteractiveMode {
 
 	// Extension UI state
 	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionSelectorRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionInput: ExtensionInputComponent | undefined = undefined;
 	private extensionInputRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
@@ -917,8 +941,8 @@ export class InteractiveMode {
 	private readonly latestSettingsEdits = new Map<string, symbol>();
 	/** Where the TUI's settings were read: the conversation's cwd, project trust, and settings profile. */
 	private settingsScope: TuiSettingsScope;
-	/** Whether the chat shows the project trust warning of the conversation it shows. */
-	private trustWarningShown = false;
+	/** A move can draw this warning before the destination's trust is known. */
+	private trustWarning: { spacer: Spacer | undefined; text: Text } | undefined;
 	/**
 	 * What the TUI waits for from its host, shown in the status area: an
 	 * open's progress (the daemon starting, a worker starting), and a lost
@@ -1028,7 +1052,8 @@ export class InteractiveMode {
 		});
 		this.defaultEditor.borderSideRenderer = (side) => this.composerBorder.renderSide(side);
 		this.editor = this.defaultEditor;
-		this.editorContainer = new Container();
+		this.workTabStrip.count.onOpen = () => this.toggleSubagentPicker();
+		this.editorContainer = new WorkEditorContainer(this.workTabStrip.count);
 		this.editorContainer.addChild(this.editor as Component);
 		this.imageAttachmentStrip = new ImageAttachmentStrip({
 			getAttachments: () => this.draftImages.activeInText(this.editor.getText()),
@@ -1062,7 +1087,7 @@ export class InteractiveMode {
 		);
 		this.footerContainer.addChild(this.footer);
 		const workTabStatus = new WorkTabStatus(
-			() => this.workTabStrip.works(),
+			() => this.workTabStrip.works().filter(({ item }) => item.kind !== "subagent"),
 			() => this.nextWorkTab() !== undefined,
 		);
 		this.footerContainer.addChild({
@@ -1532,7 +1557,7 @@ export class InteractiveMode {
 		this.changelogMarkdown = this.getChangelogForDisplay();
 		this.connected = true;
 		this.clientConnected.resolve();
-		this.showConversation({ afresh: false });
+		this.showConversation({ afresh: false, scope });
 		this.showLoadReports("start", this.keybindings.getError());
 		this.showModelScope(models);
 	}
@@ -2509,12 +2534,14 @@ export class InteractiveMode {
 	 * trust its host decided for it (`conversation_info`), and the settings
 	 * profile (`settings`); undefined when the client could not tell.
 	 */
-	private async readSettingsScope(): Promise<TuiSettingsScope | undefined> {
+	private async readSettingsScope(): Promise<ResolvedSettingsScope | undefined> {
 		const client = this.store.client;
 		try {
 			const [info, settings] = await Promise.all([client.query("conversation_info"), client.query("settings")]);
+			const { projectCwd, trustPath } = resolveConversationProject(getAgentDir(), info.cwd);
 			return {
-				cwd: resolveConversationProject(getAgentDir(), info.cwd).projectCwd,
+				cwd: projectCwd,
+				trustPath,
 				projectTrusted: info.projectTrusted,
 				...(settings.profile === "" ? {} : { profile: settings.profile }),
 			};
@@ -2663,9 +2690,11 @@ export class InteractiveMode {
 		]);
 		if (conversation === undefined || this.store.conversation !== conversation) return;
 		if (resources !== undefined) this.resources = resources;
-		if (scope !== undefined && (await this.followSettings(scope))) {
-			this.applyRuntimeSettings();
-			if (!this.trustWarningShown) this.renderProjectTrustWarningIfNeeded();
+		if (scope !== undefined) {
+			const changed = await this.followSettings(scope);
+			if (this.store.conversation !== conversation) return;
+			if (changed) this.applyRuntimeSettings();
+			if (changed || this.trustWarning) this.renderProjectTrustWarningIfNeeded(scope);
 		}
 		this.registerThemes();
 		this.applyConfiguredTheme();
@@ -2697,7 +2726,7 @@ export class InteractiveMode {
 	 * and the changelog. What was said while it opened goes below that.
 	 * Rendering resumes once it shows.
 	 */
-	private showConversation(options: { afresh: boolean }): void {
+	private showConversation(options: ConversationDisplayOptions): void {
 		this.movingSince = undefined;
 		const said = this.rowsBeforeOpening === undefined ? [] : this.chatContainer.takeAfter(this.rowsBeforeOpening);
 		this.rowsBeforeOpening = undefined;
@@ -2724,7 +2753,7 @@ export class InteractiveMode {
 		this.refreshPlanningUi();
 		this.syncStatus();
 		this.updateTerminalTitle();
-		this.renderTranscript({ afresh: options.afresh });
+		this.renderTranscript(options);
 		for (const row of said) this.chatContainer.addChild(row);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
@@ -2891,7 +2920,7 @@ export class InteractiveMode {
 	 * messages in the editor's history, the project trust warning, and how
 	 * often the conversation was compacted.
 	 */
-	private renderTranscript(options: { afresh: boolean }): void {
+	private renderTranscript(options: ConversationDisplayOptions): void {
 		if (options.afresh) this.transcript.showAnotherLog();
 		else this.transcript.show();
 		for (const entry of this.store.transcript()) {
@@ -2903,8 +2932,8 @@ export class InteractiveMode {
 					: message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 			if (text) this.editor.addToHistory?.(text);
 		}
-		this.trustWarningShown = false;
-		this.renderProjectTrustWarningIfNeeded();
+		this.trustWarning = undefined;
+		this.renderProjectTrustWarningIfNeeded(options.scope);
 		const compactionCount = this.store.state.entries.filter((entry) => entry.type === "compaction").length;
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
@@ -3614,22 +3643,29 @@ export class InteractiveMode {
 				return;
 			}
 
+			this.leaveWorkViews();
+			// A live host question can open over a local selector. Each returns to what it covered.
+			const restore = {
+				view: this.activeView,
+				focus: this.ui.getFocusedComponent(),
+				selector: this.extensionSelector,
+			};
 			let settled = false;
 			const settle = (outcome: HostPromptOutcome) => {
 				if (settled) return;
 				settled = true;
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
-				this.hideExtensionSelector();
+				selector.dispose();
+				this.extensionSelector = restore.selector;
+				this.activateView(restore.view, restore.focus ?? this.editor);
 				resolve(outcome);
 			};
 			const dismiss = () => settle({ kind: "dismissed" });
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.leaveWorkViews();
-			this.extensionSelectorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
-			this.extensionSelector = new ExtensionSelectorComponent(
+			const selector = new ExtensionSelectorComponent(
 				title,
 				options,
 				(value) => settle({ kind: "answered", value }),
@@ -3642,25 +3678,9 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
+			this.extensionSelector = selector;
+			this.activateView(this.createQuestionView(selector), selector);
 		});
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(): void {
-		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionSelector = undefined;
-		const restore = this.extensionSelectorRestore;
-		this.extensionSelectorRestore = undefined;
-		if (restore) this.activateView(restore.view, restore.focus ?? this.editor);
-		else {
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		}
 	}
 
 	/**
@@ -4043,7 +4063,21 @@ export class InteractiveMode {
 			) {
 				return { consume: true };
 			}
+			if (
+				this.keybindings.matches(data, "app.work.subagents") &&
+				this.ui.mode === "fullscreen" &&
+				this.activeView === this.conversationView &&
+				this.offersWorkTabs() &&
+				(this.subagentOverlay?.isFocused() || (!this.ui.hasOverlay() && this.workTabStrip.agents().length > 0))
+			) {
+				if (!isKeyRelease(data) && !isKeyRepeat(data)) this.toggleSubagentPicker();
+				return { consume: true };
+			}
 			if (this.keybindings.matches(data, "app.work.tab.next")) {
+				if (this.subagentOverlay?.isFocused()) {
+					if (isKeyRelease(data) || isKeyRepeat(data)) return { consume: true };
+					this.closeSubagentPicker();
+				}
 				const next = this.nextWorkTab();
 				if (next !== undefined) {
 					if (!isKeyRelease(data) && !isKeyRepeat(data)) this.selectWorkTab(next);
@@ -4270,8 +4304,7 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/plan-close") {
-				this.editor.setText("");
-				await this.closeFinishedPlan();
+				await this.closePlan();
 				return;
 			}
 			if (text === "/settings") {
@@ -4358,6 +4391,18 @@ export class InteractiveMode {
 			}
 			if (text === "/transcript") {
 				this.editor.setText("");
+				const renderer = this.renderer;
+				if (renderer.mode === "regular") {
+					// Paint the cleared editor before the viewer saves the screen. Removing the suggestion
+					// must not clear shell scrollback that the transcript cannot replay.
+					const clearOnShrink = renderer.getClearOnShrink();
+					renderer.setClearOnShrink(false);
+					try {
+						renderer.renderNow();
+					} finally {
+						renderer.setClearOnShrink(clearOnShrink);
+					}
+				}
 				this.openTranscriptViewer();
 				return;
 			}
@@ -4937,25 +4982,48 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private renderProjectTrustWarningIfNeeded(): void {
-		if (this.settingsScope.projectTrusted || !hasTrustRequiringProjectResources(this.settingsScope.cwd)) {
+	private renderProjectTrustWarningIfNeeded(scope: ResolvedSettingsScope | undefined): void {
+		const previous = this.trustWarning;
+		// Regular mode may have committed the provisional warning above a resume or compaction notice.
+		if (previous && this.chatContainer.hasScrollback) this.chatContainer.requestReplay();
+		// Until the scope arrives, the previous settings tell us where to leave room, not what the new conversation trusts.
+		const { cwd, projectTrusted } = scope ?? this.settingsScope;
+		if (projectTrusted || !hasTrustRequiringProjectResources(cwd)) {
+			if (previous) {
+				if (previous.spacer) this.chatContainer.removeChild(previous.spacer);
+				this.chatContainer.removeChild(previous.text);
+				this.trustWarning = undefined;
+			}
 			return;
 		}
-		this.trustWarningShown = true;
-
-		if (this.chatContainer.children.length > 0) {
-			this.chatContainer.addChild(new Spacer(1));
+		const ignored = "Project .volt resources and packages are ignored.";
+		let message =
+			scope === undefined
+				? "Volt hasn't confirmed project trust for this conversation."
+				: `This project is not trusted. ${ignored}`;
+		if (scope?.trustPath !== undefined) {
+			try {
+				const saved = new ProjectTrustStore(getAgentDir()).getEntry(scope.trustPath);
+				if (saved?.decision) {
+					message = `Trust is already saved, but this conversation is still untrusted. ${ignored}\n${SAVED_TRUST_GUIDANCE}`;
+				} else {
+					message += " Use /trust to save a trust decision.";
+				}
+			} catch {
+				// If the store is unreadable, report only the conversation's current restriction.
+			}
 		}
-		this.chatContainer.addChild(
-			new Text(
-				theme.fg(
-					"warning",
-					"This project is not trusted. Project .volt resources and packages are ignored. Use /trust to save a trust decision, then restart volt.",
-				),
-				1,
-				0,
-			),
-		);
+		const warning = theme.fg("warning", message);
+		if (previous) {
+			previous.text.setText(warning);
+			this.chatContainer.markDirty(previous.text);
+			return;
+		}
+		const spacer = this.chatContainer.children.length > 0 ? new Spacer(1) : undefined;
+		const text = new Text(warning, 1, 0);
+		if (spacer) this.chatContainer.addChild(spacer);
+		this.chatContainer.addChild(text);
+		this.trustWarning = { spacer, text };
 	}
 
 	// =========================================================================
@@ -5489,7 +5557,16 @@ export class InteractiveMode {
 			await this.store.settled();
 			await this.store.client.intent("start_goal", objective ? { objective } : {});
 		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
+			let message = error instanceof Error ? error.message : String(error);
+			const phase =
+				objective && /^Finish or discard the (draft|ready|active) plan before starting a goal$/.exec(message)?.[1];
+			if (phase) {
+				const pane = keyDisplayText("app.plan.togglePane") || "/plan-details";
+				if (phase === "active") message += ". Use /plan to return to draft first";
+				const change = phase === "ready" ? "Change Plan, then " : "";
+				message += `. Open the plan with ${pane} and choose ${change}${DISCARD_DRAFT}, or use /plan-close on a draft.`;
+			}
+			this.showError(message);
 			// An objective can be long: a refused one is not lost, unless the user went on typing.
 			if (!this.editor.getText()) this.editor.setText(text);
 		}
@@ -5498,8 +5575,12 @@ export class InteractiveMode {
 	private handlePlanningStateChanged(planning: PlanningState): void {
 		const previous = this.lastObservedPlan;
 		const plan = planning.plan;
-		if (plan?.phase === "completed" && previous?.id === plan.id && previous.phase === "active") {
-			this.showStatus("Plan complete · /plan-details to view");
+		if (
+			plan?.phase === "completed" &&
+			previous?.id === plan.id &&
+			(previous.phase === "active" || previous.phase === "ready")
+		) {
+			this.showStatus(PLAN_COMPLETE_STATUS);
 		}
 		this.refreshPlanningUi(planning);
 	}
@@ -5712,20 +5793,60 @@ export class InteractiveMode {
 		}
 	}
 
-	private async closeFinishedPlan(): Promise<void> {
+	private async discardDraft(plan: PlanState): Promise<void> {
+		// Let the selector restore the editor, not the plan view, even on cancellation or rejection.
+		this.closePlanDetails();
+		const { conversation, state, client } = this.store;
+		const { sessionGeneration } = client;
+		const expectedOrdinal = state.ordinal;
+		const { id: planId, revision: expectedRevision } = plan;
+		const running = () => this.runActive() || this.store.phase?.operation === "turn";
+		const wait = "Wait for the current run to finish before discarding the draft";
+		if (running()) return this.showWarning(wait);
+		if (!conversation || sessionGeneration === undefined) {
+			return this.showWarning("No conversation to discard the draft from");
+		}
+		const choice = await this.showExtensionSelector(
+			`Discard draft "${plan.title?.trim() || "Untitled plan"}" (revision ${expectedRevision})?`,
+			["Keep draft", DISCARD_DRAFT],
+		);
+		if (choice !== DISCARD_DRAFT) return;
+		try {
+			// A reconnect sends queued intents before the snapshot that can reveal a different log.
+			await client.caughtUp();
+			if (running()) return this.showWarning(wait);
+			const current = this.planning().plan;
+			if (
+				client.disconnected ||
+				client.sessionGeneration !== sessionGeneration ||
+				this.store.conversation !== conversation ||
+				current?.phase !== "draft" ||
+				current.id !== planId ||
+				current.revision !== expectedRevision
+			) {
+				this.showWarning("The conversation or draft changed; reopen the plan before discarding");
+				return;
+			}
+			// Only the host can distinguish a branch move from unrelated entries since the question opened.
+			await client.intent("plan_discard", { planId, expectedRevision }, { conversation, expectedOrdinal });
+			this.showStatus("Draft discarded");
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private async closePlan(): Promise<void> {
 		const plan = this.planning().plan;
 		if (!plan) {
 			this.showStatus("No plan to close");
 			return;
 		}
+		if (plan.phase === "draft") return this.discardDraft(plan);
 		if (this.runActive()) {
 			this.showWarning("Wait for the current run to finish before closing the plan");
 			return;
 		}
 		switch (plan.phase) {
-			case "draft":
-				this.showWarning("This plan is still a draft; keep refining it or submit it in Plan mode");
-				return;
 			case "ready":
 				this.showWarning(
 					`This plan is ready; choose Execute Plan or Change Plan in the plan pane (${keyText("app.plan.togglePane")})`,
@@ -5747,8 +5868,8 @@ export class InteractiveMode {
 	}
 
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
-		if (action === "close") {
-			await this.closeFinishedPlan();
+		if (action === "close" || action === "discard") {
+			await this.closePlan();
 			return;
 		}
 		const plan = this.planning().plan;
@@ -5769,6 +5890,18 @@ export class InteractiveMode {
 			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
 			// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
 			if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
+			const approved = this.planning().plan;
+			if (
+				approved?.id !== plan.id ||
+				approved.execution?.approvedRevision !== plan.revision ||
+				approved.execution.strategy !== action ||
+				approved.execution.targetSessionId !== this.store.conversation
+			)
+				return;
+			// In place, the live transition announces completion. A new session opens on the completed snapshot.
+			if (approved.phase === "completed" && accepted.conversation !== undefined)
+				this.showStatus(PLAN_COMPLETE_STATUS);
+			if (approved.phase !== "active") return;
 			this.showStatus(
 				accepted.conversation !== undefined
 					? `Executing plan in session ${accepted.conversation}`
@@ -6105,6 +6238,7 @@ export class InteractiveMode {
 	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
+		this.closeSubagentPicker();
 		if (previousUi.hasOverlayEntries) return false;
 
 		const focus = previousUi.getFocusedComponent();
@@ -6164,7 +6298,8 @@ export class InteractiveMode {
 			view = this.loadingView;
 		}
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
-		if (focus === this.workInspector || focus === this.workTabBar) focus = this.editor;
+		if (focus === this.workInspector || focus === this.workTabBar || focus instanceof SubagentPicker)
+			focus = this.editor;
 		this.leaveWorkViews();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
 		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
@@ -6237,6 +6372,7 @@ export class InteractiveMode {
 
 	/** Return to the conversation from what shows its work: the inspector closes, and `Main` shows. */
 	private leaveWorkViews(): void {
+		this.closeSubagentPicker();
 		this.dismissWorkInspector?.();
 		this.dismissImageLightbox?.();
 		this.showMainTab();
@@ -6256,6 +6392,43 @@ export class InteractiveMode {
 	private offersWorkTabs(): boolean {
 		const shown = this.editorContainer.children[0];
 		return shown === this.editor || shown === this.workTabBar;
+	}
+
+	private closeSubagentPicker(): void {
+		this.subagentOverlay?.hide();
+		this.subagentOverlay = undefined;
+	}
+
+	private toggleSubagentPicker(): void {
+		if (this.subagentOverlay) {
+			this.closeSubagentPicker();
+			return;
+		}
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		const close = () => this.closeSubagentPicker();
+		const picker = new SubagentPicker(
+			{
+				agents: () => this.workTabStrip.agents(),
+				requestRender: () => this.ui.requestRender(),
+				onCancel: close,
+				onSelect: (id) => {
+					close();
+					this.selectWorkTab(id);
+				},
+			},
+			this.workTab?.workId,
+		);
+		this.subagentOverlay = this.ui.showOverlay(picker, {
+			width: 52,
+			maxHeight: 10,
+			popup: {
+				anchor: () =>
+					this.subagentOverlay?.isFocused() && this.offersWorkTabs() ? this.workTabStrip.count.anchor : undefined,
+				onHeight: (rows) => picker.setHeight(rows),
+				onWheel: (direction) => picker.scroll(direction),
+				onDismiss: close,
+			},
+		});
 	}
 
 	/** The tab `app.work.tab.next` goes to; undefined where it switches none, and the key opens the inspector. */
@@ -6338,44 +6511,45 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The work changed: a tab opened on a job moves on to the first subagent the job started, and one whose work the
-	 * client no longer holds gives way to `Main`. In fullscreen the strip reads every change, also while something
-	 * covers it: only a subagent it saw open is unread once it ended.
+	 * A wrapper job's tab follows its first open subagent. A selected tab stays visible after its work ends
+	 * until the user leaves it or the client no longer holds the work.
 	 */
 	private syncWorkTabs(): void {
 		// Between two snapshots the client holds nothing.
 		if (this.store.state === emptyClientState()) return;
-		if (this.workTabViews.size === 0 && this.ui.mode !== "fullscreen") return;
+		if (this.subagentOverlay && this.workTabStrip.agents().length === 0) this.closeSubagentPicker();
+		if (this.workTabViews.size === 0) return;
 		const shown = this.workTab?.workId;
 		if (shown !== undefined) {
-			const started = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown)
-				?.members[0];
-			if (started) this.selectWorkTab(started.item.workId);
+			const group = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown);
+			const openMember = group?.members.find(({ item }) => item.outcome === undefined);
+			if (openMember) this.selectWorkTab(openMember.item.workId);
 			else if (this.work.item(shown) === undefined) this.showMainTab();
 		}
 		this.pruneWorkTabs();
 	}
 
-	/** Forget the visited tabs whose pill is gone. */
+	/** Forget unselected tabs whose pill is gone. */
 	private pruneWorkTabs(): void {
 		const pills = new Set(this.workTabStrip.works().map((view) => view.item.workId));
 		for (const [workId, view] of this.workTabViews) {
-			if (pills.has(workId)) continue;
+			if (view === this.workTab || pills.has(workId)) continue;
 			view.dispose();
 			this.workTabViews.delete(workId);
 		}
 	}
 
-	/** Show `Main` and forget every visited tab and what is unread: another log shows, or the TUI stops. */
+	/** Show `Main` and forget every visited tab: another log shows, or the TUI stops. */
 	private closeWorkTabs(): void {
+		this.closeSubagentPicker();
 		this.showMainTab();
 		for (const view of this.workTabViews.values()) view.dispose();
 		this.workTabViews.clear();
-		this.workTabStrip.forget();
 	}
 
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
 	private showWorkInspector(workId?: string): void {
+		this.closeSubagentPicker();
 		// Not over a conversation the TUI is leaving: rendering waits, or the loading screen shows.
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.workOverlay) {
@@ -6490,7 +6664,7 @@ export class InteractiveMode {
 				getTerminalRows: () => this.ui.terminal.rows,
 				getCurrentWorkspaceName: () => this.connector.daemonWorkspaceName(),
 				getCurrentWorkspacePath: () => conversation.cwd,
-				currentSessionId: conversation.id,
+				getCurrentSessionId: () => this.store.conversation,
 				requestRender: () => this.ui.requestRender(),
 				copyText: copyToClipboard,
 				onClose: done,
@@ -7113,7 +7287,7 @@ export class InteractiveMode {
 					trustStore.setMany(selection.updates);
 					done();
 					this.showStatus(
-						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. Restart volt for this to take effect.`,
+						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. ${SAVED_TRUST_GUIDANCE}`,
 					);
 				},
 				onCancel: () => {
@@ -8458,6 +8632,7 @@ export class InteractiveMode {
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
 		const inspectImages = this.getAppKeyDisplay("app.images.inspect");
+		const pickSubagent = this.getAppKeyDisplay("app.work.subagents");
 		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
 		const cancelWorkTab = this.getAppKeyDisplay("app.work.tab.cancel");
@@ -8478,6 +8653,7 @@ export class InteractiveMode {
 					{ key: toggleAgentMode, action: "Toggle Build / Plan mode" },
 					{ key: togglePlanPane, action: "Switch conversation / plan pane focus" },
 					{ key: cycleThinkingLevel, action: "Cycle thinking level" },
+					{ key: pickSubagent, action: "Toggle live subagent picker in fullscreen" },
 					{ key: nextWorkTab, action: "Next work tab in fullscreen: Main, subagents, jobs" },
 					{ key: openWork, action: "Inspect work: jobs, subagents, reviews" },
 				],
@@ -8539,7 +8715,7 @@ export class InteractiveMode {
 					{ key: cancelWorkTab, action: "In a work tab: cancel its work, after confirmation" },
 					{ key: showWorkTabDetail, action: "In a work tab: show its details in the work inspector" },
 					{ key: followWorkTab, action: "In a work tab: pause or follow the latest text" },
-					{ key: "× / middle click", action: "Dismiss a finished subagent's tab" },
+					{ key: "Click agent count", action: "Scroll the picker and click a row to view its transcript" },
 					{ key: `${focusPanels} (empty editor)`, action: "Focus extension panel actions" },
 					{ key: "/", action: "Slash commands" },
 					{ key: "!", action: "Run bash command" },

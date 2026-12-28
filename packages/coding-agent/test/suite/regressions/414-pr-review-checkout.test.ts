@@ -37,8 +37,8 @@ import { SessionManager } from "../../../src/core/session-manager.ts";
 import { PrReviewCheckoutManager, type PrReviewPreparationRequest } from "../../../src/daemon/pr-review-checkout.ts";
 import { runPrReviewGit } from "../../../src/daemon/pr-review-git.ts";
 import {
+	getWorktreeCheckoutPath as checkoutPathForNonce,
 	createDefaultWorktreeGitRunner,
-	getWorktreeCheckoutPath,
 	WorktreeManager,
 } from "../../../src/daemon/worktree-manager.ts";
 import * as checkoutCleanliness from "../../../src/utils/pr-review-clean-checkout.ts";
@@ -47,6 +47,9 @@ import { gitFixture } from "../../utilities/git-fixture.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
 
+const checkoutNonce = () => "ab0123456789abcd";
+const getWorktreeCheckoutPath = (agentDir: string, workspace: string, id: string) =>
+	checkoutPathForNonce(agentDir, workspace, id, checkoutNonce());
 let gitSeed: ReturnType<typeof createPrReviewGitSeed>;
 beforeAll(() => {
 	gitSeed = createPrReviewGitSeed("base\n", "head");
@@ -94,7 +97,7 @@ async function fixture(nested = false, fileBacked = true, workspaceName = "proje
 	);
 	const audit = new IrohRemoteAuditLogger({ path: join(root, "audit.jsonl") });
 	const agentDir = join(root, "agent");
-	const worktrees = new WorktreeManager({ agentDir, stateManager: state, auditLogger: audit });
+	const worktrees = new WorktreeManager({ agentDir, stateManager: state, auditLogger: audit, checkoutNonce });
 	const target: ResolvedPullRequestCheckout = {
 		pullRequest: {
 			provider: "github",
@@ -274,6 +277,7 @@ describe("#414 prepared PR checkouts", () => {
 			expect(git(f.source, "rev-parse", "HEAD")).toBe(f.base);
 			expect(git(f.source, "branch", "--show-current")).toBe("main");
 			expect(git(f.source, "status", "--porcelain")).toBe(before);
+			expect(record.prReviewLaunches![0].placement.cwd).toBe(record.path);
 			expect(prepared.workingDirectory).toBe(nested ? "nested" : undefined);
 			expect(JSON.stringify(prepared)).not.toContain(f.root);
 			await expect(
@@ -294,6 +298,7 @@ describe("#414 prepared PR checkouts", () => {
 		]);
 		expect(first).toEqual(second);
 		expect(first).toMatchObject({ disposition: "reused", worktreeId: "existing" });
+		expect((await f.state.listWorktrees())[0].prReviewLaunches![0].placement.cwd).toBe(candidatePath);
 		const restartedState = new IrohRemoteHostStateManager({ statePath: f.statePath });
 		const restarted = new PrReviewCheckoutManager({ ...f.options, stateManager: restartedState });
 		expect(await restarted.prepare(f.workspace, f.request, f.authority)).toEqual(first);
@@ -401,11 +406,7 @@ describe("#414 prepared PR checkouts", () => {
 				f.authority,
 			);
 			if (!placement) throw new Error("missing placement");
-			const reservation = await worktrees.beginRuntimePreparation(
-				f.workspace.name,
-				first.worktreeId,
-				request.sessionId,
-			);
+			const reservation = await worktrees.beginRuntimePreparation(f.workspace.name, persisted[0], request.sessionId);
 			try {
 				const session = await SessionManager.create(placement.cwd, f.sessionDir, { id: request.sessionId });
 				f.sessions.push(session);
@@ -426,11 +427,7 @@ describe("#414 prepared PR checkouts", () => {
 		const record = (await f.state.listWorktrees())[0];
 		const placement = record.prReviewLaunches![0].placement;
 		expect(await f.worktrees.remove(f.workspace, prepared.worktreeId)).toEqual({ ok: false, error: "worktree_busy" });
-		const reservation = await f.worktrees.beginRuntimePreparation(
-			f.workspace.name,
-			prepared.worktreeId,
-			f.request.sessionId,
-		);
+		const reservation = await f.worktrees.beginRuntimePreparation(f.workspace.name, record, f.request.sessionId);
 		try {
 			expect(await f.worktrees.remove(f.workspace, prepared.worktreeId, { force: true })).toEqual({
 				ok: false,
@@ -444,9 +441,9 @@ describe("#414 prepared PR checkouts", () => {
 		expect(await f.worktrees.remove(f.workspace, prepared.worktreeId, { force: true })).toEqual({ ok: true });
 		expect(existsSync(record.path)).toBe(false);
 		expect(await f.state.listWorktrees()).toEqual([]);
-		await expect(
-			f.worktrees.beginRuntimePreparation(f.workspace.name, prepared.worktreeId, f.request.sessionId),
-		).rejects.toThrow("unavailable");
+		await expect(f.worktrees.beginRuntimePreparation(f.workspace.name, record, f.request.sessionId)).rejects.toThrow(
+			"unavailable",
+		);
 		await expect(f.manager.bind(f.workspace, session.logWriter, placement, f.authority)).rejects.toMatchObject({
 			code: "review_preparation_conflict",
 		});
@@ -710,10 +707,11 @@ describe("#414 prepared PR checkouts", () => {
 		const f = await fixture();
 		const path = join(f.root, "existing");
 		git(f.source, "worktree", "add", path, "topic");
-		await f.worktrees.adopt(f.workspace, { path, id: "existing" });
+		const adopted = await f.worktrees.adopt(f.workspace, { path, id: "existing" });
+		if (!adopted.ok) throw new Error(adopted.error);
 		if (kind === "dirty") writeFileSync(join(path, "untracked"), "work");
 		if (kind === "busy") {
-			await f.worktrees.bindSession(f.workspace.name, "existing", "unrelated");
+			await f.worktrees.bindSession(f.workspace.name, adopted.worktree, "unrelated");
 			f.busySessions.add("unrelated");
 		}
 		if (kind === "head") git(path, "checkout", "--detach", f.base);
@@ -805,7 +803,7 @@ describe("#414 prepared PR checkouts", () => {
 		expect(readFileSync(join(path, "value.txt"), "utf8")).toBe("PR head\n");
 	});
 
-	it("preserves unowned deterministic path collisions instead of adopting or deleting them", async () => {
+	it("preserves unowned generated path collisions instead of adopting or deleting them", async () => {
 		const f = await fixture();
 		const id = `review-${createHash("sha256").update(f.request.sessionId).digest("hex").slice(0, 24)}`;
 		const path = getWorktreeCheckoutPath(f.options.agentDir, f.workspace.path, id);
@@ -1053,6 +1051,7 @@ describe("#414 prepared PR checkouts", () => {
 			agentDir: f.options.agentDir,
 			stateManager: state,
 			auditLogger: f.audit,
+			checkoutNonce,
 		});
 		const manager = new PrReviewCheckoutManager({ ...f.options, stateManager: state, worktrees });
 		await expect(manager.prepare(f.workspace, f.request, f.authority)).rejects.toMatchObject({
@@ -1082,7 +1081,7 @@ describe("#414 prepared PR checkouts", () => {
 			if (!placement) throw new Error("missing placement");
 			const reservation = await f.worktrees.beginRuntimePreparation(
 				f.workspace.name,
-				prepared.worktreeId,
+				(await f.state.listWorktrees())[0],
 				f.request.sessionId,
 			);
 			const session = await SessionManager.create(placement.cwd, f.sessionDir, { id: f.request.sessionId });
@@ -1108,13 +1107,11 @@ describe("#414 prepared PR checkouts", () => {
 	it("retains a prepared checkout on late failure and prevents another runtime from claiming its reservation", async () => {
 		const f = await fixture();
 		const prepared = await f.manager.prepare(f.workspace, f.request, f.authority);
-		await expect(f.worktrees.beginRuntimePreparation(f.workspace.name, prepared.worktreeId, "other")).rejects.toThrow(
-			"unavailable",
-		);
-		await expect(f.worktrees.bindSession(f.workspace.name, prepared.worktreeId, "other")).rejects.toThrow(
-			"unavailable",
-		);
 		const record = (await f.state.listWorktrees())[0];
+		await expect(f.worktrees.beginRuntimePreparation(f.workspace.name, record, "other")).rejects.toThrow(
+			"unavailable",
+		);
+		await expect(f.worktrees.bindSession(f.workspace.name, record, "other")).rejects.toThrow("unavailable");
 		writeFileSync(join(record.path, "dirty"), "late edit");
 		await expect(
 			f.manager.admit(f.workspace, f.request.sessionId, prepared.worktreeId, undefined, f.authority),

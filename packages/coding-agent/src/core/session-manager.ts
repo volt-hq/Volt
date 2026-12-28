@@ -627,6 +627,15 @@ export async function listSessionLocations(
 	});
 }
 
+// Only a manager reopening a durable log has a prior home. Its effective cwd (including
+// the header it exposes) can be overridden; keep the indexed location from the locked read.
+const resumedLocations = new WeakMap<SessionManager, Pick<SessionLocation, "cwd" | "cwdKey" | "created">>();
+
+/** @internal Original placement for host admission, not exposed through the SDK. */
+export function resumedSessionLocation(manager: SessionManager) {
+	return resumedLocations.get(manager);
+}
+
 /** @internal The session `sessionId` of `sessionDir`, with its canonical cwd; not exported from the package entry point. */
 export async function findSessionLocation(sessionDir: string, sessionId: string): Promise<SessionLocation | undefined> {
 	const result = await findSessionSummaryById(sessionDir, sessionId);
@@ -1971,6 +1980,11 @@ export class SessionManager {
 			const snapshot = log.takeOpenedSnapshot();
 			const manager = new SessionManager(cwdOverride ?? snapshot.session.cwd, log.ref.sessionDirectory, true);
 			manager._loadStoreSnapshot(snapshot, cwdOverride ?? snapshot.session.cwd);
+			resumedLocations.set(manager, {
+				cwd: snapshot.session.cwd,
+				cwdKey: snapshot.session.cwdKey,
+				created: new Date(snapshot.session.createdAt),
+			});
 			manager.storeId = log.ref.storeId;
 			manager._attachLog(log);
 			return manager;

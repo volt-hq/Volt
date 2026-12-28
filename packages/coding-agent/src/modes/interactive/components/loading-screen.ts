@@ -2,6 +2,7 @@ import {
 	type Component,
 	createRenderFrame,
 	type RenderFrame,
+	sliceByColumn,
 	type TUI,
 	truncateToWidth,
 	visibleWidth,
@@ -218,7 +219,7 @@ export class LoadingScreenComponent implements Component {
 		const centered = (line: string, lineWidth = visibleWidth(line)): string =>
 			" ".repeat(Math.max(0, Math.floor((width - lineWidth) / 2))) + line;
 
-		const messageText = truncateToWidth(this.message, width, "");
+		const messageText = sliceByColumn(this.message, 0, width, true);
 		const impact = this.animation.snapImpactAt(elapsed);
 		const styledMessage = snapPulseText(messageText, impact, {
 			progress: this.animation.snapPulseProgressAt(elapsed),

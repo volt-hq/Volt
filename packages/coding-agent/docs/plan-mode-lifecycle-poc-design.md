@@ -12,11 +12,13 @@ no plan -> draft -> ready -> active -> completed
                   |        +-> draft (explicit replan; approval removed)
                   +-> draft (user requests changes)
 
-ready -> handed_off (clear-context execution source)
+ready -> completed (explicit approval with no unfinished leaves)
+ready -> handed_off (clear-context source)
 ```
 
 - `draft` and `ready` have no execution metadata.
 - `active`, `completed`, and `handed_off` require execution metadata.
+- Approval and progress use the same rule: a nonempty checklist is `completed` if every executable leaf is complete, otherwise `active`. Even when replanning leaves only completed work, submission still waits at `ready` for explicit approval. Approval commits the Build snapshot in one revision, preserving statuses and evidence. Clear Context still selects a new linked conversation and records `handed_off` in the source.
 - Entering Plan mode during active execution is treated as an explicit replan transition, not a mode-only mutation.
 - Entering Plan mode after completion or handoff starts a new plan.
 - Every transition is revision-fenced and every committed state passes the same structural parser used for restored state. Current execution also passes sequential-cursor validation at progress, activation, and handoff boundaries, before a new execution session is created.
@@ -81,7 +83,7 @@ Volt derives these privileged instructions from committed planning state on the 
 Canonical state reaches the model through append-only context:
 
 - planning tool results return plan ID, revision, phase, and steps
-- both execution strategies persist one complete activation checkpoint from the active plan, including actual statuses and notes
+- when work remains, both approval strategies persist one execution checkpoint with the active plan's statuses and notes; direct completion returns `started: false` and neither sends nor queues an execution message, even for redirect recovery
 - host-driven transitions such as Change Plan and manual Plan-mode re-entry persist a checkpoint
 - compaction appends a fresh checkpoint after the new context boundary
 - restoration adds a checkpoint only when the current revision is absent from retained tool results or prior checkpoints

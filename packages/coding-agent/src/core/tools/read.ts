@@ -1,9 +1,9 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
+import { type BigIntStats, constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import type { Api, ImageContent, Model, TextContent } from "@hansjm10/volt-ai";
-import { constants } from "fs";
 import { access as fsAccess, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { formatDimensionNote, resizeImage } from "../../utils/image-resize.ts";
@@ -11,7 +11,11 @@ import { detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile } fr
 import type { ToolDefinition } from "../extensions/types.ts";
 import { resolveReadPathAsync, resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentRead } from "./presenters.ts";
-import { getRepositoryObservationContext, RepositoryObservationError } from "./repository-observation.ts";
+import {
+	getRepositoryObservationContext,
+	type RepositoryObservation,
+	RepositoryObservationError,
+} from "./repository-observation.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
 
@@ -62,6 +66,14 @@ function getNonVisionImageNote(model: Model<Api> | undefined): string | undefine
 	return "[Current model does not support images. The image will be omitted from this request.]";
 }
 
+function unsupportedInput(): RepositoryObservationError {
+	return new RepositoryObservationError(
+		"unsupported",
+		"non_text_input",
+		"Binary and image reads are unsupported in repository observations",
+	);
+}
+
 export function createReadToolDefinition(
 	cwd: string,
 	options?: ReadToolOptions,
@@ -84,6 +96,7 @@ export function createReadToolDefinition(
 			ctx?,
 		) {
 			const observation = getRepositoryObservationContext();
+			const captureGoalRead = observation?.captureGoalRead;
 			return new Promise<{ content: (TextContent | ImageContent)[]; details?: ReadToolDetails }>(
 				(resolve, reject) => {
 					if (signal?.aborted) {
@@ -94,7 +107,7 @@ export function createReadToolDefinition(
 					const onAbort = () => {
 						aborted = true;
 						// Managed work keeps ownership until the in-flight file operation has drained.
-						if (!observation || observation.goalCheck) reject(new Error("Operation aborted"));
+						if (!observation || captureGoalRead) reject(new Error("Operation aborted"));
 					};
 					signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -121,23 +134,55 @@ export function createReadToolDefinition(
 							await ops.access(readPath);
 							if (aborted) throw new Error("Operation aborted");
 							// Native managed reads sniff the actual read buffer, without a second file read.
-							const mimeType =
+							const backendMimeType =
 								!canonicalPath && ops.detectImageMimeType ? await ops.detectImageMimeType(readPath) : undefined;
 							if (aborted) throw new Error("Operation aborted");
-							if (observation && mimeType) {
-								throw new RepositoryObservationError(
-									"unsupported",
-									"non_text_input",
-									"Binary and image reads are unsupported in repository observations",
-								);
-							}
+							if (observation && !captureGoalRead && backendMimeType) throw unsupportedInput();
+							// Pin both the result and its revision to one read, including images and logs with control bytes.
+							let buffer: Buffer;
+							let readStat: BigIntStats | undefined;
+							if (expected || (canonicalPath && captureGoalRead)) {
+								// A cached path could now name a FIFO with no writer.
+								const flags = expected ? "r" : constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+								const file = await open(readPath, flags);
+								try {
+									if (expected) {
+										const stat = await file.stat();
+										if (stat.dev !== expected.device || stat.ino !== expected.inode)
+											throw new RepositoryObservationError(
+												"invalidated",
+												"resource_changed",
+												"Skill resource identity changed",
+											);
+									} else {
+										readStat = await file.stat({ bigint: true });
+										if (!readStat.isFile())
+											throw Object.assign(new Error("Not a regular file"), { code: "ERR_NOT_REGULAR_FILE" });
+									}
+									if (aborted) throw new Error("Operation aborted");
+									buffer = await file.readFile();
+								} finally {
+									await file.close();
+								}
+							} else buffer = await ops.readFile(readPath);
+							if (aborted) throw new Error("Operation aborted");
+							const image = observation && detectSupportedImageMimeType(buffer);
+							const mimeType = canonicalPath ? image : backendMimeType;
+							const nonText =
+								observation &&
+								(image ||
+									!isUtf8(buffer) ||
+									buffer.some((byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 12 && byte !== 13));
+							if (nonText && !captureGoalRead) throw unsupportedInput();
+							const source = canonicalPath && {
+								path: canonicalPath,
+								revision: `sha256:${createHash("sha256").update(buffer).digest("hex")}`,
+							};
+							let excerpt: RepositoryObservation | undefined;
 							let content: (TextContent | ImageContent)[];
 							let details: ReadToolDetails | undefined;
 							const nonVisionImageNote = getNonVisionImageNote(ctx?.model);
 							if (mimeType) {
-								// Read image as binary.
-								const buffer = await ops.readFile(readPath);
-								if (aborted) throw new Error("Operation aborted");
 								if (options?.autoResizeImages ?? true) {
 									// Resize image if needed before sending it back to the model.
 									const resized = await resizeImage(buffer, mimeType);
@@ -165,42 +210,6 @@ export function createReadToolDefinition(
 									];
 								}
 							} else {
-								// Check the opened descriptor: a cached path could now name a FIFO with no writer.
-								let buffer: Buffer;
-								if (expected || (canonicalPath && observation?.goalCheck)) {
-									const flags = expected ? "r" : constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
-									const file = await open(readPath, flags);
-									try {
-										const stat = await file.stat();
-										if (aborted) throw new Error("Operation aborted");
-										if (observation?.goalCheck && !stat.isFile())
-											throw Object.assign(new Error("Not a regular file"), { code: "ERR_NOT_REGULAR_FILE" });
-										if (expected && (stat.dev !== expected.device || stat.ino !== expected.inode))
-											throw new RepositoryObservationError(
-												"invalidated",
-												"resource_changed",
-												"Skill resource identity changed",
-											);
-										buffer = await file.readFile();
-									} finally {
-										await file.close();
-									}
-								} else buffer = await ops.readFile(readPath);
-								if (aborted) throw new Error("Operation aborted");
-								if (
-									observation &&
-									(detectSupportedImageMimeType(buffer) ||
-										!isUtf8(buffer) ||
-										buffer.some(
-											(byte) => byte < 32 && byte !== 9 && byte !== 10 && byte !== 12 && byte !== 13,
-										))
-								) {
-									throw new RepositoryObservationError(
-										"unsupported",
-										"non_text_input",
-										"Binary and image reads are unsupported in repository observations",
-									);
-								}
 								const textContent = buffer.toString("utf-8");
 								const allLines = textContent.split("\n");
 								const totalFileLines = allLines.length;
@@ -223,23 +232,17 @@ export function createReadToolDefinition(
 								}
 								// Apply truncation, respecting both line and byte limits.
 								const truncation = truncateHead(selectedContent);
-								if (observation && canonicalPath) {
-									const currentPath = await realpath(absolutePath).catch(() => undefined);
-									if (aborted) throw new Error("Operation aborted");
-									// A retarget during the read makes identity unverifiable, not a local fallback.
-									if (currentPath === canonicalPath) {
-										observation.capture({
-											kind: "read",
-											path: canonicalPath,
-											text: truncation.content,
-											startLine: startLineDisplay,
-											endLine: startLine + truncation.outputLines,
-											revision: `sha256:${createHash("sha256").update(buffer).digest("hex")}`,
-											truncated:
-												truncation.truncated ||
-												(userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length),
-										});
-									}
+								if (source && !nonText) {
+									excerpt = {
+										kind: "read",
+										...source,
+										text: truncation.content,
+										startLine: startLineDisplay,
+										endLine: startLine + truncation.outputLines,
+										truncated:
+											truncation.truncated ||
+											(userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length),
+									};
 								}
 								let outputText: string;
 								if (truncation.firstLineExceedsLimit) {
@@ -270,6 +273,21 @@ export function createReadToolDefinition(
 								content = [{ type: "text", text: outputText }];
 							}
 
+							if (observation && source) {
+								const currentPath = await realpath(absolutePath).catch(() => undefined);
+								if (aborted) throw new Error("Operation aborted");
+								if (currentPath === source.path) {
+									if (readStat) captureGoalRead?.({ ...source, stat: readStat });
+									if (excerpt) observation.capture(excerpt);
+								} else if (captureGoalRead) {
+									// Never issue a citation for bytes that no longer belong to the requested path.
+									throw new RepositoryObservationError(
+										"invalidated",
+										"resource_changed",
+										"File changed during read",
+									);
+								}
+							}
 							if (aborted) throw new Error("Operation aborted");
 							resolve({ content, ...(details === undefined ? {} : { details }) });
 						} catch (error) {

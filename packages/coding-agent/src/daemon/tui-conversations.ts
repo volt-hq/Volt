@@ -105,6 +105,7 @@ import {
 	RelayRegistry,
 } from "./relay-stream.ts";
 import { sensitiveDirectoryReason } from "./sensitive-directory.ts";
+import { unavailableWorktreeMessage } from "./session-worktree.ts";
 import {
 	type LiveWorker,
 	WorkerOpenError,
@@ -119,7 +120,8 @@ import {
 	splitWorkerEnvironment,
 } from "./worker-spawn-options.ts";
 import { findStoredSessionLocation, type SessionPlacement, type WorkspaceSessions } from "./workspace-sessions.ts";
-import { isPathUnderWorktreesRoot } from "./worktree-manager.ts";
+import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
+import { isPathUnderWorktreesRoot } from "./worktree-path.ts";
 
 type ConversationOpenRequest = Extract<ControlRequest, { type: "conversation_open" }>;
 type ProjectTrustPreflightRequest = Extract<ControlRequest, { type: "project_trust_preflight" }>;
@@ -271,9 +273,25 @@ export class TuiConversations {
 		if (this.stopping.signal.aborted) return refuse("shutting_down", "The daemon is shutting down");
 		const invalid = checkWorkerSpawnOptions(request.spawn, request.target);
 		if (invalid !== undefined) return refuse("invalid_request", invalid);
+		let checkoutLock: ReturnType<typeof tryAcquireWorktreeLock>;
 		try {
 			const resolved = await this.resolve(request, connection.connectionId);
+			const { worktree, root } = resolved.placement;
 			const workspaceName = resolved.placement.workspace.name;
+			if (worktree) {
+				// Bridge placement through worker selection and binding, including forks created here.
+				checkoutLock = tryAcquireWorktreeLock(this.options.agentDir, worktree.path, true);
+				const current = (await this.registeredPlacement(root))?.worktree;
+				if (
+					!checkoutLock ||
+					current?.path !== worktree.path ||
+					current.workspaceName !== workspaceName ||
+					current.id !== worktree.id ||
+					current.checkoutArchive
+				) {
+					throw new TuiOpenError("session_unavailable", "The selected checkout is no longer available");
+				}
+			}
 			const generation = this.options.currentGeneration(workspaceName);
 			if (generation === undefined) throw new TuiOpenError("workspace_unavailable", "The workspace is unregistered");
 			const { config, env } = request.spawn;
@@ -298,7 +316,6 @@ export class TuiConversations {
 				},
 			);
 			// A session created in a managed worktree stays bound to it across daemon restarts (#83).
-			const worktree = resolved.placement.worktree;
 			if (worktree !== undefined) {
 				const ref = opened.sessionRef;
 				// Resume can supply the missing store of an ID-only binding. Do not
@@ -341,6 +358,8 @@ export class TuiConversations {
 			if (error instanceof TuiOpenError) return refuse(error.code, error.message);
 			if (error instanceof WorkerOpenError) return refuse(error.outcome ?? "open_failed", error.message);
 			return refuse("open_failed", errorMessage(error));
+		} finally {
+			checkoutLock?.close();
 		}
 	}
 
@@ -658,6 +677,9 @@ export class TuiConversations {
 		if (target.kind === "session") {
 			const directory = target.sessionDir ?? defaultDirectory;
 			const stored = await findStoredSessionLocation(directory, target.sessionId);
+			if (stored && isPathUnderWorktreesRoot(this.options.agentDir, stored.cwdKey)) {
+				return this.resolveStored(stored, target.cwdOverride, request);
+			}
 			const cwdOverride =
 				stored === undefined
 					? target.cwdOverride
@@ -665,7 +687,7 @@ export class TuiConversations {
 			const hostingWorkspace = this.options.workers.workspaceHosting(target.sessionId);
 			const workspace = this.options.workspaces().find((candidate) => candidate.name === hostingWorkspace);
 			if (stored !== undefined && (workspace === undefined || (await this.belongsTo(workspace, stored.cwd)))) {
-				return this.resolveStored(stored.ref, stored.cwd, cwdOverride, request);
+				return this.resolveStored(stored, cwdOverride, request);
 			}
 			if (workspace === undefined) throw new TuiOpenError("session_not_found", "No such conversation");
 			// A conversation a worker hosts, joined where it runs: one not stored there (a `--no-session` one, or one a
@@ -680,14 +702,27 @@ export class TuiConversations {
 					if (stored === undefined) {
 						throw new TuiOpenError("session_not_found", "The conversation is not stored");
 					}
-					const reopened = await this.resolveStored(stored.ref, stored.cwd, cwdOverride, request);
+					const reopened = await this.resolveStored(stored, cwdOverride, request);
 					return reopened.prepare(generation);
 				},
 			};
 		}
+		const sessionDir = target.sessionDir ?? defaultDirectory;
+		if (target.kind === "new" && target.sessionId !== undefined && spawn.persist && target.sessionDir !== undefined) {
+			// Only an explicit store is known before the worker decides project trust and settings.
+			const existing = await findStoredSessionLocation(sessionDir, target.sessionId);
+			if (existing && isPathUnderWorktreesRoot(this.options.agentDir, existing.cwdKey)) {
+				return this.resolveStored(existing, spawn.cwd, request);
+			}
+			if (existing) {
+				if (existing.cwdKey !== (await realPathOrUndefined(spawn.cwd))) {
+					throw new TuiOpenError("session_exists", "A conversation with that id is stored for another directory");
+				}
+				return this.resolveStored(existing, undefined, request);
+			}
+		}
 		const cwd = await realDirectory(spawn.cwd);
 		const placement = await this.placement(cwd, request);
-		const sessionDir = target.sessionDir ?? defaultDirectory;
 		if (target.kind === "new") {
 			if (!spawn.persist) {
 				if (target.sessionId !== undefined) {
@@ -707,16 +742,6 @@ export class TuiConversations {
 			// `--session-id` does; one it has for another directory names that conversation, which never moves here.
 			// Without one, the store is the worker's to choose once it decided the project's trust: the TUI looked
 			// the id up there already.
-			const existing =
-				target.sessionId === undefined || target.sessionDir === undefined
-					? undefined
-					: await findStoredSessionLocation(target.sessionDir, target.sessionId);
-			if (existing !== undefined) {
-				if (existing.cwdKey !== cwd) {
-					throw new TuiOpenError("session_exists", "A conversation with that id is stored for another directory");
-				}
-				return this.resolveStored(existing.ref, existing.cwd, undefined, request);
-			}
 			if (target.sessionId !== undefined && this.options.workers.workspaceHosting(target.sessionId) !== undefined) {
 				return this.resolve(
 					{ ...request, target: { kind: "session", sessionId: target.sessionId, sessionDir } },
@@ -812,15 +837,34 @@ export class TuiConversations {
 
 	/** A stored conversation, run in (the real path of) its own working directory or `cwdOverride`. */
 	private async resolveStored(
-		ref: SessionReference,
-		storedCwd: string,
+		stored: SessionLocation,
 		cwdOverride: string | undefined,
 		request: ConversationOpenRequest,
 	): Promise<ResolvedOpen> {
-		// Placement needs only the indexed cwd; the owning worker validates and loads the transcript.
-		// The conversation runs in the real directory its root was resolved from, not through a link re-pointed later.
-		const cwd = await realDirectory(cwdOverride ?? storedCwd);
-		const placement = await this.placement(cwd, request);
+		const { ref, cwd: storedCwd, cwdKey } = stored;
+		// A managed home is never redirected or auto-registered, even on a reconnect or a same-id retry.
+		const managed =
+			isPathUnderWorktreesRoot(this.options.agentDir, cwdKey) ||
+			isPathUnderWorktreesRoot(this.options.agentDir, storedCwd);
+		let cwd: string;
+		let placement: Placement;
+		if (managed) {
+			const owned = (await this.options.sessions.placements()).placeSession(stored);
+			const directory = await realDirectory(storedCwd).catch(() => undefined);
+			if (
+				!owned?.worktree ||
+				owned.worktree.checkoutArchive ||
+				directory !== cwdKey ||
+				(cwdOverride !== undefined && (await realPathOrUndefined(cwdOverride)) !== directory)
+			) {
+				throw new TuiOpenError("session_unavailable", await unavailableWorktreeMessage(ref));
+			}
+			cwd = directory;
+			placement = owned;
+		} else {
+			cwd = await realDirectory(cwdOverride ?? storedCwd);
+			placement = await this.placement(cwd, request);
+		}
 		return {
 			placement,
 			sessionId: ref.sessionId,
@@ -918,7 +962,7 @@ export class TuiConversations {
 				previous.sessionId,
 			);
 			if (info === undefined) return undefined;
-			const placement = (await this.options.sessions.placements()).place(info.cwdKey);
+			const placement = (await this.options.sessions.placements()).placeSession(info);
 			return placement?.workspace.name === resolved.placement.workspace.name ? info.ref : undefined;
 		} catch {
 			return undefined;
@@ -931,7 +975,12 @@ export class TuiConversations {
 	 * containing it, else a workspace registered for it (D17).
 	 */
 	private async placement(cwd: string, request: TuiSpawnRequest): Promise<Placement> {
-		return (await this.registeredPlacement(cwd)) ?? this.register(cwd, request);
+		const placement = await this.registeredPlacement(cwd);
+		// A stored conversation under the managed root can only reopen in a recorded checkout.
+		if (request.spawn.persist && !placement?.worktree && isPathUnderWorktreesRoot(this.options.agentDir, cwd)) {
+			throw new TuiOpenError("session_unavailable", "The directory is not in a registered worktree checkout");
+		}
+		return placement ?? this.register(cwd, request);
 	}
 
 	/** Where the real directory `cwd` runs among what is registered: `placement` without registering anything. */

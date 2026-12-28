@@ -81,8 +81,10 @@ describe("createInteractiveTui", () => {
 		});
 		let stableUi: TUI;
 		const invalidatedModes: TuiMode[] = [];
+		const inputs: string[] = [];
 		const component: Component & { focused: boolean } = {
 			focused: false,
+			handleInput: (data) => inputs.push(data),
 			render: () => createRenderFrame(["content"]),
 			invalidate: () => invalidatedModes.push(stableUi.mode),
 		};
@@ -114,6 +116,7 @@ describe("createInteractiveTui", () => {
 		invalidatedModes.length = 0;
 		context.sessionRenderSuspension = stableUi.suspendRendering();
 		expect(prototype.switchTuiMode.call(context, "fullscreen")).toBe(true);
+		terminal.sendInput("x");
 		await terminal.waitForRender();
 
 		expect(stableUi.mode).toBe("fullscreen");
@@ -124,10 +127,15 @@ describe("createInteractiveTui", () => {
 		expect(new Set(invalidatedModes)).toEqual(new Set(["fullscreen"]));
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
 		expect(context.renderer.getRenderMetrics().frames).toBe(0);
+		expect(inputs).toEqual(["x"]);
+		expect(terminal.writes.join("")).not.toMatch(/\x1b\[\?(?:1049|1000|1002|1003|1006)h/);
 		context.sessionRenderSuspension?.release();
 		context.sessionRenderSuspension = undefined;
 		await terminal.waitForRender();
 		expect(context.renderer.getRenderMetrics().frames).toBeGreaterThan(0);
+		expect(terminal.writes.filter((data) => data.includes("\x1b[?1049h"))).toHaveLength(1);
+		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
+		expect(inputs).toEqual(["x"]);
 
 		prototype.stopInteractiveTui.call(context, "resume-hint");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
