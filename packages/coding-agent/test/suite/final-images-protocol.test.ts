@@ -40,7 +40,11 @@ it.each(["local", "remote"])(
 						...target,
 						stream: pair.host,
 						grant: { schemaVersion: 1, revision: 1, capabilities: [...REMOTE_CAPABILITIES] },
-						redaction: { workspacePath: h.tempDir, remoteWorkspacePath: "/workspace" },
+						redaction: {
+							workspacePath: h.tempDir,
+							remoteWorkspacePath: "/workspace",
+							additionalRedactedPaths: ["/src"],
+						},
 						redirect: {},
 					})
 				: serveConnection(createIrohRpcTransport({ stream: pair.host }), localProfile, target);
@@ -48,9 +52,11 @@ it.each(["local", "remote"])(
 		try {
 			await client.hello();
 			await client.subscribe(conversation.id);
+			// The first redaction pushes the X past the bound, exposing a second root at send time.
+			const caption = `/src ${"x".repeat(240)} /srcX`;
 			const images = [
 				{ path: "a.png", caption: "Before" },
-				{ path: "b.png", caption: "After" },
+				{ path: "b.png", caption },
 			];
 			const bytes = [await encodeSolidPng(2, 2), await encodeSolidPng(3, 2)];
 			for (const [i, { path }] of images.entries()) writeFileSync(join(h.tempDir, path), bytes[i]);
@@ -71,7 +77,10 @@ it.each(["local", "remote"])(
 			expect(streamed.slice(0, 3).map(({ view }) => view.finalImages)).toEqual([undefined, undefined, undefined]);
 			expect(Check(TranscriptItemSchema, view)).toBe(true);
 			expect(view).toMatchObject({ role: "tool", status: "completed", imageCount: 2 });
-			expect(view.finalImages).toEqual([{ caption: "Before" }, { caption: "After" }]);
+			expect(view.finalImages).toEqual([
+				{ caption: "Before" },
+				{ caption: profile === "remote" ? `/workspace ${"x".repeat(240)} /wor` : caption },
+			]);
 			if (profile === "remote") {
 				expect(JSON.stringify(view)).not.toContain("a.png");
 				expect(JSON.stringify(view)).not.toContain(bytes[0].toString("base64"));
@@ -103,6 +112,69 @@ it.each(["local", "remote"])(
 	},
 );
 
+it("only marks hook-edited galleries whose images are content parts 1 and 2", async () => {
+	const layouts = [
+		{ order: [1, 2], parts: [0, 1] },
+		{ order: [0, 0, 1, 2], parts: [2, 3] },
+		{ order: [0, 1, 0, 2], parts: [1, 3] },
+		{ order: [0, 1, 2, 0], parts: [1, 2] },
+	];
+	let index = 0;
+	const h = await createHostHarness({
+		extension(volt) {
+			volt.on("tool_result", (event) => {
+				if (event.toolName === "present") return { content: layouts[index].order.map((i) => event.content[i]) };
+			});
+		},
+	});
+	const conversation = await h.openStartup();
+	const pair = createIrohStreamPair();
+	const connection = serveIrohRemoteConnection({
+		host: h.host,
+		conversation,
+		stream: pair.host,
+		grant: { schemaVersion: 1, revision: 1, capabilities: [...REMOTE_CAPABILITIES] },
+		redaction: { workspacePath: h.tempDir, remoteWorkspacePath: "/workspace" },
+		redirect: {},
+	});
+	const client = connectRemotePhone(pair.phone);
+	try {
+		await client.hello();
+		await client.subscribe(conversation.id);
+		const images = [
+			{ path: "a.png", caption: "One" },
+			{ path: "b.png", caption: "Two" },
+		];
+		const bytes = [encodeSolidPng(2, 2), encodeSolidPng(3, 2)];
+		for (const [i, { path }] of images.entries()) writeFileSync(join(h.tempDir, path), bytes[i]);
+		for (const { parts } of layouts) {
+			h.faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("present", { images }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("Done"),
+			]);
+			await conversation.session.prompt("Compare");
+			const stream = () => toolItems(client.frames.flatMap((f) => (f.type === "entry" ? [f.entry] : [])));
+			await vi.waitFor(() => expect(stream()).toHaveLength(index + 1));
+			const { id: entryId, view } = stream()[index++];
+			expect(view.imageCount).toBe(2);
+			for (const [i, part] of parts.entries()) {
+				const result = await client.query("content", { entryId, part });
+				expect(result).toMatchObject({
+					type: "result",
+					data: { content: { type: "image", data: bytes[i].toString("base64") } },
+				});
+			}
+			expect(view.finalImages).toEqual(
+				parts[0] === 1 && parts[1] === 2 ? [{ caption: "One" }, { caption: "Two" }] : undefined,
+			);
+		}
+	} finally {
+		await connection.close();
+		await client.close();
+		await h.cleanup();
+	}
+});
+
 it("redacts a workspace root inside a caption before bounding the remote text", async () => {
 	const session = SessionManager.inMemory("/src");
 	const id = await session.logWriter.appendMessage({
@@ -111,7 +183,10 @@ it("redacts a workspace root inside a caption before bounding the remote text", 
 		toolName: "present",
 		isError: false,
 		timestamp: 1,
-		content: [{ type: "image", data: "AA==", mimeType: "image/png" }],
+		content: [
+			{ type: "text", text: "Attached" },
+			{ type: "image", data: "AA==", mimeType: "image/png" },
+		],
 		details: { finalImages: [{ caption: `/src/${"x".repeat(251)}` }] },
 	});
 	const set = new SessionPresenters({ tool: () => undefined, message: () => undefined, ownsWork: () => false });
@@ -148,7 +223,10 @@ it("never promotes a failed, hidden, mismatched, malformed or unrelated image re
 			toolName,
 			isError: !!isError,
 			timestamp: 1,
-			content: [{ type: "image", data: "AA==", mimeType: "image/png" }],
+			content: [
+				{ type: "text", text: "Attached" },
+				{ type: "image", data: "AA==", mimeType: "image/png" },
+			],
 			details: finalImages ? { finalImages } : {},
 		});
 		const set = new SessionPresenters({

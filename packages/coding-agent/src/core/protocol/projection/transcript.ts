@@ -253,7 +253,8 @@ function toolResultItem(
 	const args = call === undefined ? undefined : projection.source(call).arguments;
 	const status = message.isError ? "failed" : "completed";
 	const content = toolResultContent(message, projection);
-	const imageCount = messageImages(content).length;
+	const images = messageImages(content);
+	const imageCount = images.length;
 	const presentation = projectToolPresentation(
 		toolName,
 		{
@@ -272,9 +273,14 @@ function toolResultItem(
 		source,
 		projection,
 	);
-	// Validate the saved selection first. Redaction can lengthen captions, so bound them again afterwards.
+	// A marked gallery promises content parts 1..imageCount. Hooks can change the layout
+	// without changing the saved selection. Validate raw captions before redacting them.
 	const selected =
-		!presentation.hidden && entry.type === "message" && entry.message.role === "toolResult"
+		!presentation.hidden &&
+		entry.type === "message" &&
+		entry.message.role === "toolResult" &&
+		content[0]?.type === "text" &&
+		images.every((image, index) => content[index + 1] === image)
 			? selectedFinalImages(entry.message, imageCount)
 			: undefined;
 	const finalImages = selected?.map(({ caption }) =>

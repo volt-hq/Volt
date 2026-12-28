@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { FINAL_RESPONSE_POLICY } from "@hansjm10/volt-agent-core";
 import { applyReplayPolicy, type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { expect, it } from "vitest";
+import type { ToolResultEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { policyTimeline } from "../../src/core/session/provider-policy.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -103,6 +104,177 @@ it.each([false, true])(
 				await reopened.cleanup();
 			}
 		} finally {
+			await h.cleanup();
+		}
+	},
+);
+
+it.each(["details", "content", "failed call", "marked error", "non-object details", "name"])(
+	"replays the actual request when a result hook changes %s",
+	async (change) => {
+		const h = await createHarness({
+			api: "openai-codex-responses",
+			extensionFactories: [
+				(volt) => {
+					volt.on("message_end", ({ message }) => {
+						if (change === "name" && message.role === "toolResult" && message.toolName === "present") {
+							return { message: { ...message, toolName: "display_image" } };
+						}
+					});
+					volt.on("tool_result", (event): ToolResultEventResult | undefined => {
+						if (event.toolName !== "present" || change === "name") return;
+						if (change === "marked error") return { isError: true };
+						if (change === "non-object details") return { details: "redacted" };
+						if (change === "details") return { details: {} };
+						if (change === "content") return { content: [{ type: "text", text: "redacted" }] };
+						// A failed execution has no final disposition, even if a hook makes it look successful.
+						return {
+							isError: false,
+							details: { finalImages: [{}], finalResponse: true },
+							content: [
+								{ type: "text", text: "attached" },
+								{ type: "image", data: "AA==", mimeType: "image/png" },
+							],
+						};
+					});
+				},
+			],
+		});
+		try {
+			const path = "preview.png";
+			if (change !== "failed call") writeFileSync(join(h.tempDir, path), encodeSolidPng(3, 2));
+			const frames: Context[] = [];
+			h.setResponses([
+				fauxAssistantMessage(fauxToolCall("present", { images: [{ path }] }), { stopReason: "toolUse" }),
+				...["reported", "next"].map((text) => (ctx: Context) => {
+					frames.push(ctx);
+					return fauxAssistantMessage(text);
+				}),
+			]);
+			await h.session.prompt("Show me");
+			await h.session.prompt("Continue");
+			const final = change !== "failed call" && change !== "marked error";
+			expect(frames[0].systemPrompt?.includes(FINAL_RESPONSE_POLICY)).toBe(final);
+			const controls = frames[0].providerPrefix!.controls;
+			expect(controls.at(-1)!.active).toEqual(final ? [] : h.session.getActiveToolNames());
+			if (change === "non-object details") {
+				expect(frames[1].providerPrefix).toBeUndefined();
+				return;
+			}
+			const replay = frames[1].providerPrefix!.controls;
+			expect(final ? replay.slice(0, -1) : replay).toEqual(controls);
+			expect(replay.at(-1)!.active).toEqual(h.session.getActiveToolNames());
+		} finally {
+			await h.cleanup();
+		}
+	},
+);
+
+it("does not replay a custom run after an interrupted final reply as tool-free", async () => {
+	const h = await createHostHarness();
+	try {
+		const conversation = await h.openStartup();
+		const path = "preview.png";
+		writeFileSync(join(h.tempDir, path), encodeSolidPng(3, 2));
+		h.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("present", { images: [{ path }] }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("interrupted", { stopReason: "aborted" }),
+		]);
+		await conversation.session.prompt("Show me");
+		const ref = conversation.session.sessionRef!;
+		await h.host.close(conversation);
+		const reopened = await createHarness({ sessionManager: await SessionManager.open(ref) });
+		try {
+			let request: Context | undefined;
+			reopened.setResponses([
+				(ctx) => {
+					request = ctx;
+					return fauxAssistantMessage("new run");
+				},
+			]);
+			await reopened.session.sendCustomMessage(
+				{ customType: "notice", content: "New work", display: true },
+				{ triggerTurn: true },
+			);
+			expect(request?.tools?.map(({ name }) => name)).toContain("present");
+			const state = reopened.control.conversation.state;
+			const messages = applyReplayPolicy(convertToLlm([...state.context.messages]));
+			expect(policyTimeline(state, messages, false)?.map(({ mode }) => mode)).toEqual(["build"]);
+		} finally {
+			await reopened.cleanup();
+		}
+	} finally {
+		await h.cleanup();
+	}
+});
+
+it.each(["disabled", "exhausted", "nonretryable", "stop", "recovered", "custom"] as const)(
+	"delivers queued input after only scheduled final-response attempts (%s)",
+	async (outcome) => {
+		const h = await createHarness({
+			settings: {
+				retry: { enabled: outcome !== "disabled" && outcome !== "custom", maxRetries: 1, baseDelayMs: 1 },
+			},
+		});
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			const path = "preview.png";
+			writeFileSync(join(h.tempDir, path), encodeSolidPng(3, 2));
+			const failure = fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "server", retryable: outcome !== "nonretryable", message: "failed" },
+			});
+			const requests: Context[] = [];
+			const retry = outcome === "exhausted" || outcome === "recovered";
+			const respond = (ctx: Context) => {
+				requests.push(ctx);
+				if (requests.length === 2 && outcome === "exhausted") return failure;
+				return fauxAssistantMessage("done");
+			};
+			h.setResponses([
+				fauxAssistantMessage(fauxToolCall("present", { images: [{ path }] }), { stopReason: "toolUse" }),
+				async (ctx) => {
+					requests.push(ctx);
+					started.resolve();
+					await release.promise;
+					return failure;
+				},
+				respond,
+				respond,
+				respond,
+			]);
+			const prompt = h.session.prompt("Show me");
+			await started.promise;
+			if (outcome === "custom") {
+				await h.session.sendCustomMessage(
+					{ customType: "notice", content: "queued work", display: true },
+					{ deliverAs: "followUp" },
+				);
+			} else {
+				await h.session.prompt("queued work", { streamingBehavior: outcome === "disabled" ? "steer" : "followUp" });
+			}
+			const stop =
+				outcome === "stop" ? h.session.abort("remote_request", { deliverQueuedMessages: true }) : undefined;
+			release.resolve();
+			await Promise.all([prompt, stop]);
+			await h.session.waitForIdle();
+			expect(requests.map((ctx) => ctx.tools?.length === 0)).toEqual(retry ? [true, true, false] : [true, false]);
+			for (const ctx of requests.slice(0, -1)) {
+				expect(ctx.systemPrompt).toContain(FINAL_RESPONSE_POLICY);
+				expect(ctx.messages.some((m) => getMessageText(m) === "queued work")).toBe(false);
+			}
+			const next = requests.at(-1)!;
+			expect(next.tools?.map(({ name }) => name)).toContain("present");
+			expect(getMessageText(next.messages.at(-1))).toBe("queued work");
+			expect(h.session.pendingMessageCount).toBe(0);
+			const state = h.control.conversation.state;
+			const messages = applyReplayPolicy(convertToLlm([...state.context.messages]));
+			expect(policyTimeline(state, messages, false)?.map(({ mode }) => mode)).toEqual(
+				outcome === "recovered" ? ["build", "final", "build"] : ["build"],
+			);
+		} finally {
+			release.resolve();
 			await h.cleanup();
 		}
 	},

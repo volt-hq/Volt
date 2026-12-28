@@ -13,7 +13,6 @@ import {
 } from "@hansjm10/volt-ai";
 import { estimateMessagesTokens } from "../compaction/index.ts";
 import { type ProviderMode, providerMode } from "../planning.ts";
-import { selectedFinalImages } from "../tools/final-images.ts";
 import { endedGoal } from "../tools/goal.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
 
@@ -49,24 +48,43 @@ export function policyTimeline(
 	};
 	let mode: ProviderMode = "build";
 	let cursor = 0;
-	let completing = false;
+	let completing: boolean | undefined = false;
+	let presentCallId: string | undefined;
 	for (const [index, id] of state.branch.entries()) {
 		const entry = state.tree.byId.get(id);
 		if (!entry || !isCoreLogEntry(entry)) continue;
+		if (
+			(entry.type === "custom_message" && entry.startsRun) ||
+			(entry.type === "message" && (entry.startsRun || entry.payload.message.role === "user"))
+		) {
+			completing = false;
+			presentCallId = undefined;
+		}
 		if (entry.type === "planning_state_change") {
 			const { planning } = entry.payload;
 			completing = mode === "approved" && planning.plan?.phase === "completed";
 			mode = providerMode(planning);
 		} else if (entry.type === "message") {
 			const message = entry.payload.message;
-			if (message.role === "user") completing = false;
-			// A goal the host ended has the same planning entry, but no closing report.
-			else if (
-				message.role === "toolResult" &&
-				(endedGoal(message) ||
-					selectedFinalImages(message, message.content.filter((block) => block.type === "image").length))
-			)
-				completing = true;
+			if (message.role === "toolResult") {
+				if (presentCallId !== undefined) {
+					// A message hook can rename the result. Trust only the decision saved after hooks
+					// for the matching call; a non-record replacement cannot carry it.
+					const { details } = message;
+					completing =
+						message.toolCallId === presentCallId &&
+						details &&
+						typeof details === "object" &&
+						"finalResponse" in details &&
+						typeof details.finalResponse === "boolean"
+							? details.finalResponse
+							: undefined;
+					presentCallId = undefined;
+				} else if (endedGoal(message)) {
+					// A goal the host ended has the same planning entry, but no closing report.
+					completing = true;
+				}
+			}
 			if (
 				message.role !== "assistant" ||
 				id === dropEntryId ||
@@ -76,9 +94,12 @@ export function policyTimeline(
 				continue;
 			if (index >= keptFrom) {
 				while (cursor < messages.length && messages[cursor]?.role !== "assistant") cursor++;
-				if (!isDeepStrictEqual(messages[cursor], message)) return undefined;
+				if (completing === undefined || !isDeepStrictEqual(messages[cursor], message)) return undefined;
 				record(cursor++, completing ? "final" : mode);
 			}
+			// A batched present is refused and cannot override a sibling's closing report.
+			const calls = message.content.filter((block) => block.type === "toolCall");
+			presentCallId = calls.length === 1 && calls[0]?.name === "present" ? calls[0].id : undefined;
 			completing = false;
 		}
 	}

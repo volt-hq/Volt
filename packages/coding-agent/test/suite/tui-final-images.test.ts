@@ -1,5 +1,6 @@
 import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { createProviderError, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { resetCapabilitiesCache, setCapabilities } from "@hansjm10/volt-tui";
 import { afterEach, expect, it, vi } from "vitest";
@@ -7,7 +8,13 @@ import type { SettingsManager } from "../../src/core/settings-manager.ts";
 import type { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
 import type { TranscriptView } from "../../src/modes/interactive/client/transcript-view.ts";
 import { encodeSolidPng } from "../utilities/test-images.ts";
-import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
+import {
+	createTuiHarness,
+	type TuiHarness,
+	type TuiHarnessOptions,
+	type TuiModeFixture,
+	waitForScreen,
+} from "./tui-harness.ts";
 
 const EXPAND_TURNS = "\x1bo";
 const before = "Before the change";
@@ -29,9 +36,14 @@ function access(tui: TuiModeFixture) {
 	};
 }
 
-async function start(tuiMode: "regular" | "fullscreen", outcome: "stop" | "aborted" | "error" = "stop") {
+async function start(
+	tuiMode: "regular" | "fullscreen",
+	outcome: "stop" | "aborted" | "error" = "stop",
+	extension?: TuiHarnessOptions["extension"],
+) {
 	setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 	harness = await createTuiHarness({
+		extension,
 		globalSettings: {
 			theme: "dark",
 			quietStartup: true,
@@ -87,6 +99,41 @@ function gallery(tui: TuiModeFixture, folded: boolean) {
 	return frame.images.map((image) => image.contentKey);
 }
 
+function expectFallbacks(tui: TuiModeFixture, first = "1000x60", folded = true) {
+	const rows = access(tui).chatContainer;
+	const frame = (folded ? rows.list : rows).render(screen.columns);
+	const lines = frame.lines.map((line) => stripVTControlCharacters(line).trim()).filter(Boolean);
+	expect(frame.images).toHaveLength(0);
+	expect(lines[lines.indexOf(before) + 1]).toContain(first);
+	expect(lines[lines.indexOf(after) + 1]).toContain("1000x70");
+}
+
+it("keeps an unsupported first image in its own slot when folded and expanded", async () => {
+	// Solid 1000x60 AVIF, in place of the first PNG only.
+	const avif =
+		"AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAfAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAPoAAAAPAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAAnbWRhdAoHGCV+ftsAgDIUFAAAACgAACABxXhQZ7Pv8WRJQIA=";
+	const { tui, host } = await start("fullscreen", "stop", (volt) => {
+		volt.on("tool_result", (event) => {
+			if (event.toolName !== "present") return;
+			return {
+				content: [event.content[0], { type: "image", mimeType: "image/avif", data: avif }, event.content[2]],
+			};
+		});
+	});
+	await waitForScreen(tui, "4 tool calls", before, after, reply);
+	expect(host.startup.session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({
+		content: [{ type: "text" }, { mimeType: "image/avif" }, { mimeType: "image/png" }],
+		details: { finalImages: [{ caption: before }, { caption: after }] },
+	});
+	const { settingsManager, transcript } = access(tui);
+	settingsManager.setShowImages(false);
+	transcript.applyDisplaySettings();
+	expectFallbacks(tui, "[Image 1 unavailable]");
+	tui.terminal.sendInput(EXPAND_TURNS);
+	await waitForScreen(tui, "Final images", before, after);
+	expectFallbacks(tui, "[Image 1 unavailable]", false);
+});
+
 it("keeps only the two selected images through folding, Alt+O, display changes and reopening without files", async () => {
 	const { tui, host } = await start("fullscreen");
 	await waitForScreen(tui, "4 tool calls", before, after, reply);
@@ -104,7 +151,7 @@ it("keeps only the two selected images through folding, Alt+O, display changes a
 	settingsManager.setShowImages(false);
 	transcript.applyDisplaySettings();
 	await waitForScreen(tui, before, after, "[Image:");
-	expect(chatContainer.list.render(110).images).toHaveLength(0);
+	expectFallbacks(tui);
 	settingsManager.setShowImages(true);
 	transcript.applyDisplaySettings();
 	gallery(tui, true);
@@ -120,6 +167,9 @@ it("keeps only the two selected images through folding, Alt+O, display changes a
 	expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
 	await waitForScreen(tui, "4 tool calls", before, after, reply);
 	gallery(tui, true);
+	access(tui).settingsManager.setShowImages(false);
+	access(tui).transcript.applyDisplaySettings();
+	expectFallbacks(tui);
 });
 
 it("shows the images once in regular mode and folds only the work in /transcript", async () => {

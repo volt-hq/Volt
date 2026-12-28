@@ -57,6 +57,11 @@ const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg"
 /** Work states that never change again. */
 const ENDED_WORK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
+function toolCardImage(block: TextContent | ImageContent | undefined): ToolCardImage | undefined {
+	if (block?.type !== "image" || !IMAGE_MIME_TYPES.has(block.mimeType)) return undefined;
+	return { data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] };
+}
+
 export class ToolCallRow implements Component {
 	readonly toolName: string;
 	private readonly ui: TUI;
@@ -248,11 +253,11 @@ export class ToolCallRow implements Component {
 		this.gallery = undefined;
 		const { finalImages } = this.current;
 		if (!finalImages) return;
-		const images = this.images();
 		const nodes: UiNode[] = [];
 		for (const [index, { caption }] of finalImages.entries()) {
 			if (caption) nodes.push({ type: "text", key: `caption:${index}`, text: caption });
-			const image = images[index];
+			// Gallery slots are content parts 1..N. An unsupported format must not shift later captions.
+			const image = toolCardImage(this.current.content?.[index + 1]);
 			nodes.push(
 				image?.data
 					? { type: "image", key: `image:${index}`, ...image }
@@ -266,10 +271,7 @@ export class ToolCallRow implements Component {
 	/** The result's images, passed directly to the TUI image pipeline. */
 	private images(): ToolCardImage[] {
 		if (this.current.state !== "done") return [];
-		const images = (this.current.content ?? []).flatMap((block): ToolCardImage[] => {
-			if (block.type !== "image" || !IMAGE_MIME_TYPES.has(block.mimeType)) return [];
-			return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
-		});
+		const images = (this.current.content ?? []).flatMap((block) => toolCardImage(block) ?? []);
 		// Only presentVideoRead supplies a timestamp list in place of a multi-frame gallery.
 		const frameList =
 			this.toolName === "video_read" &&

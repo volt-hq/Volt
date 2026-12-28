@@ -1316,6 +1316,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				start = next;
 			}
 		} finally {
+			if (run.signal.aborted && this.continuation?.requestAuthority === "final_response")
+				this.continuation = undefined;
 			if (run.retryAttempt > 0) void this.publishRetryEnd(run, false, "Retry cancelled");
 			for (const clientMessageId of run.deliveredInputs) {
 				const waiter = this.inputWaiters.get(clientMessageId);
@@ -1337,7 +1339,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			run.holdPrompts = false;
 			if (this.continuation === undefined && this.inbox.hasPending("prompt")) return this.continueStart();
 		}
-		return this.continuesForInput(run) ? this.continueStart() : undefined;
+		if (!this.continuesForInput(run)) return undefined;
+		// A failed final request with no recovery ended the run. Mark the first queued
+		// delivery as fresh input, even when it is a custom notice rather than a user message.
+		if (run.stopDecision === undefined && run.request?.boundary.requestAuthority === "final_response") {
+			run.committedDelivery = false;
+		}
+		return this.continueStart();
 	}
 
 	/**
@@ -1388,7 +1396,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				return undefined;
 			}
 			run.retryRequest = true;
-			return this.retryStart();
+			return this.retryStart(run);
 		}
 		return await this.compactAndResume(run, followUp.compaction);
 	}
@@ -1410,7 +1418,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			run.retryRequest = true;
 			run.holdPrompts = at === "start";
 			if (lengthStop) run.dropEntryId = compaction.entryId;
-			return this.retryStart();
+			return this.retryStart(run);
 		}
 		return resume === undefined ? undefined : this.continueStart();
 	}
@@ -1421,10 +1429,14 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		return this.publish({ type: "retry_end", attempt, success, ...(error === undefined ? {} : { error }) });
 	}
 
-	private retryStart(): DispatchStart {
+	private retryStart(run: TurnRun): DispatchStart {
 		return {
 			firstDecision: true,
-			requestAuthority: this.continuation?.requestAuthority ?? "provider",
+			// Only a scheduled retry repeats a dispatched final request. Queued input starts fresh.
+			requestAuthority:
+				run.request?.boundary.requestAuthority === "final_response"
+					? "final_response"
+					: (this.continuation?.requestAuthority ?? "provider"),
 			providerRequestPending: true,
 			drainFollowUpsFirst: false,
 		};
@@ -1510,10 +1522,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			const resolved: AgentLoopNextAction =
 				action.type === "pause" ? { ...action, requestAuthority } : { type: "request", reason: "final_response" };
 			await this.publish({ type: "next_action_resolved", action: resolved, requestAuthority });
-			this.continuation = {
-				requestAuthority,
-				providerRequestPending: action.type === "pause" ? providerRequestPending : true,
-			};
+			this.continuation = action.type === "pause" ? { requestAuthority, providerRequestPending } : undefined;
 			return resolved;
 		}
 

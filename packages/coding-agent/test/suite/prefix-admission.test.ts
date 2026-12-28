@@ -147,9 +147,10 @@ it("drops rejected refresh state and refuses a stale recovery after configuratio
 	}
 });
 
-it.each([false, true])(
-	"uses no tools only for the actual final-response request (ignored selector: %s)",
-	async (ignored) => {
+it.each(["normal", "ignored selector", "rejected present sibling"])(
+	"uses no tools only for the actual final-response request (%s)",
+	async (scenario) => {
+		const ignored = scenario === "ignored selector";
 		const h = await createHarness({ api: "openai-codex-responses" });
 		try {
 			const s = h.session;
@@ -172,8 +173,10 @@ it.each([false, true])(
 			});
 			await s.updatePlanProgress(args("in_progress"));
 			const frames: Context[] = [];
+			const calls = [fauxToolCall("update_plan_progress", args("completed"))];
+			if (scenario === "rejected present sibling") calls.push(fauxToolCall("present", { images: [{ path }] }));
 			h.setResponses([
-				fauxAssistantMessage(fauxToolCall("update_plan_progress", args("completed")), { stopReason: "toolUse" }),
+				fauxAssistantMessage(calls, { stopReason: "toolUse" }),
 				...["finished", "next"].map((text) => (ctx: Context) => {
 					frames.push(ctx);
 					if (ignored && text === "finished")

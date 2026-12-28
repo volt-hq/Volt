@@ -50,6 +50,7 @@ import type {
 	LiveItem,
 	LiveValue,
 	OptInLiveValueKind,
+	ProjectedEntry,
 	QueryResult,
 	ToolPresentation,
 	UiNode,
@@ -59,6 +60,7 @@ import {
 	DEFAULT_CONVERSATION_PROJECTION_MAX_ASSISTANT_CUMULATIVE_CONTENT_UTF8_BYTES,
 	diffUiTree,
 	emptyLiveFold,
+	FINAL_IMAGE_CAPTION_MAX,
 	foldLiveCommit,
 	foldLiveFrame,
 	foldLiveItems,
@@ -233,6 +235,16 @@ function truncateStrings(value: unknown, limit: number): unknown {
 		truncated[key] = PRESERVED_KEYS.has(key) ? entry : truncateStrings(entry, limit);
 	}
 	return truncated;
+}
+
+/** Projection can cut a caption at a new path boundary. Rebound the sanitized copy before sizing it. */
+function boundFinalCaptions(entry: ProjectedEntry): void {
+	if (entry.type !== "message" || !entry.view?.finalImages) return;
+	for (const image of entry.view.finalImages) {
+		if (image.caption !== undefined && image.caption.length > FINAL_IMAGE_CAPTION_MAX) {
+			image.caption = Array.from(image.caption).slice(0, FINAL_IMAGE_CAPTION_MAX).join("");
+		}
+	}
 }
 
 /** The last `limit` Unicode scalars of `text`. */
@@ -1013,6 +1025,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 						}
 					}
 					const redacted = sanitize(frame);
+					boundFinalCaptions(redacted.entry);
 					// An entry that cannot fit is skipped: the client's position covers it.
 					return fits(redacted)
 						? redacted
@@ -1023,6 +1036,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 					// The envelope's host-minted log identity is public resume data.
 					// Nested session locators remain stripped by the sanitizer.
 					let redacted = { ...sanitize(frame), sessionGeneration: frame.sessionGeneration };
+					for (const entry of redacted.state.entries) boundFinalCaptions(entry);
 					while (!fits(redacted) && redacted.state.entries.length > 0) {
 						const entries = redacted.state.entries.slice(Math.ceil(redacted.state.entries.length / 4));
 						redacted = { ...redacted, state: { ...redacted.state, entries, earlier: true } };
@@ -1034,6 +1048,9 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 					return sanitize(frame);
 				case "result": {
 					const redacted = sanitize(frame);
+					if (query === "history") {
+						for (const entry of (redacted.data as QueryResult<"history">).entries) boundFinalCaptions(entry);
+					}
 					if (query === "review.files" || query === "review.result") {
 						// Redacting either path can grow an item. Refit the visible prefix against the original totals.
 						const target =
