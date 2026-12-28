@@ -2126,7 +2126,12 @@ describe("Editor component", () => {
 	});
 
 	describe("Autocomplete", () => {
-		describe("suggestions after editing (#1895)", () => {
+		describe("suggestions after editing (#1895, #1997)", () => {
+			function renderMenu(editor: Editor) {
+				const { lines } = editor.render(80);
+				return { height: lines.length, rows: lines.slice(3) };
+			}
+
 			async function openCommandMenu(draft: string, delayRefresh?: Promise<void>) {
 				const editor = new Editor(createTestTUI(), defaultEditorTheme);
 				const commands = new CombinedAutocompleteProvider(
@@ -2155,9 +2160,47 @@ describe("Editor component", () => {
 				for (const char of draft) editor.handleInput(char);
 				await flushAutocomplete();
 				assert.strictEqual(editor.isShowingAutocomplete(), true);
-				const menu = editor.render(80).lines.slice(3).join("\n");
+				const menu = renderMenu(editor).rows.join("\n");
 				assert.match(menu, draft.startsWith("/skill") ? /skill:probe-skill/ : /settings/);
 				return { editor, applied, submitted, refreshes };
+			}
+
+			for (const { draft, key, prefix, labels } of [
+				{ draft: "/s", key: "k", prefix: "/sk", labels: ["skill:probe-skill"] },
+				{ draft: "/st", key: "\x7f", prefix: "/s", labels: ["settings", "skill:probe-skill"] },
+				{ draft: "/s", key: "z", prefix: "/sz", labels: [] },
+			]) {
+				it(`keeps ${draft} suggestions visible but ignores Tab until ${prefix} results arrive`, async () => {
+					const delay = Promise.withResolvers<void>();
+					const { editor, applied, refreshes } = await openCommandMenu(draft, delay.promise);
+					const before = renderMenu(editor);
+					assert.strictEqual(before.rows.length, draft === "/s" ? 2 : 1);
+
+					editor.handleInput(key);
+					assert.deepStrictEqual(renderMenu(editor), before);
+					editor.handleInput("\t");
+					assert.strictEqual(editor.getText(), prefix);
+					await flushAutocomplete();
+					assert.strictEqual(refreshes.length, 1);
+					assert.deepStrictEqual(renderMenu(editor), before);
+					editor.handleInput("\t");
+					assert.deepStrictEqual(applied, []);
+					assert.strictEqual(editor.getText(), prefix);
+					assert.strictEqual(refreshes[0]?.aborted, false);
+
+					delay.resolve();
+					await flushAutocomplete();
+					assert.strictEqual(refreshes.length, 1);
+					const after = renderMenu(editor);
+					assert.strictEqual(after.height, 3 + labels.length);
+					for (const [index, label] of labels.entries()) assert.ok(after.rows[index]?.includes(label));
+					assert.strictEqual(editor.isShowingAutocomplete(), labels.length > 0);
+					if (labels.length > 0) {
+						editor.handleInput("\t");
+						assert.deepStrictEqual(applied, [prefix]);
+						assert.strictEqual(editor.getText(), `/${labels[0]} `);
+					}
+				});
 			}
 
 			for (const draft of ["/settings", "/skill:probe-skill"]) {
@@ -2200,7 +2243,8 @@ describe("Editor component", () => {
 						assert.strictEqual(editor.isShowingAutocomplete(), true);
 					}
 					editor.handleInput(key);
-					assert.doesNotMatch(editor.render(80).lines.join("\n"), /skill:probe-skill/);
+					const menu = renderMenu(editor).rows.join("\n");
+					assert.strictEqual(menu.includes("skill:probe-skill"), Boolean(prefix));
 					editor.handleInput("\t");
 					assert.deepStrictEqual(applied, []);
 					assert.strictEqual(editor.getText(), prefix + suffix);
@@ -2223,9 +2267,11 @@ describe("Editor component", () => {
 				it(`Enter submits the draft while the replacement after ${name} is pending`, async () => {
 					const delay = Promise.withResolvers<void>();
 					const { editor, submitted, applied, refreshes } = await openCommandMenu("/sett", delay.promise);
+					const before = renderMenu(editor);
 					editor.handleInput(key);
 					await flushAutocomplete();
 					assert.strictEqual(refreshes.length, 1);
+					assert.deepStrictEqual(renderMenu(editor), before);
 					editor.handleInput("\r");
 					delay.resolve();
 					await flushAutocomplete();
@@ -2284,6 +2330,7 @@ describe("Editor component", () => {
 					await flushAutocomplete();
 					assert.strictEqual(refreshes[0]?.aborted, false);
 					editor.handleInput(key);
+					assert.deepStrictEqual(renderMenu(editor).rows, []);
 					delay.resolve();
 					await flushAutocomplete();
 					assert.strictEqual(refreshes[0]?.aborted, true);

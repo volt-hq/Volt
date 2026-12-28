@@ -286,7 +286,7 @@ export class Editor implements Component, Focusable {
 	private autocompleteDebouncePattern = buildDebouncePattern(this.autocompleteTriggerCharacters);
 	private autocompleteList: SelectList | undefined;
 	private autocompleteState: "regular" | "force" | null = null;
-	private autocompletePrefix: string = "";
+	private autocompletePrefix: string | undefined;
 	private autocompleteMaxVisible: number = 5;
 	private autocompleteAbort: AbortController | undefined;
 	private autocompleteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -700,7 +700,7 @@ export class Editor implements Component, Focusable {
 		}
 
 		const tab = kb.matches(data, "tui.input.tab");
-		if (tab && !this.autocompleteList) {
+		if (tab && this.autocompletePrefix === undefined) {
 			if (!this.autocompleteState) {
 				this.requestAutocomplete({
 					force: !this.isInSlashCommandName(this.getTextBeforeCursor()),
@@ -710,7 +710,7 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 
-		if (this.autocompleteList) {
+		if (this.autocompleteList && this.autocompletePrefix !== undefined) {
 			if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
 				this.autocompleteList.handleInput(data);
 				return;
@@ -2116,8 +2116,8 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 
-		// Drop the old row immediately, retaining the mode while the replacement is pending.
-		this.clearAutocompleteSelection();
+		// Keep the old list visible but not selectable until the new results arrive.
+		this.autocompletePrefix = undefined;
 		this.requestAutocomplete({ force, explicitTab: false });
 	}
 
@@ -2291,15 +2291,11 @@ export class Editor implements Component, Focusable {
 		this.autocompleteAbort = undefined;
 	}
 
-	private clearAutocompleteSelection(): void {
-		this.autocompleteList = undefined;
-		this.autocompletePrefix = "";
-	}
-
 	private cancelAutocomplete(): void {
 		this.cancelAutocompleteRequest();
 		this.autocompleteState = null;
-		this.clearAutocompleteSelection();
+		this.autocompleteList = undefined;
+		this.autocompletePrefix = undefined;
 	}
 
 	public isShowingAutocomplete(): boolean {
