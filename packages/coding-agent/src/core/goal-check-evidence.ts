@@ -1,5 +1,6 @@
-/** Private, runtime-only evidence for replacement goal checkers. No tool results or model messages are retained. */
+/** Private, runtime-only evidence for goal checks. No tool results or model messages are retained. */
 import { createHash } from "node:crypto";
+import { type BigIntStats, realpathSync, statSync } from "node:fs";
 import type { AgentTool, AgentToolResult } from "@hansjm10/volt-agent-core";
 import { RPC_GOAL_ITEMS_MAX, RPC_GOAL_NOTE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import { type Static, Type } from "typebox";
@@ -9,12 +10,9 @@ import { defineTool, type ToolDefinition } from "./extensions/types.ts";
 import type { GoalState } from "./goal.ts";
 import type { GoalCheckOptions } from "./goal-check.ts";
 import { parseGoalNote } from "./planning.ts";
+import { resolveReadPath } from "./tools/path-utils.ts";
 import { isRecord } from "./tools/present-utils.ts";
-import {
-	getRepositoryObservationContext,
-	RepositoryObservationError,
-	withRepositoryObservation,
-} from "./tools/repository-observation.ts";
+import { getRepositoryObservationContext, withRepositoryObservation } from "./tools/repository-observation.ts";
 
 export const RECORD_TOOL_NAME = "record_goal_outcome";
 const MAX_BYTES = 32 * 1024;
@@ -114,13 +112,24 @@ const recordSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+interface FileProof {
+	canonical: string;
+	stamp: string;
+}
+
+function fileStamp(file: BigIntStats): string {
+	if (!file.isFile()) throw new Error("Not a regular file");
+	return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`;
+}
+
 /** Re-read each distinct request once with this checker's own native tool, without adding messages to its context. */
-async function verified(
-	records: Finding[],
+async function verified<T extends Pick<Finding, "sources">>(
+	records: T[],
 	read: AgentTool | undefined,
 	current: () => boolean,
 	signal?: AbortSignal,
-): Promise<Finding[]> {
+	proof?: Map<string, FileProof>,
+): Promise<T[]> {
 	const files = new Map<string, ReadSource | undefined>();
 	for (const { sources } of records) {
 		for (const { path } of sources) {
@@ -129,13 +138,15 @@ async function verified(
 			files.set(path, undefined);
 			try {
 				const args = read.prepareArguments ? read.prepareArguments({ path }) : { path };
-				const { result, observation } = await withRepositoryObservation(
+				const { result, goalRead } = await withRepositoryObservation(
 					() => read.execute("verify", args, signal),
 					"goal-check",
 				);
 				if (!current()) return [];
-				if (!result.isError && observation?.kind === "read")
-					files.set(path, { path, canonical: observation.path, revision: observation.revision });
+				if (!result.isError && goalRead) {
+					proof?.set(path, { canonical: goalRead.path, stamp: fileStamp(goalRead.stat) });
+					files.set(path, { path, canonical: goalRead.path, revision: goalRead.revision });
+				}
 			} catch {
 				// A missing, unreadable or unsupported input is outstanding, not a failure of the new check.
 			}
@@ -158,11 +169,17 @@ export class GoalReview {
 	private read?: AgentTool;
 	/** Snapshot of the references behind the findings actually shown to this checker. */
 	private readonly priorSources = new Map<string, ReadSource[]>();
+	/** One set per listed outcome, referencing only the bounded handoff and observation windows. */
+	private readonly dependencies = new Map<string, ReadSource[]>();
+	/** Final rereads, keyed by prepared request. Survives checker disposal until planning authorizes the write. */
+	private readonly proof = new Map<string, FileProof>();
 	private readonly remaining = new Set<string>();
 	/** Keep the last gap's cutoff even after resolution: a replacement must still cite contrary evidence. */
 	private readonly gaps = new Map<string, { at: number; open: boolean }>();
-	/** Only reusable metadata is bounded and evictable. The sequence numbers still identify issued labels. */
-	private readonly observations = new Map<number, ReadSource>();
+	/** File labels can be cited again even after falling out of the reusable observation window. */
+	private readonly files = new Map<number, ReadSource>();
+	private fileBytes = 0;
+	private readonly reusableObservations = new Set<number>();
 	private observationBytes = 0;
 	private last = 0;
 	private visible = 0;
@@ -176,7 +193,21 @@ export class GoalReview {
 		this.lease = options.evidence.begin(options);
 	}
 
-	current = (): boolean => this.lease.current() && this.options.inputsCurrent();
+	current = (): boolean => {
+		if (!this.lease.current() || !this.options.inputsCurrent()) return false;
+		// On the commit lane check only path identity and metadata, never the file contents.
+		try {
+			const { cwd, settingsManager } = this.options;
+			for (const [path, { canonical, stamp }] of this.proof) {
+				const target = resolveReadPath(path, cwd, { shellPath: settingsManager.getShellPath() });
+				if (realpathSync.native(target) !== canonical || fileStamp(statSync(target, { bigint: true })) !== stamp)
+					return false;
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	};
 
 	async prepare(session: AgentSession) {
 		const { goal, signal, tools } = this.options;
@@ -214,6 +245,7 @@ export class GoalReview {
 		for (const id of priorReview.remaining) this.remaining.add(id);
 		for (const record of this.records) {
 			this.priorSources.set(`prior:${record.id}`, record.sources);
+			this.dependencies.set(record.id, record.sources);
 			if (record.gap) this.gaps.set(record.id, { at: 0, open: true });
 		}
 		return priorReview;
@@ -221,11 +253,13 @@ export class GoalReview {
 
 	/** Even files the checker reread may have changed before it reported. */
 	async stillVerified(): Promise<boolean> {
-		if (!this.records.length || !this.lease.current()) return true; // The commit guard handles obsolete attempts.
+		if (!this.dependencies.size || !this.lease.current()) return true; // The commit guard handles obsolete attempts.
 		this.onVerify();
-		const valid = await verified(this.records, this.read, this.lease.current, this.options.signal);
-		if (valid.length === this.records.length) return true;
-		this.lease.replace(valid);
+		const required = Array.from(this.dependencies, ([id, sources]) => ({ id, sources }));
+		const valid = await verified(required, this.read, this.lease.current, this.options.signal, this.proof);
+		if (valid.length === required.length) return true;
+		const ids = new Set(valid.map(({ id }) => id));
+		this.lease.replace(this.records.filter(({ id }) => ids.has(id)));
 		return false;
 	}
 
@@ -237,21 +271,23 @@ export class GoalReview {
 			if (getRepositoryObservationContext()) return run();
 			if (!this.lease.current()) throw new Error("This check is no longer current");
 			let file: ReadSource | undefined;
+			let reusable = false;
 			let result: AgentToolResult;
 			if (tool.name === "read") {
 				try {
 					const captured = await withRepositoryObservation(run, "goal-check");
 					result = captured.result;
-					const { observation } = captured;
-					const params = args[1];
-					if (
-						observation?.kind === "read" &&
-						(observation.endLine >= observation.startLine ||
-							(observation.startLine === 1 && !observation.truncated)) &&
-						isRecord(params) &&
-						typeof params.path === "string"
-					) {
-						file = { path: params.path, canonical: observation.path, revision: observation.revision };
+					const { observation, goalRead } = captured;
+					if (goalRead) {
+						const params = args[1];
+						if (!isRecord(params) || typeof params.path !== "string")
+							throw new Error("Cannot verify this file observation");
+						file = { path: params.path, canonical: goalRead.path, revision: goalRead.revision };
+						// Non-text reads and excerpts that lost every line are current-check-only.
+						reusable =
+							observation?.kind === "read" &&
+							(observation.endLine >= observation.startLine ||
+								(observation.startLine === 1 && !observation.truncated));
 					}
 				} catch (error) {
 					if (
@@ -265,25 +301,29 @@ export class GoalReview {
 					) {
 						// Absence of a regular file is evidence for this check, but has no revision to revalidate.
 						result = { isError: true, content: [{ type: "text", text: error.message }] };
-					} else if (error instanceof RepositoryObservationError && error.status === "unsupported") {
-						// Images and non-text files can still be reviewed now, just not reused.
-						result = await run();
 					} else throw error;
 				}
 			} else result = await run();
 			if (this.closed || !this.lease.current() || args[2]?.aborted) return result;
-			const label = `obs:${++this.last}`;
+			const index = this.last + 1;
+			const label = `obs:${index}`;
 			if (file && !result.isError) {
 				const size = bytes([label, file]) + 1;
-				if (this.observationBytes + size >= MAX_BYTES) {
-					this.observations.clear();
+				// Pool one window per possible outcome. Never issue a file label we cannot verify later.
+				if (this.fileBytes + size > RPC_GOAL_ITEMS_MAX * MAX_BYTES)
+					throw new Error("Too many file sources for one goal check");
+				this.files.set(index, file);
+				this.fileBytes += size;
+				if (reusable && this.observationBytes + size >= MAX_BYTES) {
+					this.reusableObservations.clear();
 					this.observationBytes = 0;
 				}
-				if (size < MAX_BYTES) {
-					this.observations.set(this.last, file);
+				if (reusable && size < MAX_BYTES) {
+					this.reusableObservations.add(index);
 					this.observationBytes += size;
 				}
 			}
+			this.last = index;
 			return { ...result, content: [...result.content, { type: "text", text: `Source: ${label}` }] };
 		};
 	}
@@ -335,9 +375,9 @@ export class GoalReview {
 			if (label === `obs:${index}` && Number.isInteger(index) && index > 0 && index <= this.last) {
 				if (index > this.visible) throw new Error("Review the observation before recording it");
 				latestObservation = Math.max(latestObservation, index);
-				const file = this.observations.get(index);
+				const file = this.files.get(index);
 				if (file) sources.add(file);
-				else reusable = false;
+				if (!this.reusableObservations.has(index)) reusable = false;
 			} else {
 				const command = Number(label.slice(8));
 				if (label !== `command:${command}` || !this.options.commands.results.has(command))
@@ -361,8 +401,12 @@ export class GoalReview {
 		this.remaining.delete(id);
 		if (gap) this.gaps.set(id, { at: this.last, open: true });
 		else if (lastGap) lastGap.open = false;
+		// Even a current-only finding must stand on its files. Only an accepted replacement retires them.
+		const files = [...sources];
+		if (files.length) this.dependencies.set(id, files);
+		else this.dependencies.delete(id);
 		const others = this.records.filter((record) => record.id !== id);
-		const updated = [...others, { id, note, ...(gap && { gap }), sources: [...sources] }];
+		const updated = [...others, { id, note, ...(gap && { gap }), sources: files }];
 		const saved = reusable && this.lease.replace(updated);
 		if (!saved) this.lease.replace(others);
 		this.records = saved ? updated : others;
@@ -381,6 +425,7 @@ export class GoalReview {
 
 	close(): void {
 		this.closed = true;
-		this.observations.clear();
+		this.files.clear();
+		this.reusableObservations.clear();
 	}
 }
