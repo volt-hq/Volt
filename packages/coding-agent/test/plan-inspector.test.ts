@@ -114,7 +114,7 @@ describe("PlanInspectorComponent", () => {
 			expect(output).not.toContain("Maximize");
 			if (phase === "active") expect(output).toContain("PLAN · EXECUTING");
 			if (phase === "completed") expect(output).toContain("PLAN · COMPLETE");
-			if (phase === "handed_off") expect(output).toContain("Executing in session target-session");
+			if (phase === "handed_off") expect(output).toContain("Sent to session target-session");
 		}
 	});
 
@@ -381,7 +381,7 @@ describe("PlanInspectorComponent", () => {
 			if (phase === "draft" || phase === "ready") {
 				expect([summary, checklist]).toEqual([title + 2, title + 4]);
 			} else {
-				if (phase === "handed_off") expect(lines[title + 2]).toBe("Executing in session target-session");
+				if (phase === "handed_off") expect(lines[title + 2]).toBe("Sent to session target-session");
 				expect(checklist).toBe(title + (phase === "handed_off" ? 4 : 2));
 				expect(summary).toBe(last + 2);
 			}
@@ -459,6 +459,64 @@ describe("PlanInspectorComponent", () => {
 			expect(/⠊⠱ 2 Render.*…$/.test(output.split("\n")[2]!.trimEnd())).toBe(rows >= 5);
 		}
 	});
+
+	it.each(["pending", "partial"])(
+		"keeps a %s handoff's snapshot header as the panel and pane scroll",
+		async (progress) => {
+			const state = planning("handed_off", 40);
+			const target = "01a2b963-ab87-7803-8cfd-77c87514f45d";
+			state.plan!.execution!.targetSessionId = target;
+			if (progress === "pending") {
+				state.plan!.steps = state.plan!.steps.map(({ id, text }) => ({ id, text, status: "pending" }));
+			}
+			const checkPages = (before: string[], after: string[], width: number): void => {
+				for (const rows of [before, after]) {
+					for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+					expect(rows[0]).toContain("PLAN · HANDED OFF");
+					expect(rows[1]).toContain("Snapshot at handoff · 40 steps");
+					expect(rows.join("\n")).not.toMatch(/Executing in session|[⠒⠂]|\d+\/40 complete/);
+					expect(rows.join("\n")).toContain("[ Close Plan ]");
+				}
+				expect(before[1]).toMatch(/rows 1–/);
+				expect(before[2]!.trim()).toBe("");
+				const top = before.join(" ").replace(/\s+/g, " ");
+				expect(top).toContain(`Sent to session ${target}`);
+				expect(top).toContain("Checklist · 40 steps");
+				expect(top).toContain(
+					progress === "partial" ? "⢾⡷ 1 Lifecycle step 1 ↳ Observed verification note" : "⢎⡱ 1 Lifecycle step 1",
+				);
+				expect(after[1]).toMatch(/rows (?!1–)\d+–/);
+				expect(after.join("\n")).not.toMatch(/Lifecycle step 1\b/);
+				expect(after.join("\n")).toContain("Lifecycle step 9");
+			};
+
+			const panel = createInspector(state);
+			panel.setViewportRows(12);
+			const before = panel.render(140).lines.map(stripAnsi);
+			panel.handleInput("\x1b[6~");
+			checkPages(before, panel.render(140).lines.map(stripAnsi), 140);
+
+			for (const width of [48, 72]) {
+				const terminal = new VirtualTerminal(width, 16);
+				const pane = createInspector(state);
+				pane.setFullscreenActive(true);
+				const tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
+				tui.addChild(pane);
+				tui.setLayoutRoot(pane.getFullscreenLayout());
+				tui.setFocus(pane);
+				tui.start();
+				try {
+					await terminal.waitForRender();
+					const top = terminal.getViewport();
+					terminal.sendInput("\x1b[6~");
+					await terminal.waitForRender();
+					checkPages(top, terminal.getViewport(), width);
+				} finally {
+					tui.stop({ preserveScreen: true });
+				}
+			}
+		},
+	);
 
 	it("keeps the current step in sight while the fullscreen pane scrolls", async () => {
 		const terminal = new VirtualTerminal(60, 16);

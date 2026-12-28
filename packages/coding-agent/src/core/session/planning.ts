@@ -43,6 +43,7 @@ import {
 	clonePlanState,
 	derivePlanStepStatus,
 	formatPlanCheckpoint,
+	getPlanExecutionPhase,
 	getPlanLeafSteps,
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	type PlanExecution,
@@ -627,7 +628,7 @@ export class SessionPlanning {
 		const plan: PlanState = {
 			...this.state.plan,
 			revision: this.state.plan.revision + 1,
-			phase: getPlanLeafSteps({ steps }).every((step) => step.status === "completed") ? "completed" : "active",
+			phase: getPlanExecutionPhase({ steps }),
 			steps,
 		};
 		assertSequentialPlanExecution(plan);
@@ -792,7 +793,7 @@ export class SessionPlanning {
 				plan: {
 					...this.state.plan,
 					revision: this.state.plan.revision + 1,
-					phase: "active",
+					phase: getPlanExecutionPhase(this.state.plan),
 					execution,
 				},
 			}),
