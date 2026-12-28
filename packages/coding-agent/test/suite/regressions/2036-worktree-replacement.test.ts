@@ -5,6 +5,7 @@ import {
 	readFileSync,
 	realpathSync,
 	renameSync,
+	rmSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
@@ -13,6 +14,8 @@ import { dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "../../../src/cli/args.ts";
+import * as sessionPicker from "../../../src/cli/session-picker.ts";
+import * as startupUi from "../../../src/cli/startup-ui.ts";
 import { resolveTuiStartupTarget, type TuiStartupTarget } from "../../../src/cli/tui-startup.ts";
 import { connectThrough } from "../../../src/client/conversation-connector.ts";
 import { createGoal } from "../../../src/core/goal.ts";
@@ -314,6 +317,17 @@ async function worktreeDaemon() {
 	vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.agentDir);
 	repository(harness.workspacePath);
 	return harness;
+}
+
+async function linkedWorktreesDaemon() {
+	const harness = await worktreeDaemon();
+	const root = join(realpathSync.native(harness.agentDir), "worktrees");
+	// Even a workspace containing the physical folder must not inherit a removed checkout.
+	const elsewhere = join(harness.workspacePath, "elsewhere");
+	rmSync(root, { recursive: true, force: true });
+	mkdirSync(elsewhere);
+	symlinkSync(elsewhere, root, "dir");
+	return { harness, elsewhere };
 }
 
 async function pairedAlias() {
@@ -709,6 +723,117 @@ describe("#2036 a conversation belongs to a checkout, not its name", () => {
 			}
 		},
 		60000,
+	);
+
+	it.skipIf(process.platform === "win32").each([false, true])(
+		"protects a terminal's physical cwd under a symlinked worktrees folder (reused=%s)",
+		async (reused) => {
+			const { harness } = await linkedWorktreesDaemon();
+			const { agentDir, workspacePath, workspaceName, services, workers } = harness;
+			const { manager, worktree } = await beforeCreation(() => daemonCheckout(harness));
+			const { path, id } = worktree;
+			const physical = realpathSync.native(path);
+			expect(physical).not.toBe(path);
+			const cwd = join(physical, "src");
+			const sessionDir = services.workspaceSessions.sessionDir;
+			const ref = await beforeCreation(() => store(cwd, sessionDir, "old", true));
+			const custom = await beforeCreation(() => store(physical, join(agentDir, "custom"), "other"));
+			const before = await history(ref);
+			expect((await services.workspaceSessions.find(workspaceName, ref.sessionId))?.placement.worktree).toEqual(
+				worktree,
+			);
+			const workspace = { name: workspaceName, path: workspacePath };
+			expect(await manager.remove(workspace, id, { force: true })).toEqual({ ok: true });
+			expect(existsSync(cwd)).toBe(false);
+			if (reused) {
+				// Model a historical daemon creating v2 at the same recorded path through the link.
+				git(workspacePath, "worktree", "add", "-b", "v2", path);
+				const replacement = { ...worktree, branch: "v2", createdAt: CREATED };
+				await services.stateManager.upsertWorktree(
+					bindIrohRemoteWorktreeSessionReference(replacement, custom, sessionDir),
+				);
+			}
+			await services.state.flush();
+			vi.spyOn(sessionPicker, "selectSession").mockResolvedValueOnce(ref);
+			const redirect = vi.spyOn(startupUi, "showStartupSelector").mockResolvedValueOnce(undefined);
+			const startup = await resolveTuiStartupTarget(parseArgs(["-r"]), {
+				cwd: workspacePath,
+				sessionDir,
+				newSessionDir: sessionDir,
+				agentDir,
+				settingsManager: SettingsManager.inMemory(),
+				confirm: async () => false,
+			});
+			expect(redirect).not.toHaveBeenCalled();
+			if ("exit" in startup) throw new Error(startup.message);
+			expect(startup.cwd).toBe(cwd);
+			const open = vi.spyOn(workers, "open");
+			const attempt = connector(harness, startup).open({ kind: "startup" }, {});
+			await expect(attempt).rejects.toThrow("original checkout is unavailable");
+			await expect(attempt).rejects.toThrow(forkCommand(ref));
+			expect(open).not.toHaveBeenCalled();
+			expect(await services.workspaceSessions.find(workspaceName, ref.sessionId)).toBeUndefined();
+			if (reused) {
+				const stale = await SessionManager.open(ref);
+				try {
+					await expect(restoreLocalSessionWorktree(stale, agentDir, { restore: vi.fn() })).rejects.toThrow(
+						forkCommand(ref),
+					);
+				} finally {
+					await closeLocalSessionManager(stale);
+				}
+				expect(
+					await harness.control.request({ type: "worktree_restore", path: cwd, sessionRef: ref }),
+				).toMatchObject({
+					type: "error",
+					code: "worktree_restore_failed",
+					message: "The session predates this checkout",
+				});
+				expect((await manager.list(workspace))[0].sessionIds).toEqual([]);
+				const fresh = await store(cwd, sessionDir, "fresh");
+				expect(
+					await harness.control.request({ type: "worktree_restore", path: cwd, sessionRef: fresh }),
+				).toMatchObject({
+					type: "ok",
+				});
+				const target = { kind: "session", sessionId: fresh.sessionId, sessionDir } as const;
+				const resumed = await connectThrough(connector(harness, { target, cwd }), {});
+				cleanups.push(() => resumed.stop());
+				expect((await resumed.query("conversation_info")).cwd).toBe(cwd);
+				expect(resumed.conversation).toBe(fresh.sessionId);
+				expect(git(cwd, "branch", "--show-current")).toBe("v2");
+				expect((await manager.findWorktree(workspaceName, id))?.path).toBe(path);
+			}
+			expect(await history(ref)).toEqual(before);
+			expect(harness.faux.state.callCount).toBe(0);
+		},
+		60_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"does not delete an adopted folder through the physical root alias",
+		async () => {
+			const { harness, elsewhere } = await linkedWorktreesDaemon();
+			const { workspacePath, workspaceName, control } = harness;
+			const path = join(elsewhere, "adopted");
+			git(workspacePath, "worktree", "add", "-b", "adopted", path);
+			expect(
+				await control.request({ type: "worktree_adopt", workspaceName, path, worktreeName: "adopted" }),
+			).toMatchObject({
+				type: "worktree_result",
+				worktree: { path },
+			});
+			git(workspacePath, "worktree", "remove", path);
+			mkdirSync(path);
+			const notes = join(path, "notes.txt");
+			writeFileSync(notes, "keep");
+			expect(
+				await control.request({ type: "worktree_remove", workspaceName, worktreeId: "adopted", force: true }),
+			).toMatchObject({
+				type: "ok",
+			});
+			expect(readFileSync(notes, "utf8")).toBe("keep");
+		},
 	);
 
 	it("refuses a persistent conversation in an orphan before registration but allows an ephemeral one", async () => {
