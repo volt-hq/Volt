@@ -152,6 +152,7 @@ async function verified(
 /** One disposable checker's pending observations, and only the obligations its actual handoff created. */
 export class GoalReview {
 	private readonly options: GoalCheckOptions;
+	private readonly onVerify: () => void;
 	private readonly lease: ReturnType<GoalCheckEvidence["begin"]>;
 	private records: Finding[] = [];
 	private read?: AgentTool;
@@ -169,8 +170,9 @@ export class GoalReview {
 	private uncertain = false;
 	private closed = false;
 
-	constructor(options: GoalCheckOptions) {
+	constructor(options: GoalCheckOptions, onVerify: () => void) {
 		this.options = options;
+		this.onVerify = onVerify;
 		this.lease = options.evidence.begin(options);
 	}
 
@@ -179,6 +181,7 @@ export class GoalReview {
 	async prepare(session: AgentSession) {
 		const { goal, signal, tools } = this.options;
 		this.read = session.state.tools.find((tool) => tool.name === "read");
+		if (this.lease.records.length) this.onVerify();
 		const valid = await verified(this.lease.records, this.read, this.lease.current, signal);
 		// Keep canonical targets and revision hashes private to the host. Count the exact serialized
 		// form sent to the checker, including escaping, indentation, the field name and all remaining IDs.
@@ -219,6 +222,7 @@ export class GoalReview {
 	/** Even files the checker reread may have changed before it reported. */
 	async stillVerified(): Promise<boolean> {
 		if (!this.records.length || !this.lease.current()) return true; // The commit guard handles obsolete attempts.
+		this.onVerify();
 		const valid = await verified(this.records, this.read, this.lease.current, this.options.signal);
 		if (valid.length === this.records.length) return true;
 		this.lease.replace(valid);

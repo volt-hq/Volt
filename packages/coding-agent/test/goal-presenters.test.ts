@@ -119,10 +119,59 @@ const WHOLE_GOAL = [
 ];
 
 describe("the update_goal card", () => {
+	function running(details: unknown): ToolPresentInput {
+		return {
+			args: { add: ["Export"], update: [{ id: "1", status: "done" }], finish: true },
+			argsComplete: true,
+			state: "running",
+			result: { content: [{ type: "text", text: "PRIVATE-CONTENT" }], details, isError: false, partial: true },
+			cwd: process.cwd(),
+		};
+	}
+
+	it.each([
+		[{ activity: "verifying", completedTools: 0 }, "Verifying · 0 tools done"],
+		[{ activity: "waiting", completedTools: 0 }, "Waiting for model · 0 tools done"],
+		[{ activity: "inspecting", completedTools: 1, cost: 0 }, "Inspecting · 1 tool done · $0.0000"],
+		[{ activity: "compacting", completedTools: 2, cost: 0.04213 }, "Compacting · 2 tools done · $0.0421"],
+		[{ activity: "retrying", completedTools: 2, cost: 1 }, "Retrying · 2 tools done · $1.0000"],
+	] as const)("shows only the current final check in both views: %j", (details, activity) => {
+		const input = running({ ...details, note: "PRIVATE-NOTE" });
+		const shown = card(input);
+		expect({ ...shown, title: plain(shown.title) }).toEqual({
+			title: "update goal · final check",
+			activity,
+			showsDuration: true,
+		});
+		const pending = card({ ...input, state: "pending", argsComplete: false });
+		expect({ ...pending, title: plain(pending.title) }).toEqual({
+			title: "update goal · 1 added · 1 done · final check",
+		});
+	});
+
+	it("never renders malformed progress or falls back to the partial result text", () => {
+		const valid = { activity: "waiting", completedTools: 1 };
+		for (const invalid of ["PRIVATE", -1, null, {}, Infinity, Number.NaN]) {
+			const shown = card(running({ ...valid, cost: invalid }));
+			expect(shown.activity).toBe("Waiting for model · 1 tool done");
+			expect(JSON.stringify(shown)).not.toContain("PRIVATE");
+			for (const details of [
+				{ ...valid, activity: invalid },
+				{ ...valid, completedTools: invalid },
+			]) {
+				expect(card(running(details))).toEqual(card(running(undefined)));
+			}
+		}
+		for (const fields of [{ activity: "constructor" }, { completedTools: 0.5 }, { completedTools: 2 ** 53 }]) {
+			expect(card(running({ ...valid, ...fields })).activity).toBeUndefined();
+		}
+	});
+
 	it("lists the outcomes a call added, and expanded the whole goal", async () => {
 		const args = { add: [" The docs  describe the export ", ITEMS[2]!.text], assumptions: ASSUMPTIONS };
 		const shown = card(await called(goalOf(), args));
 		expect(plain(shown.title)).toBe("update goal · 2 added · 2 assumptions · 1/3");
+		expect(shown.showsDuration).toBeUndefined();
 		expect(lines(shown.summary)).toEqual([
 			"[pending] The docs describe the export",
 			"[failed] The export has a menu entry | The menu is generated",
@@ -152,6 +201,8 @@ describe("the update_goal card", () => {
 		});
 		const shown = card(await called(goal, { finish: true }));
 		expect(plain(shown.title)).toBe("update goal · final check · 0/2");
+		expect(shown.showsDuration).toBe(true);
+		expect(shown.activity).toBeUndefined();
 		expect(lines(shown.summary)).toEqual([
 			"[pending] The export writes every column | No test of dates",
 			"[pending] The docs describe the export",
@@ -186,6 +237,8 @@ describe("the update_goal card", () => {
 		async ({ goal, title, summary }) => {
 			const shown = card(await called(goal, { finish: true }));
 			expect(plain(shown.title)).toBe(title);
+			expect(shown.showsDuration).toBe(true);
+			expect(shown.activity).toBeUndefined();
 			expect(lines(shown.summary)).toEqual(summary);
 			const tail = [...(goal.reason === undefined ? [] : [goal.reason]), CHECK_LINE];
 			expect(lines(shown.body).slice(-tail.length - 1)).toEqual([`• ${ASSUMPTIONS.at(-1)}`, ...tail]);
@@ -200,6 +253,8 @@ describe("the update_goal card", () => {
 	it("shows why a finish failed, and what its check used", async () => {
 		const shown = card(await called(goalOf(), { finish: true }, { failure: "the check ran out of time" }));
 		expect(plain(shown.title)).toBe("update goal · final check");
+		expect(shown.showsDuration).toBe(true);
+		expect(shown.activity).toBeUndefined();
 		expect(lines(shown.summary)).toEqual([
 			"The goal was not finished: the check ran out of time. It stays active, and what this call changed in its list was kept.",
 			CHECK_LINE,

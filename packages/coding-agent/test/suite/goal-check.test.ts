@@ -33,14 +33,15 @@ import {
 	type ToolCall,
 	type Usage,
 } from "@hansjm10/volt-ai";
+import { STATE_GLYPHS } from "@hansjm10/volt-tui";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentSession } from "../../src/core/agent-session.ts";
+import { AgentSession } from "../../src/core/agent-session.ts";
 import { stripHostBlocks } from "../../src/core/compaction/checkpoint.ts";
 import { SUMMARIZATION_SYSTEM_PROMPT } from "../../src/core/compaction/utils.ts";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
 import { formatGoalList, type GoalGap, type GoalState } from "../../src/core/goal.ts";
-import { type GoalCommand, goalCommands } from "../../src/core/goal-check.ts";
+import { type GoalCheckProgress, type GoalCommand, goalCommands } from "../../src/core/goal-check.ts";
 import type { InferenceAccountingRequest } from "../../src/core/inference-accounting.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { getLatestCompactionEntry, SessionManager } from "../../src/core/session-manager.ts";
@@ -49,6 +50,13 @@ import { isRecord } from "../../src/core/tools/present-utils.ts";
 import { createReadToolDefinition } from "../../src/core/tools/read.ts";
 import { DEFAULT_MAX_BYTES } from "../../src/core/tools/truncate.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
+import {
+	createTuiHarness,
+	renderedScreen,
+	type TuiHarness,
+	type TuiModeFixture,
+	waitForScreen,
+} from "./tui-harness.ts";
 
 const OBJECTIVE = "Complete the CSV export, with tests and docs";
 const DONE: GoalState["items"] = [
@@ -160,6 +168,13 @@ const totals = (scale: number, extraInput = 0) => {
 	return { input: extraInput + input, output, cacheRead, cacheWrite, cost: cost.total };
 };
 
+function progress(harness: Harness): GoalCheckProgress[] {
+	return harness
+		.eventsOfType("tool_execution_update")
+		.filter((event) => event.toolName === "update_goal")
+		.map((event) => event.partialResult.details as GoalCheckProgress);
+}
+
 function expectUsage(harness: Harness, check: ReturnType<typeof totals>, parentScale = 30) {
 	expect(finishResult(harness).details).toHaveProperty("check", check);
 	const { tokens, cost } = harness.session.getSessionStats();
@@ -201,13 +216,20 @@ function planningEntries(harness: Harness) {
 }
 
 /** A held answer: `reached` once the model is asked, and given on `release`. */
-function held(answer: FauxResponseStep) {
+function held(answer: FauxResponseStep, interruptible = false) {
 	const reached = Promise.withResolvers<AbortSignal | undefined>();
 	const released = Promise.withResolvers<void>();
 	const step: FauxResponseStep = async (context, options, state, model) => {
 		reached.resolve(options?.signal);
-		await released.promise;
-		return typeof answer === "function" ? answer(context, options, state, model) : answer;
+		const response = released.promise.then(() =>
+			typeof answer === "function" ? answer(context, options, state, model) : answer,
+		);
+		if (!interruptible) return response;
+		// A provider can acknowledge cancellation while its answer is still in flight.
+		const aborted = new Promise<never>((_, reject) => {
+			options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+		});
+		return Promise.race([response, aborted]);
 	};
 	return { step, reached: reached.promise, release: () => released.resolve() };
 }
@@ -243,6 +265,7 @@ describe("a goal that cannot be finished yet", () => {
 		expect(isCorrectableRejection(result.details)).toBe(true);
 		expect({ entries: planningEntries(harness), planning: harness.session.planningState }).toEqual(before);
 		expect(checkers).toEqual([]);
+		expect(progress(harness)).toEqual([]);
 	});
 
 	it("is accepted once the same call closes the last outcome", async () => {
@@ -421,6 +444,7 @@ describe("finishing a goal in a response with other calls", () => {
 					expect(planningEntries(harness).map((entry) => entry.planning.goal)).toEqual([goal]);
 				} else {
 					expect(result.isError).toBe(false);
+					expect(progress(harness)).toEqual([]);
 					expect(harness.session.planningState.goal).toEqual({
 						...goal,
 						items: [{ ...items[0], ...change.update[0] }],
@@ -487,6 +511,18 @@ describe("the session that checks a goal", () => {
 		expect(manager.getSessionId()).not.toBe(harness.session.sessionId);
 		// Neither session asked the model for a title.
 		expect(harness.faux.state.simpleCallCount).toBe(0);
+	});
+
+	it("finishes even if a disconnected progress observer rejects", async () => {
+		const { harness, goal } = await withGoal();
+		harness.setResponses([using(1, report())]);
+		const live: GoalCheckProgress[] = [];
+		const result = await harness.session.finishGoal(goal, undefined, async (snapshot) => {
+			live.push(snapshot);
+			throw new Error("Client disconnected");
+		});
+		expect(result).toMatchObject({ goal: { status: "complete" }, usage: totals(1) });
+		expect(live.at(-1)?.cost).toBe(4);
 	});
 
 	it("works in the worktree the conversation moved into", async () => {
@@ -1102,6 +1138,8 @@ describe("a replacement goal checker", () => {
 		expect(result.isError).toBe(false);
 		expect(recordResults(checkers[1]!)).toMatchObject([{ isError: false }]);
 		expectUsage(harness, totals(3), 60);
+		// Revalidating the carried files, recording a finding and reporting are not inspections.
+		expect(progress(harness).at(-1)).toEqual({ activity: "verifying", completedTools: 1, cost: 12 });
 		expect(harness.session.planningState.goal?.checks).toBe(1);
 	});
 
@@ -1972,6 +2010,12 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 		const result = await finish(harness, [...steps, capture(requests, using(4, report(gaps)))]);
 		expect(result.isError, result.text).toBe(false);
 		expectUsage(harness, totals(rejected ? 7 : 6, readInput[strategy]));
+		const updates = progress(harness);
+		expect(updates.filter(({ activity }) => activity === "compacting").map(({ cost }) => cost)).toEqual(
+			rejected ? [0, 4, 12] : [0, 8],
+		);
+		expect(updates.at(-1)).toEqual({ activity: "waiting", completedTools: 1, cost: rejected ? 28 : 24 });
+		expect(updates.map(({ activity }) => activity)).not.toContain("retrying");
 		expect(requests).toHaveLength(rejected ? 3 : 2);
 		expect(toolNames(requests[0])).toEqual(
 			strategy === "native" ? expect.arrayContaining(["report_goal_gaps"]) : undefined,
@@ -2007,6 +2051,8 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 		expect(harness.session.planningState.goal?.status).toBe("complete");
 		expect(checkerCompactions(harness, checkers, ["read", "report_goal_gaps"])).toHaveLength(1);
 		expectUsage(harness, totals(4, readInput[strategy]));
+		expect(progress(harness).map(({ cost }) => cost)).not.toContain(8);
+		expect(progress(harness).at(-1)?.cost).toBe(16);
 	});
 
 	it.each(["stop", "toolUse"] as const)(
@@ -2044,6 +2090,7 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 			capture(requests, report()),
 		]);
 		expect(getMessageText(requests[0]?.messages.at(-1))).toContain("without calling report_goal_gaps");
+		expect(progress(harness).map(({ activity }) => activity)).not.toContain("retrying");
 		expect(checkerCompactions(harness, checkers, ["read", "report_goal_gaps"])).toHaveLength(1);
 		expect(harness.session.planningState.goal?.status).toBe("complete");
 	});
@@ -2101,6 +2148,13 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 			// Faux can finish producing events while accounting is paused. Its caller still owns the request.
 			const signal = reached === "partial" ? stream.mock.calls.at(-1)?.[2]?.signal : reached;
 			expect(signal?.aborted).toBe(false);
+			const live = progress(harness);
+			expect(live.at(-1)).toEqual({ activity: "compacting", completedTools: 1, cost: scale * 4 });
+			if (phase === "partial correction") {
+				expect(live.filter(({ activity }) => activity === "compacting").map(({ cost }) => cost)).toEqual([
+					0, 4, 8, 12,
+				]);
+			}
 			if (stop) await harness.session.stopGoal();
 			const before = harness.session.planningState;
 			expect(before.goal).toMatchObject({ ...saved, status: stop ? "stopped" : "active" });
@@ -2108,6 +2162,9 @@ describe.each(["native", "chunked"] as const)("%s auto-compaction during a goal 
 			await Promise.all([harness.session.abort(), turn]);
 			expect(signal?.aborted).toBe(true);
 			expect(finishResult(harness)).toMatchObject({ isError: true, text: expect.stringContaining("aborted") });
+			pending.release();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(progress(harness)).toEqual(live);
 			expectUsage(harness, totals(scale, readInput[strategy]), 10);
 			expect(harness.session.planningState).toEqual(before);
 			expect(checkerCompactions(harness, checkers, ["read"])).toEqual([]);
@@ -2266,6 +2323,7 @@ describe("a check without a result", () => {
 		vi.spyOn(harness.session.modelRegistry.client, "streamSimple").mockReturnValueOnce(stream);
 		await finish(harness, []);
 		expectFailed(harness, goal, checkers, "Inference stream ended without a terminal response");
+		expect(progress(harness)).toEqual([{ activity: "waiting", completedTools: 0 }]);
 		expectUsage(harness, totals(0));
 	});
 
@@ -2278,6 +2336,7 @@ describe("a check without a result", () => {
 		await finish(harness, [failure], { assumptions: ["No menu entry"], finish: true });
 		const assumptions = [...goal.assumptions, "No menu entry"];
 		expectFailed(harness, { ...goal, assumptions }, checkers, "No quota left");
+		expect(progress(harness).map(({ activity }) => activity)).not.toContain("retrying");
 	});
 
 	it("fails the call when the turn is aborted", async () => {
@@ -2345,7 +2404,388 @@ describe("a check without a result", () => {
 	});
 });
 
+describe.each(["regular", "fullscreen"] as const)("the %s final check card", (tuiMode) => {
+	let harness: TuiHarness;
+	const finishCall = () =>
+		finishing({
+			add: ["Export checked"],
+			update: [{ id: "1", status: "done", note: "Checked the export" }],
+			finish: true,
+		});
+
+	afterEach(async () => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+		await harness.cleanup();
+	});
+
+	async function start() {
+		harness = await createTuiHarness({
+			startup: {
+				seed: async (writer) => {
+					await writer.appendSessionInfo("Export");
+				},
+			},
+			globalSettings: {
+				...compactionOptions.settings,
+				collapseFinishedTurns: false,
+				retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
+			},
+		});
+		const tui = await harness.startMode({ tuiMode, columns: 80, rows: 30 });
+		const { session } = harness.startup;
+		const updates: unknown[] = [];
+		session.subscribe((event) => {
+			if (event.type === "tool_execution_update" && event.toolName === "update_goal")
+				updates.push(event.partialResult);
+		});
+		// Drive the existing row ticker; leave rendering, host coalescing and provider dispatch alone.
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const advance = (ms: number) => {
+			now += ms;
+			vi.advanceTimersByTime(ms);
+		};
+		return { tui, session, updates, advance };
+	}
+
+	async function running(tui: TuiModeFixture, activity: string) {
+		const row = `update goal · final check ${activity}`;
+		const screen = await waitForScreen(tui, row);
+		expect(screen).not.toContain("PRIVATE");
+		expect(screen.split("\n").find((line) => line.includes(row))).not.toMatch(/%|remaining|\d+\/\d+/);
+	}
+
+	async function settled(
+		{ tui, session, updates, advance }: Awaited<ReturnType<typeof start>>,
+		check: ReturnType<typeof totals>,
+		failed: boolean,
+		late?: () => void,
+	) {
+		const result = () =>
+			session.messages.findLast((message) => message.role === "toolResult" && message.toolName === "update_goal");
+		const glyph = failed ? STATE_GLYPHS.failed : STATE_GLYPHS.done;
+		const shown = () => waitForScreen(tui, `${glyph} update goal`, "(1.4s)", `· $${check.cost.toFixed(4)}`);
+		const before = await shown();
+		expect(before).not.toMatch(/tools? done|PRIVATE/);
+		expect(result()).toMatchObject({ isError: failed, durationMs: 1400, details: { check } });
+		const count = updates.length;
+		late?.();
+		advance(5000);
+		await tui.submit("/redraw");
+		const after = await shown();
+		expect(after).not.toMatch(/tools? done|PRIVATE/);
+		expect(result()).toMatchObject({ durationMs: 1400, details: { check } });
+		expect(updates).toHaveLength(count);
+	}
+
+	/** Gate the isolated session's real read tool, not the goal's own tools or the presentation. */
+	function onChecker(setup: (checker: AgentSession, cwd: string) => void) {
+		const create = AgentSession.create;
+		vi.spyOn(AgentSession, "create").mockImplementation(async (config) => {
+			const checker = await create(config);
+			if (checker.sessionName === "Goal check") setup(checker, config.cwd);
+			return checker;
+		});
+	}
+
+	it("times host revalidation before and after the replacement's request without counting those reads", async () => {
+		const test = await start();
+		const { tui, session, advance, updates } = test;
+		const path = "PRIVATE.csv";
+		writeFileSync(join(harness.startup.cwd, path), "PRIVATE-DATA");
+		const again = held(finishing());
+		const verdict = held(using(2, report()));
+		harness.faux.setResponses([
+			finishCall(),
+			read(path),
+			record("1", privateNote),
+			fauxAssistantMessage("Paused"),
+			fauxAssistantMessage("Still paused"),
+			again.step,
+			verdict.step,
+			fauxAssistantMessage("Closed"),
+		]);
+		const before = Promise.withResolvers<void>();
+		const after = Promise.withResolvers<void>();
+		let reads = 0;
+		try {
+			await tui.submit("/goal Check the export");
+			await again.reached;
+			onChecker((checker) => {
+				const tool = checker.getToolDefinition("read")!;
+				const execute = tool.execute.bind(tool);
+				tool.execute = async (...args) => {
+					await (++reads === 1 ? before : after).promise;
+					return execute(...args);
+				};
+			});
+			again.release();
+			await running(tui, "Verifying · 0 tools done (0s)");
+			expect(reads).toBe(1);
+			advance(1000);
+			await running(tui, "Verifying · 0 tools done (1s)");
+			before.resolve();
+			await verdict.reached;
+			await running(tui, "Waiting for model · 0 tools done (1s)");
+			verdict.release();
+			await running(tui, "Verifying · 0 tools done · $8.0000 (1s)");
+			expect(reads).toBe(2);
+			expect(updates.at(-1)).toEqual({
+				content: [],
+				details: { activity: "verifying", completedTools: 0, cost: 8 },
+			});
+			advance(400);
+			after.resolve();
+			await session.waitForIdle();
+			await settled(test, totals(2), false);
+			expect(session.planningState.goal?.status).toBe("complete");
+		} finally {
+			again.release();
+			verdict.release();
+			before.resolve();
+			after.resolve();
+		}
+	});
+
+	it("ticks through silence, parallel reads, compaction and a scheduled retry, then freezes", async () => {
+		const test = await start();
+		const { tui, session, advance, updates } = test;
+		const files = [Promise.withResolvers<Buffer>(), Promise.withResolvers<Buffer>()];
+		onChecker((checker, cwd) => {
+			checker.getToolDefinition("read")!.execute = createReadToolDefinition(cwd, {
+				operations: {
+					access: async () => {},
+					readFile: (path) => files[path.endsWith("1.csv") ? 0 : 1]!.promise,
+				},
+			}).execute;
+		});
+		const reads = held(
+			using(
+				1,
+				fauxAssistantMessage(
+					[
+						fauxThinking("PRIVATE-THINKING"),
+						fauxText("PRIVATE-PROSE"),
+						fauxToolCall("read", { path: "PRIVATE-1.csv" }),
+						fauxToolCall("read", { path: "PRIVATE-2.csv" }),
+					],
+					{ stopReason: "toolUse" },
+				),
+			),
+		);
+		const note = held(aboveThreshold(record("1", privateNote, ["obs:1", "obs:2"]), readInput.native));
+		const summary = held(using(2, fauxAssistantMessage("PRIVATE-CHECKPOINT")));
+		const overload = using(
+			4,
+			fauxAssistantMessage([], {
+				stopReason: "error",
+				error: createProviderError("overloaded", "PRIVATE-OVERLOAD"),
+			}),
+		);
+		const retry = held(using(8, fauxAssistantMessage("PRIVATE-REMINDER")));
+		const verdict = held(using(16, report()));
+		const parent: Context[] = [];
+		harness.faux.setResponses([
+			using(10, finishCall()),
+			reads.step,
+			note.step,
+			summary.step,
+			overload,
+			retry.step,
+			verdict.step,
+			capture(parent, using(20, fauxAssistantMessage("Closed"))),
+		]);
+		try {
+			await tui.submit("/goal Check the export");
+			await reads.reached;
+			await running(tui, "Waiting for model · 0 tools done (0s)");
+			expect(tui.screen()).toContain("1/1");
+			advance(1000);
+			await running(tui, "Waiting for model · 0 tools done (1s)");
+			expect(harness.faux.state).toMatchObject({ callCount: 2, simpleCallCount: 0 });
+			expect(updates).toEqual([{ content: [], details: { activity: "waiting", completedTools: 0 } }]);
+			reads.release();
+			await running(tui, "Inspecting · 0 tools done · $4.0000 (1s)");
+			files[0]!.resolve(Buffer.from("PRIVATE-HEADER"));
+			await running(tui, "Inspecting · 1 tool done · $4.0000 (1s)");
+			files[1]!.resolve(Buffer.from("PRIVATE-COLUMN"));
+			await note.reached;
+			await running(tui, "Waiting for model · 2 tools done · $4.0000 (1s)");
+			tui.terminal.sendInput("\x0f");
+			expect(await renderedScreen(tui)).not.toContain("PRIVATE");
+			await running(tui, "Waiting for model · 2 tools done · $4.0000 (1s)");
+			note.release();
+			await summary.reached;
+			await running(tui, "Compacting · 2 tools done · $4.0000 (1s)");
+			summary.release();
+			await retry.reached;
+			await running(tui, "Retrying · 2 tools done · $28.0000 (1s)");
+			retry.release();
+			await verdict.reached;
+			await running(tui, "Waiting for model · 2 tools done · $60.0000 (1s)");
+			advance(400);
+			verdict.release();
+			await session.waitForIdle();
+			await settled(test, totals(31, readInput.native), false);
+			expect(session.planningState.goal?.status).toBe("complete");
+			expect(session.getSessionStats().cost).toBe(120);
+			expect(parent).toHaveLength(1);
+			expect(JSON.stringify(updates)).not.toContain("PRIVATE");
+			expect(JSON.stringify([parent, session.sessionManager.getEntries()])).not.toMatch(/PRIVATE|completedTools/);
+		} finally {
+			for (const file of files) file.resolve(Buffer.from(""));
+			for (const step of [reads, note, summary, retry, verdict]) step.release();
+		}
+	});
+
+	it.each(["gap", "failure", "Escape"])("settles on %s without keeping a running card", async (ending) => {
+		const test = await start();
+		const { tui, session, advance, updates } = test;
+		const failure = fauxAssistantMessage([], { stopReason: "error", error: createProviderError("auth", "No quota") });
+		const checker = held(using(2, ending === "failure" ? failure : report([earlyGap])), ending === "Escape");
+		const closing = held(fauxAssistantMessage("Closing words"));
+		const next = held(report());
+		harness.faux.setResponses([
+			finishCall(),
+			using(1, respond(fauxToolCall("ls", { limit: 1 }))),
+			checker.step,
+			closing.step,
+		]);
+		try {
+			await tui.submit("/goal Check the export");
+			await checker.reached;
+			await running(tui, "Waiting for model · 1 tool done · $4.0000 (0s)");
+			advance(1400);
+			if (ending === "Escape") {
+				tui.terminal.sendInput("\x1b");
+				await waitForScreen(tui, "GOAL · 1/1 · stopped · /goal resumes");
+				// The live end can reach the screen before the tool result commits.
+				await session.waitForIdle();
+				expect(session.planningState.goal?.status).toBe("stopped");
+				await settled(test, totals(1), true, checker.release);
+				expect(JSON.stringify(session.messages)).toContain("the check was aborted");
+				harness.faux.setResponses([finishing(), next.step]);
+				await tui.submit("/goal");
+				await next.reached;
+				await running(tui, "Waiting for model · 0 tools done (0s)");
+			} else {
+				checker.release();
+				await closing.reached;
+				await settled(test, totals(3), ending === "failure");
+				expect(session.planningState.goal?.items[0]?.status).toBe(ending === "gap" ? "open" : "done");
+			}
+			expect(JSON.stringify(updates)).not.toContain("retrying");
+		} finally {
+			const stopped = session.abort();
+			for (const step of [checker, closing, next]) step.release();
+			await stopped;
+		}
+	});
+});
+
 describe("what a check costs", () => {
+	it("publishes only changed scalar totals across repeated snapshots and inspections", async () => {
+		const { harness } = await open({}, (request) => ({
+			async observe(snapshot, sequence, terminal, response) {
+				if (sequence === 0) {
+					for (let i = 0; i < 100; i++) await request.observe(snapshot, i, false, false);
+				}
+				await request.observe(snapshot, sequence + 100, terminal, response);
+			},
+		}));
+		await seedGoal(harness);
+		const path = "PRIVATE.csv";
+		writeFileSync(join(harness.tempDir, path), "PRIVATE-DATA");
+		const reads = Array.from({ length: 10 }, () => using(1, read(path)));
+		const unavailable = { ...report(), usage: { ...usage(5), availability: "unavailable" as const } };
+		await finish(harness, [...reads, using(0, record("1", privateNote)), unavailable]);
+		const expected = [
+			{ activity: "waiting", completedTools: 0 },
+			...reads.flatMap((_, i) => [
+				{ activity: "waiting", completedTools: i, cost: (i + 1) * 4 },
+				{ activity: "inspecting", completedTools: i, cost: (i + 1) * 4 },
+				{ activity: "waiting", completedTools: i + 1, cost: (i + 1) * 4 },
+			]),
+		];
+		expect(harness.eventsOfType("tool_execution_update").map((event) => event.partialResult)).toEqual(
+			expected.map((details) => ({ content: [], details })),
+		);
+		expectUsage(harness, totals(10));
+	});
+
+	it.each(["success", "gap", "failure", "abort"])(
+		"ignores late usage after %s even before the tool's own update guard",
+		async (ending) => {
+			let late: InferenceAccountingRequest | undefined;
+			const { harness } = await open({}, (request) => {
+				late = request;
+				return request;
+			});
+			const goal = await seedGoal(harness);
+			const failure = fauxAssistantMessage([], {
+				stopReason: "error",
+				error: createProviderError("auth", "No quota"),
+			});
+			const answer = held(
+				using(2, ending === "failure" ? failure : report(ending === "gap" ? [earlyGap] : [])),
+				true,
+			);
+			harness.setResponses([using(1, respond(fauxToolCall("ls", {}))), answer.step]);
+			const controller = new AbortController();
+			const live: GoalCheckProgress[] = [];
+			const pending = harness.session.finishGoal(goal, controller.signal, (snapshot) => live.push(snapshot));
+			await answer.reached;
+			if (ending === "abort") controller.abort();
+			else answer.release();
+			const result = await pending;
+			const expected = totals(ending === "abort" ? 1 : 3);
+			expect(result.usage).toEqual(expected);
+			expect(live.at(-1)).toEqual({ activity: "waiting", completedTools: 1, cost: expected.cost });
+			const before = structuredClone(live);
+			answer.release();
+			await late!.observe(usage(50), 1000, true, true);
+			expect(live).toEqual(before);
+			expect(result.usage).toEqual(expected);
+		},
+	);
+
+	it("counts usage first reported on abort, but neither publishes it nor accepts later observations", async () => {
+		let late: InferenceAccountingRequest | undefined;
+		const { harness } = await open({}, (request) => {
+			late = request;
+			return request;
+		});
+		await seedGoal(harness);
+		const started = Promise.withResolvers<void>();
+		vi.spyOn(harness.session.modelRegistry.client, "streamSimple").mockImplementationOnce(
+			(_model, _context, options) => {
+				const stream = createAssistantMessageEventStream();
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						const error = fauxAssistantMessage([], { stopReason: "aborted", usage: usage(2) });
+						stream.push({ type: "error", seq: 0, reason: "aborted", error });
+					},
+					{ once: true },
+				);
+				started.resolve();
+				return stream;
+			},
+		);
+		harness.setResponses([using(10, finishing())]);
+		const turn = harness.session.prompt("Go on");
+		await started.promise;
+		const live = progress(harness);
+		await Promise.all([harness.session.abort(), turn]);
+		expect(finishResult(harness)).toMatchObject({ isError: true, text: expect.stringContaining("aborted") });
+		expectUsage(harness, totals(2), 10);
+		await late!.observe(usage(50), 1, true, true);
+		expect(progress(harness)).toEqual(live);
+		expectUsage(harness, totals(2), 10);
+	});
+
 	it("accepts and counts a priced report delivered only by stream.end(message)", async () => {
 		const { harness } = await withGoal();
 		const stream = createAssistantMessageEventStream();
@@ -2357,6 +2797,10 @@ describe("what a check costs", () => {
 		expect(result.isError, result.text).toBe(false);
 		expect(harness.session.planningState.goal?.status).toBe("complete");
 		expectUsage(harness, totals(2));
+		expect(progress(harness)).toEqual([
+			{ activity: "waiting", completedTools: 0 },
+			{ activity: "waiting", completedTools: 0, cost: 8 },
+		]);
 	});
 
 	it.each<[name: string, answers: ReturnType<typeof respond>[], failed: boolean]>([
@@ -2367,5 +2811,6 @@ describe("what a check costs", () => {
 		const result = await finish(harness, answers);
 		expect(result.isError).toBe(failed);
 		expectUsage(harness, totals(3));
+		expect(progress(harness).at(-1)).toEqual({ activity: "waiting", completedTools: failed ? 0 : 1, cost: 12 });
 	});
 });
