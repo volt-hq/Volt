@@ -27,6 +27,7 @@ import {
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import {
+	getPlanExecutionPhase,
 	getPlanLeafSteps,
 	type PlanItem,
 	type PlanPhase,
@@ -61,6 +62,12 @@ export function planPhaseLabel(plan: PlanState): string {
 		default:
 			return "DRAFT";
 	}
+}
+
+/** The source retains the checklist as it was at handoff. */
+export function planHandoffLabel(plan: PlanState): string {
+	const target = plan.execution!.targetSessionId;
+	return getPlanExecutionPhase(plan) === "completed" ? `Steps done · ${target}` : `Executing in session ${target}`;
 }
 
 /** A phase's color, as the planning tools' cards give it: a ready plan waits on the user. */
@@ -404,8 +411,8 @@ export interface PlanBody {
  * A plan's body, as the plan pane and Plan Details show it: its title, where
  * an execution session runs it, then its summary and its checklist under the
  * cards' heading. The summary leads while the plan is a draft or ready, and
- * the checklist once it is approved. A draft or ready plan shows every group;
- * execution opens only the group it is on.
+ * the checklist once it is approved. Draft, ready, and completed plans show
+ * every group; execution opens only the group it is on.
  */
 export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): PlanBody {
 	if (width <= 0) return { lines: [], runningStep: undefined };
@@ -420,12 +427,7 @@ export function renderPlanBody(plan: PlanState, width: number, summaryView: Plan
 	if (underReview) appendSummary();
 	if (plan.phase === "handed_off" && plan.execution) {
 		lines.push("");
-		appendWrappedPlanLine(
-			lines,
-			"",
-			theme.fg("accent", `Executing in session ${plan.execution.targetSessionId}`),
-			width,
-		);
+		appendWrappedPlanLine(lines, "", theme.fg("accent", planHandoffLabel(plan)), width);
 	}
 	lines.push("");
 	const runningStep = appendPlanChecklist(lines, plan, width);
@@ -452,6 +454,7 @@ function appendPlanChecklist(lines: string[], plan: PlanState, width: number): P
 		return undefined;
 	}
 	const running = getPlanRunningStep(plan);
+	const showAllGroups = isPlanUnderReview(plan.phase) || plan.phase === "completed";
 	let runningStep: PlanRowRange | undefined;
 	const numberWidth = `${plan.steps.length}`.length;
 	for (const [index, step] of plan.steps.entries()) {
@@ -463,10 +466,9 @@ function appendPlanChecklist(lines: string[], plan: PlanState, width: number): P
 			...(aside === undefined ? {} : { aside }),
 		});
 		if (running?.item === step) runningStep = { start, end: lines.length };
-		const open = step.substeps !== undefined && (isPlanUnderReview(plan.phase) || running?.outcomeIndex === index);
-		if (!open) continue;
-		const substepNumberWidth = `${number}.${step.substeps!.length}`.length;
-		for (const [subindex, substep] of step.substeps!.entries()) {
+		if (!step.substeps || (!showAllGroups && running?.outcomeIndex !== index)) continue;
+		const substepNumberWidth = `${number}.${step.substeps.length}`.length;
+		for (const [subindex, substep] of step.substeps.entries()) {
 			const substepStart = lines.length;
 			appendPlanItemLines(lines, { item: substep, number: `${number}.${subindex + 1}` }, width, {
 				indent: textColumn,
