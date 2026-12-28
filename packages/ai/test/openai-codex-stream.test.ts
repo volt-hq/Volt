@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel } from "../src/models.ts";
 import {
+	closeOpenAICodexWebSocketSessions,
 	getOpenAICodexWebSocketDebugStats,
 	resetOpenAICodexWebSocketDebugStats,
 	streamOpenAICodexResponses,
@@ -14,6 +15,7 @@ import type { Context, Model } from "../src/types.ts";
 const originalAgentDir = process.env.VOLT_CODING_AGENT_DIR;
 
 afterEach(() => {
+	closeOpenAICodexWebSocketSessions();
 	vi.unstubAllGlobals();
 	if (originalAgentDir === undefined) {
 		delete process.env.VOLT_CODING_AGENT_DIR;
@@ -1638,97 +1640,79 @@ describe("openai-codex streaming", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("keeps the request body stable and sends only response input deltas in websocket-cached mode", async () => {
-		const token = mockToken();
-		const sentBodies: unknown[] = [];
-		const responses = [
-			{ responseId: "resp_1", messageId: "msg_1", text: "Hello" },
-			{ responseId: "resp_2", messageId: "msg_2", text: "Done" },
+	function websocketResponse(request: number): Record<string, unknown>[] {
+		const id = `resp_${request}`;
+		const message = { type: "message", id: `msg_${request}`, role: "assistant" };
+		const text = request === 1 ? "Hello" : "Done";
+		return [
+			{ type: "response.created", response: { id } },
+			{ type: "response.output_item.added", item: { ...message, status: "in_progress", content: [] } },
+			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+			{ type: "response.output_text.delta", delta: text },
+			{
+				type: "response.output_item.done",
+				item: { ...message, status: "completed", content: [{ type: "output_text", text }] },
+			},
+			{
+				type: "response.completed",
+				response: {
+					id,
+					status: "completed",
+					usage: {
+						input_tokens: 5,
+						output_tokens: 3,
+						total_tokens: 8,
+						input_tokens_details: { cached_tokens: 0 },
+					},
+				},
+			},
 		];
+	}
 
-		class MockWebSocket {
-			static OPEN = 1;
-			readyState = MockWebSocket.OPEN;
-			private listeners = new Map<string, Set<(event: unknown) => void>>();
+	function stubWebSockets(
+		respond = websocketResponse,
+		options: { pauseReconnect?: boolean; onClose?: () => void } = {},
+	) {
+		const sockets: ScriptedWebSocket[] = [];
+		let requests = 0;
+		class ScriptedWebSocket extends EventTarget {
+			readyState = 0;
+			readonly sent: Record<string, unknown>[] = [];
 
-			constructor(_url: string, _protocols?: string | string[] | { headers?: Record<string, string> }) {
-				queueMicrotask(() => this.dispatch("open", {}));
+			constructor() {
+				super();
+				sockets.push(this);
+				if (!options.pauseReconnect || sockets.length === 1) queueMicrotask(() => this.open());
 			}
 
-			addEventListener(type: string, listener: (event: unknown) => void): void {
-				let listeners = this.listeners.get(type);
-				if (!listeners) {
-					listeners = new Set();
-					this.listeners.set(type, listeners);
-				}
-				listeners.add(listener);
-			}
-
-			removeEventListener(type: string, listener: (event: unknown) => void): void {
-				this.listeners.get(type)?.delete(listener);
+			open(): void {
+				this.readyState = 1;
+				this.dispatchEvent(new Event("open"));
 			}
 
 			send(data: string): void {
-				sentBodies.push(JSON.parse(data));
-				const response = responses.shift();
-				if (!response) throw new Error("unexpected websocket request");
-				const events = [
-					{ type: "response.created", response: { id: response.responseId } },
-					{
-						type: "response.output_item.added",
-						item: {
-							type: "message",
-							id: response.messageId,
-							role: "assistant",
-							status: "in_progress",
-							content: [],
-						},
-					},
-					{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-					{ type: "response.output_text.delta", delta: response.text },
-					{
-						type: "response.output_item.done",
-						item: {
-							type: "message",
-							id: response.messageId,
-							role: "assistant",
-							status: "completed",
-							content: [{ type: "output_text", text: response.text }],
-						},
-					},
-					{
-						type: "response.completed",
-						response: {
-							id: response.responseId,
-							status: "completed",
-							usage: {
-								input_tokens: 5,
-								output_tokens: 3,
-								total_tokens: 8,
-								input_tokens_details: { cached_tokens: 0 },
-							},
-						},
-					},
-				];
-				queueMicrotask(() => {
-					for (const event of events) {
-						this.dispatch("message", { data: JSON.stringify(event) });
-					}
-				});
+				this.sent.push(JSON.parse(data));
+				const events = respond(++requests);
+				queueMicrotask(() => this.emit(events));
+			}
+
+			emit(events: Record<string, unknown>[]): void {
+				for (const event of events)
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
 			}
 
 			close(): void {
 				this.readyState = 3;
-			}
-
-			private dispatch(type: string, event: unknown): void {
-				for (const listener of this.listeners.get(type) ?? []) {
-					listener(event);
-				}
+				options.onClose?.();
 			}
 		}
+		vi.stubGlobal("WebSocket", ScriptedWebSocket);
+		return sockets;
+	}
 
-		vi.stubGlobal("WebSocket", MockWebSocket);
+	it("keeps the request body stable and sends only response input deltas in websocket-cached mode", async () => {
+		const token = mockToken();
+		const sockets = stubWebSockets();
 
 		const model: Model<"openai-codex-responses"> = {
 			id: "gpt-5.1-codex",
@@ -1764,9 +1748,9 @@ describe("openai-codex streaming", () => {
 			transport: "websocket-cached",
 		}).result();
 
-		expect(sentBodies).toHaveLength(2);
-		const firstBody = sentBodies[0] as { input: unknown[]; previous_response_id?: string; store?: boolean };
-		const secondBody = sentBodies[1] as { input: unknown[]; previous_response_id?: string; store?: boolean };
+		expect(sockets).toHaveLength(1);
+		expect(sockets[0].sent).toHaveLength(2);
+		const [firstBody, secondBody] = sockets[0].sent;
 		expect(firstBody.store).toBe(false);
 		expect(firstBody.previous_response_id).toBeUndefined();
 		expect(firstBody).not.toHaveProperty("instructions");
@@ -1792,6 +1776,383 @@ describe("openai-codex streaming", () => {
 			deltaRequests: 1,
 			lastDeltaInputItems: 1,
 			lastPreviousResponseId: "resp_1",
+		});
+	});
+
+	const limit = {
+		type: "error",
+		error: {
+			code: "websocket_connection_limit_reached",
+			message:
+				"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.",
+		},
+	};
+
+	describe("Codex WebSocket connection lifetime", () => {
+		const model = getModel("openai-codex", "gpt-6.3-astra");
+		const options = { apiKey: mockToken(), sessionId: "socket-lifetime", transport: "auto" as const };
+		const context: Context = { messages: [{ role: "user", content: "Say hello", timestamp: 1 }] };
+		const minute = 60_000;
+
+		beforeEach(() => {
+			vi.useFakeTimers({ now: 0 });
+			vi.stubGlobal("fetch", vi.fn());
+		});
+
+		afterEach(() => {
+			expect(fetch).not.toHaveBeenCalled();
+			const stats = getOpenAICodexWebSocketDebugStats(options.sessionId);
+			expect(stats).toMatchObject({ websocketFailures: 0, sseFallbacks: 0 });
+			expect(stats?.websocketFallbackActive).not.toBe(true);
+		});
+
+		it.each([
+			{ lastReuse: 52 * minute, rotateAt: 56 * minute, hook: "no ID", temperature: 0.3, rejectRotation: false },
+			{ lastReuse: 55 * minute - 1, rotateAt: 55 * minute, hook: "full", temperature: 0.3, rejectRotation: false },
+			{ lastReuse: 55 * minute - 1, rotateAt: 55 * minute, hook: "full", temperature: 0.7, rejectRotation: false },
+			{ lastReuse: 55 * minute - 1, rotateAt: 55 * minute, hook: "delta", temperature: 0.3, rejectRotation: false },
+			{ lastReuse: 55 * minute - 1, rotateAt: 55 * minute, hook: "delta", temperature: 0.3, rejectRotation: true },
+			{
+				lastReuse: 52 * minute,
+				rotateAt: 55 * minute,
+				hook: "consecutive deltas",
+				temperature: 0.3,
+				rejectRotation: false,
+			},
+			{
+				lastReuse: 52 * minute,
+				rotateAt: 55 * minute,
+				hook: "consecutive deltas",
+				temperature: 0.3,
+				rejectRotation: true,
+			},
+		])(
+			"rotates an active session between requests at $rotateAt ms ($hook, temperature $temperature, rejected: $rejectRotation)",
+			async ({ lastReuse, rotateAt, hook, temperature, rejectRotation }) => {
+				let retainedInput: unknown[] = [];
+				let rejectedRequest: number | undefined;
+				const sockets = stubWebSockets((n) => (n === rejectedRequest ? [limit] : websocketResponse(n)), {
+					onClose: () => retainedInput.pop(),
+				});
+				const conversation: Context = { messages: [] };
+				let fullBody: Record<string, unknown> | undefined;
+				const turn = async (at: number, previousResponseId?: string) => {
+					vi.advanceTimersByTime(at - Date.now());
+					conversation.messages.push({ role: "user", content: `Turn at ${at}`, timestamp: at });
+					const reply = await streamOpenAICodexResponses(model, conversation, {
+						...options,
+						maxRetries: 1,
+						temperature: at < rotateAt ? 0.3 : temperature,
+						onPayload(payload) {
+							const body = payload as { input: unknown[] };
+							fullBody = structuredClone(body);
+							retainedInput = body.input;
+							if (!previousResponseId || hook === "no ID") return;
+							if (hook !== "full") body.input.splice(0, body.input.length - 1);
+							return { ...body, previous_response_id: previousResponseId };
+						},
+					}).result();
+					expect(reply.stopReason).toBe("stop");
+					conversation.messages.push(reply);
+					return reply;
+				};
+
+				let precedingId: string | undefined;
+				for (let at = 0; at < lastReuse; at += 4 * minute) precedingId = (await turn(at)).responseId;
+				const previous = await turn(lastReuse, hook === "consecutive deltas" ? precedingId : undefined);
+				expect(sockets).toHaveLength(1);
+				expect(precedingId).toBeDefined();
+				expect(sockets[0].sent.at(-1)).toMatchObject({
+					previous_response_id: precedingId,
+					input: [{ role: "user", content: [{ text: `Turn at ${lastReuse}` }] }],
+				});
+				if (rejectRotation) rejectedRequest = sockets[0].sent.length + 1;
+				const replacement = await turn(rotateAt, previous.responseId);
+				expect(sockets.map((socket) => socket.readyState)).toEqual(rejectRotation ? [3, 3, 1] : [3, 1]);
+				for (const socket of sockets.slice(1)) {
+					expect(socket.sent[0]).not.toHaveProperty("previous_response_id");
+					expect(socket.sent).toEqual([{ type: "response.create", ...fullBody, temperature }]);
+				}
+				expect(previous.diagnostics).toMatchObject([
+					{ type: "codex_request", details: { connectionReused: true, continuationReason: "eligible" } },
+				]);
+				const nextAt = rotateAt + 4 * minute;
+				await turn(nextAt);
+				expect(sockets).toHaveLength(rejectRotation ? 3 : 2);
+				expect(sockets.at(-1)?.sent[1]).toMatchObject({
+					previous_response_id: replacement.responseId,
+					temperature,
+					input: [{ role: "user", content: [{ text: `Turn at ${nextAt}` }] }],
+				});
+			},
+		);
+
+		it("leaves an active response open across rotation and an overlapping request", async () => {
+			const events = websocketResponse(1);
+			const sockets = stubWebSockets((n) => (n === 1 ? events.slice(0, 1) : websocketResponse(n)));
+			const active = streamOpenAICodexResponses(model, context, options).result();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(sockets[0].sent).toHaveLength(1);
+			vi.advanceTimersByTime(55 * minute);
+			const overlap = await streamOpenAICodexResponses(model, context, options).result();
+			expect(overlap.stopReason).toBe("stop");
+			expect(sockets.map((socket) => socket.readyState)).toEqual([1, 3]);
+			sockets[0].emit(events.slice(1));
+			expect(await active).toMatchObject({ stopReason: "stop", responseId: "resp_1" });
+
+			const next = await streamOpenAICodexResponses(model, context, options).result();
+			expect(next.stopReason).toBe("stop");
+			expect(sockets.map((socket) => socket.readyState)).toEqual([3, 3, 1]);
+			expect(sockets[2].sent[0]).not.toHaveProperty("previous_response_id");
+		});
+
+		it.each([
+			["auto", "delta", undefined],
+			["auto", "delta", 3],
+			["websocket-cached", "delta", undefined],
+			["websocket-cached", "delta", 3],
+			["auto", "full request", 3],
+			["websocket-cached", "full request", 3],
+		] as const)("recovers a rejected %s %s once with maxRetries %s", async (transport, mode, maxRetries) => {
+			const temperature = mode === "delta" ? 0.3 : 0.7;
+			let retainedText: { text: string } | undefined;
+			const sockets = stubWebSockets((n) => (n === 2 ? [limit] : websocketResponse(n)), {
+				onClose() {
+					if (retainedText) retainedText.text = "changed during close";
+				},
+			});
+			const payloads: Record<string, unknown>[] = [];
+			const settings = {
+				...options,
+				transport,
+				maxRetries,
+				onPayload(payload: unknown) {
+					const body = payload as { input: { content: { text: string }[] }[] };
+					const full = { ...body, temperature: payloads.length === 0 ? 0.3 : temperature };
+					payloads.push(structuredClone(full));
+					if (payloads.length !== 2) return full;
+					retainedText = full.input.at(-1)!.content[0];
+					return { ...full, previous_response_id: mode === "delta" ? "stale" : "resp_1" };
+				},
+			};
+			const first = await streamOpenAICodexResponses(model, context, settings).result();
+			const next: Context = {
+				messages: [...context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
+			};
+			const stream = streamOpenAICodexResponses(model, next, settings);
+			const terminals: string[] = [];
+			for await (const event of stream) {
+				if (event.type === "done" || event.type === "error") terminals.push(event.type);
+			}
+			const recovered = await stream.result();
+			expect(terminals).toEqual(["done"]);
+			expect(recovered).toMatchObject({ stopReason: "stop", responseId: "resp_3" });
+			expect(payloads).toHaveLength(2);
+			expect(retainedText?.text).toBe("changed during close");
+			expect(sockets).toHaveLength(2);
+			expect(sockets[0].readyState).toBe(3);
+			const expected = { type: "response.create", ...payloads[1], temperature };
+			if (mode === "delta") {
+				expect(sockets[0].sent[1]).toMatchObject({ previous_response_id: "resp_1", input: [{ role: "user" }] });
+			} else {
+				expect(sockets[0].sent[1]).toEqual(expected);
+			}
+			expect(sockets[1].sent).toEqual([expected]);
+			expect(sockets[1].sent[0].input).toHaveLength(4);
+			const continuationReason = mode === "delta" ? "eligible" : "non_input_changed";
+			expect(recovered.diagnostics).toMatchObject([
+				{ type: "codex_request", details: { connectionReused: true, continuationReason } },
+				{ type: "codex_request", details: { connectionReused: false, continuationReason: "no_previous_response" } },
+			]);
+
+			next.messages.push(recovered, { role: "user", content: "Finish", timestamp: 3 });
+			const last = await streamOpenAICodexResponses(model, next, settings).result();
+			expect(last.stopReason).toBe("stop");
+			expect(sockets[1].sent[1]).toMatchObject({
+				previous_response_id: recovered.responseId,
+				temperature,
+				input: [{ role: "user", content: [{ text: "Finish" }] }],
+			});
+			expect(getOpenAICodexWebSocketDebugStats(options.sessionId)).toMatchObject({
+				requests: 4,
+				connectionsCreated: 2,
+				connectionsReused: 2,
+				fullContextRequests: mode === "delta" ? 2 : 3,
+				deltaRequests: mode === "delta" ? 2 : 1,
+			});
+		});
+
+		it.each(["getter", "toJSON"])("uses one hook %s snapshot for a rejected delta and its recovery", async (kind) => {
+			const sockets = stubWebSockets((n) => (n === 2 ? [limit] : websocketResponse(n)));
+			const first = await streamOpenAICodexResponses(model, context, options).result();
+			const next: Context = {
+				messages: [...context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
+			};
+			let reads = 0;
+			const result = await streamOpenAICodexResponses(model, next, {
+				...options,
+				onPayload(payload) {
+					const body = payload as { input: unknown[] };
+					const prefix = body.input.slice(0, -1);
+					const item = () => ({ role: "user", content: `Next ${++reads}` });
+					if (kind === "toJSON") return { ...body, input: [...prefix, { toJSON: item }] };
+					return {
+						...body,
+						get input() {
+							return [...prefix, item()];
+						},
+					};
+				},
+			}).result();
+			expect(result.stopReason).toBe("stop");
+			expect(sockets.map((socket) => socket.sent.length)).toEqual([2, 1]);
+			const rejected = sockets[0].sent[1];
+			const replacement = sockets[1].sent[0];
+			expect(rejected.previous_response_id).toBe(first.responseId);
+			expect(replacement).not.toHaveProperty("previous_response_id");
+			expect(replacement.input).toHaveLength(4);
+			expect(rejected.input).toEqual((replacement.input as unknown[]).slice(-1));
+			expect(rejected.input).toEqual([{ role: "user", content: "Next 1" }]);
+			expect(reads).toBe(1);
+		});
+
+		it.each(["reused socket", "changed ID", "changed prefix", "changed suffix"])(
+			"does not replay a hook's dependent delta without its previous response (%s)",
+			async (scenario) => {
+				const sockets = stubWebSockets((n) => (n === 2 ? [limit] : websocketResponse(n)));
+				const first = await streamOpenAICodexResponses(model, context, options).result();
+				const rotate = scenario !== "reused socket";
+				if (rotate) vi.setSystemTime(55 * minute);
+				const next: Context = {
+					systemPrompt: scenario === "changed prefix" ? "Changed" : undefined,
+					messages: [...context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
+				};
+				const previousResponseId = scenario === "changed ID" ? "other" : first.responseId;
+				const text = scenario === "changed suffix" ? "Edited" : "Next";
+				const result = await streamOpenAICodexResponses(model, next, {
+					...options,
+					maxRetries: 3,
+					onPayload(payload) {
+						const body = payload as { input: { content: { text: string }[] }[] };
+						const input = body.input.slice(-1);
+						input[0].content[0].text = text;
+						return { ...body, input, previous_response_id: previousResponseId };
+					},
+				}).result();
+				expect(result).toMatchObject({ stopReason: "error", error: { providerCode: limit.error.code } });
+				expect(sockets.map((socket) => socket.sent.length)).toEqual(rotate ? [1, 1] : [2]);
+				expect(sockets.at(-1)?.sent.at(-1)).toMatchObject({
+					previous_response_id: previousResponseId,
+					input: [{ role: "user", content: [{ text }] }],
+				});
+				expect(sockets.every((socket) => socket.readyState === 3)).toBe(true);
+			},
+		);
+
+		it.each([0, 1])("counts recovery against maxRetries: %i", async (maxRetries) => {
+			const rateLimit = { type: "error", error: { code: "rate_limit_exceeded" } };
+			const sockets = stubWebSockets((n) => [n === 1 ? limit : rateLimit]);
+			const settings = { ...options, maxRetries };
+			const pending = streamOpenAICodexResponses(model, context, settings).result();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(await pending).toMatchObject({
+				stopReason: "error",
+				error:
+					maxRetries === 0
+						? { providerCode: limit.error.code }
+						: { providerCode: rateLimit.error.code, kind: "rate_limit", retryable: true },
+			});
+			expect(sockets.map((socket) => socket.sent.length)).toEqual(maxRetries === 0 ? [1] : [1, 1]);
+			expect(settings.maxRetries).toBe(maxRetries);
+		});
+
+		it.each(["response.created", "response.output_text.delta"])(
+			"does not replay a limit error after %s",
+			async (after) => {
+				const events = websocketResponse(1);
+				const sockets = stubWebSockets(() => [
+					...events.slice(0, events.findIndex((event) => event.type === after) + 1),
+					limit,
+				]);
+				const result = await streamOpenAICodexResponses(model, context, { ...options, maxRetries: 3 }).result();
+				expect(result).toMatchObject({
+					stopReason: "error",
+					responseId: "resp_1",
+					error: { providerCode: limit.error.code },
+					content: after === "response.created" ? [] : [{ type: "text", text: "Hello" }],
+				});
+				expect(sockets).toHaveLength(1);
+				expect(sockets[0].sent).toHaveLength(1);
+			},
+		);
+
+		it.each(["cleanup", "connecting", "opened"])("does not replay when cancelled at %s", async (phase) => {
+			const controller = new AbortController();
+			const sockets = stubWebSockets(() => [limit], {
+				pauseReconnect: true,
+				onClose: phase === "cleanup" ? () => controller.abort() : undefined,
+			});
+			const pending = streamOpenAICodexResponses(model, context, { ...options, signal: controller.signal }).result();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(sockets).toHaveLength(phase === "cleanup" ? 1 : 2);
+			if (phase !== "cleanup") {
+				if (phase === "opened") sockets[1].open();
+				controller.abort();
+			}
+			expect((await pending).stopReason).toBe("aborted");
+			expect(sockets.flatMap((socket) => socket.sent)).toHaveLength(1);
+			expect(sockets.every((socket) => socket.readyState === 3)).toBe(true);
+		});
+
+		it("surfaces a second rejection without another retry or transport fallback", async () => {
+			const sockets = stubWebSockets((n) =>
+				n <= 2 ? [{ ...limit, error: { ...limit.error, message: `Rejected ${n}` } }] : websocketResponse(n),
+			);
+			const result = await streamOpenAICodexResponses(model, context, { ...options, maxRetries: 3 }).result();
+			expect(result).toMatchObject({
+				stopReason: "error",
+				error: { providerCode: limit.error.code, retryable: false, message: "Rejected 2" },
+			});
+			expect(sockets.map((socket) => socket.sent.length)).toEqual([1, 1]);
+			expect(sockets.every((socket) => socket.readyState === 3)).toBe(true);
+		});
+	});
+
+	it("keeps the full snapshot through a replacement socket failure, SSE fallback and ordinary retry", async () => {
+		vi.useFakeTimers();
+		const model = getModel("openai-codex", "gpt-6.3-astra");
+		const options = { apiKey: mockToken(), sessionId: "socket-fallback", transport: "auto" as const };
+		const context: Context = { messages: [{ role: "user", content: "Say hello", timestamp: 1 }] };
+		const fetchMock = vi.fn(
+			async (_url: string, _init: RequestInit) => new Response(buildSSEPayload({ status: "completed" })),
+		);
+		fetchMock.mockResolvedValueOnce(Response.json({ error: { code: "rate_limit_exceeded" } }, { status: 429 }));
+		vi.stubGlobal("fetch", fetchMock);
+		const sockets = stubWebSockets((n) => {
+			if (n === 3) throw new Error("connection lost");
+			return n === 2 ? [limit] : websocketResponse(n);
+		});
+		const first = await streamOpenAICodexResponses(model, context, options).result();
+		context.messages.push(first, { role: "user", content: "Next", timestamp: 2 });
+		let expected: Record<string, unknown> | undefined;
+		const pending = streamOpenAICodexResponses(model, context, {
+			...options,
+			maxRetries: 2,
+			onPayload(payload) {
+				const body = payload as Record<string, unknown>;
+				expected = structuredClone(body);
+				return { ...body, previous_response_id: first.responseId };
+			},
+		}).result();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sockets[1].sent).toEqual([{ type: "response.create", ...expected }]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect((await pending).stopReason).toBe("stop");
+		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([expected, expected]);
+		expect(getOpenAICodexWebSocketDebugStats(options.sessionId)).toMatchObject({
+			websocketFailures: 1,
+			sseFallbacks: 1,
 		});
 	});
 

@@ -1,15 +1,17 @@
 import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import { TIER_DIMENSIONS } from "../src/modes/interactive/components/art/braille-canvas.ts";
 import { snapPulseText } from "../src/modes/interactive/components/art/pulse.ts";
 import {
 	ANIMATION_CYCLE_MS,
 	ANIMATION_FRAME_COUNT,
+	APART_HOLD_MS,
 	renderCompactVoltMark,
 	SNAP_PULSE_END_MS,
 	SNAP_PULSE_START_MS,
 	snapImpactAt,
+	snapPulseProgressAt,
 	VoltBoltAnimation,
 } from "../src/modes/interactive/components/art/volt-bolt.ts";
 import {
@@ -210,6 +212,89 @@ describe("LoadingScreenComponent", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.unstubAllEnvs();
+	});
+
+	describe.each([
+		{ noColor: false, reducedMotion: false },
+		{ noColor: true, reducedMotion: false },
+		{ noColor: false, reducedMotion: true },
+	])("#2049: noColor=$noColor, reducedMotion=$reducedMotion", ({ noColor, reducedMotion }) => {
+		const reload = "Reloading keybindings, extensions, skills, prompts, themes...";
+
+		beforeEach(() => {
+			vi.stubEnv("NO_COLOR", noColor ? "1" : undefined);
+			vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+		});
+
+		it.each(["Starting Volt", "Starting a new session", "Switching conversations", reload])(
+			"keeps the centered prefix of '%s' through the pulse and resizing",
+			(message) => {
+				const screen = new LoadingScreenComponent(screenOf(16).ui, { reducedMotion });
+				const checkWidths = (elapsed: number) => {
+					for (const width of [80, 60, 80, 1, message.length - 1, message.length, message.length + 1]) {
+						const lines = screen.render(width).lines;
+						expect(lines).toHaveLength(16);
+						for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+
+						// The labels are ASCII: each character occupies one terminal column.
+						const prefix = message.slice(0, width);
+						const padding = " ".repeat(Math.floor((width - prefix.length) / 2));
+						const label = lines.findLast(Boolean)!;
+						expect(stripAnsi(label)).toBe(padding + prefix);
+						const pulse = snapPulseText(prefix, snapImpactAt(elapsed), {
+							progress: snapPulseProgressAt(elapsed),
+							noColor,
+							reducedMotion,
+						});
+						expect(label).toBe(padding + pulse);
+					}
+				};
+
+				screen.start(message);
+				try {
+					checkWidths(APART_HOLD_MS);
+					vi.advanceTimersByTime(1000 - APART_HOLD_MS);
+					checkWidths(1000);
+					vi.advanceTimersByTime(SNAP_PULSE_END_MS + 1 - 1000);
+					checkWidths(SNAP_PULSE_END_MS + 1);
+				} finally {
+					screen.stop();
+				}
+			},
+		);
+
+		it.each([80, 60])("keeps the bolt and reload message centered above a detail at %i columns", (width) => {
+			const screen = new LoadingScreenComponent(screenOf(16).ui, { reducedMotion });
+			screen.start(reload);
+			try {
+				const initial = screen.render(width).lines;
+				vi.advanceTimersByTime(1000 - APART_HOLD_MS);
+				const lines = screen.render(width).lines;
+				const label = lines[12]!;
+				expect(visibleWidth(label)).toBeLessThanOrEqual(width);
+				expect(stripAnsi(label).trimStart()).toBe(reload.slice(0, width));
+				if (reducedMotion) {
+					expect(lines).toEqual(initial);
+				} else {
+					expect(label).not.toBe(initial[12]);
+					expect(label).toContain(noColor ? "\x1b[1m" : "\x1b[38;");
+				}
+
+				// At 16 rows the compact bolt occupies rows 2–10, followed by one blank row.
+				const bolt = new VoltBoltAnimation({ reducedMotion }).render(1000, width, TIER_DIMENSIONS.compact.rows);
+				const padding = " ".repeat((width - bolt.width) / 2);
+				expect(lines.slice(2, 11)).toEqual(bolt.lines.map((line) => padding + line));
+				expect(lines[11]).toBe("");
+
+				const detail = "Waiting on daemon...";
+				screen.setDetail(detail);
+				const withDetail = screen.render(width).lines;
+				expect(withDetail.slice(0, 13)).toEqual(lines.slice(0, 13));
+				expect(stripAnsi(withDetail[13]!)).toBe(" ".repeat(Math.floor((width - detail.length) / 2)) + detail);
+			} finally {
+				screen.stop();
+			}
+		});
 	});
 
 	it("fills the terminal's rows with Braille art over its message and what the TUI waits for", () => {

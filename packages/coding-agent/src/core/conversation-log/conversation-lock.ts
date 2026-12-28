@@ -30,7 +30,12 @@ export class ConversationLockedError extends Error {
 		holder: ConversationLockHolder,
 		message = holder === "this_process"
 			? `Session ${sessionId} is already open for writing in this Volt process.`
-			: `Session ${sessionId} is open in another Volt process. Quit that session there (or switch it to another session), then retry. Listing, searching, and exporting it still work.`,
+			: `Session ${sessionId} is open in another Volt process. Retry once that process closes the session. ` +
+				`If this is an interactive conversation, run volt ${sessionId.endsWith(".jsonl") ? "--session-id" : "--session"} ${sessionId} to continue now, or select it in volt -r if listed. ` +
+				"Use the session's original working directory and the same --session-dir if you set one. " +
+				"Quitting or switching sessions only detaches your terminal. " +
+				"By default, the worker keeps the session open for 30 minutes after everyone leaves and all work ends. " +
+				"The lock does not prevent listing, searching, or exporting sessions.",
 	) {
 		super(message);
 		this.name = "ConversationLockedError";

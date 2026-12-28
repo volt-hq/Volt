@@ -297,7 +297,14 @@ function isSettingsRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseSettingsObject(content: string): Record<string, unknown> {
-	const value: unknown = JSON.parse(content);
+	let value: unknown;
+	try {
+		value = JSON.parse(content);
+	} catch (error) {
+		if (!(error instanceof SyntaxError)) throw error;
+		// The parser can quote private settings. Do not retain its error as a cause.
+		throw new SyntaxError(jsonFileErrorReason(error));
+	}
 	if (!isSettingsRecord(value)) throw new Error("Settings must be a JSON object");
 	return value;
 }

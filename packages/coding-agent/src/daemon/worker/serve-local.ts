@@ -26,9 +26,10 @@ import {
 	type ServeConnectionOptions,
 	serveConnection,
 } from "../../core/protocol/server/connection.ts";
-import { createJsonlStreamRpcTransport } from "../../core/protocol/transport/transport.ts";
+import { createJsonlStreamRpcTransport, type RpcTransport } from "../../core/protocol/transport/transport.ts";
 import type { ReviewDiscussionService } from "../../core/review-discussions.ts";
 import type { LocalRelayPreamble, WorkerSessionOptions } from "../control-protocol.ts";
+import { retireLocalRelaySocket } from "../relay-stream.ts";
 
 /** A relay redeemed for a local TUI: its preamble and stream. */
 export interface OpenedLocalRelay {
@@ -106,7 +107,18 @@ export async function serveLocalRelay(options: ServeLocalRelayOptions): Promise<
 		relay.finished();
 		return;
 	}
-	const transport = createJsonlStreamRpcTransport({ input: stream, output: stream, closeOutput: true });
+	const jsonl = createJsonlStreamRpcTransport({ input: stream, output: stream, closeOutput: true });
+	const transport: RpcTransport = {
+		...jsonl,
+		onLine(handler) {
+			const detach = jsonl.onLine(handler);
+			return () => {
+				detach();
+				// The protocol stops reading before it drains its writes and ends the output.
+				retireLocalRelaySocket(stream);
+			};
+		},
+	};
 	let applied = preamble.apply === undefined;
 	let connection: ProtocolConnection | undefined;
 	try {
@@ -143,9 +155,9 @@ export async function serveLocalRelay(options: ServeLocalRelayOptions): Promise<
 		stream.resume();
 		await connection.closed;
 	} catch {
-		// The relay's end reaches the TUI as its stream's end.
-	} finally {
+		// A failed connection has nothing more to flush.
 		stream.destroy();
+	} finally {
 		relay.finished();
 	}
 }

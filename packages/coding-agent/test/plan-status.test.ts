@@ -732,18 +732,89 @@ describe("Plan TUI components", () => {
 		}
 	});
 
+	it.each(["pending", "partial"])("shows a %s handoff as a snapshot in the strip and details", (progress) => {
+		initTheme("dark");
+		const plan = finishedPlan("handed_off", 3);
+		const target = plan.execution!.targetSessionId;
+		plan.steps = plan.steps.map((step) => ({ ...step, status: "pending" }));
+		if (progress === "partial") {
+			plan.steps[0] = { ...plan.steps[0]!, status: "completed", note: "Checked before handoff" };
+			plan.steps[1] = {
+				...plan.steps[1]!,
+				status: "in_progress",
+				substeps: [
+					{ id: "a", text: "First task", status: "completed" },
+					{ id: "b", text: "Second task", status: "pending" },
+				],
+			};
+		}
+		const size = progress === "partial" ? "3 outcomes · 4 tasks" : "3 steps";
+		const status = new PlanStatusComponent({ mode: "build", plan });
+		const details = createDetails(plan, 36);
+		for (const width of [40, 44, 48, 80, 120]) {
+			const strip = status.render(width).lines;
+			const view = details.render(width).lines;
+			if (width >= 44) expect(plain([view[1]!]).trim()).toBe(`Snapshot at handoff · ${size}`);
+			for (const lines of [strip, view]) {
+				for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				expect(plain(lines)).toContain("PLAN · HANDED OFF");
+				expect(plain(lines)).toContain("Snapshot at handoff");
+				expect(plain(lines)).not.toMatch(/Executing in session|[⠒⠂]|\d+\/\d+ complete/);
+			}
+			expect(strip).toHaveLength(2);
+			expect(plain(strip)).toContain(`Sent to session ${target.slice(0, 8)}`);
+			if (width >= 80) {
+				expect(plain(strip)).toContain(`Snapshot at handoff · ${size}`);
+				expect(plain(strip)).toContain(`Sent to session ${target} · /plan-close to close`);
+			}
+			const body = normalized(view);
+			expect(body).toContain("Native Plan Mode");
+			expect(body).toContain("Keep planning durable and responsive.");
+			expect(body).toContain(`Sent to session ${target}`);
+			expect(body).toContain(`Checklist · ${size}`);
+			expect(body).toContain("⢎⡱ 3 Plan step 3");
+			expect(body).toContain("[ Close Plan ]");
+			if (progress === "partial") {
+				expect(body).toContain("⢾⡷ 1 Plan step 1 ↳ Checked before handoff");
+				expect(body).toContain("⠊⠱ 2 Plan step 2 1/2 tasks");
+			} else {
+				expect(body).toContain("⢎⡱ 1 Plan step 1 ⢎⡱ 2 Plan step 2");
+			}
+		}
+	});
+
+	it("keeps the snapshot label beside the row position when paging through narrow details", () => {
+		initTheme("dark");
+		const plan = finishedPlan("handed_off", 40);
+		plan.steps = readyPlan(40).steps;
+		const details = createDetails(plan);
+		const before = plain(details.render(40).lines);
+		expect(before).toMatch(/Snapshot at handoff +rows 1–/);
+		expect(before).toMatch(/Plan step 1\b/);
+		details.handleInput("\x1b[6~");
+		const after = plain(details.render(40).lines);
+		expect(after).toMatch(/Snapshot at handoff +rows (?!1–)\d+–/);
+		expect(after).not.toMatch(/Plan step 1\b|[⠒⠂]/);
+		expect(after).toContain("Plan step 10");
+	});
+
 	it.each([76, 80, 120])("keeps the handoff target and /plan-close visible at %i columns", (width) => {
 		initTheme("dark");
 		const handoff = finishedPlan("handed_off");
 		const target = handoff.execution!.targetSessionId;
 		for (const [plan, label] of [
 			[handoff, `Steps done · ${target}`],
-			[{ ...handoff, steps: readyPlan().steps }, `Executing in session ${target}`],
+			[{ ...handoff, steps: readyPlan().steps }, `Sent to session ${target}`],
 		] as const) {
-			const strip = new PlanStatusComponent({ mode: "build", plan });
-			const hint = plan === handoff || width === 120 ? "/plan-close to close" : "/plan-close";
-			expect(plain(strip.render(width).lines)).toContain(`${label} · ${hint}`);
-			expect(plain(createDetails(plan).render(width).lines)).toContain(label);
+			const strip = new PlanStatusComponent({ mode: "build", plan }).render(width).lines;
+			const details = createDetails(plan).render(width).lines;
+			const hint = plan === handoff || width >= 80 ? "/plan-close to close" : "/plan-close";
+			expect(plain(strip)).toContain(`${label} · ${hint}`);
+			expect(plain(details)).toContain(label);
+			for (const lines of [strip, details]) {
+				expect(plain(lines)).toContain("Snapshot at handoff · 12 steps");
+				expect(plain(lines)).not.toMatch(/Executing in session|[⠒⠂]|\d+\/12 complete/);
+			}
 		}
 	});
 

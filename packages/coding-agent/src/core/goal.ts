@@ -190,6 +190,11 @@ function oneLine(text: string): string {
 }
 
 const CHECKPOINT_HEADING = "[VOLT GOAL CHECKPOINT — TRUSTED HOST STATE]\n\nObjective, in the user's words:\n";
+const OUTCOMES_HEADING = "Outcomes:\n";
+const OUTCOMES_BOUNDARY = `\n\n${OUTCOMES_HEADING}`;
+const NO_OUTCOMES = "(No outcomes yet.)";
+const OUTCOME_LINE = /^- \[(?:open|done|unfinished)\] \S.* \(id: \S+\)$/;
+const ASSUMPTIONS_HEADING = "Assumptions:";
 
 function formatObjective(objective: string): string {
 	return `${CHECKPOINT_HEADING}${objective}`;
@@ -211,7 +216,28 @@ export function isGoalCheckpoint(text: string): boolean {
 
 /** Whether `text` is a goal checkpoint with this objective, whatever its list was. */
 export function isCheckpointOfObjective(text: string, objective: string): boolean {
-	return text.startsWith(`${formatObjective(objective)}\n\nOutcomes:\n`);
+	return text.startsWith(`${formatObjective(objective)}${OUTCOMES_BOUNDARY}`);
+}
+
+/** The user's words for display, only when the whole checkpoint is recognizable. */
+export function goalCheckpointObjective(text: string): string | undefined {
+	if (!isGoalCheckpoint(text)) return undefined;
+	// The objective can contain its own Outcomes section. The host's list has one line per item.
+	const end = text.lastIndexOf(OUTCOMES_BOUNDARY);
+	if (end <= CHECKPOINT_HEADING.length) return undefined;
+	const objective = text.slice(CHECKPOINT_HEADING.length, end);
+	if (!objective.trim()) return undefined;
+
+	const [outcomes, assumptions, extra] = text.slice(end + OUTCOMES_BOUNDARY.length).split("\n\n", 3);
+	if (extra !== undefined) return undefined;
+	if (outcomes !== NO_OUTCOMES && !outcomes.split("\n").every((line) => OUTCOME_LINE.test(line))) return undefined;
+	if (assumptions !== undefined) {
+		const [heading, ...items] = assumptions.split("\n");
+		if (heading !== ASSUMPTIONS_HEADING || items.length === 0 || !items.every((line) => /^- \S/.test(line))) {
+			return undefined;
+		}
+	}
+	return objective;
 }
 
 /** The part of the checkpoint the model can change: every outcome on a line, and the assumptions. */
@@ -221,10 +247,10 @@ export function formatGoalList(goal: Pick<GoalState, "items" | "assumptions">): 
 			`- [${item.status}] ${oneLine(item.text)}${item.note ? ` — ${oneLine(item.note)}` : ""} (id: ${item.id})`,
 	);
 	return [
-		`Outcomes:\n${outcomes.length === 0 ? "(No outcomes yet.)" : outcomes.join("\n")}`,
+		`${OUTCOMES_HEADING}${outcomes.length === 0 ? NO_OUTCOMES : outcomes.join("\n")}`,
 		...(goal.assumptions.length === 0
 			? []
-			: [`Assumptions:\n${goal.assumptions.map((assumption) => `- ${oneLine(assumption)}`).join("\n")}`]),
+			: [`${ASSUMPTIONS_HEADING}\n${goal.assumptions.map((assumption) => `- ${oneLine(assumption)}`).join("\n")}`]),
 	].join("\n\n");
 }
 
