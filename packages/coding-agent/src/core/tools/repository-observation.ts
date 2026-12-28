@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { BigIntStats } from "node:fs";
 import type { SkillFileIdentity } from "../skills.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "./truncate.ts";
 
@@ -32,9 +33,16 @@ export class RepositoryObservationError extends Error {
 	}
 }
 
+/** A native file can support a verdict even when it has no reusable text excerpt. */
+interface GoalRead {
+	path: string;
+	revision: string;
+	stat: BigIntStats;
+}
+
 interface RepositoryObservationContext {
-	/** Foreground checker reads do not hold a managed-work lease while I/O drains. */
-	goalCheck: boolean;
+	/** Only foreground checker reads need descriptor metadata, never part of the serialized observation. */
+	captureGoalRead?: (read: GoalRead) => void;
 	expectedRead?: Readonly<SkillFileIdentity>;
 	capture(observation: RepositoryObservation): void;
 }
@@ -117,12 +125,18 @@ function boundedObservation(observation: RepositoryObservation): RepositoryObser
 export async function withRepositoryObservation<T>(
 	run: () => Promise<T>,
 	read?: Readonly<SkillFileIdentity> | "goal-check",
-): Promise<{ result: T; observation?: RepositoryObservation }> {
+): Promise<{ result: T; observation?: RepositoryObservation; goalRead?: GoalRead }> {
 	let active = true;
 	let observation: RepositoryObservation | undefined;
+	let goalRead: GoalRead | undefined;
 	return observationStorage.run(
 		{
-			goalCheck: read === "goal-check",
+			captureGoalRead:
+				read === "goal-check"
+					? (value) => {
+							if (active) goalRead = value;
+						}
+					: undefined,
 			expectedRead: read === "goal-check" ? undefined : read,
 			capture(value) {
 				if (active) observation = boundedObservation(value);
@@ -131,7 +145,7 @@ export async function withRepositoryObservation<T>(
 		async () => {
 			try {
 				const result = await run();
-				return { result, ...(observation === undefined ? {} : { observation }) };
+				return { result, ...(observation && { observation }), ...(goalRead && { goalRead }) };
 			} finally {
 				active = false;
 			}

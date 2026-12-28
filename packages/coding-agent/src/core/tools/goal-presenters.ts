@@ -1,15 +1,16 @@
 /**
  * Presenters of a goal (RFC §8.3, Q9): the calls of `update_goal`, and the
  * host's `volt-goal` messages that start, resume, or end one. Collapsed, a call
- * shows the outcomes it changed, and once the goal was checked those that are
- * not done, why the goal ended as incomplete, and what the check used. A
+ * shows the outcomes it changed. A finish separates those edits from the
+ * verdict, goal totals, findings, next action and what the check used. A
  * message shows the objective, or the host's sentence about the end. Expanded,
  * both add the goal as it was then: its objective, every outcome with its note,
  * and the assumptions. The outcomes take what the rest of the card leaves of
  * the remote bound, so the largest goal still presents within it.
  *
- * The goal comes from the details. A result's text and the text of a message
- * that starts or resumes a goal are the model's, and never show.
+ * The goal comes from the details. Only errors show result text, without
+ * the model's list or instructions. Start and resume messages also keep
+ * their model text off the card.
  */
 
 import { isDeepStrictEqual } from "node:util";
@@ -22,9 +23,18 @@ import type {
 	UiNode,
 	UiNodeToken,
 } from "@hansjm10/volt-protocol";
-import { goalProgress } from "../goal.ts";
+import { formatGoalList, goalProgress } from "../goal.ts";
 import type { GoalCheckProgress } from "../goal-check.ts";
+import { stripTerminalControls } from "../ui/ansi-tokens.ts";
 import { type MessagePresenter, resultText, serializedBytes, type ToolPresenter } from "../ui/presentation.ts";
+import {
+	formatCheck,
+	foundGaps,
+	GOAL_ERROR_MAX_CHARS,
+	type GoalFinishReport,
+	goalFinding,
+	savedSummary,
+} from "./goal.ts";
 import {
 	type Args,
 	CARD_MAX_BYTES,
@@ -58,8 +68,6 @@ const TEXT_MAX_BYTES = 800;
 const SHORT_NOTE_MAX_CHARS = 200;
 /** Most serialized bytes of why a goal ended: a card holds it twice, in its summary and its body. */
 const REASON_MAX_BYTES = 1536;
-/** Longest error a failed call shows. */
-const ERROR_MAX_CHARS = 2_000;
 /** Serialized bytes the list of outcomes takes beside its items: its heading, its node, commas, and the count of the rest. */
 const LIST_FRAME_BYTES = 384;
 
@@ -141,12 +149,14 @@ function sectionNodes(
 }
 
 /** Every outcome, its text whole, with its note; notes are cut short when the list does not fit with whole ones. */
-function outcomeNodes(items: readonly GoalItem[], maxBytes: number): UiNode[] {
+function outcomeNodes(items: readonly GoalItem[], maxBytes: number, finish?: GoalFinishReport): UiNode[] {
 	const nodes = (noteMaxChars?: number): UiNode[] =>
-		items.map(({ text, status, note }, index) => {
+		items.map((item, index) => {
+			const { text, status, note } = item;
 			const { mark, token } = ITEM_STATUSES[status];
+			const finding = finish && !finish.failure && goalFinding(item, finish);
 			return textNode(`outcome:${index}`, [
-				{ text: `${mark} `, token },
+				{ text: finding ? `${mark} ${finding}: ` : `${mark} `, token },
 				{ text: lineWithin(text, TEXT_MAX_BYTES) },
 				...(note
 					? [
@@ -175,20 +185,28 @@ function outcomeNodes(items: readonly GoalItem[], maxBytes: number): UiNode[] {
 function goalCard(
 	goal: GoalState,
 	title: StyledSpans,
-	{ summary, head = [], tail = [] }: { summary: UiNode[]; head?: UiNode[]; tail?: UiNode[] },
+	{
+		summary,
+		head = [],
+		tail = [],
+		finish,
+	}: { summary: UiNode[]; head?: UiNode[]; tail?: UiNode[]; finish?: GoalFinishReport },
 ): ToolPresentation & MessagePresentation {
 	const objective = textNode("objective", clipToBytes(goal.objective, goal.objective.length, OBJECTIVE_MAX_BYTES));
 	const assumptions = sectionNodes(
 		"assumptions",
 		"Assumptions",
-		goal.assumptions.map((text, index) => textNode(`assumption:${index}`, lineWithin(text, ASSUMPTION_MAX_BYTES))),
+		goal.assumptions.map((text, index) => {
+			const added = finish && index >= goal.assumptions.length - finish.assumptions;
+			return textNode(`assumption:${index}`, lineWithin(added ? `Added: ${text}` : text, ASSUMPTION_MAX_BYTES));
+		}),
 		{ maxBytes: ASSUMPTIONS_MAX_BYTES, noun: "assumption", ordered: false },
 	);
 	const card = (outcomes: UiNode[]) => {
 		const body = [...head, objective, ...outcomes, ...assumptions, ...tail];
 		return { title, ...(summary.length === 0 || isDeepStrictEqual(summary, body) ? {} : { summary }), body };
 	};
-	return card(outcomeNodes(goal.items, CARD_MAX_BYTES - serializedBytes(card([]))));
+	return card(outcomeNodes(goal.items, CARD_MAX_BYTES - serializedBytes(card([])), finish));
 }
 
 /** What an update_goal call changes, as far as its arguments say. */
@@ -207,7 +225,7 @@ function callDetail(args: Args): string {
 	].join(" · ");
 }
 
-/** The outcomes a call added or updated and, once it had the goal checked, those that are not done. */
+/** The outcomes an ordinary call added or updated. */
 function changedItems(args: Args, goal: GoalState): GoalItem[] {
 	const added = new Set(
 		(Array.isArray(args.add) ? args.add : []).flatMap((text) => (typeof text === "string" ? [line(text)] : [])),
@@ -215,9 +233,7 @@ function changedItems(args: Args, goal: GoalState): GoalItem[] {
 	const updated = new Set(
 		(Array.isArray(args.update) ? args.update : []).flatMap((update) => (isRecord(update) ? [update.id] : [])),
 	);
-	return goal.items.filter(
-		(item) => added.has(line(item.text)) || updated.has(item.id) || (args.finish === true && item.status !== "done"),
-	);
+	return goal.items.filter((item) => added.has(line(item.text)) || updated.has(item.id));
 }
 
 const CHECK_ACTIVITIES: Record<GoalCheckProgress["activity"], string> = {
@@ -252,43 +268,155 @@ function checkNodes(details: unknown): UiNode[] {
 	return [textNode("check", `Final check · ${compactCount(tokens)} tokens · $${cost}`, "muted")];
 }
 
-/** update_goal: what the call changes, then what it left of the goal. */
-export const presentGoalUpdate: ToolPresenter = (input) => {
-	const details = input.result?.details;
-	const activity = input.state === "running" && input.result?.partial ? checkActivity(details) : undefined;
-	const detail = activity === undefined ? callDetail(input.args) : "final check";
+function outcomeStep({ text, status, note }: GoalItem, index: number, prefix = ""): Step {
+	return {
+		key: `change:${index}`,
+		label: lineWithin(`${prefix}${text}`, TEXT_MAX_BYTES),
+		status: ITEM_STATUSES[status].step,
+		...(note ? { detail: lineWithin(note, TEXT_MAX_BYTES, SHORT_NOTE_MAX_CHARS) } : {}),
+	};
+}
+
+/** An older record without a check can tell us the status, but not how the goal got there. */
+function finishTitle(goal: GoalState, checked: boolean, failure?: GoalFinishReport["failure"]): string {
+	if (failure) return `No verdict · goal ${failure.active ? "still" : "no longer"} active`;
+	if (!checked || goal.status === "stopped") return `goal ${goal.status}`;
+	const verdict = foundGaps(goal) ? "Gaps found" : "No gaps found";
+	if (goal.status === "active") return `${verdict} · continuing`;
+	return `${verdict} · ${goal.status === "complete" ? "complete" : "ended incomplete"} · closing report`;
+}
+
+/** A settled finish never counts arguments. */
+function finishCard(goal: GoalState, check: UiNode[], finish?: GoalFinishReport): ToolPresentation {
+	const failure = finish?.failure;
+	const verdict = finishTitle(goal, check.length > 0, failure);
 	const title: StyledSpans = [
 		{ text: "update goal", bold: true },
-		...(detail === "" ? [] : [{ text: ` · ${detail}`, token: "muted" as const }]),
+		{ text: ` · ${verdict}`, bold: true },
 	];
-	if (activity !== undefined) return { title, activity, showsDuration: true };
-	if (input.state !== "done") return { title };
-	const check = checkNodes(details);
-	const timing = check.length > 0 ? { showsDuration: true } : {};
-	if (isFailed(input)) {
-		const error = clip(resultText(input.result), ERROR_MAX_CHARS) || "The goal was not updated";
-		return { title, ...timing, summary: [textNode("error", error, "error"), ...check] };
+	const done = goal.items.filter((item) => item.status === "done").length;
+	const open = goal.items.filter((item) => item.status === "open").length;
+	const total = goal.items.length;
+	const head = [
+		...(failure
+			? [textNode("error", lineWithin(stripTerminalControls(failure.reason), REASON_MAX_BYTES), "error")]
+			: []),
+		textNode(
+			"totals",
+			`Goal: ${done} of ${count(total, "outcome")} done · ${open} open · ${total - done - open} blocked`,
+		),
+		...(finish ? [textNode("saved", lineWithin(savedSummary(finish), TEXT_MAX_BYTES), "muted")] : []),
+	];
+	// Give findings the first places in the bounded list, ahead of any other saved edits.
+	const edited = new Set(finish?.edits.map(({ id }) => id));
+	const findings: Step[] = [];
+	const groups = new Map<string, string[]>();
+	const changes: Step[] = [];
+	goal.items.forEach((item, index) => {
+		const finding = !failure && goalFinding(item, finish);
+		if (finding) {
+			const ids = groups.get(finding) ?? [];
+			ids.push(`#${item.id}`);
+			groups.set(finding, ids);
+			findings.push(outcomeStep(item, index, `${finding} #${item.id}: `));
+		} else if (edited.has(item.id)) changes.push(outcomeStep(item, index, `#${item.id}: `));
+	});
+	// Both detail lists can omit the same outcome. All 40 IDs fit independently of their notes.
+	if (finish && groups.size) {
+		const labels = Array.from(groups, ([finding, ids]) => `${finding} ${ids.join(", ")}`);
+		head.push(textNode("findings", lineWithin(labels.join(" · "), TEXT_MAX_BYTES)));
 	}
-	const goal = goalOf(details);
-	const changes = changedItems(input.args, goal).map(
-		({ text, status, note }, index): Step => ({
-			key: `change:${index}`,
-			label: lineWithin(text, TEXT_MAX_BYTES),
-			status: ITEM_STATUSES[status].step,
-			...(note ? { detail: lineWithin(note, TEXT_MAX_BYTES, SHORT_NOTE_MAX_CHARS) } : {}),
-		}),
-	);
 	const tail = [
 		...(goal.reason === undefined ? [] : [textNode("reason", lineWithin(goal.reason, REASON_MAX_BYTES), "warning")]),
 		...check,
 	];
 	return {
-		...timing,
-		...goalCard(goal, [...title, ...stateSpans(goal)], {
-			summary: [...listNodes("changes", changes, "outcome"), ...tail],
+		...(check.length ? { showsDuration: true } : {}),
+		...goalCard(goal, title, {
+			summary: [...head, ...listNodes("changes", [...findings, ...changes], "outcome"), ...tail],
+			// ToolCard shortens its title beside the elapsed time; the expanded text wraps.
+			head: [textNode("verdict", verdict), ...head],
 			tail,
+			finish,
 		}),
 	};
+}
+
+function updateTitle(detail: string): StyledSpans {
+	return [
+		{ text: "update goal", bold: true },
+		...(detail === "" ? [] : [{ text: ` · ${detail}`, token: "muted" as const }]),
+	];
+}
+
+/** Before finish reports, the model's instructions occupied one line after the list. Stop before any appended error. */
+const HISTORICAL_END =
+	/^(?:The final check found no gaps, and the goal is complete|The goal ended as incomplete: [^.\n]+)\. Write the closing report .*?with its reason\./gm;
+const HISTORICAL_CONTINUATION =
+	/^The final check found gaps\. Each is an open outcome above, .*?the last one ends the goal as incomplete\./gm;
+
+/** The arguments predate tool_call hooks. Once the call settles, trust the finalized result first. */
+export const presentGoalUpdate: ToolPresenter = (input) => {
+	const { args, result } = input;
+	const details = result?.details;
+	if (input.state !== "done") {
+		const activity = input.state === "running" && result?.partial ? checkActivity(details) : undefined;
+		if (activity !== undefined) return { title: updateTitle("final check"), activity, showsDuration: true };
+		return { title: updateTitle(callDetail(args)) };
+	}
+	const check = checkNodes(details);
+	const report = isRecord(details) ? details.finish : undefined;
+	const finish =
+		isRecord(report) && Array.isArray(report.edits) && Array.isArray(report.newRequirements)
+			? (report as unknown as GoalFinishReport)
+			: undefined;
+	if (isFailed(input)) {
+		const text = resultText(result);
+		let error = text;
+		if (finish || (check.length && isRecord(details) && details.goal)) {
+			// A tool_result hook can replace or append to the explanation, even on a failed check.
+			const goal = goalOf(details);
+			const explanation = finish
+				? formatCheck(goal, finish)
+				: goal.status === "active"
+					? HISTORICAL_CONTINUATION
+					: HISTORICAL_END;
+			error = text.replaceAll(explanation, "").replaceAll(formatGoalList(goal), "");
+			if (finish?.failure) {
+				const reason = error.trim() || finish.failure.reason;
+				return finishCard(goal, check, { ...finish, failure: { ...finish.failure, reason } });
+			}
+		}
+		// A hook can replace the entire result, so only the original failure prefix identifies an old checker error.
+		const historicalFailure = check.length > 0 && !finish && text.startsWith("The goal was not finished:");
+		return {
+			title: updateTitle(historicalFailure ? "No verdict" : ""),
+			...(check.length ? { showsDuration: true } : {}),
+			summary: [
+				textNode("error", clip(error, GOAL_ERROR_MAX_CHARS) || "The goal update returned an error", "error"),
+				...check,
+			],
+		};
+	}
+	const goal = goalOf(details);
+	if (finish || check.length) return finishCard(goal, check, finish);
+	if (args.finish === true) {
+		// An ordinary update returns just the list, even when a hook disabled finish. Otherwise keep the
+		// historical fallback: the goal alone cannot tell us which edits were accepted or whether it was checked.
+		const list = result?.content[0];
+		if (
+			goal.status !== "active" ||
+			result?.content.length !== 1 ||
+			list?.type !== "text" ||
+			list.text !== formatGoalList(goal)
+		) {
+			return finishCard(goal, check);
+		}
+	}
+	const changes = changedItems(args, goal).map((item, index) => outcomeStep(item, index));
+	return goalCard(goal, [...updateTitle(callDetail({ ...args, finish: false })), ...stateSpans(goal)], {
+		summary: listNodes("changes", changes, "outcome"),
+	});
 };
 
 /** A `volt-goal` message: the objective of a goal that starts or resumes, or the host's sentence about its end. */
