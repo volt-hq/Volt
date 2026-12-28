@@ -25,7 +25,7 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "plan", description: "Switch the agent to read-only Plan mode" },
 	{ name: "build", description: "Switch the agent to Build mode" },
 	{ name: "plan-details", description: "Open the current structured plan" },
-	{ name: "plan-close", description: "Close a completed or handed-off plan" },
+	{ name: "plan-close", description: "Discard a draft with confirmation, or close a completed or handed-off plan" },
 	{ name: "goal", description: "Work on an objective until it is met (/goal <objective>), or resume the last goal" },
 	{ name: "profile", description: "Show, switch, or create the active settings profile" },
 	{ name: "model", description: "Select model (opens selector UI)" },

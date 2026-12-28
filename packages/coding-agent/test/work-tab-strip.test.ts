@@ -16,6 +16,7 @@ import chalk from "chalk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
+import { WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
 import type { WorkItemView, WorkSource } from "../src/modes/interactive/components/work-inspector.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "../src/modes/interactive/components/work-tab-strip.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -81,17 +82,17 @@ function ended(
 }
 
 /**
- * A strip over `views`, newest first as the client lists them; the test changes `views`, `activeTab` and the ids of the
- * tool calls that `returned`.
+ * A strip over `views`, newest first as the client lists them.
  */
 function createStrip(views: readonly WorkItemView[] | undefined, activeTab: string = MAIN_WORK_TAB) {
-	const state = { views, activeTab, returned: [] as string[] };
+	const state = { views, activeTab };
 	const onSelect = vi.fn<(tabId: string) => void>();
-	const onDismiss = vi.fn<() => void>();
 	const onOpenInspector = vi.fn<() => void>();
 	const requestRender = vi.fn<() => void>();
 	const unused = () => Promise.reject(new Error("The strip only lists work"));
+	let editor: WorkEditorContainer;
 	const strip = new WorkTabStrip({
+		editor: () => editor,
 		source: (): WorkSource | undefined =>
 			state.views && {
 				items: () => state.views ?? [],
@@ -102,11 +103,14 @@ function createStrip(views: readonly WorkItemView[] | undefined, activeTab: stri
 				open: unused,
 			},
 		activeTab: () => state.activeTab,
-		callReturned: ({ toolCallId }) => toolCallId !== undefined && state.returned.includes(toolCallId),
 		requestRender,
 		onSelect,
-		onDismiss,
 		onOpenInspector,
+	});
+	editor = new WorkEditorContainer(strip.count);
+	editor.addChild({
+		render: (width) => ({ lines: [`╭${"─".repeat(Math.max(0, width - 2))}╮`], images: [] }),
+		invalidate() {},
 	});
 	disposals.push(() => strip.dispose());
 	/** The row as plain text; undefined when the strip takes none. */
@@ -115,7 +119,7 @@ function createStrip(views: readonly WorkItemView[] | undefined, activeTab: stri
 		expect(lines.length).toBeLessThanOrEqual(1);
 		return lines[0] === undefined ? undefined : stripAnsi(lines[0]);
 	};
-	return { strip, state, onSelect, onDismiss, onOpenInspector, requestRender, row };
+	return { strip, editor, state, onSelect, onOpenInspector, requestRender, row };
 }
 
 function mouse(x: number, overrides: Partial<MouseEvent> = {}): MouseEvent {
@@ -164,7 +168,7 @@ describe("work tab strip content", () => {
 			ended(work("job-0", 2, { title: "npm ci", seconds: 60 })),
 		]);
 		expect(row()).toBe(
-			"[ Main ] [ ⠋ Subagent: scout: inspect auth 12s ] [ ⢎⡱ Job: npm test 3s ] [ ⠋ Review: Review changes 3m 4s ]" +
+			"[ Main ] [ ⢎⡱ Job: npm test 3s ] [ ⠋ Review: Review changes 3m 4s ]" +
 				" [ ? Action: Install rust-analyzer ] [ ⡇⢸ Work: Swarm review ]",
 		);
 	});
@@ -173,14 +177,20 @@ describe("work tab strip content", () => {
 	const agent = (n: number) => work(`agent-${n}`, n + 1, { ...call, kind: "subagent", title: `general: task ${n}` });
 	const job = (title = "Investigate the scroll") => work("job-1", 1, { ...call, title });
 
-	it("shows a background subagent and its job as one pill under the job's title", () => {
-		const strip = createStrip([agent(1), job()]);
-		expect(strip.row()).toBe("[ Main ] [ ⠋ Subagent: Investigate the scroll ]");
-		expect(probe(strip, 200).map(({ id }) => id)).toEqual(["main", "agent-1"]);
+	it("uses only the border for a background agent and stops the spinner when it ends", () => {
+		const { strip, state, row, editor } = createStrip([agent(1), job()]);
+		expect(row(60)).toBeUndefined();
+		expect(stripAnsi(editor.render(60).lines[0]!)).toContain("⠋ 1 agent ▴");
+		expect(vi.getTimerCount()).toBe(1);
+		state.views = [ended(agent(1)), ended(job())];
+		expect(row(60)).toBeUndefined();
+		expect(editor.render(60).lines[0]).not.toContain("agent");
+		expect(strip.count.anchor).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it("shows a pill for each open subagent of a call and none for its job", () => {
-		const { row } = createStrip([
+	it("keeps unrelated jobs and counts only open members of the call", () => {
+		const { row, editor } = createStrip([
 			// Started later than the call's job, and before its last subagent.
 			work("job-2", 3, { title: "npm test" }),
 			agent(3),
@@ -188,24 +198,55 @@ describe("work tab strip content", () => {
 			job(),
 			ended(agent(2)),
 		]);
-		expect(row()).toBe(
-			"[ Main ] [ ⠋ Subagent: general: task 1 ] [ ⠋ Subagent: general: task 3 ] [ ⠋ Job: npm test ]",
-		);
+		expect(row()).toBe("[ Main ] [ ⠋ Job: npm test ]");
+		expect(stripAnsi(editor.render(200).lines[0]!)).toContain("⠋ 2 agents ▴");
 	});
 
-	it("keeps one running pill for a chain between two of its steps", () => {
-		const { row, state } = createStrip([job("Fix the build"), ended(agent(2)), ended(agent(1))]);
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: Fix the build ]");
+	it("uses the strip in a read-only view or with no border, keeping Main and job overflow clickable", () => {
+		const { row, state, strip, editor, onSelect, onOpenInspector } = createStrip(
+			[agent(1), agent(2), work("job-2", 3, { title: "Long task for the queue" })],
+			"agent-1",
+		);
+		const toggle = vi.fn();
+		strip.count.onOpen = toggle;
+		for (const active of ["agent-1", MAIN_WORK_TAB]) {
+			state.activeTab = active;
+			editor.clear();
+			const line = row(36)!;
+			expect(line).toMatch(/^\[ Main \] \[ \+1 \] +⠋ 2 agents ▴$/u);
+			expect(strip.count.anchor).toBe(strip);
+			expect(strip.handleMouse(mouse(4))).toBe(true);
+			expect(onSelect).toHaveBeenCalledWith(MAIN_WORK_TAB);
+			expect(strip.handleMouse(mouse(line.indexOf("+")))).toBe(true);
+			expect(onOpenInspector).toHaveBeenCalled();
+			for (let x = 16; x < 38; x++) expect(strip.handleMouse(mouse(x))).toBe(x >= line.indexOf("⠋") && x < 36);
+		}
+		expect(toggle).toHaveBeenCalledTimes(2 * visibleWidth("⠋ 2 agents ▴"));
+		state.activeTab = "agent-1";
+		state.views = [ended(agent(1))];
+		expect(row()).toBe("[ Main ]");
+		expect(strip.handleMouse(mouse(35))).toBe(false);
+	});
+
+	it("shows the running wrapper alone between steps, then hands off to the next open child", () => {
+		const { strip, row, state } = createStrip([job("Fix the build"), ended(agent(2)), ended(agent(1))], "job-1");
+		expect(row()).toBe("[ Main ] [ ⠋ Job: Fix the build ]");
+		expect(strip.agents()).toEqual([]);
 		state.views = [agent(3), job("Fix the build"), ended(agent(2)), ended(agent(1))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: general: task 3 ]");
+		expect(strip.works()).toEqual([agent(3)]);
+		expect(strip.agents()).toEqual([agent(3)]);
 	});
 
 	it("keeps the pill of a job active that was clicked before its subagent was recorded", () => {
 		const strip = createStrip([job()], "job-1");
 		expect(strip.row()).toBe("[ Main ] [ ⠋ Job: Investigate the scroll ]");
+		strip.state.views = [agent(1), job()];
+		expect(strip.strip.works().map(({ item }) => item.workId)).toEqual(["agent-1"]);
+		expect(strip.strip.agents()).toEqual([agent(1)]);
+		strip.state.activeTab = "agent-1";
 		strip.state.views = [ended(agent(1)), ended(job())];
-		expect(strip.row()).toBe("[ Main ] [ ⢾⡷ Subagent: Investigate the scroll · done ]");
-		expect(probe(strip, 200).map(({ id }) => id)).toEqual(["main", "agent-1"]);
+		expect(strip.strip.works()[0]?.item.outcome).toBe("completed");
+		expect(strip.strip.agents()).toEqual([]);
 	});
 
 	it("lists the work of every pill in row order, those the badge stands for included", () => {
@@ -218,7 +259,7 @@ describe("work tab strip content", () => {
 			ended(work("job-0", 0)),
 		]);
 		const ids = () => strip.works().map(({ item }) => item.workId);
-		expect(row(40)).toBe("[ Main ] [ +3 ]");
+		expect(row(40)).toBe("[ Main ] [ ⠋ Job: npm test ]");
 		expect(ids()).toEqual(["agent-1", "agent-3", "job-9"]);
 		// The group's only subagent stands under its job's title, as on its pill.
 		state.views = [agent(1), job()];
@@ -270,60 +311,39 @@ describe("work tab strip content", () => {
 	});
 });
 
-describe("work tab strip unread subagents", () => {
-	beforeEach(() => {
-		vi.useFakeTimers({ now: NOW });
-	});
-
+describe("live work navigation", () => {
 	const agent = (n: number, overrides: Partial<ClientWorkItem> = {}) =>
 		work(`agent-${n}`, n + 1, { kind: "subagent", title: `task ${n}`, ...overrides });
-	const call = { toolCallId: "call-1" };
-	const job = work("job-1", 1, { ...call, title: "Fix the build" });
 
-	it("keeps a subagent that ended behind another tab until its tab was shown", () => {
-		const { row, state } = createStrip([agent(2), agent(1)]);
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: task 1 ] [ ⠋ Subagent: task 2 ]");
-		state.views = [agent(2), ended(agent(1))];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: task 1 · done × ] [ ⠋ Subagent: task 2 ]");
-		state.activeTab = "agent-2";
-		state.views = [ended(agent(2)), ended(agent(1))];
-		// The one that ended in view has nothing to dismiss: it leaves with its tab.
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: task 1 · done × ] [ ⢾⡷ Subagent: task 2 · done ]");
-		state.activeTab = "agent-1";
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: task 1 · done ]");
-		state.activeTab = MAIN_WORK_TAB;
-		expect(row()).toBeUndefined();
-	});
+	it.each(["completed", "failed", "cancelled", "interrupted"] as const)(
+		"drops a %s child immediately, keeping a selected transcript only until left",
+		(outcome) => {
+			const { strip, state } = createStrip([agent(2), agent(1)], "agent-2");
+			expect(strip.agents()).toEqual([agent(1), agent(2)]);
+			state.views = [agent(2), ended(agent(1), 5, outcome)];
+			expect(strip.works()).toEqual([agent(2)]);
+			expect(strip.agents()).toEqual([agent(2)]);
+			state.views = [ended(agent(2), 5, outcome), ended(agent(1), 5, outcome)];
+			expect(strip.works()).toEqual([ended(agent(2), 5, outcome)]);
+			expect(strip.agents()).toEqual([]);
+			state.activeTab = MAIN_WORK_TAB;
+			expect(strip.works()).toEqual([]);
+		},
+	);
 
-	it("says that a subagent failed, and drops one that was cancelled or interrupted", () => {
-		const { row, state } = createStrip([agent(1)]);
-		for (const [outcome, shown] of [
-			["failed", "[ Main ] [ ⡱⢎ Subagent: task 1 · failed × ]"],
-			["cancelled", undefined],
-			["interrupted", undefined],
-		] as const) {
-			state.views = [agent(1)];
-			row();
-			state.views = [ended(agent(1), 5, outcome)];
-			expect(row(), outcome).toBe(shown);
-		}
-		state.activeTab = "agent-1";
-		state.views = [ended(agent(1), 5, "cancelled")];
-		expect(row()).toBe("[ Main ] [ ⠒⠒ Subagent: task 1 · cancelled ]");
-	});
-
-	it("has no pill for a subagent first seen ended, nor for one it forgot", () => {
-		const { strip, row, state } = createStrip([ended(agent(1))]);
-		expect(row()).toBeUndefined();
-		state.views = [agent(2), ended(agent(1))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: task 2 ]");
-		// Between two snapshots the client holds nothing; what is unread stays so.
-		state.views = [];
-		expect(row()).toBeUndefined();
-		state.views = [ended(agent(2)), ended(agent(1))];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: task 2 · done × ]");
-		strip.forget();
-		expect(row()).toBeUndefined();
+	it("keeps member states and call ordering independently of a running job", () => {
+		const call = { toolCallId: "batch" };
+		const job = work("wrapper", 1, call);
+		const waiting = agent(3, { ...call, state: "awaiting_approval" });
+		const suspended = { ...agent(4, call), suspended: true };
+		const { strip, state } = createStrip([suspended, waiting, agent(1), job]);
+		expect(strip.agents()).toEqual([waiting, suspended, agent(1)]);
+		state.views = [waiting, job];
+		expect(strip.agents()).toEqual([waiting]);
+		expect(strip.works()[0]?.item.state).toBe("awaiting_approval");
+		state.views = [job, ended(waiting)];
+		expect(strip.agents()).toEqual([]);
+		expect(strip.works()).toEqual([job]);
 	});
 
 	it.each(["job", "review", "host_action", "ext:swarm-review/run"] as const)("drops %s work once it ended", (kind) => {
@@ -335,104 +355,6 @@ describe("work tab strip unread subagents", () => {
 			state.views = [ended(work("work-1", 1, { kind }), 5, outcome)];
 			expect(row(), outcome).toBeUndefined();
 		}
-	});
-
-	it("shows a background subagent as running until its job ended too, then as unread under the job's title", () => {
-		const { strip, row, state } = createStrip([agent(1, call), job]);
-		row();
-		state.views = [job, ended(agent(1, call))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: Fix the build ]");
-		state.views = [ended(agent(1, call)), ended(job)];
-		// Its call returned when the job started, before the subagent ended.
-		state.returned = ["call-1"];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: Fix the build · done × ]");
-		expect(strip.works().map(({ item }) => item.workId)).toEqual(["agent-1"]);
-	});
-
-	it("does not make a chain's read or dismissed step unread again between two steps", () => {
-		const step = (n: number) => agent(n, call);
-		const { strip, row, state } = createStrip([step(1), job], "agent-1");
-		row();
-		state.views = [job, ended(step(1))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: Fix the build ]");
-		state.activeTab = MAIN_WORK_TAB;
-		// Between two steps the chain runs under its first subagent.
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: Fix the build ]");
-		state.views = [step(2), job, ended(step(1))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: task 2 ]");
-		state.views = [job, ended(step(2)), ended(step(1))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: Fix the build ] [ ⢾⡷ Subagent: task 2 · done × ]");
-		expect(strip.handleMouse(mouse(visibleWidth(row()!) - 1))).toBe(true);
-		state.views = [step(3), job, ended(step(2)), ended(step(1))];
-		expect(row()).toBe("[ Main ] [ ⠋ Subagent: task 3 ]");
-	});
-
-	it("drops the subagents of a call the main turn waits for once it returned", () => {
-		const { row, state } = createStrip([agent(2, call), agent(1, call)]);
-		row();
-		state.views = [agent(2, call), ended(agent(1, call))];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: task 1 · done × ] [ ⠋ Subagent: task 2 ]");
-		state.views = [ended(agent(2, call), 5, "failed"), ended(agent(1, call))];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Subagent: task 1 · done × ] [ ⡱⢎ Subagent: task 2 · failed × ]");
-		state.activeTab = "agent-2";
-		state.returned = ["call-1"];
-		expect(row()).toBe("[ Main ] [ ⡱⢎ Subagent: task 2 · failed ]");
-		state.activeTab = MAIN_WORK_TAB;
-		expect(row()).toBeUndefined();
-	});
-
-	/** A strip with a running subagent, two unread ones, and a job that is active. */
-	function withUnread() {
-		const views = [work("job-9", 9, { title: "npm test" }), agent(3), agent(2), agent(1)];
-		const strip = createStrip(views, "job-9");
-		strip.row();
-		strip.state.views = [views[0]!, agent(3), ended(agent(2), 5, "failed"), ended(agent(1))];
-		return strip;
-	}
-
-	it("dismisses an unread pill, and only that, with a click from its mark on or a middle click", () => {
-		const ids = ["agent-1", "agent-2", "agent-3", "job-9"];
-		const listed = ({ strip }: ReturnType<typeof createStrip>) => strip.works().map(({ item }) => item.workId);
-		for (let width = 1; width <= 130; width++) {
-			const kept = withUnread();
-			const drawn = kept.row(width)!;
-			expect(visibleWidth(drawn), `${width} columns`).toBeLessThanOrEqual(width);
-			for (const { text, first, last } of bracketed(drawn)) {
-				const unread = [/task 1/, /task 2/].findIndex((title) => title.test(text));
-				const press = (on: typeof kept, x: number, button: "left" | "middle") => {
-					const where = `${button} at ${x} of ${text}, ${width} columns`;
-					const handled = on.strip.handleMouse(mouse(x, { button }));
-					const clicks = on.onSelect.mock.calls.length + on.onOpenInspector.mock.calls.length;
-					for (const call of [on.onSelect, on.onOpenInspector]) call.mockClear();
-					return { where, seen: { handled, clicks, dismissals: on.onDismiss.mock.calls.length } };
-				};
-				for (const x of unread === -1 ? [first, last] : [first, last - 3]) {
-					const { where, seen } = press(kept, x, "left");
-					expect(seen, where).toEqual({ handled: true, clicks: 1, dismissals: 0 });
-				}
-				if (unread === -1) {
-					const { where, seen } = press(kept, last, "middle");
-					expect(seen, where).toEqual({ handled: false, clicks: 0, dismissals: 0 });
-					continue;
-				}
-				for (const [x, button] of [
-					[last - 2, "left"],
-					[last, "left"],
-					[first, "middle"],
-					[last, "middle"],
-				] as const) {
-					const dismissed = withUnread();
-					dismissed.row(width);
-					const { where, seen } = press(dismissed, x, button);
-					expect(seen, where).toEqual({ handled: true, clicks: 0, dismissals: 1 });
-					expect(listed(dismissed), where).toEqual(ids.filter((_, index) => index !== unread));
-				}
-			}
-			expect(listed(kept), `${width} columns`).toEqual(ids);
-		}
-		expect(withUnread().row(130)).toBe(
-			"[ Main ] [ ⢾⡷ Subagent: task 1 · done × ] [ ⡱⢎ Subagent: task 2 · failed × ] [ ⠋ Subagent: task 3 ] [ ⠋ Job: npm test ]",
-		);
 	});
 });
 
@@ -479,13 +401,7 @@ describe("work tab strip width", () => {
 		expect(row(14)).toBe("[ Main ]");
 	});
 
-	const KINDS: readonly ClientWorkItem["kind"][] = [
-		"subagent",
-		"job",
-		"review",
-		"host_action",
-		"ext:swarm-review/run",
-	];
+	const KINDS: readonly ClientWorkItem["kind"][] = ["job", "review", "host_action", "ext:swarm-review/run"];
 	const TITLES = [
 		"npm test",
 		"scout: inspect the authentication flow of the daemon",
@@ -709,7 +625,7 @@ describe("work tab strip spinner", () => {
 });
 
 describe("work tab strip mouse", () => {
-	const WIDTH = 124;
+	const WIDTH = 120;
 	const TITLES = ["npm test", "🚀 deploy 👩‍💻 now", "修复终端中的滚动问题", "ascii again", "hidden one", "hidden two"];
 
 	/** The strip between a transcript and an editor, as entries of the layout root. */
@@ -717,7 +633,7 @@ describe("work tab strip mouse", () => {
 		// A still glyph, so that the text copied is known.
 		vi.stubEnv("REDUCE_MOTION", "1");
 		const views = TITLES.map((title, index) =>
-			work(`work-${index}`, index + 1, { title, kind: index % 2 === 0 ? "job" : "subagent" }),
+			work(`work-${index}`, index + 1, { title, kind: index % 2 === 0 ? "job" : "review" }),
 		).reverse();
 		const strip = createStrip(views, "work-1");
 		const terminal = new VirtualTerminal(WIDTH, 6);
@@ -752,9 +668,9 @@ describe("work tab strip mouse", () => {
 		expect(tabs.map(({ text }) => text)).toEqual([
 			"[ Main ]",
 			"[ ⠊⠱ Job: npm test ]",
-			"[ ⠊⠱ Subagent: 🚀 deploy 👩‍💻 … ]",
+			"[ ⠊⠱ Review: 🚀 deploy 👩‍💻 … ]",
 			"[ ⠊⠱ Job: 修复终端中的… ]",
-			"[ ⠊⠱ Subagent: ascii again ]",
+			"[ ⠊⠱ Review: ascii again ]",
 			"[ +2 ]",
 		]);
 		for (const [index, { text, first, last }] of tabs.entries()) {

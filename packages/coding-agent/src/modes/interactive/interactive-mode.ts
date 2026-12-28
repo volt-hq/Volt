@@ -232,7 +232,12 @@ import { StartupHeaderComponent } from "./components/logo.ts";
 import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
-import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import {
+	DISCARD_DRAFT,
+	type PlanDetailsAction,
+	PlanDetailsComponent,
+	PlanStatusComponent,
+} from "./components/plan-status.ts";
 import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
@@ -244,6 +249,7 @@ import {
 } from "./components/session-selector.ts";
 import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
+import { SubagentPicker, WorkEditorContainer } from "./components/subagent-picker.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
@@ -704,7 +710,7 @@ export class InteractiveMode {
 	private editor: EditorComponent;
 	private readonly composerBorder: ComposerBorderAnimator;
 	private fdPath: string | undefined;
-	private editorContainer: Container;
+	private editorContainer: WorkEditorContainer;
 	private footer: FooterComponent;
 	// Stored so the same manager can be injected into the editor, selectors, and dialogs.
 	private keybindings: KeybindingsManager;
@@ -740,15 +746,15 @@ export class InteractiveMode {
 	private workTicker: ReturnType<typeof setInterval> | undefined;
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
+	private subagentOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
-	/** Fullscreen's tabs of open and unread work, above the editor. */
+	/** Fullscreen's tabs of open work and the selected tab, above the editor. */
 	private readonly workTabStrip = new WorkTabStrip({
 		source: () => this.work,
 		activeTab: () => this.workTab?.workId ?? MAIN_WORK_TAB,
-		callReturned: (item) => this.work.callReturned(item),
+		editor: () => this.editorContainer,
 		requestRender: () => this.ui.requestRender(),
 		onSelect: (tabId) => this.selectWorkTab(tabId),
-		onDismiss: () => this.pruneWorkTabs(),
 		onOpenInspector: () => this.showWorkInspector(),
 	});
 	/** The work tab shown in place of the transcript, with its bar in place of the editor; undefined on `Main`. */
@@ -851,7 +857,6 @@ export class InteractiveMode {
 
 	// Extension UI state
 	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionSelectorRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionInput: ExtensionInputComponent | undefined = undefined;
 	private extensionInputRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
@@ -1013,7 +1018,8 @@ export class InteractiveMode {
 		});
 		this.defaultEditor.borderSideRenderer = (side) => this.composerBorder.renderSide(side);
 		this.editor = this.defaultEditor;
-		this.editorContainer = new Container();
+		this.workTabStrip.count.onOpen = () => this.toggleSubagentPicker();
+		this.editorContainer = new WorkEditorContainer(this.workTabStrip.count);
 		this.editorContainer.addChild(this.editor as Component);
 		this.planStatus = new PlanStatusComponent(this.planning(), { getTerminalRows: () => this.ui.terminal.rows });
 		this.planStatusContainer.addChild(this.planStatus);
@@ -1043,7 +1049,7 @@ export class InteractiveMode {
 		);
 		this.footerContainer.addChild(this.footer);
 		const workTabStatus = new WorkTabStatus(
-			() => this.workTabStrip.works(),
+			() => this.workTabStrip.works().filter(({ item }) => item.kind !== "subagent"),
 			() => this.nextWorkTab() !== undefined,
 		);
 		this.footerContainer.addChild({
@@ -3588,22 +3594,29 @@ export class InteractiveMode {
 				return;
 			}
 
+			this.leaveWorkViews();
+			// A live host question can open over a local selector. Each returns to what it covered.
+			const restore = {
+				view: this.activeView,
+				focus: this.ui.getFocusedComponent(),
+				selector: this.extensionSelector,
+			};
 			let settled = false;
 			const settle = (outcome: HostPromptOutcome) => {
 				if (settled) return;
 				settled = true;
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
-				this.hideExtensionSelector();
+				selector.dispose();
+				this.extensionSelector = restore.selector;
+				this.activateView(restore.view, restore.focus ?? this.editor);
 				resolve(outcome);
 			};
 			const dismiss = () => settle({ kind: "dismissed" });
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.leaveWorkViews();
-			this.extensionSelectorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
-			this.extensionSelector = new ExtensionSelectorComponent(
+			const selector = new ExtensionSelectorComponent(
 				title,
 				options,
 				(value) => settle({ kind: "answered", value }),
@@ -3616,25 +3629,9 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
+			this.extensionSelector = selector;
+			this.activateView(this.createQuestionView(selector), selector);
 		});
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(): void {
-		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionSelector = undefined;
-		const restore = this.extensionSelectorRestore;
-		this.extensionSelectorRestore = undefined;
-		if (restore) this.activateView(restore.view, restore.focus ?? this.editor);
-		else {
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		}
 	}
 
 	/**
@@ -4011,7 +4008,21 @@ export class InteractiveMode {
 			) {
 				return { consume: true };
 			}
+			if (
+				this.keybindings.matches(data, "app.work.subagents") &&
+				this.ui.mode === "fullscreen" &&
+				this.activeView === this.conversationView &&
+				this.offersWorkTabs() &&
+				(this.subagentOverlay?.isFocused() || (!this.ui.hasOverlay() && this.workTabStrip.agents().length > 0))
+			) {
+				if (!isKeyRelease(data) && !isKeyRepeat(data)) this.toggleSubagentPicker();
+				return { consume: true };
+			}
 			if (this.keybindings.matches(data, "app.work.tab.next")) {
+				if (this.subagentOverlay?.isFocused()) {
+					if (isKeyRelease(data) || isKeyRepeat(data)) return { consume: true };
+					this.closeSubagentPicker();
+				}
 				const next = this.nextWorkTab();
 				if (next !== undefined) {
 					if (!isKeyRelease(data) && !isKeyRepeat(data)) this.selectWorkTab(next);
@@ -4177,8 +4188,7 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/plan-close") {
-				this.editor.setText("");
-				await this.closeFinishedPlan();
+				await this.closePlan();
 				return;
 			}
 			if (text === "/settings") {
@@ -5385,7 +5395,16 @@ export class InteractiveMode {
 			await this.store.settled();
 			await this.store.client.intent("start_goal", objective ? { objective } : {});
 		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
+			let message = error instanceof Error ? error.message : String(error);
+			const phase =
+				objective && /^Finish or discard the (draft|ready|active) plan before starting a goal$/.exec(message)?.[1];
+			if (phase) {
+				const pane = keyDisplayText("app.plan.togglePane") || "/plan-details";
+				if (phase === "active") message += ". Use /plan to return to draft first";
+				const change = phase === "ready" ? "Change Plan, then " : "";
+				message += `. Open the plan with ${pane} and choose ${change}${DISCARD_DRAFT}, or use /plan-close on a draft.`;
+			}
+			this.showError(message);
 			// An objective can be long: a refused one is not lost, unless the user went on typing.
 			if (!this.editor.getText()) this.editor.setText(text);
 		}
@@ -5608,20 +5627,60 @@ export class InteractiveMode {
 		}
 	}
 
-	private async closeFinishedPlan(): Promise<void> {
+	private async discardDraft(plan: PlanState): Promise<void> {
+		// Let the selector restore the editor, not the plan view, even on cancellation or rejection.
+		this.closePlanDetails();
+		const { conversation, state, client } = this.store;
+		const { sessionGeneration } = client;
+		const expectedOrdinal = state.ordinal;
+		const { id: planId, revision: expectedRevision } = plan;
+		const running = () => this.runActive() || this.store.phase?.operation === "turn";
+		const wait = "Wait for the current run to finish before discarding the draft";
+		if (running()) return this.showWarning(wait);
+		if (!conversation || sessionGeneration === undefined) {
+			return this.showWarning("No conversation to discard the draft from");
+		}
+		const choice = await this.showExtensionSelector(
+			`Discard draft "${plan.title?.trim() || "Untitled plan"}" (revision ${expectedRevision})?`,
+			["Keep draft", DISCARD_DRAFT],
+		);
+		if (choice !== DISCARD_DRAFT) return;
+		try {
+			// A reconnect sends queued intents before the snapshot that can reveal a different log.
+			await client.caughtUp();
+			if (running()) return this.showWarning(wait);
+			const current = this.planning().plan;
+			if (
+				client.disconnected ||
+				client.sessionGeneration !== sessionGeneration ||
+				this.store.conversation !== conversation ||
+				current?.phase !== "draft" ||
+				current.id !== planId ||
+				current.revision !== expectedRevision
+			) {
+				this.showWarning("The conversation or draft changed; reopen the plan before discarding");
+				return;
+			}
+			// Only the host can distinguish a branch move from unrelated entries since the question opened.
+			await client.intent("plan_discard", { planId, expectedRevision }, { conversation, expectedOrdinal });
+			this.showStatus("Draft discarded");
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private async closePlan(): Promise<void> {
 		const plan = this.planning().plan;
 		if (!plan) {
 			this.showStatus("No plan to close");
 			return;
 		}
+		if (plan.phase === "draft") return this.discardDraft(plan);
 		if (this.runActive()) {
 			this.showWarning("Wait for the current run to finish before closing the plan");
 			return;
 		}
 		switch (plan.phase) {
-			case "draft":
-				this.showWarning("This plan is still a draft; keep refining it or submit it in Plan mode");
-				return;
 			case "ready":
 				this.showWarning(
 					`This plan is ready; choose Execute Plan or Change Plan in the plan pane (${keyText("app.plan.togglePane")})`,
@@ -5643,8 +5702,8 @@ export class InteractiveMode {
 	}
 
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
-		if (action === "close") {
-			await this.closeFinishedPlan();
+		if (action === "close" || action === "discard") {
+			await this.closePlan();
 			return;
 		}
 		const plan = this.planning().plan;
@@ -5999,6 +6058,7 @@ export class InteractiveMode {
 	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
+		this.closeSubagentPicker();
 		if (previousUi.hasOverlayEntries) return false;
 
 		const focus = previousUi.getFocusedComponent();
@@ -6058,7 +6118,8 @@ export class InteractiveMode {
 			view = this.loadingView;
 		}
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
-		if (focus === this.workInspector || focus === this.workTabBar) focus = this.editor;
+		if (focus === this.workInspector || focus === this.workTabBar || focus instanceof SubagentPicker)
+			focus = this.editor;
 		this.leaveWorkViews();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
 		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
@@ -6131,6 +6192,7 @@ export class InteractiveMode {
 
 	/** Return to the conversation from what shows its work: the inspector closes, and `Main` shows. */
 	private leaveWorkViews(): void {
+		this.closeSubagentPicker();
 		this.dismissWorkInspector?.();
 		this.showMainTab();
 	}
@@ -6144,6 +6206,43 @@ export class InteractiveMode {
 	private offersWorkTabs(): boolean {
 		const shown = this.editorContainer.children[0];
 		return shown === this.editor || shown === this.workTabBar;
+	}
+
+	private closeSubagentPicker(): void {
+		this.subagentOverlay?.hide();
+		this.subagentOverlay = undefined;
+	}
+
+	private toggleSubagentPicker(): void {
+		if (this.subagentOverlay) {
+			this.closeSubagentPicker();
+			return;
+		}
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		const close = () => this.closeSubagentPicker();
+		const picker = new SubagentPicker(
+			{
+				agents: () => this.workTabStrip.agents(),
+				requestRender: () => this.ui.requestRender(),
+				onCancel: close,
+				onSelect: (id) => {
+					close();
+					this.selectWorkTab(id);
+				},
+			},
+			this.workTab?.workId,
+		);
+		this.subagentOverlay = this.ui.showOverlay(picker, {
+			width: 52,
+			maxHeight: 10,
+			popup: {
+				anchor: () =>
+					this.subagentOverlay?.isFocused() && this.offersWorkTabs() ? this.workTabStrip.count.anchor : undefined,
+				onHeight: (rows) => picker.setHeight(rows),
+				onWheel: (direction) => picker.scroll(direction),
+				onDismiss: close,
+			},
+		});
 	}
 
 	/** The tab `app.work.tab.next` goes to; undefined where it switches none, and the key opens the inspector. */
@@ -6226,44 +6325,45 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The work changed: a tab opened on a job moves on to the first subagent the job started, and one whose work the
-	 * client no longer holds gives way to `Main`. In fullscreen the strip reads every change, also while something
-	 * covers it: only a subagent it saw open is unread once it ended.
+	 * A wrapper job's tab follows its first open subagent. A selected tab stays visible after its work ends
+	 * until the user leaves it or the client no longer holds the work.
 	 */
 	private syncWorkTabs(): void {
 		// Between two snapshots the client holds nothing.
 		if (this.store.state === emptyClientState()) return;
-		if (this.workTabViews.size === 0 && this.ui.mode !== "fullscreen") return;
+		if (this.subagentOverlay && this.workTabStrip.agents().length === 0) this.closeSubagentPicker();
+		if (this.workTabViews.size === 0) return;
 		const shown = this.workTab?.workId;
 		if (shown !== undefined) {
-			const started = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown)
-				?.members[0];
-			if (started) this.selectWorkTab(started.item.workId);
+			const group = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown);
+			const openMember = group?.members.find(({ item }) => item.outcome === undefined);
+			if (openMember) this.selectWorkTab(openMember.item.workId);
 			else if (this.work.item(shown) === undefined) this.showMainTab();
 		}
 		this.pruneWorkTabs();
 	}
 
-	/** Forget the visited tabs whose pill is gone. */
+	/** Forget unselected tabs whose pill is gone. */
 	private pruneWorkTabs(): void {
 		const pills = new Set(this.workTabStrip.works().map((view) => view.item.workId));
 		for (const [workId, view] of this.workTabViews) {
-			if (pills.has(workId)) continue;
+			if (view === this.workTab || pills.has(workId)) continue;
 			view.dispose();
 			this.workTabViews.delete(workId);
 		}
 	}
 
-	/** Show `Main` and forget every visited tab and what is unread: another log shows, or the TUI stops. */
+	/** Show `Main` and forget every visited tab: another log shows, or the TUI stops. */
 	private closeWorkTabs(): void {
+		this.closeSubagentPicker();
 		this.showMainTab();
 		for (const view of this.workTabViews.values()) view.dispose();
 		this.workTabViews.clear();
-		this.workTabStrip.forget();
 	}
 
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
 	private showWorkInspector(workId?: string): void {
+		this.closeSubagentPicker();
 		// Not over a conversation the TUI is leaving: rendering waits, or the loading screen shows.
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.workOverlay) {
@@ -8293,6 +8393,7 @@ export class InteractiveMode {
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
+		const pickSubagent = this.getAppKeyDisplay("app.work.subagents");
 		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
 		const cancelWorkTab = this.getAppKeyDisplay("app.work.tab.cancel");
@@ -8313,6 +8414,7 @@ export class InteractiveMode {
 					{ key: toggleAgentMode, action: "Toggle Build / Plan mode" },
 					{ key: togglePlanPane, action: "Switch conversation / plan pane focus" },
 					{ key: cycleThinkingLevel, action: "Cycle thinking level" },
+					{ key: pickSubagent, action: "Toggle live subagent picker in fullscreen" },
 					{ key: nextWorkTab, action: "Next work tab in fullscreen: Main, subagents, jobs" },
 					{ key: openWork, action: "Inspect work: jobs, subagents, reviews" },
 				],
@@ -8373,7 +8475,7 @@ export class InteractiveMode {
 					{ key: cancelWorkTab, action: "In a work tab: cancel its work, after confirmation" },
 					{ key: showWorkTabDetail, action: "In a work tab: show its details in the work inspector" },
 					{ key: followWorkTab, action: "In a work tab: pause or follow the latest text" },
-					{ key: "× / middle click", action: "Dismiss a finished subagent's tab" },
+					{ key: "Click agent count", action: "Scroll the picker and click a row to view its transcript" },
 					{ key: `${focusPanels} (empty editor)`, action: "Focus extension panel actions" },
 					{ key: "/", action: "Slash commands" },
 					{ key: "!", action: "Run bash command" },

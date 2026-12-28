@@ -170,7 +170,7 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 | `/plan` | Enter read-only Plan mode |
 | `/build` | Return to Build mode without activating a ready plan |
 | `/plan-details` | Focus the plan panel (fullscreen: the plan pane), or open the checklist viewer in a smaller terminal |
-| `/plan-close` | Close a completed or handed-off plan |
+| `/plan-close` | Discard a draft with confirmation, or close a completed or handed-off plan |
 | `/resume` | Pick from previous sessions |
 | `/clear` | Start a new session |
 | `/name <name>` | Set session display name |
@@ -250,6 +250,10 @@ Fullscreen shows the plan beside the conversation instead, in a 48–72-column p
 Repository inspection uses the native `inspect` tool, which executes fixed read operations directly without a shell. Supported operations cover `git status`, log/show/diff/blame, branches/tags/refs, plus `gh issue`, `gh pr`, and `gh search` reads. For example, the model can request `git.log` with literal arguments such as `["--oneline", "-20"]` or `gh.pr.view` with `["123", "--comments"]`. Each Git operation has a positive option grammar; unknown, negated, mutating, helper-enabling, pager, and output-file flags fail closed, while repository-configured fsmonitor, diff/textconv, hook, pager, and signature helpers are disabled. GitHub operations require the `gh` CLI and its normal host authentication, such as `gh auth login` performed by the user outside the agent tool call.
 
 Authorization is host-owned and operation-sensitive: Plan selects a reusable research capability profile rather than trusting a tool’s name or a mode-specific safety flag. Volt checks the concrete arguments again after extension hooks, and successful read capabilities satisfy the research-before-submit gate. MCP tool trust is effective only after normal include/exclude filters, and restricted MCP calls refresh and revalidate exact-name trust, `readOnlyHint`, and risk immediately before invocation; protocol-level failures do not count as research. Returning to Build first awaits unrestricted eager/keep-alive MCP startup and restores direct tools from fresh metadata under the session’s tool policy. A future restricted mode can reuse this profile or grant a subset without changing tool definitions.
+
+To abandon a draft in Plan or Build mode, wait for the run to finish, then press Alt+P and choose **Discard Draft**, or use `/plan-close`. Check the title and revision and choose **Discard Draft** to confirm. **Keep draft** (the default) or Escape cancels. Discarding keeps the conversation, plan history, and current mode. It does not run the plan or start a turn. `/build` alone keeps the draft.
+
+Only drafts can be discarded this way. For a ready plan, choose **Change Plan** first. For an active plan, use `/plan` to return it to draft. If a draft blocked [a goal](docs/usage.md#goals), Alt+P lets you discard it without replacing the restored `/goal` command. Press Enter back in the editor to retry.
 
 When the agent submits a plan, Volt offers exactly:
 
