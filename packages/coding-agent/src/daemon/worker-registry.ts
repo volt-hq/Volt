@@ -89,6 +89,7 @@ import {
 	type WorkerCompatibility,
 	workerCompatibilityKey,
 } from "./worker-spawn-options.ts";
+import { sameStoredSession } from "./workspace-sessions.ts";
 import { type WorktreeLocation, worktreeKey } from "./worktree-path.ts";
 
 /** How long a forced stop may take before the daemon kills the worker: its 60 s turn cap, and margin. */
@@ -231,9 +232,8 @@ export interface WorkerRegistryOptions {
 	detachedRuntimeTtlMs(): number;
 	/**
 	 * The log and placement of `sessionId` when `workspaceName` owns it, found in
-	 * the session directory of the claiming group's top-level conversation (a
-	 * custom store) or the default store: a worker claims only its own
-	 * workspace's sessions.
+	 * the given session directory or the default store. A worker claims only
+	 * its own workspace's sessions.
 	 */
 	sessionInWorkspace(
 		workspaceName: string,
@@ -265,8 +265,8 @@ interface HostedSession {
 	/** `conversation`: a top-level conversation, heading its group. */
 	readonly kind: "conversation" | WorkerHostKind;
 	readonly parentSessionId?: string;
-	/** The log verified at claim time, or null for a claim in memory. Top-level sessions use their spec. */
-	readonly claimedRef?: SessionReference | null;
+	/** The log found at claim time (provisional for moves), or null in memory. Top-level sessions use their spec. */
+	claimedRef?: SessionReference | null;
 	/** The top-level conversation whose group it is in (itself for one). */
 	readonly top: string;
 }
@@ -1252,13 +1252,41 @@ export class WorkerRegistry {
 			}
 			case "worker_ready": {
 				const hosted = record.hosts.get(request.sessionId);
-				if (hosted && hosted.kind !== "conversation" && !hosted.claimOpened && request.sessionRef === undefined) {
-					// The verified log is already held by the claim. Readiness changes no group state.
+				if (hosted && hosted.kind !== "conversation" && !hosted.claimOpened) {
+					const actual = request.sessionRef;
+					if (hosted.kind === "moved" && hosted.claimedRef) {
+						// The claim looked in the parent's store. ctx.switchSession can name another one.
+						if (actual?.sessionId !== request.sessionId)
+							return refuse("invalid_sessions", "missing move target log");
+						if (!sameStoredSession(hosted.claimedRef, actual)) {
+							return this.lookupClaim(
+								record.workspaceName,
+								request.sessionId,
+								actual.sessionDirectory,
+								(ref, worktree) => {
+									if (
+										record.hosts.get(request.sessionId) !== hosted ||
+										hosted.claimOpened ||
+										!ref ||
+										!sameStoredSession(ref, actual)
+									) {
+										return refuse("invalid_sessions", "cannot confirm the move target log");
+									}
+									hosted.claimedRef = ref;
+									hosted.worktree = worktree;
+									hosted.claimOpened = true;
+									return ok;
+								},
+							);
+						}
+					} else if (actual !== undefined) {
+						return refuse("invalid_sessions", "unexpected log for a claimed conversation");
+					}
 					hosted.claimOpened = true;
 					return ok;
 				}
 				const conversation = record.conversations.get(request.sessionId);
-				// A conversation its worker created once it decided the trust reports its log, and only such a one does.
+				// Of top-level conversations, only those the worker created after deciding trust report their log.
 				const spec = conversation?.spec;
 				const created = spec !== undefined && "create" in spec.session;
 				if (created ? request.sessionRef?.sessionId !== request.sessionId : request.sessionRef !== undefined) {
@@ -1356,37 +1384,29 @@ export class WorkerRegistry {
 				}
 				// A worker claims only its own workspace's stored sessions, and a `--no-session` one also the
 				// conversations in its memory, which only its client reaches.
-				const session = parentTop?.conversation.spec?.session;
-				let ref: SessionReference | null | undefined;
-				let worktree: WorktreeLocation | undefined;
-				if (hosted !== undefined) {
-					// Its workspace is the worker's. `claim` grants nothing while it is hosted, so no log is kept.
-					ref = null;
-				} else if (request.inMemory === true) {
-					if (record.exclusiveTo !== undefined) ref = null;
-				} else {
-					// The placement index can predate a prune even though the log lookup finishes later.
-					const retired = new Set<string>();
-					this.claimLookups.add(retired);
-					try {
-						const stored = await this.options
-							.sessionInWorkspace(
-								record.workspaceName,
-								request.sessionId,
-								session !== undefined && "sessionDirectory" in session ? session.sessionDirectory : undefined,
-							)
-							.catch(() => undefined);
-						ref = stored?.ref;
-						worktree = stored?.placement.worktree;
-						if (worktree && retired.has(worktreeKey(worktree))) worktree = undefined;
-					} finally {
-						this.claimLookups.delete(retired);
-					}
-				}
-				const refused =
+				const claim = (ref: SessionReference | null | undefined, worktree?: WorktreeLocation) =>
 					ref === undefined
 						? { code: "not_found", message: "no such session in the worker's workspace" }
 						: this.claim(record, request.sessionId, request.kind, request.parentSessionId, ref, worktree);
+				let refused: ReturnType<typeof claim>;
+				if (hosted !== undefined) {
+					// Its workspace is the worker's. `claim` grants nothing while it is hosted, so no log is kept.
+					refused = claim(null);
+				} else if (request.inMemory === true) {
+					refused = claim(record.exclusiveTo !== undefined ? null : undefined);
+				} else {
+					// A sibling edit uses the requester's store, which can differ from the group's after a switch.
+					const session =
+						request.kind === "sibling"
+							? this.sessionRefOf(record.workerId, request.parentSessionId)
+							: parentTop?.conversation.spec?.session;
+					refused = await this.lookupClaim(
+						record.workspaceName,
+						request.sessionId,
+						session && "sessionDirectory" in session ? session.sessionDirectory : undefined,
+						claim,
+					);
+				}
 				const repeated = refused !== undefined && record.refusedClaims.has(request.sessionId);
 				if (refused !== undefined && record.refusedClaims.size < MAX_WORKER_HOSTED_SESSIONS) {
 					record.refusedClaims.add(request.sessionId);
@@ -1536,6 +1556,26 @@ export class WorkerRegistry {
 				const ended = (await record.launched?.endDescendants?.(exit).catch(() => false)) ?? false;
 				return { type: "worker_exit_result", id: request.id, descendantsEnded: ended };
 			}
+		}
+	}
+
+	/** Apply the placement before dropping the prune guard: its index can predate a retirement. */
+	private async lookupClaim<T>(
+		workspaceName: string,
+		sessionId: string,
+		directory: string | undefined,
+		apply: (ref: SessionReference | undefined, worktree: WorktreeLocation | undefined) => T,
+	): Promise<T> {
+		const retired = new Set<string>();
+		this.claimLookups.add(retired);
+		try {
+			const stored = await this.options
+				.sessionInWorkspace(workspaceName, sessionId, directory)
+				.catch(() => undefined);
+			const worktree = stored?.placement.worktree;
+			return apply(stored?.ref, worktree && retired.has(worktreeKey(worktree)) ? undefined : worktree);
+		} finally {
+			this.claimLookups.delete(retired);
 		}
 	}
 
@@ -2053,7 +2093,11 @@ export class WorkerRegistry {
 	sessionRefOf(workerId: string, sessionId: string): SessionReference | null | undefined {
 		const record = this.workers.get(workerId);
 		const session = record?.conversations.get(sessionId)?.spec?.session;
-		if (session === undefined) return record?.hosts.get(sessionId)?.claimedRef;
+		if (session === undefined) {
+			const hosted = record?.hosts.get(sessionId);
+			if (hosted?.kind === "moved" && hosted.claimedRef && !hosted.claimOpened) return undefined;
+			return hosted?.claimedRef;
+		}
 		if ("inMemory" in session) return null;
 		return "sessionDirectory" in session ? session : undefined;
 	}

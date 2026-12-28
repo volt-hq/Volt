@@ -161,7 +161,10 @@ export class WorkerDaemonClient {
 		return response;
 	}
 
-	/** A conversation the daemon sent is open: with the log it created, for one created once its trust was decided. */
+	/**
+	 * Report an open conversation. Supply the actual log reference for a stored move or a top-level log
+	 * the worker created. Omit it for existing top-level logs, in-memory moves and child or sibling claims.
+	 */
 	ready(sessionId: string, sessionRef?: SessionReference): Promise<ControlResponse> {
 		return this.request({ type: "worker_ready", sessionId, ...(sessionRef === undefined ? {} : { sessionRef }) });
 	}

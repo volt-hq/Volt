@@ -228,6 +228,8 @@ async function moveClient(
 						await hosted.commit();
 					} catch (error) {
 						await discard();
+						// The outer catch releases stored targets; only a target opened here needs releasing now.
+						if (stored === undefined) await hosted.abort().catch(() => undefined);
 						throw error;
 					}
 				},

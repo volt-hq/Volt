@@ -93,7 +93,6 @@ import {
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
 import type { IrohRemoteWorktreeRpcBackend, IrohRemoteWorktreeRpcRecord } from "../core/remote/iroh/worktree-rpc.ts";
 import { getReviewDiscussionLink } from "../core/review-discussion-link.ts";
-import { canonicalizePath } from "../utils/paths.ts";
 import type { KeepAwakeStatus } from "./keep-awake.ts";
 import { listWorkspaceDirectories } from "./workspace-directory.ts";
 import type { WorkspaceSession, WorkspaceSessions } from "./workspace-sessions.ts";
@@ -384,7 +383,7 @@ function timestamp(value: string | Date): string {
 /**
  * A page of the sessions of the stream's workspace, newest first: the stored
  * sessions it owns, wherever under it or its worktrees they were started
- * (`currentId` the stream's own), the worktree each is in or bound to,
+ * (`currentId` the stream's own), the worktree each is in,
  * whether a worker hosts it with a client on it and whether it runs, and the
  * daemon's change association. What a row shows beyond its stored summary is
  * looked up for the page alone.
@@ -405,25 +404,7 @@ export async function listRemoteWorkspaceSessions(
 		additionalRedactedPaths: getWorktreesRootSpellings(host.agentDir),
 	});
 	const title = (text: string): string => truncateScalars(titles.sanitizeText(text), SESSION_TITLE_MAX_SCALARS);
-	const sessions = new Map<string, { item: SessionListItem; cwd: string }>();
-	const add = (
-		item: Omit<SessionListItem, "workingDirectory" | "firstMessage" | "sessionName"> & {
-			firstMessage: string;
-			sessionName?: string;
-		},
-		cwd: string,
-		workingDirectory: string | undefined,
-	): void => {
-		sessions.set(item.sessionId, {
-			item: {
-				...item,
-				firstMessage: title(item.firstMessage),
-				...(item.sessionName === undefined ? {} : { sessionName: title(item.sessionName) }),
-				...(workingDirectory === undefined ? {} : { workingDirectory }),
-			},
-			cwd,
-		});
-	};
+	const sessions = new Map<string, SessionListItem>();
 	// A date that cannot be read counts as the epoch, as `timestamp` shows it.
 	const modified = (info: WorkspaceSession): number => info.modified.getTime() || 0;
 	const stored = (await host.workspaceSessions.list(workspace.name)).sort(
@@ -435,58 +416,40 @@ export async function listRemoteWorkspaceSessions(
 		// Its directory relative to the root it runs in: the workspace, or the worktree checkout it is in.
 		const { root, worktree } = info.placement;
 		const inRoot = relativeWorkingDirectory(root, info.cwdKey) ?? undefined;
-		add(
-			{
-				sessionId: info.id,
-				...(worktree === undefined ? {} : { worktreeId: worktree.id }),
-				...(reviewDiscussion ? { reviewDiscussion } : {}),
-				...(info.name === undefined ? {} : { sessionName: info.name }),
-				createdAt: timestamp(info.created),
-				modifiedAt: timestamp(info.modified),
-				messageCount: info.messageCount,
-				firstMessage: info.firstMessage,
-				current: info.id === currentId,
-				...(info.origin === undefined ? {} : { origin: info.origin }),
-				...(info.startingGitContext === undefined ? {} : { startingGitContext: info.startingGitContext }),
-			},
-			info.cwdKey,
-			worktree === undefined ? inRoot : getRegisteredWorkingDirectoryForWorktree(worktree, inRoot),
-		);
-	}
-	try {
-		for (const worktree of await host.stateManager.listWorktrees(workspace.name)) {
-			for (const sessionId of worktree.sessionIds) {
-				const session = sessions.get(sessionId);
-				if (!session) continue;
-				session.item.worktreeId = worktree.id;
-				// The store records a session's cwd with its symlinks resolved: compare the checkout the same way.
-				const inWorktree = relativeWorkingDirectory(canonicalizePath(worktree.path), session.cwd);
-				const workingDirectory =
-					inWorktree === null ? undefined : getRegisteredWorkingDirectoryForWorktree(worktree, inWorktree);
-				if (workingDirectory === undefined) delete session.item.workingDirectory;
-				else session.item.workingDirectory = workingDirectory;
-			}
-		}
-	} catch {
-		// Worktree attribution is best-effort; the session list stays authoritative.
+		const workingDirectory =
+			worktree === undefined ? inRoot : getRegisteredWorkingDirectoryForWorktree(worktree, inRoot);
+		sessions.set(info.id, {
+			sessionId: info.id,
+			...(worktree === undefined ? {} : { worktreeId: worktree.id }),
+			...(workingDirectory === undefined ? {} : { workingDirectory }),
+			...(reviewDiscussion ? { reviewDiscussion } : {}),
+			...(info.name === undefined ? {} : { sessionName: title(info.name) }),
+			createdAt: timestamp(info.created),
+			modifiedAt: timestamp(info.modified),
+			messageCount: info.messageCount,
+			firstMessage: title(info.firstMessage),
+			current: info.id === currentId,
+			...(info.origin === undefined ? {} : { origin: info.origin }),
+			...(info.startingGitContext === undefined ? {} : { startingGitContext: info.startingGitContext }),
+		});
 	}
 	try {
 		for (const [sessionId, runtime] of host.listRuntimeStates?.(workspace.name) ?? []) {
 			const session = sessions.get(sessionId);
 			if (!session) continue;
-			session.item.runtimeState = runtime.runtimeState;
-			session.item.runtimeActivity = runtime.runtimeActivity;
+			session.runtimeState = runtime.runtimeState;
+			session.runtimeActivity = runtime.runtimeActivity;
 		}
 	} catch {
 		// Runtime presence is best-effort.
 	}
 	if (authorization.workspaceGeneration !== undefined && host.getChangeContext) {
-		for (const { item } of sessions.values()) {
+		for (const item of sessions.values()) {
 			const changeContext = host.getChangeContext(workspace.name, authorization.workspaceGeneration, item.sessionId);
 			if (changeContext) item.changeContext = projectChangeContext(changeContext);
 		}
 	}
-	return { sessions: [...sessions.values()].map(({ item }) => item), hasMore: page.hasMore };
+	return { sessions: [...sessions.values()], hasMore: page.hasMore };
 }
 
 export interface RemoteIntentServicesOptions {

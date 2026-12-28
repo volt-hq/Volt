@@ -1476,7 +1476,17 @@ export class WorktreeManager {
 	async remove(
 		workspace: IrohRemoteWorkspace,
 		worktreeId: string,
-		options: { force?: boolean } = {},
+		options: {
+			force?: boolean;
+			/** Explicit removal rechecks the checkout and its users under the lifecycle lock. */
+			reservation?: {
+				expected: WorktreeLocation;
+				reserve(
+					record: IrohRemoteWorkspaceWorktree,
+					allWorktrees: readonly IrohRemoteWorkspaceWorktree[],
+				): Promise<(() => void) | undefined>;
+			};
+		} = {},
 	): Promise<WorktreeResult<Record<never, never>>> {
 		const force = options.force === true;
 		let preservedRecovery = false;
@@ -1488,7 +1498,8 @@ export class WorktreeManager {
 				async (current) => {
 					let cleanRecoveryPath: string | undefined;
 					const record = current.worktrees.find((entry) => entry.id === worktreeId);
-					if (!record) {
+					const { reservation } = options;
+					if (!record || (reservation && worktreeKey(record) !== worktreeKey(reservation.expected))) {
 						return { result: { ok: false, error: "worktree_not_found" } };
 					}
 					if (record.checkoutArchive && existsSync(record.checkoutArchive.quarantinePath)) {
@@ -1512,8 +1523,10 @@ export class WorktreeManager {
 					if (!force && record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined)) {
 						return { result: { ok: false, error: "worktree_busy" } };
 					}
-					if (record.sessionIds.length > 0) {
-						releaseSessionRemoval = this.reserveSessionsForRemoval?.(current.workspace.name, record.sessionIds);
+					if (reservation || record.sessionIds.length > 0) {
+						releaseSessionRemoval = reservation
+							? await reservation.reserve(record, current.allWorktrees)
+							: this.reserveSessionsForRemoval?.(current.workspace.name, record.sessionIds);
 						if (!releaseSessionRemoval) {
 							return { result: { ok: false, error: "worktree_busy" } };
 						}
@@ -1769,6 +1782,20 @@ export class WorktreeManager {
 			return { removed: false, reason: removedResult.error };
 		}
 		return { removed: true };
+	}
+
+	/** Only for an explicit new target after a confirmed default-store miss. Check every binding before restoring any. */
+	async resolveNewSessionWorktree(
+		workspaceName: string,
+		sessionId: string,
+		requestedWorktreeId: string | undefined,
+	): Promise<IrohRemoteWorkspaceWorktree | "conflict" | undefined> {
+		const records = await this.stateManager.listWorktrees(workspaceName);
+		const bindings = records.filter((record) => record.sessionIds.includes(sessionId));
+		if (bindings.some((record) => record.id !== requestedWorktreeId)) return "conflict";
+		const selected = bindings[0];
+		// A replacement with the same name is not the binding we checked.
+		return selected?.checkoutArchive ? ((await this.restoreForResume(selected)) ?? "conflict") : selected;
 	}
 
 	/** Lookup used by conversation open/resume and relay preamble resolution. */

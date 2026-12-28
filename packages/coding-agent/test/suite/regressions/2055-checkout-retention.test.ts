@@ -423,11 +423,23 @@ describe("#2055 timed checkout retention", () => {
 		await f.release(running.id);
 		const timer = await f.deadline(topic.id);
 		const closed = f.now();
-		expect(
-			await f.h.control.request({ type: "worktree_remove", workspaceName: f.h.workspaceName, worktreeId: topic.id }),
-		).toMatchObject({ code: "worktree_busy" });
-		f.advance(5_000);
-		release.resume();
+		try {
+			for (const force of [false, true]) {
+				expect(
+					await f.h.control.request({
+						type: "worktree_remove",
+						workspaceName: f.h.workspaceName,
+						worktreeId: topic.id,
+						force,
+					}),
+				).toMatchObject({ code: "worktree_busy" });
+			}
+			await f.h.services.auditLogger.flush();
+			expect(f.h.audit().filter((event) => event.type === "worker_close" && event.details?.force)).toEqual([]);
+			f.advance(5_000);
+		} finally {
+			release.resume();
+		}
 		await renamed;
 		f.advance(ttlMs - 6_000);
 		await editor.client.intent("set_session_name", { sessionId: running.id, name: "just before expiry" });
