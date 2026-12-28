@@ -37,6 +37,23 @@ import type { SessionToolRuntime } from "./tool-runtime.ts";
 
 type PromptDispatchOutcome = "handled" | "queued" | "run";
 
+/** The failure is shared with other clients. Never forward the filesystem error or its path. */
+function skillReadReason(error: unknown): string {
+	const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+	switch (code) {
+		case "ENOENT":
+		case "ENOTDIR":
+			return "file not found";
+		case "EISDIR":
+			return "expected a file, found a directory";
+		case "EACCES":
+		case "EPERM":
+			return "permission denied";
+		default:
+			return "file is unreadable";
+	}
+}
+
 /** The message that was to start a turn was taken back from the queue before the turn delivered it. */
 export class TurnMessageWithdrawnError extends Error {}
 
@@ -157,6 +174,16 @@ export class SessionPrompting {
 		}
 		const clientMessageId = options?.clientMessageId;
 		let admission: Awaited<ReturnType<SessionClientInputs["admit"]>> | undefined;
+		const failPrompt = async (error: Error): Promise<void> => {
+			try {
+				if (admission?.kind === "start" && clientMessageId !== undefined) {
+					await clientInputs.fail(clientMessageId, error);
+				}
+			} finally {
+				// Clients need the idle phase to follow the entry that removed this pending input.
+				reservation?.cancel();
+			}
+		};
 		try {
 			admission =
 				clientMessageId === undefined
@@ -170,17 +197,9 @@ export class SessionPrompting {
 								options?.streamingBehavior,
 							),
 						);
-		} catch (error) {
-			reservation?.cancel();
-			throw error;
-		}
-		try {
 			assertConversationGenerationCurrent();
 		} catch (error) {
-			reservation?.cancel();
-			if (admission?.kind === "start" && clientMessageId !== undefined) {
-				await clientInputs.fail(clientMessageId, error instanceof Error ? error : new Error(String(error)));
-			}
+			await failPrompt(clientInputs.inputError(error));
 			throw error;
 		}
 		const shouldQueue = wasRunning || !this.host.admissionGate.isOpen;
@@ -222,9 +241,7 @@ export class SessionPrompting {
 			// This process observed the failure before the canonical user append.
 			// Leaving `started` would misreport it as a lost owner and fence every
 			// later input after a reload.
-			if (live && clientMessageId !== undefined) {
-				await clientInputs.fail(clientMessageId, normalized);
-			}
+			await failPrompt(normalized);
 			throw normalized;
 		}
 		// A handled command or input hook already ran its side effects. If its
@@ -459,7 +476,6 @@ export class SessionPrompting {
 				throw new Error("Prompt aborted before the agent run started");
 			}
 		} catch (error) {
-			releaseReservation();
 			if (extensionInputId !== undefined) this.extensionInputIds.delete(extensionInputId);
 			preflightResult?.({ success: false });
 			assertConversationGenerationCurrent();
@@ -652,7 +668,7 @@ export class SessionPrompting {
 	/**
 	 * Expand skill commands (/skill:name args) to their full content.
 	 * Returns the expanded text, or the original text if not a skill command or skill not found.
-	 * Emits errors via extension runner if file read fails.
+	 * A known skill that cannot be read rejects the submission.
 	 */
 	private expandSkillCommand(text: string): string {
 		if (!text.startsWith("/skill:")) return text;
@@ -669,14 +685,10 @@ export class SessionPrompting {
 			const body = stripFrontmatter(content).trim();
 			const skillBlock = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;
 			return args ? `${skillBlock}\n\n${args}` : skillBlock;
-		} catch (err) {
-			// Emit error like extension commands do
-			this.host.extensionRunner().emitError({
-				extensionId: "<skill>",
-				event: "skill_expansion",
-				error: err instanceof Error ? err.message : String(err),
-			});
-			return text; // Return original on error
+		} catch (error) {
+			throw new Error(
+				`Cannot read skill "${skill.name}": ${skillReadReason(error)}. Restore the file or run /reload.`,
+			);
 		}
 	}
 
