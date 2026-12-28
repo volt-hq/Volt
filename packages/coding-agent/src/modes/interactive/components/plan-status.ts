@@ -29,7 +29,6 @@ import {
 	renderPlanBody,
 	renderPlanCurrentStep,
 	renderPlanMeta,
-	renderPlanProgressBar,
 	renderPlanRule,
 } from "./plan-content.ts";
 
@@ -80,11 +79,11 @@ export class PlanStatusComponent implements Component {
 		if (!plan) return createRenderFrame([]);
 
 		const badge = renderPlanBadge(plan);
-		const left = plan.title ? `${badge}  ${theme.fg("text", plan.title)}` : badge;
-		const right =
-			plan.phase === "draft" || plan.phase === "ready"
-				? theme.fg("dim", planSizeText(plan))
-				: renderPlanProgressBar(plan, width, 10);
+		// Keep the handoff badge and snapshot label together before adding the size or title.
+		const metaWidth = plan.phase === "handed_off" ? width - visibleWidth(badge) - 1 : width;
+		const right = plan.phase === "draft" ? theme.fg("dim", planSizeText(plan)) : renderPlanMeta(plan, metaWidth, 10);
+		const left =
+			plan.title && visibleWidth(right) + 2 < metaWidth ? `${badge}  ${theme.fg("text", plan.title)}` : badge;
 		const lines = [fitPlanSides(left, right, width, "…")];
 		const footer = (parts: readonly string[]): string =>
 			truncateToWidth(theme.fg("dim", `${" ".repeat(STRIP_INDENT)}${parts.join(" · ")}`), width, "");

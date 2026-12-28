@@ -15,6 +15,7 @@ import {
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { CONVERSATION_STILL_OPEN } from "../../../core/conversation-log/conversation-lock.ts";
+import { goalCheckpointObjective } from "../../../core/goal.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -296,6 +297,7 @@ class SessionList implements Component, Focusable {
 	private allSessions: SessionSelectorItem[] = [];
 	private filteredSessions: FlatSessionNode[] = [];
 	private selectedIndex: number = 0;
+	private navigatedKey: string | undefined;
 	private searchInput: Input;
 	private showCwd = false;
 	private sortMode: SortMode = "threaded";
@@ -304,6 +306,7 @@ class SessionList implements Component, Focusable {
 	private showPath = false;
 	private confirmingDeletePath: string | null = null;
 	private sessionsAlreadyMatchQuery = false;
+	private provisionalSearch = false;
 	private currentSessionKey?: string;
 	public onSelect?: (session: SessionSelectorItem) => void;
 	public onCancel?: () => void;
@@ -378,15 +381,41 @@ class SessionList implements Component, Focusable {
 		this.allSessions = sessions;
 		this.showCwd = showCwd;
 		this.sessionsAlreadyMatchQuery = sessionsAlreadyMatchQuery;
-		this.filterSessions(this.searchInput.getValue());
+		// A mutation refresh can supply the first answer instead of the debounced request.
+		const completingSearch = this.provisionalSearch && sessionsAlreadyMatchQuery;
+		this.provisionalSearch = false;
+		this.filterSessions(this.searchInput.getValue(), completingSearch);
+	}
+
+	showProvisionalSessions(loaded: SessionSelectorItem[] | null, showCwd: boolean): void {
+		if (loaded) this.setSessions(loaded, showCwd);
+		this.provisionalSearch = true;
+	}
+
+	/** Follow a deliberate choice, or the provisional highlight if only the ranking changed. */
+	private reconcileSelection(previous: FlatSessionNode[]): void {
+		const key = this.confirmingDeletePath ?? previous[this.selectedIndex]?.session.key;
+		this.selectedIndex = 0;
+		if (key === undefined) return;
+
+		const index = this.filteredSessions.findIndex(({ session }) => session.key === key);
+		if (index < 0 && this.confirmingDeletePath !== null) this.setConfirmingDeletePath(null);
+		if (index <= 0) return;
+		if (this.confirmingDeletePath === null && key !== this.navigatedKey) {
+			if (previous.length !== this.filteredSessions.length) return;
+			const keys = new Set(previous.map(({ session }) => session.key));
+			if (!this.filteredSessions.every(({ session }) => keys.has(session.key))) return;
+		}
+		this.selectedIndex = index;
 	}
 
 	removeSession(key: string): void {
 		this.allSessions = this.allSessions.filter((session) => session.key !== key);
-		this.filterSessions(this.searchInput.getValue());
+		this.filterSessions(this.searchInput.getValue(), this.provisionalSearch);
 	}
 
-	private filterSessions(query: string): void {
+	private filterSessions(query: string, reconcileSearch = false): void {
+		const previous = this.filteredSessions;
 		const trimmed = query.trim();
 		const nameFiltered =
 			this.nameFilter === "all" ? this.allSessions : this.allSessions.filter((session) => hasSessionName(session));
@@ -409,7 +438,17 @@ class SessionList implements Component, Focusable {
 				ancestorContinues: [],
 			}));
 		}
-		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredSessions.length - 1));
+		if (reconcileSearch || this.confirmingDeletePath !== null) this.reconcileSelection(previous);
+		else this.selectedIndex = this.clampIndex(this.selectedIndex);
+	}
+
+	private clampIndex(index: number): number {
+		return Math.max(0, Math.min(index, this.filteredSessions.length - 1));
+	}
+
+	private moveSelection(delta: number): void {
+		this.selectedIndex = this.clampIndex(this.selectedIndex + delta);
+		this.navigatedKey = this.getSelectedSession()?.key;
 	}
 
 	private setConfirmingDeletePath(path: string | null): void {
@@ -490,9 +529,8 @@ class SessionList implements Component, Focusable {
 			// Build tree prefix
 			const prefix = this.buildTreePrefix(node);
 
-			// Session display text (name or first message)
 			const hasName = !!session.name;
-			const displayText = session.name ?? session.firstMessage;
+			const displayText = session.name ?? goalCheckpointObjective(session.firstMessage) ?? session.firstMessage;
 			const normalizedMessage = displayText.replace(/[\x00-\x1f\x7f]/g, " ").trim();
 
 			// Right side: message count and age
@@ -585,6 +623,7 @@ class SessionList implements Component, Focusable {
 		}
 
 		if (kb.matches(keyData, "tui.input.tab")) {
+			this.navigatedKey = undefined;
 			if (this.onToggleScope) {
 				this.onToggleScope();
 			}
@@ -630,19 +669,19 @@ class SessionList implements Component, Focusable {
 
 		// Up arrow
 		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
+			this.moveSelection(-1);
 		}
 		// Down arrow
 		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + 1);
+			this.moveSelection(1);
 		}
 		// Page up - jump up by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageUp")) {
-			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisible);
+			this.moveSelection(-this.maxVisible);
 		}
 		// Page down - jump down by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageDown")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + this.maxVisible);
+			this.moveSelection(this.maxVisible);
 		}
 		// Enter
 		else if (kb.matches(keyData, "tui.select.confirm")) {
@@ -663,6 +702,7 @@ class SessionList implements Component, Focusable {
 			if (query === previousQuery) return;
 			// The best match is the first row, and what the last search answered was for another text.
 			this.selectedIndex = 0;
+			this.navigatedKey = undefined;
 			this.sessionsAlreadyMatchQuery = false;
 			this.filterSessions(query);
 			this.onSearchQueryChange?.(query);
@@ -881,7 +921,7 @@ export class SessionSelectorComponent extends Container implements Focusable, Li
 		}
 		// Until the search answers, the list shows what it finds in the loaded sessions, not in those the last
 		// search found.
-		if (loaded) this.sessionList.setSessions(loaded, this.scope === "all");
+		this.sessionList.showProvisionalSessions(loaded, this.scope === "all");
 		const seq = this.searchLoadSeq;
 		this.searchTimer = setTimeout(() => {
 			this.searchTimer = undefined;

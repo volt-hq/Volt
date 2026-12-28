@@ -187,9 +187,11 @@ export interface StreamOptions {
 	websocketConnectTimeoutMs?: number;
 	/**
 	 * Maximum retries of a request the provider rejected before streaming any of its response.
-	 * Only retryable failures (rate limits, overload, server, network, and timeout errors) retry.
-	 * Default: 0 ordinary retries. An explicit prefix validation rejection allows one rebuilt
-	 * active-only send unless this limit is explicitly zero. That send consumes a retry.
+	 * Ordinary retries cover rate limits, overload, server, network, and timeout errors (default: 0).
+	 * Omitting this option still allows one immediate recovery on a fresh WebSocket if Codex
+	 * rejects a replayable request at its connection limit. Explicit 0 disables this recovery;
+	 * a positive limit counts it as one retry. An explicit prefix validation rejection allows
+	 * one rebuilt active-only send unless this limit is explicitly zero. That send consumes a retry.
 	 */
 	maxRetries?: number;
 	/**
