@@ -59,7 +59,9 @@ Each tool active in the conversation that scripts may call has a binding under `
 | `tools.mcp.<server>.<tool>(args)` | `{ text, structured?, images }` |
 | Any other tool, such as `edit`, `write`, `grep`, `web_fetch`, `lsp`, or an extension tool | The result's text |
 
-Scripts can call `read`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `inspect`, `lsp`, `edit`, `write`, `bash`, `image_gen`, extension tools, and MCP tools, but only those the conversation has active. They cannot call [`video_read`](usage.md#inspecting-screen-recordings), `display_image` (scripts show images with [`image(ref)`](#output)), `request_user_input`, `jobs`, `subagent`, the planning tools, `run_code` itself, or the `mcp` gateway, whose MCP tools get bindings of their own. Nested calls cannot start background jobs, and a nested `bash` command that goes silent is killed instead of moving to the background.
+Scripts can call `read`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `inspect`, `lsp`, `edit`, `write`, `bash`, `image_gen`, extension tools, and MCP tools, but only those the conversation has active. They cannot call [`video_read`](usage.md#inspecting-screen-recordings), `display_image`, `present`, `request_user_input`, `jobs`, `subagent`, the planning tools, `run_code` itself, or the `mcp` gateway, whose MCP tools get bindings of their own. Nested calls cannot start background jobs, and a nested `bash` command that goes silent is killed instead of moving to the background.
+
+Scripts use [`image(ref)`](#output) for previews. Only in Build mode can the model call `present`, and it must do so alone after verifying the final images.
 
 Write shell commands with `String.raw` and `$VAR` rather than `${VAR}`, so JavaScript does not interpolate or unescape them:
 

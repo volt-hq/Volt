@@ -224,7 +224,11 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import { createMcpToolDefinition, type McpGatewayToolOptions } from "../mcp/gateway-tool.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
-import { createDisplayImageToolDefinition, type DisplayImageToolOptions } from "./display-image.ts";
+import {
+	createDisplayImageToolDefinition,
+	createPresentToolDefinition,
+	type DisplayImageToolOptions,
+} from "./display-image.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
 import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -260,6 +264,7 @@ export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"write",
 	"image_gen",
 	"display_image",
+	"present",
 	"video_read",
 	"web_search",
 	"web_fetch",
@@ -313,6 +318,7 @@ export function createAllToolDefinitions(
 		write: createWriteToolDefinition(cwd, options?.write),
 		image_gen: createImageGenToolDefinition(cwd, options?.imageGen),
 		display_image: createDisplayImageToolDefinition(cwd, options?.displayImage),
+		present: createPresentToolDefinition(cwd, options?.displayImage),
 		video_read: createVideoReadToolDefinition(cwd, options?.videoRead),
 		web_search: createWebSearchToolDefinition(cwd, options?.webSearch),
 		web_fetch: createWebFetchToolDefinition(cwd, options?.webFetch),

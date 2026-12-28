@@ -143,13 +143,15 @@ describe("#1542 display_image is offered only in the modes that show its images"
 
 		expect(json.tools).toContain("display_image");
 		expect(json.systemPrompt).toContain("display_image");
-		expect(print.tools).toEqual(json.tools.filter((name) => name !== "display_image"));
+		expect(json.tools).toContain("present");
+		expect(print.tools).toEqual(json.tools.filter((name) => name !== "display_image" && name !== "present"));
+		expect(print.systemPrompt).not.toContain("- present:");
 		expect(print.systemPrompt).not.toContain("display_image");
 		expect(print.stdout).toBe("done\n");
 	});
 
 	it("does not bring it back for --tools, and reports no error", async () => {
-		const print = await run(["--print", "--tools", "read,display_image"]);
+		const print = await run(["--print", "--tools", "read,display_image,present"]);
 
 		expect(print.tools).toEqual(["read"]);
 		expect(print.systemPrompt).not.toContain("display_image");

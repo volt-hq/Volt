@@ -26771,6 +26771,23 @@
 					"type": "integer",
 					"minimum": 0
 				},
+				"finalImages": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"properties": {
+							"caption": {
+								"type": "string",
+								"description": "Short, single-line caption for this image",
+								"maxLength": 256,
+								"pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]{0,256}$"
+							}
+						},
+						"additionalProperties": false
+					},
+					"minItems": 1,
+					"maxItems": 5
+				},
 				"toolCallId": {
 					"type": "string"
 				},
