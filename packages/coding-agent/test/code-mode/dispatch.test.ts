@@ -50,6 +50,7 @@ interface FakeHostOptions {
 	/** The session's MCP manager; without it, MCP calls fail as unavailable. */
 	mcp?: (server: string, tool: string, args: JsonObject, signal: AbortSignal) => Promise<CallToolResult>;
 	serverLimit?: number;
+	lifetime?: AbortSignal;
 }
 
 /** A session stand-in that records what reaches its policies. */
@@ -79,14 +80,19 @@ function fakeHost(options: FakeHostOptions) {
 			resultCalls.push(recorded);
 			return options.patchResult?.(recorded);
 		},
-		callMcpTool: async (server, tool, args, parentToolCallId, signal) => {
-			mcpCalls.push({ server, tool, args: structuredClone(args), parentToolCallId });
-			if (!options.mcp) throw new McpToolUnavailableError("MCP is not available in this session");
-			return await options.mcp(server, tool, args, signal);
-		},
-		mcpServerLimit: (server) => {
+		prepareMcpTool: (server, tool, args, parentToolCallId, signal) => {
+			const manager = options.mcp;
+			if (!manager) throw new McpToolUnavailableError("MCP is not available in this session");
 			limitRequests.push(server);
-			return options.serverLimit ?? 4;
+			return {
+				server,
+				limit: options.serverLimit ?? 4,
+				signal: options.lifetime ? AbortSignal.any([signal, options.lifetime]) : signal,
+				run: async () => {
+					mcpCalls.push({ server, tool, args: structuredClone(args), parentToolCallId });
+					return { result: await manager(server, tool, args, signal) };
+				},
+			};
 		},
 	};
 	return { host, tools, inactive, trusted, policyCalls, resultCalls, mcpCalls, limitRequests };
@@ -644,6 +650,50 @@ describe("code mode call dispatch", () => {
 		expect(mcpCalls).toHaveLength(2);
 		releases[1]!();
 		expect(await second).toStrictEqual({ text: "done", images: [] });
+	});
+
+	it("does not move a waiting call to a replacement manager and distinguishes caller cancellation", async () => {
+		const held = Promise.withResolvers<CallToolResult>();
+		const lifetime = new AbortController();
+		const options: FakeHostOptions = {
+			tools: [gateway()],
+			serverLimit: 1,
+			mcp: () => held.promise,
+			lifetime: lifetime.signal,
+		};
+		const { host, limitRequests, mcpCalls, resultCalls } = fakeHost(options);
+		const handle = handlerFor(host, [mcpBinding("github", "search", "mcp")]);
+		const caller = new AbortController();
+		const first = handle(mcpCall(1, "github", "search", { query: "held" }));
+		const cancelled = rejection(handle(mcpCall(2, "github", "search", {}, caller.signal)));
+		const obsolete = rejection(handle(mcpCall(3, "github", "search", {})));
+		try {
+			await settle();
+			expect(limitRequests).toHaveLength(3);
+			expect(mcpCalls).toHaveLength(1);
+			caller.abort();
+			expect(await cancelled).toMatchObject({ kind: "cancelled", reason: "not_started" });
+			expect(resultCalls).toEqual([]);
+			lifetime.abort();
+			options.mcp = undefined;
+			expect(await obsolete).toMatchObject({ kind: "failed", reason: "unavailable" });
+			expect(await rejection(handle(mcpCall(4, "github", "search", {})))).toMatchObject({
+				kind: "failed",
+				reason: "unavailable",
+				message: "MCP is not available in this session",
+			});
+			expect(resultCalls).toMatchObject([
+				{ toolCallId: "parent:cm:3", isError: true },
+				{ toolCallId: "parent:cm:4", isError: true },
+			]);
+			options.lifetime = new AbortController().signal;
+			options.mcp = async () => ({ content: [{ type: "text", text: "new manager" }] });
+		} finally {
+			held.resolve({ content: [] });
+		}
+		await first;
+		expect(await handle(mcpCall(5, "github", "search", { query: "fresh" }))).toMatchObject({ text: "new manager" });
+		expect(mcpCalls.map(({ args }) => args.query)).toEqual(["held", "fresh"]);
 	});
 
 	it("rejects an MCP call whose routing tool is no longer active or was replaced, before any policy runs", async () => {

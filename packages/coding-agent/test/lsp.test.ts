@@ -634,6 +634,94 @@ describe("LspManager", () => {
 		expect(result).toContain("truncated");
 	});
 
+	it.each([
+		{ severity: "error", count: 3, maxDiagnostics: 2, shown: 2 },
+		{ severity: "error", count: 21, maxDiagnostics: undefined, shown: 20 },
+		{ severity: "error", count: 2, maxDiagnostics: 2, shown: 2 },
+		{ severity: "warning", count: 3, maxDiagnostics: 2, shown: 2 },
+	] as const)(
+		"reports $count $severity findings consistently after write and explicit lookup (limit $shown)",
+		async ({ severity, count, maxDiagnostics, shown }) => {
+			const manager = setup({ pull: true, severity, maxDiagnostics });
+			const write = createWriteToolDefinition(tempDir, { diagnosticsProvider: manager });
+			const lsp = createLspToolDefinition(tempDir, { provider: manager });
+			const path = "test.foo";
+			const marker = severity === "error" ? "ERROR" : "WARN";
+			const lines = Array<string>(count).fill(marker);
+			if (severity === "error") lines.push("WARN"); // Excluded from the limit, but still collected.
+			const content = `${lines.join("\n")}\n`;
+			const written = await write.execute("write", { path, content }, undefined, undefined, {} as never);
+			expect(written.isError).not.toBe(true);
+			expect(readFileSync(join(tempDir, path), "utf8")).toBe(content);
+			const evidence = { outcome: "success", freshness: "fresh", diagnosticCount: lines.length, resultCount: 0 };
+			expect(written.details?.lsp).toMatchObject({
+				...evidence,
+				trigger: "write",
+				baseline: { source: "new-file", diagnosticCount: 0 },
+			});
+			const automatic = written.details?.diagnostics ?? "";
+			expect(written.content).toContainEqual({ type: "text", text: `Diagnostics:\n${automatic}` });
+			const lookup = await lsp.execute("lookup", { action: "diagnostics", path }, undefined, undefined, {} as never);
+			expect(lookup.isError).toBe(false);
+			expect(lookup.details?.lsp).toMatchObject({ ...evidence, trigger: "explicit" });
+			const explicit = lookup.content[0].type === "text" ? lookup.content[0].text : "";
+			const expected = Array.from({ length: shown }, (_, i) => `found ${marker} on line ${i + 1}`);
+			for (const text of [automatic, explicit]) {
+				expect(text.match(/found (?:ERROR|WARN) on line \d+/g)).toEqual(expected);
+				expect(text).not.toMatch(/full (report|list)|use lsp diagnostics/i);
+				if (severity === "warning") expect(text).not.toMatch(/\berrors?\b/i);
+				if (count > shown) {
+					expect(text).toMatch(/\.\.\. and 1 more \w+ omitted/);
+					expect(text).toContain("Run the project's build or type check");
+				} else {
+					expect(text).not.toMatch(/omitted|truncated|build or type check/);
+				}
+			}
+			if (count > shown) {
+				expect(automatic).toContain("Explicit lsp diagnostics share the same count limit");
+				expect(automatic).toContain(`${shown} per file`);
+				expect(explicit).toContain("1 more diagnostic omitted");
+			}
+		},
+	);
+
+	it.each([1, 2])("bases pre-existing lookup advice on the whole file after adding %i errors", async (added) => {
+		const manager = setup({ pull: true, severity: "error", maxDiagnostics: 2 });
+		const edit = createEditToolDefinition(tempDir, { diagnosticsProvider: manager });
+		const path = "test.foo";
+		writeFileSync(join(tempDir, path), "STABLE\nok\n");
+		const newText = `${"ERROR\n".repeat(added)}WARN`;
+		const edited = await edit.execute(
+			"edit",
+			{ path, edits: [{ oldText: "ok", newText }] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(edited.isError).not.toBe(true);
+		expect(readFileSync(join(tempDir, path), "utf8")).toBe(`STABLE\n${newText}\n`);
+		expect(edited.details?.lsp).toMatchObject({
+			trigger: "edit",
+			outcome: "success",
+			freshness: "fresh",
+			diagnosticCount: added + 2,
+			baseline: { source: "collection", diagnosticCount: 1 },
+		});
+		const text = edited.details?.diagnostics ?? "";
+		expect(text.match(/found ERROR/g)).toHaveLength(added);
+		expect(text).not.toMatch(/found STABLE|found WARN|truncated/);
+		expect(text).toContain("test.foo: 1 pre-existing diagnostic not shown");
+		if (added === 1) {
+			expect(text).toContain("use lsp diagnostics for the full list");
+			expect(text).not.toMatch(/limit|build or type check/);
+		} else {
+			expect(text).toContain("3 current diagnostics in this file");
+			expect(text).toContain("Explicit lsp diagnostics share the same count limit");
+			expect(text).toContain("Run the project's build or type check");
+			expect(text).not.toMatch(/full list|use lsp diagnostics/i);
+		}
+	});
+
 	it("returns undefined for clean files and files with no matching server", async () => {
 		const manager = setup();
 		const fooPath = join(tempDir, "clean.foo");

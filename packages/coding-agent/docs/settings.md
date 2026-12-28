@@ -20,6 +20,10 @@ Settings belong to the side that reads them. The host (the process that runs the
 
 An edit to the global or project `settings.json` reloads the settings of the conversations daemon workers host. The TUI's display settings, and other hosts' settings, follow edits to the files after `/reload`, which reloads the host's settings and the TUI's, or on the next start.
 
+If Volt cannot read a `settings.json`, it shows the reason and the file's path at startup and after `/reload`. A fresh start ignores the unreadable file, so global settings still apply if the trusted project's file is broken. On `/reload`, Volt keeps the previous values for the unreadable scope. `volt -p`, `--mode json`, and `--mode rpc` print the error on stderr at startup.
+
+The daemon cannot start while the global file is unreadable. If no daemon is running, interactive `volt` exits with the reason and the path.
+
 ## Project Trust
 
 Volt asks before trusting a project folder that contains project-local settings, MCP server config, resources, or project `.agents/skills` and has no saved decision for the folder or a parent folder in `~/.volt/agent/trust.json`. Trusting a project allows volt to load `.volt/settings.json`, `.mcp.json`/`.volt/mcp.json`, and `.volt` resources, install missing project packages, and execute project extensions.

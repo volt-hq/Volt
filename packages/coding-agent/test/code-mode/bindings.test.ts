@@ -49,6 +49,7 @@ const DESIGN_NEVER = [
 	"mcp",
 	"worktree",
 	"display_image",
+	"video_read",
 ];
 
 // Visibility under a grant depends only on the capability sets a resolver advertises, not on this authority.

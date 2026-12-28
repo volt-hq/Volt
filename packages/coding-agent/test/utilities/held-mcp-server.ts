@@ -23,25 +23,58 @@ import type { McpClientConnection, McpClientFactory } from "../../src/core/mcp/t
 export class HeldMcpServer {
 	/** The labels of the requests that reached the server, in order of arrival. */
 	readonly arrivals: string[] = [];
+	readonly connections: string[] = [];
+	readonly listings: string[] = [];
+	readOnlyHint: boolean | undefined;
+	/** When set, hold just the next tools listing under this label, like a tool call. */
+	holdNextListing: string | undefined;
 	/** The most requests the server ran at once. */
 	peak = 0;
 	private running = 0;
 	private open = false;
-	private readonly held = new Map<string, () => void>();
+	private readonly held = new Map<string | symbol, () => void>();
+	private listing?: {
+		category: "resources" | "prompts";
+		started: PromiseWithResolvers<AbortSignal | undefined>;
+		reply: PromiseWithResolvers<{ nextCursor?: string }>;
+	};
 
 	/** Connects any number of managers to this server. */
 	readonly clientFactory: McpClientFactory = {
-		connect: async () =>
-			({
+		connect: async ({ id }) => {
+			this.connections.push(id);
+			return {
 				getServerVersion: () => ({ name: "held", version: "1.0.0" }),
-				listTools: async () => ({
-					tools: [{ name: "wait", inputSchema: { type: "object", properties: { label: { type: "string" } } } }],
+				listTools: async ({ signal }) => {
+					this.listings.push(`${id}.tools`);
+					const label = this.holdNextListing;
+					if (label !== undefined) {
+						this.holdNextListing = undefined;
+						await this.hold(label, signal);
+					}
+					return {
+						tools: [
+							{
+								name: "wait",
+								inputSchema: { type: "object", properties: { label: { type: "string" } } },
+								...(this.readOnlyHint === undefined
+									? {}
+									: { annotations: { readOnlyHint: this.readOnlyHint } }),
+							},
+						],
+					};
+				},
+				listResources: async (_params, { signal }) => ({
+					resources: [],
+					...(await this.listPage(id, "resources", signal)),
 				}),
-				listResources: async () => ({ resources: [] }),
 				readResource: async ({ uri }, { signal }) => ({
 					contents: [{ uri, text: await this.hold(uri, signal) }],
 				}),
-				listPrompts: async () => ({ prompts: [] }),
+				listPrompts: async (_params, { signal }) => ({
+					prompts: [],
+					...(await this.listPage(id, "prompts", signal)),
+				}),
 				getPrompt: async ({ name }, { signal }) => ({
 					messages: [{ role: "user", content: { type: "text", text: await this.hold(name, signal) } }],
 				}),
@@ -49,7 +82,8 @@ export class HeldMcpServer {
 					content: [{ type: "text", text: await this.hold(String(params.arguments?.label), signal) }],
 				}),
 				close: async () => undefined,
-			}) as McpClientConnection,
+			} as McpClientConnection;
+		},
 	};
 
 	/** A manager that keeps its files in `dir`, connected to this server as `fake`, whose `wait` is also a direct tool. */
@@ -75,6 +109,30 @@ export class HeldMcpServer {
 		// The session offers the direct tools the server's metadata names when it is created.
 		await manager.connectServer("fake");
 		return manager;
+	}
+
+	/** Hold one page even if the caller cancels or the connection closes. */
+	holdNextListingPage(category: "resources" | "prompts") {
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		const reply = Promise.withResolvers<{ nextCursor?: string }>();
+		this.listing = { category, started, reply };
+		return { started: started.promise, resolve: reply.resolve, reject: reply.reject };
+	}
+
+	private async listPage(id: string, category: "resources" | "prompts", signal?: AbortSignal) {
+		this.listings.push(`${id}.${category}`);
+		if (this.listing?.category !== category) return {};
+		const { started, reply } = this.listing;
+		this.listing = undefined;
+		started.resolve(signal);
+		if (this.open) return {};
+		const page = Symbol(category);
+		this.held.set(page, () => reply.resolve({}));
+		try {
+			return await reply.promise;
+		} finally {
+			this.held.delete(page);
+		}
 	}
 
 	/** Waits until exactly these requests have arrived, and gives any other that is not held back the time to. */

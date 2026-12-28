@@ -43,7 +43,12 @@ export async function accountInference(
 				output.push(event);
 				if (terminal) return;
 			}
-			throw new Error("Inference stream ended without a terminal response");
+			// end(message) settles result() before iteration ends; a bare end() leaves it pending forever.
+			const message = await Promise.race([upstream.result(), undefined]);
+			if (!message) throw new Error("Inference stream ended without a terminal response");
+			terminal = true;
+			await request.observe(message.usage, sequence + 1, true, true);
+			output.end(message);
 		} catch (error) {
 			let failure = error;
 			controller.abort();

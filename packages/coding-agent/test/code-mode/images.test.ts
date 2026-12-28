@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { type CodeModeImageStaging, CodeModeImageStore, imageDimensions } from "../../src/core/code-mode/images.ts";
 import { CodeModeCallError } from "../../src/core/code-mode/runtime.ts";
-import { decodeImage, encodeJpeg, encodePng, resizeDecodedImage } from "../../src/utils/image-codec.ts";
+import { encodeNoiseJpeg, encodeSolidPng } from "../utilities/test-images.ts";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
 const GIF_1X1 = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
@@ -30,9 +30,8 @@ function setUint24(view: DataView, offset: number, value: number): void {
 
 describe("code mode image dimensions", () => {
 	it("reads the size of PNG and JPEG images", async () => {
-		const image = resizeDecodedImage(await decodeImage(bytes(PNG_1X1)), 37, 21);
-		expect(imageDimensions(await encodePng(image))).toStrictEqual({ width: 37, height: 21 });
-		expect(imageDimensions(await encodeJpeg(image, 80))).toStrictEqual({ width: 37, height: 21 });
+		expect(imageDimensions(encodeSolidPng(37, 21))).toStrictEqual({ width: 37, height: 21 });
+		expect(imageDimensions(await encodeNoiseJpeg(37, 21, 80))).toStrictEqual({ width: 37, height: 21 });
 		expect(imageDimensions(bytes(PNG_1X1))).toStrictEqual({ width: 1, height: 1 });
 	});
 

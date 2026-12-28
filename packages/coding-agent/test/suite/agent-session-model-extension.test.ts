@@ -5,6 +5,7 @@ import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { fauxAssistantMessage, fauxToolCall, type ToolResultMessage } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { InMemorySettingsStorage } from "../../src/core/settings-manager.ts";
 import type { BuildSystemPromptOptions, ExtensionAPI } from "../../src/index.ts";
 import { createHarness, getAssistantTexts, type Harness } from "./harness.ts";
 
@@ -272,6 +273,35 @@ describe("AgentSession model and extension characterization", () => {
 
 		expect(harness.settingsManager.getDefaultProvider()).toBe(nextModel.provider);
 		expect(harness.settingsManager.getDefaultModel()).toBe("faux-2");
+	});
+
+	it("rejects setModel when only the thinking level was saved", async () => {
+		const selected = vi.fn();
+		const harness = await createHarness({
+			models: [
+				{ id: "faux-1", reasoning: true },
+				{ id: "faux-2", reasoning: true },
+			],
+			settings: { defaultProvider: "previous", defaultModel: "faux-1", defaultThinkingLevel: "low" },
+			extensionFactories: [
+				(volt) => {
+					volt.on("model_select", selected);
+				},
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.setThinkingLevel("high", { persistDefault: false });
+		vi.spyOn(InMemorySettingsStorage.prototype, "withLock").mockImplementationOnce(() => {
+			throw new Error("model write failed");
+		});
+
+		await expect(harness.session.setModel(harness.getModel("faux-2")!)).rejects.toThrow("model write failed");
+		expect(selected).not.toHaveBeenCalled();
+		expect(harness.session.model?.id).toBe("faux-2");
+		await harness.settingsManager.reload();
+		expect(harness.settingsManager.getDefaultProvider()).toBe("previous");
+		expect(harness.settingsManager.getDefaultModel()).toBe("faux-1");
+		expect(harness.settingsManager.getDefaultThinkingLevel()).toBe("high");
 	});
 
 	it("keeps Fast mode enabled across explicit model, thinking, and scoped-model changes", async () => {

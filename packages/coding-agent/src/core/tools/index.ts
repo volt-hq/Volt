@@ -243,6 +243,7 @@ import {
 	type SubagentToolOptions,
 } from "./subagent.ts";
 import type { CoreToolName } from "./tool-names.ts";
+import { createVideoReadToolDefinition, type VideoReadOptions } from "./video-read.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchToolOptions } from "./web-fetch.ts";
 import { createWebSearchTool, createWebSearchToolDefinition, type WebSearchToolOptions } from "./web-search.ts";
 import { createWorktreeToolDefinition, type WorktreeToolOptions } from "./worktree.ts";
@@ -259,6 +260,7 @@ export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"write",
 	"image_gen",
 	"display_image",
+	"video_read",
 	"web_search",
 	"web_fetch",
 	"worktree",
@@ -288,6 +290,7 @@ export interface ToolsOptions {
 	inspect?: InspectionToolOptions;
 	imageGen?: ImageGenToolOptions;
 	displayImage?: DisplayImageToolOptions;
+	videoRead?: VideoReadOptions;
 	lsp?: LspToolOptions;
 	subagent?: SubagentToolOptions;
 	subagentRegistry?: SubagentRegistryToolOptions;
@@ -310,6 +313,7 @@ export function createAllToolDefinitions(
 		write: createWriteToolDefinition(cwd, options?.write),
 		image_gen: createImageGenToolDefinition(cwd, options?.imageGen),
 		display_image: createDisplayImageToolDefinition(cwd, options?.displayImage),
+		video_read: createVideoReadToolDefinition(cwd, options?.videoRead),
 		web_search: createWebSearchToolDefinition(cwd, options?.webSearch),
 		web_fetch: createWebFetchToolDefinition(cwd, options?.webFetch),
 		grep: createGrepToolDefinition(cwd, options?.grep),

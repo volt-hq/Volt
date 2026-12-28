@@ -126,7 +126,11 @@ describe("bounded diagnostic delivery", () => {
 		];
 		const first = f.render(snapshots, 1);
 		expect(first).not.toContain("cross problem");
-		expect(first).toContain("truncated");
+		expect(first).toContain(
+			"1 more entry omitted (automatic report truncated: shared diagnostic limit across files)",
+		);
+		expect(first).toContain("Use lsp diagnostics for current findings in each file");
+		expect(first).not.toMatch(/share the same count limit|build or type check|full report/);
 		const second = f.render(snapshots, 1);
 		expect(second).toContain("cross problem");
 		expect(second).toContain("unverified");
@@ -134,18 +138,57 @@ describe("bounded diagnostic delivery", () => {
 		const huge = snapshot([{ ...diagnostic, message: "界".repeat(5000) }]);
 		const bounded = f.render([huge]);
 		expect(Buffer.byteLength(bounded)).toBeLessThanOrEqual(MAX_AUTOMATIC_REPORT_BYTES);
-		expect(bounded).toContain("truncated");
+		expect(bounded).toContain("1 more entry omitted (automatic report truncated: 8 KiB limit");
+		expect(bounded).toContain("Use lsp diagnostics for current findings in each file");
+		expect(bounded).not.toMatch(/share the same count limit|build or type check|full report/);
 		expect(f.render([huge])).toContain("truncated");
+	});
+	it("reserves the mixed-file footer before delivering near-boundary UTF-8 findings", () => {
+		const f = fixture();
+		const large = { ...diagnostic, message: "界".repeat(2500) };
+		const next = { ...diagnostic, message: `next ${"界".repeat(125)}` };
+		// The explicit limit counts duplicate findings even though automatic delivery groups them.
+		const target = snapshot([large, next, next]);
+		const other = snapshot([{ ...diagnostic, message: "界".repeat(5000) }], {
+			path: "b.foo",
+			displayPath: "b.foo",
+			otherFile: true,
+			wasClean: true,
+		});
+		const report = f.render([target, other], 2);
+		expect(Buffer.byteLength(report)).toBeLessThanOrEqual(8192);
+		expect(report).toContain(`${large.message} [fixture 1]`);
+		expect(report).not.toContain("next");
+		expect(report).toContain("2 more entries omitted");
+		expect(report).toContain("8 KiB limit");
+		expect(report).toContain("Explicit lsp diagnostics share the same count limit (2 per file)");
+		expect(report).toContain("Run the project's build or type check");
+		expect(report).toContain(
+			"Use lsp diagnostics for current findings in each file with at most 2 reportable diagnostics.",
+		);
+		expect(report).not.toContain("full report");
+		const pending = f.render([target], 2);
+		expect(pending).toContain(next.message);
+		expect(pending).not.toContain(large.message);
 	});
 	it("retains the five-other-files cap and pending findings across truncated reports", () => {
 		const f = fixture();
 		const snapshots = Array.from({ length: 7 }, (_, i) =>
 			snapshot(undefined, { path: `/file${i}`, displayPath: `file${i}`, otherFile: true, wasClean: true }),
 		);
-		expect(f.render(snapshots).match(/existing problem/g)).toHaveLength(5);
+		const first = f.render(snapshots);
+		expect(first.match(/existing problem/g)).toHaveLength(5);
+		expect(first).toContain("2 more entries omitted (automatic report truncated: limit of 5 other files)");
+		expect(first).toContain("Use lsp diagnostics for current findings in each file");
+		expect(first).not.toMatch(/share the same count limit|build or type check|full report/);
 		// Still failing, so no longer a clean baseline; only the pending findings remain.
 		const stillFailing = snapshots.map((item) => ({ ...item, wasClean: false }));
 		expect(f.render(stillFailing).match(/existing problem/g)).toHaveLength(2);
+		const recovered = f.render(stillFailing.map((item) => ({ ...item, diagnostics: [] })));
+		expect(recovered.match(/no longer reported/g)).toHaveLength(5);
+		expect(recovered).toContain("2 more entries omitted");
+		expect(recovered).toContain("File queries do not replay recovery notices");
+		expect(recovered).not.toMatch(/lsp diagnostics|build or type check|full report/i);
 	});
 	it("requires clean-to-failing eligibility for other files", () => {
 		const f = fixture();

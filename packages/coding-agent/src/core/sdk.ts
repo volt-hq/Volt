@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { AgentMessage, ConversationStreamOptions, StreamFn, ThinkingLevel } from "@hansjm10/volt-agent-core";
 import {
+	type ContextMessage,
 	clampThinkingLevel,
-	type Message,
 	type Model,
 	type PromptCacheRefresher,
 	supportsFastInference,
@@ -28,7 +28,7 @@ import { McpAuditLogger } from "./mcp/audit.ts";
 import { DefaultMcpClientFactory } from "./mcp/client-factory.ts";
 import { loadMcpConfig } from "./mcp/config-loader.ts";
 import { McpConfigWriter } from "./mcp/config-writer.ts";
-import { McpManager } from "./mcp/manager.ts";
+import { McpManager, type McpSetup } from "./mcp/manager.ts";
 import { McpMetadataCache } from "./mcp/metadata-cache.ts";
 import { McpOAuthStore } from "./mcp/oauth-store.ts";
 import { McpOutputStore } from "./mcp/output-store.ts";
@@ -552,12 +552,13 @@ async function createAgentSessionWithTrackedResources(
 	}
 
 	const isSubagentRuntime = options.subagentToolManager?.isSubagentRuntime?.() === true;
-	const createDefaultMcpManager = async (): Promise<McpManager | undefined> => {
+	const createDefaultMcpManager = async (): Promise<McpSetup> => {
 		const mcpProjectTrusted =
 			options.projectTrusted ?? (options.settingsManager ? settingsManager.isProjectTrusted() : false);
 		const mcpConfig = loadMcpConfig({ cwd: projectCwd, agentDir, projectTrusted: mcpProjectTrusted });
+		const { diagnostics } = mcpConfig;
 		if (!mcpConfig.settings.enabled || Object.keys(mcpConfig.servers).length === 0) {
-			return undefined;
+			return { diagnostics };
 		}
 		const mcpOAuthStore = McpOAuthStore.create(agentDir);
 		const manager = new McpManager({
@@ -586,11 +587,11 @@ async function createAgentSessionWithTrackedResources(
 				})
 				.catch(() => undefined);
 		}
-		return manager;
+		return { manager, diagnostics };
 	};
-	const suppliedMcpManager = options.mcpManager;
-	const mcpManager = options.disableMcp ? undefined : (suppliedMcpManager ?? (await createDefaultMcpManager()));
-	if (!options.disableMcp && suppliedMcpManager === undefined && mcpManager !== undefined) {
+	const defaultMcp = options.disableMcp || options.mcpManager ? undefined : await createDefaultMcpManager();
+	const mcpManager = options.disableMcp ? undefined : (options.mcpManager ?? defaultMcp?.manager);
+	if (defaultMcp && mcpManager) {
 		untransferredFinalizers.push(() => mcpManager.dispose());
 	}
 
@@ -617,41 +618,21 @@ async function createAgentSessionWithTrackedResources(
 		(name) => !excludedToolNameSet?.has(name) && (allowedToolNames === undefined || allowedToolNames.includes(name)),
 	);
 
-	// Create convertToLlm wrapper that filters images if blockImages is enabled (defense-in-depth)
-	const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
-		const converted = convertToLlm(messages);
-		// Check setting dynamically so mid-session changes take effect
-		if (!settingsManager.getBlockImages()) {
-			return converted;
+	// Replays can outlive the setting used at conversion. Keep the original array when the prefix is unchanged.
+	const applyImagePolicy = (messages: ContextMessage[]): ContextMessage[] => {
+		if (!settingsManager.getBlockImages()) return messages;
+		const disabled = "Image reading is disabled.";
+		let filtered: ContextMessage[] | undefined;
+		for (const [index, message] of messages.entries()) {
+			if (message.role === "assistant" || typeof message.content === "string") continue;
+			if (!message.content.some((block) => block.type === "image")) continue;
+			const content = message.content
+				.map((block) => (block.type === "image" ? { type: "text" as const, text: disabled } : block))
+				.filter((block, i, blocks) => block.text !== disabled || blocks[i - 1]?.text !== disabled);
+			filtered ??= messages.slice();
+			filtered[index] = { ...message, content };
 		}
-		// Filter out ImageContent from all messages, replacing with text placeholder
-		return converted.map((msg) => {
-			if (msg.role === "user" || msg.role === "toolResult") {
-				const content = msg.content;
-				if (Array.isArray(content)) {
-					const hasImages = content.some((c) => c.type === "image");
-					if (hasImages) {
-						const filteredContent = content
-							.map((c) =>
-								c.type === "image" ? { type: "text" as const, text: "Image reading is disabled." } : c,
-							)
-							.filter(
-								(c, i, arr) =>
-									// Dedupe consecutive "Image reading is disabled." texts
-									!(
-										c.type === "text" &&
-										c.text === "Image reading is disabled." &&
-										i > 0 &&
-										arr[i - 1].type === "text" &&
-										(arr[i - 1] as { type: "text"; text: string }).text === "Image reading is disabled."
-									),
-							);
-						return { ...msg, content: filteredContent };
-					}
-				}
-			}
-			return msg;
-		});
+		return filtered ?? messages;
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
@@ -710,10 +691,22 @@ async function createAgentSessionWithTrackedResources(
 			requestDiagnostics: options?.requestDiagnostics ?? requestDiagnostics,
 		};
 	};
+	// Conversation records only the latest turn request, just before dispatch. A late policy change
+	// can make that snapshot unsafe to replay even if images are allowed again by refresh time.
+	let recordedPrefixDispatched = false;
 	const streamFn: StreamFn = (model, context, options) => {
 		const requestOptions = providerRequestOptions(model, options);
-		const dispatch = (signal: AbortSignal | undefined) =>
-			client.streamSimple(model, context, { ...requestOptions, signal });
+		const dispatch = (signal: AbortSignal | undefined) => {
+			// Accounting may have waited since conversion, even for the first request.
+			const messages = applyImagePolicy(context.messages);
+			if (session.operation === "turn" && !session.isCompacting) {
+				recordedPrefixDispatched = messages === context.messages;
+			}
+			return client.streamSimple(model, messages === context.messages ? context : { ...context, messages }, {
+				...requestOptions,
+				signal,
+			});
+		};
 		return inferenceAccounting
 			? accountInference(model, dispatch, inferenceAccounting, options?.signal)
 			: dispatch(options?.signal);
@@ -722,9 +715,14 @@ async function createAgentSessionWithTrackedResources(
 	const promptCacheRefresh: PromptCacheRefresher | undefined = inferenceAccounting
 		? undefined
 		: {
-				supportsPromptCacheRefresh: (model, options) => client.supportsPromptCacheRefresh(model, options),
-				refreshPromptCache: (model, context, options) =>
-					client.refreshPromptCache(model, context, providerRequestOptions(model, options)),
+				supportsPromptCacheRefresh: (model, options) =>
+					recordedPrefixDispatched && client.supportsPromptCacheRefresh(model, options),
+				async refreshPromptCache(model, context, options) {
+					if (!recordedPrefixDispatched || applyImagePolicy(context.messages) !== context.messages) {
+						return { status: "unsupported", reason: "Image policy would replay a different prefix" };
+					}
+					return client.refreshPromptCache(model, context, providerRequestOptions(model, options));
+				},
 			};
 	const transport = settingsManager.getTransport();
 	// Fast mode comes from the session log.
@@ -770,7 +768,7 @@ async function createAgentSessionWithTrackedResources(
 		thinkingLevel,
 		streamFn,
 		...(promptCacheRefresh === undefined ? {} : { promptCacheRefresh }),
-		convertToLlm: convertToLlmWithBlockImages,
+		convertToLlm: (messages) => applyImagePolicy(convertToLlm(messages)),
 		streamOptions,
 		steeringMode: settingsManager.getSteeringMode(),
 		followUpMode: settingsManager.getFollowUpMode(),
@@ -798,7 +796,8 @@ async function createAgentSessionWithTrackedResources(
 		lspServerPool: options.lspServerPool,
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
 		mcpManager,
-		mcpManagerFactory: options.disableMcp || suppliedMcpManager ? undefined : createDefaultMcpManager,
+		mcpDiagnostics: defaultMcp?.diagnostics,
+		mcpManagerFactory: defaultMcp ? createDefaultMcpManager : undefined,
 		createSession: createAgentSession,
 	});
 	untransferredFinalizers.length = 0;

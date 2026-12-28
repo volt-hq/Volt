@@ -82,7 +82,7 @@ export interface McpServerConfig {
 	idleTimeoutMs?: number;
 	metadataRefreshMs?: number;
 	/**
-	 * Tool calls and resource and prompt requests of this server that may run at once, counted across the process.
+	 * Process-wide limit on tool calls, resource and prompt requests, and independent discovery for this server.
 	 * Unset means `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
 	 */
 	maxConcurrentCalls?: number;
@@ -399,7 +399,11 @@ export interface McpRequestOptions {
 	onProgress?: (progress: McpCallProgress) => void;
 }
 
+/** @internal The directory a stdio factory uses to start the server, also used to identify its catalog. */
+export const resolveMcpStdioCwd = Symbol("resolveMcpStdioCwd");
+
 export interface McpClientFactory {
+	[resolveMcpStdioCwd]?(server: McpResolvedServerConfig): string;
 	connect(server: McpResolvedServerConfig, options: McpRequestOptions): Promise<McpClientConnection>;
 }
 

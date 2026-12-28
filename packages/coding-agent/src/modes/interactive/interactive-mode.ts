@@ -19,6 +19,7 @@ import * as path from "node:path";
 import type { AssistantMessage, ImageContent, SubscriptionUsageError } from "@hansjm10/volt-ai";
 import {
 	type AuthProvider,
+	type BuiltinIntentName,
 	type ClientQueuedInput,
 	type ClientState,
 	type ClientWorkItem,
@@ -90,7 +91,11 @@ import {
 } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { spawn, spawnSync } from "child_process";
-import { type ConversationConnector, connectThrough } from "../../client/conversation-connector.ts";
+import {
+	type ConversationConnector,
+	connectThrough,
+	readInProcessSettings,
+} from "../../client/conversation-connector.ts";
 import { answerHostPrompt, type HostPromptDialogs, type HostPromptOutcome } from "../../client/host-prompt.ts";
 import {
 	completeIntentCommand,
@@ -127,8 +132,12 @@ import {
 	VERSION,
 } from "../../config.ts";
 import type { ExtensionUIDialogOptions } from "../../core/extensions/index.ts";
-import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, MODEL_NOT_RESTORED } from "../../core/host/host-notices.ts";
-import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
+import {
+	ANTHROPIC_SUBSCRIPTION_AUTH_WARNING,
+	MCP_JSON_ERROR,
+	MODEL_NOT_RESTORED,
+} from "../../core/host/host-notices.ts";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCompactionSummaryMessage } from "../../core/messages.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
@@ -167,6 +176,7 @@ import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelo
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { programPath } from "../../utils/find-program.ts";
+import { jsonFileErrorReason } from "../../utils/json.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
@@ -232,7 +242,7 @@ import {
 	SessionSelectorComponent,
 	type SessionSelectorItem,
 } from "./components/session-selector.ts";
-import { SettingsSelectorComponent } from "./components/settings-selector.ts";
+import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
@@ -365,9 +375,21 @@ function isDeadTerminalError(error: unknown): boolean {
 const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 /** Idle time after settlement before the transcript records when work finished. */
 const WORK_SUMMARY_IDLE_MS = 60_000;
-const STDOUT_FLUSH_TIMEOUT_MS = 1000;
+const OUTPUT_FLUSH_TIMEOUT_MS = 1000;
 /** How long the loading screen shows at least: until the bolt's first snap has joined its halves and rested. */
 const LOADING_MIN_VISIBLE_MS = 1100;
+/**
+ * How long a move holds rendering before the loading screen shows over it: longer than an ordinary one takes, which the
+ * screen would hold up for as long as it shows at least.
+ */
+const OPENING_SCREEN_DELAY_MS = 1000;
+/** What the status says of a move the user gave up, by the intent that made it. */
+const GIVEN_UP_MOVES = new Map<string, string>([
+	["switch_session", "Resume cancelled"],
+	["fork", "Fork cancelled"],
+	["clone", "Clone cancelled"],
+	["import_session", "Import cancelled"],
+] satisfies ReadonlyArray<readonly [BuiltinIntentName, string]>);
 /** How long a quit that stops a turn or a goal waits for the running turn to settle before the TUI quits anyway. */
 const STOP_TURN_WAIT_MS = 60_000;
 /**
@@ -649,11 +671,21 @@ export class InteractiveMode {
 	private transcriptViewer:
 		| { readonly returnView: ActiveViewDescriptor; readonly returnFocus: Component | null }
 		| undefined;
-	/** The full-screen loading animation: while the TUI starts, moves to a new session, or reloads. */
+	/** The full-screen loading animation: while the TUI starts, moves for long or to a new session, or reloads. */
 	private readonly loadingScreen: LoadingScreenComponent;
 	private readonly loadingView: ActiveViewDescriptor;
 	/** The load the loading screen shows for, with when it showed: none while it does not show. */
 	private loading: { readonly since: number } | undefined;
+	/** The load that covers a move which takes long (`showOpeningScreen`), and what ends it: once, when the move ends. */
+	private opening: { readonly load: object; readonly end: () => Promise<void>; ending: boolean } | undefined;
+	/** Shows the opening screen once a move held rendering for long. */
+	private openingTimer: ReturnType<typeof setTimeout> | undefined;
+	/** When the client began to move, until a conversation shows, be it the one it left. */
+	private movingSince: number | undefined;
+	/** Gives the client's move up and leads it back: none while it does not move, once the target is open, and on the way back. */
+	private giveUpMove: (() => void) | undefined;
+	/** The lines sent while the client moves, in order: they go to the target once it shows, else back to the editor. */
+	private readonly heldLines: Array<{ readonly text: string }> = [];
 	private planStatus: PlanStatusComponent;
 	private planDetails: PlanDetailsComponent | undefined;
 	private planInspector: PlanInspectorComponent;
@@ -745,7 +777,8 @@ export class InteractiveMode {
 
 	private signalCleanupHandlers: Array<() => void> = [];
 	private scratchDirectories = new Set<string>();
-	private clipboardScratchFiles = new Map<string, string>();
+	/** Only the files this terminal pasted can attach without delimiters, including when text comes back to the editor. */
+	private readonly pastedImagePaths = new Set<string>();
 	private lspTraceScratchDirectory: string | undefined;
 	/** Whether `/lsp trace` traces language server traffic. */
 	private lspTracing = false;
@@ -863,6 +896,10 @@ export class InteractiveMode {
 	 * host's intents.
 	 */
 	private settingsManager: SettingsManager;
+	private settingsOpening = 0;
+	private pendingWarningWrite: { inScope(): boolean; write: Promise<void> } | undefined;
+	/** Only a newer edit of the same setting supersedes feedback, not reopening the selector. */
+	private readonly latestSettingsEdits = new Map<string, symbol>();
 	/** Where the TUI's settings were read: the conversation's cwd, project trust, and settings profile. */
 	private settingsScope: TuiSettingsScope;
 	/** Whether the chat shows the project trust warning of the conversation it shows. */
@@ -880,7 +917,7 @@ export class InteractiveMode {
 	constructor(connector: ConversationConnector, options: InteractiveModeOptions = {}) {
 		this.connector = connector;
 		this.settingsScope = options.settingsScope ?? { cwd: process.cwd(), projectTrusted: false };
-		this.settingsManager = this.createDisplaySettings();
+		this.settingsManager = this.createDisplaySettings(this.settingsScope);
 		this.liveView = this.createLiveView();
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		this.options = { ...options, tuiMode };
@@ -1094,7 +1131,7 @@ export class InteractiveMode {
 			return;
 		}
 
-		if (detection.confidence === "high") {
+		if (detection.confidence === "high" && this.settingsManager.getLoadError("global") === null) {
 			this.settingsManager.setTheme(detection.theme);
 			await this.settingsManager.flush();
 		}
@@ -1397,10 +1434,13 @@ export class InteractiveMode {
 				hostRequests: TUI_HOST_REQUESTS,
 				requestTimeoutMs: TUI_REQUEST_TIMEOUT_MS,
 				onClient: (client) => this.store.attach(client),
-				// What the connector says about a conversation it opened, such as options its host did not apply.
+				onMoving: (giveUp) => this.setGiveUpMove(giveUp),
 				onOpened: (opened) => {
+					this.setGiveUpMove(undefined);
+					// What the connector says about a conversation it opened, such as options its host did not apply.
 					for (const notice of opened.notices) this.showWarning(notice);
 				},
+				onNotice: (notice) => this.showWarning(notice),
 				onShutdownRequested: () => this.onShutdownRequested(),
 				onLost: (error) => {
 					this.lostCause = error;
@@ -1413,6 +1453,7 @@ export class InteractiveMode {
 				onReconnecting: (attempt) => {
 					// On the way back from a move, rendering waits for a conversation that may take long to show.
 					this.releaseRendering();
+					this.endOpeningScreen();
 					this.showHostWait({
 						reconnect:
 							attempt.reason === "shutdown"
@@ -1420,8 +1461,14 @@ export class InteractiveMode {
 								: `Reconnecting${attempt.error === undefined ? "" : ` (${attempt.error.message})`}`,
 					});
 				},
-				onReconnected: () => this.showHostWait({ reconnect: undefined }),
-				onMoveFailed: (error) => this.showError(`Could not open the conversation: ${error.message}`),
+				onReconnected: () => {
+					this.showHostWait({ reconnect: undefined });
+					void this.followReopenedFolder();
+				},
+				onMoveFailed: (error) => {
+					this.setGiveUpMove(undefined);
+					this.showError(`Could not open the conversation: ${error.message}`);
+				},
 				onStopped: (error) => {
 					this.showHostWait({ reconnect: undefined });
 					// A TUI that stopped (it quits, or its startup benchmark ended) let go of its conversation itself.
@@ -1454,13 +1501,13 @@ export class InteractiveMode {
 			client.query("models").catch(() => undefined),
 		]);
 		this.resources = resources;
-		if (scope) this.followSettings(scope);
+		if (scope) await this.followSettings(scope);
 		// The changelog shows new entries in a new conversation only.
 		this.changelogMarkdown = this.getChangelogForDisplay();
 		this.connected = true;
 		this.clientConnected.resolve();
 		this.showConversation({ afresh: false });
-		this.showLoadReports("start");
+		this.showLoadReports("start", this.keybindings.getError());
 		this.showModelScope(models);
 	}
 
@@ -1690,6 +1737,11 @@ export class InteractiveMode {
 	private getChangelogForDisplay(): string | undefined {
 		// Skip changelog for resumed/continued sessions (already have messages)
 		if (this.store.state.entries.some((entry) => entry.type === "message")) {
+			return undefined;
+		}
+
+		// An unreadable file looks like a fresh install, but recording the version would make shutdown's flush fail.
+		if (this.settingsManager.getLoadError("global") !== null) {
 			return undefined;
 		}
 
@@ -2137,7 +2189,8 @@ export class InteractiveMode {
 	 * conversation. The commands and shortcuts the TUI's own commands and keys
 	 * take join the extensions' issues, except after a move.
 	 */
-	private showLoadReports(when: "start" | "reload" | "move"): void {
+	private showLoadReports(when: "start" | "reload" | "move", keybindingsError?: string): void {
+		if (keybindingsError !== undefined) this.showError(keybindingsError);
 		const resources = this.resources;
 		if (!resources) return;
 		const known = when === "reload" ? new Set<string>() : this.reported;
@@ -2184,16 +2237,27 @@ export class InteractiveMode {
 	 * long it has waited: what an open waits for (the daemon starting, which
 	 * can take minutes while a previous daemon's conversations stop; a worker
 	 * starting), else the lost connection it resumes. Nothing once it waits
-	 * for neither.
+	 * for neither. The opening screen always says how long the move takes, and
+	 * how to go back while that is possible.
 	 */
 	private showHostWait(change: { open?: string | undefined; reconnect?: string | undefined }): void {
 		this.hostWait = { ...this.hostWait, ...change };
 		const shown = this.hostWaitLoader;
 		const text = (): string | undefined => {
-			const label = this.hostWait.open ?? this.hostWait.reconnect;
+			const movingSince = this.coversMove() ? this.movingSince : undefined;
+			const label =
+				this.hostWait.open ??
+				this.hostWait.reconnect ??
+				(movingSince === undefined ? undefined : "Opening the conversation");
 			if (label === undefined) return undefined;
-			const waited = Date.now() - (this.hostWaitLoader?.startedAt ?? Date.now());
-			return `${label}...${waited >= 2_000 ? ` (${formatDuration(waited, { wholeSeconds: true })})` : ""}`;
+			const waited = Date.now() - (movingSince ?? this.hostWaitLoader?.startedAt ?? Date.now());
+			const shownWait =
+				movingSince !== undefined || waited >= 2_000 ? ` (${formatDuration(waited, { wholeSeconds: true })})` : "";
+			const hint =
+				movingSince !== undefined && this.giveUpMove !== undefined
+					? ` · ${keyText("app.interrupt")} to go back`
+					: "";
+			return `${label}...${shownWait}${hint}`;
 		};
 		// The loading screen covers the status area: it shows the wait under its message.
 		const show = (loader: Loader): void => {
@@ -2243,7 +2307,7 @@ export class InteractiveMode {
 	/**
 	 * Ask what opening a conversation waits on, drawn even during a move: a
 	 * move holds rendering until its conversation shows, and a question asked
-	 * meanwhile must be seen.
+	 * meanwhile must be seen. One asked over the loading screen returns to it.
 	 */
 	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
 		this.releaseRendering();
@@ -2406,8 +2470,7 @@ export class InteractiveMode {
 	}
 
 	/** The TUI's settings where its settings scope says: the settings files of its cwd, for its trust and profile. */
-	private createDisplaySettings(): SettingsManager {
-		const { cwd, projectTrusted, profile } = this.settingsScope;
+	private createDisplaySettings({ cwd, projectTrusted, profile }: TuiSettingsScope): SettingsManager {
 		return SettingsManager.create(cwd, getAgentDir(), {
 			projectTrusted,
 			...(profile === undefined ? {} : { profile }),
@@ -2435,21 +2498,26 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Read the TUI's settings again when the conversation it shows runs in
-	 * another cwd, project trust, or settings profile (`scope`); writes still
-	 * queued finish on their own.
+	 * Read the TUI's settings again when the conversation changes its cwd, project trust, or profile.
+	 * A profile change uses the same files: keep the manager so a reload cannot hide a failed save from flush().
 	 */
-	private followSettings(scope: TuiSettingsScope): boolean {
+	private async followSettings(scope: TuiSettingsScope): Promise<boolean> {
 		const current = this.settingsScope;
-		if (
-			current.cwd === scope.cwd &&
-			current.projectTrusted === scope.projectTrusted &&
-			current.profile === scope.profile
-		) {
-			return false;
+		const sameProject = current.cwd === scope.cwd && current.projectTrusted === scope.projectTrusted;
+		if (sameProject && current.profile === scope.profile) return false;
+
+		if (sameProject) {
+			const settings = this.settingsManager;
+			// An explicit profile overrides an invalid default on disk. Clear it only after reading any repair,
+			// since setActiveProfile(undefined) immediately applies the cached default.
+			if (scope.profile !== undefined) settings.setActiveProfile(scope.profile);
+			await settings.reload();
+			if (settings !== this.settingsManager) return false;
+			if (scope.profile === undefined) settings.setActiveProfile(undefined);
+		} else {
+			this.settingsManager = this.createDisplaySettings(scope);
 		}
 		this.settingsScope = scope;
-		this.settingsManager = this.createDisplaySettings();
 		return true;
 	}
 
@@ -2457,7 +2525,8 @@ export class InteractiveMode {
 	private async rereadSettings(): Promise<void> {
 		const conversation = this.store.conversation;
 		const scope = await this.readSettingsScope();
-		if (scope === undefined || this.store.conversation !== conversation || !this.followSettings(scope)) return;
+		if (scope === undefined || this.store.conversation !== conversation || !(await this.followSettings(scope)))
+			return;
 		this.applyRuntimeSettings();
 		this.ui.requestRender();
 	}
@@ -2472,7 +2541,7 @@ export class InteractiveMode {
 			this.readSettingsScope(),
 			this.store.client.query("resources").catch(() => undefined),
 		]);
-		if (scope === undefined || !this.followSettings(scope)) await this.settingsManager.reload();
+		if (scope === undefined || !(await this.followSettings(scope))) await this.settingsManager.reload();
 		this.keybindings.reload();
 		if (resources !== undefined) this.resources = resources;
 		this.registerThemes();
@@ -2532,6 +2601,7 @@ export class InteractiveMode {
 				// The live state and the catalog of the conversation the client left are not its own anymore.
 				this.liveView.apply({ reset: true, items: [] });
 				this.input.clear();
+				this.movingSince ??= Date.now();
 				this.leaveConversation();
 				return;
 			case "changed":
@@ -2567,7 +2637,7 @@ export class InteractiveMode {
 		]);
 		if (conversation === undefined || this.store.conversation !== conversation) return;
 		if (resources !== undefined) this.resources = resources;
-		if (scope !== undefined && this.followSettings(scope)) {
+		if (scope !== undefined && (await this.followSettings(scope))) {
 			this.applyRuntimeSettings();
 			if (!this.trustWarningShown) this.renderProjectTrustWarningIfNeeded();
 		}
@@ -2575,6 +2645,22 @@ export class InteractiveMode {
 		this.applyConfiguredTheme();
 		if (resources !== undefined) this.showLoadReports("move");
 		this.ui.requestRender();
+	}
+
+	/**
+	 * The conversation is open again after a lost connection, which resets nothing the TUI read of it. When it goes
+	 * on in another folder, its own being gone (#1871), the TUI reads again what depends on the folder: the catalogs
+	 * its status reads, the commands, and its own settings.
+	 */
+	private async followReopenedFolder(): Promise<void> {
+		const { conversation, client } = this.store;
+		const known = this.catalogs.conversationInfo;
+		if (!this.connected || known === undefined) return;
+		const info = await client.query("conversation_info").catch(() => undefined);
+		if (info === undefined || info.cwd === known.cwd || this.store.conversation !== conversation) return;
+		this.catalogs.refresh("models", "settings", "conversation_info");
+		void this.refreshInput();
+		void this.loadConversationScope();
 	}
 
 	/**
@@ -2586,6 +2672,7 @@ export class InteractiveMode {
 	 * Rendering resumes once it shows.
 	 */
 	private showConversation(options: { afresh: boolean }): void {
+		this.movingSince = undefined;
 		const said = this.rowsBeforeOpening === undefined ? [] : this.chatContainer.takeAfter(this.rowsBeforeOpening);
 		this.rowsBeforeOpening = undefined;
 		this.quitConfirmation = undefined;
@@ -2616,6 +2703,8 @@ export class InteractiveMode {
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
 		this.releaseRendering();
+		this.showHostWait({});
+		this.endOpeningScreen();
 	}
 
 	/**
@@ -2642,19 +2731,38 @@ export class InteractiveMode {
 		this.resetExtensionUI();
 		// Before the client connected, nothing shows yet: all that was said since the start stays.
 		if (this.connected) this.rowsBeforeOpening = this.chatContainer.children.length;
+		// What is said from here on starts a line of its own: the last one goes with the history above it.
+		this.lastStatusSpacer = undefined;
+		this.lastStatusText = undefined;
 	}
 
 	/**
 	 * Hold rendering until the next conversation shows, so the one the TUI
 	 * leaves is not drawn half released. The loading screen covers it instead,
-	 * and goes on animating.
+	 * and goes on animating: the one that shows already, or, when the move
+	 * takes long, the opening screen. One that shows already and ends before
+	 * the move does holds rendering from then on (`showLoadingScreen`).
 	 */
 	private holdRendering(): void {
-		if (this.loading === undefined) this.sessionRenderSuspension ??= this.ui.suspendRendering();
+		if (this.coversMove()) {
+			// The client moves on while the opening screen ends: it stays.
+			if (this.opening?.ending) this.showOpeningScreen();
+			return;
+		}
+		if (this.loading !== undefined) return;
+		this.sessionRenderSuspension ??= this.ui.suspendRendering();
+		this.openingTimer ??= setTimeout(() => {
+			this.openingTimer = undefined;
+			if (this.store.moving !== undefined && this.loading === undefined && !this.isShuttingDown) {
+				this.showOpeningScreen();
+			}
+		}, OPENING_SCREEN_DELAY_MS).unref();
 	}
 
 	/** Draw again, when `holdRendering` holds it. */
 	private releaseRendering(): void {
+		clearTimeout(this.openingTimer);
+		this.openingTimer = undefined;
 		const suspension = this.sessionRenderSuspension;
 		this.sessionRenderSuspension = undefined;
 		suspension?.release();
@@ -2684,9 +2792,72 @@ export class InteractiveMode {
 			this.loading = undefined;
 			this.loadingScreen.stop();
 			if (this.activeView === this.loadingView) {
+				// The client still moves, so the conversation is half released. Where the opening screen itself ends that
+				// early, the status area is to show.
+				if (this.store.moving !== undefined && this.opening?.load !== load) this.holdRendering();
 				this.activateView(this.conversationView, restoreFocus ?? this.editor);
 			}
 		};
+	}
+
+	/** Whether the loading screen shows for a move that takes long. */
+	private coversMove(): boolean {
+		return this.opening !== undefined && this.loading === this.opening.load;
+	}
+
+	/**
+	 * A move takes long: show the loading screen until a conversation shows. It
+	 * says how long the move takes and that the interrupt key leads back
+	 * (`showHostWait`); the editor keeps the keyboard. A dialog the user has
+	 * open stays in front, and returns to the screen.
+	 */
+	private showOpeningScreen(): void {
+		// The transcript viewer has a renderer of its own, which regular mode returns to only from there.
+		this.closeTranscriptViewer();
+		const front = { view: this.activeView, focus: this.ui.getFocusedComponent() };
+		const end = this.showLoadingScreen("Switching conversations", this.editor);
+		if (this.loading !== undefined) this.opening = { load: this.loading, end, ending: false };
+		if (front.view !== this.conversationView && front.view !== this.loadingView) {
+			this.activateView(front.view, front.focus);
+		}
+		// Only now that the screen covers the conversation, which is half released.
+		this.releaseRendering();
+		this.showHostWait({});
+	}
+
+	/**
+	 * End the opening screen, when it shows: the move ended, or the status area says what the client waits for. A ready
+	 * plan is offered only over the conversation, so again once that shows.
+	 */
+	private endOpeningScreen(): void {
+		const opening = this.opening;
+		if (opening === undefined || opening.ending) return;
+		opening.ending = true;
+		void opening.end().then(() => {
+			// The next move took the screen over, or the TUI stopped.
+			if (this.opening !== opening) return;
+			this.opening = undefined;
+			if (this.activeView === this.conversationView && this.store.moving === undefined && !this.isShuttingDown) {
+				this.refreshPlanningUi();
+			}
+		});
+	}
+
+	/** What gives the client's move up, when it can be; the opening screen says so. */
+	private setGiveUpMove(giveUp: (() => void) | undefined): void {
+		this.giveUpMove = giveUp;
+		this.showHostWait({});
+	}
+
+	/** The interrupt key on the opening screen: give the move up and go back to the conversation left, while that is possible. */
+	private goBackFromMove(): void {
+		const giveUp = this.giveUpMove;
+		if (giveUp === undefined) return;
+		const intent = this.store.client.moveCause?.intent;
+		this.setGiveUpMove(undefined);
+		this.showStatus(GIVEN_UP_MOVES.get(intent ?? "") ?? "Opening the conversation was cancelled");
+		this.store.giveUpMove();
+		giveUp();
 	}
 
 	/**
@@ -2746,25 +2917,28 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	private writeExitError(text: string): void {
+		// The native launcher keeps its terminal raw, where a line feed alone does not return to the first column.
+		if (this.view) this.view.terminal.write(text.replaceAll("\n", "\r\n"));
+		else process.stderr.write(text);
+	}
+
 	private async handleFatalRuntimeError(
 		prefix: string,
 		error: unknown,
 		options?: { unsentDraft?: string },
 	): Promise<void> {
 		const message = error instanceof Error ? error.message : String(error);
-		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
 		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 		this.stop();
-		// Stopping the TUI cancels the render that would show the error, and the
-		// session behind the screen may already be disposed: print it instead.
-		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stderr.write(text));
-		write(`${prefix}: ${message}\n`);
+		// Print the error only here: stopping the TUI can render the conversation one last time.
+		this.writeExitError(`${prefix}: ${message}\n`);
 		const unsentDraft = options?.unsentDraft?.trim();
 		if (unsentDraft) {
 			// The editor dies with the process; hand the draft back for copying.
-			write(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
+			this.writeExitError(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
 		}
 		if (this.view) {
 			this.isShuttingDown = true;
@@ -3687,32 +3861,13 @@ export class InteractiveMode {
 			if (this.lspTraceScratchDirectory === directoryPath) {
 				this.lspTraceScratchDirectory = undefined;
 			}
-			for (const [filePath, scratchDirectory] of this.clipboardScratchFiles) {
-				if (scratchDirectory === directoryPath) {
-					this.clipboardScratchFiles.delete(filePath);
-				}
-			}
 		} catch {
 			// Cleanup is retried during shutdown.
 		}
 	}
 
-	private cleanupClipboardScratchFilesInText(text: string): void {
-		this.cleanupClipboardScratchFiles(
-			[...this.clipboardScratchFiles.keys()].filter((filePath) => text.includes(filePath)),
-		);
-	}
-
-	private cleanupClipboardScratchFiles(filePaths: readonly string[]): void {
-		for (const filePath of filePaths) {
-			const directoryPath = this.clipboardScratchFiles.get(filePath);
-			if (directoryPath) {
-				this.removeScratchDirectory(directoryPath);
-			}
-		}
-	}
-
 	private cleanupAllScratchDirectories(): void {
+		this.pastedImagePaths.clear();
 		for (const directoryPath of [...this.scratchDirectories]) {
 			this.removeScratchDirectory(directoryPath);
 		}
@@ -3722,7 +3877,10 @@ export class InteractiveMode {
 	private async closeLspTrace(): Promise<void> {
 		if (this.lspTracing) {
 			this.lspTracing = false;
-			await this.store.client.intent("lsp.set_trace", { path: null }).catch(() => undefined);
+			// A client that moves would hold it until it is connected again.
+			if (this.movingSince === undefined) {
+				await this.store.client.intent("lsp.set_trace", { path: null }).catch(() => undefined);
+			}
 		}
 		if (this.lspTraceScratchDirectory) {
 			this.removeScratchDirectory(this.lspTraceScratchDirectory);
@@ -3737,7 +3895,8 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			// The client moves: nothing runs here to stop, and the conversation it moves to shows soon.
+			// The client moves: nothing runs here to stop. A move that takes long is given up on its screen
+			// (`setupGlobalInputRouting`).
 			if (this.store.moving !== undefined) return;
 			const target = this.connected ? this.input.interruptible() : undefined;
 			if (target !== undefined) {
@@ -3829,6 +3988,17 @@ export class InteractiveMode {
 	private setupGlobalInputRouting(): void {
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = this.ui.addInputListener((data) => {
+			// The opening screen takes the interrupt key before the editor it covers, whose completions would take it first.
+			// It is taken as long as the screen shows, so it stops nothing in a conversation not seen yet.
+			if (
+				this.coversMove() &&
+				this.activeView === this.loadingView &&
+				!this.ui.hasOverlay() &&
+				this.keybindings.matches(data, "app.interrupt")
+			) {
+				if (!isKeyRelease(data) && !isKeyRepeat(data)) this.goBackFromMove();
+				return { consume: true };
+			}
 			// Tab from an empty editor goes to the extension panels' actions, forms, and trees.
 			if (
 				this.keybindings.matches(data, "tui.focus.next") &&
@@ -3913,11 +4083,11 @@ export class InteractiveMode {
 			const ext = extensionForImageMimeType(image.mimeType) ?? "png";
 			const filePath = path.join(scratchDirectory, `image.${ext}`);
 			writePrivateNewFileSync(filePath, Buffer.from(image.bytes));
-			this.clipboardScratchFiles.set(filePath, scratchDirectory);
 
 			// Insert file path directly
 			this.editor.insertTextAtCursor?.(filePath);
 			this.ui.requestRender();
+			this.pastedImagePaths.add(filePath);
 		} catch {
 			if (scratchDirectory) {
 				this.removeScratchDirectory(scratchDirectory);
@@ -3932,37 +4102,36 @@ export class InteractiveMode {
 	 * text), which the conversation's model in the `models` catalog says.
 	 */
 	private async collectPromptImages(text: string): Promise<ImageContent[] | undefined> {
-		if (!mayAttachImages(text)) return undefined;
+		if (!mayAttachImages(text, this.pastedImagePaths)) return undefined;
 		let result: Awaited<ReturnType<typeof collectPromptImageAttachments>>;
 		try {
-			result = await collectPromptImageAttachments(text, process.cwd(), await this.input.model());
+			result = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				await this.input.model(),
+				this.pastedImagePaths,
+			);
 		} catch {
 			return undefined;
 		}
 		if (!result) {
 			return undefined;
 		}
-		try {
-			if (result.attachedPaths.length > 0) {
-				const names = result.attachedPaths.map((filePath) => path.basename(filePath));
-				this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
-			}
-			if (result.cappedPaths.length > 0) {
-				this.showWarning(
-					`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
-				);
-			}
-			if (result.failedPaths.length > 0) {
-				this.showWarning(
-					`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
-				);
-			}
-			return result.images.length > 0 ? result.images : undefined;
-		} finally {
-			// Attached images have already been copied into the model payload. Capped
-			// or failed paths remain available as plain-text file references.
-			this.cleanupClipboardScratchFiles(result.attachedPaths);
+		if (result.attachedPaths.length > 0) {
+			const names = result.attachedPaths.map((filePath) => path.basename(filePath));
+			this.showStatus(`[attached ${names.join(", ")} as image${names.length > 1 ? "s" : ""}]`);
 		}
+		if (result.cappedPaths.length > 0) {
+			this.showWarning(
+				`Only the first ${MAX_PROMPT_IMAGE_ATTACHMENTS} images were attached; ${result.cappedPaths.length} more left as plain text.`,
+			);
+		}
+		if (result.failedPaths.length > 0) {
+			this.showWarning(
+				`Could not attach ${result.failedPaths.map((filePath) => path.basename(filePath)).join(", ")} (unreadable or too large); left as plain text.`,
+			);
+		}
+		return result.images.length > 0 ? result.images : undefined;
 	}
 
 	private setupEditorSubmitHandler(): void {
@@ -4040,28 +4209,28 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/export" || text.startsWith("/export ")) {
-				await this.handleExportCommand(text);
 				this.editor.setText("");
+				await this.handleExportCommand(text);
 				return;
 			}
 			if (text === "/import" || text.startsWith("/import ")) {
-				await this.handleImportCommand(text);
 				this.editor.setText("");
+				await this.handleImportCommand(text);
 				return;
 			}
 			if (text === "/share") {
-				await this.handleShareCommand();
 				this.editor.setText("");
+				await this.handleShareCommand();
 				return;
 			}
 			if (text === "/copy") {
-				await this.handleCopyCommand();
 				this.editor.setText("");
+				await this.handleCopyCommand();
 				return;
 			}
 			if (text === "/name" || text.startsWith("/name ")) {
-				await this.handleNameCommand(text);
 				this.editor.setText("");
+				await this.handleNameCommand(text);
 				return;
 			}
 			if (text === "/session") {
@@ -4075,13 +4244,13 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/lsp" || text.startsWith("/lsp ")) {
-				await this.handleLspCommand(text.startsWith("/lsp ") ? text.slice(5).trim() : undefined);
 				this.editor.setText("");
+				await this.handleLspCommand(text.startsWith("/lsp ") ? text.slice(5).trim() : undefined);
 				return;
 			}
 			if (text === "/mcp" || text.startsWith("/mcp ")) {
-				await this.handleMcpCommand(text.startsWith("/mcp ") ? text.slice(5).trim() : undefined);
 				this.editor.setText("");
+				await this.handleMcpCommand(text.startsWith("/mcp ") ? text.slice(5).trim() : undefined);
 				return;
 			}
 			if (text === "/changelog") {
@@ -4219,8 +4388,10 @@ export class InteractiveMode {
 					await this.clientConnected.promise;
 					await this.store.settled();
 					if (this.input.bashRunning()) {
-						this.showWarning("A bash command is already running. Press Esc to cancel it first.");
-						this.editor.setText(text);
+						this.showWarning(
+							`A bash command is already running. Press ${keyText("app.interrupt")} to cancel it first.`,
+						);
+						this.putTextInEditor([text]);
 						return;
 					}
 					this.editor.addToHistory?.(text);
@@ -4242,11 +4413,42 @@ export class InteractiveMode {
 		};
 		this.defaultEditor.onSubmit = async (text: string) => {
 			try {
-				await submit(text);
+				const target = this.store.moving;
+				// Quitting waits for no conversation.
+				if (target === undefined || text.trim() === "/quit") {
+					await submit(text);
+					return;
+				}
+				if (!(await this.holdForMove(text, target))) return;
+				// A command empties the editor as it starts, which holds what was typed since the line was sent.
+				const draft = this.editor.getText();
+				const submitted = submit(text);
+				if (this.editor.getText() !== draft) this.editor.setText(draft);
+				await submitted;
 			} catch (error: unknown) {
 				this.showError(error instanceof Error ? error.message : String(error));
 			}
 		};
+	}
+
+	/**
+	 * Hold a line sent while the client moves to `target` until a conversation
+	 * shows; resolves whether that is the target, where the line goes then.
+	 * When it is not, or none shows anymore, every held line returns to the
+	 * editor: none was meant for the conversation the client left.
+	 */
+	private async holdForMove(text: string, target: string): Promise<boolean> {
+		const line = { text };
+		this.heldLines.push(line);
+		await this.store.settled().catch(() => undefined);
+		const index = this.heldLines.indexOf(line);
+		if (index === -1) return false;
+		if (this.store.conversation === target) {
+			this.heldLines.splice(index, 1);
+			return true;
+		}
+		this.putTextInEditor(this.heldLines.splice(0).map((held) => held.text));
+		return false;
 	}
 
 	/**
@@ -4799,20 +5001,20 @@ export class InteractiveMode {
 		return this.connector.dispose({ beforeDispose: () => this.leaveConversation() });
 	}
 
-	private async flushStdout(): Promise<void> {
-		await new Promise<void>((resolve) => {
+	private flushOutput(stream: NodeJS.WritableStream): Promise<void> {
+		return new Promise<void>((resolve) => {
 			let settled = false;
-			const timeout = setTimeout(settle, STDOUT_FLUSH_TIMEOUT_MS);
+			const timeout = setTimeout(settle, OUTPUT_FLUSH_TIMEOUT_MS);
 			function settle() {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timeout);
-				process.stdout.off("error", settle);
+				stream.off("error", settle);
 				resolve();
 			}
-			process.stdout.once("error", settle);
+			stream.once("error", settle);
 			try {
-				process.stdout.write("", settle);
+				stream.write("", settle);
 			} catch {
 				settle();
 			}
@@ -4828,58 +5030,54 @@ export class InteractiveMode {
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
 
-		const rememberActiveProfile = async () => {
-			this.settingsManager.rememberActiveProfile();
-			await this.settingsManager.flush();
-		};
 		await this.closeLspTrace().catch(() => {});
 		this.cleanupAllScratchDirectories();
 
+		let info: ConversationInfo | undefined;
+		let profile: string | undefined;
+		if (!options?.fromSignal) {
+			// Interactive quit stops the TUI first so extension cleanup cannot repaint the final frame.
+			// Drain in-flight Kitty key releases so they don't leak to the parent shell over slow SSH.
+			await this.ui.terminal.drainInput(1000);
+			// Read the resume hint's session and profile while the host still serves them. Quit waits for no move.
+			if (this.connected && this.movingSince === undefined) {
+				info = await this.sessions.info().catch(() => undefined);
+			}
+			profile = this.catalogs.settings?.profile;
+
+			// The user quit: the terminal has nothing to resume. A signal and a crash leave the record.
+			this.programResumeFinal = true;
+			this.ui.setProgramResume(undefined);
+			this.stop();
+		}
+
+		// On SIGTERM/SIGHUP, session_shutdown must run before a dead or stalled terminal can prevent
+		// extension cleanup. A restore write that emits EIO triggers emergencyTerminalExit (#4144).
+		await this.disposeRuntimeHost();
+		let saveFailure: string | undefined;
+		try {
+			this.settingsManager.rememberActiveProfile();
+			await this.settingsManager.flush();
+		} catch (error) {
+			saveFailure = stripTerminalControls(jsonFileErrorReason(error));
+		}
+
 		if (options?.fromSignal) {
-			// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
-			// (session_shutdown) BEFORE touching the terminal. Extension teardown
-			// such as removing sockets does not write to the tty, so it must not be
-			// skipped if a later terminal-restore write fails on a dead or stalled
-			// terminal. If the terminal is gone, the restore writes below emit EIO,
-			// which the stdout/stderr error handler turns into emergencyTerminalExit;
-			// the render loop is already idle, so this cannot hot-spin (see #4144).
-			await this.disposeRuntimeHost();
-			await rememberActiveProfile();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
-			if (this.view) return this.view.finish(0);
-			await this.flushStdout();
-			process.exit(0);
+		} else {
+			const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
+			const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
+			if (this.leftRunning) write(`${chalk.dim(`The ${this.leftRunning} keeps running in the background.`)}\n`);
+			if (resumeCommand) write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
-		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
-		// TUI before emitting shutdown events so extension UI cleanup cannot repaint
-		// the final frame while the process is exiting.
-		// Drain any in-flight Kitty key release events before stopping.
-		// This prevents escape sequences from leaking to the parent shell over slow SSH.
-		await this.ui.terminal.drainInput(1000);
-		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
-		// hint names both.
-		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
-		const profile = this.catalogs.settings?.profile;
-
-		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
-		this.programResumeFinal = true;
-		this.ui.setProgramResume(undefined);
-		this.stop();
-		await this.disposeRuntimeHost();
-		await rememberActiveProfile();
-
-		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
-		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
-		if (this.leftRunning) write(`${chalk.dim(`The ${this.leftRunning} keeps running in the background.`)}\n`);
-		if (resumeCommand) {
-			write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
-		}
-
-		if (this.view) return this.view.finish(0);
-		await this.flushStdout();
-		process.exit(0);
+		if (saveFailure !== undefined) this.writeExitError(`Volt could not save settings: ${saveFailure}\n`);
+		const status = saveFailure === undefined ? 0 : 1;
+		if (this.view) return this.view.finish(status);
+		const streams = saveFailure === undefined ? [process.stdout] : [process.stdout, process.stderr];
+		await Promise.all(streams.map((stream) => this.flushOutput(stream)));
+		process.exit(status);
 	}
 
 	private emergencyTerminalExit(): never {
@@ -5070,8 +5268,9 @@ export class InteractiveMode {
 	 * Send what the user wrote: an extension command runs at once; other text
 	 * goes out with the images it names, as a prompt while the conversation is
 	 * idle, else queued as steering (or `followUp`) until the host delivers it.
-	 * Text sent while the client moves waits, in order, for the conversation
-	 * it moves to, and goes out as that conversation's state calls for.
+	 * Text sent before the TUI is connected waits, in order, for its first
+	 * conversation; what is sent while the client moves waited already
+	 * (`holdForMove`).
 	 */
 	private async sendText(text: string, options: { followUp: boolean }): Promise<void> {
 		await this.clientConnected.promise;
@@ -5464,8 +5663,8 @@ export class InteractiveMode {
 			}
 			this.closePlanDetails();
 			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
-			// A plan executed in a new session moves the TUI there: the status shows in it.
-			if (accepted.conversation !== undefined) await this.store.showing(accepted.conversation);
+			// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
+			if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
 			this.showStatus(
 				accepted.conversation !== undefined
 					? `Executing plan in session ${accepted.conversation}`
@@ -5574,7 +5773,6 @@ export class InteractiveMode {
 	// =========================================================================
 
 	clearEditor(): void {
-		this.cleanupClipboardScratchFilesInText(this.editor.getText());
 		this.editor.setText("");
 		this.ui.requestRender();
 	}
@@ -5674,11 +5872,36 @@ export class InteractiveMode {
 
 	/** Put withdrawn queued text before the editor's draft; the count of inputs it put back. */
 	private putQueuedTextInEditor(withdrawn: readonly WithdrawnInput[]): number {
-		if (withdrawn.length === 0) return 0;
-		const queuedText = withdrawn.map((input) => input.text).join("\n\n");
-		const combinedText = [queuedText, this.editor.getText()].filter((t) => t.trim()).join("\n\n");
-		this.editor.setText(combinedText);
+		if (withdrawn.length > 0) this.putTextInEditor(withdrawn.map((input) => input.text));
+		this.runKeyAction(() => this.warnOfMissingImages(withdrawn));
 		return withdrawn.length;
+	}
+
+	/**
+	 * Say how many images of the withdrawn input its returned text no longer leads to, for example because another client
+	 * queued them, or a terminal closed since.
+	 */
+	private async warnOfMissingImages(withdrawn: readonly WithdrawnInput[]): Promise<void> {
+		let missing = 0;
+		for (const { text, images } of withdrawn) {
+			if (images === undefined) continue;
+			// Whether a file is there does not depend on the model selected now. The same text and files give the same data.
+			const found = await collectPromptImageAttachments(
+				text,
+				process.cwd(),
+				{ input: ["image"] },
+				this.pastedImagePaths,
+			);
+			missing += images.filter((image) => !found?.images.some(({ data }) => data === image.data)).length;
+		}
+		if (missing === 0) return;
+		this.showWarning(`${missing} image${missing > 1 ? "s" : ""} could not be restored.`);
+	}
+
+	/** Put `texts` before the editor's draft. */
+	private putTextInEditor(texts: readonly string[]): void {
+		this.editor.setText([...texts, this.editor.getText()].filter((text) => text.trim()).join("\n\n"));
+		this.ui.requestRender();
 	}
 
 	// =========================================================================
@@ -5828,8 +6051,12 @@ export class InteractiveMode {
 	}
 
 	private activateView(view: ActiveViewDescriptor, focus: Component | null, forceRender = true): void {
-		// A dialog that opened over the loading screen returns to the conversation once the load ended.
+		// A dialog that opened over the loading screen returns to the conversation once the load ended, and one that opened
+		// before a move took long returns to the screen that covers the move.
 		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
+		else if (view === this.conversationView && this.movingSince !== undefined && this.coversMove()) {
+			view = this.loadingView;
+		}
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
 		if (focus === this.workInspector || focus === this.workTabBar) focus = this.editor;
 		this.leaveWorkViews();
@@ -6118,103 +6345,157 @@ export class InteractiveMode {
 	private async showSettingsSelector(): Promise<void> {
 		await this.clientConnected.promise;
 		const client = this.store.client;
-		let hostSettings: QueryResult<"settings">;
+		const opening = ++this.settingsOpening;
+		const conversation = this.store.conversation;
+		// A profile switch changes the scope but keeps the same display settings manager.
+		const { settingsManager, settingsScope } = this;
+		const inScope = () =>
+			this.store.conversation === conversation && this.settingsScope === settingsScope && !this.isShuttingDown;
+		const current = () => this.settingsOpening === opening && inScope();
+		// Don't reopen Warnings before the previous selector's queued writes reach the host.
+		const pending = this.pendingWarningWrite;
+		if (pending?.inScope()) {
+			// The edit reports its own failure. Reopen from what actually applies either way.
+			await pending.write.catch(() => {});
+			if (!current()) return;
+		}
+		let initialSettings: QueryResult<"settings">;
 		let models: readonly RpcCatalogModel[];
 		try {
-			[hostSettings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
+			[initialSettings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
 		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
+			if (current()) this.showError(`Could not read settings: ${errorText(error)}`);
 			return;
 		}
+		if (!current()) return;
 		const ref = this.store.state.model;
 		const model = ref === null ? undefined : models.find((m) => m.provider === ref.provider && m.id === ref.modelId);
 		const currentModel = ref === null ? undefined : `${ref.provider}/${ref.modelId}`;
-		const settingsManager = this.settingsManager;
-		const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
-		/** Change settings the host reads; a refusal shows. */
-		const setHostSettings = (values: HostSettingsValues, status?: string): void => {
-			void client.intent("set_settings", values).then(
-				() => {
-					if (status !== undefined) this.showStatus(status);
+		const availableModels = models.map((candidate) => `${candidate.provider}/${candidate.id}`);
+		const availableThemes = getAvailableThemes();
+		const project = (hostSettings: QueryResult<"settings">): SettingsConfig => {
+			const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
+			return {
+				autoCompact: hostSettings.autoCompaction,
+				currentModel,
+				compactionThresholdTokens: hostSettings.compactionThresholdTokens ?? 0,
+				personality: hostSettings.personality ?? "default",
+				showImages: settingsManager.getShowImages(),
+				imageWidthCells: settingsManager.getImageWidthCells(),
+				autoResizeImages: hostSettings.imageAutoResize ?? true,
+				blockImages: hostSettings.blockImages ?? false,
+				enableSkillCommands: settingsManager.getEnableSkillCommands(),
+				steeringMode: hostSettings.steeringMode,
+				followUpMode: hostSettings.followUpMode,
+				transport: hostSettings.transport ?? "auto",
+				httpIdleTimeoutMs: hostSettings.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+				thinkingLevel: this.store.state.thinkingLevel,
+				availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
+				reviewModel: hostSettings.reviewModel ?? undefined,
+				availableModels,
+				// The one that shows, not the saved one: leaving the list with Escape restores it.
+				currentTheme: getCurrentThemeName() ?? "dark",
+				availableThemes,
+				hideThinkingBlock: this.hideThinkingBlock,
+				collapseChangelog: settingsManager.getCollapseChangelog(),
+				enableInstallTelemetry: hostSettings.enableInstallTelemetry ?? true,
+				doubleEscapeAction: settingsManager.getDoubleEscapeAction(),
+				treeFilterMode: settingsManager.getTreeFilterMode(),
+				showHardwareCursor: settingsManager.getShowHardwareCursor(),
+				defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+				editorPaddingX: settingsManager.getEditorPaddingX(),
+				autocompleteMaxVisible: settingsManager.getAutocompleteMaxVisible(),
+				quietStartup: settingsManager.getQuietStartup(),
+				clearOnShrink: settingsManager.getClearOnShrink(),
+				showTerminalProgress: settingsManager.getShowTerminalProgress(),
+				programStatus: settingsManager.getProgramStatus(),
+				reportWorkingDirectory: settingsManager.getReportWorkingDirectory(),
+				turnDoneAlert: settingsManager.getTurnDoneAlert(),
+				promptCacheKeepAlive: {
+					enabled: keepAlive !== "off",
+					idleWindowMs: keepAlive === "off" ? 0 : keepAlive * 60_000,
 				},
-				(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
-			);
+				tuiMode: this.ui.mode,
+				fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
+				fullscreenScrollbar: settingsManager.getFullscreenScrollbar(),
+				collapseFinishedTurns: settingsManager.getCollapseFinishedTurns(),
+				warnings: hostSettings.warnings ?? settingsManager.getWarnings(),
+			};
 		};
-		const runIntent = (run: () => Promise<unknown>): void => {
-			void run().catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+		const setHostSettings = async (values: HostSettingsValues) => {
+			await client.intent("set_settings", values);
 		};
 		this.showSelector((done) => {
+			let closed = false;
+			const onEdit = async (edit: SettingsEdit): Promise<void> => {
+				const { id, label, requested } = edit;
+				const generation = Symbol(id);
+				this.latestSettingsEdits.set(id, generation);
+				const isLatest = () => inScope() && this.latestSettingsEdits.get(id) === generation;
+				let intent: Promise<void> | undefined;
+				let failure: string | undefined;
+				try {
+					intent = edit.write() ?? undefined;
+					if (edit.list === "warnings" && intent) this.pendingWarningWrite = { inScope, write: intent };
+					await (intent ?? settingsManager.flush());
+				} catch (error) {
+					failure = `Could not save ${label}: ${errorText(error)}`;
+				}
+				if (intent && this.pendingWarningWrite?.write === intent) this.pendingWarningWrite = undefined;
+				// Even a superseded write can be the last accepted choice if the next write fails.
+				if (!closed && current()) edit.settleWrite(failure === undefined);
+				if (!isLatest()) return;
+
+				// Even a rejected intent may leave a different effective value. Never replace its reason with a read error.
+				let snapshot: SettingsConfig | undefined;
+				let effective: string | undefined;
+				try {
+					snapshot = project(intent ? await client.query("settings") : initialSettings);
+					effective = edit.read(snapshot);
+				} catch (error) {
+					failure = `${failure ? `${failure}. ` : ""}Could not verify ${label}: ${errorText(error)}`;
+				}
+				if (!isLatest()) return;
+
+				// Escape closes the list, not the user's request for feedback in this conversation.
+				let feedback: string | undefined;
+				if (failure) {
+					feedback = theme.fg("error", failure);
+					this.showError(failure);
+				} else if (effective !== requested) {
+					let warning = `${label}: saved ${requested}, but it does not apply here. Current value: ${effective}.`;
+					if (id === "block-images" && effective === "false") warning += " Images can still reach the model.";
+					feedback = theme.fg("warning", warning);
+					this.showWarning(warning);
+				} else if (["personality", "review-model", "http-idle-timeout", "tui-mode"].includes(id)) {
+					this.showStatus(`${label}: ${effective}`);
+				}
+				if (!closed && current()) {
+					edit.finish(effective, feedback, snapshot);
+					this.ui.requestRender();
+				}
+			};
 			const selector = new SettingsSelectorComponent(
+				project(initialSettings),
 				{
-					autoCompact: hostSettings.autoCompaction,
-					currentModel,
-					compactionThresholdTokens: hostSettings.compactionThresholdTokens ?? 0,
-					personality: hostSettings.personality ?? "default",
-					showImages: settingsManager.getShowImages(),
-					imageWidthCells: settingsManager.getImageWidthCells(),
-					autoResizeImages: hostSettings.imageAutoResize ?? true,
-					blockImages: hostSettings.blockImages ?? false,
-					enableSkillCommands: settingsManager.getEnableSkillCommands(),
-					steeringMode: hostSettings.steeringMode,
-					followUpMode: hostSettings.followUpMode,
-					transport: hostSettings.transport ?? "auto",
-					httpIdleTimeoutMs: hostSettings.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS,
-					thinkingLevel: this.store.state.thinkingLevel,
-					availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
-					reviewModel: hostSettings.reviewModel ?? undefined,
-					availableModels: models.map((candidate) => `${candidate.provider}/${candidate.id}`),
-					// The one that shows, not the saved one: leaving the list with Escape restores it.
-					currentTheme: getCurrentThemeName() ?? "dark",
-					availableThemes: getAvailableThemes(),
-					hideThinkingBlock: this.hideThinkingBlock,
-					collapseChangelog: settingsManager.getCollapseChangelog(),
-					enableInstallTelemetry: hostSettings.enableInstallTelemetry ?? true,
-					doubleEscapeAction: settingsManager.getDoubleEscapeAction(),
-					treeFilterMode: settingsManager.getTreeFilterMode(),
-					showHardwareCursor: settingsManager.getShowHardwareCursor(),
-					defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
-					editorPaddingX: settingsManager.getEditorPaddingX(),
-					autocompleteMaxVisible: settingsManager.getAutocompleteMaxVisible(),
-					quietStartup: settingsManager.getQuietStartup(),
-					clearOnShrink: settingsManager.getClearOnShrink(),
-					showTerminalProgress: settingsManager.getShowTerminalProgress(),
-					programStatus: settingsManager.getProgramStatus(),
-					reportWorkingDirectory: settingsManager.getReportWorkingDirectory(),
-					turnDoneAlert: settingsManager.getTurnDoneAlert(),
-					promptCacheKeepAlive: {
-						enabled: keepAlive !== "off",
-						idleWindowMs: keepAlive === "off" ? 0 : keepAlive * 60_000,
+					onEdit,
+					onAutoCompactChange: async (enabled) => {
+						await client.intent("set_auto_compaction", {
+							enabled,
+							...(ref === null ? {} : { provider: ref.provider, modelId: ref.modelId }),
+							expectedProfile: initialSettings.profile,
+						});
 					},
-					tuiMode: this.ui.mode,
-					fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
-					fullscreenScrollbar: settingsManager.getFullscreenScrollbar(),
-					collapseFinishedTurns: settingsManager.getCollapseFinishedTurns(),
-					warnings: hostSettings.warnings ?? settingsManager.getWarnings(),
-				},
-				{
-					onAutoCompactChange: (enabled) => {
-						runIntent(() =>
-							client.intent("set_auto_compaction", {
-								enabled,
-								...(ref === null ? {} : { provider: ref.provider, modelId: ref.modelId }),
-								expectedProfile: hostSettings.profile,
-							}),
-						);
-					},
-					onCompactionThresholdChange: (tokens) => {
+					onCompactionThresholdChange: async (tokens) => {
 						if (ref === null) return;
-						runIntent(() =>
-							client.intent("set_compaction_threshold", {
-								tokens,
-								provider: ref.provider,
-								modelId: ref.modelId,
-								expectedProfile: hostSettings.profile,
-							}),
-						);
+						await client.intent("set_compaction_threshold", {
+							tokens,
+							provider: ref.provider,
+							modelId: ref.modelId,
+							expectedProfile: initialSettings.profile,
+						});
 					},
-					onPersonalityChange: (personality) => {
-						setHostSettings({ personality }, `Personality: ${personality}`);
-					},
+					onPersonalityChange: (personality) => setHostSettings({ personality }),
 					onShowImagesChange: (enabled) => {
 						settingsManager.setShowImages(enabled);
 						this.transcript.applyDisplaySettings();
@@ -6223,43 +6504,25 @@ export class InteractiveMode {
 						settingsManager.setImageWidthCells(width);
 						this.transcript.applyDisplaySettings();
 					},
-					onAutoResizeImagesChange: (enabled) => {
-						setHostSettings({ imageAutoResize: enabled });
-					},
-					onBlockImagesChange: (blocked) => {
-						setHostSettings({ blockImages: blocked });
-					},
+					onAutoResizeImagesChange: (imageAutoResize) => setHostSettings({ imageAutoResize }),
+					onBlockImagesChange: (blockImages) => setHostSettings({ blockImages }),
 					onEnableSkillCommandsChange: (enabled) => {
 						settingsManager.setEnableSkillCommands(enabled);
 						this.setupAutocompleteProvider();
 					},
-					onSteeringModeChange: (mode) => {
-						runIntent(() => client.intent("set_steering_mode", { mode }));
+					onSteeringModeChange: async (mode) => {
+						await client.intent("set_steering_mode", { mode });
 					},
-					onFollowUpModeChange: (mode) => {
-						runIntent(() => client.intent("set_follow_up_mode", { mode }));
+					onFollowUpModeChange: async (mode) => {
+						await client.intent("set_follow_up_mode", { mode });
 					},
-					onTransportChange: (transport) => {
-						setHostSettings({ transport });
+					onTransportChange: (transport) => setHostSettings({ transport }),
+					onHttpIdleTimeoutMsChange: (httpIdleTimeoutMs) => setHostSettings({ httpIdleTimeoutMs }),
+					onThinkingLevelChange: async (level) => {
+						await this.input.selectThinkingLevel(level);
+						this.updateEditorBorderColor();
 					},
-					onHttpIdleTimeoutMsChange: (timeoutMs) => {
-						setHostSettings(
-							{ httpIdleTimeoutMs: timeoutMs },
-							`HTTP idle timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`,
-						);
-					},
-					onThinkingLevelChange: (level) => {
-						runIntent(async () => {
-							await this.input.selectThinkingLevel(level);
-							this.updateEditorBorderColor();
-						});
-					},
-					onReviewModelChange: (modelReference) => {
-						setHostSettings(
-							{ reviewModel: modelReference ?? null },
-							`Review model: ${modelReference ?? "session model"}`,
-						);
-					},
+					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
 					onThemeChange: (themeName) => {
 						const result = setTheme(themeName, true);
 						settingsManager.setTheme(themeName);
@@ -6279,9 +6542,7 @@ export class InteractiveMode {
 					onCollapseChangelogChange: (collapsed) => {
 						settingsManager.setCollapseChangelog(collapsed);
 					},
-					onEnableInstallTelemetryChange: (enabled) => {
-						setHostSettings({ enableInstallTelemetry: enabled });
-					},
+					onEnableInstallTelemetryChange: (enableInstallTelemetry) => setHostSettings({ enableInstallTelemetry }),
 					onQuietStartupChange: (enabled) => {
 						settingsManager.setQuietStartup(enabled);
 					},
@@ -6296,25 +6557,23 @@ export class InteractiveMode {
 					},
 					onShowHardwareCursorChange: (enabled) => {
 						settingsManager.setShowHardwareCursor(enabled);
-						this.ui.setShowHardwareCursor(enabled);
+						this.ui.setShowHardwareCursor(settingsManager.getShowHardwareCursor());
 					},
 					onEditorPaddingXChange: (padding) => {
 						settingsManager.setEditorPaddingX(padding);
-						this.defaultEditor.setPaddingX(padding);
-						if (this.editor !== this.defaultEditor && this.editor.setPaddingX !== undefined) {
-							this.editor.setPaddingX(padding);
-						}
+						const effective = settingsManager.getEditorPaddingX();
+						this.defaultEditor.setPaddingX(effective);
+						if (this.editor !== this.defaultEditor) this.editor.setPaddingX?.(effective);
 					},
 					onAutocompleteMaxVisibleChange: (maxVisible) => {
 						settingsManager.setAutocompleteMaxVisible(maxVisible);
-						this.defaultEditor.setAutocompleteMaxVisible(maxVisible);
-						if (this.editor !== this.defaultEditor && this.editor.setAutocompleteMaxVisible !== undefined) {
-							this.editor.setAutocompleteMaxVisible(maxVisible);
-						}
+						const effective = settingsManager.getAutocompleteMaxVisible();
+						this.defaultEditor.setAutocompleteMaxVisible(effective);
+						if (this.editor !== this.defaultEditor) this.editor.setAutocompleteMaxVisible?.(effective);
 					},
 					onClearOnShrinkChange: (enabled) => {
 						settingsManager.setClearOnShrink(enabled);
-						this.ui.setClearOnShrink(enabled);
+						this.ui.setClearOnShrink(settingsManager.getClearOnShrink());
 					},
 					onShowTerminalProgressChange: (enabled) => {
 						settingsManager.setShowTerminalProgress(enabled);
@@ -6331,32 +6590,40 @@ export class InteractiveMode {
 					onTurnDoneAlertChange: (mode) => {
 						settingsManager.setTurnDoneAlert(mode);
 					},
-					onPromptCacheKeepAliveChange: (mode) => {
-						setHostSettings({ promptCacheKeepAlive: mode });
-					},
+					onPromptCacheKeepAliveChange: (promptCacheKeepAlive) => setHostSettings({ promptCacheKeepAlive }),
 					onTuiModeChange: (mode) => {
-						if (!this.switchTuiMode(mode)) {
-							selector.getSettingsList().updateValue("tui-mode", this.ui.mode);
-							this.showStatus("Close active overlays before changing TUI mode");
-							return;
-						}
+						if (!this.switchTuiMode(mode)) throw new Error("Close active overlays before changing TUI mode");
 						settingsManager.setTuiMode(mode);
-						this.showStatus(`TUI mode: ${mode}`);
 					},
 					onFullscreenExitOutputChange: (output) => {
 						settingsManager.setFullscreenExitOutput(output);
 					},
 					onFullscreenScrollbarChange: (mode) => {
 						settingsManager.setFullscreenScrollbar(mode);
-						this.applyFullscreenScrollbarSetting(mode);
+						this.applyFullscreenScrollbarSetting();
 					},
 					onCollapseFinishedTurnsChange: (collapse) => {
 						settingsManager.setCollapseFinishedTurns(collapse);
 						this.finishedTurnsExpanded = false;
 						this.transcript.refold();
 					},
-					onWarningsChange: (warnings) => {
-						setHostSettings({ warnings });
+					onWarningsChange: async (patch) => {
+						// A whole-object write queued behind another must not follow a conversation or profile change.
+						if (!inScope() || conversation === undefined) return;
+						// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
+						const fresh = this.connector[readInProcessSettings]
+							? await this.connector[readInProcessSettings](conversation)
+							: this.createDisplaySettings(settingsScope);
+						if (!inScope()) return;
+						const error = fresh.getLoadError("global");
+						if (error) throw error;
+						const { profile } = initialSettings;
+						if (this.connector[readInProcessSettings] && (fresh.getActiveProfile() ?? "") !== profile) {
+							throw new Error("The active profile changed. Reopen /settings and try again.");
+						}
+						const raw = fresh.getGlobalSettings();
+						const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
+						return setHostSettings({ warnings: { ...saved, ...patch } });
 					},
 					onCancel: () => {
 						done();
@@ -6365,7 +6632,13 @@ export class InteractiveMode {
 				},
 				this.ui.terminal.rows,
 			);
-			return { component: selector, focus: selector.getSettingsList() };
+			return {
+				component: selector,
+				focus: selector.getSettingsList(),
+				dispose: () => {
+					closed = true;
+				},
+			};
 		});
 	}
 
@@ -6777,7 +7050,10 @@ export class InteractiveMode {
 		});
 	}
 
-	/** `/fork`: the user messages of the conversation; a fork taken before one moves the client there, its text in the editor. */
+	/**
+	 * `/fork`: the user messages of the conversation; a fork taken before one moves the client there, its text in the
+	 * editor, above what was typed since.
+	 */
 	private showUserMessageSelector(): void {
 		const userMessages = forkableMessages(this.store.state);
 
@@ -6792,18 +7068,16 @@ export class InteractiveMode {
 			const selector = new UserMessageSelectorComponent(
 				userMessages.map((m) => ({ id: m.entryId, text: m.text })),
 				async (entryId) => {
+					done();
 					try {
 						const outcome = await this.sessions.fork(entryId);
 						if (!outcome.moved) {
-							done();
 							this.ui.requestRender();
 							return;
 						}
-						this.editor.setText(outcome.text);
-						done();
+						this.putTextInEditor([outcome.text]);
 						this.showStatus("Forked to new session");
 					} catch (error: unknown) {
-						done();
 						this.showError(`Failed to fork session: ${errorText(error)}`);
 					}
 				},
@@ -6828,7 +7102,6 @@ export class InteractiveMode {
 				this.ui.requestRender();
 				return;
 			}
-			this.editor.setText("");
 			this.showStatus("Cloned to new session");
 		} catch (error: unknown) {
 			this.showError(`Failed to clone session: ${errorText(error)}`);
@@ -7344,8 +7617,9 @@ export class InteractiveMode {
 				this.readSettingsScope(),
 			]);
 			this.resources = resources;
-			if (scope === undefined || !this.followSettings(scope)) await this.settingsManager.reload();
+			if (scope === undefined || !(await this.followSettings(scope))) await this.settingsManager.reload();
 			this.keybindings.reload();
+			const keybindingsError = this.keybindings.getError();
 			if (isExpandable(this.builtInHeader)) {
 				this.builtInHeader.setExpanded(this.toolOutputExpanded);
 			}
@@ -7374,13 +7648,13 @@ export class InteractiveMode {
 			this.showHeldNotices();
 			await showEditor(this.editor as Component);
 			this.showLoadedResources({ force: false });
-			this.showLoadReports("reload");
+			this.showLoadReports("reload", keybindingsError);
 			const savedImplicitProjectTrust = await this.maybeSaveImplicitProjectTrustAfterReload();
+			const keybindings = keybindingsError === undefined ? "keybindings, " : "";
+			const trust = savedImplicitProjectTrust ? "; saved project trust" : "";
 			this.showStatus(
 				options?.successMessage?.(savedImplicitProjectTrust) ??
-					(savedImplicitProjectTrust
-						? "Reloaded keybindings, extensions, skills, prompts, themes; saved project trust"
-						: "Reloaded keybindings, extensions, skills, prompts, themes"),
+					`Reloaded ${keybindings}extensions, skills, prompts, themes${trust}`,
 			);
 			return true;
 		} catch (error) {
@@ -7877,6 +8151,13 @@ export class InteractiveMode {
 			this.chatContainer.addChild(new Text(info, 1, 0));
 			this.ui.requestRender();
 		};
+		const heading = theme.bold("MCP Servers");
+		// What the report at the start and after /reload says of the MCP files that could not be used.
+		const configErrors = async (): Promise<string[]> => {
+			const resources = await client.query("resources").catch(() => undefined);
+			const messages = (resources?.notices ?? []).map(({ message }) => message);
+			return messages.filter((text) => text.startsWith(MCP_JSON_ERROR)).map((text) => theme.fg("error", text));
+		};
 		const [action, server] = (args ?? "").split(/\s+/, 2);
 		let servers: QueryResult<"mcp.servers">["servers"];
 		try {
@@ -7894,15 +8175,20 @@ export class InteractiveMode {
 			servers = (await client.query("mcp.servers")).servers;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			showInfo(`${theme.bold("MCP Servers")}\n\n${theme.fg("error", message)}`);
+			showInfo([heading, theme.fg("error", message), ...(await configErrors())].join("\n\n"));
 			return;
 		}
 
+		const errors = await configErrors();
 		if (servers.length === 0) {
-			showInfo("MCP is not configured. Add servers to ~/.volt/agent/mcp.json, .mcp.json, or .volt/mcp.json.");
+			showInfo(
+				errors.length > 0
+					? [heading, ...errors].join("\n\n")
+					: "MCP is not configured. Add servers to ~/.volt/agent/mcp.json, .mcp.json, or .volt/mcp.json.",
+			);
 			return;
 		}
-		let info = `${theme.bold("MCP Servers")}\n`;
+		let info = `${heading}\n`;
 		for (const entry of servers) {
 			const statusColor =
 				entry.status === "ready" || entry.status === "connected"
@@ -7923,7 +8209,7 @@ export class InteractiveMode {
 			info += "\n";
 		}
 		info += `\n${theme.fg("dim", "Use /mcp connect <server>, /mcp refresh <server>, or /mcp disconnect <server>.")}`;
-		showInfo(info);
+		showInfo([info, ...errors].join("\n\n"));
 	}
 
 	private handleChangelogCommand(): void {
@@ -8805,8 +9091,9 @@ export class InteractiveMode {
 		this.openingRunOutcome = workRunOutcome("completed");
 		try {
 			const opened = await this.store.client.intent("review_open_session", { runId: workId });
-			if (opened.conversation !== undefined) await this.store.showing(opened.conversation);
-			else this.showStatus("Opening the review's findings was cancelled; open them from /work.");
+			if (opened.conversation === undefined || !(await this.store.showing(opened.conversation))) {
+				this.showStatus("Opening the review's findings was cancelled; open them from /work.");
+			}
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 		} finally {
@@ -8861,6 +9148,9 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		this.opening = undefined;
+		clearTimeout(this.openingTimer);
+		this.openingTimer = undefined;
 		this.composerBorder.stop();
 		if (this.builtInHeader instanceof StartupHeaderComponent) {
 			this.builtInHeader.stopAnimation();

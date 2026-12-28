@@ -29,7 +29,7 @@ it("captions an image that cannot be resized below the inline limits and sends n
 			image: received(WEBP, "image/webp", "/a.webp"),
 			format: "image/webp",
 			caption:
-				"[image img_1: image/webp, /a.webp; not shown: WebP exceeds the inline limits and Volt does not include a local WebP resize codec]",
+				"[image img_1: image/webp, /a.webp; not shown: it could not be resized below the inline image size limit]",
 		},
 	];
 	for (const { image, format, caption } of cases) {

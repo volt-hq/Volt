@@ -238,7 +238,7 @@ function requireMaxChars(text: string, max: number, field: string): string {
 	return text;
 }
 
-function parseGoalNote(value: unknown, field: string): string {
+export function parseGoalNote(value: unknown, field: string): string {
 	return requireMaxChars(requireString(value, field, { nonempty: true }).trim(), RPC_GOAL_NOTE_MAX_CHARS, field);
 }
 

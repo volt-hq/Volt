@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { writeDurableAtomicFileSync } from "../utils/durable-atomic-write.ts";
+import { jsonFileErrorReason } from "../utils/json.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { ensurePrivateDirectorySync, hardenPrivateRegularFileSync } from "../utils/private-files.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -325,6 +326,79 @@ function mergeModifiedModelThresholds(
 	return merged;
 }
 
+/** Replace one member, both in the live scope and against the latest version under the lock. */
+function setExtensionMember(
+	extensions: Record<string, unknown>,
+	id: string,
+	member: keyof ExtensionEntrySettings,
+	value: unknown,
+	baseExtensions?: Settings["extensions"],
+): void {
+	if (member === "settings") {
+		// A profile replaces the whole map. Rebuild its clears from this base, not the snapshot's optimistic one.
+		const inherited =
+			isSettingsRecord(baseExtensions) && Object.hasOwn(baseExtensions, id)
+				? baseExtensions[id]?.settings
+				: undefined;
+		const next: Record<string, unknown> = {};
+		if (isSettingsRecord(inherited)) {
+			for (const name of Object.keys(inherited)) defineOwnEnumerableProperty(next, name, null);
+		}
+		if (isSettingsRecord(value)) {
+			for (const [name, setting] of Object.entries(value)) {
+				if (setting !== null) defineOwnEnumerableProperty(next, name, setting);
+			}
+		}
+		value = Object.keys(next).length ? next : undefined;
+	}
+	const current = Object.hasOwn(extensions, id) ? extensions[id] : undefined;
+	// Clearing settings cannot undo a profile's explicit clear of the entire entry, including remote commands.
+	if (
+		current === null &&
+		(value === undefined ||
+			(member === "settings" && isSettingsRecord(value) && Object.values(value).every((v) => v === null)))
+	)
+		return;
+	// Expanding a whole-entry clear must not let the other members inherit from the base again.
+	const entry: Record<string, unknown> =
+		current === null
+			? { enabled: null, settings: null, remoteSafeCommands: null }
+			: isSettingsRecord(current)
+				? { ...current }
+				: {};
+	if (value === undefined) delete entry[member];
+	else entry[member] = value;
+	// Delete rather than assign undefined: profile normalization would turn it into a whole-entry clear.
+	if (Object.keys(entry).length) defineOwnEnumerableProperty(extensions, id, entry);
+	else delete extensions[id];
+}
+
+function mergeModifiedField(
+	field: keyof Settings,
+	current: unknown,
+	snapshot: unknown,
+	nestedKeys: Set<string> | undefined,
+	modifiedModels: Set<string> | undefined,
+	extensionMember: keyof ExtensionEntrySettings | undefined,
+	baseExtensions?: Settings["extensions"],
+): unknown {
+	if (!nestedKeys || !isSettingsRecord(snapshot)) return snapshot;
+	const merged = isSettingsRecord(current) ? { ...current } : {};
+	for (const key of nestedKeys) {
+		let value = Object.hasOwn(snapshot, key) ? snapshot[key] : undefined;
+		if (field === "extensions" && extensionMember) {
+			const member = isSettingsRecord(value) ? value[extensionMember] : undefined;
+			setExtensionMember(merged, key, extensionMember, member, baseExtensions);
+			continue;
+		}
+		if (field === "compaction" && key === "modelThresholds") {
+			value = mergeModifiedModelThresholds(merged[key], value, modifiedModels);
+		}
+		defineOwnEnumerableProperty(merged, key, value);
+	}
+	return merged;
+}
+
 function normalizeProfileClears(profile: Record<string, unknown>): void {
 	for (const key of Object.keys(profile)) {
 		const value = profile[key];
@@ -395,6 +469,8 @@ export interface SettingsManagerCreateOptions {
 }
 
 export interface SettingsStorage {
+	/** The file that holds a scope's settings, which its load error names; a store without files has none. */
+	settingsPath?(scope: SettingsScope): string;
 	readCurrent(scope: SettingsScope): string | undefined;
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
 }
@@ -424,7 +500,7 @@ export class FileSettingsStorage implements SettingsStorage {
 		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
 	}
 
-	private settingsPath(scope: SettingsScope): string {
+	settingsPath(scope: SettingsScope): string {
 		return scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 	}
 
@@ -551,6 +627,49 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	}
 }
 
+/** Capture each setter's watermark before the next setter replaces it. Let every write finish before reporting failure. */
+export async function settleSettingsWrites(settings: SettingsManager, setters: readonly (() => void)[]): Promise<void> {
+	const outcomes = await Promise.allSettled(
+		setters.map(async (set) => {
+			set();
+			await settings.flush();
+		}),
+	);
+	const failed = outcomes.find((outcome) => outcome.status === "rejected");
+	if (failed) throw failed.reason;
+}
+
+type ObservedPath =
+	| ["extensions", string, keyof ExtensionEntrySettings]
+	| ["compaction", "enabled"]
+	| ["compaction", "modelThresholds", string];
+
+interface SavedChange {
+	scope: SettingsScope;
+	path: ObservedPath;
+	before: string | undefined;
+	after: string | undefined;
+}
+
+function settingFingerprint(settings: Settings, path: ObservedPath): string | undefined {
+	let value: unknown = settings;
+	for (const key of path) {
+		if (!isSettingsRecord(value) || !Object.hasOwn(value, key)) return undefined;
+		value = value[key];
+	}
+	if (path[0] === "extensions" && path[2] === "settings" && isSettingsRecord(value)) {
+		// Inheritance can reorder the keys or leave an empty map where a clear removed the live member.
+		const keys = Object.keys(value);
+		return keys.length ? JSON.stringify(value, keys.sort()) : undefined;
+	}
+	return JSON.stringify(value);
+}
+
+/** @internal Read the saved global scope without reloading the conversation or exposing its storage through the SDK. */
+export let readGlobalSettingsSnapshot: (
+	manager: SettingsManager,
+) => Promise<Pick<SettingsManager, "getGlobalSettings" | "getLoadError">>;
+
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
@@ -580,6 +699,9 @@ export class SettingsManager {
 	private writeWatermark: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private sessionOverrides: Settings = {}; // Runtime overrides (e.g. CLI flags), reapplied on every re-merge
+	private readonly pendingNotifications = new Map<string, SavedChange>();
+	// Only path keys survive a queue whose saved changes were superseded in live settings.
+	private readonly withheldNotifications = { extensions: new Set<string>(), compaction: new Set<string>() };
 	private readonly compactionListeners = new Set<() => void>();
 	private compactionFingerprint = "";
 	private readonly extensionSettingsListeners = new Set<() => void>();
@@ -646,12 +768,7 @@ export class SettingsManager {
 			? deepMergeSettings(this.projectSettings, projectProfileOverlay)
 			: {};
 
-		let merged = deepMergeSettings(this.globalEffectiveSettings, this.projectTrusted ? this.projectSettings : {});
-		merged = deepMergeSettings(merged, projectProfileOverlay);
-		if (Object.keys(this.sessionOverrides).length > 0) {
-			merged = deepMergeSettings(merged, this.sessionOverrides);
-		}
-		this.settings = merged;
+		this.settings = this.applyProjectAndSessionOverrides(this.globalEffectiveSettings, projectProfileOverlay);
 		if (profileName) {
 			this.reportMissingProfile(profileName);
 		}
@@ -663,12 +780,43 @@ export class SettingsManager {
 			this.extensionSettingsFingerprint = extensionSettings;
 			this.extensionSettingsRevision++;
 		}
-		if (notifyCompaction) this.notifySettingsObservers();
+		if (notifyCompaction) {
+			this.pendingNotifications.clear();
+			this.notifySettingsObservers();
+		}
 	}
 
-	private notifySettingsObservers(): void {
-		this.notifyCompactionSettingsChanged();
-		if (this.notifiedExtensionSettingsRevision === this.extensionSettingsRevision) return;
+	private applyProjectAndSessionOverrides(global: Settings, projectProfile: Settings): Settings {
+		let merged = deepMergeSettings(global, this.projectTrusted ? this.projectSettings : {});
+		merged = deepMergeSettings(merged, projectProfile);
+		return Object.keys(this.sessionOverrides).length ? deepMergeSettings(merged, this.sessionOverrides) : merged;
+	}
+
+	private publishSavedChanges(): void {
+		const changed = new Set<ObservedPath[0]>();
+		for (const [key, { scope, path, before, after }] of this.pendingNotifications) {
+			const withheld = this.withheldNotifications[path[0]];
+			if (before === after && !withheld.has(key)) continue;
+			const live =
+				path[0] === "compaction"
+					? this.settings
+					: scope === "global"
+						? this.globalEffectiveSettings
+						: this.projectEffectiveSettings;
+			// A failed duplicate or sibling doesn't supersede this value. A different live value does.
+			if (settingFingerprint(live, path) === after) changed.add(path[0]);
+			else withheld.add(key);
+		}
+		this.pendingNotifications.clear();
+		if (changed.size) this.notifySettingsObservers(changed);
+	}
+
+	private notifySettingsObservers(saved?: Set<ObservedPath[0]>): void {
+		// Saves are deduplicated per durable path, not by a live revision that includes failed siblings.
+		if (!saved || saved.has("compaction")) this.notifyCompactionSettingsChanged(saved !== undefined);
+		if (saved ? !saved.has("extensions") : this.notifiedExtensionSettingsRevision === this.extensionSettingsRevision)
+			return;
+		this.withheldNotifications.extensions.clear();
 		this.notifiedExtensionSettingsRevision = this.extensionSettingsRevision;
 		for (const listener of this.extensionSettingsListeners) {
 			try {
@@ -685,7 +833,7 @@ export class SettingsManager {
 		return () => this.compactionListeners.delete(listener);
 	}
 
-	private notifyCompactionSettingsChanged(): void {
+	private notifyCompactionSettingsChanged(saved: boolean): void {
 		const fingerprint = JSON.stringify({
 			profile: this.activeProfile,
 			compaction: this.settings.compaction,
@@ -696,7 +844,8 @@ export class SettingsManager {
 			globalLoadError: this.globalSettingsLoadError?.message,
 			projectLoadError: this.projectSettingsLoadError?.message,
 		});
-		if (fingerprint === this.compactionFingerprint) return;
+		if (!saved && fingerprint === this.compactionFingerprint) return;
+		this.withheldNotifications.compaction.clear();
 		this.compactionFingerprint = fingerprint;
 		for (const listener of this.compactionListeners) {
 			try {
@@ -761,6 +910,13 @@ export class SettingsManager {
 		);
 	}
 
+	static {
+		readGlobalSettingsSnapshot = async (manager) => {
+			await manager.writeQueue;
+			return SettingsManager.fromStorage(manager.storage, { projectTrusted: false });
+		};
+	}
+
 	/** Create an in-memory SettingsManager (no file I/O) */
 	static inMemory(settings: Partial<Settings> = {}, options: SettingsManagerCreateOptions = {}): SettingsManager {
 		const storage = new InMemorySettingsStorage();
@@ -789,7 +945,9 @@ export class SettingsManager {
 			for (const error of warnings) errors.push({ kind: "warning", scope, error });
 			return { settings, error: null };
 		} catch (cause) {
-			const error = cause instanceof Error ? cause : new Error(String(cause));
+			const reason = jsonFileErrorReason(cause);
+			const path = storage.settingsPath?.(scope);
+			const error = new Error(path === undefined ? reason : `${reason}\n\nFile: ${path}`, { cause });
 			errors.push({ kind: "load", scope, error });
 			return { settings: {}, error };
 		}
@@ -1083,16 +1241,19 @@ export class SettingsManager {
 		// A blocked save must reject the same flush() as a failed disk write.
 		const loadError = this.getLoadError(scope);
 		const write = this.writeQueue.then(() => {
-			if (scope === "project") {
-				this.assertProjectTrustedForWrite();
+			try {
+				if (scope === "project") {
+					this.assertProjectTrustedForWrite();
+				}
+				if (loadError) {
+					throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`, {
+						cause: loadError,
+					});
+				}
+				task();
+			} finally {
+				if (this.writeWatermark === write) this.publishSavedChanges();
 			}
-			if (loadError) {
-				throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`, { cause: loadError });
-			}
-			task();
-			// A later accepted write may already have changed the effective values.
-			// Publish only once the latest snapshot is durable, not after an older write.
-			if (this.writeWatermark === write) this.notifySettingsObservers();
 		});
 		this.writeQueue = write.catch((error) => {
 			this.recordError(scope, "write", error);
@@ -1129,7 +1290,7 @@ export class SettingsManager {
 		return snapshot;
 	}
 
-	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings): void {
+	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings | undefined): void {
 		this.storage.withLock(scope, (current) => {
 			const settings = current ? parseSettingsObject(current) : {};
 			return JSON.stringify(merge(settings), null, 2);
@@ -1143,12 +1304,32 @@ export class SettingsManager {
 		modifiedNestedFields: Map<keyof Settings, Set<string>>,
 		modifiedProfileFields: Map<string, Set<keyof Settings>>,
 		modifiedProfileNestedFields: ModifiedProfileNestedFields,
+		extensionMember?: keyof ExtensionEntrySettings,
 		modifiedCompactionThresholds?: Map<string | undefined, Set<string>>,
 	): void {
+		const profile = this.activeProfile;
+		const nested = profile ? modifiedProfileNestedFields.get(profile) : modifiedNestedFields;
+		const paths: ObservedPath[] = [];
+		if (extensionMember) {
+			for (const id of nested?.get("extensions") ?? []) paths.push(["extensions", id, extensionMember]);
+		}
+		if (nested?.get("compaction")?.has("enabled")) paths.push(["compaction", "enabled"]);
+		for (const model of modifiedCompactionThresholds?.get(profile) ?? [])
+			paths.push(["compaction", "modelThresholds", model]);
+
+		let changes: SavedChange[] = [];
 		this.writeSettings(scope, (currentFileSettings) => {
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
-				const value = snapshotSettings[field];
+				// A rejected profile edit can leave a global profile that exists only in live settings.
+				if (
+					field === "defaultProfile" &&
+					(!snapshotSettings.defaultProfile ||
+						!getOwnProfileSettings(currentFileSettings, snapshotSettings.defaultProfile))
+				) {
+					return undefined;
+				}
+				if (field === "trackingId" && currentFileSettings.trackingId) continue;
 				if (field === "profiles" && modifiedProfileFields.size > 0) {
 					const currentProfiles = isSettingsRecord(currentFileSettings.profiles)
 						? currentFileSettings.profiles
@@ -1178,58 +1359,63 @@ export class SettingsManager {
 							defineOwnEnumerableProperty(mergedProfile, profileField, profileValue);
 						}
 						for (const profileField of profileFields) {
-							const nestedModified = profileNestedFields?.get(profileField);
-							const snapshotValue = snapshotProfile[profileField];
-							if (nestedModified && isSettingsRecord(snapshotValue)) {
-								const baseNested = isSettingsRecord(currentProfile[profileField])
-									? currentProfile[profileField]
-									: {};
-								const mergedNested: Record<string, unknown> = { ...baseNested };
-								for (const nestedKey of nestedModified) {
-									mergedNested[nestedKey] =
-										profileField === "compaction" && nestedKey === "modelThresholds"
-											? mergeModifiedModelThresholds(
-													baseNested[nestedKey],
-													snapshotValue[nestedKey],
-													modifiedCompactionThresholds?.get(profileName),
-												)
-											: snapshotValue[nestedKey];
-								}
-								defineOwnEnumerableProperty(mergedProfile, profileField, mergedNested);
-							} else {
-								defineOwnEnumerableProperty(mergedProfile, profileField, snapshotValue);
-							}
+							const value = mergeModifiedField(
+								profileField,
+								currentProfile[profileField],
+								snapshotProfile[profileField],
+								profileNestedFields?.get(profileField),
+								modifiedCompactionThresholds?.get(profileName),
+								extensionMember,
+								currentFileSettings.extensions,
+							);
+							defineOwnEnumerableProperty(mergedProfile, profileField, value);
 						}
 						defineOwnEnumerableProperty(mergedProfiles, profileName, mergedProfile);
 					}
 
 					mergedSettings.profiles = mergedProfiles as Record<string, ProfileSettings>;
-				} else if (modifiedNestedFields.has(field) && isSettingsRecord(value)) {
-					const nestedModified = modifiedNestedFields.get(field)!;
-					const baseNested = isSettingsRecord(currentFileSettings[field]) ? currentFileSettings[field] : {};
-					const mergedNested: Record<string, unknown> = { ...baseNested };
-					for (const nestedKey of nestedModified) {
-						mergedNested[nestedKey] =
-							field === "compaction" && nestedKey === "modelThresholds"
-								? mergeModifiedModelThresholds(
-										baseNested[nestedKey],
-										value[nestedKey],
-										modifiedCompactionThresholds?.get(undefined),
-									)
-								: value[nestedKey];
-					}
-					(mergedSettings as Record<string, unknown>)[field] = mergedNested;
 				} else {
-					(mergedSettings as Record<string, unknown>)[field] = value;
+					const value = mergeModifiedField(
+						field,
+						currentFileSettings[field],
+						snapshotSettings[field],
+						modifiedNestedFields.get(field),
+						modifiedCompactionThresholds?.get(undefined),
+						extensionMember,
+					);
+					defineOwnEnumerableProperty(mergedSettings as Record<string, unknown>, field, value);
 				}
 			}
 
+			// The locked input, not the optimistic cache, tells us whether this write changed anything.
+			if (paths.length) {
+				const effective = (settings: Settings) => {
+					const scoped = this.applyProfile(settings, profile);
+					if (extensionMember) return scoped;
+					const project = this.projectTrusted ? this.getProfileOverlay(this.projectSettings, profile) : {};
+					return this.applyProjectAndSessionOverrides(scoped, project);
+				};
+				const before = effective(currentFileSettings);
+				const after = effective(mergedSettings);
+				changes = paths.map((path) => ({
+					scope,
+					path,
+					before: settingFingerprint(before, path),
+					after: settingFingerprint(after, path),
+				}));
+			}
 			return mergedSettings;
 		});
-		this.clearModifiedScope(scope);
+		// Only a successful write contributes. Coalesce each member from its first value to its last.
+		for (const change of changes) {
+			const key = JSON.stringify([scope, profile, ...change.path]);
+			const pending = this.pendingNotifications.get(key);
+			if (pending) pending.after = change.after;
+			else this.pendingNotifications.set(key, change);
+		}
 	}
 
-	private save(): void {
+	private save(extensionMember?: keyof ExtensionEntrySettings): void {
 		this.mergeEffectiveSettings(false);
 
 		const snapshotGlobalSettings = structuredClone(this.globalSettings);
@@ -1238,6 +1424,8 @@ export class SettingsManager {
 		const modifiedProfileFields = this.cloneModifiedProfileFields(this.modifiedProfileFields);
 		const modifiedProfileNestedFields = this.cloneModifiedProfileNestedFields(this.modifiedProfileNestedFields);
 		const modifiedCompactionThresholds = structuredClone(this.modifiedCompactionThresholds);
+		// Transfer ownership now, before a second setter can snapshot the same edits.
+		this.clearModifiedScope("global");
 
 		this.enqueueWrite("global", () => {
 			this.persistScopedSettings(
@@ -1247,12 +1435,13 @@ export class SettingsManager {
 				modifiedNestedFields,
 				modifiedProfileFields,
 				modifiedProfileNestedFields,
+				extensionMember,
 				modifiedCompactionThresholds,
 			);
 		});
 	}
 
-	private saveProjectSettings(settings: Settings): void {
+	private saveProjectSettings(settings: Settings, extensionMember?: keyof ExtensionEntrySettings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
 		this.mergeEffectiveSettings(false);
@@ -1264,6 +1453,7 @@ export class SettingsManager {
 		const modifiedProfileNestedFields = this.cloneModifiedProfileNestedFields(
 			this.modifiedProjectProfileNestedFields,
 		);
+		this.clearModifiedScope("project");
 		this.enqueueWrite("project", () => {
 			this.persistScopedSettings(
 				"project",
@@ -1272,6 +1462,7 @@ export class SettingsManager {
 				modifiedNestedFields,
 				modifiedProfileFields,
 				modifiedProfileNestedFields,
+				extensionMember,
 			);
 		});
 	}
@@ -1284,11 +1475,20 @@ export class SettingsManager {
 		defineOwnEnumerableProperty(settings.profiles, profileName, profileSettings);
 	}
 
-	private updateGlobalSettings(field: keyof Settings, update: (settings: Settings) => void, nestedKey?: string): void {
-		this.updateGlobalSettingsFields([{ field, nestedKey }], update);
+	private updateGlobalSettings(
+		field: keyof Settings,
+		update: (settings: Settings) => void,
+		nestedKey?: string,
+		extensionMember?: keyof ExtensionEntrySettings,
+	): void {
+		this.updateGlobalSettingsFields([{ field, nestedKey }], update, extensionMember);
 	}
 
-	private updateGlobalSettingsFields(modifiedSettings: ModifiedSetting[], update: (settings: Settings) => void): void {
+	private updateGlobalSettingsFields(
+		modifiedSettings: ModifiedSetting[],
+		update: (settings: Settings) => void,
+		extensionMember?: keyof ExtensionEntrySettings,
+	): void {
 		if (this.activeProfile) {
 			this.updateProfileSettings(this.globalSettings, this.activeProfile, update);
 			for (const modifiedSetting of modifiedSettings) {
@@ -1300,20 +1500,22 @@ export class SettingsManager {
 				this.markModified(modifiedSetting.field, modifiedSetting.nestedKey);
 			}
 		}
-		this.save();
+		this.save(extensionMember);
 	}
 
 	private updateProjectSettings(
 		field: keyof Settings,
 		update: (settings: Settings) => void,
 		nestedKey?: string,
+		extensionMember?: keyof ExtensionEntrySettings,
 	): void {
-		this.updateProjectSettingsFields([{ field, nestedKey }], update);
+		this.updateProjectSettingsFields([{ field, nestedKey }], update, extensionMember);
 	}
 
 	private updateProjectSettingsFields(
 		modifiedSettings: ModifiedSetting[],
 		update: (settings: Settings) => void,
+		extensionMember?: keyof ExtensionEntrySettings,
 	): void {
 		this.assertProjectTrustedForWrite();
 		const projectSettings = structuredClone(this.projectSettings);
@@ -1328,7 +1530,7 @@ export class SettingsManager {
 				this.markProjectModified(modifiedSetting.field, modifiedSetting.nestedKey);
 			}
 		}
-		this.saveProjectSettings(projectSettings);
+		this.saveProjectSettings(projectSettings, extensionMember);
 	}
 
 	async flush(): Promise<void> {
@@ -1753,8 +1955,8 @@ export class SettingsManager {
 	setEnableAnalytics(enabled: boolean): void {
 		this.globalSettings.enableAnalytics = enabled;
 		this.markModified("enableAnalytics");
-		if (enabled && !this.globalSettings.trackingId) {
-			this.globalSettings.trackingId = randomUUID();
+		if (enabled) {
+			if (!this.globalSettings.trackingId) this.globalSettings.trackingId = randomUUID();
 			this.markModified("trackingId");
 		}
 		this.save();
@@ -1805,6 +2007,28 @@ export class SettingsManager {
 		return isSettingsRecord(entry.settings) ? structuredClone(entry.settings) : undefined;
 	}
 
+	private updateExtensionMember<K extends keyof ExtensionEntrySettings>(
+		id: string,
+		scope: SettingsScope,
+		member: K,
+		value: ExtensionEntrySettings[K],
+	): void {
+		if (this.getLoadError(scope)) {
+			throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`);
+		}
+		const update = (settings: Settings): void => {
+			if (Array.isArray(settings.extensions)) {
+				throw new Error('"extensions" holds a list of paths; rename it to "extensionPaths"');
+			}
+			const extensions = isSettingsRecord(settings.extensions) ? { ...settings.extensions } : {};
+			const base = scope === "global" ? this.globalSettings : this.projectSettings;
+			setExtensionMember(extensions, id, member, value, this.activeProfile ? base.extensions : undefined);
+			settings.extensions = extensions;
+		};
+		if (scope === "project") this.updateProjectSettings("extensions", update, id, member);
+		else this.updateGlobalSettings("extensions", update, id, member);
+	}
+
 	/**
 	 * Replace what `scope` stores as the extension `id`'s settings; undefined
 	 * clears them. `enabled` is kept. Values must be checked first. A project
@@ -1816,35 +2040,7 @@ export class SettingsManager {
 		scope: SettingsScope,
 		values: Readonly<Record<string, string | boolean | number>> | undefined,
 	): void {
-		if (scope === "global" ? this.globalSettingsLoadError : this.projectSettingsLoadError) {
-			throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`);
-		}
-		// A profile overlays the base settings, so it clears the base values it leaves out.
-		const base = scope === "global" ? this.globalSettings : this.projectSettings;
-		const baseEntry =
-			isSettingsRecord(base.extensions) && Object.hasOwn(base.extensions, id) ? base.extensions[id] : undefined;
-		const cleared =
-			this.activeProfile && isSettingsRecord(baseEntry?.settings) ? Object.keys(baseEntry.settings) : [];
-		const update = (settings: Settings): void => {
-			if (Array.isArray(settings.extensions)) {
-				throw new Error('"extensions" holds a list of paths; rename it to "extensionPaths"');
-			}
-			const extensions: Record<string, ExtensionEntrySettings> = {};
-			for (const [key, entry] of Object.entries(isSettingsRecord(settings.extensions) ? settings.extensions : {})) {
-				defineOwnEnumerableProperty(extensions, key, entry);
-			}
-			const current = Object.hasOwn(extensions, id) ? extensions[id] : undefined;
-			const entry: ExtensionEntrySettings = isSettingsRecord(current) ? { ...current } : {};
-			const next: Record<string, string | boolean | number | null> = {};
-			for (const name of cleared) defineOwnEnumerableProperty(next, name, undefined);
-			for (const [name, value] of Object.entries(values ?? {})) defineOwnEnumerableProperty(next, name, value);
-			if (Object.keys(next).length > 0) entry.settings = next;
-			else delete entry.settings;
-			defineOwnEnumerableProperty(extensions, id, Object.keys(entry).length > 0 ? entry : undefined);
-			settings.extensions = extensions;
-		};
-		if (scope === "project") this.updateProjectSettings("extensions", update, id);
-		else this.updateGlobalSettings("extensions", update, id);
+		this.updateExtensionMember(id, scope, "settings", values);
 	}
 
 	/**
@@ -1872,23 +2068,7 @@ export class SettingsManager {
 	 * while its settings file failed to load.
 	 */
 	setExtensionEnabled(id: string, scope: SettingsScope, enabled: boolean): void {
-		if (scope === "global" ? this.globalSettingsLoadError : this.projectSettingsLoadError) {
-			throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`);
-		}
-		const update = (settings: Settings): void => {
-			if (Array.isArray(settings.extensions)) {
-				throw new Error('"extensions" holds a list of paths; rename it to "extensionPaths"');
-			}
-			const extensions: Record<string, ExtensionEntrySettings> = {};
-			for (const [key, entry] of Object.entries(isSettingsRecord(settings.extensions) ? settings.extensions : {})) {
-				defineOwnEnumerableProperty(extensions, key, entry);
-			}
-			const current = Object.hasOwn(extensions, id) ? extensions[id] : undefined;
-			defineOwnEnumerableProperty(extensions, id, { ...(isSettingsRecord(current) ? current : {}), enabled });
-			settings.extensions = extensions;
-		};
-		if (scope === "project") this.updateProjectSettings("extensions", update, id);
-		else this.updateGlobalSettings("extensions", update, id);
+		this.updateExtensionMember(id, scope, "enabled", enabled);
 	}
 
 	/**
@@ -1910,26 +2090,9 @@ export class SettingsManager {
 	 * written while the global settings file failed to load.
 	 */
 	setExtensionRemoteSafeCommands(id: string, commands: readonly string[]): void {
-		if (this.globalSettingsLoadError) {
-			throw new Error("Host global settings could not be loaded; repair them and reload");
-		}
-		const update = (settings: Settings): void => {
-			if (Array.isArray(settings.extensions)) {
-				throw new Error('"extensions" holds a list of paths; rename it to "extensionPaths"');
-			}
-			const extensions: Record<string, ExtensionEntrySettings> = {};
-			for (const [key, entry] of Object.entries(isSettingsRecord(settings.extensions) ? settings.extensions : {})) {
-				defineOwnEnumerableProperty(extensions, key, entry);
-			}
-			const current = Object.hasOwn(extensions, id) ? extensions[id] : undefined;
-			const entry: ExtensionEntrySettings = isSettingsRecord(current) ? { ...current } : {};
-			// A profile overlays the base settings, and a list replaces the base list: an empty one there allows none.
-			if (commands.length > 0 || this.activeProfile) entry.remoteSafeCommands = [...new Set(commands)];
-			else delete entry.remoteSafeCommands;
-			defineOwnEnumerableProperty(extensions, id, Object.keys(entry).length > 0 ? entry : undefined);
-			settings.extensions = extensions;
-		};
-		this.updateGlobalSettings("extensions", update, id);
+		// A profile's empty list overrides the base list, allowing no commands.
+		const next = commands.length || this.activeProfile ? [...new Set(commands)] : undefined;
+		this.updateExtensionMember(id, "global", "remoteSafeCommands", next);
 	}
 
 	/** Changes whenever any extension's stored settings (or `enabled`) change in effect. */

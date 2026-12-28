@@ -31,8 +31,10 @@ import { panelSlot, UiPanels } from "../src/modes/interactive/ui-node/panels.ts"
 import { createUiNodeView } from "../src/modes/interactive/ui-node/registry.ts";
 import { ToolCard, type ToolCardProps } from "../src/modes/interactive/ui-node/tool-card.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { TINY_JPEG_1X1 } from "./utilities/test-images.ts";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+const JPEG_1X1 = TINY_JPEG_1X1;
 const ENTER = "\r";
 const RIGHT = "\x1b[C";
 
@@ -228,14 +230,27 @@ describe("UiNode mapping", () => {
 	});
 
 	it("renders images as terminal images where the terminal can", () => {
-		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
-		const nodeView = view();
-		nodeView.update([{ type: "image", key: "png", mimeType: "image/png", data: PNG_1X1 }]);
-		expect(nodeView.render(40).images).toHaveLength(1);
-		// Kitty takes PNG data only.
-		nodeView.update([{ type: "image", key: "jpeg", mimeType: "image/jpeg", data: PNG_1X1, alt: "photo" }]);
-		expect(nodeView.render(40).images).toHaveLength(0);
-		expect(text(nodeView, 40)).toContain("[Image: photo [image/jpeg]");
+		for (const protocol of ["kitty", "sixel"] as const) {
+			setCapabilities({ images: protocol, trueColor: true, hyperlinks: false });
+			const nodeView = view();
+			nodeView.update([{ type: "image", key: "png", mimeType: "image/png", data: PNG_1X1 }]);
+			expect(nodeView.render(40).images).toHaveLength(1);
+			// Non-PNG raster formats (JPEG/WebP/GIF/BMP) are decoded natively by @hansjm10/volt-image.
+			nodeView.update([{ type: "image", key: "jpeg", mimeType: "image/jpeg", data: JPEG_1X1, alt: "photo" }]);
+			expect(nodeView.render(40).images).toHaveLength(1);
+			// Undecodable payloads fall back to the muted text description.
+			nodeView.update([
+				{
+					type: "image",
+					key: "corrupt",
+					mimeType: "image/webp",
+					data: Buffer.from("not-an-image").toString("base64"),
+					alt: "icon",
+				},
+			]);
+			expect(nodeView.render(40).images).toHaveLength(0);
+			expect(text(nodeView, 40)).toContain("[Image: icon [image/webp]]");
+		}
 		const hidden = createUiNodeView({ showImages: false });
 		disposals.push(() => hidden.dispose());
 		hidden.update([{ type: "image", mimeType: "image/png", data: PNG_1X1 }]);

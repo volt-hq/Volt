@@ -59,6 +59,7 @@ describe("regression #5109: exclude tools", () => {
 				"edit",
 				"jobs",
 				"lsp",
+				"video_read",
 				"web_fetch",
 				"web_search",
 				"worktree",

@@ -58,7 +58,7 @@
 	},
 	"types": "./dist/index.d.ts",
 	"dependencies": {
-		"fast-png": "8.0.0",
+		"@hansjm10/volt-image": "0.2.2",
 		"get-east-asian-width": "1.6.0",
 		"marked": "18.0.5"
 	},

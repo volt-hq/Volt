@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer";
-import png from "@jimp/js-png";
 import QRCodeTerminal from "qrcode-terminal";
 import QRCode from "qrcode-terminal/vendor/QRCode/index.js";
 import QRErrorCorrectLevel from "qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel.js";
+import { encodeRgbaPng } from "../../../utils/png-encode.ts";
 
 const IROH_REMOTE_QR_ERROR_CORRECTION_LEVEL = "M";
 export const IROH_REMOTE_QR_QUIET_ZONE_MODULES = 4;
@@ -60,7 +60,7 @@ export function encodeIrohRemoteTicketQrCodePng(
 			}
 		}
 	}
-	return png().encode({ data, width: widthPx, height: heightPx }).toString("base64");
+	return encodeRgbaPng(widthPx, heightPx, data).toString("base64");
 }
 
 export function formatIrohRemoteTicketQrCode(

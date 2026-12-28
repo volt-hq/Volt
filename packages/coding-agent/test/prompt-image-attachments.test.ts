@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -6,13 +6,22 @@ import {
 	RPC_CONVERSATION_INPUT_IMAGES_MAX_UTF8_BYTES,
 	RPC_CONVERSATION_INPUT_MAX_IMAGES,
 } from "@hansjm10/volt-protocol/wire-limits";
-import { createJimp } from "@jimp/core";
-import jpeg from "@jimp/js-jpeg";
-import png from "@jimp/js-png";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { normalizeClientInputPayload } from "../src/core/session-entry-codec.ts";
-import { collectPromptImageAttachments, extractPathTokens } from "../src/modes/interactive/prompt-image-attachments.ts";
-import { decodeImage } from "../src/utils/image-codec.ts";
+import {
+	collectPromptImageAttachments,
+	extractPathTokens,
+	mayAttachImages,
+} from "../src/modes/interactive/prompt-image-attachments.ts";
+import { convertImageBytesToPng } from "../src/utils/image-convert.ts";
+import { decodeRgbaPng, encodeNoiseJpeg, encodeNoisePng } from "./utilities/test-images.ts";
+
+async function decodeImageDimensions(base64Data: string): Promise<{ width: number; height: number }> {
+	const png = await convertImageBytesToPng(Buffer.from(base64Data, "base64"));
+	expect(png).not.toBeNull();
+	const decoded = decodeRgbaPng(png!);
+	return { width: decoded.width, height: decoded.height };
+}
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
 const TINY_PNG =
@@ -21,6 +30,9 @@ const TINY_PNG =
 // Small 2x2 blue JPEG image (base64) - generated with ImageMagick
 const TINY_JPEG =
 	"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAGCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AD3VTB3/2Q==";
+
+const TINY_GIF = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+const TINY_WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
 
 const visionModel = { input: ["text", "image"] as ("text" | "image")[] };
 const textOnlyModel = { input: ["text"] as ("text" | "image")[] };
@@ -40,30 +52,23 @@ beforeAll(async () => {
 
 	// Deterministic, poorly compressible pixels reproduce a screenshot that is
 	// within the dimension limits but exceeds the prompt's base64 byte budget.
-	const pixels = Buffer.alloc(800 * 600 * 4);
-	let seed = 123456;
-	for (let index = 0; index < pixels.length; index++) {
-		seed ^= seed << 13;
-		seed ^= seed >>> 17;
-		seed ^= seed << 5;
-		pixels[index] = index % 4 === 3 ? 255 : seed & 255;
-	}
-	const Image = createJimp({ formats: [png, jpeg], plugins: [] });
-	const image = Image.fromBitmap({ width: 800, height: 600, data: pixels });
-	noisyPng = await image.getBuffer("image/png");
-	noisyJpeg = await image.getBuffer("image/jpeg", { quality: 80 });
+	noisyPng = encodeNoisePng(800, 600);
+	noisyJpeg = await encodeNoiseJpeg(800, 600, 80);
 	await writeFile(path.join(dir, "large.png"), noisyPng);
 	await writeFile(path.join(dir, "large.jpeg"), noisyJpeg);
 	await writeFile(path.join(dir, "large-copy.jpeg"), noisyJpeg);
 
-	// A valid 1x1 WebP with a large ancillary chunk: WebP has no local resize codec.
-	const tinyWebp = Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64");
+	// A valid 1x1 WebP with a large ancillary chunk: static WebP is resized natively.
+	const tinyWebp = Buffer.from(TINY_WEBP, "base64");
 	const largeWebp = Buffer.alloc((RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES * 3) / 4 + 64);
 	tinyWebp.copy(largeWebp);
 	largeWebp.writeUInt32LE(largeWebp.length - 8, 4);
 	largeWebp.write("JUNK", tinyWebp.length);
 	largeWebp.writeUInt32LE(largeWebp.length - tinyWebp.length - 8, tinyWebp.length + 4);
 	await writeFile(path.join(dir, "large.webp"), largeWebp);
+
+	// Valid PNG header with truncated IDAT body: passes MIME sniffing but fails decode/resize.
+	await writeFile(path.join(dir, "corrupt.png"), noisyPng.subarray(0, 48));
 });
 
 afterAll(async () => {
@@ -93,6 +98,74 @@ describe("extractPathTokens", () => {
 
 	it("treats an unterminated quote as a bare token", () => {
 		expect(extractPathTokens('hello "world')).toEqual(["hello", '"world']);
+	});
+});
+
+describe("#1896: pasted pictures in the middle of a token", () => {
+	let first: string;
+	let second: string;
+	let third: string;
+	let fourth: string;
+	let foreign: string;
+	let otherScratch: string;
+	let pastedImagePaths: Set<string>;
+
+	beforeAll(async () => {
+		const parent = await mkdtemp(path.join(dir, "temp [folder] "));
+		async function picture(folder: string, extension: string, data: string): Promise<string> {
+			const directory = path.join(parent, folder);
+			await mkdir(directory);
+			const file = path.join(directory, `image.${extension}`);
+			await writeFile(file, Buffer.from(data, "base64"));
+			return file;
+		}
+		first = await picture("volt-clipboard-Ab12Cd", "png", TINY_PNG);
+		second = await picture("volt-clipboard-Ef34Gh", "jpg", TINY_JPEG);
+		third = await picture("volt-clipboard-Ij56Kl", "gif", TINY_GIF);
+		fourth = await picture("volt-clipboard-Mn78Op", "webp", TINY_WEBP);
+		foreign = await picture("volt-clipboard-Ab12Ce", "png", TINY_PNG);
+		otherScratch = await picture("volt-editor-Ab12Cd", "png", TINY_PNG);
+		pastedImagePaths = new Set([fourth, third, second, first]);
+	});
+
+	it("finds adjacent pasted paths even when no word looks like an image", async () => {
+		const text = `before${first}${second}after`;
+		expect(mayAttachImages(text)).toBe(false);
+		expect(mayAttachImages(text, pastedImagePaths)).toBe(true);
+		const result = await collectPromptImageAttachments(text, dir, visionModel, pastedImagePaths);
+		expect(result?.attachedPaths).toEqual([first, second]);
+		expect(result?.images.map((image) => image.data)).toEqual([TINY_PNG, TINY_JPEG]);
+	});
+
+	it("merges paste groups with ordinary references at their first eligible positions", async () => {
+		const text = `shot.png (${first}${second}) @"with space.png" ${third}${fourth}again photo.jpeg "${first}" @shot.png`;
+		const result = await collectPromptImageAttachments(text, dir, visionModel, pastedImagePaths);
+		expect(result?.attachedPaths).toEqual([
+			path.join(dir, "shot.png"),
+			first,
+			second,
+			path.join(dir, "with space.png"),
+			third,
+			fourth,
+			path.join(dir, "photo.jpeg"),
+		]);
+	});
+
+	it("does not promote adjoining filenames, foreign pastes or other scratch files to attachments", async () => {
+		const text = `see${foreign}here (${otherScratch}) shot.png${first}photo.jpeg`;
+		const result = await collectPromptImageAttachments(text, dir, visionModel, pastedImagePaths);
+		expect(result?.attachedPaths).toEqual([first]);
+		const named = await collectPromptImageAttachments(
+			`${text} shot.png "${foreign}"`,
+			dir,
+			visionModel,
+			pastedImagePaths,
+		);
+		expect(named?.attachedPaths).toEqual([first, path.join(dir, "shot.png"), foreign]);
+	});
+
+	it("leaves embedded pastes as plain text for a text-only model", async () => {
+		expect(await collectPromptImageAttachments(`(${first})`, dir, textOnlyModel, pastedImagePaths)).toBeNull();
 	});
 });
 
@@ -178,7 +251,7 @@ describe("collectPromptImageAttachments", () => {
 		expect(Buffer.byteLength(attachment.data, "utf8")).toBeLessThanOrEqual(
 			RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES,
 		);
-		expect(await decodeImage(Buffer.from(attachment.data, "base64"))).toMatchObject({ width: 800, height: 600 });
+		expect(await decodeImageDimensions(attachment.data)).toEqual({ width: 800, height: 600 });
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
 	});
 
@@ -196,7 +269,7 @@ describe("collectPromptImageAttachments", () => {
 			const dataBytes = Buffer.byteLength(image.data, "utf8");
 			expect(dataBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES);
 			totalBytes += dataBytes + Buffer.byteLength(image.mimeType, "utf8");
-			expect(await decodeImage(Buffer.from(image.data, "base64"))).toMatchObject({ width: 800, height: 600 });
+			expect(await decodeImageDimensions(image.data)).toEqual({ width: 800, height: 600 });
 		}
 		expect(totalBytes).toBeLessThanOrEqual(RPC_CONVERSATION_INPUT_IMAGES_MAX_UTF8_BYTES);
 		for (const command of ["prompt", "steer", "follow_up"] as const) {
@@ -219,10 +292,22 @@ describe("collectPromptImageAttachments", () => {
 		},
 	);
 
-	it("reports an image that cannot fit without blocking other attachments", async () => {
-		const message = "compare large.webp shot.png";
+	it("resizes oversized static WebP attachments natively", async () => {
+		const message = "inspect large.webp";
 		const result = await collectPromptImageAttachments(message, dir, visionModel);
-		expect(result?.failedPaths).toEqual([path.join(dir, "large.webp")]);
+		expect(result?.failedPaths).toEqual([]);
+		expect(result?.attachedPaths).toEqual([path.join(dir, "large.webp")]);
+		expect(result?.images).toHaveLength(1);
+		expect(Buffer.byteLength(result!.images[0].data, "utf8")).toBeLessThanOrEqual(
+			RPC_CONVERSATION_INPUT_IMAGE_DATA_MAX_UTF8_BYTES,
+		);
+		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();
+	});
+
+	it("reports an image that cannot fit without blocking other attachments", async () => {
+		const message = "compare corrupt.png shot.png";
+		const result = await collectPromptImageAttachments(message, dir, visionModel);
+		expect(result?.failedPaths).toEqual([path.join(dir, "corrupt.png")]);
 		expect(result?.attachedPaths).toEqual([path.join(dir, "shot.png")]);
 		expect(result?.images).toEqual([{ type: "image", mimeType: "image/png", data: TINY_PNG }]);
 		expect(() => normalizeClientInputPayload("prompt", { message, images: result!.images })).not.toThrow();

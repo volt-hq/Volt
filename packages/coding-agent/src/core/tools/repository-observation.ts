@@ -33,6 +33,8 @@ export class RepositoryObservationError extends Error {
 }
 
 interface RepositoryObservationContext {
+	/** Foreground checker reads do not hold a managed-work lease while I/O drains. */
+	goalCheck: boolean;
 	expectedRead?: Readonly<SkillFileIdentity>;
 	capture(observation: RepositoryObservation): void;
 }
@@ -114,13 +116,14 @@ function boundedObservation(observation: RepositoryObservation): RepositoryObser
 /** Run the same live native tool in a private, isolated observation scope. */
 export async function withRepositoryObservation<T>(
 	run: () => Promise<T>,
-	expectedRead?: Readonly<SkillFileIdentity>,
+	read?: Readonly<SkillFileIdentity> | "goal-check",
 ): Promise<{ result: T; observation?: RepositoryObservation }> {
 	let active = true;
 	let observation: RepositoryObservation | undefined;
 	return observationStorage.run(
 		{
-			expectedRead,
+			goalCheck: read === "goal-check",
+			expectedRead: read === "goal-check" ? undefined : read,
 			capture(value) {
 				if (active) observation = boundedObservation(value);
 			},

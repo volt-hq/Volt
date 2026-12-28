@@ -1,10 +1,17 @@
 /**
- * Tests for pure-JavaScript image processing utilities.
+ * Tests for native image processing utilities backed by `@hansjm10/volt-image`.
  */
 
 import { describe, expect, it } from "vitest";
-import { convertToPng } from "../src/utils/image-convert.ts";
+import { convertImageBytesToPng, convertToPng } from "../src/utils/image-convert.ts";
 import { formatDimensionNote, resizeImage } from "../src/utils/image-resize.ts";
+import { encodeRgbaPng } from "../src/utils/png-encode.ts";
+import {
+	decodeRgbaPng,
+	encodeAnimatedGif,
+	encodeSolidPng,
+	injectJpegExifOrientation,
+} from "./utilities/test-images.ts";
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick
 const TINY_PNG =
@@ -57,8 +64,10 @@ describe("convertToPng", () => {
 		expect(buffer[3]).toBe(0x47); // 'G'
 	});
 
-	it("returns null when WebP conversion is unavailable", async () => {
-		await expect(convertToPng(TINY_WEBP, "image/webp")).resolves.toBeNull();
+	it("converts WebP to PNG", async () => {
+		const result = await convertToPng(TINY_WEBP, "image/webp");
+		expect(result?.mimeType).toBe("image/png");
+		expect(Buffer.from(result?.data ?? "", "base64").subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 	});
 
 	it("converts GIF to PNG", async () => {
@@ -161,7 +170,150 @@ describe("resizeImage", () => {
 		await expect(resizeImage(imageBytes(MALFORMED_JPEG), "image/jpeg")).resolves.toBeNull();
 	});
 
-	it("passes through an in-limit WebP without a decoder", async () => {
+	it("rejects truncated PNG input even when its header fits limits", async () => {
+		const truncatedPng = imageBytes(LARGE_PNG_200x200).subarray(0, 40);
+		await expect(resizeImage(truncatedPng, "image/png")).resolves.toBeNull();
+	});
+
+	it("rejects in-limit PNG and JPEG inputs with truncated trailing containers", async () => {
+		const validPng = imageBytes(TINY_PNG);
+		const missingIend = validPng.subarray(0, validPng.length - 4);
+		await expect(resizeImage(missingIend, "image/png")).resolves.toBeNull();
+		await expect(convertImageBytesToPng(missingIend)).resolves.toBeNull();
+
+		const corruptIend = Buffer.from(validPng);
+		corruptIend[corruptIend.length - 1] ^= 0xff;
+		await expect(resizeImage(corruptIend, "image/png")).resolves.toBeNull();
+		await expect(convertImageBytesToPng(corruptIend)).resolves.toBeNull();
+
+		const validJpeg = imageBytes(TINY_JPEG);
+		const missingEoi = validJpeg.subarray(0, validJpeg.length - 2);
+		await expect(resizeImage(missingEoi, "image/jpeg")).resolves.toBeNull();
+	});
+
+	it("applies defaults when optional SDK resize options are explicitly undefined", async () => {
+		const result = await resizeImage(imageBytes(MEDIUM_PNG_100x100), "image/png", {
+			maxWidth: undefined,
+			maxHeight: undefined,
+			maxBytes: undefined,
+			jpegQuality: undefined,
+		});
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(false);
+		expect(result!.width).toBe(100);
+		expect(result!.height).toBe(100);
+	});
+
+	it("preserves JPEG EXIF orientation and pixel placement when resizing and converting to PNG", async () => {
+		// Build a 40x20 image with top-left quadrant red and the other three quadrants blue,
+		// with slight deterministic pixel variation so PNG stays larger than JPEG.
+		const width = 40;
+		const height = 20;
+		const pixels = Buffer.allocUnsafe(width * height * 4);
+		let seed = 0x123456;
+		for (let y = 0; y < height; y++) {
+			for (let x = 0; x < width; x++) {
+				seed = (seed * 1664525 + 1013904223) >>> 0;
+				const jitter = ((seed >>> 24) & 0x1f) - 16;
+				const inTopLeft = x < 20 && y < 10;
+				const off = (y * width + x) * 4;
+				pixels[off] = Math.min(255, Math.max(0, (inTopLeft ? 225 : 20) + jitter));
+				pixels[off + 1] = Math.min(255, Math.max(0, 20 + jitter));
+				pixels[off + 2] = Math.min(255, Math.max(0, (inTopLeft ? 20 : 225) + jitter));
+				pixels[off + 3] = 255;
+			}
+		}
+		const sourcePng = encodeRgbaPng(width, height, pixels);
+		const jpegResult = await resizeImage(sourcePng, "image/png", {
+			maxWidth: width,
+			maxHeight: height,
+			maxBytes: Math.ceil(sourcePng.length / 3) * 4 - 4,
+			jpegQuality: 90,
+		});
+		expect(jpegResult?.mimeType).toBe("image/jpeg");
+		const rotatedJpeg = injectJpegExifOrientation(Buffer.from(jpegResult!.data, "base64"), 6); // 90 deg CW -> upright 20x40
+
+		const expectTopRightRed = (decoded: { data: Buffer; width: number; height: number }): void => {
+			const px = (x: number, y: number): [number, number, number] => {
+				const off = (y * decoded.width + x) * 4;
+				return [decoded.data[off]!, decoded.data[off + 1]!, decoded.data[off + 2]!];
+			};
+			const [trR, , trB] = px(Math.floor(decoded.width * 0.75), Math.floor(decoded.height * 0.25));
+			const [tlR, , tlB] = px(Math.floor(decoded.width * 0.25), Math.floor(decoded.height * 0.25));
+			const [blR, , blB] = px(Math.floor(decoded.width * 0.25), Math.floor(decoded.height * 0.75));
+			const [brR, , brB] = px(Math.floor(decoded.width * 0.75), Math.floor(decoded.height * 0.75));
+			// Raw top-left rotates 90 deg CW to upright top-right; the other three quadrants remain blue.
+			expect(trR).toBeGreaterThan(150);
+			expect(trB).toBeLessThan(80);
+			for (const [r, b] of [
+				[tlR, tlB],
+				[blR, blB],
+				[brR, brB],
+			]) {
+				expect(b).toBeGreaterThan(150);
+				expect(r).toBeLessThan(80);
+			}
+		};
+
+		const converted = await convertToPng(rotatedJpeg.toString("base64"), "image/jpeg");
+		expect(converted?.mimeType).toBe("image/png");
+		const decodedPng = decodeRgbaPng(Buffer.from(converted!.data, "base64"));
+		expect({ width: decodedPng.width, height: decodedPng.height }).toEqual({ width: 20, height: 40 });
+		expectTopRightRed(decodedPng);
+
+		const resized = await resizeImage(rotatedJpeg, "image/jpeg", { maxWidth: 20, maxHeight: 20 });
+		expect(resized).not.toBeNull();
+		expect(resized!.wasResized).toBe(true);
+		expect({ originalWidth: resized!.originalWidth, originalHeight: resized!.originalHeight }).toEqual({
+			originalWidth: 20,
+			originalHeight: 40,
+		});
+		expect({ width: resized!.width, height: resized!.height }).toEqual({ width: 10, height: 20 });
+		const resizedPng = await convertImageBytesToPng(Buffer.from(resized!.data, "base64"));
+		expect(resizedPng).not.toBeNull();
+		const decodedResized = decodeRgbaPng(resizedPng!);
+		expect({ width: decodedResized.width, height: decodedResized.height }).toEqual({ width: 10, height: 20 });
+		expectTopRightRed(decodedResized);
+	});
+
+	it("prefers lossless PNG with alpha when a resized transparent PNG fits the byte budget", async () => {
+		const transparentPng = encodeSolidPng(300, 200, [40, 120, 200, 0]);
+		const resized = await resizeImage(transparentPng, "image/png", {
+			maxWidth: 150,
+			maxHeight: 150,
+			maxBytes: 1024 * 1024,
+		});
+
+		expect(resized).not.toBeNull();
+		expect(resized!.wasResized).toBe(true);
+		expect(resized!.mimeType).toBe("image/png");
+		const decoded = decodeRgbaPng(Buffer.from(resized!.data, "base64"));
+		expect(decoded.data[3]).toBe(0);
+	});
+
+	it("retains a still-image fallback when an animated GIF exceeds limits", async () => {
+		const animatedGif = encodeAnimatedGif(80, 40);
+		const passthrough = await resizeImage(animatedGif, "image/gif", { maxWidth: 200, maxHeight: 200 });
+		expect(passthrough).not.toBeNull();
+		expect(passthrough!.wasResized).toBe(false);
+		expect(passthrough!.mimeType).toBe("image/gif");
+
+		const resized = await resizeImage(animatedGif, "image/gif", { maxWidth: 40, maxHeight: 40 });
+		expect(resized).not.toBeNull();
+		expect(resized!.wasResized).toBe(true);
+		expect(resized!.mimeType).toBe("image/png");
+		expect(resized!.data).not.toBe(animatedGif.toString("base64"));
+		expect({ width: resized!.width, height: resized!.height }).toEqual({ width: 40, height: 20 });
+		const decodedStill = decodeRgbaPng(Buffer.from(resized!.data, "base64"));
+		expect({ width: decodedStill.width, height: decodedStill.height }).toEqual({ width: 40, height: 20 });
+		// Frame 0 of encodeAnimatedGif is solid red [255, 0, 0, 255].
+		expect(decodedStill.data[0]).toBeGreaterThan(200);
+		expect(decodedStill.data[1]).toBeLessThan(50);
+		expect(decodedStill.data[2]).toBeLessThan(50);
+	});
+
+	it("passes through an in-limit WebP", async () => {
 		const result = await resizeImage(imageBytes(TINY_WEBP), "image/webp", {
 			maxWidth: 100,
 			maxHeight: 100,
@@ -177,6 +329,27 @@ describe("resizeImage", () => {
 			height: 1,
 			wasResized: false,
 		});
+	});
+
+	it("resizes an oversized static WebP within limits", async () => {
+		const tinyWebp = imageBytes(TINY_WEBP);
+		const paddedWebp = Buffer.alloc(4096);
+		Buffer.from(tinyWebp).copy(paddedWebp);
+		paddedWebp.writeUInt32LE(paddedWebp.length - 8, 4);
+		paddedWebp.write("JUNK", tinyWebp.length);
+		paddedWebp.writeUInt32LE(paddedWebp.length - tinyWebp.length - 8, tinyWebp.length + 4);
+
+		const result = await resizeImage(paddedWebp, "image/webp", {
+			maxWidth: 100,
+			maxHeight: 100,
+			maxBytes: 512,
+		});
+
+		expect(result).not.toBeNull();
+		expect(result!.wasResized).toBe(true);
+		expect(result!.originalWidth).toBe(1);
+		expect(result!.originalHeight).toBe(1);
+		expect(result!.data.length).toBeLessThan(512);
 	});
 
 	it("fails cleanly when WebP exceeds the byte limit", async () => {

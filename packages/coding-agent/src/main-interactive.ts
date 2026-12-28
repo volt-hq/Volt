@@ -10,11 +10,13 @@ import {
 	reportDiagnostics,
 	resolveSessionDir,
 	type StartupContext,
+	unreadSettings,
 } from "./cli/startup.ts";
 import { StartupTerminal, shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
 import { resolveTuiStartupTarget, startupLooksUpStore, type TuiStartupExit } from "./cli/tui-startup.ts";
 import { createWorkerSpawnOptions } from "./cli/worker-options.ts";
 import { answerHostPrompt } from "./client/host-prompt.ts";
+import type { AgentSessionDiagnostic } from "./core/agent-session-services.ts";
 import { resolveConversationProject } from "./core/project-trust.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { stopThemeWatcher } from "./core/theme/runtime.ts";
@@ -44,6 +46,26 @@ export async function runInteractive(
 ): Promise<void> {
 	const { cwd, agentDir, startupSettingsManager, requestedProfile } = context;
 	const view = terminalView();
+	const report = (diagnostics: readonly AgentSessionDiagnostic[]): void => {
+		if (view) {
+			for (const { type, message } of diagnostics) {
+				view.terminal.write(`${type}: ${message}\n`.replaceAll("\n", "\r\n"));
+			}
+		} else reportDiagnostics(diagnostics);
+	};
+	// If startup ends before the TUI can report, name each unread file unless the failure already does
+	// (as when the global file keeps the daemon from starting). Only displaySettings has read a trusted project.
+	const reportUnreadSettings = (message: string, settings = startupSettingsManager): void => {
+		const unread = [...unreadSettings(settings, "global"), ...unreadSettings(settings, "project")];
+		report(unread.filter((diagnostic) => !message.includes(diagnostic.message)));
+	};
+	const failStartup = (error: unknown, settings = startupSettingsManager): void => {
+		const message = error instanceof Error ? error.message : String(error);
+		reportUnreadSettings(message, settings);
+		if (view) throw error;
+		reportDiagnostics([{ type: "error", message }]);
+		process.exitCode = 1;
+	};
 	if (shouldRunFirstTimeSetup()) {
 		await showFirstTimeSetup(startupSettingsManager);
 		time("firstTimeSetup");
@@ -54,13 +76,11 @@ export async function runInteractive(
 	// The daemon and its workers run elsewhere: a relative store is this directory's, as in-process.
 	const sessionDir = store === undefined ? undefined : resolvePath(store, cwd);
 	if (context.extensionFactories !== undefined && context.extensionFactories.length > 0) {
-		console.error(
-			chalk.red(
-				"Error: extension factories run in this process; an interactive TUI runs its conversations in daemon workers. Build InteractiveMode over an InProcessConnector instead.",
+		return failStartup(
+			new Error(
+				"extension factories run in this process; an interactive TUI runs its conversations in daemon workers. Build InteractiveMode over an InProcessConnector instead.",
 			),
 		);
-		process.exitCode = 1;
-		return;
 	}
 	const connector = new DaemonConnector({
 		agentDir,
@@ -91,10 +111,7 @@ export async function runInteractive(
 				.finally(() => terminal.dispose());
 		} catch (error) {
 			await connector.dispose();
-			if (view) throw error;
-			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
-			process.exitCode = 1;
-			return;
+			return failStartup(error);
 		}
 	}
 	try {
@@ -123,6 +140,7 @@ export async function runInteractive(
 		);
 		if ("exit" in startup) {
 			await connector.dispose();
+			if (startup.message) reportUnreadSettings(startup.message);
 			if (view) {
 				if (startup.message) view.terminal.write(`Error: ${startup.message}\r\n`);
 				return view.finish(startup.exit);
@@ -145,19 +163,15 @@ export async function runInteractive(
 			projectTrusted,
 			profile: requestedProfile,
 		});
-		const diagnostics = collectSettingsDiagnostics(displaySettings, "interactive startup");
-		if (view) {
-			for (const diagnostic of [
-				...collectSettingsDiagnostics(startupSettingsManager, "startup session lookup"),
-				...diagnostics,
-			]) {
-				view.terminal.write(`${diagnostic.type}: ${diagnostic.message}\r\n`);
-			}
-		} else reportDiagnostics(diagnostics);
-		const { initialMessage, initialImages } = await prepareInitialMessage(
-			parsed,
-			displaySettings.getImageAutoResize(),
+		report([
+			// On the terminal, main.ts reported them before.
+			...(view ? collectSettingsDiagnostics(startupSettingsManager, "startup session lookup") : []),
+			...collectSettingsDiagnostics(displaySettings, "interactive startup"),
+		]);
+		const initial = await prepareInitialMessage(parsed, displaySettings.getImageAutoResize()).catch(
+			(error: unknown) => failStartup(error, displaySettings),
 		);
+		if (!initial) return connector.dispose();
 		const interactiveMode = new InteractiveMode(connector, {
 			// The TUI reads its own settings in the project its conversation starts in, then with the trust its worker decided.
 			settingsScope: {
@@ -169,8 +183,7 @@ export async function runInteractive(
 				parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(project.projectCwd)
 					? startup.cwd
 					: undefined,
-			initialMessage,
-			initialImages,
+			...initial,
 			initialMessages: parsed.messages,
 			...(context.requestedSessionName === undefined ? {} : { sessionName: context.requestedSessionName }),
 			...(token === undefined ? {} : { programResumeToken: token }),

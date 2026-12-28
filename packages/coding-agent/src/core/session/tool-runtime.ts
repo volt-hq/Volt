@@ -27,7 +27,7 @@ import { LspManager, type LspServerStatus } from "../lsp/manager.ts";
 import type { LspServerPool } from "../lsp/server-pool.ts";
 import { createMcpDirectToolDefinitions } from "../mcp/direct-tools.ts";
 import type { McpManager } from "../mcp/manager.ts";
-import type { McpDirectToolCandidate } from "../mcp/types.ts";
+import type { McpConfigDiagnostic, McpDirectToolCandidate } from "../mcp/types.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import {
 	getTrustedToolOperationResolver,
@@ -241,6 +241,7 @@ export type SessionToolRuntimeOptions = Pick<
 	| "lspServerPool"
 	| "subagentToolManager"
 	| "mcpManager"
+	| "mcpDiagnostics"
 	| "mcpManagerFactory"
 > & {
 	/** Root of the tree the session works in: the language servers' project root. */
@@ -256,7 +257,7 @@ export class SessionToolRuntime {
 	private readonly allowUnlistedExtensionTools: boolean;
 	private readonly excludedToolNames?: Set<string>;
 	private readonly baseToolsOverride?: Record<string, AgentTool>;
-	private readonly mcpManagerFactory?: () => Promise<McpManager | undefined> | McpManager | undefined;
+	private readonly mcpManagerFactory: AgentSessionConfig["mcpManagerFactory"];
 	private baseToolDefinitions: Map<string, ToolDefinition<any, any>> = new Map();
 
 	// Keep disabled configuration inspectable without starting language servers.
@@ -270,6 +271,8 @@ export class SessionToolRuntime {
 	/** Whether the session is a subagent: its own manager says so, or the host that opened it (`markSubagent`). */
 	private isSubagent: boolean;
 	private mcpManager?: McpManager;
+	/** What reading the configuration of `mcpManager` reported, or the one that left no manager. */
+	private mcpDiagnostics: readonly McpConfigDiagnostic[];
 	private unsubscribeMcpManager?: () => void;
 	private readonly mcpAuthRequests: McpAuthRequests;
 	/** The registered direct MCP tools, by tool name, and the server tool each calls. */
@@ -314,6 +317,7 @@ export class SessionToolRuntime {
 		this.subagentToolManager = options.subagentToolManager;
 		this.isSubagent = options.subagentToolManager?.isSubagentRuntime?.() === true;
 		this.mcpManager = options.mcpManager;
+		this.mcpDiagnostics = options.mcpDiagnostics ?? options.mcpManager?.getDiagnostics() ?? [];
 		this.mcpManagerFactory = options.mcpManagerFactory;
 		this.mcpAuthRequests = new McpAuthRequests(host.liveState);
 		this.deferredDiagnostics = new SessionDeferredLspDiagnostics({
@@ -436,6 +440,10 @@ export class SessionToolRuntime {
 
 	getMcpManager(): McpManager | undefined {
 		return this.mcpManager;
+	}
+
+	getMcpDiagnostics(): readonly McpConfigDiagnostic[] {
+		return this.mcpDiagnostics;
 	}
 
 	/** Whether a restricted mode such as Plan mode limits the session's operations to a grant profile now. */
@@ -632,6 +640,8 @@ export class SessionToolRuntime {
 		}
 		// A child's images stay in its own conversation: its parent gets only the final text.
 		if (name === "display_image" && isBuiltin && this.isSubagent) return false;
+		if (name === "video_read" && this.isTrustedBuiltin(name))
+			return this.host.model()?.input.includes("image") === true;
 		return name !== "image_gen" || isCodexImageGenerationModel(this.host.model());
 	}
 
@@ -1174,7 +1184,7 @@ export class SessionToolRuntime {
 		directMcpToolDefinitions: ToolDefinition<any, any>[];
 	} {
 		const workDirectory = this.host.workDirectory();
-		const autoResizeImages = this.host.settingsManager.getImageAutoResize();
+		const { settingsManager } = this.host;
 		const shellCommandPrefix = this.host.settingsManager.getShellCommandPrefix();
 		const shellPath = this.host.settingsManager.getShellPath();
 		const scratch = this.host.scratch();
@@ -1229,7 +1239,12 @@ export class SessionToolRuntime {
 						ask: (request, signal) => userInputFromClients(this.host.liveState, request, signal),
 					},
 					jobs: { jobs: this.host.jobs().runtime },
-					read: { autoResizeImages, shellPath },
+					read: {
+						get autoResizeImages() {
+							return settingsManager.getImageAutoResize();
+						},
+						shellPath,
+					},
 					bash: {
 						commandPrefix: shellCommandPrefix,
 						shellPath,
@@ -1281,6 +1296,12 @@ export class SessionToolRuntime {
 						outputRoot: join(this.host.agentDir, "generated_images", this.host.sessionManager.getSessionId()),
 					},
 					displayImage: { shellPath },
+					videoRead: {
+						shellPath,
+						get blockImages() {
+							return settingsManager.getBlockImages();
+						},
+					},
 					webSearch: {
 						operations: createDefaultWebSearchOperations({
 							fallbackBraveApiKey: () =>
@@ -1353,7 +1374,9 @@ export class SessionToolRuntime {
 						dispatchHost: () =>
 							codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory(), shellPath),
 						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
-						autoResizeImages,
+						get autoResizeImages() {
+							return settingsManager.getImageAutoResize();
+						},
 						...(scratch === undefined ? {} : { outputDirectory: scratch.outputDirectory }),
 						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
 						recordStoreWrites: async (writes) => {
@@ -1366,7 +1389,7 @@ export class SessionToolRuntime {
 
 		if (!this.baseToolsOverride) {
 			// Both direct model calls and run_code prepare arguments before hooks, authorization and execution.
-			for (const name of ["read", "write", "edit", "display_image"] as const) {
+			for (const name of ["read", "write", "edit", "display_image", "video_read"] as const) {
 				const definition = baseToolDefinitions[name];
 				const prepare = definition.prepareArguments;
 				definition.prepareArguments = (input) => {
@@ -1449,7 +1472,7 @@ export class SessionToolRuntime {
 			return;
 		}
 		const previousManager = this.mcpManager;
-		const nextManager = await this.mcpManagerFactory();
+		const { manager: nextManager, diagnostics } = await this.mcpManagerFactory();
 		if (this.host.isDisposed()) {
 			if (nextManager !== previousManager) await nextManager?.dispose();
 			throw new Error("Session disposed while reloading MCP resources");
@@ -1458,6 +1481,7 @@ export class SessionToolRuntime {
 			await previousManager.dispose();
 		}
 		this.mcpManager = nextManager;
+		this.mcpDiagnostics = diagnostics;
 		this.attachMcpManagerEvents();
 		if (previousManager !== nextManager) {
 			this.host.emit({ type: "mcp_servers_changed", servers: nextManager?.listServers() ?? [] });

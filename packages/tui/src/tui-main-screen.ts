@@ -4,13 +4,21 @@ import {
 	concatRenderFrames,
 	createRenderFrame,
 	type ImagePlacement,
+	imagePlacementListsEqual,
+	imagePlacementsEqual,
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
+import { deleteKittyImage } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { tuiProfiles } from "./tui-profile.ts";
 import { visibleWidth } from "./utils.ts";
+
+function formatPositionedImage(protocol: ImagePlacement["protocol"], left: number, seq: string): string {
+	const colMove = left > 0 ? `\x1b[${left}C` : "";
+	if (protocol === "kitty" || seq.startsWith("\x1b7")) return `\r${colMove}${seq}`;
+	return `\r${colMove}\x1b7${seq}\x1b8`;
+}
 
 function isTermuxSession(): boolean {
 	return Boolean(process.env["TERMUX_VERSION"]);
@@ -18,6 +26,7 @@ function isTermuxSession(): boolean {
 
 export interface TuiMainScreenRenderState {
 	previousLines: string[];
+	previousImages: ImagePlacement[];
 	previousWidth: number;
 	previousHeight: number;
 	cursorRow: number;
@@ -86,6 +95,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	captureRenderState(): TuiMainScreenRenderState {
 		return {
 			previousLines: [...this.previousLines],
+			previousImages: this.previousImages.map((image) => ({ ...image })),
 			previousWidth: this.previousWidth,
 			previousHeight: this.previousHeight,
 			cursorRow: this.cursorRow,
@@ -98,8 +108,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
-		this.previousLines = state.previousLines.map((line) => (isImageLine(line) ? "" : line));
-		this.previousImages = [];
+		this.previousLines = [...state.previousLines];
+		// Leaving fullscreen clears Kitty images globally, whereas Sixel/iTerm2 rasters survive on the main screen;
+		// retain non-Kitty placements so hiding/removing them across a mode switch still erases their rows.
+		this.previousImages = state.previousImages
+			.filter((image) => image.protocol !== "kitty")
+			.map((image) => ({ ...image }));
 		this.previousKittyImageIds = new Set();
 		this.previousWidth = state.previousWidth;
 		this.previousHeight = state.previousHeight;
@@ -184,25 +198,69 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		return buffer;
 	}
 
-	private getImageReservedRows(
-		lines: readonly string[],
-		images: readonly ImagePlacement[],
-		index: number,
-		maxIndex = lines.length - 1,
-	): number {
-		const rows = images
-			.filter((image) => image.top === index && image.anchor === index)
-			.reduce((maximum, image) => Math.max(maximum, image.rows), 1);
-		if (rows <= 1) return 1;
-
-		const maxRows = Math.min(rows, maxIndex - index + 1, lines.length - index);
-		let reservedRows = 1;
-		while (reservedRows < maxRows) {
-			const line = lines[index + reservedRows] ?? "";
-			if (isImageLine(line) || visibleWidth(line) > 0) break;
-			reservedRows++;
+	private groupImagesByTop(images: readonly ImagePlacement[], lineCount: number): Map<number, ImagePlacement[]> {
+		const byTop = new Map<number, ImagePlacement[]>();
+		for (const image of images) {
+			if (image.top < 0 || image.top >= lineCount) continue;
+			const bucket = byTop.get(image.top);
+			if (bucket) bucket.push(image);
+			else byTop.set(image.top, [image]);
 		}
-		return reservedRows;
+		return byTop;
+	}
+
+	private computeImageBlockEnd(
+		startRow: number,
+		maxRow: number,
+		imagesByTop: ReadonlyMap<number, readonly ImagePlacement[]>,
+	): number {
+		let blockEnd = startRow;
+		for (let row = startRow; row <= blockEnd; row++) {
+			for (const image of imagesByTop.get(row) ?? []) {
+				blockEnd = Math.min(maxRow, Math.max(blockEnd, image.top + image.rows - 1));
+			}
+		}
+		return blockEnd;
+	}
+
+	private renderRowImages(images: readonly ImagePlacement[], lineCount: number): string {
+		let buffer = "";
+		for (const image of images) {
+			const visibleRows = Math.min(image.rows, lineCount - image.top);
+			if (visibleRows <= 0) continue;
+			const seq = image.renderSequence(image.hiddenTopRows, visibleRows, { moveCursor: false });
+			if (!seq) continue;
+			buffer += formatPositionedImage(image.protocol, image.left, seq);
+		}
+		return buffer;
+	}
+
+	private renderImageBlockOverlay(
+		startRow: number,
+		blockEnd: number,
+		lineCount: number,
+		imagesByTop: ReadonlyMap<number, readonly ImagePlacement[]>,
+	): string {
+		const blockRows = blockEnd - startRow + 1;
+		let hasNested = false;
+		for (let row = startRow + 1; row <= blockEnd; row++) {
+			if ((imagesByTop.get(row)?.length ?? 0) > 0) {
+				hasNested = true;
+				break;
+			}
+		}
+		if (!hasNested) {
+			return `${blockRows > 1 ? `\x1b[${blockRows - 1}A` : ""}${this.renderRowImages(imagesByTop.get(startRow) ?? [], lineCount)}${blockRows > 1 ? `\x1b[${blockRows - 1}B` : ""}`;
+		}
+		let buffer = blockRows > 1 ? `\x1b[${blockRows - 1}A` : "";
+		for (let row = startRow; row <= blockEnd; row++) {
+			const rowImages = imagesByTop.get(row);
+			if (rowImages && rowImages.length > 0) {
+				buffer += this.renderRowImages(rowImages, lineCount);
+			}
+			if (row < blockEnd) buffer += "\x1b[1B";
+		}
+		return buffer;
 	}
 
 	private getSafeTailStart(lineCount: number, maximumRows: number, images: readonly ImagePlacement[]): number {
@@ -243,14 +301,19 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const expandForImages = (images: readonly ImagePlacement[]): void => {
 			for (const image of images) {
 				const blockEnd = Math.min(maxLine, image.top + image.rows - 1);
-				if (blockEnd < firstChanged) continue;
+				if (blockEnd < expandedFirstChanged || image.top > expandedLastChanged) continue;
 				expandedFirstChanged = Math.min(expandedFirstChanged, image.top);
 				expandedLastChanged = Math.max(expandedLastChanged, blockEnd);
 			}
 		};
 
-		expandForImages(this.previousImages);
-		expandForImages(newImages);
+		while (true) {
+			const prevFirst = expandedFirstChanged;
+			const prevLast = expandedLastChanged;
+			expandForImages(this.previousImages);
+			expandForImages(newImages);
+			if (expandedFirstChanged === prevFirst && expandedLastChanged === prevLast) break;
+		}
 		return { firstChanged: expandedFirstChanged, lastChanged: expandedLastChanged };
 	}
 
@@ -309,11 +372,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private trimCommittedLines(): void {
 		const drop = Math.min(this.committedFrame.lines.length, this.previousViewportTop, this.previousLines.length);
 		if (drop <= 0) return;
+		const trimmedPrevious = sliceRenderFrame(createRenderFrame(this.previousLines, this.previousImages), drop);
 		this.committedFrame = sliceRenderFrame(this.committedFrame, drop);
-		this.previousLines = this.previousLines.slice(drop);
-		this.previousImages = this.previousImages
-			.filter((image) => image.top >= drop)
-			.map((image) => ({ ...image, top: image.top - drop, anchor: image.anchor - drop }));
+		this.previousLines = [...trimmedPrevious.lines];
+		this.previousImages = trimmedPrevious.images.map((image) => ({ ...image }));
 		this.cursorRow = Math.max(0, this.cursorRow - drop);
 		this.hardwareCursorRow = Math.max(0, this.hardwareCursorRow - drop);
 		this.maxLinesRendered = Math.max(0, this.maxLinesRendered - drop);
@@ -430,20 +492,107 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				const skippedRows = Math.min(renderStart - viewportStart, Math.max(0, height - 1));
 				buffer += "\r\n".repeat(skippedRows);
 			}
+			const imagesByTop = this.groupImagesByTop(newImages, newLines.length);
+			const uploadedKittyKeys = new Map<number, unknown>();
 			for (let i = renderStart; i < newLines.length; i++) {
 				if (i > renderStart) buffer += "\r\n";
 				const line = newLines[i];
 				if (line === undefined) continue;
-				const isImage = isImageLine(line);
-				const imageReservedRows = isImage ? this.getImageReservedRows(newLines, newImages, i) : 1;
-				if (imageReservedRows > 1 && imageReservedRows <= height) {
-					for (let row = 1; row < imageReservedRows; row++) {
-						buffer += "\r\n";
+				const rowImages = imagesByTop.get(i);
+				if (rowImages && rowImages.length > 0) {
+					const blockEnd = this.computeImageBlockEnd(i, newLines.length - 1, imagesByTop);
+					const blockRows = blockEnd - i + 1;
+					const blockImages: ImagePlacement[] = [];
+					for (let r = i; r <= blockEnd; r++) {
+						for (const img of imagesByTop.get(r) ?? []) blockImages.push(img);
 					}
-					buffer += `\x1b[${imageReservedRows - 1}A`;
+					const hasITerm2 = blockImages.some((img) => img.protocol === "iterm2");
+					if (blockRows > height && hasITerm2) {
+						// iTerm2 cannot crop vertically and scrolls naturally when emitted; avoid \x1b7...\x1b8 or trailing
+						// newlines over rows covered by an iTerm2 image that would shift or overwrite the image.
+						let coveredUntil = i - 1;
+						for (let r = i; r <= blockEnd; r++) {
+							if (r <= coveredUntil) continue;
+							if (r > i) buffer += "\r\n";
+							buffer += newLines[r] ?? "";
+							for (const img of imagesByTop.get(r) ?? []) {
+								const visibleRows = Math.min(img.rows, newLines.length - img.top);
+								if (visibleRows <= 0) continue;
+								const placementOnly =
+									img.protocol === "kitty" &&
+									img.imageId !== undefined &&
+									uploadedKittyKeys.has(img.imageId) &&
+									uploadedKittyKeys.get(img.imageId) === img.contentKey;
+								const seq = img.renderSequence(img.hiddenTopRows, visibleRows, {
+									placementOnly,
+									moveCursor: false,
+								});
+								if (!seq) continue;
+								if (img.protocol === "kitty" && img.imageId !== undefined) {
+									uploadedKittyKeys.set(img.imageId, img.contentKey);
+								}
+								if (img.protocol === "iterm2") {
+									const colMove = img.left > 0 ? `\x1b[${img.left}C` : "";
+									buffer += `\r${colMove}${seq}`;
+									coveredUntil = Math.max(coveredUntil, img.top + visibleRows - 1);
+								} else {
+									buffer += formatPositionedImage(img.protocol, img.left, seq);
+								}
+							}
+						}
+						i = blockEnd;
+						continue;
+					}
+					if (blockRows > height) {
+						// Emit tall Kitty/Sixel blocks in viewport-sized vertical slices so cursor-up never clamps.
+						const sliceHeight = Math.max(1, height);
+						for (let chunkStart = i; chunkStart <= blockEnd; chunkStart += sliceHeight) {
+							const chunkEnd = Math.min(blockEnd, chunkStart + sliceHeight - 1);
+							const chunkRows = chunkEnd - chunkStart + 1;
+							if (chunkStart > i) buffer += "\r\n";
+							for (let r = chunkStart; r <= chunkEnd; r++) {
+								buffer += r === chunkStart ? `${newLines[r] ?? ""}` : `\r\n${newLines[r] ?? ""}`;
+							}
+							if (chunkRows > 1) buffer += `\x1b[${chunkRows - 1}A`;
+							for (let r = chunkStart; r <= chunkEnd; r++) {
+								for (const img of blockImages) {
+									if (img.top + img.rows <= chunkStart || Math.max(chunkStart, img.top) !== r) continue;
+									const visibleBottom = Math.min(chunkEnd + 1, img.top + img.rows);
+									const visibleRows = visibleBottom - r;
+									if (visibleRows <= 0) continue;
+									const hiddenOffset = r - img.top;
+									const placementOnly =
+										img.protocol === "kitty" &&
+										img.imageId !== undefined &&
+										uploadedKittyKeys.has(img.imageId) &&
+										uploadedKittyKeys.get(img.imageId) === img.contentKey;
+									const seq = img.renderSequence(img.hiddenTopRows + hiddenOffset, visibleRows, {
+										placementOnly,
+										moveCursor: false,
+									});
+									if (!seq) continue;
+									if (img.protocol === "kitty" && img.imageId !== undefined) {
+										uploadedKittyKeys.set(img.imageId, img.contentKey);
+									}
+									buffer += formatPositionedImage(img.protocol, img.left, seq);
+								}
+								if (r < chunkEnd) buffer += "\x1b[1B";
+							}
+						}
+						i = blockEnd;
+						continue;
+					}
+					if (blockRows > 1) {
+						buffer += line;
+						for (let r = i + 1; r <= blockEnd; r++) {
+							buffer += `\r\n${newLines[r] ?? ""}`;
+						}
+						buffer += this.renderImageBlockOverlay(i, blockEnd, newLines.length, imagesByTop);
+						i = blockEnd;
+						continue;
+					}
 					buffer += line;
-					buffer += `\x1b[${imageReservedRows - 1}B`;
-					i += imageReservedRows - 1;
+					buffer += this.renderRowImages(rowImages, newLines.length);
 					continue;
 				}
 				buffer += line;
@@ -547,6 +696,21 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				firstChanged = this.previousLines.length;
 			}
 			lastChanged = newLines.length - 1;
+		}
+		if (!imagePlacementListsEqual(this.previousImages, newImages)) {
+			const markImageRange = (image: ImagePlacement): void => {
+				const start = Math.max(0, image.top);
+				const end = Math.min(maxLines - 1, image.top + image.rows - 1);
+				if (end < start) return;
+				if (firstChanged === -1 || start < firstChanged) firstChanged = start;
+				if (end > lastChanged) lastChanged = end;
+			};
+			for (const prev of this.previousImages) {
+				if (!newImages.some((next) => imagePlacementsEqual(prev, next))) markImageRange(prev);
+			}
+			for (const next of newImages) {
+				if (!this.previousImages.some((prev) => imagePlacementsEqual(prev, next))) markImageRange(next);
+			}
 		}
 		if (firstChanged !== -1) {
 			const expandedRange = this.expandChangedRangeForImages(firstChanged, lastChanged, newImages, maxLines - 1);
@@ -700,61 +864,68 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// Only render changed lines (firstChanged to lastChanged), not all lines to end
 		// This reduces flicker when only a single line changes (e.g., spinner animation)
 		const renderEnd = Math.min(lastChanged, newLines.length - 1);
+		const imagesByTop = this.groupImagesByTop(newImages, newLines.length);
+		const assertLineWidth = (line: string, rowIndex: number): void => {
+			if (visibleWidth(line) <= width) return;
+			// Log all lines to crash file for debugging
+			const crashLogPath = path.join(this.logDirectory, "volt-crash.log");
+			const crashData = [
+				`Crash at ${new Date().toISOString()}`,
+				`Terminal width: ${width}`,
+				`Line ${rowIndex} visible width: ${visibleWidth(line)}`,
+				"",
+				"=== All rendered lines ===",
+				...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth(l)}) ${l}`),
+				"",
+			].join("\n");
+			fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
+			fs.writeFileSync(crashLogPath, crashData);
+
+			// Clean up terminal state before throwing
+			this.stop();
+
+			const errorMsg = [
+				`Rendered line ${rowIndex} exceeds terminal width (${visibleWidth(line)} > ${width}).`,
+				"",
+				"This is likely caused by a custom TUI component not truncating its output.",
+				"Use visibleWidth() to measure and truncateToWidth() to truncate lines.",
+				"",
+				`Debug log written to: ${crashLogPath}`,
+			].join("\n");
+			throw new Error(errorMsg);
+		};
 		for (let i = firstChanged; i <= renderEnd; i++) {
 			if (i > firstChanged) buffer += "\r\n";
 			const line = newLines[i];
 			if (line === undefined) continue;
-			const isImage = isImageLine(line);
-			const imageReservedRows = isImage ? this.getImageReservedRows(newLines, newImages, i, renderEnd) : 1;
-			if (imageReservedRows > 1) {
-				const imageStartScreenRow = i - viewportTop;
-				if (imageStartScreenRow < 0 || imageStartScreenRow + imageReservedRows > height) {
-					logRedraw(`image pre-clear would scroll (${imageStartScreenRow} + ${imageReservedRows} > ${height})`);
-					fullRender(true);
-					return;
-				}
+			const rowImages = imagesByTop.get(i);
+			if (rowImages && rowImages.length > 0) {
+				const blockEnd = this.computeImageBlockEnd(i, renderEnd, imagesByTop);
+				const blockRows = blockEnd - i + 1;
+				if (blockRows > 1) {
+					const imageStartScreenRow = i - viewportTop;
+					if (imageStartScreenRow < 0 || imageStartScreenRow + blockRows > height) {
+						logRedraw(`image pre-clear would scroll (${imageStartScreenRow} + ${blockRows} > ${height})`);
+						fullRender(true);
+						return;
+					}
 
-				buffer += "\x1b[2K";
-				for (let row = 1; row < imageReservedRows; row++) {
-					buffer += "\r\n\x1b[2K";
+					for (let r = i; r <= blockEnd; r++) {
+						const rowLine = newLines[r] ?? "";
+						assertLineWidth(rowLine, r);
+						buffer += r === i ? `\x1b[2K${rowLine}` : `\r\n\x1b[2K${rowLine}`;
+					}
+					buffer += this.renderImageBlockOverlay(i, blockEnd, newLines.length, imagesByTop);
+					i = blockEnd;
+					continue;
 				}
-				buffer += `\x1b[${imageReservedRows - 1}A`;
-				buffer += line;
-				buffer += `\x1b[${imageReservedRows - 1}B`;
-				i += imageReservedRows - 1;
+				assertLineWidth(line, i);
+				buffer += `\x1b[2K${line}${this.renderRowImages(rowImages, newLines.length)}`;
 				continue;
 			}
 
-			buffer += "\x1b[2K"; // Clear current line
-			if (!isImage && visibleWidth(line) > width) {
-				// Log all lines to crash file for debugging
-				const crashLogPath = path.join(this.logDirectory, "volt-crash.log");
-				const crashData = [
-					`Crash at ${new Date().toISOString()}`,
-					`Terminal width: ${width}`,
-					`Line ${i} visible width: ${visibleWidth(line)}`,
-					"",
-					"=== All rendered lines ===",
-					...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth(l)}) ${l}`),
-					"",
-				].join("\n");
-				fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
-				fs.writeFileSync(crashLogPath, crashData);
-
-				// Clean up terminal state before throwing
-				this.stop();
-
-				const errorMsg = [
-					`Rendered line ${i} exceeds terminal width (${visibleWidth(line)} > ${width}).`,
-					"",
-					"This is likely caused by a custom TUI component not truncating its output.",
-					"Use visibleWidth() to measure and truncateToWidth() to truncate lines.",
-					"",
-					`Debug log written to: ${crashLogPath}`,
-				].join("\n");
-				throw new Error(errorMsg);
-			}
-			buffer += line;
+			assertLineWidth(line, i);
+			buffer += `\x1b[2K${line}`;
 		}
 
 		// Track where cursor ended up after rendering

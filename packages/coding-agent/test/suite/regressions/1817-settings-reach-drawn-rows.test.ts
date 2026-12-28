@@ -70,12 +70,12 @@ afterEach(async () => {
 	resetCapabilitiesCache();
 });
 
-/** The start of a PNG ten times as wide as high: what a terminal needs to place it. */
+/** The start of a PNG ten times as wide as high: wide enough to exercise 30/60/80-cell widths without upscaling. */
 function pngHeader(): string {
 	const header = Buffer.alloc(24);
 	header.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
-	header.writeUInt32BE(400, 16);
-	header.writeUInt32BE(40, 20);
+	header.writeUInt32BE(1000, 16);
+	header.writeUInt32BE(100, 20);
 	return header.toString("base64");
 }
 

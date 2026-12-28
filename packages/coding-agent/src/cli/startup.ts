@@ -5,7 +5,8 @@ import chalk from "chalk";
 import { ENV_SESSION_DIR, expandTildePath } from "../config.ts";
 import type { AgentSessionDiagnostic } from "../core/agent-session-services.ts";
 import type { ExtensionDefinition } from "../core/extensions/types.ts";
-import type { SettingsManager } from "../core/settings-manager.ts";
+import { settingsJsonErrorText } from "../core/host/host-notices.ts";
+import type { SettingsManager, SettingsScope } from "../core/settings-manager.ts";
 import { normalizePath } from "../utils/paths.ts";
 import type { Args } from "./args.ts";
 import { buildInitialMessage } from "./initial-message.ts";
@@ -19,14 +20,24 @@ export interface StartupContext {
 	readonly extensionFactories: ExtensionDefinition[] | undefined;
 }
 
+/** What is wrong with single settings. A file that could not be read is left out: see `unreadSettings`. */
 export function collectSettingsDiagnostics(
 	settingsManager: SettingsManager,
 	context: string,
 ): AgentSessionDiagnostic[] {
-	return settingsManager.drainErrors().map(({ scope, error }) => ({
-		type: "warning",
-		message: `(${context}, ${scope} settings) ${error.message}`,
-	}));
+	return settingsManager
+		.drainErrors()
+		.filter(({ kind }) => kind !== "load")
+		.map(({ scope, error }) => ({
+			type: "warning",
+			message: `(${context}, ${scope} settings) ${error.message}`,
+		}));
+}
+
+/** The settings file of `scope` when it could not be read, for a start that no TUI follows: the TUI's report names it. */
+export function unreadSettings(settingsManager: SettingsManager, scope: SettingsScope): AgentSessionDiagnostic[] {
+	const error = settingsManager.getLoadError(scope);
+	return error === null ? [] : [{ type: "warning", message: settingsJsonErrorText(error) }];
 }
 
 export function reportDiagnostics(diagnostics: readonly AgentSessionDiagnostic[]): void {

@@ -10,15 +10,7 @@
 
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import type { ToolPresentation } from "@hansjm10/volt-protocol";
-import {
-	type Component,
-	createRenderFrame,
-	getCapabilities,
-	onAnimationTick,
-	type RenderFrame,
-	type TUI,
-} from "@hansjm10/volt-tui";
-import { convertToPng } from "../../../utils/image-convert.ts";
+import { type Component, createRenderFrame, onAnimationTick, type RenderFrame, type TUI } from "@hansjm10/volt-tui";
 import type { UiIntentSink } from "../ui-node/intents.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
 import { runningOrbitAnimates } from "./art/running-orbit.ts";
@@ -65,16 +57,9 @@ export class ToolCallRow implements Component {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private card: ToolCard;
-	/**
-	 * What terminals that place PNG only show of the result's other images, by source data: the PNG version, or the
-	 * image itself, which the card then describes in a line, when it does not convert, as WebP does not.
-	 */
-	private readonly converted = new Map<string, ToolCardImage>();
 	private ticker: ReturnType<typeof setInterval> | undefined;
 	/** Ends the redraws of the running call's mark as it orbits. */
 	private endOrbit: (() => void) | undefined;
-	/** Image conversions still running: the row shows their images once they finish. */
-	private conversions = 0;
 	private disposed = false;
 
 	constructor(toolName: string, ui: TUI, options: ToolCallRowOptions = {}) {
@@ -97,13 +82,12 @@ export class ToolCallRow implements Component {
 	}
 
 	/**
-	 * Whether the row no longer changes on its own: the call is done, its images converted, and its work ended with
-	 * its last output shown. It judges the work the card draws, not the work as it is now: what changed since is not
-	 * in the card yet.
+	 * Whether the row no longer changes on its own: the call is done and its work ended with its last output shown.
+	 * It judges the work the card draws, not the work as it is now: what changed since is not in the card yet.
 	 */
 	get settled(): boolean {
 		if (this.disposed) return true;
-		if (this.current.state !== "done" || this.conversions > 0) return false;
+		if (this.current.state !== "done") return false;
 		return this.card.work.every((work) => ENDED_WORK_STATUSES.has(work.status) && work.reading !== true);
 	}
 
@@ -134,7 +118,6 @@ export class ToolCallRow implements Component {
 				this.ui.requestRender();
 			});
 		}
-		if (update.state === "done") this.convertImages();
 		this.sync();
 	}
 
@@ -175,7 +158,6 @@ export class ToolCallRow implements Component {
 		this.stopTicker();
 		this.stopOrbit();
 		this.card.dispose();
-		this.converted.clear();
 	}
 
 	render(width: number): RenderFrame {
@@ -240,40 +222,17 @@ export class ToolCallRow implements Component {
 		return state === "running" ? Math.max(0, Date.now() - startedAt) : undefined;
 	}
 
-	/** The result's images: where the terminal places PNG only, the other formats once their conversion ended. */
+	/** The result's images, passed directly to the TUI image pipeline. */
 	private images(): ToolCardImage[] {
 		if (this.current.state !== "done") return [];
-		const pngOnly = getCapabilities().images === "kitty" || getCapabilities().images === "sixel";
-		return (this.current.content ?? []).flatMap((block): ToolCardImage[] => {
+		const images = (this.current.content ?? []).flatMap((block): ToolCardImage[] => {
 			if (block.type !== "image" || !IMAGE_MIME_TYPES.has(block.mimeType)) return [];
-			if (!pngOnly || block.mimeType === "image/png") {
-				return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
-			}
-			const converted = this.converted.get(block.data);
-			return converted === undefined ? [] : [converted];
+			return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
 		});
-	}
-
-	/** Convert the result's non-PNG images for terminals that place PNG only; each image converts once. */
-	private convertImages(): void {
-		const caps = getCapabilities();
-		if (caps.images !== "kitty" && caps.images !== "sixel") return;
-		for (const block of this.current.content ?? []) {
-			if (block.type !== "image" || block.mimeType === "image/png" || this.converted.has(block.data)) continue;
-			const source = block.data;
-			this.conversions++;
-			void convertToPng(source, block.mimeType)
-				.then((converted) => {
-					if (this.disposed) return;
-					const { data, mimeType } = converted ?? block;
-					this.converted.set(source, { data, mimeType: mimeType as ToolCardImage["mimeType"] });
-					this.sync();
-				})
-				.catch(() => {})
-				.finally(() => {
-					this.conversions--;
-					if (!this.disposed) this.ui.requestRender();
-				});
-		}
+		// Only presentVideoRead supplies a timestamp list in place of a multi-frame gallery.
+		const frameList =
+			this.toolName === "video_read" &&
+			this.presentation?.body?.some((node) => node.key === "video_read:timestamps");
+		return frameList && images.length > 1 ? [] : images;
 	}
 }

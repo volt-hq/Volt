@@ -8,7 +8,6 @@ import {
 	type TerminalCapabilities,
 	visibleWidth,
 } from "@hansjm10/volt-tui";
-import png from "@jimp/js-png";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIrohRemotePresetAccess, type IrohRemoteAccessPresetName } from "../src/core/remote/iroh/access-grant.ts";
 import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS, IROH_REMOTE_ALPN } from "../src/core/remote/iroh/protocol.ts";
@@ -30,6 +29,7 @@ import {
 	type RemotePairingHandle,
 } from "../src/modes/interactive/components/remote-control-center.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { decodeRgbaPng } from "./utilities/test-images.ts";
 
 type RemoteStatus = Extract<ControlResponse, { type: "status_result" }>;
 type PairingProgress = Extract<ControlEvent, { type: "pairing_progress" }>;
@@ -353,7 +353,7 @@ function decodeKittyPng(sequence: string): { data: Buffer; width: number; height
 		.filter((chunk) => chunk.startsWith("\x1b_G"))
 		.map((chunk) => chunk.slice(chunk.indexOf(";") + 1))
 		.join("");
-	return png().decode(Buffer.from(base64, "base64"));
+	return decodeRgbaPng(Buffer.from(base64, "base64"));
 }
 
 describe("RemoteControlCenterComponent", () => {
@@ -1445,7 +1445,7 @@ describe("RemoteControlCenterComponent", () => {
 
 			const placement = component.render(80).images[0]!;
 			expect(placement).toMatchObject({ protocol: "kitty", top: 1 });
-			const image = decodeKittyPng(placement.sequence);
+			const image = decodeKittyPng(placement.renderSequence(placement.hiddenTopRows, placement.rows)!);
 			// A canvas that exactly fills its cells is displayed 1:1 instead of being resampled.
 			expect(image.width).toBe(placement.columns * 9);
 			expect(image.height).toBe(placement.rows * 18);
@@ -1486,8 +1486,8 @@ describe("RemoteControlCenterComponent", () => {
 
 	it("falls back to text QR guidance when the terminal cannot draw the pairing image", async () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
-		// A single 1100 px cell already exceeds the Sixel raster budget, so the image render fails.
-		setCellDimensions({ widthPx: 1100, heightPx: 1100 });
+		// A 16_500 px cell exceeds the terminal image dimension limit (16_384 px), so image rendering falls back.
+		setCellDimensions({ widthPx: 16_500, heightPx: 20 });
 		const ticket = managedRelayTicket();
 		const backend = new FakeBackend({ kind: "online", status: status() });
 		const { component } = createComponent(backend, 24);

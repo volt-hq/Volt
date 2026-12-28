@@ -5,6 +5,8 @@
  * The conversation shows again once the load ended.
  */
 
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { type Component, setKeybindings } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
@@ -13,6 +15,7 @@ import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { getCurrentThemeName, stopThemeWatcher } from "../../src/core/theme/runtime.ts";
 import { createInteractiveTui, InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
 import type * as ToolsManager from "../../src/utils/tools-manager.ts";
+import { createCliDirs } from "../cli-process.ts";
 import {
 	createTuiHarness,
 	type TuiHarness,
@@ -52,9 +55,9 @@ afterEach(async () => {
 		mode.stop("resume-hint");
 		stopThemeWatcher();
 		setKeybindings(new KeybindingsManager());
-		vi.unstubAllEnvs();
 	}
 	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 });
 
@@ -100,25 +103,37 @@ async function startup(
 	return { harness, mode, terminal, shown };
 }
 
+/** Keep the conversation from opening or failing until the user has typed on the startup screen. */
+async function startWithDraft(
+	{ harness, mode, terminal, shown }: Awaited<ReturnType<typeof startup>>,
+	draft: string,
+	failure?: Error,
+): Promise<void> {
+	const open = harness.connector.open.bind(harness.connector);
+	vi.spyOn(harness.connector, "open").mockImplementationOnce(async (...opening) => {
+		await vi.waitFor(async () => {
+			const loading = await shown();
+			expect(loading).toContain("Starting Volt");
+			expect(loading).toMatch(BOLT);
+			expect(loading).not.toContain(EDITOR_PLACEHOLDER);
+		});
+		terminal.sendInput(draft);
+		if (failure) throw failure;
+		return open(...opening);
+	});
+	await mode.init();
+}
+
 describe("the TUI's loading screen", () => {
 	it.each(["regular", "fullscreen"] as const)(
 		"shows from startup until the conversation does, keeping what is typed meanwhile (%s)",
 		async (tuiMode) => {
-			const { mode, terminal, shown } = await startup(tuiMode);
-
-			const started = mode.init();
-			await vi.waitFor(async () => {
-				const loading = await shown();
-				expect(loading).toContain("Starting Volt");
-				expect(loading).toMatch(BOLT);
-				expect(loading).not.toContain(EDITOR_PLACEHOLDER);
-			});
-			terminal.sendInput("typed early");
-			await started;
+			const fixture = await startup(tuiMode);
+			await startWithDraft(fixture, "typed early");
 
 			await vi.waitFor(
 				async () => {
-					const conversation = await shown();
+					const conversation = await fixture.shown();
 					expect(conversation).toContain("typed early");
 					expect(conversation).not.toContain("Starting Volt");
 					expect(conversation).not.toMatch(BOLT);
@@ -127,6 +142,48 @@ describe("the TUI's loading screen", () => {
 			);
 		},
 	);
+
+	it("applies the detected theme without saving over broken global settings and reports the file once (#1884)", async () => {
+		const home = createCliDirs().root;
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("USERPROFILE", home);
+		vi.stubEnv("COLORFGBG", "0;15");
+		const broken = '{"theme":';
+		const { harness, mode, terminal, shown } = await startup("regular", {
+			beforeCreate: (manager) => writeFileSync(join(manager.getCwd(), "settings.json"), broken),
+		});
+		terminal.resize(200, 50);
+		await mode.init();
+		await vi.waitFor(async () => expect(await shown()).toContain(EDITOR_PLACEHOLDER), { timeout: 5_000 });
+		const path = join(harness.tempDir, "settings.json");
+		const output = terminal.getScrollBuffer().join("\n");
+		expect(output.split("settings.json error: Unexpected end of JSON input")).toHaveLength(2);
+		expect(output.split(`File: ${path}`)).toHaveLength(2);
+		expect(getCurrentThemeName()).toBe("light");
+		expect(readFileSync(path, "utf8")).toBe(broken);
+	});
+
+	it("reports the settings error once when the daemon cannot start and returns the draft (#1884)", async () => {
+		const fixture = await startup("regular");
+		const { harness, terminal } = fixture;
+		terminal.resize(200, 50);
+		const reason = "Expected double-quoted property name in JSON";
+		const path = join(harness.tempDir, "settings.json");
+		const message = `The Volt daemon does not start. settings.json error: ${reason}\n\nFile: ${path}`;
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+
+		await expect(startWithDraft(fixture, "unsent draft", new Error(message))).rejects.toThrow("exit 1");
+		await terminal.flush();
+		const written = stderr.mock.calls.map(([chunk]) => chunk).join("");
+		expect(written).toContain(`Volt could not open its conversation: ${message}\n`);
+		expect(written).toContain("Unsent input (not submitted before volt exited):\nunsent draft\n");
+		const output = [...terminal.getScrollBuffer(), written].join("\n");
+		expect(output.split(reason)).toHaveLength(2);
+		expect(output.split(path)).toHaveLength(2);
+	});
 
 	it("stays at startup until the conversation's host finished starting, showing what it waits for", async () => {
 		const { harness, mode, shown } = await startup("regular");

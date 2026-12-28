@@ -6,7 +6,7 @@ import type { Api, ImageContent, Model } from "@hansjm10/volt-ai";
 import { type Static, Type } from "typebox";
 import { getAgentDir, VERSION } from "../../config.ts";
 import { writeDurableAtomicFile } from "../../utils/durable-atomic-write.ts";
-import { decodeImageToPng } from "../../utils/image-codec.ts";
+import { convertImageBytesToPng, isImageCodecAvailable } from "../../utils/image-convert.ts";
 import { detectSupportedImageMimeType } from "../../utils/mime.ts";
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
@@ -170,7 +170,7 @@ async function normalizeReferenceImage(data: Uint8Array, description: string): P
 	if (detectedMimeType !== "image/gif") {
 		return `data:${detectedMimeType};base64,${Buffer.from(data).toString("base64")}`;
 	}
-	const png = await decodeImageToPng(data);
+	const png = await convertImageBytesToPng(data);
 	if (!png) {
 		throw new Error(`${description} could not be converted from GIF to PNG`);
 	}
@@ -360,6 +360,11 @@ export function createImageGenToolDefinition(
 			if (!context.apiKey) {
 				throw new Error(`image_gen requires authentication for ${context.model.provider}/${context.model.id}`);
 			}
+			if (!isImageCodecAvailable()) {
+				throw new Error(
+					"image_gen requires the @hansjm10/volt-image native image codec, which is unavailable in this installation",
+				);
+			}
 
 			const requestedPaths = params.referenced_image_paths ?? [];
 			const requestedConversationImageCount = params.num_last_images_to_include;
@@ -464,7 +469,7 @@ export function createImageGenToolDefinition(
 			if (detectSupportedImageMimeType(imageBytes) !== "image/png") {
 				throw new Error("OpenAI Codex image generation returned non-PNG image data");
 			}
-			if (!(await decodeImageToPng(imageBytes))) {
+			if (!(await convertImageBytesToPng(imageBytes))) {
 				throw new Error("OpenAI Codex image generation returned malformed PNG image data");
 			}
 

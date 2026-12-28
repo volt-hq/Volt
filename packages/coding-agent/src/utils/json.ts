@@ -1,8 +1,26 @@
-/** Strip `//` line comments and trailing commas from JSON, leaving string literals untouched. */
+/** A JSON file's read or syntax error without V8's excerpts, which can include credentials. */
+export function jsonFileErrorReason(error: unknown): string {
+	if (!(error instanceof SyntaxError)) return error instanceof Error ? error.message : String(error);
+	const { message } = error;
+	if (message.startsWith("Unexpected token")) {
+		const location = message.match(/ at position \d+(?: \(line \d+ column \d+\))?$/)?.[0] ?? "";
+		return `Unexpected token in JSON${location}`;
+	}
+	return message.endsWith(" is not valid JSON") ? "Invalid JSON" : message;
+}
+
+/** Blank `//` comments and trailing commas without moving JSON.parse diagnostics or changing strings. */
 export function stripJsonComments(input: string): string {
-	return input
-		.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, (m) => (m[0] === '"' ? m : ""))
-		.replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (m, tail) => tail ?? (m[0] === '"' ? m : ""));
+	const json = input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*/g, (token) =>
+		token[0] === '"' ? token : " ".repeat(token.length),
+	);
+	return json.replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, (token, offset: number) => {
+		if (token !== ",") return token;
+		// A comma where a member or value is missing, as in {,} or [,], isn't trailing.
+		let previous = offset - 1;
+		while (previous >= 0 && /\s/.test(json[previous])) previous--;
+		return previous >= 0 && !"[{,:".includes(json[previous]) ? " " : ",";
+	});
 }
 
 /** `T` with each property that may be `undefined` made optional and its `undefined` removed from the type. */

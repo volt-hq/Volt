@@ -19,7 +19,7 @@ import type {
 	CodeModeScriptFailure,
 	CodeModeScriptSuccess,
 } from "../../src/core/code-mode/runtime.ts";
-import { decodeImage, encodeJpeg, encodePng, resizeDecodedImage } from "../../src/utils/image-codec.ts";
+import { encodeSolidPng, TINY_JPEG_1X1 } from "../utilities/test-images.ts";
 import { bridgeValue } from "./values.ts";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
@@ -378,8 +378,7 @@ describe("code mode result rendering of shown images", () => {
 	});
 
 	it("sends an image as the format its bytes hold and saves it with that format's extension", async () => {
-		const jpeg = await encodeJpeg(await decodeImage(Buffer.from(PNG_1X1, "base64")), 80);
-		const data = Buffer.from(jpeg).toString("base64");
+		const data = TINY_JPEG_1X1;
 		const rendered = await show(received(data, "image/png"));
 		expect(imageBlock(rendered)).toStrictEqual({ type: "image", data, mimeType: "image/jpeg" });
 		const path = rendered.shownImages[0]?.path as string;
@@ -389,7 +388,7 @@ describe("code mode result rendering of shown images", () => {
 	});
 
 	it("resizes an image beyond the inline limits, and sends it unchanged when resizing is off", async () => {
-		const wide = await encodePng(resizeDecodedImage(await decodeImage(Buffer.from(PNG_1X1, "base64")), 2500, 10));
+		const wide = encodeSolidPng(2500, 10);
 		const data = Buffer.from(wide).toString("base64");
 		const image = received(data, "image/png", { width: 2500, height: 10, path: "/wide.png" });
 		const resized = await show(image);

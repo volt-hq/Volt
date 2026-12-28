@@ -63,6 +63,11 @@ function createConfig(personality: Personality): SettingsConfig {
 
 function createCallbacks(onPersonalityChange: (personality: Personality) => void): SettingsCallbacks {
 	return {
+		onEdit(edit) {
+			edit.write();
+			edit.settleWrite(true);
+			edit.finish(edit.requested, undefined);
+		},
 		onAutoCompactChange: () => {},
 		onCompactionThresholdChange: () => {},
 		onPersonalityChange,
@@ -113,7 +118,9 @@ describe("SettingsSelectorComponent", () => {
 					onTurnDoneAlertChange: () => {},
 					onPromptCacheKeepAliveChange: () => {},
 				};
-				for (const name of Object.keys(callbacks) as (keyof SettingsCallbacks)[]) callbacks[name] = onCallback;
+				for (const name of Object.keys(callbacks) as (keyof SettingsCallbacks)[]) {
+					if (name !== "onEdit") callbacks[name] = onCallback;
+				}
 				const config = createConfig("default");
 				config.promptCacheKeepAlive = { enabled: true, idleWindowMs: 0 };
 				const selector = new SettingsSelectorComponent(config, callbacks);

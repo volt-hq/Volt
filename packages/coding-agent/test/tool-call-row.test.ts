@@ -5,7 +5,14 @@ import { resetCapabilitiesCache, setCapabilities, setCellDimensions, type TUI, v
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CustomMessage } from "../src/core/messages.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
-import { presentBackground, presentBash, presentRead, presentWrite } from "../src/core/tools/presenters.ts";
+import {
+	presentBackground,
+	presentBash,
+	presentDisplayImage,
+	presentRead,
+	presentVideoRead,
+	presentWrite,
+} from "../src/core/tools/presenters.ts";
 import {
 	HOST_UI_POLICY,
 	presentToolCall,
@@ -16,7 +23,6 @@ import { PresentedMessageComponent } from "../src/modes/interactive/components/p
 import { ToolCallRow, type ToolCallRowOptions } from "../src/modes/interactive/components/tool-call-row.ts";
 import type { ToolCardWork } from "../src/modes/interactive/ui-node/tool-card.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
-import * as imageConvert from "../src/utils/image-convert.ts";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
@@ -173,6 +179,71 @@ describe("host-presented tool rows", () => {
 		component.setShowImages(false);
 		expect(component.render(80).images.length).toBe(0);
 		component.dispose();
+	});
+
+	it("expands video timestamps without a gallery and previews only isolated frames", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+		const frames = (timestamps: number[]): Omit<ToolPresentInput, "cwd"> => ({
+			args: { path: "flash.webm", start_seconds: 0, end_seconds: 0.05 },
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: timestamps.flatMap((s, i) => [
+					{ type: "text" as const, text: `Frame ${i + 1} at ${s} s (1x1)` },
+					{ type: "image" as const, data: PNG, mimeType: "image/png" },
+				]),
+				details: { metadata: {}, width: 1, height: 1, timestamps },
+				isError: false,
+				partial: false,
+			},
+		});
+		const multiple = frames([0, 0.033]);
+		const { component } = row("video_read", presentVideoRead, multiple);
+		expect(text(component)).toContain("[0, 0.05) s · every frame · 2 frames · 1x1");
+		expect(text(component)).not.toContain("Frame 2");
+		expect(component.render(80).images).toHaveLength(0);
+		component.setExpanded(true);
+		expect(text(component)).toContain("Frame 2 at 0.033 s");
+		expect(component.render(80).images).toHaveLength(0);
+		update(component, presentVideoRead, frames([0.033]));
+		expect(component.render(80).images).toHaveLength(1);
+		component.setShowImages(false);
+		expect(component.render(80).images).toHaveLength(0);
+		component.dispose();
+		const display = row("display_image", presentDisplayImage, {
+			...multiple,
+			args: { paths: ["a.png", "b.png"] },
+		}).component;
+		expect(display.render(80).images).toHaveLength(2);
+		display.dispose();
+	});
+
+	it("shows multiple images from a replacement named video_read with its own or generic presentation", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+		const custom: ToolPresenter = () => ({
+			title: "Comparison",
+			body: [{ type: "text", key: "timestamps", text: "Before and after" }],
+		});
+		// A replacement without its own presenter can inherit presentVideoRead, including during replay.
+		for (const present of [custom, undefined, presentVideoRead]) {
+			const { component } = row("video_read", present, {
+				args: {},
+				argsComplete: true,
+				state: "done",
+				result: {
+					content: [PNG, PNG].map((data) => ({ type: "image", data, mimeType: "image/png" })),
+					details: { metadata: { name: "comparison" }, timestamps: [0, 0.5] },
+					isError: false,
+					partial: false,
+				},
+			});
+			expect(component.render(80).images).toHaveLength(2);
+			component.setExpanded(true);
+			expect(component.render(80).images).toHaveLength(2);
+			component.setShowImages(false);
+			expect(component.render(80).images).toHaveLength(0);
+			component.dispose();
+		}
 	});
 
 	it("shows the work its call started, live, and its output", () => {
@@ -344,10 +415,10 @@ describe("host-presented tool rows", () => {
 		component.dispose();
 	});
 
-	it("converts a non-PNG result image before Sixel shows it", async () => {
+	it("renders a non-PNG result image directly in Sixel", () => {
 		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
-		const { component, requestRender } = row("custom_tool", undefined, {
+		const { component } = row("custom_tool", undefined, {
 			args: {},
 			argsComplete: true,
 			state: "done",
@@ -360,17 +431,18 @@ describe("host-presented tool rows", () => {
 			},
 		});
 		try {
-			expect(component.render(120).lines.join("\n")).not.toContain("\x1bP0;1;0q");
-			requestRender.mockClear();
-			await vi.waitFor(() => expect(component.render(120).lines.join("\n")).toContain("\x1bP0;1;0q"));
-			expect(requestRender).toHaveBeenCalled();
+			const frame = component.render(120);
+			expect(frame.images).toHaveLength(1);
+			const placement = frame.images[0]!;
+			expect(placement.protocol).toBe("sixel");
+			expect(placement.renderSequence(0, placement.rows)).toContain("\x1bP0;1;0q");
 		} finally {
 			component.dispose();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
 
-	it("describes an image it cannot convert where the terminal places PNG only", async () => {
+	it("renders WebP inline and describes an unrenderable image", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		const { component } = row("custom_tool", undefined, {
 			args: {},
@@ -380,45 +452,37 @@ describe("host-presented tool rows", () => {
 				content: [
 					{ type: "image", mimeType: "image/png", data: PNG },
 					{ type: "image", mimeType: "image/webp", data: WEBP },
+					{ type: "image", mimeType: "image/webp", data: Buffer.from("not-a-valid-webp").toString("base64") },
 				],
 				isError: false,
 				partial: false,
 			},
 		});
 		try {
-			await vi.waitFor(() => expect(component.settled).toBe(true));
-			expect(component.render(80).images).toHaveLength(1);
-			expect(text(component)).toContain("[Image: [image/webp] 1x1]");
+			expect(component.settled).toBe(true);
+			expect(component.render(80).images).toHaveLength(2);
+			expect(text(component)).toContain("[Image: [image/webp]]");
 		} finally {
 			component.dispose();
 		}
 	});
 
-	it("does not apply or render-request a conversion after disposal", async () => {
+	it("renders empty after disposal", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
-		const conversion = Promise.withResolvers<{ data: string; mimeType: string } | null>();
-		vi.spyOn(imageConvert, "convertToPng").mockReturnValue(conversion.promise);
-		try {
-			const { component, requestRender } = row("custom_tool", undefined, {
-				args: {},
-				argsComplete: true,
-				state: "done",
-				result: {
-					content: [{ type: "image", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP8=" }],
-					isError: false,
-					partial: false,
-				},
-			});
-			requestRender.mockClear();
-			component.dispose();
-			conversion.resolve({ data: PNG, mimeType: "image/png" });
-			await conversion.promise;
-			await Promise.resolve();
-			expect(requestRender).not.toHaveBeenCalled();
-			expect(component.render(80).lines).toEqual([]);
-		} finally {
-			vi.restoreAllMocks();
-		}
+		const { component, requestRender } = row("custom_tool", undefined, {
+			args: {},
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [{ type: "image", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP8=" }],
+				isError: false,
+				partial: false,
+			},
+		});
+		requestRender.mockClear();
+		component.dispose();
+		expect(requestRender).not.toHaveBeenCalled();
+		expect(component.render(80).lines).toEqual([]);
 	});
 });
 

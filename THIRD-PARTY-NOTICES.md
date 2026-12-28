@@ -45,6 +45,17 @@ native adapter, so a standalone executable cannot host `volt daemon` or
 provide remote/iOS access. Use the npm package or a source checkout for those
 features.
 
+`@hansjm10/volt-tui` and `@hansjm10/volt-coding-agent` require
+`@hansjm10/volt-image@0.2.2` (MIT OR Apache-2.0), Volt's pure-Rust Node-API
+image probing, resizing, PNG conversion, and terminal graphics encoder; npm
+selects its optional native platform package across all eight supported targets,
+and standalone archives stage the matching platform prebuild under
+`native/volt-image/prebuilds/` alongside `LICENSES/volt-image-LICENSE-{MIT,APACHE}.txt`
+and the checksum-pinned Rust dependency license tree under `LICENSES/volt-image-rust/`
+(recorded in `compliance/volt-image.json`). Installing with `--omit=optional`
+disables native image resizing/conversion and falls back to text image
+descriptions.
+
 This notice is not a substitute for the applicable license texts or the
 release owner's review. Before creating a public release tag, verify the
 runtime archive checksum, generated metafile and license manifest, copied

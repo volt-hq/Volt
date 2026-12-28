@@ -28,13 +28,6 @@
 				"source": "https://github.com/TooTallNate/node-data-uri-to-buffer/blob/85cd8c854aefbf1bb636789d80364cfac8ea1583/README.md#license",
 				"sha256": "1915735866a7729128309d7038564aa432c4ec0f7105f3d3e2bf1597d0d1330f"
 			}
-		],
-		"omggif@1.0.10": [
-			{
-				"path": "compliance/npm-license-overrides/omggif-README-LICENSE",
-				"source": "https://registry.npmjs.org/omggif/-/omggif-1.0.10.tgz#README",
-				"sha256": "fc7d762e0ebf8720d0a03cf00058aaa3a198347e9651be2f50a25e3b3ec13985"
-			}
 		]
 	}
 }

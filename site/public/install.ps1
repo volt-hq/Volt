@@ -184,13 +184,15 @@ function Install-BinaryVolt {
 
         $requiredFiles = $executables + @(
             "package.json",
-            "image-resize-worker.cjs",
             "binary-metafile.json",
             "binary-license-manifest.json",
             "standalone-build-manifest.json",
             "standalone-file-manifest.json",
             "LICENSES\node-v22.23.1-LICENSE.txt"
         )
+        if ($sums -eq $v095Sums) {
+            $requiredFiles += "image-resize-worker.cjs"
+        }
         foreach ($required in $requiredFiles) {
             if (-not (Test-Path -LiteralPath (Join-Path $extractedDirectory $required) -PathType Leaf)) {
                 Fail "release archive is missing $required"

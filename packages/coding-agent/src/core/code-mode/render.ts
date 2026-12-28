@@ -1108,10 +1108,7 @@ async function modelImage(
 	const resized = await resizeImage(bytes, format);
 	if (!resized) {
 		return {
-			notShown:
-				format === "image/webp"
-					? "WebP exceeds the inline limits and Volt does not include a local WebP resize codec"
-					: "it could not be resized below the inline image size limit",
+			notShown: "it could not be resized below the inline image size limit",
 		};
 	}
 	const from = resized.wasResized ? ` (resized from ${resized.originalWidth}x${resized.originalHeight})` : "";

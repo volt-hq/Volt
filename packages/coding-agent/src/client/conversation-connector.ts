@@ -33,10 +33,17 @@
  * meanwhile (#1814). A connector that reconnects tries the way back again as
  * it does after a lost connection, until the client is there or the host says
  * that the conversation cannot be opened; it does not try the target again.
+ *
+ * An open can take long: a conversation another process has open is waited
+ * for. Until the target of a move is open, the client can give the move up
+ * (`onMoving`), which leads it back the same way (#1850). The connector may
+ * go on with that open: what it still opens is closed, and nothing it says or
+ * asks reaches the client.
  */
 
 import type { BuiltinIntentName, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import type { RpcTransport } from "../core/protocol/transport/transport.ts";
+import type { SettingsManager } from "../core/settings-manager.ts";
 import type { WorkspaceRegistration } from "../daemon/control-protocol.ts";
 import type { DaemonProbeResult, EnsureDaemonResult, WaitForDaemonExitOptions } from "../daemon/spawn.ts";
 import { ProtocolClient, type ProtocolClientDisconnected, type ProtocolClientOptions } from "./protocol-client.ts";
@@ -86,6 +93,8 @@ const SESSION_CHANGE_REASONS = new Map<string, SessionChangeCause["reason"]>([
 
 /** What the client hears from the host of the conversations it opens beside the protocol, and what the host asks it. */
 export interface ConnectorOpenOptions {
+	/** Aborted once the client gave this open up: it takes no conversation from it anymore, and answers nothing it asks. */
+	readonly signal?: AbortSignal;
 	/** An extension asked to shut down (`ctx.shutdown()`). */
 	readonly onShutdownRequested?: () => void;
 	/** The conversation the client is on lost its log. */
@@ -101,11 +110,18 @@ export interface ConnectorOpenOptions {
 	readonly askWorkspaceRegistration?: (directory: string) => Promise<WorkspaceRegistration | undefined>;
 	/**
 	 * A question the host opening the conversation asks before it is open:
-	 * its project trust prompt, or a `project_trust` hook's dialog. Show it
-	 * until the user answers or `signal` aborts (the open ended); undefined
-	 * answers nothing.
+	 * its project trust prompt, a `project_trust` hook's dialog, or the
+	 * daemon's whether to continue one whose folder is gone in the client's.
+	 * Show it until the user answers or `signal` aborts (the open ended);
+	 * undefined answers nothing.
 	 */
 	readonly askHostRequest?: (request: HostPromptRequest, signal: AbortSignal) => Promise<HostResponse | undefined>;
+	/**
+	 * What the client tells its user about a conversation it opened, once its
+	 * host said where it runs: that it still runs in another folder than the
+	 * one the user continues in.
+	 */
+	readonly onNotice?: (notice: string) => void;
 }
 
 /**
@@ -132,7 +148,8 @@ export interface OpenedConversation {
 	/**
 	 * Told the folder the conversation runs in, once the client asked its host:
 	 * one that was open already may run in another than the connector opened it
-	 * with, and it opens there again after a lost connection.
+	 * with, and it opens there again after a lost connection, unless that
+	 * folder is gone.
 	 */
 	readonly runsIn?: (cwd: string) => void;
 }
@@ -149,7 +166,13 @@ export interface ConnectorDaemon {
 	waitForExit(options: WaitForDaemonExitOptions): Promise<"exited" | "timeout">;
 }
 
+/** Internal to the terminal and loopback connector: an embedded host need not use the terminal's settings file. */
+export const readInProcessSettings = Symbol("readInProcessSettings");
+
 export interface ConversationConnector {
+	[readInProcessSettings]?(
+		sessionId: string,
+	): Promise<Pick<SettingsManager, "getGlobalSettings" | "getLoadError" | "getActiveProfile">>;
 	/**
 	 * Whether the client's conversations keep running after it quits (daemon
 	 * workers): quitting while a turn runs offers to leave it running.
@@ -205,11 +228,16 @@ export interface ReconnectAttempt {
 
 export interface ConnectThroughOptions
 	extends Omit<ProtocolClientOptions, "followMoves" | "resumeAfterLoss">,
-		ConnectorOpenOptions {
+		Omit<ConnectorOpenOptions, "signal"> {
 	/** Called with the client before it says hello, so the caller observes its changes from the first. */
 	readonly onClient?: (client: ProtocolClient) => void;
 	/** Called with each conversation the connector opened for the client: the startup one, then each one a move led to. */
 	readonly onOpened?: (opened: OpenedConversation) => void;
+	/**
+	 * The connector opens the target of a move the client can go back from: `giveUp` ends the wait for it and leads the
+	 * client back to the conversation it left, without `onMoveFailed`. It works until `onOpened`.
+	 */
+	readonly onMoving?: (giveUp: () => void) => void;
 	/** The connector opens the client's conversation again (a lost connection, a failed way back): each attempt. */
 	readonly onReconnecting?: (attempt: ReconnectAttempt) => void;
 	/** The client is connected again, after attempts `onReconnecting` heard of. */
@@ -219,6 +247,9 @@ export interface ConnectThroughOptions
 	/** The client stopped for good: neither a move, its way back, nor a resume could reach its conversation. */
 	readonly onStopped?: (error: Error) => void;
 }
+
+/** What ends the wait for the target of a move the client gave up. */
+const MOVE_GIVEN_UP = new Error("The client gave the move up");
 
 /** How long the client waits before each attempt to reach its conversation again: quick first, at most 5 s. */
 function reconnectDelayMs(attempt: number): number {
@@ -230,7 +261,8 @@ function reconnectDelayMs(attempt: number): number {
  * conversation and connect, then follow each move by opening its target and
  * connecting again. Resolves once the client caught up with the startup
  * conversation. A move whose target cannot be opened or reached leads the
- * client back to the conversation it left. The client stops when that one
+ * client back to the conversation it left, as giving the move up does
+ * (`onMoving`). The client stops when that one
  * cannot be reached either: at the first failure, or, through a connector
  * that reconnects, once opening it again will not help. A stopped client
  * follows no move.
@@ -242,11 +274,13 @@ export async function connectThrough(
 	const {
 		onClient,
 		onOpened,
+		onMoving,
 		onShutdownRequested,
 		onLost,
 		onStatus,
 		askWorkspaceRegistration,
 		askHostRequest,
+		onNotice,
 		onReconnecting,
 		onReconnected,
 		onMoveFailed,
@@ -259,6 +293,7 @@ export async function connectThrough(
 		...(onStatus === undefined ? {} : { onStatus }),
 		...(askWorkspaceRegistration === undefined ? {} : { askWorkspaceRegistration }),
 		...(askHostRequest === undefined ? {} : { askHostRequest }),
+		...(onNotice === undefined ? {} : { onNotice }),
 	};
 	const client = new ProtocolClient({
 		...clientOptions,
@@ -271,9 +306,56 @@ export async function connectThrough(
 		await client.stop(cause);
 		onStopped?.(cause);
 	};
-	/** Open `target` and connect the client there; resolves whether the client is connected. */
-	const reach = async (target: ConnectorTarget, still: () => boolean): Promise<boolean> => {
-		const opened = await connector.open(target, openOptions);
+	/** Tell the connector in which folder the conversation it opened runs, once the client is connected there. */
+	const reportFolder = ({ runsIn, sessionId }: OpenedConversation): void => {
+		if (runsIn === undefined) return;
+		void client
+			.query("conversation_info", undefined, { conversation: sessionId })
+			.then(({ cwd }) => runsIn(cwd))
+			.catch(() => undefined);
+	};
+	/** What an open the client can give up tells and asks it: nothing once `signal` aborted. */
+	const untilGivenUp = (signal: AbortSignal): ConnectorOpenOptions => ({
+		...openOptions,
+		signal,
+		...(onStatus === undefined
+			? {}
+			: {
+					onStatus: (status) => {
+						if (!signal.aborted) onStatus(status);
+					},
+				}),
+		...(askWorkspaceRegistration === undefined
+			? {}
+			: {
+					askWorkspaceRegistration: async (directory) =>
+						signal.aborted ? undefined : askWorkspaceRegistration(directory),
+				}),
+		...(askHostRequest === undefined
+			? {}
+			: {
+					askHostRequest: async (request, ended) => (signal.aborted ? undefined : askHostRequest(request, ended)),
+				}),
+	});
+	/**
+	 * Open `target` and connect the client there; resolves whether the client is connected. Rejects with
+	 * `MOVE_GIVEN_UP` when `signal` aborts before the target is open.
+	 */
+	const reach = async (target: ConnectorTarget, still: () => boolean, signal?: AbortSignal): Promise<boolean> => {
+		const opening = connector.open(target, signal === undefined ? openOptions : untilGivenUp(signal));
+		if (signal !== undefined) {
+			const givenUp = new Promise<void>((resolve) =>
+				signal.addEventListener("abort", () => resolve(), { once: true }),
+			);
+			await Promise.race([opening, givenUp]).catch(() => undefined);
+			if (signal.aborted) {
+				// The open goes on without the client, which may even open the same conversation again meanwhile.
+				void opening.then(({ transport }) => transport.close()).catch(() => undefined);
+				onStatus?.(undefined);
+				throw MOVE_GIVEN_UP;
+			}
+		}
+		const opened = await opening;
 		if (!still()) {
 			// The client stopped, or moved on, meanwhile.
 			await opened.transport.close();
@@ -281,13 +363,7 @@ export async function connectThrough(
 		}
 		onOpened?.(opened);
 		await client.connect(opened.transport);
-		const { runsIn, sessionId } = opened;
-		if (runsIn !== undefined) {
-			void client
-				.query("conversation_info", undefined, { conversation: sessionId })
-				.then(({ cwd }) => runsIn(cwd))
-				.catch(() => undefined);
-		}
+		reportFolder(opened);
 		return true;
 	};
 	/**
@@ -327,6 +403,8 @@ export async function connectThrough(
 		const reason = moved === undefined ? undefined : SESSION_CHANGE_REASONS.get(moved.intent);
 		const cause: SessionChangeCause | undefined =
 			moved === undefined || reason === undefined ? undefined : { reason, previousSessionId: moved.from };
+		const attempt = new AbortController();
+		if (source !== undefined && source !== target) onMoving?.(() => attempt.abort());
 		try {
 			await reach(
 				{
@@ -336,6 +414,7 @@ export async function connectThrough(
 					...(moved?.cwdOverride === undefined ? {} : { cwdOverride: moved.cwdOverride }),
 				},
 				() => client.moving === target,
+				attempt.signal,
 			);
 		} catch (error) {
 			// A lost connection to the target resumes there.
@@ -344,7 +423,9 @@ export async function connectThrough(
 				await stop(error);
 				return;
 			}
-			onMoveFailed?.(error instanceof Error ? error : new Error(String(error)), target);
+			if (error !== MOVE_GIVEN_UP) {
+				onMoveFailed?.(error instanceof Error ? error : new Error(String(error)), target);
+			}
 			client.retarget(source);
 			/** The conversation left, while the client goes back there: a lost connection to it resumes there. */
 			const awaited = () => (!client.disconnected && client.moving === source ? source : undefined);
@@ -396,5 +477,6 @@ export async function connectThrough(
 		await client.stop();
 		throw error;
 	}
+	reportFolder(opened);
 	return client;
 }

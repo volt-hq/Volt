@@ -12,6 +12,7 @@ import type { HostSettingsValues, ScopedModel } from "@hansjm10/volt-protocol";
 import type { AgentSession } from "../agent-session.ts";
 import { configureHttpDispatcher } from "../http-dispatcher.ts";
 import { resolveModelScope } from "../model-resolver.ts";
+import { settleSettingsWrites } from "../settings-manager.ts";
 
 /** The model a `provider/modelId` reference names, split at its first `/`. */
 function modelReference(reference: string): { provider: string; modelId: string } {
@@ -26,24 +27,38 @@ function modelReference(reference: string): { provider: string; modelId: string 
  */
 export async function setHostSettings(session: AgentSession, values: HostSettingsValues): Promise<void> {
 	const settings = session.settingsManager;
-	const { reviewModel, reviewVerifierModel } = values;
+	const {
+		personality,
+		transport,
+		reviewModel,
+		reviewVerifierModel,
+		promptCacheKeepAlive,
+		imageAutoResize,
+		blockImages,
+		httpIdleTimeoutMs,
+		enableInstallTelemetry,
+		warnings,
+	} = values;
 	for (const reference of [reviewModel, reviewVerifierModel]) {
 		if (typeof reference !== "string") continue;
 		const { provider, modelId } = modelReference(reference);
 		if (!session.modelRegistry.find(provider, modelId)) throw new Error(`Model not found: ${reference}`);
 	}
-	if (values.personality !== undefined) settings.setPersonality(values.personality);
-	if (values.transport !== undefined) settings.setTransport(values.transport);
-	if (reviewModel !== undefined) settings.setReviewModel(reviewModel ?? undefined);
-	if (reviewVerifierModel !== undefined) settings.setReviewVerifierModel(reviewVerifierModel ?? undefined);
-	if (values.promptCacheKeepAlive !== undefined) settings.setPromptCacheKeepAlive(values.promptCacheKeepAlive);
-	if (values.imageAutoResize !== undefined) settings.setImageAutoResize(values.imageAutoResize);
-	if (values.blockImages !== undefined) settings.setBlockImages(values.blockImages);
-	if (values.httpIdleTimeoutMs !== undefined) settings.setHttpIdleTimeoutMs(values.httpIdleTimeoutMs);
-	if (values.enableInstallTelemetry !== undefined) settings.setEnableInstallTelemetry(values.enableInstallTelemetry);
-	if (values.warnings !== undefined) settings.setWarnings(values.warnings);
-	await settings.flush();
-	if (values.httpIdleTimeoutMs !== undefined) configureHttpDispatcher(settings.getHttpIdleTimeoutMs());
+	const writes: Array<() => void> = [];
+	if (personality !== undefined) writes.push(() => settings.setPersonality(personality));
+	if (transport !== undefined) writes.push(() => settings.setTransport(transport));
+	if (reviewModel !== undefined) writes.push(() => settings.setReviewModel(reviewModel ?? undefined));
+	if (reviewVerifierModel !== undefined)
+		writes.push(() => settings.setReviewVerifierModel(reviewVerifierModel ?? undefined));
+	if (promptCacheKeepAlive !== undefined) writes.push(() => settings.setPromptCacheKeepAlive(promptCacheKeepAlive));
+	if (imageAutoResize !== undefined) writes.push(() => settings.setImageAutoResize(imageAutoResize));
+	if (blockImages !== undefined) writes.push(() => settings.setBlockImages(blockImages));
+	if (httpIdleTimeoutMs !== undefined) writes.push(() => settings.setHttpIdleTimeoutMs(httpIdleTimeoutMs));
+	if (enableInstallTelemetry !== undefined)
+		writes.push(() => settings.setEnableInstallTelemetry(enableInstallTelemetry));
+	if (warnings !== undefined) writes.push(() => settings.setWarnings(warnings));
+	await settleSettingsWrites(settings, writes);
+	if (httpIdleTimeoutMs !== undefined) configureHttpDispatcher(settings.getHttpIdleTimeoutMs());
 	session.applySettings();
 }
 
