@@ -8,6 +8,8 @@
  * cancelled by an abort and interrupted when the session closes.
  */
 
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol";
@@ -29,6 +31,7 @@ import type { CustomEditor } from "../../src/modes/interactive/components/custom
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
 import { createFakeConversation } from "../utilities/fake-conversation-host.ts";
 import { lastAssistantText, userMessagesForForking } from "../utilities/session-reads.ts";
+import { encodeSolidPng } from "../utilities/test-images.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
 function deferred() {
@@ -547,6 +550,64 @@ describe("AgentSession background jobs", () => {
 			harness.setResponses([fauxAssistantMessage("Next user turn.")]);
 			await harness.session.prompt("Continue");
 			expect(notices(harness)).toHaveLength(0);
+		},
+	);
+
+	it.each(["overflow recovery", "queued follow-up"])(
+		"notifies only for work started after a final reply (%s)",
+		async (scenario) => {
+			const backend = controlledBash();
+			const harness = await setup({
+				initialActiveToolNames: ["bash", "jobs", "present"],
+				settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+				extensionFactories: [
+					(volt) => {
+						volt.on("session_before_compact", ({ preparation }) => ({
+							compaction: {
+								summary: "Show the preview",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+							},
+						}));
+					},
+				],
+			});
+			const { session } = harness;
+			const path = "preview.png";
+			writeFileSync(join(harness.tempDir, path), encodeSolidPng(2, 2));
+			const launch = (command: string) =>
+				fauxAssistantMessage(fauxToolCall("bash", { command, background: true }), { stopReason: "toolUse" });
+			harness.setResponses([
+				launch("old work"),
+				fauxAssistantMessage(fauxToolCall("present", { images: [{ path }] }), { stopReason: "toolUse" }),
+				async () => {
+					if (scenario === "queued follow-up") {
+						await session.followUp("New work");
+						return fauxAssistantMessage("Here it is");
+					}
+					return fauxAssistantMessage("", {
+						stopReason: "error",
+						error: { kind: "context_overflow", retryable: false, message: "prompt is too long" },
+					});
+				},
+				...(scenario === "overflow recovery" ? [fauxAssistantMessage("Recovered")] : []),
+				launch("new work"),
+				fauxAssistantMessage("Started"),
+				fauxAssistantMessage("Noticed"),
+			]);
+			await session.prompt("Show me");
+			if (scenario === "overflow recovery") {
+				session.setAutoCompactionEnabled(true);
+				await session.prompt("New work");
+				expect(harness.eventsOfType("compaction_end")).toMatchObject([{ reason: "overflow", willRetry: true }]);
+			}
+			expect(backend.commands).toEqual(["old work", "new work"]);
+			const fresh = session.jobs.list().find((job) => job.label === "new work")!;
+			backend.finish.resolve();
+			await session.work.waitForIdle();
+			await session.waitForIdle();
+			expect(notices(harness)).toMatchObject([{ details: { workId: fresh.id, outcome: "completed" } }]);
+			expect(lastAssistantText(session)).toBe("Noticed");
 		},
 	);
 

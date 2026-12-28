@@ -66,13 +66,13 @@ function fixture(options: { wakes?: boolean } = {}): Fixture {
 	);
 	const withdrawHostInput = vi.fn(async (_clientMessageId: string) => true);
 	const conversation = {
-		operation: { kind: "turn", id: "turn-1" },
 		queueMessages,
 		work: { withdrawHostInput },
 	} as unknown as Conversation<AgentTool>;
 	const writer = { appendCustomEntry: () => entry.promise } as unknown as SessionWriter;
 	const deferral = new SessionDeferredLspDiagnostics({
 		conversation: () => conversation,
+		turnId: () => "turn-1",
 		sessionWriter: () => writer,
 		isDisposed: () => false,
 		inlineMs: () => 50,

@@ -1067,9 +1067,13 @@ describe("RemoteControlCenterComponent", () => {
 		});
 		const { component } = createComponent(backend, 45);
 		await component.start();
-		const text = component.render(200).lines.map(stripAnsi).join("\n");
+		const defaultGrant = `Tools: ${DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").join(", ")} (default)`;
+		const text = component
+			.render(visibleWidth(defaultGrant) + 10)
+			.lines.map(stripAnsi)
+			.join("\n");
 
-		expect(text).toContain(`Tools: ${DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").join(", ")} (default)`);
+		expect(text).toContain(defaultGrant);
 		expect(text).toContain("Tools: none");
 	});
 

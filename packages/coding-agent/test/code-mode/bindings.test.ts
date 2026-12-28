@@ -49,6 +49,7 @@ const DESIGN_NEVER = [
 	"mcp",
 	"worktree",
 	"display_image",
+	"present",
 	"video_read",
 ];
 

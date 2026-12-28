@@ -9,6 +9,7 @@ export type CoreToolName =
 	| "write"
 	| "image_gen"
 	| "display_image"
+	| "present"
 	| "video_read"
 	| "web_search"
 	| "web_fetch"
@@ -30,6 +31,7 @@ export const allToolNames: Set<ToolName> = new Set([
 	"write",
 	"image_gen",
 	"display_image",
+	"present",
 	"video_read",
 	"web_search",
 	"web_fetch",
