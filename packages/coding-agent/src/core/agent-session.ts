@@ -500,7 +500,7 @@ export class AgentSession {
 		work: () => this._conversation.work,
 		state: () => this.sessionManager.getConversationState(),
 		live: () => this.liveState,
-		turnId: () => this._turnId,
+		turnId: () => this._events.turnId,
 		runningChanged: () => {
 			this._activityChanged();
 			this._jobs.runtime.changed();
@@ -770,6 +770,7 @@ export class AgentSession {
 				liveState: this.liveState,
 				hostActions: this._hostActions,
 				conversation: () => this._conversation,
+				turnId: () => this._events.turnId,
 				turnPolicy: () => this._turnPolicy,
 				sessionWriter: () => this._sessionWriter,
 				extensions: () => this._extensions,
@@ -921,7 +922,6 @@ export class AgentSession {
 			providerStream: () => this._providerStream,
 			jobs: () => this._jobs,
 			work: () => this._work,
-			turnId: () => this._turnId,
 			promptCache: () => this._promptCache,
 			turnPolicy: () => this._turnPolicy,
 			bash: () => this._bash,
@@ -1384,12 +1384,6 @@ export class AgentSession {
 	 */
 	get hostActions(): HostActions {
 		return this._hostActions;
-	}
-
-	/** The running turn's operation id, if a turn runs: work started meanwhile belongs to it. */
-	private get _turnId(): string | undefined {
-		const operation = this._conversation?.operation;
-		return operation?.kind === "turn" ? operation.id : undefined;
 	}
 
 	/**
@@ -2423,7 +2417,7 @@ export class AgentSession {
 		this._abortQueueDelivery = queueDelivery;
 		const releaseAdmission = this._admissionGate.suspend();
 		this._extensionServices.invalidate();
-		const turnId = this._turnId;
+		const turnId = this._events.turnId;
 		let resolveAbort!: () => void;
 		let rejectAbort!: (error: unknown) => void;
 		const drain = new Promise<void>((resolve, reject) => {

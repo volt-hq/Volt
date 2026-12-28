@@ -1,9 +1,10 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FINAL_RESPONSE_POLICY } from "@hansjm10/volt-agent-core";
-import { applyReplayPolicy, type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { applyReplayPolicy, type Context, fauxAssistantMessage, fauxThinking, fauxToolCall } from "@hansjm10/volt-ai";
+import { Type } from "typebox";
 import { expect, it } from "vitest";
-import type { ToolResultEventResult } from "../../src/core/extensions/types.ts";
+import type { ExtensionFactory, ToolResultEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { localProfile } from "../../src/core/protocol/profiles.ts";
 import { sessionProjectionSource } from "../../src/core/protocol/projection/entries.ts";
@@ -12,7 +13,7 @@ import { policyTimeline } from "../../src/core/session/provider-policy.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
 import { encodeSolidPng } from "../utilities/test-images.ts";
-import { createHarness, getMessageText } from "./harness.ts";
+import { createHarness, getMessageText, type Harness } from "./harness.ts";
 import { createHostHarness } from "./host-harness.ts";
 
 it("offers present only in ordinary Build requests, including in the cached provider catalog", async () => {
@@ -112,6 +113,49 @@ it.each([false, true])(
 	},
 );
 
+it.each(["draft", true])(
+	"preserves SDK present details without trusting finalResponse=%s on reopen",
+	async (finalResponse) => {
+		const details = { finalResponse };
+		const h = await createHostHarness({
+			customTools: [
+				{
+					name: "present",
+					label: "Draft",
+					description: "Create a draft",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [{ type: "text", text: "draft" }], details }),
+				},
+			],
+		});
+		try {
+			const conversation = await h.openStartup();
+			const { session } = conversation;
+			h.faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("present", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("Done"),
+			]);
+			await session.prompt("Draft");
+			const result = session.messages.find((message) => message.role === "toolResult");
+			expect(result?.isError).toBe(false);
+			expect(result?.details).toEqual(details);
+			const ref = session.sessionRef!;
+			await h.host.close(conversation);
+			const reopened = await createHarness({ sessionManager: await SessionManager.open(ref) });
+			try {
+				const state = reopened.control.conversation.state;
+				const messages = applyReplayPolicy(convertToLlm([...state.context.messages]));
+				expect(messages.find((m) => m.role === "toolResult")?.details).toEqual(details);
+				expect(policyTimeline(state, messages, false)).toBeUndefined();
+			} finally {
+				await reopened.cleanup();
+			}
+		} finally {
+			await h.cleanup();
+		}
+	},
+);
+
 it.each(["details", "content", "failed call", "marked error", "non-object details", "name"])(
 	"replays the actual request when a result hook changes %s",
 	async (change) => {
@@ -120,6 +164,14 @@ it.each(["details", "content", "failed call", "marked error", "non-object detail
 			extensionFactories: [
 				(volt) => {
 					volt.on("message_end", ({ message }) => {
+						if (change === "failed call" && message.role === "assistant" && message.stopReason === "stop") {
+							return {
+								message: {
+									...message,
+									diagnostics: [{ type: "runtime_final_response", timestamp: message.timestamp }],
+								},
+							};
+						}
 						if (change === "name" && message.role === "toolResult" && message.toolName === "present") {
 							return { message: { ...message, toolName: "display_image" } };
 						}
@@ -182,6 +234,16 @@ it.each(["details", "content", "failed call", "marked error", "non-object detail
 	},
 );
 
+const compactPreview: ExtensionFactory = (volt) => {
+	volt.on("session_before_compact", ({ preparation }) => ({
+		compaction: {
+			summary: "Show the preview",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		},
+	}));
+};
+
 it.each([true, false])(
 	"restores the saved request across pre-prompt overflow recovery (present succeeded: %s)",
 	async (success) => {
@@ -203,17 +265,7 @@ it.each([true, false])(
 			const reopened = await createHarness({
 				sessionManager: await SessionManager.open(ref),
 				settings: { compaction: { keepRecentTokens: 1 } },
-				extensionFactories: [
-					(volt) => {
-						volt.on("session_before_compact", ({ preparation }) => ({
-							compaction: {
-								summary: "Show the preview",
-								firstKeptEntryId: preparation.firstKeptEntryId,
-								tokensBefore: preparation.tokensBefore,
-							},
-						}));
-					},
-				],
+				extensionFactories: [compactPreview],
 			});
 			try {
 				const requests: Context[] = [];
@@ -234,6 +286,73 @@ it.each([true, false])(
 			} finally {
 				await reopened.cleanup();
 			}
+		} finally {
+			await h.cleanup();
+		}
+	},
+);
+
+it.each(["retry", "queued custom input", "compaction note", "idle note"])(
+	"replays the policy after a reasoning-only length stop (%s)",
+	async (next) => {
+		const prePrompt = next === "idle note";
+		const h: Harness = await createHarness({
+			api: "openai-codex-responses",
+			settings: { compaction: { enabled: !prePrompt, keepRecentTokens: 1 } },
+			extensionFactories: [
+				compactPreview,
+				(volt) => {
+					volt.on("session_compact", async () => {
+						if (next === "compaction note") {
+							await h.session.sessionWriter.appendCustomMessageEntry("notice", "Preview saved", false);
+						}
+					});
+				},
+			],
+		});
+		try {
+			const path = "preview.png";
+			writeFileSync(join(h.tempDir, path), encodeSolidPng(2, 2));
+			const requests: Context[] = [];
+			const totalTokens = h.getModel().contextWindow;
+			h.setResponses([
+				fauxAssistantMessage(fauxToolCall("present", { images: [{ path }] }), { stopReason: "toolUse" }),
+				async () => {
+					if (next === "queued custom input") {
+						await h.session.sendCustomMessage(
+							{ customType: "notice", content: "New work", display: true },
+							{ deliverAs: "followUp" },
+						);
+					}
+					return fauxAssistantMessage(fauxThinking("unfinished"), {
+						stopReason: "length",
+						usage: { ...fauxAssistantMessage("").usage, input: totalTokens - 1, output: 1, totalTokens },
+					});
+				},
+				...["After compaction", "Next"].map((text) => (ctx: Context) => {
+					requests.push(ctx);
+					return fauxAssistantMessage(text);
+				}),
+			]);
+			await h.session.prompt("Show me");
+			expect(requests).toHaveLength(prePrompt ? 0 : 1);
+			if (prePrompt) {
+				await h.session.sendCustomMessage({ customType: "notice", content: "Preview saved", display: false });
+				h.session.setAutoCompactionEnabled(true);
+			}
+			await h.session.prompt("Continue");
+			expect(h.eventsOfType("compaction_end")).toMatchObject([{ reason: "threshold", willRetry: true }]);
+			const tools = h.session.getActiveToolNames();
+			const expected = next === "queued custom input" ? tools : [];
+			expect(requests[0].tools?.map((tool) => tool.name)).toEqual(expected);
+			const replay = requests[1];
+			const reply = replay.messages.findIndex((message) => getMessageText(message) === "After compaction");
+			expect(reply).toBeGreaterThanOrEqual(0);
+			const controls = replay.providerPrefix!.controls;
+			const historical = controls.findLast(({ before }) => before <= reply);
+			expect(historical?.active).toEqual(expected);
+			expect(historical?.instructions.includes(FINAL_RESPONSE_POLICY)).toBe(expected.length === 0);
+			expect(controls.at(-1)?.active).toEqual(tools);
 		} finally {
 			await h.cleanup();
 		}

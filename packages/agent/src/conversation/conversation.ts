@@ -168,7 +168,7 @@ const HOST_INPUT: ClientInputPayload = { message: "", images: [] };
 /** Fenced turns remembered for host input that arrives after its turn was fenced; the oldest is forgotten first. */
 const FENCED_TURNS_MAX = 32;
 
-/** An interrupted final reply must still be tool-free if a later turn compacts and retries it. */
+/** Both retry and historical replay need the request's authority, even after compaction. */
 const FINAL_RESPONSE_DIAGNOSTIC = "runtime_final_response";
 
 interface DeliveryMeta {
@@ -2229,9 +2229,9 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 						message = this.withAbortDiagnostic(replacement, run);
 					}
 				}
-				// Record the actual request after message hooks. A pre-prompt retry has no live request
-				// and compaction may discard the tool result that requested the final reply.
-				if (message.role === "assistant" && message.stopReason !== "stop" && message.stopReason !== "toolUse") {
+				// Stamp each reply after hooks. A successful retry may no longer be adjacent
+				// to the tool result, and a hook cannot grant or erase final-response authority.
+				if (message.role === "assistant") {
 					const diagnostics = message.diagnostics?.filter((d) => d.type !== FINAL_RESPONSE_DIAGNOSTIC) ?? [];
 					if (run.request?.boundary.requestAuthority === "final_response") {
 						diagnostics.push({ type: FINAL_RESPONSE_DIAGNOSTIC, timestamp: message.timestamp });

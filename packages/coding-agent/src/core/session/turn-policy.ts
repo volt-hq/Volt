@@ -326,7 +326,11 @@ export class SessionTurnPolicy {
 					},
 					{ signal },
 				);
-				if (toolCall.name === "present" && result.disposition === "final_response") {
+				if (
+					toolCall.name === "present" &&
+					result.disposition === "final_response" &&
+					this.host.tools().isTrustedBuiltin("present")
+				) {
 					const final = await reviewed;
 					if (!(final?.isError ?? isError)) this.finalPresentationId = toolCall.id;
 					return final;
@@ -453,7 +457,7 @@ export class SessionTurnPolicy {
 				message.role === "toolResult" &&
 				message.toolName === "present" &&
 				final.role === "toolResult" &&
-				!extensionResult
+				this.host.tools().isTrustedBuiltin("present")
 			) {
 				// Record what the loop will do, not what the hook-edited gallery looks like.
 				const finalResponse = this.finalPresentationId === message.toolCallId;

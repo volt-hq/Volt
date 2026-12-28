@@ -7,7 +7,6 @@
  */
 
 import {
-	type AgentTool,
 	Conversation,
 	type ConversationLogAppend,
 	type ConversationLogAppendResult,
@@ -158,13 +157,9 @@ describe("issue #1205: turn fences are atomic with host input admission", () => 
 		const log = new HeldLog("1205-lsp");
 		const conversation = await open(log);
 		// The check starts during turn-1; everything else is the real conversation.
-		const view = {
-			operation: { kind: "turn", id: "turn-1" },
-			queueMessages: conversation.queueMessages.bind(conversation),
-			work: conversation.work,
-		} as unknown as Conversation<AgentTool>;
 		const deferral = new SessionDeferredLspDiagnostics({
-			conversation: () => view,
+			conversation: () => conversation,
+			turnId: () => "turn-1",
 			sessionWriter: () => ({ appendCustomEntry: async () => "entry" }) as unknown as SessionWriter,
 			isDisposed: () => false,
 			inlineMs: () => 50,

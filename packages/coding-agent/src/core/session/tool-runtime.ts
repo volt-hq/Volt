@@ -217,6 +217,7 @@ export interface SessionToolRuntimeHost {
 	/** Runs host actions, such as LSP server installs, once a client approves them. */
 	readonly hostActions: HostActions;
 	conversation(): Conversation<AgentTool>;
+	turnId(): string | undefined;
 	/** The session's turn policy, whose tool-call and tool-result policies a code mode script's nested calls pass. */
 	turnPolicy(): SessionTurnPolicy;
 	/** The session's writer, where code mode records scripts' writes to the stored values. */
@@ -332,6 +333,7 @@ export class SessionToolRuntime {
 		this.mcpAuthRequests = new McpAuthRequests(host.liveState);
 		this.deferredDiagnostics = new SessionDeferredLspDiagnostics({
 			conversation: () => host.conversation(),
+			turnId: () => host.turnId(),
 			sessionWriter: () => host.sessionWriter(),
 			isDisposed: () => host.isDisposed(),
 			inlineMs: () => this.lspInlineDiagnosticsMs,

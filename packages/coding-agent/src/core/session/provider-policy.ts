@@ -68,8 +68,7 @@ export function policyTimeline(
 			const message = entry.payload.message;
 			if (message.role === "toolResult") {
 				if (presentCallId !== undefined) {
-					// A message hook can rename the result. Trust only the decision saved after hooks
-					// for the matching call; a non-record replacement cannot carry it.
+					// A hook can rename the result. Match by call id and decline ambiguous replacements.
 					const { details } = message;
 					completing =
 						message.toolCallId === presentCallId &&
@@ -94,8 +93,12 @@ export function policyTimeline(
 				continue;
 			if (index >= keptFrom) {
 				while (cursor < messages.length && messages[cursor]?.role !== "assistant") cursor++;
-				if (completing === undefined || !isDeepStrictEqual(messages[cursor], message)) return undefined;
-				record(cursor++, completing ? "final" : mode);
+				// A retry has its own authority even without another tool result. Conversely,
+				// an SDK tool's details alone cannot establish a final-response request.
+				const final = message.diagnostics?.some((d) => d.type === "runtime_final_response");
+				if (completing === undefined || (completing && !final) || !isDeepStrictEqual(messages[cursor], message))
+					return undefined;
+				record(cursor++, final ? "final" : mode);
 			}
 			// A batched present is refused and cannot override a sibling's closing report.
 			const calls = message.content.filter((block) => block.type === "toolCall");
