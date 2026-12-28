@@ -2118,9 +2118,15 @@ export class WorkerRegistry {
 	// Status
 	// ==========================================================================
 
-	list(): ControlWorkerStatus[] {
+	list(sessionId?: string): ControlWorkerStatus[] {
 		return [...this.workers.values()].map((record) => {
-			const kinds = [...record.attachments.values()].map((attachment) => attachment.kind);
+			const clients = { local: 0, remote: 0 };
+			const sessionClients =
+				sessionId !== undefined && record.hosts.has(sessionId) ? { sessionId, ...clients } : undefined;
+			for (const attachment of record.attachments.values()) {
+				clients[attachment.kind]++;
+				if (sessionClients && attachment.sessionId === sessionId) sessionClients[attachment.kind]++;
+			}
 			return {
 				workerId: record.workerId,
 				pid: record.launched?.pid ?? 0,
@@ -2128,10 +2134,8 @@ export class WorkerRegistry {
 				origin: record.origin,
 				workspaceName: record.workspaceName,
 				sessionIds: [...record.hosts.keys()],
-				clients: {
-					local: kinds.filter((kind) => kind === "local").length,
-					remote: kinds.filter((kind) => kind === "remote").length,
-				},
+				clients,
+				...(sessionClients === undefined ? {} : { sessionClients }),
 				...(record.launched?.logPath === undefined ? {} : { logPath: record.launched.logPath }),
 			};
 		});

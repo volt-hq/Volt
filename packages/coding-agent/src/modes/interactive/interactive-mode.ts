@@ -6400,7 +6400,7 @@ export class InteractiveMode {
 				getTerminalRows: () => this.ui.terminal.rows,
 				getCurrentWorkspaceName: () => this.connector.daemonWorkspaceName(),
 				getCurrentWorkspacePath: () => conversation.cwd,
-				currentSessionId: conversation.id,
+				getCurrentSessionId: () => this.store.conversation,
 				requestRender: () => this.ui.requestRender(),
 				copyText: copyToClipboard,
 				onClose: done,
