@@ -433,15 +433,22 @@ export class TuiInput {
 	 * Set the thinking level, and keep the level the model runs with, as the
 	 * host clamped it, as the default; resolves that level.
 	 */
-	async selectThinkingLevel(level: ThinkingLevel): Promise<ThinkingLevel> {
+	async selectThinkingLevel(
+		level: ThinkingLevel,
+		writeIfCurrent: <T>(write: () => Promise<T>) => Promise<T>,
+	): Promise<ThinkingLevel> {
 		const client = this.store.client;
 		const model = await this.model();
-		await this.applied((await client.intent("set_thinking_level", { level })).ordinals);
-		const effective = this.store.state.thinkingLevel;
-		if (model?.reasoning || effective !== "off") {
-			await client.intent("set_default_thinking_level", { level: effective });
-		}
-		return effective;
+		// The picker can become obsolete during either the lookup or the first intent.
+		const selected = await writeIfCurrent(() => client.intent("set_thinking_level", { level }));
+		await this.applied(selected.ordinals);
+		return writeIfCurrent(async () => {
+			const effective = this.store.state.thinkingLevel;
+			if (model?.reasoning || effective !== "off") {
+				await client.intent("set_default_thinking_level", { level: effective });
+			}
+			return effective;
+		});
 	}
 
 	/** Switch between Build and Plan mode; resolves the mode switched to. */

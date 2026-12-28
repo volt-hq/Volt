@@ -7,7 +7,7 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Component, setKeybindings } from "@hansjm10/volt-tui";
+import { type Component, createRenderFrame, setKeybindings } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import type { ConversationConnector } from "../../src/client/conversation-connector.ts";
@@ -61,10 +61,14 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-async function start(tuiMode: "regular" | "fullscreen"): Promise<{ harness: TuiHarness; tui: TuiModeFixture }> {
+async function start(
+	tuiMode: "regular" | "fullscreen",
+	columns = 100,
+	rows = 30,
+): Promise<{ harness: TuiHarness; tui: TuiModeFixture }> {
 	const harness = await createTuiHarness({ globalSettings: SETTINGS });
 	harnesses.push(harness);
-	return { harness, tui: await harness.startMode({ tuiMode, columns: 100, rows: 30 }) };
+	return { harness, tui: await harness.startMode({ tuiMode, columns, rows }) };
 }
 
 /** A mode over the harness's connector that starts through `init`, as the volt CLI starts the TUI. */
@@ -262,9 +266,10 @@ describe("the TUI's loading screen", () => {
 	);
 
 	it.each(["regular", "fullscreen"] as const)(
-		"animates while /reload runs, without taking what is typed (%s)",
+		"animates through /reload at 60×16, accepting input only after it finishes (%s, #2049)",
 		async (tuiMode) => {
-			const { harness, tui } = await start(tuiMode);
+			vi.stubEnv("REDUCE_MOTION", undefined);
+			const { harness, tui } = await start(tuiMode, 60, 16);
 			const access = tui.mode as unknown as ModeAccess;
 			const entered = Promise.withResolvers<void>();
 			const released = Promise.withResolvers<void>();
@@ -273,19 +278,25 @@ describe("the TUI's loading screen", () => {
 				await released.promise;
 			});
 
+			const renderBolt = async () => {
+				tui.ui.renderNow();
+				await tui.terminal.flush();
+				const rows = tui.terminal.getViewport();
+				expect(rows.filter((row) => row && !BOLT.test(row))).toEqual([
+					"Reloading keybindings, extensions, skills, prompts, themes..",
+				]);
+				const bolt = rows.filter((row) => BOLT.test(row));
+				expect(bolt.length).toBeGreaterThan(0);
+				return bolt;
+			};
+			let now = performance.now();
+			vi.spyOn(performance, "now").mockImplementation(() => now);
 			const reloading = tui.submit("/reload");
 			try {
 				await entered.promise;
-				const first = await waitForScreen(tui, "Reloading keybindings, extensions, skills, prompts, themes...");
-				expect(first).toMatch(BOLT);
-				// The bolt's halves move: a later frame differs.
-				await vi.waitFor(
-					async () => {
-						await tui.terminal.waitForRender();
-						expect(tui.screen()).not.toBe(first);
-					},
-					{ timeout: 5_000 },
-				);
+				const first = await renderBolt();
+				now += 650; // Loading starts 350 ms into the loop; the reported pulse frame is at 1000 ms.
+				expect(await renderBolt()).not.toEqual(first);
 				tui.terminal.sendInput("typed while reloading");
 				await tui.terminal.waitForRender();
 				expect(access.editor.getText()).toBe("");
@@ -293,11 +304,37 @@ describe("the TUI's loading screen", () => {
 				released.resolve();
 				await reloading;
 			}
-			const shown = await waitForScreen(tui, "Reloaded keybindings, extensions, skills, prompts, themes");
-			expect(shown).toContain(EDITOR_PLACEHOLDER);
+			const shown = await waitForScreen(
+				tui,
+				"Reloaded keybindings, extensions, skills, prompts, themes",
+				EDITOR_PLACEHOLDER,
+			);
 			expect(shown).not.toMatch(BOLT);
+			tui.terminal.sendInput("draft after reload");
+			await waitForScreen(tui, "draft after reload");
 		},
 	);
+
+	it("still rejects a line that grows beyond the regular terminal width (#2049)", async () => {
+		const terminal = new VirtualTerminal(60, 16);
+		const ui = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: createCliDirs().root,
+			terminal,
+		});
+		let line = "x".repeat(60);
+		ui.addChild({ render: () => createRenderFrame([line]), invalidate() {} });
+		ui.start();
+		try {
+			ui.renderNow();
+			expect(await terminal.flushAndGetViewport()).toContain(line);
+			line += "x";
+			expect(() => ui.renderNow()).toThrow("exceeds terminal width (61 > 60)");
+		} finally {
+			ui.stop();
+		}
+	});
 
 	it("does not stay on the main screen when the TUI stops while it shows", async () => {
 		const { tui } = await start("regular");

@@ -2126,7 +2126,12 @@ describe("Editor component", () => {
 	});
 
 	describe("Autocomplete", () => {
-		describe("suggestions after editing (#1895)", () => {
+		describe("suggestions after editing (#1895, #1997)", () => {
+			function renderMenu(editor: Editor) {
+				const { lines } = editor.render(80);
+				return { height: lines.length, rows: lines.slice(3) };
+			}
+
 			async function openCommandMenu(draft: string, delayRefresh?: Promise<void>) {
 				const editor = new Editor(createTestTUI(), defaultEditorTheme);
 				const commands = new CombinedAutocompleteProvider(
@@ -2155,9 +2160,47 @@ describe("Editor component", () => {
 				for (const char of draft) editor.handleInput(char);
 				await flushAutocomplete();
 				assert.strictEqual(editor.isShowingAutocomplete(), true);
-				const menu = editor.render(80).lines.slice(3).join("\n");
+				const menu = renderMenu(editor).rows.join("\n");
 				assert.match(menu, draft.startsWith("/skill") ? /skill:probe-skill/ : /settings/);
 				return { editor, applied, submitted, refreshes };
+			}
+
+			for (const { draft, key, prefix, labels } of [
+				{ draft: "/s", key: "k", prefix: "/sk", labels: ["skill:probe-skill"] },
+				{ draft: "/st", key: "\x7f", prefix: "/s", labels: ["settings", "skill:probe-skill"] },
+				{ draft: "/s", key: "z", prefix: "/sz", labels: [] },
+			]) {
+				it(`keeps ${draft} suggestions visible but ignores Tab until ${prefix} results arrive`, async () => {
+					const delay = Promise.withResolvers<void>();
+					const { editor, applied, refreshes } = await openCommandMenu(draft, delay.promise);
+					const before = renderMenu(editor);
+					assert.strictEqual(before.rows.length, draft === "/s" ? 2 : 1);
+
+					editor.handleInput(key);
+					assert.deepStrictEqual(renderMenu(editor), before);
+					editor.handleInput("\t");
+					assert.strictEqual(editor.getText(), prefix);
+					await flushAutocomplete();
+					assert.strictEqual(refreshes.length, 1);
+					assert.deepStrictEqual(renderMenu(editor), before);
+					editor.handleInput("\t");
+					assert.deepStrictEqual(applied, []);
+					assert.strictEqual(editor.getText(), prefix);
+					assert.strictEqual(refreshes[0]?.aborted, false);
+
+					delay.resolve();
+					await flushAutocomplete();
+					assert.strictEqual(refreshes.length, 1);
+					const after = renderMenu(editor);
+					assert.strictEqual(after.height, 3 + labels.length);
+					for (const [index, label] of labels.entries()) assert.ok(after.rows[index]?.includes(label));
+					assert.strictEqual(editor.isShowingAutocomplete(), labels.length > 0);
+					if (labels.length > 0) {
+						editor.handleInput("\t");
+						assert.deepStrictEqual(applied, [prefix]);
+						assert.strictEqual(editor.getText(), `/${labels[0]} `);
+					}
+				});
 			}
 
 			for (const draft of ["/settings", "/skill:probe-skill"]) {
@@ -2200,7 +2243,8 @@ describe("Editor component", () => {
 						assert.strictEqual(editor.isShowingAutocomplete(), true);
 					}
 					editor.handleInput(key);
-					assert.doesNotMatch(editor.render(80).lines.join("\n"), /skill:probe-skill/);
+					const menu = renderMenu(editor).rows.join("\n");
+					assert.strictEqual(menu.includes("skill:probe-skill"), Boolean(prefix));
 					editor.handleInput("\t");
 					assert.deepStrictEqual(applied, []);
 					assert.strictEqual(editor.getText(), prefix + suffix);
@@ -2223,9 +2267,11 @@ describe("Editor component", () => {
 				it(`Enter submits the draft while the replacement after ${name} is pending`, async () => {
 					const delay = Promise.withResolvers<void>();
 					const { editor, submitted, applied, refreshes } = await openCommandMenu("/sett", delay.promise);
+					const before = renderMenu(editor);
 					editor.handleInput(key);
 					await flushAutocomplete();
 					assert.strictEqual(refreshes.length, 1);
+					assert.deepStrictEqual(renderMenu(editor), before);
 					editor.handleInput("\r");
 					delay.resolve();
 					await flushAutocomplete();
@@ -2284,6 +2330,7 @@ describe("Editor component", () => {
 					await flushAutocomplete();
 					assert.strictEqual(refreshes[0]?.aborted, false);
 					editor.handleInput(key);
+					assert.deepStrictEqual(renderMenu(editor).rows, []);
 					delay.resolve();
 					await flushAutocomplete();
 					assert.strictEqual(refreshes[0]?.aborted, true);
@@ -4356,6 +4403,106 @@ describe("Editor component", () => {
 			editor.handleInput("\r");
 
 			assert.strictEqual(submitted, pastedText);
+		});
+	});
+
+	describe("Custom atomic markers and paste interception", () => {
+		it("treats registered atomic markers as single units for navigation, deletion, and undo", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAtomicMarkers(["[Image #1]", "[Image #2]"]);
+			editor.setText("look [Image #1] ok");
+
+			// Cursor starts at end ("ok" len 2 -> col 18). Move left across "ok" and space to end of marker.
+			editor.handleInput("\x1b[D");
+			editor.handleInput("\x1b[D");
+			editor.handleInput("\x1b[D");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 15 });
+
+			// One Left arrow steps across the entire "[Image #1]" marker.
+			editor.handleInput("\x1b[D");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 5 });
+
+			// One Right arrow steps back past the entire marker.
+			editor.handleInput("\x1b[C");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 15 });
+
+			// One Backspace deletes the entire marker.
+			editor.handleInput("\x7f");
+			assert.strictEqual(editor.getText(), "look  ok");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 5 });
+
+			// Undo restores the marker and Forward Delete removes it in one press.
+			editor.handleInput("\x1f"); // Ctrl+-
+			assert.strictEqual(editor.getText(), "look [Image #1] ok");
+			editor.handleInput("\x1b[D"); // step to start of marker
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 5 });
+			editor.handleInput("\x1b[3~"); // Delete
+			assert.strictEqual(editor.getText(), "look  ok");
+		});
+
+		it("does not split registered atomic markers when word-wrapping", () => {
+			const editor = new Editor(createTestTUI(24, 24), defaultEditorTheme);
+			editor.setAtomicMarkers(["[Image #1]"]);
+			editor.setText("compare this [Image #1] now");
+
+			const rendered = editor.render(22).lines.map(stripSideBorders).join("\n");
+			assert.ok(rendered.includes("[Image #1]"), `expected intact marker in:\n${rendered}`);
+		});
+
+		it("lets onPaste intercept bracketed paste and falls back when unhandled", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const seen: string[] = [];
+			editor.onPaste = (text) => {
+				seen.push(text);
+				if (text === "/tmp/shot.png") {
+					editor.setAtomicMarkers(["[Image #1]"]);
+					editor.insertTextAtCursor("[Image #1] ");
+					return true;
+				}
+				return false;
+			};
+
+			editor.handleInput("\x1b[200~/tmp/shot.png\x1b[201~");
+			assert.strictEqual(editor.getText(), "[Image #1] ");
+
+			// Single undo removes the intercepted paste cleanly.
+			editor.handleInput("\x1f");
+			assert.strictEqual(editor.getText(), "");
+
+			// Unhandled paste inserts text normally.
+			editor.handleInput("\x1b[200~hello world\x1b[201~");
+			assert.strictEqual(editor.getText(), "hello world");
+			assert.deepStrictEqual(seen, ["/tmp/shot.png", "hello world"]);
+		});
+
+		it("invokes onPaste for unbracketed multi-char path chunks", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.onPaste = (text) => {
+				if (text.endsWith(".png")) {
+					editor.insertTextAtCursor("[Image #1] ");
+					return true;
+				}
+				return false;
+			};
+
+			editor.handleInput("C:\\Users\\me\\shot.png");
+			assert.strictEqual(editor.getText(), "[Image #1] ");
+
+			// Non-image path chunk falls back to normal character insertion.
+			editor.handleInput("src/app.ts");
+			assert.strictEqual(editor.getText(), "[Image #1] src/app.ts");
+		});
+
+		it("invokes onPaste with empty string for empty bracketed paste", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const seen: string[] = [];
+			editor.onPaste = (text) => {
+				seen.push(text);
+				return true;
+			};
+
+			editor.handleInput("\x1b[200~\x1b[201~");
+			assert.deepStrictEqual(seen, [""]);
 		});
 	});
 });

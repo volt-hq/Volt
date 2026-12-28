@@ -639,6 +639,15 @@ describe("regression #1871: the folder of the conversation a terminal shows is g
 		async () => {
 			const { harness, p } = await start();
 			const checkout = join(getWorktreesRoot(harness.agentDir), "ws", "removed");
+			await harness.services.stateManager.upsertWorktree({
+				workspaceName: harness.workspaceName,
+				id: "removed",
+				path: checkout,
+				branch: "volt/removed",
+				createdAt: 1,
+				disposable: true,
+				sessionIds: [],
+			});
 			const { sessionId } = await store(harness, checkout);
 			const asked = answering({ confirmed: true });
 			const terminal = await openTerminal(harness, p, asked);

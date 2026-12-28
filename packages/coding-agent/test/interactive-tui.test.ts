@@ -81,8 +81,10 @@ describe("createInteractiveTui", () => {
 		});
 		let stableUi: TUI;
 		const invalidatedModes: TuiMode[] = [];
+		const inputs: string[] = [];
 		const component: Component & { focused: boolean } = {
 			focused: false,
+			handleInput: (data) => inputs.push(data),
 			render: () => createRenderFrame(["content"]),
 			invalidate: () => invalidatedModes.push(stableUi.mode),
 		};
@@ -114,6 +116,7 @@ describe("createInteractiveTui", () => {
 		invalidatedModes.length = 0;
 		context.sessionRenderSuspension = stableUi.suspendRendering();
 		expect(prototype.switchTuiMode.call(context, "fullscreen")).toBe(true);
+		terminal.sendInput("x");
 		await terminal.waitForRender();
 
 		expect(stableUi.mode).toBe("fullscreen");
@@ -124,10 +127,15 @@ describe("createInteractiveTui", () => {
 		expect(new Set(invalidatedModes)).toEqual(new Set(["fullscreen"]));
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
 		expect(context.renderer.getRenderMetrics().frames).toBe(0);
+		expect(inputs).toEqual(["x"]);
+		expect(terminal.writes.join("")).not.toMatch(/\x1b\[\?(?:1049|1000|1002|1003|1006)h/);
 		context.sessionRenderSuspension?.release();
 		context.sessionRenderSuspension = undefined;
 		await terminal.waitForRender();
 		expect(context.renderer.getRenderMetrics().frames).toBeGreaterThan(0);
+		expect(terminal.writes.filter((data) => data.includes("\x1b[?1049h"))).toHaveLength(1);
+		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
+		expect(inputs).toEqual(["x"]);
 
 		prototype.stopInteractiveTui.call(context, "resume-hint");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
@@ -528,6 +536,34 @@ describe("InteractiveMode right-click paste", () => {
 
 		expect(handleInput).toHaveBeenCalledWith("\x1b[200~clipboard text\x1b[201~");
 		expect(requestRender).toHaveBeenCalledOnce();
+		readClipboardText.mockRestore();
+	});
+
+	it("falls back to clipboard image paste when clipboard has no text and the editor is focused", async () => {
+		const clipboard = await import("../src/utils/clipboard.ts");
+		const readClipboardText = vi.spyOn(clipboard, "readClipboardText").mockResolvedValue(null);
+		const handleInput = vi.fn<(data: string) => void>();
+		const editor = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
+		const other = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
+		const handleClipboardImagePaste = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+		let focused: Component = editor;
+		const context = {
+			editor,
+			renderer: { getFocusedComponent: () => focused },
+			ui: { requestRender: vi.fn() },
+			handleClipboardImagePaste,
+		};
+		const prototype = InteractiveMode.prototype as unknown as {
+			handleRightClickPaste(this: typeof context): Promise<void>;
+		};
+
+		await prototype.handleRightClickPaste.call(context);
+		expect(handleClipboardImagePaste).toHaveBeenCalledOnce();
+		expect(handleInput).not.toHaveBeenCalled();
+
+		focused = other;
+		await prototype.handleRightClickPaste.call(context);
+		expect(handleClipboardImagePaste).toHaveBeenCalledOnce();
 		readClipboardText.mockRestore();
 	});
 });

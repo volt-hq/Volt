@@ -59,7 +59,7 @@ function finishedPlan(phase: "completed" | "handed_off", stepCount = 12): PlanSt
 			approvedRevision: plan.revision,
 			strategy: "new_session",
 			sourceSessionId: "source-session",
-			targetSessionId: "target-session",
+			targetSessionId: "eacb67d8-5b44-43c7-afeb-3d434d9f008f",
 		},
 	};
 }
@@ -449,11 +449,10 @@ describe("Plan TUI components", () => {
 			expect(headerRow()).toBe("");
 		}
 
-		// The view is as tall with the step as without it, down to its shortest, which leaves the step out.
-		const paused: PlanState = { ...active, phase: "draft" };
+		// At its shortest the executing view keeps two header, two body and three footer rows, without the step.
 		for (const rows of [30, 24, 15, 14, 8]) {
 			const lines = createDetails(active, rows).render(80).lines;
-			expect(lines).toHaveLength(createDetails(paused, rows).render(80).lines.length);
+			expect(lines).toHaveLength(Math.max(7, rows - 7));
 			expect(plain(lines).includes(" ⠊⠱ 5 Render")).toBe(rows >= 15);
 		}
 
@@ -685,6 +684,57 @@ describe("Plan TUI components", () => {
 		expect(actions).toEqual(["new_session", "change"]);
 	});
 
+	it("offers Discard Draft on Enter only while the plan is a draft", () => {
+		initTheme("dark");
+		const actions: PlanDetailsAction[] = [];
+		const plan = readyPlan(40);
+		const details = createDetails({ ...plan, phase: "draft" }, 24, (action) => actions.push(action));
+		const draft = plain(details.render(80).lines);
+		expect(draft).toContain("[ Discard Draft ]");
+		expect(draft).toContain("enter discard draft");
+		expect(draft).not.toMatch(/Close Plan|Execute Plan/);
+		details.handleInput("\x1b[B");
+		expect(plain(details.render(80).lines)).toContain("rows 2–");
+		details.handleInput("\r");
+		expect(actions).toEqual(["discard"]);
+		details.setPlan({ ...plan, phase: "active" });
+		expect(plain(details.render(80).lines)).not.toContain("Discard Draft");
+		details.handleInput("\r");
+		expect(actions).toEqual(["discard"]);
+	});
+
+	it.each(["regular", "fullscreen"])("waits for changed plan actions to render in %s mode", (mode) => {
+		initTheme("dark");
+		const actions: PlanDetailsAction[] = [];
+		const ready = readyPlan();
+		const details = createDetails({ ...ready, phase: "draft" }, 24, (action) => actions.push(action));
+		details.setFullscreenActive(mode === "fullscreen");
+		const view = mode === "fullscreen" ? details.getFullscreenLayout() : details;
+		expect(plain(view.render(80).lines)).toContain("[ Discard Draft ]");
+		const update = (plan: PlanState) => {
+			details.setPlan(plan);
+			details.handleInput("\r");
+			expect(actions).toEqual([]);
+		};
+		update(ready);
+		expect(plain(view.render(80).lines)).toContain("[ Execute Plan ]");
+		details.handleInput("\r");
+		expect(actions.splice(0)).toEqual(["retain_context"]);
+
+		details.handleInput("\x1b[C");
+		ready.revision++;
+		update(ready);
+		expect(plain(view.render(80).lines)).toContain("[ Execute Plan & Clear Context ]");
+		details.handleInput("\r");
+		expect(actions.splice(0)).toEqual(["new_session"]);
+
+		update({ ...ready, id: "another" });
+		details.handleInput("\x1b[D");
+		expect(plain(view.render(80).lines)).toContain("[ Change Plan ]");
+		details.handleInput("\r");
+		expect(actions).toEqual(["change"]);
+	});
+
 	it("scrolls a completed plan with the vertical keys and closes it with Enter", () => {
 		initTheme("dark");
 		const actions: PlanDetailsAction[] = [];
@@ -717,6 +767,7 @@ describe("Plan TUI components", () => {
 		details.handleInput("\u001b[C");
 		details.handleInput("\u001b[C");
 		details.setPlan(finishedPlan("handed_off"));
+		expect(plain(details.render(80).lines)).toContain("[ Close Plan ]");
 		details.handleInput("\r");
 		expect(actions).toEqual(["close"]);
 	});
@@ -730,9 +781,92 @@ describe("Plan TUI components", () => {
 			expect(plain(lines)).toMatch(/PLAN · COMPLETE {2}Native Plan Mode +\S+ 12\/12\n/);
 			expect(plain(lines)).toMatch(/^ {3}All steps complete · \/plan-close to close$/m);
 		}
+	});
 
-		const handedOff = new PlanStatusComponent({ mode: "build", plan: finishedPlan("handed_off") });
-		expect(plain(handedOff.render(80).lines)).toContain("Executing in session target-session · /plan-close to close");
+	it.each(["pending", "partial"])("shows a %s handoff as a snapshot in the strip and details", (progress) => {
+		initTheme("dark");
+		const plan = finishedPlan("handed_off", 3);
+		const target = plan.execution!.targetSessionId;
+		plan.steps = plan.steps.map((step) => ({ ...step, status: "pending" }));
+		if (progress === "partial") {
+			plan.steps[0] = { ...plan.steps[0]!, status: "completed", note: "Checked before handoff" };
+			plan.steps[1] = {
+				...plan.steps[1]!,
+				status: "in_progress",
+				substeps: [
+					{ id: "a", text: "First task", status: "completed" },
+					{ id: "b", text: "Second task", status: "pending" },
+				],
+			};
+		}
+		const size = progress === "partial" ? "3 outcomes · 4 tasks" : "3 steps";
+		const status = new PlanStatusComponent({ mode: "build", plan });
+		const details = createDetails(plan, 36);
+		for (const width of [40, 44, 48, 80, 120]) {
+			const strip = status.render(width).lines;
+			const view = details.render(width).lines;
+			if (width >= 44) expect(plain([view[1]!]).trim()).toBe(`Snapshot at handoff · ${size}`);
+			for (const lines of [strip, view]) {
+				for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				expect(plain(lines)).toContain("PLAN · HANDED OFF");
+				expect(plain(lines)).toContain("Snapshot at handoff");
+				expect(plain(lines)).not.toMatch(/Executing in session|[⠒⠂]|\d+\/\d+ complete/);
+			}
+			expect(strip).toHaveLength(2);
+			expect(plain(strip)).toContain(`Sent to session ${target.slice(0, 8)}`);
+			if (width >= 80) {
+				expect(plain(strip)).toContain(`Snapshot at handoff · ${size}`);
+				expect(plain(strip)).toContain(`Sent to session ${target} · /plan-close to close`);
+			}
+			const body = normalized(view);
+			expect(body).toContain("Native Plan Mode");
+			expect(body).toContain("Keep planning durable and responsive.");
+			expect(body).toContain(`Sent to session ${target}`);
+			expect(body).toContain(`Checklist · ${size}`);
+			expect(body).toContain("⢎⡱ 3 Plan step 3");
+			expect(body).toContain("[ Close Plan ]");
+			if (progress === "partial") {
+				expect(body).toContain("⢾⡷ 1 Plan step 1 ↳ Checked before handoff");
+				expect(body).toContain("⠊⠱ 2 Plan step 2 1/2 tasks");
+			} else {
+				expect(body).toContain("⢎⡱ 1 Plan step 1 ⢎⡱ 2 Plan step 2");
+			}
+		}
+	});
+
+	it("keeps the snapshot label beside the row position when paging through narrow details", () => {
+		initTheme("dark");
+		const plan = finishedPlan("handed_off", 40);
+		plan.steps = readyPlan(40).steps;
+		const details = createDetails(plan);
+		const before = plain(details.render(40).lines);
+		expect(before).toMatch(/Snapshot at handoff +rows 1–/);
+		expect(before).toMatch(/Plan step 1\b/);
+		details.handleInput("\x1b[6~");
+		const after = plain(details.render(40).lines);
+		expect(after).toMatch(/Snapshot at handoff +rows (?!1–)\d+–/);
+		expect(after).not.toMatch(/Plan step 1\b|[⠒⠂]/);
+		expect(after).toContain("Plan step 10");
+	});
+
+	it.each([76, 80, 120])("keeps the handoff target and /plan-close visible at %i columns", (width) => {
+		initTheme("dark");
+		const handoff = finishedPlan("handed_off");
+		const target = handoff.execution!.targetSessionId;
+		for (const [plan, label] of [
+			[handoff, `Steps done · ${target}`],
+			[{ ...handoff, steps: readyPlan().steps }, `Sent to session ${target}`],
+		] as const) {
+			const strip = new PlanStatusComponent({ mode: "build", plan }).render(width).lines;
+			const details = createDetails(plan).render(width).lines;
+			const hint = plan === handoff || width >= 80 ? "/plan-close to close" : "/plan-close";
+			expect(plain(strip)).toContain(`${label} · ${hint}`);
+			expect(plain(details)).toContain(label);
+			for (const lines of [strip, details]) {
+				expect(plain(lines)).toContain("Snapshot at handoff · 12 steps");
+				expect(plain(lines)).not.toMatch(/Executing in session|[⠒⠂]|\d+\/12 complete/);
+			}
+		}
 	});
 
 	it("renders Unicode markers in plan details", () => {

@@ -1,3 +1,4 @@
+import { closeSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
 
 const IMAGE_TYPE_SNIFF_BYTES = 4100;
@@ -27,6 +28,17 @@ export async function detectSupportedImageMimeTypeFromFile(filePath: string): Pr
 		return detectSupportedImageMimeType(buffer.subarray(0, bytesRead));
 	} finally {
 		await fileHandle.close();
+	}
+}
+
+export function detectSupportedImageMimeTypeFromFileSync(filePath: string): string | null {
+	const fd = openSync(filePath, "r");
+	try {
+		const buffer = Buffer.alloc(IMAGE_TYPE_SNIFF_BYTES);
+		const bytesRead = readSync(fd, buffer, 0, IMAGE_TYPE_SNIFF_BYTES, 0);
+		return detectSupportedImageMimeType(buffer.subarray(0, bytesRead));
+	} finally {
+		closeSync(fd);
 	}
 }
 

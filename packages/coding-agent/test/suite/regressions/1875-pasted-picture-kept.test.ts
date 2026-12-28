@@ -20,6 +20,7 @@ import {
 } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CustomEditor } from "../../../src/modes/interactive/components/custom-editor.ts";
+import type { DraftImageStore } from "../../../src/modes/interactive/draft-image-attachments.ts";
 import * as attachments from "../../../src/modes/interactive/prompt-image-attachments.ts";
 import * as clipboardImage from "../../../src/utils/clipboard-image.ts";
 import {
@@ -87,22 +88,32 @@ async function start(options: TuiHarnessOptions & { tuiMode?: "regular" | "fulls
 	const clipboard = vi.spyOn(clipboardImage, "readClipboardImage").mockResolvedValue(null);
 	const reads = vi.spyOn(attachments, "collectPromptImageAttachments");
 	const tui = await harness.startMode({ tuiMode: tuiMode ?? "regular", columns: 100, rows: 50 });
-	const { editor } = tui.mode as unknown as { editor: CustomEditor };
+	const { editor, draftImages } = tui.mode as unknown as {
+		editor: CustomEditor;
+		draftImages: DraftImageStore;
+	};
+	const pastedFile = (marker: string): string => {
+		const filePath = draftImages.snapshotForText(marker).get(marker)?.filePath;
+		if (!filePath) throw new Error(`Missing draft file path for ${marker}`);
+		return filePath;
+	};
 	return {
 		harness,
 		tui,
 		editor,
-		/** Type `text` and paste the clipboard's picture after it; the path of the pasted file. */
+		pastedFile,
+		/** Type `text` and paste the clipboard's picture after it; the inline marker inserted for the pasted file. */
 		async paste(text: string, image = PASTED): Promise<string> {
 			if (text) tui.terminal.sendInput(text);
 			const start = editor.getText().length;
 			clipboard.mockResolvedValueOnce({ bytes: Buffer.from(image.data, "base64"), mimeType: image.mimeType });
 			tui.terminal.sendInput(PASTE_IMAGE);
-			await vi.waitFor(() => expect(editor.getText().slice(start)).toContain("volt-clipboard-"), WAIT);
-			const pasted = editor.getText().slice(start);
-			expect(basename(pasted)).toBe("image.png");
-			expect(existsSync(pasted)).toBe(true);
-			return pasted;
+			await vi.waitFor(() => expect(editor.getText().slice(start)).toMatch(/^\[Image #\d+\]$/), WAIT);
+			const marker = editor.getText().slice(start);
+			const filePath = pastedFile(marker);
+			expect(basename(filePath)).toBe("image.png");
+			expect(existsSync(filePath)).toBe(true);
+			return marker;
 		},
 		/** The user messages the session stored. */
 		stored: () =>
@@ -200,10 +211,10 @@ describe.each(["regular", "fullscreen"] as const)(
 		});
 
 		it("attaches a sibling of the pasted picture only when explicitly named", async () => {
-			const { harness, tui, paste, stored } = await start({ tuiMode });
+			const { harness, tui, paste, pastedFile, stored } = await start({ tuiMode });
 			harness.faux.setResponses([fauxAssistantMessage("I see the PNG"), fauxAssistantMessage("I see the GIF")]);
 			const pasted = await paste("compare (");
-			const sibling = join(dirname(pasted), "image.gif");
+			const sibling = join(dirname(pastedFile(pasted)), "image.gif");
 			writeFileSync(sibling, Buffer.from(GIF.data, "base64"));
 			const after = `) with ${sibling}.json`;
 			submit(tui, after);
@@ -241,7 +252,7 @@ describe("regression #1875: a pasted picture lasts as long as the terminal", { t
 			{ queued: "Alt+Enter", queueKey: ALT_ENTER, label: "Follow-up:", takenBackWith: "Escape", takeBackKey: ESC },
 		])("queued with $queued, taken back with $takenBackWith", async ({ queueKey, label, takeBackKey }) => {
 			const started = await start({ tuiMode });
-			const { tui, editor, paste, stored, settledScreen } = started;
+			const { tui, editor, paste, pastedFile, stored, settledScreen } = started;
 			const { client } = tui.store;
 			const turn = await runTurn(started);
 			const pasted = await paste("compare with ");
@@ -258,8 +269,8 @@ describe("regression #1875: a pasted picture lasts as long as the terminal", { t
 
 			tui.terminal.sendInput(takeBackKey);
 			await vi.waitFor(() => expect(editor.getText()).toBe(text), WAIT);
-			expect(existsSync(pasted)).toBe(true);
-			if (adjacent) expect(existsSync(second)).toBe(true);
+			expect(existsSync(pastedFile(pasted))).toBe(true);
+			if (adjacent) expect(existsSync(pastedFile(second))).toBe(true);
 			if (takeBackKey === ESC) await client.waitForIdle(10_000);
 			await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain(label), WAIT);
 			const takenBack = await settledScreen();
@@ -371,11 +382,12 @@ describe("regression #1875: a pasted picture lasts as long as the terminal", { t
 	});
 
 	it("E: the pasted files go when Volt quits, and no picture named by its own path does", async () => {
-		const { harness, tui, editor, paste, stored } = await start();
+		const { harness, tui, editor, paste, pastedFile, stored } = await start();
 		harness.faux.setResponses([fauxAssistantMessage("I see it"), fauxAssistantMessage("I see yours")]);
 		const own = join(harness.tempDir, "own.png");
 		writeFileSync(own, Buffer.from(PNG, "base64"));
 		const sent = await paste("what is in ");
+		const sentPath = pastedFile(sent);
 		tui.terminal.sendInput(ENTER);
 		await untilShown(tui, "I see it");
 		await tui.store.client.waitForIdle(10_000);
@@ -384,14 +396,15 @@ describe("regression #1875: a pasted picture lasts as long as the terminal", { t
 		await tui.store.client.waitForIdle(10_000);
 		expect(stored()).toEqual([withPicture(`what is in ${sent}`), withPicture(`what is in ${own}`)]);
 		const cleared = await paste("and ");
+		const clearedPath = pastedFile(cleared);
 		tui.terminal.sendInput(CTRL_C);
 		expect(editor.getText()).toBe("");
-		expect([sent, cleared].map(existsSync)).toEqual([true, true]);
+		expect([sentPath, clearedPath].map(existsSync)).toEqual([true, true]);
 
 		const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
 		tui.terminal.sendInput(CTRL_D);
 		await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0), WAIT);
-		expect([dirname(sent), dirname(cleared)].map(existsSync)).toEqual([false, false]);
+		expect([dirname(sentPath), dirname(clearedPath)].map(existsSync)).toEqual([false, false]);
 		expect(existsSync(own)).toBe(true);
 	});
 });

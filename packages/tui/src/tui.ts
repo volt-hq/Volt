@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isKeyRelease } from "./keys.ts";
+import type { LayoutBox, LayoutRect } from "./layout.ts";
 import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
 import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
 import {
@@ -74,7 +75,7 @@ export interface Component {
 	 *
 	 * Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and
 	 * `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList`, and components added with
-	 * `tui.addChild()` get none. While an overlay is visible, no component does.
+	 * `tui.addChild()` get none. An overlay blocks these events; only a focused `popup` can receive them itself.
 	 *
 	 * Act on `down`: `up` goes to whatever is under the pointer by then. A `down` that no component handles starts a
 	 * text selection, which keeps the mouse until the release. Nothing needed may depend on hover: there is no leave
@@ -188,11 +189,24 @@ function parseSizeValue(value: SizeValue | undefined, referenceSize: number): nu
  * Values can be absolute numbers or percentage strings (e.g., "50%").
  */
 export interface OverlayOptions {
+	/** Fullscreen only: float above the anchor's right edge instead of using terminal positioning. */
+	popup?: {
+		/** A component with its own layout box in the current frame. */
+		anchor: () => Component | undefined;
+		/** Called before render with the number of rows available above the anchor. */
+		onHeight: (rows: number) => void;
+		/** Close this overlay on an outside press, missing anchor or lack of room. */
+		onDismiss: () => void;
+		/** One wheel step inside the popup. */
+		onWheel?: (direction: -1 | 1) => void;
+	};
 	// === Sizing ===
 	/** Width in columns, or percentage of terminal width (e.g., "50%") */
 	width?: SizeValue;
 	/** Minimum width in columns */
 	minWidth?: number;
+	/** Shrink overlay width to the widest rendered line (up to resolved `width`) before horizontal anchoring. */
+	fitContentWidth?: boolean;
 	/** Maximum height in rows, or percentage of terminal height (e.g., "50%") */
 	maxHeight?: SizeValue;
 
@@ -253,6 +267,7 @@ type OverlayStackEntry = {
 	component: Component;
 	options?: OverlayOptions;
 	preFocus: Component | null;
+	popupBounds?: LayoutRect;
 	hidden: boolean;
 	focusOrder: number;
 };
@@ -805,6 +820,7 @@ export abstract class TuiBase extends Container implements TUI {
 			setHidden: (hidden: boolean) => {
 				if (entry.hidden === hidden) return;
 				entry.hidden = hidden;
+				delete entry.popupBounds;
 				// Update focus when hiding/showing
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
@@ -892,6 +908,13 @@ export abstract class TuiBase extends Container implements TUI {
 		);
 	}
 
+	/** A popup takes the pointer only while focused and in front of every visible overlay. */
+	protected focusedPopup() {
+		const front = this.getTopmostVisibleOverlay(true);
+		if (!front?.options?.popup || front.options.nonCapturing || front.component !== this.focusedComponent) return;
+		return { component: front.component, popup: front.options.popup, bounds: front.popupBounds };
+	}
+
 	/** Check if an overlay entry is currently visible */
 	private isOverlayVisible(entry: OverlayStackEntry): boolean {
 		if (entry.hidden) return false;
@@ -901,11 +924,11 @@ export abstract class TuiBase extends Container implements TUI {
 		return true;
 	}
 
-	/** Find the visual-frontmost visible capturing overlay, if any */
-	private getTopmostVisibleOverlay(): OverlayStackEntry | undefined {
+	/** Find the visual-frontmost visible overlay, normally only among those that take focus. */
+	private getTopmostVisibleOverlay(includeNonCapturing = false): OverlayStackEntry | undefined {
 		let topmost: OverlayStackEntry | undefined;
 		for (const overlay of this.overlayStack) {
-			if (overlay.options?.nonCapturing || !this.isOverlayVisible(overlay)) continue;
+			if ((!includeNonCapturing && overlay.options?.nonCapturing) || !this.isOverlayVisible(overlay)) continue;
 			if (!topmost || overlay.focusOrder > topmost.focusOrder) {
 				topmost = overlay;
 			}
@@ -933,7 +956,7 @@ export abstract class TuiBase extends Container implements TUI {
 			},
 		);
 		this.afterTerminalStart();
-		this.terminal.hideCursor();
+		if (this.mode === "regular") this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
@@ -1381,6 +1404,7 @@ export abstract class TuiBase extends Container implements TUI {
 		overlayHeight: number,
 		termWidth: number,
 		termHeight: number,
+		contentWidth?: number,
 	): { width: number; row: number; col: number; maxHeight: number | undefined } {
 		const opt = options ?? {};
 
@@ -1406,6 +1430,10 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		// Clamp to available space
 		width = Math.max(1, Math.min(width, availWidth));
+		if (contentWidth !== undefined && opt.fitContentWidth) {
+			const minWidth = Math.max(1, Math.min(opt.minWidth ?? 1, width));
+			width = Math.max(minWidth, Math.min(width, Math.ceil(contentWidth)));
+		}
 
 		// === Resolve maxHeight ===
 		let maxHeight = parseSizeValue(opt.maxHeight, termHeight);
@@ -1513,7 +1541,12 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	/** Composite all overlays into a frame (sorted by focusOrder, higher = on top). */
-	protected compositeOverlays(frame: RenderFrame, termWidth: number, termHeight: number): RenderFrame {
+	protected compositeOverlays(
+		frame: RenderFrame,
+		termWidth: number,
+		termHeight: number,
+		root?: LayoutBox,
+	): RenderFrame {
 		if (this.overlayStack.length === 0) return frame;
 		const result = [...frame.lines];
 		let images = frame.images.map((image) => ({ ...image }));
@@ -1532,19 +1565,61 @@ export abstract class TuiBase extends Container implements TUI {
 		for (const entry of visibleEntries) {
 			const { component, options } = entry;
 
-			// Get layout with height=0 first to determine width and maxHeight
-			// (width and maxHeight don't depend on overlay height)
-			const { width, maxHeight } = this.resolveOverlayLayout(options, 0, termWidth, termHeight);
+			let layout = options;
+			const popup = root && options?.popup;
+			if (popup) {
+				delete entry.popupBounds;
+				const anchor = popup.anchor();
+				const find = (box: LayoutBox): LayoutRect | undefined => {
+					if (box.component === anchor) return box.clip;
+					for (const child of box.children) {
+						const match = find(child);
+						if (match) return match;
+					}
+					return undefined;
+				};
+				const rect = find(root);
+				if (!rect || !rect.width || !rect.height || rect.y <= 0) {
+					popup.onDismiss();
+					continue;
+				}
+				layout = {
+					...(options.width !== undefined && { width: options.width }),
+					...(options.minWidth !== undefined && { minWidth: options.minWidth }),
+					...(options.fitContentWidth !== undefined && { fitContentWidth: options.fitContentWidth }),
+					maxHeight: options.maxHeight ?? rect.y,
+					anchor: "bottom-right",
+					margin: { left: rect.x, right: termWidth - rect.x - rect.width, bottom: termHeight - rect.y },
+				};
+			}
+			const { width, maxHeight } = this.resolveOverlayLayout(layout, 0, termWidth, termHeight);
+			if (popup && maxHeight !== undefined) popup.onHeight(maxHeight);
 
 			let overlayFrame = component.render(width);
 			if (maxHeight !== undefined && overlayFrame.lines.length > maxHeight) {
 				overlayFrame = sliceRenderFrame(overlayFrame, 0, maxHeight);
 			}
 
-			// Get final row/col with actual overlay height
-			const { row, col } = this.resolveOverlayLayout(options, overlayFrame.lines.length, termWidth, termHeight);
+			if (popup && overlayFrame.lines.length === 0) {
+				popup.onDismiss();
+				continue;
+			}
 
-			rendered.push({ overlayFrame, row, col, w: width });
+			let measuredWidth: number | undefined;
+			if (layout?.fitContentWidth && overlayFrame.lines.length > 0) {
+				const lineWidth = overlayFrame.lines.reduce((max, line) => Math.max(max, visibleWidth(line)), 1);
+				measuredWidth = overlayFrame.images.reduce((max, img) => Math.max(max, img.left + img.columns), lineWidth);
+			}
+
+			// Get final row/col (and fitted width, when requested) with actual overlay size
+			const {
+				width: finalWidth,
+				row,
+				col,
+			} = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
+			if (popup) entry.popupBounds = { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length };
+
+			rendered.push({ overlayFrame, row, col, w: finalWidth });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayFrame.lines.length);
 		}
 

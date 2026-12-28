@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { PassThrough, Writable } from "node:stream";
 import { describe, it, mock } from "node:test";
 import { setKittyProtocolActive } from "../src/keys.ts";
 import { hasNativeModifierSupport } from "../src/native-modifiers.ts";
@@ -9,6 +10,7 @@ import {
 	parseKeyboardProtocolNegotiationSequence,
 	resolveEscapeTimeoutMs,
 } from "../src/terminal.ts";
+import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 
 describe("resolveEscapeTimeoutMs", () => {
 	it("uses VOLT_TUI_ESC_TIMEOUT when configured", () => {
@@ -75,70 +77,54 @@ describe("parseKeyboardProtocolNegotiationSequence", () => {
 	});
 });
 
-describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
-	type NegotiationHarness = {
-		terminal: ProcessTerminal;
-		writes: string[];
-		send(data: string): void;
-		getInput(): string | undefined;
-		cleanup(): void;
-	};
+const KITTY_QUERY = "\x1b[>7u\x1b[?u\x1b[c";
 
-	function setupNegotiation(): NegotiationHarness {
-		const terminal = new ProcessTerminal();
-		const writes: string[] = [];
-		let input: string | undefined;
-		let dataHandler: ((data: string) => void) | undefined;
-		let cleaned = false;
-		const previousWrite = process.stdout.write;
-		const previousOn = process.stdin.on;
-
-		process.stdout.write = ((chunk: string | Uint8Array) => {
+function terminalStreams(initiallyRaw = false) {
+	const rawModes: boolean[] = [];
+	const input = Object.assign(new PassThrough(), {
+		isRaw: initiallyRaw,
+		setRawMode(raw: boolean) {
+			this.isRaw = raw;
+			rawModes.push(raw);
+		},
+	});
+	const writes: string[] = [];
+	const output = new Writable({
+		write(chunk, _encoding, done) {
 			writes.push(String(chunk));
-			return true;
-		}) as typeof process.stdout.write;
-		process.stdin.on = ((event: string | symbol, listener: (...args: unknown[]) => void) => {
-			if (event === "data") dataHandler = listener as (data: string) => void;
-			return process.stdin;
-		}) as typeof process.stdin.on;
+			done();
+		},
+	});
+	const terminal = new ProcessTerminal({ input, output });
+	return { terminal, input, output, writes, rawModes };
+}
 
-		(
-			terminal as unknown as {
-				inputHandler?: (data: string) => void;
-				queryAndEnableKittyProtocol(): void;
-			}
-		).inputHandler = (data) => {
-			input = data;
-		};
-		(terminal as unknown as { queryAndEnableKittyProtocol(): void }).queryAndEnableKittyProtocol();
+function startTerminal() {
+	const { terminal, input, writes } = terminalStreams();
+	const inputs: string[] = [];
+	const focusChanges: boolean[] = [];
+	terminal.onFocusChange = (focused) => focusChanges.push(focused);
+	terminal.start((data) => inputs.push(data), noopResize);
+	let stopped = false;
+	return {
+		terminal,
+		writes,
+		inputs,
+		focusChanges,
+		send: (data: string) => input.write(data),
+		cleanup() {
+			if (stopped) return;
+			stopped = true;
+			terminal.stop();
+		},
+	};
+}
 
-		return {
-			terminal,
-			writes,
-			send(data: string): void {
-				dataHandler?.(data);
-			},
-			getInput(): string | undefined {
-				return input;
-			},
-			cleanup(): void {
-				if (cleaned) return;
-				cleaned = true;
-				try {
-					terminal.stop();
-				} finally {
-					process.stdout.write = previousWrite;
-					process.stdin.on = previousOn;
-					setKittyProtocolActive(false);
-				}
-			},
-		};
-	}
-
+describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	it("queries Kitty mode before enabling modifyOtherKeys fallback", () => {
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		try {
-			assert.equal(harness.writes[0], "\x1b[>7u\x1b[?u\x1b[c");
+			assert.equal(harness.writes.at(-1), KITTY_QUERY);
 			assert.equal(harness.writes.includes("\x1b[>4;2m"), false);
 			assert.equal(harness.terminal.kittyProtocolActive, false);
 		} finally {
@@ -147,11 +133,11 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	});
 
 	it("activates Kitty mode for non-zero negotiated flags", () => {
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[?7u");
 
-			assert.equal(harness.getInput(), undefined);
+			assert.deepStrictEqual(harness.inputs, []);
 			assert.equal(harness.terminal.kittyProtocolActive, true);
 			assert.equal(harness.writes.includes("\x1b[>4;2m"), false);
 			assert.equal(harness.writes.includes("\x1b[>4;0m"), false);
@@ -165,11 +151,11 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	});
 
 	it("falls back to modifyOtherKeys for zero Kitty flags", () => {
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[?0u");
 
-			assert.equal(harness.getInput(), undefined);
+			assert.deepStrictEqual(harness.inputs, []);
 			assert.equal(harness.terminal.kittyProtocolActive, false);
 			assert.equal(harness.writes.filter((write) => write === "\x1b[>4;2m").length, 1);
 
@@ -181,7 +167,7 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	});
 
 	it("reports device attributes before falling back to modifyOtherKeys", () => {
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		let attributes: readonly number[] | undefined;
 		harness.terminal.onDeviceAttributes = (reported) => {
 			attributes = reported;
@@ -189,7 +175,7 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		try {
 			harness.send("\x1b[?62;4;52c");
 
-			assert.equal(harness.getInput(), undefined);
+			assert.deepStrictEqual(harness.inputs, []);
 			assert.deepStrictEqual(attributes, [62, 4, 52]);
 			assert.equal(harness.terminal.kittyProtocolActive, false);
 			assert.equal(harness.writes.filter((write) => write === "\x1b[>4;2m").length, 1);
@@ -199,11 +185,11 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	});
 
 	it("forwards normal input while waiting for Kitty response", () => {
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		try {
 			harness.send("a");
 
-			assert.equal(harness.getInput(), "a");
+			assert.deepStrictEqual(harness.inputs, ["a"]);
 			assert.equal(harness.terminal.kittyProtocolActive, false);
 		} finally {
 			harness.cleanup();
@@ -212,12 +198,12 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 
 	it("tracks split Kitty confirmation", () => {
 		mock.timers.enable({ apis: ["setTimeout"] });
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[?7");
 			mock.timers.tick(10);
 
-			assert.equal(harness.getInput(), undefined);
+			assert.deepStrictEqual(harness.inputs, []);
 
 			harness.send("u");
 
@@ -231,16 +217,16 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 
 	it("replays buffered CSI-prefix input when it is not a Kitty response", () => {
 		mock.timers.enable({ apis: ["setTimeout"] });
-		const harness = setupNegotiation();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[");
 			mock.timers.tick(50); // StdinBuffer sequence timeout, not the lone-ESC timeout
 
-			assert.equal(harness.getInput(), undefined);
+			assert.deepStrictEqual(harness.inputs, []);
 
 			mock.timers.tick(150);
 
-			assert.equal(harness.getInput(), "\x1b[");
+			assert.deepStrictEqual(harness.inputs, ["\x1b["]);
 		} finally {
 			harness.cleanup();
 			mock.timers.reset();
@@ -264,66 +250,8 @@ describe("parseFocusEvent", () => {
 });
 
 describe("ProcessTerminal focus reporting", () => {
-	type FocusHarness = {
-		terminal: ProcessTerminal;
-		writes: string[];
-		inputs: string[];
-		focusChanges: boolean[];
-		send(data: string): void;
-		cleanup(): void;
-	};
-
-	function setupFocusHarness(): FocusHarness {
-		const terminal = new ProcessTerminal();
-		const writes: string[] = [];
-		const inputs: string[] = [];
-		const focusChanges: boolean[] = [];
-		let dataHandler: ((data: string) => void) | undefined;
-		let cleaned = false;
-		const previousWrite = process.stdout.write;
-		const previousOn = process.stdin.on;
-
-		process.stdout.write = ((chunk: string | Uint8Array) => {
-			writes.push(String(chunk));
-			return true;
-		}) as typeof process.stdout.write;
-		process.stdin.on = ((event: string | symbol, listener: (...args: unknown[]) => void) => {
-			if (event === "data") dataHandler = listener as (data: string) => void;
-			return process.stdin;
-		}) as typeof process.stdin.on;
-
-		terminal.onFocusChange = (focused) => {
-			focusChanges.push(focused);
-		};
-		(terminal as unknown as { inputHandler?: (data: string) => void }).inputHandler = (data) => {
-			inputs.push(data);
-		};
-		(terminal as unknown as { queryAndEnableKittyProtocol(): void }).queryAndEnableKittyProtocol();
-
-		return {
-			terminal,
-			writes,
-			inputs,
-			focusChanges,
-			send(data: string): void {
-				dataHandler?.(data);
-			},
-			cleanup(): void {
-				if (cleaned) return;
-				cleaned = true;
-				try {
-					terminal.stop();
-				} finally {
-					process.stdout.write = previousWrite;
-					process.stdin.on = previousOn;
-					setKittyProtocolActive(false);
-				}
-			},
-		};
-	}
-
 	it("starts with unknown focus state", () => {
-		const harness = setupFocusHarness();
+		const harness = startTerminal();
 		try {
 			assert.equal(harness.terminal.focusState, "unknown");
 		} finally {
@@ -332,7 +260,7 @@ describe("ProcessTerminal focus reporting", () => {
 	});
 
 	it("tracks focus events without forwarding them as input", () => {
-		const harness = setupFocusHarness();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[O");
 			assert.equal(harness.terminal.focusState, "unfocused");
@@ -348,7 +276,7 @@ describe("ProcessTerminal focus reporting", () => {
 	});
 
 	it("does not fire onFocusChange for repeated focus events", () => {
-		const harness = setupFocusHarness();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[I");
 			harness.send("\x1b[I");
@@ -359,7 +287,7 @@ describe("ProcessTerminal focus reporting", () => {
 	});
 
 	it("still forwards normal input", () => {
-		const harness = setupFocusHarness();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[I");
 			harness.send("a");
@@ -370,7 +298,7 @@ describe("ProcessTerminal focus reporting", () => {
 	});
 
 	it("disables focus reporting and resets state on stop", () => {
-		const harness = setupFocusHarness();
+		const harness = startTerminal();
 		try {
 			harness.send("\x1b[I");
 			harness.cleanup();
@@ -379,6 +307,131 @@ describe("ProcessTerminal focus reporting", () => {
 		} finally {
 			harness.cleanup();
 		}
+	});
+});
+
+describe("ProcessTerminal fullscreen startup", () => {
+	function recordKeys(tui: TuiAltScreen): string[] {
+		const keys: string[] = [];
+		tui.addInputListener((data) => {
+			keys.push(data);
+			return { consume: true };
+		});
+		return keys;
+	}
+
+	it("reads keys while suspended, then negotiates on the alternate screen before enabling the mouse", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { terminal, input, output, writes, rawModes } = terminalStreams();
+		const tui = new TuiAltScreen(terminal);
+		t.after(() => tui.stop({ preserveScreen: true }));
+		const keys = recordKeys(tui);
+		for (let cycle = 0; cycle < 2; cycle++) {
+			const lease = tui.suspendRendering();
+			tui.start();
+			assert.strictEqual(input.isRaw, true);
+			assert.strictEqual(input.listenerCount("data"), 1);
+			assert.strictEqual(output.listenerCount("resize"), 1);
+			input.write("\x1b");
+			t.mock.timers.tick(resolveEscapeTimeoutMs());
+			input.write("\x03");
+			assert.deepStrictEqual(keys.splice(0), ["\x1b", "\x03"]);
+			assert.doesNotMatch(writes.join(""), /\x1b\[(?:>7u|\?u|\?1049h|\?100[0236]h|\?25l)/);
+
+			lease.release();
+			tui.renderNow();
+			const entry = writes.findIndex((data) => data.includes("\x1b[?1049h"));
+			const query = writes.indexOf(KITTY_QUERY);
+			const mouse = writes.findIndex((data) => data.includes("\x1b[?1006h"));
+			assert.ok(entry >= 0 && entry < query && query < mouse);
+			input.write("\x1b[?7u");
+			assert.strictEqual(terminal.kittyProtocolActive, true);
+			tui.renderNow(true);
+			assert.strictEqual(writes.filter((write) => write === KITTY_QUERY).length, 1);
+			assert.strictEqual(writes.filter((write) => write.includes("\x1b[?1006h")).length, 1);
+
+			tui.stop({ preserveScreen: true });
+			const disable = writes.findIndex((data) => data.includes("\x1b[?1006l"));
+			const pop = writes.indexOf("\x1b[<u");
+			const exit = writes.findIndex((data) => data.includes("\x1b[?1049l"));
+			assert.ok(mouse < disable && disable < pop && pop < exit);
+			assert.ok(writes[exit]!.includes("\x1b[?25h"));
+			assert.strictEqual(terminal.kittyProtocolActive, false);
+			assert.deepStrictEqual(rawModes.splice(0), [true, false]);
+			writes.length = 0;
+		}
+	});
+
+	for (const [prefix, delay, suffix] of [
+		["\x1b[?7", 50, "u"], // Already in the negotiation buffer at paint.
+		["\x1b[?62;", 10, "4c"], // Still in StdinBuffer at paint.
+		["\x1b[", 50, ""], // Genuine input, replayed on fragment timeout.
+	] as const) {
+		it(`preserves ${JSON.stringify(prefix)} across first paint without accepting an old reply`, (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const { terminal, input, writes } = terminalStreams();
+			const tui = new TuiAltScreen(terminal);
+			t.after(() => tui.stop({ preserveScreen: true }));
+			const keys = recordKeys(tui);
+			const lease = tui.suspendRendering();
+			tui.start();
+			input.write(prefix);
+			t.mock.timers.tick(delay);
+			lease.release();
+			tui.renderNow();
+			assert.ok(writes.includes(KITTY_QUERY));
+			assert.deepStrictEqual(keys, []);
+
+			if (suffix) input.write(suffix);
+			t.mock.timers.tick(150);
+			assert.deepStrictEqual(keys, suffix ? [] : [prefix]);
+			assert.strictEqual(terminal.kittyProtocolActive, false);
+			assert.strictEqual(terminal.modifyOtherKeysActive, false);
+			input.write("\x1b[?7u");
+			assert.strictEqual(terminal.kittyProtocolActive, true);
+		});
+	}
+
+	it("does not push or pop Kitty flags when first paint occurs during input drain", async (t) => {
+		t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+		const { terminal, writes } = terminalStreams();
+		const tui = new TuiAltScreen(terminal);
+		const lease = tui.suspendRendering();
+		tui.start();
+		const draining = terminal.drainInput();
+		lease.release();
+		tui.renderNow();
+		assert.match(writes.join(""), /\x1b\[\?1049h/);
+		t.mock.timers.tick(50);
+		await draining;
+		tui.stop({ preserveScreen: true });
+		assert.match(writes.join(""), /\x1b\[\?1049l/);
+		assert.doesNotMatch(writes.join(""), /\x1b\[(?:>7u|\?u|<u)/);
+	});
+
+	it("cancels a suspended start without pushing or popping protocols, even with late replies", async () => {
+		const { terminal, input, output, writes, rawModes } = terminalStreams(true);
+		const tui = new TuiAltScreen(terminal);
+		const lease = tui.suspendRendering();
+		tui.start();
+		input.write("\x1b[?7u\x1b[?62;4c");
+		tui.stop();
+		assert.deepStrictEqual(rawModes, [true, true]);
+		assert.strictEqual(input.isRaw, true);
+		assert.strictEqual(input.listenerCount("data"), 0);
+		assert.strictEqual(output.listenerCount("resize"), 0);
+		assert.ok(writes.includes("\x1b[?25h"));
+		assert.doesNotMatch(writes.join(""), /\x1b\[(?:>7u|\?u|<u|>4;|\?(?:1049|100[0236]|2026|7)[hl])/);
+		const stopped = writes.length;
+		lease.release();
+		tui.renderNow(true);
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		assert.strictEqual(writes.length, stopped);
+		assert.strictEqual(tui.getRenderMetrics().frames, 0);
+
+		terminal.start(noopInput, noopResize);
+		assert.strictEqual(writes.at(-1), KITTY_QUERY);
+		terminal.stop();
 	});
 });
 

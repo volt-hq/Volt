@@ -29,6 +29,7 @@ import { UNCARRIED_ENVIRONMENT } from "../utils/uncarried-environment.ts";
 import type {
 	ConversationOpenTarget,
 	WorkerAgentConfig,
+	WorkerSessionOptions,
 	WorkerSpawnOnlyOption,
 	WorkerSpawnOptions,
 	WorkerSpawnSpec,
@@ -86,6 +87,12 @@ export function normalizeWorkerAgentConfig(config: WorkerAgentConfig): WorkerAge
 		normalized[name] = value;
 	}
 	return normalized as WorkerAgentConfig;
+}
+
+/** Reapplying --plan on a move, reconnect or worker handoff would drop the conversation's goal. */
+export function sessionOptionsAfterStartup(options: WorkerSessionOptions): WorkerSessionOptions {
+	const { plan: _plan, ...retained } = options;
+	return retained;
 }
 
 /** Why `options` cannot open a conversation for `target`; undefined when they can. Never names an environment value. */

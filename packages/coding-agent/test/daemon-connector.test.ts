@@ -33,10 +33,12 @@ import {
 } from "../src/daemon/control-protocol.ts";
 import { startControlServer } from "../src/daemon/control-server.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
+import { TuiConversations } from "../src/daemon/tui-conversations.ts";
 import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
 import { DaemonConnector, type DaemonConnectorDaemon } from "../src/modes/interactive/daemon-connector.ts";
 import { createTestSocketEndpoint } from "./socket-test-helpers.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
+import { goalWithOutcome, move, overloaded, planningSnapshot, resumeGoal } from "./suite/daemon-planning.ts";
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 
@@ -72,11 +74,12 @@ function connector(
 	harness: DaemonHarness,
 	cwd: string,
 	target: ConversationOpenTarget = { kind: "new" },
+	session: WorkerSpawnOptions["session"] = {},
 ): DaemonConnector {
 	const created = new DaemonConnector({
 		agentDir: harness.agentDir,
 		startup: { target, cwd },
-		spawn: spawnOptions(cwd),
+		spawn: { ...spawnOptions(cwd), session },
 		daemon: harnessDaemon(harness.agentDir),
 	});
 	cleanups.push(() => created.dispose());
@@ -307,6 +310,133 @@ describe("the daemon connector", () => {
 		expect(shutdownRequested).not.toHaveBeenCalled();
 		expect(client.disconnected).toBe(true);
 	}, 60_000);
+});
+
+describe("#2032: --plan selects a mode only for the terminal's initial conversation", () => {
+	it.each([false, true])(
+		"opens a new conversation (with --plan: %s)",
+		async (plan) => {
+			const harness = await startHarness();
+			const client = await connect(connector(harness, harness.workspacePath, { kind: "new" }, plan ? { plan } : {}));
+			expect(client.state.planning?.mode ?? "build").toBe(plan ? "plan" : "build");
+		},
+		60_000,
+	);
+
+	it("preserves an idle Build goal on attachment unless the new terminal specifies --plan", async () => {
+		const harness = await startHarness();
+		const first = await connect(connector(harness, harness.workspacePath));
+		const goal = await goalWithOutcome(harness, first, "incomplete");
+		const before = planningSnapshot(first);
+		const target = { kind: "session", sessionId: goal.sessionId } as const;
+		const second = await connect(connector(harness, harness.workspacePath, target));
+		// The snapshot can precede the worker applying attachment options; queries wait for it.
+		await second.query("conversation_info");
+		expect(planningSnapshot(second)).toEqual(before);
+		expect(planningSnapshot(first)).toEqual(before);
+
+		const explicit = await connect(connector(harness, harness.workspacePath, target, { plan: true }));
+		await explicit.query("conversation_info");
+		await vi.waitFor(
+			() => {
+				for (const client of [first, second, explicit]) {
+					expect(client.conversation).toBe(goal.sessionId);
+					expect(client.state.planning).toEqual({ mode: "plan", plan: null });
+				}
+			},
+			{ timeout: 15_000 },
+		);
+	}, 60_000);
+
+	it.each(["active", "stopped"] as const)(
+		"keeps a later conversation's %s goal across worker replacement",
+		async (status) => {
+			const harness = await startHarness();
+			const open = vi.spyOn(TuiConversations.prototype, "open");
+			const model = harness.faux.getModel();
+			const retained = { provider: model.provider, model: model.id, thinking: "low" } as const;
+			const session = { ...retained, plan: true };
+			const reconnected = vi.fn();
+			const client = await connect(connector(harness, harness.workspacePath, { kind: "new" }, session), {
+				onReconnected: reconnected,
+			});
+			await client.intent("set_agent_mode", { mode: "build" });
+			const later = await move(client);
+			expect(client.state.planning?.mode ?? "build").toBe("build");
+			const goal = await goalWithOutcome(harness, client, status);
+			const before = planningSnapshot(client);
+			const { callCount } = harness.faux.state;
+			if (status === "active") harness.faux.setResponses([overloaded]);
+			const workerId = () => {
+				const worker = harness.workers.list().find(({ sessionIds }) => sessionIds.includes(later));
+				if (!worker) throw new Error("No worker hosts the later conversation");
+				return worker.workerId;
+			};
+			const retired = workerId();
+			await harness.workers.retireWorker(retired, "retention");
+			await vi.waitFor(() => expect(reconnected).toHaveBeenCalledOnce(), { timeout: 15_000 });
+			await client.caughtUp();
+			expect(client.conversation).toBe(later);
+			expect(workerId()).not.toBe(retired);
+			expect(planningSnapshot(client)).toEqual(before);
+			if (status === "stopped") {
+				expect(harness.faux.state.callCount).toBe(callCount);
+				await resumeGoal(harness, client, goal);
+			} else {
+				// Recovery starts a turn without a start_goal request.
+				await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(callCount + 1), { timeout: 15_000 });
+				await client.waitForIdle();
+				expect(client.state.planning?.goal).toEqual(goal);
+			}
+			expect(open.mock.calls.map(([, request]) => request.spawn.session)).toStrictEqual([
+				{ ...retained, plan: true },
+				retained,
+				retained,
+			]);
+			expect(session.plan).toBe(true);
+		},
+		60_000,
+	);
+
+	it.each([
+		{ mode: "build", hosted: true },
+		{ mode: "build", hosted: false },
+		{ mode: "plan", hosted: true },
+		{ mode: "plan", hosted: false },
+	])(
+		"preserves $mode on /clear then /resume (hosted: $hosted)",
+		async ({ mode, hosted }) => {
+			const harness = await startHarness();
+			const client = await connect(connector(harness, harness.workspacePath, { kind: "new" }, { plan: true }));
+			const sessionId = client.conversation!;
+			if (mode === "build") {
+				await client.intent("set_agent_mode", { mode });
+				await goalWithOutcome(harness, client, "incomplete");
+			}
+			const before = planningSnapshot(client);
+			expect(before.planning?.mode).toBe(mode);
+			const observer = hosted
+				? await connect(connector(harness, harness.workspacePath, { kind: "session", sessionId }))
+				: undefined;
+			if (observer) {
+				await observer.query("conversation_info");
+				expect(planningSnapshot(observer)).toEqual(before);
+			}
+
+			expect(await move(client)).not.toBe(sessionId);
+			if (observer) {
+				expect(planningSnapshot(observer)).toEqual(before);
+			} else {
+				await harness.workers.closeConversation(harness.workspaceName, sessionId, "retention");
+				expect(harness.workers.list().flatMap((worker) => worker.sessionIds)).not.toContain(sessionId);
+			}
+			await move(client, sessionId);
+			await client.query("conversation_info");
+			expect(planningSnapshot(client)).toEqual(before);
+			if (observer) expect(planningSnapshot(observer)).toEqual(before);
+		},
+		60_000,
+	);
 });
 
 describe("a daemon connector per pane, two in one process", () => {

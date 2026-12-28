@@ -23,12 +23,12 @@ import {
 	type NumberedPlanLeaf,
 	PlanSummaryView,
 	planBodyRestarts,
+	planHandoffLabel,
 	planSizeText,
 	renderPlanBadge,
 	renderPlanBody,
 	renderPlanCurrentStep,
 	renderPlanMeta,
-	renderPlanProgressBar,
 	renderPlanRule,
 } from "./plan-content.ts";
 
@@ -79,11 +79,11 @@ export class PlanStatusComponent implements Component {
 		if (!plan) return createRenderFrame([]);
 
 		const badge = renderPlanBadge(plan);
-		const left = plan.title ? `${badge}  ${theme.fg("text", plan.title)}` : badge;
-		const right =
-			plan.phase === "draft" || plan.phase === "ready"
-				? theme.fg("dim", planSizeText(plan))
-				: renderPlanProgressBar(plan, width, 10);
+		// Keep the handoff badge and snapshot label together before adding the size or title.
+		const metaWidth = plan.phase === "handed_off" ? width - visibleWidth(badge) - 1 : width;
+		const right = plan.phase === "draft" ? theme.fg("dim", planSizeText(plan)) : renderPlanMeta(plan, metaWidth, 10);
+		const left =
+			plan.title && visibleWidth(right) + 2 < metaWidth ? `${badge}  ${theme.fg("text", plan.title)}` : badge;
 		const lines = [fitPlanSides(left, right, width, "…")];
 		const footer = (parts: readonly string[]): string =>
 			truncateToWidth(theme.fg("dim", `${" ".repeat(STRIP_INDENT)}${parts.join(" · ")}`), width, "");
@@ -139,7 +139,7 @@ export class PlanStatusComponent implements Component {
 				break;
 			case "handed_off":
 				if (plan.execution) {
-					lines.push(footer([`Executing in session ${plan.execution.targetSessionId}`, "/plan-close to close"]));
+					lines.push(footer([planHandoffLabel(plan), "/plan-close to close"]));
 				}
 				break;
 			default:
@@ -149,12 +149,15 @@ export class PlanStatusComponent implements Component {
 	}
 }
 
-export type PlanDetailsAction = "retain_context" | "new_session" | "change" | "close";
+export type PlanDetailsAction = "retain_context" | "new_session" | "change" | "discard" | "close";
 
 export interface PlanActionItem {
 	label: string;
 	action: PlanDetailsAction;
 }
+
+export const DISCARD_DRAFT = "Discard Draft";
+const DRAFT_PLAN_ACTIONS: ReadonlyArray<PlanActionItem> = [{ label: DISCARD_DRAFT, action: "discard" }];
 
 const READY_PLAN_ACTIONS: ReadonlyArray<PlanActionItem> = [
 	{ label: "Execute Plan", action: "retain_context" },
@@ -164,8 +167,9 @@ const READY_PLAN_ACTIONS: ReadonlyArray<PlanActionItem> = [
 
 const FINISHED_PLAN_ACTIONS: ReadonlyArray<PlanActionItem> = [{ label: "Close Plan", action: "close" }];
 
-/** Actions offered by the plan views for a lifecycle phase; draft and active plans offer none. */
+/** Actions offered by the plan views for a lifecycle phase; active plans offer none. */
 export function getPlanActions(phase: PlanPhase | undefined): ReadonlyArray<PlanActionItem> {
+	if (phase === "draft") return DRAFT_PLAN_ACTIONS;
 	if (phase === "ready") return READY_PLAN_ACTIONS;
 	if (phase === "completed" || phase === "handed_off") return FINISHED_PLAN_ACTIONS;
 	return [];
@@ -280,6 +284,7 @@ export class PlanDetailsComponent implements Component {
 	private readonly bodyScroll: ScrollView;
 	private readonly fullscreenLayout: VStack;
 	private actionIndex = 0;
+	private awaitingPlanRender = false;
 	private regularPageSize = 1;
 	private fullscreenActive = false;
 
@@ -319,6 +324,8 @@ export class PlanDetailsComponent implements Component {
 		if (planBodyRestarts(this.plan, plan)) this.bodyScroll.scrollToStart();
 		if (plan.id !== this.plan.id || plan.phase !== this.plan.phase) this.actionIndex = 0;
 		this.plan = plan;
+		// Enter on a displayed Discard Draft must not approve a plan submitted before the next frame.
+		this.awaitingPlanRender = true;
 	}
 
 	setFullscreenActive(active: boolean): void {
@@ -367,7 +374,7 @@ export class PlanDetailsComponent implements Component {
 		const actions = getPlanActions(this.plan.phase);
 		if (actions.length > 0 && kb.matches(data, "tui.select.confirm")) {
 			const selected = actions[Math.min(this.actionIndex, actions.length - 1)];
-			if (selected) this.onAction(selected.action);
+			if (selected && !this.awaitingPlanRender) this.onAction(selected.action);
 			return;
 		}
 		if (actions.length > 1) {
@@ -428,6 +435,7 @@ export class PlanDetailsComponent implements Component {
 	}
 
 	private renderFooter(width: number): string[] {
+		this.awaitingPlanRender = false;
 		const actions = getPlanActions(this.plan.phase);
 		return [
 			...insetPlanLines(width, (inner) => [

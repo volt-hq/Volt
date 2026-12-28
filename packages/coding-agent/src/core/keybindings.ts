@@ -26,6 +26,7 @@ export interface AppKeybindings {
 	"app.tools.expand": true;
 	"app.thinking.toggle": true;
 	"app.turns.expand": true;
+	"app.images.inspect": true;
 	"app.session.toggleNamedFilter": true;
 	"app.editor.external": true;
 	"app.message.followUp": true;
@@ -35,6 +36,7 @@ export interface AppKeybindings {
 	"app.session.tree": true;
 	"app.session.fork": true;
 	"app.session.resume": true;
+	"app.work.subagents": true;
 	"app.work.tab.next": true;
 	"app.work.tab.follow": true;
 	"app.work.tab.cancel": true;
@@ -119,6 +121,10 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+o",
 		description: "Expand or collapse finished turns",
 	},
+	"app.images.inspect": {
+		defaultKeys: "alt+i",
+		description: "Inspect images in high quality",
+	},
 	"app.session.toggleNamedFilter": {
 		defaultKeys: "ctrl+n",
 		description: "Toggle named session filter",
@@ -136,13 +142,14 @@ export const KEYBINDINGS = {
 		description: "Restore queued messages",
 	},
 	"app.clipboard.pasteImage": {
-		defaultKeys: process.platform === "win32" ? "alt+v" : "ctrl+v",
+		defaultKeys: process.platform === "win32" ? ["alt+v", "ctrl+v"] : "ctrl+v",
 		description: "Paste image from clipboard",
 	},
 	"app.session.new": { defaultKeys: [], description: "Start a new session" },
 	"app.session.tree": { defaultKeys: [], description: "Open session tree" },
 	"app.session.fork": { defaultKeys: [], description: "Fork current session" },
 	"app.session.resume": { defaultKeys: [], description: "Resume a session" },
+	"app.work.subagents": { defaultKeys: "alt+a", description: "Toggle the live subagent picker in fullscreen mode" },
 	"app.work.tab.next": { defaultKeys: "alt+j", description: "Switch to the next work tab in fullscreen mode" },
 	"app.work.tab.follow": { defaultKeys: "f", description: "Pause or follow the latest text of the work tab" },
 	"app.work.tab.cancel": { defaultKeys: "c", description: "Cancel the work of the work tab (with confirmation)" },

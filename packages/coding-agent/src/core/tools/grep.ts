@@ -8,7 +8,11 @@ import { ensureTool, getToolPath } from "../../utils/tools-manager.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentGrep } from "./query-presenters.ts";
-import { getRepositoryObservationContext, RepositoryObservationError } from "./repository-observation.ts";
+import {
+	type GoalGrepLine,
+	getRepositoryObservationContext,
+	RepositoryObservationError,
+} from "./repository-observation.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import {
 	DEFAULT_MAX_BYTES,
@@ -179,6 +183,8 @@ export function createGrepToolDefinition(
 						};
 
 						const args: string[] = ["--json", "--line-number", "--color=never", "--hidden"];
+						// Inherited limits or quiet mode can hide matches from both the checker and its replay.
+						if (observation?.captureGoalQuery) args.push("--no-config");
 						if (ignoreCase) args.push("--ignore-case");
 						const useFixedStrings = literal || pattern.startsWith("-");
 						if (useFixedStrings) args.push("--fixed-strings");
@@ -199,6 +205,7 @@ export function createGrepToolDefinition(
 						const outputLines: string[] = [];
 						const observedMatches: Array<{ path: string; line: number; text: string; outputEndLine: number }> =
 							[];
+						const goalLines: GoalGrepLine[] = [];
 						let observedOutputLines = 0;
 						let observationIncomplete = false;
 						const observeLine = (
@@ -261,6 +268,7 @@ export function createGrepToolDefinition(
 								// Truncate long lines so grep output stays compact.
 								const { text: truncatedText, wasTruncated } = truncateLine(sanitized);
 								if (wasTruncated) linesTruncated = true;
+								if (observation?.captureGoalQuery) goalLines.push([filePath, current, sanitized, "display"]);
 								observeLine(filePath, relativePath, current, sanitized, isMatchLine);
 								if (isMatchLine) block.push(`${relativePath}:${current}: ${truncatedText}`);
 								else block.push(`${relativePath}-${current}- ${truncatedText}`);
@@ -285,9 +293,21 @@ export function createGrepToolDefinition(
 								const filePath = event.data?.path?.text;
 								const lineNumber = event.data?.line_number;
 								const lineText = event.data?.lines?.text;
-								if (filePath && typeof lineNumber === "number")
+								if (filePath && typeof lineNumber === "number") {
 									matches.push({ filePath, lineNumber, lineText });
-								if (!filePath || typeof lineNumber !== "number") observationIncomplete = true;
+									// The context reread can differ from rg, even in how it counts line breaks.
+									if (observation?.captureGoalQuery) {
+										const bytes = event.data.lines?.bytes;
+										// Only rg's terminating LF is outside the match. Preserve CR and non-UTF-8 bytes.
+										if (typeof lineText === "string") {
+											goalLines.push([filePath, lineNumber, lineText.replace(/\n$/, ""), "rg"]);
+										} else if (typeof bytes === "string") {
+											const decoded = Buffer.from(bytes, "base64");
+											const content = decoded.at(-1) === 0x0a ? decoded.subarray(0, -1) : decoded;
+											goalLines.push([filePath, lineNumber, content.toString("base64"), "rg-bytes"]);
+										} else observationIncomplete = true;
+									}
+								} else observationIncomplete = true;
 								if (matchCount >= effectiveLimit) {
 									matchLimitReached = true;
 									stopChild(true);
@@ -347,13 +367,15 @@ export function createGrepToolDefinition(
 								const rawOutput = outputLines.join("\n");
 								// Apply byte truncation. There is no line limit here because the match limit already capped rows.
 								const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+								const truncated =
+									matchLimitReached || linesTruncated || truncation.truncated || observationIncomplete;
+								if (!truncated) observation?.captureGoalQuery?.(goalLines);
 								observation?.capture({
 									kind: "grep",
 									matches: observedMatches
 										.filter((match) => match.outputEndLine < truncation.outputLines)
 										.map(({ path, line, text }) => ({ path, line, text })),
-									truncated:
-										matchLimitReached || linesTruncated || truncation.truncated || observationIncomplete,
+									truncated,
 								});
 								let output = matchCount === 0 ? "No matches found" : truncation.content;
 								const details: GrepToolDetails = {};

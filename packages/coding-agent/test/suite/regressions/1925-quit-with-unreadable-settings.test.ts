@@ -23,7 +23,10 @@ async function quit(tui: TuiModeFixture): Promise<void> {
 }
 
 describe.each(["regular", "fullscreen"] as const)("#1925 startup settings and quit (%s)", (tuiMode) => {
-	async function start(settings: string | undefined, options: { brokenProject?: boolean; resumed?: boolean } = {}) {
+	async function start(
+		settings: string | undefined,
+		options: { project?: string; profile?: string; resumed?: boolean } = {},
+	) {
 		const home = createCliDirs().root;
 		vi.stubEnv("HOME", home);
 		vi.stubEnv("USERPROFILE", home);
@@ -32,9 +35,9 @@ describe.each(["regular", "fullscreen"] as const)("#1925 startup settings and qu
 			beforeCreate: (manager) => {
 				const dir = manager.getCwd();
 				if (settings !== undefined) writeFileSync(join(dir, "settings.json"), settings);
-				if (options.brokenProject) {
+				if (options.project !== undefined) {
 					mkdirSync(join(dir, ".volt"), { recursive: true });
-					writeFileSync(join(dir, ".volt", "settings.json"), BROKEN);
+					writeFileSync(join(dir, ".volt", "settings.json"), options.project);
 				}
 			},
 			startup: {
@@ -45,6 +48,7 @@ describe.each(["regular", "fullscreen"] as const)("#1925 startup settings and qu
 			},
 		});
 		onTestFinished(() => harness.cleanup());
+		if (options.profile) harness.startup.session.settingsManager.setActiveProfile(options.profile);
 		const setVersion = vi.spyOn(SettingsManager.prototype, "setLastChangelogVersion");
 		const tui = await harness.startMode({ tuiMode, columns: 200, rows: 50 });
 		return {
@@ -79,17 +83,31 @@ describe.each(["regular", "fullscreen"] as const)("#1925 startup settings and qu
 		else expect(readFileSync(globalPath, "utf8")).toBe(outcome === "repaired" ? "{}" : BROKEN);
 	});
 
+	it("quits cleanly with a trusted project profile and unreadable global settings", async () => {
+		const project = JSON.stringify({ profiles: { review: {} } });
+		const { tui, setVersion, globalPath, projectPath } = await start(BROKEN, { project, profile: "review" });
+		await waitForScreen(tui, ERROR, `File: ${globalPath}`);
+		expect((await tui.store.client.query("conversation_info")).projectTrusted).toBe(true);
+		expect((await tui.store.client.query("settings")).profile).toBe("review");
+		const stderr = vi.spyOn(process.stderr, "write");
+		await quit(tui);
+		expect(stderr).not.toHaveBeenCalledWith(expect.stringContaining("Volt could not save settings:"));
+		expect(setVersion).not.toHaveBeenCalled();
+		expect(readFileSync(globalPath, "utf8")).toBe(BROKEN);
+		expect(readFileSync(projectPath, "utf8")).toBe(project);
+	});
+
 	it.each([
-		{ scope: "absent global settings", settings: undefined, brokenProject: false },
-		{ scope: "readable global settings", settings: "{}", brokenProject: false },
-		{ scope: "only project settings broken", settings: "{}", brokenProject: true },
-	])("records the first version with $scope", async ({ settings, brokenProject }) => {
-		const { tui, globalPath, projectPath } = await start(settings, { brokenProject });
-		if (brokenProject) await waitForScreen(tui, ERROR, `File: ${projectPath}`);
+		{ scope: "absent global settings", settings: undefined, project: undefined },
+		{ scope: "readable global settings", settings: "{}", project: undefined },
+		{ scope: "only project settings broken", settings: "{}", project: BROKEN },
+	])("records the first version with $scope", async ({ settings, project }) => {
+		const { tui, globalPath, projectPath } = await start(settings, { project });
+		if (project) await waitForScreen(tui, ERROR, `File: ${projectPath}`);
 		expect(tui.screen()).not.toMatch(CHANGELOG);
 		await quit(tui);
 		expect(JSON.parse(readFileSync(globalPath, "utf8")).lastChangelogVersion).toBe(VERSION);
-		if (brokenProject) expect(readFileSync(projectPath, "utf8")).toBe(BROKEN);
+		if (project) expect(readFileSync(projectPath, "utf8")).toBe(project);
 	});
 
 	it("shows the collapsed changelog and advances an older recorded version", async () => {

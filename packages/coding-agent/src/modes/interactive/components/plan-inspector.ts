@@ -118,7 +118,11 @@ export class PlanInspectorComponent implements Component, Focusable {
 			{ component: new PlanInspectorSection((width) => this.renderFullscreenHeader(width)), shrink: 1, minSize: 0 },
 			{ component: this.bodyScroll, basis: 0, grow: 1, shrink: 1, minSize: 0 },
 			{
-				component: new PlanInspectorSection((width) => this.renderFooter(width).lines),
+				component: new PlanInspectorSection((width) => {
+					const footer = this.renderFooter(width);
+					this.selectedActionVisible = footer.selectedRow !== undefined;
+					return footer.lines;
+				}),
 				shrink: 1,
 				minSize: 0,
 			},
@@ -237,7 +241,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		}
 		if (actions.length > 0 && kb.matches(data, "tui.select.confirm")) {
 			const selected = actions[this.actionIndex];
-			if (selected && (this.fullscreenActive || this.selectedActionVisible)) this.onAction(selected.action);
+			if (selected && this.selectedActionVisible) this.onAction(selected.action);
 			return;
 		}
 		let scrollRows = 0;

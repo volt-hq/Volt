@@ -140,7 +140,7 @@ This routing remains configurable through the ordinary action bindings. For exam
 | `app.mode.toggle` | `shift+tab` | Toggle Build and Plan mode |
 | `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and the plan panel (fullscreen: the plan pane); in a smaller terminal, open or close the plan's checklist viewer |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`$VISUAL` or `$EDITOR`) |
-| `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows) | Paste image from clipboard |
+| `app.clipboard.pasteImage` | `ctrl+v` (`alt+v`, `ctrl+v` on Windows) | Paste image from clipboard |
 
 While work is active, quitting with `Ctrl+D`, double `Ctrl+C`, or `/quit` first shows a warning. Repeat the quit action within three seconds to confirm. Resuming editing or starting another operation requires a new confirmation. `Ctrl+C` always clears a nonempty editor first. Idle exit works immediately (`Ctrl+C` still needs two presses).
 
@@ -163,12 +163,15 @@ Use `F12` or `/debug` to capture diagnostics while a response or tool is active.
 
 ### Work
 
-In fullscreen mode, open work shows as tabs above the editor, and Alt+J goes from tab to tab: `Main`, each open subagent, job, or other work item and each subagent that ended unseen, then `Main` again. A tab shows a subagent's transcript or the newest output of other work, read-only: Page Up, Page Down, Home, End, the mouse wheel, search, and selection work as in the transcript, Escape or Ctrl+C (`tui.select.cancel`) goes back to `Main` without stopping anything, and other typed text is ignored. In a tab, F holds the view or follows the latest text again, D opens the work in the inspector, and C cancels it: Enter (`tui.select.confirm`) confirms, and Escape (`tui.select.cancel`), or anything else you type, keeps the work and the tab. These are the letters alone, without Shift.
+In fullscreen mode, press Alt+A or click the agent count to toggle the live subagent picker. Use `tui.select.up`/`down` and `tui.select.pageUp`/`pageDown` to move, `tui.select.confirm` to open a transcript, or `tui.select.cancel` to close the picker. You can also scroll with the wheel, click a row to open it, or click outside to dismiss. Finished agents leave the picker immediately, even on failure. Use `/work` for history.
 
-`/work` or Alt+Shift+J opens the work inspector, in both modes. So does Alt+J where it has no tab to go to: in regular mode, while no work has a tab, and while a dialog shows. The inspector lists the conversation's work (background jobs, subagents, reviews, host actions, extension work), also while the model is waiting. Arrow keys select an item; Enter shows its details, and in the details opens the conversation the work runs in or produced (read-only for a subagent). Arrow keys and PageUp/PageDown scroll output or a conversation; End resumes following. Escape goes back or closes the inspector without cancelling work. Cancel and resume show only when the item's kind allows them.
+Alt+J cycles through `Main`, each live subagent, job or other open work item, then `Main` again. A tab shows a subagent's transcript or the newest output of other work, read-only: Page Up, Page Down, Home, End, the mouse wheel, search, and selection work as in the transcript, Escape or Ctrl+C (`tui.select.cancel`) goes back to `Main` without stopping anything, and other typed text is ignored. In a tab, F holds the view or follows the latest text again, D opens the work in the inspector, and C cancels it: Enter (`tui.select.confirm`) confirms, and Escape (`tui.select.cancel`), or anything else you type, keeps the work and the tab. These are the letters alone, without Shift.
+
+`/work` or Alt+Shift+J opens the work inspector, in both modes. So does Alt+J where it has no tab to go to: in regular mode, when there is no work to cycle through, and while a dialog shows. The inspector lists the conversation's work (background jobs, subagents, reviews, host actions, extension work), also while the model is waiting. Arrow keys select an item; Enter shows its details, and in the details opens the conversation the work runs in or produced (read-only for a subagent). Arrow keys and PageUp/PageDown scroll output or a conversation; End resumes following. Escape goes back or closes the inspector without cancelling work. Cancel and resume show only when the item's kind allows them.
 
 | Keybinding id | Default | Description |
 |--------|---------|-------------|
+| `app.work.subagents` | `alt+a` | Toggle the live subagent picker in fullscreen mode |
 | `app.work.tab.next` | `alt+j` | Switch to the next work tab in fullscreen mode |
 | `app.work.tab.follow` | `f` | Hold the view of a work tab, or follow its latest text again |
 | `app.work.tab.cancel` | `c` | Cancel the work of a work tab, after confirmation |
@@ -212,6 +215,7 @@ Plain PageUp/PageDown also scroll the question in regular mode. In fullscreen mo
 |--------|---------|-------------|
 | `app.tools.expand` | `ctrl+o` | Collapse or expand tool output and review details. In regular mode, once rows are in terminal scrollback, also opens the `/transcript` viewer |
 | `app.turns.expand` | `alt+o` | Expand or collapse every finished turn that fullscreen mode and the `/transcript` viewer fold into a summary row (see `collapseFinishedTurns`). In regular mode, once rows are in terminal scrollback, also opens the `/transcript` viewer |
+| `app.images.inspect` | `alt+i` | Inspect attached and transcript images in a high-quality lightbox overlay |
 | `app.message.followUp` | `alt+enter` | Queue follow-up message |
 | `app.message.dequeue` | `alt+up` | Restore queued messages to editor |
 
