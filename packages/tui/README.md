@@ -231,6 +231,25 @@ tui.hasOverlay();
 3. `margin` clamps final position to stay within terminal bounds
 4. `visible` callback controls whether overlay renders (called each frame)
 
+#### Anchored fullscreen popups
+
+With a `TuiAltScreen` layout root, `popup` places an overlay immediately above the visible right edge of a component's layout box. It replaces the normal position and margin options. The popup fits within the anchor's visible width and the space above it. `onHeight` receives the available rows, capped by `maxHeight`, before each render. Use it to keep the selection visible.
+
+```typescript
+const handle = tui.showOverlay(menu, {
+  width: 52,
+  maxHeight: 10,
+  popup: {
+    anchor: () => editorContainer,
+    onHeight: rows => menu.setHeight(rows),
+    onWheel: direction => menu.scroll(direction), // optional: -1 up, 1 down
+    onDismiss: () => handle.hide(),
+  },
+});
+```
+
+Only the frontmost, focused, capturing popup receives pointer input. Inside it, `handleMouse` gets popup-local cells and `onWheel` receives wheel steps. A press outside calls `onDismiss` without activating the content beneath. A drag already in progress keeps the pointer. `onDismiss` also runs if the anchor disappears, no space remains above it or the popup renders no rows. The callback must hide its own handle so focus returns to the previous component.
+
 ### Component Interface
 
 All components implement:
@@ -256,7 +275,7 @@ interface Component {
 | `handleMouse?(event)` | Called in fullscreen mode for a mouse press, release or move over the component. Return `true` to stop the event; otherwise it goes on to the component this one is laid out in. |
 | `invalidate()` | Called to clear any cached render state. Components should re-render from scratch on the next `render()` call. |
 
-A `MouseEvent` has a `kind` (`down`, `up` or `move`), a `button` (`left`, `middle`, `right` or `none`), the modifiers `shift`, `ctrl` and `alt`, the cell on the screen (`screenX`, `screenY`) and the cell within the component (`x`, `y`), all counted from 0. `y` is the component's own line, also when its top is cropped or scrolled away; for a `ScrollView` or `VirtualList` it is the row of the viewport. Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList` and components added with `tui.addChild()` get none, and no component gets any while an overlay is visible. Act on `down`: `up` goes to whatever is under the pointer by then, and a `down` that no component handles starts a text selection, which keeps the mouse until the release. There is no leave event, and moves without a button do not arrive under tmux, screen or Zellij, so nothing needed may depend on hover. A handled `down` or `up` renders; after a `move` the component requests a render itself.
+A `MouseEvent` has a `kind` (`down`, `up` or `move`), a `button` (`left`, `middle`, `right` or `none`), the modifiers `shift`, `ctrl` and `alt`, the cell on the screen (`screenX`, `screenY`) and the cell within the component (`x`, `y`), all counted from 0. `y` is the component's own line, also when its top is cropped or scrolled away; for a `ScrollView` or `VirtualList` it is the row of the viewport. Outside [anchored popups](#anchored-fullscreen-popups), only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList` and components added with `tui.addChild()` get none, and layout components get none while an overlay is visible. Act on `down`: `up` goes to whatever is under the pointer by then, and a `down` that no component handles starts a text selection, which keeps the mouse until the release. There is no leave event, and moves without a button do not arrive under tmux, screen or Zellij, so nothing needed may depend on hover. A handled `down` or `up` renders; after a `move` the component requests a render itself.
 
 Text-only components return `createRenderFrame(lines)`. Components that combine children must use frame helpers such as `concatRenderFrames()`, `sliceRenderFrame()`, `spliceRenderFrameRows()`, `prefixRenderFrame()`, and `mapRenderFrameLines()` so image placements are translated or clipped with the lines. Reading `child.render(width).lines` is appropriate only at a true text-only boundary such as HTML export, not while composing another component.
 
