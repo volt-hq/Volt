@@ -610,6 +610,11 @@ describe("a worker's managed worktrees", () => {
 					}),
 				).toMatchObject({ type: "ok" });
 			}
+			if (kind === "moved" && creator) {
+				expect(
+					await worker.request({ type: "worker_ready", sessionId: creator.sessionId, sessionRef: creator }),
+				).toMatchObject({ type: "ok" });
+			}
 			const created = await worker.request({
 				type: "worker_worktree_create",
 				cwd,
@@ -683,8 +688,11 @@ describe("a worktree removal refused as busy", () => {
 			ref,
 			path,
 			/** Store a session started in the worktree, and have the worker claim it for the fixture's conversation. */
-			async claimInWorktree(kind: WorkerHostKind): Promise<SessionReference> {
-				const stored = await storeSession(path, getDefaultSessionDir(harness.agentDir));
+			async claimInWorktree(
+				kind: WorkerHostKind,
+				directory = getDefaultSessionDir(harness.agentDir),
+			): Promise<SessionReference> {
+				const stored = await storeSession(path, directory);
 				expect(
 					await worker.request({
 						type: "worker_hosts",
@@ -771,6 +779,20 @@ describe("a worktree removal refused as busy", () => {
 		await expectBusy("a review of PR #123 was prepared there and has not opened");
 	}, 60_000);
 
+	it("reports a prepared review independently of a custom-store holder with the same ID", async () => {
+		const { ref, worker, claimInWorktree, updateRecord, launchOf, expectBusy } = await busyFixture("custom");
+		const holder = await claimInWorktree("sibling", ref.sessionDirectory);
+		const log = await SessionManager.open(holder);
+		await log.logWriter.appendSessionInfo("Private title");
+		await log.closePersistence();
+		const { sessionId } = holder;
+		expect(await worker.request({ type: "worker_ready", sessionId })).toMatchObject({ type: "ok" });
+		await updateRecord({ sessionIds: [sessionId], prReviewLaunches: [launchOf(sessionId)] });
+		await expectBusy(
+			`a conversation in another session directory is open there; a review of PR #123 was prepared there and has not opened; ${RETENTION}`,
+		);
+	}, 60_000);
+
 	it.each([
 		{ store: "default", conversation: 'the conversation "Login page"' },
 		{ store: "custom", conversation: "a conversation in another session directory" },
@@ -830,7 +852,7 @@ describe("a worktree removal refused as busy", () => {
 		const { holdCheckout, expectBusy } = await busyFixture();
 		holdCheckout();
 		await expectBusy(
-			"a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation",
+			"a Volt session the daemon cannot name may be using the worktree, such as a print run or a --no-session conversation",
 		);
 	}, 60_000);
 });

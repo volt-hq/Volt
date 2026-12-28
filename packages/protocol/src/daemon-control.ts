@@ -1029,12 +1029,15 @@ export const CONTROL_REQUEST_SCHEMAS = {
 		request: HostPromptRequestSchema,
 	}),
 	/**
-	 * Worker: a conversation `worker_open` sent is open and its log locked;
-	 * offers may follow. The first makes the worker live.
+	 * Worker: a top-level conversation or a claimed conversation is open.
+	 * The first makes the worker live. A move waits for confirmation before redirecting.
 	 */
 	worker_ready: withId("worker_ready", {
 		sessionId: LogSessionIdSchema,
-		/** The log it created once it decided the project's trust (a `create` session). */
+		/**
+		 * The actual log opened, required for stored moves and top-level logs the worker creates (`create`).
+		 * Omit for existing top-level logs, in-memory conversations (including moves), and child or sibling claims.
+		 */
 		sessionRef: Type.Optional(SessionReferenceSchema),
 	}),
 	/**

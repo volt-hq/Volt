@@ -425,8 +425,10 @@ export class WorkerConversations {
 		});
 		this.pendingClaims.delete(sessionId);
 		this.hosted.set(sessionId, hosted);
-		// Only committed claims open a conversation. Temporary log edits never reach track.
-		if (hosted.kind !== "conversation") void this.client.ready(sessionId).catch(() => undefined);
+		// Moves confirmed their log before tracking. Temporary log edits never reach track.
+		if (hosted.kind === "child" || hosted.kind === "sibling") {
+			void this.client.ready(sessionId).catch(() => undefined);
+		}
 		const stopObserving = observeSessionCheckout(session, (checkout) => {
 			if (this.hosted.get(sessionId) !== hosted) return;
 			void this.client.changeObserve(this.workspaceName, sessionId, checkout).catch(() => undefined);
@@ -615,18 +617,26 @@ export class WorkerConversations {
 			}
 			throw error;
 		}
-		const source = this.hosted.get(from.id);
-		if (!source) throw new Error("The conversation the client left is not hosted here");
-		const { host, top } = source;
 		const sessionId = target.sessionId;
+		const abort = async () => {
+			if (this.pendingClaims.delete(sessionId)) await this.client.released(sessionId).catch(() => undefined);
+		};
+		const source = this.get(from.id);
+		if (source?.conversation !== from) {
+			await abort();
+			throw new Error("The conversation the client left is not hosted here");
+		}
+		const { host, top } = source;
 		return {
 			commit: async () => {
 				const conversation = target.conversation ?? host.get(sessionId);
-				if (conversation && !conversation.closed) this.track({ host, conversation, kind: "moved", top });
+				if (!conversation || conversation.closed) throw new Error("The move target is not open");
+				// A switch can open a log outside the store used to claim its ID. Confirm it before redirecting.
+				await this.client.ready(sessionId, conversation.session.sessionRef);
+				if (conversation.closed || !this.isHosted(from)) throw new Error("A conversation closed during the move");
+				this.track({ host, conversation, kind: "moved", top });
 			},
-			abort: async () => {
-				if (this.pendingClaims.delete(sessionId)) await this.client.released(sessionId).catch(() => undefined);
-			},
+			abort,
 		};
 	}
 }

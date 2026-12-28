@@ -202,7 +202,13 @@ import {
 	type WorkerRegistry,
 } from "./worker-registry.ts";
 import type { WorkspaceDirectoryResolution } from "./workspace-directory.ts";
-import { type SessionPlacement, sameStoredSession, type WorkspaceSession } from "./workspace-sessions.ts";
+import {
+	findStoredSessionLocation,
+	type SessionPlacement,
+	sameStoredSession,
+	WorkspacePlacementIndex,
+	type WorkspaceSession,
+} from "./workspace-sessions.ts";
 import {
 	getConversationProject,
 	getWorkspaceWorktreesDir,
@@ -4010,36 +4016,137 @@ class IrohDaemonService {
 		};
 	}
 
+	/** Include claims as well as open conversations. A temporary log edit is not an opened runtime. */
+	private removalHosts(workspaceName: string) {
+		const opened = new Map(this.workers.openedSessions(workspaceName).map((session) => [session.sessionId, session]));
+		return new Map(
+			this.workers.hostedSessions(workspaceName).map(({ sessionId, kind, top }) => {
+				const { workerId } = this.workers.host(workspaceName, sessionId)!;
+				const ref = this.workers.sessionRefOf(workerId, sessionId);
+				const worktree = opened.get(sessionId)?.worktree;
+				return [sessionId, { sessionId, kind, top, workerId, ref, checkout: worktree && worktreeKey(worktree) }];
+			}),
+		);
+	}
+
 	/**
-	 * Runtime-aware worktree removal: refuses busy worktrees without force; with
-	 * force, closes bound phone streams and stops bound runtimes first.
+	 * A binding is only a possible user. Check each host's own log, never a fallback store. The caller
+	 * takes the result synchronously with the close or reservation: a worker can change during the reads.
+	 * Under the lifecycle lock the placements must come from its snapshot, not another state-manager call.
 	 */
+	private async qualifyWorktreeRemoval(
+		record: IrohRemoteWorkspaceWorktree,
+		worktrees: readonly IrohRemoteWorkspaceWorktree[],
+	) {
+		const { workspaceName } = record;
+		const key = worktreeKey(record);
+		const before = this.removalHosts(workspaceName);
+		const placements = await WorkspacePlacementIndex.build(
+			this.services.state.getHostState().workspaces,
+			worktrees,
+			this.services.agentDir,
+		);
+		const stored = new Map<string, WorkspaceSession>();
+		await Promise.all(
+			[...before.values()].map(async ({ sessionId, ref }) => {
+				if (!ref) return;
+				const location = await findStoredSessionLocation(ref.sessionDirectory, sessionId).catch(() => undefined);
+				if (!location || !sameStoredSession(location.ref, ref)) return;
+				const placement = placements.placeSession(location, workspaceName);
+				if (placement) stored.set(sessionId, { ...location, placement });
+			}),
+		);
+		return () => {
+			const current = this.removalHosts(workspaceName);
+			const holders = [];
+			let busy = false;
+			for (const host of current.values()) {
+				const previous = before.get(host.sessionId);
+				const unchanged =
+					previous?.workerId === host.workerId &&
+					previous.top === host.top &&
+					previous.kind === host.kind &&
+					previous.ref === host.ref &&
+					previous.checkout === host.checkout;
+				const session = unchanged ? stored.get(host.sessionId) : undefined;
+				const hosted = host.checkout === key;
+				if (!session) {
+					// A missing, unreadable or changed log can protect this checkout but never authorize a close.
+					// A stored switch may already be in an unbound checkout while its actual log is confirmed.
+					const pendingMove = host.kind === "moved" && host.ref === undefined;
+					if (pendingMove || hosted || record.sessionIds.includes(host.sessionId)) busy = true;
+					continue;
+				}
+				const home = session.placement.worktree;
+				const placed = home !== undefined && worktreeKey(home) === key;
+				if (placed || hosted) busy = true;
+				// An observation can explain a checkout lock after a tool move. It cannot authorize a close
+				// or keep a checkout busy once the conversation has given up the lock on exit.
+				const generation = this.workers.keyOf(host.workerId)?.workspaceGeneration;
+				const moved =
+					generation !== undefined &&
+					session.ref.sessionDirectory === this.services.workspaceSessions.sessionDir &&
+					this.services.changes.getCheckoutContext(workspaceName, generation, host.sessionId)?.worktree.id ===
+						record.id;
+				if (placed || hosted || moved) holders.push({ ...host, session, canClose: placed && hosted });
+			}
+			return { current, holders, busy, stored, unhosted: record.sessionIds.filter((id) => !current.has(id)) };
+		};
+	}
+
+	/** Refuse busy worktrees without force; with force, stop only the groups using this checkout. */
 	private async removeWorkspaceWorktree(
 		workspace: IrohRemoteWorkspace,
 		worktreeId: string,
 		force: boolean,
 	): Promise<WorktreeResult<{ stoppedRuntimeCount: number; closedStreamCount: number }>> {
-		const record = await this.worktrees.findWorktree(workspace.name, worktreeId);
-		if (!record) {
-			return { ok: false, error: "worktree_not_found" };
+		const worktrees = await this.stateManager.listWorktrees();
+		const record = worktrees.find((entry) => entry.workspaceName === workspace.name && entry.id === worktreeId);
+		if (!record) return { ok: false, error: "worktree_not_found" };
+		let stoppedRuntimeCount = 0;
+		let closedStreamCount = 0;
+		if (force) {
+			const qualify = await this.qualifyWorktreeRemoval(record, worktrees);
+			if (!this.services.state.state.worktrees.some((entry) => worktreeKey(entry) === worktreeKey(record))) {
+				return { ok: false, error: "worktree_not_found" };
+			}
+			// closeConversation stops the whole group. A claim outside this checkout, still pending or
+			// uncertain keeps its entire group open, including the group's other phone streams.
+			const { current, holders } = qualify();
+			const candidates = new Set(holders.filter((host) => host.canClose).map((host) => host.sessionId));
+			const groups = new Map<string, number>();
+			for (const { top, kind, workerId } of holders) {
+				if (kind === "conversation" && this.workers.isServing(workerId)) groups.set(top, 0);
+			}
+			for (const { sessionId, top } of current.values()) {
+				if (!candidates.has(sessionId)) groups.delete(top);
+			}
+			for (const { workerId, relay } of this.workerRelays.values()) {
+				const host = current.get(relay.sessionId);
+				if (host?.workerId === workerId && groups.has(host.top)) groups.set(host.top, groups.get(host.top)! + 1);
+			}
+			await Promise.allSettled(
+				[...groups].map(async ([top, streams]) => {
+					await this.workers.closeConversation(workspace.name, top, "authority");
+					stoppedRuntimeCount++;
+					closedStreamCount += streams;
+				}),
+			);
 		}
-		// The worktree's conversations close in their workers; the workers' other conversations serve on.
-		const bound = record.sessionIds.filter((sessionId) => this.workers.hosts(workspace.name, sessionId));
-		if (bound.length > 0 && !force) {
-			const detail = await this.describeWorktreeHolders(workspace.name, worktreeId);
-			return { ok: false, error: "worktree_busy", detail };
-		}
-		const closedStreamCount = [...this.workerRelays.values()].filter(
-			(entry) => entry.relay.workspaceName === workspace.name && bound.includes(entry.relay.sessionId),
-		).length;
-		await Promise.allSettled(
-			bound.map((sessionId) => this.workers.closeConversation(workspace.name, sessionId, "authority")),
-		);
-		const stoppedRuntimeCount = bound.length;
-		const removed = await this.worktrees.remove(workspace, worktreeId, { force });
+		const removed = await this.worktrees.remove(workspace, worktreeId, {
+			force,
+			reservation: {
+				expected: record,
+				reserve: async (current, allWorktrees) => {
+					const qualify = await this.qualifyWorktreeRemoval(current, allWorktrees);
+					const { busy, unhosted } = qualify();
+					return busy ? undefined : this.reserveSessionsForWorktreeRemoval(workspace.name, unhosted);
+				},
+			},
+		});
 		if (!removed.ok) {
 			return removed.error === "worktree_busy"
-				? { ...removed, detail: await this.describeWorktreeHolders(workspace.name, worktreeId) }
+				? { ...removed, detail: await this.describeWorktreeHolders(record) }
 				: removed;
 		}
 		return { ok: true, stoppedRuntimeCount, closedStreamCount };
@@ -4052,36 +4159,13 @@ class IrohDaemonService {
 	 * reaches other conversations and their phones, whose lists hold only the
 	 * default store: one stored elsewhere is not named.
 	 */
-	private async describeWorktreeHolders(workspaceName: string, worktreeId: string): Promise<string> {
-		const hosted = this.workers.hostedSessions(workspaceName);
+	private async describeWorktreeHolders(expected: IrohRemoteWorkspaceWorktree): Promise<string> {
 		// Read again: a review may have been prepared there since the removal was asked for.
-		const record = await this.worktrees.findWorktree(workspaceName, worktreeId);
+		const worktrees = await this.stateManager.listWorktrees();
+		const record = worktrees.find((entry) => worktreeKey(entry) === worktreeKey(expected));
 		const launches = record?.prReviewLaunches ?? [];
-		const stored = new Map(
-			await Promise.all(
-				hosted.map(
-					async ({ sessionId, sessionDirectory }) =>
-						[
-							sessionId,
-							await this.services.workspaceSessions
-								.find(workspaceName, sessionId, sessionDirectory)
-								.catch(() => undefined),
-						] as const,
-				),
-			),
-		);
-		const generation = this.services.state
-			.getHostState()
-			.workspaceGenerations.find((candidate) => candidate.workspaceName === workspaceName)?.generation;
-		const holders = hosted.filter(
-			({ sessionId }) =>
-				record?.sessionIds.includes(sessionId) ||
-				stored.get(sessionId)?.placement.worktree?.id === worktreeId ||
-				// One that moved in with its `worktree` tool: its stored directory is still where it started.
-				(generation !== undefined &&
-					this.services.changes.getCheckoutContext(workspaceName, generation, sessionId)?.worktree.id ===
-						worktreeId),
-		);
+		const qualify = record && (await this.qualifyWorktreeRemoval(record, worktrees));
+		const { holders, stored } = qualify?.() ?? { holders: [], stored: new Map<string, WorkspaceSession>() };
 		const conversation = (sessionId: string): string => {
 			const session = stored.get(sessionId);
 			if (session !== undefined && session.ref.sessionDirectory !== this.services.workspaceSessions.sessionDir) {
@@ -4091,8 +4175,13 @@ class IrohDaemonService {
 			return `the conversation "${oneLine(text, WORKTREE_HOLDER_TITLE_MAX_CHARS) || sessionId}"`;
 		};
 		const parts = new Set(
-			holders.map(({ sessionId, kind, top }) => {
-				const review = launches.find((launch) => launch.sessionId === sessionId);
+			holders.map(({ sessionId, kind, top, session }) => {
+				const review = launches.find(
+					(launch) =>
+						launch.sessionId === sessionId &&
+						launch.storeId === session.ref.storeId &&
+						launch.sessionGeneration === session.ref.sessionGeneration,
+				);
 				if (review) return `a review of PR #${review.placement.pullRequest.number} is open there`;
 				return kind === "child"
 					? `a subagent of ${conversation(top)} is open there until that conversation closes`
@@ -4101,11 +4190,10 @@ class IrohDaemonService {
 		);
 		for (const launch of launches) {
 			if (launch.sessionGeneration !== undefined) continue;
-			if (holders.some(({ sessionId }) => sessionId === launch.sessionId)) continue;
 			parts.add(`a review of PR #${launch.placement.pullRequest.number} was prepared there and has not opened`);
 		}
 		if (parts.size === 0) {
-			return "a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation";
+			return "a Volt session the daemon cannot name may be using the worktree, such as a print run or a --no-session conversation";
 		}
 		if (holders.length > 0) {
 			const retention = formatDuration(this.services.state.state.settings.detachedRuntimeTtlMs);
@@ -4137,8 +4225,13 @@ class IrohDaemonService {
 			const boundWorktree =
 				targetSessionId === undefined
 					? undefined
-					: await this.worktrees.resolveSessionWorktree(workspaceName, targetSessionId, { placement });
-			if (boundWorktree !== undefined && boundWorktree.id !== requestedWorktreeId) {
+					: placement === "missing"
+						? await this.worktrees.resolveNewSessionWorktree(workspaceName, targetSessionId, requestedWorktreeId)
+						: await this.worktrees.resolveSessionWorktree(workspaceName, targetSessionId, { placement });
+			if (
+				boundWorktree === "conflict" ||
+				(boundWorktree !== undefined && boundWorktree.id !== requestedWorktreeId)
+			) {
 				throw createConversationOpenError(
 					"invalid_conversation_target",
 					"session id is already bound to a different worktree placement",

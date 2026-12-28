@@ -598,11 +598,16 @@ describe("worker registry", () => {
 			const claim = (sessionId: string) =>
 				send(worker, { type: "worker_hosts", sessionId, kind, parentSessionId: "s1" });
 			const release = { type: "worker_released", sessionId: "s2" };
-			const commit = { type: "worker_ready", sessionId: "s2" };
+			const ready = { type: "worker_ready", sessionId: "s2" };
+			const withRef = { ...ready, sessionRef: ref("s2") };
+			const commit = kind === "moved" ? withRef : ready;
 			expect(await claim("s2")).toMatchObject({ type: "ok" });
 			expect(registry.hosts("ws", "s2")).toBe(true);
 			expect(await send(other, commit)).toMatchObject({ code: "invalid_sessions" });
-			expect(await send(worker, { ...commit, sessionRef: ref("s2") })).toMatchObject({ code: "invalid_sessions" });
+			expect(await send(worker, kind === "moved" ? ready : withRef)).toMatchObject({ code: "invalid_sessions" });
+			expect(await send(worker, { ...ready, sessionRef: ref("s3") })).toMatchObject({ code: "invalid_sessions" });
+			const stale = { ...ref("s2"), sessionGeneration: "stale" };
+			expect(await send(worker, { ...ready, sessionRef: stale })).toMatchObject({ code: "invalid_sessions" });
 			expect(registry.openedSessions("ws").map((s) => s.sessionId)).toEqual(["s1", "s9"]);
 			expect(await send(worker, release)).toMatchObject({ type: "ok" });
 			expect(changed).toHaveBeenLastCalledWith("ws", "s2", false, undefined);
@@ -1302,6 +1307,10 @@ describe("worker registry", () => {
 		expect(await claim(exclusive, "m2", true, "m1")).toMatchObject({ type: "ok" });
 		expect(registry.sessionRefOf(opened.worker.workerId, "m2")).toBeNull();
 		expect(await claim(exclusive, "s2", false, "m1")).toMatchObject({ type: "ok" });
+		expect(registry.sessionRefOf(opened.worker.workerId, "s2")).toBeUndefined();
+		expect(await send(exclusive, { type: "worker_ready", sessionId: "s2", sessionRef: ref("s2") })).toMatchObject({
+			type: "ok",
+		});
 		expect(registry.sessionRefOf(opened.worker.workerId, "s2")).toEqual(ref("s2"));
 		// Each with the head of its group, and a directory only when it is stored.
 		expect(registry.hostedSessions("ws")).toEqual([
