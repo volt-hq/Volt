@@ -39,7 +39,7 @@ import {
 	type SQLiteSessionStoreLease,
 } from "../core/session-store/index.ts";
 import { isPathInside } from "./workspace-directory.ts";
-import { getWorktreesRoot } from "./worktree-path.ts";
+import { getWorktreesRootSpellings } from "./worktree-path.ts";
 
 /** The same generation of the same log, allowing different spellings of its store directory. */
 export function sameStoredSession(left: SessionReference, right: SessionReference): boolean {
@@ -119,14 +119,14 @@ export class WorkspacePlacementIndex {
 	/** The worktrees of registered workspaces, with their workspace. */
 	private readonly worktrees: readonly Required<SessionPlacement>[];
 
-	private readonly worktreesRoot: string;
+	private readonly managedRoots: readonly string[];
 
 	private constructor(
 		workspaces: readonly SessionPlacement[],
 		worktrees: readonly Required<SessionPlacement>[],
 		agentDir: string,
 	) {
-		this.worktreesRoot = getWorktreesRoot(agentDir);
+		this.managedRoots = getWorktreesRootSpellings(agentDir);
 		this.workspaces = workspaces;
 		this.worktrees = worktrees;
 	}
@@ -180,7 +180,7 @@ export class WorkspacePlacementIndex {
 			return predatesCheckout(worktree.worktree, location.created) ? undefined : worktree;
 		}
 		// A removed checkout belongs to no workspace, even one containing the agent directory.
-		if (isPathInside(this.worktreesRoot, directory)) return undefined;
+		if (this.managedRoots.some((root) => isPathInside(root, directory))) return undefined;
 		const containing = this.workspaceContaining(directory);
 		if (workspaceName === undefined) return containing;
 		const root = containing?.root;

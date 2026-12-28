@@ -11,7 +11,7 @@ import { ensureDaemonRunning } from "./spawn.ts";
 import { readVoltdWorktreeRecords } from "./state.ts";
 import { WorkspacePlacementIndex } from "./workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
-import { getWorktreesRoot, isPathUnderWorktreesRoot } from "./worktree-path.ts";
+import { getWorktreesRootSpellings, worktreesRootForPath } from "./worktree-path.ts";
 
 /** A local client can tell whether an existing directory still needs daemon restoration. */
 export function localWorktreePlacements(agentDir: string): Promise<WorkspacePlacementIndex> {
@@ -155,8 +155,11 @@ export async function restoreLocalSessionWorktree(
 	const sessionRef = sessionManager.getSessionRef();
 	if (localWorktrees.has(sessionManager)) return;
 	const stored = resumedSessionLocation(sessionManager);
-	const managedHome = stored && isPathUnderWorktreesRoot(agentDir, stored.cwdKey) ? stored : undefined;
-	if (!managedHome && !isPathUnderWorktreesRoot(agentDir, cwd)) return;
+	const roots = getWorktreesRootSpellings(agentDir);
+	const storedRoot = stored && worktreesRootForPath(roots, stored.cwdKey);
+	const managedHome = storedRoot ? stored : undefined;
+	const root = storedRoot ?? worktreesRootForPath(roots, cwd);
+	if (!root) return;
 
 	try {
 		if (
@@ -172,7 +175,6 @@ export async function restoreLocalSessionWorktree(
 			throw new Error("Stored session does not belong to this checkout");
 		// Use the registered checkout itself, including nested adoptions. An ephemeral or
 		// daemon-pinned checkout without a local state snapshot uses the managed layout.
-		const root = getWorktreesRoot(agentDir);
 		const segments = relative(root, managedHome?.cwdKey ?? cwd).split(sep);
 		if (!selected && segments.length < 2) throw new Error("The session cwd is not inside a managed checkout");
 		const checkoutPath = selected?.path ?? join(root, segments[0], segments[1]);
