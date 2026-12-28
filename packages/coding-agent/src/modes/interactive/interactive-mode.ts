@@ -363,6 +363,24 @@ export interface TuiSettingsScope {
 	readonly profile?: string;
 }
 
+/** The trust path can differ from the directory a worktree loads its resources from. */
+interface ResolvedSettingsScope extends TuiSettingsScope {
+	readonly trustPath: string | undefined;
+}
+
+interface ConversationDisplayOptions {
+	readonly afresh: boolean;
+	/** A move draws the transcript before the host confirms the destination's project trust. */
+	readonly scope?: ResolvedSettingsScope | undefined;
+}
+
+const SAVED_TRUST_GUIDANCE =
+	"This conversation keeps its current trust while its worker holds it open, even if you quit and reattach.\n" +
+	"For a fresh conversation, run volt in this project without resuming.\n" +
+	"For a saved conversation, detach all clients and wait for the worker to release it (normally after 30 idle minutes with no work running). Then run volt -r from your shell to reopen it.\n" +
+	"If trust selects a different sessionDir, add --session-dir <original-directory> to use the original store.\n" +
+	"In either case, Volt checks trust again. It uses the saved decision when trust is needed and no override or extension decides first.";
+
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN"]);
 
 function isDeadTerminalError(error: unknown): boolean {
@@ -904,8 +922,8 @@ export class InteractiveMode {
 	private readonly latestSettingsEdits = new Map<string, symbol>();
 	/** Where the TUI's settings were read: the conversation's cwd, project trust, and settings profile. */
 	private settingsScope: TuiSettingsScope;
-	/** Whether the chat shows the project trust warning of the conversation it shows. */
-	private trustWarningShown = false;
+	/** A move can draw this warning before the destination's trust is known. */
+	private trustWarning: { spacer: Spacer | undefined; text: Text } | undefined;
 	/**
 	 * What the TUI waits for from its host, shown in the status area: an
 	 * open's progress (the daemon starting, a worker starting), and a lost
@@ -1509,7 +1527,7 @@ export class InteractiveMode {
 		this.changelogMarkdown = this.getChangelogForDisplay();
 		this.connected = true;
 		this.clientConnected.resolve();
-		this.showConversation({ afresh: false });
+		this.showConversation({ afresh: false, scope });
 		this.showLoadReports("start", this.keybindings.getError());
 		this.showModelScope(models);
 	}
@@ -2486,12 +2504,14 @@ export class InteractiveMode {
 	 * trust its host decided for it (`conversation_info`), and the settings
 	 * profile (`settings`); undefined when the client could not tell.
 	 */
-	private async readSettingsScope(): Promise<TuiSettingsScope | undefined> {
+	private async readSettingsScope(): Promise<ResolvedSettingsScope | undefined> {
 		const client = this.store.client;
 		try {
 			const [info, settings] = await Promise.all([client.query("conversation_info"), client.query("settings")]);
+			const { projectCwd, trustPath } = resolveConversationProject(getAgentDir(), info.cwd);
 			return {
-				cwd: resolveConversationProject(getAgentDir(), info.cwd).projectCwd,
+				cwd: projectCwd,
+				trustPath,
 				projectTrusted: info.projectTrusted,
 				...(settings.profile === "" ? {} : { profile: settings.profile }),
 			};
@@ -2640,9 +2660,11 @@ export class InteractiveMode {
 		]);
 		if (conversation === undefined || this.store.conversation !== conversation) return;
 		if (resources !== undefined) this.resources = resources;
-		if (scope !== undefined && (await this.followSettings(scope))) {
-			this.applyRuntimeSettings();
-			if (!this.trustWarningShown) this.renderProjectTrustWarningIfNeeded();
+		if (scope !== undefined) {
+			const changed = await this.followSettings(scope);
+			if (this.store.conversation !== conversation) return;
+			if (changed) this.applyRuntimeSettings();
+			if (changed || this.trustWarning) this.renderProjectTrustWarningIfNeeded(scope);
 		}
 		this.registerThemes();
 		this.applyConfiguredTheme();
@@ -2674,7 +2696,7 @@ export class InteractiveMode {
 	 * and the changelog. What was said while it opened goes below that.
 	 * Rendering resumes once it shows.
 	 */
-	private showConversation(options: { afresh: boolean }): void {
+	private showConversation(options: ConversationDisplayOptions): void {
 		this.movingSince = undefined;
 		const said = this.rowsBeforeOpening === undefined ? [] : this.chatContainer.takeAfter(this.rowsBeforeOpening);
 		this.rowsBeforeOpening = undefined;
@@ -2701,7 +2723,7 @@ export class InteractiveMode {
 		this.refreshPlanningUi();
 		this.syncStatus();
 		this.updateTerminalTitle();
-		this.renderTranscript({ afresh: options.afresh });
+		this.renderTranscript(options);
 		for (const row of said) this.chatContainer.addChild(row);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
@@ -2868,7 +2890,7 @@ export class InteractiveMode {
 	 * messages in the editor's history, the project trust warning, and how
 	 * often the conversation was compacted.
 	 */
-	private renderTranscript(options: { afresh: boolean }): void {
+	private renderTranscript(options: ConversationDisplayOptions): void {
 		if (options.afresh) this.transcript.showAnotherLog();
 		else this.transcript.show();
 		for (const entry of this.store.transcript()) {
@@ -2880,8 +2902,8 @@ export class InteractiveMode {
 					: message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 			if (text) this.editor.addToHistory?.(text);
 		}
-		this.trustWarningShown = false;
-		this.renderProjectTrustWarningIfNeeded();
+		this.trustWarning = undefined;
+		this.renderProjectTrustWarningIfNeeded(options.scope);
 		const compactionCount = this.store.state.entries.filter((entry) => entry.type === "compaction").length;
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
@@ -4873,25 +4895,48 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private renderProjectTrustWarningIfNeeded(): void {
-		if (this.settingsScope.projectTrusted || !hasTrustRequiringProjectResources(this.settingsScope.cwd)) {
+	private renderProjectTrustWarningIfNeeded(scope: ResolvedSettingsScope | undefined): void {
+		const previous = this.trustWarning;
+		// Regular mode may have committed the provisional warning above a resume or compaction notice.
+		if (previous && this.chatContainer.hasScrollback) this.chatContainer.requestReplay();
+		// Until the scope arrives, the previous settings tell us where to leave room, not what the new conversation trusts.
+		const { cwd, projectTrusted } = scope ?? this.settingsScope;
+		if (projectTrusted || !hasTrustRequiringProjectResources(cwd)) {
+			if (previous) {
+				if (previous.spacer) this.chatContainer.removeChild(previous.spacer);
+				this.chatContainer.removeChild(previous.text);
+				this.trustWarning = undefined;
+			}
 			return;
 		}
-		this.trustWarningShown = true;
-
-		if (this.chatContainer.children.length > 0) {
-			this.chatContainer.addChild(new Spacer(1));
+		const ignored = "Project .volt resources and packages are ignored.";
+		let message =
+			scope === undefined
+				? "Volt hasn't confirmed project trust for this conversation."
+				: `This project is not trusted. ${ignored}`;
+		if (scope?.trustPath !== undefined) {
+			try {
+				const saved = new ProjectTrustStore(getAgentDir()).getEntry(scope.trustPath);
+				if (saved?.decision) {
+					message = `Trust is already saved, but this conversation is still untrusted. ${ignored}\n${SAVED_TRUST_GUIDANCE}`;
+				} else {
+					message += " Use /trust to save a trust decision.";
+				}
+			} catch {
+				// If the store is unreadable, report only the conversation's current restriction.
+			}
 		}
-		this.chatContainer.addChild(
-			new Text(
-				theme.fg(
-					"warning",
-					"This project is not trusted. Project .volt resources and packages are ignored. Use /trust to save a trust decision, then restart volt.",
-				),
-				1,
-				0,
-			),
-		);
+		const warning = theme.fg("warning", message);
+		if (previous) {
+			previous.text.setText(warning);
+			this.chatContainer.markDirty(previous.text);
+			return;
+		}
+		const spacer = this.chatContainer.children.length > 0 ? new Spacer(1) : undefined;
+		const text = new Text(warning, 1, 0);
+		if (spacer) this.chatContainer.addChild(spacer);
+		this.chatContainer.addChild(text);
+		this.trustWarning = { spacer, text };
 	}
 
 	// =========================================================================
@@ -7035,7 +7080,7 @@ export class InteractiveMode {
 					trustStore.setMany(selection.updates);
 					done();
 					this.showStatus(
-						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. Restart volt for this to take effect.`,
+						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. ${SAVED_TRUST_GUIDANCE}`,
 					);
 				},
 				onCancel: () => {

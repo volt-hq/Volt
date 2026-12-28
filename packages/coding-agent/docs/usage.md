@@ -429,7 +429,12 @@ If no extension or saved decision applies, `defaultProjectTrust` controls the fa
 
 `volt config` and package commands use the same project trust flow, except `volt update` never prompts. Pass `--approve` to trust project-local settings for one command or `--no-approve` to ignore them.
 
-Use `/trust` in interactive mode to save a project trust decision for future sessions, including trust for the immediate parent folder. It writes `~/.volt/agent/trust.json` only; the current session is not reloaded, so restart volt for changes to take effect.
+Use `/trust` in interactive mode to save a trust decision for this project or grant trust to its immediate parent folder. It writes only `~/.volt/agent/trust.json`. The conversation keeps its current trust while its worker holds it open, even if you quit and reattach.
+
+- **Start fresh:** Run `volt` in this project without resuming to open a new conversation.
+- **Keep the history:** For a saved conversation, detach all clients (including phones) and wait for the worker to [release it](daemon.md#retention-and-background), normally after 30 idle minutes with no work running. Then run `volt -r` from your shell in this project and select the conversation. A `--no-session` conversation isn't saved for reopening.
+
+In either case, Volt checks trust again. It uses the saved decision when trust is needed and no command-line override or extension decides first. If changing trust selects a different `sessionDir` in the project, use `volt -r --session-dir <original-directory>` to select the store containing the original history.
 
 
 ## Exporting and Sharing Sessions
