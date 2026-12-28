@@ -232,7 +232,12 @@ import { StartupHeaderComponent } from "./components/logo.ts";
 import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
-import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import {
+	DISCARD_DRAFT,
+	type PlanDetailsAction,
+	PlanDetailsComponent,
+	PlanStatusComponent,
+} from "./components/plan-status.ts";
 import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
@@ -871,7 +876,6 @@ export class InteractiveMode {
 
 	// Extension UI state
 	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionSelectorRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionInput: ExtensionInputComponent | undefined = undefined;
 	private extensionInputRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
@@ -3613,22 +3617,29 @@ export class InteractiveMode {
 				return;
 			}
 
+			this.leaveWorkViews();
+			// A live host question can open over a local selector. Each returns to what it covered.
+			const restore = {
+				view: this.activeView,
+				focus: this.ui.getFocusedComponent(),
+				selector: this.extensionSelector,
+			};
 			let settled = false;
 			const settle = (outcome: HostPromptOutcome) => {
 				if (settled) return;
 				settled = true;
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
-				this.hideExtensionSelector();
+				selector.dispose();
+				this.extensionSelector = restore.selector;
+				this.activateView(restore.view, restore.focus ?? this.editor);
 				resolve(outcome);
 			};
 			const dismiss = () => settle({ kind: "dismissed" });
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.leaveWorkViews();
-			this.extensionSelectorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
-			this.extensionSelector = new ExtensionSelectorComponent(
+			const selector = new ExtensionSelectorComponent(
 				title,
 				options,
 				(value) => settle({ kind: "answered", value }),
@@ -3641,25 +3652,9 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
+			this.extensionSelector = selector;
+			this.activateView(this.createQuestionView(selector), selector);
 		});
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(): void {
-		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionSelector = undefined;
-		const restore = this.extensionSelectorRestore;
-		this.extensionSelectorRestore = undefined;
-		if (restore) this.activateView(restore.view, restore.focus ?? this.editor);
-		else {
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		}
 	}
 
 	/**
@@ -4216,8 +4211,7 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/plan-close") {
-				this.editor.setText("");
-				await this.closeFinishedPlan();
+				await this.closePlan();
 				return;
 			}
 			if (text === "/settings") {
@@ -5459,7 +5453,16 @@ export class InteractiveMode {
 			await this.store.settled();
 			await this.store.client.intent("start_goal", objective ? { objective } : {});
 		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
+			let message = error instanceof Error ? error.message : String(error);
+			const phase =
+				objective && /^Finish or discard the (draft|ready|active) plan before starting a goal$/.exec(message)?.[1];
+			if (phase) {
+				const pane = keyDisplayText("app.plan.togglePane") || "/plan-details";
+				if (phase === "active") message += ". Use /plan to return to draft first";
+				const change = phase === "ready" ? "Change Plan, then " : "";
+				message += `. Open the plan with ${pane} and choose ${change}${DISCARD_DRAFT}, or use /plan-close on a draft.`;
+			}
+			this.showError(message);
 			// An objective can be long: a refused one is not lost, unless the user went on typing.
 			if (!this.editor.getText()) this.editor.setText(text);
 		}
@@ -5686,20 +5689,60 @@ export class InteractiveMode {
 		}
 	}
 
-	private async closeFinishedPlan(): Promise<void> {
+	private async discardDraft(plan: PlanState): Promise<void> {
+		// Let the selector restore the editor, not the plan view, even on cancellation or rejection.
+		this.closePlanDetails();
+		const { conversation, state, client } = this.store;
+		const { sessionGeneration } = client;
+		const expectedOrdinal = state.ordinal;
+		const { id: planId, revision: expectedRevision } = plan;
+		const running = () => this.runActive() || this.store.phase?.operation === "turn";
+		const wait = "Wait for the current run to finish before discarding the draft";
+		if (running()) return this.showWarning(wait);
+		if (!conversation || sessionGeneration === undefined) {
+			return this.showWarning("No conversation to discard the draft from");
+		}
+		const choice = await this.showExtensionSelector(
+			`Discard draft "${plan.title?.trim() || "Untitled plan"}" (revision ${expectedRevision})?`,
+			["Keep draft", DISCARD_DRAFT],
+		);
+		if (choice !== DISCARD_DRAFT) return;
+		try {
+			// A reconnect sends queued intents before the snapshot that can reveal a different log.
+			await client.caughtUp();
+			if (running()) return this.showWarning(wait);
+			const current = this.planning().plan;
+			if (
+				client.disconnected ||
+				client.sessionGeneration !== sessionGeneration ||
+				this.store.conversation !== conversation ||
+				current?.phase !== "draft" ||
+				current.id !== planId ||
+				current.revision !== expectedRevision
+			) {
+				this.showWarning("The conversation or draft changed; reopen the plan before discarding");
+				return;
+			}
+			// Only the host can distinguish a branch move from unrelated entries since the question opened.
+			await client.intent("plan_discard", { planId, expectedRevision }, { conversation, expectedOrdinal });
+			this.showStatus("Draft discarded");
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private async closePlan(): Promise<void> {
 		const plan = this.planning().plan;
 		if (!plan) {
 			this.showStatus("No plan to close");
 			return;
 		}
+		if (plan.phase === "draft") return this.discardDraft(plan);
 		if (this.runActive()) {
 			this.showWarning("Wait for the current run to finish before closing the plan");
 			return;
 		}
 		switch (plan.phase) {
-			case "draft":
-				this.showWarning("This plan is still a draft; keep refining it or submit it in Plan mode");
-				return;
 			case "ready":
 				this.showWarning(
 					`This plan is ready; choose Execute Plan or Change Plan in the plan pane (${keyText("app.plan.togglePane")})`,
@@ -5721,8 +5764,8 @@ export class InteractiveMode {
 	}
 
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
-		if (action === "close") {
-			await this.closeFinishedPlan();
+		if (action === "close" || action === "discard") {
+			await this.closePlan();
 			return;
 		}
 		const plan = this.planning().plan;
@@ -6457,7 +6500,7 @@ export class InteractiveMode {
 				getTerminalRows: () => this.ui.terminal.rows,
 				getCurrentWorkspaceName: () => this.connector.daemonWorkspaceName(),
 				getCurrentWorkspacePath: () => conversation.cwd,
-				currentSessionId: conversation.id,
+				getCurrentSessionId: () => this.store.conversation,
 				requestRender: () => this.ui.requestRender(),
 				copyText: copyToClipboard,
 				onClose: done,

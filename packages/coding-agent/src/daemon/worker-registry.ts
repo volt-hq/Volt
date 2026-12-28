@@ -83,7 +83,12 @@ import {
 } from "./control-protocol.ts";
 import { TREE_SWEEP_TIMEOUT_MS } from "./process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher } from "./worker-launcher.ts";
-import { splitWorkerEnvironment, type WorkerCompatibility, workerCompatibilityKey } from "./worker-spawn-options.ts";
+import {
+	sessionOptionsAfterStartup,
+	splitWorkerEnvironment,
+	type WorkerCompatibility,
+	workerCompatibilityKey,
+} from "./worker-spawn-options.ts";
 import { type WorktreeLocation, worktreeKey } from "./worktree-path.ts";
 
 /** How long a forced stop may take before the daemon kills the worker: its 60 s turn cap, and margin. */
@@ -1444,7 +1449,7 @@ export class WorkerRegistry {
 				) {
 					// Reserve synchronously after writer release, before any reconnect can claim the session.
 					// This is a resume, even if the original open created a new log or fork.
-					const { workerId: _worker, sessionStart: _cause, terminalEnv, ...resume } = spec;
+					const { workerId: _worker, sessionStart: _cause, terminalEnv, sessionOptions, ...resume } = spec;
 					void this.open(
 						{
 							workspaceName: record.workspaceName,
@@ -1456,7 +1461,7 @@ export class WorkerRegistry {
 							client: spec.clientKey,
 							env: { ...record.isolatedEnv, ...terminalEnv },
 							worktree: hosted.worktree,
-							prepare: async () => resume,
+							prepare: async () => ({ ...resume, sessionOptions: sessionOptionsAfterStartup(sessionOptions) }),
 							attach: () => undefined,
 						},
 					).catch(() =>
@@ -2196,9 +2201,15 @@ export class WorkerRegistry {
 	// Status
 	// ==========================================================================
 
-	list(): ControlWorkerStatus[] {
+	list(sessionId?: string): ControlWorkerStatus[] {
 		return [...this.workers.values()].map((record) => {
-			const kinds = [...record.attachments.values()].map((attachment) => attachment.kind);
+			const clients = { local: 0, remote: 0 };
+			const sessionClients =
+				sessionId !== undefined && record.hosts.has(sessionId) ? { sessionId, ...clients } : undefined;
+			for (const attachment of record.attachments.values()) {
+				clients[attachment.kind]++;
+				if (sessionClients && attachment.sessionId === sessionId) sessionClients[attachment.kind]++;
+			}
 			return {
 				workerId: record.workerId,
 				pid: record.launched?.pid ?? 0,
@@ -2206,10 +2217,8 @@ export class WorkerRegistry {
 				origin: record.origin,
 				workspaceName: record.workspaceName,
 				sessionIds: [...record.hosts.keys()],
-				clients: {
-					local: kinds.filter((kind) => kind === "local").length,
-					remote: kinds.filter((kind) => kind === "remote").length,
-				},
+				clients,
+				...(sessionClients === undefined ? {} : { sessionClients }),
 				...(record.launched?.logPath === undefined ? {} : { logPath: record.launched.logPath }),
 			};
 		});

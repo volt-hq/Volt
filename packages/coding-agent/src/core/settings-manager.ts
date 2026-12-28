@@ -707,6 +707,7 @@ export class SettingsManager {
 	private errors: SettingsError[];
 	private sessionOverrides: Settings = {}; // Runtime overrides (e.g. CLI flags), reapplied on every re-merge
 	private readonly pendingNotifications = new Map<string, SavedChange>();
+	private pendingScopeChange = false;
 	// Only path keys survive a queue whose saved changes were superseded in live settings.
 	private readonly withheldNotifications = { extensions: new Set<string>(), compaction: new Set<string>() };
 	private readonly compactionListeners = new Set<() => void>();
@@ -789,7 +790,8 @@ export class SettingsManager {
 		}
 		if (notifyCompaction) {
 			this.pendingNotifications.clear();
-			this.notifySettingsObservers();
+			this.pendingScopeChange = false;
+			this.notifySettingsObservers(true);
 		}
 	}
 
@@ -815,14 +817,17 @@ export class SettingsManager {
 			else withheld.add(key);
 		}
 		this.pendingNotifications.clear();
-		if (changed.size) this.notifySettingsObservers(changed);
+		const scopeChanged = this.pendingScopeChange;
+		this.pendingScopeChange = false;
+		if (scopeChanged || changed.size) this.notifySettingsObservers(scopeChanged, changed);
 	}
 
-	private notifySettingsObservers(saved?: Set<ObservedPath[0]>): void {
+	private notifySettingsObservers(checkScope: boolean, saved?: Set<ObservedPath[0]>): void {
 		// Saves are deduplicated per durable path, not by a live revision that includes failed siblings.
-		if (!saved || saved.has("compaction")) this.notifyCompactionSettingsChanged(saved !== undefined);
-		if (saved ? !saved.has("extensions") : this.notifiedExtensionSettingsRevision === this.extensionSettingsRevision)
-			return;
+		const compactionSaved = saved?.has("compaction") ?? false;
+		if (checkScope || compactionSaved) this.notifyCompactionSettingsChanged(compactionSaved);
+		const extensionsChanged = checkScope && this.notifiedExtensionSettingsRevision !== this.extensionSettingsRevision;
+		if (!extensionsChanged && !saved?.has("extensions")) return;
 		this.withheldNotifications.extensions.clear();
 		this.notifiedExtensionSettingsRevision = this.extensionSettingsRevision;
 		for (const listener of this.extensionSettingsListeners) {
@@ -1086,15 +1091,26 @@ export class SettingsManager {
 	}
 
 	rememberActiveProfile(): void {
-		if (!this.activeProfile || getOwnProfileSettings(this.globalSettings, this.activeProfile) === undefined) {
-			return;
-		}
-		if (normalizeProfileName(this.globalSettings.defaultProfile) === this.activeProfile) {
-			return;
-		}
-		this.globalSettings.defaultProfile = this.activeProfile;
-		this.markModified("defaultProfile");
-		this.save();
+		const profile = this.activeProfile;
+		if (!profile || this.getLoadError("global")) return;
+
+		this.enqueueWrite("global", () => {
+			let matches = false;
+			const written = this.writeSettings("global", (current) => {
+				// The host may have saved a new profile, or a failed edit may have created one only in memory.
+				if (!getOwnProfileSettings(current, profile)) return undefined;
+				matches = normalizeProfileName(current.defaultProfile) === profile;
+				return matches ? undefined : { ...current, defaultProfile: profile };
+			});
+			if (written || matches) {
+				const previousProfile = this.activeProfile;
+				this.globalSettings.defaultProfile = profile;
+				this.mergeEffectiveSettings(false);
+				// The explicit selection may have been cleared while this write was queued.
+				if (this.activeProfile !== previousProfile) this.pendingScopeChange = true;
+			}
+			if (!written) return "skipped";
+		});
 	}
 
 	isProjectTrusted(): boolean {
@@ -1244,7 +1260,8 @@ export class SettingsManager {
 		this.modifiedProjectProfileNestedFields.clear();
 	}
 
-	private enqueueWrite(scope: SettingsScope, task: () => void): void {
+	private enqueueWrite(scope: SettingsScope, task: () => "skipped" | undefined): void {
+		const previous = this.writeWatermark;
 		// A blocked save must reject the same flush() as a failed disk write.
 		const loadError = this.getLoadError(scope);
 		const write = this.writeQueue.then(() => {
@@ -1257,16 +1274,17 @@ export class SettingsManager {
 						cause: loadError,
 					});
 				}
-				task();
+				// A no-op inherits the previous flush outcome without reporting its failure a second time.
+				return task() === "skipped" ? previous : undefined;
+			} catch (error) {
+				this.recordError(scope, "write", error);
+				throw error;
 			} finally {
 				if (this.writeWatermark === write) this.publishSavedChanges();
 			}
 		});
-		this.writeQueue = write.catch((error) => {
-			this.recordError(scope, "write", error);
-		});
+		this.writeQueue = write.catch(() => {});
 		this.writeWatermark = write;
-		void write.catch(() => {});
 	}
 
 	private cloneModifiedNestedFields(source: Map<keyof Settings, Set<string>>): Map<keyof Settings, Set<string>> {
@@ -1297,11 +1315,14 @@ export class SettingsManager {
 		return snapshot;
 	}
 
-	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings | undefined): void {
+	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings | undefined): boolean {
+		let next: string | undefined;
 		this.storage.withLock(scope, (current) => {
 			const settings = current ? parseSettingsObject(current) : {};
-			return JSON.stringify(merge(settings), null, 2);
+			next = JSON.stringify(merge(settings), null, 2);
+			return next;
 		});
+		return next !== undefined;
 	}
 
 	private persistScopedSettings(
@@ -1328,14 +1349,6 @@ export class SettingsManager {
 		this.writeSettings(scope, (currentFileSettings) => {
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
-				// A rejected profile edit can leave a global profile that exists only in live settings.
-				if (
-					field === "defaultProfile" &&
-					(!snapshotSettings.defaultProfile ||
-						!getOwnProfileSettings(currentFileSettings, snapshotSettings.defaultProfile))
-				) {
-					return undefined;
-				}
 				if (field === "trackingId" && currentFileSettings.trackingId) continue;
 				if (field === "profiles" && modifiedProfileFields.size > 0) {
 					const currentProfiles = isSettingsRecord(currentFileSettings.profiles)

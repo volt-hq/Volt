@@ -101,7 +101,11 @@ Configure delivery in [Settings](settings.md) with `steeringMode` and `followUpM
 
 An objective has at most 8,000 characters. The agent lists the outcomes that must hold for it to be met, works through them, and records what shows that each one holds. It decides instead of asking, and records those decisions as assumptions. Whenever a turn ends and the goal is still active, Volt starts the next one.
 
-A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded. A refused objective goes back into the editor.
+A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded. A refused objective goes back into the editor unless you have already started typing something else.
+
+If a draft blocks your goal, leave the restored command in the editor. Press Alt+P (`app.plan.togglePane`) and choose **Discard Draft**. Check the title and revision, then choose **Discard Draft** again to confirm, or **Keep draft** (the default) or Escape to cancel. After discarding, press Enter in the editor to start the goal in the same conversation.
+
+You can also open the plan with `/plan-details` or go straight to confirmation with `/plan-close`. A ready plan needs **Change Plan** first; for an active plan, use `/plan` to return it to draft. Wait for any running turn to finish. Discarding preserves the current mode and history. Neither `/build` nor `/goal` discards a draft.
 
 - **Steer**: messages you send go to the running turn, or run between two turns. They do not stop the goal.
 - **Stop**: Escape stops the goal, also while it waits between two turns. A `!` command that runs between them is cancelled first. `/clear` stops the goal too, before it starts the new session.
