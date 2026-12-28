@@ -6,9 +6,11 @@
  * so the tool output and thinking toggles reach it.
  */
 
+import { fauxAssistantMessage, fauxText, fauxThinking } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
+import { stripAnsi } from "../../src/utils/ansi.ts";
 import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
 
 type ModeAccess = {
@@ -22,6 +24,7 @@ const ESC = "\x1b";
 const PREVIOUS_PROMPT = "\x1b[1;6A";
 const TOGGLE_THINKING = "\x14";
 const TOGGLE_TOOL_OUTPUT = "\x0f";
+const EXPAND_TURNS = "\x1bo";
 
 const harnesses: TuiHarness[] = [];
 
@@ -166,6 +169,60 @@ describe("the transcript's rows", () => {
 		expect(tui.ui.getFocusedComponent()).toBe(access.editor);
 		const shown = await waitForScreen(tui, "answer 8 line two");
 		expect(shown).not.toContain("Transcript ·");
+	});
+
+	it("#2009 enters with a reply and navigation bar on every route and restores regular scrollback", async () => {
+		const reply = "Completed reply";
+		const thought = "Checking the rows";
+		const tui = await start("regular", 12, async (session) => {
+			await session.sessionWriter.appendMessage({ role: "user", content: "print rows", timestamp: Date.now() });
+			await seedShellCall(session);
+			await session.sessionWriter.appendMessage(fauxAssistantMessage([fauxThinking(thought), fauxText(reply)]));
+		});
+		const access = tui.mode as unknown as ModeAccess;
+		const history = () => tui.terminal.getScrollBuffer().slice(0, -tui.terminal.rows).join("\n");
+		await waitForScreen(tui, reply);
+		expect(history()).toContain("answer 1 line one");
+		const writes = vi.spyOn(tui.terminal, "write");
+		const barText = "Transcript · escape/ctrl+c close";
+		for (const [route, ...visible] of [
+			[EXPAND_TURNS, "$ seq 40", thought, "Finished turns: expanded"],
+			[TOGGLE_TOOL_OUTPUT, "out 40", thought],
+			[TOGGLE_THINKING, "out 40", "Thinking...", "Thinking blocks: hidden"],
+			["/transcript", "out 40", "Thinking..."],
+		] as const) {
+			writes.mockClear();
+			if (route === "/transcript") await tui.submit(route);
+			else tui.terminal.sendInput(route);
+			const shown = await waitForScreen(tui, reply, barText, ...visible);
+			expect(access.renderer.mode).toBe("fullscreen");
+			const bar = tui.ui.getFocusedComponent();
+			expect(bar).not.toBe(access.editor);
+			if (route === TOGGLE_THINKING || route === "/transcript") expect(shown).not.toContain(thought);
+
+			if (route === "/transcript") {
+				for (const [key, expected] of [
+					[TOGGLE_TOOL_OUTPUT, "ctrl+o to expand"],
+					[TOGGLE_THINKING, thought],
+					[EXPAND_TURNS, "Worked for"],
+				] as const) {
+					tui.terminal.sendInput(key);
+					await waitForScreen(tui, reply, barText, expected);
+					expect(tui.ui.getFocusedComponent()).toBe(bar);
+				}
+			}
+			const entries = writes.mock.calls.filter(([data]) => data.includes("\x1b[?1049h"));
+			expect(entries).toHaveLength(1);
+			const frame = stripAnsi(entries[0]![0]);
+			expect(frame).toContain(reply);
+			expect(frame).toContain(barText);
+
+			tui.terminal.sendInput(ESC);
+			await vi.waitFor(() => expect(access.renderer.mode).toBe("regular"));
+			expect(tui.ui.getFocusedComponent()).toBe(access.editor);
+			expect(await waitForScreen(tui, reply)).not.toContain("Transcript ·");
+			expect(history()).toContain("answer 1 line one");
+		}
 	});
 
 	it("exits from the /transcript viewer as regular mode does, without starting the terminal again", async () => {

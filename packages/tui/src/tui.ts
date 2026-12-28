@@ -954,7 +954,7 @@ export abstract class TuiBase extends Container implements TUI {
 			},
 		);
 		this.afterTerminalStart();
-		this.terminal.hideCursor();
+		if (this.mode === "regular") this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}

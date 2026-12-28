@@ -12,6 +12,7 @@ import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } f
 import { concatRenderFrames, createRenderFrame, type ImagePlacement, type RenderFrame } from "../src/render-frame.ts";
 import { ProcessTerminal } from "../src/terminal.ts";
 import {
+	getCapabilities,
 	getPreparedImageStats,
 	hyperlink,
 	resetCapabilitiesCache,
@@ -79,6 +80,10 @@ class InputOverlay {
 
 class RecordingTerminal extends VirtualTerminal {
 	readonly events: Array<{ type: "write"; data: string } | { type: "start" } | { type: "stop" }> = [];
+
+	get writes(): string[] {
+		return this.events.flatMap((event) => (event.type === "write" ? [event.data] : []));
+	}
 
 	override start(onInput: (data: string) => void, onResize: () => void): void {
 		this.events.push({ type: "start" });
@@ -288,6 +293,113 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	it("#2009 keeps the conversation visible until each complete first frame enters fullscreen", async () => {
+		const terminal = new RecordingTerminal(40, 4);
+		terminal.write("Earlier history\r\nQuestion\r\nCompleted reply\r\nEditor\r\nFooter");
+		const viewport = await terminal.flushAndGetViewport();
+		const history = terminal.getScrollBuffer();
+		assert.deepStrictEqual(viewport, ["Question", "Completed reply", "Editor", "Footer"]);
+		assert.deepStrictEqual(history, ["Earlier history", ...viewport]);
+		const tui = new TuiAltScreen(terminal);
+		const transcript = new ScrollView(new Text("Question\nDetails\nCompleted reply", 0, 0), { primary: true });
+		const bar = "Transcript · esc close";
+		tui.setLayoutRoot(new VStack([{ component: transcript, basis: 0, grow: 1 }, new Text(bar, 0, 0)]));
+
+		for (let cycle = 0; cycle < 2; cycle++) {
+			const lease = tui.suspendRendering();
+			terminal.events.length = 0;
+			tui.start();
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), viewport);
+			assert.deepStrictEqual(terminal.getScrollBuffer(), history);
+			assert.doesNotMatch(terminal.writes.join(""), /\x1b\[(?:\?1049h|2J|\?2026h)/);
+
+			lease.release();
+			const frame = firstPaint(tui, terminal);
+			assert.ok(frame.startsWith("\x1b[?2026h\x1b[?1049h\x1b[?7l"));
+			assert.match(frame, /\x1b\[2J.*Question.*Details.*Completed reply.*Transcript · esc close/s);
+			assert.ok(frame.endsWith("\x1b[?25l\x1b[?2026l"));
+			assert.deepStrictEqual(
+				(await terminal.flushAndGetViewport()).map((line) => line.trimEnd()),
+				["Question", "Details", "Completed reply", bar],
+			);
+			tui.renderNow(true);
+			assert.strictEqual(terminal.writes.join("").match(/\x1b\[\?1049h/g)?.length, 1);
+			tui.stop({ preserveScreen: true });
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), viewport);
+			assert.deepStrictEqual(terminal.getScrollBuffer(), history);
+		}
+	});
+
+	it("waits for the edited draft before painting the scheduled restart frame", async () => {
+		const terminal = new RecordingTerminal(40, 4);
+		const tui = new TuiAltScreen(terminal);
+		const draft = new Text("original draft", 0, 0);
+		tui.addChild(draft);
+		tui.start();
+		tui.renderNow();
+		tui.stop({ preserveScreen: true });
+		terminal.events.length = 0;
+		tui.resetRenderMetrics();
+
+		tui.start();
+		tui.requestRender(true);
+		assert.strictEqual(tui.getRenderMetrics().frames, 0);
+		assert.ok(!terminal.writes.join("").includes("\x1b[?1049h"));
+		draft.setText("edited draft");
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		assert.strictEqual(tui.getRenderMetrics().frames, 1);
+		assert.strictEqual(tui.getRenderMetrics().terminalWrites, 1);
+		assert.ok(terminal.writes.some((write) => write.includes("\x1b[?1049h") && write.includes("edited draft")));
+		assert.ok(!terminal.writes.join("").includes("original draft"));
+		tui.stop({ preserveScreen: true });
+	});
+
+	it("restores callbacks, capabilities and cursor when stopped before entry, then restarts", (t) => {
+		const capabilities = { images: "iterm2" as const, trueColor: true, hyperlinks: true };
+		setCapabilities(capabilities);
+		t.after(resetCapabilitiesCache);
+		const focus = () => {};
+		const attributes = () => {};
+		const terminal = Object.assign(new RecordingTerminal(), { onFocusChange: focus, onDeviceAttributes: attributes });
+		const hide = t.mock.method(terminal, "hideCursor");
+		const show = t.mock.method(terminal, "showCursor");
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		assert.strictEqual(getCapabilities().images, null);
+		assert.notStrictEqual(terminal.onFocusChange, focus);
+		assert.notStrictEqual(terminal.onDeviceAttributes, attributes);
+		assert.strictEqual(hide.mock.callCount(), 0);
+		tui.stop({ preserveScreen: true, exitTranscript: () => assert.fail("must preserve the main screen") });
+		assert.strictEqual(terminal.onFocusChange, focus);
+		assert.strictEqual(terminal.onDeviceAttributes, attributes);
+		assert.deepStrictEqual(getCapabilities(), capabilities);
+		assert.strictEqual(show.mock.callCount(), 1);
+		assert.doesNotMatch(terminal.writes.join(""), /\x1b\[\?(?:1049|2026|1006|7)[hl]/);
+
+		tui.start();
+		firstPaint(tui, terminal);
+		tui.stop({ preserveScreen: true });
+		assert.ok(terminal.writes.join("").includes("\x1b[?1049l"));
+		assert.deepStrictEqual(getCapabilities(), capabilities);
+	});
+
+	it("discards the entry buffer if stopped while preparing the first frame's images", () => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = {
+			...syntheticKittyPlacement(1),
+			renderSequence: () => {
+				tui.stop({ preserveScreen: true });
+				return null;
+			},
+		};
+		tui.addChild({ render: () => createRenderFrame(["image"], [image]), invalidate: () => {} });
+		tui.start();
+		tui.renderNow();
+		assert.ok(terminal.events.some((event) => event.type === "stop"));
+		assert.doesNotMatch(terminal.writes.join(""), /\x1b\[\?(?:1049|2026)[hl]/);
+	});
+
 	it("enables mouse reporting after terminal input initialization on startup and restart", () => {
 		const terminal = new RecordingTerminal();
 		const tui = new TuiAltScreen(terminal);
@@ -295,6 +407,7 @@ describe("TuiAltScreen", () => {
 			for (let cycle = 0; cycle < 2; cycle++) {
 				const eventCount = terminal.events.length;
 				tui.start();
+				tui.renderNow();
 				const events = terminal.events.slice(eventCount);
 				const startIndex = events.findIndex((event) => event.type === "start");
 				assert.ok(startIndex >= 0);
@@ -316,6 +429,7 @@ describe("TuiAltScreen", () => {
 		const tui = new TuiAltScreen(terminal, undefined, undefined, { mouse: false });
 		try {
 			tui.start();
+			tui.renderNow();
 			assert.ok(
 				terminal.events.every(
 					(event) => event.type !== "write" || !/\x1b\[\?(?:1000|1002|1003|1006)h/.test(event.data),
@@ -335,10 +449,8 @@ describe("TuiAltScreen", () => {
 			const directTerminal = new RecordingTerminal();
 			const directTui = new TuiAltScreen(directTerminal);
 			directTui.start();
-			const directWrites = directTerminal.events
-				.filter((event): event is { type: "write"; data: string } => event.type === "write")
-				.map((event) => event.data)
-				.join("");
+			directTui.renderNow();
+			const directWrites = directTerminal.writes.join("");
 			assert.ok(directWrites.includes("\x1b[?1003h"));
 			directTui.stop();
 
@@ -355,10 +467,8 @@ describe("TuiAltScreen", () => {
 				const terminal = new RecordingTerminal();
 				const tui = new TuiAltScreen(terminal);
 				tui.start();
-				const writes = terminal.events
-					.filter((event): event is { type: "write"; data: string } => event.type === "write")
-					.map((event) => event.data)
-					.join("");
+				tui.renderNow();
+				const writes = terminal.writes.join("");
 				assert.ok(writes.includes("\x1b[?1002h"), `${name} should enable button-motion tracking`);
 				assert.ok(!writes.includes("\x1b[?1003h"), `${name} should not enable all-motion tracking`);
 				assert.ok(writes.includes("\x1b[?1006h"), `${name} should enable SGR mouse encoding`);
@@ -1981,7 +2091,7 @@ describe("TuiAltScreen", () => {
 		const mainScreenRestoreIndex = terminal.events.findIndex(
 			(event) => event.type === "write" && event.data.includes("\x1b[?1049l"),
 		);
-		assert.ok(altScreenEnterIndex >= 0 && altScreenEnterIndex < startIndex);
+		assert.ok(startIndex >= 0 && startIndex < altScreenEnterIndex);
 		assert.ok(mouseDisableIndex >= 0 && mouseDisableIndex < stopIndex);
 		assert.ok(mainScreenRestoreIndex > stopIndex);
 
@@ -1998,11 +2108,31 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("prints the complete document on stop before first paint unless preserving the screen", async () => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		tui.addChild(new Text("first\nsecond\nthird\nfourth", 0, 0));
+		tui.start();
+		tui.stop({ preserveScreen: true });
+		assert.deepStrictEqual(await terminal.flushAndGetViewport(), ["", "", ""]);
+		assert.doesNotMatch(terminal.writes.join(""), /\x1b\[\?(?:2026|7)[hl]/);
+
+		tui.start();
+		tui.stop();
+		await terminal.flush();
+		assert.deepStrictEqual(
+			terminal.getScrollBuffer().map((line) => line.trimEnd()),
+			["first", "second", "third", "fourth", ""],
+		);
+		assert.doesNotMatch(terminal.writes.join(""), /\x1b\[\?1049[hl]/);
+	});
+
 	it("clips expanded tabs without leaking style into the next exit transcript frame", async () => {
-		const terminal = new VirtualTerminal(8, 4);
+		const terminal = new RecordingTerminal(8, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.start();
 		tui.stop({ exitTranscript: () => [createRenderFrame(["\x1b[1mabc\tdef\x1b[0m"]), createRenderFrame(["plain"])] });
+		assert.doesNotMatch(terminal.writes.join(""), /\x1b\[\?1049[hl]/);
 		assert.deepStrictEqual((await terminal.flushAndGetViewport()).slice(0, 2), ["abc   de", "plain"]);
 		assert.strictEqual(terminal.getCellStyle(0, 0).bold, true);
 		assert.strictEqual(terminal.getCellStyle(0, 1).bold, false);
@@ -2156,6 +2286,16 @@ function startWithTerm(tui: TuiAltScreen, term: string, extra: NodeJS.ProcessEnv
 			else process.env[key] = value;
 		}
 	}
+}
+
+function firstPaint(tui: TuiAltScreen, terminal: RecordingTerminal): string {
+	const start = terminal.writes.length;
+	tui.renderNow();
+	const writes = terminal.writes.slice(start);
+	assert.strictEqual(writes.length, 2);
+	assert.ok(writes[0]!.startsWith("\x1b[?2026h\x1b[?1049h") && writes[0]!.endsWith("\x1b[?2026l"));
+	assert.ok(writes[1]!.includes("\x1b[?1006h"));
+	return writes[0]!;
 }
 
 function paint(tui: TuiAltScreen, terminal: RecordingTerminal): string {
@@ -2383,7 +2523,7 @@ describe("fullscreen row shifts", () => {
 			assert.deepStrictEqual((await terminal.flushAndGetViewport()).slice(-2), ["dock", ""]);
 			tui.stop({ preserveScreen: true });
 			startWithTerm(tui, "xterm-kitty");
-			assert.doesNotMatch(paint(tui, terminal), margins);
+			assert.doesNotMatch(firstPaint(tui, terminal), margins);
 			assert.deepStrictEqual((await terminal.flushAndGetViewport()).slice(-2), ["editor", "dock"]);
 		} finally {
 			tui.stop({ preserveScreen: true });
