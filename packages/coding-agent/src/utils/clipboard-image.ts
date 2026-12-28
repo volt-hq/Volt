@@ -8,6 +8,7 @@ import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
 import { programPath } from "./find-program.ts";
 import { convertImageBytesToPng } from "./image-convert.ts";
 import { detectSupportedImageMimeTypeFromFileSync } from "./mime.ts";
+import { loadVoltImage } from "./volt-image.ts";
 
 export type ClipboardImage = {
 	bytes: Uint8Array;
@@ -278,9 +279,36 @@ function readClipboardImageViaXclip(): ClipboardImage | null {
 	return null;
 }
 
+async function readClipboardImageOnWindows(
+	nativeWindowsReader?: (() => Promise<ClipboardImage | null>) | null,
+): Promise<ClipboardImage | null> {
+	if (nativeWindowsReader !== null) {
+		const voltImage = nativeWindowsReader === undefined && process.platform === "win32" ? loadVoltImage() : null;
+		const readNative =
+			nativeWindowsReader ?? (voltImage?.readClipboardImage ? () => voltImage.readClipboardImage!() : undefined);
+		if (readNative) {
+			try {
+				const nativeImage = await readNative();
+				if (!nativeImage || nativeImage.bytes.length === 0) {
+					return null;
+				}
+				return {
+					bytes: new Uint8Array(nativeImage.bytes),
+					mimeType: nativeImage.mimeType,
+				};
+			} catch {
+				// Fall back to PowerShell if the native reader fails unexpectedly.
+			}
+		}
+	}
+
+	return readClipboardImageViaPowerShell(false);
+}
+
 export async function readClipboardImage(options?: {
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
+	nativeWindowsReader?: (() => Promise<ClipboardImage | null>) | null;
 }): Promise<ClipboardImage | null> {
 	const env = options?.env ?? process.env;
 	const platform = options?.platform ?? process.platform;
@@ -309,7 +337,7 @@ export async function readClipboardImage(options?: {
 	} else if (platform === "darwin") {
 		image = await readClipboardImageViaMacOS();
 	} else if (platform === "win32") {
-		image = readClipboardImageViaPowerShell(false);
+		image = await readClipboardImageOnWindows(options?.nativeWindowsReader);
 	}
 
 	if (!image) {

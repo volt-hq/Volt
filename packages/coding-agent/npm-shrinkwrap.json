@@ -11,7 +11,7 @@
 			"dependencies": {
 				"@hansjm10/volt-agent-core": "^0.9.5",
 				"@hansjm10/volt-ai": "^0.9.5",
-				"@hansjm10/volt-image": "0.2.2",
+				"@hansjm10/volt-image": "0.2.3",
 				"@hansjm10/volt-iroh": "1.1.1-volt.7",
 				"@hansjm10/volt-protocol": "^0.9.5",
 				"@hansjm10/volt-tui": "^0.9.5",
@@ -535,28 +535,28 @@
 			}
 		},
 		"node_modules/@hansjm10/volt-image": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image/-/volt-image-0.2.2.tgz",
-			"integrity": "sha512-wM/PjHUy3WoTPeoUpzIe2W/R+OJ/qHMhASZjDFrD2O9Fm8mqCI2qkUah9xYZO69RZXCkiWu2iVYtY5+xrTn58Q==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image/-/volt-image-0.2.3.tgz",
+			"integrity": "sha512-staHykWTTfL37dCV0Jh9T0i7FSnDRkCgcMPHpkYxCWAhk7tmW9T45Ylzk8RK2+J9jUz1pYzxE1zvRXPfeTfpmg==",
 			"license": "MIT OR Apache-2.0",
 			"optionalDependencies": {
-				"@hansjm10/volt-image-darwin-arm64": "0.2.2",
-				"@hansjm10/volt-image-darwin-x64": "0.2.2",
-				"@hansjm10/volt-image-linux-arm64-gnu": "0.2.2",
-				"@hansjm10/volt-image-linux-arm64-musl": "0.2.2",
-				"@hansjm10/volt-image-linux-x64-gnu": "0.2.2",
-				"@hansjm10/volt-image-linux-x64-musl": "0.2.2",
-				"@hansjm10/volt-image-win32-arm64-msvc": "0.2.2",
-				"@hansjm10/volt-image-win32-x64-msvc": "0.2.2"
+				"@hansjm10/volt-image-darwin-arm64": "0.2.3",
+				"@hansjm10/volt-image-darwin-x64": "0.2.3",
+				"@hansjm10/volt-image-linux-arm64-gnu": "0.2.3",
+				"@hansjm10/volt-image-linux-arm64-musl": "0.2.3",
+				"@hansjm10/volt-image-linux-x64-gnu": "0.2.3",
+				"@hansjm10/volt-image-linux-x64-musl": "0.2.3",
+				"@hansjm10/volt-image-win32-arm64-msvc": "0.2.3",
+				"@hansjm10/volt-image-win32-x64-msvc": "0.2.3"
 			},
 			"engines": {
 				"node": ">=22.0.0"
 			}
 		},
 		"node_modules/@hansjm10/volt-image-darwin-arm64": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-darwin-arm64/-/volt-image-darwin-arm64-0.2.2.tgz",
-			"integrity": "sha512-sxfRcv1vLDC9sUTngb6Abk/oaRM6GV5vUaCblICCcjTt/8D2we5sPRAXtHaj9TPRDfHQNNmvxtK5R8xpo+ID/g==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-darwin-arm64/-/volt-image-darwin-arm64-0.2.3.tgz",
+			"integrity": "sha512-rGub1FOtMxk5IyIzbSmhPkAw0b0FIo/2VkaphtqbjXMSp+Wbs4AYI+1l7h7DRYHtohT2PayXrH14rkOxnwISSA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -570,9 +570,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-darwin-x64": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-darwin-x64/-/volt-image-darwin-x64-0.2.2.tgz",
-			"integrity": "sha512-Kqv21l6HU2ZRmQUZdaWFBd8DBAWYHxPFlpYTkZ7F8ZW20lcx5WvQINDTeFqus/1oEoU6p8dyd/t04PvIeMfqaA==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-darwin-x64/-/volt-image-darwin-x64-0.2.3.tgz",
+			"integrity": "sha512-4R55A+sQVn3QqKJ3V85s1B9lO0rEmu2CTzsd4xMh60xG3ga13ZmTvimKyHkUbnH5tsZjxwaUkfhALuHO9LOHIA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -586,9 +586,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-linux-arm64-gnu": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-arm64-gnu/-/volt-image-linux-arm64-gnu-0.2.2.tgz",
-			"integrity": "sha512-YZjdIswJHvRKOEcEtWJRbNYP9nA29Kkb/U4mxI+mivIOzOrLZ+psgIDfjMzRXAp0t9wGF+FvtAbuV2eORwZByw==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-arm64-gnu/-/volt-image-linux-arm64-gnu-0.2.3.tgz",
+			"integrity": "sha512-fSbKYbRWegMw2Cm+8AUsu0hswv78EVmbZ1qw9l+CS66c7H0h/ky6JiZc3+h1854nZEcQDSUso0Vttq7LT0DYCQ==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -605,9 +605,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-linux-arm64-musl": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-arm64-musl/-/volt-image-linux-arm64-musl-0.2.2.tgz",
-			"integrity": "sha512-9kSU0ZT62zN75MkD5paKJm8H2Md6fA1jxDtWTbtcQOCKaKXJo0sYYQqJ4MRvQqh4JW38lQr9y8uaNqz8hHqV/Q==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-arm64-musl/-/volt-image-linux-arm64-musl-0.2.3.tgz",
+			"integrity": "sha512-FkKWe9PygHQQxJvEVq+24wS+KYeMdPQFPqS7hJGH0TVHPPxfL++4Ry16z6hnvR0EY8zFMWiw/HUe4UfFL6McLw==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -624,9 +624,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-linux-x64-gnu": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-x64-gnu/-/volt-image-linux-x64-gnu-0.2.2.tgz",
-			"integrity": "sha512-PUsPiFIZrfUSpR9pCY3bYbOrBXn4NoWlhi7uDxZwxVe/2V9qHnTYJODSykZsZFKuYLUuyS2Wn4JR3RyaSjDAEA==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-x64-gnu/-/volt-image-linux-x64-gnu-0.2.3.tgz",
+			"integrity": "sha512-iA0tuew0JcRewNjfHQyUXL+6iWb8zT7jJytMBzMTm4e7EmAex7CzFg/qZsigQZsW63iKPu2aO5amuxKmfMTSzg==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -643,9 +643,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-linux-x64-musl": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-x64-musl/-/volt-image-linux-x64-musl-0.2.2.tgz",
-			"integrity": "sha512-o/UyrzGud1zPa6EIoMsPtQHmS9gdzta0WWnY/ReGUVTF9Ee+SY6P1J8tpoihSDslPNaChrAtqolGenJ/eSyK+Q==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-linux-x64-musl/-/volt-image-linux-x64-musl-0.2.3.tgz",
+			"integrity": "sha512-aAo/4ig5c7BGspiJnQXcQlGI8eYqAFWlr34dHjUIvstWJU/AKF9Ag70G7VXaAvXaabx8goLIz3eHfPaKPB9upQ==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -662,9 +662,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-win32-arm64-msvc": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-win32-arm64-msvc/-/volt-image-win32-arm64-msvc-0.2.2.tgz",
-			"integrity": "sha512-SGdb5iQ8J551kS/I1oYMObIgTR2IDiZJqEqhHDvtL7CAFmi/k5n/bM3/Po/Djxj5wBTTZ11f0tD9P3ea8f36bA==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-win32-arm64-msvc/-/volt-image-win32-arm64-msvc-0.2.3.tgz",
+			"integrity": "sha512-24xiIH5ZsJsUrKFtltGQe1iuYphK3+L+P+OZV9NBYIdQam7dq1wv+1nrcgvArYQAkvjhoEIuot5i5Fo5fEd4zQ==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -678,9 +678,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-image-win32-x64-msvc": {
-			"version": "0.2.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-win32-x64-msvc/-/volt-image-win32-x64-msvc-0.2.2.tgz",
-			"integrity": "sha512-feUW8TCImggBsDYReNF7YanwQBeMmUaLcPToijrmRHdY1zDXsTHXbi8iJ1zXv2mJmPdPFkmLWFFNQUYj4nbmjA==",
+			"version": "0.2.3",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-image-win32-x64-msvc/-/volt-image-win32-x64-msvc-0.2.3.tgz",
+			"integrity": "sha512-zVpn1gGLWsQb29J6R3sy2jeb+IdMCvTKd3ee+ZWYXvJboWolKXL9dEOrXKKtQxoqp/BTdU+R4uPelB6Yui4mew==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">=22.0.0"
@@ -926,7 +926,7 @@
 			"resolved": "https://registry.npmjs.org/@hansjm10/volt-tui/-/volt-tui-0.9.5.tgz",
 			"license": "MIT",
 			"dependencies": {
-				"@hansjm10/volt-image": "0.2.2",
+				"@hansjm10/volt-image": "0.2.3",
 				"get-east-asian-width": "1.6.0",
 				"marked": "18.0.5"
 			},

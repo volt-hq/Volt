@@ -176,7 +176,54 @@ describe("readClipboardImage", () => {
 		expect(existsSync(directory)).toBe(false);
 	});
 
-	test("Windows: reads PNG via PowerShell without WSL path translation", async () => {
+	test("Windows: uses native reader without spawning PowerShell when available", async () => {
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({
+			platform: "win32",
+			env: {},
+			nativeWindowsReader: async () => ({ bytes: new Uint8Array([8, 6, 7]), mimeType: "image/png" }),
+		});
+		expect(result).not.toBeNull();
+		expect(result?.mimeType).toBe("image/png");
+		expect(Array.from(result?.bytes ?? [])).toEqual([8, 6, 7]);
+		expect(mocks.spawnSync).not.toHaveBeenCalled();
+	});
+
+	test("Windows: returns null without PowerShell fallback when native reader reports empty clipboard", async () => {
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({
+			platform: "win32",
+			env: {},
+			nativeWindowsReader: async () => null,
+		});
+		expect(result).toBeNull();
+		expect(mocks.spawnSync).not.toHaveBeenCalled();
+	});
+
+	test("Windows: falls back to PowerShell when native reader throws", async () => {
+		let tmpFile: string | undefined;
+		mocks.spawnSync.mockImplementation((_command, args) => {
+			const match = args[3]?.match(/\$path = '([^']+)'/);
+			tmpFile = match?.[1];
+			if (!tmpFile) throw new Error("PowerShell output path was not present");
+			writeFileSync(tmpFile, Buffer.from([1, 2, 3]));
+			return spawnOk(Buffer.from("ok:png\n", "utf-8"));
+		});
+
+		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
+		const result = await readClipboardImage({
+			platform: "win32",
+			env: {},
+			nativeWindowsReader: async () => {
+				throw new Error("native failure");
+			},
+		});
+		expect(Array.from(result?.bytes ?? [])).toEqual([1, 2, 3]);
+		expect(result?.mimeType).toBe("image/png");
+		expect(mocks.spawnSync).toHaveBeenCalledTimes(1);
+	});
+
+	test("Windows: reads PNG via PowerShell fallback without WSL path translation", async () => {
 		let tmpFile: string | undefined;
 		mocks.spawnSync.mockImplementation((command, args, options) => {
 			// On Windows by its full path, never by a name the current folder could answer to.
@@ -194,7 +241,7 @@ describe("readClipboardImage", () => {
 		});
 
 		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
-		const result = await readClipboardImage({ platform: "win32", env: {} });
+		const result = await readClipboardImage({ platform: "win32", env: {}, nativeWindowsReader: null });
 		expect(Array.from(result?.bytes ?? [])).toEqual([2, 4, 6]);
 		expect(result?.mimeType).toBe("image/png");
 		expect(mocks.spawnSync).toHaveBeenCalledTimes(1);
@@ -214,7 +261,7 @@ describe("readClipboardImage", () => {
 		mocks.spawnSync.mockImplementation(() => spawnOk(Buffer.from(`file:${textFile}\nfile:${pngFile}\n`, "utf-8")));
 
 		const { readClipboardImage } = await import("../src/utils/clipboard-image.ts");
-		const result = await readClipboardImage({ platform: "win32", env: {} });
+		const result = await readClipboardImage({ platform: "win32", env: {}, nativeWindowsReader: null });
 		expect(result).not.toBeNull();
 		expect(result?.mimeType).toBe("image/png");
 		expect(Buffer.from(result!.bytes)).toEqual(pngBytes);
