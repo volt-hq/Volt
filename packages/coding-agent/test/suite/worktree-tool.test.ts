@@ -130,7 +130,11 @@ function fakeDaemon(
 		},
 		list: async () =>
 			[...worktrees.values()].map((worktree) => ({ ...worktree, available: existsSync(worktree.path) })),
-		remove: async (_cwd, id) => {
+		async listCreated(cwd, sessionId) {
+			return (await this.list!(cwd)).filter((worktree) => worktree.createdBySessionId === sessionId);
+		},
+		removeCreated: async (_cwd, id, sessionId) => {
+			if (worktrees.get(id)?.createdBySessionId !== sessionId) throw new Error("not the creator");
 			const path = worktrees.get(id)?.path;
 			if (path === undefined) throw new Error(`unknown worktree ${id}`);
 			if (git(path, "status", "--porcelain") !== "") throw new Error("checkout has changes");
@@ -865,6 +869,26 @@ describe("worktree tool", () => {
 			expect(reopened.session.messages.some((message) => message.role === "custom")).toBe(false);
 		});
 
+		it("never falls back to explicit extension removal when creator cleanup is unavailable", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			delete daemon.listCreated;
+			delete daemon.removeCreated;
+			const remove = vi.fn(async () => {});
+			const closeSubagents = vi.fn(async () => ({ open: 0, closing: 0 }));
+			const harness = await harnessIn(home, { worktreeDaemon: { ...daemon, remove, closeSubagents } });
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "own" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("work and leave");
+			expect(harness.session.workDirectory).toBe(home);
+			expect(toolResults(harness).at(-1)?.text).toContain("the volt daemon is not reachable to remove it");
+			expect(closeSubagents).not.toHaveBeenCalled();
+			expect(remove).not.toHaveBeenCalled();
+		});
+
 		it("keeps a managed worktree another conversation created", async () => {
 			const { home, root } = repository();
 			const agentDir = join(root, "agent");
@@ -884,7 +908,7 @@ describe("worktree tool", () => {
 			await harness.session.prompt("visit the shared worktree");
 
 			expect(toolResults(harness)[1]?.text).toContain(
-				`Kept the worktree ${worktree}: this conversation did not create it.`,
+				`Kept the worktree ${worktree}: Volt could not confirm this conversation created it.`,
 			);
 			expect(daemon.removed).toEqual([]);
 		});

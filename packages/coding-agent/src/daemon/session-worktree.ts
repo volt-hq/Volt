@@ -79,6 +79,9 @@ export interface SessionWorktreeDaemon {
 	list?(cwd: string): Promise<ControlWorktreeStatus[]>;
 	/** Remove the worktree `id`, keeping its branch; refused while it is dirty or busy. */
 	remove?(cwd: string, id: string): Promise<void>;
+	/** Tool exit must qualify the hosted creator for both operations, never use the extension routes above. */
+	listCreated?(cwd: string, sessionId: string): Promise<ControlWorktreeStatus[]>;
+	removeCreated?(cwd: string, id: string, sessionId: string): Promise<void>;
 	/**
 	 * Close the finished subagents of the conversation `sessionId` in the worktree at `root`, which they keep
 	 * busy while they are open. Resolves within a bounded time with how many keep it: `open` ones still run, or

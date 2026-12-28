@@ -883,6 +883,10 @@ export type LocalRelayPreamble = Extract<RelayPreamble, { kind: "local" }>;
 const withId = <T extends string, P extends Record<string, TSchema>>(type: T, properties: P) =>
 	Type.Object({ type: Type.Literal(type), id: Type.String(), ...properties }, closed);
 
+/** Tool exit, unlike an explicit extension request, only reaches checkouts this hosted conversation created. */
+const WorkerWorktreeCleanupSchema = Type.Object({ sessionId: LogSessionIdSchema }, closed);
+export type WorkerWorktreeCleanup = Static<typeof WorkerWorktreeCleanupSchema>;
+
 export const CONTROL_REQUEST_SCHEMAS = {
 	status: withId("status", {}),
 	shutdown: withId("shutdown", {}),
@@ -1194,17 +1198,21 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	}),
 	/**
 	 * Worker: list the managed worktrees of the repository its conversation in
-	 * `cwd` works in, in its workspace, for its extensions. Answered by `worktrees_result`.
+	 * `cwd` works in, restricted to the creator for cleanup. Answered by `worktrees_result`.
 	 */
-	worker_worktree_list: withId("worker_worktree_list", { cwd: codePoints(1, 4096) }),
+	worker_worktree_list: withId("worker_worktree_list", {
+		cwd: codePoints(1, 4096),
+		cleanup: Type.Optional(WorkerWorktreeCleanupSchema),
+	}),
 	/**
 	 * Worker: remove a managed worktree of the repository its conversation in
-	 * `cwd` works in, for its extensions, keeping its branch. Refused while the
-	 * worktree is dirty or busy. Answered by `ok`.
+	 * `cwd` works in, keeping its branch. Cleanup requires the creator.
+	 * Refused while the worktree is dirty or busy. Answered by `ok`.
 	 */
 	worker_worktree_remove: withId("worker_worktree_remove", {
 		cwd: codePoints(1, 4096),
 		worktreeId: Type.String({ minLength: 1, maxLength: 128 }),
+		cleanup: Type.Optional(WorkerWorktreeCleanupSchema),
 	}),
 } as const;
 

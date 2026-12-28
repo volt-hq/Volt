@@ -464,6 +464,8 @@ async function openConversation(
 			create: (cwd, options) => client.createWorktree(cwd, options),
 			list: (cwd) => client.listWorktrees(cwd),
 			remove: (cwd, id) => client.removeWorktree(cwd, id),
+			listCreated: (cwd, sessionId) => client.listWorktrees(cwd, { sessionId }),
+			removeCreated: (cwd, id, sessionId) => client.removeWorktree(cwd, id, { sessionId }),
 			closeSubagents: subagents.close,
 		},
 	});

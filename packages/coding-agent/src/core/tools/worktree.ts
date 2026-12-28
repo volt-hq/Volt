@@ -306,11 +306,10 @@ async function createdWorktrees(
 ): Promise<ControlWorktreeStatus[] | undefined> {
 	const daemon = host.daemon();
 	const sessionId = host.sessionId();
-	if (daemon?.list === undefined || daemon.remove === undefined || sessionId === undefined) return undefined;
+	if (daemon?.listCreated === undefined || daemon.removeCreated === undefined || sessionId === undefined)
+		return undefined;
 	try {
-		return (await daemon.list(homeDirectory)).filter(
-			(worktree) => worktree.createdBySessionId === sessionId && worktree.available !== false,
-		);
+		return (await daemon.listCreated(homeDirectory, sessionId)).filter((worktree) => worktree.available !== false);
 	} catch {
 		return undefined;
 	}
@@ -333,11 +332,13 @@ async function cleanUp(
 		return { removed: false, kept: `${what} of this conversation still run${running === 1 ? "s" : ""} there` };
 	}
 	const daemon = host.daemon();
-	if (daemon?.remove === undefined) return { removed: false, kept: "the volt daemon is not reachable to remove it" };
 	const sessionId = host.sessionId();
+	if (daemon?.removeCreated === undefined || sessionId === undefined) {
+		return { removed: false, kept: "the volt daemon is not reachable to remove it" };
+	}
 	try {
 		// A finished subagent stays open for clients to view, and keeps its worktree busy until it closes.
-		const subagents = sessionId === undefined ? undefined : await daemon.closeSubagents?.(sessionId, worktreeRoot);
+		const subagents = await daemon.closeSubagents?.(sessionId, worktreeRoot);
 		if (subagents !== undefined && subagents.open > 0) {
 			const kept =
 				subagents.open === 1
@@ -352,7 +353,7 @@ async function cleanUp(
 					: `${subagents.closing} subagents of this conversation have not finished closing`;
 			return { removed: false, kept };
 		}
-		await daemon.remove(host.homeDirectory(), worktree.id);
+		await daemon.removeCreated(host.homeDirectory(), worktree.id, sessionId);
 	} catch (error) {
 		return { removed: false, kept: `the daemon refused to remove it (${daemonError(error)})` };
 	}
@@ -390,7 +391,7 @@ async function exit(host: WorktreeToolHost, params: WorktreeToolInput): Promise<
 		return exitResult({ ...left, removed: false, kept: "the volt daemon is not reachable to remove it" });
 	}
 	if (current === undefined) {
-		return exitResult({ ...left, removed: false, kept: "this conversation did not create it" });
+		return exitResult({ ...left, removed: false, kept: "Volt could not confirm this conversation created it" });
 	}
 	return exitResult({ ...left, ...(await cleanUp(host, params, current, worktreeRoot)) });
 }
