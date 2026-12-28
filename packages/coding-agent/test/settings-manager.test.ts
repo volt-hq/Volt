@@ -385,6 +385,149 @@ describe("SettingsManager", () => {
 			expect(reloadedManager.getTheme()).toBe("dark");
 		});
 
+		it.each(["project-only", "already the default"])(
+			"remembers the original selection after another writer saves preferences (initially %s)",
+			async (initial) => {
+				const settingsPath = join(agentDir, "settings.json");
+				const projectPath = join(projectDir, ".volt", "settings.json");
+				const project = JSON.stringify({ profiles: { review: {} } });
+				writeFileSync(projectPath, project);
+				const global =
+					initial === "project-only"
+						? { defaultProfile: "work", profiles: { work: {} } }
+						: { defaultProfile: "review", profiles: { work: {}, review: { theme: "light" } } };
+				writeFileSync(settingsPath, JSON.stringify(global));
+				const display = SettingsManager.create(projectDir, agentDir, { profile: "review" });
+				const host = SettingsManager.create(projectDir, agentDir, { profile: "review" });
+				host.setTransport("sse");
+				host.setActiveProfile("work");
+				host.setTheme("dark");
+				host.rememberActiveProfile();
+				await host.flush();
+				const saved = JSON.parse(readFileSync(settingsPath, "utf8"));
+				expect(saved).toMatchObject({ defaultProfile: "work", profiles: { review: { transport: "sse" } } });
+
+				display.rememberActiveProfile();
+				display.setActiveProfile("work");
+				await display.flush();
+				expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({ ...saved, defaultProfile: "review" });
+				expect(readFileSync(projectPath, "utf8")).toBe(project);
+				expect(display.getGlobalSettings().defaultProfile).toBe("review");
+				expect(display.getActiveProfile()).toBe("work");
+			},
+		);
+
+		it("does not rewrite a matching normalized default saved by another writer", async () => {
+			const profiles = { review: {} };
+			const storage = failWriteStorage(2, JSON.stringify({ profiles }));
+			const manager = SettingsManager.fromStorage(storage, { profile: "review" });
+			const saved = JSON.stringify({ profiles, defaultProfile: " review " });
+			storage.withLock("global", () => saved);
+			manager.rememberActiveProfile();
+			await manager.flush();
+			expect(storage.readCurrent("global")).toBe(saved);
+			expect(manager.getGlobalSettings().defaultProfile).toBe("review");
+		});
+
+		it.each([false, true])(
+			"adopts another manager's matching default without rewriting it (earlier failed edit: %s)",
+			async (failedEdit) => {
+				const initial = { defaultProfile: "work", profiles: { work: {}, review: {} } };
+				// An extra write by the second remember would make the final Transport save fail.
+				const storage = failWriteStorage(failedEdit ? [2, 4] : 3, JSON.stringify(initial));
+				const first = SettingsManager.fromStorage(storage, { profile: "review" });
+				const second = SettingsManager.fromStorage(storage, { profile: "review" });
+				first.rememberActiveProfile();
+				await first.flush();
+				if (failedEdit) {
+					second.setEditorPaddingX(2);
+					await expect(second.flush()).rejects.toThrow("injected settings write failure");
+				}
+
+				second.rememberActiveProfile();
+				if (failedEdit) await expect(second.flush()).rejects.toThrow("injected settings write failure");
+				else await second.flush();
+				expect(second.drainErrors()).toMatchObject(failedEdit ? [{ kind: "write", scope: "global" }] : []);
+				expect(second.getGlobalSettings().defaultProfile).toBe("review");
+				second.setActiveProfile(undefined);
+				expect(second.getActiveProfile()).toBe("review");
+				second.setTransport("sse");
+				await second.flush();
+				expect(SettingsManager.fromStorage(storage).getGlobalSettings()).toEqual({
+					defaultProfile: "review",
+					profiles: { work: {}, review: { transport: "sse" } },
+				});
+			},
+		);
+
+		it.each([true, false])(
+			"publishes a remembered profile once after the final write (preferences queued: %s)",
+			async (queued) => {
+				const disabled = { compaction: { enabled: false }, extensions: { demo: { enabled: false } } };
+				const initial = { defaultProfile: "work", profiles: { work: {}, review: queued ? {} : disabled } };
+				const storage = new InMemorySettingsStorage();
+				storage.withLock("global", () => JSON.stringify(initial));
+				const manager = SettingsManager.fromStorage(storage, { profile: "review" });
+				const snapshot = (enabled: boolean) => ({
+					profile: manager.getActiveProfile(),
+					enabled,
+					saved: SettingsManager.fromStorage(storage).getGlobalSettings(),
+				});
+				const compactions: ReturnType<typeof snapshot>[] = [];
+				const extensions: ReturnType<typeof snapshot>[] = [];
+				manager.subscribeCompactionSettings(() => compactions.push(snapshot(manager.getCompactionEnabled())));
+				manager.subscribeExtensionSettings(() => extensions.push(snapshot(manager.getExtensionEnabled("demo"))));
+
+				manager.rememberActiveProfile();
+				if (queued) {
+					manager.setCompactionEnabled(false);
+					manager.setExtensionEnabled("demo", "global", false);
+				}
+				manager.setActiveProfile(undefined);
+				const work = { profile: "work", enabled: true, saved: initial };
+				expect(compactions).toEqual([work]);
+				expect(extensions).toEqual([work]);
+
+				await manager.flush();
+				const saved = { defaultProfile: "review", profiles: { work: {}, review: disabled } };
+				const review = { profile: "review", enabled: false, saved };
+				expect(compactions).toEqual([work, review]);
+				expect(extensions).toEqual([work, review]);
+			},
+		);
+
+		it.each([
+			{ profile: "review", value: undefined },
+			{ profile: "review", value: null },
+			{ profile: "review", value: [] },
+			{ profile: "review", value: 1 },
+			{ profile: "__proto__", value: undefined },
+		])("does not remember a cached $profile replaced by $value", async ({ profile, value }) => {
+			const path = join(agentDir, "settings.json");
+			writeFileSync(path, JSON.stringify({ profiles: { [profile]: {} } }));
+			const manager = SettingsManager.create(projectDir, agentDir, { profile });
+			const saved = JSON.stringify({ profiles: { [profile]: value } });
+			writeFileSync(path, saved);
+			manager.rememberActiveProfile();
+			await manager.flush();
+			expect(readFileSync(path, "utf8")).toBe(saved);
+			expect(manager.getGlobalSettings().defaultProfile).toBeUndefined();
+		});
+
+		it("updates the cached default only after a successful profile save", async () => {
+			const global = JSON.stringify({ profiles: { review: {} } });
+			const storage = failWriteStorage(1, global);
+			const manager = SettingsManager.fromStorage(storage, { profile: "review" });
+			manager.rememberActiveProfile();
+			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			expect(storage.readCurrent("global")).toBe(global);
+			expect(manager.getGlobalSettings().defaultProfile).toBeUndefined();
+			manager.rememberActiveProfile();
+			await manager.flush();
+			expect(manager.getGlobalSettings().defaultProfile).toBe("review");
+			expect(SettingsManager.fromStorage(storage).getActiveProfile()).toBe("review");
+		});
+
 		it("should not create settings when there is no active profile to remember", async () => {
 			const settingsPath = join(agentDir, "settings.json");
 			const manager = SettingsManager.create(projectDir, agentDir);
@@ -440,11 +583,32 @@ describe("SettingsManager", () => {
 				await expect(manager.flush()).rejects.toThrow("injected settings write failure");
 				expect(manager.getEditorPaddingX()).toBe(2);
 				manager.rememberActiveProfile();
-				await manager.flush();
+				await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+				expect(manager.drainErrors()).toMatchObject([{ kind: "write", scope: "global" }]);
 				expect(storage.readCurrent("global")).toBe(global);
 				expect(storage.readCurrent("project")).toBe(project);
 			},
 		);
+
+		it("keeps a pending failure and publishes earlier saves when remembering an unchanged default", async () => {
+			const global = { defaultProfile: "review", profiles: { review: {} } };
+			const storage = failWriteStorage(2, JSON.stringify(global));
+			const { manager, observed, disable } = observeWrites(storage, "compaction");
+			disable();
+			manager.setEditorPaddingX(2);
+			manager.rememberActiveProfile();
+			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			expect(manager.drainErrors()).toMatchObject([{ kind: "write", scope: "global" }]);
+			expect(observed).toEqual([
+				{ defaultProfile: "review", profiles: { review: { compaction: { enabled: false } } } },
+			]);
+			manager.setTransport("sse");
+			await manager.flush();
+			expect(SettingsManager.fromStorage(storage).getGlobalSettings().profiles?.review).toEqual({
+				compaction: { enabled: false },
+				transport: "sse",
+			});
+		});
 
 		it("should persist active profile setting updates into the profile overlay", async () => {
 			const settingsPath = join(agentDir, "settings.json");
