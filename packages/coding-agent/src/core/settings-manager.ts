@@ -670,6 +670,16 @@ export let readGlobalSettingsSnapshot: (
 	manager: SettingsManager,
 ) => Promise<Pick<SettingsManager, "getGlobalSettings" | "getLoadError">>;
 
+/** @internal The terminal follows the host's resolved selection. No profile means base settings, not local defaults. */
+export let followHostProfile: (manager: SettingsManager, profile: string | undefined) => void;
+
+/** @internal A replacement display manager needs the host's selection before it first reads the defaults. */
+export let createHostDisplaySettings: (
+	cwd: string,
+	projectTrusted: boolean,
+	profile: string | undefined,
+) => SettingsManager;
+
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
@@ -677,8 +687,12 @@ export class SettingsManager {
 	private globalEffectiveSettings: Settings = {};
 	private projectEffectiveSettings: Settings = {};
 	private settings: Settings = {};
-	private requestedProfile: string | undefined;
+	private requestedProfile: string | null | undefined;
 	private activeProfile: string | undefined;
+	// A stored undefined inherits, null clears, and an error means a typo with no valid history in this scope.
+	private readonly lastDefaults = new Map<SettingsScope, string | null | undefined | Error>();
+	// Only implicit selections made under the current trust decision are safe to reuse. Null means no profile.
+	private lastResolvedDefault: string | null | undefined;
 	private reportedMissingProfiles = new Set<string>();
 	private projectTrusted: boolean;
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
@@ -697,7 +711,7 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	/** Latest accepted write, retained as a rejecting durability watermark for flush callers. */
 	private writeWatermark: Promise<void> = Promise.resolve();
-	private errors: SettingsError[];
+	private errors: SettingsError[] = [];
 	private sessionOverrides: Settings = {}; // Runtime overrides (e.g. CLI flags), reapplied on every re-merge
 	private readonly pendingNotifications = new Map<string, SavedChange>();
 	private pendingScopeChange = false;
@@ -710,24 +724,16 @@ export class SettingsManager {
 	private extensionSettingsRevision = 0;
 	private notifiedExtensionSettingsRevision = 0;
 
-	private constructor(
-		storage: SettingsStorage,
-		initialGlobal: Settings,
-		initialProject: Settings,
-		globalLoadError: Error | null = null,
-		projectLoadError: Error | null = null,
-		initialErrors: SettingsError[] = [],
-		projectTrusted = true,
-		profile?: string,
-	) {
+	private constructor(storage: SettingsStorage, projectTrusted: boolean, requestedProfile: string | null | undefined) {
 		this.storage = storage;
-		this.globalSettings = initialGlobal;
-		this.projectSettings = initialProject;
 		this.projectTrusted = projectTrusted;
-		this.requestedProfile = normalizeProfileName(profile);
-		this.globalSettingsLoadError = globalLoadError;
-		this.projectSettingsLoadError = projectLoadError;
-		this.errors = [...initialErrors];
+		this.requestedProfile = requestedProfile;
+		const global = this.tryLoadFromStorage("global");
+		const project = this.tryLoadFromStorage("project");
+		this.globalSettings = global.settings;
+		this.globalSettingsLoadError = global.error;
+		this.projectSettings = project.settings;
+		this.projectSettingsLoadError = project.error;
 		this.mergeEffectiveSettings();
 	}
 
@@ -756,20 +762,50 @@ export class SettingsManager {
 		this.recordError("global", "warning", new Error(`Profile "${profileName}" was selected but is not defined`));
 	}
 
-	/** Re-merge effective settings from global, project, profile overlays, and session overrides */
-	private mergeEffectiveSettings(notifyCompaction = true): void {
-		const baseSettings = deepMergeSettings(this.globalSettings, this.projectSettings);
-		const profileName = this.requestedProfile ?? normalizeProfileName(baseSettings.defaultProfile);
-		this.activeProfile = profileName;
-		this.globalEffectiveSettings = this.applyProfile(this.globalSettings, profileName);
-		const projectProfileOverlay = this.projectTrusted
-			? this.getProfileOverlay(this.projectSettings, profileName)
-			: {};
-		this.projectEffectiveSettings = this.projectTrusted
-			? deepMergeSettings(this.projectSettings, projectProfileOverlay)
-			: {};
+	/** Keep the raw field for scoped reads and saves. Only the selector, never its overlay, survives a typo. */
+	private settingsForMerge(scope: SettingsScope, raw: Settings): Settings {
+		const retained = this.lastDefaults.get(scope);
+		if (raw.defaultProfile === retained) return raw;
+		const settings: Record<string, unknown> = { ...raw };
+		if (retained === undefined || retained instanceof Error) delete settings.defaultProfile;
+		else settings.defaultProfile = retained;
+		return settings;
+	}
 
-		this.settings = this.applyProjectAndSessionOverrides(this.globalEffectiveSettings, projectProfileOverlay);
+	private resolveProfile(): string | null | Error {
+		if (this.requestedProfile !== undefined) return this.requestedProfile;
+		const project = this.lastDefaults.get("project");
+		const selected = project === undefined ? this.lastDefaults.get("global") : project;
+		// An initially masked or unreadable scope can become decisive on reload. Keep the conversation's
+		// safe choice until repair, without inventing a default for either file or keeping stale permissions.
+		if (selected instanceof Error)
+			return this.lastResolvedDefault === undefined ? selected : this.lastResolvedDefault;
+		this.lastResolvedDefault = normalizeProfileName(selected ?? undefined) ?? null;
+		return this.lastResolvedDefault;
+	}
+
+	/** Re-merge effective settings from global, project, profile overlays, and session overrides */
+	private mergeEffectiveSettings(reason: "refresh" | "save" | "withdrawTrust" = "refresh"): void {
+		const selection = this.resolveProfile();
+		// Withdrawing trust must remove both project-selected overlays even when selection is refused.
+		if (selection instanceof Error) {
+			if (reason !== "withdrawTrust") throw selection;
+			// The base we publish now is safe to refresh until the global default is repaired.
+			this.lastResolvedDefault = null;
+		}
+		const profileName = selection instanceof Error ? undefined : (selection ?? undefined);
+		const project = this.projectTrusted ? this.settingsForMerge("project", this.projectSettings) : {};
+		const global = this.settingsForMerge("global", this.globalSettings);
+		this.activeProfile = profileName;
+		this.globalEffectiveSettings = this.applyProfile(global, profileName);
+		const projectProfileOverlay = this.getProfileOverlay(project, profileName);
+		this.projectEffectiveSettings = deepMergeSettings(project, projectProfileOverlay);
+
+		this.settings = this.applyProjectAndSessionOverrides(
+			this.globalEffectiveSettings,
+			projectProfileOverlay,
+			project,
+		);
 		if (profileName) {
 			this.reportMissingProfile(profileName);
 		}
@@ -781,15 +817,20 @@ export class SettingsManager {
 			this.extensionSettingsFingerprint = extensionSettings;
 			this.extensionSettingsRevision++;
 		}
-		if (notifyCompaction) {
+		if (reason !== "save") {
 			this.pendingNotifications.clear();
 			this.pendingScopeChange = false;
 			this.notifySettingsObservers(true);
 		}
+		if (selection instanceof Error) throw selection;
 	}
 
-	private applyProjectAndSessionOverrides(global: Settings, projectProfile: Settings): Settings {
-		let merged = deepMergeSettings(global, this.projectTrusted ? this.projectSettings : {});
+	private applyProjectAndSessionOverrides(
+		global: Settings,
+		projectProfile: Settings,
+		project = this.projectTrusted ? this.projectSettings : {},
+	): Settings {
+		let merged = deepMergeSettings(global, project);
 		merged = deepMergeSettings(merged, projectProfile);
 		return Object.keys(this.sessionOverrides).length ? deepMergeSettings(merged, this.sessionOverrides) : merged;
 	}
@@ -898,24 +939,16 @@ export class SettingsManager {
 
 	/** Create a SettingsManager from an arbitrary storage backend */
 	static fromStorage(storage: SettingsStorage, options: SettingsManagerCreateOptions = {}): SettingsManager {
-		const projectTrusted = options.projectTrusted ?? true;
-		const initialErrors: SettingsError[] = [];
-		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global", initialErrors);
-		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", initialErrors, projectTrusted);
-
-		return new SettingsManager(
-			storage,
-			globalLoad.settings,
-			projectLoad.settings,
-			globalLoad.error,
-			projectLoad.error,
-			initialErrors,
-			projectTrusted,
-			options.profile,
-		);
+		return new SettingsManager(storage, options.projectTrusted ?? true, normalizeProfileName(options.profile));
 	}
 
 	static {
+		createHostDisplaySettings = (cwd, projectTrusted, profile) =>
+			new SettingsManager(new FileSettingsStorage(cwd, getAgentDir()), projectTrusted, profile ?? null);
+		followHostProfile = (manager, profile) => {
+			const selection = profile ?? null;
+			if (manager.requestedProfile !== selection) manager.selectProfile(selection);
+		};
 		readGlobalSettingsSnapshot = async (manager) => {
 			await manager.writeQueue;
 			return SettingsManager.fromStorage(manager.storage, { projectTrusted: false });
@@ -929,15 +962,10 @@ export class SettingsManager {
 		return SettingsManager.fromStorage(storage, options);
 	}
 
-	private static tryLoadFromStorage(
-		storage: SettingsStorage,
-		scope: SettingsScope,
-		errors: SettingsError[],
-		projectTrusted = true,
-	): { settings: Settings; error: Error | null } {
-		if (scope === "project" && !projectTrusted) return { settings: {}, error: null };
+	private tryLoadFromStorage(scope: SettingsScope): { settings: Settings; error: Error | null } {
+		if (scope === "project" && !this.projectTrusted) return { settings: {}, error: null };
 		try {
-			const content = storage.readCurrent(scope);
+			const content = this.storage.readCurrent(scope);
 			const settings = content ? parseSettingsObject(content) : {};
 			const warnings = SettingsManager.validateSettingsAt(settings, "", scope);
 			if (isSettingsRecord(settings.profiles)) {
@@ -947,13 +975,23 @@ export class SettingsManager {
 					}
 				}
 			}
-			for (const error of warnings) errors.push({ kind: "warning", scope, error });
+			const value = settings.defaultProfile;
+			if (value === undefined || value === null || typeof value === "string") {
+				this.lastDefaults.set(scope, value);
+			} else {
+				const warning = new Error(
+					`Invalid ${scope} setting "defaultProfile": set it to a profile name or null, or remove the field`,
+				);
+				if (!this.lastDefaults.has(scope)) this.lastDefaults.set(scope, warning);
+				warnings.push(warning);
+			}
+			for (const error of warnings) this.recordError(scope, "warning", error);
 			return { settings, error: null };
 		} catch (cause) {
 			const reason = jsonFileErrorReason(cause);
-			const path = storage.settingsPath?.(scope);
+			const path = this.storage.settingsPath?.(scope);
 			const error = new Error(path === undefined ? reason : `${reason}\n\nFile: ${path}`, { cause });
-			errors.push({ kind: "load", scope, error });
+			this.recordError(scope, "load", error);
 			return { settings: {}, error };
 		}
 	}
@@ -1027,7 +1065,7 @@ export class SettingsManager {
 	}
 
 	getRequestedProfile(): string | undefined {
-		return this.requestedProfile;
+		return this.requestedProfile ?? undefined;
 	}
 
 	getProfileNames(): string[] {
@@ -1078,9 +1116,20 @@ export class SettingsManager {
 	}
 
 	setActiveProfile(profile: string | undefined): void {
-		this.requestedProfile = normalizeProfileName(profile);
+		this.selectProfile(normalizeProfileName(profile));
+	}
+
+	private selectProfile(profile: string | null | undefined): void {
+		const previous = this.requestedProfile;
+		this.requestedProfile = profile;
 		this.reportedMissingProfiles.clear();
-		this.mergeEffectiveSettings();
+		try {
+			this.mergeEffectiveSettings();
+		} catch (error) {
+			// A refused return to the defaults must not lose the explicit selection on the next reload.
+			this.requestedProfile = previous;
+			throw error;
+		}
 	}
 
 	rememberActiveProfile(): void {
@@ -1092,13 +1141,15 @@ export class SettingsManager {
 			const written = this.writeSettings("global", (current) => {
 				// The host may have saved a new profile, or a failed edit may have created one only in memory.
 				if (!getOwnProfileSettings(current, profile)) return undefined;
-				matches = normalizeProfileName(current.defaultProfile) === profile;
+				matches =
+					typeof current.defaultProfile === "string" && normalizeProfileName(current.defaultProfile) === profile;
 				return matches ? undefined : { ...current, defaultProfile: profile };
 			});
 			if (written || matches) {
 				const previousProfile = this.activeProfile;
 				this.globalSettings.defaultProfile = profile;
-				this.mergeEffectiveSettings(false);
+				this.lastDefaults.set("global", profile);
+				this.mergeEffectiveSettings("save");
 				// The explicit selection may have been cleared while this write was queued.
 				if (this.activeProfile !== previousProfile) this.pendingScopeChange = true;
 			}
@@ -1116,19 +1167,21 @@ export class SettingsManager {
 		}
 
 		this.projectTrusted = trusted;
+		this.lastResolvedDefault = undefined;
 		this.modifiedProjectFields.clear();
 		this.modifiedProjectNestedFields.clear();
 		this.modifiedProjectProfileFields.clear();
 		this.modifiedProjectProfileNestedFields.clear();
 
 		if (!trusted) {
+			this.lastDefaults.delete("project");
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
-			this.mergeEffectiveSettings();
+			this.mergeEffectiveSettings("withdrawTrust");
 			return;
 		}
 
-		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.errors, trusted);
+		const projectLoad = this.tryLoadFromStorage("project");
 		this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
 		this.mergeEffectiveSettings();
@@ -1136,7 +1189,7 @@ export class SettingsManager {
 
 	async reload(): Promise<void> {
 		await this.writeQueue;
-		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global", this.errors);
+		const globalLoad = this.tryLoadFromStorage("global");
 		if (!globalLoad.error) this.globalSettings = globalLoad.settings;
 		this.globalSettingsLoadError = globalLoad.error;
 
@@ -1150,7 +1203,7 @@ export class SettingsManager {
 		this.modifiedProjectProfileFields.clear();
 		this.modifiedProjectProfileNestedFields.clear();
 
-		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.errors, this.projectTrusted);
+		const projectLoad = this.tryLoadFromStorage("project");
 		if (!projectLoad.error) this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
 
@@ -1429,7 +1482,7 @@ export class SettingsManager {
 	}
 
 	private save(extensionMember?: keyof ExtensionEntrySettings): void {
-		this.mergeEffectiveSettings(false);
+		this.mergeEffectiveSettings("save");
 
 		const snapshotGlobalSettings = structuredClone(this.globalSettings);
 		const modifiedFields = new Set(this.modifiedFields);
@@ -1457,7 +1510,7 @@ export class SettingsManager {
 	private saveProjectSettings(settings: Settings, extensionMember?: keyof ExtensionEntrySettings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
-		this.mergeEffectiveSettings(false);
+		this.mergeEffectiveSettings("save");
 
 		const snapshotProjectSettings = structuredClone(this.projectSettings);
 		const modifiedFields = new Set(this.modifiedProjectFields);
@@ -1670,7 +1723,7 @@ export class SettingsManager {
 		this.enqueueWrite("global", () => {
 			this.writeSettings("global", (current) => deepMergeSettings(current, patch));
 			this.globalSettings = deepMergeSettings(this.globalSettings, patch);
-			this.mergeEffectiveSettings(false);
+			this.mergeEffectiveSettings("save");
 		});
 	}
 

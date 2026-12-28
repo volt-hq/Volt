@@ -148,7 +148,7 @@ import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
 import { type GoalEnd, goalEnd, planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
-import { SettingsManager } from "../../core/settings-manager.ts";
+import { createHostDisplaySettings, followHostProfile, SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import {
@@ -2507,18 +2507,16 @@ export class InteractiveMode {
 	private async followSettings(scope: TuiSettingsScope): Promise<boolean> {
 		const current = this.settingsScope;
 		const sameProject = current.cwd === scope.cwd && current.projectTrusted === scope.projectTrusted;
-		if (sameProject && current.profile === scope.profile) return false;
-
 		if (sameProject) {
 			const settings = this.settingsManager;
-			// An explicit profile overrides an invalid default on disk. Clear it only after reading any repair,
-			// since setActiveProfile(undefined) immediately applies the cached default.
-			if (scope.profile !== undefined) settings.setActiveProfile(scope.profile);
+			const unchanged = current.profile === scope.profile && settings.getActiveProfile() === scope.profile;
+			// Even an unchanged base selection must override local defaults on the next resource reload.
+			followHostProfile(settings, scope.profile);
+			if (unchanged) return false;
 			await settings.reload();
 			if (settings !== this.settingsManager) return false;
-			if (scope.profile === undefined) settings.setActiveProfile(undefined);
 		} else {
-			this.settingsManager = this.createDisplaySettings(scope);
+			this.settingsManager = createHostDisplaySettings(scope.cwd, scope.projectTrusted, scope.profile);
 		}
 		this.settingsScope = scope;
 		return true;

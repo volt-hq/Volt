@@ -8,17 +8,20 @@
  * `set_extension_remote_commands`); a paired device can do neither.
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { type Context, fauxAssistantMessage, fauxText } from "@hansjm10/volt-ai";
 import { type HostFrame, type IntentDescriptor, REMOTE_CAPABILITIES, type RemoteGrant } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient } from "../../src/client/protocol-client.ts";
 import type { CommandInvoker } from "../../src/core/extensions/index.ts";
 import { serveIrohRemoteConnection } from "../../src/core/remote/iroh/connection.ts";
-import type { Settings } from "../../src/core/settings-manager.ts";
-import { createHostHarness, type HostHarness } from "../suite/host-harness.ts";
+import { type Settings, SettingsManager } from "../../src/core/settings-manager.ts";
+import { watchConversationSettings } from "../../src/daemon/worker/settings-watcher.ts";
+import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../suite/host-harness.ts";
 import { createIrohStreamPair } from "../utilities/iroh-stream-pair.ts";
 import { connectRemotePhone, type RemotePhone } from "../utilities/remote-phone.ts";
+import { TINY_JPEG_1X1 } from "../utilities/test-images.ts";
 
 const ALL: RemoteGrant = { schemaVersion: 1, revision: 1, capabilities: [...REMOTE_CAPABILITIES] };
 const ALLOWED = "extension.command.test-extension.allowed";
@@ -34,12 +37,14 @@ describe("extensions.<id>.remoteSafeCommands", () => {
 		while (cleanups.length > 0) await cleanups.pop()?.();
 	});
 
-	async function setup(globalSettings: Partial<Settings>) {
+	async function setup(globalSettings: Partial<Settings>, beforeCreate?: HostHarnessOptions["beforeCreate"]) {
 		const seen: Array<{ command: string; args: string; invokedBy: CommandInvoker }> = [];
 		const harness: HostHarness = await createHostHarness({
 			whenUnattached: "keep",
 			extensionMode: "rpc",
 			globalSettings,
+			models: [{ id: "faux-1", input: ["text", "image"] }],
+			beforeCreate,
 			extension: (volt) => {
 				for (const command of ["allowed", "local", "declared"]) {
 					volt.registerCommand(command, {
@@ -80,9 +85,7 @@ describe("extensions.<id>.remoteSafeCommands", () => {
 		return new Map(intents.map((intent) => [intent.name, intent]));
 	}
 
-	it("lets a paired device invoke a listed command by intent and slash text, and no other", async () => {
-		const { conversation, phone, seen } = await setup(allowing(["allowed"]));
-
+	async function invokeAllowed({ conversation, phone, seen }: Awaited<ReturnType<typeof setup>>) {
 		const intents = await remoteIntents(phone, conversation.id);
 		expect(intents.get(ALLOWED)).toMatchObject({ remote: "safe", slash: { name: "allowed" } });
 		expect(intents.has(LOCAL)).toBe(false);
@@ -98,17 +101,143 @@ describe("extensions.<id>.remoteSafeCommands", () => {
 				{ command: "allowed", args: "by text", invokedBy: "remote" },
 			]),
 		);
+	}
 
-		await expect(phone.intent(LOCAL, {})).resolves.toMatchObject({
+	async function expectDenied(phone: RemotePhone, intent: string, slash: string) {
+		await expect(phone.intent(intent, {})).resolves.toMatchObject({
 			type: "rejected",
 			reason: { code: "not_allowed" },
 		});
-		await expect(phone.intent("prompt", { message: "/local" })).resolves.toMatchObject({
+		await expect(phone.intent("prompt", { message: slash })).resolves.toMatchObject({
 			type: "rejected",
 			reason: { code: "not_allowed" },
 		});
-		expect(seen).toHaveLength(2);
+	}
+
+	it("lets a paired device invoke a listed command by intent and slash text, and no other", async () => {
+		const fixture = await setup(allowing(["allowed"]));
+		await invokeAllowed(fixture);
+		await expectDenied(fixture.phone, LOCAL, "/local");
+		expect(fixture.seen).toHaveLength(2);
 	});
+
+	it.each([
+		{ malformed: "neither", withheld: false },
+		{ malformed: "global", withheld: false },
+		{ malformed: "project", withheld: false },
+		{ malformed: "project", withheld: true },
+		{ malformed: "masked global", withheld: false },
+		{ malformed: "repaired project file", withheld: false },
+	])(
+		"#2062 applies watched removals (malformed: $malformed, initially withheld: $withheld)",
+		async ({ malformed, withheld }) => {
+			const projectSelects = malformed === "project" || malformed === "masked global";
+			const global = {
+				...allowing(["allowed"]),
+				profiles: { desk: {} },
+				defaultProfile: projectSelects ? undefined : "desk",
+			};
+			const fixture = await setup(global, (manager) => {
+				const cwd = manager.getCwd();
+				if (malformed === "masked global") {
+					writeFileSync(join(cwd, "settings.json"), JSON.stringify({ ...global, defaultProfile: 42 }));
+				}
+				const dir = join(cwd, ".volt");
+				mkdirSync(dir, { recursive: true });
+				const project = projectSelects ? { defaultProfile: "desk" } : {};
+				writeFileSync(
+					join(dir, "settings.json"),
+					malformed === "repaired project file" ? "[" : JSON.stringify(project),
+				);
+			});
+			const { conversation, harness, phone, seen } = fixture;
+			const local = await createLoopbackClient(harness.host, conversation, { anchor: false });
+			cleanups.push(() => local.stop());
+			await invokeAllowed(fixture);
+			const settings = conversation.session.settingsManager;
+			expect(settings.isProjectTrusted()).toBe(true);
+			expect(settings.getLoadError("project") !== null).toBe(malformed === "repaired project file");
+			expect(await local.query("settings")).toMatchObject({ profile: "desk", blockImages: false });
+
+			const { projectCwd, agentDir } = conversation.services;
+			const writer = SettingsManager.create(projectCwd, agentDir);
+			const projectPath = join(projectCwd, ".volt", "settings.json");
+			let trusted = !withheld;
+			const checkTrust = vi.fn(() => trusted);
+			const observed = vi.fn();
+			const unsubscribe = settings.subscribeExtensionSettings(observed);
+			const published = vi.fn();
+			const stop = watchConversationSettings(
+				conversation,
+				(catalog) => {
+					if (catalog === "settings") published();
+				},
+				checkTrust,
+			);
+			try {
+				const from = phone.frames.length;
+				if (malformed === "global") {
+					writeFileSync(
+						join(agentDir, "settings.json"),
+						JSON.stringify({ ...global, defaultProfile: { bad: true } }),
+					);
+				} else if (malformed === "project" || malformed === "repaired project file") {
+					writeFileSync(projectPath, JSON.stringify({ defaultProfile: 2062 }));
+				} else if (malformed === "masked global") {
+					writeFileSync(projectPath, "{}");
+				}
+				writer.setExtensionRemoteSafeCommands("test-extension", []);
+				writer.setBlockImages(true);
+				await writer.flush();
+				if (withheld) {
+					await vi.waitFor(() => expect(checkTrust).toHaveBeenCalled(), { timeout: 5000 });
+					expect(published).not.toHaveBeenCalled();
+					expect(observed).not.toHaveBeenCalled();
+					expect((await remoteIntents(phone, conversation.id)).has(ALLOWED)).toBe(true);
+					expect(settings.getBlockImages()).toBe(false);
+					trusted = true;
+					writeFileSync(projectPath, readFileSync(projectPath));
+				}
+				await vi.waitFor(() => expect(published).toHaveBeenCalled(), { timeout: 5000 });
+				await phone.waitFor(
+					(frame): frame is HostFrame => frame.type === "changed" && frame.catalog === "intents",
+					{ from },
+				);
+				expect((await remoteIntents(phone, conversation.id)).has(ALLOWED)).toBe(false);
+				await expectDenied(phone, ALLOWED, "/allowed");
+				expect(seen).toHaveLength(2);
+				const listed = await local.query("extension_remote_commands", { id: "test-extension" });
+				expect(listed.commands).toContainEqual(expect.objectContaining({ name: "allowed", access: "local" }));
+				expect(settings.getLoadError("project")).toBeNull();
+				expect(await local.query("settings")).toMatchObject({ profile: "desk", blockImages: true });
+				expect(observed).toHaveBeenCalledOnce();
+
+				published.mockClear();
+				writeFileSync(projectPath, readFileSync(projectPath));
+				await vi.waitFor(() => expect(published).toHaveBeenCalled(), { timeout: 5000 });
+				expect(observed).toHaveBeenCalledOnce();
+			} finally {
+				stop();
+				unsubscribe();
+			}
+
+			const requests: Context[] = [];
+			harness.faux.setResponses([
+				(context) => {
+					requests.push(context);
+					return fauxAssistantMessage("Done");
+				},
+			]);
+			await local.promptAndWait("Inspect", {
+				images: [{ type: "image", mimeType: "image/jpeg", data: TINY_JPEG_1X1 }],
+			});
+			expect(requests[0]?.messages.at(-1)?.content).toEqual([
+				fauxText("Inspect"),
+				fauxText("Image reading is disabled."),
+			]);
+			expect(JSON.stringify(requests)).not.toContain(TINY_JPEG_1X1);
+		},
+	);
 
 	it("tells the device to refetch its intents when the settings change", async () => {
 		const { harness, conversation, phone } = await setup({});

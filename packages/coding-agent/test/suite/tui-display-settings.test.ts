@@ -104,6 +104,81 @@ describe("the TUI's display settings through its client", () => {
 		expect((await tui.store.client.query("settings")).profile).toBe("work");
 	});
 
+	it("#2062 inherits a file default before the host confirms a selection", async () => {
+		const harness = await createTuiHarness({ globalSettings: SETTINGS });
+		harnesses.push(harness);
+		expect(harness.startup.session.settingsManager.getActiveProfile()).toBeUndefined();
+		writeFileSync(
+			join(harness.tempDir, "settings.json"),
+			JSON.stringify({ ...SETTINGS, defaultProfile: "work", profiles: { work: { editorPaddingX: 2 } } }),
+		);
+		const tui = await harness.startMode({ connect: false });
+		const { settingsManager } = tui.mode as unknown as ModeAccess;
+		expect(settingsManager.getActiveProfile()).toBe("work");
+		expect(settingsManager.getEditorPaddingX()).toBe(2);
+	});
+
+	it.each([
+		{ projectDefault: "desk", replace: false },
+		{ projectDefault: null, replace: false },
+		{ projectDefault: null, replace: true },
+	])(
+		"#2062 writes only to base (project: $projectDefault, replace: $replace)",
+		async ({ projectDefault, replace }) => {
+			// Changing the effective extension settings notifies the attached terminal to refetch the host's profile.
+			const profiles = { work: {}, desk: { extensions: { demo: { enabled: false } } } };
+			const { harness, tui, access } = await start({
+				globalSettings: { defaultProfile: "work", profiles },
+				beforeCreate(manager) {
+					const dir = join(manager.getCwd(), ".volt");
+					mkdirSync(dir, { recursive: true });
+					writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultProfile: projectDefault }));
+				},
+				extension(volt) {
+					volt.registerCommand("reload-all", {
+						description: "Reload",
+						handler: async (_args, ctx) => {
+							await ctx.reload();
+						},
+					});
+				},
+			});
+			const host = harness.startup.session.settingsManager;
+			const file = join(harness.tempDir, "settings.json");
+			expect(access.settingsScope.profile).toBe(projectDefault ?? undefined);
+			writeFileSync(file, JSON.stringify({ ...SETTINGS, profiles }));
+			await host.reload();
+			expect(host.getActiveProfile()).toBe(projectDefault ?? undefined);
+			expect(access.settingsManager.getGlobalSettings().defaultProfile).toBe("work");
+
+			const mistyped = { ...SETTINGS, profiles, defaultProfile: 42 };
+			writeFileSync(file, JSON.stringify(mistyped));
+			writeFileSync(join(harness.startup.cwd, ".volt", "settings.json"), "{}");
+			await host.reload();
+			expect((await tui.store.client.query("settings")).profile).toBe("");
+			if (projectDefault === null) await tui.submit("/reload-all");
+			await vi.waitFor(() => expect(access.settingsManager.getGlobalSettings().defaultProfile).toBe(42));
+			expect(access.settingsScope.profile).toBeUndefined();
+			if (replace) {
+				host.setProjectTrusted(false);
+				await tui.submit("/reload-all");
+				await vi.waitFor(() => expect(access.settingsScope.projectTrusted).toBe(false));
+				expect(access.settingsManager.isProjectTrusted()).toBe(false);
+				expect(access.settingsManager.getGlobalSettings().defaultProfile).toBe(42);
+				expect((await tui.store.client.query("settings")).profile).toBe("");
+			}
+			const mode = tui.ui.mode;
+			tui.terminal.sendInput("\x14");
+			await waitForScreen(tui, "Thinking blocks: hidden");
+			if (tui.ui.mode !== mode) tui.terminal.sendInput("\x1b");
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+			tui.terminal.sendInput("\x04");
+			await vi.waitFor(() => expect(exit).toHaveBeenCalledExactlyOnceWith(0));
+			expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ ...mistyped, hideThinkingBlock: true });
+			expect(access.settingsManager.getActiveProfile()).toBeUndefined();
+		},
+	);
+
 	it("registers the themes the conversation lists, and applies the one its settings name", async () => {
 		const themes = temporaryDirectory();
 		const themePath = join(themes, "listed.json");

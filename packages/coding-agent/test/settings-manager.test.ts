@@ -978,6 +978,291 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("malformed defaultProfile (#2062)", () => {
+		const invalid = { marker: "private-value" };
+		const malformed = [{ value: 2062 }, { value: false }, { value: ["private-value"] }, { value: invalid }];
+		const storage = new InMemorySettingsStorage();
+		function store(global: unknown, project: unknown) {
+			storage.withLock("global", () => JSON.stringify(global));
+			storage.withLock("project", () => JSON.stringify(project));
+		}
+
+		describe.each(["global", "project", "both"])("invalid in %s", (scope) => {
+			it.each(malformed)("applies both updates, warns and leaves $value alone on save", async ({ value }) => {
+				store({}, {});
+				const manager = SettingsManager.fromStorage(storage);
+				const global = { defaultProvider: "faux", ...(scope !== "project" && { defaultProfile: value }) };
+				const project = { defaultModel: "fresh", ...(scope !== "global" && { defaultProfile: value }) };
+				store(global, project);
+				await manager.reload();
+				expect(manager.getDefaultProvider()).toBe("faux");
+				expect(manager.getDefaultModel()).toBe("fresh");
+				expect(manager.getLoadError("global")).toBeNull();
+				expect(manager.getLoadError("project")).toBeNull();
+				const warnings = manager.drainErrors();
+				expect(warnings.map((w) => w.scope)).toEqual(scope === "both" ? ["global", "project"] : [scope]);
+				for (const { kind, error } of warnings) {
+					expect(kind).toBe("warning");
+					expect(error.message).toContain("defaultProfile");
+					expect(error.message).not.toMatch(/private-value|2062|false|trim/);
+				}
+				expect(manager.getGlobalSettings()).toEqual(global);
+				expect(manager.getProjectSettings()).toEqual(project);
+				manager.setTheme("light");
+				manager.setProjectPackages(["npm:demo"]);
+				await manager.flush();
+				expect(JSON.parse(storage.readCurrent("global")!)).toEqual({ ...global, theme: "light" });
+				expect(JSON.parse(storage.readCurrent("project")!)).toEqual({ ...project, packages: ["npm:demo"] });
+				expect(manager.drainErrors()).toEqual([]);
+			});
+		});
+
+		const global = {
+			theme: "base",
+			extensions: { demo: { remoteSafeCommands: ["run"] } },
+			profiles: {
+				work: { theme: "work" },
+				review: { theme: "review", extensions: { demo: { remoteSafeCommands: [] } } },
+			},
+		};
+		const project = { profiles: { review: { images: { blockImages: true } }, work: { defaultModel: "project" } } };
+		function effective(manager: SettingsManager) {
+			return {
+				profile: manager.getActiveProfile(),
+				global: manager.getGlobalEffectiveSettings(),
+				project: manager.getProjectEffectiveSettings(),
+				commands: manager.getExtensionRemoteSafeCommands("demo"),
+				images: manager.getBlockImages(),
+			};
+		}
+
+		it.each([
+			{ before: [" review ", "work"], after: [invalid, undefined] },
+			{ before: ["review", undefined], after: [invalid, "work"] },
+			{ before: ["work", undefined], after: ["review", invalid] },
+			{ before: ["work", " review "], after: [undefined, invalid] },
+			{ before: [undefined, "work"], after: [invalid, undefined] },
+			{ before: [null, "work"], after: [invalid, undefined] },
+			{ before: ["  ", "work"], after: [invalid, undefined] },
+			{ before: ["work", null], after: ["review", invalid] },
+			{ before: ["work", "  "], after: ["review", invalid] },
+			{ before: ["review", "work"], after: [invalid, null] },
+			{ before: ["review", "work"], after: [invalid, "  "] },
+			{ before: ["review", undefined], after: [invalid, invalid] },
+			{ before: ["work", "review"], after: [invalid, invalid] },
+		])("retains the previous default only where mistyped: $before to $after", async ({ before, after }) => {
+			const profiles = { work: {}, review: {} };
+			store({ defaultProfile: before[0], profiles }, { defaultProfile: before[1] });
+			const manager = SettingsManager.fromStorage(storage, { profile: " work " });
+			const update = (defaults: unknown[]) =>
+				store({ ...global, defaultProfile: defaults[0] }, { ...project, defaultProfile: defaults[1] });
+			update(after.map((value, i) => (value === invalid ? before[i] : value)));
+			const control = SettingsManager.fromStorage(storage);
+			update(after);
+			await manager.reload();
+			expect(manager.getActiveProfile()).toBe("work");
+			expect(manager.getDefaultModel()).toBe("project");
+			manager.setActiveProfile(undefined);
+			expect(effective(manager)).toEqual(effective(control));
+			await manager.reload();
+			expect(effective(manager)).toEqual(effective(control));
+			manager.drainErrors();
+
+			update([" review ", undefined]);
+			await manager.reload();
+			expect(manager.drainErrors()).toEqual([]);
+			expect(manager.getActiveProfile()).toBe("review");
+			expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual([]);
+			expect(manager.getBlockImages()).toBe(true);
+			update([invalid, invalid]);
+			await manager.reload();
+			expect(manager.getActiveProfile()).toBe("review");
+		});
+
+		it.each(["global", "project"])(
+			"refuses an unsafe initial %s choice unless explicitly selected",
+			async (scope) => {
+				store(
+					{ ...global, defaultProfile: scope === "global" ? invalid : "work" },
+					{ ...project, defaultProfile: scope === "project" ? invalid : undefined },
+				);
+				const refusal = new RegExp(
+					`^(?!.*(?:private-value|trim)).*${scope}.*defaultProfile.*(?:repair|remove|set)`,
+				);
+				expect(() => SettingsManager.fromStorage(storage)).toThrow(refusal);
+				const manager = SettingsManager.fromStorage(storage, { profile: "review" });
+				expect(manager.getActiveProfile()).toBe("review");
+				expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual([]);
+				expect(manager.getBlockImages()).toBe(true);
+				expect(manager.drainErrors()).toMatchObject([{ kind: "warning", scope }]);
+				expect(() => manager.setActiveProfile(undefined)).toThrow(refusal);
+				expect(manager.getRequestedProfile()).toBe("review");
+				await manager.reload();
+				expect(manager.getActiveProfile()).toBe("review");
+			},
+		);
+
+		it.each([" review ", null, " "])("lets project default %j mask an invalid global default", (defaultProfile) => {
+			store({ ...global, defaultProfile: invalid }, { ...project, defaultProfile });
+			const manager = SettingsManager.fromStorage(storage);
+			expect(manager.getActiveProfile()).toBe(defaultProfile?.trim() || undefined);
+			expect(manager.drainErrors()).toMatchObject([{ kind: "warning", scope: "global" }]);
+		});
+
+		it.each(["global", "project"] as const)(
+			"refreshes the last safe selection when %s has no valid default history",
+			async (scope) => {
+				const initial = { profiles: { review: {}, work: {} } };
+				if (scope === "global") store({ ...initial, defaultProfile: invalid }, { defaultProfile: "review" });
+				else store({ ...initial, defaultProfile: "review" }, []);
+				const manager = SettingsManager.fromStorage(storage);
+				expect(manager.getActiveProfile()).toBe("review");
+				manager.drainErrors();
+				store(
+					{ ...global, defaultProfile: scope === "global" ? invalid : "work" },
+					{ ...project, defaultProfile: scope === "project" ? invalid : undefined },
+				);
+				await manager.reload();
+				expect(manager.getLoadError(scope)).toBeNull();
+				expect(manager.drainErrors()).toMatchObject([{ kind: "warning", scope }]);
+				expect(manager.getActiveProfile()).toBe("review");
+				expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual([]);
+				expect(manager.getBlockImages()).toBe(true);
+				manager.setTheme("dark");
+				await manager.flush();
+				await manager.reload();
+				expect(manager.getTheme()).toBe("dark");
+				store({ ...global, defaultProfile: "work" }, project);
+				await manager.reload();
+				expect(manager.getActiveProfile()).toBe("work");
+			},
+		);
+
+		it("drops both project-selected overlays but publishes global restrictions before refusing a default", () => {
+			const extensions = (mode: string) => ({ demo: { settings: { mode } } });
+			store(
+				{
+					defaultProfile: invalid,
+					images: { blockImages: true },
+					extensions: extensions("base"),
+					profiles: { work: { theme: "work", extensions: extensions("work") } },
+				},
+				{ ...project, defaultProfile: "work" },
+			);
+			const manager = SettingsManager.fromStorage(storage);
+			manager.applyOverrides({ editorPaddingX: 2 });
+			const revision = manager.getExtensionSettingsRevision();
+			const observed: unknown[] = [];
+			manager.subscribeExtensionSettings(() => observed.push(manager.getExtensionSettings("demo", "global")));
+			expect(manager.getDefaultModel()).toBe("project");
+			expect(manager.getExtensionSettings("demo", "global")).toEqual({ mode: "work" });
+			expect(manager.getBlockImages()).toBe(true);
+			expect(() => manager.setProjectTrusted(false)).toThrow(/global.*defaultProfile/);
+			expect(manager.isProjectTrusted()).toBe(false);
+			expect(manager.getActiveProfile()).toBeUndefined();
+			expect(manager.getDefaultModel()).toBeUndefined();
+			expect(manager.getProjectEffectiveSettings()).toEqual({});
+			expect(manager.getBlockImages()).toBe(true);
+			expect(manager.getEditorPaddingX()).toBe(2);
+			expect(manager.getExtensionSettingsRevision()).toBe(revision + 1);
+			expect(observed).toEqual([{ mode: "base" }]);
+			manager.setActiveProfile("work");
+			expect(manager.getTheme()).toBe("work");
+			expect(manager.getBlockImages()).toBe(true);
+			expect(manager.getExtensionSettingsRevision()).toBe(revision + 2);
+			expect(observed).toEqual([{ mode: "base" }, { mode: "work" }]);
+		});
+
+		it("keeps applying global restrictions after withdrawing trust exposes an invalid default", async () => {
+			const initial = { ...global, defaultProfile: invalid };
+			const trusted = { ...project, defaultProfile: "work" };
+			store(initial, trusted);
+			const manager = SettingsManager.fromStorage(storage);
+			manager.applyOverrides({ editorPaddingX: 2 });
+			expect(manager.getActiveProfile()).toBe("work");
+			expect(() => manager.setProjectTrusted(false)).toThrow(/global.*defaultProfile/);
+			expect(manager.getActiveProfile()).toBeUndefined();
+			expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual(["run"]);
+			expect(manager.getBlockImages()).toBe(false);
+
+			const revision = manager.getExtensionSettingsRevision();
+			const observed: string[][] = [];
+			manager.subscribeExtensionSettings(() => observed.push(manager.getExtensionRemoteSafeCommands("demo")));
+			const restricted = { ...initial, extensions: {}, images: { blockImages: true } };
+			store(restricted, trusted);
+			await manager.reload();
+			expect(manager.getActiveProfile()).toBeUndefined();
+			expect(manager.getProjectSettings()).toEqual({});
+			expect(manager.getProjectEffectiveSettings()).toEqual({});
+			expect(manager.getGlobalSettings().defaultProfile).toEqual(invalid);
+			expect(manager.getExtensionRemoteSafeCommands("demo")).toEqual([]);
+			expect(manager.getBlockImages()).toBe(true);
+			expect(manager.getEditorPaddingX()).toBe(2);
+			expect(manager.getExtensionSettingsRevision()).toBe(revision + 1);
+			expect(observed).toEqual([[]]);
+			await manager.reload();
+			expect(manager.getExtensionSettingsRevision()).toBe(revision + 1);
+			expect(observed).toEqual([[]]);
+
+			store({ ...restricted, defaultProfile: "review" }, trusted);
+			await manager.reload();
+			expect(manager.getActiveProfile()).toBe("review");
+			expect(manager.getTheme()).toBe("review");
+		});
+
+		it("forgets the project selection across a loss of trust", async () => {
+			store({ ...global, defaultProfile: "work" }, { ...project, defaultProfile: "review" });
+			const manager = SettingsManager.fromStorage(storage);
+			expect(manager.getBlockImages()).toBe(true);
+			manager.setProjectTrusted(false);
+			store({ ...global, defaultProfile: "work" }, { ...project, defaultProfile: invalid });
+			await manager.reload();
+			expect(manager.getActiveProfile()).toBe("work");
+			expect(manager.getBlockImages()).toBe(false);
+			expect(manager.getProjectSettings()).toEqual({});
+			expect(manager.drainErrors()).toEqual([]);
+			expect(() => manager.setProjectTrusted(true)).toThrow(/project.*defaultProfile/);
+			expect(manager.getActiveProfile()).toBe("work");
+			// The global scope can still supply a valid selector while the project needs repair.
+			store({ ...global, defaultProfile: "review" }, { ...project, defaultProfile: invalid });
+			await expect(manager.reload()).rejects.toThrow(/project.*defaultProfile/);
+			store({ ...global, defaultProfile: invalid }, project);
+			await manager.reload();
+			expect(manager.getActiveProfile()).toBe("review");
+		});
+
+		it.each(malformed)("remembers a saved profile over $value under the lock", async ({ value }) => {
+			const projectBytes = JSON.stringify(project);
+			store({ ...global, defaultProfile: "work" }, project);
+			const manager = SettingsManager.fromStorage(storage, { profile: "review" });
+			const intervening = { ...global, defaultProfile: value, editorPaddingX: 3 };
+			storage.withLock("global", () => JSON.stringify(intervening));
+			manager.rememberActiveProfile();
+			await manager.flush();
+			expect(JSON.parse(storage.readCurrent("global")!)).toEqual({ ...intervening, defaultProfile: "review" });
+			expect(storage.readCurrent("project")).toBe(projectBytes);
+			expect(manager.getGlobalSettings().defaultProfile).toBe("review");
+			storage.withLock("global", () => JSON.stringify(intervening));
+			await manager.reload();
+			manager.setActiveProfile(undefined);
+			expect(manager.getActiveProfile()).toBe("review");
+		});
+
+		it("does not advance the retained selector if replacing a malformed default fails", async () => {
+			const failing = failWriteStorage(2, JSON.stringify({ ...global, defaultProfile: "work" }));
+			const manager = SettingsManager.fromStorage(failing, { profile: "review" });
+			const malformed = JSON.stringify({ ...global, defaultProfile: invalid });
+			failing.withLock("global", () => malformed);
+			await manager.reload();
+			manager.rememberActiveProfile();
+			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
+			expect(failing.readCurrent("global")).toBe(malformed);
+			expect(manager.getGlobalSettings().defaultProfile).toEqual(invalid);
+			manager.setActiveProfile(undefined);
+			expect(manager.getActiveProfile()).toBe("work");
+		});
+	});
+
 	describe("reload", () => {
 		it("should reload global settings from disk", async () => {
 			const settingsPath = join(agentDir, "settings.json");
