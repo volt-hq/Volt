@@ -10,7 +10,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AssistantMessage, fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { type AssistantMessage, type Context, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { AutocompleteProvider } from "@hansjm10/volt-tui";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -112,7 +112,7 @@ async function waitForScreen(tui: TuiModeFixture, ...texts: string[]): Promise<s
 	return shown;
 }
 
-function userTexts(session: AgentSession): string[] {
+function userTexts(session: AgentSession | Context): string[] {
 	return session.messages.flatMap((message) =>
 		message.role === "user"
 			? [
@@ -591,6 +591,51 @@ describe("the TUI's startup input", () => {
 		await access.sendInitialMessages([{ text: "first" }, { text: "second" }]);
 		expect(userTexts(session)).toEqual(["first", "second"]);
 		expect(lastAssistantText(session)).toBe("second reply");
+	});
+
+	describe.each(["regular", "fullscreen"] as const)("#2103: handled startup input (%s)", (tuiMode) => {
+		it.each(["ping", "/local"])("waits for %s to finish before sending the next prompt once", async (first) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const handle = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const { harness, tui, access, session } = await start({
+				tuiMode,
+				extension: (volt) => {
+					volt.registerCommand("local", { handler: handle });
+					volt.on("input", async ({ text }) => {
+						if (text !== "ping") return { action: "continue" };
+						await handle();
+						return { action: "handled" };
+					});
+				},
+			});
+			const prompts = vi.spyOn(tui.store.client, "promptAndWait");
+			const requests: { firstWait: string; users: string[] }[] = [];
+			harness.faux.setResponses([
+				(context) => {
+					// Startup also advances after catching a timeout. Only a fulfilled wait counts.
+					requests.push({ firstWait: prompts.mock.settledResults[0]!.type, users: userTexts(context) });
+					return fauxAssistantMessage("received-2103");
+				},
+			]);
+			const startup = access.sendInitialMessages([{ text: first }, { text: "next-2103" }]);
+			try {
+				await entered.promise;
+				expect(prompts.mock.calls.map(([text]) => text)).toEqual([first]);
+				expect(harness.faux.state.callCount).toBe(0);
+			} finally {
+				release.resolve();
+			}
+			await startup;
+			expect(prompts.mock.settledResults.map(({ type }) => type)).toEqual(["fulfilled", "fulfilled"]);
+			expect(requests).toEqual([{ firstWait: "fulfilled", users: ["next-2103"] }]);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(userTexts(session)).toEqual(["next-2103"]);
+			expect(await waitForScreen(tui, "received-2103")).not.toContain("Timeout waiting");
+		});
 	});
 
 	it("reports a rejected key action instead of leaking an unhandled rejection", async () => {
