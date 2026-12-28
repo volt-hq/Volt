@@ -96,6 +96,7 @@ import {
 	probeDaemon,
 	waitForDaemonExit,
 } from "../../daemon/spawn.ts";
+import { sessionOptionsAfterStartup } from "../../daemon/worker-spawn-options.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 
 /** How long after the daemon announced its shutdown the TUI waits for a restart before starting the daemon itself (D16). */
@@ -288,6 +289,9 @@ export class DaemonConnector implements ConversationConnector {
 			if (this.stopped) throw new ConversationUnavailableError("The TUI stopped");
 			let located = target.kind === "startup" ? this.startup : await this.locate(target);
 			if (located === undefined) throw new Error("The TUI's startup conversation is not resolved");
+			// Startup can itself be an explicit attachment to an existing session.
+			const session =
+				target.kind === "startup" ? this.spawn.session : sessionOptionsAfterStartup(this.spawn.session);
 			let cause = target.kind === "session" && target.cause !== undefined ? this.openCause(target.cause) : undefined;
 			/**
 			 * Where the user continues a conversation whose own folder is gone: in the folder of the one the TUI is on, or,
@@ -306,7 +310,7 @@ export class DaemonConnector implements ConversationConnector {
 				try {
 					const { opened, transport } = await openDaemonConversation(control, {
 						target: openTarget,
-						spawn: { ...this.spawnFor(located.cwd), cwd: here },
+						spawn: { ...this.spawnFor(located.cwd), cwd: here, session },
 						clientKey: this.clientKey,
 						...(workspaceRegistration === undefined ? {} : { workspaceRegistration }),
 						...(cause === undefined ? {} : { cause }),

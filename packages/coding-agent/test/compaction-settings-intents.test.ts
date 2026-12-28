@@ -319,7 +319,11 @@ describe("compaction settings intents", () => {
 				liveState: live,
 				subscribe: () => () => {},
 				subscribeActivity: () => () => {},
-				sessionManager: { ...session.sessionManager, subscribeEntries: () => () => {} },
+				sessionManager: {
+					...session.sessionManager,
+					subscribeEntries: () => () => {},
+					subscribeOrdinal: () => () => {},
+				},
 			}) as unknown as AgentSession,
 		);
 		const recorder = createLiveRecorder();

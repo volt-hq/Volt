@@ -820,7 +820,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						detachedRuntimeTtlMs: state.state.settings.detachedRuntimeTtlMs,
 					},
 					keepAwake: keepAwake.status,
-					workers: workers.list(),
+					workers: workers.list(request.sessionId),
 				});
 				return;
 			}

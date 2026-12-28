@@ -69,10 +69,10 @@ A session can be open for writing in only one Volt process at a time: the worker
 Opening a session that another process has open fails with a `conversation_locked` error that names the session:
 
 ```text
-Session <id> is open in another Volt process. Quit that session there (or switch it to another session), then retry. Listing, searching, and exporting it still work.
+Session <id> is open in another Volt process. Retry once that process closes the session. If this is an interactive conversation, run volt --session <id> to continue now, or select it in volt -r if listed. Use the session's original working directory and the same --session-dir if you set one. Quitting or switching sessions only detaches your terminal. By default, the worker keeps the session open for 30 minutes after everyone leaves and all work ends. The lock does not prevent listing, searching, or exporting sessions.
 ```
 
-- `volt -p`, `--mode json`, and `--mode rpc` started on such a session print the error and exit with code 1. That includes a session an interactive conversation's worker has open, even after its last terminal quit (see [When a Conversation Closes](#when-a-conversation-closes)). To continue it, attach to it with `volt -r` or `volt --session <id>` instead.
+- `volt -p`, `--mode json`, and `--mode rpc` started on such a session print the error and exit with code 1. That includes a session an interactive conversation's worker has open, even after its last terminal quit (see [When a Conversation Closes](#when-a-conversation-closes)). For an ID ending in `.jsonl`, the error suggests `volt --session-id <id>` instead of `volt --session <id>` because `--session` treats it as a snapshot path.
 - A protocol client whose `switch_session` (or another move) reaches such a session gets the intent rejected with code `locked`.
 - Paired phones receive the `conversation_locked` handshake outcome.
 - Interactive Volt attaches to a session a worker has open. When another process, such as `volt -p`, has it open, interactive Volt waits up to 75 seconds for that process to close it, then reports that the conversation is open in another Volt process. When you move to such a conversation from another one, the screen says that Volt is opening it and for how long, and Escape goes back to the conversation you left. A line you send meanwhile goes to the conversation once it opens; otherwise it returns to the input field.

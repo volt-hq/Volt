@@ -232,7 +232,12 @@ import { StartupHeaderComponent } from "./components/logo.ts";
 import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
-import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import {
+	DISCARD_DRAFT,
+	type PlanDetailsAction,
+	PlanDetailsComponent,
+	PlanStatusComponent,
+} from "./components/plan-status.ts";
 import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
@@ -362,6 +367,24 @@ export interface TuiSettingsScope {
 	readonly projectTrusted: boolean;
 	readonly profile?: string;
 }
+
+/** The trust path can differ from the directory a worktree loads its resources from. */
+interface ResolvedSettingsScope extends TuiSettingsScope {
+	readonly trustPath: string | undefined;
+}
+
+interface ConversationDisplayOptions {
+	readonly afresh: boolean;
+	/** A move draws the transcript before the host confirms the destination's project trust. */
+	readonly scope?: ResolvedSettingsScope | undefined;
+}
+
+const SAVED_TRUST_GUIDANCE =
+	"This conversation keeps its current trust while its worker holds it open, even if you quit and reattach.\n" +
+	"For a fresh conversation, run volt in this project without resuming.\n" +
+	"For a saved conversation, detach all clients and wait for the worker to release it (normally after 30 idle minutes with no work running). Then run volt -r from your shell to reopen it.\n" +
+	"If trust selects a different sessionDir, add --session-dir <original-directory> to use the original store.\n" +
+	"In either case, Volt checks trust again. It uses the saved decision when trust is needed and no override or extension decides first.";
 
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN"]);
 
@@ -853,7 +876,6 @@ export class InteractiveMode {
 
 	// Extension UI state
 	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionSelectorRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionInput: ExtensionInputComponent | undefined = undefined;
 	private extensionInputRestore: { view: ActiveViewDescriptor; focus: Component | null } | undefined;
 	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
@@ -904,8 +926,8 @@ export class InteractiveMode {
 	private readonly latestSettingsEdits = new Map<string, symbol>();
 	/** Where the TUI's settings were read: the conversation's cwd, project trust, and settings profile. */
 	private settingsScope: TuiSettingsScope;
-	/** Whether the chat shows the project trust warning of the conversation it shows. */
-	private trustWarningShown = false;
+	/** A move can draw this warning before the destination's trust is known. */
+	private trustWarning: { spacer: Spacer | undefined; text: Text } | undefined;
 	/**
 	 * What the TUI waits for from its host, shown in the status area: an
 	 * open's progress (the daemon starting, a worker starting), and a lost
@@ -1509,7 +1531,7 @@ export class InteractiveMode {
 		this.changelogMarkdown = this.getChangelogForDisplay();
 		this.connected = true;
 		this.clientConnected.resolve();
-		this.showConversation({ afresh: false });
+		this.showConversation({ afresh: false, scope });
 		this.showLoadReports("start", this.keybindings.getError());
 		this.showModelScope(models);
 	}
@@ -2486,12 +2508,14 @@ export class InteractiveMode {
 	 * trust its host decided for it (`conversation_info`), and the settings
 	 * profile (`settings`); undefined when the client could not tell.
 	 */
-	private async readSettingsScope(): Promise<TuiSettingsScope | undefined> {
+	private async readSettingsScope(): Promise<ResolvedSettingsScope | undefined> {
 		const client = this.store.client;
 		try {
 			const [info, settings] = await Promise.all([client.query("conversation_info"), client.query("settings")]);
+			const { projectCwd, trustPath } = resolveConversationProject(getAgentDir(), info.cwd);
 			return {
-				cwd: resolveConversationProject(getAgentDir(), info.cwd).projectCwd,
+				cwd: projectCwd,
+				trustPath,
 				projectTrusted: info.projectTrusted,
 				...(settings.profile === "" ? {} : { profile: settings.profile }),
 			};
@@ -2640,9 +2664,11 @@ export class InteractiveMode {
 		]);
 		if (conversation === undefined || this.store.conversation !== conversation) return;
 		if (resources !== undefined) this.resources = resources;
-		if (scope !== undefined && (await this.followSettings(scope))) {
-			this.applyRuntimeSettings();
-			if (!this.trustWarningShown) this.renderProjectTrustWarningIfNeeded();
+		if (scope !== undefined) {
+			const changed = await this.followSettings(scope);
+			if (this.store.conversation !== conversation) return;
+			if (changed) this.applyRuntimeSettings();
+			if (changed || this.trustWarning) this.renderProjectTrustWarningIfNeeded(scope);
 		}
 		this.registerThemes();
 		this.applyConfiguredTheme();
@@ -2674,7 +2700,7 @@ export class InteractiveMode {
 	 * and the changelog. What was said while it opened goes below that.
 	 * Rendering resumes once it shows.
 	 */
-	private showConversation(options: { afresh: boolean }): void {
+	private showConversation(options: ConversationDisplayOptions): void {
 		this.movingSince = undefined;
 		const said = this.rowsBeforeOpening === undefined ? [] : this.chatContainer.takeAfter(this.rowsBeforeOpening);
 		this.rowsBeforeOpening = undefined;
@@ -2701,7 +2727,7 @@ export class InteractiveMode {
 		this.refreshPlanningUi();
 		this.syncStatus();
 		this.updateTerminalTitle();
-		this.renderTranscript({ afresh: options.afresh });
+		this.renderTranscript(options);
 		for (const row of said) this.chatContainer.addChild(row);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender(true);
@@ -2868,7 +2894,7 @@ export class InteractiveMode {
 	 * messages in the editor's history, the project trust warning, and how
 	 * often the conversation was compacted.
 	 */
-	private renderTranscript(options: { afresh: boolean }): void {
+	private renderTranscript(options: ConversationDisplayOptions): void {
 		if (options.afresh) this.transcript.showAnotherLog();
 		else this.transcript.show();
 		for (const entry of this.store.transcript()) {
@@ -2880,8 +2906,8 @@ export class InteractiveMode {
 					: message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 			if (text) this.editor.addToHistory?.(text);
 		}
-		this.trustWarningShown = false;
-		this.renderProjectTrustWarningIfNeeded();
+		this.trustWarning = undefined;
+		this.renderProjectTrustWarningIfNeeded(options.scope);
 		const compactionCount = this.store.state.entries.filter((entry) => entry.type === "compaction").length;
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
@@ -3591,22 +3617,29 @@ export class InteractiveMode {
 				return;
 			}
 
+			this.leaveWorkViews();
+			// A live host question can open over a local selector. Each returns to what it covered.
+			const restore = {
+				view: this.activeView,
+				focus: this.ui.getFocusedComponent(),
+				selector: this.extensionSelector,
+			};
 			let settled = false;
 			const settle = (outcome: HostPromptOutcome) => {
 				if (settled) return;
 				settled = true;
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
-				this.hideExtensionSelector();
+				selector.dispose();
+				this.extensionSelector = restore.selector;
+				this.activateView(restore.view, restore.focus ?? this.editor);
 				resolve(outcome);
 			};
 			const dismiss = () => settle({ kind: "dismissed" });
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
-			this.leaveWorkViews();
-			this.extensionSelectorRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
-			this.extensionSelector = new ExtensionSelectorComponent(
+			const selector = new ExtensionSelectorComponent(
 				title,
 				options,
 				(value) => settle({ kind: "answered", value }),
@@ -3619,25 +3652,9 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
+			this.extensionSelector = selector;
+			this.activateView(this.createQuestionView(selector), selector);
 		});
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(): void {
-		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionSelector = undefined;
-		const restore = this.extensionSelectorRestore;
-		this.extensionSelectorRestore = undefined;
-		if (restore) this.activateView(restore.view, restore.focus ?? this.editor);
-		else {
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
-		}
 	}
 
 	/**
@@ -4194,8 +4211,7 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/plan-close") {
-				this.editor.setText("");
-				await this.closeFinishedPlan();
+				await this.closePlan();
 				return;
 			}
 			if (text === "/settings") {
@@ -4282,6 +4298,18 @@ export class InteractiveMode {
 			}
 			if (text === "/transcript") {
 				this.editor.setText("");
+				const renderer = this.renderer;
+				if (renderer.mode === "regular") {
+					// Paint the cleared editor before the viewer saves the screen. Removing the suggestion
+					// must not clear shell scrollback that the transcript cannot replay.
+					const clearOnShrink = renderer.getClearOnShrink();
+					renderer.setClearOnShrink(false);
+					try {
+						renderer.renderNow();
+					} finally {
+						renderer.setClearOnShrink(clearOnShrink);
+					}
+				}
 				this.openTranscriptViewer();
 				return;
 			}
@@ -4861,25 +4889,48 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private renderProjectTrustWarningIfNeeded(): void {
-		if (this.settingsScope.projectTrusted || !hasTrustRequiringProjectResources(this.settingsScope.cwd)) {
+	private renderProjectTrustWarningIfNeeded(scope: ResolvedSettingsScope | undefined): void {
+		const previous = this.trustWarning;
+		// Regular mode may have committed the provisional warning above a resume or compaction notice.
+		if (previous && this.chatContainer.hasScrollback) this.chatContainer.requestReplay();
+		// Until the scope arrives, the previous settings tell us where to leave room, not what the new conversation trusts.
+		const { cwd, projectTrusted } = scope ?? this.settingsScope;
+		if (projectTrusted || !hasTrustRequiringProjectResources(cwd)) {
+			if (previous) {
+				if (previous.spacer) this.chatContainer.removeChild(previous.spacer);
+				this.chatContainer.removeChild(previous.text);
+				this.trustWarning = undefined;
+			}
 			return;
 		}
-		this.trustWarningShown = true;
-
-		if (this.chatContainer.children.length > 0) {
-			this.chatContainer.addChild(new Spacer(1));
+		const ignored = "Project .volt resources and packages are ignored.";
+		let message =
+			scope === undefined
+				? "Volt hasn't confirmed project trust for this conversation."
+				: `This project is not trusted. ${ignored}`;
+		if (scope?.trustPath !== undefined) {
+			try {
+				const saved = new ProjectTrustStore(getAgentDir()).getEntry(scope.trustPath);
+				if (saved?.decision) {
+					message = `Trust is already saved, but this conversation is still untrusted. ${ignored}\n${SAVED_TRUST_GUIDANCE}`;
+				} else {
+					message += " Use /trust to save a trust decision.";
+				}
+			} catch {
+				// If the store is unreadable, report only the conversation's current restriction.
+			}
 		}
-		this.chatContainer.addChild(
-			new Text(
-				theme.fg(
-					"warning",
-					"This project is not trusted. Project .volt resources and packages are ignored. Use /trust to save a trust decision, then restart volt.",
-				),
-				1,
-				0,
-			),
-		);
+		const warning = theme.fg("warning", message);
+		if (previous) {
+			previous.text.setText(warning);
+			this.chatContainer.markDirty(previous.text);
+			return;
+		}
+		const spacer = this.chatContainer.children.length > 0 ? new Spacer(1) : undefined;
+		const text = new Text(warning, 1, 0);
+		if (spacer) this.chatContainer.addChild(spacer);
+		this.chatContainer.addChild(text);
+		this.trustWarning = { spacer, text };
 	}
 
 	// =========================================================================
@@ -5402,7 +5453,16 @@ export class InteractiveMode {
 			await this.store.settled();
 			await this.store.client.intent("start_goal", objective ? { objective } : {});
 		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
+			let message = error instanceof Error ? error.message : String(error);
+			const phase =
+				objective && /^Finish or discard the (draft|ready|active) plan before starting a goal$/.exec(message)?.[1];
+			if (phase) {
+				const pane = keyDisplayText("app.plan.togglePane") || "/plan-details";
+				if (phase === "active") message += ". Use /plan to return to draft first";
+				const change = phase === "ready" ? "Change Plan, then " : "";
+				message += `. Open the plan with ${pane} and choose ${change}${DISCARD_DRAFT}, or use /plan-close on a draft.`;
+			}
+			this.showError(message);
 			// An objective can be long: a refused one is not lost, unless the user went on typing.
 			if (!this.editor.getText()) this.editor.setText(text);
 		}
@@ -5629,20 +5689,60 @@ export class InteractiveMode {
 		}
 	}
 
-	private async closeFinishedPlan(): Promise<void> {
+	private async discardDraft(plan: PlanState): Promise<void> {
+		// Let the selector restore the editor, not the plan view, even on cancellation or rejection.
+		this.closePlanDetails();
+		const { conversation, state, client } = this.store;
+		const { sessionGeneration } = client;
+		const expectedOrdinal = state.ordinal;
+		const { id: planId, revision: expectedRevision } = plan;
+		const running = () => this.runActive() || this.store.phase?.operation === "turn";
+		const wait = "Wait for the current run to finish before discarding the draft";
+		if (running()) return this.showWarning(wait);
+		if (!conversation || sessionGeneration === undefined) {
+			return this.showWarning("No conversation to discard the draft from");
+		}
+		const choice = await this.showExtensionSelector(
+			`Discard draft "${plan.title?.trim() || "Untitled plan"}" (revision ${expectedRevision})?`,
+			["Keep draft", DISCARD_DRAFT],
+		);
+		if (choice !== DISCARD_DRAFT) return;
+		try {
+			// A reconnect sends queued intents before the snapshot that can reveal a different log.
+			await client.caughtUp();
+			if (running()) return this.showWarning(wait);
+			const current = this.planning().plan;
+			if (
+				client.disconnected ||
+				client.sessionGeneration !== sessionGeneration ||
+				this.store.conversation !== conversation ||
+				current?.phase !== "draft" ||
+				current.id !== planId ||
+				current.revision !== expectedRevision
+			) {
+				this.showWarning("The conversation or draft changed; reopen the plan before discarding");
+				return;
+			}
+			// Only the host can distinguish a branch move from unrelated entries since the question opened.
+			await client.intent("plan_discard", { planId, expectedRevision }, { conversation, expectedOrdinal });
+			this.showStatus("Draft discarded");
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	private async closePlan(): Promise<void> {
 		const plan = this.planning().plan;
 		if (!plan) {
 			this.showStatus("No plan to close");
 			return;
 		}
+		if (plan.phase === "draft") return this.discardDraft(plan);
 		if (this.runActive()) {
 			this.showWarning("Wait for the current run to finish before closing the plan");
 			return;
 		}
 		switch (plan.phase) {
-			case "draft":
-				this.showWarning("This plan is still a draft; keep refining it or submit it in Plan mode");
-				return;
 			case "ready":
 				this.showWarning(
 					`This plan is ready; choose Execute Plan or Change Plan in the plan pane (${keyText("app.plan.togglePane")})`,
@@ -5664,8 +5764,8 @@ export class InteractiveMode {
 	}
 
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
-		if (action === "close") {
-			await this.closeFinishedPlan();
+		if (action === "close" || action === "discard") {
+			await this.closePlan();
 			return;
 		}
 		const plan = this.planning().plan;
@@ -6400,7 +6500,7 @@ export class InteractiveMode {
 				getTerminalRows: () => this.ui.terminal.rows,
 				getCurrentWorkspaceName: () => this.connector.daemonWorkspaceName(),
 				getCurrentWorkspacePath: () => conversation.cwd,
-				currentSessionId: conversation.id,
+				getCurrentSessionId: () => this.store.conversation,
 				requestRender: () => this.ui.requestRender(),
 				copyText: copyToClipboard,
 				onClose: done,
@@ -7023,7 +7123,7 @@ export class InteractiveMode {
 					trustStore.setMany(selection.updates);
 					done();
 					this.showStatus(
-						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. Restart volt for this to take effect.`,
+						`Saved trust decision: ${selection.trusted ? "trusted" : "untrusted"}. ${SAVED_TRUST_GUIDANCE}`,
 					);
 				},
 				onCancel: () => {

@@ -2633,6 +2633,11 @@
 				},
 				"id": {
 					"type": "string"
+				},
+				"sessionId": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
 				}
 			},
 			"additionalProperties": false
@@ -5149,6 +5154,32 @@
 						"remote"
 					],
 					"properties": {
+						"local": {
+							"type": "integer",
+							"minimum": 0,
+							"maximum": 9007199254740991
+						},
+						"remote": {
+							"type": "integer",
+							"minimum": 0,
+							"maximum": 9007199254740991
+						}
+					},
+					"additionalProperties": false
+				},
+				"sessionClients": {
+					"type": "object",
+					"required": [
+						"sessionId",
+						"local",
+						"remote"
+					],
+					"properties": {
+						"sessionId": {
+							"type": "string",
+							"maxLength": 512,
+							"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+						},
 						"local": {
 							"type": "integer",
 							"minimum": 0,

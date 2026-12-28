@@ -263,7 +263,7 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 | `retry.maxRetries` | number | `6` | Maximum agent-level retry attempts for failures in a row; a successful response starts the count again |
 | `retry.baseDelayMs` | number | `2000` | Base delay for agent-level exponential backoff (2s, 4s, 8s, 16s, 32s, 64s by default) |
 | `retry.provider.timeoutMs` | number | SDK default | Provider/SDK request timeout in milliseconds |
-| `retry.provider.maxRetries` | number | `0` | Provider-level retries of a rejected request, before any response streams |
+| `retry.provider.maxRetries` | number | Not set | Provider-level retries before streaming. No ordinary retries by default; see the Codex exception below |
 | `retry.provider.maxRetryDelayMs` | number | `60000` | Max provider-level retry delay; a longer server-requested delay fails immediately (60s) |
 
 With the defaults, agent-level retries wait for up to 126 seconds in total across the six attempts of one series of failures. A successful response ends the series: the next failure starts at the first attempt and the base delay again, however long the run. In interactive mode, press the configured interrupt key (Escape by default) during the retry countdown to stop retrying.
@@ -274,7 +274,9 @@ When a model ends its turn with no content right after a tool result, Volt treat
 
 When a provider requests a retry delay longer than `retry.provider.maxRetryDelayMs` (e.g., Google's "quota will reset after 5h"), the request fails immediately with an informative error instead of waiting silently. Set to `0` to disable the cap.
 
-Provider-level retries apply the same policy to every provider: only rate-limit, overload, server, network, and timeout failures retry, never quota or billing limits, and never once a response has started streaming. Each retry waits the server-requested delay, or 1s doubling per attempt. Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explicitly needed; agent-level retries already cover transient failures with visible progress.
+Ordinary provider-level retries cover rate-limit, overload, server, network, and timeout failures, never quota or billing limits or a response that has started streaming. They wait the server-requested delay, or 1s doubling per attempt. Leave `retry.provider.maxRetries` unset unless you need these retries; agent-level retries already cover transient failures with visible progress.
+
+If Codex rejects a request before streaming because its WebSocket reached the 60-minute connection limit, Volt can resend the full conversation once on a new connection without waiting. Omitting `retry.provider.maxRetries` allows this immediate recovery. Setting it to `0` disables recovery; a positive value counts it as one retry.
 
 ```json
 {

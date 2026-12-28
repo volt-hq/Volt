@@ -472,6 +472,16 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 	const unsubscribers: Array<() => void> = [];
 	unsubscribers.push(session.subscribe(onEvent, { monitorGitContext: false }));
 	unsubscribers.push(session.sessionManager.subscribeEntries(onEntry));
+	// Input records are host-only. A queued prompt's preflight can fail after the turn ended,
+	// so clients need the unchanged idle phase again at the position that cleared the input.
+	unsubscribers.push(
+		session.sessionManager.subscribeOrdinal((ordinal) => {
+			const entry = session.sessionManager.getCommittedEntryAt(ordinal);
+			if (entry?.type !== "client_input_state" || entry.state !== "failed" || session.isBusy) return;
+			published.delete("phase");
+			updatePhase();
+		}),
+	);
 	unsubscribers.push(
 		session.subscribeActivity(() => {
 			updatePhase();

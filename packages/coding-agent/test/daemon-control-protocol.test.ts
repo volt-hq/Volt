@@ -269,6 +269,7 @@ const REVIEW_NOTIFICATION = {
 
 // Type-specific rejections; every closed message also rejects an unknown field and a missing or wrong type.
 const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, unknown>> } = {
+	status: [{ sessionId: "" }, { sessionId: "s 1" }, { sessionId: 1 }],
 	change_observe: [
 		{ gitContext: { repository: "repo", branch: "feature/work", headOid: "not-an-oid" } },
 		{ gitContext: { repository: "repo", branch: "feature/work\npoison", headOid: HEAD_OID } },
@@ -783,6 +784,28 @@ describe("daemon control contract", () => {
 		checkFamily(RESPONSES, INVALID_RESPONSES, (value) => ControlValidators.response.Check(value), {
 			correlated: true,
 		});
+	});
+
+	it("admits status scoped to a session and validates its worker's stream counts", () => {
+		const sessionId = "s-2";
+		expect(admitControlRequest(mutate(REQUESTS.status, { sessionId }))).toBe(true);
+		const accepts = (sessionClients: unknown) =>
+			ControlValidators.response.Check(
+				mutate(STATUS_RESULT, { workers: [{ ...STATUS_RESULT.workers[0], sessionClients }] }),
+			);
+		const counts = { sessionId, local: 0, remote: 0 };
+		expect(accepts(counts)).toBe(true);
+		for (const invalid of [
+			{ local: 0, remote: 0 },
+			{ ...counts, sessionId: "s 2" },
+			{ sessionId, local: 0 },
+			{ sessionId, remote: 0 },
+			{ ...counts, local: -1 },
+			{ ...counts, remote: 0.5 },
+			{ ...counts, unexpected: true },
+		]) {
+			expect(accepts(invalid), JSON.stringify(invalid)).toBe(false);
+		}
 	});
 
 	it("accepts every event type and rejects mutated events", () => {

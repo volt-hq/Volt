@@ -170,7 +170,7 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 | `/plan` | Enter read-only Plan mode |
 | `/build` | Return to Build mode without activating a ready plan |
 | `/plan-details` | Focus the plan panel (fullscreen: the plan pane), or open the checklist viewer in a smaller terminal |
-| `/plan-close` | Close a completed or handed-off plan |
+| `/plan-close` | Discard a draft with confirmation, or close a completed or handed-off plan |
 | `/resume` | Pick from previous sessions |
 | `/clear` | Start a new session |
 | `/name <name>` | Set session display name |
@@ -180,7 +180,7 @@ Type `/` in the editor to trigger commands. [Extensions](#extensions) can regist
 | `/tree` | Jump to any point in the session and continue from there |
 | `/work` | Inspect work (background jobs, subagents, reviews, host actions, extension work): output, cancel, open, or resume |
 | `/review [target] [options]` | Review uncommitted, branch, PR, or commit changes with independent verification |
-| `/trust` | Save project trust decision for future sessions (restart required) |
+| `/trust` | Save a [project trust decision](#project-trust) without changing the open conversation |
 | `/fork` | Create a new session from a previous user message |
 | `/clone` | Duplicate the current active branch into a new session |
 | `/compact [prompt]` | Manually compact context, optional custom instructions |
@@ -250,6 +250,10 @@ Fullscreen shows the plan beside the conversation instead, in a 48–72-column p
 Repository inspection uses the native `inspect` tool, which executes fixed read operations directly without a shell. Supported operations cover `git status`, log/show/diff/blame, branches/tags/refs, plus `gh issue`, `gh pr`, and `gh search` reads. For example, the model can request `git.log` with literal arguments such as `["--oneline", "-20"]` or `gh.pr.view` with `["123", "--comments"]`. Each Git operation has a positive option grammar; unknown, negated, mutating, helper-enabling, pager, and output-file flags fail closed, while repository-configured fsmonitor, diff/textconv, hook, pager, and signature helpers are disabled. GitHub operations require the `gh` CLI and its normal host authentication, such as `gh auth login` performed by the user outside the agent tool call.
 
 Authorization is host-owned and operation-sensitive: Plan selects a reusable research capability profile rather than trusting a tool’s name or a mode-specific safety flag. Volt checks the concrete arguments again after extension hooks, and successful read capabilities satisfy the research-before-submit gate. MCP tool trust is effective only after normal include/exclude filters, and restricted MCP calls refresh and revalidate exact-name trust, `readOnlyHint`, and risk immediately before invocation; protocol-level failures do not count as research. Returning to Build first awaits unrestricted eager/keep-alive MCP startup and restores direct tools from fresh metadata under the session’s tool policy. A future restricted mode can reuse this profile or grant a subset without changing tool definitions.
+
+To abandon a draft in Plan or Build mode, wait for the run to finish, then press Alt+P and choose **Discard Draft**, or use `/plan-close`. Check the title and revision and choose **Discard Draft** to confirm. **Keep draft** (the default) or Escape cancels. Discarding keeps the conversation, plan history, and current mode. It does not run the plan or start a turn. `/build` alone keeps the draft.
+
+Only drafts can be discarded this way. For a ready plan, choose **Change Plan** first. For an active plan, use `/plan` to return it to draft. If a draft blocked [a goal](docs/usage.md#goals), Alt+P lets you discard it without replacing the restored `/goal` command. Press Enter back in the editor to retry.
 
 When the agent submits a plan, Volt offers exactly:
 
@@ -344,7 +348,12 @@ If no extension or saved decision applies, `defaultProjectTrust` controls the fa
 
 `volt config` and package commands use the same project trust flow, except `volt update` never prompts. Pass `--approve` to trust project-local settings for one command or `--no-approve` to ignore them.
 
-Use `/trust` in interactive mode to save a project trust decision for future sessions, including trust for the immediate parent folder. It writes `~/.volt/agent/trust.json` only; the current session is not reloaded, so restart volt for changes to take effect.
+Use `/trust` in interactive mode to save a trust decision for this project or grant trust to its immediate parent folder. It writes only `~/.volt/agent/trust.json`. The conversation keeps its current trust while its worker holds it open, even if you quit and reattach.
+
+- **Start fresh:** Run `volt` in this project without resuming to open a new conversation.
+- **Keep the history:** For a saved conversation, detach all clients (including phones) and wait for the worker to [release it](docs/daemon.md#retention-and-background), normally after 30 idle minutes with no work running. Then run `volt -r` from your shell in this project and select the conversation. A `--no-session` conversation isn't saved for reopening.
+
+In either case, Volt checks trust again. It uses the saved decision when trust is needed and no command-line override or extension decides first. If changing trust selects a different `sessionDir` in the project, use `volt -r --session-dir <original-directory>` to select the store containing the original history.
 
 ### Telemetry and update checks
 

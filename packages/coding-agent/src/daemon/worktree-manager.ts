@@ -1,8 +1,8 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { type BigIntStats, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import { discoverGitWorktree } from "../core/git-repository.ts";
+import { discoverGitWorktree, hasRelinquishedGitDirectory } from "../core/git-repository.ts";
 import type { PrReviewLaunch } from "../core/pr-review-placement.ts";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import { IROH_REMOTE_WORKTREE_ID_PATTERN } from "../core/remote/iroh/protocol.ts";
@@ -20,6 +20,7 @@ import {
 } from "../core/session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
 import { foldWorkDirectory } from "../core/work-directory.ts";
+import { WorkspaceRoot } from "../core/workspace-fs/index.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
 import { writeDurableAtomicFile } from "../utils/durable-atomic-write.ts";
@@ -891,7 +892,7 @@ export class WorktreeManager {
 						]),
 					};
 				}
-				const entries = parseWorktreeListEntries(gitList.stdout);
+				const entries = parseWorktreeListEntries(gitList.stdout, "\n");
 				const targetEntry = await findWorktreeListEntryByPath(entries, targetRootPath);
 				if (targetEntry === undefined) {
 					return {
@@ -1278,32 +1279,99 @@ export class WorktreeManager {
 			return cache.get(key);
 		}
 		const gitList = await this.runGit(["worktree", "list", "--porcelain"], sourceRootPath);
-		const knownCheckouts = gitList.ok ? parseWorktreeListCheckouts(gitList.stdout) : undefined;
+		const knownCheckouts = gitList.ok
+			? new Set(parseWorktreeListEntries(gitList.stdout, "\n").map((entry) => resolve(entry.path)))
+			: undefined;
 		cache.set(key, knownCheckouts);
 		return knownCheckouts;
 	}
 
-	/**
-	 * Whether the source repository still lists the checkout, its list cannot be
-	 * read, or the folder is a checkout of another repository.
-	 */
-	private async mayBeKnownWorktreeCheckout(sourceRootPath: string, checkoutPath: string): Promise<boolean> {
-		// A source without its own .git can lie in another repository, whose list says nothing about this checkout.
+	/** Require a fresh, complete list from the source itself, never a repository enclosing it. */
+	private async sourceReleasedCheckout(
+		sourceRootPath: string,
+		commonGitDir: string,
+		checkoutPath: string,
+		physicalPath: string,
+	): Promise<boolean> {
 		const prefix = await this.runGit(["rev-parse", "--show-prefix"], sourceRootPath);
-		if (!prefix.ok || prefix.stdout.trim().length > 0) return true;
-		// Nor does the list of the repository now at the source's path, when the checkout belongs to another one.
-		const checkoutCommonGitDir = await this.resolveRepositoryCommonGitDir(checkoutPath);
-		if (checkoutCommonGitDir !== undefined) {
-			const commonGitDir = await this.resolveRepositoryCommonGitDir(sourceRootPath);
-			if (commonGitDir === undefined || !isSamePath(checkoutCommonGitDir, commonGitDir)) return true;
+		if (!prefix.ok || prefix.stdout !== "\n") return false;
+		const list = await this.runGit(["worktree", "list", "--porcelain", "-z"], sourceRootPath);
+		if (!list.ok || list.stderr) return false;
+		const spellings = [...worktreePathSpellings(this.agentDir, checkoutPath), physicalPath];
+		const entries = parseWorktreeListEntries(list.stdout, "\0");
+		let sourceListed = false;
+		for (const entry of entries) {
+			if (spellings.some((path) => isSamePath(entry.path, path))) return false;
+			// A prunable sibling can be gone. A dangling link or other lookup error is still ambiguous.
+			if (entry.prunable && !lstatSync(entry.path, { throwIfNoEntry: false })) continue;
+			// Git may also use a different Unicode spelling or another alias of the directory.
+			const known = await realpath(entry.path);
+			if (isSamePath(known, physicalPath)) return false;
+			if (isSamePath(known, sourceRootPath)) sourceListed = true;
+			// With --separate-git-dir Git can name the main checkout by its metadata directory.
+			if (entry === entries[0] && isSamePath(known, commonGitDir)) {
+				const source = discoverGitWorktree(sourceRootPath);
+				if (
+					source &&
+					!isSamePath(source.gitDir, join(sourceRootPath, ".git")) &&
+					isSamePath(await realpath(source.gitDir), commonGitDir)
+				)
+					sourceListed = true;
+			}
 		}
-		const knownCheckouts = await this.getKnownWorktreeCheckouts(sourceRootPath, new Map());
-		if (knownCheckouts === undefined) return true;
-		// Git can spell the path another way than the record: with symlinks resolved, or in composed Unicode on macOS.
-		const realCheckoutPath = await realpathOrResolve(checkoutPath);
-		for (const known of knownCheckouts) {
-			if (isSamePath(known, checkoutPath) || isSamePath(await realpathOrResolve(known), realCheckoutPath))
-				return true;
+		return sourceListed;
+	}
+
+	/** Under both removal locks, prove that Git gave up this directory before retiring its record. */
+	private async finishForcedRemoval(
+		workspacePath: string,
+		sourceRootPath: string,
+		record: IrohRemoteWorkspaceWorktree,
+	): Promise<boolean> {
+		let parent: WorkspaceRoot | undefined;
+		try {
+			const managed = isDaemonCreatedWorktree(record);
+			const physical = realpathSync.native(record.path);
+			if (managed) {
+				// A reassigned workspace name does not give the new repository authority over the old checkout.
+				if (!isSamePath(dirname(record.path), getWorkspaceWorktreesDir(this.agentDir, workspacePath))) return false;
+				// The configured root may be a link. Nothing below it may redirect the recorded suffix.
+				const root = getWorktreesRoot(this.agentDir);
+				const suffix = getContainedRelativePath(root, record.path);
+				if (!suffix || !isSamePath(join(realpathSync.native(root), suffix), physical)) return false;
+			}
+			const folder = lstatSync(dirname(record.path), { bigint: true });
+			const checkout = lstatSync(record.path, { bigint: true });
+			const common = await this.resolveRepositoryCommonGitDir(sourceRootPath);
+			if (!common || !hasRelinquishedGitDirectory(physical, common)) return false;
+			const repository = lstatSync(common, { bigint: true });
+			if (!(await this.sourceReleasedCheckout(sourceRootPath, common, record.path, physical))) return false;
+			if ((await this.resolveRepositoryCommonGitDir(sourceRootPath)) !== common) return false;
+
+			const unchanged = () =>
+				sameDirectory(common, common, repository) &&
+				sameDirectory(dirname(record.path), dirname(physical), folder) &&
+				sameDirectory(record.path, physical, checkout) &&
+				hasRelinquishedGitDirectory(physical, common);
+			if (!unchanged()) return false;
+			if (!managed) return true; // A stale adoption permits record removal only.
+
+			// Pin the verified parent, not a path through which a later swap could redirect a retry.
+			parent = new WorkspaceRoot(dirname(physical));
+			for (let attempt = 0; attempt < 10; attempt++) {
+				if (!unchanged()) return false;
+				try {
+					await parent.remove(basename(physical), { recursive: true });
+					return true;
+				} catch {
+					// A writer may have added another file. Bound retries across the whole tree, not per level.
+					await sleep(20);
+				}
+			}
+		} catch {
+			// An inaccessible path, ambiguous Git result or failed open is not authority to delete.
+		} finally {
+			parent?.close();
 		}
 		return false;
 	}
@@ -1406,9 +1474,8 @@ export class WorktreeManager {
 	 * Refuses dirty/busy unless force, then drops the record. Without force the
 	 * checkout moves aside under recovery/. With force `git worktree remove
 	 * --force` deletes it. Git gives the checkout up even when it cannot delete
-	 * every file, such as while a program still writes there. A checkout it no
-	 * longer lists therefore counts as removed, and what is left of it is deleted
-	 * when it is under the worktrees root.
+	 * every file, such as while a program still writes there. Only clean up
+	 * verified leftovers of a daemon-created checkout at its recorded location.
 	 */
 	async remove(
 		workspace: IrohRemoteWorkspace,
@@ -1502,19 +1569,13 @@ export class WorktreeManager {
 						}
 						if (force) {
 							const removed = await this.runGit(["worktree", "remove", "--force", record.path], sourceRootPath);
-							if (!removed.ok) {
-								if (await this.mayBeKnownWorktreeCheckout(sourceRootPath, record.path)) {
-									return {
-										result: this.mapGitFailure(removed.stderr, current.workspace, record.path, [
-											sourceRootPath,
-										]),
-									};
-								}
-								// Only a record under the recorded root permits deletion, never a physical alias.
-								const root = getWorktreesRoot(this.agentDir);
-								if (!isSamePath(root, record.path) && isPathContained(root, record.path)) {
-									await removeLeftovers(record.path);
-								}
+							if (
+								!removed.ok &&
+								!(await this.finishForcedRemoval(current.workspace.path, sourceRootPath, record))
+							) {
+								return {
+									result: this.mapGitFailure(removed.stderr, current.workspace, record.path, [sourceRootPath]),
+								};
 							}
 						} else {
 							try {
@@ -2078,18 +2139,14 @@ export class WorktreeManager {
 	}
 }
 
-/** Delete what is left of a removed checkout, as far as a program still writing there lets it. */
-async function removeLeftovers(path: string): Promise<void> {
-	// Not rm's own maxRetries: it retries at every directory level, so one blocked file would multiply the
-	// wait by its depth while the workspace's lifecycle lock is held.
-	for (let attempt = 0; attempt < 10; attempt += 1) {
-		try {
-			await rm(path, { recursive: true, force: true });
-			return;
-		} catch {
-			await sleep(20);
-		}
-	}
+function sameDirectory(path: string, physical: string, original: BigIntStats): boolean {
+	const current = lstatSync(path, { bigint: true });
+	return (
+		current.isDirectory() &&
+		current.dev === original.dev &&
+		current.ino === original.ino &&
+		isSamePath(realpathSync.native(path), physical)
+	);
 }
 
 async function realpathOrResolve(path: string): Promise<string> {
@@ -2145,45 +2202,46 @@ interface GitWorktreeListEntry {
 	path: string;
 	branch?: string;
 	detached?: string;
+	prunable?: boolean;
 }
 
-function parseWorktreeListEntries(porcelainOutput: string): GitWorktreeListEntry[] {
+function parseWorktreeListEntries(porcelainOutput: string, delimiter: "\n" | "\0"): GitWorktreeListEntry[] {
 	const entries: GitWorktreeListEntry[] = [];
-	let current: GitWorktreeListEntry | undefined;
-	const pushCurrent = () => {
-		if (current !== undefined) {
-			entries.push(current);
-			current = undefined;
-		}
-	};
-	for (const line of porcelainOutput.split("\n")) {
-		if (line.length === 0) {
-			pushCurrent();
+	const records = porcelainOutput.split(delimiter + delimiter);
+	// Only the destructive check uses -z. Require every record, including the last, to be complete.
+	const strict = delimiter === "\0";
+	if (strict && (records.pop() !== "" || porcelainOutput.includes("\uFFFD"))) return [];
+	for (const record of records) {
+		const [header, ...fields] = record.split(delimiter);
+		if (!header.startsWith("worktree ")) {
+			if (strict) return [];
 			continue;
 		}
-		if (line.startsWith("worktree ")) {
-			pushCurrent();
-			current = { path: line.slice("worktree ".length).trim() };
-			continue;
+		const path = header.slice("worktree ".length);
+		if (strict && (!isAbsolute(path) || !completeWorktreeFields(fields))) return [];
+		const entry: GitWorktreeListEntry = { path: strict ? path : path.trim() };
+		for (const field of fields) {
+			if (field.startsWith("branch ")) {
+				const ref = field.slice("branch ".length).trim();
+				entry.branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+			} else if (field.startsWith("detached ")) {
+				entry.detached = field.slice("detached ".length).trim();
+			} else if (field === "prunable" || field.startsWith("prunable ")) {
+				entry.prunable = true;
+			}
 		}
-		if (current === undefined) {
-			continue;
-		}
-		if (line.startsWith("branch ")) {
-			const ref = line.slice("branch ".length).trim();
-			current.branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
-			continue;
-		}
-		if (line.startsWith("detached ")) {
-			current.detached = line.slice("detached ".length).trim();
-		}
+		entries.push(entry);
 	}
-	pushCurrent();
 	return entries;
 }
 
-function parseWorktreeListCheckouts(porcelainOutput: string): Set<string> {
-	return new Set(parseWorktreeListEntries(porcelainOutput).map((entry) => resolve(entry.path)));
+function completeWorktreeFields(fields: string[]): boolean {
+	if (fields[0] === "bare") return fields.length === 1;
+	return (
+		/^HEAD (?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fields[0]) &&
+		(fields[1] === "detached" || /^branch refs\/[^\x00-\x20\x7f]+$/.test(fields[1])) &&
+		fields.slice(2).every((field) => /^(?:locked|prunable)(?: |$)/.test(field))
+	);
 }
 
 async function findWorktreeListEntryByPath(
