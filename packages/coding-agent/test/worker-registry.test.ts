@@ -256,7 +256,7 @@ describe("worker registry", () => {
 					root: "/ws",
 					projectCwd: "/ws",
 					config,
-					sessionOptions: {},
+					sessionOptions: { plan: true },
 					clientKey: "owner",
 				};
 			},
@@ -277,7 +277,9 @@ describe("worker registry", () => {
 		first.exit({ reason: "failed" });
 		const second = await h.start(1);
 		expect(second.request.env).toEqual({ WT_SESSION: "opener" });
-		expect(await h.spawnOf(second)).not.toHaveProperty("terminalEnv");
+		const retry = await h.spawnOf(second);
+		expect(retry).not.toHaveProperty("terminalEnv");
+		expect(retry).toHaveProperty("sessionOptions.plan", true);
 		expect((await pending).workerId).toBe(second.request.workerId);
 		expect((await follower).worker.workerId).toBe(second.request.workerId);
 		expect(preparations).toBe(1);
@@ -287,6 +289,7 @@ describe("worker registry", () => {
 	it("moves only after idle and writer release, retaining the opener through reconnect", async () => {
 		const h = setup();
 		const config = { trust: false };
+		const retained = { provider: "faux", model: "test-model", thinking: "low" } as const;
 		const pending = h.registry.open(
 			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
 			{
@@ -302,7 +305,7 @@ describe("worker registry", () => {
 					root: "/ws",
 					projectCwd: "/ws",
 					config,
-					sessionOptions: {},
+					sessionOptions: { ...retained, plan: true },
 					clientKey: "owner",
 				}),
 				attach: (worker) => worker,
@@ -311,7 +314,7 @@ describe("worker registry", () => {
 		await waitUntil(() => h.launched.length === 1);
 		const first = h.launched[0]!;
 		expect(h.hello(first)).toBe(true);
-		await h.spawnOf(first);
+		expect(await h.spawnOf(first)).toHaveProperty("sessionOptions.plan", true);
 		await h.send(first, { type: "worker_ready", sessionId: "s1", sessionRef: ref("s1") });
 		const worker = await pending;
 		const leave = worker.attach("remote");
@@ -329,7 +332,9 @@ describe("worker registry", () => {
 		await h.send(first, { type: "worker_released", sessionId: "s1" });
 		const second = await h.start(1);
 		expect(second.request.env).toEqual({ WT_SESSION: "original", PATH: "base" });
-		expect(await h.spawnOf(second)).toMatchObject({ clientKey: "owner", session: ref("s1") });
+		const replacement = await h.spawnOf(second);
+		expect(replacement).toMatchObject({ clientKey: "owner", session: ref("s1"), sessionOptions: retained });
+		expect(replacement).not.toHaveProperty("sessionOptions.plan");
 		expect((await reconnect).worker.workerId).toBe(second.request.workerId);
 		expect(h.registry.openedSessions("ws")).toEqual([{ sessionId: "s1", sessionRef: ref("s1"), worktree: checkout }]);
 		expect(JSON.stringify(h.audits)).not.toContain("original");
@@ -998,6 +1003,54 @@ describe("worker registry", () => {
 			["worker_stop", true],
 			["worker_exited", true],
 		]);
+	});
+
+	it("counts streams for the requested session separately from its group and worker", async () => {
+		const { registry, open, start, ready, send } = setup();
+		const first = open("s1", "local", "ws", "shared");
+		const worker = await start(0);
+		const parent = await first;
+		const leavePhone = parent.worker.attach("remote");
+		const neighbour = open("s2", "local", "ws", "shared");
+		await ready(worker, "s2");
+		await neighbour;
+		for (const [sessionId, kind] of [
+			["s3", "child"],
+			["s4", "sibling"],
+		]) {
+			expect(await send(worker, { type: "worker_hosts", sessionId, kind, parentSessionId: "s1" })).toMatchObject({
+				type: "ok",
+			});
+		}
+		await open("s3", "remote");
+		const sibling = await open("s4", "remote");
+		sibling.worker.attach("remote");
+		const separate = open("s5", "local");
+		const otherWorker = await start(1);
+		await separate;
+
+		const [shared, other] = registry.list();
+		expect(shared?.clients).toEqual({ local: 2, remote: 4 });
+		expect(shared).not.toHaveProperty("sessionClients");
+		expect(other).not.toHaveProperty("sessionClients");
+		for (const sessionClients of [
+			{ sessionId: "s1", local: 1, remote: 1 },
+			{ sessionId: "s2", local: 1, remote: 0 },
+			{ sessionId: "s3", local: 0, remote: 1 },
+			{ sessionId: "s4", local: 0, remote: 2 },
+		]) {
+			expect(registry.list(sessionClients.sessionId)).toEqual([{ ...shared, sessionClients }, other]);
+		}
+		expect(registry.list("unknown")).toEqual([shared, other]);
+		parent.release();
+		parent.release();
+		leavePhone();
+		expect(registry.list("s1")[0]).toMatchObject({
+			clients: { local: 1, remote: 3 },
+			sessionClients: { sessionId: "s1", local: 0, remote: 0 },
+		});
+		worker.exit();
+		otherWorker.exit();
 	});
 
 	it("reports each hosted session's runtime state, and whether it runs as the worker last reported it", async () => {

@@ -70,7 +70,7 @@ export interface MintRelayOptions {
 	clientNodeId: string;
 	connectionId: string;
 	streamId: string;
-	stream: IrohBiStreamLike;
+	stream: IrohBiStreamLike | RelayedIrohStreamLike;
 	preamble: DistributiveOmit<RelayPreamble, "type" | "relayId">;
 	now?: number;
 	/** Writes the terminal phone-handshake failure for an unredeemed offer. */
@@ -101,7 +101,7 @@ export class RelayLifecycleOwner {
 	readonly expiresAt: number;
 	readonly settled: Promise<RelayOutcome>;
 
-	private readonly physicalStream: IrohBiStreamLike;
+	private readonly physicalStream: MintRelayOptions["stream"];
 	private readonly stream: IrohBiStreamLike;
 	private readonly closeController = new AbortController();
 	private readonly observePhysicalTask: IrohPhysicalTaskObserver;
@@ -468,7 +468,13 @@ export class RelayLifecycleOwner {
 				this.observePhysicalTask(disposed);
 			}
 		}
-		this.startRawPhysicalOperation(() => this.physicalStream.recv.stop?.(0n));
+		const stream = this.physicalStream;
+		if (mode === "graceful" && this.preamble.kind === "local" && "retireLocal" in stream) {
+			// recv.stop destroys the same socket that still owes the terminal its final frames.
+			this.startRawPhysicalOperation(() => stream.retireLocal());
+		} else {
+			this.startRawPhysicalOperation(() => stream.recv.stop?.(0n));
+		}
 	}
 
 	private startRawPhysicalOperation(operation: () => Promise<void> | void): Promise<void> {
@@ -580,7 +586,40 @@ export class RelayRegistry {
 	}
 }
 
+/**
+ * Once the local input handler is detached, drain late requests without serving
+ * them. Destroying a socket with unread input can reset the peer before it sees
+ * our last writes. The writer owns FIN; bound both its flush and the peer's EOF
+ * by one deadline, even if the peer keeps writing.
+ */
+export function retireLocalRelaySocket(socket: Duplex): void {
+	if (socket.destroyed) return;
+	const deadline = setTimeout(() => {
+		// A transport waiting for finish needs an error if output never finished.
+		socket.destroy(socket.writableFinished ? undefined : new Error("Local relay output did not finish"));
+	}, 2_000);
+	deadline.unref();
+	const closeIfDone = () => {
+		if (socket.readableEnded && socket.writableFinished) socket.destroy();
+	};
+	const onError = () => socket.destroy();
+	socket.once("end", closeIfDone);
+	socket.once("finish", closeIfDone);
+	socket.once("error", onError);
+	socket.once("close", () => {
+		clearTimeout(deadline);
+		socket.off("end", closeIfDone);
+		socket.off("finish", closeIfDone);
+		socket.off("error", onError);
+	});
+	socket.allowHalfOpen = true;
+	socket.resume();
+	closeIfDone();
+}
+
 export interface RelayedIrohStreamLike extends IrohBiStreamLike {
+	/** Stop reading a local terminal now; resolves on physical closure after the admitted send tail. */
+	retireLocal(): Promise<void>;
 	/** Close both directions; maps to socket.destroy(). */
 	close(reason?: string): void;
 	readonly closed: Promise<{ reason?: string; error?: Error }>;
@@ -636,7 +675,7 @@ export function adaptRelaySocketToIrohStream(socket: Duplex): RelayedIrohStreamL
 		}
 	};
 
-	socket.on("data", (chunk: Buffer) => {
+	const onData = (chunk: Buffer) => {
 		chunks.push(Buffer.from(chunk));
 		bufferedBytes += chunk.length;
 		flush();
@@ -644,7 +683,8 @@ export function adaptRelaySocketToIrohStream(socket: Duplex): RelayedIrohStreamL
 			paused = true;
 			socket.pause();
 		}
-	});
+	};
+	socket.on("data", onData);
 	socket.on("end", () => {
 		ended = true;
 		flush();
@@ -704,6 +744,15 @@ export function adaptRelaySocketToIrohStream(socket: Duplex): RelayedIrohStreamL
 			async finish(): Promise<void> {
 				await writeGate.end();
 			},
+		},
+		retireLocal(): Promise<void> {
+			socket.off("data", onData);
+			chunks.length = 0;
+			bufferedBytes = 0;
+			ended = true;
+			flush();
+			retireLocalRelaySocket(socket);
+			return writeGate.closed;
 		},
 		close(reason?: string): void {
 			closeReason = reason;

@@ -50,7 +50,7 @@ function globPatternToRegExp(pattern: string): RegExp {
 		source += escapeRegex(char ?? "");
 		index += 1;
 	}
-	return new RegExp(`${source}$`);
+	return new RegExp(`${source}$`, "s");
 }
 
 function basenameGlob(pattern: string): string {
@@ -239,13 +239,16 @@ export function createFindToolDefinition(
 						const patternUsesPath = toPosixPath(pattern).includes("/");
 						const pathPatternFilter = patternUsesPath ? globPatternToRegExp(pattern) : undefined;
 						const args: string[] = ["--glob", "--color=never", "--hidden", "--no-require-git"];
+						const goalPaths: string[] | undefined = observation?.captureGoalQuery ? [] : undefined;
+						// fd can skip unreadable directories and still exit successfully.
+						if (goalPaths) args.push("--show-errors", "--print0");
 						if (!patternUsesPath) {
 							args.push("--max-results", String(effectiveLimit));
 						}
 						args.push("--", patternUsesPath ? basenameGlob(pattern) : pattern, searchPath);
 
 						const child = spawnProcess(fdPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-						const rl = createInterface({ input: child.stdout });
+						const rl = goalPaths ? undefined : createInterface({ input: child.stdout });
 						let stderr = "";
 						let childError: Error | undefined;
 						const normalizedSearchPath = toPosixPath(searchPath).replace(/\/+$/, "");
@@ -262,17 +265,17 @@ export function createFindToolDefinition(
 						};
 
 						const cleanup = () => {
-							rl.close();
+							rl?.close();
 						};
 
 						child.stderr?.on("data", (chunk) => {
 							stderr += chunk.toString();
 						});
 
-						rl.on("line", (rawLine) => {
+						const acceptPath = (entry: string | Buffer) => {
 							printed = true;
 							if (resultLimitReached) return;
-							const line = rawLine.replace(/\r$/, "").trim();
+							const line = entry.toString().trim();
 							if (!line) return;
 							const hadTrailingSlash = line.endsWith("/") || line.endsWith("\\");
 							const normalizedLine = toPosixPath(line);
@@ -290,8 +293,25 @@ export function createFindToolDefinition(
 								stopChild?.();
 								return;
 							}
+							// Hash only accepted entries, retaining the original bytes and directory suffix.
+							if (Buffer.isBuffer(entry)) goalPaths?.push(entry.toString("base64"));
 							relativized.push(relativePath);
-						});
+						};
+
+						let pending: Buffer | undefined;
+						if (rl) rl.on("line", acceptPath);
+						else {
+							// Names may contain CR or LF. Split goal results on NUL before decoding for display.
+							child.stdout.on("data", (chunk: Buffer) => {
+								const data = pending ? Buffer.concat([pending, chunk]) : chunk;
+								let start = 0;
+								for (let end = data.indexOf(0); end !== -1; end = data.indexOf(0, start)) {
+									acceptPath(data.subarray(start, end));
+									start = end + 1;
+								}
+								pending = start < data.length ? data.subarray(start) : undefined;
+							});
+						}
 
 						child.on("error", (error) => {
 							childError = new Error(`Failed to run fd: ${error.message}`);
@@ -321,18 +341,23 @@ export function createFindToolDefinition(
 								}
 							}
 
+							const incomplete =
+								code !== 0 || pending !== undefined || (goalPaths !== undefined && stderr.length > 0);
 							if (relativized.length === 0) {
-								observation?.capture({ kind: "find", paths: [], truncated: code !== 0 });
+								if (goalPaths && !incomplete && !resultLimitReached) observation?.captureGoalQuery?.(goalPaths);
+								observation?.capture({ kind: "find", paths: [], truncated: incomplete });
 								settle(() => resolve({ content: [{ type: "text", text: "No files found matching pattern" }] }));
 								return;
 							}
 							if (!patternUsesPath && relativized.length >= effectiveLimit) resultLimitReached = true;
 							const rawOutput = relativized.join("\n");
 							const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+							const truncated = resultLimitReached || truncation.truncated || incomplete;
+							if (goalPaths && !truncated) observation?.captureGoalQuery?.(goalPaths);
 							observation?.capture({
 								kind: "find",
 								paths: relativized.map((entry) => path.resolve(searchPath, entry)),
-								truncated: resultLimitReached || truncation.truncated || code !== 0,
+								truncated,
 							});
 							let resultOutput = truncation.content;
 							const details: FindToolDetails = {};

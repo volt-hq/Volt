@@ -248,6 +248,8 @@ export type ControlWorkerState = Static<typeof ControlWorkerStateSchema>;
 export const ControlWorkerOriginSchema = stringEnum(["phone", "tui"]);
 export type ControlWorkerOrigin = Static<typeof ControlWorkerOriginSchema>;
 
+const clientCounts = { local: NonNegativeIntegerSchema, remote: NonNegativeIntegerSchema };
+
 export const ControlWorkerStatusSchema = Type.Object(
 	{
 		workerId: Type.String(),
@@ -258,7 +260,9 @@ export const ControlWorkerStatusSchema = Type.Object(
 		/** Every conversation the worker hosts: its top-level conversations (up to six), and what they claimed. */
 		sessionIds: Type.Array(LogSessionIdSchema),
 		/** Relayed streams, offered or open, by client kind. */
-		clients: Type.Object({ local: NonNegativeIntegerSchema, remote: NonNegativeIntegerSchema }, closed),
+		clients: Type.Object(clientCounts, closed),
+		/** Streams of the requested session only, present on the worker that hosts it. */
+		sessionClients: Type.Optional(Type.Object({ sessionId: LogSessionIdSchema, ...clientCounts }, closed)),
 		/** The worker process's log (its stdout and stderr); absent for a worker in the daemon's own process. */
 		logPath: Type.Optional(Type.String()),
 	},
@@ -884,7 +888,7 @@ const withId = <T extends string, P extends Record<string, TSchema>>(type: T, pr
 	Type.Object({ type: Type.Literal(type), id: Type.String(), ...properties }, closed);
 
 export const CONTROL_REQUEST_SCHEMAS = {
-	status: withId("status", {}),
+	status: withId("status", { sessionId: Type.Optional(LogSessionIdSchema) }),
 	shutdown: withId("shutdown", {}),
 	/** Worker: path-free authoritative Git state of a session it hosts. */
 	change_observe: withId("change_observe", {

@@ -195,10 +195,18 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const idleTimeoutMs = normalizeTimeoutMs(options.timeoutMs);
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options.websocketConnectTimeoutMs);
 			const transport = options.transport || "auto";
+			// A hook can shorten input in place. Keep the original for verifying its delta before rotation.
+			const originalInputJson =
+				options.onPayload &&
+				transport !== "sse" &&
+				cacheSessionId &&
+				websocketSessionCache.get(cacheSessionId)?.continuation
+					? JSON.stringify(payload.input)
+					: undefined;
 			const diagnosticsEnabled = options.requestDiagnostics === true;
 			const requestDiagnostics: (AssistantMessageDiagnostic | Promise<AssistantMessageDiagnostic | undefined>)[] =
 				[];
-			let websocketAttempted = false;
+			let websocketBodyJson: string | undefined;
 			let transportFailed = false;
 			let cleanupResponseSignal: (() => void) | undefined;
 
@@ -222,7 +230,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					return true;
 				},
 				async send(body, { signal, index }) {
-					const bodyJson = JSON.stringify(body);
+					let bodyJson = websocketBodyJson ?? JSON.stringify(body);
 					const recordRequest = (wireJson: string, dispatch: CodexRequestDispatch): void => {
 						requestDiagnostics.push(
 							diagnosticsEnabled
@@ -238,16 +246,29 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					};
 
 					// Only the first attempt tries the WebSocket; retries and fallbacks use SSE.
-					if (transport !== "sse" && index === 0 && !websocketAttempted) {
-						websocketAttempted = true;
+					if (transport !== "sse" && index === 0 && websocketBodyJson === undefined) {
 						if (isWebSocketSseFallbackActive(transportSessionId)) {
 							recordWebSocketSseFallback(transportSessionId);
 						} else {
+							// Inspect and dispatch the same snapshot, even for hooks with getters or toJSON.
+							body = JSON.parse(bodyJson) as RequestBody;
+							let replacementBody = body;
+							if (body.previous_response_id && cacheSessionId) {
+								const continuation = websocketSessionCache.get(cacheSessionId)?.continuation;
+								if (continuation && getCachedWebSocketInputDelta(body, continuation).delta) {
+									// The hook already supplied full input. Its socket-specific ID is redundant.
+									delete body.previous_response_id;
+								} else if (continuation && originalInputJson) {
+									replacementBody = expandVerifiedHookDelta(body, continuation, originalInputJson);
+								}
+								bodyJson = JSON.stringify(replacementBody);
+							}
 							const requestBytes = new TextEncoder().encode(bodyJson).byteLength;
 							try {
 								return await openWebSocketStream(
 									resolveCodexWebSocketUrl(model.baseUrl),
 									body,
+									replacementBody,
 									websocketHeaders,
 									idleTimeoutMs,
 									websocketConnectTimeoutMs,
@@ -257,6 +278,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 									recordRequest,
 								);
 							} catch (error) {
+								// Any subsequent SSE send must use the same snapshot, not the live hook payload.
+								websocketBodyJson = bodyJson;
 								if (signal.aborted || isCodexNonTransportError(error)) throw error;
 								transportFailed = true;
 								fragments.push({
@@ -329,7 +352,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				const result = await processResponsesStream(events, sink);
 				if (options.signal.aborted) {
 					keepConnection = false;
-				} else if (websocket.useCachedContext && websocket.entry && result.responseId) {
+				} else if (
+					websocket.useCachedContext &&
+					websocket.entry &&
+					result.responseId &&
+					!websocket.fullBody.previous_response_id
+				) {
 					websocket.entry.continuation = {
 						lastRequestBody: websocket.fullBody,
 						lastResponseId: result.responseId,
@@ -655,6 +683,8 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 
 const OPENAI_BETA_RESPONSES_WEBSOCKETS = "responses_websockets=2026-02-06";
 const SESSION_WEBSOCKET_CACHE_TTL_MS = 5 * 60 * 1000;
+// Rotate between turns, before the server's 60-minute connection limit.
+const SESSION_WEBSOCKET_MAX_AGE_MS = 55 * 60 * 1000;
 
 type WebSocketEventType = "open" | "message" | "error" | "close";
 type WebSocketListener = (event: unknown) => void;
@@ -674,6 +704,7 @@ interface CachedWebSocketContinuationState {
 
 interface CachedWebSocketConnection {
 	socket: WebSocketLike;
+	openedAt: number;
 	routeId: string | null;
 	busy: boolean;
 	idleTimer?: ReturnType<typeof setTimeout>;
@@ -945,6 +976,7 @@ async function acquireWebSocket(
 	signal?: AbortSignal,
 	connectTimeoutMs?: number,
 	env?: ProviderEnv,
+	forceFresh = false,
 ): Promise<{
 	socket: WebSocketLike;
 	entry?: CachedWebSocketConnection;
@@ -968,7 +1000,13 @@ async function acquireWebSocket(
 			clearTimeout(cached.idleTimer);
 			cached.idleTimer = undefined;
 		}
-		if (!cached.busy && cached.routeId === routeId && isWebSocketReusable(cached.socket)) {
+		if (
+			!cached.busy &&
+			!forceFresh &&
+			cached.routeId === routeId &&
+			Date.now() - cached.openedAt < SESSION_WEBSOCKET_MAX_AGE_MS &&
+			isWebSocketReusable(cached.socket)
+		) {
 			cached.busy = true;
 			return {
 				socket: cached.socket,
@@ -1000,7 +1038,7 @@ async function acquireWebSocket(
 	}
 
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-	const entry: CachedWebSocketConnection = { socket, routeId, busy: true };
+	const entry: CachedWebSocketConnection = { socket, openedAt: Date.now(), routeId, busy: true };
 	websocketSessionCache.set(sessionId, entry);
 	return {
 		socket,
@@ -1214,10 +1252,6 @@ function getCachedWebSocketInputDelta(
 	body: RequestBody,
 	continuation: CachedWebSocketContinuationState,
 ): { delta?: ResponseInput; reason: CodexRequestDispatch["continuationReason"] } {
-	if (!requestBodiesMatchExceptInput(body, continuation.lastRequestBody)) {
-		return { reason: "non_input_changed" };
-	}
-
 	const currentInput = body.input ?? [];
 	const baseline = [...(continuation.lastRequestBody.input ?? []), ...continuation.lastResponseItems];
 	if (currentInput.length < baseline.length) {
@@ -1232,6 +1266,20 @@ function getCachedWebSocketInputDelta(
 	return { delta: currentInput.slice(baseline.length), reason: "eligible" };
 }
 
+/** Only replace a socket-dependent delta if the original conversation proves both its prefix and suffix. */
+function expandVerifiedHookDelta(
+	body: RequestBody,
+	continuation: CachedWebSocketContinuationState,
+	originalInputJson: string,
+): RequestBody {
+	if (body.previous_response_id !== continuation.lastResponseId || !Array.isArray(body.input)) return body;
+	const full = { ...body, input: JSON.parse(originalInputJson) as ResponseInput };
+	const { delta } = getCachedWebSocketInputDelta(full, continuation);
+	if (!delta || !responseInputsEqual(body.input, delta)) return body;
+	delete full.previous_response_id;
+	return full;
+}
+
 function buildCachedWebSocketRequestBody(
 	entry: CachedWebSocketConnection,
 	body: RequestBody,
@@ -1239,6 +1287,10 @@ function buildCachedWebSocketRequestBody(
 	const continuation = entry.continuation;
 	if (!continuation) {
 		return { body, reason: "no_previous_response" };
+	}
+	if (!requestBodiesMatchExceptInput(body, continuation.lastRequestBody)) {
+		entry.continuation = undefined;
+		return { body, reason: "non_input_changed" };
 	}
 
 	const { delta, reason } = getCachedWebSocketInputDelta(body, continuation);
@@ -1272,7 +1324,8 @@ async function* resumeAfterFirstEvent(
  */
 async function openWebSocketStream(
 	url: string,
-	body: RequestBody,
+	hookBody: RequestBody,
+	fullBody: RequestBody,
 	headers: Headers,
 	idleTimeoutMs: number | undefined,
 	websocketConnectTimeoutMs: number | undefined,
@@ -1281,76 +1334,95 @@ async function openWebSocketStream(
 	options: OpenAICodexResponsesOptions & { signal: AbortSignal },
 	recordRequest: (wireJson: string, dispatch: CodexRequestDispatch) => void,
 ): Promise<ProviderSendResult<CodexStreamBody>> {
-	const { socket, entry, reused, release } = await acquireWebSocket(
-		url,
-		headers,
-		cacheSessionId,
-		options.signal,
-		websocketConnectTimeoutMs,
-		options.env,
-	);
 	const useCachedContext =
 		cacheSessionId !== undefined && (options.transport === "websocket-cached" || options.transport === "auto");
-	// ChatGPT Codex Responses rejects `store: true` ("Store must be set to false").
-	// WebSocket continuation still works via connection-scoped previous_response_id state.
-	const fullBody = body;
-	const selection: { body: RequestBody; reason: CodexRequestDispatch["continuationReason"] } =
-		useCachedContext && entry
-			? buildCachedWebSocketRequestBody(entry, fullBody)
-			: {
-					body: fullBody,
-					reason:
-						cacheSessionId === undefined
-							? "cache_disabled"
-							: !useCachedContext
-								? "transport_not_cached"
-								: "connection_not_cached",
-				};
-	const requestBody = selection.body;
-	const stats = options.sessionId ? getOrCreateWebSocketDebugStats(options.sessionId) : undefined;
-	if (stats) {
-		stats.requests++;
-		if (reused) stats.connectionsReused++;
-		else stats.connectionsCreated++;
-		if (useCachedContext) stats.cachedContextRequests++;
-		if (requestBody.store === true) stats.storeTrueRequests++;
-		stats.lastInputItems = requestBody.input?.length ?? 0;
-		if (requestBody.previous_response_id) {
-			stats.deltaRequests++;
-			stats.lastDeltaInputItems = requestBody.input?.length ?? 0;
-			stats.lastPreviousResponseId = requestBody.previous_response_id;
-		} else {
-			stats.fullContextRequests++;
-			stats.lastDeltaInputItems = undefined;
-			stats.lastPreviousResponseId = undefined;
-		}
-	}
-	try {
-		const wireJson = JSON.stringify({ type: "response.create", ...requestBody });
+	for (let attempt = 0; ; attempt++) {
+		const { socket, entry, reused, release } = await acquireWebSocket(
+			url,
+			headers,
+			cacheSessionId,
+			options.signal,
+			websocketConnectTimeoutMs,
+			options.env,
+			attempt > 0,
+		);
+		let canReplay = false;
 		try {
-			recordRequest(wireJson, {
-				transport: "websocket",
-				continuationReason: selection.reason,
-				connectionReused: reused,
-			});
-		} catch {
-			// Diagnostic snapshotting must not change request dispatch or fallback.
+			options.signal.throwIfAborted();
+			// ChatGPT Codex Responses rejects `store: true` ("Store must be set to false").
+			// WebSocket continuation still works via connection-scoped previous_response_id state.
+			const selection: { body: RequestBody; reason: CodexRequestDispatch["continuationReason"] } =
+				useCachedContext && entry
+					? buildCachedWebSocketRequestBody(entry, fullBody)
+					: {
+							body: reused ? hookBody : fullBody,
+							reason:
+								cacheSessionId === undefined
+									? "cache_disabled"
+									: !useCachedContext
+										? "transport_not_cached"
+										: "connection_not_cached",
+						};
+			const requestBody = selection.body;
+			// Only replay from a complete snapshot, never a hook delta sent with its socket-scoped ID.
+			canReplay =
+				!fullBody.previous_response_id && !(hookBody.previous_response_id && requestBody.previous_response_id);
+			const stats = options.sessionId ? getOrCreateWebSocketDebugStats(options.sessionId) : undefined;
+			if (stats) {
+				stats.requests++;
+				if (reused) stats.connectionsReused++;
+				else stats.connectionsCreated++;
+				if (useCachedContext) stats.cachedContextRequests++;
+				if (requestBody.store === true) stats.storeTrueRequests++;
+				stats.lastInputItems = requestBody.input?.length ?? 0;
+				if (requestBody.previous_response_id) {
+					stats.deltaRequests++;
+					stats.lastDeltaInputItems = requestBody.input?.length ?? 0;
+					stats.lastPreviousResponseId = requestBody.previous_response_id;
+				} else {
+					stats.fullContextRequests++;
+					stats.lastDeltaInputItems = undefined;
+					stats.lastPreviousResponseId = undefined;
+				}
+			}
+			const wireJson = JSON.stringify({ type: "response.create", ...requestBody });
+			try {
+				recordRequest(wireJson, {
+					transport: "websocket",
+					continuationReason: selection.reason,
+					connectionReused: reused,
+				});
+			} catch {
+				// Diagnostic snapshotting must not change request dispatch or fallback.
+			}
+			socket.send(wireJson);
+			const events = mapCodexEvents(parseWebSocket(socket, options.signal, idleTimeoutMs));
+			const first = await events.next();
+			return {
+				body: {
+					events: resumeAfterFirstEvent(first, events),
+					websocket: { ...exchange, entry, release, useCachedContext, fullBody },
+				},
+			};
+		} catch (error) {
+			if (entry) {
+				entry.continuation = undefined;
+			}
+			release({ keep: false });
+			if (
+				attempt !== 0 ||
+				!canReplay ||
+				options.signal.aborted ||
+				(options.maxRetries ?? 1) < 1 ||
+				!(error instanceof CodexApiError) ||
+				error.code !== "websocket_connection_limit_reached"
+			) {
+				throw error;
+			}
+
+			// Spend one configured retry without advancing the ordinary backoff sequence.
+			if (options.maxRetries !== undefined) options.maxRetries--;
 		}
-		socket.send(wireJson);
-		const events = mapCodexEvents(parseWebSocket(socket, options.signal, idleTimeoutMs));
-		const first = await events.next();
-		return {
-			body: {
-				events: resumeAfterFirstEvent(first, events),
-				websocket: { ...exchange, entry, release, useCachedContext, fullBody },
-			},
-		};
-	} catch (error) {
-		if (entry) {
-			entry.continuation = undefined;
-		}
-		release({ keep: false });
-		throw error;
 	}
 }
 

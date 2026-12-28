@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import type { SkillFileIdentity } from "../skills.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "./truncate.ts";
@@ -40,9 +41,13 @@ interface GoalRead {
 	stat: BigIntStats;
 }
 
+export type GoalGrepLine = [path: string, line: number, content: string, source: "rg" | "rg-bytes" | "display"];
+
 interface RepositoryObservationContext {
 	/** Only foreground checker reads need descriptor metadata, never part of the serialized observation. */
 	captureGoalRead?: (read: GoalRead) => void;
+	/** Complete producer records only, before the separate structured-observation budget. */
+	captureGoalQuery?: (records: string[] | GoalGrepLine[]) => void;
 	expectedRead?: Readonly<SkillFileIdentity>;
 	capture(observation: RepositoryObservation): void;
 }
@@ -125,16 +130,26 @@ function boundedObservation(observation: RepositoryObservation): RepositoryObser
 export async function withRepositoryObservation<T>(
 	run: () => Promise<T>,
 	read?: Readonly<SkillFileIdentity> | "goal-check",
-): Promise<{ result: T; observation?: RepositoryObservation; goalRead?: GoalRead }> {
+): Promise<{ result: T; observation?: RepositoryObservation; goalRead?: GoalRead; goalQuery?: string }> {
 	let active = true;
 	let observation: RepositoryObservation | undefined;
 	let goalRead: GoalRead | undefined;
+	let goalQuery: string | undefined;
 	return observationStorage.run(
 		{
 			captureGoalRead:
 				read === "goal-check"
 					? (value) => {
 							if (active) goalRead = value;
+						}
+					: undefined,
+			captureGoalQuery:
+				read === "goal-check"
+					? (records) => {
+							if (!active) return;
+							// JSON escapes embedded newlines. Sort a copy, retaining repeated matches and context.
+							const rows = records.map((record) => JSON.stringify(record)).sort();
+							goalQuery = createHash("sha256").update(rows.join("\n")).digest("hex");
 						}
 					: undefined,
 			expectedRead: read === "goal-check" ? undefined : read,
@@ -145,7 +160,12 @@ export async function withRepositoryObservation<T>(
 		async () => {
 			try {
 				const result = await run();
-				return { result, ...(observation && { observation }), ...(goalRead && { goalRead }) };
+				return {
+					result,
+					...(observation && { observation }),
+					...(goalRead && { goalRead }),
+					...(goalQuery && { goalQuery }),
+				};
 			} finally {
 				active = false;
 			}

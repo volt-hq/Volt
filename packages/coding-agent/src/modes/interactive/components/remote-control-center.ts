@@ -104,7 +104,7 @@ export interface RemotePairingHandle {
 }
 
 export interface RemoteControlBackend {
-	load(): Promise<RemoteControlSnapshot>;
+	load(sessionId?: string): Promise<RemoteControlSnapshot>;
 	startDaemon(): Promise<void>;
 	regenerateState(): Promise<{ backupPath: string }>;
 	findRecoveryBackup(): Promise<{ path: string; preservedIdentity: boolean } | undefined>;
@@ -196,7 +196,7 @@ export function createRemoteControlBackend(
 	};
 
 	return {
-		async load() {
+		async load(sessionId) {
 			const probe = await daemon.probe(agentDir);
 			if (!probe.healthy) {
 				const invalidState = inspectVoltdStateFiles(agentDir);
@@ -207,7 +207,10 @@ export function createRemoteControlBackend(
 				};
 			}
 			try {
-				const response = await (await connect()).request({ type: "status" });
+				const response = await (await connect()).request({
+					type: "status",
+					...(sessionId === undefined ? {} : { sessionId }),
+				});
 				if (response.type === "error") throw new Error(response.message);
 				if (response.type !== "status_result") throw new Error(`unexpected ${response.type} response`);
 				return { kind: "online", status: response };
@@ -330,7 +333,7 @@ export interface RemoteControlCenterOptions {
 	getTerminalRows(): number;
 	getCurrentWorkspaceName(): string | undefined;
 	getCurrentWorkspacePath(): string;
-	currentSessionId: string;
+	getCurrentSessionId(): string | undefined;
 	requestRender(): void;
 	copyText(text: string): Promise<void>;
 	onClose(): void;
@@ -630,6 +633,10 @@ export class RemoteControlCenterComponent implements Component {
 		this.options.requestRender();
 	}
 
+	private loadSnapshot(): Promise<RemoteControlSnapshot> {
+		return this.backend.load(this.options.getCurrentSessionId());
+	}
+
 	private async refresh(notice?: string): Promise<void> {
 		const generation = ++this.generation;
 		this.pairingAttempt++;
@@ -637,7 +644,7 @@ export class RemoteControlCenterComponent implements Component {
 		this.pairingHandle = undefined;
 		this.view = { kind: "loading", label: "Refreshing remote access…" };
 		this.options.requestRender();
-		const snapshot = await this.backend.load();
+		const snapshot = await this.loadSnapshot();
 		if (this.disposed || generation !== this.generation) return;
 		this.view =
 			snapshot.kind === "online"
@@ -685,7 +692,7 @@ export class RemoteControlCenterComponent implements Component {
 			);
 		} catch (error) {
 			if (this.disposed || generation !== this.generation) return;
-			const snapshot = await this.backend.load();
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || generation !== this.generation) return;
 			this.view =
 				snapshot.kind === "online"
@@ -717,7 +724,7 @@ export class RemoteControlCenterComponent implements Component {
 			);
 		} catch (error) {
 			if (this.disposed || generation !== this.generation) return;
-			const snapshot = await this.backend.load();
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || generation !== this.generation) return;
 			this.view =
 				snapshot.kind === "online"
@@ -746,7 +753,7 @@ export class RemoteControlCenterComponent implements Component {
 			);
 		} catch (error) {
 			if (this.disposed || generation !== this.generation) return;
-			const snapshot = await this.backend.load();
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || generation !== this.generation) return;
 			const notice = `Workspace registration failed: ${error instanceof Error ? error.message : String(error)}`;
 			this.view =
@@ -876,7 +883,7 @@ export class RemoteControlCenterComponent implements Component {
 		try {
 			await this.backend.resetRelayCredential();
 			if (this.disposed || generation !== this.generation) return;
-			const snapshot = await this.backend.load();
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || generation !== this.generation) return;
 			if (snapshot.kind === "offline") {
 				this.view = { kind: "offline", snapshot };
@@ -925,7 +932,7 @@ export class RemoteControlCenterComponent implements Component {
 			checkError = error;
 		}
 		if (this.disposed || generation !== this.generation) return;
-		const snapshot = await this.backend.load();
+		const snapshot = await this.loadSnapshot();
 		if (this.disposed || generation !== this.generation) return;
 		if (snapshot.kind === "offline") {
 			this.view = { kind: "offline", snapshot };
@@ -970,7 +977,7 @@ export class RemoteControlCenterComponent implements Component {
 			await this.refresh(`Revoked ${abbreviatedId(clientNodeId, 20)}`);
 		} catch (error) {
 			if (this.disposed || generation !== this.generation) return;
-			const snapshot = await this.backend.load();
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || generation !== this.generation) return;
 			this.view =
 				snapshot.kind === "online"
@@ -995,7 +1002,7 @@ export class RemoteControlCenterComponent implements Component {
 			await this.refresh("Re-pair approved. Choose Pair a phone and scan a fresh QR.");
 		} catch (error) {
 			if (this.disposed || generation !== this.generation) return;
-			const snapshot = await this.backend.load();
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || generation !== this.generation) return;
 			this.view =
 				snapshot.kind === "online"
@@ -1357,7 +1364,14 @@ export class RemoteControlCenterComponent implements Component {
 		const relayEnvironment = status.relayEnvironment;
 		const relayEnvironmentGuidance = relayEnvironment && formatRelayEnvironmentGuidance(relayEnvironment);
 		const relayDetails = relayCredential === undefined ? undefined : RELAY_CREDENTIAL_DETAILS[relayCredential.state];
-		const currentWorker = status.workers.find((worker) => worker.sessionIds.includes(this.options.currentSessionId));
+		const sessionId = this.options.getCurrentSessionId();
+		const currentWorker =
+			sessionId === undefined ? undefined : status.workers.find((worker) => worker.sessionIds.includes(sessionId));
+		const sessionClients = currentWorker?.sessionClients;
+		const attachments =
+			sessionClients && sessionClients.sessionId === sessionId
+				? formatWorkerClients(sessionClients)
+				: "attachment counts unavailable";
 		const currentWorkspace =
 			status.workspaces.find((workspace) => workspace.name === this.options.getCurrentWorkspaceName()) ??
 			workspaceForPath(status, this.options.getCurrentWorkspacePath());
@@ -1411,7 +1425,7 @@ export class RemoteControlCenterComponent implements Component {
 			},
 			{
 				text: currentWorker
-					? `This conversation: worker pid ${currentWorker.pid} · ${currentWorker.state} · ${formatWorkerClients(currentWorker.clients)}`
+					? `This conversation: worker pid ${currentWorker.pid} · ${currentWorker.state} · ${attachments}`
 					: "This conversation: no worker reported by the daemon",
 				tone: currentWorker ? "text" : "muted",
 			},
