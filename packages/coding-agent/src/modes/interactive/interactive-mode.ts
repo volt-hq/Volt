@@ -4102,9 +4102,15 @@ export class InteractiveMode {
 		if (!target || !handleInput) return;
 		try {
 			const text = await readClipboardText();
-			if (!text || this.renderer.getFocusedComponent() !== target) return;
-			handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
-			this.ui.requestRender();
+			if (this.renderer.getFocusedComponent() !== target) return;
+			if (text) {
+				handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
+				this.ui.requestRender();
+				return;
+			}
+			if (target === this.editor) {
+				await this.handleClipboardImagePaste();
+			}
 		} catch {
 			// Clipboard paste is best-effort.
 		}
@@ -4124,6 +4130,10 @@ export class InteractiveMode {
 	}
 
 	private handleEditorPaste(text: string): boolean {
+		if (text === "") {
+			void this.handleClipboardImagePaste();
+			return true;
+		}
 		const cwd = this.input.catalog.cwd ?? process.cwd();
 		const files = resolveDroppedImageFiles(text, cwd);
 		if (!files || files.length === 0) return false;

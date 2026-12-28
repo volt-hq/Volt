@@ -155,7 +155,7 @@ Add to `settings.json` (Ctrl+Shift+, or Settings → Open JSON file) to forward 
 
 If you already have an `actions` array, add the objects to it. If the old fullscreen behavior persists, fully close and reopen Windows Terminal.
 
-In fullscreen mode on native Windows, a right-click reads plaintext from the system clipboard and sends it as bracketed paste to the currently focused input. This avoids relying on terminal-owned paste handling while Volt captures mouse input. Image paste continues to use the configured `app.clipboard.pasteImage` binding.
+In fullscreen mode on native Windows, a right-click reads plaintext from the system clipboard and sends it as bracketed paste to the currently focused input; when the editor is focused and the clipboard contains an image instead of text (such as a `Win+Shift+S` screenshot or copied image file), it attaches the clipboard image directly. This avoids relying on terminal-owned paste handling while Volt captures mouse input. Keyboard image paste uses the configured `app.clipboard.pasteImage` binding (`Alt+V` or `Ctrl+V` on Windows; in Windows Terminal, `Alt+V` works without changing Windows Terminal's `Ctrl+V` paste binding).
 
 ## xfce4-terminal, terminator
 

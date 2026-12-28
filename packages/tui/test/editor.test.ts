@@ -4445,5 +4445,17 @@ describe("Editor component", () => {
 			editor.handleInput("src/app.ts");
 			assert.strictEqual(editor.getText(), "[Image #1] src/app.ts");
 		});
+
+		it("invokes onPaste with empty string for empty bracketed paste", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const seen: string[] = [];
+			editor.onPaste = (text) => {
+				seen.push(text);
+				return true;
+			};
+
+			editor.handleInput("\x1b[200~\x1b[201~");
+			assert.deepStrictEqual(seen, [""]);
+		});
 	});
 });

@@ -7,6 +7,7 @@ import { dirname, join } from "path";
 import { windowsPowerShellEnvironment } from "../daemon/windows-powershell.ts";
 import { programPath } from "./find-program.ts";
 import { convertImageBytesToPng } from "./image-convert.ts";
+import { detectSupportedImageMimeTypeFromFileSync } from "./mime.ts";
 
 export type ClipboardImage = {
 	bytes: Uint8Array;
@@ -77,6 +78,8 @@ function runCommand(
 		timeout: timeoutMs,
 		maxBuffer: maxBufferBytes,
 		env: options?.env,
+		windowsHide: true,
+		stdio: ["ignore", "pipe", "pipe"],
 	});
 
 	if (result.error) {
@@ -159,29 +162,63 @@ function readClipboardImageViaPowerShell(wsl: boolean): ClipboardImage | null {
 			"Add-Type -AssemblyName System.Windows.Forms",
 			"Add-Type -AssemblyName System.Drawing",
 			`$path = '${psQuotedWinPath}'`,
-			"$img = [System.Windows.Forms.Clipboard]::GetImage()",
-			"if ($img) { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }",
+			"$png = [System.Windows.Forms.Clipboard]::GetData('PNG')",
+			"$pngBytes = if ($png -is [System.IO.MemoryStream]) { $png.ToArray() } elseif ($png -is [byte[]]) { $png } else { $null }",
+			"if ($pngBytes -and $pngBytes.Length -ge 8 -and $pngBytes[0] -eq 0x89 -and $pngBytes[1] -eq 0x50 -and $pngBytes[2] -eq 0x4E -and $pngBytes[3] -eq 0x47) { [System.IO.File]::WriteAllBytes($path, $pngBytes); Write-Output 'ok:png' } else { $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) { try { $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok:png' } finally { $img.Dispose() } } elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { $files = [System.Windows.Forms.Clipboard]::GetFileDropList() | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 16; if ($files) { foreach ($f in $files) { Write-Output ('file:' + $f) } } else { Write-Output 'empty' } } else { Write-Output 'empty' } }",
 		].join("; ");
 
-		const result = runCommand(programPath("powershell.exe"), ["-NoProfile", "-Command", psScript], {
-			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
-			env: wsl ? undefined : windowsPowerShellEnvironment(),
-		});
+		const result = runCommand(
+			programPath("powershell.exe"),
+			["-NoProfile", "-NonInteractive", "-Command", psScript],
+			{
+				timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
+				env: wsl ? undefined : windowsPowerShellEnvironment(),
+			},
+		);
 		if (!result.ok) {
 			return null;
 		}
 
-		const output = result.stdout.toString("utf-8").trim();
-		if (output !== "ok") {
+		const lines = result.stdout
+			.toString("utf-8")
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean);
+		const firstLine = lines[0];
+		if (!firstLine || firstLine === "empty") {
 			return null;
 		}
 
-		const bytes = readFileSync(tmpFile);
-		if (bytes.length === 0) {
-			return null;
+		if (firstLine === "ok" || firstLine === "ok:png") {
+			const bytes = readFileSync(tmpFile);
+			if (bytes.length === 0) {
+				return null;
+			}
+			return { bytes: new Uint8Array(bytes), mimeType: "image/png" };
 		}
 
-		return { bytes: new Uint8Array(bytes), mimeType: "image/png" };
+		for (const line of lines) {
+			if (!line.startsWith("file:")) continue;
+			let filePath = line.slice("file:".length);
+			if (!filePath) continue;
+			if (wsl) {
+				const linuxPath = runCommand("wslpath", ["-u", filePath], { timeoutMs: DEFAULT_LIST_TIMEOUT_MS });
+				if (!linuxPath.ok) continue;
+				filePath = linuxPath.stdout.toString("utf-8").trim();
+				if (!filePath) continue;
+			}
+			try {
+				const mimeType = detectSupportedImageMimeTypeFromFileSync(filePath);
+				if (!mimeType) continue;
+				const bytes = readFileSync(filePath);
+				if (bytes.length === 0) continue;
+				return { bytes: new Uint8Array(bytes), mimeType };
+			} catch {
+				// Try next file drop candidate.
+			}
+		}
+
+		return null;
 	} catch {
 		return null;
 	} finally {
