@@ -5,6 +5,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { getAgentDir, VERSION } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
+import { IntentRejectedError } from "../core/protocol/intents/types.ts";
 import {
 	createIrohRemoteExplicitAccess,
 	createIrohRemotePresetAccess,
@@ -602,10 +603,17 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	const webSearchKey: VoltdRuntimeServices["webSearchKey"] = {
 		set(apiKey: string | null): void {
 			const authStorage = getWebSearchAuthStorage();
-			if (apiKey === null) {
-				authStorage.remove(BRAVE_SEARCH_AUTH_PROVIDER);
-			} else {
-				authStorage.set(BRAVE_SEARCH_AUTH_PROVIDER, { type: "api_key", key: apiKey });
+			const change =
+				apiKey === null
+					? authStorage.remove(BRAVE_SEARCH_AUTH_PROVIDER)
+					: authStorage.set(BRAVE_SEARCH_AUTH_PROVIDER, { type: "api_key", key: apiKey });
+			if (!change.ok) {
+				throw new IntentRejectedError(
+					"failed",
+					change.reason === "unconfirmed"
+						? "Could not confirm whether the web search key changed. Please try again."
+						: "Could not change the web search key. Please try again.",
+				);
 			}
 		},
 		get configured(): boolean {
