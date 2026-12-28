@@ -324,17 +324,21 @@ describe("the tools of a goal's requests", () => {
 		});
 	}
 
-	it("are Build's without request_user_input, and update_goal, only while the goal is active", async () => {
+	it("replace request_user_input and present with update_goal only while the goal is active", async () => {
 		const harness = await open();
 		const { session } = harness;
 		answerQuestions(harness);
 		const build = session.getActiveToolNames();
 		expect(build).toContain("request_user_input");
+		expect(build).toContain("present");
 		expect(build).toContain("bash");
 		expect(build).not.toContain("update_goal");
 		await session.startGoal(OBJECTIVE);
 		const during = session.getActiveToolNames();
-		expect(during).toEqual([...build.filter((name) => name !== "request_user_input"), "update_goal"]);
+		expect(during).toEqual([
+			...build.filter((name) => name !== "request_user_input" && name !== "present"),
+			"update_goal",
+		]);
 		expect(session.systemPrompt).toContain("[VOLT GOAL MODE — TRUSTED HOST POLICY]");
 		const requests: Context[] = [];
 		harness.setResponses([
