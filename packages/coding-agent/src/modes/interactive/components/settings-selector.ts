@@ -158,6 +158,8 @@ export interface SettingsEdit {
 }
 
 export interface SettingsCallbacks {
+	/** Check before the list advances a choice, including in an open submenu. */
+	allowInput?: (data: string) => boolean;
 	onEdit: (edit: SettingsEdit) => void;
 	onAutoCompactChange: SettingChange<boolean>;
 	onCompactionThresholdChange: SettingChange<number>;
@@ -394,6 +396,15 @@ class SelectSubmenu extends Container {
  */
 export class SettingsSelectorComponent extends Container {
 	private settingsList: SettingsList;
+	readonly handleInput: (data: string) => void;
+	private themeBeforePreview: string | undefined;
+
+	/** A later theme change owns the display, even if it chose the same theme as the preview. */
+	releaseThemePreview(): string | undefined {
+		const restore = this.themeBeforePreview;
+		this.themeBeforePreview = undefined;
+		return restore;
+	}
 
 	constructor(config: SettingsConfig, callbacks: SettingsCallbacks, terminalRows: number = 24) {
 		super();
@@ -401,7 +412,6 @@ export class SettingsSelectorComponent extends Container {
 		const supportsImages = getCapabilities().images;
 		const followUpKey = keyDisplayText("app.message.followUp");
 		let warnings: SettingsList | undefined;
-		let themeBeforePreview: string | undefined;
 
 		const items: Setting[] = [
 			{
@@ -610,15 +620,17 @@ export class SettingsSelectorComponent extends Container {
 				label: "Theme",
 				description: "Color theme for the interface",
 				// A previous save can finish during a preview. The preview isn't the applied theme.
-				read: (settings) => themeBeforePreview ?? settings.currentTheme,
-				write: callbacks.onThemeChange,
+				read: (settings) => this.themeBeforePreview ?? settings.currentTheme,
+				write: (value) => {
+					this.releaseThemePreview();
+					callbacks.onThemeChange(value);
+				},
 				submenu: (currentValue, done) => {
-					const original = getCurrentThemeName() ?? currentValue;
-					themeBeforePreview = original;
 					const finish = (value?: string) => {
-						themeBeforePreview = undefined;
-						if (value === undefined) callbacks.onThemePreview?.(original);
 						done(value);
+						// Only a synchronous write can take over the preview. A pending edit may never apply.
+						const restore = this.releaseThemePreview();
+						if (restore !== undefined) callbacks.onThemePreview?.(restore);
 					};
 					return new SelectSubmenu(
 						"Theme",
@@ -627,10 +639,13 @@ export class SettingsSelectorComponent extends Container {
 							value: t,
 							label: t,
 						})),
-						original,
+						getCurrentThemeName() ?? currentValue,
 						finish,
 						() => finish(),
-						callbacks.onThemePreview,
+						(value) => {
+							this.themeBeforePreview ??= getCurrentThemeName() ?? currentValue;
+							callbacks.onThemePreview?.(value);
+						},
 					);
 				},
 			},
@@ -888,6 +903,9 @@ export class SettingsSelectorComponent extends Container {
 			"main",
 		);
 
+		this.handleInput = (data) => {
+			if (callbacks.allowInput?.(data) !== false) this.settingsList.handleInput(data);
+		};
 		this.addChild(this.settingsList);
 		this.addChild(new DynamicBorder());
 	}

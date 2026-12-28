@@ -163,7 +163,7 @@ describe("#1766 a start of Windows PowerShell", () => {
 		},
 		{
 			purpose: "to read an image from the clipboard",
-			run: () => readClipboardImage({ platform: "win32", env: {} }),
+			run: () => readClipboardImage({ platform: "win32", env: {}, nativeWindowsReader: null }),
 			powerShell: () => "empty",
 			result: null,
 			added: {},
