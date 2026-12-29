@@ -13,6 +13,7 @@
 import type { InvalidArgumentsDetails } from "@hansjm10/volt-agent-core";
 import type { ImageContent, JsonValue, TextContent, ToolCall } from "@hansjm10/volt-ai";
 import {
+	FINAL_IMAGE_CAPTION_MAX,
 	type ToolPresentation,
 	type TranscriptItem,
 	WORK_NOTICE_CUSTOM_TYPE,
@@ -22,6 +23,7 @@ import {
 import { Check } from "typebox/value";
 import { extractVisibleTextContent } from "../../messages.ts";
 import type { CommittedSessionEntry } from "../../session-manager.ts";
+import { selectedFinalImages } from "../../tools/final-images.ts";
 import { workText } from "../../work/registry.ts";
 import { getRemoteVisibleCustomMessageRole, type Projection } from "../profiles.ts";
 import type { ProjectionCache } from "./cache.ts";
@@ -251,7 +253,8 @@ function toolResultItem(
 	const args = call === undefined ? undefined : projection.source(call).arguments;
 	const status = message.isError ? "failed" : "completed";
 	const content = toolResultContent(message, projection);
-	const imageCount = messageImages(content).length;
+	const images = messageImages(content);
+	const imageCount = images.length;
 	const presentation = projectToolPresentation(
 		toolName,
 		{
@@ -270,6 +273,19 @@ function toolResultItem(
 		source,
 		projection,
 	);
+	// A marked gallery promises content parts 1..imageCount. Hooks can change the layout
+	// without changing the saved selection. Validate raw captions before redacting them.
+	const selected =
+		!presentation.hidden &&
+		entry.type === "message" &&
+		entry.message.role === "toolResult" &&
+		content[0]?.type === "text" &&
+		images.every((image, index) => content[index + 1] === image)
+			? selectedFinalImages(entry.message, imageCount)
+			: undefined;
+	const finalImages = selected?.map(({ caption }) =>
+		caption === undefined ? {} : { caption: boundScalars(projection.source(caption), FINAL_IMAGE_CAPTION_MAX).text },
+	);
 	const text = toolText(presentation, status);
 	return {
 		role: "tool",
@@ -280,6 +296,7 @@ function toolResultItem(
 		status,
 		...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
 		...(imageCount > 0 ? { imageCount } : {}),
+		...(finalImages ? { finalImages } : {}),
 		presentation,
 	};
 }
@@ -413,7 +430,7 @@ function viewOf(
 				case "assistant":
 					return assistantItem(message.content, message.stopReason, projection);
 				case "toolResult":
-					return toolResultItem(entry, message, source, projection);
+					return toolResultItem(raw, message, source, projection);
 				case "bashExecution":
 					return bashItem(message, source, projection);
 				case "custom":

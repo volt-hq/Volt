@@ -241,6 +241,8 @@ export class SessionTurnPolicy {
 	private workPolicyRevision = 0n;
 	/** Operations the Plan capability profile authorized, by tool call, until their results arrive. */
 	private readonly authorizedOperationResolutions = new Map<string, OperationResolution>();
+	/** A successful present runs alone. Keep its disposition apart from both result-editing hooks. */
+	private finalPresentationId: string | undefined;
 
 	constructor(host: SessionTurnPolicyHost) {
 		this.host = host;
@@ -282,6 +284,14 @@ export class SessionTurnPolicy {
 					const conflict = worktreeCallConflict(assistantMessage);
 					if (conflict !== undefined) return { block: true, reason: conflict };
 				}
+				// A successful selection disables all tools for the reply, so no sibling may still need a follow-up.
+				if (
+					toolCall.name === "present" &&
+					this.host.tools().isTrustedBuiltin("present") &&
+					assistantMessage.content.filter((block) => block.type === "toolCall").length !== 1
+				) {
+					return { block: true, reason: "Call present alone after all work and verification are complete." };
+				}
 				const { input, ...decision } = await reduceToolCall<TurnToolCall>(
 					{ type: "tool_call", toolCallId: toolCall.id, toolName: toolCall.name, input: args },
 					this.toolCallPolicies(signal),
@@ -316,6 +326,15 @@ export class SessionTurnPolicy {
 					},
 					{ signal },
 				);
+				if (
+					toolCall.name === "present" &&
+					result.disposition === "final_response" &&
+					this.host.tools().isTrustedBuiltin("present")
+				) {
+					const final = await reviewed;
+					if (!(final?.isError ?? isError)) this.finalPresentationId = toolCall.id;
+					return final;
+				}
 				if (path === undefined) return await reviewed;
 				// Summaries list the file by this path, so the result keeps it whatever the hooks return.
 				try {
@@ -394,6 +413,7 @@ export class SessionTurnPolicy {
 	/** A run ended: aborted tool calls can skip their result, so no authorization record outlives its run. */
 	clearRunRecords(): void {
 		this.authorizedOperationResolutions.clear();
+		this.finalPresentationId = undefined;
 	}
 
 	/**
@@ -432,6 +452,21 @@ export class SessionTurnPolicy {
 						)
 					: emitted;
 			const final = replacement ?? message;
+			if (
+				origin === "loop" &&
+				message.role === "toolResult" &&
+				message.toolName === "present" &&
+				final.role === "toolResult" &&
+				this.host.tools().isTrustedBuiltin("present")
+			) {
+				// Record what the loop will do, not what the hook-edited gallery looks like.
+				const finalResponse = this.finalPresentationId === message.toolCallId;
+				this.finalPresentationId = undefined;
+				const { details } = final;
+				if (details !== null && typeof details === "object" && !Array.isArray(details)) {
+					return { ...final, details: { ...details, finalResponse } };
+				}
+			}
 			// Save only the text left by tool_result and message_end hooks.
 			if (extensionResult && final.role === "toolResult") {
 				return await boundExtensionToolOutput(final, this.host.tools().outputDirectory);

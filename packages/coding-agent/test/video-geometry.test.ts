@@ -13,13 +13,13 @@ const stream = {
 	time_base: "1/10",
 };
 
-function source(extra: object = {}, stdout: Buffer = Buffer.alloc(0), pts = 0) {
+function source(extra: object = {}, stdout: Buffer = Buffer.alloc(0), pts = 0, diagnostic = "") {
 	const info = JSON.stringify({ streams: [{ ...stream, ...extra }], format: { start_time: "0", duration: "1" } });
 	return {
 		probe: vi.fn().mockResolvedValueOnce(info).mockResolvedValue("packet|pts=0\nframe|pts=0|width=2|height=2\n"),
 		decode: vi.fn().mockResolvedValue({
 			stdout,
-			stderr: `[Parsed_showinfo_1 @ 123] config in time_base: 1/10, frame_rate: 10/1\n[Parsed_showinfo_1 @ 123] n: 0 pts: ${pts} pts_time:0`,
+			stderr: `[Parsed_showinfo_1 @ 123] config in time_base: 1/10, frame_rate: 10/1\n[Parsed_showinfo_1 @ 123] n: 0 pts: ${pts} pts_time:0\n${diagnostic}`,
 		}),
 	};
 }
@@ -90,6 +90,8 @@ it.runIf(mediaAvailable("libx264"))(
 it("never returns partial, extra, mistimed or over-budget images", async () => {
 	const image = encodeSolidPng(2, 2, [0, 0, 0, 0]);
 	await expect(readVideo(source({}, image), range)).resolves.toMatchObject({ details: { timestamps: [0] } });
+	const diagnostic = "[h264 @ 123] [error] error while decoding MB 0 0";
+	await expect(readVideo(source({}, image, 0, diagnostic), range)).rejects.toThrow(/manifest/);
 	await expect(readVideo(source({}, image, 1), range)).rejects.toThrow(/manifest/);
 	for (const bytes of [Buffer.alloc(0), image.subarray(0, -1), Buffer.concat([image, image])]) {
 		await expect(readVideo(source({}, bytes), range)).rejects.toThrow(/manifest/);

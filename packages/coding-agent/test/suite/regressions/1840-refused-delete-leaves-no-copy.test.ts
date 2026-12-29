@@ -314,8 +314,17 @@ describe("regression #1840: deleting or renaming a conversation that is still op
 		await expect(SessionManager.open(ref)).rejects.toMatchObject({
 			message: `Session ${sessionId} is already open for writing in this Volt process.`,
 		});
-		expect(new ConversationLockedError(sessionId, "another_process").message).toBe(
-			`Session ${sessionId} is open in another Volt process. Quit that session there (or switch it to another session), then retry. Listing, searching, and exporting it still work.`,
-		);
+		expect(new ConversationLockedError(sessionId, "another_process")).toMatchObject({
+			code: "conversation_locked",
+			holder: "another_process",
+			sessionId,
+			message:
+				`Session ${sessionId} is open in another Volt process. Retry once that process closes the session. ` +
+				`If this is an interactive conversation, run volt --session ${sessionId} to continue now, or select it in volt -r if listed. ` +
+				"Use the session's original working directory and the same --session-dir if you set one. " +
+				"Quitting or switching sessions only detaches your terminal. " +
+				"By default, the worker keeps the session open for 30 minutes after everyone leaves and all work ends. " +
+				"The lock does not prevent listing, searching, or exporting sessions.",
+		});
 	});
 });

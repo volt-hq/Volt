@@ -79,8 +79,6 @@ export interface SessionEventsHost {
 	providerStream(): SessionProviderStream;
 	jobs(): SessionJobs;
 	work(): WorkRegistry;
-	/** The running turn's operation id, if a turn runs. */
-	turnId(): string | undefined;
 	promptCache(): SessionPromptCache;
 	turnPolicy(): SessionTurnPolicy;
 	bash(): SessionBash;
@@ -116,6 +114,8 @@ export class SessionEvents {
 	private failure: TurnFailure | undefined;
 	/** The abort signal of the operation the run belongs to; the next one may hold the conversation as its turn settles. */
 	private operationSignal: AbortSignal | undefined;
+	/** A single operation can recover a final reply, then deliver fresh input under a new notice fence. */
+	private noticeTurn: { operationId: string; id: string; fenced: boolean } | undefined;
 	/** When the active operation's abort source was first observed, for diagnostics. */
 	private abortObserved: { operationId: string; timestamp: number } | undefined;
 	private turnIndex = 0;
@@ -134,6 +134,20 @@ export class SessionEvents {
 
 	constructor(host: SessionEventsHost) {
 		this.host = host;
+	}
+
+	/** Work and late diagnostics capture this id when they start, not when they finish. */
+	get turnId(): string | undefined {
+		return this.currentNoticeTurn?.id;
+	}
+
+	private get currentNoticeTurn() {
+		const operation = this.host.conversation()?.operation;
+		if (operation?.kind !== "turn") return undefined;
+		if (this.noticeTurn?.operationId !== operation.id) {
+			this.noticeTurn = { operationId: operation.id, id: operation.id, fenced: false };
+		}
+		return this.noticeTurn;
 	}
 
 	/** The message the running turn is streaming. */
@@ -368,17 +382,18 @@ export class SessionEvents {
 					this.host.extensionServices().invalidate();
 				// A stop on a final response, a policy, or a tool fences the host input its turn produced
 				// (work notices, late diagnostics); the turn proceeds once that input is withdrawn.
-				const turnId = this.host.turnId();
+				const turn = this.currentNoticeTurn;
 				if (
-					turnId !== undefined &&
+					turn &&
 					(event.requestAuthority === "final_response" ||
 						event.stopReason === "policy" ||
 						event.stopReason === "tool")
 				) {
+					turn.fenced = true;
 					// A closed conversation delivers nothing more.
 					await this.host
 						.conversation()
-						.fenceTurn(turnId)
+						.fenceTurn(turn.id)
 						.catch(() => undefined);
 				}
 				return;
@@ -499,6 +514,14 @@ export class SessionEvents {
 			// authorization records behind; no record outlives its run.
 			this.host.turnPolicy().clearRunRecords();
 			this.host.jobs().clearRunRecords();
+		}
+		// Retries keep the fence. Only a committed delivery starts fresh work, without unfencing old jobs.
+		if (event.type === "delivery_start" && event.deliveryId !== undefined) {
+			const turn = this.currentNoticeTurn;
+			if (turn?.fenced) {
+				turn.id = event.deliveryId;
+				turn.fenced = false;
+			}
 		}
 		if (event.type === "turn_start") this.host.compaction().recordRequest(this.host.conversation().operation?.id);
 		if (this.host.isLost()) return;

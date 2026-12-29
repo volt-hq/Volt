@@ -168,6 +168,9 @@ const HOST_INPUT: ClientInputPayload = { message: "", images: [] };
 /** Fenced turns remembered for host input that arrives after its turn was fenced; the oldest is forgotten first. */
 const FENCED_TURNS_MAX = 32;
 
+/** Both retry and historical replay need the request's authority, even after compaction. */
+const FINAL_RESPONSE_DIAGNOSTIC = "runtime_final_response";
+
 interface DeliveryMeta {
 	readonly kind: AgentDeliveryKind;
 	readonly clientMessageId?: string;
@@ -1316,6 +1319,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				start = next;
 			}
 		} finally {
+			if (run.signal.aborted && this.continuation?.requestAuthority === "final_response")
+				this.continuation = undefined;
 			if (run.retryAttempt > 0) void this.publishRetryEnd(run, false, "Retry cancelled");
 			for (const clientMessageId of run.deliveredInputs) {
 				const waiter = this.inputWaiters.get(clientMessageId);
@@ -1337,7 +1342,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			run.holdPrompts = false;
 			if (this.continuation === undefined && this.inbox.hasPending("prompt")) return this.continueStart();
 		}
-		return this.continuesForInput(run) ? this.continueStart() : undefined;
+		if (!this.continuesForInput(run)) return undefined;
+		// A failed final request with no recovery ended the run. Mark the first queued
+		// delivery as fresh input, even when it is a custom notice rather than a user message.
+		if (run.stopDecision === undefined && run.request?.boundary.requestAuthority === "final_response") {
+			run.committedDelivery = false;
+		}
+		return this.continueStart();
 	}
 
 	/**
@@ -1388,7 +1399,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				return undefined;
 			}
 			run.retryRequest = true;
-			return this.retryStart();
+			return this.retryStart(followUp.message);
 		}
 		return await this.compactAndResume(run, followUp.compaction);
 	}
@@ -1410,7 +1421,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			run.retryRequest = true;
 			run.holdPrompts = at === "start";
 			if (lengthStop) run.dropEntryId = compaction.entryId;
-			return this.retryStart();
+			return this.retryStart(message);
 		}
 		return resume === undefined ? undefined : this.continueStart();
 	}
@@ -1421,10 +1432,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		return this.publish({ type: "retry_end", attempt, success, ...(error === undefined ? {} : { error }) });
 	}
 
-	private retryStart(): DispatchStart {
+	private retryStart(message: AssistantMessage): DispatchStart {
 		return {
 			firstDecision: true,
-			requestAuthority: this.continuation?.requestAuthority ?? "provider",
+			// Only a scheduled retry repeats the failed request. Queued input starts fresh.
+			requestAuthority: message.diagnostics?.some((d) => d.type === FINAL_RESPONSE_DIAGNOSTIC)
+				? "final_response"
+				: (this.continuation?.requestAuthority ?? "provider"),
 			providerRequestPending: true,
 			drainFollowUpsFirst: false,
 		};
@@ -1510,10 +1524,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			const resolved: AgentLoopNextAction =
 				action.type === "pause" ? { ...action, requestAuthority } : { type: "request", reason: "final_response" };
 			await this.publish({ type: "next_action_resolved", action: resolved, requestAuthority });
-			this.continuation = {
-				requestAuthority,
-				providerRequestPending: action.type === "pause" ? providerRequestPending : true,
-			};
+			this.continuation = action.type === "pause" ? { requestAuthority, providerRequestPending } : undefined;
 			return resolved;
 		}
 
@@ -2217,6 +2228,15 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 						}
 						message = this.withAbortDiagnostic(replacement, run);
 					}
+				}
+				// Stamp each reply after hooks. A successful retry may no longer be adjacent
+				// to the tool result, and a hook cannot grant or erase final-response authority.
+				if (message.role === "assistant") {
+					const diagnostics = message.diagnostics?.filter((d) => d.type !== FINAL_RESPONSE_DIAGNOSTIC) ?? [];
+					if (run.request?.boundary.requestAuthority === "final_response") {
+						diagnostics.push({ type: FINAL_RESPONSE_DIAGNOSTIC, timestamp: message.timestamp });
+					}
+					if (message.diagnostics || diagnostics.length) message = { ...message, diagnostics };
 				}
 				const [entry] = await this.commit((drafts) => drafts.add(this.messageEntryBody(message)));
 				if (message.role === "assistant") run.lastAssistantEntryId = entry?.id;

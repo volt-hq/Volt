@@ -233,17 +233,53 @@ it("#1843 says why the default store cannot be read for a full ID", { timeout: C
 	);
 });
 
-it("#1843 keeps the messages for an unknown ID and an open conversation", { timeout: CLI_TIMEOUT_MS }, async () => {
+it(
+	"#1843 explains an open conversation in print, JSON and RPC and keeps the unknown ID error",
+	{ timeout: CLI_TIMEOUT_MS },
+	async () => {
+		const dirs = createCliDirs();
+		const manager = await SessionManager.create(dirs.projectDir, getDefaultSessionDirPath(dirs.agentDir));
+		try {
+			await manager.logWriter.appendMessage({ role: "user", content: "continue me", timestamp: Date.now() });
+			const id = manager.getSessionId();
+			const expected =
+				`Error: Session ${id} is open in another Volt process. Retry once that process closes the session. ` +
+				`If this is an interactive conversation, run volt --session ${id} to continue now, or select it in volt -r if listed. ` +
+				"Use the session's original working directory and the same --session-dir if you set one. " +
+				"Quitting or switching sessions only detaches your terminal. " +
+				"By default, the worker keeps the session open for 30 minutes after everyone leaves and all work ends. " +
+				"The lock does not prevent listing, searching, or exporting sessions.\n";
+			for (const args of [
+				["-c", "-p", "hi"],
+				["-p", "--session", id, "hi"],
+				["--mode", "json", "--session", id, "hi"],
+				["--mode", "rpc", "--session", id],
+			]) {
+				expect(await cliError(dirs, args), args.join(" ")).toBe(expected);
+			}
+			expect(await cliError(dirs, ["-p", "--session", "missing-id", "hi"])).toBe(
+				"No session found matching 'missing-id'\n",
+			);
+		} finally {
+			await manager.closePersistence();
+		}
+	},
+);
+
+it.each([
+	["draft", "--session"],
+	["task.jsonl", "--session-id"],
+])("#2034 suggests an exact ID for the unlisted session %s", { timeout: CLI_TIMEOUT_MS }, async (id, option) => {
 	const dirs = createCliDirs();
-	const manager = await SessionManager.create(dirs.projectDir, getDefaultSessionDirPath(dirs.agentDir));
+	const manager = await SessionManager.create(dirs.projectDir, dirs.sessionDir, { id });
 	try {
-		const id = manager.getSessionId();
-		expect(await cliError(dirs, ["-p", "--session", id, "hi"])).toBe(
-			`Error: Session ${id} is open in another Volt process. Quit that session there (or switch it to another session), then retry. Listing, searching, and exporting it still work.\n`,
+		expect(await SessionManager.list(dirs.projectDir, dirs.sessionDir)).toEqual([]);
+		const error = await cliError(dirs, ["-p", "--session-dir", dirs.sessionDir, option, id, "hi"]);
+		expect(error).toContain(
+			`run volt ${option} ${id} to continue now, or select it in volt -r if listed. ` +
+				"Use the session's original working directory and the same --session-dir if you set one.",
 		);
-		expect(await cliError(dirs, ["-p", "--session", "missing-id", "hi"])).toBe(
-			"No session found matching 'missing-id'\n",
-		);
+		expect(error).toContain("The lock does not prevent listing, searching, or exporting sessions.");
 	} finally {
 		await manager.closePersistence();
 	}

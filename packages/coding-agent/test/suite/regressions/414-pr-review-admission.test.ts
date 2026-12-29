@@ -38,6 +38,7 @@ import type { WorkerSpawnInput } from "../../../src/daemon/worker-registry.ts";
 import { WorkspaceSessions } from "../../../src/daemon/workspace-sessions.ts";
 import { WorktreeManager } from "../../../src/daemon/worktree-manager.ts";
 import { openTestHost } from "../../utilities/host-client.ts";
+import { writeDaemonStateFile } from "../../utilities/iroh-host-state.ts";
 import { anchorLiveReviewRun } from "../../utilities/review-runs.ts";
 import { createHarness } from "../harness.ts";
 import { inertKeepAwake } from "../in-process-worker-launcher.ts";
@@ -243,6 +244,8 @@ async function fixture(nested = false, workspaceName = "project") {
 		/** A worker opens the stored conversation its spawn names, with the spawn's cwd. */
 		const openWorker = vi.fn(async (spec: WorkerSpawnInput): Promise<TestWorker> => {
 			if (spec.origin !== "phone") throw new Error("A phone's open spawns a phone's worker");
+			// Publish the daemon's worktree snapshot where a prepared worker reads it.
+			await writeDaemonStateFile(agentDir, await state.getState());
 			const opened = await openTestHost(factory, {
 				sessionManager: await SessionManager.open(spec.session),
 				cwd: spec.cwd,

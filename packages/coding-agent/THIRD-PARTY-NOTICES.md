@@ -74,7 +74,7 @@ provide remote/iOS access. Use the npm package or a source checkout for those
 features.
 
 `@hansjm10/volt-tui` and `@hansjm10/volt-coding-agent` require
-`@hansjm10/volt-image@0.2.2` (MIT OR Apache-2.0), Volt's pure-Rust Node-API
+`@hansjm10/volt-image@0.2.3` (MIT OR Apache-2.0), Volt's pure-Rust Node-API
 image probing, resizing, PNG conversion, and terminal graphics encoder; npm
 selects its optional native platform package across all eight supported targets,
 and standalone archives stage the matching platform prebuild under

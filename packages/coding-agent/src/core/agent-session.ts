@@ -59,7 +59,13 @@ import {
 	type GoalState,
 	type GoalUpdate,
 } from "./goal.ts";
-import { checkGoal, GOAL_CHECK_TOOL_NAMES, type GoalCheck, goalCommands } from "./goal-check.ts";
+import {
+	checkGoal,
+	GOAL_CHECK_TOOL_NAMES,
+	type GoalCheck,
+	type GoalCheckProgressCallback,
+	goalCommands,
+} from "./goal-check.ts";
 import { GoalCheckEvidence } from "./goal-check-evidence.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
@@ -500,7 +506,7 @@ export class AgentSession {
 		work: () => this._conversation.work,
 		state: () => this.sessionManager.getConversationState(),
 		live: () => this.liveState,
-		turnId: () => this._turnId,
+		turnId: () => this._events.turnId,
 		runningChanged: () => {
 			this._activityChanged();
 			this._jobs.runtime.changed();
@@ -669,7 +675,7 @@ export class AgentSession {
 			turnActive: () => this._turnActive,
 			generation: () => this._generation(),
 			isReviewDiscussion: () => this.isReviewDiscussion,
-			checkGoal: (goal, validate, signal) => this._checkGoal(config.createSession, goal, validate, signal),
+			checkGoal: (...args) => this._checkGoal(config.createSession, ...args),
 			trackAncillaryWork: (work) => this._trackAdmittedAncillaryWork(work),
 			planningChanged: () => {
 				this._goalEvidence.planningChanged(this._planning.current.goal);
@@ -770,6 +776,7 @@ export class AgentSession {
 				liveState: this.liveState,
 				hostActions: this._hostActions,
 				conversation: () => this._conversation,
+				turnId: () => this._events.turnId,
 				turnPolicy: () => this._turnPolicy,
 				sessionWriter: () => this._sessionWriter,
 				extensions: () => this._extensions,
@@ -921,7 +928,6 @@ export class AgentSession {
 			providerStream: () => this._providerStream,
 			jobs: () => this._jobs,
 			work: () => this._work,
-			turnId: () => this._turnId,
 			promptCache: () => this._promptCache,
 			turnPolicy: () => this._turnPolicy,
 			bash: () => this._bash,
@@ -1384,12 +1390,6 @@ export class AgentSession {
 	 */
 	get hostActions(): HostActions {
 		return this._hostActions;
-	}
-
-	/** The running turn's operation id, if a turn runs: work started meanwhile belongs to it. */
-	private get _turnId(): string | undefined {
-		const operation = this._conversation?.operation;
-		return operation?.kind === "turn" ? operation.id : undefined;
 	}
 
 	/**
@@ -2027,15 +2027,16 @@ export class AgentSession {
 	}
 
 	/** Have `goal` checked in a separate session; resolves once what the check decided commits, or it failed. */
-	finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
-		return this._planning.finishGoal(goal, signal);
+	finishGoal(goal: GoalState, signal?: AbortSignal, onProgress?: GoalCheckProgressCallback): Promise<GoalFinish> {
+		return this._planning.finishGoal(goal, signal, onProgress);
 	}
 
 	private async _checkGoal(
 		createSession: AgentSessionConfig["createSession"],
 		goal: GoalState,
 		validate: (gaps: readonly GoalGap[]) => GoalState,
-		signal: AbortSignal | undefined,
+		signal?: AbortSignal,
+		onProgress?: GoalCheckProgressCallback,
 	): Promise<GoalCheck> {
 		const { model } = this;
 		if (createSession === undefined) throw new Error("this session cannot open the one that checks a goal");
@@ -2082,6 +2083,7 @@ export class AgentSession {
 			},
 			validate,
 			...(signal === undefined ? {} : { signal }),
+			...(onProgress === undefined ? {} : { onProgress }),
 			createSession: async (options) => {
 				const checker = await createSession(options);
 				checker.session._compaction.isGoalChecker = true;
@@ -2423,7 +2425,7 @@ export class AgentSession {
 		this._abortQueueDelivery = queueDelivery;
 		const releaseAdmission = this._admissionGate.suspend();
 		this._extensionServices.invalidate();
-		const turnId = this._turnId;
+		const turnId = this._events.turnId;
 		let resolveAbort!: () => void;
 		let rejectAbort!: (error: unknown) => void;
 		const drain = new Promise<void>((resolve, reject) => {

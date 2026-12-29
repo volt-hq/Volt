@@ -364,6 +364,12 @@ export function getPlanLeafSteps(plan: Pick<PlanState, "steps">): PlanItem[] {
 	return plan.steps.flatMap((step) => step.substeps ?? [step]);
 }
 
+/** The phase to commit on approval or after a validated progress update. */
+export function getPlanExecutionPhase(plan: Pick<PlanState, "steps">): "active" | "completed" {
+	const leaves = getPlanLeafSteps(plan);
+	return leaves.length > 0 && leaves.every((leaf) => leaf.status === "completed") ? "completed" : "active";
+}
+
 /** Validate the current execution cursor, not historical planning snapshots. */
 export function assertSequentialPlanExecution(plan: PlanState): void {
 	const leaves = getPlanLeafSteps(plan);

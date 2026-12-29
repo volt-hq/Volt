@@ -1,11 +1,11 @@
 import { realpath, stat } from "node:fs/promises";
-import { basename } from "node:path";
 import { discoverGitWorktree, getGitRepositoryDisplayName } from "../core/git-repository.ts";
 import type { PrReviewPlacement } from "../core/pr-review-placement.ts";
 import type { IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import type { ControlRequest } from "./control-protocol.ts";
 import { isPathInside } from "./workspace-directory.ts";
 import type { WorkspaceSession } from "./workspace-sessions.ts";
+import { worktreeDisplayName } from "./worktree-path.ts";
 
 type GitObservation = NonNullable<Extract<ControlRequest, { type: "change_observe" }>["gitContext"]>;
 
@@ -31,8 +31,8 @@ export async function resolveCheckoutPlacement(
 	const location = discoverGitWorktree(cwd);
 	if (!location) return null;
 	const commonGitDir = await realpath(location.commonGitDir);
-	let name = basename(location.worktreeRoot);
 	let managed = location.worktreeRoot === stored.placement.root ? stored.placement.worktree : undefined;
+	let name = worktreeDisplayName(location.worktreeRoot, managed?.id);
 	if (move?.id !== undefined) {
 		managed = worktrees.find(
 			(record) => record.workspaceName === stored.placement.workspace.name && record.id === move.id,
@@ -43,7 +43,7 @@ export async function resolveCheckoutPlacement(
 		if (target?.worktreeRoot !== cwd || (await realpath(target.commonGitDir)) !== commonGitDir) {
 			throw new Error("managed checkout does not belong to the session's repository");
 		}
-		name = basename(cwd);
+		name = worktreeDisplayName(cwd, managed.id);
 	} else if (move !== undefined) {
 		// An unmanaged move supplies only a display name. Discovery can read the shared refs from home.
 		name = move.name;

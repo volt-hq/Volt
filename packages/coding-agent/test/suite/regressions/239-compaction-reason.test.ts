@@ -42,11 +42,12 @@ async function createCompactionHarness(recorded: RecordedCompactionEvent[]): Pro
 	return harness;
 }
 
-async function createThresholdHarness(recorded: RecordedCompactionEvent[], tools?: AgentTool[]): Promise<Harness> {
+async function createThresholdHarness(recorded: RecordedCompactionEvent[], tools: AgentTool[] = []): Promise<Harness> {
 	return createHarness({
 		models: [{ id: "faux-1", contextWindow: 20_000, maxTokens: 100 }],
 		settings: { compaction: { reserveTokens: 15_000, keepRecentTokens: 1 } },
-		...(tools === undefined ? {} : { tools }),
+		// Keep the 5k retry budget independent of the default tool catalog's size.
+		tools,
 		extensionFactories: [recordingExtension(recorded)],
 	});
 }

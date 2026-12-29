@@ -890,13 +890,14 @@ describe("the keys of a work tab", () => {
 		const ended = await waitForScreen(tui, "cancelled · read-only", "[ Main ]", BAR);
 		expect(ended).not.toContain("1 agent ▴");
 		expect(ended).not.toContain("c cancel");
+		await session.work.waitForIdle();
 		expect([subagent(TASK)?.outcome, job()?.outcome]).toEqual(["cancelled", "cancelled"]);
 		expect(transcript(await waitForScreen(tui, "[aborted]")).at(-1)).toBe("[aborted] Operation aborted");
 		tui.terminal.sendInput(ESCAPE);
 		await expectMain(started);
 		await waitForScreenWithout(tui, "agent ▴", "[ Main ]");
 		// The agent hears nothing of it.
-		await new Promise((resolve) => setTimeout(resolve, 100));
+		await session.waitForIdle();
 		expect(session.messages.map((message) => message.role)).not.toContain("custom");
 		expect(session.isStreaming).toBe(false);
 		expect(harness.faux.state.callCount).toBe(calls);

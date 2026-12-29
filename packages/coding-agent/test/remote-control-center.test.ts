@@ -21,7 +21,9 @@ import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import type { ControlEvent, ControlRelayCredentialStatus, ControlResponse } from "../src/daemon/control-protocol.ts";
 import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "../src/daemon/remote-tool-status.ts";
+import { ensureDaemonRunning, probeDaemon, waitForDaemonExit } from "../src/daemon/spawn.ts";
 import {
+	createRemoteControlBackend,
 	type RemoteControlBackend,
 	RemoteControlCenterComponent,
 	RemoteControlRequestError,
@@ -29,6 +31,7 @@ import {
 	type RemotePairingHandle,
 } from "../src/modes/interactive/components/remote-control-center.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+import { createDaemonHarness } from "./suite/daemon-harness.ts";
 import { decodeRgbaPng } from "./utilities/test-images.ts";
 
 type RemoteStatus = Extract<ControlResponse, { type: "status_result" }>;
@@ -84,6 +87,7 @@ function status(overrides: Partial<RemoteStatus> = {}): RemoteStatus {
 				workspaceName: "volt",
 				sessionIds: ["session-current"],
 				clients: { local: 1, remote: 1 },
+				sessionClients: { sessionId: "session-current", local: 1, remote: 1 },
 			},
 		],
 		remoteTransport: { state: "ready", wrapperVersion: "1.1.1-volt.2" },
@@ -109,6 +113,7 @@ function status(overrides: Partial<RemoteStatus> = {}): RemoteStatus {
 class FakeBackend implements RemoteControlBackend {
 	snapshot: RemoteControlSnapshot;
 	nextSnapshot: RemoteControlSnapshot | undefined;
+	loadCalls: (string | undefined)[] = [];
 	startCalls = 0;
 	regenerateCalls = 0;
 	recoverCalls: string[] = [];
@@ -134,7 +139,8 @@ class FakeBackend implements RemoteControlBackend {
 		this.snapshot = snapshot;
 	}
 
-	async load(): Promise<RemoteControlSnapshot> {
+	async load(sessionId?: string): Promise<RemoteControlSnapshot> {
+		this.loadCalls.push(sessionId);
 		if (this.nextSnapshot) {
 			this.snapshot = this.nextSnapshot;
 			this.nextSnapshot = undefined;
@@ -278,7 +284,8 @@ class DeferredPairBackend extends FakeBackend {
 	}
 }
 
-function createComponent(backend: FakeBackend, rows = 36, currentPath = "/tmp/volt") {
+function createComponent(backend: RemoteControlBackend, rows = 36, currentPath = "/tmp/volt") {
+	let currentSessionId: string | undefined = "session-current";
 	const requestRender = vi.fn();
 	const onClose = vi.fn();
 	const copied: string[] = [];
@@ -286,7 +293,7 @@ function createComponent(backend: FakeBackend, rows = 36, currentPath = "/tmp/vo
 		getTerminalRows: () => rows,
 		getCurrentWorkspaceName: () => "volt",
 		getCurrentWorkspacePath: () => currentPath,
-		currentSessionId: "session-current",
+		getCurrentSessionId: () => currentSessionId,
 		requestRender,
 		copyText: async (text) => {
 			copied.push(text);
@@ -298,6 +305,9 @@ function createComponent(backend: FakeBackend, rows = 36, currentPath = "/tmp/vo
 		requestRender,
 		onClose,
 		copied,
+		setCurrentSessionId: (value: string | undefined) => {
+			currentSessionId = value;
+		},
 		setRows: (value: number) => {
 			rows = value;
 		},
@@ -391,6 +401,90 @@ describe("RemoteControlCenterComponent", () => {
 		expect(text).toContain("Detached runtime retention: 30m");
 		expect(text).toContain("Jordan's iPhone");
 		expect(text).toContain("/tmp/volt");
+	});
+
+	it("shows only the displayed session's attachments over the daemon control socket (#2033)", async () => {
+		const harness = await createDaemonHarness();
+		const backend = createRemoteControlBackend(
+			{ ensure: ensureDaemonRunning, probe: (agentDir) => probeDaemon(agentDir), waitForExit: waitForDaemonExit },
+			harness.agentDir,
+		);
+		const { component, setCurrentSessionId } = createComponent(backend, 48, harness.workspacePath);
+		const check = async (sessionId: string, conversation: string, total: string) => {
+			const { workers } = await harness.status();
+			expect(workers).toHaveLength(1);
+			expect(workers[0]).not.toHaveProperty("sessionClients");
+			setCurrentSessionId(sessionId);
+			await component.start();
+			const lines = component.render(180).lines.map((line) => stripAnsi(line).trim());
+			expect(lines).toContain(`This conversation: worker pid ${process.pid} · live · ${conversation} attached`);
+			expect(lines[lines.indexOf("WORKERS") + 1]).toContain(
+				` · pid ${process.pid} · live · opened by phone · ${total} attached`,
+			);
+			expect(lines).toContain("0 attached phones · 0 paired devices · 0 revoked");
+			expect((await harness.status()).workers).toEqual(workers);
+		};
+		try {
+			const alpha = await harness.createSession();
+			const first = await harness.openWorker(alpha, { attach: "local" });
+			const leaveAlpha = first.worker.attach("local");
+			await check(alpha.sessionId, "2 terminals, 0 phones", "2 terminals, 0 phones");
+
+			leaveAlpha();
+			const beta = await harness.createSession();
+			const second = await harness.openWorker(beta, { attach: "local" });
+			await check(alpha.sessionId, "1 terminal, 0 phones", "2 terminals, 0 phones");
+			await check(beta.sessionId, "1 terminal, 0 phones", "2 terminals, 0 phones");
+
+			const leavePhone = first.worker.attach("remote");
+			second.worker.attach("remote");
+			second.worker.attach("remote");
+			await check(alpha.sessionId, "1 terminal, 1 phone", "2 terminals, 3 phones");
+			await check(beta.sessionId, "1 terminal, 2 phones", "2 terminals, 3 phones");
+			first.release();
+			leavePhone();
+			await check(alpha.sessionId, "0 terminals, 0 phones", "1 terminal, 2 phones");
+		} finally {
+			component.dispose();
+			await harness.dispose();
+		}
+	});
+
+	it("refreshes the displayed session without falling back to stale or worker-wide counts", async () => {
+		const worker = {
+			...status().workers[0]!,
+			sessionIds: ["session-current", "other"],
+			clients: { local: 3, remote: 1 },
+		};
+		const backend = new FakeBackend({ kind: "online", status: status({ workers: [worker] }) });
+		const { component, setCurrentSessionId } = createComponent(backend);
+		const conversation = () =>
+			component
+				.render(120)
+				.lines.map(stripAnsi)
+				.find((line) => line.includes("This conversation:"))
+				?.trim();
+		const refresh = async (sessionClients?: typeof worker.sessionClients) => {
+			backend.nextSnapshot = { kind: "online", status: status({ workers: [{ ...worker, sessionClients }] }) };
+			selectAction(component, "Refresh status");
+			await settle();
+		};
+		const prefix = "This conversation: worker pid 4242 · live · ";
+		await component.start();
+		expect(conversation()).toBe(`${prefix}1 terminal, 1 phone attached`);
+		setCurrentSessionId("other");
+		expect(conversation()).toBe(`${prefix}attachment counts unavailable`);
+		await refresh({ sessionId: "other", local: 2, remote: 0 });
+		expect(conversation()).toBe(`${prefix}2 terminals, 0 phones attached`);
+		setCurrentSessionId("session-current");
+		await refresh({ sessionId: "session-current", local: 1, remote: 0 });
+		expect(conversation()).toBe(`${prefix}1 terminal, 0 phones attached`);
+		await refresh();
+		expect(conversation()).toBe(`${prefix}attachment counts unavailable`);
+		setCurrentSessionId("missing");
+		await refresh();
+		expect(conversation()).toBe("This conversation: no worker reported by the daemon");
+		expect(backend.loadCalls).toEqual(["session-current", "other", "session-current", "session-current", "missing"]);
 	});
 
 	describe("headless tool policy", () => {
@@ -973,9 +1067,13 @@ describe("RemoteControlCenterComponent", () => {
 		});
 		const { component } = createComponent(backend, 45);
 		await component.start();
-		const text = component.render(200).lines.map(stripAnsi).join("\n");
+		const defaultGrant = `Tools: ${DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").join(", ")} (default)`;
+		const text = component
+			.render(visibleWidth(defaultGrant) + 10)
+			.lines.map(stripAnsi)
+			.join("\n");
 
-		expect(text).toContain(`Tools: ${DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").join(", ")} (default)`);
+		expect(text).toContain(defaultGrant);
 		expect(text).toContain("Tools: none");
 	});
 

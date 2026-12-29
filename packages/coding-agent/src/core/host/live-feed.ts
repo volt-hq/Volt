@@ -26,6 +26,7 @@ import { type AssistantMessageEvent, type DeepReadonly, modelsAreEqual } from "@
 import { HOST_NOTICE_SOURCE, type LiveItem, type LiveToolPartial, type LiveValue } from "@hansjm10/volt-protocol";
 import type { AgentSession, AgentSessionEvent } from "../agent-session.ts";
 import { liveIntentAvailability } from "../protocol/intents/state.ts";
+import { isTerminalClientInputState } from "../session-entry-codec.ts";
 import type { CommittedSessionEntry } from "../session-manager.ts";
 import { ArgumentPresentations, ToolPresentationState } from "../ui/presentation-state.ts";
 import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, usesAnthropicSubscription } from "./host-notices.ts";
@@ -472,6 +473,16 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 	const unsubscribers: Array<() => void> = [];
 	unsubscribers.push(session.subscribe(onEvent, { monitorGitContext: false }));
 	unsubscribers.push(session.sessionManager.subscribeEntries(onEntry));
+	// Host-only input records can clear the queue after the session went idle.
+	// Clients need an idle phase covering that commit, even if the phase is unchanged.
+	unsubscribers.push(
+		session.sessionManager.subscribeOrdinal((ordinal) => {
+			const entry = session.sessionManager.getCommittedEntryAt(ordinal);
+			if (entry?.type !== "client_input_state" || !isTerminalClientInputState(entry.state) || session.isBusy) return;
+			published.delete("phase");
+			updatePhase();
+		}),
+	);
 	unsubscribers.push(
 		session.subscribeActivity(() => {
 			updatePhase();

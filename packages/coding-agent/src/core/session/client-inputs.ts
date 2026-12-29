@@ -567,10 +567,15 @@ export class SessionClientInputs {
 
 	/** Map a conversation's input errors to the session's. */
 	inputError(error: unknown): Error {
-		if (error instanceof ConversationError && error.code === "client_input_conflict") {
-			return new ClientInputConflictError(`client_input_conflict: ${error.message}`);
+		try {
+			if (error instanceof ConversationError && error.code === "client_input_conflict") {
+				return new ClientInputConflictError(`client_input_conflict: ${error.message}`);
+			}
+			return error instanceof Error ? error : new Error(String(error));
+		} catch {
+			// Even a thrown value that cannot be inspected or stringified must reach input settlement.
+			return new Error("Client input failed");
 		}
-		return error instanceof Error ? error : new Error(String(error));
 	}
 
 	/**

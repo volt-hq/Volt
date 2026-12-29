@@ -1078,7 +1078,7 @@ describe("InteractiveMode plan pane integration", () => {
 	});
 });
 
-describe("InteractiveMode finished plan closing", () => {
+describe("InteractiveMode plan closing", () => {
 	beforeAll(() => {
 		setKeybindings(new KeybindingsManager());
 	});
@@ -1086,7 +1086,8 @@ describe("InteractiveMode finished plan closing", () => {
 	const prototype = (
 		InteractiveMode as unknown as {
 			prototype: {
-				closeFinishedPlan: (this: unknown) => Promise<void>;
+				closePlan: (this: unknown) => Promise<void>;
+				discardDraft: (this: unknown, plan: ReturnType<typeof planState>) => Promise<void>;
 				handlePlanDetailsAction: (this: unknown, action: string) => Promise<void>;
 				handlePlanningStateChanged: (this: unknown, planning: unknown) => void;
 				refreshPlanningUi: (this: unknown, planning?: unknown) => void;
@@ -1104,7 +1105,13 @@ describe("InteractiveMode finished plan closing", () => {
 			planning: () => ({ mode: "build", plan }),
 			runActive: () => isStreaming,
 			// The TUI's client: plan actions go out as intents.
-			store: { client: { intent } },
+			store: {
+				conversation: "original",
+				state: { ordinal: 12 },
+				client: { intent, sessionGeneration: "log", caughtUp: async () => {} },
+			},
+			discardDraft: prototype.discardDraft,
+			showExtensionSelector: vi.fn(async () => "Discard Draft"),
 			closePlanDetails: vi.fn(),
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
@@ -1115,7 +1122,8 @@ describe("InteractiveMode finished plan closing", () => {
 	test("discards completed and handed-off plans at their exact revision", async () => {
 		for (const phase of ["completed", "handed_off"]) {
 			const fakeThis = closeFixture(planState(phase));
-			await prototype.closeFinishedPlan.call(fakeThis);
+			await prototype.closePlan.call(fakeThis);
+			expect(fakeThis.showExtensionSelector).not.toHaveBeenCalled();
 			expect(fakeThis.closePlanDetails).toHaveBeenCalledTimes(1);
 			expect(fakeThis.store.client.intent).toHaveBeenCalledExactlyOnceWith("plan_discard", {
 				planId: "plan-1",
@@ -1126,23 +1134,35 @@ describe("InteractiveMode finished plan closing", () => {
 		}
 	});
 
-	test("refuses unfinished plans and streaming runs without discarding", async () => {
+	test("refuses a missing or changed conversation even with the same draft", async () => {
+		for (const conversation of [undefined, "another"]) {
+			const fixture = closeFixture(planState("draft"));
+			const closing = prototype.closePlan.call(fixture);
+			expect(fixture.showExtensionSelector).toHaveBeenCalledOnce();
+			Object.assign(fixture.store, { conversation });
+			await closing;
+			expect(fixture.store.client.intent).not.toHaveBeenCalled();
+			expect(fixture.showStatus).not.toHaveBeenCalled();
+			expect(fixture.showWarning).toHaveBeenCalledWith(expect.stringContaining("changed"));
+		}
+	});
+
+	test("refuses ready and active plans and streaming runs without discarding", async () => {
 		const cases = [
-			{ plan: planState("draft"), streaming: false, warning: "still a draft" },
 			{ plan: planState("ready"), streaming: false, warning: "Execute Plan or Change Plan" },
 			{ plan: planState("active"), streaming: false, warning: "returns it to draft" },
 			{ plan: planState("completed"), streaming: true, warning: "Wait for the current run to finish" },
 		];
 		for (const { plan, streaming, warning } of cases) {
 			const fakeThis = closeFixture(plan, streaming);
-			await prototype.closeFinishedPlan.call(fakeThis);
+			await prototype.closePlan.call(fakeThis);
 			expect(fakeThis.store.client.intent).not.toHaveBeenCalled();
 			expect(fakeThis.closePlanDetails).not.toHaveBeenCalled();
 			expect(fakeThis.showWarning).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(warning));
 		}
 
 		const empty = closeFixture(null);
-		await prototype.closeFinishedPlan.call(empty);
+		await prototype.closePlan.call(empty);
 		expect(empty.store.client.intent).not.toHaveBeenCalled();
 		expect(empty.showStatus).toHaveBeenCalledWith("No plan to close");
 	});
@@ -1151,10 +1171,10 @@ describe("InteractiveMode finished plan closing", () => {
 		setKeybindings(new KeybindingsManager({ "app.mode.toggle": "alt+m", "app.plan.togglePane": "alt+x" }));
 		try {
 			const active = closeFixture(planState("active"));
-			await prototype.closeFinishedPlan.call(active);
+			await prototype.closePlan.call(active);
 			expect(active.showWarning.mock.calls[0]?.[0]).toMatch(/(alt|option)\+m/);
 			const ready = closeFixture(planState("ready"));
-			await prototype.closeFinishedPlan.call(ready);
+			await prototype.closePlan.call(ready);
 			expect(ready.showWarning.mock.calls[0]?.[0]).toMatch(/(alt|option)\+x/);
 		} finally {
 			setKeybindings(new KeybindingsManager());
@@ -1164,15 +1184,18 @@ describe("InteractiveMode finished plan closing", () => {
 	test("reports discard failures as errors", async () => {
 		const fakeThis = closeFixture(planState("completed"));
 		fakeThis.store.client.intent.mockRejectedValue(new Error("Plan revision is stale"));
-		await prototype.closeFinishedPlan.call(fakeThis);
+		await prototype.closePlan.call(fakeThis);
 		expect(fakeThis.showError).toHaveBeenCalledWith("Plan revision is stale");
 		expect(fakeThis.showStatus).not.toHaveBeenCalledWith("Plan closed");
 	});
 
-	test("routes the Close Plan action to the finished-plan close path", async () => {
-		const fakeThis = { ...closeFixture(planState("completed")), closeFinishedPlan: vi.fn() };
-		await prototype.handlePlanDetailsAction.call(fakeThis, "close");
-		expect(fakeThis.closeFinishedPlan).toHaveBeenCalledTimes(1);
+	test.each([
+		["close", "completed"],
+		["discard", "draft"],
+	])("routes %s to the command's close path", async (action, phase) => {
+		const fakeThis = { ...closeFixture(planState(phase)), closePlan: vi.fn() };
+		await prototype.handlePlanDetailsAction.call(fakeThis, action);
+		expect(fakeThis.closePlan).toHaveBeenCalledTimes(1);
 		expect(fakeThis.showWarning).not.toHaveBeenCalled();
 		expect(fakeThis.closePlanDetails).not.toHaveBeenCalled();
 	});

@@ -274,12 +274,22 @@ function shellEnded(value: ShellValue): boolean {
 	return value.exitCode !== undefined || value.cancelled === true || value.durationMs !== undefined;
 }
 
+const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
 function textOf(content: string | readonly (TextContent | ImageContent)[]): string {
 	if (typeof content === "string") return content;
 	return content
 		.filter((block): block is TextContent => block.type === "text")
 		.map((block) => block.text)
 		.join("");
+}
+
+function imagesOf(content: string | readonly (TextContent | ImageContent)[]): ImageContent[] {
+	if (typeof content === "string") return [];
+	return content.filter(
+		(block): block is ImageContent =>
+			block.type === "image" && block.data.length > 0 && IMAGE_MIME_TYPES.has(block.mimeType),
+	);
 }
 
 /** A tool item's presentation. */
@@ -348,6 +358,8 @@ export class TranscriptView {
 	private log = 0;
 	/** Assistant message rows, by entry id. */
 	private readonly assistants = new Map<string, AssistantMessageComponent>();
+	/** User message rows, by entry id. */
+	private readonly users = new Map<string, UserMessageComponent>();
 	/** The reply of a folded turn as the fold shows it, without its thinking, by the row it replaces. */
 	private readonly replies = new Map<AssistantMessageComponent, AssistantMessageComponent>();
 	/** The summary rows of folded turns, by turn id. */
@@ -417,10 +429,17 @@ export class TranscriptView {
 			row.setShowImages(this.host.showImages());
 			row.setImageWidthCells(this.host.imageWidthCells());
 		}
+		for (const user of this.users.values()) {
+			user.setShowImages(this.host.showImages());
+			user.setImageWidthCells(this.host.imageWidthCells());
+		}
 		// The Markdown theme reads the indentation as it draws: what is drawn already has to draw again.
 		this.container.invalidate();
 		// While no turn folds, the rows do not hold the replies kept for the folds.
 		for (const reply of this.replies.values()) reply.invalidate();
+		// Image settings can replace the gallery a fold shows in place of a tool card.
+		this.foldedFor = undefined;
+		this.placeFolds();
 		this.container.recutCommitPoint();
 		this.host.ui.requestRender();
 		return true;
@@ -465,6 +484,7 @@ export class TranscriptView {
 			return;
 		}
 		for (const entry of next.slice(0, this.rendered.length)) this.represent(entry);
+		this.foldedFor = undefined;
 		for (const entry of next.slice(this.rendered.length)) this.append(entry, false);
 		this.rendered = [...next];
 		this.showLive([]);
@@ -521,7 +541,8 @@ export class TranscriptView {
 				}
 				for (const block of message.content) {
 					const row = block.type === "toolCall" ? this.tools.get(block.id) : undefined;
-					if (row !== undefined) hidden.push(row);
+					if (row?.finalGallery) replaced.set(row, row.finalGallery);
+					else if (row !== undefined) hidden.push(row);
 				}
 			}
 			for (const entryId of turn.diagnostics) {
@@ -587,8 +608,10 @@ export class TranscriptView {
 		this.liveShell = undefined;
 		this.committedShellCommand = undefined;
 		for (const row of this.tools.values()) row.dispose();
+		for (const user of this.users.values()) user.dispose();
 		for (const message of this.messages.values()) message.dispose();
 		this.tools.clear();
+		this.users.clear();
 		this.committed.clear();
 		this.messages.clear();
 		this.shownTools.clear();
@@ -698,20 +721,34 @@ export class TranscriptView {
 		switch (message.role) {
 			case "user": {
 				const text = textOf(message.content);
-				if (!text) return;
+				const images = imagesOf(message.content);
+				if (!text && images.length === 0) return;
 				if (this.container.children.length > 0) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
-				const skillBlock = parseSkillBlock(text);
+				const skillBlock = text ? parseSkillBlock(text) : null;
 				const user = { prompt: true, key: this.entryKey(entry.id, "user") };
+				const imageOptions = {
+					images,
+					showImages: this.host.showImages(),
+					imageWidthCells: this.host.imageWidthCells(),
+				};
 				if (!skillBlock) {
-					this.add(new UserMessageComponent(text, this.host.markdownTheme()), user);
+					const component = new UserMessageComponent(text, this.host.markdownTheme(), imageOptions);
+					this.users.set(entry.id, component);
+					this.add(component, user);
 					return;
 				}
 				this.addExpandable(new SkillInvocationMessageComponent(skillBlock, this.host.markdownTheme()), {
 					key: this.entryKey(entry.id, "skill"),
 				});
-				if (skillBlock.userMessage) {
+				if (skillBlock.userMessage || images.length > 0) {
 					this.add(new Spacer(1), { key: this.entryKey(entry.id, "skill-gap") });
-					this.add(new UserMessageComponent(skillBlock.userMessage, this.host.markdownTheme()), user);
+					const component = new UserMessageComponent(
+						skillBlock.userMessage ?? "",
+						this.host.markdownTheme(),
+						imageOptions,
+					);
+					this.users.set(entry.id, component);
+					this.add(component, user);
 				}
 				return;
 			}
@@ -727,6 +764,7 @@ export class TranscriptView {
 					state: "done",
 					isError: message.isError,
 					content: message.content,
+					finalImages: entry.view?.finalImages,
 					...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
 				});
 				return;
@@ -938,6 +976,7 @@ export class TranscriptView {
 			state: "done",
 			isError: result.isError,
 			content: result.content,
+			finalImages: entry.view?.finalImages,
 			...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
 		});
 	}

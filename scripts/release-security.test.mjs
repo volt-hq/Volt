@@ -970,9 +970,9 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 	]);
 	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-iroh"], undefined);
-	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-image"], "0.2.2");
+	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-image"], "0.2.3");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
-	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.2.2");
+	assert.equal(tuiManifest.dependencies["@hansjm10/volt-image"], "0.2.3");
 	assert.equal(tuiManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
 
 	for (const [path, rootPath, tuiPath] of [
@@ -1003,11 +1003,11 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 
 		const tui = lock.packages[tuiPath];
 		const imageWrapper = lock.packages["node_modules/@hansjm10/volt-image"];
-		assert.equal(root.dependencies["@hansjm10/volt-image"], "0.2.2", `${path} requires the volt-image wrapper in coding-agent`);
+		assert.equal(root.dependencies["@hansjm10/volt-image"], "0.2.3", `${path} requires the volt-image wrapper in coding-agent`);
 		assert.equal(root.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper in coding-agent`);
-		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.2.2", `${path} requires the volt-image wrapper`);
+		assert.equal(tui.dependencies["@hansjm10/volt-image"], "0.2.3", `${path} requires the volt-image wrapper`);
 		assert.equal(tui.optionalDependencies?.["@hansjm10/volt-image"], undefined, `${path} cannot omit volt-image wrapper`);
-		assert.equal(imageWrapper.version, "0.2.2");
+		assert.equal(imageWrapper.version, "0.2.3");
 		assert.equal(imageWrapper.optional, undefined, `${path} marks volt-image wrapper required`);
 		assert.match(imageWrapper.integrity, /^sha512-/);
 		const imageBindings = Object.entries(lock.packages).filter(([entryPath]) =>
@@ -2766,7 +2766,7 @@ test("standalone SEA coding-agent loads volt-image exclusively from its staged s
 	mkdirSync(poisonWrapperDir, { recursive: true });
 	writeFileSync(
 		join(poisonWrapperDir, "package.json"),
-		JSON.stringify({ name: "@hansjm10/volt-image", version: "0.2.2", main: "index.js" }),
+		JSON.stringify({ name: "@hansjm10/volt-image", version: "0.2.3", main: "index.js" }),
 	);
 	writeFileSync(
 		join(poisonWrapperDir, "index.js"),

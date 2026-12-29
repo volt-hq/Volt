@@ -7,7 +7,8 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -357,7 +358,9 @@ export async function createDaemonHarness(
 		try {
 			await stopServingFaux?.();
 		} finally {
-			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+			// Windows can briefly keep a stopped Git process's working directory busy.
+			// Unlike rmSync, async rm retries EBUSY on directories.
+			await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 		}
 	};
 

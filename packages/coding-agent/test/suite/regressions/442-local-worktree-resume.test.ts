@@ -37,7 +37,7 @@ import {
 } from "../../../src/daemon/worktree-manager.ts";
 import { main } from "../../../src/main.ts";
 import { connectTestClient, openTestHost, type TestClient } from "../../utilities/host-client.ts";
-import { createIrohRemoteHostStateFixture } from "../../utilities/iroh-host-state.ts";
+import { createIrohRemoteHostStateFixture, writeDaemonStateFile } from "../../utilities/iroh-host-state.ts";
 import { registerOnCreatedModelRegistries } from "../../utilities.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
@@ -91,7 +91,7 @@ async function fixture(archive = true) {
 	await session.logWriter.appendMessage({ role: "user", content: "Retained conversation", timestamp: Date.now() });
 	const ref = session.getSessionRef()!;
 	await session.closePersistence();
-	await manager.bindSession(workspace.name, record.id, ref.sessionId);
+	await manager.bindSession(workspace.name, record, ref.sessionId);
 	if (archive) {
 		expect(await manager.archiveDisposable(workspace.name, record.id)).toEqual({ removed: true });
 		expect(existsSync(record.path)).toBe(false);
@@ -234,25 +234,36 @@ describe("#442 local archived-worktree resume", () => {
 		expect(await f.manager.archiveDisposable(f.workspace.name, f.record.id)).toEqual({ removed: true });
 	});
 
-	it.each([false, true])(
-		"a conversation worker restores through its own daemon route, only an archived checkout (archived=%s)",
-		async (archive) => {
+	it.each(["prepared", "archived", "interrupted"])(
+		"a conversation worker restores through its own daemon route, only an archived checkout (%s)",
+		async (phase) => {
+			const archive = phase !== "prepared";
 			const f = await fixture(archive);
+			if (phase === "interrupted") {
+				const [archived] = await f.state.listWorktrees();
+				await f.state.upsertWorktree({
+					...archived,
+					checkoutArchive: { ...archived.checkoutArchive!, restoring: true },
+				});
+				git(f.source, "worktree", "add", "--no-checkout", f.record.path, f.record.branch);
+			}
 			const restores: string[] = [];
 			const route: SessionWorktreeDaemon = {
 				restore: async (sessionRef, cwd) => {
 					restores.push(cwd);
 					const release = await f.manager.acquireLocalSessionWorktree(f.workspace.name, sessionRef, cwd);
+					await writeDaemonStateFile(f.agentDir, await f.state.getState());
 					return async () => release();
 				},
 			};
 			const manager = await SessionManager.open(f.ref);
 			cleanups.push(() => closeLocalSessionManager(manager));
+			await writeDaemonStateFile(f.agentDir, await f.state.getState());
 			await restoreLocalSessionWorktree(manager, f.agentDir, route);
 			// A worker never reaches for a daemon of its own.
 			expect(f.ensureDaemon).not.toHaveBeenCalled();
 			expect(restores).toEqual(archive ? [f.record.path] : []);
-			expect(existsSync(f.record.path)).toBe(true);
+			expect(readFileSync(join(f.record.path, "value.txt"), "utf8")).toBe("base\n");
 			expect(await f.manager.archiveDisposable(f.workspace.name, f.record.id)).toEqual({
 				removed: false,
 				reason: "busy",
@@ -276,7 +287,7 @@ describe("#442 local archived-worktree resume", () => {
 
 	it("keeps exclusive runtime preparation separate from shared local pins", async () => {
 		const f = await fixture(false);
-		const preparation = await f.manager.beginRuntimePreparation(f.workspace.name, f.record.id, f.ref.sessionId);
+		const preparation = await f.manager.beginRuntimePreparation(f.workspace.name, f.record, f.ref.sessionId);
 		try {
 			await expect(f.manager.acquireLocalSessionWorktree(f.workspace.name, f.ref, f.record.path)).rejects.toThrow(
 				"unavailable for runtime preparation",
@@ -394,7 +405,7 @@ describe("#442 local archived-worktree resume", () => {
 		if (mode === "switch") await runtime.switchSession(f.ref);
 		expect(readFileSync(join(runtime.cwd, "value.txt"), "utf8")).toBe("base\n");
 		expect((await f.state.listWorktrees())[0].checkoutArchive).toBeUndefined();
-		await expect(f.manager.bindSession(f.workspace.name, f.record.id, f.ref.sessionId)).resolves.toBeUndefined();
+		await expect(f.manager.bindSession(f.workspace.name, f.record, f.ref.sessionId)).resolves.toBeUndefined();
 	});
 
 	it("protects startup and same-checkout replacements until switching away", async () => {
@@ -649,13 +660,59 @@ describe("#442 local archived-worktree resume", () => {
 		expect(await f.manager.archiveDisposable(f.workspace.name, f.record.id)).toEqual({ removed: true });
 	});
 
+	it("#2036: a prepared worker refuses an older log without a daemon round trip or a leaked lock", async () => {
+		const f = await fixture(false);
+		const manager = await SessionManager.open(f.ref);
+		cleanups.push(() => closeLocalSessionManager(manager));
+		await f.state.upsertWorktree({ ...f.record, createdAt: Date.parse(manager.getHeader()!.timestamp) + 1 });
+		await writeDaemonStateFile(f.agentDir, await f.state.getState());
+		const restore = vi.fn(async () => async () => {});
+		await expect(restoreLocalSessionWorktree(manager, f.agentDir, { restore })).rejects.toThrow(
+			`volt --fork ${f.ref.sessionId}`,
+		);
+		expect(restore).not.toHaveBeenCalled();
+		expect(f.ensureDaemon).not.toHaveBeenCalled();
+		const lock = tryAcquireWorktreeLock(f.agentDir, f.record.path, false);
+		expect(lock).toBeDefined();
+		lock?.close();
+	});
+
+	it("#2036: a same-cwd session switch cannot inherit a fresh conversation's clearance", async () => {
+		const f = await fixture(false);
+		const previous = await SessionManager.openReadOnly(f.ref);
+		const createdAt = Date.parse(previous.getHeader()!.timestamp) + 1;
+		await previous.closePersistence();
+		vi.useFakeTimers({ toFake: ["Date"], now: createdAt });
+		let current: SessionManager;
+		try {
+			current = await SessionManager.create(f.record.path, f.sessionDir, { id: "current" });
+		} finally {
+			vi.useRealTimers();
+		}
+		await f.state.upsertWorktree({ ...f.record, createdAt });
+		const runtime = await createRuntime(f.factory, {
+			cwd: f.record.path,
+			agentDir: f.agentDir,
+			sessionManager: current,
+		});
+		cleanups.push(() => runtime.dispose());
+		await expect(runtime.switchSession(f.ref)).rejects.toThrow(`volt --fork ${f.ref.sessionId}`);
+		await expect(runtime.switchSession(f.ref, { cwdOverride: f.source })).rejects.toThrow(
+			`volt --fork ${f.ref.sessionId}`,
+		);
+		expect(runtime.session.sessionId).toBe("current");
+		expect(runtime.cwd).toBe(f.record.path);
+		expect(tryAcquireWorktreeLock(f.agentDir, f.record.path, false)).toBeUndefined();
+	});
+
 	it("does not re-enter restoration for a worker's conversation the daemon prepared", async () => {
 		const f = await fixture();
-		const preparation = await f.manager.beginRuntimePreparation(f.workspace.name, f.record.id, f.ref.sessionId);
+		const preparation = await f.manager.beginRuntimePreparation(f.workspace.name, f.record, f.ref.sessionId);
 		cleanups.push(() => preparation.release());
 		const restores: string[] = [];
 		const manager = await SessionManager.open(f.ref);
 		cleanups.push(() => closeLocalSessionManager(manager));
+		await writeDaemonStateFile(f.agentDir, await f.state.getState());
 		await restoreLocalSessionWorktree(manager, f.agentDir, {
 			restore: async (_sessionRef, cwd) => {
 				restores.push(cwd);
@@ -688,7 +745,7 @@ describe("#442 local archived-worktree resume", () => {
 				...(await f.state.listWorktrees()).find((record) => record.id === f.record.id)!,
 				sessionIds: [],
 			});
-			await f.manager.bindSession(f.workspace.name, other.worktree.id, f.ref.sessionId);
+			await f.manager.bindSession(f.workspace.name, other.worktree, f.ref.sessionId);
 		}
 		if (failure === "daemon")
 			f.ensureDaemon.mockResolvedValue({

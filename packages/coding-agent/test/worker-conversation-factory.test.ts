@@ -1060,7 +1060,9 @@ export default function (volt) {
 
 		try {
 			const allowed = await openWith();
-			const restricted = await openWith(denied);
+			const restricted = await openWith([...denied, "present"]);
+			expect(allowed.parent.active).toContain("present");
+			expect(allowed.child.registered).not.toContain("present");
 
 			for (const conversation of ["parent", "child"] as const) {
 				// The extension's `bash` replaces the built-in one, and the wildcard would let it in though its name is denied.
@@ -1069,7 +1071,7 @@ export default function (volt) {
 				for (const list of ["registered", "active"] as const) {
 					expect(allowed[conversation][list]).toEqual(expect.arrayContaining([...denied, "status_report"]));
 					expect(restricted[conversation][list]).toEqual(
-						allowed[conversation][list].filter((name) => !denied.includes(name)),
+						allowed[conversation][list].filter((name) => name !== "present" && !denied.includes(name)),
 					);
 					expect(restricted[conversation][list]).toContain("status_report");
 				}
@@ -1143,6 +1145,9 @@ export default function (volt) {
 		{ tool: "worktree", name: "a grant not naming it", tools: ["read"], expected: false },
 		{ tool: "display_image", name: "the default grant", tools: undefined, expected: true },
 		{ tool: "display_image", name: "a grant not naming it", tools: ["read"], expected: false },
+		{ tool: "present", name: "the default grant", tools: undefined, expected: true },
+		{ tool: "present", name: "a grant naming it", tools: ["read", "present"], expected: true },
+		{ tool: "present", name: "a grant not naming it", tools: ["read"], expected: false },
 	])("gives a phone-opened conversation the $tool tool where its grant names it: $name", async (testCase) => {
 		writeRuntimeConfig({});
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1245,7 +1250,7 @@ export default function (volt) {
 			writeAgent(
 				join(agentDir, "agents"),
 				"viewer.md",
-				"name: viewer\ndescription: Viewer child\ntools: read, display_image",
+				"name: viewer\ndescription: Viewer child\ntools: read, display_image, present",
 				"Viewer prompt",
 			);
 			const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1264,7 +1269,7 @@ export default function (volt) {
 				expect(parentTools).toContain("display_image");
 				expect(session.systemPrompt).toContain("display_image");
 				const inherited = [
-					...parentTools.filter((name) => name !== "display_image" && name !== "subagent"),
+					...parentTools.filter((name) => !["display_image", "present", "subagent"].includes(name)),
 					"subagent_registry",
 				].sort();
 				expect(requests.map(toolNames)).toEqual([inherited, inherited, ["read"]]);
@@ -1324,6 +1329,7 @@ export default function (volt) {
 				expect(toolNames(requests[1])).toEqual(toolNames(requests[0]));
 				expect(toolNames(requests[1])).toContain("read");
 				expect(toolNames(requests[1])).not.toContain("display_image");
+				expect(toolNames(requests[1])).not.toContain("present");
 				expect(requests[1]?.systemPrompt).toContain("Scout prompt");
 				expect(requests[1]?.systemPrompt).not.toContain("display_image");
 			} finally {

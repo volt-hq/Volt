@@ -11,6 +11,7 @@ import { LSP_DIAGNOSTICS_CUSTOM_TYPE } from "../ui/message-presenters.ts";
 
 export interface DeferredLspDiagnosticsHost {
 	conversation(): Conversation<AgentTool>;
+	turnId(): string | undefined;
 	sessionWriter(): SessionWriter;
 	isDisposed(): boolean;
 	/** How long an edit/write result waits for its check, in milliseconds. */
@@ -83,17 +84,11 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	}
 
 	defer(check: DeferredToolDiagnostics): void {
-		const turnId = this.turnId();
+		const turnId = this.host.turnId();
 		void check.report.then(
 			(report) => this.finish(check, turnId, report),
 			() => undefined,
 		);
-	}
-
-	private turnId(): string | undefined {
-		if (this.host.isDisposed()) return undefined;
-		const operation = this.host.conversation().operation;
-		return operation?.kind === "turn" ? operation.id : undefined;
 	}
 
 	private async withdraw(report: QueuedReport): Promise<void> {
@@ -158,7 +153,7 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 			(report.retract !== undefined || lsp.outcome !== "timeout") &&
 			!queued.withdrawn &&
 			!this.host.isDisposed() &&
-			(wakes || this.turnId() !== undefined);
+			(wakes || this.host.turnId() !== undefined);
 		if (!delivers) {
 			forget();
 			report.retract?.();

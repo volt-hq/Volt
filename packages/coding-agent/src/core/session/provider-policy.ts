@@ -48,19 +48,42 @@ export function policyTimeline(
 	};
 	let mode: ProviderMode = "build";
 	let cursor = 0;
-	let completing = false;
+	let completing: boolean | undefined = false;
+	let presentCallId: string | undefined;
 	for (const [index, id] of state.branch.entries()) {
 		const entry = state.tree.byId.get(id);
 		if (!entry || !isCoreLogEntry(entry)) continue;
+		if (
+			(entry.type === "custom_message" && entry.startsRun) ||
+			(entry.type === "message" && (entry.startsRun || entry.payload.message.role === "user"))
+		) {
+			completing = false;
+			presentCallId = undefined;
+		}
 		if (entry.type === "planning_state_change") {
 			const { planning } = entry.payload;
 			completing = mode === "approved" && planning.plan?.phase === "completed";
 			mode = providerMode(planning);
 		} else if (entry.type === "message") {
 			const message = entry.payload.message;
-			if (message.role === "user") completing = false;
-			// A goal the host ended has the same planning entry, but no closing report.
-			else if (message.role === "toolResult" && endedGoal(message)) completing = true;
+			if (message.role === "toolResult") {
+				if (presentCallId !== undefined) {
+					// A hook can rename the result. Match by call id and decline ambiguous replacements.
+					const { details } = message;
+					completing =
+						message.toolCallId === presentCallId &&
+						details &&
+						typeof details === "object" &&
+						"finalResponse" in details &&
+						typeof details.finalResponse === "boolean"
+							? details.finalResponse
+							: undefined;
+					presentCallId = undefined;
+				} else if (endedGoal(message)) {
+					// A goal the host ended has the same planning entry, but no closing report.
+					completing = true;
+				}
+			}
 			if (
 				message.role !== "assistant" ||
 				id === dropEntryId ||
@@ -70,9 +93,16 @@ export function policyTimeline(
 				continue;
 			if (index >= keptFrom) {
 				while (cursor < messages.length && messages[cursor]?.role !== "assistant") cursor++;
-				if (!isDeepStrictEqual(messages[cursor], message)) return undefined;
-				record(cursor++, completing ? "final" : mode);
+				// A retry has its own authority even without another tool result. Conversely,
+				// an SDK tool's details alone cannot establish a final-response request.
+				const final = message.diagnostics?.some((d) => d.type === "runtime_final_response");
+				if (completing === undefined || (completing && !final) || !isDeepStrictEqual(messages[cursor], message))
+					return undefined;
+				record(cursor++, final ? "final" : mode);
 			}
+			// A batched present is refused and cannot override a sibling's closing report.
+			const calls = message.content.filter((block) => block.type === "toolCall");
+			presentCallId = calls.length === 1 && calls[0]?.name === "present" ? calls[0].id : undefined;
 			completing = false;
 		}
 	}

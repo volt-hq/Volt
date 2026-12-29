@@ -539,4 +539,33 @@ describe("TUI overlay options", () => {
 			tui.stop();
 		});
 	});
+
+	describe("fitContentWidth", () => {
+		it("shrinks overlay width to rendered content and centers it without erasing outer columns", async () => {
+			const terminal = new VirtualTerminal(80, 10);
+			const tui = new TuiMainScreen(terminal);
+
+			const background: Component = {
+				render: (w) => createRenderFrame(Array.from({ length: 10 }, () => "X".repeat(w))),
+				invalidate: () => {},
+			};
+			const narrowBox = new StaticOverlay(["+--------+", "|  BOX   |", "+--------+"]);
+
+			tui.addChild(background);
+			tui.showOverlay(narrowBox, { width: "90%", anchor: "center", fitContentWidth: true });
+			tui.start();
+			await renderAndFlush(tui, terminal);
+
+			const viewport = terminal.getViewport();
+			const boxRow = viewport.find((line) => line.includes("|  BOX   |"));
+			assert.ok(boxRow, "Expected narrow box to render");
+			const boxStart = boxRow.indexOf("|  BOX   |");
+			// 10-col box centered in 80-col viewport starts at col 35, leaving background X's intact on both sides.
+			assert.strictEqual(boxStart, 35);
+			assert.ok(boxRow.startsWith("X".repeat(35)), `Expected left background preserved, got: ${boxRow}`);
+			assert.ok(boxRow.endsWith("X".repeat(35)), `Expected right background preserved, got: ${boxRow}`);
+
+			tui.stop();
+		});
+	});
 });

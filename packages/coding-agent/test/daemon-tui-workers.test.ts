@@ -21,7 +21,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type AssistantMessage, type FauxResponseFactory, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
@@ -52,6 +52,7 @@ import type { DaemonClient } from "../src/daemon/control-client.ts";
 import type { WorkerSpawnOptions } from "../src/daemon/control-protocol.ts";
 import { WorkerDaemonClient } from "../src/daemon/worker/daemon-client.ts";
 import { WORKER_CLOSE_TIMEOUT_MS, WorkerOpenError } from "../src/daemon/worker-registry.ts";
+import { runCli } from "./cli-process.ts";
 import { holdShutdowns, shutdownRecord } from "./fixtures/held-shutdown-extension.ts";
 import { spawnFlagRecord } from "./fixtures/spawn-flag-extension.ts";
 import {
@@ -70,6 +71,7 @@ const HELD_SHUTDOWN_EXTENSION_PATH = realpathSync.native(
 	fileURLToPath(new URL("./fixtures/held-shutdown-extension.ts", import.meta.url)),
 );
 
+const WAIT = { timeout: 15_000 };
 const cleanups: Array<() => Promise<unknown>> = [];
 
 /** A phone's open of a conversation a worker hosts: what a spawn would run with does not matter. */
@@ -196,6 +198,18 @@ async function shows(client: ProtocolClient, conversation: string | undefined): 
 		{ timeout: 15_000 },
 	);
 	await client.caughtUp();
+}
+
+/** Wait until no client is on `sessionId`, as the daemon has it, and it is `activity`. */
+async function detached(harness: DaemonHarness, sessionId: string, activity: "idle" | "running"): Promise<void> {
+	await vi.waitFor(
+		() =>
+			expect(harness.workers.runtimeStates("ws").get(sessionId)).toEqual({
+				runtimeState: "detached",
+				runtimeActivity: activity,
+			}),
+		WAIT,
+	);
 }
 
 /** The `changed` catalogs `client` was told to refetch, from now on. */
@@ -619,6 +633,58 @@ describe("conversations TUIs open in workers", () => {
 		{ timeoutMs: 180_000 },
 	);
 
+	it("lets a TUI resume a detached session now, but print only after the worker closes it (#2034)", async () => {
+		const harness = await startHarness();
+		const spawn = spawnOptions(harness.workspacePath);
+		const first = await openTui(await harness.connect("tui"), { target: { kind: "new" }, spawn, clientKey: "tui-1" });
+		const { sessionId } = first.opened;
+		const worker = harness.workers.host("ws", sessionId);
+		expect(worker).toBeDefined();
+		harness.faux.setResponses([fauxAssistantMessage("first reply")]);
+		await first.client.promptAndWait("remember marker2034");
+		await first.client.stop();
+		await detached(harness, sessionId, "idle");
+
+		const dirs = {
+			root: dirname(harness.agentDir),
+			agentDir: harness.agentDir,
+			projectDir: harness.workspacePath,
+			sessionDir: getDefaultSessionDirPath(harness.agentDir),
+		};
+		const matches = await SessionManager.search(dirs.projectDir, "marker2034", dirs.sessionDir);
+		expect(matches.map((session) => session.id)).toEqual([sessionId]);
+		const print = () => runCli(["-p", "--session", sessionId, "check"], { dirs, captureStdout: true });
+		const locked = await print();
+		expect(locked).toMatchObject({ code: 1, stdout: "" });
+		expect(locked.stderr).toContain("Retry once that process closes the session.");
+		expect(locked.stderr).toContain(
+			`volt --session ${sessionId} to continue now, or select it in volt -r if listed.`,
+		);
+		expect(locked.stderr).toContain("30 minutes after everyone leaves and all work ends");
+
+		const resumed = await openTui(await harness.connect("tui"), {
+			target: { kind: "session", sessionId },
+			spawn,
+			clientKey: "tui-2",
+		});
+		expect(resumed.opened).toMatchObject({ sessionId, selection: "resumed", spawned: false });
+		expect(harness.workers.host("ws", sessionId)).toEqual(worker);
+		expect(JSON.stringify(resumed.client.state.entries)).toContain("remember marker2034");
+		expect(assistantTexts(resumed.client)).toEqual(["first reply"]);
+		harness.faux.setResponses([fauxAssistantMessage("still here")]);
+		await resumed.client.promptAndWait("still there?");
+		expect(assistantTexts(resumed.client)).toEqual(["first reply", "still here"]);
+
+		// Only shorten the final idle period, so the first print never races expiry.
+		harness.services.state.updateSettings({ detachedRuntimeTtlMs: 400 });
+		await resumed.client.stop();
+		await vi.waitFor(() => expect(harness.workers.hosts("ws", sessionId)).toBe(false), WAIT);
+		harness.faux.setResponses([fauxAssistantMessage("print reply")]);
+		const retried = await print();
+		expect(retried.code, retried.stderr).toBe(0);
+		expect(retried.stdout.trim()).toBe("print reply");
+	}, 60_000);
+
 	forDaemon(
 		"expires detached sessions and retires the empty worker (D11)",
 		async (harness, spawn) => {
@@ -949,20 +1015,6 @@ describe("conversations TUIs open in workers", () => {
 });
 
 describe("renaming and deleting a conversation left in its worker (#1844)", () => {
-	const WAIT = { timeout: 15_000 };
-
-	/** Wait until no client is on `sessionId`, as the daemon has it, and it is `activity`. */
-	async function detached(harness: DaemonHarness, sessionId: string, activity: "idle" | "running"): Promise<void> {
-		await vi.waitFor(
-			() =>
-				expect(harness.workers.runtimeStates("ws").get(sessionId)).toEqual({
-					runtimeState: "detached",
-					runtimeActivity: activity,
-				}),
-			WAIT,
-		);
-	}
-
 	/** A TUI that asked "first question" in the conversation `left`, and is on a new one since. */
 	async function leaveConversation(options: DaemonHarnessOptions = {}) {
 		const harness = await createDaemonHarness(options);

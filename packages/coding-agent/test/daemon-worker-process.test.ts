@@ -106,11 +106,7 @@ async function startSpawningWorker(
 	pids: { plain: number; grandchild: number; detached: number; orphan: number };
 }> {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "volt-worker-process-tree-")));
-	const started: number[] = [];
-	cleanups.push(async () => {
-		killStarted(started);
-		rmSync(directory, { recursive: true, force: true });
-	});
+	cleanups.push(async () => rmSync(directory, { recursive: true, force: true }));
 	const sleeper = writeSleeper(directory);
 	const pidFile = (name: string) => join(directory, `${name}.pid`);
 	const starts: SleeperStart[] = [
@@ -122,6 +118,14 @@ async function startSpawningWorker(
 	const extension = join(directory, "spawner.ts");
 	writeFileSync(extension, spawnerExtension(sleeper, starts, names.map(pidFile), then?.(directory)));
 	const harness = await startHarness(launcher, { workerExtensions: [extension] });
+	// Cleanups run in reverse. Stop surviving sleepers before the harness removes
+	// their working directory, which Windows keeps busy while they run.
+	const started: number[] = [];
+	cleanups.push(async () => {
+		const sleepers = [...started];
+		killStarted(started);
+		await expectEnded(sleepers);
+	});
 	// A conversation's extensions load as its first client attaches.
 	const { release } = await harness.openWorker(await harness.createSession(), { attach: "remote" });
 	const [plain, grandchild, detached, orphan] = await Promise.all(
