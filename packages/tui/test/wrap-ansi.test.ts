@@ -27,6 +27,12 @@ describe("wrapTextWithAnsi", () => {
 			assert.ok(secondLine.includes("https://"));
 		});
 
+		it("replays extended underline styles and colors without treating color channels as styles", () => {
+			const style = "\x1b[4:3;38:2::7:4:0;58;2;4;7;24m";
+			const wrapped = wrapTextWithAnsi(`${style}ABCD\x1b[4:0;39;59m\nEF`, 2);
+			assert.deepStrictEqual(wrapped, [`${style}AB\x1b[24m`, `${style}CD\x1b[4:0;39;59m`, "EF"]);
+		});
+
 		it("should not have whitespace before underline reset code", () => {
 			const underlineOn = "\x1b[4m";
 			const underlineOff = "\x1b[24m";

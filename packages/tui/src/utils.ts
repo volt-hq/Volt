@@ -518,13 +518,14 @@ class AnsiCodeTracker {
 	private bold = false;
 	private dim = false;
 	private italic = false;
-	private underline = false;
+	private underline: string | null = null; // Keep the exact style, e.g. 4:3 for a curly underline.
 	private blink = false;
 	private inverse = false;
 	private hidden = false;
 	private strikethrough = false;
 	private fgColor: string | null = null; // Stores the full code like "31" or "38;5;240"
 	private bgColor: string | null = null; // Stores the full code like "41" or "48;5;240"
+	private underlineColor: string | null = null;
 	private activeHyperlink: ActiveHyperlink | null = null;
 
 	process(ansiCode: string): void {
@@ -543,7 +544,7 @@ class AnsiCodeTracker {
 		}
 
 		// Extract the parameters between \x1b[ and m
-		const match = ansiCode.match(/\x1b\[([\d;]*)m/);
+		const match = ansiCode.match(/\x1b\[([\d;:]*)m/);
 		if (!match) return;
 
 		const params = match[1];
@@ -556,37 +557,25 @@ class AnsiCodeTracker {
 
 		// Parse parameters (can be semicolon-separated)
 		const parts = params.split(";");
-		let i = 0;
-		while (i < parts.length) {
-			const part = parts[i];
-			if (part === undefined) break;
-			const code = Number.parseInt(part, 10);
+		for (let i = 0; i < parts.length; i++) {
+			const part = parts[i]!;
+			const code = part === "" ? 0 : Number.parseInt(part, 10); // Omitted SGR parameters default to reset.
 
-			// Handle 256-color and RGB codes which consume multiple parameters
-			if (code === 38 || code === 48) {
-				// 38;5;N (256 color fg) or 38;2;R;G;B (RGB fg)
-				// 48;5;N (256 color bg) or 48;2;R;G;B (RGB bg)
-				if (parts[i + 1] === "5" && parts[i + 2] !== undefined) {
-					// 256 color: 38;5;N or 48;5;N
-					const colorCode = `${parts[i]};${parts[i + 1]};${parts[i + 2]}`;
-					if (code === 38) {
-						this.fgColor = colorCode;
-					} else {
-						this.bgColor = colorCode;
-					}
-					i += 3;
-					continue;
-				} else if (parts[i + 1] === "2" && parts[i + 4] !== undefined) {
-					// RGB color: 38;2;R;G;B or 48;2;R;G;B
-					const colorCode = `${parts[i]};${parts[i + 1]};${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`;
-					if (code === 38) {
-						this.fgColor = colorCode;
-					} else {
-						this.bgColor = colorCode;
-					}
-					i += 5;
-					continue;
+			// A colon-form color is one parameter. Consume all channels of a semicolon-form
+			// color together so a value like 4 or 7 cannot turn on underline or inverse.
+			if (code === 38 || code === 48 || code === 58) {
+				let color = part;
+				if (!part.includes(":")) {
+					const mode = parts[i + 1];
+					const count = mode === "5" ? 3 : mode === "2" ? 5 : 0;
+					if (!count || i + count > parts.length) continue;
+					color = parts.slice(i, i + count).join(";");
+					i += count - 1;
 				}
+				if (code === 38) this.fgColor = color;
+				else if (code === 48) this.bgColor = color;
+				else this.underlineColor = color;
+				continue;
 			}
 
 			// Standard SGR codes
@@ -604,7 +593,7 @@ class AnsiCodeTracker {
 					this.italic = true;
 					break;
 				case 4:
-					this.underline = true;
+					this.underline = part === "4:0" ? null : part;
 					break;
 				case 5:
 					this.blink = true;
@@ -629,7 +618,7 @@ class AnsiCodeTracker {
 					this.italic = false;
 					break;
 				case 24:
-					this.underline = false;
+					this.underline = null;
 					break;
 				case 25:
 					this.blink = false;
@@ -649,6 +638,9 @@ class AnsiCodeTracker {
 				case 49:
 					this.bgColor = null;
 					break; // Default bg
+				case 59:
+					this.underlineColor = null;
+					break;
 				default:
 					// Standard foreground colors 30-37, 90-97
 					if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
@@ -660,7 +652,6 @@ class AnsiCodeTracker {
 					}
 					break;
 			}
-			i++;
 		}
 	}
 
@@ -668,7 +659,8 @@ class AnsiCodeTracker {
 		this.bold = false;
 		this.dim = false;
 		this.italic = false;
-		this.underline = false;
+		this.underline = null;
+		this.underlineColor = null;
 		this.blink = false;
 		this.inverse = false;
 		this.hidden = false;
@@ -685,7 +677,11 @@ class AnsiCodeTracker {
 	}
 
 	get underlined(): boolean {
-		return this.underline;
+		return this.underline !== null;
+	}
+
+	get inverted(): boolean {
+		return this.inverse;
 	}
 
 	getActiveCodes(): string {
@@ -693,13 +689,14 @@ class AnsiCodeTracker {
 		if (this.bold) codes.push("1");
 		if (this.dim) codes.push("2");
 		if (this.italic) codes.push("3");
-		if (this.underline) codes.push("4");
+		if (this.underline) codes.push(this.underline);
 		if (this.blink) codes.push("5");
 		if (this.inverse) codes.push("7");
 		if (this.hidden) codes.push("8");
 		if (this.strikethrough) codes.push("9");
 		if (this.fgColor) codes.push(this.fgColor);
 		if (this.bgColor) codes.push(this.bgColor);
+		if (this.underlineColor) codes.push(this.underlineColor);
 
 		let result = codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
 		if (this.activeHyperlink) {
@@ -713,7 +710,8 @@ class AnsiCodeTracker {
 			this.bold ||
 			this.dim ||
 			this.italic ||
-			this.underline ||
+			this.underlined ||
+			this.underlineColor !== null ||
 			this.blink ||
 			this.inverse ||
 			this.hidden ||
@@ -742,7 +740,7 @@ class AnsiCodeTracker {
 	}
 }
 
-/** Underline a span without splitting a wide glyph, dropping OSC links or changing adjacent text styles. */
+/** Underline a hovered span, reversing already-underlined cells without replacing their underline style. */
 export function underlineColumns(line: string, start: number, end: number): string {
 	const tracker = new AnsiCodeTracker();
 	let result = "";
@@ -758,15 +756,22 @@ export function underlineColumns(line: string, start: number, end: number): stri
 		}
 		let next = i + 1;
 		while (next < line.length && !extractAnsiCode(line, next)) next++;
-		let underline = false;
+		// Restore just the changed attribute before the next escape or unhovered cell.
+		let highlight = "\x1b[4m";
+		let restore = "\x1b[24m";
+		if (tracker.underlined) {
+			highlight = tracker.inverted ? "\x1b[27m" : "\x1b[7m";
+			restore = tracker.inverted ? "\x1b[7m" : "\x1b[27m";
+		}
+		let active = false;
 		for (const { segment } of graphemeSegmenter.segment(line.slice(i, next))) {
-			const inside = !tracker.underlined && column >= start && column < end;
-			if (inside !== underline) result += inside ? "\x1b[4m" : "\x1b[24m";
-			underline = inside;
+			const inside = column >= start && column < end;
+			if (inside !== active) result += inside ? highlight : restore;
+			active = inside;
 			result += segment;
 			column += graphemeWidth(segment);
 		}
-		if (underline) result += "\x1b[24m";
+		if (active) result += restore;
 		i = next;
 	}
 	return result + line.slice(i);
@@ -1280,8 +1285,9 @@ export function sliceWithWidth(
 	while (i < line.length) {
 		const ansi = extractAnsiCode(line, i);
 		if (ansi) {
-			if (currentCol >= startCol && currentCol < endCol) result += ansi.code;
-			else if (currentCol < startCol) pendingAnsi += ansi.code;
+			// Keep boundary escapes after the prefix: an OSC 8 close must not precede its pending open.
+			if (currentCol < startCol || pendingAnsi) pendingAnsi += ansi.code;
+			else if (currentCol < endCol) result += ansi.code;
 			i += ansi.length;
 			continue;
 		}

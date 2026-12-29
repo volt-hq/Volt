@@ -299,16 +299,6 @@ interface HoverTarget {
 	underline: boolean;
 }
 
-/** Follow parents rather than other hits, which can include boxes covered by a higher layer. */
-function* mouseTargets(layout: LayoutFrame, x: number, y: number) {
-	let box: LayoutBox | undefined = hitTestBox(layout.root, x, y)[0];
-	for (; box; box = box.parent) {
-		// A list's offset counts from its first visible row, not from its own first line.
-		const lineOffset = box.list ? 0 : (box.lineOffset ?? 0);
-		yield { component: box.component, x: x - box.rect.x, y: y - box.rect.y + lineOffset };
-	}
-}
-
 function popupCell(bounds: LayoutRect, screenX: number, screenY: number) {
 	const x = screenX - bounds.x;
 	const y = screenY - bounds.y;
@@ -1350,6 +1340,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (this.scrollbarDrag) {
 			if (event.release) {
 				this.stopScrollbarDrag();
+				// The initial hit test ran while the thumb still owned the pointer.
+				this.trackPointer(event);
 				return true;
 			}
 			const profile = tuiProfiles.get(this.terminal);
@@ -1386,12 +1378,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.scrollbarDrag = undefined;
 	}
 
+	/** Overlays block layout components, but not link activation on the composited screen. */
+	private *mouseTargets(layout: LayoutFrame, x: number, y: number) {
+		if (this.hasOverlay()) return;
+		// Follow parents rather than other hits, which can include boxes covered by a higher layer.
+		let box: LayoutBox | undefined = hitTestBox(layout.root, x, y)[0];
+		for (; box; box = box.parent) {
+			// A list's offset counts from its first visible row, not from its own first line.
+			const lineOffset = box.list ? 0 : (box.lineOffset ?? 0);
+			yield { component: box.component, x: x - box.rect.x, y: y - box.rect.y + lineOffset };
+		}
+	}
+
 	private trackPointer({ x, y }: { x: number; y: number }): void {
 		// Without passive moves we wouldn't know when to restore the pointer.
 		if (this.mouseSequence !== ENABLE_ALL_MOTION_MOUSE || this.terminal.focusState === "unfocused") return;
 		this.pointer = { x, y };
 		const painted = this.paintedHover;
-		if (painted && y === painted.row && x >= painted.start && x < painted.end) return;
+		// An auto thumb can own a cell inside the painted button or link.
+		if (painted && y === painted.row && x >= painted.start && x < painted.end && !this.getScrollbarTargetAt(x, y))
+			return;
 		if (painted || (this.currentLayout && this.hoverTarget(this.currentLayout, this.previousScreen))) {
 			this.requestRender();
 		}
@@ -1412,8 +1418,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const cell = popup.bounds && popupCell(popup.bounds, x, y);
 			return cell && hit(popup.component, cell.x, cell.y);
 		}
-		if (this.hasOverlay()) return undefined;
-		for (const target of mouseTargets(layout, x, y)) {
+		for (const target of this.mouseTargets(layout, x, y)) {
 			const button = hit(target.component, target.x, target.y);
 			if (button) return this.getScrollbarTargetAt(x, y, layout) ? undefined : button;
 		}
@@ -1468,9 +1473,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	/** Offer a mouse event to the component under the pointer, then to its parents, until one handles it. */
 	private dispatchMouseEvent(event: SgrMouseEvent): boolean {
 		// A selection in progress keeps the mouse. Buttons from 64 on are wheel steps and extra buttons.
-		if (this.selectionPressActive || event.button >= 64 || this.hasOverlay() || !this.currentLayout) return false;
+		if (this.selectionPressActive || event.button >= 64 || !this.currentLayout) return false;
 		const shared = this.mouseFields(event);
-		for (const { component, x, y } of mouseTargets(this.currentLayout, event.x, event.y)) {
+		for (const { component, x, y } of this.mouseTargets(this.currentLayout, event.x, event.y)) {
 			if (component.handleMouse?.({ ...shared, x, y }) !== true) continue;
 			if (shared.kind === "down") this.clearSelection();
 			if (shared.kind !== "move") this.requestRender();

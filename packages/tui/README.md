@@ -304,7 +304,9 @@ class Details {
 }
 ```
 
-A left press calls `onPress`. Hover underlines the button unless it supplies `onHover` to show its own feedback, such as a list selection. As with `handleMouse`, request a render when `onHover` changes the component. Keyboard navigation stays with the containing component.
+A left press calls `onPress`. By default, hovering over a button or a clickable OSC 8 link underlines its label. For text that's already underlined, the renderer temporarily swaps the foreground and background colors without changing the underline style.
+
+Supply `onHover` on a button to replace the default highlight with your own feedback, such as a list selection. As with `handleMouse`, request a render when `onHover` changes the component. Keyboard navigation stays with the containing component.
 
 Fullscreen buttons and OSC 8 links with a URL handler also request a pointing hand in Ghostty, kitty, foot and iTerm2. Other terminals still get the highlight when they report passive motion. Volt does not request passive motion through tmux, screen or Zellij.
 
