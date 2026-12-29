@@ -16,6 +16,28 @@ import { encodeSolidPng } from "../utilities/test-images.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 import { createHostHarness } from "./host-harness.ts";
 
+it("keeps the caption regex out of both Codex tool catalogs on a text prompt", async () => {
+	const h = await createHarness({ api: "openai-codex-responses" });
+	try {
+		let request: Context | undefined;
+		h.setResponses([
+			(context) => {
+				request = context;
+				return fauxAssistantMessage("ok");
+			},
+		]);
+		await h.session.prompt("Hello");
+		for (const tools of [request!.tools, request!.providerPrefix!.tools]) {
+			const parameters = tools?.find(({ name }) => name === "present")?.parameters;
+			expect(parameters).toHaveProperty("properties.images.items.required", ["path"]);
+			expect(parameters).toHaveProperty("properties.images.items.properties.caption.maxLength", 256);
+			expect(parameters).not.toHaveProperty("properties.images.items.properties.caption.pattern");
+		}
+	} finally {
+		await h.cleanup();
+	}
+});
+
 it("offers present only in ordinary Build requests, including in the cached provider catalog", async () => {
 	const h = await createHarness({ systemPrompt: "" });
 	try {

@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
 import type { ImageContent } from "@hansjm10/volt-ai";
-import { FINAL_IMAGE_COUNT_MAX, FinalImageSchema, type FinalImagesSchema } from "@hansjm10/volt-protocol";
+import {
+	FINAL_IMAGE_CAPTION_MAX,
+	FINAL_IMAGE_COUNT_MAX,
+	FinalImageSchema,
+	type FinalImagesSchema,
+} from "@hansjm10/volt-protocol";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import { type ResizedImage, resizeImage } from "../../utils/image-resize.ts";
@@ -17,16 +22,21 @@ const MAX_IMAGE_BASE64_BYTES = 3 * 1024 * 1024;
 const imagePath = Type.String({
 	description: "Path to a local image: relative to the working directory, absolute, or $VOLT_SCRATCH_DIR/file",
 });
+// Codex rejects the protocol regex's surrogate range. TypeBox refinements run locally and stay out of JSON Schema.
+const presentCaption = Type.Optional(
+	Type.Refine(
+		Type.String({ description: "Short, single-line caption for this image", maxLength: FINAL_IMAGE_CAPTION_MAX }),
+		(caption) => Check(FinalImageSchema.properties.caption, caption),
+		() => `Expected a single-line caption of at most ${FINAL_IMAGE_CAPTION_MAX} characters.`,
+	),
+);
 const presentSchema = Type.Object(
 	{
-		images: Type.Array(
-			Type.Object({ path: imagePath, ...FinalImageSchema.properties }, { additionalProperties: false }),
-			{
-				description: "Final images in display order",
-				minItems: 1,
-				maxItems: MAX_IMAGES,
-			},
-		),
+		images: Type.Array(Type.Object({ path: imagePath, caption: presentCaption }, { additionalProperties: false }), {
+			description: "Final images in display order",
+			minItems: 1,
+			maxItems: MAX_IMAGES,
+		}),
 	},
 	{ additionalProperties: false },
 );
