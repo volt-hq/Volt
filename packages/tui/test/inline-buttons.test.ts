@@ -33,8 +33,11 @@ async function mount(
 	const rawWrites: string[] = [];
 	const terminal = new VirtualTerminal(width, 4, { ignoreOsc8: true, rawWrites });
 	const tui = new TuiAltScreen(terminal, false, undefined, options);
-	tui.setLayoutRoot(root);
-	withTerminalContext(env, () => tui.start());
+	withTerminalContext(env, () => {
+		// Setting the root schedules the first render, which detects Markdown hyperlink support.
+		tui.setLayoutRoot(root);
+		tui.start();
+	});
 	t.after(() => tui.stop({ preserveScreen: true }));
 	await terminal.waitForRender();
 	const send = (code: number, x: number, y = 0, end = "M") =>
