@@ -240,6 +240,51 @@ it("keeps dragging between surviving endpoints when intermediate rows fold", asy
 	assert.deepEqual(copies, ["start\nfolded tools\nreply\nbo"]);
 });
 
+for (const keepAnchor of [true, false]) {
+	it(`releases before a fold repaints the first visible rows: anchor ${keepAnchor ? "kept" : "removed"}`, async (t) => {
+		const { terminal, tui, list, rows, copies } = await mount(t, Array.from("abcdef"));
+		terminal.sendInput("\x1b[<0;1;2M");
+		terminal.sendInput("\x1b[<32;1;3M");
+		list.scrollToEnd();
+		await terminal.waitForRender();
+		assert.deepEqual(terminal.getViewport(), ["d", "e", "f"]);
+		assert.equal(terminal.getCellStyle(0, 2).inverse, true);
+		const lease = tui.suspendRendering();
+		const next = rows(Array.from("ABCDEF"));
+		next.splice(3, 2, { key: "summary", component: rows(["folded"])[0]!.component });
+		if (!keepAnchor) next.splice(1, 1);
+		list.setRows(next);
+		terminal.sendInput("\x1b[<0;1;3m");
+		lease.release();
+		await terminal.waitForRender();
+		assert.deepEqual(copies, keepAnchor ? ["b\nc\nfolded\nf"] : []);
+		assert.equal(
+			terminal.getViewport().some((line) => line.includes("Copied!")),
+			keepAnchor,
+		);
+	});
+}
+
+it("copies a reverse drag when the first visible row disappears outside the selection", async (t) => {
+	const { terminal, tui, list, rows, copies } = await mount(t, Array.from("abcdef"));
+	list.scrollToEnd();
+	await terminal.waitForRender();
+	terminal.sendInput("\x1b[<0;1;3M");
+	terminal.sendInput("\x1b[<32;1;1M");
+	list.scrollToStart();
+	await terminal.waitForRender();
+	terminal.sendInput("\x1b[<32;1;2M");
+	await terminal.waitForRender();
+	assert.deepEqual(terminal.getViewport(), ["a", "b", "c"]);
+	assert.equal(terminal.getCellStyle(0, 0).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, true);
+	const lease = tui.suspendRendering();
+	list.setRows(rows(Array.from("ABCDEF")).slice(1));
+	terminal.sendInput("\x1b[<0;1;2m");
+	lease.release();
+	assert.deepEqual(copies, ["b\nc\nd\ne\nf"]);
+});
+
 it("fills never-painted gaps lazily without rendering the painted endpoints", async (t) => {
 	const { terminal, list, copies, rendered } = await mount(t, ["a", "b", "c", "d", "e", "f", "g", "h"]);
 	terminal.sendInput("\x1b[<0;1;1M");

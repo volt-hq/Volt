@@ -1402,6 +1402,36 @@ describe("TuiAltScreen", () => {
 		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,", "a=p,"]);
 	});
 
+	it("repaints text and uploads Kitty data again after a failed frame write", async (t) => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = syntheticKittyPlacement(42, { top: 1 });
+		let text = "original";
+		tui.setLayoutRoot({ render: () => createRenderFrame([text, "xx"], [image]), invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		assert.ok(terminal.writes.join("").includes("a=T,"));
+		const write = terminal.write.bind(terminal);
+		terminal.write = (data) => {
+			write(data);
+			if (data.includes("interrupted")) throw new Error("write failed");
+		};
+		text = "interrupted";
+		assert.throws(() => tui.renderNow(), /write failed/);
+		assert.equal((await terminal.flushAndGetViewport())[0], "interrupted");
+		// The last good frame matches what we want, but the terminal may have received the failed write.
+		const start = terminal.writes.length;
+		text = "original";
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0], "original");
+		const retry = terminal.writes.slice(start).join("");
+		assert.ok(retry.includes("\x1b[2J"));
+		assert.deepEqual(retry.match(/a=[Tp],/g), ["a=T,"]);
+		assert.doesNotMatch(retry, /\x1b\[\?(?:1049h|1006h)/);
+	});
+
 	it("keeps an uploaded Kitty image when its eviction frame is discarded", async (t) => {
 		const terminal = new RecordingTerminal(20, 3);
 		const tui = new TuiAltScreen(terminal);

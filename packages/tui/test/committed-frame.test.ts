@@ -126,11 +126,11 @@ it("repaints A after a submitted B invalidates the layout inside write", async (
 	assert.equal(terminal.getViewport()[0], "first");
 });
 
-for (const action of ["resize", "replace", "stop", "restart"] as const) {
+for (const action of ["resize", "replace", "repaint", "stop", "restart"] as const) {
 	it(`accounts for alternate-screen entry across synchronous ${action} in ProcessTerminal output`, async (t) => {
 		const writes: string[] = [];
 		const submitted = Promise.withResolvers<void>();
-		let remaining = action === "restart" || action === "resize" ? 2 : 1;
+		let remaining = action === "restart" || action === "resize" || action === "repaint" ? 2 : 1;
 		const input = new PassThrough();
 		const output = Object.assign(
 			new Writable({
@@ -141,6 +141,7 @@ for (const action of ["resize", "replace", "stop", "restart"] as const) {
 					if (data.includes("\x1b[?1049h") && !entered) {
 						entered = true;
 						if (action === "resize") output.emit("resize");
+						else if (action === "repaint") tui.renderNow();
 						else if (action === "replace") {
 							tui.suspendRendering();
 							tui.setLayoutRoot({ render: () => createRenderFrame(["changed"]), invalidate() {} });
@@ -195,6 +196,43 @@ it("retains entry cleanup when a terminal write throws", () => {
 	}
 	assert.ok(rawWrites.join("").includes("\x1b[?1049l"));
 });
+
+for (const timing of ["before", "after"]) {
+	it(`retries fullscreen entry and input setup when write throws ${timing} forwarding the frame`, (t) => {
+		const input = new PassThrough();
+		const output = Object.assign(new PassThrough(), { columns: 20, rows: 2 });
+		const writes: string[] = [];
+		output.on("data", (chunk: Buffer) => writes.push(chunk.toString()));
+		const terminal = new ProcessTerminal({ input, output });
+		const tui = new TuiAltScreen(terminal);
+		t.after(() => {
+			tui.stop({ preserveScreen: true });
+			input.destroy();
+			output.destroy();
+		});
+		tui.setLayoutRoot({ render: () => createRenderFrame(["first frame"]), invalidate() {} });
+		tui.start();
+		const write = terminal.write.bind(terminal);
+		terminal.write = (data) => {
+			terminal.write = write;
+			if (timing === "after") write(data);
+			throw new Error("interrupted frame");
+		};
+		assert.throws(() => tui.renderNow(), /interrupted frame/);
+		assert.doesNotMatch(writes.join(""), /\x1b\[\?(?:u|1006h)/);
+		writes.length = 0;
+		tui.renderNow();
+		input.write("\x1b[?7u");
+		assert.equal(terminal.kittyProtocolActive, true);
+		tui.renderNow();
+		tui.stop({ preserveScreen: true });
+		const all = writes.join("");
+		assert.match(all, /\x1b\[\?1049h\x1b\[\?7l.*first frame.*\x1b\[\?u.*\x1b\[\?1006h/s);
+		for (const code of ["?1049h", "?u", "?1006h", "<u", "?1049l"]) {
+			assert.equal(all.split(`\x1b[${code}`).length - 1, 1, code);
+		}
+	});
+}
 
 it("publishes identical-text target changes only at commit, not on resize or root replacement", async (t) => {
 	const terminal = new VirtualTerminal(20, 2);

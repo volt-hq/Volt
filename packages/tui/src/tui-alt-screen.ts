@@ -370,7 +370,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly implicitDocument: Component;
 	private readonly implicitScrollView: ScrollView;
 	private readonly flashes: AltScreenFlashContainer;
-	private altScreen: "inactive" | "pending" | "active" = "inactive";
+	/** Once entry starts, stop owes an exit. Only a failed write, not a nested repaint, retries entry. */
+	private altScreen: "inactive" | "pending" | "entering" | "retry" | "active" = "inactive";
 	private mouseSequence = "";
 	private imageProtocol: ImageProtocol = null;
 	private savedCapabilities: TerminalCapabilities | undefined;
@@ -535,7 +536,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		this.previousTerminalFocusChange = undefined;
 		deferredKeyboardProtocols.delete(this.terminal);
-		if (this.altScreen !== "active") return;
+		if (this.altScreen === "inactive" || this.altScreen === "pending") return;
 		this.terminal.write(
 			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
 		);
@@ -544,7 +545,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	protected override afterTerminalStop(options: TuiStopOptions): void {
 		if (this.altScreen === "inactive") return;
-		const entered = this.altScreen === "active";
+		const entered = this.altScreen !== "pending";
 		this.altScreen = "inactive";
 
 		if (options.exitTranscript && !options.preserveScreen) {
@@ -1536,12 +1537,21 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const painted = box.visibleRowStarts?.get(point.key);
 		if (painted !== undefined) return { ...point, row: painted + point.line };
 
-		// An offscreen anchor must be relative to the same window even if measurements changed.
-		const first = box.visibleRowStarts?.entries().next().value;
+		// Project from the nearest surviving edge of the painted window. A pending fold can
+		// remove its first row without removing either endpoint of the selection.
 		const position = box.list.rowPosition(point.key);
-		const origin = first && box.list.rowPosition(first[0]);
-		if (!first || position === undefined || origin === undefined) return undefined;
-		const start = box.list.rowAt(position)!.start - box.list.rowAt(origin)!.start + first[1];
+		if (position === undefined || !box.visibleRowStarts) return undefined;
+		let origin: number | undefined;
+		let paintedStart = 0;
+		for (const [key, row] of box.visibleRowStarts) {
+			const candidate = box.list.rowPosition(key);
+			if (candidate === undefined) continue;
+			origin = candidate;
+			paintedStart = row;
+			if (candidate > position) break;
+		}
+		if (origin === undefined) return undefined;
+		const start = box.list.rowAt(position)!.start - box.list.rowAt(origin)!.start + paintedStart;
 		return { ...point, row: start + point.line };
 	}
 
@@ -2163,7 +2173,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 		let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
 		// Even terminals that ignore synchronized output should receive entry and the prepared frame together.
-		if (this.altScreen === "pending") buffer += ENTER_ALT_SCREEN + DISABLE_AUTOWRAP;
+		const entering = this.altScreen === "pending" || this.altScreen === "retry";
+		if (entering) buffer += ENTER_ALT_SCREEN + DISABLE_AUTOWRAP;
 		const screenCleared = fullRedraw || (imagesNeedRedraw && hasRasterClearProtocol);
 		if (fullRedraw) {
 			this.fullRedrawCount += 1;
@@ -2236,13 +2247,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (this.stopped || generation !== this.layoutGeneration) return;
 		// A synchronous output hook can stop the session inside write, before it returns.
 		// Once we hand off entry, teardown owes the terminal an exit even on a partial write.
-		const entering = this.altScreen === "pending";
-		if (entering) this.altScreen = "active";
+		if (entering) this.altScreen = "entering";
 		try {
 			this.writeRenderBuffer(buffer);
 			if (this.stopped || session !== this.terminalSession) return;
 			if (preparedKitty) this.uploadedKittyImages = preparedKitty.uploads;
 			if (entering) {
+				this.altScreen = "active";
 				const deferred = deferredKeyboardProtocols.get(this.terminal);
 				deferredKeyboardProtocols.delete(this.terminal);
 				deferred?.negotiate?.();
@@ -2252,6 +2263,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 		} catch (error) {
 			if (session === this.terminalSession) {
+				if (entering && this.altScreen === "entering") this.altScreen = "retry";
 				this.resetRenderState();
 				this.uploadedKittyImages.clear();
 			}
