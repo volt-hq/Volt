@@ -344,6 +344,10 @@ impl State {
         if let Some(identity) = &self.identity {
             data.set("irohSecretKey", identity.clone());
         }
+        // Count the final snapshot, including defaults added during load.
+        if wire::value_count(&data) > wire::MAX_VALUES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         publish(&self.path, &data)
     }
     fn commit(&mut self, next: Self) -> Result<(), &'static str> {

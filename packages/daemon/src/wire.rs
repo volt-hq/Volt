@@ -5,6 +5,7 @@ use std::fmt::{self, Write};
 use std::io::{self, BufRead, Read};
 
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
+pub const MAX_VALUES: usize = 65_536;
 pub const VERSION: i64 = 11;
 
 // Preserve decimal settings and process timestamps without converting
@@ -154,6 +155,15 @@ impl fmt::Display for Value {
             }
             Self::Array(values) => Array(values).fmt(f),
         }
+    }
+}
+
+// Match Parser::parse: containers count as values, object keys do not.
+pub fn value_count(value: &Value) -> usize {
+    1 + match value {
+        Value::Array(items) => items.iter().map(value_count).sum::<usize>(),
+        Value::Object(fields) => fields.values().map(value_count).sum(),
+        _ => 0,
     }
 }
 
@@ -318,7 +328,7 @@ impl Parser<'_> {
 pub fn parse(input: &str) -> Option<Value> {
     let mut parser = Parser {
         rest: input,
-        remaining: 65536,
+        remaining: MAX_VALUES,
     };
     let value = parser.parse(0)?;
     parser.space();

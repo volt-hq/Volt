@@ -3,7 +3,7 @@
 use crate::{
     instance::{digest, hex_string, now, publish},
     proof,
-    wire::{self, Value, object},
+    wire::{self, MAX_VALUES, Value, object, value_count},
 };
 use std::{
     fs, io,
@@ -56,8 +56,6 @@ const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_REPOS: usize = 512;
 const MAX_CHANGES: usize = 2048;
 const MAX_BINDINGS: usize = 4096;
-// wire::parse bounds the total number of JSON values as well as nesting.
-const MAX_VALUES: usize = 65_536;
 const WATCH_LIMIT: usize = 200;
 const ACTIVE_INTERVAL: i64 = 60_000;
 const IDLE_INTERVAL: i64 = 900_000;
@@ -220,13 +218,6 @@ fn repo_ids(row: &Value) -> impl Iterator<Item = &str> {
     ["repositoryId", "observedRepositoryId"]
         .into_iter()
         .filter_map(|k| row.string(k))
-}
-fn value_count(value: &Value) -> usize {
-    1 + match value {
-        Value::Array(items) => items.iter().map(value_count).sum::<usize>(),
-        Value::Object(fields) => fields.values().map(value_count).sum(),
-        _ => 0,
-    }
 }
 fn evict(rows: &mut Vec<Value>, eligible: impl Fn(&Value) -> bool) -> Option<(Value, usize)> {
     let (index, _) = rows

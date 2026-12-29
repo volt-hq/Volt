@@ -122,6 +122,39 @@ fn missing_settings_or_ttl_use_the_fresh_profile_default() {
 }
 
 #[test]
+fn rejects_writes_that_would_exceed_the_snapshot_reader_limit() {
+    let p = Profile::new();
+    let mut data = p.snapshot();
+    data.set(
+        "settings",
+        object! {"themeName":"dark", "detachedRuntimeTtlMs":45000},
+    );
+    let mut tree = p.tree("topic");
+    let slots = wire::MAX_VALUES - wire::value_count(&data) - wire::value_count(&tree);
+    let ids: Vec<_> = (0..slots).map(|i| Value::from(i.to_string())).collect();
+    tree.set("sessionIds", ids);
+    data.set("worktrees", vec![tree]);
+    p.write(&data);
+
+    // Replacing a value at the limit must still allow a restart.
+    p.load().setting("themeName", "light").unwrap();
+    assert_eq!(p.load().settings.string("themeName"), Some("light"));
+
+    // Same value count, but saving now adds the missing default TTL.
+    data.set(
+        "settings",
+        object! {"themeName":"dark", "themeTokenPush":true},
+    );
+    p.write(&data);
+    let mut state = p.load();
+    let before = fs::read(&state.path).unwrap();
+    assert_eq!(state.setting("themeName", "light"), Err("storage_error"));
+    assert_eq!(state.settings.string("themeName"), Some("dark"));
+    assert!(fs::read(&state.path).unwrap() == before);
+    assert_eq!(p.load().settings.string("themeName"), Some("dark"));
+}
+
+#[test]
 fn pairing_times_round_trip_as_finite_numbers_but_device_times_are_integers() {
     let p = Profile::new();
     let mut data = p.snapshot();
