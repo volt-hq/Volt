@@ -1,4 +1,10 @@
-import { LAYOUT_NODE, type LayoutViewport, type StackLayoutEntry, type StackLayoutNode } from "../layout-node.ts";
+import {
+	LAYOUT_NODE,
+	type LayoutButtonsProvider,
+	type LayoutViewport,
+	type StackLayoutEntry,
+	type StackLayoutNode,
+} from "../layout-node.ts";
 import { type Component, Container } from "../tui.ts";
 
 export interface StackEntryOptions {
@@ -19,6 +25,7 @@ export type StackChild = Component | StackEntry;
 export interface StackOptions {
 	gap?: number;
 	align?: "stretch" | "start" | "center" | "end";
+	buttons?: LayoutButtonsProvider;
 }
 
 function isStackEntry(child: StackChild): child is StackEntry {
@@ -33,12 +40,14 @@ export abstract class Stack extends Container {
 	protected readonly entries: StackLayoutEntry[] = [];
 	protected readonly gap: number;
 	protected readonly align: "stretch" | "start" | "center" | "end";
+	protected readonly buttons: LayoutButtonsProvider | undefined;
 	protected abstract readonly layoutType: "vstack" | "hstack";
 
 	constructor(children: StackChild[] = [], options: StackOptions = {}) {
 		super();
 		this.gap = normalizeSize(options.gap, 0);
 		this.align = options.align ?? "stretch";
+		this.buttons = options.buttons;
 		for (const child of children) {
 			if (isStackEntry(child)) this.addChild(child.component, child);
 			else this.addChild(child);
@@ -75,6 +84,7 @@ export abstract class Stack extends Container {
 			entries: this.entries,
 			gap: this.gap,
 			align: this.align,
+			...(this.buttons === undefined ? {} : { buttons: this.buttons }),
 		};
 	}
 }

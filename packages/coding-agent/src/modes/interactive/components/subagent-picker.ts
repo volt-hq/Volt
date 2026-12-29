@@ -3,13 +3,14 @@ import {
 	Container,
 	createRenderFrame,
 	getKeybindings,
+	type InlineButton,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
-	type MouseEvent,
 	type RenderFrame,
 	sliceByColumn,
 	truncateToWidth,
 	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
@@ -24,16 +25,19 @@ function agentGlyph(agent: WorkItemView, now: number): string {
 	return styledWorkGlyph(agent, spinner);
 }
 
+export interface PlacedAgentCount {
+	readonly text: string;
+	readonly button: InlineButton;
+}
+
 /** One target shared between the composer on Main and the strip in a read-only view. */
 export class AgentCount {
 	anchor: Component | undefined;
 	onOpen?: () => void;
-	private start = 0;
-	private end = 0;
 
-	place(host: Component, agents: readonly WorkItemView[], right: number, left = 0): string {
+	place(host: Component, agents: readonly WorkItemView[], right: number, left = 0): PlacedAgentCount | undefined {
 		this.anchor = undefined;
-		if (!agents.length || right <= left) return "";
+		if (!agents.length || right <= left) return undefined;
 		const lead =
 			agents.find((agent) => workStateLabel(agent) === "awaiting approval") ??
 			agents.find((agent) => workStateLabel(agent) === "running") ??
@@ -42,18 +46,14 @@ export class AgentCount {
 		const arrow = theme.fg("accent", "▴");
 		const full = `${agentGlyph(lead, Date.now())} ${theme.bold(label)} ${arrow}`;
 		const text = visibleWidth(full) <= right - left ? full : `${agents.length} ${arrow}`;
-		this.start = right - visibleWidth(text);
-		if (this.start < left) return "";
-		this.end = right;
+		const width = visibleWidth(text);
+		const x = right - width;
+		if (x < left) return undefined;
 		this.anchor = host;
-		return text;
-	}
-
-	press(host: Component, event: MouseEvent): boolean {
-		if (host !== this.anchor || event.kind !== "down" || event.button !== "left" || event.y !== 0) return false;
-		if (event.x < this.start || event.x >= this.end) return false;
-		this.onOpen?.();
-		return true;
+		return {
+			text,
+			button: { x, y: 0, width, onPress: () => this.onOpen?.() },
+		};
 	}
 }
 
@@ -65,10 +65,6 @@ export class WorkEditorContainer extends Container {
 	constructor(count: AgentCount) {
 		super();
 		this.count = count;
-	}
-
-	handleMouse(event: MouseEvent): boolean {
-		return this.count.press(this, event);
 	}
 
 	override render(width: number): RenderFrame {
@@ -89,12 +85,12 @@ export class WorkEditorContainer extends Container {
 		const right = width - 3;
 		const badge = this.count.place(this, agents, right, width - spare + 1);
 		if (!badge) return false;
-		const prefix = sliceByColumn(top, 0, right - visibleWidth(badge) - 1, true);
+		const prefix = sliceByColumn(top, 0, right - badge.button.width - 1, true);
 		// Include the trailing style reset after the corner.
 		const suffix = sliceByColumn(top, right + 1, 3, true);
-		this.prepared.frame = createRenderFrame(
-			[`${prefix}\x1b[0m ${badge} ${suffix}`, ...frame.lines.slice(1)],
-			frame.images,
+		this.prepared.frame = withInlineButtons(
+			createRenderFrame([`${prefix}\x1b[0m ${badge.text} ${suffix}`, ...frame.lines.slice(1)], frame.images),
+			[badge.button],
 		);
 		return true;
 	}
@@ -114,7 +110,6 @@ export class SubagentPicker implements Component {
 	private first = 0;
 	private height = 10;
 	private size = 8;
-	private rows: string[] = [];
 
 	constructor(options: PickerOptions, selected?: string) {
 		this.options = options;
@@ -137,19 +132,6 @@ export class SubagentPicker implements Component {
 		else if (keys.matches(data, "tui.select.pageDown")) this.move(this.size);
 	}
 
-	handleMouse(event: MouseEvent): boolean {
-		const id = this.rows[event.y];
-		if (!id) return false;
-		if (event.kind === "move" && event.button === "none") {
-			if (id !== this.selected) {
-				this.selected = id;
-				this.options.requestRender();
-			}
-		} else if (event.kind === "down" && event.button === "left") this.open(id);
-		else return false;
-		return true;
-	}
-
 	scroll(direction: -1 | 1): void {
 		this.first = Math.max(0, this.first + direction);
 		this.move(direction);
@@ -169,7 +151,6 @@ export class SubagentPicker implements Component {
 
 	render(width: number): RenderFrame {
 		const agents = this.options.agents();
-		this.rows = [];
 		if (!agents.length || width < 1 || this.height < 1) return createRenderFrame([]);
 		const framed = this.height >= 3 && width >= 8;
 		const inner = width - (framed ? 2 : 0);
@@ -184,10 +165,21 @@ export class SubagentPicker implements Component {
 		const border = (text: string) => theme.fg("borderAccent", text);
 		const now = Date.now();
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 		if (framed) lines.push(border(`╭${"─".repeat(inner)}╮`));
 		for (const agent of agents.slice(this.first, this.first + size)) {
 			const { workId } = agent.item;
-			this.rows[lines.length] = workId;
+			buttons.push({
+				x: 0,
+				y: lines.length,
+				width,
+				onPress: () => this.open(workId),
+				onHover: () => {
+					if (this.selected === workId) return;
+					this.selected = workId;
+					this.options.requestRender();
+				},
+			});
 			const active = workId === this.selected;
 			const prefix = `${active ? theme.fg("accent", "›") : " "} ${agentGlyph(agent, now)} `;
 			const title = workTitle(agent.item);
@@ -211,6 +203,6 @@ export class SubagentPicker implements Component {
 			const hint = visibleWidth(position) <= inner ? position : "";
 			lines.push(border(`╰${"─".repeat(inner - visibleWidth(hint))}${hint}╯`));
 		}
-		return createRenderFrame(lines);
+		return withInlineButtons(createRenderFrame(lines), buttons);
 	}
 }

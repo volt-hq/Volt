@@ -9,14 +9,15 @@ import {
 import { AltScreenSelection, type SelectionPoint } from "./alt-screen-selection.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
+import { activatePlacedButton, type PlacedInlineButton, placedButtonAt } from "./inline-buttons.ts";
 import { getKeybindings } from "./keybindings.ts";
 import { isKeyRelease } from "./keys.ts";
 import {
+	type CommittedPopup,
 	getScrollerBox,
 	hitTestBox,
 	type LayoutBox,
 	type LayoutFrame,
-	type LayoutRect,
 	renderLayoutFrame,
 	type ScrollbarGeometry,
 } from "./layout.ts";
@@ -241,13 +242,14 @@ interface ScrollbarDrag {
 interface PopupTarget {
 	component: Component;
 	popup: NonNullable<OverlayOptions["popup"]>;
-	bounds: LayoutRect | undefined;
+	committed: CommittedPopup | undefined;
 }
 
 interface MouseRecipient {
 	component: Component;
 	x: number;
 	y: number;
+	button: PlacedInlineButton | undefined;
 }
 
 interface ScrollbarTarget {
@@ -1019,14 +1021,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
 		const event = this.parseWheelEvent(data) ?? this.parseSgrMouseEvent(data);
 		if (event) {
-			const popup = this.focusedPopup(this.currentLayout?.root.popupBounds);
-			const route = this.resolvePointer(event, popup, this.hasOverlay());
+			const route = this.resolvePointer(event);
 			if ("button" in event) {
 				this.wheelPointer = undefined;
 				if (event.release || !(event.button & 32)) this.popupPress = undefined;
 			}
 			if (route.kind === "popup") {
-				this.dispatchPopupMouse(event, route.target, route.x, route.y, route.inside);
+				this.dispatchPopupMouse(event, route.target, route.x, route.y, route.inside, route.button);
 			} else if (route.kind === "wheel") {
 				if (this.shouldDeferViewportInputToOverlay()) return undefined;
 				this.routeWheel(route.event, route.scrollers);
@@ -1184,28 +1185,79 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 	}
 
-	/** Resolve candidates from one committed layout. Only dispatch can decide whether a handler consumes the event. */
-	private resolvePointer(event: SgrMouseEvent | WheelEvent, popup: PopupTarget | undefined, overlay: boolean) {
-		const layout = this.previousScreenWidth ? this.currentLayout : undefined;
-		const { x, y } = event;
-		if (!this.selection.isPressActive && !this.scrollbarDrag) {
-			if (
-				"button" in event &&
-				this.popupPress &&
-				this.popupPress !== popup?.component &&
-				(event.release || event.button & 32)
-			) {
-				return { kind: "consume" } as const;
-			}
-			if (popup) {
-				const bounds = popup.bounds;
-				if (!layout || !bounds) return { kind: "consume" } as const;
-				const localX = x - bounds.x;
-				const localY = y - bounds.y;
-				const inside = localX >= 0 && localX < bounds.width && localY >= 0 && localY < bounds.height;
-				return { kind: "popup", target: popup, x: localX, y: localY, inside } as const;
+	/**
+	 * Resolve the committed button target at screen cell `(x, y)` without invoking callbacks.
+	 * Uses the same popup, overlay, scrollbar-thumb, and deepest-box precedence as real input dispatch.
+	 */
+	buttonAt(x: number, y: number): PlacedInlineButton | undefined {
+		if (!Number.isInteger(x) || !Number.isInteger(y)) return undefined;
+		if (this.scrollbarDrag || this.selection.isPressActive) return undefined;
+		const target = this.resolveCellTargets(x, y);
+		if (target.kind === "popup") {
+			if (this.popupPress && this.popupPress !== target.target.component) return undefined;
+			return target.button;
+		}
+		if (target.kind === "layout") {
+			if (this.popupPress || target.thumb) return undefined;
+			if (x < 0 || x >= target.layout.width || y < 0 || y >= target.layout.height) return undefined;
+			return target.recipients.find((recipient) => recipient.button !== undefined)?.button;
+		}
+		return undefined;
+	}
+
+	private resolveCellTargets(
+		x: number,
+		y: number,
+		layout = this.previousScreenWidth ? this.currentLayout : undefined,
+	) {
+		const popup = this.focusedPopup(layout?.root.popups);
+		if (!this.selection.isPressActive && !this.scrollbarDrag && popup) {
+			const committed = layout ? popup.committed : undefined;
+			if (!layout || !committed) return { kind: "popup-uncommitted", target: popup } as const;
+			const { bounds, buttons } = committed;
+			const localX = x - bounds.x;
+			const localY = y - bounds.y;
+			const inside = localX >= 0 && localX < bounds.width && localY >= 0 && localY < bounds.height;
+			const button = inside ? placedButtonAt(buttons, x, y) : undefined;
+			return { kind: "popup", target: popup, x: localX, y: localY, inside, button } as const;
+		}
+		if (!layout) return { kind: "none" } as const;
+		const hits = hitTestBox(layout.root, x, y);
+		const overlay = this.hasOverlay();
+		const thumb = overlay ? undefined : this.thumbAt(hits, x, y);
+		const recipients: MouseRecipient[] = [];
+		if (!overlay) {
+			// Other hits can belong to covered siblings. Only bubble along the deepest hit's parent chain.
+			for (let box: LayoutBox | undefined = hits[0]; box; box = box.parent) {
+				const offset = box.list ? 0 : (box.lineOffset ?? 0);
+				recipients.push({
+					component: box.component,
+					x: x - box.rect.x,
+					y: y - box.rect.y + offset,
+					button: placedButtonAt(box.buttons, x, y),
+				});
 			}
 		}
+		return { kind: "layout", layout, overlay, hits, thumb, recipients } as const;
+	}
+
+	/** Resolve candidates from one committed layout. Only dispatch can decide whether a handler consumes the event. */
+	private resolvePointer(event: SgrMouseEvent | WheelEvent) {
+		const layout = this.previousScreenWidth ? this.currentLayout : undefined;
+		const popup = this.focusedPopup(layout?.root.popups);
+		if (
+			!this.selection.isPressActive &&
+			!this.scrollbarDrag &&
+			"button" in event &&
+			this.popupPress &&
+			this.popupPress !== popup?.component &&
+			(event.release || event.button & 32)
+		) {
+			return { kind: "consume" } as const;
+		}
+		const target = this.resolveCellTargets(event.x, event.y, layout);
+		if (target.kind === "popup-uncommitted") return { kind: "consume" } as const;
+		if (target.kind === "popup") return target;
 		if (
 			"button" in event &&
 			this.onRightClickPaste &&
@@ -1215,43 +1267,34 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		) {
 			return { kind: "paste" } as const;
 		}
-		if (!layout) return { kind: "consume" } as const;
-		const hits = hitTestBox(layout.root, x, y);
+		if (target.kind === "none") return { kind: "consume" } as const;
 		if ("direction" in event) {
-			const scrollers = hits.map((box) => box.scrollView ?? box.list).filter((s) => s !== undefined);
+			const scrollers = target.hits.map((box) => box.scrollView ?? box.list).filter((s) => s !== undefined);
 			return { kind: "wheel", event, scrollers } as const;
 		}
-		const thumb = overlay ? undefined : this.thumbAt(hits, x, y);
 		const down = !event.release && !(event.button & 32);
 		const left = (event.button & 3) === 0;
-		const captured = this.scrollbarDrag || this.selection.isPressActive;
-		const dragGeometry = this.scrollbarDrag && getScrollerBox(layout, this.scrollbarDrag.scroller)?.scrollbar;
-		const recipients: MouseRecipient[] = [];
-		const thumbPress = down && left && !captured ? thumb : undefined;
-		if (!overlay && !captured && !thumbPress && event.button < 64) {
-			// Other hits can belong to covered siblings. Only bubble along the deepest hit's parent chain.
-			for (let box: LayoutBox | undefined = hits[0]; box; box = box.parent) {
-				const offset = box.list ? 0 : (box.lineOffset ?? 0);
-				recipients.push({ component: box.component, x: x - box.rect.x, y: y - box.rect.y + offset });
-			}
-		}
+		const captured = Boolean(this.scrollbarDrag || this.selection.isPressActive);
+		const dragGeometry = this.scrollbarDrag && getScrollerBox(target.layout, this.scrollbarDrag.scroller)?.scrollbar;
+		const thumbPress = down && left && !captured ? target.thumb : undefined;
+		const recipients = !captured && !thumbPress && event.button < 64 ? target.recipients : [];
 		let point: SelectionPoint | undefined;
 		if (!this.scrollbarDrag && !thumbPress && (left || (event.release && (event.button & 3) === 3))) {
 			if (down || this.selection.isPressActive) {
-				const box = down && !overlay ? hits.find((hit) => hit.scrollView || hit.list) : undefined;
+				const box = down && !target.overlay ? target.hits.find((hit) => hit.scrollView || hit.list) : undefined;
 				point = this.selection.resolvePointerPoint(
 					event,
 					box?.scrollView ?? box?.list,
 					down,
-					layout,
-					layout.width,
-					layout.height,
+					target.layout,
+					target.layout.width,
+					target.layout.height,
 					this.previousScreen,
 				);
 			}
 		}
-		const link = down && point ? layout.root.links.at(y, x) : undefined;
-		return { kind: "mouse", event, thumb, thumbPress, dragGeometry, recipients, point, link } as const;
+		const link = down && point ? target.layout.root.links.at(event.y, event.x) : undefined;
+		return { kind: "mouse", event, thumb: target.thumb, thumbPress, dragGeometry, recipients, point, link } as const;
 	}
 
 	private thumbAt(hits: readonly LayoutBox[], x: number, y: number): ScrollbarTarget | undefined {
@@ -1329,6 +1372,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		x: number,
 		y: number,
 		inside: boolean,
+		button: PlacedInlineButton | undefined,
 	): void {
 		const { popup, component } = target;
 		if ("direction" in event) {
@@ -1343,7 +1387,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.popupPress = component;
 				if (!inside) popup.onDismiss();
 			}
-			if (inside) component.handleMouse?.({ ...mouse, x, y });
+			if (inside && !activatePlacedButton(button, mouse)) {
+				component.handleMouse?.({ ...mouse, x, y });
+			}
 			if (mouse.kind !== "move") this.requestRender();
 		}
 	}
@@ -1366,7 +1412,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const layout = this.currentLayout;
 		const generation = this.pointerGeneration;
 		const previousAnchor = this.selection.currentAnchor;
-		for (const { component, x, y } of recipients) {
+		for (const { component, x, y, button } of recipients) {
+			const activated = activatePlacedButton(button, shared);
+			if (activated) {
+				// Opening a popup still clears the old selection, but a reentrant press owns its own drag.
+				if (activated === "press") {
+					if (this.selection.currentAnchor === previousAnchor) this.selection.clear();
+					this.requestRender();
+				}
+				return true;
+			}
 			if (!component.handleMouse) continue;
 			if (component.handleMouse({ ...shared, x, y }) === true) {
 				// Opening a popup still clears the old selection, but a reentrant press owns its own drag.

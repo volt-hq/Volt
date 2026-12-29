@@ -14,14 +14,15 @@
 import {
 	type Component,
 	createRenderFrame,
+	type InlineButton,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
-	type MouseEvent,
 	onAnimationTick,
 	type RenderFrame,
 	sliceByColumn,
 	truncateToWidth,
 	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { isReducedMotion } from "./art/braille-canvas.ts";
@@ -174,8 +175,6 @@ export class WorkTabStrip implements Component {
 	private readonly options: WorkTabStripOptions;
 	/** The active pill as last drawn, and the active tab it was drawn for: the source drops old finished work. */
 	private lastActive?: { readonly tabId: string; readonly pill: WorkPill };
-	/** The tabs as last drawn, over the columns from `start` up to `end`. */
-	private targets: { readonly start: number; readonly end: number; readonly tab: Tab }[] = [];
 	/** Ends the spinner's ticks, which a render that draws running work starts. */
 	private endSpinner?: () => void;
 	/** Running work was drawn since the last tick. Without it the ticks end: a strip is not told that it is hidden. */
@@ -204,18 +203,7 @@ export class WorkTabStrip implements Component {
 		this.stopSpinner();
 	}
 
-	handleMouse(event: MouseEvent): boolean {
-		if (this.count.press(this, event)) return true;
-		if (event.kind !== "down" || event.y !== 0) return false;
-		const target = this.targets.find(({ start, end }) => event.x >= start && event.x < end);
-		if (!target) return false;
-		if (event.button !== "left") return false;
-		target.tab.onClick();
-		return true;
-	}
-
 	render(width: number): RenderFrame {
-		this.targets = [];
 		this.count.anchor = undefined;
 		const activeTab = this.options.activeTab();
 		const pills = this.pills(activeTab);
@@ -253,19 +241,21 @@ export class WorkTabStrip implements Component {
 				};
 			});
 		const showTabs = !main.active || works.length > 0;
-		const badge = onBorder ? "" : this.count.place(this, agents, width, showTabs ? tabWidth(main) + 1 : 0);
-		const space = width - (badge ? visibleWidth(badge) + 1 : 0);
+		const badge = onBorder ? undefined : this.count.place(this, agents, width, showTabs ? tabWidth(main) + 1 : 0);
+		const space = width - (badge ? badge.button.width + 1 : 0);
 		const drawn: string[] = [];
+		const buttons: InlineButton[] = [];
 		let start = 0;
 		let running = agents.some((agent) => workStateLabel(agent) === "running");
 		for (const tab of showTabs ? fitTabs(main, works, this.options.onOpenInspector, space) : []) {
 			if (start >= space) break;
 			const end = start + tabWidth(tab);
-			this.targets.push({ start, end: Math.min(end, space), tab });
+			buttons.push({ x: start, y: 0, width: Math.min(end, space) - start, onPress: tab.onClick });
 			drawn.push(drawTab(tab));
 			running ||= tab.running === true;
 			start = end + 1;
 		}
+		if (badge) buttons.push(badge.button);
 		if (animated && running) {
 			this.spinnerDrawn = true;
 			this.endSpinner ??= onAnimationTick(() => {
@@ -281,8 +271,8 @@ export class WorkTabStrip implements Component {
 		}
 		if (!drawn.length && !badge) return createRenderFrame([]);
 		const tabs = truncateToWidth(drawn.join(" "), Math.max(0, space), "");
-		const gap = badge ? " ".repeat(width - visibleWidth(tabs) - visibleWidth(badge)) : "";
-		return createRenderFrame([tabs + gap + badge]);
+		const suffix = badge ? `${" ".repeat(width - visibleWidth(tabs) - badge.button.width)}${badge.text}` : "";
+		return withInlineButtons(createRenderFrame([tabs + suffix]), buttons);
 	}
 
 	/** The open work and the active item, in the order their calls started them. */

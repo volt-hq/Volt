@@ -281,6 +281,45 @@ Text-only components return `createRenderFrame(lines)`. Components that combine 
 
 The TUI appends a full SGR reset and OSC 8 reset at the end of each rendered line. Styles do not carry across lines. If you emit multi-line text with styling, reapply styles per line or use `wrapTextWithAnsi()` so styles are preserved for each wrapped line.
 
+### Inline Buttons
+
+Bind clickable spans to the exact `RenderFrame` that produced their visible text with `withInlineButtons(frame, buttons)`. Registrations are copied and frozen with that frame result rather than stored on the component instance, so framework render caches, component-owned frame caches, multi-width measurement passes, and uncommitted renders never overwrite the targets of what is currently painted on screen.
+
+```typescript check
+import {
+  type Component,
+  createRenderFrame,
+  type RenderFrame,
+  truncateToWidth,
+  visibleWidth,
+  withInlineButtons,
+} from "@hansjm10/volt-tui";
+
+class DetailsToggle implements Component {
+  expanded = false;
+
+  invalidate(): void {}
+
+  render(width: number): RenderFrame {
+    const label = truncateToWidth(this.expanded ? "[ Less ]" : "[ More ]", width, "");
+    return withInlineButtons(createRenderFrame([label]), [
+      {
+        x: 0,
+        y: 0,
+        width: visibleWidth(label),
+        onPress: () => {
+          this.expanded = !this.expanded;
+        },
+      },
+    ]);
+  }
+}
+```
+
+Measure `x` and `width` in **visible terminal cells** (`visibleWidth()`), not UTF-16 code units, against the final fitted label. Returning `createRenderFrame(lines)` (or passing `[]` to `withInlineButtons()`) produces an authoritative frame with no button registrations. Supply `onHover` when a control updates component state on passive pointer motion (`button === "none"`) and call `requestRender()` when that state changes.
+
+Structural layout parents (`VStack`, `HStack`, `ScrollView`, `VirtualList`) do not run `render(width)` during fullscreen layout; pass `buttons: ({ width, height }) => [...]` in their options to register placement-local spans for each laid-out box. `TuiAltScreen` resolves buttons only from the last committed frame and popup snapshot: scrollbar thumbs and modal overlays take precedence over layout buttons, nested boxes prefer the deepest eligible registration (with first-match precedence within a single owner), and declined or non-button events continue to ordinary `handleMouse` handlers along the parent chain.
+
 ### Focusable Interface (IME Support)
 
 Components that display a text cursor and need IME (Input Method Editor) support should implement the `Focusable` interface:

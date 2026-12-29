@@ -5,8 +5,9 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import { getInlineButtons, placeInlineButtons } from "./inline-buttons.ts";
 import { isKeyRelease } from "./keys.ts";
-import type { FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
+import type { CommittedPopup, FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
 import { compositeLayoutLine, type FrameLinks } from "./line-compositor.ts";
 import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
 import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
@@ -878,10 +879,10 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	/** A popup takes the pointer only while focused and in front of every visible overlay. */
-	protected focusedPopup(bounds?: ReadonlyMap<object, LayoutRect>) {
+	protected focusedPopup(popups?: ReadonlyMap<object, CommittedPopup>) {
 		const front = this.getTopmostVisibleOverlay(true);
 		if (!front?.options?.popup || front.options.nonCapturing || front.component !== this.focusedComponent) return;
-		return { component: front.component, popup: front.options.popup, bounds: bounds?.get(front) };
+		return { component: front.component, popup: front.options.popup, committed: popups?.get(front) };
 	}
 
 	/** Check if an overlay entry is currently visible */
@@ -1563,7 +1564,8 @@ export abstract class TuiBase extends Container implements TUI {
 			const { width, maxHeight } = this.resolveOverlayLayout(layout, 0, termWidth, termHeight);
 			if (popup && maxHeight !== undefined) popup.onHeight(maxHeight);
 
-			let overlayFrame = component.render(width);
+			const rawOverlayFrame = component.render(width);
+			let overlayFrame = rawOverlayFrame;
 			if (maxHeight !== undefined && overlayFrame.lines.length > maxHeight) {
 				overlayFrame = sliceRenderFrame(overlayFrame, 0, maxHeight);
 			}
@@ -1585,8 +1587,25 @@ export abstract class TuiBase extends Container implements TUI {
 				row,
 				col,
 			} = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
-			if (popup)
-				root.popupBounds?.set(entry, { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length });
+			if (popup) {
+				const bounds: LayoutRect = { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length };
+				const clipX = Math.max(0, bounds.x);
+				const clipY = Math.max(0, bounds.y);
+				const clip: LayoutRect = {
+					x: clipX,
+					y: clipY,
+					width: Math.max(0, Math.min(termWidth, bounds.x + bounds.width) - clipX),
+					height: Math.max(0, Math.min(termHeight, bounds.y + bounds.height) - clipY),
+				};
+				const buttons = placeInlineButtons(
+					getInlineButtons(rawOverlayFrame),
+					bounds.x,
+					bounds.y,
+					bounds.height,
+					clip,
+				);
+				root.popups?.set(entry, { bounds, buttons });
+			}
 
 			rendered.push({ overlayFrame, row, col, w: finalWidth });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayFrame.lines.length);

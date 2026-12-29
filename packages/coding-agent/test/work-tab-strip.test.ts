@@ -3,9 +3,11 @@
 import type { ClientWorkItem } from "@hansjm10/volt-protocol";
 import {
 	ANIMATION_INTERVAL_MS,
+	createRenderFrame,
+	inlineButtonAt,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
-	type MouseEvent,
+	type RenderFrame,
 	sliceByColumn,
 	Text,
 	TuiAltScreen,
@@ -113,27 +115,27 @@ function createStrip(views: readonly WorkItemView[] | undefined, activeTab: stri
 		invalidate() {},
 	});
 	disposals.push(() => strip.dispose());
+	let lastFrame: RenderFrame = createRenderFrame([]);
 	/** The row as plain text; undefined when the strip takes none. */
 	const row = (width = 200): string | undefined => {
-		const { lines } = strip.render(width);
+		lastFrame = strip.render(width);
+		const { lines } = lastFrame;
 		expect(lines.length).toBeLessThanOrEqual(1);
 		return lines[0] === undefined ? undefined : stripAnsi(lines[0]);
 	};
-	return { strip, editor, state, onSelect, onOpenInspector, requestRender, row };
-}
-
-function mouse(x: number, overrides: Partial<MouseEvent> = {}): MouseEvent {
-	const modifiers = { shift: false, ctrl: false, alt: false };
-	return { kind: "down", button: "left", x, y: 0, screenX: x, screenY: 0, ...modifiers, ...overrides };
+	return { strip, editor, state, onSelect, onOpenInspector, requestRender, row, frame: () => lastFrame };
 }
 
 /** The tabs a left press reaches in the row last drawn, with their first and last column. */
-function probe({ strip, onSelect, onOpenInspector }: ReturnType<typeof createStrip>, width: number) {
+function probe({ frame, onSelect, onOpenInspector }: ReturnType<typeof createStrip>, width: number) {
+	const current = frame();
 	const tabs: { id: string; first: number; last: number }[] = [];
 	for (let x = 0; x < width + 3; x++) {
 		onSelect.mockClear();
 		onOpenInspector.mockClear();
-		const handled = strip.handleMouse(mouse(x));
+		const button = inlineButtonAt(current, x, 0);
+		button?.onPress();
+		const handled = button !== undefined;
 		const ids = [...onSelect.mock.calls.map(([id]) => id), ...onOpenInspector.mock.calls.map(() => BADGE)];
 		if (ids.length !== (handled ? 1 : 0)) throw new Error(`Column ${x} of ${width}: ${handled}, ${ids.join(", ")}`);
 		const [id] = ids;
@@ -203,7 +205,7 @@ describe("work tab strip content", () => {
 	});
 
 	it("uses the strip in a read-only view or with no border, keeping Main and job overflow clickable", () => {
-		const { row, state, strip, editor, onSelect, onOpenInspector } = createStrip(
+		const { row, frame, state, strip, editor, onSelect, onOpenInspector } = createStrip(
 			[agent(1), agent(2), work("job-2", 3, { title: "Long task for the queue" })],
 			"agent-1",
 		);
@@ -213,19 +215,24 @@ describe("work tab strip content", () => {
 			state.activeTab = active;
 			editor.clear();
 			const line = row(36)!;
+			const current = frame();
 			expect(line).toMatch(/^\[ Main \] \[ \+1 \] +⠋ 2 agents ▴$/u);
 			expect(strip.count.anchor).toBe(strip);
-			expect(strip.handleMouse(mouse(4))).toBe(true);
+			inlineButtonAt(current, 4, 0)?.onPress();
 			expect(onSelect).toHaveBeenCalledWith(MAIN_WORK_TAB);
-			expect(strip.handleMouse(mouse(line.indexOf("+")))).toBe(true);
+			inlineButtonAt(current, line.indexOf("+"), 0)?.onPress();
 			expect(onOpenInspector).toHaveBeenCalled();
-			for (let x = 16; x < 38; x++) expect(strip.handleMouse(mouse(x))).toBe(x >= line.indexOf("⠋") && x < 36);
+			for (let x = 16; x < 38; x++) {
+				const button = inlineButtonAt(current, x, 0);
+				expect(button !== undefined).toBe(x >= line.indexOf("⠋") && x < 36);
+				button?.onPress();
+			}
 		}
 		expect(toggle).toHaveBeenCalledTimes(2 * visibleWidth("⠋ 2 agents ▴"));
 		state.activeTab = "agent-1";
 		state.views = [ended(agent(1))];
 		expect(row()).toBe("[ Main ]");
-		expect(strip.handleMouse(mouse(35))).toBe(false);
+		expect(inlineButtonAt(frame(), 35, 0)).toBeUndefined();
 	});
 
 	it("shows the running wrapper alone between steps, then hands off to the next open child", () => {
@@ -703,23 +710,24 @@ describe("work tab strip mouse", () => {
 	});
 
 	it("handles only a left press on a tab", async () => {
-		const { strip, tabs, onSelect, onOpenInspector } = await mount();
+		const { tabs, send, terminal, onSelect, onOpenInspector } = await mount();
 		const { first, last } = tabs[1]!;
-		for (const event of [
-			mouse(first, { button: "right" }),
-			mouse(first, { button: "middle" }),
-			mouse(first, { kind: "up" }),
-			mouse(first, { kind: "move" }),
-			mouse(first, { kind: "move", button: "none" }),
-			mouse(first, { y: 1 }),
-			mouse(last + 1),
-			mouse(tabs.at(-1)!.last + 1),
-		]) {
-			expect(strip.handleMouse(event), JSON.stringify(event)).toBe(false);
-		}
+		send(2, first, "M"); // right press
+		send(2, first, "m");
+		send(1, first, "M"); // middle press
+		send(1, first, "m");
+		send(0, first, "m"); // release without press
+		send(35, first, "M"); // passive move
+		terminal.sendInput(`\x1b[<0;${first + 1};6M`); // row below strip
+		terminal.sendInput(`\x1b[<0;${first + 1};6m`);
+		send(0, last + 1, "M"); // gap between tabs
+		send(0, last + 1, "m");
+		send(0, tabs.at(-1)!.last + 1, "M"); // past last tab
+		send(0, tabs.at(-1)!.last + 1, "m");
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(onOpenInspector).not.toHaveBeenCalled();
-		expect(strip.handleMouse(mouse(first))).toBe(true);
+		send(0, first, "M");
+		send(0, first, "m");
 		expect(onSelect).toHaveBeenCalledExactlyOnceWith("work-0");
 	});
 });

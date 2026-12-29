@@ -89,6 +89,14 @@ export {
 } from "./focus.ts";
 // Fuzzy matching
 export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./fuzzy.ts";
+// Immutable frame-bound inline button registrations
+export {
+	getInlineButtons,
+	type InlineButton,
+	inlineButtonAt,
+	type PlacedInlineButton,
+	withInlineButtons,
+} from "./inline-buttons.ts";
 // Keybindings
 export {
 	getKeybindings,
@@ -117,6 +125,8 @@ export {
 	setKittyProtocolActive,
 } from "./keys.ts";
 export type {
+	LayoutButtonsProvider,
+	LayoutViewport,
 	ListRowInfo,
 	ListViewport,
 	Scrollable,
