@@ -39,6 +39,56 @@ async function createCheckout({ control, workspaceName, workspacePath }: DaemonC
 	return created.worktree;
 }
 
+for (const mode of ["clean", "crash"] as const) {
+	it.each(daemonImplementations())(
+		`[%s] retains workspace registrations and checkout bindings after daemon restart (${mode})`,
+		async (implementation) => {
+			const harness = await createDaemonHarness({
+				implementation,
+				restartable: true,
+				remote: { pullRequestDiscovery: false },
+			});
+			try {
+				const { control, workspaceName, workspacePath } = harness;
+				const other = join(dirname(workspacePath), "other");
+				mkdirSync(other);
+				expect(await control.request({ type: "workspace_register", name: "other", path: other })).toMatchObject({
+					type: "ok",
+				});
+				const { id, path, branch } = await createCheckout(harness);
+				const { sessionId } = await harness.createSession();
+				expect(
+					await control.request({ type: "worktree_bind", workspaceName, worktreeId: id, sessionId }),
+				).toMatchObject({ type: "ok" });
+				const before = await harness.status();
+
+				await harness.restart(mode);
+				expect(control.connectionState).toBe("gone");
+				const after = await harness.status();
+				expect(after.pid).not.toBe(before.pid);
+				expect(after.workspaces).toEqual(before.workspaces);
+				expect(after.workspaces).toContainEqual(expect.objectContaining({ name: "other", path: other }));
+				expect(await harness.control.request({ type: "worktree_list", workspaceName })).toMatchObject({
+					type: "worktrees_result",
+					worktrees: [{ id, path, branch, workspaceName, available: true, sessionIds: [sessionId] }],
+				});
+				expect(await harness.control.request({ type: "worktree_resolve", path })).toMatchObject({
+					type: "worktree_resolve_result",
+					workspaceName,
+					workspacePath,
+					worktreeId: id,
+					worktreePath: path,
+				});
+				expect(git(path, "branch", "--show-current")).toBe(branch);
+			} finally {
+				await harness.dispose();
+			}
+			expect(existsSync(harness.agentDir)).toBe(false);
+		},
+		120_000,
+	);
+}
+
 describe.each(daemonImplementations())("[%s] workspace control", (implementation) => {
 	let harness: DaemonClientHarness;
 	beforeEach(async () => {

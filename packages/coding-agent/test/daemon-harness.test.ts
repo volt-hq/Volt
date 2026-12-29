@@ -24,6 +24,29 @@ describe("daemon integration harness", () => {
 		await expect(createDaemonHarness({ implementation: "rust" })).rejects.toThrow(/cargo build --locked/);
 	});
 
+	it.each(daemonImplementations())(
+		"[%s] restarts repeatedly without re-registering a removed workspace",
+		async (implementation) => {
+			const harness = await createDaemonHarness({ implementation, restartable: true });
+			try {
+				expect(
+					await harness.control.request({ type: "workspace_unregister", name: harness.workspaceName }),
+				).toMatchObject({ type: "ok" });
+				for (const mode of ["clean", "crash"] as const) {
+					const previous = harness.control;
+					await harness.restart(mode);
+					expect(previous.connectionState).toBe("gone");
+					expect((await harness.status()).workspaces).toEqual([]);
+				}
+				expect(await harness.shutdown()).toBe(0);
+			} finally {
+				await harness.dispose();
+			}
+			expect(existsSync(harness.agentDir)).toBe(false);
+		},
+		60_000,
+	);
+
 	it.each(daemonImplementations())("[%s] serves and removes a private test profile", async (implementation) => {
 		const harness = await createDaemonHarness({ implementation, detachedRuntimeTtlMs: 12_345 });
 		try {

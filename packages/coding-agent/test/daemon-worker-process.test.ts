@@ -32,7 +32,7 @@ import { type ConversationOpenRequest, openDaemonConversation } from "../src/cli
 import { ProtocolClient } from "../src/client/protocol-client.ts";
 import { ConversationLockedError } from "../src/core/conversation-log/conversation-lock.ts";
 import { getDefaultSessionDirPath, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
-import { createDaemonClient } from "../src/daemon/control-client.ts";
+import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
 import { runVoltDaemon } from "../src/daemon/main.ts";
 import { getWorkerLogDirectory } from "../src/daemon/paths.ts";
@@ -42,6 +42,7 @@ import { type LaunchedWorker, ProcessWorkerLauncher, type WorkerLaunchRequest } 
 import {
 	connectHeadlessTui,
 	createDaemonHarness,
+	type DaemonClientHarness,
 	type DaemonHarness,
 	daemonImplementations,
 } from "./suite/daemon-harness.ts";
@@ -378,7 +379,101 @@ function transcript(client: ProtocolClient) {
 	});
 }
 
+/** Start one persisted conversation and verify the same recovery contract after worker or daemon loss. */
+async function persistedConversation(harness: DaemonClientHarness) {
+	harness.faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer")]);
+	const tui = await connectHeadlessTui(harness);
+	const open = async (connection: DaemonClient, target: ConversationOpenRequest["target"]) => {
+		const { opened, transport } = await openDaemonConversation(connection, {
+			target,
+			spawn: { cwd: harness.workspacePath, env: harness.workerEnv, config: {}, persist: true, session: {} },
+			clientKey: "tui-1",
+		});
+		const client = new ProtocolClient({ followMoves: "reconnect" });
+		cleanups.push(() => client.stop());
+		await client.connect(transport);
+		expect(client.conversation).toBe(opened.sessionId);
+		return { opened, client };
+	};
+
+	const first = await open(tui, { kind: "new" });
+	const { sessionId } = first.opened;
+	await first.client.promptAndWait("first question", { timeoutMs: 30_000 });
+	const original = transcript(first.client);
+	expect(original).toEqual([
+		{ role: "user", text: "first question" },
+		{ role: "assistant", text: "first answer" },
+	]);
+	const directory = getDefaultSessionDirPath(harness.agentDir);
+	const ref = await SessionManager.findForResume(directory, sessionId);
+	if (!ref) throw new Error("No persisted session to recover");
+	expect(await lockIsFree(ref)).toBe(false);
+
+	const before = await harness.status();
+	const live = {
+		state: "live",
+		origin: "tui",
+		workspaceName: harness.workspaceName,
+		sessionIds: [sessionId],
+		clients: { local: 1, remote: 0 },
+	};
+	expect(before.workers).toMatchObject([live]);
+	const [worker] = before.workers;
+	if (!worker) throw new Error("No worker");
+	return {
+		tui,
+		before,
+		worker,
+		ref,
+		async resume(connection: DaemonClient) {
+			await first.client.stop();
+			const resumed = await open(connection, { kind: "session", sessionId });
+			expect(resumed.opened).toMatchObject({ selection: "resumed", spawned: true, sessionId });
+			const after = await harness.status();
+			expect(after.workers).toMatchObject([live]);
+			expect(after.workers[0]?.workerId).not.toBe(worker.workerId);
+			expect(after.workers[0]?.pid).not.toBe(worker.pid);
+			expect(await SessionManager.findForResume(directory, sessionId)).toEqual(ref);
+			expect(await lockIsFree(ref)).toBe(false);
+			expect(transcript(resumed.client)).toEqual(original);
+			await resumed.client.promptAndWait("second question", { timeoutMs: 30_000 });
+			expect(transcript(resumed.client)).toEqual([
+				...original,
+				{ role: "user", text: "second question" },
+				{ role: "assistant", text: "second answer" },
+			]);
+			return after;
+		},
+	};
+}
+
 describe("a TUI's conversation in a worker process", () => {
+	for (const mode of ["clean", "crash"] as const) {
+		it.each(daemonImplementations())(
+			`[%s] resumes a live TUI session after daemon restart (${mode})`,
+			async (implementation) => {
+				const harness = await createDaemonHarness({ implementation, restartable: true });
+				cleanups.push(() => harness.dispose());
+				const { tui, before, worker, ref, resume } = await persistedConversation(harness);
+				expect(before.pid).not.toBe(process.pid);
+				expect(await waitForWorkerGate(harness.agentDir, { timeoutMs: 0 })).toMatchObject({ status: "timed_out" });
+
+				// Keep the TUI attached: the daemon and worker, not the test, must release their locks.
+				await harness.restart(mode);
+				expect(tui.connectionState).toBe("gone");
+				const restarted = await harness.status();
+				expect(restarted.pid).not.toBe(before.pid);
+				expect(restarted.workers).toEqual([]);
+				expect(await waitForWorkerGate(harness.agentDir, { timeoutMs: 0 })).toMatchObject({ status: "open" });
+				expect(await lockIsFree(ref)).toBe(true);
+				await expect.poll(() => processIsAlive(worker.pid), { timeout: 10_000 }).toBe(false);
+				const after = await resume(await connectHeadlessTui(harness));
+				expect(after.pid).toBe(restarted.pid);
+			},
+			PROCESS_TEST_TIMEOUT_MS,
+		);
+	}
+
 	it.each(daemonImplementations())(
 		"[%s] resumes the persisted TUI conversation on the same daemon after its worker crashes",
 		async (implementation) => {
@@ -387,47 +482,10 @@ describe("a TUI's conversation in a worker process", () => {
 					? await createDaemonHarness({ implementation, workerLauncher: new ProcessWorkerLauncher() })
 					: await createDaemonHarness({ implementation });
 			cleanups.push(() => harness.dispose());
-			harness.faux.setResponses([fauxAssistantMessage("first answer"), fauxAssistantMessage("second answer")]);
-			const tui = await connectHeadlessTui(harness);
-			const open = async (target: ConversationOpenRequest["target"]) => {
-				const { opened, transport } = await openDaemonConversation(tui, {
-					target,
-					spawn: { cwd: harness.workspacePath, env: harness.workerEnv, config: {}, persist: true, session: {} },
-					clientKey: "tui-1",
-				});
-				const client = new ProtocolClient({ followMoves: "reconnect" });
-				cleanups.push(() => client.stop());
-				await client.connect(transport);
-				expect(client.conversation).toBe(opened.sessionId);
-				return { opened, client };
-			};
-
-			const first = await open({ kind: "new" });
-			const { sessionId } = first.opened;
-			await first.client.promptAndWait("first question", { timeoutMs: 30_000 });
-			const original = transcript(first.client);
-			expect(original).toEqual([
-				{ role: "user", text: "first question" },
-				{ role: "assistant", text: "first answer" },
-			]);
-			const directory = getDefaultSessionDirPath(harness.agentDir);
-			const ref = await SessionManager.findForResume(directory, sessionId);
-			if (!ref) throw new Error("No persisted session to recover");
-			expect(await lockIsFree(ref)).toBe(false);
-
+			const { tui, before, worker, ref, resume } = await persistedConversation(harness);
 			// Only signal the process identified by both this private profile's log and its live control endpoint.
-			const before = await harness.status();
-			const live = {
-				state: "live",
-				origin: "tui",
-				workspaceName: harness.workspaceName,
-				sessionIds: [sessionId],
-				clients: { local: 1, remote: 0 },
-			};
-			expect(before.workers).toMatchObject([live]);
-			const [worker] = before.workers;
-			if (!worker?.logPath) throw new Error("No worker process log");
 			const { pid, workerId, logPath } = worker;
+			if (!logPath) throw new Error("No worker process log");
 			if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid || pid === before.pid) {
 				throw new Error("Refusing to signal an invalid worker PID");
 			}
@@ -448,23 +506,8 @@ describe("a TUI's conversation in a worker process", () => {
 					}),
 				);
 			await expect.poll(() => lockIsFree(ref), { timeout: 10_000 }).toBe(true);
-			await first.client.stop();
-
-			const resumed = await open({ kind: "session", sessionId });
-			expect(resumed.opened).toMatchObject({ selection: "resumed", spawned: true, sessionId });
-			const after = await harness.status();
-			expect(after).toMatchObject({ pid: before.pid, startedAtMs: before.startedAtMs, workers: [live] });
-			expect(after.workers[0]?.workerId).not.toBe(workerId);
-			expect(after.workers[0]?.pid).not.toBe(pid);
-			expect(await SessionManager.findForResume(directory, sessionId)).toEqual(ref);
-			expect(await lockIsFree(ref)).toBe(false);
-			expect(transcript(resumed.client)).toEqual(original);
-			await resumed.client.promptAndWait("second question", { timeoutMs: 30_000 });
-			expect(transcript(resumed.client)).toEqual([
-				...original,
-				{ role: "user", text: "second question" },
-				{ role: "assistant", text: "second answer" },
-			]);
+			const after = await resume(tui);
+			expect(after).toMatchObject({ pid: before.pid, startedAtMs: before.startedAtMs });
 		},
 		PROCESS_TEST_TIMEOUT_MS,
 	);

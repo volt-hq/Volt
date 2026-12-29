@@ -63,7 +63,7 @@ Native tests cover stuck closes and retention races (#1490), authority escalatio
 
 ### Shared daemon integration tests
 
-From `packages/daemon` in Bash, build `voltd` once. Run the five files in default mode, then just the 18 shared cases per daemon (36 total):
+From `packages/daemon` in Bash, build `voltd` once. Run the five files in default mode, then just the 23 shared cases per daemon (46 total):
 
 ```bash
 cargo build --locked
@@ -75,9 +75,11 @@ VOLT_TEST_DAEMON_IMPL=both node ../../node_modules/vitest/dist/cli.js --run "${f
 
 `VOLT_TEST_DAEMON_IMPL` selects `typescript` (default), `rust`, or `both` for parameterized cases only. The name filter excludes TypeScript-only tests. Set `VOLT_TEST_RUST_VOLTD` to an absolute executable path to use a different build.
 
-The shared cases cover the control connection, connector and TUI sessions, workspace registration, Git worktrees, and resuming a persisted conversation after its worker crashes. Each case has a private profile. Rust starts TypeScript source workers; the crash test also uses a separate worker process on the TypeScript daemon. All turns use the harness's faux provider.
+The shared cases cover the control connection, connector and TUI sessions, workspace registration, Git worktrees, worker crashes, and clean and abrupt daemon restarts. Each case has a private profile. Rust starts TypeScript source workers. The TypeScript daemon also uses separate worker processes for crash and restart tests. All turns use the harness's faux provider.
 
 To share another scenario, use `it.each(daemonImplementations())` with a `[%s]` label and `createDaemonHarness({ implementation })` from `test/suite/daemon-harness.ts`. For direct TUI opens, use `connectHeadlessTui(harness)` to dismiss startup questions and `harness.workerEnv` for `conversation_open`'s `spawn.env`. Dispose the harness after the test.
+
+For restart tests, use `createDaemonHarness({ implementation, restartable: true })`. Both daemons run as child processes without remote services. `await harness.restart("clean")` requests shutdown; `await harness.restart("crash")` kills only the harness's daemon child. Both start the same implementation on the same profile without seeding state or registering the workspace again. Use `harness.control` and open fresh TUI connections after each restart; previous connections are closed.
 
 ## Performance checks (from `packages/daemon` in a Volt checkout)
 

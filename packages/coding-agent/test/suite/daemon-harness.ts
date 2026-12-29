@@ -60,6 +60,7 @@ interface ClientHarnessOptions {
 
 export interface DaemonHarnessOptions extends ClientHarnessOptions {
 	readonly implementation?: "typescript";
+	readonly restartable?: never;
 	/** Daemon service extensions beside the control plane, such as the Iroh service. */
 	readonly extensions?: readonly VoltdServiceExtension[];
 	/** How workers start; in this process by default. */
@@ -68,6 +69,8 @@ export interface DaemonHarnessOptions extends ClientHarnessOptions {
 
 interface TargetedHarnessOptions extends ClientHarnessOptions {
 	readonly implementation: DaemonImplementation;
+	/** Run even the TypeScript daemon in its own process, with real workers. */
+	readonly restartable?: boolean;
 	readonly extensions?: never;
 	readonly workerLauncher?: never;
 }
@@ -97,6 +100,11 @@ export interface DaemonClientHarness {
 	shutdown(): Promise<number>;
 	/** Shut the daemon down and remove its directory. */
 	dispose(): Promise<void>;
+}
+
+export interface RestartableDaemonHarness extends DaemonClientHarness {
+	/** Replace the daemon, not its profile. Old clients close; use control or connect again after restart. */
+	restart(mode: "clean" | "crash"): Promise<void>;
 }
 
 /** Like DaemonConnector without a UI, dismiss startup questions rather than leaving the open pending. */
@@ -174,7 +182,24 @@ function withRuntime(harness: DaemonClientHarness, runtime: VoltdRuntimeServices
 	};
 }
 
-function launchRustDaemon(agentDir: string, workerEnv: Record<string, string>): ChildProcess {
+function launchDaemonProcess(
+	implementation: DaemonImplementation,
+	agentDir: string,
+	workerEnv: Record<string, string>,
+): ChildProcess {
+	const options = {
+		cwd: agentDir,
+		windowsHide: true,
+		env: { ...workerEnv, VOLT_DAEMON_INHERIT_ENV: "1" },
+	};
+	if (implementation === "typescript") {
+		const fixture = resolve(import.meta.dirname, "../fixtures/local-daemon.ts");
+		return spawn(process.execPath, ["--experimental-strip-types", "--conditions=volt-source", fixture], {
+			...options,
+			stdio: ["ignore", "ignore", "inherit"],
+			env: { ...options.env, VOLT_CODING_AGENT_DIR: agentDir },
+		});
+	}
 	const executable = process.platform === "win32" ? "voltd.exe" : "voltd";
 	const binary = process.env.VOLT_TEST_RUST_VOLTD
 		? resolve(process.env.VOLT_TEST_RUST_VOLTD)
@@ -184,17 +209,125 @@ function launchRustDaemon(agentDir: string, workerEnv: Record<string, string>): 
 			`Rust daemon not found at ${binary}. Run cargo build --locked in packages/daemon or set VOLT_TEST_RUST_VOLTD.`,
 		);
 	}
-	// Only opt in the private profile the harness just created, never an existing agent directory.
-	writeFileSync(join(agentDir, ".rust-voltd"), "", { flag: "wx", mode: 0o600 });
 	const launcher = resolve(import.meta.dirname, "../../../../scripts/run-coding-agent-source.mjs");
 	return spawn(binary, ["--agent-dir", agentDir, "--", process.execPath, launcher], {
-		cwd: agentDir,
-		windowsHide: true,
+		...options,
 		stdio: ["ignore", "ignore", "inherit"],
-		env: { ...workerEnv, VOLT_DAEMON_INHERIT_ENV: "1" },
 	});
 }
 
+/** One daemon lifetime. Only the first launch registers the fixture workspace. */
+async function startHarnessDaemon(
+	options: DaemonHarnessOptions | TargetedHarnessOptions,
+	agentDir: string,
+	workerEnv: Record<string, string>,
+	workspace?: { name: string; path: string },
+) {
+	let services: VoltdRuntimeServices | undefined;
+	let child: ChildProcess | undefined;
+	let exited: Promise<number> | undefined;
+	let startupTimer: NodeJS.Timeout | undefined;
+	const clients: DaemonClient[] = [];
+	let stopped: Promise<number> | undefined;
+	let crashing = false;
+	const stop = (mode: "clean" | "crash" = "clean"): Promise<number> => {
+		stopped ??= (async () => {
+			// A failed launch or an unresponsive daemon must not leave a child behind.
+			const timer = child && setTimeout(() => child?.kill("SIGKILL"), 15_000);
+			try {
+				const control = clients[0]; // The harness connects its CLI first.
+				if (mode === "crash") {
+					// Signal only the child we launched and authenticated, never a PID from disk or the wire.
+					if (!child || !child.kill("SIGKILL")) throw new Error("Could not crash the harness daemon");
+					crashing = true;
+				} else if (control?.connectionState === "connected") {
+					await control.request({ type: "shutdown" }).catch(() => undefined);
+				} else {
+					services?.requestShutdown("cli");
+					child?.kill();
+				}
+				return (await exited) ?? 1;
+			} finally {
+				clearTimeout(timer);
+				await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
+			}
+		})();
+		return stopped;
+	};
+
+	try {
+		if (options.implementation === "rust" || options.restartable) {
+			const daemon = launchDaemonProcess(options.implementation, agentDir, workerEnv);
+			child = daemon;
+			exited = new Promise<number>((resolve, reject) => {
+				daemon.once("error", reject);
+				daemon.once("close", (code, signal) => {
+					if (code !== null) resolve(code);
+					else if (crashing && signal === "SIGKILL") resolve(1);
+					else reject(new Error(`Harness daemon killed by ${signal}`));
+				});
+			});
+		} else {
+			const capture: VoltdServiceExtension = (runtime) => {
+				services = runtime;
+				return {};
+			};
+			exited = runVoltDaemon(
+				{ agentDir, foreground: false, workerLauncher: options.workerLauncher ?? new InProcessWorkerLauncher() },
+				[capture, ...(options.extensions ?? [])],
+			);
+		}
+		// Bound the whole startup, including the first request: an open socket alone is not readiness.
+		const { promise: failed, reject } = Promise.withResolvers<never>();
+		exited.then((code) => reject(new Error(`The harness daemon exited during startup (code ${code})`)), reject);
+		// A restart may have to wait for the previous daemon's workers to release the gate.
+		startupTimer = setTimeout(
+			() => reject(new Error("Timed out starting the harness daemon")),
+			workspace ? 10_000 : 90_000,
+		);
+		let probe = await Promise.race([probeDaemon(agentDir, 500), failed]);
+		while (!probe.healthy) {
+			await delay(50);
+			probe = await Promise.race([probeDaemon(agentDir, 500), failed]);
+		}
+		if (probe.pid !== (child?.pid ?? process.pid) || (!child && !services)) {
+			throw new Error("The control endpoint does not belong to the harness daemon");
+		}
+		const connect: DaemonClientHarness["connect"] = async (client, connectOptions = {}) => {
+			const connection = createDaemonClient({
+				socketPath: probe.socketPath,
+				client,
+				version: "test",
+				authToken: probe.authToken,
+				reconnect: false,
+				onEvent: connectOptions.onEvent,
+			});
+			clients.push(connection);
+			await connection.connect();
+			return connection;
+		};
+		const control = await Promise.race([connect("cli"), failed]);
+		if (workspace) {
+			const registered = await Promise.race([control.request({ type: "workspace_register", ...workspace }), failed]);
+			if (registered.type !== "ok") throw new Error(`The harness workspace was not registered: ${registered.type}`);
+		} else {
+			const status = await Promise.race([control.request({ type: "status" }), failed]);
+			if (status.type !== "status_result" || status.pid !== child?.pid) {
+				throw new Error("Unexpected restarted daemon");
+			}
+		}
+		return { services, control, connect, stop };
+	} catch (error) {
+		await stop().catch(() => undefined);
+		throw error;
+	} finally {
+		clearTimeout(startupTimer);
+	}
+}
+
+export function createDaemonHarness(
+	options: TargetedHarnessOptions & { restartable: true },
+): Promise<RestartableDaemonHarness>;
 export function createDaemonHarness(options: TargetedHarnessOptions): Promise<DaemonClientHarness>;
 export function createDaemonHarness(options?: DaemonHarnessOptions): Promise<DaemonHarness>;
 export async function createDaemonHarness(
@@ -219,49 +352,22 @@ export async function createDaemonHarness(
 	const faux = createFauxProvider({ provider: `faux-${randomUUID().slice(0, 8)}` });
 	const withdrawFaux = offerFauxProvider(faux);
 	let stopServingFaux: (() => Promise<void>) | undefined;
-	let services: VoltdRuntimeServices | undefined;
-	let child: ChildProcess | undefined;
-	let exited: Promise<number> | undefined;
-	let startupTimer: NodeJS.Timeout | undefined;
-	const clients: DaemonClient[] = [];
-	let stopped: Promise<number> | undefined;
-	let disposed: Promise<void> | undefined;
-	const shutdown = (): Promise<number> => {
-		stopped ??= (async () => {
-			// A failed launch or an unresponsive daemon must not leave a child behind.
-			const timer = child && setTimeout(() => child?.kill("SIGKILL"), 15_000);
-			try {
-				const control = clients[0]; // The harness connects its CLI first.
-				if (control?.connectionState === "connected") {
-					await control.request({ type: "shutdown" }).catch(() => undefined);
-				} else {
-					services?.requestShutdown("cli");
-					child?.kill();
-				}
-				return (await exited) ?? 1;
-			} finally {
-				clearTimeout(timer);
-				await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
-			}
-		})();
-		return stopped;
-	};
-	const dispose = (): Promise<void> => {
-		disposed ??= (async () => {
-			try {
-				await shutdown();
-			} finally {
-				withdrawFaux();
-				await stopServingFaux?.();
-				rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-			}
-		})();
-		return disposed;
+	const removeProfile = async () => {
+		withdrawFaux();
+		try {
+			await stopServingFaux?.();
+		} finally {
+			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		}
 	};
 
 	try {
 		mkdirSync(workspacePath);
 		mkdirSync(agentDir, { mode: 0o700 });
+		if (options.implementation === "rust") {
+			// Opt in only the private profile we just created, once across all launches.
+			writeFileSync(join(agentDir, ".rust-voltd"), "", { flag: "wx", mode: 0o600 });
+		}
 		if (options.detachedRuntimeTtlMs !== undefined) {
 			const paths = getDaemonPaths(agentDir);
 			mkdirSync(paths.daemonDir, { recursive: true, mode: 0o700 });
@@ -287,66 +393,19 @@ export async function createDaemonHarness(
 		});
 		stopServingFaux = await serveFauxProvider(faux, agentDir);
 
-		if (options.implementation === "rust") {
-			const daemon = launchRustDaemon(agentDir, workerEnv);
-			child = daemon;
-			exited = new Promise<number>((resolve, reject) => {
-				daemon.once("error", reject);
-				daemon.once("close", (code, signal) => {
-					if (code === null) reject(new Error(`Rust daemon killed by ${signal}`));
-					else resolve(code);
-				});
-			});
-		} else {
-			const capture: VoltdServiceExtension = (runtime) => {
-				services = runtime;
-				return {};
-			};
-			exited = runVoltDaemon(
-				{ agentDir, foreground: false, workerLauncher: options.workerLauncher ?? new InProcessWorkerLauncher() },
-				[capture, ...(options.extensions ?? [])],
-			);
-		}
-		// Bound the whole startup, including the first request: an open socket alone is not readiness.
-		const { promise: failed, reject } = Promise.withResolvers<never>();
-		exited.then((code) => reject(new Error(`The harness daemon exited during startup (code ${code})`)), reject);
-		startupTimer = setTimeout(() => reject(new Error("Timed out starting the harness daemon")), 10_000);
-		let probe = await Promise.race([probeDaemon(agentDir, 500), failed]);
-		while (!probe.healthy) {
-			await delay(50);
-			probe = await Promise.race([probeDaemon(agentDir, 500), failed]);
-		}
-		if (probe.pid !== (child?.pid ?? process.pid) || (!child && !services)) {
-			throw new Error("The control endpoint does not belong to the harness daemon");
-		}
-		const connect: DaemonClientHarness["connect"] = async (client, connectOptions = {}) => {
-			const connection = createDaemonClient({
-				socketPath: probe.socketPath,
-				client,
-				version: "test",
-				authToken: probe.authToken,
-				reconnect: false,
-				onEvent: connectOptions.onEvent,
-			});
-			clients.push(connection);
-			await connection.connect();
-			return connection;
-		};
-		const control = await Promise.race([connect("cli"), failed]);
-		const registered = await Promise.race([
-			control.request({ type: "workspace_register", name: workspaceName, path: workspacePath }),
-			failed,
-		]);
-		if (registered.type !== "ok") throw new Error(`The harness workspace was not registered: ${registered.type}`);
-
+		let daemon = await startHarnessDaemon(options, agentDir, workerEnv, { name: workspaceName, path: workspacePath });
+		let restarting: Promise<void> | undefined;
+		let disposed: Promise<void> | undefined;
 		const harness: DaemonClientHarness = {
 			agentDir,
 			workspaceName,
 			workspacePath,
 			workerEnv,
 			faux,
-			control,
-			connect,
+			get control() {
+				return daemon.control;
+			},
+			connect: (client, connectOptions) => daemon.connect(client, connectOptions),
 			async createSession() {
 				const manager = await SessionManager.create(workspacePath, getDefaultSessionDir(agentDir));
 				const ref = manager.getSessionRef();
@@ -355,7 +414,7 @@ export async function createDaemonHarness(
 				return ref;
 			},
 			async status() {
-				const status = await control.request({ type: "status" });
+				const status = await daemon.control.request({ type: "status" });
 				if (status.type !== "status_result") throw new Error(`Unexpected ${status.type}`);
 				return status;
 			},
@@ -367,14 +426,37 @@ export async function createDaemonHarness(
 					.filter((line) => line.length > 0)
 					.map((line) => JSON.parse(line) as IrohRemoteAuditEvent);
 			},
-			shutdown,
-			dispose,
+			async shutdown() {
+				await restarting;
+				return daemon.stop();
+			},
+			dispose() {
+				disposed ??= harness
+					.shutdown()
+					.then(() => undefined)
+					.finally(removeProfile);
+				return disposed;
+			},
 		};
-		return services ? withRuntime(harness, services) : harness;
+		if (!options.restartable) return daemon.services ? withRuntime(harness, daemon.services) : harness;
+
+		const restart: RestartableDaemonHarness["restart"] = async (mode) => {
+			if (disposed || restarting) throw new Error("Harness is disposing or restarting");
+			// Disposal must wait for the new child even when a test times out during startup.
+			restarting = daemon.stop(mode).then(async (code) => {
+				if (mode === "clean" && code !== 0) throw new Error(`Daemon shutdown failed (code ${code})`);
+				if (mode === "crash" && code === 0) throw new Error("Daemon exited cleanly instead of crashing");
+				daemon = await startHarnessDaemon(options, agentDir, workerEnv);
+			});
+			try {
+				await restarting;
+			} finally {
+				restarting = undefined;
+			}
+		};
+		return Object.assign(harness, { restart });
 	} catch (error) {
-		await dispose().catch(() => undefined);
+		await removeProfile().catch(() => undefined);
 		throw error;
-	} finally {
-		clearTimeout(startupTimer);
 	}
 }
