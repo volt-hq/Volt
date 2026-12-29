@@ -129,18 +129,22 @@ describe("#414 lightweight PR checkout target", () => {
 		expect(existsSync(join(cwd, ".git", "FETCH_HEAD"))).toBe(false);
 	});
 
-	it("uses the base repository PR ref for a fork rather than a fork transport", async () => {
-		view.headRepository = { name: "forked-project", nameWithOwner: "contributor/forked-project" };
-		view.headRepositoryOwner = { login: "contributor" };
-		await expect(resolve()).resolves.toMatchObject({
-			ok: true,
-			target: {
-				headRepository: { path: "contributor/forked-project" },
-				remoteUrl: REMOTE_URL,
-				headRef: "refs/pull/414/head",
-			},
-		});
-	});
+	it.each(["contributor/forked-project", ""])(
+		"resolves the fork and uses the base repository PR ref when gh returns nameWithOwner %j",
+		async (nameWithOwner) => {
+			view.headRepository = { name: "forked-project", nameWithOwner };
+			view.headRepositoryOwner = { login: "contributor" };
+			await expect(resolve()).resolves.toMatchObject({
+				ok: true,
+				target: {
+					headRepository: { path: "contributor/forked-project" },
+					pullRequest: { headRefOid: HEAD_OID },
+					remoteUrl: REMOTE_URL,
+					headRef: "refs/pull/414/head",
+				},
+			});
+		},
+	);
 
 	it("retains GHES identity and SHA-256 heads", async () => {
 		const remoteUrl = "ssh://git@github.enterprise.test/volt-hq/project.git";
@@ -248,6 +252,8 @@ describe("#414 lightweight PR checkout target", () => {
 		{ headRepository: null },
 		{ headRepositoryOwner: null },
 		{ headRepository: { name: "../project" } },
+		{ headRepository: { name: "project", nameWithOwner: null } },
+		{ headRepository: { name: "project", nameWithOwner: " " } },
 		{ headRepository: { name: "project", nameWithOwner: "other/project" } },
 	])("fails safely for unverified metadata: %j", async (changed) => {
 		Object.assign(view, changed);
