@@ -8,6 +8,12 @@ static RESOLVED: std::sync::OnceLock<Vars> = std::sync::OnceLock::new();
 // always runs with its own supplied, validated environment.
 pub fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // A detached daemon has no console for background commands to inherit.
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
     if let Some(vars) = RESOLVED.get() {
         cmd.env_clear().envs(vars);
     }
@@ -237,6 +243,39 @@ fn login(service: bool) -> Option<Value> {
     Some(
         object! {"source":"login-shell","base":base,"shell":shell,"durationMs":started.elapsed().as_millis() as i64},
     )
+}
+
+#[cfg(windows)]
+#[test]
+fn background_command_has_no_console_window() {
+    use std::{env, os::windows::process::CommandExt};
+
+    const PROBE: &str = "VOLTD_CONSOLE_PROBE";
+    let role = env::var(PROBE).unwrap_or_default();
+    if role == "child" {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        // SAFETY: query only the current process's console.
+        assert!(unsafe { GetConsoleWindow() }.is_null());
+        return;
+    }
+    let exe = env::current_exe().unwrap();
+    let (mut cmd, next) = if role == "daemon" {
+        (command(exe), "child")
+    } else {
+        // Match the detached daemon: a test runner's hidden console can mask the bug.
+        let mut daemon = Command::new(exe);
+        daemon.creation_flags(8); // DETACHED_PROCESS
+        (daemon, "daemon")
+    };
+    let output = cmd
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(PROBE, next)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[cfg(all(test, unix))]
