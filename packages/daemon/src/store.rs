@@ -162,7 +162,11 @@ pub fn sessions(command: &[OsString], agent: &Path, input: Value) -> Option<Valu
 pub fn review(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
     let mut cmd = source_runtime(command, agent, include_str!("review.mjs"))?;
     cmd.envs(crate::environment::phone_worker());
-    run_bounded(&mut cmd, Duration::from_secs(35), Some(input), 65536)
+    let limit = match input.string("operation") {
+        Some("repositories" | "pull_requests") => crate::sessions::FRAME_BYTES as u64,
+        _ => 65536,
+    };
+    run_bounded(&mut cmd, Duration::from_secs(35), Some(input), limit)
 }
 
 pub fn phone(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {

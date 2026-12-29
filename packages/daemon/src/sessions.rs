@@ -4,7 +4,7 @@ use crate::{
     Host,
     control::{Id, error},
     devices::pairing::Authority,
-    state::{Workspace, directory, valid_reference},
+    state::{Workspace, directory, review::Operation, valid_reference},
     store,
     wire::{Value, object},
 };
@@ -180,10 +180,11 @@ impl Host {
     }
 
     pub fn browse(&mut self, request: Request, frame: &Value) {
-        if frame.string("type") == Some("prepare_pr_review")
-            || frame.string("query") == Some("pr_review")
-        {
-            return self.begin_review(request, frame);
+        if frame.string("type") == Some("prepare_pr_review") {
+            return self.begin_review(request, frame, Operation::Prepare);
+        }
+        if let Some(operation) = frame.string("query").and_then(Operation::query) {
+            return self.begin_review(request, frame, operation);
         }
         let Some((ws, _)) = request.current(self) else {
             return request.send(self, None);

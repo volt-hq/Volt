@@ -6,7 +6,7 @@ use super::{
 use crate::{checkout, devices::pairing::Authority, wire::object};
 
 mod preparation;
-pub use preparation::Preparation;
+pub use preparation::{Operation, Preparation};
 
 const FAILED: &str = "review_preparation_failed";
 const STALE: &str = "review_preparation_stale";

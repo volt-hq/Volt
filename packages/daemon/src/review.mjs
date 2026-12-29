@@ -1,15 +1,24 @@
 // The same code-host providers and noninteractive Git policy as a review worker.
 // Rust owns admission, paths, leases and V1; this process never writes daemon state.
 import { readFileSync } from "node:fs";
-import { mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { RpcPrReviewPullRequestSchema } from "@hansjm10/volt-protocol";
+import {
+	PULL_REQUEST_LIST_MAX_ITEMS,
+	REPOSITORY_LIST_MAX_ITEMS,
+	RpcListPullRequestsResponseSchema,
+	RpcListRepositoriesResponseSchema,
+	RpcPrReviewPullRequestSchema,
+	RpcWorkspaceRepositorySchema,
+} from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
-import { findCodeHostProvider, resolveCodeHostProvider } from "./src/core/code-host/index.ts";
+import { describeCodeHost, findCodeHostProvider, resolveCodeHostProvider } from "./src/core/code-host/index.ts";
 import { assertPrReviewCheckout, PR_CHECKOUT_CHANGED } from "./src/core/pr-review-binding.ts";
+import { isIrohRemoteWorkingDirectory } from "./src/core/remote/iroh/protocol.ts";
 import { createIrohRemoteProjectionSanitizer } from "./src/core/remote/iroh/sanitizer.ts";
 import { findSessionLocation, getDefaultSessionDirPath } from "./src/core/session-manager.ts";
 import { runPrReviewGit } from "./src/daemon/pr-review-git.ts";
+import { listWorkspaceDirectories } from "./src/daemon/workspace-directory.ts";
 
 process.execArgv = ["--conditions=volt-source"];
 const input = JSON.parse(readFileSync(0, "utf8"));
@@ -33,8 +42,104 @@ async function resolve(cwd, number, placement) {
 	return result.target;
 }
 
+function projectList(schema, data) {
+	const sanitizer = createIrohRemoteProjectionSanitizer({
+		workspacePath: input.workspace,
+		additionalRedactedPaths: [join(agent, "worktrees"), ...(input.cwd ? [input.cwd] : [])],
+	});
+	const safe = sanitizer.sanitizeValue(data);
+	if (!Compile(schema).Check(safe)) throw new Error("Invalid list response");
+	return safe;
+}
+
+async function repositories() {
+	const { workspace, workspaceName } = input;
+	const listed = await listWorkspaceDirectories(workspace);
+	if (!listed.ok) throw new Error("Cannot list workspace");
+	const excluded = new Set(input.excluded);
+	const folders = listed.directories.map(({ path }) => path).filter((path) =>
+		!path.startsWith(".") && isIrohRemoteWorkingDirectory(path) && !excluded.has(join(workspace, path)));
+	const sources = [undefined, ...folders.slice(0, 64)];
+	const schema = Compile(RpcWorkspaceRepositorySchema);
+	async function examine(workingDirectory) {
+		const cwd = workingDirectory === undefined ? workspace : join(workspace, workingDirectory);
+		if (await realpath(cwd) !== cwd) return;
+		const gitEntry = await lstat(join(cwd, ".git"));
+		if (!gitEntry.isFile() && !gitEntry.isDirectory()) return;
+		const resolved = await resolveCodeHostProvider({ cwd, numbered: true, signal });
+		if (!resolved.ok || !resolved.repository) return;
+		const { provider, repository } = resolved;
+		const entry = {
+			...(workingDirectory === undefined ? {} : { workingDirectory }),
+			provider: provider.id, codeHost: describeCodeHost(provider), repository: repository.path,
+			capabilities: { pullRequests: !!provider.listOpenPullRequests, issues: !!provider.listOpenIssues },
+		};
+		if (!schema.Check(entry) || /[\u0000-\u001f\u007f]/u.test(entry.repository)) return;
+		return { entry, id: repository.canonicalId, rank: workingDirectory === undefined ? 0 : gitEntry.isFile() ? 2 : 1 };
+	}
+	// Keep directory order independent of Git completion order, including ties.
+	const candidates = [];
+	for (let i = 0; i < sources.length; i += 8) {
+		signal.throwIfAborted();
+		const batch = await Promise.all(sources.slice(i, i + 8).map((path) => examine(path).catch(() => undefined)));
+		candidates.push(...batch.filter(Boolean));
+	}
+	signal.throwIfAborted();
+	const best = new Map();
+	for (const candidate of candidates) {
+		if (!best.has(candidate.id) || candidate.rank < best.get(candidate.id).rank) best.set(candidate.id, candidate);
+	}
+	const chosen = candidates.filter((candidate) => best.get(candidate.id) === candidate);
+	const data = {
+		workspaceName,
+		repositories: chosen.slice(0, REPOSITORY_LIST_MAX_ITEMS).map(({ entry }) => entry),
+		truncated: folders.length > 64 || chosen.length > REPOSITORY_LIST_MAX_ITEMS,
+	};
+	return projectList(RpcListRepositoriesResponseSchema, data);
+}
+
+function pick(value, fields) {
+	return Object.fromEntries(fields.filter((key) => value[key] !== undefined).map((key) => [key, value[key]]));
+}
+
+async function pullRequests() {
+	const { cwd, workspaceName } = input;
+	const resolved = await resolveCodeHostProvider({ cwd, numbered: true, signal });
+	if (!resolved.ok || !resolved.provider.listOpenPullRequests) return { error: "unsupported" };
+	const { provider } = resolved;
+	const listed = await provider.listOpenPullRequests({ cwd, limit: PULL_REQUEST_LIST_MAX_ITEMS, signal });
+	if (!listed.ok) {
+		switch (listed.reason) {
+			case "not_authenticated": return { error: "not_authenticated" };
+			case "unsupported_repository":
+			case "repository_ambiguous": return { error: "unsupported" };
+			default: return { error: "failed" };
+		}
+	}
+	// The host does not serve merges. Never offer methods, even with a write grant.
+	const pullRequests = listed.pullRequests.map((item) => {
+		const row = pick(item, [
+			"number", "title", "url", "headRefName", "isDraft", "author", "updatedAt", "createdAt", "baseRefName",
+			"headRefOid", "reviewDecision", "mergeState", "mergeBlocker", "viewerIsAuthor", "viewerReviewRequested",
+		]);
+		if (item.checks !== undefined) {
+			row.checks = pick(item.checks, [
+				"state", "totalCount", "passedCount", "pendingCount", "failedCount", "neutralCount", "unknownCount",
+			]);
+		}
+		return row;
+	});
+	return projectList(RpcListPullRequestsResponseSchema, {
+		workspaceName, provider: provider.id, codeHost: describeCodeHost(provider), repository: listed.repository,
+		...(listed.viewer === undefined ? {} : { viewer: pick(listed.viewer, ["login", "canMerge"]) }),
+		pullRequests, truncated: listed.truncated,
+	});
+}
+
 async function run() {
 	const { operation, placement, target, id } = input;
+	if (operation === "repositories") return repositories();
+	if (operation === "pull_requests") return pullRequests();
 	if (operation === "resolve") {
 		if (input.sessionId && await findSessionLocation(getDefaultSessionDirPath(agent), input.sessionId)) {
 			return { conflict: true };

@@ -1,5 +1,5 @@
-//! Protocol 1 on a workspace stream. Only the declared operation may reach
-//! the host; process one frame at a time so QUIC applies backpressure.
+//! Protocol 1 on a workspace stream. Only the declared purpose's operations
+//! may reach the host; process one frame at a time for QUIC backpressure.
 use crate::{
     control::{Event, Sender},
     devices::pairing::Authority,
@@ -14,9 +14,15 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+pub enum Route {
+    Query(&'static str),
+    Review,
+    Prepare,
+}
+
 pub struct Stream {
     pub auth: Authority,
-    pub query: &'static str,
+    pub route: Route,
     pub input: Vec<u8>,
     pub stopped: oneshot::Receiver<()>,
 }
@@ -94,7 +100,7 @@ impl Stream {
     pub async fn run(self, mut send: SendStream, mut recv: RecvStream, events: Sender) {
         let Self {
             auth,
-            query,
+            route,
             mut input,
             stopped,
         } = self;
@@ -121,12 +127,15 @@ impl Stream {
                     return Ok(());
                 };
                 let now = Instant::now();
-                let prepare = query == "prepare_pr_review";
+                let prepare = matches!(route, Route::Prepare);
                 let (id, refusal) = if let Some(id) = query_id(&frame) {
-                    let refusal = if prepare
-                        || frame.string("query") != Some(query)
-                        || frame.get("conversation").is_some()
-                    {
+                    let name = frame.string("query").unwrap();
+                    let allowed = match route {
+                        Route::Query(query) => name == query,
+                        Route::Review => crate::state::review::Operation::query(name).is_some(),
+                        Route::Prepare => false,
+                    };
+                    let refusal = if !allowed || frame.get("conversation").is_some() {
                         Some(query_error(
                             id,
                             "unavailable",
@@ -146,7 +155,7 @@ impl Stream {
                     .string("intentId")
                     .filter(|s| !s.is_empty() && s.len() <= 256 && s.trim() == *s)
                 {
-                    let refusal = if !prepare || frame.string("type") != Some(query) {
+                    let refusal = if !prepare || frame.string("type") != Some("prepare_pr_review") {
                         Some(
                             object! {"type":"rejected","intentId":id,"reason":object!{"code":"unavailable","message":"Intent not available on this stream"}},
                         )

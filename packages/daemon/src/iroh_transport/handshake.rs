@@ -311,14 +311,16 @@ impl Phones {
                             );
                         }
                         let response = hello.success(&host, &node, &grant);
-                        let query = match hello.target.string("purpose") {
-                            Some("list_sessions") => Some("sessions"),
-                            Some("session_contexts") => Some("session_contexts"),
-                            Some("review") => Some("pr_review"),
-                            Some("manage_worktrees") => Some("prepare_pr_review"),
+                        let route = match hello.target.string("purpose") {
+                            Some("list_sessions") => Some(discovery::Route::Query("sessions")),
+                            Some("session_contexts") => {
+                                Some(discovery::Route::Query("session_contexts"))
+                            }
+                            Some("review") => Some(discovery::Route::Review),
+                            Some("manage_worktrees") => Some(discovery::Route::Prepare),
                             _ => None,
                         };
-                        if hello.mode == "conversation" || query.is_some() {
+                        if hello.mode == "conversation" || route.is_some() {
                             let ws = state
                                 .workspaces
                                 .iter()
@@ -330,7 +332,7 @@ impl Phones {
                                 )));
                                 return None;
                             };
-                            if let Some(query) = query {
+                            if let Some(route) = route {
                                 self.discovery.retain(|(_, stop)| !stop.is_closed());
                                 if self.discovery.len() >= 64 {
                                     let _ = reply.send(Reply::Handshake(failure(
@@ -343,7 +345,7 @@ impl Phones {
                                 self.discovery.push((ws.generation, stop));
                                 let stream = discovery::Stream {
                                     auth,
-                                    query,
+                                    route,
                                     input: hello.initial_input,
                                     stopped,
                                 };

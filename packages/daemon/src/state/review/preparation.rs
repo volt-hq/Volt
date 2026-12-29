@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Host,
     instance::{digest, now},
-    sessions::{Request, query_error},
+    sessions::{FRAME_BYTES, Request, query_error},
     state::{phone_session_id, valid_source_root},
     store,
 };
@@ -16,7 +16,27 @@ pub struct Preparation {
     task: thread::JoinHandle<Option<Value>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Prepare,
+    Resolve,
+    Repositories,
+    PullRequests,
+}
+
+impl Operation {
+    pub fn query(name: &str) -> Option<Self> {
+        match name {
+            "pr_review" => Some(Self::Resolve),
+            "repositories" => Some(Self::Repositories),
+            "pull_requests" => Some(Self::PullRequests),
+            _ => None,
+        }
+    }
+}
+
 struct Review {
+    operation: Operation,
     input: Value,
     fingerprint: String,
     source: String,
@@ -25,6 +45,8 @@ struct Review {
 }
 
 enum Step {
+    Repositories(Vec<Value>),
+    PullRequests(String),
     Resolve,
     Stage {
         placement: Value,
@@ -39,7 +61,28 @@ enum Next {
     Reply(Value),
 }
 
-fn valid(input: &Value, prepare: bool) -> bool {
+// Exclude other registrations and managed checkouts before the scan budget
+// and deduplication. Only direct children can enter the scan.
+fn exclusions(state: &State, ws: &Workspace) -> Vec<Value> {
+    state
+        .workspaces
+        .iter()
+        .map(|w| w.path.as_str())
+        .chain(
+            state
+                .worktrees
+                .iter()
+                .filter_map(|tree| tree.string("path")),
+        )
+        .filter(|path| Path::new(path).parent() == Some(Path::new(&ws.path)))
+        .map(Value::from)
+        .collect()
+}
+
+fn valid(input: &Value, operation: Operation) -> bool {
+    if operation == Operation::Repositories {
+        return input.only(&[]);
+    }
     if input.get("workingDirectory").is_some() && input.get("sourceWorktreeId").is_some()
         || input
             .get("workingDirectory")
@@ -54,7 +97,10 @@ fn valid(input: &Value, prepare: bool) -> bool {
     {
         return false;
     }
-    if !prepare {
+    if operation == Operation::PullRequests {
+        return input.only(&["workingDirectory", "sourceWorktreeId"]);
+    }
+    if operation == Operation::Resolve {
         return input.only(&["workingDirectory", "sourceWorktreeId", "number"]);
     }
     input.only(&[
@@ -87,20 +133,36 @@ fn fingerprint(ws: &Workspace, input: &Value) -> String {
         pr.get("url").unwrap(), pr.get("headRefOid").unwrap()).as_bytes())
 }
 
-fn failure(id: &str, prepare: bool, reason: &'static str) -> Value {
+fn failure(id: &str, operation: Operation, reason: &'static str) -> Value {
     let code = match reason {
         "invalid_input" | "unavailable" => reason,
         _ => "failed",
     };
-    let message = match reason {
-        STALE | CONFLICT | "worktree_limit_reached" => reason,
-        _ => FAILED,
+    let message = match operation {
+        Operation::Repositories => "request_failed",
+        Operation::PullRequests => match reason {
+            "unsupported" => "pull_request_list_unsupported",
+            "not_authenticated" => "pull_request_list_not_authenticated",
+            _ => "pull_request_list_failed",
+        },
+        Operation::Resolve | Operation::Prepare => match reason {
+            STALE | CONFLICT | "worktree_limit_reached" => reason,
+            _ => FAILED,
+        },
     };
-    if prepare {
+    if operation == Operation::Prepare {
         object! {"type":"rejected","intentId":id,"reason":object!{"code":code,"message":message}}
     } else {
         query_error(id, code, message)
     }
+}
+
+#[test]
+fn repository_read_failure_is_not_a_preparation_error() {
+    assert!(
+        failure("list", Operation::Repositories, STALE)
+            == query_error("list", "failed", "request_failed")
+    );
 }
 
 fn response(launch: &Value) -> Next {
@@ -115,11 +177,11 @@ fn response(launch: &Value) -> Next {
 }
 
 impl Host {
-    pub fn begin_review(&mut self, request: Request, frame: &Value) {
+    pub fn begin_review(&mut self, request: Request, frame: &Value, operation: Operation) {
         let Some((ws, _)) = request.current(self) else {
             return request.send(self, None);
         };
-        let prepare = frame.string("type") == Some("prepare_pr_review");
+        let prepare = operation == Operation::Prepare;
         let id = request.query_id.as_str();
         let input = frame
             .get(if prepare { "input" } else { "params" })
@@ -128,12 +190,12 @@ impl Host {
         let result = if prepare && let Some(cap) = missing_grant(&request.auth) {
             let rejected = object! {"type":"rejected","intentId":id,"reason":object!{"code":"not_allowed","requiredCapability":cap,"message":"Capability required"}};
             return request.send(self, Some(rejected));
-        } else if !valid(&input, prepare) {
+        } else if !valid(&input, operation) {
             Err("invalid_input")
         } else if self.reviews.len() >= 4
             || self.reviews.iter().any(|p| {
                 prepare
-                    && p.review.input.get("sessionId").is_some()
+                    && p.review.operation == Operation::Prepare
                     && (p.request.auth.workspace == ws.name
                         || p.review.input.get("sessionId") == input.get("sessionId"))
             })
@@ -141,6 +203,7 @@ impl Host {
             Err("unavailable")
         } else {
             let mut review = Review {
+                operation,
                 input,
                 fingerprint: String::new(),
                 source: String::new(),
@@ -149,19 +212,19 @@ impl Host {
             };
             review.start(self, ws).map(|next| (review, next))
         };
-        self.dispatch_review(request, prepare, result);
+        self.dispatch_review(request, operation, result);
     }
 
     fn dispatch_review(
         &mut self,
         request: Request,
-        prepare: bool,
+        operation: Operation,
         result: Result<(Review, Next), &'static str>,
     ) {
         let id = request.query_id.as_str();
         let frame = match result {
-            Err(reason) => failure(id, prepare, reason),
-            Ok((_, Next::Reply(data))) if prepare => {
+            Err(reason) => failure(id, operation, reason),
+            Ok((_, Next::Reply(data))) if operation == Operation::Prepare => {
                 object! {"type":"accepted","intentId":id,"ordinals":vec![],"result":data}
             }
             Ok((_, Next::Reply(data))) => object! {"type":"result","queryId":id,"data":data},
@@ -177,6 +240,12 @@ impl Host {
                 return;
             }
         };
+        if matches!(operation, Operation::Repositories | Operation::PullRequests)
+            && frame.to_string().len() > FRAME_BYTES
+        {
+            let error = failure(id, operation, FAILED);
+            return request.send(self, Some(error));
+        }
         request.send(self, Some(frame));
     }
 
@@ -193,11 +262,11 @@ impl Host {
                 continue;
             };
             let ws = ws.clone();
-            let prepare = review.input.get("sessionId").is_some();
+            let operation = review.operation;
             let next = result
                 .ok_or(FAILED)
                 .and_then(|data| review.advance(self, &ws, data));
-            self.dispatch_review(request, prepare, next.map(|next| (review, next)));
+            self.dispatch_review(request, operation, next.map(|next| (review, next)));
         }
     }
 }
@@ -206,6 +275,18 @@ impl Review {
     fn start(&mut self, host: &Host, ws: &Workspace) -> Result<Next, &'static str> {
         let state = &host.state;
         let agent = host.instance.dir.parent().unwrap();
+        if self.operation == Operation::Repositories {
+            self.source = ws.path.clone();
+            if !self.current(state, ws) || state.checkout(&self.source).is_some() {
+                return Err(FAILED);
+            }
+            let excluded = exclusions(state, ws);
+            self.step = Step::Repositories(excluded.clone());
+            return Ok(Next::Run(
+                object! {"operation":"repositories", "workspace":ws.path.as_str(),
+                "workspaceName":ws.name.as_str(), "excluded":excluded},
+            ));
+        }
         if let Some(sid) = self.input.string("sessionId") {
             self.fingerprint = fingerprint(ws, &self.input);
             if let Some(prior) = state.review_launch(ws, sid)? {
@@ -258,6 +339,13 @@ impl Review {
         if !self.current(state, ws) {
             return Err(FAILED);
         }
+        if self.operation == Operation::PullRequests {
+            self.step = Step::PullRequests(cwd.to_owned());
+            return Ok(Next::Run(
+                object! {"operation":"pull_requests", "workspace":ws.path.as_str(),
+                "workspaceName":ws.name.as_str(), "cwd":cwd},
+            ));
+        }
         let mut lookup = object! {"operation":"resolve","workspace":ws.path.as_str(),"cwd":cwd};
         for field in ["sessionId", "number"] {
             if let Some(value) = self.input.get(field) {
@@ -290,6 +378,63 @@ impl Review {
         let sid = self.input.string("sessionId");
         let agent = host.instance.dir.parent().unwrap();
         match &self.step {
+            Step::Repositories(excluded) => {
+                let Some(Value::Array(entries)) = data.get("repositories") else {
+                    return Err(FAILED);
+                };
+                if host.state.checkout(&self.source).is_some()
+                    || *excluded != exclusions(&host.state, ws)
+                    || data.string("workspaceName") != Some(&ws.name)
+                    || entries
+                        .iter()
+                        .filter_map(|item| item.string("workingDirectory"))
+                        .any(|folder| {
+                            let path = Path::new(&ws.path).join(folder);
+                            !valid_source_root(folder)
+                                || folder.contains('/')
+                                || path.to_str().and_then(directory).as_deref() != path.to_str()
+                        })
+                {
+                    return Err(FAILED);
+                }
+                Ok(Next::Reply(data))
+            }
+            Step::PullRequests(cwd) => {
+                if let Some(id) = self.input.string("sourceWorktreeId") {
+                    let tree = host.state.checkout(cwd).ok_or(FAILED)?;
+                    if host.state.tree_path(&ws.name, id) != Some(cwd.as_str())
+                        || !host.state.phone_tree(ws, tree)
+                        || tree.get("checkoutArchive").is_some()
+                        || directory(cwd).as_deref() != Some(cwd)
+                        || State::source_path(ws, tree) != Path::new(&self.source)
+                    {
+                        return Err(FAILED);
+                    }
+                } else {
+                    let selected = Path::new(&ws.path)
+                        .join(self.input.string("workingDirectory").unwrap_or_default());
+                    let path = selected.to_str().ok_or(FAILED)?;
+                    if directory(path).as_deref().map(Path::new) != Some(&selected)
+                        || host.state.checkout(path).is_some()
+                        || host
+                            .state
+                            .placement(path)
+                            .is_none_or(|owner| owner.generation != ws.generation)
+                    {
+                        return Err(FAILED);
+                    }
+                }
+                match data.string("error") {
+                    Some("unsupported") => Err("unsupported"),
+                    Some("not_authenticated") => Err("not_authenticated"),
+                    None if data.string("workspaceName") == Some(&ws.name)
+                        && matches!(data.get("pullRequests"), Some(Value::Array(_))) =>
+                    {
+                        Ok(Next::Reply(data))
+                    }
+                    _ => Err(FAILED),
+                }
+            }
             Step::Retry(launch) => {
                 if data.get("valid") != Some(&Value::Bool(true))
                     || host.state.review_launch(ws, sid.unwrap())? != Some(launch)
