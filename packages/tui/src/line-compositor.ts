@@ -1,6 +1,45 @@
-import { extractSegments, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import {
+	extractSegments,
+	getActiveOsc8Close,
+	type LinkSpan,
+	osc8Spans,
+	sliceByColumn,
+	sliceWithWidth,
+	visibleWidth,
+} from "./utils.ts";
 
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
+
+/** Sparse, frame-local targets. Structural cuts keep the original link object on both sides. */
+export class FrameLinks {
+	private readonly rows = new Map<number, LinkSpan[]>();
+
+	set(row: number, line: string, width: number): void {
+		const spans = osc8Spans(line, width);
+		if (spans.length) this.rows.set(row, spans);
+		else this.rows.delete(row);
+	}
+
+	at(row: number, column: number): LinkSpan["link"] | undefined {
+		return this.rows.get(row)?.find((span) => column >= span.start && column < span.end)?.link;
+	}
+
+	composite(row: number, before: number, after: number, overlay: string, x: number, width: number): void {
+		const base = this.rows.get(row);
+		if (!base && !overlay.includes("\x1b]8;")) return;
+		const spans = osc8Spans(overlay, width, x);
+		for (const span of base ?? []) {
+			if (span.start < before) spans.push({ ...span, end: Math.min(before, span.end) });
+			if (span.end > after) spans.push({ ...span, start: Math.max(after, span.start) });
+		}
+		if (spans.length) this.rows.set(row, spans);
+		else this.rows.delete(row);
+	}
+}
+
+function padSegment(text: string, padding: number): string {
+	return padding > 0 ? text + getActiveOsc8Close(text) + " ".repeat(padding) : text;
+}
 
 /** Composite layout-box content into a terminal line at a fixed column. */
 export function compositeLayoutLine(
@@ -9,25 +48,23 @@ export function compositeLayoutLine(
 	startCol: number,
 	overlayWidth: number,
 	totalWidth: number,
+	links?: FrameLinks,
+	row = 0,
 ): string {
 	const afterStart = startCol + overlayWidth;
 	const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
 	const overlay = sliceWithWidth(overlayLine, 0, overlayWidth, true);
 	const beforePad = Math.max(0, startCol - base.beforeWidth);
 	const overlayPad = Math.max(0, overlayWidth - overlay.width);
-	const actualBeforeWidth = Math.max(startCol, base.beforeWidth);
-	const actualOverlayWidth = Math.max(overlayWidth, overlay.width);
-	const afterTarget = Math.max(0, totalWidth - actualBeforeWidth - actualOverlayWidth);
-	const afterPad = Math.max(0, afterTarget - base.afterWidth);
+	links?.composite(row, base.beforeWidth, base.afterColumn, overlay.text, startCol, overlay.width);
+	// If the cut crossed a wide glyph, leave its uncovered cell blank rather than shifting the suffix.
 	const result =
-		base.before +
-		" ".repeat(beforePad) +
+		padSegment(base.before, beforePad) +
 		SEGMENT_RESET +
-		overlay.text +
-		" ".repeat(overlayPad) +
+		padSegment(overlay.text, overlayPad) +
 		SEGMENT_RESET +
-		base.after +
-		" ".repeat(afterPad);
+		" ".repeat(base.afterColumn - afterStart) +
+		padSegment(base.after, totalWidth - base.afterColumn - base.afterWidth);
 
 	return visibleWidth(result) <= totalWidth ? result : sliceByColumn(result, 0, totalWidth, true);
 }

@@ -1989,7 +1989,8 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("auto-scrolls and extends a drag selection held at the viewport edge", async () => {
+	it("auto-scrolls and extends a drag selection held at the viewport edge", async (t) => {
+		t.mock.timers.enable({ apis: ["setInterval"] });
 		const terminal = new RecordingTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
@@ -1999,11 +2000,15 @@ describe("TuiAltScreen", () => {
 
 		terminal.sendInput("\x1b[<0;1;3M");
 		terminal.sendInput("\x1b[<32;1;1M");
-		await new Promise((resolve) => setTimeout(resolve, 130));
+		t.mock.timers.tick(100);
 		await terminal.waitForRender();
 
 		const selectionTop = tui.viewportTop;
-		assert.ok(selectionTop < 6, `expected auto-scroll above row 6, got ${selectionTop}`);
+		assert.strictEqual(selectionTop, 4);
+		assert.strictEqual(terminal.getViewport()[0]?.trimEnd(), "line 5");
+		// A third tick changes scrollTop, but the release still targets the painted top line.
+		t.mock.timers.tick(50);
+		assert.strictEqual(tui.viewportTop, 3);
 		terminal.sendInput("\x1b[<0;1;1m");
 		await terminal.waitForRender();
 

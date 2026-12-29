@@ -1,10 +1,10 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
-import { compositeLayoutLine } from "./line-compositor.ts";
+import { compositeLayoutLine, FrameLinks } from "./line-compositor.ts";
 import type { ImagePlacement, RenderFrame } from "./render-frame.ts";
 import { type Component, CURSOR_MARKER } from "./tui.ts";
-import { extractAnsiCode, getGraphemeCellRange, sliceByColumn, visibleWidth } from "./utils.ts";
+import { decorateCells, getGraphemeCellRange, visibleWidth } from "./utils.ts";
 
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 const MAX_LAYOUT_PASSES = 8;
@@ -25,6 +25,10 @@ export interface LayoutBox {
 	lines?: readonly string[];
 	images?: readonly ImagePlacement[];
 	lineOffset?: number;
+	/** Paint-time values: the backing scroller can change before the next frame. */
+	scrollTop?: number;
+	scrollbar?: ScrollbarGeometry;
+	visibleLines?: Map<number, { key: string; offset: number }>;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
 	/** Virtualized list whose visible rows are this box's `lines`, starting `lineOffset` lines above the viewport. */
@@ -32,8 +36,13 @@ export interface LayoutBox {
 	layer: number;
 }
 
+export interface FrameTargets {
+	links: FrameLinks;
+	popupBounds: Map<object, LayoutRect>;
+}
+
 export interface LayoutFrame {
-	root: LayoutBox;
+	root: LayoutBox & FrameTargets;
 	width: number;
 	height: number;
 	lines: string[];
@@ -177,6 +186,7 @@ function layoutComponent(
 			clip: childClip,
 			children: [childBox],
 			scrollView,
+			scrollTop: scrollView.scrollTop,
 			scrollContentLines: renderCached(context, node.component, contentWidth).lines,
 			layer: 0,
 		};
@@ -201,6 +211,7 @@ function layoutComponent(
 			images: viewport.frame.images,
 			lineOffset: viewport.lineOffset,
 			list: node.state,
+			scrollTop: node.state.scrollTop,
 			layer: 0,
 		};
 	}
@@ -287,32 +298,11 @@ function layoutComponent(
 	return box;
 }
 
-function styleScrollbarCell(line: string, column: number, totalWidth: number, style: (text: string) => string): string {
-	const graphemeRange = getGraphemeCellRange(line, column);
-	const start = graphemeRange?.start ?? column;
-	const end = graphemeRange?.end ?? column + 1;
-	const before = sliceByColumn(line, 0, start, true);
-	const target = sliceByColumn(line, start, end - start, true);
-	const after = sliceByColumn(line, end, Math.max(0, totalWidth - end), true);
-
-	let targetPrefix = "";
-	let targetIndex = 0;
-	while (targetIndex < target.length) {
-		const ansi = extractAnsiCode(target, targetIndex);
-		if (!ansi) break;
-		targetPrefix += ansi.code;
-		targetIndex += ansi.length;
-	}
-	const targetText = target.slice(targetIndex) || " ".repeat(end - start);
-	const beforePadding = " ".repeat(Math.max(0, start - visibleWidth(before)));
-	return `${before}${beforePadding}${targetPrefix}${style(targetText)}${after}`;
-}
-
 function getBoxScroller(box: LayoutBox): Scrollable | undefined {
 	return box.scrollView ?? box.list;
 }
 
-export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefined {
+function measureScrollbar(box: LayoutBox): ScrollbarGeometry | undefined {
 	const scroller = getBoxScroller(box);
 	if (!scroller?.isScrollbarVisible || box.rect.width <= 0 || box.rect.height <= 0) return undefined;
 
@@ -326,7 +316,7 @@ export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefi
 	);
 	const maxScrollTop = Math.max(0, contentHeight - trackHeight);
 	const maxThumbTop = trackHeight - thumbHeight;
-	const thumbOffset = maxScrollTop === 0 ? 0 : Math.round((scroller.scrollTop / maxScrollTop) * maxThumbTop);
+	const thumbOffset = maxScrollTop === 0 ? 0 : Math.round(((box.scrollTop ?? 0) / maxScrollTop) * maxThumbTop);
 	const column = box.rect.x + box.rect.width - 1;
 	if (column < box.clip.x || column >= box.clip.x + box.clip.width) return undefined;
 
@@ -340,24 +330,46 @@ export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefi
 	};
 }
 
-function paintScrollbar(box: LayoutBox, screen: string[], totalWidth: number): void {
-	const geometry = getScrollbarGeometry(box);
+function paintScrollbar(box: LayoutBox, screen: string[]): void {
+	const geometry = measureScrollbar(box);
 	const scroller = getBoxScroller(box);
 	if (!geometry || !scroller) return;
+	box.scrollbar = geometry;
 
 	for (let offset = 0; offset < geometry.thumbHeight; offset++) {
 		const row = geometry.thumbTop + offset;
 		if (row < box.clip.y || row >= box.clip.y + box.clip.height || row < 0 || row >= screen.length) continue;
-		screen[row] = styleScrollbarCell(screen[row] ?? "", geometry.column, totalWidth, scroller.scrollbarStyle);
+		const line = screen[row] ?? "";
+		const column = geometry.column;
+		const range = getGraphemeCellRange(line, column);
+		const padded = range ? line : line + " ".repeat(Math.max(0, column + 1 - visibleWidth(line)));
+		screen[row] = decorateCells(padded, [
+			{ start: range?.start ?? column, end: range?.end ?? column + 1, style: scroller.scrollbarStyle },
+		]);
 	}
 }
 
-function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenImages: ImagePlacement[]): void {
+function paintBox(
+	box: LayoutBox,
+	screen: string[],
+	totalWidth: number,
+	screenImages: ImagePlacement[],
+	links: FrameLinks,
+): void {
 	if (box.lines) {
 		const offset = box.lineOffset ?? 0;
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
 		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
 		for (let row = firstRow; row < lastRow; row++) {
+			if (box.list) {
+				const line = Math.min(box.list.lineCount - 1, (box.scrollTop ?? 0) + row - box.rect.y);
+				const location = box.list.locateLine(line);
+				const info = location && box.list.rowAt(location.position);
+				if (location && info) {
+					box.visibleLines ??= new Map();
+					box.visibleLines.set(row, { key: info.key, offset: location.offset });
+				}
+			}
 			const sourceRow = offset + row - box.rect.y;
 			const sourceLine = box.lines[sourceRow];
 			if (sourceLine === undefined) continue;
@@ -367,8 +379,17 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 			// string through ANSI/grapheme segmentation every frame.
 			if (box.rect.x === 0 && box.rect.width >= totalWidth && !screen[row]) {
 				screen[row] = line;
+				links.set(row, line, totalWidth);
 			} else {
-				screen[row] = compositeLayoutLine(screen[row] ?? "", line, box.rect.x, box.rect.width, totalWidth);
+				screen[row] = compositeLayoutLine(
+					screen[row] ?? "",
+					line,
+					box.rect.x,
+					box.rect.width,
+					totalWidth,
+					links,
+					row,
+				);
 			}
 		}
 
@@ -400,8 +421,8 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 			});
 		}
 	}
-	for (const child of box.children) paintBox(child, screen, totalWidth, screenImages);
-	paintScrollbar(box, screen, totalWidth);
+	for (const child of box.children) paintBox(child, screen, totalWidth, screenImages, links);
+	paintScrollbar(box, screen);
 }
 
 export function renderLayoutFrame(
@@ -434,9 +455,10 @@ export function renderLayoutFrame(
 		}
 		const lines = Array.from({ length: safeHeight }, () => "");
 		const images: ImagePlacement[] = [];
-		paintBox(rootBox, lines, safeWidth, images);
+		const links = new FrameLinks();
+		paintBox(rootBox, lines, safeWidth, images, links);
 		return {
-			root: rootBox,
+			root: Object.assign(rootBox, { links, popupBounds: new Map<object, LayoutRect>() }),
 			width: safeWidth,
 			height: safeHeight,
 			lines,
