@@ -6,6 +6,7 @@ import {
 	type AltScreenSearchPoint,
 	type IndexedSearchMatch,
 } from "./alt-screen-search.ts";
+import { AltScreenSelection, type SelectionPoint } from "./alt-screen-selection.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
@@ -51,16 +52,7 @@ import {
 	type ViewportTUI,
 } from "./tui.ts";
 import { tuiProfiles } from "./tui-profile.ts";
-import {
-	type CellDecoration,
-	decorateCells,
-	extractSegments,
-	getGraphemeCellRange,
-	getWordSegmenter,
-	sliceByColumn,
-	stripTerminalSequences,
-	visibleWidth,
-} from "./utils.ts";
+import { type CellDecoration, decorateCells, extractSegments, visibleWidth } from "./utils.ts";
 
 const ENTER_ALT_SCREEN = "\x1b[?1049h";
 const EXIT_ALT_SCREEN = "\x1b[?1049l";
@@ -77,10 +69,8 @@ const PAGE_SCROLL_OVERLAP = 4;
 const MAX_CACHED_OFFSCREEN_KITTY_IMAGES = 16;
 const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES = 32 * 1024 * 1024;
 const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES = 64 * 1024 * 1024;
-const DOUBLE_CLICK_INTERVAL_MS = 500;
 /** Time one frame may spend scanning transcript rows for a search; the rest continues in later frames. */
 const SEARCH_BATCH_MS = 8;
-const wordSegmenter = getWordSegmenter();
 
 /** The rows [top, end) of a full-width viewport at the time it was painted. */
 interface ScrollRegion {
@@ -230,51 +220,6 @@ function formatPositionedImage(protocol: ImagePlacement["protocol"], left: numbe
 	return `\r${colMove}\x1b7${seq}\x1b8`;
 }
 
-/**
- * A selection end. A point in a scroller's content names its content row by key and a line within that row, so it
- * stays on the same text when rows above it change height.
- */
-interface SelectionPoint {
-	/** The scroller whose content holds the point; none for a point on the screen. */
-	scroller?: Scrollable;
-	/** Content row holding the point; empty for a point on the screen. */
-	key: string;
-	/** Line within the content row, or the screen row. */
-	line: number;
-	col: number;
-	/** The source line as painted, even if the list has changed since. */
-	source?: string;
-	/** Whether this point lies between terminal cells rather than on a cell. */
-	boundary?: boolean;
-}
-
-/** A selection point with its content line (or screen row) as of the current layout. */
-interface ResolvedPoint extends SelectionPoint {
-	row: number;
-}
-
-interface SelectionRange {
-	start: SelectionPoint;
-	end: SelectionPoint;
-}
-
-interface SelectionBounds {
-	start: ResolvedPoint;
-	end: ResolvedPoint;
-}
-
-type SelectionGranularity = "character" | "word" | "line";
-
-interface ClickTarget {
-	timestamp: number;
-	count: number;
-	key: string;
-	line: number;
-	scroller: Scrollable | undefined;
-	wordStart: number;
-	wordEnd: number;
-}
-
 interface SgrMouseEvent {
 	button: number;
 	x: number;
@@ -377,25 +322,13 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private savedCapabilities: TerminalCapabilities | undefined;
 	private terminalSession = 0;
 	private uploadedKittyImages = new Map<number, CachedKittyImage>();
-	/** Selected fragments outside the committed window, keyed by list row and line within it. */
-	private readonly dragRows = new Map<string, { height: number; lines: Map<number, string> }>();
-	private selectionAnchor: SelectionPoint | undefined;
-	private selectionFocus: SelectionPoint | undefined;
-	private selectionGranularity: SelectionGranularity = "character";
-	private selectionInitialRange: SelectionRange | undefined;
-	private lastClick: ClickTarget | undefined;
-	private selectionDragPointer: { x: number; y: number } | undefined;
-	private selectionAutoScrollDirection: -1 | 0 | 1 = 0;
-	private selectionAutoScrollTimer: NodeJS.Timeout | undefined;
-	private selectionPressActive = false;
+	private readonly selection = new AltScreenSelection();
 	private popupPress: Component | undefined;
 	private pointerGeneration = 0;
 	private scrollbarDrag: ScrollbarDrag | undefined;
 	private scrollbarHover: Scrollable | undefined;
 	private wheelPointer: WheelEvent | undefined;
 	private activeSearch: ActiveSearch | undefined;
-	private pressedUrl: string | undefined;
-	private selectionDragged = false;
 	private readonly wheelScrollLines: number;
 	private readonly mouseEnabled: boolean;
 	private readonly searchMatchStyle: (text: string) => string;
@@ -478,8 +411,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	protected override beforeTerminalStart(): void {
 		this.previousTerminalFocusChange = this.terminal.onFocusChange;
 		this.terminal.onFocusChange = this.terminalFocusChangeHandler;
-		this.stopSelectionAutoScroll();
-		this.selectionPressActive = false;
+		this.selection.clear();
 		this.stopScrollbarHover();
 		this.stopScrollbarDrag();
 		this.flashes.dispose();
@@ -494,13 +426,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			setCapabilities({ ...capabilities, images: null });
 			this.invalidate();
 		}
-		this.selectionAnchor = undefined;
-		this.selectionFocus = undefined;
-		this.selectionGranularity = "character";
-		this.selectionInitialRange = undefined;
-		this.lastClick = undefined;
-		this.pressedUrl = undefined;
-		this.selectionDragged = false;
 		this.resetRenderState();
 	}
 
@@ -1084,23 +1009,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.wheelPointer = undefined;
 		// Popup suppression belongs to the press, not to the geometry it dismissed.
 		if (reason === "gesture") this.popupPress = undefined;
-		this.dragRows.clear();
-		const hadActiveSelection = this.selectionPressActive;
-		const hadNonEmptyActiveSelection = hadActiveSelection && this.getSelectionBounds() !== undefined;
-		this.selectionPressActive = false;
-		this.stopSelectionAutoScroll();
 		this.stopScrollbarHover();
 		this.stopScrollbarDrag();
-		this.pressedUrl = undefined;
-		this.selectionDragged = false;
-		if (hadActiveSelection) {
-			this.selectionAnchor = undefined;
-			this.selectionFocus = undefined;
-			this.selectionGranularity = "character";
-			this.selectionInitialRange = undefined;
-			if (hadNonEmptyActiveSelection) this.requestRender();
+		if (this.selection.cancelInteraction(reason, this.currentLayout)) {
+			this.requestRender();
 		}
-		this.lastClick = undefined;
 	}
 
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
@@ -1275,7 +1188,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private resolvePointer(event: SgrMouseEvent | WheelEvent, popup: PopupTarget | undefined, overlay: boolean) {
 		const layout = this.previousScreenWidth ? this.currentLayout : undefined;
 		const { x, y } = event;
-		if (!this.selectionPressActive && !this.scrollbarDrag) {
+		if (!this.selection.isPressActive && !this.scrollbarDrag) {
 			if (
 				"button" in event &&
 				this.popupPress &&
@@ -1311,7 +1224,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const thumb = overlay ? undefined : this.thumbAt(hits, x, y);
 		const down = !event.release && !(event.button & 32);
 		const left = (event.button & 3) === 0;
-		const captured = this.scrollbarDrag || this.selectionPressActive;
+		const captured = this.scrollbarDrag || this.selection.isPressActive;
 		const dragGeometry = this.scrollbarDrag && getScrollerBox(layout, this.scrollbarDrag.scroller)?.scrollbar;
 		const recipients: MouseRecipient[] = [];
 		const thumbPress = down && left && !captured ? thumb : undefined;
@@ -1324,11 +1237,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		let point: SelectionPoint | undefined;
 		if (!this.scrollbarDrag && !thumbPress && (left || (event.release && (event.button & 3) === 3))) {
-			if (down) {
-				const box = overlay ? undefined : hits.find((hit) => hit.scrollView || hit.list);
-				point = this.getSelectionPoint(event, box?.scrollView ?? box?.list);
-			} else if (this.selectionPressActive) {
-				point = this.getSelectionPoint(event, this.selectionAnchor?.scroller);
+			if (down || this.selection.isPressActive) {
+				const box = down && !overlay ? hits.find((hit) => hit.scrollView || hit.list) : undefined;
+				point = this.selection.resolvePointerPoint(
+					event,
+					box?.scrollView ?? box?.list,
+					down,
+					layout,
+					this.terminal.columns,
+					this.terminal.rows,
+					this.previousScreen,
+				);
 			}
 		}
 		const link = down && point ? layout.root.links.at(y, x) : undefined;
@@ -1390,7 +1309,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 
 		if (!target) return false;
-		this.clearSelection();
+		this.selection.clear();
 		this.setScrollbarHover(target.scroller);
 		this.scrollbarDrag = {
 			scroller: target.scroller,
@@ -1420,7 +1339,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		} else if (event.button < 64) {
 			const mouse = this.mouseFields(event);
 			if (mouse.kind === "down") {
-				this.clearSelection();
+				this.selection.clear();
 				this.popupPress = component;
 				if (!inside) popup.onDismiss();
 			}
@@ -1446,12 +1365,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const shared = this.mouseFields(event);
 		const layout = this.currentLayout;
 		const generation = this.pointerGeneration;
-		const previousAnchor = this.selectionAnchor;
+		const previousAnchor = this.selection.currentAnchor;
 		for (const { component, x, y } of recipients) {
 			if (!component.handleMouse) continue;
 			if (component.handleMouse({ ...shared, x, y }) === true) {
 				// Opening a popup still clears the old selection, but a reentrant press owns its own drag.
-				if (shared.kind === "down" && this.selectionAnchor === previousAnchor) this.clearSelection();
+				if (shared.kind === "down" && this.selection.currentAnchor === previousAnchor) this.selection.clear();
 				if (shared.kind !== "move") this.requestRender();
 				return true;
 			}
@@ -1460,7 +1379,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				generation !== this.pointerGeneration ||
 				layout !== this.currentLayout ||
 				!this.previousScreenWidth ||
-				this.selectionPressActive ||
+				this.selection.isPressActive ||
 				this.scrollbarDrag ||
 				this.popupPress ||
 				this.hasOverlay()
@@ -1471,460 +1390,27 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return false;
 	}
 
-	private clearSelection(): void {
-		this.dragRows.clear();
-		this.stopSelectionAutoScroll();
-		this.selectionPressActive = false;
-		this.selectionAnchor = undefined;
-		this.selectionFocus = undefined;
-		this.selectionGranularity = "character";
-		this.selectionInitialRange = undefined;
-		this.lastClick = undefined;
-		this.pressedUrl = undefined;
-		this.selectionDragged = false;
-	}
-
-	private getScrollSelectionPoint(
-		scroller: Scrollable,
-		x: number,
-		y: number,
-		layout = this.currentLayout,
-	): SelectionPoint | undefined {
-		const box = layout && getScrollerBox(layout, scroller);
-		if (!box || !box.clip.height || !box.clip.width) return undefined;
-		const row = Math.max(box.clip.y, Math.min(box.clip.y + box.clip.height - 1, y));
-		const local = row - box.rect.y;
-		const lastRow = box.rect.y + (box.lines?.length ?? 0) - (box.lineOffset ?? 0) - 1;
-		const visible = box.visibleLines?.get(Math.min(row, lastRow));
-		if (box.list && !visible) return undefined;
-		const lines = box.scrollContentLines ?? [];
-		const line = visible?.offset ?? Math.max(0, Math.min(lines.length - 1, (box.scrollTop ?? 0) + local));
-		return {
-			scroller,
-			key: visible?.key ?? SCROLL_VIEW_ROW_KEY,
-			line,
-			source: visible?.source ?? lines[line] ?? "",
-			col: Math.max(0, Math.min(box.rect.width - 1, x - box.rect.x)),
-		};
-	}
-
-	private getSelectionPoint(event: SgrMouseEvent, scroller?: Scrollable): SelectionPoint {
-		if (scroller) {
-			const point = this.getScrollSelectionPoint(scroller, event.x, event.y);
-			if (point) return point;
-		}
-		return {
-			key: "",
-			line: Math.max(0, Math.min(this.terminal.rows - 1, event.y)),
-			col: Math.max(0, Math.min(this.terminal.columns - 1, event.x)),
-		};
-	}
-
-	/** Resolve both highlight and copy against the same layout. A missing list key cannot be replaced. */
-	private resolvePoint(point: SelectionPoint, layout = this.currentLayout): ResolvedPoint | undefined {
-		if (!point.scroller) return { ...point, row: point.line };
-		const box = layout && getScrollerBox(layout, point.scroller);
-		if (!box) return undefined;
-		if (!box.list) {
-			const lines = box.scrollContentLines;
-			if (!lines?.length) return undefined;
-			if (point.line < lines.length) return { ...point, row: point.line };
-			// A ScrollView has a single, unkeyed document. Clip a removed suffix at its new end.
-			const line = lines.length - 1;
-			const source = lines[line]!;
-			return { ...point, line, row: line, source, col: visibleWidth(source), boundary: true };
-		}
-		const painted = box.visibleRowStarts?.get(point.key);
-		if (painted !== undefined) return { ...point, row: painted + point.line };
-
-		// Project from the nearest surviving edge of the painted window. A pending fold can
-		// remove its first row without removing either endpoint of the selection.
-		const position = box.list.rowPosition(point.key);
-		if (position === undefined || !box.visibleRowStarts) return undefined;
-		let origin: number | undefined;
-		let paintedStart = 0;
-		for (const [key, row] of box.visibleRowStarts) {
-			const candidate = box.list.rowPosition(key);
-			if (candidate === undefined) continue;
-			origin = candidate;
-			paintedStart = row;
-			if (candidate > position) break;
-		}
-		if (origin === undefined) return undefined;
-		const start = box.list.rowAt(position)!.start - box.list.rowAt(origin)!.start + paintedStart;
-		return { ...point, row: start + point.line };
-	}
-
-	private isSamePoint(a: SelectionPoint, b: SelectionPoint): boolean {
-		return a.scroller === b.scroller && a.key === b.key && a.line === b.line && a.col === b.col;
-	}
-
-	private getSelectionSourceLine(point: SelectionPoint): string {
-		return point.source ?? this.previousScreen[point.line] ?? "";
-	}
-
-	private getWordSelection(point: SelectionPoint): SelectionRange | undefined {
-		const line = stripTerminalSequences(this.getSelectionSourceLine(point));
-		let start = 0;
-		for (const segment of wordSegmenter.segment(line)) {
-			const end = start + visibleWidth(segment.segment);
-			if (point.col >= start && point.col < end) {
-				return {
-					start: { ...point, col: start },
-					end: { ...point, col: end, boundary: true },
-				};
-			}
-			start = end;
-		}
-		return undefined;
-	}
-
-	private getLineSelection(point: SelectionPoint): SelectionRange {
-		return {
-			start: { ...point, col: 0 },
-			end: { ...point, col: visibleWidth(this.getSelectionSourceLine(point)), boundary: true },
-		};
-	}
-
-	private extendedSelection(point: SelectionPoint, layout = this.currentLayout): SelectionRange | undefined {
-		if (!this.selectionAnchor) return undefined;
-		if (this.selectionGranularity === "character" || !this.selectionInitialRange) {
-			return { start: this.selectionAnchor, end: point };
-		}
-		const range = this.selectionGranularity === "word" ? this.getWordSelection(point) : this.getLineSelection(point);
-		if (!range) return;
-		const initial = this.selectionInitialRange;
-		const target = this.resolvePoint(range.start, layout);
-		const initialStart = this.resolvePoint(initial.start, layout);
-		const targetBeforeInitial =
-			target !== undefined &&
-			initialStart !== undefined &&
-			(target.row < initialStart.row || (target.row === initialStart.row && target.col < initialStart.col));
-		return targetBeforeInitial ? { start: initial.end, end: range.start } : { start: initial.start, end: range.end };
-	}
-
-	private setSelectionRange(range: SelectionRange | undefined): void {
-		if (!range) return;
-		this.selectionAnchor = range.start;
-		this.selectionFocus = range.end;
-	}
-
-	private getClickCount(point: SelectionPoint, word: SelectionRange | undefined): number {
-		const now = Date.now();
-		const previous = this.lastClick;
-		const count =
-			word &&
-			previous &&
-			now - previous.timestamp <= DOUBLE_CLICK_INTERVAL_MS &&
-			previous.key === point.key &&
-			previous.line === point.line &&
-			previous.scroller === point.scroller &&
-			previous.wordStart === word.start.col &&
-			previous.wordEnd === word.end.col
-				? (previous.count % 3) + 1
-				: 1;
-		this.lastClick = word
-			? {
-					timestamp: now,
-					count,
-					key: point.key,
-					line: point.line,
-					scroller: point.scroller,
-					wordStart: word.start.col,
-					wordEnd: word.end.col,
-				}
-			: undefined;
-		return count;
-	}
-
-	private updateSelectionAutoScroll(event: SgrMouseEvent): void {
-		const scroller = this.selectionAnchor?.scroller;
-		if (!scroller || !this.currentLayout) {
-			this.stopSelectionAutoScroll();
-			return;
-		}
-		const box = getScrollerBox(this.currentLayout, scroller);
-		if (!box || box.rect.height <= 0 || box.clip.height <= 0) {
-			this.stopSelectionAutoScroll();
-			return;
-		}
-		const visibleTop = Math.max(0, box.rect.y, box.clip.y);
-		const visibleBottom = Math.min(
-			this.terminal.rows - 1,
-			box.rect.y + box.rect.height - 1,
-			box.clip.y + box.clip.height - 1,
-		);
-		this.selectionDragPointer = { x: event.x, y: event.y };
-		this.selectionAutoScrollDirection = event.y <= visibleTop ? -1 : event.y >= visibleBottom ? 1 : 0;
-		if (this.selectionAutoScrollDirection === 0) {
-			this.stopSelectionAutoScroll();
-			return;
-		}
-		if (this.selectionAutoScrollTimer) return;
-		this.selectionAutoScrollTimer = setInterval(() => this.autoScrollSelection(), 50);
-		this.selectionAutoScrollTimer.unref();
-	}
-
-	private autoScrollSelection(): void {
-		const scroller = this.selectionAnchor?.scroller;
-		const pointer = this.selectionDragPointer;
-		const direction = this.selectionAutoScrollDirection;
-		if (!scroller || !pointer || direction === 0) {
-			this.stopSelectionAutoScroll();
-			return;
-		}
-		const profile = tuiProfiles.get(this.terminal);
-		const start = profile ? performance.now() : 0;
-		const remaining = scroller.scrollBy(direction);
-		if (remaining === direction) {
-			// The previous successful step may still be waiting for its viewport to paint.
-			this.stopSelectionTimer();
-			return;
-		}
-		profile?.scroll(start);
-		// Extend to the newly visible edge when the next viewport is laid out.
-		this.requestRender();
-	}
-
-	private stopSelectionTimer(): void {
-		if (this.selectionAutoScrollTimer) {
-			clearInterval(this.selectionAutoScrollTimer);
-			this.selectionAutoScrollTimer = undefined;
-		}
-		this.selectionAutoScrollDirection = 0;
-	}
-
-	private stopSelectionAutoScroll(): void {
-		this.stopSelectionTimer();
-		this.selectionDragPointer = undefined;
-	}
-
 	private handleSelectionMouseEvent(event: SgrMouseEvent, point: SelectionPoint, url: string | undefined): void {
-		if (event.release) {
-			if (!this.selectionPressActive) return;
-			this.selectionPressActive = false;
-			this.stopSelectionAutoScroll();
-			if (!this.selectionAnchor) return;
-			this.setSelectionRange(this.extendedSelection(point));
-			const clickedUrl =
-				!this.selectionDragged && this.isSamePoint(this.selectionAnchor, point) ? this.pressedUrl : undefined;
-			this.pressedUrl = undefined;
-			if (clickedUrl && this.openUrl) {
-				this.dragRows.clear();
-				this.selectionAnchor = undefined;
-				this.selectionFocus = undefined;
-				try {
-					this.openUrl(clickedUrl);
-				} catch {
-					// URL activation is best-effort.
-				}
+		this.selection.handleMouseEvent(event, point, url, {
+			layout: this.currentLayout,
+			previousScreen: this.previousScreen,
+			terminalColumns: this.terminal.columns,
+			terminalRows: this.terminal.rows,
+			requestRender: () => this.requestRender(),
+			onAutoScrollStep: (scroller, direction) => {
+				const profile = tuiProfiles.get(this.terminal);
+				const start = profile ? performance.now() : 0;
+				const remaining = scroller.scrollBy(direction);
+				if (remaining === direction) return false;
+				profile?.scroll(start);
 				this.requestRender();
-				return;
-			}
-			const text = this.selectedText();
-			this.dragRows.clear();
-			if (text) void this.copySelectionToClipboard(text);
-			this.requestRender();
-			return;
-		}
-		if ((event.button & 32) !== 0) {
-			if (!this.selectionPressActive || !this.selectionAnchor) return;
-			this.selectionDragged = true;
-			this.lastClick = undefined;
-			this.pressedUrl = undefined;
-			this.setSelectionRange(this.extendedSelection(point));
-			this.updateSelectionAutoScroll(event);
-			this.requestRender();
-			return;
-		}
-		this.stopSelectionAutoScroll();
-		this.dragRows.clear();
-		this.selectionPressActive = true;
-		const anchor = point;
-		const word = this.getWordSelection(anchor);
-		const clickCount = this.getClickCount(anchor, word);
-		const range = clickCount === 2 ? word : clickCount === 3 ? this.getLineSelection(anchor) : undefined;
-		this.selectionGranularity = range ? (clickCount === 2 ? "word" : "line") : "character";
-		this.selectionInitialRange = range;
-		this.selectionAnchor = range?.start ?? anchor;
-		this.selectionFocus = range?.end ?? anchor;
-		this.selectionDragged = false;
-		this.pressedUrl = range ? undefined : url;
-		this.requestRender();
-	}
-
-	private getSelectionBounds(layout = this.currentLayout, candidate?: SelectionRange): SelectionBounds | undefined {
-		const start = candidate?.start ?? this.selectionAnchor;
-		const end = candidate?.end ?? this.selectionFocus;
-		if (!start || !end || start.scroller !== end.scroller) return undefined;
-		const anchor = this.resolvePoint(start, layout);
-		const focus = this.resolvePoint(end, layout);
-		if (!anchor || !focus) return undefined;
-		if (anchor.row === focus.row && anchor.col === focus.col) return undefined;
-		const anchorBeforeFocus = anchor.row < focus.row || (anchor.row === focus.row && anchor.col < focus.col);
-		return anchorBeforeFocus ? { start: anchor, end: focus } : { start: focus, end: anchor };
-	}
-
-	/** Columns of `line` the selection covers; `first` and `last` say whether it is the selection's first or last line. */
-	private getSelectionColumns(
-		line: string,
-		selection: { start: SelectionPoint; end: SelectionPoint },
-		first: boolean,
-		last: boolean,
-		minColumn = 0,
-		maxColumn = visibleWidth(line),
-	): { start: number; end: number } {
-		const lineWidth = visibleWidth(line);
-		let start = Math.max(0, minColumn);
-		let end = Math.min(lineWidth, maxColumn);
-		if (first) {
-			start = getGraphemeCellRange(line, selection.start.col)?.start ?? Math.min(selection.start.col, lineWidth);
-		}
-		if (last) {
-			end = selection.end.boundary
-				? Math.min(selection.end.col, lineWidth)
-				: (getGraphemeCellRange(line, selection.end.col)?.end ?? Math.min(selection.end.col + 1, lineWidth));
-		}
-		return { start: Math.max(minColumn, start), end: Math.min(maxColumn, end) };
-	}
-
-	/** Keep only string references, never row components or whole viewport frames. */
-	private captureDragLines(box: LayoutBox): void {
-		if (!box.visibleLines || !box.lines) return;
-		for (const [row, { key, offset, source }] of box.visibleLines) {
-			let retained = this.dragRows.get(key);
-			if (!retained) {
-				retained = { height: 0, lines: new Map() };
-				this.dragRows.set(key, retained);
-			}
-			retained.lines.set(offset, source);
-			// A viewport frame includes the full last row, including its clipped tail.
-			const index = row - box.rect.y + (box.lineOffset ?? 0);
-			retained.height = offset + (box.visibleLines.has(row + 1) ? 1 : box.lines.length - index);
-		}
-	}
-
-	/** At commit only, retain selected fragments that just left the view. */
-	private retainDragLines(next: LayoutFrame): void {
-		const anchor = this.selectionAnchor;
-		const focus = this.selectionFocus;
-		if (!this.selectionPressActive || !anchor?.scroller || !focus || !this.currentLayout) return;
-		const previous = getScrollerBox(this.currentLayout, anchor.scroller);
-		if (!previous?.visibleLines) return;
-		const box = getScrollerBox(next, anchor.scroller);
-		const list = box?.list;
-		const anchorPosition = list?.rowPosition(anchor.key);
-		const focusPosition = list?.rowPosition(focus.key);
-		if (!box || !list || anchorPosition === undefined || focusPosition === undefined) {
-			this.clearSelection();
-			return;
-		}
-		const selection = this.getSelectionBounds(next);
-		if (!selection) {
-			this.dragRows.clear();
-			return;
-		}
-		const start = Math.min(anchorPosition, focusPosition);
-		const end = Math.max(anchorPosition, focusPosition);
-		// The endpoints define the range. A fold can remove interior rows without ending the drag.
-		this.captureDragLines(previous);
-		for (const [key, retained] of this.dragRows) {
-			const position = list.rowPosition(key);
-			if (position === undefined || position < start || position > end) {
-				this.dragRows.delete(key);
-				continue;
-			}
-			const origin = box.visibleRowStarts?.get(key);
-			for (const offset of retained.lines.keys()) {
-				const row = origin === undefined ? undefined : box.rect.y + origin + offset - (box.scrollTop ?? 0);
-				if (
-					(position === start && offset < selection.start.line) ||
-					(position === end && offset > selection.end.line) ||
-					(row !== undefined && box.visibleLines?.get(row)?.key === key)
-				) {
-					retained.lines.delete(offset);
-				}
-			}
-			if (!retained.lines.size) this.dragRows.delete(key);
-		}
-	}
-
-	private selectedText(): string | undefined {
-		const selection = this.getSelectionBounds();
-		if (!selection) return;
-		const lines: string[] = [];
-		const copyLine = (line: string, first: boolean, last: boolean): void => {
-			const columns = this.getSelectionColumns(line, selection, first, last);
-			lines.push(
-				stripTerminalSequences(
-					sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true),
-				).trimEnd(),
-			);
-		};
-		if (selection.start.scroller) {
-			const found = this.getContent(selection.start.scroller);
-			if (!found) return;
-			const { box, content } = found;
-			const top = box.rect.y - (box.scrollTop ?? 0);
-			// A wholly painted selection needs neither the live key index nor a row render.
-			if (
-				box.visibleLines?.get(top + selection.start.row)?.key === selection.start.key &&
-				box.visibleLines.get(top + selection.end.row)?.key === selection.end.key
-			) {
-				for (let row = selection.start.row; row <= selection.end.row; row++) {
-					const painted = box.visibleLines.get(top + row);
-					if (!painted) return;
-					copyLine(painted.source, row === selection.start.row, row === selection.end.row);
-				}
-				return lines.join("\n");
-			}
-			// At release the current window supersedes earlier paints of the same lines.
-			this.captureDragLines(box);
-			const startPosition = content.rowPosition(selection.start.key);
-			const endPosition = content.rowPosition(selection.end.key);
-			if (startPosition === undefined || endPosition === undefined || startPosition > endPosition) return;
-			for (let position = startPosition; position <= endPosition; position++) {
-				const key = content.rowKey(position);
-				if (key === undefined) return;
-				const retained = this.dragRows.get(key);
-				let gap: readonly string[] | undefined;
-				const from = position === startPosition ? selection.start.line : 0;
-				let to = selection.end.line;
-				if (position !== endPosition) {
-					// Only the current window fixes row boundaries. Offscreen rows can grow or shrink.
-					let height = box.visibleRowStarts?.has(key) ? retained?.height : box.cachedRowHeight?.(position);
-					if (height === undefined) {
-						gap = content.rowLines(position);
-						height = gap.length;
-					}
-					to = height - 1;
-					// A shorter row can still have a selected, previously painted suffix.
-					if (retained) {
-						for (const offset of retained.lines.keys()) to = Math.max(to, offset);
-					}
-				}
-				for (let line = from; line <= to; line++) {
-					const first = position === startPosition && line === from;
-					const last = position === endPosition && line === to;
-					let source = retained?.lines.get(line);
-					if (source === undefined) {
-						gap ??= content.rowLines(position);
-						source = gap[line];
-					}
-					// An unseen line may have disappeared, even before retained lines in this row.
-					if (source === undefined) {
-						if (first || last) return;
-						continue;
-					}
-					copyLine(source, first, last);
-				}
-			}
-		} else {
-			for (let row = selection.start.row; row <= selection.end.row; row++) {
-				copyLine(this.previousScreen[row] ?? "", row === selection.start.row, row === selection.end.row);
-			}
-		}
-		return lines.join("\n");
+				return true;
+			},
+			openUrl: this.openUrl,
+			onCopy: (text) => {
+				void this.copySelectionToClipboard(text);
+			},
+		});
 	}
 
 	private async copySelectionToClipboard(text: string): Promise<void> {
@@ -1985,58 +1471,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		for (const [row, ranges] of rangesByRow) {
 			result[row] = decorateCells(result[row] ?? "", ranges);
 		}
-		return createRenderFrame(
-			result,
-			frame.images.map((image) => ({ ...image })),
-		);
-	}
-
-	private applySelection(frame: RenderFrame, layout: LayoutFrame, candidate?: SelectionRange): RenderFrame {
-		const selection = this.getSelectionBounds(layout, candidate);
-		if (!selection) return frame;
-		const screen = frame.lines;
-		let screenSelection = selection;
-		let minRow = 0;
-		let maxRow = screen.length - 1;
-		let minColumn = 0;
-		let maxColumn = this.terminal.columns;
-		const scroller = selection.start.scroller;
-		if (scroller) {
-			if (!layout) return frame;
-			const box = getScrollerBox(layout, scroller);
-			if (!box) return frame;
-			minRow = Math.max(0, box.rect.y, box.clip.y);
-			maxRow = Math.min(screen.length - 1, box.rect.y + box.rect.height - 1, box.clip.y + box.clip.height - 1);
-			minColumn = Math.max(0, box.rect.x, box.clip.x);
-			maxColumn = Math.min(this.terminal.columns, box.rect.x + box.rect.width, box.clip.x + box.clip.width);
-			screenSelection = {
-				start: {
-					...selection.start,
-					row: box.rect.y + selection.start.row - (box.scrollTop ?? 0),
-					col: box.rect.x + selection.start.col,
-				},
-				end: {
-					...selection.end,
-					row: box.rect.y + selection.end.row - (box.scrollTop ?? 0),
-					col: box.rect.x + selection.end.col,
-				},
-			};
-		}
-		const result = screen.map((line, row) => {
-			if (row < minRow || row > maxRow || row < screenSelection.start.row || row > screenSelection.end.row) {
-				return line;
-			}
-			const columns = this.getSelectionColumns(
-				line,
-				screenSelection,
-				row === screenSelection.start.row,
-				row === screenSelection.end.row,
-				minColumn,
-				maxColumn,
-			);
-			if (columns.end <= columns.start) return line;
-			return decorateCells(line, [{ ...columns, style: "selection" }]);
-		});
 		return createRenderFrame(
 			result,
 			frame.images.map((image) => ({ ...image })),
@@ -2127,13 +1561,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			screenFrame = sliceRenderFrame(screenFrame, start);
 			nextLayout.root.links.cropTop(start);
 		}
-		const drag = this.selectionDragPointer;
-		let extension: SelectionRange | undefined;
-		if (drag && this.selectionAnchor?.scroller) {
-			const point = this.getScrollSelectionPoint(this.selectionAnchor.scroller, drag.x, drag.y, nextLayout);
-			if (point) extension = this.extendedSelection(point, nextLayout);
-		}
-		screenFrame = this.applySelection(screenFrame, nextLayout, extension);
+		const dragPointer = this.selection.activeDragPointer;
+		const extension = this.selection.previewAutoScroll(nextLayout, this.previousScreen);
+		screenFrame = this.selection.applyHighlight(screenFrame, nextLayout, extension, this.terminal.columns);
 		screenFrame = this.compositeFlashes(screenFrame, width, height, nextLayout.root.links);
 		this.recordGeneratedLines(screenFrame.lines.length);
 
@@ -2281,11 +1711,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.previousScreenWidth = width;
 		this.previousScreenHeight = height;
 		this.previousRegion = region;
-		if (drag && drag === this.selectionDragPointer) {
-			this.setSelectionRange(extension);
-			if (!this.selectionAutoScrollTimer) this.selectionDragPointer = undefined;
-		}
-		this.retainDragLines(nextLayout);
+		this.selection.commitFrame(this.currentLayout, nextLayout, { pointer: dragPointer, extension });
 		this.currentLayout = nextLayout;
 		if (this.wheelPointer) {
 			const { x, y } = this.wheelPointer;

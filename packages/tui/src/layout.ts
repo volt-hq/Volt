@@ -1,6 +1,12 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
-import { getLayoutNode, type ListLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
+import {
+	getLayoutNode,
+	type ListLayoutNode,
+	type ListLayoutState,
+	type ListViewportRow,
+	type Scrollable,
+} from "./layout-node.ts";
 import { compositeLayoutLine, FrameLinks } from "./line-compositor.ts";
 import type { ImagePlacement, RenderFrame } from "./render-frame.ts";
 import { type Component, CURSOR_MARKER } from "./tui.ts";
@@ -16,6 +22,31 @@ export interface LayoutRect {
 	height: number;
 }
 
+export interface CommittedWindowRow {
+	readonly key: string;
+	readonly windowIndex: number;
+	readonly height: number;
+	readonly frameStart: number;
+}
+
+export interface CommittedVisibleLine {
+	readonly key: string;
+	readonly offset: number;
+	readonly source: string;
+}
+
+export interface CommittedScrollerSnapshot {
+	readonly scroller: Scrollable;
+	readonly contentWidth: number;
+	readonly scrollTop: number;
+	readonly frameLines: readonly string[];
+	readonly rows: readonly CommittedWindowRow[];
+	readonly rowByKey: ReadonlyMap<string, CommittedWindowRow>;
+	readonly visibleLines: ReadonlyMap<number, CommittedVisibleLine>;
+	readonly firstPaintedRow: number;
+	readonly lastPaintedRow: number;
+}
+
 export interface LayoutBox {
 	component: Component;
 	rect: LayoutRect;
@@ -27,14 +58,17 @@ export interface LayoutBox {
 	lineOffset?: number;
 	/** Paint-time values: the backing scroller can change before the next frame. */
 	scrollTop?: number;
+	contentWidth?: number;
 	scrollbar?: ScrollbarGeometry;
-	visibleLines?: Map<number, { key: string; offset: number; source: string }>;
+	visibleLines?: Map<number, CommittedVisibleLine>;
 	/** Content origins of painted rows, in the same coordinates as the frozen scrollTop. */
 	visibleRowStarts?: Map<string, number>;
+	scrollerSnapshot?: CommittedScrollerSnapshot;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
 	/** Virtualized list whose visible rows are this box's `lines`, starting `lineOffset` lines above the viewport. */
 	list?: ListLayoutState;
+	viewportRows?: readonly ListViewportRow[];
 	cachedRowHeight?: ListLayoutNode["cachedRowHeight"];
 	layer: number;
 }
@@ -189,6 +223,7 @@ function layoutComponent(
 			clip: childClip,
 			children: [childBox],
 			scrollView,
+			contentWidth,
 			scrollTop: scrollView.scrollTop,
 			scrollContentLines: renderCached(context, node.component, contentWidth).lines,
 			layer: 0,
@@ -203,6 +238,7 @@ function layoutComponent(
 		const viewportHeight =
 			height === undefined ? node.state.measureHeight(contentWidth) : Math.max(0, Math.floor(height));
 		const viewport = node.state.layoutViewport(contentWidth, viewportHeight, context.requestRender);
+		const viewportRows = node.viewportRows();
 		if (node.state.primary || !context.primaryScroller) context.primaryScroller = node.state;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		return {
@@ -214,6 +250,8 @@ function layoutComponent(
 			images: viewport.frame.images,
 			lineOffset: viewport.lineOffset,
 			list: node.state,
+			contentWidth,
+			viewportRows,
 			cachedRowHeight: node.cachedRowHeight,
 			scrollTop: node.state.scrollTop,
 			layer: 0,
@@ -360,23 +398,51 @@ function paintBox(
 	screenImages: ImagePlacement[],
 	links: FrameLinks,
 ): void {
+	let listRows: CommittedWindowRow[] | undefined;
+	let listRowByKey: Map<string, CommittedWindowRow> | undefined;
+	if (box.list) {
+		listRows = [];
+		listRowByKey = new Map();
+		let frameStart = 0;
+		for (const [windowIndex, entry] of (box.viewportRows ?? []).entries()) {
+			const committed: CommittedWindowRow = {
+				key: entry.key,
+				windowIndex,
+				height: entry.height,
+				frameStart,
+			};
+			listRows.push(committed);
+			listRowByKey.set(entry.key, committed);
+			frameStart += entry.height;
+		}
+	}
+	let firstPaintedRow = Number.POSITIVE_INFINITY;
+	let lastPaintedRow = -1;
 	if (box.lines && box.clip.width > 0) {
 		const offset = box.lineOffset ?? 0;
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
 		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
+		let rowCursor = 0;
 		for (let row = firstRow; row < lastRow; row++) {
 			const sourceRow = offset + row - box.rect.y;
 			const sourceLine = box.lines[sourceRow];
 			if (sourceLine === undefined) continue;
-			if (box.list) {
-				const line = (box.scrollTop ?? 0) + row - box.rect.y;
-				const location = box.list.locateLine(line);
-				const info = location && box.list.rowAt(location.position);
-				if (location && info) {
+			if (box.list && listRows) {
+				while (
+					rowCursor < listRows.length &&
+					sourceRow >= listRows[rowCursor]!.frameStart + listRows[rowCursor]!.height
+				) {
+					rowCursor++;
+				}
+				const winRow = listRows[rowCursor];
+				if (winRow && sourceRow >= winRow.frameStart) {
+					const localOffset = sourceRow - winRow.frameStart;
 					box.visibleLines ??= new Map();
 					box.visibleRowStarts ??= new Map();
-					box.visibleLines.set(row, { key: info.key, offset: location.offset, source: sourceLine });
-					box.visibleRowStarts.set(info.key, line - location.offset);
+					box.visibleLines.set(row, { key: winRow.key, offset: localOffset, source: sourceLine });
+					box.visibleRowStarts.set(winRow.key, (box.scrollTop ?? 0) + winRow.frameStart - offset);
+					if (row < firstPaintedRow) firstPaintedRow = row;
+					lastPaintedRow = row;
 				}
 			}
 			const line = sourceLine.startsWith("\x1b]133;") ? sourceLine.replace(OSC133_ZONE_PREFIX, "") : sourceLine;
@@ -426,6 +492,52 @@ function paintBox(
 				hiddenTopRows: image.hiddenTopRows + hiddenDelta,
 			});
 		}
+	}
+	if (box.list && listRows && listRowByKey) {
+		box.scrollerSnapshot = {
+			scroller: box.list,
+			contentWidth: box.contentWidth ?? box.rect.width,
+			scrollTop: box.scrollTop ?? 0,
+			frameLines: box.lines ?? [],
+			rows: listRows,
+			rowByKey: listRowByKey,
+			visibleLines: box.visibleLines ?? new Map(),
+			firstPaintedRow,
+			lastPaintedRow,
+		};
+	} else if (box.scrollView && box.scrollContentLines) {
+		const contentLines = box.scrollContentLines;
+		const scrollTop = box.scrollTop ?? 0;
+		const rows: CommittedWindowRow[] =
+			contentLines.length > 0 ? [{ key: "", windowIndex: 0, height: contentLines.length, frameStart: 0 }] : [];
+		const rowByKey = new Map<string, CommittedWindowRow>();
+		if (rows[0]) rowByKey.set("", rows[0]);
+		const visibleLines = new Map<number, CommittedVisibleLine>();
+		let scrollFirstRow = Number.POSITIVE_INFINITY;
+		let scrollLastRow = -1;
+		if (box.clip.width > 0) {
+			const firstRow = Math.max(box.rect.y, box.clip.y, 0);
+			const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
+			for (let row = firstRow; row < lastRow; row++) {
+				const lineOffset = scrollTop + row - box.rect.y;
+				const source = contentLines[lineOffset];
+				if (source === undefined) continue;
+				visibleLines.set(row, { key: "", offset: lineOffset, source });
+				if (row < scrollFirstRow) scrollFirstRow = row;
+				scrollLastRow = row;
+			}
+		}
+		box.scrollerSnapshot = {
+			scroller: box.scrollView,
+			contentWidth: box.contentWidth ?? box.rect.width,
+			scrollTop,
+			frameLines: contentLines,
+			rows,
+			rowByKey,
+			visibleLines,
+			firstPaintedRow: scrollFirstRow,
+			lastPaintedRow: scrollLastRow,
+		};
 	}
 	for (const child of box.children) paintBox(child, screen, totalWidth, screenImages, links);
 	paintScrollbar(box, screen);
