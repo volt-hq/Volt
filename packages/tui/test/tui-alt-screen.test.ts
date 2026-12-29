@@ -1378,6 +1378,53 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("does not publish a Kitty upload from a discarded entry frame", async (t) => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = syntheticKittyPlacement(42);
+		const replacement = { render: () => createRenderFrame(["next"], [image]), invalidate() {} };
+		const aborted: ImagePlacement = {
+			...image,
+			renderSequence(...args) {
+				tui.setLayoutRoot(replacement);
+				return image.renderSequence(...args);
+			},
+		};
+		tui.setLayoutRoot({ render: () => createRenderFrame(["discard"], [aborted]), invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0], "next");
+		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,"]);
+		tui.setLayoutRoot({ render: () => createRenderFrame(["moved"], [{ ...image, left: 2 }]), invalidate() {} });
+		await terminal.waitForRender();
+		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,", "a=p,"]);
+	});
+
+	it("keeps an uploaded Kitty image when its eviction frame is discarded", async (t) => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = syntheticKittyPlacement(1, { decodedBytes: 65 * 1024 * 1024 });
+		tui.setLayoutRoot({ render: () => createRenderFrame(["first"], [image]), invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		const other = syntheticKittyPlacement(2);
+		const aborted: ImagePlacement = {
+			...other,
+			renderSequence(...args) {
+				tui.setLayoutRoot({ render: () => createRenderFrame(["back"], [{ ...image, left: 2 }]), invalidate() {} });
+				return other.renderSequence(...args);
+			},
+		};
+		tui.setLayoutRoot({ render: () => createRenderFrame(["discard"], [aborted]), invalidate() {} });
+		await terminal.waitForRender();
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0], "back");
+		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,", "a=p,"]);
+	});
+
 	it("retains recently offscreen Kitty images for placement-only reuse", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		try {

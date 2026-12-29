@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { PassThrough, Writable } from "node:stream";
 import { it } from "node:test";
 import { VStack } from "../src/components/v-stack.ts";
 import { VirtualList } from "../src/components/virtual-list.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
+import { ProcessTerminal } from "../src/terminal.ts";
 import type { Component } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -31,13 +33,49 @@ it("freezes the visible row keys, offsets, and thumb without reading offscreen f
 		const last = renderLayoutFrame(list, 20, 3, () => {}).root;
 		assert.equal(first.scrollTop, 1);
 		assert.equal(first.scrollbar?.thumbTop, 0);
-		assert.deepEqual(first.visibleLines?.get(0), { key: "row0", offset: 1 });
-		assert.deepEqual(first.visibleLines?.get(1), { key: "row1", offset: 0 });
+		assert.deepEqual(first.visibleLines?.get(0), { key: "row0", offset: 1, source: "b0" });
+		assert.deepEqual(first.visibleLines?.get(1), { key: "row1", offset: 0, source: "a1" });
 		assert.equal(last.scrollbar?.thumbTop, 1);
-		assert.deepEqual(last.visibleLines?.get(0), { key: "row98", offset: 1 });
+		assert.deepEqual(last.visibleLines?.get(0), { key: "row98", offset: 1, source: "b98" });
 	} finally {
 		list.dispose();
 	}
+});
+
+it("highlights row-local matches when the search itself measures an earlier row", async (t) => {
+	const terminal = new VirtualTerminal(60, 5);
+	const rows = Array.from({ length: 12 }, (_, index) => ({
+		key: String(index),
+		component: {
+			render(width: number) {
+				if (index === 0 && width === 59) return createRenderFrame(["grew", "above"]);
+				return createRenderFrame(index === 4 ? ["the needle", "here!"] : [`other${index}`]);
+			},
+			invalidate() {},
+		},
+	}));
+	const list = new VirtualList(rows, { primary: true });
+	const tui = new TuiAltScreen(terminal);
+	tui.setLayoutRoot(list);
+	tui.start();
+	t.after(() => {
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+	await terminal.waitForRender();
+	list.scrollTo(4);
+	await terminal.waitForRender();
+	// Resize and scan in the same render before idle measurement refines row 0.
+	terminal.resize(59, 5);
+	terminal.sendInput("\x1b[102;6u");
+	terminal.sendInput("needle here");
+	await terminal.waitForRender();
+	assert.equal(list.scrollTop, 5);
+	assert.equal(terminal.getViewport()[0], "the needle");
+	assert.equal(terminal.getCellStyle(4, 0).inverse, true);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, true);
+	assert.equal(terminal.getCellStyle(4, 1).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 2).inverse, false);
 });
 
 it("discards a frame whose root was replaced while rendering", async (t) => {
@@ -66,6 +104,96 @@ it("discards a frame whose root was replaced while rendering", async (t) => {
 	assert.equal(terminal.getViewport()[0], "replacement");
 	terminal.sendInput("\x1b[<35;1;1M");
 	assert.deepEqual(events, ["replacement"]);
+});
+
+it("repaints A after a submitted B invalidates the layout inside write", async (t) => {
+	const terminal = new VirtualTerminal(20, 2);
+	const tui = new TuiAltScreen(terminal);
+	const root = (line: string) => ({ render: () => createRenderFrame([line]), invalidate() {} });
+	const first = root("first");
+	tui.setLayoutRoot(first);
+	tui.start();
+	t.after(() => tui.stop({ preserveScreen: true }));
+	await terminal.waitForRender();
+	const write = terminal.write.bind(terminal);
+	terminal.write = (data) => {
+		write(data);
+		if (data.includes("second")) tui.setLayoutRoot(first);
+	};
+	tui.setLayoutRoot(root("second"));
+	await terminal.waitForRender();
+	await terminal.waitForRender();
+	assert.equal(terminal.getViewport()[0], "first");
+});
+
+for (const action of ["resize", "replace", "stop", "restart"] as const) {
+	it(`accounts for alternate-screen entry across synchronous ${action} in ProcessTerminal output`, async (t) => {
+		const writes: string[] = [];
+		const submitted = Promise.withResolvers<void>();
+		let remaining = action === "restart" || action === "resize" ? 2 : 1;
+		const input = new PassThrough();
+		const output = Object.assign(
+			new Writable({
+				write(chunk: Buffer, _encoding, done) {
+					const data = chunk.toString();
+					writes.push(data);
+					if (data.includes("session frame") && --remaining === 0) submitted.resolve();
+					if (data.includes("\x1b[?1049h") && !entered) {
+						entered = true;
+						if (action === "resize") output.emit("resize");
+						else if (action === "replace") {
+							tui.suspendRendering();
+							tui.setLayoutRoot({ render: () => createRenderFrame(["changed"]), invalidate() {} });
+						} else {
+							tui.stop({ preserveScreen: true });
+							if (action === "restart") tui.start();
+						}
+					}
+					done();
+				},
+			}),
+			{ columns: 20, rows: 2 },
+		);
+		let entered = false;
+		const tui = new TuiAltScreen(new ProcessTerminal({ input, output }));
+		t.after(() => {
+			tui.stop({ preserveScreen: true });
+			input.destroy();
+			output.end();
+		});
+		tui.setLayoutRoot({ render: () => createRenderFrame(["session frame"]), invalidate() {} });
+		tui.start();
+		await submitted.promise;
+		tui.stop({ preserveScreen: true });
+		const all = writes.join("");
+		const sessions = action === "restart" ? 2 : 1;
+		for (const code of ["?1049h", "?7l", "?7h", "?1049l"]) {
+			assert.equal(all.split(`\x1b[${code}`).length - 1, sessions, code);
+		}
+		const setups = action === "stop" ? 0 : 1;
+		assert.equal(all.split("\x1b[?u").length - 1, setups);
+		assert.equal(all.split("\x1b[?1006h").length - 1, setups);
+		if (setups) assert.ok(all.indexOf("\x1b[?u") < all.indexOf("\x1b[?1006h"));
+	});
+}
+
+it("retains entry cleanup when a terminal write throws", () => {
+	const rawWrites: string[] = [];
+	const terminal = new VirtualTerminal(20, 2, { rawWrites });
+	const write = terminal.write.bind(terminal);
+	terminal.write = (data) => {
+		write(data);
+		if (data.includes("\x1b[?1049h")) throw new Error("output interrupted");
+	};
+	const tui = new TuiAltScreen(terminal);
+	tui.start();
+	try {
+		// Catch the synchronous write error in the caller, rather than in a scheduled timer.
+		assert.throws(() => tui.renderNow(), /output interrupted/);
+	} finally {
+		tui.stop({ preserveScreen: true });
+	}
+	assert.ok(rawWrites.join("").includes("\x1b[?1049l"));
 });
 
 it("publishes identical-text target changes only at commit, not on resize or root replacement", async (t) => {

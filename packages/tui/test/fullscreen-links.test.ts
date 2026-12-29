@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
+import { HStack } from "../src/components/h-stack.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import { hyperlink } from "../src/terminal-image.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
@@ -8,11 +9,11 @@ import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const url = "https://example.org/";
 
-async function mount(t: TestContext, lines: string[], columns = 60) {
+async function mount(t: TestContext, lines: string[], columns = 60, rows = 6) {
 	const rawWrites: string[] = [];
 	const opened: string[] = [];
 	const copied: string[] = [];
-	const terminal = new VirtualTerminal(columns, 6, { ignoreOsc8: true, rawWrites });
+	const terminal = new VirtualTerminal(columns, rows, { ignoreOsc8: true, rawWrites });
 	const tui = new TuiAltScreen(terminal, false, undefined, {
 		openUrl: (target) => opened.push(target),
 		copySelection: async (text) => {
@@ -65,6 +66,67 @@ it("follows fitted overlay links, excludes coverage and restores the uncovered r
 	}
 });
 
+it("does not open a link from the blank half of a cut terminal-wide glyph", async (t) => {
+	for (const col of [1, 2]) {
+		const { tui, terminal, opened, click } = await mount(t, [hyperlink("a界", url)], 3);
+		tui.showOverlay({ render: () => createRenderFrame(["x"]), invalidate() {} }, { row: 0, col, width: 1 });
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0]?.trimEnd(), col === 1 ? "ax" : "a x");
+		click(3 - col);
+		assert.deepEqual(opened, []);
+		click(0);
+		assert.deepEqual(opened, [url]);
+	}
+});
+
+it("clips a non-shrinking child's link to the terminal before indexing", async (t) => {
+	const { tui, terminal, opened, click } = await mount(t, [], 4);
+	const child = (line: string) => ({ render: () => createRenderFrame([line]), invalidate() {} });
+	tui.setLayoutRoot(
+		new HStack([
+			{ component: child("abc"), basis: 3, shrink: 0 },
+			{ component: child(hyperlink("界", url)), basis: 2, shrink: 0 },
+		]),
+	);
+	await terminal.waitForRender();
+	assert.equal(terminal.getViewport()[0]?.trimEnd(), "abc");
+	click(3);
+	assert.deepEqual(opened, []);
+	terminal.resize(5, 6);
+	await terminal.waitForRender();
+	assert.equal(terminal.getViewport()[0], "abc界");
+	click(4);
+	assert.deepEqual(opened, [url]);
+});
+
+it("crops base and overlay links together before painting a flash", async (t) => {
+	const base = [hyperlink("0123456789", `${url}base0`), hyperlink("abcdefghij", `${url}base1`)];
+	const { tui, terminal, click, opened, rawWrites } = await mount(t, base, 10, 2);
+	const lines = ["first", "second", "third"].map((label) => hyperlink(label, url + label));
+	tui.showOverlay({ render: () => createRenderFrame(lines), invalidate() {} }, { row: 0, col: 0, width: 7 });
+	await terminal.waitForRender();
+	assert.deepEqual(
+		terminal.getViewport().map((line) => line.trimEnd()),
+		["first  hij", "second"],
+	);
+	click(0);
+	click(0, 1);
+	assert.deepEqual(opened, [`${url}first`, `${url}second`]);
+
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	tui.flash("x", 1000);
+	await new Promise<void>((resolve) => process.nextTick(resolve));
+	t.mock.timers.tick(30);
+	assert.ok(rawWrites.at(-1)?.includes(" x "));
+	click(7);
+	assert.equal(opened.length, 2);
+	t.mock.timers.tick(1000);
+	t.mock.timers.reset();
+	await terminal.waitForRender();
+	click(7);
+	assert.deepEqual(opened, [`${url}first`, `${url}second`, `${url}base1`]);
+});
+
 it("keeps wrapped rows independently clickable after scrolling", async (t) => {
 	for (const y of [0, 1]) {
 		const { tui, terminal, click, opened } = await mount(t, [
@@ -113,6 +175,17 @@ it("keeps one opening through partial search and restores the underlying style",
 	await terminal.waitForRender();
 	assert.equal(terminal.getCellStyle(3, 0).inverse, false);
 	assert.equal(terminal.getCellStyle(3, 0).bold, true);
+});
+
+it("restores only the active overline and blink family after search", async (t) => {
+	const line = hyperlink("\x1b[53;5;6mbookA\x1b[25mbookB\x1b[55mbookC", url);
+	const { rawWrites, search } = await mount(t, [line]);
+	await search("book");
+	const output = rawWrites.join("");
+	assert.equal(output.split(url).length - 1, 1);
+	assert.ok(output.includes("\x1b[0m\x1b[53;6mA"));
+	assert.ok(output.includes("\x1b[0m\x1b[53mB"));
+	assert.ok(output.includes("\x1b[0mC"));
 });
 
 it("protects selection through search resets and copies the original graphemes", async (t) => {

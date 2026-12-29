@@ -5,6 +5,13 @@ import { extractSegments, sliceByColumn, visibleWidth, wrapTextWithAnsi } from "
 
 it("restores the same ordered SGR state after wrapping, slicing and an overlay cut", () => {
 	for (const [source, active] of [
+		["53", "53"],
+		["53;55", ""],
+		["5;6", "6"],
+		["6;5", "5"],
+		["6;25", ""],
+		["53;6;25", "53"],
+		["53;6;55", "6"],
 		["21", "21"],
 		["1;21", "1;21"],
 		["21;1", "21;1"],
@@ -28,6 +35,10 @@ it("restores the same ordered SGR state after wrapping, slicing and an overlay c
 		assert.equal(sliceByColumn(line, 1, 1), suffix, source);
 		assert.ok(compositeLayoutLine(line, "x", 0, 1, 2).endsWith(suffix), source);
 	}
+});
+
+it("does not reintroduce rapid blink after a selective reset at a wrap", () => {
+	assert.equal(wrapTextWithAnsi("\x1b[6mA\x1b[25mB", 1)[1], "B");
 });
 
 it("keeps OSC 8 parameters and terminators independent of SGR at a column cut", () => {

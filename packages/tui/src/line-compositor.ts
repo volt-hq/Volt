@@ -12,7 +12,15 @@ const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
 
 /** Sparse, frame-local targets. Structural cuts keep the original link object on both sides. */
 export class FrameLinks {
-	private readonly rows = new Map<number, LinkSpan[]>();
+	private rows = new Map<number, LinkSpan[]>();
+
+	cropTop(start: number): void {
+		const visible = new Map<number, LinkSpan[]>();
+		for (const [row, spans] of this.rows) {
+			if (row >= start) visible.set(row - start, spans);
+		}
+		this.rows = visible;
+	}
 
 	set(row: number, line: string, width: number): void {
 		const spans = osc8Spans(line, width);
@@ -24,13 +32,17 @@ export class FrameLinks {
 		return this.rows.get(row)?.find((span) => column >= span.start && column < span.end)?.link;
 	}
 
-	composite(row: number, before: number, after: number, overlay: string, x: number, width: number): void {
+	composite(row: number, cut: ReturnType<typeof extractSegments>, overlay: string, x: number, width: number): void {
 		const base = this.rows.get(row);
 		if (!base && !overlay.includes("\x1b]8;")) return;
 		const spans = osc8Spans(overlay, width, x);
+		// An empty suffix after a wide glyph is padding, even past the nominal cut.
+		const afterEnd = cut.afterColumn + cut.afterWidth;
 		for (const span of base ?? []) {
-			if (span.start < before) spans.push({ ...span, end: Math.min(before, span.end) });
-			if (span.end > after) spans.push({ ...span, start: Math.max(after, span.start) });
+			if (span.start < cut.beforeWidth) spans.push({ ...span, end: Math.min(cut.beforeWidth, span.end) });
+			const start = Math.max(cut.afterColumn, span.start);
+			const end = Math.min(afterEnd, span.end);
+			if (start < end) spans.push({ ...span, start, end });
 		}
 		if (spans.length) this.rows.set(row, spans);
 		else this.rows.delete(row);
@@ -51,12 +63,14 @@ export function compositeLayoutLine(
 	links?: FrameLinks,
 	row = 0,
 ): string {
+	if (startCol >= totalWidth) return baseLine;
+	overlayWidth = Math.min(overlayWidth, totalWidth - startCol);
 	const afterStart = startCol + overlayWidth;
 	const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
 	const overlay = sliceWithWidth(overlayLine, 0, overlayWidth, true);
 	const beforePad = Math.max(0, startCol - base.beforeWidth);
 	const overlayPad = Math.max(0, overlayWidth - overlay.width);
-	links?.composite(row, base.beforeWidth, base.afterColumn, overlay.text, startCol, overlay.width);
+	links?.composite(row, base, overlay.text, startCol, overlay.width);
 	// If the cut crossed a wide glyph, leave its uncovered cell blank rather than shifting the suffix.
 	const result =
 		padSegment(base.before, beforePad) +

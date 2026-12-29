@@ -573,10 +573,15 @@ class AnsiCodeTracker {
 				if (!this.styles.has(1) && !this.styles.has(2)) this.styles.delete(21);
 				if (!this.styles.has(21)) continue;
 				attribute = 4;
+			} else if (code === 5 || code === 6) {
+				attribute = 5; // Slow and rapid blink replace each other; 25 clears either.
+			} else if (code === 55) {
+				this.styles.delete(53);
+				continue;
 			} else if (code >= 23 && code <= 29) {
 				this.styles.delete(code - 20);
 				continue;
-			} else if (!(code >= 1 && code <= 9) && code !== 21) {
+			} else if (!(code >= 1 && code <= 9) && code !== 21 && code !== 53) {
 				continue;
 			}
 			this.styles.delete(attribute);

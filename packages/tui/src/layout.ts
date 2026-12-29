@@ -28,7 +28,9 @@ export interface LayoutBox {
 	/** Paint-time values: the backing scroller can change before the next frame. */
 	scrollTop?: number;
 	scrollbar?: ScrollbarGeometry;
-	visibleLines?: Map<number, { key: string; offset: number }>;
+	visibleLines?: Map<number, { key: string; offset: number; source: string }>;
+	/** Content origins of painted rows, in the same coordinates as the frozen scrollTop. */
+	visibleRowStarts?: Map<string, number>;
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
 	/** Virtualized list whose visible rows are this box's `lines`, starting `lineOffset` lines above the viewport. */
@@ -356,36 +358,38 @@ function paintBox(
 	screenImages: ImagePlacement[],
 	links: FrameLinks,
 ): void {
-	if (box.lines) {
+	if (box.lines && box.clip.width > 0) {
 		const offset = box.lineOffset ?? 0;
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
 		const lastRow = Math.min(box.rect.y + box.rect.height, box.clip.y + box.clip.height, screen.length);
 		for (let row = firstRow; row < lastRow; row++) {
+			const sourceRow = offset + row - box.rect.y;
+			const sourceLine = box.lines[sourceRow];
+			if (sourceLine === undefined) continue;
 			if (box.list) {
-				const line = Math.min(box.list.lineCount - 1, (box.scrollTop ?? 0) + row - box.rect.y);
+				const line = (box.scrollTop ?? 0) + row - box.rect.y;
 				const location = box.list.locateLine(line);
 				const info = location && box.list.rowAt(location.position);
 				if (location && info) {
 					box.visibleLines ??= new Map();
-					box.visibleLines.set(row, { key: info.key, offset: location.offset });
+					box.visibleRowStarts ??= new Map();
+					box.visibleLines.set(row, { key: info.key, offset: location.offset, source: sourceLine });
+					box.visibleRowStarts.set(info.key, line - location.offset);
 				}
 			}
-			const sourceRow = offset + row - box.rect.y;
-			const sourceLine = box.lines[sourceRow];
-			if (sourceLine === undefined) continue;
 			const line = sourceLine.startsWith("\x1b]133;") ? sourceLine.replace(OSC133_ZONE_PREFIX, "") : sourceLine;
 			// Fast path: a full-width box painting onto an untouched row can use the
 			// source line reference directly. Compositing here would rebuild the row
 			// string through ANSI/grapheme segmentation every frame.
-			if (box.rect.x === 0 && box.rect.width >= totalWidth && !screen[row]) {
+			if (box.clip.x === 0 && box.clip.width === totalWidth && !screen[row]) {
 				screen[row] = line;
 				links.set(row, line, totalWidth);
 			} else {
 				screen[row] = compositeLayoutLine(
 					screen[row] ?? "",
 					line,
-					box.rect.x,
-					box.rect.width,
+					box.clip.x,
+					box.clip.width,
 					totalWidth,
 					links,
 					row,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { ScrollView } from "../src/components/scroll-view.ts";
+import { VStack } from "../src/components/v-stack.ts";
 import { VirtualList } from "../src/components/virtual-list.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import { hyperlink } from "../src/terminal-image.ts";
@@ -94,6 +95,114 @@ it("resolves keyed virtual rows before and after a pending scroll without render
 	press(terminal, 1, 1);
 	assert.deepEqual(opened, ["https://example.org/1", "https://example.org/8"]);
 });
+
+for (const change of ["resize", "replace", "blur"] as const) {
+	it(`keeps a dismissed popup's gesture separate from the next click across ${change}`, async (t) => {
+		const terminal = new VirtualTerminal(20, 4);
+		const events: string[] = [];
+		const tui = new TuiAltScreen(terminal);
+		const anchor: Component = {
+			render: () => createRenderFrame(["anchor"]),
+			invalidate() {},
+			handleMouse: ({ kind }) => !!events.push(kind),
+		};
+		const root = () =>
+			new VStack([
+				{ component: { render: () => createRenderFrame([]), invalidate() {} }, basis: 3 },
+				{ component: anchor, basis: 1 },
+			]);
+		tui.setLayoutRoot(root());
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		tui.setFocus(anchor);
+		const handle = tui.showOverlay(
+			{ render: () => createRenderFrame(["popup"]), invalidate() {} },
+			{
+				width: 6,
+				popup: { anchor: () => anchor, onHeight() {}, onDismiss: () => handle.hide() },
+			},
+		);
+		await terminal.waitForRender();
+		assert.equal(tui.hasOverlay(), true);
+		terminal.sendInput("\x1b[<0;1;4M");
+		assert.equal(tui.hasOverlay(), false);
+		if (change === "resize") terminal.resize(21, 4);
+		else if (change === "replace") tui.setLayoutRoot(root());
+		else {
+			terminal.setFocus(false);
+			terminal.setFocus(true);
+		}
+		await terminal.waitForRender();
+		tui.resetRenderMetrics();
+		terminal.sendInput("\x1b[<32;1;4M");
+		if (change !== "blur") terminal.sendInput(change === "resize" ? "\x1b[<3;1;4m" : "\x1b[<0;1;4m");
+		await terminal.waitForRender();
+		assert.equal(tui.getRenderMetrics().frames, 0);
+		assert.deepEqual(events, change === "blur" ? ["move"] : []);
+		events.length = 0;
+		press(terminal, 0, 3);
+		assert.deepEqual(events, ["down", "up"]);
+	});
+}
+
+for (const change of ["release before paint", "release after paint", "blur", "none"] as const) {
+	it(`only bubbles a declined press while its route is current: ${change}`, async (t) => {
+		const terminal = new VirtualTerminal(20, 3);
+		const events: string[] = [];
+		const opened: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, { openUrl: (url) => opened.push(url) });
+		const link = (name: string) => createRenderFrame([hyperlink("label", `https://example.org/${name}`)]);
+		const replacement: Component = {
+			render: () => link("new"),
+			invalidate() {},
+			handleMouse({ kind }) {
+				events.push(`new:${kind}`);
+				return false;
+			},
+		};
+		class Parent extends VStack {
+			handleMouse() {
+				events.push("parent");
+				return false;
+			}
+		}
+		const child: Component = {
+			render: () => link("old"),
+			invalidate() {},
+			handleMouse({ kind }) {
+				events.push(`old:${kind}`);
+				if (kind === "down") {
+					if (change === "blur") terminal.setFocus(false);
+					else if (change !== "none") tui.setLayoutRoot(replacement);
+				}
+				return false;
+			},
+		};
+		tui.setLayoutRoot(new Parent([child]));
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<0;1;1M");
+		if (change === "release after paint") await terminal.waitForRender();
+		if (change === "blur") terminal.setFocus(true);
+		terminal.sendInput("\x1b[<0;1;1m");
+		await terminal.waitForRender();
+		if (change === "none") {
+			assert.deepEqual(events, ["old:down", "parent"]);
+			assert.deepEqual(opened, ["https://example.org/old"]);
+		} else if (change === "blur") {
+			assert.deepEqual(opened, []);
+			assert.deepEqual(events, ["old:down", "old:up", "parent"]);
+		} else {
+			press(terminal, 0, 0);
+			assert.deepEqual(opened, ["https://example.org/new"]);
+			assert.deepEqual(
+				events,
+				change === "release after paint" ? ["old:down", "new:up", "new:down"] : ["old:down", "new:down"],
+			);
+		}
+	});
+}
 
 it("offers only real events and lets a declining handler fall through to a link", async (t) => {
 	for (const consume of [true, false]) {
