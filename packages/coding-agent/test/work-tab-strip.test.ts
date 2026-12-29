@@ -11,12 +11,13 @@ import {
 	TuiAltScreen,
 	VStack,
 	visibleWidth,
+	withTerminalContext,
 } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
-import { WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
+import { SubagentPicker, WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
 import type { WorkItemView, WorkSource } from "../src/modes/interactive/components/work-inspector.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "../src/modes/interactive/components/work-tab-strip.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -662,6 +663,67 @@ describe("work tab strip mouse", () => {
 			terminal.sendInput(`\x1b[<${button};${x + 1};${y + 1}${end}`);
 		return { ...strip, terminal, copied, send, tabs: bracketed(strip.row(WIDTH)!) };
 	}
+
+	it("shows the hand over tabs and overflow, but not the gap between them", async () => {
+		const { tabs, terminal, send, onSelect, onOpenInspector } = await withTerminalContext(
+			{ TERM_PROGRAM: "ghostty" },
+			mount,
+		);
+		for (const x of [tabs[0]!.first, tabs[1]!.last, tabs[1]!.last + 1, tabs.at(-1)!.first]) {
+			send(35, x, "M");
+			await terminal.waitForRender();
+			expect(terminal.getCellStyle(x, 4).underline).toBe(x !== tabs[1]!.last + 1);
+		}
+		expect(terminal.pointerShapes).toEqual(["pointer", "", "pointer"]);
+		expect(onSelect).not.toHaveBeenCalled();
+		expect(onOpenInspector).not.toHaveBeenCalled();
+	});
+
+	it("hands hover from the agent count to the popup without overriding keyboard selection", async () => {
+		vi.stubEnv("REDUCE_MOTION", "1");
+		const { strip, editor, onSelect } = createStrip([
+			work("second", 2, { kind: "subagent" }),
+			work("first", 1, { kind: "subagent" }),
+		]);
+		const terminal = new VirtualTerminal(60, 6);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(new VStack([{ component: new Text("", 0, 0), basis: 0, grow: 1 }, strip, editor]));
+		const picker = new SubagentPicker({
+			agents: () => strip.agents(),
+			onSelect,
+			onCancel: () => tui.hideOverlay(),
+			requestRender: () => tui.requestRender(),
+		});
+		strip.count.onOpen = () =>
+			tui.showOverlay(picker, {
+				width: 32,
+				popup: {
+					anchor: () => strip.count.anchor,
+					onHeight: (height) => picker.setHeight(height),
+					onDismiss: () => tui.hideOverlay(),
+				},
+			});
+		withTerminalContext({ TERM_PROGRAM: "iTerm.app" }, () => tui.start());
+		disposals.push(() => tui.stop());
+		tui.renderNow();
+		terminal.sendInput("\x1b[<35;54;6M");
+		tui.renderNow();
+		await terminal.flush();
+		expect(terminal.getCellStyle(53, 5).underline).toBe(true);
+		terminal.sendInput("\x1b[<0;54;6M");
+		terminal.sendInput("\x1b[<0;54;6m");
+		tui.renderNow();
+		terminal.sendInput("\x1b[<35;45;4M");
+		tui.renderNow();
+		await terminal.flush();
+		expect(terminal.pointerShapes).toEqual(["hand2", "", "hand2"]);
+		expect(terminal.getCellStyle(44, 3).underline).toBe(false);
+		expect(terminal.getViewport()[3]).toContain("› ⠊⠱ Work second");
+		terminal.sendInput("\x1b[A");
+		tui.renderNow();
+		terminal.sendInput("\r");
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith("first");
+	});
 
 	it("reports a press on the first and the last cell of every tab", async () => {
 		const { tabs, send, onSelect, onOpenInspector, copied, terminal } = await mount();

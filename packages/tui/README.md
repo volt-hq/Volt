@@ -281,6 +281,33 @@ Text-only components return `createRenderFrame(lines)`. Components that combine 
 
 The TUI appends a full SGR reset and OSC 8 reset at the end of each rendered line. Styles do not carry across lines. If you emit multi-line text with styling, reapply styles per line or use `wrapTextWithAnsi()` so styles are preserved for each wrapped line.
 
+### Inline buttons
+
+Use `InlineButtons` for clickable spans inside a component that receives mouse events. Assign its `handleMouse` directly so the fullscreen renderer can identify the same targets without sending synthetic mouse events. Clear the targets at the start of each render, including empty renders. Use the **visible cells** of the final, fitted label, not its string length.
+
+```typescript check
+import { createRenderFrame, InlineButtons, truncateToWidth, visibleWidth } from "@hansjm10/volt-tui";
+
+class Details {
+  private readonly buttons = new InlineButtons();
+  readonly handleMouse = this.buttons.handleMouse;
+  expanded = false;
+
+  invalidate() {}
+
+  render(width: number) {
+    this.buttons.clear();
+    const label = truncateToWidth(this.expanded ? "[ Less ]" : "[ More ]", width, "");
+    this.buttons.add({ x: 0, y: 0, width: visibleWidth(label), onPress: () => { this.expanded = !this.expanded; } });
+    return createRenderFrame([label]);
+  }
+}
+```
+
+A left press calls `onPress`. Hover underlines the button unless it supplies `onHover` to show its own feedback, such as a list selection. As with `handleMouse`, request a render when `onHover` changes the component. Keyboard navigation stays with the containing component.
+
+Fullscreen buttons and OSC 8 links with a URL handler also request a pointing hand in Ghostty, kitty, foot and iTerm2. Other terminals still get the highlight when they report passive motion. Volt does not request passive motion through tmux, screen or Zellij.
+
 ### Focusable Interface (IME Support)
 
 Components that display a text cursor and need IME (Input Method Editor) support should implement the `Focusable` interface:

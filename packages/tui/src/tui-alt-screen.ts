@@ -7,6 +7,7 @@ import {
 	type AltScreenSearchPoint,
 } from "./alt-screen-search.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
+import { buttonAt } from "./components/inline-buttons.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
 import { isKeyRelease } from "./keys.ts";
@@ -17,6 +18,7 @@ import {
 	hitTestBox,
 	type LayoutBox,
 	type LayoutFrame,
+	type LayoutRect,
 	renderLayoutFrame,
 	type ScrollbarGeometry,
 } from "./layout.ts";
@@ -30,6 +32,7 @@ import {
 	sliceRenderFrame,
 } from "./render-frame.ts";
 import { deferredKeyboardProtocols, type Terminal } from "./terminal.ts";
+import { terminalEnv } from "./terminal-context.ts";
 import {
 	deleteAllKittyImages,
 	deleteAllKittyPlacements,
@@ -59,6 +62,7 @@ import {
 	getWordSegmenter,
 	sliceByColumn,
 	stripTerminalSequences,
+	underlineColumns,
 	visibleWidth,
 } from "./utils.ts";
 
@@ -69,6 +73,7 @@ const ENABLE_AUTOWRAP = "\x1b[?7h";
 const ENABLE_BUTTON_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
 const ENABLE_ALL_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
 const DISABLE_MOUSE = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+const RESET_POINTER = "\x1b]22;\x1b\\";
 const BEGIN_SYNCHRONIZED_OUTPUT = "\x1b[?2026h";
 const END_SYNCHRONIZED_OUTPUT = "\x1b[?2026l";
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
@@ -287,6 +292,29 @@ interface WheelEvent {
 	y: number;
 }
 
+interface HoverTarget {
+	row: number;
+	start: number;
+	end: number;
+	underline: boolean;
+}
+
+/** Follow parents rather than other hits, which can include boxes covered by a higher layer. */
+function* mouseTargets(layout: LayoutFrame, x: number, y: number) {
+	let box: LayoutBox | undefined = hitTestBox(layout.root, x, y)[0];
+	for (; box; box = box.parent) {
+		// A list's offset counts from its first visible row, not from its own first line.
+		const lineOffset = box.list ? 0 : (box.lineOffset ?? 0);
+		yield { component: box.component, x: x - box.rect.x, y: y - box.rect.y + lineOffset };
+	}
+}
+
+function popupCell(bounds: LayoutRect, screenX: number, screenY: number) {
+	const x = screenX - bounds.x;
+	const y = screenY - bounds.y;
+	return x >= 0 && x < bounds.width && y >= 0 && y < bounds.height ? { x, y } : undefined;
+}
+
 interface ScrollbarDrag {
 	scroller: Scrollable;
 	grabOffset: number;
@@ -364,6 +392,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly flashes: AltScreenFlashContainer;
 	private altScreen: "inactive" | "pending" | "active" = "inactive";
 	private mouseSequence = "";
+	private handSequence = "";
+	private pointer: { x: number; y: number } | undefined;
+	private paintedHover: HoverTarget | undefined;
 	private imageProtocol: ImageProtocol = null;
 	private savedCapabilities: TerminalCapabilities | undefined;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
@@ -488,20 +519,42 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override afterTerminalStart(): void {
-		const { TERM = "", TERM_PROGRAM, TMUX, ZELLIJ, STY } = process.env;
+		const {
+			TERM = "",
+			TERM_PROGRAM,
+			TMUX,
+			ZELLIJ,
+			STY,
+			ITERM_SESSION_ID,
+			KITTY_WINDOW_ID,
+			GHOSTTY_RESOURCES_DIR,
+		} = terminalEnv();
 		const term = TERM.toLowerCase();
 		const multiplexed =
+			TERM_PROGRAM === "tmux" ||
 			TMUX !== undefined ||
 			ZELLIJ !== undefined ||
 			STY !== undefined ||
 			term.startsWith("tmux") ||
 			term.startsWith("screen");
-		this.canShiftRows =
-			!multiplexed && TERM_PROGRAM !== "tmux" && /^(?:xterm|kitty|ghostty|wezterm|foot|alacritty)(?:-|$)/.test(term);
+		this.canShiftRows = !multiplexed && /^(?:xterm|kitty|ghostty|wezterm|foot|alacritty)(?:-|$)/.test(term);
 		if (!this.mouseEnabled) return;
 		// Multiplexers can lag when every pointer movement is forwarded. Button-motion
 		// tracking preserves clicks, wheel events, selections, and scrollbar dragging.
 		this.mouseSequence = multiplexed ? ENABLE_BUTTON_MOTION_MOUSE : ENABLE_ALL_MOTION_MOUSE;
+		// OSC 22 names are terminal-specific. Unknown terminals still get the inline highlight.
+		this.handSequence = "";
+		const program = TERM_PROGRAM?.toLowerCase();
+		if (program === "iterm.app" || ITERM_SESSION_ID) this.handSequence = "\x1b]22;hand2\x1b\\";
+		else if (
+			program === "kitty" ||
+			program === "ghostty" ||
+			program === "foot" ||
+			/^(?:xterm-)?(?:kitty|ghostty|foot)(?:-|$)/.test(term) ||
+			KITTY_WINDOW_ID ||
+			GHOSTTY_RESOURCES_DIR
+		)
+			this.handSequence = "\x1b]22;pointer\x1b\\";
 	}
 
 	protected override beforeTerminalStop(_options: TuiStopOptions): void {
@@ -1067,6 +1120,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private cancelPointerInteraction(): void {
+		this.pointer = undefined;
+		if (this.paintedHover) {
+			if (this.handSequence) this.terminal.write(RESET_POINTER);
+			this.paintedHover = undefined;
+			this.requestRender();
+		}
 		this.popupPress = undefined;
 		const hadActiveSelection = this.selectionPressActive;
 		const hadNonEmptyActiveSelection = hadActiveSelection && this.getSelectionBounds() !== undefined;
@@ -1089,6 +1148,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
 		const wheelEvent = this.parseWheelEvent(data);
 		if (wheelEvent) {
+			this.trackPointer(wheelEvent);
 			if (this.dispatchPopupMouse(wheelEvent)) return { consume: true };
 			if (this.shouldDeferViewportInputToOverlay()) return undefined;
 			this.routeWheel(wheelEvent);
@@ -1096,6 +1156,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const mouseEvent = this.parseSgrMouseEvent(data);
 		if (mouseEvent) {
+			this.trackPointer(mouseEvent);
 			if (this.dispatchPopupMouse(mouseEvent)) return { consume: true };
 			if (this.handleRightClickPaste(mouseEvent)) return { consume: true };
 			const handled = this.handleScrollbarMouseEvent(mouseEvent);
@@ -1253,10 +1314,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return true;
 	}
 
-	private getScrollbarTargetAt(x: number, y: number): ScrollbarTarget | undefined {
-		if (this.hasOverlay() || !this.currentLayout) return undefined;
-		for (const scroller of getScrollersAt(this.currentLayout, x, y)) {
-			const box = getScrollerBox(this.currentLayout, scroller);
+	private getScrollbarTargetAt(x: number, y: number, layout = this.currentLayout): ScrollbarTarget | undefined {
+		if (this.hasOverlay() || !layout) return undefined;
+		for (const scroller of getScrollersAt(layout, x, y)) {
+			const box = getScrollerBox(layout, scroller);
 			const geometry = box ? getScrollbarGeometry(box) : undefined;
 			if (
 				geometry &&
@@ -1325,6 +1386,42 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.scrollbarDrag = undefined;
 	}
 
+	private trackPointer({ x, y }: { x: number; y: number }): void {
+		// Without passive moves we wouldn't know when to restore the pointer.
+		if (this.mouseSequence !== ENABLE_ALL_MOTION_MOUSE || this.terminal.focusState === "unfocused") return;
+		this.pointer = { x, y };
+		const painted = this.paintedHover;
+		if (painted && y === painted.row && x >= painted.start && x < painted.end) return;
+		if (painted || (this.currentLayout && this.hoverTarget(this.currentLayout, this.previousScreen))) {
+			this.requestRender();
+		}
+	}
+
+	private hoverTarget(layout: LayoutFrame, lines: readonly string[]): HoverTarget | undefined {
+		if (!this.pointer || this.scrollbarDrag || (this.selectionPressActive && !this.pressedUrl)) return undefined;
+		const { x, y } = this.pointer;
+		if (x < 0 || x >= layout.width || y < 0 || y >= layout.height) return undefined;
+		const hit = (component: Component, localX: number, localY: number) => {
+			const button = buttonAt(component, localX, localY);
+			if (!button) return undefined;
+			const start = x - localX + button.x;
+			return { row: y, start, end: start + button.width, underline: !button.onHover };
+		};
+		const popup = this.focusedPopup();
+		if (popup) {
+			const cell = popup.bounds && popupCell(popup.bounds, x, y);
+			return cell && hit(popup.component, cell.x, cell.y);
+		}
+		if (this.hasOverlay()) return undefined;
+		for (const target of mouseTargets(layout, x, y)) {
+			const button = hit(target.component, target.x, target.y);
+			if (button) return this.getScrollbarTargetAt(x, y, layout) ? undefined : button;
+		}
+		const link = this.openUrl && getOsc8LinkAtColumn(lines[y] ?? "", x);
+		if (!link || this.getScrollbarTargetAt(x, y, layout)) return undefined;
+		return { row: y, start: link.start, end: link.end, underline: true };
+	}
+
 	/** A focused popup owns even the outside press that closes it, including the subsequent release. */
 	private dispatchPopupMouse(event: SgrMouseEvent | WheelEvent): boolean {
 		if (this.selectionPressActive || this.scrollbarDrag) return false;
@@ -1337,9 +1434,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!target) return false;
 		const { bounds, popup, component } = target;
 		if (!bounds || !this.currentLayout || !this.previousScreenWidth) return true;
-		const x = event.x - bounds.x;
-		const y = event.y - bounds.y;
-		const inside = x >= 0 && x < bounds.width && y >= 0 && y < bounds.height;
+		const inside = popupCell(bounds, event.x, event.y);
 		if ("direction" in event) {
 			if (inside) {
 				popup.onWheel?.(event.direction);
@@ -1352,7 +1447,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.popupPress = component;
 				if (!inside) popup.onDismiss();
 			}
-			if (inside) component.handleMouse?.({ ...mouse, x, y });
+			if (inside) component.handleMouse?.({ ...mouse, ...inside });
 			if (mouse.kind !== "move") this.requestRender();
 		}
 		return true;
@@ -1375,14 +1470,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		// A selection in progress keeps the mouse. Buttons from 64 on are wheel steps and extra buttons.
 		if (this.selectionPressActive || event.button >= 64 || this.hasOverlay() || !this.currentLayout) return false;
 		const shared = this.mouseFields(event);
-		// Follow the parents rather than the other hits, which can include boxes covered by a higher layer.
-		let box: LayoutBox | undefined = hitTestBox(this.currentLayout.root, event.x, event.y)[0];
-		for (; box; box = box.parent) {
-			// A list's offset counts from its first visible row, not from its own first line.
-			const lineOffset = box.list ? 0 : (box.lineOffset ?? 0);
-			const x = event.x - box.rect.x;
-			const y = event.y - box.rect.y + lineOffset;
-			if (box.component.handleMouse?.({ ...shared, x, y }) !== true) continue;
+		for (const { component, x, y } of mouseTargets(this.currentLayout, event.x, event.y)) {
+			if (component.handleMouse?.({ ...shared, x, y }) !== true) continue;
 			if (shared.kind === "down") this.clearSelection();
 			if (shared.kind !== "move") this.requestRender();
 			return true;
@@ -1650,7 +1739,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			: getOsc8LinkAtColumn(
 					this.previousScreen[Math.max(0, Math.min(this.terminal.rows - 1, event.y))] ?? "",
 					Math.max(0, Math.min(this.terminal.columns - 1, event.x)),
-				);
+				)?.url;
 		this.requestRender();
 	}
 
@@ -1971,6 +2060,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 		const cursorLines = [...screenFrame.lines];
 		const cursorPos = this.extractCursorPosition(cursorLines, height);
+		// Content can move beneath a stationary pointer on scroll, resize, a popup or a streaming update.
+		const hover = this.hoverTarget(nextLayout, cursorLines);
+		if (hover?.underline) {
+			cursorLines[hover.row] = underlineColumns(cursorLines[hover.row]!, hover.start, hover.end);
+		}
 		screenFrame = this.applyLineResets(createRenderFrame(cursorLines, screenFrame.images), width);
 		const screen = [...screenFrame.lines];
 
@@ -2076,6 +2170,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		} else {
 			buffer += "\x1b[?25l";
 		}
+		if (this.handSequence && Boolean(hover) !== Boolean(this.paintedHover)) {
+			buffer += hover ? this.handSequence : RESET_POINTER;
+		}
 		buffer += END_SYNCHRONIZED_OUTPUT;
 		// A component or image callback may have stopped the TUI while preparing this frame.
 		if (this.stopped) return;
@@ -2089,6 +2186,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (this.mouseSequence) this.terminal.write(this.mouseSequence);
 		}
 
+		this.paintedHover = hover;
 		this.previousScreen = screen;
 		this.previousImages = screenFrame.images.map((image) => ({ ...image }));
 		this.previousScreenWidth = width;

@@ -345,29 +345,31 @@ export function getGraphemeCellRange(line: string, column: number): GraphemeCell
 	return undefined;
 }
 
-/** Return the OSC 8 hyperlink covering a visible terminal column. */
-export function getOsc8LinkAtColumn(line: string, column: number): string | undefined {
-	let activeUrl: string | undefined;
+/** The OSC 8 link covering a cell and the extent of this particular label, not other links to the same URL. */
+export function getOsc8LinkAtColumn(line: string, column: number): (GraphemeCellRange & { url: string }) | undefined {
+	// Every painted row ends with an OSC 8 close. Skip segmentation unless there is also an open.
+	if (column < 0 || !/\x1b\]8;[^;\x07\x1b]*;[^\x07\x1b]/.test(line)) return undefined;
+	let active: { start: number; url: string } | undefined;
 	let currentCol = 0;
 	let i = 0;
 	while (i < line.length) {
 		const ansi = extractAnsiCode(line, i);
 		if (ansi) {
-			const hyperlink = /^\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)$/.exec(ansi.code);
-			if (hyperlink) activeUrl = hyperlink[1] || undefined;
+			const link = parseOsc8Hyperlink(ansi.code);
+			if (link !== undefined) {
+				if (active && column < currentCol) return { ...active, end: currentCol };
+				active = link ? { start: currentCol, url: link.url } : undefined;
+			}
 			i += ansi.length;
 			continue;
 		}
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
-			const width = segment === "\t" ? 3 : graphemeWidth(segment);
-			if (column >= currentCol && column < currentCol + width) return activeUrl;
-			currentCol += width;
-		}
-		i = textEnd;
+		let end = i + 1;
+		while (end < line.length && !extractAnsiCode(line, end)) end++;
+		currentCol += visibleWidth(line.slice(i, end));
+		if (!active && column < currentCol) return undefined;
+		i = end;
 	}
-	return undefined;
+	return active && column < currentCol ? { ...active, end: currentCol } : undefined;
 }
 
 /**
@@ -682,6 +684,10 @@ class AnsiCodeTracker {
 		this.activeHyperlink = null;
 	}
 
+	get underlined(): boolean {
+		return this.underline;
+	}
+
 	getActiveCodes(): string {
 		const codes: string[] = [];
 		if (this.bold) codes.push("1");
@@ -734,6 +740,36 @@ class AnsiCodeTracker {
 		}
 		return result;
 	}
+}
+
+/** Underline a span without splitting a wide glyph, dropping OSC links or changing adjacent text styles. */
+export function underlineColumns(line: string, start: number, end: number): string {
+	const tracker = new AnsiCodeTracker();
+	let result = "";
+	let column = 0;
+	let i = 0;
+	while (i < line.length && column < end) {
+		const ansi = extractAnsiCode(line, i);
+		if (ansi) {
+			tracker.process(ansi.code);
+			result += ansi.code;
+			i += ansi.length;
+			continue;
+		}
+		let next = i + 1;
+		while (next < line.length && !extractAnsiCode(line, next)) next++;
+		let underline = false;
+		for (const { segment } of graphemeSegmenter.segment(line.slice(i, next))) {
+			const inside = !tracker.underlined && column >= start && column < end;
+			if (inside !== underline) result += inside ? "\x1b[4m" : "\x1b[24m";
+			underline = inside;
+			result += segment;
+			column += graphemeWidth(segment);
+		}
+		if (underline) result += "\x1b[24m";
+		i = next;
+	}
+	return result + line.slice(i);
 }
 
 function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {

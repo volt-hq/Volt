@@ -32,6 +32,7 @@ export {
 } from "./components/form.ts";
 export { HStack } from "./components/h-stack.ts";
 export { Image, type ImageOptions, type ImageTheme } from "./components/image.ts";
+export { InlineButtons } from "./components/inline-buttons.ts";
 export { Input } from "./components/input.ts";
 export { LOADER_FRAMES, LOADER_INTERVAL_MS, Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
 export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/markdown.ts";

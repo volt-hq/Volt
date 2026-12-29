@@ -57,6 +57,8 @@ export class VirtualTerminal implements Terminal {
 	readonly workingDirectoryReports: string[] = [];
 	/** OSC 0 window titles (the text after `0;`), in the order they were parsed. */
 	readonly titles: string[] = [];
+	/** OSC 22 shape names, including the empty name that restores the default. */
+	readonly pointerShapes: string[] = [];
 
 	constructor(columns = 80, rows = 24) {
 		this._columns = columns;
@@ -80,6 +82,10 @@ export class VirtualTerminal implements Terminal {
 		});
 		this.xterm.parser.registerOscHandler(7, (data) => {
 			this.workingDirectoryReports.push(data);
+			return true;
+		});
+		this.xterm.parser.registerOscHandler(22, (data) => {
+			this.pointerShapes.push(data);
 			return true;
 		});
 		this.xterm.parser.registerOscHandler(7577, (data) => {
@@ -283,6 +289,7 @@ export class VirtualTerminal implements Terminal {
 			foreground: cell.isFgDefault() ? undefined : cell.getFgColor(),
 			background: cell.isBgDefault() ? undefined : cell.getBgColor(),
 			bold: Boolean(cell.isBold()),
+			underline: Boolean(cell.isUnderline()),
 		};
 	}
 

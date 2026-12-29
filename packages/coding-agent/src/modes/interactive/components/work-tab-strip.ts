@@ -14,9 +14,9 @@
 import {
 	type Component,
 	createRenderFrame,
+	InlineButtons,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
-	type MouseEvent,
 	onAnimationTick,
 	type RenderFrame,
 	sliceByColumn,
@@ -174,8 +174,8 @@ export class WorkTabStrip implements Component {
 	private readonly options: WorkTabStripOptions;
 	/** The active pill as last drawn, and the active tab it was drawn for: the source drops old finished work. */
 	private lastActive?: { readonly tabId: string; readonly pill: WorkPill };
-	/** The tabs as last drawn, over the columns from `start` up to `end`. */
-	private targets: { readonly start: number; readonly end: number; readonly tab: Tab }[] = [];
+	readonly buttons = new InlineButtons();
+	readonly handleMouse = this.buttons.handleMouse;
 	/** Ends the spinner's ticks, which a render that draws running work starts. */
 	private endSpinner?: () => void;
 	/** Running work was drawn since the last tick. Without it the ticks end: a strip is not told that it is hidden. */
@@ -200,22 +200,13 @@ export class WorkTabStrip implements Component {
 
 	dispose(): void {
 		this.disposed = true;
+		this.buttons.clear();
 		this.count.anchor = undefined;
 		this.stopSpinner();
 	}
 
-	handleMouse(event: MouseEvent): boolean {
-		if (this.count.press(this, event)) return true;
-		if (event.kind !== "down" || event.y !== 0) return false;
-		const target = this.targets.find(({ start, end }) => event.x >= start && event.x < end);
-		if (!target) return false;
-		if (event.button !== "left") return false;
-		target.tab.onClick();
-		return true;
-	}
-
 	render(width: number): RenderFrame {
-		this.targets = [];
+		this.buttons.clear();
 		this.count.anchor = undefined;
 		const activeTab = this.options.activeTab();
 		const pills = this.pills(activeTab);
@@ -261,7 +252,7 @@ export class WorkTabStrip implements Component {
 		for (const tab of showTabs ? fitTabs(main, works, this.options.onOpenInspector, space) : []) {
 			if (start >= space) break;
 			const end = start + tabWidth(tab);
-			this.targets.push({ start, end: Math.min(end, space), tab });
+			this.buttons.add({ x: start, y: 0, width: Math.min(end, space) - start, onPress: tab.onClick });
 			drawn.push(drawTab(tab));
 			running ||= tab.running === true;
 			start = end + 1;

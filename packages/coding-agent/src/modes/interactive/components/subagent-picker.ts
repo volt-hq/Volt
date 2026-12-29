@@ -3,9 +3,9 @@ import {
 	Container,
 	createRenderFrame,
 	getKeybindings,
+	InlineButtons,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
-	type MouseEvent,
 	type RenderFrame,
 	sliceByColumn,
 	truncateToWidth,
@@ -28,10 +28,13 @@ function agentGlyph(agent: WorkItemView, now: number): string {
 export class AgentCount {
 	anchor: Component | undefined;
 	onOpen?: () => void;
-	private start = 0;
-	private end = 0;
 
-	place(host: Component, agents: readonly WorkItemView[], right: number, left = 0): string {
+	place(
+		host: Component & { buttons: InlineButtons },
+		agents: readonly WorkItemView[],
+		right: number,
+		left = 0,
+	): string {
 		this.anchor = undefined;
 		if (!agents.length || right <= left) return "";
 		const lead =
@@ -42,23 +45,18 @@ export class AgentCount {
 		const arrow = theme.fg("accent", "▴");
 		const full = `${agentGlyph(lead, Date.now())} ${theme.bold(label)} ${arrow}`;
 		const text = visibleWidth(full) <= right - left ? full : `${agents.length} ${arrow}`;
-		this.start = right - visibleWidth(text);
-		if (this.start < left) return "";
-		this.end = right;
+		const width = visibleWidth(text);
+		if (right - width < left) return "";
 		this.anchor = host;
+		host.buttons.add({ x: right - width, y: 0, width, onPress: () => this.onOpen?.() });
 		return text;
-	}
-
-	press(host: Component, event: MouseEvent): boolean {
-		if (host !== this.anchor || event.kind !== "down" || event.button !== "left" || event.y !== 0) return false;
-		if (event.x < this.start || event.x >= this.end) return false;
-		this.onOpen?.();
-		return true;
 	}
 }
 
 /** The layout gives mouse input to this box, not the editor inside it. */
 export class WorkEditorContainer extends Container {
+	readonly buttons = new InlineButtons();
+	readonly handleMouse = this.buttons.handleMouse;
 	private readonly count: AgentCount;
 	private prepared: { width: number; frame: RenderFrame } | undefined;
 
@@ -67,20 +65,18 @@ export class WorkEditorContainer extends Container {
 		this.count = count;
 	}
 
-	handleMouse(event: MouseEvent): boolean {
-		return this.count.press(this, event);
-	}
-
 	override render(width: number): RenderFrame {
 		const prepared = this.prepared;
 		this.prepared = undefined;
 		if (prepared?.width === width) return prepared.frame;
+		this.buttons.clear();
 		if (this.count.anchor === this) this.count.anchor = undefined;
 		return super.render(width);
 	}
 
 	/** The strip is measured first. Render the editor once so it can decline the count before the strip fits its tabs. */
 	placeCount(width: number, agents: readonly WorkItemView[]): boolean {
+		this.buttons.clear();
 		const frame = super.render(width);
 		this.prepared = { width, frame };
 		const top = frame.lines[0] ?? "";
@@ -114,7 +110,8 @@ export class SubagentPicker implements Component {
 	private first = 0;
 	private height = 10;
 	private size = 8;
-	private rows: string[] = [];
+	private readonly buttons = new InlineButtons();
+	readonly handleMouse = this.buttons.handleMouse;
 
 	constructor(options: PickerOptions, selected?: string) {
 		this.options = options;
@@ -137,19 +134,6 @@ export class SubagentPicker implements Component {
 		else if (keys.matches(data, "tui.select.pageDown")) this.move(this.size);
 	}
 
-	handleMouse(event: MouseEvent): boolean {
-		const id = this.rows[event.y];
-		if (!id) return false;
-		if (event.kind === "move" && event.button === "none") {
-			if (id !== this.selected) {
-				this.selected = id;
-				this.options.requestRender();
-			}
-		} else if (event.kind === "down" && event.button === "left") this.open(id);
-		else return false;
-		return true;
-	}
-
 	scroll(direction: -1 | 1): void {
 		this.first = Math.max(0, this.first + direction);
 		this.move(direction);
@@ -169,7 +153,7 @@ export class SubagentPicker implements Component {
 
 	render(width: number): RenderFrame {
 		const agents = this.options.agents();
-		this.rows = [];
+		this.buttons.clear();
 		if (!agents.length || width < 1 || this.height < 1) return createRenderFrame([]);
 		const framed = this.height >= 3 && width >= 8;
 		const inner = width - (framed ? 2 : 0);
@@ -187,7 +171,17 @@ export class SubagentPicker implements Component {
 		if (framed) lines.push(border(`╭${"─".repeat(inner)}╮`));
 		for (const agent of agents.slice(this.first, this.first + size)) {
 			const { workId } = agent.item;
-			this.rows[lines.length] = workId;
+			this.buttons.add({
+				x: 0,
+				y: lines.length,
+				width,
+				onPress: () => this.open(workId),
+				onHover: () => {
+					if (this.selected === workId) return;
+					this.selected = workId;
+					this.options.requestRender();
+				},
+			});
 			const active = workId === this.selected;
 			const prefix = `${active ? theme.fg("accent", "›") : " "} ${agentGlyph(agent, now)} `;
 			const title = workTitle(agent.item);
