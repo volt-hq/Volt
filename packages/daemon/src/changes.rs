@@ -1209,7 +1209,7 @@ impl Service {
         let Ok(top) = checkout::top_level(cwd) else {
             return reject("not_git", "Session is not in Git");
         };
-        let Some(context) = sessions::checkout(workspace, ctx, &common, &top) else {
+        let Some(context) = sessions::checkout(state, workspace, ctx, &common, &top) else {
             return reject("invalid_request", "Invalid Git context");
         };
         self.checkouts.insert(key.clone(), context);

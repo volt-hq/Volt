@@ -125,7 +125,10 @@ fn valid_conversation(target: &Value) -> bool {
         Some("session") => valid_session && target.only(&["target", "sessionId"]),
         Some("new") => {
             valid_session
-                && target.only(&["target", "sessionId", "workingDirectory"])
+                && target.only(&["target", "sessionId", "worktreeId", "workingDirectory"])
+                && target
+                    .get("worktreeId")
+                    .is_none_or(|v| v.text().is_some_and(state::valid_id))
                 && target
                     .get("workingDirectory")
                     .is_none_or(|v| v.text().is_some_and(state::valid_source_root))

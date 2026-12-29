@@ -306,6 +306,74 @@ fn repair_requires_a_current_approval_and_a_fresh_ticket_and_advances_the_revisi
 }
 
 #[test]
+fn phone_checkout_uses_its_source_repository_and_never_an_id_only_binding() {
+    let p = Profile::new();
+    let mut state = p.load();
+    let ws = state.workspaces[0].clone();
+    let source = p.repo.join("apps").join("client");
+    let tree = p.checkouts().join("topic");
+    let cwd = tree.join("src");
+    let cwd = cwd.to_str().unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(cwd).unwrap();
+    let mut record = p.tree("topic");
+    record.set("sourceRootRelativePath", "apps/client");
+    record.set("sessionIds", vec![Value::from("topic-log")]);
+    state.worktrees.push(record);
+    let placement = state.phone_placement(&ws, cwd, "unbound", Some(2)).unwrap();
+    assert_eq!(placement.root, tree.to_str().unwrap());
+    assert_eq!(
+        placement.working_directory(cwd).as_deref(),
+        Some("apps/client/src")
+    );
+    assert!(
+        state
+            .phone_placement(&ws, &ws.path, "topic-log", Some(2))
+            .is_none()
+    );
+    assert!(
+        state
+            .phone_placement(&ws, cwd, "topic-log", Some(0))
+            .is_none()
+    );
+    state.worktrees[0].set("disposable", false);
+    assert!(
+        state
+            .phone_placement(&ws, cwd, "topic-log", Some(0))
+            .is_some()
+    );
+    state
+        .register("nested", source.to_str().unwrap(), true)
+        .unwrap();
+    assert!(
+        state
+            .phone_placement(&ws, cwd, "topic-log", Some(2))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_review_checkout_is_neither_a_phone_destination_nor_a_discovery_root() {
+    let p = Profile::new();
+    let mut state = p.load();
+    let ws = &state.workspaces[0];
+    let mut tree = p.tree("review");
+    let path = p.checkouts().join("review");
+    fs::create_dir_all(&path).unwrap();
+    tree.set("prReviewLaunches", vec![launch(&p)]);
+    state.worktrees.push(tree);
+    assert!(
+        state
+            .phone_placement(ws, path.to_str().unwrap(), "review", None)
+            .is_none()
+    );
+    let scope = state.session_scope(ws);
+    assert!(
+        matches!(scope.get("trees"), Some(Value::Array(entries)) if entries.len() == 1 && entries[0].get("id").is_none())
+    );
+}
+
+#[test]
 fn replacing_a_missing_registration_cancels_its_ticket() {
     let p = Profile::new();
     let mut state = seed(&p, vec![ticket()]);

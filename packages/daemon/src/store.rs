@@ -163,12 +163,13 @@ pub fn phone(
     command: &[OsString],
     agent: &Path,
     root: &str,
+    resources_root: &str,
     cwd: &str,
     target: &str,
     requested: Option<&str>,
 ) -> Option<Value> {
     let mut cmd = source_runtime(command, agent, include_str!("phone.mjs"))?;
-    cmd.arg(root).arg(cwd).arg(target);
+    cmd.arg(root).arg(resources_root).arg(cwd).arg(target);
     if let Some(id) = requested {
         cmd.arg(id);
     }

@@ -6,6 +6,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { setTimeout as delay } from "node:timers/promises";
 import type { RemoteAccessPresetName } from "@hansjm10/volt-protocol";
 import type { IrohBiStreamLike } from "../../src/core/protocol/transport/iroh-transport.ts";
 import { readIrohJsonlLine } from "../../src/core/protocol/transport/iroh-transport.ts";
@@ -92,17 +93,30 @@ export async function pairPhone(
 	let endpoint: PhoneEndpointLike | undefined;
 	try {
 		await control.connect();
-		const started = await control.request({
+		const request = {
 			type: "pair_request",
 			workspaceName: harness.workspaceName,
 			access: options.access ?? "full",
-		});
+		} as const;
+		// A saved port can belong to the previous daemon. Until the new bind is
+		// published, Rust rejects this request before issuing a ticket.
+		const deadline = Date.now() + 5_000;
+		let started = await control.request(request);
+		while (
+			harness.loopbackIroh &&
+			started.type === "error" &&
+			started.code === "iroh_unavailable" &&
+			Date.now() < deadline
+		) {
+			await delay(25);
+			started = await control.request(request);
+		}
 		if (started.type !== "pair_started") throw new Error(`pairing did not start: ${JSON.stringify(started)}`);
 		let ticket: string | undefined;
 		for (let attempt = 0; ticket === undefined && attempt < 500; attempt++) {
 			const progress = events.find((event) => event.type === "pairing_progress" && event.phase === "ticket");
 			ticket = progress?.type === "pairing_progress" ? progress.ticket : undefined;
-			if (ticket === undefined) await new Promise((resolve) => setTimeout(resolve, 20));
+			if (ticket === undefined) await delay(20);
 		}
 		if (ticket === undefined) throw new Error("no pairing ticket");
 		const payload = decodeIrohRemoteTicketPayload(ticket);

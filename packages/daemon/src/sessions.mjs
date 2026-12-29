@@ -9,14 +9,24 @@ import { acquireSharedSQLiteSessionStore, SESSION_STORE_DATABASE_FILENAME } from
 
 process.execArgv = ["--conditions=volt-source"];
 const { scope, params, history } = JSON.parse(readFileSync(0, "utf8"));
-const { root, excludeRoots, excludeIds } = scope;
+const { root, excludeRoots, trees } = scope;
 const agent = process.env.VOLT_CODING_AGENT_DIR;
 const directory = getDefaultSessionDirPath(agent);
 const managed = join(agent, "worktrees");
-const excluded = new Set(excludeIds);
-const roots = [...excludeRoots, managed, join(realpathSync.native(agent), "worktrees")];
-if (existsSync(managed)) roots.push(realpathSync.native(managed));
-const sanitizer = createIrohRemoteProjectionSanitizer({ workspacePath: root, additionalRedactedPaths: [managed] });
+const bindingsById = new Map();
+for (const tree of trees) {
+	for (const id of tree.sessionIds) {
+		const bound = bindingsById.get(id);
+		bindingsById.set(id, bound === undefined || bound === tree ? tree : null);
+	}
+}
+const roots = [root, ...trees.filter((tree) => tree.id !== undefined).map((tree) => tree.path)];
+const managedRoots = [managed, join(realpathSync.native(agent), "worktrees")];
+if (existsSync(managed)) managedRoots.push(realpathSync.native(managed));
+const sanitizer = createIrohRemoteProjectionSanitizer({
+	workspacePath: root,
+	additionalRedactedPaths: [...managedRoots, ...trees.map((tree) => tree.path)],
+});
 const changes = new Map(Object.entries(history.changes));
 const bindings = new Map(Object.entries(history.bindings));
 
@@ -26,13 +36,14 @@ function inside(base, cwd) {
 }
 
 function visible(info) {
-	return (
-		!excluded.has(info.id) &&
-		isAbsolute(info.cwdKey) &&
-		resolve(info.cwdKey) === info.cwdKey &&
-		inside(root, info.cwdKey) &&
-		!roots.some((path) => inside(path, info.cwdKey))
-	);
+	const cwd = info.cwdKey;
+	if (!isAbsolute(cwd) || resolve(cwd) !== cwd) return false;
+	// Rust sends the most specific checkout first, including excluded roots.
+	const tree = trees.find((entry) => inside(entry.path, cwd));
+	const bound = bindingsById.get(info.id);
+	if (bound !== undefined && bound !== tree) return false;
+	if (tree) return tree.id !== undefined && (tree.since === undefined || info.created.getTime() >= tree.since);
+	return inside(root, cwd) && !excludeRoots.some((path) => inside(path, cwd)) && !managedRoots.some((path) => inside(path, cwd));
 }
 
 function title(text) {
@@ -53,7 +64,7 @@ async function read() {
 				if (info && visible(info)) page.push(info);
 			}
 		} else {
-			const stored = (await listSessionLocations(directory, [root])).filter(visible);
+			const stored = (await listSessionLocations(directory, roots)).filter(visible);
 			stored.sort((a, b) => (b.modified.getTime() || 0) - (a.modified.getTime() || 0) || a.id.localeCompare(b.id));
 			const start = Number(params.cursor ?? 0);
 			const end = params.limit === undefined ? stored.length : start + params.limit;
@@ -73,12 +84,11 @@ async function read() {
 					messageCount: info.messageCount,
 					origin: info.origin,
 					reviewDiscussion: await getReviewDiscussionLink(info.ref),
-					workingDirectory: relative(root, info.cwdKey).split(sep).join("/") || undefined,
 					firstMessage: title(info.firstMessage),
 					sessionName: info.name === undefined ? undefined : title(info.name),
 				});
 			}
-			rows.push({ reference: info.ref, cwdKey: info.cwdKey, item: sanitizer.sanitizeValue(item) });
+			rows.push({ reference: info.ref, cwdKey: info.cwdKey, createdAt: info.created.getTime() || 0, item: sanitizer.sanitizeValue(item) });
 		}
 		return { rows, hasMore };
 	} finally {

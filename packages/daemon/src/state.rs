@@ -79,6 +79,28 @@ pub struct State {
     pub ttl: i64,
 }
 
+/// A saved log's home, not a checkout a running conversation temporarily moved to.
+pub struct PhonePlacement<'a> {
+    pub root: &'a str,
+    pub tree: Option<&'a Value>,
+}
+
+impl PhonePlacement<'_> {
+    pub fn working_directory(&self, cwd: &str) -> Option<String> {
+        let suffix = Path::new(cwd)
+            .strip_prefix(self.root)
+            .ok()?
+            .to_str()?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let source = self.tree.and_then(|t| t.string("sourceRootRelativePath"));
+        Some(match source {
+            Some(prefix) if suffix.is_empty() => prefix.to_owned(),
+            Some(prefix) => format!("{prefix}/{suffix}"),
+            None => suffix,
+        })
+    }
+}
+
 // The phone's wire id must also be usable as a stored log id.
 pub fn phone_session_id(id: &str) -> bool {
     id.len() <= 128
@@ -552,11 +574,15 @@ impl State {
         self.commit(next)?;
         Ok(self.trees(Some(name)).unwrap().pop().unwrap())
     }
-    pub fn source(ws: &Workspace, tree: &Value) -> Option<String> {
+    pub fn source_path(ws: &Workspace, tree: &Value) -> PathBuf {
         let mut root = PathBuf::from(&ws.path);
         if let Some(relative) = tree.string("sourceRootRelativePath") {
             root.extend(relative.split('/'));
         }
+        root
+    }
+    pub fn source(ws: &Workspace, tree: &Value) -> Option<String> {
+        let root = Self::source_path(ws, tree);
         let path = root.to_str()?;
         (directory(path).as_deref() == Some(path)
             && crate::checkout::top_level(path).as_deref() == Ok(path))
@@ -822,33 +848,80 @@ impl State {
             .find(|t| t.string("workspaceName") == Some(name) && t.string("id") == Some(id))?
             .string("path")
     }
-    // Filter before paging: a nested registration (even local-only) owns its
-    // own logs. Do not advertise managed checkouts until phones can open them.
+    // Never lend the parent's grant to a nested repository registered separately.
+    // Browsing does not run Git or restore archives. Opening also verifies the
+    // linked checkout against the source repository under a shared lease.
+    fn phone_tree(&self, ws: &Workspace, tree: &Value) -> bool {
+        if tree.string("workspaceName") != Some(&ws.name) || review::recorded(tree) {
+            return false;
+        }
+        let source = Self::source_path(ws, tree);
+        let root = tree.string("path").unwrap();
+        self.placement(source.to_str().unwrap())
+            .is_some_and(|owner| owner.path == ws.path)
+            && (tree.get("checkoutArchive").is_some() || directory(root).as_deref() == Some(root))
+    }
+
+    pub fn phone_placement<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        cwd: &str,
+        sid: &str,
+        created: Option<i64>,
+    ) -> Option<PhonePlacement<'a>> {
+        let tree = self.checkout(cwd);
+        let root = if let Some(tree) = tree {
+            // A disposable path can have been re-used. An adopted checkout,
+            // in contrast, may have hosted sessions before it was registered.
+            if !self.phone_tree(ws, tree)
+                || (tree.get("disposable") == Some(&Value::Bool(true))
+                    && matches!((created, tree.get("createdAt")), (Some(time), Some(Value::Number(start))) if time < *start))
+            {
+                return None;
+            }
+            tree.string("path")?
+        } else {
+            let managed = self.path.parent()?.parent()?.join("worktrees");
+            if self.placement(cwd)?.path != ws.path || Path::new(cwd).starts_with(managed) {
+                return None;
+            }
+            &ws.path
+        };
+        // An id-only binding is not placement evidence. Conflicting bindings
+        // cannot redirect an ordinary session or select another checkout.
+        if self.bound_elsewhere(sid, tree) {
+            return None;
+        }
+        Some(PhonePlacement { root, tree })
+    }
+
+    // The store filters before pagination. Keep ineligible roots as exclusions
+    // so their logs cannot fall through to a less specific registration.
     pub fn session_scope(&self, ws: &Workspace) -> Value {
         let roots = self
             .workspaces
             .iter()
             .filter(|other| other.path != ws.path && Path::new(&other.path).starts_with(&ws.path))
             .map(|other| Value::from(other.path.as_str()))
-            .chain(
-                self.worktrees
-                    .iter()
-                    .filter_map(|tree| tree.get("path").cloned()),
-            )
             .collect::<Vec<_>>();
-        let bound = self
-            .worktrees
-            .iter()
-            .flat_map(|tree| match tree.get("sessionIds") {
-                Some(Value::Array(ids)) => ids.as_slice(),
-                _ => &[],
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        object! {"root":ws.path.as_str(), "excludeRoots":roots, "excludeIds":bound}
+        let mut trees = self.worktrees.iter().map(|tree| {
+            let mut entry = object! {"path":tree.string("path").unwrap(),"sessionIds":tree.get("sessionIds").unwrap().clone()};
+            if self.phone_tree(ws, tree) {
+                entry.set("id", tree.string("id").unwrap());
+                if tree.get("disposable") == Some(&Value::Bool(true)) {
+                    entry.set("since", tree.get("createdAt").unwrap().clone());
+                }
+            }
+            entry
+        }).collect::<Vec<_>>();
+        trees.sort_by_key(|t| std::cmp::Reverse(t.string("path").unwrap().len()));
+        object! {"root":ws.path.as_str(), "excludeRoots":roots, "trees":trees}
     }
-    pub fn checkout_session(&self, sid: &str) -> bool {
-        self.worktrees.iter().any(|tree| matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid))))
+    pub fn bound_elsewhere(&self, sid: &str, home: Option<&Value>) -> bool {
+        self.worktrees.iter().any(|tree| {
+            tree.string("path") != home.and_then(|t| t.string("path"))
+                && matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
+        })
     }
     pub fn checkout(&self, cwd: &str) -> Option<&Value> {
         self.worktrees

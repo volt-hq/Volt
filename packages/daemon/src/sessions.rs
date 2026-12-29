@@ -259,13 +259,13 @@ impl Host {
             let reference = row.get("reference").filter(|r| valid_reference(r))?;
             let sid = reference.string("sessionId")?;
             let cwd = row.string("cwdKey")?;
-            if Path::new(reference.string("sessionDirectory")?) != default
-                || self.state.placement(cwd)?.path != ws.path
-                || self.state.checkout(cwd).is_some()
-                || self.state.checkout_session(sid)
-            {
+            if Path::new(reference.string("sessionDirectory")?) != default {
                 return None;
             }
+            let Value::Number(created) = row.get("createdAt")? else {
+                return None;
+            };
+            let placement = self.state.phone_placement(ws, cwd, sid, Some(*created))?;
             let mut item = row.get("item").filter(|v| v.fields().is_some())?.clone();
             item.set("sessionId", sid);
             let hosted = self.workers.runtime(ws, reference);
@@ -280,6 +280,13 @@ impl Host {
                 }
             } else {
                 item.set("current", current == Some(sid));
+                if let Some(tree) = placement.tree {
+                    item.set("worktreeId", tree.string("id")?);
+                }
+                let relative = placement.working_directory(cwd)?;
+                if !relative.is_empty() {
+                    item.set("workingDirectory", relative);
+                }
                 if let Some((runtime, _)) = hosted {
                     item.set("runtimeState", runtime.string("state")?);
                     item.set("runtimeActivity", runtime.string("activity")?);

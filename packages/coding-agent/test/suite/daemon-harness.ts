@@ -84,6 +84,8 @@ export type HarnessSpawn = Partial<
 >;
 
 export interface DaemonClientHarness {
+	/** The Rust loopback endpoint binds independently of local control readiness. */
+	readonly loopbackIroh: boolean;
 	readonly agentDir: string;
 	readonly workspaceName: string;
 	readonly workspacePath: string;
@@ -404,6 +406,7 @@ export async function createDaemonHarness(
 		let restarting: Promise<void> | undefined;
 		let disposed: Promise<void> | undefined;
 		const harness: DaemonClientHarness = {
+			loopbackIroh: options.implementation === "rust" && options.loopbackIroh === true,
 			agentDir,
 			workspaceName,
 			workspacePath,

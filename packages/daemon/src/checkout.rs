@@ -159,7 +159,7 @@ fn default_base(root: &str) -> Option<String> {
 }
 
 // Never attribute a nested or unrelated repository to the parent workspace.
-fn adopted_branch(source: &str, target: &str) -> Result<String, &'static str> {
+pub(crate) fn adopted_branch(source: &str, target: &str) -> Result<String, &'static str> {
     if source == target
         || top_level(source).as_deref() != Ok(source)
         || common_dir(source).map_err(|_| "worktree_source_unregistered")? != common_dir(target)?

@@ -2,7 +2,13 @@
 //! the checkout can supply its current branch and confirmed PR match.
 use super::*;
 
-pub(super) fn checkout(ws: &Workspace, ctx: &Value, common: &str, top: &str) -> Option<Value> {
+pub(super) fn checkout(
+    state: &State,
+    ws: &Workspace,
+    ctx: &Value,
+    common: &str,
+    top: &str,
+) -> Option<Value> {
     let valid_name = |s: &str| {
         text(s, 256) && !s.contains(['/', '\\']) && !s.bytes().any(|b| b.is_ascii_control())
     };
@@ -27,7 +33,18 @@ pub(super) fn checkout(ws: &Workspace, ctx: &Value, common: &str, top: &str) -> 
         return None;
     }
     let mut worktree = object! {"name":name};
-    if let Some(id) = tree.and_then(|v| v.string("id")) {
+    // At home the worker reports no move. Never infer the home checkout
+    // for an explicit unmanaged move, which has only a display name.
+    let id = match tree {
+        Some(moved) => moved.string("id"),
+        None => state
+            .checkout(top)
+            .filter(|t| {
+                t.string("workspaceName") == Some(&ws.name) && t.string("path") == Some(top)
+            })
+            .and_then(|t| t.string("id")),
+    };
+    if let Some(id) = id {
         worktree.set("id", id);
     }
     Some(
