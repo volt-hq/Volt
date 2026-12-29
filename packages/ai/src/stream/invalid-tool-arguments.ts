@@ -75,6 +75,16 @@ export function createRejectedToolCallFeedback(message: AssistantMessage): UserM
 	if (message.stopReason !== "error") return undefined;
 	const diagnostic = message.diagnostics?.find((entry) => entry.type === "invalid_tool_arguments");
 	if (!diagnostic) return undefined;
+	// A whitespace stall discarded the whole response. Only the corrective request should
+	// explain it, even if another call was rejected before the stream stopped.
+	if (
+		message.error?.kind === "stream_limit" &&
+		message.diagnostics?.some(
+			(entry) =>
+				entry.type === "tool_argument_generation_limit" && entry.details?.limit === "maxStructuralWhitespaceBytes",
+		)
+	)
+		return undefined;
 	const details = diagnostic.details ?? {};
 	const block = typeof details.contentIndex === "number" ? message.content[details.contentIndex] : undefined;
 	const target = block?.type === "toolCall" && block.name ? `the \`${block.name}\` tool call` : "a tool call";

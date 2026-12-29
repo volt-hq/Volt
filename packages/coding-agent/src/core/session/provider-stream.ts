@@ -6,11 +6,41 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentTool, Conversation, StreamFn } from "@hansjm10/volt-agent-core";
+import type { Context } from "@hansjm10/volt-ai";
 import type { ActiveAgentRun } from "../agent-session.ts";
 import type { BackgroundJobDiagnosticEvent, BackgroundJobDiagnostics } from "../background-job-diagnostics.ts";
 import type { ToolProgressDiagnostics } from "../tool-progress-diagnostics.ts";
+import type { SessionRetry } from "./retry-policy.ts";
+
+/** Only the dispatched copy carries the correction, not history or the recorded cache-refresh request. */
+function withWhitespaceFeedback(context: Context): Context {
+	const { messages, providerPrefix } = context;
+	const corrected: Context = {
+		...context,
+		messages: [
+			...messages,
+			{
+				role: "user",
+				content:
+					"Your previous response was discarded because a tool call stalled on whitespace outside JSON strings. None of its tools ran. Reuse earlier results without repeating completed work. Regenerate only calls still needed and allowed, using compact, complete JSON arguments.",
+				timestamp: Date.now(),
+			},
+		],
+	};
+	// Historical controls precede retained assistant messages. Only the current boundary moves.
+	if (providerPrefix?.controls.at(-1)?.before === messages.length) {
+		corrected.providerPrefix = {
+			...providerPrefix,
+			controls: providerPrefix.controls.map((control) =>
+				control.before === messages.length ? { ...control, before: corrected.messages.length } : control,
+			),
+		};
+	}
+	return corrected;
+}
 
 export interface SessionProviderStreamHost {
+	readonly retry: SessionRetry;
 	readonly diagnostics: BackgroundJobDiagnostics;
 	readonly toolProgressDiagnostics: ToolProgressDiagnostics;
 	/** The provider stream requests go to. */
@@ -70,7 +100,16 @@ export class SessionProviderStream {
 		}
 		let stream: Awaited<ReturnType<StreamFn>>;
 		try {
-			stream = await this.host.providerStream(model, context, requestOptions);
+			const correct =
+				!compacting &&
+				runId !== undefined &&
+				!options?.signal?.aborted &&
+				this.host.retry.takeWhitespaceFeedback(runId);
+			stream = await this.host.providerStream(
+				model,
+				correct ? withWhitespaceFeedback(context) : context,
+				requestOptions,
+			);
 		} catch (error) {
 			if (requestId) this.recordDiagnostic({ kind: "request_end", ...identity, isError: true });
 			throw error;

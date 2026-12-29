@@ -879,6 +879,7 @@ export class AgentSession {
 			compactionDecision: (cause, check) => this._compaction.decision(cause, check),
 		});
 		this._providerStream = new SessionProviderStream({
+			retry: this._retry,
 			diagnostics: this._diagnostics,
 			toolProgressDiagnostics: this._toolProgressDiagnostics,
 			providerStream: (model, context, options) => this._streamFn(model, context, options),

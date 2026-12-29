@@ -259,7 +259,7 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `retry.enabled` | boolean | `true` | Enable automatic agent-level retry on transient errors, rejected tool calls, and empty replies after tool results |
+| `retry.enabled` | boolean | `true` | Enable automatic agent-level retry on transient errors, rejected tool calls, whitespace stalls in tool arguments, and empty replies after tool results |
 | `retry.maxRetries` | number | `6` | Maximum agent-level retry attempts for failures in a row; a successful response starts the count again |
 | `retry.baseDelayMs` | number | `2000` | Base delay for agent-level exponential backoff (2s, 4s, 8s, 16s, 32s, 64s by default) |
 | `retry.provider.timeoutMs` | number | SDK default | Provider/SDK request timeout in milliseconds |
@@ -269,6 +269,8 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 With the defaults, agent-level retries wait for up to 126 seconds in total across the six attempts of one series of failures. A successful response ends the series: the next failure starts at the first attempt and the base delay again, however long the run. In interactive mode, press the configured interrupt key (Escape by default) during the retry countdown to stop retrying.
 
 When a response is rejected because its tool-call arguments are not complete, valid JSON (for example, an unclosed string or object), none of its tools run. Volt retries immediately, without backoff, and tells the model why the call was rejected. These retries count toward `retry.maxRetries`. Raw tabs and line breaks inside strings do not cause a rejection on their own: Volt escapes them and runs the call.
+
+If a model stalls on [whitespace in tool arguments](#tool-argument-generation), Volt discards the response without running any of its tools. With retries enabled and an attempt left under `retry.maxRetries`, Volt immediately asks the model to regenerate only the calls still needed, using compact JSON. This counts as one retry. Volt sends that instruction only on the retry, not in saved history. A second whitespace stall ends the turn, even if a tool call succeeded in between.
 
 When a model ends its turn with no content right after a tool result, Volt treats the response as a failed request. It retries immediately, without backoff, and tells the model that its reply was empty. These retries count toward `retry.maxRetries`; if every attempt comes back empty, the turn ends with an error instead of an empty reply.
 
@@ -306,7 +308,9 @@ Tool argument preparation has independent byte limits and an idle timeout. By de
 
 Nonempty argument deltas reset that call's idle timeout. For providers that send replacement argument objects or strings, growth in argument bytes resets it. Empty deltas, unchanged replacements, and activity on other calls do not reset it. Arguments must still be a complete, valid JSON object before execution.
 
-Values must be positive safe integers; `maxIdleMs` and `maxDurationMs` must also be at most `2147483647`. Omitted fields use the defaults; omit `maxDurationMs` to leave total preparation time uncapped. If you previously configured `maxDurationMs` to accommodate long documents, remove it to use only the idle timeout. If a limit is exceeded, Volt cancels the provider stream and executes no tools from that response. The failure does not automatically retry; explicitly continue after reviewing the failure or adjusting the limit.
+Values must be positive safe integers; `maxIdleMs` and `maxDurationMs` must also be at most `2147483647`. Omitted fields use the defaults; omit `maxDurationMs` to leave total preparation time uncapped. If you previously configured `maxDurationMs` to accommodate long documents, remove it to use only the idle timeout. If a limit above is exceeded, Volt cancels the provider stream and executes no tools from that response. These failures do not automatically retry; explicitly continue after reviewing the failure or adjusting the limit.
+
+Volt also stops a call after more than 2,048 consecutive whitespace bytes (spaces, tabs, carriage returns or line feeds) outside strings in raw JSON arguments. This fixed limit catches a model that keeps sending whitespace without finishing the call. Whitespace inside strings, such as indentation in a script, does not count toward it. Only this limit allows [one immediate retry per turn](#retry).
 
 ```json
 {
