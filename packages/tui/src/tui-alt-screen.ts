@@ -1200,7 +1200,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (target.kind === "layout") {
 			if (this.popupPress || target.thumb) return undefined;
 			if (x < 0 || x >= target.layout.width || y < 0 || y >= target.layout.height) return undefined;
-			return target.recipients.find((recipient) => recipient.button !== undefined)?.button;
+			return target.button;
 		}
 		return undefined;
 	}
@@ -1226,19 +1226,23 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const overlay = this.hasOverlay();
 		const thumb = overlay ? undefined : this.thumbAt(hits, x, y);
 		const recipients: MouseRecipient[] = [];
+		let button: PlacedInlineButton | undefined;
 		if (!overlay) {
 			// Other hits can belong to covered siblings. Only bubble along the deepest hit's parent chain.
 			for (let box: LayoutBox | undefined = hits[0]; box; box = box.parent) {
 				const offset = box.list ? 0 : (box.lineOffset ?? 0);
+				// Keep the imperative chain, but only the winning registration may receive a move or press.
+				const placed = thumb || button ? undefined : placedButtonAt(box.buttons, x, y);
+				button ??= placed;
 				recipients.push({
 					component: box.component,
 					x: x - box.rect.x,
 					y: y - box.rect.y + offset,
-					button: placedButtonAt(box.buttons, x, y),
+					button: placed,
 				});
 			}
 		}
-		return { kind: "layout", layout, overlay, hits, thumb, recipients } as const;
+		return { kind: "layout", layout, overlay, hits, thumb, recipients, button } as const;
 	}
 
 	/** Resolve candidates from one committed layout. Only dispatch can decide whether a handler consumes the event. */
