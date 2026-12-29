@@ -17,7 +17,7 @@ use std::{
     path::Path,
 };
 
-const WORKSPACE_LIMIT: usize = 16;
+pub(crate) const WORKSPACE_LIMIT: usize = 16;
 
 fn valid_id(id: &str) -> bool {
     id.len() <= 64
@@ -212,7 +212,11 @@ fn require_absent(path: &Path) -> Result<(), &'static str> {
     }
 }
 
-fn checkout_path(agent: &Path, workspace_path: &str, id: &str) -> Result<String, &'static str> {
+pub(crate) fn checkout_path(
+    agent: &Path,
+    workspace_path: &str,
+    id: &str,
+) -> Result<String, &'static str> {
     let agent = agent.to_str().and_then(directory).ok_or("git_failed")?;
     let root = Path::new(&agent).join("worktrees");
     let name: String = Path::new(workspace_path)
@@ -357,7 +361,7 @@ pub fn finish_removal(source: &str, path: &str, recovery: &str, workspace: &str)
     }
 }
 
-fn prepare_destination(path: &Path) -> Result<(), &'static str> {
+pub(crate) fn prepare_destination(path: &Path) -> Result<(), &'static str> {
     let parent = path.parent().ok_or("git_failed")?;
     let root = parent.parent().ok_or("git_failed")?;
     for dir in [root, parent] {

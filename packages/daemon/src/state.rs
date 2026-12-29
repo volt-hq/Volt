@@ -15,7 +15,7 @@ use std::{
 
 mod authority;
 mod prune;
-mod review;
+pub(crate) mod review;
 #[cfg(test)]
 mod tests;
 
@@ -675,7 +675,10 @@ impl State {
             return Ok(());
         };
         if review::recorded(tree) {
-            return Err("worktree_restore_failed");
+            if stored.cwd != cwd || self.review_project(cwd, &stored.reference).is_none() {
+                return Err("worktree_restore_failed");
+            }
+            return Ok(());
         }
         let root = tree.string("path").unwrap().to_owned();
         let sid = stored.reference.string("sessionId").unwrap();
@@ -852,7 +855,7 @@ impl State {
     // Browsing does not run Git or restore archives. Opening also verifies the
     // linked checkout against the source repository under a shared lease.
     fn phone_tree(&self, ws: &Workspace, tree: &Value) -> bool {
-        if tree.string("workspaceName") != Some(&ws.name) || review::recorded(tree) {
+        if tree.string("workspaceName") != Some(&ws.name) {
             return false;
         }
         let source = Self::source_path(ws, tree);
@@ -871,6 +874,13 @@ impl State {
     ) -> Option<PhonePlacement<'a>> {
         let tree = self.checkout(cwd);
         let root = if let Some(tree) = tree {
+            if review::recorded(tree) {
+                let launch = self.review_launch(ws, sid).ok()??;
+                launch.get("sessionGeneration")?;
+                if launch.get("placement")?.string("cwd") != Some(cwd) {
+                    return None;
+                }
+            }
             // A disposable path can have been re-used. An adopted checkout,
             // in contrast, may have hosted sessions before it was registered.
             if !self.phone_tree(ws, tree)
@@ -907,6 +917,11 @@ impl State {
         let mut trees = self.worktrees.iter().map(|tree| {
             let mut entry = object! {"path":tree.string("path").unwrap(),"sessionIds":tree.get("sessionIds").unwrap().clone()};
             if self.phone_tree(ws, tree) {
+                if review::recorded(tree) {
+                    let refs = self.review_refs(ws, tree);
+                    if refs.is_empty() { return entry; }
+                    entry.set("reviewRefs", refs);
+                }
                 entry.set("id", tree.string("id").unwrap());
                 if tree.get("disposable") == Some(&Value::Bool(true)) {
                     entry.set("since", tree.get("createdAt").unwrap().clone());
@@ -920,7 +935,8 @@ impl State {
     pub fn bound_elsewhere(&self, sid: &str, home: Option<&Value>) -> bool {
         self.worktrees.iter().any(|tree| {
             tree.string("path") != home.and_then(|t| t.string("path"))
-                && matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
+                && (matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
+                    || review::entries(tree).iter().any(|entry| entry.string("sessionId") == Some(sid)))
         })
     }
     pub fn checkout(&self, cwd: &str) -> Option<&Value> {
@@ -981,11 +997,17 @@ impl State {
         }) else {
             return Ok(());
         };
+        let home = &self.worktrees[index];
+        if review::recorded(home) {
+            let bound = self
+                .placement(root)
+                .and_then(|ws| self.bound_review(ws, home, root, reference));
+            return bound
+                .map(|_| ())
+                .ok_or_else(|| io::Error::other("review checkout unavailable"));
+        }
         let mut next = self.clone();
         let tree = &mut next.worktrees[index];
-        if review::recorded(tree) {
-            return Err(io::Error::other("review checkout unavailable"));
-        }
         if tree.get("checkoutArchive").is_some() {
             return Err(io::Error::other("archived checkout"));
         }

@@ -42,6 +42,10 @@ function visible(info) {
 	const tree = trees.find((entry) => inside(entry.path, cwd));
 	const bound = bindingsById.get(info.id);
 	if (bound !== undefined && bound !== tree) return false;
+	if (tree?.reviewRefs) {
+		return tree.path === cwd && tree.reviewRefs.some((ref) => ref.sessionId === info.id &&
+			ref.sessionGeneration === info.ref.sessionGeneration && ref.storeId === info.ref.storeId);
+	}
 	if (tree) return tree.id !== undefined && (tree.since === undefined || info.created.getTime() >= tree.since);
 	return inside(root, cwd) && !excludeRoots.some((path) => inside(path, cwd)) && !managedRoots.some((path) => inside(path, cwd));
 }

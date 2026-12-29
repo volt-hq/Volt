@@ -853,14 +853,26 @@ impl Registry {
         }
         // Do not load project configuration from a review head. Its source
         // placement must be verified by the review service, not the opener.
-        if matches!(state.checkout(&cwd).and_then(|tree|tree.get("prReviewLaunches")), Some(Value::Array(records)) if !records.is_empty())
+        let review = if state
+            .checkout(&cwd)
+            .is_some_and(crate::state::review::recorded)
+            || (store_dir == default_dir && state.review_reserved(&sid))
         {
-            return Err(error(
-                id,
-                "worktree_unavailable",
-                "Review checkout requires the review service",
-            ));
-        }
+            let project = cold
+                .as_ref()
+                .filter(|saved| saved.reference == session)
+                .and_then(|_| state.review_project(&cwd, &session))
+                .ok_or_else(|| {
+                    error(
+                        id,
+                        "worktree_unavailable",
+                        "Review checkout requires its saved session",
+                    )
+                })?;
+            Some(project.to_owned())
+        } else {
+            None
+        };
         let ws = place(instance, state, &cwd, request, &env)?;
         // A replacement is already in state, but may not start serving until
         // the previous generation exits. This includes trust preflights.
@@ -937,7 +949,7 @@ impl Registry {
         };
         let worker = &mut self.workers[index];
         let mut spec = object! {"workerId":worker.id.as_str(),"origin":"tui","workspace":object!{"name":ws.name,"path":ws.path.as_str(),"generation":ws.generation},
-        "cwd":cwd,"root":root,"projectCwd":root,"config":config.clone(),"clientKey":key,"sessionOptions":options.clone(),"session":session};
+        "cwd":cwd,"root":root,"projectCwd":review.as_deref().unwrap_or(root),"config":config.clone(),"clientKey":key,"sessionOptions":options.clone(),"session":session};
         if let Some(cause) = request.get("cause") {
             let mut start = object! {"reason":cause.string("reason").unwrap()};
             if let Some(previous) = cause.get("previous")

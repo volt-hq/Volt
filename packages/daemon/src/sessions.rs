@@ -15,8 +15,8 @@ pub const FRAME_BYTES: usize = 4 * 1024 * 1024 - 1;
 const MAX_READS: usize = 4;
 
 pub struct Request {
-    auth: Authority,
-    query_id: String,
+    pub auth: Authority,
+    pub query_id: String,
     target: Target,
 }
 
@@ -114,7 +114,7 @@ impl Request {
     }
 
     // The relay, never a field on the query, determines the current session.
-    fn current<'a>(&self, host: &'a Host) -> Option<(&'a Workspace, Option<&'a str>)> {
+    pub fn current<'a>(&self, host: &'a Host) -> Option<(&'a Workspace, Option<&'a str>)> {
         let ws = host.state.phone_workspace(&self.auth)?;
         let current = match &self.target {
             Target::Discovery(reply) if !reply.is_closed() => None,
@@ -133,7 +133,7 @@ impl Request {
         .then_some((ws, current))
     }
 
-    fn send(self, host: &Host, frame: Option<Value>) {
+    pub fn send(self, host: &Host, frame: Option<Value>) {
         match self.target {
             Target::Discovery(reply) => {
                 let _ =
@@ -180,6 +180,11 @@ impl Host {
     }
 
     pub fn browse(&mut self, request: Request, frame: &Value) {
+        if frame.string("type") == Some("prepare_pr_review")
+            || frame.string("query") == Some("pr_review")
+        {
+            return self.begin_review(request, frame);
+        }
         let Some((ws, _)) = request.current(self) else {
             return request.send(self, None);
         };
@@ -266,6 +271,9 @@ impl Host {
                 return None;
             };
             let placement = self.state.phone_placement(ws, cwd, sid, Some(*created))?;
+            if let Some(tree) = placement.tree.filter(|t| crate::state::review::recorded(t)) {
+                self.state.bound_review(ws, tree, cwd, reference)?;
+            }
             let mut item = row.get("item").filter(|v| v.fields().is_some())?.clone();
             item.set("sessionId", sid);
             let hosted = self.workers.runtime(ws, reference);

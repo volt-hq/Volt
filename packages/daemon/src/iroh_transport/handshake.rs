@@ -81,7 +81,7 @@ impl Hello {
             ("workspaceDiscovery", "agent_options") => Some("model.select.v1"),
             ("workspaceManagement", "unregister_workspace") => Some("workspace.manage.v1"),
             ("workspaceManagement", "code_host") => Some("code_host.write.v1"),
-            // Worktree authority is per command. This slice executes no commands.
+            // Worktree authority is checked on each management command.
             ("workspaceManagement", "manage_worktrees") => None,
             _ => return Err(INVALID),
         };
@@ -314,6 +314,8 @@ impl Phones {
                         let query = match hello.target.string("purpose") {
                             Some("list_sessions") => Some("sessions"),
                             Some("session_contexts") => Some("session_contexts"),
+                            Some("review") => Some("pr_review"),
+                            Some("manage_worktrees") => Some("prepare_pr_review"),
                             _ => None,
                         };
                         if hello.mode == "conversation" || query.is_some() {

@@ -16,6 +16,7 @@ pub(super) struct Preparation {
     task: thread::JoinHandle<Option<Value>>,
     cwd: String,
     requested: Option<String>,
+    validating_review: bool,
     policy: Value,
     checkout: Option<Pinned>,
 }
@@ -27,6 +28,7 @@ struct Pinned {
     source: String,
     lease: std::fs::File,
     expected: Option<Value>,
+    review: Option<Value>,
 }
 
 impl Pinned {
@@ -49,6 +51,7 @@ impl Pinned {
             source,
             lease: checkout::lease(agent, root, true).ok()?,
             expected,
+            review: None,
         })
     }
 }
@@ -66,28 +69,39 @@ fn read_log(
     let agent = agent.to_owned();
     let workspace = ws.path.clone();
     let checkout = pin.map(|p| (p.source.clone(), p.root.clone()));
+    let review = pin.and_then(|p| p.review.clone());
     let cwd = cwd.to_owned();
     let target = target.to_owned();
     let id = requested.map(str::to_owned);
     thread::spawn(move || {
-        let resources = if let Some((source, root)) = &checkout {
+        let (trust, resources) = if let Some((source, root)) = &checkout {
             if directory(&cwd)? != cwd || checkout::top_level(&cwd).ok()? != *root {
                 return None;
             }
             checkout::adopted_branch(source, root).ok()?;
-            root
+            if let Some(launch) = &review {
+                let place = launch.get("placement")?;
+                if place.string("commonDirectory")? != checkout::common_dir(source).ok()?
+                    || place.string("sourceCwd")? != directory(source)?
+                    || root != &cwd
+                {
+                    return None;
+                }
+                (source, source)
+            } else {
+                (&workspace, root)
+            }
         } else {
-            &workspace
+            (&workspace, &workspace)
         };
-        store::phone(
-            &command,
-            &agent,
-            &workspace,
-            resources,
-            &cwd,
-            &target,
-            id.as_deref(),
-        )
+        let mut input = object! {"root":trust.as_str(),"resourcesRoot":resources.as_str(),"cwd":cwd,"target":target};
+        if let Some(id) = id {
+            input.set("requested", id);
+        }
+        if let Some(review) = review {
+            input.set("review", review);
+        }
+        store::phone(&command, &agent, input)
     })
 }
 
@@ -163,6 +177,16 @@ fn within(policy: &Value, ceiling: &Value) -> bool {
 }
 
 impl Registry {
+    pub fn reserved(&self, sid: &str) -> bool {
+        self.preparing
+            .iter()
+            .any(|p| p.requested.as_deref() == Some(sid))
+            || self
+                .workers
+                .iter()
+                .any(|w| w.sessions.iter().any(|s| s.owns(sid)))
+    }
+
     pub fn open_phone(
         &mut self,
         instance: &Instance,
@@ -203,7 +227,38 @@ impl Registry {
             }
         }
         let agent = instance.dir.parent().unwrap();
-        let Some((cwd, checkout)) = destination(state, agent, ws, &open.target) else {
+        let review = match requested.map(|id| state.review_launch(ws, id)).transpose() {
+            Ok(launch) => launch.flatten(),
+            Err(_) => return open.reject(UNAVAILABLE),
+        };
+        let validating_review = review.is_some_and(|r| r.get("sessionGeneration").is_none());
+        let (cwd, checkout) = if let Some(launch) = review {
+            let place = launch.get("placement").unwrap();
+            let cwd = place.string("cwd").unwrap();
+            if target == "new"
+                && (open.target.string("worktreeId") != place.string("worktreeId")
+                    || open.target.string("workingDirectory")
+                        != place.string("sourceRootRelativePath"))
+            {
+                return open.reject(INVALID);
+            }
+            if ((validating_review || target == "new")
+                && state::review::missing_grant(&open.auth).is_some())
+                || (validating_review && self.reserved(requested.unwrap()))
+            {
+                return open.reject(UNAVAILABLE);
+            }
+            let Some(mut pin) = state
+                .checkout(cwd)
+                .and_then(|t| Pinned::acquire(agent, ws, t, None))
+            else {
+                return open.reject(UNAVAILABLE);
+            };
+            pin.review = Some(launch.clone());
+            (cwd.to_owned(), Some(pin))
+        } else if let Some(destination) = destination(state, agent, ws, &open.target) {
+            destination
+        } else {
             return open.reject(INVALID);
         };
         // A stale binding is never a reason to create a namesake at home.
@@ -214,21 +269,35 @@ impl Registry {
         } else {
             target
         };
-        let task = read_log(
-            &self.command,
-            agent,
-            ws,
-            &cwd,
-            target,
-            requested,
-            checkout.as_ref(),
-        );
+        let task = if validating_review {
+            let command = self.command.clone();
+            let agent = agent.to_owned();
+            let placement = review.unwrap().get("placement").unwrap().clone();
+            thread::spawn(move || {
+                store::review(
+                    &command,
+                    &agent,
+                    object! {"operation":"validate","placement":placement},
+                )
+            })
+        } else {
+            read_log(
+                &self.command,
+                agent,
+                ws,
+                &cwd,
+                target,
+                requested,
+                checkout.as_ref(),
+            )
+        };
         let requested = requested.map(str::to_owned);
         self.preparing.push(Preparation {
             task,
             cwd,
             checkout,
             requested,
+            validating_review,
             policy: open.auth.policy(ws, global),
             open: Some(open),
         });
@@ -254,6 +323,43 @@ impl Registry {
                 open.reject(UNAVAILABLE);
                 continue;
             };
+            let review = prep.checkout.as_ref().and_then(|pin| pin.review.as_ref());
+            let agent = instance.dir.parent().unwrap();
+            if let Some(launch) = review {
+                if self.fenced(&ws.name)
+                    || directory(&ws.path).as_deref() != Some(&ws.path)
+                    || state
+                        .review_launch(&ws, prep.requested.as_deref().unwrap())
+                        .ok()
+                        .flatten()
+                        != Some(launch)
+                {
+                    open.reject(UNAVAILABLE);
+                    continue;
+                }
+                if prep.validating_review {
+                    if row.get("valid") != Some(&Value::Bool(true)) {
+                        open.reject(UNAVAILABLE);
+                        continue;
+                    }
+                    let task = read_log(
+                        &self.command,
+                        agent,
+                        &ws,
+                        &prep.cwd,
+                        open.target.string("target").unwrap(),
+                        prep.requested.as_deref(),
+                        prep.checkout.as_ref(),
+                    );
+                    self.preparing.push(Preparation {
+                        open: Some(open),
+                        task,
+                        validating_review: false,
+                        ..prep
+                    });
+                    continue;
+                }
+            }
             let (
                 Some(reference),
                 Some(cwd),
@@ -272,7 +378,6 @@ impl Registry {
                 continue;
             };
             let sid = reference.string("sessionId").unwrap();
-            let agent = instance.dir.parent().unwrap();
             if reference.string("sessionDirectory").map(Path::new) != Some(&agent.join("sessions"))
                 || open.target.string("sessionId").is_some_and(|id| id != sid)
                 || (selection == "resumed" && prep.requested.as_deref() != Some(sid))
@@ -283,10 +388,25 @@ impl Registry {
                 open.reject(UNAVAILABLE);
                 continue;
             }
+            if let Some(launch) = review
+                && (prep.cwd != cwd
+                    || prep.requested.as_deref() != Some(sid)
+                    || (launch.get("sessionGeneration").is_none()
+                        && state.complete_review(&ws, launch, reference).is_err()))
+            {
+                open.reject(UNAVAILABLE);
+                continue;
+            }
             let Some(placement) = state.phone_placement(&ws, cwd, sid, Some(*created)) else {
                 open.reject(UNAVAILABLE);
                 continue;
             };
+            if let Some(tree) = placement.tree.filter(|tree| state::review::recorded(tree))
+                && (review.is_none() || state.bound_review(&ws, tree, cwd, reference).is_none())
+            {
+                open.reject(UNAVAILABLE);
+                continue;
+            }
             let Some(relative) = placement.working_directory(cwd) else {
                 open.reject(UNAVAILABLE);
                 continue;
@@ -334,6 +454,7 @@ impl Registry {
                     task,
                     cwd: cwd.to_owned(),
                     requested: prep.requested,
+                    validating_review: false,
                     policy: prep.policy,
                     checkout: Some(pin),
                 });
@@ -372,6 +493,9 @@ impl Registry {
             }
             open.preamble.set("resolvedTarget", resolved);
             let root = root.to_owned();
+            let project = review
+                .and_then(|r| r.get("placement")?.string("sourceCwd"))
+                .unwrap_or(&root);
             let base = placement.tree.and_then(|t| t.get("baseRef")).cloned();
             let needs_binding = placement.tree.is_some_and(|tree| {
                 !matches!(tree.get("defaultSessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
@@ -394,6 +518,7 @@ impl Registry {
                     || group.reference(sid) != Some(reference)
                     || group.spec.string("root") != Some(&root)
                     || group.spec.string("cwd") != Some(cwd)
+                    || (review.is_some() && group.spec.string("projectCwd") != Some(project))
                 {
                     open.reject(UNAVAILABLE);
                 } else if group
@@ -415,7 +540,7 @@ impl Registry {
             let worker = &mut self.workers[index];
             let mut spec = object! {"workerId":worker.id.as_str(),"origin":"phone",
             "workspace":object!{"name":ws.name.as_str(),"path":ws.path.as_str(),"generation":ws.generation},
-            "cwd":cwd,"root":root.as_str(),"projectCwd":root.as_str(),"session":reference.clone(),
+            "cwd":cwd,"root":root.as_str(),"projectCwd":project,"session":reference.clone(),
             "toolPolicy":prep.policy,"projectTrusted":*trusted};
             if let Some(base) = base {
                 spec.set("baseRef", base);

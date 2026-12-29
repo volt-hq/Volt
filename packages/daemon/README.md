@@ -95,15 +95,27 @@ This tests **pairing and conversations on the same machine only**. Status counts
 
 After the bind, an authenticated control client can send `pair_request` for an available shared workspace. Omit access for `coding`, choose a preset, or provide both `allowedTools` and `rpcCapabilities`. Only that connection receives `pair_started` and the `pairing_progress` events. The `ticket` event contains a single-use `volt+iroh://v1/` URL with a ten-minute lifetime. Treat it as a secret. The daemon saves the grant and secret hash, not the URL. Keep the connection open while waiting for `completed` or `failed`. `pair_cancel`, control disconnect, clean shutdown and workspace removal invalidate outstanding requests.
 
-A loopback peer can redeem a direct V1 ticket or reconnect with its paired Iroh identity. The daemon checks the transport identity, current workspace access and stream capability on each hello. It saves the client and spent ticket together before replying. Revoking the device or changing its grant closes its connections and retires conversations it used, even if it already disconnected. Broker-backed pairing and workspace management commands are not available.
+A loopback peer can redeem a direct V1 ticket or reconnect with its paired Iroh identity. The daemon checks the transport identity, current workspace access and stream capability on each hello. It saves the client and spent ticket together before replying. Revoking the device or changing its grant closes its connections and retires conversations it used, even if it already disconnected. Broker-backed pairing and general workspace management commands are not available.
 
-With the source launcher, a paired device can browse a workspace and its managed worktrees without starting a conversation worker or restoring an archive. Open `workspaceDiscovery` with purpose `list_sessions` for the `sessions` query or `session_contexts` for `session_contexts`, then send the protocol 1 hello. Other workspace streams still end after the handshake. `sessions` also works inside a conversation, where `current` identifies that relay's log. Results are newest first, with optional `limit` and `cursor`; search and broader scopes are local-only. Nested registrations, custom stores and review checkouts are excluded. A worktree session includes `worktreeId` and, below the workspace root, a workspace-relative `workingDirectory`. No checkout path is needed from the client. The context query takes up to 64 distinct IDs and returns entries in order, with null fields for unknown or foreign IDs.
+With the source launcher, a paired device can browse a workspace and its managed worktrees without starting a conversation worker or restoring an archive. Open `workspaceDiscovery` with purpose `list_sessions` for the `sessions` query or `session_contexts` for `session_contexts`, then send the protocol 1 hello. The [PR review streams](#pull-request-reviews) also use protocol 1. Other workspace streams still end after the handshake. `sessions` also works inside a conversation, where `current` identifies that relay's log. Results are newest first, with optional `limit` and `cursor`; search and broader scopes are local-only. Nested registrations, custom stores and unbound review logs are excluded. A worktree session includes `worktreeId` and, below the workspace root, a workspace-relative `workingDirectory`. No checkout path is needed from the client. The context query takes up to 64 distinct IDs and returns entries in order, with null fields for unknown or foreign IDs.
 
 A hosted log reports attachment separately from activity: a detached conversation can still be running. Its current Git checkout comes from the worker, not the historical change association. Unhosted logs have no runtime or live checkout.
 
-For a shared workspace, `conversation` targets `new`, `session` and `last` select a log in the profile's default session store. A new conversation needs a caller-chosen session ID. The daemon checks the canonical working directory and exact stored reference, then attaches to the existing worker or opens the log in a TypeScript worker. The worker writes the handshake response and serves protocol 1. A TUI can resume that session ID while the phone is connected or after it leaves. The phone can also attach to an existing TUI conversation. A TUI-opened worker keeps its tools; a phone-opened worker cannot serve another phone whose grant excludes its tools. In-memory sessions, custom stores and review checkouts are outside this path.
+For a shared workspace, `conversation` targets `new`, `session` and `last` select a log in the profile's default session store. A new conversation needs a caller-chosen session ID. The daemon checks the canonical working directory and exact stored reference, then attaches to the existing worker or opens the log in a TypeScript worker. The worker writes the handshake response and serves protocol 1. A TUI can resume that session ID while the phone is connected or after it leaves. The phone can also attach to an existing TUI conversation. A TUI-opened worker keeps its tools; a phone-opened worker cannot serve another phone whose grant excludes its tools. In-memory sessions and custom stores are outside this path.
 
 To start in an existing managed checkout, send `conversation: { target: "new", sessionId, worktreeId }` with an optional `workingDirectory` relative to the registered workspace. For a worktree of a nested repository `app`, `app/src` selects `src` inside its checkout. Omit `worktreeId` on `session` and `last`: the stored working directory selects the checkout, not an ID-only binding. Resume can restore a parked checkout. Rust checks the repository and pins the checkout while the log is hosted. A missing, replaced or conflicting checkout cannot redirect the conversation to the workspace root.
+
+### Pull request reviews
+
+The source launcher uses the host's configured code-host provider and Git credentials. Loopback limits where the **phone** connects, not where Git fetches. To test without contacting a code host, use the offline tests below.
+
+1. Open `workspaceDiscovery` with purpose `review`. After the protocol hello, query `pr_review` with a decimal `number` string or omit it for the tracked branch. Use `workingDirectory` for a nested repository or `sourceWorktreeId` to select a managed checkout, not both.
+2. Open `workspaceManagement` with purpose `manage_worktrees`. Send `prepare_pr_review` with the same selector, a fresh `sessionId` and `expectedPullRequest: { url, headRefOid }` from the query. Both `conversation.control.v1` and `worktrees.manage.v1` are required. The daemon checks the provider and fetched commit, then creates a review checkout or reuses a clean, idle review checkout for that PR. This does not start a worker. Retry with the same session ID and inputs to recover the same result.
+3. Open a `new` conversation using the returned `sessionId`, `worktreeId` and `workingDirectory` (when present). Before first admission the daemon rechecks the PR and checkout and records the immutable review binding in the log. The worker runs in the checkout but loads project resources from the source repository. A changed PR or dirty checkout blocks the pending launch; Volt does not reset it.
+
+Resume the bound log by session ID on the phone or in the TUI. An interrupted launch with an existing log can finish binding on an authorized phone resume. After binding, resume preserves intentional edits and never switches to a newer PR head. Review checkouts are reserved for their recorded sessions and excluded from general removal and automated cleanup.
+
+### Loopback verification
 
 To verify with temporary profiles and real loopback peers, run from `packages/daemon`:
 
@@ -113,12 +125,12 @@ cargo test --locked --bin voltd state::tests::phone
 cargo test --locked --test daemon -- loopback_iroh pairs_a_phone
 ```
 
-For the session discovery and phone-to-TUI handoff tests, use the native Iroh binding and a source build. This starts an isolated Rust daemon, a loopback peer and real TypeScript workers with a faux provider. From `packages/daemon` in Bash:
+For the session discovery, review and phone-to-TUI handoff tests, use the native Iroh binding and a source build. These start an isolated Rust daemon, a loopback peer and real TypeScript workers with a faux provider. Review tests use a local bare Git remote and fixture PR metadata. From `packages/daemon` in Bash:
 
 ```bash
 cargo build --locked
 cd ../coding-agent
-VOLT_TEST_DAEMON_IMPL=rust node ../../node_modules/vitest/dist/cli.js --run test/daemon-rust-phones.test.ts
+VOLT_TEST_DAEMON_IMPL=rust node ../../node_modules/vitest/dist/cli.js --run test/daemon-rust-{phones,reviews}.test.ts
 ```
 
 ## Boundary
@@ -133,11 +145,12 @@ The daemon reconciles workspaces with checkout records or directories on startup
 
 Local device administration supports grant changes, revocation and repair approval. The daemon validates and preserves offline relay credentials, push targets, review records and pairing state. It refuses revocations that need a push or broker call, and refuses to open a saved review checkout without review admission. Unregistration cancels pending tickets only for the exact workspace and retains pairing tombstones. The binary also serves theme and keep-awake requests, rotates `voltd.log` at 10 MiB, keeps two 8 MiB `audit.jsonl` backups and prunes old worker logs.
 
-Six Node adapters are embedded in the executable:
+Seven Node adapters are embedded in the executable:
 
 - With the absolute Node executable shown above, `src/index.mjs` uses the built-in read-only SQLite driver to check the exact v6 session schema and retrieve a log reference and indexed cwd. Rust validates placement and sends the reference to the worker. The worker must acquire the log. A non-Node worker command has only the current daemon's bounded cache of 4096 creation references, not cold lookup.
 - `src/fork.mjs` uses the source launcher's `SessionManager.forkFrom` to create the active branch and its lineage. Rust verifies the returned reference against the new index and binds it before the worker opens it. A `cwdOverride` on resume does not change the stored directory.
 - `src/phone.mjs` uses the source trust manager and session store for phone opens. It runs off the control loop and releases the writer before the conversation worker takes the log. Rust rechecks workspace and device authority before routing.
+- `src/review.mjs` resolves PR metadata, fetches a provider-selected ref and checks checkout identity and cleanliness with the source review Git policy. Rust owns checkout leases, capacity, retry receipts and worker admission. `src/phone.mjs` persists the binding before Rust completes the V1 receipt.
 - `src/sessions.mjs` reads the default store's summary and discussion indexes off the control loop, using the source remote sanitizer. Rust checks device, registration and relay authority again before joining the page to live workers by exact log reference.
 - `src/retention.mjs` queries the default session index by checkout and checks recorded custom references and creator locations. Unknown bindings or stores outside the profile block archival.
 - With the source launcher above, `src/provider.mjs` calls Volt's code-host providers and project trust manager. Rust stores associations in `changes.json`, fences asynchronous discovery and status updates, and batches status polls by provider and host. A checkout can discover another PR without replacing the historical link. Malformed data is backed up before recovery; size limits protect the new association. Set `remote.pullRequestDiscovery` to `false` in `settings.json` or its selected `defaultProfile` to disable provider calls. The package does not bundle the provider runtime.
@@ -146,7 +159,7 @@ Workers use `<profile>/tmp` as their system temp root. Startup and six-hour swee
 
 ## Not ready for production
 
-Live Iroh pairing and phone connections, relay credential exchange, notifications, review launches, disk reclamation, destructive removal and service installation are not ported. Unsupported state fails startup instead of being silently migrated. The parser accepts finite fractional settings and lock timestamps; integer control fields stay strict. SQLite checks, fork creation and Git operations are synchronous on the control loop. On Windows and Linux with pidfds and procfs, a normal `worker_exit` sweeps current descendants rather than killing all processes in the group. Other Unix targets retain group fallback. Unix process groups cannot recover every detached descendant after a crash. The release scripts and production launcher still select the TypeScript daemon.
+Live Iroh pairing and phone connections, relay credential exchange, notifications, general remote worktree administration, disk reclamation, destructive removal and service installation are not ported. Unsupported state fails startup instead of being silently migrated. The parser accepts finite fractional settings and lock timestamps; integer control fields stay strict. SQLite checks, fork creation and Git operations are synchronous on the control loop. On Windows and Linux with pidfds and procfs, a normal `worker_exit` sweeps current descendants rather than killing all processes in the group. Other Unix targets retain group fallback. Unix process groups cannot recover every detached descendant after a crash. The release scripts and production launcher still select the TypeScript daemon.
 
 ## Verification
 

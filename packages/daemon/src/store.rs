@@ -159,21 +159,15 @@ pub fn sessions(command: &[OsString], agent: &Path, input: Value) -> Option<Valu
     )
 }
 
-pub fn phone(
-    command: &[OsString],
-    agent: &Path,
-    root: &str,
-    resources_root: &str,
-    cwd: &str,
-    target: &str,
-    requested: Option<&str>,
-) -> Option<Value> {
+pub fn review(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, include_str!("review.mjs"))?;
+    cmd.envs(crate::environment::phone_worker());
+    run_bounded(&mut cmd, Duration::from_secs(35), Some(input), 65536)
+}
+
+pub fn phone(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
     let mut cmd = source_runtime(command, agent, include_str!("phone.mjs"))?;
-    cmd.arg(root).arg(resources_root).arg(cwd).arg(target);
-    if let Some(id) = requested {
-        cmd.arg(id);
-    }
-    run(&mut cmd, Duration::from_secs(10))
+    run_bounded(&mut cmd, Duration::from_secs(10), Some(input), 65536)
 }
 
 pub fn fork(

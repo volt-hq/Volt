@@ -133,6 +133,7 @@ fn drain_admits_worker_exit_but_no_other_worker_requests() {
         peers: std::mem::take(&mut f.peers),
         phones: Default::default(),
         readings: vec![],
+        reviews: vec![],
         workers: std::mem::take(&mut f.registry),
         events,
         stopping: None,

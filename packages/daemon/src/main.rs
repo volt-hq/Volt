@@ -49,6 +49,7 @@ struct Host {
     peers: HashMap<Id, Peer>,
     phones: iroh_transport::Phones,
     readings: Vec<sessions::Reading>,
+    reviews: Vec<state::review::Preparation>,
     events: Sender,
     stopping: Option<&'static str>,
     awake: settings::Awake,
@@ -439,7 +440,7 @@ impl Host {
         let mut iroh = iroh_transport::start(&self.state, &self.instance.dir, self.events.clone());
         while serving(
             drain.map(|t: Instant| t.elapsed()),
-            !self.workers.empty() || !self.readings.is_empty(),
+            !self.workers.empty() || !self.readings.is_empty() || !self.reviews.is_empty(),
         ) {
             if self.stopping.is_none() && last_sweep.elapsed() >= scratch::INTERVAL {
                 scratch::sweep(self.instance.dir.parent().unwrap());
@@ -513,6 +514,7 @@ impl Host {
             self.workers
                 .tick(&self.instance, &mut self.state, &mut self.peers, ttl);
             self.finish_reads();
+            self.finish_reviews();
             if needed_now(
                 &self.state,
                 !self.workers.empty() || self.peers.values().any(|p| p.role.is_some()),
@@ -649,6 +651,7 @@ fn main() -> io::Result<ExitCode> {
         peers: HashMap::new(),
         phones: Default::default(),
         readings: vec![],
+        reviews: vec![],
         stopping: None,
         environment,
         policy,

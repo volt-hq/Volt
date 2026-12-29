@@ -1,5 +1,5 @@
-//! Protocol 1 on a workspace stream. Only its declared query may reach the
-//! store; process one frame at a time so QUIC applies backpressure.
+//! Protocol 1 on a workspace stream. Only the declared operation may reach
+//! the host; process one frame at a time so QUIC applies backpressure.
 use crate::{
     control::{Event, Sender},
     devices::pairing::Authority,
@@ -114,37 +114,70 @@ impl Stream {
             {
                 return Ok(());
             }
-            // Remote profile read budget: burst of 16, then one read per two seconds.
+            // Remote profile read budget. Bound review preparation separately.
             let mut next = Instant::now();
             loop {
                 let Some(frame) = read(&mut input, &mut recv).await? else {
                     return Ok(());
                 };
-                let response = if let Some(id) = query_id(&frame) {
-                    let now = Instant::now();
-                    if frame.string("query") != Some(query) || frame.get("conversation").is_some() {
-                        query_error(id, "unavailable", "Query not available on this stream")
+                let now = Instant::now();
+                let prepare = query == "prepare_pr_review";
+                let (id, refusal) = if let Some(id) = query_id(&frame) {
+                    let refusal = if prepare
+                        || frame.string("query") != Some(query)
+                        || frame.get("conversation").is_some()
+                    {
+                        Some(query_error(
+                            id,
+                            "unavailable",
+                            "Query not available on this stream",
+                        ))
                     } else if next.saturating_duration_since(now) > Duration::from_secs(30) {
-                        query_error(id, "unavailable", "Too many reads; retry later")
+                        Some(query_error(
+                            id,
+                            "unavailable",
+                            "Too many reads; retry later",
+                        ))
                     } else {
-                        next = next.max(now) + Duration::from_secs(2);
-                        let (reply, answer) = oneshot::channel();
-                        let request = Request::discovery(auth.clone(), id, reply);
-                        events
-                            .try_send(Event::Browse(Box::new(request), frame))
-                            .map_err(|_| "host_shutdown")?;
-                        tokio::select! {
-                            _ = send.stopped() => return Ok(()),
-                            result = answer => result.map_err(|_| "host_shutdown")?,
-                        }
-                    }
+                        None
+                    };
+                    (id, refusal)
                 } else if let Some(id) = frame
                     .string("intentId")
-                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .filter(|s| !s.is_empty() && s.len() <= 256 && s.trim() == *s)
                 {
-                    object! {"type":"rejected","intentId":id,"reason":object!{"code":"unavailable","message":"Discovery is read-only"}}
+                    let refusal = if !prepare || frame.string("type") != Some(query) {
+                        Some(
+                            object! {"type":"rejected","intentId":id,"reason":object!{"code":"unavailable","message":"Intent not available on this stream"}},
+                        )
+                    } else if !frame.only(&["type", "intentId", "input"]) {
+                        Some(
+                            object! {"type":"rejected","intentId":id,"reason":object!{"code":"invalid_input","message":"Expected a workspace intent"}},
+                        )
+                    } else if next.saturating_duration_since(now) > Duration::from_secs(15) {
+                        Some(
+                            object! {"type":"rejected","intentId":id,"reason":object!{"code":"unavailable","message":"Too many requests; retry later"}},
+                        )
+                    } else {
+                        None
+                    };
+                    (id, refusal)
                 } else {
                     return Err("invalid_frame");
+                };
+                let response = if let Some(refusal) = refusal {
+                    refusal
+                } else {
+                    next = next.max(now) + Duration::from_secs(if prepare { 5 } else { 2 });
+                    let (reply, answer) = oneshot::channel();
+                    let request = Request::discovery(auth.clone(), id, reply);
+                    events
+                        .try_send(Event::Browse(Box::new(request), frame))
+                        .map_err(|_| "host_shutdown")?;
+                    tokio::select! {
+                        _ = send.stopped() => return Ok(()),
+                        result = answer => result.map_err(|_| "host_shutdown")?,
+                    }
                 };
                 let fatal = response.string("type") == Some("fatal");
                 if !matches!(
