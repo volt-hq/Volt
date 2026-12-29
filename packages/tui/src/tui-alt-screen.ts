@@ -1445,11 +1445,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const shared = this.mouseFields(event);
 		const layout = this.currentLayout;
 		const generation = this.pointerGeneration;
+		const previousAnchor = this.selectionAnchor;
 		for (const { component, x, y } of recipients) {
 			if (!component.handleMouse) continue;
-			const handled = component.handleMouse({ ...shared, x, y });
-			// A callback can cancel the gesture, commit a different frame or transfer ownership.
-			// Never bubble or start a selection with coordinates from the abandoned route.
+			if (component.handleMouse({ ...shared, x, y }) === true) {
+				// Opening a popup still clears the old selection, but a reentrant press owns its own drag.
+				if (shared.kind === "down" && this.selectionAnchor === previousAnchor) this.clearSelection();
+				if (shared.kind !== "move") this.requestRender();
+				return true;
+			}
+			// Only a declined event needs a current route to bubble or start a selection.
 			if (
 				generation !== this.pointerGeneration ||
 				layout !== this.currentLayout ||
@@ -1458,12 +1463,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.scrollbarDrag ||
 				this.popupPress ||
 				this.hasOverlay()
-			)
+			) {
 				return true;
-			if (handled !== true) continue;
-			if (shared.kind === "down") this.clearSelection();
-			if (shared.kind !== "move") this.requestRender();
-			return true;
+			}
 		}
 		return false;
 	}
@@ -1806,13 +1808,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const start = Math.min(anchorPosition, focusPosition);
 		const end = Math.max(anchorPosition, focusPosition);
-		// A removed retained key cannot be replaced by an unrelated row at the same position.
-		for (const key of this.dragRows.keys()) {
-			if (list.rowPosition(key) === undefined) {
-				this.clearSelection();
-				return;
-			}
-		}
+		// The endpoints define the range. A fold can remove interior rows without ending the drag.
 		this.captureDragLines(previous);
 		for (const [key, retained] of this.dragRows) {
 			const position = list.rowPosition(key);
@@ -1884,13 +1880,19 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					}
 				}
 				for (let line = from; line <= to; line++) {
+					const first = position === startPosition && line === from;
+					const last = position === endPosition && line === to;
 					let source = retained?.lines.get(line);
 					if (source === undefined) {
 						gap ??= content.rowLines(position);
 						source = gap[line];
-						if (source === undefined) return;
 					}
-					copyLine(source, position === startPosition && line === from, position === endPosition && line === to);
+					// An unseen line may have disappeared, even before retained lines in this row.
+					if (source === undefined) {
+						if (first || last) return;
+						continue;
+					}
+					copyLine(source, first, last);
 				}
 			}
 		} else {

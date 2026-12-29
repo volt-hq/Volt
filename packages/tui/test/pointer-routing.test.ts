@@ -96,6 +96,50 @@ it("resolves keyed virtual rows before and after a pending scroll without render
 	assert.deepEqual(opened, ["https://example.org/1", "https://example.org/8"]);
 });
 
+it("clears the previous selection when a handled press opens a popup", async (t) => {
+	const terminal = new VirtualTerminal(20, 4);
+	const tui = new TuiAltScreen(terminal, false, undefined, { copySelection: async () => true });
+	const anchor: Component = {
+		render: () => createRenderFrame(["agents"]),
+		invalidate() {},
+		handleMouse({ kind }) {
+			if (kind !== "down") return false;
+			const popup = tui.showOverlay(
+				{ render: () => createRenderFrame(["picker"]), invalidate() {}, handleInput: () => popup.hide() },
+				{ width: 6, popup: { anchor: () => anchor, onHeight() {}, onDismiss: () => popup.hide() } },
+			);
+			return true;
+		},
+	};
+	const view = new ScrollView({
+		render: () => createRenderFrame(["first", "second", "transcript text here"]),
+		invalidate() {},
+	});
+	tui.setLayoutRoot(
+		new VStack([
+			{ component: view, basis: 3 },
+			{ component: anchor, basis: 1 },
+		]),
+	);
+	tui.start();
+	t.after(() => tui.stop({ preserveScreen: true }));
+	await terminal.waitForRender();
+	terminal.sendInput("\x1b[<0;1;3M");
+	terminal.sendInput("\x1b[<32;20;3M");
+	terminal.sendInput("\x1b[<0;20;3m");
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(15, 2).inverse, true);
+	press(terminal, 0, 3);
+	await terminal.waitForRender();
+	assert.ok(terminal.getViewport()[2]?.endsWith("picker"));
+	assert.equal(terminal.getCellStyle(15, 2).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 2).inverse, false);
+	terminal.sendInput("\x1b");
+	await terminal.waitForRender();
+	assert.equal(terminal.getViewport()[2], "transcript text here");
+	assert.equal(terminal.getCellStyle(15, 2).inverse, false);
+});
+
 for (const change of ["resize", "replace", "blur"] as const) {
 	it(`keeps a dismissed popup's gesture separate from the next click across ${change}`, async (t) => {
 		const terminal = new VirtualTerminal(20, 4);

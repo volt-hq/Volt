@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { HStack } from "../src/components/h-stack.ts";
+import { ScrollView } from "../src/components/scroll-view.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import { hyperlink } from "../src/terminal-image.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
@@ -186,6 +187,38 @@ it("restores only the active overline and blink family after search", async (t) 
 	assert.ok(output.includes("\x1b[0m\x1b[53;6mA"));
 	assert.ok(output.includes("\x1b[0m\x1b[53mB"));
 	assert.ok(output.includes("\x1b[0mC"));
+});
+
+it("ends inverse before an overlay glyph straddling the selected pane, even after an inline style", async (t) => {
+	const { tui, terminal, rawWrites, copied } = await mount(t, [], 12, 5);
+	const left = new ScrollView({
+		render: () => createRenderFrame(["aaaa", "bbbb", "cccc", "dddd", "eeee"]),
+		invalidate() {},
+	});
+	const right = { render: () => createRenderFrame(Array.from({ length: 5 }, () => "right")), invalidate() {} };
+	tui.setLayoutRoot(
+		new HStack([
+			{ component: left, basis: 4 },
+			{ component: right, basis: 8 },
+		]),
+	);
+	await terminal.waitForRender();
+	terminal.sendInput("\x1b[<0;1;1M");
+	terminal.sendInput("\x1b[<32;1;4M");
+	await terminal.waitForRender();
+	rawWrites.length = 0;
+	const lines = [hyperlink("ab界cd", url), hyperlink("ab\x1b[31m界cd", url)];
+	tui.showOverlay({ render: () => createRenderFrame(lines), invalidate() {} }, { row: 1, col: 1, width: 6 });
+	await terminal.waitForRender();
+	for (const y of [1, 2]) {
+		assert.ok(terminal.getViewport()[y]?.includes("ab界cd"));
+		assert.equal(terminal.getCellStyle(2, y).inverse, true);
+		for (const x of [3, 4, 5, 6]) assert.equal(terminal.getCellStyle(x, y).inverse, false);
+	}
+	assert.equal(terminal.getCellStyle(5, 2).foreground, 1);
+	assert.equal(rawWrites.join("").split(url).length - 1, 2);
+	terminal.sendInput("\x1b[<0;1;4m");
+	assert.deepEqual(copied, ["aaaa\nbbbb\ncccc\nd"]);
 });
 
 it("protects selection through search resets and copies the original graphemes", async (t) => {

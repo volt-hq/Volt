@@ -159,6 +159,61 @@ it("drops offscreen fragments after the drag contracts past them", async (t) => 
 	assert.deepEqual(copies, ["a\nb\nc\nD\nE\nF\ng\nh"]);
 });
 
+it("keeps painted lines and skips a vanished unseen tail when an offscreen row shrinks", async (t) => {
+	const { terminal, list, rows, copies } = await mount(t, ["start", "one\ntwo\nthree\nfour", "reply", "next", "last"]);
+	assert.deepEqual(terminal.getViewport(), ["start", "one", "two"]);
+	terminal.sendInput("\x1b[<0;1;1M");
+	terminal.sendInput("\x1b[<32;5;3M");
+	list.scrollToEnd();
+	await terminal.waitForRender();
+	assert.equal(terminal.getViewport()[0], "reply");
+	list.setRows(rows(["start", "changed", "reply", "next", "last"]));
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(0, 0).inverse, true);
+	terminal.sendInput("\x1b[<0;5;1m");
+	assert.deepEqual(copies, ["start\none\ntwo\nreply"]);
+});
+
+it("keeps a painted suffix after a missing line in a reverse drag", async (t) => {
+	const labels = ["start", "middle", "before", "one\ntwo\nthree\nfour", "reply"];
+	const { terminal, list, rows, copies } = await mount(t, labels);
+	list.scrollToEnd();
+	await terminal.waitForRender();
+	assert.deepEqual(terminal.getViewport(), ["three", "four", "reply"]);
+	terminal.sendInput("\x1b[<0;5;3M");
+	terminal.sendInput("\x1b[<32;1;1M");
+	list.scrollToStart();
+	await terminal.waitForRender();
+	labels[3] = "new first";
+	list.setRows(rows(labels));
+	await terminal.waitForRender();
+	terminal.sendInput("\x1b[<0;1;1m");
+	assert.deepEqual(copies, ["start\nmiddle\nbefore\nnew first\nthree\nfour\nreply"]);
+});
+
+it("keeps dragging between surviving endpoints when intermediate rows fold", async (t) => {
+	const labels = ["header", "start", "tool1", "tool2", "tool3", "reply\nbody\nend"];
+	const { terminal, list, rows, copies } = await mount(t, labels);
+	terminal.sendInput("\x1b[<0;1;2M");
+	terminal.sendInput("\x1b[<32;3;3M");
+	for (let step = 0; step < 5; step++) {
+		t.mock.timers.tick(50);
+		await terminal.waitForRender();
+	}
+	assert.deepEqual(terminal.getViewport(), ["reply", "body", "end"]);
+	assert.equal(terminal.getCellStyle(0, 0).inverse, true);
+	const folded = rows(labels);
+	folded.splice(2, 3, { key: "summary", component: rows(["folded tools"])[0]!.component });
+	list.setRows(folded);
+	await terminal.waitForRender();
+	terminal.sendInput("\x1b[<32;2;2M");
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(0, 0).inverse, true);
+	assert.equal(terminal.getCellStyle(2, 1).inverse, false);
+	terminal.sendInput("\x1b[<0;2;2m");
+	assert.deepEqual(copies, ["start\nfolded tools\nreply\nbo"]);
+});
+
 it("fills never-painted gaps lazily without rendering the painted endpoints", async (t) => {
 	const { terminal, list, copies, rendered } = await mount(t, ["a", "b", "c", "d", "e", "f", "g", "h"]);
 	terminal.sendInput("\x1b[<0;1;1M");

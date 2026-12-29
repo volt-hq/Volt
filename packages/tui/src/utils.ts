@@ -622,6 +622,15 @@ export function decorateCells(line: string, ranges: readonly CellDecoration[]): 
 	let column = 0;
 	let rangeIndex = 0;
 	let restore = false;
+	// An ANSI boundary splits a text run, not the decoration covering its graphemes.
+	let active: CellDecoration | undefined;
+	const endDecoration = (): void => {
+		if (active?.style === "selection") {
+			result += "\x1b[27m";
+			restore = true;
+		}
+		active = undefined;
+	};
 	let i = 0;
 	while (i < line.length) {
 		const ansi = extractAnsiCode(line, i);
@@ -635,7 +644,6 @@ export function decorateCells(line: string, ranges: readonly CellDecoration[]): 
 		let end = i + 1;
 		while (end < line.length && !extractAnsiCode(line, end)) end++;
 		let start = i;
-		let active: CellDecoration | undefined;
 		const flush = (until: number): void => {
 			if (until === start) return;
 			if (restore) result += tracker.getSgrCodes();
@@ -646,10 +654,6 @@ export function decorateCells(line: string, ranges: readonly CellDecoration[]): 
 			} else if (active.style === "selection") {
 				// Keep inverse through embedded styles, including a search callback's resets.
 				result += `\x1b[7m${text}`;
-				if (column >= active.end || until === line.length) {
-					result += "\x1b[27m";
-					restore = true;
-				}
 			} else {
 				const styled = active.style(text);
 				result += styled;
@@ -668,11 +672,14 @@ export function decorateCells(line: string, ranges: readonly CellDecoration[]): 
 			const next = range && range.start <= column && column + width <= range.end ? range : undefined;
 			if (next !== active) {
 				flush(i + index);
+				// A wide glyph can leave the range before its nominal end column.
+				endDecoration();
 				active = next;
 			}
 			column += width;
 		}
 		flush(end);
+		if (active && (column >= active.end || end === line.length)) endDecoration();
 		i = end;
 	}
 	return result;
