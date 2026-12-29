@@ -6,6 +6,7 @@ use crate::{
     journal,
     wire::{self, Value, object},
 };
+use iroh::SecretKey;
 use std::{
     collections::{BTreeMap, HashSet},
     fs, io,
@@ -74,7 +75,7 @@ pub struct State {
     pub settings: Value,
     pub devices: Devices,
     pairings: Pairings,
-    identity: Option<Value>,
+    identity: Option<SecretKey>,
     pub ttl: i64,
 }
 
@@ -178,8 +179,18 @@ impl State {
             return None;
         }
         let devices = Devices::decode(value)?;
-        let identity = value.get("irohSecretKey").cloned();
-        if identity.as_ref().is_some_and(|key|!matches!(key,Value::Array(bytes) if bytes.len()==32 && bytes.iter().all(|v|matches!(v,Value::Number(0..=255))))){return None;}
+        let identity = match value.get("irohSecretKey") {
+            None => None,
+            Some(Value::Array(bytes)) if bytes.len() == 32 => {
+                let mut key = [0; 32];
+                for (byte, value) in key.iter_mut().zip(bytes) {
+                    let Value::Number(n) = value else { return None };
+                    *byte = u8::try_from(*n).ok()?;
+                }
+                Some(SecretKey::from_bytes(&key))
+            }
+            _ => return None,
+        };
         let pairings = Pairings::decode(value)?;
         let settings = authority::settings(value.get("settings"))?;
         let Value::Number(ttl) = *settings.get("detachedRuntimeTtlMs")? else {
@@ -342,7 +353,8 @@ impl State {
         self.pairings.encode(&mut data);
         self.devices.encode(&mut data);
         if let Some(identity) = &self.identity {
-            data.set("irohSecretKey", identity.clone());
+            let bytes = identity.to_bytes().map(|b| Value::Number(i64::from(b)));
+            data.set("irohSecretKey", Vec::from(bytes));
         }
         // Count the final snapshot, including defaults added during load.
         if wire::value_count(&data) > wire::MAX_VALUES {
@@ -354,6 +366,42 @@ impl State {
         next.save().map_err(|_| "storage_error")?;
         *self = next;
         Ok(())
+    }
+    pub fn iroh_key(&self) -> io::Result<SecretKey> {
+        let key = self.identity.clone().unwrap_or_else(SecretKey::generate);
+        let id = key.public().to_string();
+        for (record, field) in [
+            ("relayCredential", "endpointNodeId"),
+            ("relayCredentialClaim", "hostNodeId"),
+        ] {
+            if let Some(expected) = self.settings.get(record).and_then(|v| v.string(field))
+                && expected != id
+            {
+                return Err(io::Error::other("Iroh identity does not match relay state"));
+            }
+        }
+        Ok(key)
+    }
+    pub fn iroh_port(&self) -> Option<u16> {
+        match self.settings.get("irohBindPort") {
+            Some(Value::Number(port @ 1..=65535)) => Some(*port as u16),
+            _ => None,
+        }
+    }
+    // Publish the key and actual port together, against the latest control-loop state.
+    pub fn persist_iroh(&mut self, key: SecretKey, port: u16) -> Result<(), &'static str> {
+        if let Some(saved) = &self.identity {
+            if saved.public() != key.public() {
+                return Err("iroh_identity_changed");
+            }
+            if self.iroh_port() == Some(port) {
+                return Ok(());
+            }
+        }
+        let mut next = self.clone();
+        next.identity = Some(key);
+        next.settings.set("irohBindPort", i64::from(port));
+        self.commit(next)
     }
     pub fn setting(&mut self, key: &str, value: impl Into<Value>) -> Result<(), &'static str> {
         let mut next = self.clone();

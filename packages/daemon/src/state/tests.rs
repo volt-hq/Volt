@@ -190,6 +190,31 @@ fn pairing_times_round_trip_as_finite_numbers_but_device_times_are_integers() {
 }
 
 #[test]
+fn iroh_identity_must_match_the_saved_credential_and_claim() {
+    let p = Profile::new();
+    let mut data = p.snapshot();
+    data.set("irohSecretKey", vec![Value::Number(17); 32]);
+    let id = SecretKey::from_bytes(&[17; 32]).public();
+    for (name, field, mut record) in [
+        ("relayCredential", "endpointNodeId", credential()),
+        ("relayCredentialClaim", "hostNodeId", claim()),
+    ] {
+        let mut settings = object! {"detachedRuntimeTtlMs":60000};
+        settings.set(name, record.clone());
+        data.set("settings", settings.clone());
+        p.write(&data);
+        assert!(p.load().iroh_key().is_err());
+        assert!(p.snapshot() == data);
+
+        record.set(field, id.to_string());
+        settings.set(name, record);
+        data.set("settings", settings);
+        p.write(&data);
+        assert_eq!(p.load().iroh_key().unwrap().public(), id);
+    }
+}
+
+#[test]
 fn preserves_remote_settings_through_local_writes_and_drops_invalid_bind_ports() {
     let p = Profile::new();
     let mut data = p.snapshot();

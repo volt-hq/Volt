@@ -85,6 +85,19 @@ Expect the [same status and exit code](#verify-rebuild-and-switch-back) as for a
 
 Both implementations use `daemon/voltd.lock` and the worker lifetime gate. A second starter probes the published endpoint for up to 500 ms. It exits 3 for an authenticated, healthy daemon, 5 for a proven protocol mismatch, or 6 when startup is still contended (#395). The Cargo version is the version reported in the pidfile and on the wire. The process tests check it against the source client.
 
+## Loopback Iroh transport
+
+To try native Iroh, set `VOLT_IROH_RELAY_MODE=disabled` **before starting** the Rust daemon with a separate test profile. In Bash, prefix the foreground `cargo run` command above with that assignment. In PowerShell, use `$env:VOLT_IROH_RELAY_MODE = "disabled"`. Unset or other modes leave the endpoint off.
+
+The endpoint listens on `127.0.0.1` only, without relays or discovery. It saves the 32-byte `irohSecretKey` and `settings.irohBindPort` together in `daemon/state.json` before accepting `volt/1` connections. It reuses the identity and retries a busy port before saving a replacement. Do not share the state file. A bind or save failure leaves local control running; check `daemon/voltd.log` for warnings.
+
+This tests QUIC, **not phone access**. The daemon closes connections with `iroh_unavailable` after the transport handshake, accepts no application streams and still reports phone transport as unavailable. To verify without starting a daemon on your profile, run from `packages/daemon`:
+
+```sh
+cargo test --locked --bin voltd iroh_transport::
+cargo test --locked --test daemon loopback_iroh
+```
+
 ## Boundary
 
 Rust owns the local endpoint, control protocol 11, one-use worker admission, worker processes, assignment and retention, trust-question routing, local relay tickets, workspace registration and generation tracking. A relay forwards conversation protocol 1 bytes without decoding them. The existing TypeScript worker still owns project trust decisions, extensions, the session writer and providers.
@@ -119,7 +132,9 @@ cargo test --locked -- --include-ignored --test-threads=3
 cargo package --locked --allow-dirty --target-dir target/package-check
 ```
 
-Native tests cover stuck closes and retention races (#1490), authority escalation (#1495), orphan survival (#1616), extension process fallback and handoff, and offline authority records. The process regressions in `tests/daemon.rs` run the actual Cargo binary with temporary profiles. They include the stranded checkout binding (#83), stored fork lineage (#585), trusted and untrusted project stores (#1127), a real terminal reconnecting after the daemon stops during a held move (#1814), renaming a detached sibling (#1844) and restart recovery of an archived checkout. `--include-ignored` also runs source-only session-store tests in `src/checkout/tests/recovery.rs` and `src/workers/tests.rs`, including an exclusive worker claiming a stored session and creating a worktree with its exact reference. Use `cargo test --locked --bin voltd` without that flag for native tests outside the monorepo. `tests/client.mjs` drives the existing Volt clients; `tests/probe.mjs` uses Volt's control proofs to test concurrent startup. Both require the surrounding checkout. No provider requests are made. Keep the package verification target separate so artifacts built from the extracted archive cannot be reused as the daemon under test. The archive contains the Rust sources and native unit tests, not the checkout-dependent peer or benchmark drivers.
+Native tests cover stuck closes and retention races (#1490), authority escalation (#1495), orphan survival (#1616), extension process fallback and handoff, and offline authority records. The process regressions in `tests/daemon.rs` run the actual Cargo binary with temporary profiles. They include the stranded checkout binding (#83), stored fork lineage (#585), trusted and untrusted project stores (#1127), a real terminal reconnecting after the daemon stops during a held move (#1814), renaming a detached sibling (#1844) and restart recovery of an archived checkout. `--include-ignored` also runs source-only session-store tests in `src/checkout/tests/recovery.rs` and `src/workers/tests.rs`, including an exclusive worker claiming a stored session and creating a worktree with its exact reference. Use `cargo test --locked --bin voltd` without that flag for native tests outside the monorepo. `tests/client.mjs` drives the existing Volt clients; `tests/probe.mjs` uses Volt's control proofs to test concurrent startup. Both require the surrounding checkout. No provider requests are made. The archive contains the Rust sources and native unit tests, not the checkout-dependent peer or benchmark drivers.
+
+Use the locked checkout build for Iroh tests. It pins Volt's Iroh 1.7.0 fork at the same revision as `@hansjm10/volt-iroh` 1.1.1-volt.8. `cargo package` replaces Git dependencies with registry versions, so the archive is a packaging check only. Keep its verification target separate.
 
 ### Shared daemon integration tests
 

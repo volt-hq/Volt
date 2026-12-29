@@ -27,6 +27,7 @@ pub enum Event {
     InvalidFrame(Id),
     Closed(Id),
     RelayEnded(String),
+    IrohBound(crate::iroh_transport::Binding),
 }
 
 pub fn listen(listener: Listener, events: Sender, done: Arc<AtomicBool>) -> thread::JoinHandle<()> {

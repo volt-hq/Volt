@@ -23,6 +23,7 @@ impl Fixture {
             .arg("--agent-dir")
             .arg(self.root.join("agent"))
             .env("VOLT_DAEMON_INHERIT_ENV", "1")
+            .env_remove("VOLT_IROH_RELAY_MODE")
             .env("VOLT_SYSTEM_TEMP_DIR", self.root.join("unrelated-temp"))
             .stdin(Stdio::null());
         command
@@ -359,6 +360,20 @@ fn unavailable_transport_refuses_pairing_with_status_guidance() {
     let mut f = Fixture::new("no-transport");
     f.start();
     f.client("no-transport");
+    f.stopped();
+}
+
+#[test]
+fn loopback_iroh_publishes_v1_state_without_enabling_phone_access() {
+    let mut f = Fixture::new("loopback");
+    f.daemon = Some(
+        f.command()
+            .env("VOLT_IROH_RELAY_MODE", "disabled")
+            .spawn()
+            .unwrap(),
+    );
+    f.wait_for(|f| f.root.join("agent/daemon/voltd.pid").is_file());
+    f.client("loopback");
     f.stopped();
 }
 

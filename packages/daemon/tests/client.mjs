@@ -215,7 +215,22 @@ if (scenario === "preferences" || scenario === "restored") {
 	assert.deepEqual(status.clients, []);
 	assert.ok(status.revokedClients[0].rePairApprovedAtMs);
 	assert.equal(parseVoltdState(JSON.parse(readFileSync(statePath, "utf8"))).revokedClients[0].rpcGrant.revision, 2);
-} else if (scenario === "no-transport") {
+} else if (scenario === "no-transport" || scenario === "loopback") {
+	const readState = () => parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+	if (scenario === "loopback") {
+		// Local readiness does not wait for the asynchronous UDP bind.
+		const deadline = Date.now() + 5000;
+		while (readState().settings.irohBindPort === undefined && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		const { irohSecretKey, settings } = readState();
+		assert.equal(irohSecretKey?.length, 32);
+		assert.ok(settings.irohBindPort);
+	} else {
+		const state = readState();
+		assert.equal(state.irohSecretKey, undefined);
+		assert.equal(state.settings.irohBindPort, undefined);
+	}
 	const { remoteTransport } = await cli.request({ type: "status" });
 	assert.equal(remoteTransport.state, "unavailable");
 	for (const request of [

@@ -4,6 +4,7 @@ mod control;
 mod devices;
 mod environment;
 mod instance;
+mod iroh_transport;
 mod journal;
 mod lifecycle;
 mod lock;
@@ -407,6 +408,7 @@ impl Host {
         let mut last_sweep = Instant::now();
         let mut last_checkout_sweep = Instant::now();
         let mut drain = None;
+        let mut iroh = iroh_transport::start(&self.state, &self.instance.dir, self.events.clone());
         while serving(drain.map(|t: Instant| t.elapsed()), !self.workers.empty()) {
             if self.stopping.is_none() && last_sweep.elapsed() >= scratch::INTERVAL {
                 scratch::sweep(self.instance.dir.parent().unwrap());
@@ -437,7 +439,17 @@ impl Host {
                     }
                 }
                 Ok(Event::RelayEnded(id)) => self.workers.relays.expire(&self.peers, Some(&id)),
-                Ok(Event::Failure(e)) => return Err(e),
+                Ok(Event::IrohBound(binding)) => {
+                    if self.stopping.is_none() && !lifecycle::stopping() {
+                        binding.publish(&mut self.state, &self.instance.dir);
+                    }
+                }
+                Ok(Event::Failure(e)) => {
+                    if let Some(transport) = iroh {
+                        transport.shutdown();
+                    }
+                    return Err(e);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -484,6 +496,9 @@ impl Host {
             }
             if self.stopping.is_some() {
                 drain.get_or_insert_with(Instant::now);
+                if let Some(transport) = iroh.take() {
+                    transport.shutdown();
+                }
             }
         }
         self.workers.relays.shutdown();
