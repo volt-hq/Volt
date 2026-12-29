@@ -1244,8 +1244,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					box?.scrollView ?? box?.list,
 					down,
 					layout,
-					this.terminal.columns,
-					this.terminal.rows,
+					layout.width,
+					layout.height,
 					this.previousScreen,
 				);
 			}
@@ -1394,8 +1394,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.selection.handleMouseEvent(event, point, url, {
 			layout: this.currentLayout,
 			previousScreen: this.previousScreen,
-			terminalColumns: this.terminal.columns,
-			terminalRows: this.terminal.rows,
+			terminalColumns: this.currentLayout?.width ?? Math.max(1, Math.floor(this.terminal.columns)),
+			terminalRows: this.currentLayout?.height ?? Math.max(1, Math.floor(this.terminal.rows)),
 			requestRender: () => this.requestRender(),
 			onAutoScrollStep: (scroller, direction) => {
 				const profile = tuiProfiles.get(this.terminal);
@@ -1563,7 +1563,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const dragPointer = this.selection.activeDragPointer;
 		const extension = this.selection.previewAutoScroll(nextLayout, this.previousScreen);
-		screenFrame = this.selection.applyHighlight(screenFrame, nextLayout, extension, this.terminal.columns);
+		screenFrame = this.selection.applyHighlight(screenFrame, nextLayout, extension, nextLayout.width);
 		screenFrame = this.compositeFlashes(screenFrame, width, height, nextLayout.root.links);
 		this.recordGeneratedLines(screenFrame.lines.length);
 

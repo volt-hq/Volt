@@ -888,3 +888,202 @@ it("retains painted anchor lines when the anchor scrolls offscreen before the fi
 	await terminal.waitForRender();
 	assert.deepEqual(copies, ["ne\ntwo\nthree\nfour\nfiv"]);
 });
+
+it("keeps a zero-height anchor pinned to its own key across drag reversals and neighbor mutations", async (t) => {
+	const entries = [
+		{ key: "0", text: "A0_top" },
+		{ key: "1", text: "B0_mid" },
+		{ key: "2", text: "C0_bot" },
+	];
+	const terminal = new VirtualTerminal(20, 5);
+	const copies: string[] = [];
+	const buildRows = (): VirtualListRow[] =>
+		entries.map((entry) => ({
+			key: entry.key,
+			component: {
+				render: () => createRenderFrame(entry.text.length > 0 ? entry.text.split("\n") : []),
+				invalidate() {},
+			},
+		}));
+	const list = new VirtualList(buildRows());
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copySelection: async (text) => {
+			copies.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(list);
+	tui.start();
+	t.after(() => {
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+	await terminal.waitForRender();
+
+	// Drag upward from "1" (y=2) to "0" (y=1), shrink "1" to 0 lines, grow "0" by a line, then reverse down to "2".
+	terminal.sendInput("\x1b[<0;2;2M");
+	terminal.sendInput("\x1b[<32;3;1M");
+	await terminal.waitForRender();
+
+	entries[1]!.text = "";
+	list.markDirty("1");
+	await terminal.waitForRender();
+
+	entries[0]!.text = "A0_top\nA1_extra";
+	list.markDirty("0");
+	await terminal.waitForRender();
+
+	// Reversing downward to "C0_bot" (now at y=3, col 2 -> "C0_") must not leak "A1_extra" from row "0".
+	terminal.sendInput("\x1b[<32;3;3M");
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(0, 0).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 2).inverse, true);
+
+	terminal.sendInput("\x1b[<0;3;3m");
+	await terminal.waitForRender();
+	assert.deepEqual(copies, ["C0_"]);
+
+	// Forward drag from restored "1" to "2", shrink "1" to 0 lines, reverse up to "0", and remove unrelated "2".
+	entries[0]!.text = "A0_top";
+	entries[1]!.text = "B0_mid";
+	list.markDirty("0");
+	list.markDirty("1");
+	await terminal.waitForRender();
+
+	terminal.sendInput("\x1b[<0;2;2M");
+	terminal.sendInput("\x1b[<32;2;3M");
+	await terminal.waitForRender();
+
+	entries[1]!.text = "";
+	list.markDirty("1");
+	await terminal.waitForRender();
+
+	entries.splice(2, 0, { key: "1b", text: "inserted_below" });
+	list.setRows(buildRows());
+	await terminal.waitForRender();
+
+	// Reversing up to "A0_top" col 2 ("_top") must neither include "1b" nor cancel when "2" disappears.
+	terminal.sendInput("\x1b[<32;3;1M");
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(2, 0).inverse, true);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, false);
+
+	entries.pop();
+	list.setRows(buildRows());
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(2, 0).inverse, true);
+
+	terminal.sendInput("\x1b[<0;3;1m");
+	await terminal.waitForRender();
+	assert.deepEqual(copies, ["C0_", "_top"]);
+});
+
+it("keeps an active drag alive and captured when selected lines collapse mid-gesture", async (t) => {
+	const labels = ["L0\nL1\nL2\nL3", "after"];
+	const mouseEvents: string[] = [];
+	const copies: string[] = [];
+	const terminal = new VirtualTerminal(20, 6);
+	const list = new VirtualList(
+		labels.map((_, i) => ({
+			key: String(i),
+			component: {
+				render: () => createRenderFrame(labels[i]!.length > 0 ? labels[i]!.split("\n") : []),
+				invalidate() {},
+				handleMouse(event) {
+					mouseEvents.push(`${event.kind}:${i}`);
+					return false;
+				},
+			},
+		})),
+	);
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copySelection: async (text) => {
+			copies.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(list);
+	tui.start();
+	t.after(() => {
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+	await terminal.waitForRender();
+
+	// Drag across L2..L3 inside row "0" while keeping the button pressed.
+	terminal.sendInput("\x1b[<0;1;3M");
+	terminal.sendInput("\x1b[<32;2;4M");
+	await terminal.waitForRender();
+	mouseEvents.length = 0;
+
+	// Collapse L2..L3 away while the button is still held: highlight clears, but the gesture stays captured and alive.
+	labels[0] = "L0\nL1";
+	list.markDirty("0");
+	await terminal.waitForRender();
+	for (let y = 0; y < 6; y++) assert.equal(terminal.getCellStyle(0, y).inverse, false);
+
+	// Continuing the drag down onto "after" (now at y=3, col 2 -> "aft") stays captured and selects "aft".
+	terminal.sendInput("\x1b[<32;3;3M");
+	await terminal.waitForRender();
+	assert.deepEqual(mouseEvents, []);
+	assert.equal(terminal.getCellStyle(0, 0).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 2).inverse, true);
+
+	terminal.sendInput("\x1b[<0;3;3m");
+	await terminal.waitForRender();
+	assert.deepEqual(copies, ["aft"]);
+});
+
+it("clamps initialRange during word drags when the anchor row shrinks and regrows before release", async (t) => {
+	const labels = ["L0_top\nL1\nL2\nword3", "below_word"];
+	const copies: string[] = [];
+	const terminal = new VirtualTerminal(20, 6);
+	const list = new VirtualList(
+		labels.map((_, i) => ({
+			key: String(i),
+			component: { render: () => createRenderFrame(labels[i]!.split("\n")), invalidate() {} },
+		})),
+	);
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copySelection: async (text) => {
+			copies.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(list);
+	tui.start();
+	t.after(() => {
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+	await terminal.waitForRender();
+
+	// Double-click and hold on "word3" (y=4), then drag down to "below_word" (y=5).
+	terminal.sendInput("\x1b[<0;2;4M");
+	terminal.sendInput("\x1b[<0;2;4m");
+	terminal.sendInput("\x1b[<0;2;4M");
+	terminal.sendInput("\x1b[<32;2;5M");
+	await terminal.waitForRender();
+
+	// Shrink row "0" to 1 line, then regrow it to 4 lines while the button remains held.
+	labels[0] = "L0_top";
+	list.markDirty("0");
+	await terminal.waitForRender();
+
+	labels[0] = "L0_top\nNEW1\nNEW2\nNEW3";
+	list.markDirty("0");
+	await terminal.waitForRender();
+
+	// NEW1..NEW3 and below_word are highlighted; releasing without further motion copies the exact highlighted lines.
+	assert.equal(terminal.getCellStyle(0, 0).inverse, false);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, true);
+	assert.equal(terminal.getCellStyle(0, 2).inverse, true);
+	assert.equal(terminal.getCellStyle(0, 3).inverse, true);
+	assert.equal(terminal.getCellStyle(0, 4).inverse, true);
+
+	terminal.sendInput("\x1b[<0;2;5m");
+	await terminal.waitForRender();
+	assert.deepEqual(copies, ["NEW1\nNEW2\nNEW3\nbelow_word"]);
+});
