@@ -25,6 +25,45 @@ pub struct Grant {
     pub catalog: Vec<Value>,
 }
 
+// Keep the actual grant with the relay, not mutable display or last-seen fields.
+#[derive(Clone, PartialEq)]
+pub struct Authority {
+    pub node: String,
+    pub workspace: String,
+    pub generation: i64,
+    pub rpc: Value,
+    tools: Option<String>,
+}
+
+impl Authority {
+    pub fn allowed_tools(&self) -> String {
+        self.tools
+            .clone()
+            .unwrap_or_else(|| super::DEFAULT_TOOLS.join(","))
+    }
+
+    pub fn policy(&self, workspace: &Workspace, global: &Value) -> Value {
+        let blocked = workspace.tools_blocked
+            || !matches!(global.get("toolsBlockedBy"), Some(Value::Array(keys)) if keys.is_empty());
+        let Some(Value::Array(denied)) = global.get("denyTools") else {
+            unreachable!()
+        };
+        let tools = self
+            .allowed_tools()
+            .split(',')
+            .filter(|name| !blocked && !name.is_empty())
+            .map(Value::from)
+            .filter(|name| !denied.contains(name))
+            .collect::<Vec<_>>();
+        let mut policy =
+            object! {"tools":tools,"allowUnlistedExtensionTools":!blocked && self.tools.is_none()};
+        if !denied.is_empty() {
+            policy.set("denyTools", denied.clone());
+        }
+        policy
+    }
+}
+
 pub fn secret_hash(secret: &str) -> String {
     let digest = Sha256::digest(secret.as_bytes());
     format!("sha256:{}", proof::encode(&digest))
@@ -142,6 +181,49 @@ fn availability(workspace: &Workspace) -> &'static str {
 }
 
 impl Devices {
+    pub fn authority(&self, node: &str, workspace: &Workspace) -> Option<Authority> {
+        let client = self
+            .clients
+            .iter()
+            .find(|c| c.string("nodeId") == Some(node))?;
+        if workspace.local || !allowed(client, workspace) {
+            return None;
+        }
+        Some(Authority {
+            node: node.to_owned(),
+            workspace: workspace.name.clone(),
+            generation: workspace.generation,
+            rpc: client.get("rpcGrant")?.clone(),
+            tools: client
+                .string("allowedTools")
+                .and_then(super::custom_tools)
+                .map(|names| names.join(",")),
+        })
+    }
+
+    pub fn last_session(&self, node: &str, workspace: &str) -> Option<&str> {
+        self.clients
+            .iter()
+            .find(|c| c.string("nodeId") == Some(node))?
+            .get("lastSessionIdByWorkspace")?
+            .string(workspace)
+    }
+
+    pub fn remember(&mut self, node: &str, workspace: &str, session: &str) {
+        if let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|c| c.string("nodeId") == Some(node))
+        {
+            let mut last = client
+                .get("lastSessionIdByWorkspace")
+                .cloned()
+                .unwrap_or_else(|| object! {});
+            last.set(workspace, session);
+            client.set("lastSessionIdByWorkspace", last);
+        }
+    }
+
     // Never accept a node id from the JSON hello. Only the authenticated
     // transport identity may select a client, revocation or re-pair approval.
     pub fn admit(

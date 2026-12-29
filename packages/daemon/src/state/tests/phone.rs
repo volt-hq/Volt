@@ -225,6 +225,47 @@ fn catalog_hides_local_workspaces_and_rescanning_never_upgrades_a_grant() {
 }
 
 #[test]
+fn relay_grant_survives_session_selection_but_not_access_or_workspace_changes() {
+    let p = Profile::new();
+    let mut state = seed(&p, vec![ticket()]);
+    state.admit_phone(NODE, &hello(), || true).unwrap();
+    let ws = state.workspaces.iter().find(|w| w.name == "ws").unwrap();
+    let grant = state.devices.authority(NODE, ws).unwrap();
+    let mut policy = object! {"denyTools":vec![], "toolsBlockedBy":vec![]};
+    assert!(
+        grant.policy(ws, &policy)
+            == object! {"tools":vec![Value::from("read")], "allowUnlistedExtensionTools":false}
+    );
+    policy.set("denyTools", vec![Value::from("read")]);
+    assert!(grant.policy(ws, &policy).get("tools") == Some(&Value::Array(vec![])));
+    state.remember_phone_session(&grant, "phone-log");
+    let mut state = p.load();
+    assert_eq!(state.devices.last_session(NODE, "ws"), Some("phone-log"));
+    assert!(state.phone_workspace(&grant).is_some());
+    state.administer(&object! {"id":"u","type":"client_access_update","clientNodeId":NODE,"expectedRevision":1,"access":"full"}).unwrap();
+    assert!(state.phone_workspace(&grant).is_none());
+    let ws = state.workspaces.iter().find(|w| w.name == "ws").unwrap();
+    let current = state.devices.authority(NODE, ws).unwrap();
+    assert!(
+        current
+            .policy(ws, &policy)
+            .get("allowUnlistedExtensionTools")
+            == Some(&Value::Bool(true))
+    );
+    let mut blocked = ws.clone();
+    blocked.tools_blocked = true;
+    assert!(
+        current.policy(&blocked, &policy)
+            == object! {"tools":vec![],"allowUnlistedExtensionTools":false,"denyTools":vec![Value::from("read")]}
+    );
+    state.remove("ws").unwrap();
+    state
+        .register("ws", p.repo.to_str().unwrap(), false)
+        .unwrap();
+    assert!(state.phone_workspace(&current).is_none());
+}
+
+#[test]
 fn repair_requires_a_current_approval_and_a_fresh_ticket_and_advances_the_revision() {
     let p = Profile::new();
     let mut previous = client();

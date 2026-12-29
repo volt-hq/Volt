@@ -117,6 +117,36 @@ pub fn lookup(command: &[OsString], store: &Path, sid: &str) -> Option<Location>
     (directory(&location.cwd)? == location.cwd).then_some(location)
 }
 
+fn source_runtime(command: &[OsString], agent: &Path, module: &str) -> Option<Command> {
+    let [_, launcher] = command else { return None };
+    let launcher = Path::new(launcher);
+    if !launcher.is_absolute() || launcher.file_name()? != "run-coding-agent-source.mjs" {
+        return None;
+    }
+    let root = launcher.parent()?.parent()?.join("packages/coding-agent");
+    let mut cmd = runtime(command, module)?;
+    cmd.current_dir(root)
+        .env("VOLT_CODING_AGENT_DIR", agent)
+        .env("VOLT_SYSTEM_TEMP_DIR", agent.join("tmp"));
+    Some(cmd)
+}
+
+pub fn phone(
+    command: &[OsString],
+    agent: &Path,
+    root: &str,
+    cwd: &str,
+    target: &str,
+    requested: Option<&str>,
+) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, include_str!("phone.mjs"))?;
+    cmd.arg(root).arg(cwd).arg(target);
+    if let Some(id) = requested {
+        cmd.arg(id);
+    }
+    run(&mut cmd, Duration::from_secs(10))
+}
+
 pub fn fork(
     command: &[OsString],
     agent: &Path,
@@ -125,20 +155,8 @@ pub fn fork(
     store: &Path,
     sid: &str,
 ) -> Option<Value> {
-    let [_, launcher] = command else { return None };
-    let launcher = Path::new(launcher);
-    if !launcher.is_absolute() || launcher.file_name()? != "run-coding-agent-source.mjs" {
-        return None;
-    }
-    let root = launcher.parent()?.parent()?.join("packages/coding-agent");
-    let mut cmd = runtime(command, include_str!("fork.mjs"))?;
-    cmd.current_dir(root)
-        .env("VOLT_CODING_AGENT_DIR", agent)
-        .env("VOLT_SYSTEM_TEMP_DIR", agent.join("tmp"))
-        .arg(source.to_string())
-        .arg(cwd)
-        .arg(store)
-        .arg(sid);
+    let mut cmd = source_runtime(command, agent, include_str!("fork.mjs"))?;
+    cmd.arg(source.to_string()).arg(cwd).arg(store).arg(sid);
     let created = run(&mut cmd, Duration::from_secs(15))?;
     let stored = lookup(command, store, sid)?;
     (stored.reference == created && stored.cwd == cwd).then_some(created)

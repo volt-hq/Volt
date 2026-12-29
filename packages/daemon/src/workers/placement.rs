@@ -81,7 +81,8 @@ impl Registry {
                 (2, "generation")
             } else if w.stopping.is_some() {
                 (3, "retiring")
-            } else if w.exclusive.is_some()
+            } else if w.origin != "tui"
+                || w.exclusive.is_some()
                 || first.is_some_and(|s| {
                     s.spec
                         .get("session")
@@ -143,7 +144,7 @@ impl Registry {
                 }
             }
         }
-        let mut details = object! {"workerId":w.id.as_str(),"origin":"tui","sessionId":session,"workspaceGeneration":w.workspace.generation,"reason":reason,"waited":waited,
+        let mut details = object! {"workerId":w.id.as_str(),"origin":w.origin,"sessionId":session,"workspaceGeneration":w.workspace.generation,"reason":reason,"waited":waited,
         "workspaceOccupancy":object!{"workers":workers,"conversations":conversations,"detachedIdle":idle}};
         let kind = if matches!(reason, "live" | "shared_startup") {
             details.set("conversations", w.sessions.len() as i64);
@@ -192,6 +193,7 @@ impl Registry {
                 && first.spec.get("terminalEnv").is_some();
             let existing = self.workers.iter().position(|w| {
                 w.live()
+                    && w.origin == "tui"
                     && w.exclusive.is_none()
                     && w.workspace.generation == workspace.generation
                     && w.sessions.len() + queued.len() <= CAPACITY
@@ -207,7 +209,7 @@ impl Registry {
                     self.workers.iter().any(|w| w.id == id)
                 });
                 let Ok(worker) =
-                    Worker::launch(&self.command, instance, workspace, config, env, None)
+                    Worker::launch(&self.command, instance, workspace, "tui", config, env, None)
                 else {
                     for s in &mut queued {
                         s.fail(peers, "worker_failed", "Could not start another worker");

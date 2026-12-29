@@ -2,6 +2,8 @@
 //! offer issued to the worker. Neither end ever sees the other end's token.
 use crate::{
     control::{Event, Id, Input, Peer, Sender},
+    devices::pairing::Authority,
+    iroh_transport::Conversation,
     journal, proof,
     transport::Stream,
     wire::{Value, object},
@@ -18,12 +20,31 @@ use std::{
 };
 
 const LIFETIME: Duration = Duration::from_secs(10);
+// A redeemed phone relay owns two blocking socket pumps.
+const MAX_PHONE_RELAYS: usize = 64;
 
 #[derive(Default)]
 struct Traffic {
     up: AtomicU64,
     down: AtomicU64,
     reason: OnceLock<&'static str>,
+}
+
+mod bridge;
+pub use bridge::Bridge;
+
+enum Client {
+    Tui(Stream),
+    Phone(tokio::sync::oneshot::Sender<()>),
+}
+
+impl Client {
+    fn shutdown(&self) {
+        // Dropping the phone sender cancels both async directions.
+        if let Self::Tui(stream) = self {
+            stream.shutdown();
+        }
+    }
 }
 
 enum Phase {
@@ -35,8 +56,12 @@ enum Phase {
         token: String,
         terminal: Input,
     },
+    PhoneOffered {
+        token: String,
+        reply: tokio::sync::oneshot::Sender<Result<Bridge, Value>>,
+    },
     Connected {
-        terminal: Stream,
+        terminal: Client,
         worker: Stream,
         traffic: Arc<Traffic>,
         started: Instant,
@@ -49,6 +74,7 @@ pub struct Relay {
     worker_id: String,
     pub session: String,
     workspace: String,
+    phone: Option<Authority>,
     preamble: Value,
     phase: Phase,
     deadline: Instant,
@@ -61,8 +87,23 @@ pub struct Relays {
 }
 
 impl Relay {
+    fn end_phone(
+        &self,
+        dir: &std::path::Path,
+        id: &str,
+        peers: &HashMap<Id, Peer>,
+        reason: &'static str,
+    ) {
+        if let Phase::Connected { worker, .. } = &self.phase {
+            worker.shutdown();
+        }
+        self.event(dir, "relay_closed", id, Some(reason));
+        if let Some(peer) = peers.get(&self.worker) {
+            peer.send(object! {"type":"relay_closed","relayId":id,"reason":reason});
+        }
+    }
     fn event(&self, dir: &std::path::Path, kind: &'static str, key: &str, failure: Option<&str>) {
-        let mut details = object! {"workerId": self.worker_id.as_str(), "sessionId":self.session.as_str(), "relayId":key, "client":"tui"};
+        let mut details = object! {"workerId": self.worker_id.as_str(), "sessionId":self.session.as_str(), "relayId":key, "client":if self.phone.is_some() {"phone"} else {"tui"}};
         let mut error = None;
         if let Some(reason) = failure {
             let (up, down, elapsed) = if let Phase::Connected {
@@ -109,11 +150,77 @@ impl Relays {
                 session: session.to_owned(),
                 workspace: workspace.to_owned(),
                 preamble,
+                phone: None,
                 phase: Phase::Ticket { token, owner },
                 deadline: Instant::now() + LIFETIME,
             },
         );
         Ok(())
+    }
+    pub fn offer_phone(
+        &mut self,
+        worker: Id,
+        worker_id: &str,
+        peers: &HashMap<Id, Peer>,
+        session: &str,
+        open: Conversation,
+    ) -> Option<()> {
+        let key = format!("rl-{}", proof::uuid().ok()?);
+        let token = proof::token().ok()?;
+        let peer = peers.get(&worker)?;
+        let connection = open.preamble.string("connectionId")?;
+        let existing = self.entries.iter().find(|(_, r)| {
+            r.session == session
+                && r.phone
+                    .as_ref()
+                    .is_some_and(|auth| auth.node == open.auth.node)
+        });
+        if let Some((id, previous)) = existing {
+            if previous.preamble.string("connectionId") == Some(connection) {
+                open.reject("duplicate_conversation_connection");
+                return None;
+            }
+            let id = id.clone();
+            let previous = self.entries.remove(&id)?;
+            previous.end_phone(&self.journal_dir, &id, peers, "error");
+        } else if self.entries.values().filter(|r| r.phone.is_some()).count() >= MAX_PHONE_RELAYS {
+            open.reject("workspace_unavailable");
+            return None;
+        }
+        peer.send(object! {"type":"relay_offer","clientKind":"phone","relayId":key.as_str(),"relayToken":token.as_str(),
+            "workspaceName":open.auth.workspace.as_str(),"sessionId":session,"clientNodeId":open.auth.node.as_str(),
+            "connectionId":connection,"streamId":open.preamble.string("streamId")?});
+        let relay = Relay {
+            worker,
+            worker_id: worker_id.to_owned(),
+            session: session.to_owned(),
+            workspace: open.auth.workspace.clone(),
+            phone: Some(open.auth),
+            preamble: open.preamble,
+            phase: Phase::PhoneOffered {
+                token,
+                reply: open.reply,
+            },
+            deadline: Instant::now() + LIFETIME,
+        };
+        relay.event(&self.journal_dir, "relay_opened", &key, None);
+        self.entries.insert(key, relay);
+        Some(())
+    }
+    pub fn authority(&self, worker: Id, id: &str) -> Option<(&Authority, &str)> {
+        let relay = self.entries.get(id)?;
+        if relay.worker != worker
+            || !matches!(&relay.phase, Phase::Connected { terminal:Client::Phone(cancel), .. } if !cancel.is_closed())
+        {
+            return None;
+        }
+        Some((relay.phone.as_ref()?, &relay.session))
+    }
+    pub fn remote_count(&self, worker: Id) -> usize {
+        self.entries
+            .values()
+            .filter(|r| r.worker == worker && r.phone.is_some())
+            .count()
     }
     pub fn connected(&self) -> bool {
         self.entries
@@ -142,6 +249,12 @@ impl Relays {
             }
             let token = match &r.phase {
                 Phase::Ticket { token, .. } | Phase::Offered { token, .. } => token,
+                Phase::PhoneOffered { token, reply } => {
+                    if reply.is_closed() {
+                        return None;
+                    }
+                    token
+                }
                 Phase::Connected { .. } => return None,
             };
             proof::answer(
@@ -202,10 +315,30 @@ impl Relays {
                     true,
                 );
                 relay.phase = Phase::Connected {
-                    terminal: a,
+                    terminal: Client::Tui(a),
                     worker: b,
                     traffic,
                     started,
+                    exited: None,
+                };
+                id.to_owned()
+            }
+            Phase::PhoneOffered { reply, .. } => {
+                relay.preamble.set("relayId", id);
+                peer.send(relay.preamble.clone());
+                peer.finish();
+                let worker = input.get_ref().try_clone()?;
+                let traffic = Arc::new(Traffic::default());
+                let (cancel, stopped) = tokio::sync::oneshot::channel();
+                let bridge = Bridge::new(input, traffic.clone(), stopped);
+                reply
+                    .send(Ok(bridge))
+                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                relay.phase = Phase::Connected {
+                    terminal: Client::Phone(cancel),
+                    worker,
+                    traffic,
+                    started: Instant::now(),
                     exited: None,
                 };
                 id.to_owned()
@@ -215,11 +348,27 @@ impl Relays {
         self.entries.insert(key, relay);
         Ok(())
     }
+    pub fn revoke_phone(&mut self, node: &str, peers: &HashMap<Id, Peer>) {
+        self.entries.retain(|id, relay| {
+            if relay.phone.as_ref().is_none_or(|auth| auth.node != node) {
+                return true;
+            }
+            relay.end_phone(&self.journal_dir, id, peers, "error");
+            false
+        });
+    }
     // Stop accepting both halves of an outstanding offer at the instant
-    // authority is lost. The worker closes already established streams.
-    pub fn fence(&mut self, worker: Id) {
+    // authority is lost. The worker closes established local streams.
+    pub fn fence(&mut self, worker: Id, peers: &HashMap<Id, Peer>) {
         self.entries.retain(|id, r| {
-            if r.worker != worker || matches!(r.phase, Phase::Connected { .. }) {
+            if r.worker != worker {
+                return true;
+            }
+            if r.phone.is_some() {
+                r.end_phone(&self.journal_dir, id, peers, "workspace_unregistered");
+                return false;
+            }
+            if matches!(r.phase, Phase::Connected { .. }) {
                 return true;
             }
             if matches!(r.phase, Phase::Offered { .. }) {
@@ -240,9 +389,14 @@ impl Relays {
                 Phase::Ticket { owner, .. } => {
                     return !lost && peers.contains_key(owner) && r.deadline > Instant::now();
                 }
-                Phase::Offered { .. } if lost => "worker_exited",
-                Phase::Offered { .. } if r.deadline <= Instant::now() => "error",
-                Phase::Offered { .. } => return true,
+                Phase::PhoneOffered { reply, .. } if reply.is_closed() => "phone_disconnected",
+                Phase::Offered { .. } | Phase::PhoneOffered { .. } if lost => "worker_exited",
+                Phase::Offered { .. } | Phase::PhoneOffered { .. }
+                    if r.deadline <= Instant::now() =>
+                {
+                    "error"
+                }
+                Phase::Offered { .. } | Phase::PhoneOffered { .. } => return true,
                 Phase::Connected {
                     terminal,
                     worker,
@@ -256,6 +410,7 @@ impl Relays {
                         exited.get_or_insert_with(Instant::now);
                     }
                     if ended != Some(id)
+                        && !matches!(terminal, Client::Phone(cancel) if cancel.is_closed())
                         && exited.is_none_or(|t| t.elapsed() < Duration::from_secs(2))
                     {
                         return true;

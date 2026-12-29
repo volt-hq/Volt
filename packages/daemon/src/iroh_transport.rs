@@ -18,7 +18,7 @@ use tokio::{
 
 mod handshake;
 mod tickets;
-pub use handshake::{Admission, Phones};
+pub use handshake::{Admission, Conversation, Phones};
 
 #[cfg(test)]
 mod tests;
@@ -104,7 +104,7 @@ async fn bind(key: SecretKey, saved: Option<u16>) -> io::Result<Endpoint> {
             .secret_key(key.clone())
             .transport_config(
                 QuicTransportConfig::builder()
-                    .max_concurrent_bidi_streams(1u8.into())
+                    .max_concurrent_bidi_streams(8u8.into())
                     .max_concurrent_uni_streams(0u8.into())
                     .datagram_receive_buffer_size(None)
                     .build(),

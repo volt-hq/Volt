@@ -70,6 +70,8 @@ export interface DaemonHarnessOptions extends ClientHarnessOptions {
 
 interface TargetedHarnessOptions extends ClientHarnessOptions {
 	readonly implementation: DaemonImplementation;
+	/** Enable the Rust daemon's relay-disabled, loopback-only Iroh endpoint. */
+	readonly loopbackIroh?: boolean;
 	/** Run even the TypeScript daemon in its own process, with real workers. */
 	readonly restartable?: boolean;
 	readonly extensions?: never;
@@ -258,7 +260,13 @@ async function startHarnessDaemon(
 
 	try {
 		if (options.implementation === "rust" || options.restartable) {
-			const daemon = launchDaemonProcess(options.implementation, agentDir, workerEnv);
+			const daemon = launchDaemonProcess(
+				options.implementation,
+				agentDir,
+				options.implementation === "rust" && options.loopbackIroh
+					? { ...workerEnv, VOLT_IROH_RELAY_MODE: "disabled" }
+					: workerEnv,
+			);
 			child = daemon;
 			exited = new Promise<number>((resolve, reject) => {
 				daemon.once("error", reject);

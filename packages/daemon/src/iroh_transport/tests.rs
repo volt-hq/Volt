@@ -46,7 +46,11 @@ async fn negotiates_only_volt_and_refuses_application_access() {
     let control = thread::spawn(move || {
         let mut phones = Phones::default();
         while let Ok(Event::Phone(event)) = inbox.recv() {
-            phones.handle(event, &mut state, &Default::default());
+            assert!(
+                phones
+                    .handle(event, &mut state, &Default::default())
+                    .is_none()
+            );
             assert_eq!(phones.count(), 0);
         }
     });
@@ -61,7 +65,7 @@ async fn negotiates_only_volt_and_refuses_application_access() {
             (hello.replace("volt/1", "volt/2"), "protocol_mismatch"),
             (hello.replace("list_sessions", "unknown"), "invalid_conversation_target"),
             (hello.replace("workspaceDiscovery", r#"conversation":{"target":"last"},"workspaceDiscovery"#), "invalid_conversation_target"),
-            (hello.replace(r#""workspaceDiscovery":{"purpose":"list_sessions"}"#, r#""conversation":{"target":"last"}"#), "conversation_streams_unsupported"),
+            (hello.replace(r#""workspaceDiscovery":{"purpose":"list_sessions"}"#, r#""conversation":{"target":"last"}"#), "client_unknown"),
             (format!("{hello}{}", " ".repeat(16384)), "invalid_conversation_target"),
             (hello.to_owned(), "client_unknown"),
         ] {

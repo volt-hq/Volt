@@ -28,7 +28,7 @@ pub struct Workspace {
     pub path: String,
     pub generation: i64,
     pub local: bool,
-    tools_blocked: bool,
+    pub tools_blocked: bool,
 }
 impl Workspace {
     pub fn status(&self) -> Value {
@@ -77,6 +77,16 @@ pub struct State {
     pairings: Pairings,
     identity: Option<SecretKey>,
     pub ttl: i64,
+}
+
+// The phone's wire id must also be usable as a stored log id.
+pub fn phone_session_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
 pub fn valid_reference(r: &Value) -> bool {
@@ -466,6 +476,27 @@ impl State {
         }
         decision
     }
+    pub fn phone_workspace(&self, auth: &pairing::Authority) -> Option<&Workspace> {
+        let ws = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.name == auth.workspace && ws.generation == auth.generation)?;
+        (self.devices.authority(&auth.node, ws).as_ref() == Some(auth)).then_some(ws)
+    }
+    pub fn remember_phone_session(&mut self, auth: &pairing::Authority, sid: &str) {
+        if self.devices.last_session(&auth.node, &auth.workspace) == Some(sid) {
+            return;
+        }
+        let mut next = self.clone();
+        next.devices.remember(&auth.node, &auth.workspace, sid);
+        if self.commit(next).is_err() {
+            journal::log(
+                self.path.parent().unwrap(),
+                "warn",
+                "Could not remember last phone session",
+            );
+        }
+    }
     pub fn administer(&mut self, request: &Value) -> Result<Value, &'static str> {
         let mut next = self.clone();
         next.devices.apply(request, now())?;
@@ -790,6 +821,9 @@ impl State {
             .iter()
             .find(|t| t.string("workspaceName") == Some(name) && t.string("id") == Some(id))?
             .string("path")
+    }
+    pub fn checkout_session(&self, sid: &str) -> bool {
+        self.worktrees.iter().any(|tree| matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid))))
     }
     pub fn checkout(&self, cwd: &str) -> Option<&Value> {
         self.worktrees

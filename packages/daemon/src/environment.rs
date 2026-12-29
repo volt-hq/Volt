@@ -21,6 +21,31 @@ pub fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
         .env_remove("VOLT_SCRATCH_DIR");
     cmd
 }
+// A phone never supplies environment overrides. Keep daemon-only credentials
+// and terminal identity out of the agent process and all its child commands.
+pub fn phone_worker() -> Vars {
+    let mut vars = RESOLVED.get().cloned().unwrap_or_else(|| {
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect()
+    });
+    vars.retain(|name, _| {
+        !matches!(
+            name.to_ascii_uppercase().as_str(),
+            "VOLT_IROH_RELAY_AUTH_TOKEN"
+                | "VOLT_PUSH_RELAY_AUTH_TOKEN"
+                | "OSC7577_TOKEN"
+                | "VOLT_SCRATCH_DIR"
+                | "VOLT_CODING_AGENT_DIR"
+                | "VOLT_CODING_AGENT_SESSION_DIR"
+                | "WT_SESSION"
+                | "TERM_SESSION_ID"
+                | "ITERM_SESSION_ID"
+        )
+    });
+    vars
+}
+
 pub fn resolve(service: bool) -> Value {
     if std::env::var("VOLT_DAEMON_INHERIT_ENV")
         .is_ok_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))

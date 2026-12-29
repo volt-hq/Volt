@@ -1,6 +1,6 @@
 # voltd
 
-Development-only Rust implementation of Volt's local daemon. A source checkout can start it on demand. **TypeScript is still the default** and the only daemon shipped with Volt. Rust runs local conversations but does not provide phone access. See [what is not ported](#not-ready-for-production) before using an existing profile.
+Development-only Rust implementation of Volt's local daemon. A source checkout can start it on demand. **TypeScript is still the default** and the only daemon shipped with Volt. Rust runs local conversations and accepts simulated phones on loopback only. See [what is not ported](#not-ready-for-production) before using an existing profile.
 
 ## Automatic startup from source
 
@@ -91,11 +91,13 @@ To try native Iroh, set `VOLT_IROH_RELAY_MODE=disabled` **before starting** the 
 
 The endpoint listens on `127.0.0.1` only, without relays or discovery. It saves the 32-byte `irohSecretKey` and `settings.irohBindPort` together in `daemon/state.json` before accepting `volt/1` connections. It reuses the identity and retries a busy port before saving a replacement. Do not share the state file. A bind or save failure leaves local control running; check `daemon/voltd.log` for warnings.
 
-This tests **pairing and admission on the same machine only**. Status counts authenticated devices but still reports phone transport as unavailable, so the CLI and TUI do not offer network pairing. A physical phone cannot reach the loopback address.
+This tests **pairing and conversations on the same machine only**. Status counts authenticated devices but still reports phone transport as unavailable, so the CLI and TUI do not offer network pairing. A physical phone cannot reach the loopback address.
 
 After the bind, an authenticated control client can send `pair_request` for an available shared workspace. Omit access for `coding`, choose a preset, or provide both `allowedTools` and `rpcCapabilities`. Only that connection receives `pair_started` and the `pairing_progress` events. The `ticket` event contains a single-use `volt+iroh://v1/` URL with a ten-minute lifetime. Treat it as a secret. The daemon saves the grant and secret hash, not the URL. Keep the connection open while waiting for `completed` or `failed`. `pair_cancel`, control disconnect, clean shutdown and workspace removal invalidate outstanding requests.
 
-A loopback peer can redeem a direct V1 ticket or reconnect with its paired Iroh identity. The daemon checks the transport identity, current workspace access and stream capability on each hello. It saves the client and spent ticket together before replying. Revoking the device or changing its grant closes its connections. Workspace discovery and management streams end after the handshake. Conversation targets, broker-backed pairing and workspace commands are not available.
+A loopback peer can redeem a direct V1 ticket or reconnect with its paired Iroh identity. The daemon checks the transport identity, current workspace access and stream capability on each hello. It saves the client and spent ticket together before replying. Revoking the device or changing its grant closes its connections and retires conversations it used, even if it already disconnected. Workspace discovery and management streams end after the handshake. Broker-backed pairing, workspace commands and daemon-backed phone queries such as session listing are not available.
+
+For a regular shared workspace, `conversation` targets `new`, `session` and `last` select a log in the profile's default session store. A new conversation needs a caller-chosen session ID. The daemon checks the canonical working directory and exact stored reference, then attaches to the existing worker or opens the log in a TypeScript worker. The worker writes the handshake response and serves protocol 1. A TUI can resume that session ID while the phone is connected or after it leaves. The phone can also attach to an existing TUI conversation. A TUI-opened worker keeps its tools; a phone-opened worker cannot serve another phone whose grant excludes its tools. In-memory sessions, custom stores, managed worktrees and review checkouts are outside this path.
 
 To verify with temporary profiles and real loopback peers, run from `packages/daemon`:
 
@@ -103,6 +105,14 @@ To verify with temporary profiles and real loopback peers, run from `packages/da
 cargo test --locked --bin voltd iroh_transport::
 cargo test --locked --bin voltd state::tests::phone
 cargo test --locked --test daemon -- loopback_iroh pairs_a_phone
+```
+
+For the phone-to-TUI handoff test, use the native Iroh binding and a source build. This starts an isolated Rust daemon, a loopback peer and real TypeScript workers with a faux provider. From `packages/daemon` in Bash:
+
+```bash
+cargo build --locked
+cd ../coding-agent
+VOLT_TEST_DAEMON_IMPL=rust node ../../node_modules/vitest/dist/cli.js --run test/daemon-rust-phones.test.ts
 ```
 
 ## Boundary
@@ -117,10 +127,11 @@ The daemon reconciles workspaces with checkout records or directories on startup
 
 Local device administration supports grant changes, revocation and repair approval. The daemon validates and preserves offline relay credentials, push targets, review records and pairing state. It refuses revocations that need a push or broker call, and refuses to open a saved review checkout without review admission. Unregistration cancels pending tickets only for the exact workspace and retains pairing tombstones. The binary also serves theme and keep-awake requests, rotates `voltd.log` at 10 MiB, keeps two 8 MiB `audit.jsonl` backups and prunes old worker logs.
 
-Four Node adapters are embedded in the executable:
+Five Node adapters are embedded in the executable:
 
 - With the absolute Node executable shown above, `src/index.mjs` uses the built-in read-only SQLite driver to check the exact v6 session schema and retrieve a log reference and indexed cwd. Rust validates placement and sends the reference to the worker. The worker must acquire the log. A non-Node worker command has only the current daemon's bounded cache of 4096 creation references, not cold lookup.
 - `src/fork.mjs` uses the source launcher's `SessionManager.forkFrom` to create the active branch and its lineage. Rust verifies the returned reference against the new index and binds it before the worker opens it. A `cwdOverride` on resume does not change the stored directory.
+- `src/phone.mjs` uses the source trust manager and session store for phone opens. It runs off the control loop and releases the writer before the conversation worker takes the log. Rust rechecks workspace and device authority before routing.
 - `src/retention.mjs` queries the default session index by checkout and checks recorded custom references and creator locations. Unknown bindings or stores outside the profile block archival.
 - With the source launcher above, `src/provider.mjs` calls Volt's code-host providers and project trust manager. Rust stores associations in `changes.json`, fences asynchronous discovery and status updates, and batches status polls by provider and host. A checkout can discover another PR without replacing the historical link. Malformed data is backed up before recovery; size limits protect the new association. Set `remote.pullRequestDiscovery` to `false` in `settings.json` or its selected `defaultProfile` to disable provider calls. The package does not bundle the provider runtime.
 

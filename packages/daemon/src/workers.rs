@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod phone;
 mod placement;
 use placement::{Handoff, Retry, Waiting};
 #[cfg(test)]
@@ -132,6 +133,9 @@ struct Claim {
 struct Session {
     id: String,
     pending: Option<Open>,
+    phone: Option<crate::iroh_transport::Conversation>,
+    // A phone's turn may outlive its stream. Keep its membership until release.
+    phone_clients: HashSet<String>,
     _checkout: Option<std::fs::File>,
     dispatched: bool,
     waiters: Vec<Open>,
@@ -146,7 +150,7 @@ struct Session {
 }
 impl Session {
     fn opening(&self) -> bool {
-        self.pending.is_some() || self.handoff == Handoff::Opening
+        self.pending.is_some() || self.phone.is_some() || self.handoff == Handoff::Opening
     }
     fn ids(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str()).chain(self.claims.iter().map(|c| c.id.as_str()))
@@ -161,6 +165,14 @@ impl Session {
         self.claims.iter().find(|c| c.id == id)?.reference.as_ref()
     }
     fn fail(&mut self, peers: &Peers, code: &str, message: &str) {
+        if let Some(open) = self.phone.take() {
+            open.reject(match code {
+                "workspace_unregistered" => "workspace_unregistered",
+                "conversation_locked" => "conversation_locked",
+                "conversation_in_use" => "conversation_in_use",
+                _ => "session_unavailable",
+            });
+        }
         for open in self
             .pending
             .take()
@@ -201,6 +213,7 @@ impl Session {
 }
 struct Worker {
     id: String,
+    origin: &'static str,
     token: Option<String>,
     process: Child,
     tree: Tree,
@@ -227,6 +240,7 @@ impl Worker {
         command: &[OsString],
         instance: &Instance,
         workspace: Workspace,
+        origin: &'static str,
         config: Value,
         env: Environment,
         exclusive: Option<String>,
@@ -277,6 +291,7 @@ impl Worker {
         }
         Ok(Self {
             id,
+            origin,
             token: Some(token),
             process,
             tree,
@@ -466,6 +481,7 @@ struct Retirement {
 #[derive(Default)]
 pub struct Registry {
     stored: HashMap<String, Stored>,
+    preparing: Vec<phone::Preparation>,
     retiring: Vec<Retirement>,
     waiting: Vec<Waiting>,
     retries: Vec<Retry>,
@@ -475,7 +491,7 @@ pub struct Registry {
 }
 impl Registry {
     pub fn empty(&self) -> bool {
-        self.workers.is_empty()
+        self.workers.is_empty() && self.preparing.is_empty()
     }
     // Resolve a child or moved session to its group. A retention stop keeps
     // the original kill deadline, but does not supersede an authority close.
@@ -514,7 +530,7 @@ impl Registry {
                 "The workspace was unregistered",
             );
             if let Some(connection) = worker.connection {
-                self.relays.fence(connection);
+                self.relays.fence(connection, peers);
             }
             worker.stop(peers, "authority");
         }
@@ -549,9 +565,10 @@ impl Registry {
     pub fn status(&self) -> Vec<Value> {
         self.workers.iter().map(|w| {
             let state = if w.stopping.is_some() {"retiring"} else if w.live() {"live"} else {"starting"};
-            let local = w.connection.map_or(0,|id|self.relays.count(id,None));
-            object!{"workerId":w.id.as_str(),"state":state,"pid":i64::from(w.process.id()),"origin":"tui","workspaceName":w.workspace.name.as_str(),
-                "sessionIds":w.sessions.iter().flat_map(Session::ids).map(Value::from).collect::<Vec<_>>(), "logPath":w.log.as_str(),"clients":object!{"local":local as i64,"remote":0}}
+            let remote = w.connection.map_or(0, |id| self.relays.remote_count(id));
+            let local = w.connection.map_or(0,|id|self.relays.count(id,None)) - remote;
+            object!{"workerId":w.id.as_str(),"state":state,"pid":i64::from(w.process.id()),"origin":w.origin,"workspaceName":w.workspace.name.as_str(),
+                "sessionIds":w.sessions.iter().flat_map(Session::ids).map(Value::from).collect::<Vec<_>>(), "logPath":w.log.as_str(),"clients":object!{"local":local as i64,"remote":remote as i64}}
         }).collect()
     }
     pub fn open(
@@ -904,6 +921,7 @@ impl Registry {
                 &self.command,
                 instance,
                 ws.clone(),
+                "tui",
                 config.clone(),
                 env,
                 (!persistent).then(|| key.to_owned()),
@@ -958,6 +976,8 @@ impl Registry {
             spec,
             dispatched,
             pending: Some(open),
+            phone: None,
+            phone_clients: HashSet::new(),
             _checkout: checkout,
             waiters: vec![],
             claims: vec![],
@@ -1100,6 +1120,28 @@ impl Registry {
         from: Id,
         request: &Value,
     ) -> Value {
+        if request.string("type") == Some("worker_authority") {
+            let relay = request
+                .string("relayId")
+                .and_then(|id| self.relays.authority(from, id));
+            let authority = match relay {
+                Some((auth, sid))
+                    if self.hosts(from, sid) && state.phone_workspace(auth).is_some() =>
+                {
+                    "current"
+                }
+                Some((auth, _))
+                    if !state
+                        .workspaces
+                        .iter()
+                        .any(|w| w.generation == auth.generation) =>
+                {
+                    "workspace_unregistered"
+                }
+                _ => "revoked",
+            };
+            return object! {"type":"worker_authority_result","id":request.string("id").unwrap(),"authority":authority};
+        }
         if request
             .string("type")
             .is_some_and(|kind| kind.starts_with("worker_worktree_"))
@@ -1288,15 +1330,11 @@ impl Registry {
                         }
                         return ok;
                     }
-                    for open in s.pending.take().into_iter().chain(s.waiters) {
-                        if let Some(peer) = peers.get(&open.from) {
-                            peer.send(error(
-                                &open.id,
-                                request.string("outcome").unwrap_or("open_failed"),
-                                request.string("message").unwrap_or("Worker failed to open"),
-                            ));
-                        }
-                    }
+                    s.fail(
+                        peers,
+                        request.string("outcome").unwrap_or("open_failed"),
+                        request.string("message").unwrap_or("Worker failed to open"),
+                    );
                     if worker.sessions.is_empty() {
                         worker.stop(peers, "shutdown");
                     }
@@ -1387,6 +1425,7 @@ impl Registry {
                     );
                 }
                 s.handoff = Handoff::None;
+                let phone = s.phone.take();
                 let openings = s
                     .pending
                     .take()
@@ -1402,6 +1441,9 @@ impl Registry {
                         peer.send(object! {"type":"worker_open","spec":queued.spec.clone()});
                         routed.push(queued.id.clone());
                     }
+                }
+                if let Some(open) = phone {
+                    worker.offer_phone(index, open, state, peers, &mut self.relays);
                 }
                 for open in openings {
                     worker.offer(&worker.sessions[index], open, peers, &mut self.relays);
@@ -1628,6 +1670,9 @@ impl Registry {
         }
     }
     pub fn shutdown(&mut self, peers: &Peers) {
+        for preparation in &mut self.preparing {
+            preparation.open = None;
+        }
         for waiting in self.waiting.drain(..) {
             if let Some(p) = peers.get(&waiting.from) {
                 p.send(error(
@@ -1649,6 +1694,7 @@ impl Registry {
         peers: &mut Peers,
         ttl: Duration,
     ) {
+        self.prepared_phones(instance, state, peers);
         let mut timed_out = Vec::new();
         self.workers.retain_mut(|w| {
             let exited = w.process.try_wait().ok().flatten();

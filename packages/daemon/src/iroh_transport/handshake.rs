@@ -3,8 +3,9 @@
 use super::{HANDSHAKE_TIMEOUT, tickets::Tickets};
 use crate::{
     control::{Event, Id, Peer, Sender},
-    devices::pairing::{self, Request},
-    lifecycle,
+    devices::pairing::{self, Authority, Request},
+    lifecycle, proof,
+    relay::Bridge,
     state::{self, State},
     wire::{self, Value, object},
 };
@@ -28,7 +29,8 @@ const TYPE: &str = "volt_iroh_handshake";
 pub struct Hello {
     request: Request,
     mode: &'static str,
-    purpose: String,
+    target: Value,
+    initial_input: Vec<u8>,
 }
 
 impl Hello {
@@ -61,18 +63,15 @@ impl Hello {
         ) {
             (Some(t), None, None) => ("workspaceDiscovery", t),
             (None, Some(t), None) => ("workspaceManagement", t),
-            (None, None, Some(t)) if valid_conversation(t) => {
-                // Never spend a ticket or advertise a session before worker admission exists.
-                return Err("conversation_streams_unsupported");
-            }
+            (None, None, Some(t)) if valid_conversation(t) => ("conversation", t),
             _ => return Err(INVALID),
         };
-        if !target.only(&["purpose"]) {
+        if mode != "conversation" && !target.only(&["purpose"]) {
             return Err(INVALID);
         }
-        let purpose = target.string("purpose").ok_or(INVALID)?;
-        let capability = match (mode, purpose) {
-            (
+        let capability = match (mode, target.string("purpose").unwrap_or_default()) {
+            ("conversation", _)
+            | (
                 "workspaceDiscovery",
                 "list_sessions" | "session_contexts" | "review" | "extensions",
             )
@@ -88,7 +87,8 @@ impl Hello {
         };
         Ok(Self {
             mode,
-            purpose: purpose.to_owned(),
+            target: target.clone(),
+            initial_input: Vec::new(),
             request: Request {
                 workspace: workspace.to_owned(),
                 label: value.string("clientLabel").map(str::to_owned),
@@ -98,7 +98,7 @@ impl Hello {
         })
     }
 
-    fn success(&self, host: &str, node: &str, grant: pairing::Grant) -> Value {
+    fn success(&self, host: &str, node: &str, grant: &pairing::Grant) -> Value {
         let workspace = self.request.workspace.as_str();
         // Protocol 1 requires both features on any mode-specific success.
         let features = vec![
@@ -106,30 +106,26 @@ impl Hello {
             Value::from("conversation_streams.v1"),
         ];
         let metadata = object! {"workspace":workspace, "hostNodeId":host, "cwd":"/workspace",
-        "relayMode":"disabled", "features":features.clone(), "workspaceNames":grant.names, "workspaces":grant.catalog};
+        "relayMode":"disabled", "features":features.clone(), "workspaceNames":grant.names.clone(), "workspaces":grant.catalog.clone()};
         let mut response = object! {"type":TYPE, "success":true, "hostNodeId":host, "clientNodeId":node,
         "workspace":workspace, "features":features, "remoteHost":metadata};
-        response.set(self.mode, object! {"purpose":self.purpose.as_str()});
+        if self.mode != "conversation" {
+            response.set(self.mode, self.target.clone());
+        }
         response
     }
 }
 
 fn valid_conversation(target: &Value) -> bool {
-    let valid_session = target.string("sessionId").is_some_and(|id| {
-        (1..=128).contains(&id.len())
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-    });
+    let valid_session = target
+        .string("sessionId")
+        .is_some_and(state::phone_session_id);
     match target.string("target") {
         Some("last") => target.only(&["target"]),
         Some("session") => valid_session && target.only(&["target", "sessionId"]),
         Some("new") => {
             valid_session
-                && target.only(&["target", "sessionId", "worktreeId", "workingDirectory"])
-                && target
-                    .get("worktreeId")
-                    .is_none_or(|v| v.text().is_some_and(state::valid_id))
+                && target.only(&["target", "sessionId", "workingDirectory"])
                 && target
                     .get("workingDirectory")
                     .is_none_or(|v| v.text().is_some_and(state::valid_source_root))
@@ -151,18 +147,54 @@ fn failure(host: &str, code: &'static str) -> Value {
     response
 }
 
+pub enum Reply {
+    Handshake(Value),
+    Opening(oneshot::Receiver<Result<Bridge, Value>>),
+}
+
+pub struct Conversation {
+    pub auth: Authority,
+    pub target: Value,
+    pub preamble: Value,
+    pub reply: oneshot::Sender<Result<Bridge, Value>>,
+}
+
+impl Conversation {
+    pub fn cancelled(&self) -> bool {
+        self.reply.is_closed()
+    }
+
+    pub fn reject(self, outcome: &'static str) {
+        let mut response = failure(self.preamble.string("hostNodeId").unwrap(), outcome);
+        response.set("workspace", self.auth.workspace);
+        if let Some(sid) = self
+            .preamble
+            .get("resolvedTarget")
+            .and_then(|t| t.string("sessionId"))
+            .or_else(|| self.target.string("sessionId"))
+        {
+            response.set("sessionId", sid);
+        }
+        if outcome == "duplicate_conversation_connection" {
+            response.set("retryAfterMs", 500);
+        }
+        let _ = self.reply.send(Err(response));
+    }
+}
+
 pub enum Admission {
     Open(WeakConnectionHandle, oneshot::Sender<bool>),
     Stream {
         connection: WeakConnectionHandle,
         host: EndpointId,
-        hello: Hello,
+        hello: Box<Hello>,
         deadline: Instant,
-        reply: oneshot::Sender<Value>,
+        reply: oneshot::Sender<Reply>,
     },
 }
 
 struct Session {
+    id: String,
     handle: WeakConnectionHandle,
     authenticated: bool,
 }
@@ -200,12 +232,15 @@ impl Phones {
         }
     }
 
-    pub fn handle(&mut self, event: Admission, state: &mut State, peers: &HashMap<Id, Peer>) {
+    pub fn handle(
+        &mut self,
+        event: Admission,
+        state: &mut State,
+        peers: &HashMap<Id, Peer>,
+    ) -> Option<Conversation> {
         match event {
             Admission::Open(handle, reply) => {
-                let Some(connection) = handle.upgrade() else {
-                    return;
-                };
+                let connection = handle.upgrade()?;
                 self.sessions.retain(|s| {
                     s.handle
                         .upgrade()
@@ -225,6 +260,7 @@ impl Phones {
                 let allowed = pending < 32 && same < 16 && same_pending < 4;
                 if reply.send(allowed).is_ok() && allowed {
                     self.sessions.push(Session {
+                        id: proof::uuid().ok()?,
                         handle,
                         authenticated: false,
                     });
@@ -237,16 +273,12 @@ impl Phones {
                 deadline,
                 reply,
             } => {
-                let Some(connection) = connection.upgrade() else {
-                    return;
-                };
-                let Some(session) = self.sessions.iter_mut().find(|s| {
+                let connection = connection.upgrade()?;
+                let session = self.sessions.iter_mut().find(|s| {
                     s.handle
                         .upgrade()
                         .is_some_and(|c| c.stable_id() == connection.stable_id())
-                }) else {
-                    return;
-                };
+                })?;
                 let current = || {
                     Instant::now() < deadline
                         && !reply.is_closed()
@@ -254,7 +286,7 @@ impl Phones {
                         && !lifecycle::stopping()
                 };
                 if !current() {
-                    return;
+                    return None;
                 }
                 let node = connection.remote_id().to_string();
                 let host = host.to_string();
@@ -268,7 +300,45 @@ impl Phones {
                                 &node,
                             );
                         }
-                        hello.success(&host, &node, grant)
+                        let response = hello.success(&host, &node, &grant);
+                        if hello.mode == "conversation" {
+                            let ws = state
+                                .workspaces
+                                .iter()
+                                .find(|ws| ws.name == hello.request.workspace)?;
+                            let Some(auth) = state.devices.authority(&node, ws) else {
+                                let _ = reply.send(Reply::Handshake(failure(
+                                    &host,
+                                    "workspace_unregistered",
+                                )));
+                                return None;
+                            };
+                            // Reconstruct the closed worker envelope. Neither an advisory ID
+                            // nor the one-time pairing secret belongs beyond admission.
+                            let parsed = object! {"type":"volt_iroh_hello","protocol":"volt/1","mode":"conversation",
+                            "workspace":ws.name.as_str(),"conversation":hello.target.clone()};
+                            let initial = hello
+                                .initial_input
+                                .into_iter()
+                                .map(|b| Value::Number(i64::from(b)))
+                                .collect::<Vec<_>>();
+                            let preamble = object! {"type":"relay_preamble","kind":"phone","hostNodeId":host,"relayMode":"disabled",
+                            "connectionId":session.id.as_str(),"streamId":proof::uuid().ok()?,
+                            "handshake":object!{"hello":parsed,"response":response,"initialInput":initial},
+                            "authorization":object!{"clientNodeId":node,"allowedTools":auth.allowed_tools(),"rpcGrant":auth.rpc.clone(),
+                                "workspaceName":ws.name.as_str(),"workspacePath":ws.path.as_str(),"workspaceNames":grant.names,"workspaces":grant.catalog}};
+                            // End the unauthenticated deadline now. Store preparation,
+                            // worker readiness and offer redemption have their own limits.
+                            let (ready, opening) = oneshot::channel();
+                            reply.send(Reply::Opening(opening)).ok()?;
+                            return Some(Conversation {
+                                auth,
+                                target: hello.target,
+                                preamble,
+                                reply: ready,
+                            });
+                        }
+                        response
                     }
                     Err("rpc_capability_denied") => object! {
                         "type":TYPE, "success":false, "hostNodeId":host,
@@ -277,9 +347,10 @@ impl Phones {
                     },
                     Err(code) => failure(&host, code),
                 };
-                let _ = reply.send(response);
+                let _ = reply.send(Reply::Handshake(response));
             }
         }
+        None
     }
 }
 
@@ -292,7 +363,9 @@ async fn read_hello(recv: &mut RecvStream) -> Result<Hello, &'static str> {
             if line.len() > MAX_LINE {
                 return Err(INVALID);
             }
-            return Hello::parse(std::str::from_utf8(line).map_err(|_| INVALID)?);
+            let mut hello = Hello::parse(std::str::from_utf8(line).map_err(|_| INVALID)?)?;
+            hello.initial_input.extend_from_slice(&chunk[end + 1..]);
+            return Ok(hello);
         }
         line.extend_from_slice(&chunk);
         if line.len() > MAX_LINE && !(line.len() == MAX_LINE + 1 && line.last() == Some(&b'\r')) {
@@ -322,9 +395,11 @@ pub(super) async fn serve(
         return;
     }
     let mut authenticated = false;
+    let mut streams = tokio::task::JoinSet::new();
     loop {
         let (mut send, mut recv) = tokio::select! {
             biased;
+            _ = streams.join_next(), if !streams.is_empty() => continue,
             _ = tokio::time::sleep_until(first), if !authenticated => break,
             result = connection.accept_bi() => match result {
                 Ok(stream) => stream,
@@ -341,32 +416,54 @@ pub(super) async fn serve(
         };
         let exchange = async {
             let response = match read_hello(&mut recv).await {
-                Err(code) => failure(&host.to_string(), code),
+                Err(code) => Reply::Handshake(failure(&host.to_string(), code)),
                 Ok(hello) => {
                     let (reply, result) = oneshot::channel();
                     events
                         .try_send(Event::Phone(Admission::Stream {
                             connection: connection.weak_handle(),
                             host,
-                            hello,
+                            hello: Box::new(hello),
                             deadline,
                             reply,
                         }))
                         .ok()?;
-                    result.await.ok()?
+                    tokio::select! {
+                        _ = send.stopped() => return None,
+                        result = result => result.ok()?,
+                    }
                 }
             };
-            let line = format!("{response}\n");
-            send.write_all(line.as_bytes()).await.ok()?;
-            send.finish().ok()?;
-            Some(response.get("success") == Some(&Value::Bool(true)))
+            match response {
+                Reply::Handshake(response) => {
+                    let line = format!("{response}\n");
+                    send.write_all(line.as_bytes()).await.ok()?;
+                    send.finish().ok()?;
+                    Some(response.get("success") == Some(&Value::Bool(true)))
+                }
+                Reply::Opening(opening) => {
+                    streams.spawn(async move {
+                        let opened = tokio::select! {
+                            _ = send.stopped() => return,
+                            result = opening => result,
+                        };
+                        // The worker, not this endpoint, writes conversation success.
+                        let response = match opened {
+                            Ok(Ok(bridge)) => return bridge.run(send, recv).await,
+                            Ok(Err(response)) => response,
+                            Err(_) => failure(&host.to_string(), "session_unavailable"),
+                        };
+                        let _ = send.write_all(format!("{response}\n").as_bytes()).await;
+                        let _ = send.finish();
+                    });
+                    Some(true)
+                }
+            }
         };
         match timeout_at(deadline, exchange).await {
             Ok(Some(success)) => authenticated |= success,
             _ => break,
         }
-        // This milestone ends the stream after the handshake. Never dispatch
-        // trailing bytes as local control, RPCs or conversation commands.
     }
     connection.close(0u8.into(), b"handshake_unavailable");
 }

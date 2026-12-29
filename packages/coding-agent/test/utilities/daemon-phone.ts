@@ -15,7 +15,7 @@ import { createDaemonClient } from "../../src/daemon/control-client.ts";
 import type { ControlEvent } from "../../src/daemon/control-protocol.ts";
 import { loadIrohModule } from "../../src/daemon/iroh-native.ts";
 import { probeDaemon } from "../../src/daemon/spawn.ts";
-import type { DaemonHarness } from "../suite/daemon-harness.ts";
+import type { DaemonClientHarness } from "../suite/daemon-harness.ts";
 import { connectRemotePhone, type RemotePhone } from "./remote-phone.ts";
 
 const ALPN = Array.from(Buffer.from(IROH_REMOTE_ALPN, "utf8"));
@@ -54,19 +54,22 @@ export interface PairedPhone {
 	openConversation(
 		conversation: Record<string, unknown>,
 		hello?: { workspace?: string; secret?: string },
+		/** An optional protocol frame sent in the same write as the Iroh hello. */
+		initialFrame?: object,
 	): Promise<PhoneConversation>;
 	/** Open a workspace stream for `purpose`, after its handshake. */
 	openWorkspace(mode: "workspaceDiscovery" | "workspaceManagement", purpose: string): Promise<PhoneConversation>;
 	close(): Promise<void>;
 }
 
-async function writeJsonLine(stream: IrohBiStreamLike, value: object): Promise<void> {
-	await stream.send.writeAll(Array.from(Buffer.from(`${JSON.stringify(value)}\n`, "utf8")));
+async function writeJsonLine(stream: IrohBiStreamLike, value: object, initialFrame?: object): Promise<void> {
+	const rest = initialFrame === undefined ? "" : `${JSON.stringify(initialFrame)}\n`;
+	await stream.send.writeAll(Array.from(Buffer.from(`${JSON.stringify(value)}\n${rest}`, "utf8")));
 }
 
 /** Pair a phone with the harness daemon's workspace and the given access preset. */
 export async function pairPhone(
-	harness: DaemonHarness,
+	harness: DaemonClientHarness,
 	options: { access?: RemoteAccessPresetName; label?: string } = {},
 ): Promise<PairedPhone> {
 	const iroh = native.iroh;
@@ -125,16 +128,20 @@ export async function pairPhone(
 		await pairing.closed().catch(() => undefined);
 		const nodeId = bound.id().toString();
 
-		const open = async (hello: Record<string, unknown>): Promise<PhoneConversation> => {
+		const open = async (hello: Record<string, unknown>, initialFrame?: object): Promise<PhoneConversation> => {
 			const connection = await bound.connect(address.endpointAddr(), ALPN);
 			connections.push(connection);
 			const stream = await connection.openBi();
-			await writeJsonLine(stream, {
-				type: "volt_iroh_hello",
-				protocol: IROH_REMOTE_ALPN,
-				workspace: harness.workspaceName,
-				...hello,
-			});
+			await writeJsonLine(
+				stream,
+				{
+					type: "volt_iroh_hello",
+					protocol: IROH_REMOTE_ALPN,
+					workspace: harness.workspaceName,
+					...hello,
+				},
+				initialFrame,
+			);
 			const response = await readIrohJsonlLine(stream.recv, Buffer.alloc(0), { maxLineBytes: 1024 * 1024 });
 			if (response.line === undefined) throw new Error("the stream ended before its handshake");
 			const handshake = JSON.parse(response.line) as Record<string, unknown>;
@@ -150,7 +157,7 @@ export async function pairPhone(
 
 		return {
 			nodeId,
-			openConversation: (conversation, hello) => open({ conversation, ...hello }),
+			openConversation: (conversation, hello, initialFrame) => open({ conversation, ...hello }, initialFrame),
 			openWorkspace: (mode, purpose) => open({ [mode]: { purpose } }),
 			close: async () => {
 				for (const connection of connections) {

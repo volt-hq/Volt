@@ -274,8 +274,9 @@ impl Host {
             Some(kind @ ("client_revoke" | "client_access_update" | "client_approve_repair")) => {
                 let result = self.state.administer(&request);
                 if result.is_ok() && matches!(kind, "client_revoke" | "client_access_update") {
-                    self.phones
-                        .disconnect(request.string("clientNodeId").unwrap());
+                    let node = request.string("clientNodeId").unwrap();
+                    self.phones.disconnect(node);
+                    self.workers.revoke_phone(&self.peers, node);
                 }
                 let activity = match kind {
                     "client_revoke" => "client_revoked",
@@ -477,8 +478,12 @@ impl Host {
                     }
                 }
                 Ok(Event::Phone(event)) => {
-                    if self.stopping.is_none() && !lifecycle::stopping() {
-                        self.phones.handle(event, &mut self.state, &self.peers);
+                    if self.stopping.is_none()
+                        && !lifecycle::stopping()
+                        && let Some(open) = self.phones.handle(event, &mut self.state, &self.peers)
+                    {
+                        self.workers
+                            .open_phone(&self.instance, &self.state, &self.policy, open);
                     }
                 }
                 Ok(Event::Failure(e)) => {
