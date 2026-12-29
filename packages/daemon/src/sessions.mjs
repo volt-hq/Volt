@@ -35,6 +35,9 @@ function inside(base, cwd) {
 	return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
 
+const members = new Map();
+let reviewIndex;
+
 function visible(info) {
 	const cwd = info.cwdKey;
 	if (!isAbsolute(cwd) || resolve(cwd) !== cwd) return false;
@@ -43,8 +46,17 @@ function visible(info) {
 	const bound = bindingsById.get(info.id);
 	if (bound !== undefined && bound !== tree) return false;
 	if (tree?.reviewRefs) {
-		return tree.path === cwd && tree.reviewRefs.some((ref) => ref.sessionId === info.id &&
-			ref.sessionGeneration === info.ref.sessionGeneration && ref.storeId === info.ref.storeId);
+		if (tree.path !== cwd || info.cwd !== cwd) return false;
+		const matches = (ref, log) => ref.sessionId === log.sessionId &&
+			ref.sessionGeneration === log.sessionGeneration && ref.storeId === info.ref.storeId;
+		if (tree.reviewRefs.some((ref) => matches(ref, info.ref))) return true;
+		// The embedded read-only index shares one snapshot across the page.
+		reviewIndex ??= openSessionIndex(join(directory, SESSION_STORE_DATABASE_FILENAME));
+		const member = reviewIndex.lookup(info.id, "")?.member;
+		if (!member || !matches(member, info.ref) || !tree.reviewRefs.some((ref) =>
+			matches(ref, member.source) && sameRecord(ref.placement, member.placement))) return false;
+		members.set(info.id, member);
+		return true;
 	}
 	if (tree) return tree.id !== undefined && (tree.since === undefined || info.created.getTime() >= tree.since);
 	return inside(root, cwd) && !excludeRoots.some((path) => inside(path, cwd)) && !managedRoots.some((path) => inside(path, cwd));
@@ -92,10 +104,11 @@ async function read() {
 					sessionName: info.name === undefined ? undefined : title(info.name),
 				});
 			}
-			rows.push({ reference: info.ref, cwdKey: info.cwdKey, createdAt: info.created.getTime() || 0, item: sanitizer.sanitizeValue(item) });
+			rows.push({ reference: info.ref, member: members.get(info.id), cwdKey: info.cwdKey, createdAt: info.created.getTime() || 0, item: sanitizer.sanitizeValue(item) });
 		}
 		return { rows, hasMore };
 	} finally {
+		reviewIndex?.close();
 		await lease.release();
 	}
 }

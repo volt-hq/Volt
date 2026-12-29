@@ -183,19 +183,92 @@ impl State {
         .then_some(placement)
     }
 
+    /// A handoff is not another launch. Its host-only records and the run
+    /// index must agree on the exact log that completed the launch.
+    pub fn member_launch<'a>(
+        &'a self,
+        ws: &Workspace,
+        cwd: &str,
+        reference: &Value,
+        member: &Value,
+    ) -> Option<&'a Value> {
+        let sid = reference.string("sessionId")?;
+        let tree = self.checkout(cwd)?;
+        if !matches!(member.string("kind"), Some("alias" | "discussion"))
+            || self.review_reserved(sid)
+            || self.bound_elsewhere(sid, Some(tree))
+            || Path::new(reference.string("sessionDirectory")?)
+                != self.path.parent()?.parent()?.join("sessions")
+            || ["sessionId", "sessionGeneration", "storeId"]
+                .iter()
+                .any(|key| reference.get(key) != member.get(key))
+        {
+            return None;
+        }
+        let source = member.get("source")?;
+        let launch = self.review_launch(ws, source.string("sessionId")?).ok()??;
+        let placement = launch.get("placement")?;
+        (launch.string("sessionGeneration")? == source.string("sessionGeneration")?
+            && launch.string("storeId")? == reference.string("storeId")?
+            && placement.string("cwd")? == cwd
+            && placement.string("worktreeId")? == tree.string("id")?
+            && placement == member.get("placement")?)
+        .then_some(launch)
+    }
+
+    // Validate the actual log before borrowing the launch's placement. An
+    // unverified id still cannot select a review tree for a new conversation.
+    pub fn stored_phone_placement<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        cwd: &str,
+        reference: &Value,
+        created: Option<i64>,
+        member: Option<&Value>,
+    ) -> Option<super::PhonePlacement<'a>> {
+        let sid = reference.string("sessionId")?;
+        if let Some(tree) = self.checkout(cwd).filter(|tree| recorded(tree)) {
+            if self.bound_review(ws, tree, cwd, reference).is_none() {
+                let launch = self.member_launch(ws, cwd, reference, member?)?;
+                return self.phone_placement(ws, cwd, launch.string("sessionId")?, created);
+            }
+        } else if self.review_reserved(sid) || member.is_some_and(|m| m.get("placement").is_some())
+        {
+            return None;
+        }
+        self.phone_placement(ws, cwd, sid, created)
+    }
+
+    pub fn stored_review_project<'a>(
+        &'a self,
+        command: &[std::ffi::OsString],
+        stored: &crate::store::Location,
+    ) -> Option<&'a str> {
+        let cwd = &stored.cwd;
+        let sid = stored.reference.string("sessionId")?;
+        if self.review_reserved(sid) {
+            return self.review_project(cwd, &stored.reference);
+        }
+        let default = self.path.parent()?.parent()?.join("sessions");
+        let (current, row) = crate::store::review_log(command, &default, sid, "")?;
+        if current.reference != stored.reference || current.cwd != *cwd {
+            return None;
+        }
+        let launch = self.member_launch(
+            self.placement(cwd)?,
+            cwd,
+            &stored.reference,
+            row.get("member")?,
+        )?;
+        verified_source(cwd, launch.get("placement")?)
+    }
+
     /// Local restores and worker pins must prove the original checkout, even
     /// after restart. A completed review may now contain requested edits.
     pub fn review_project<'a>(&'a self, cwd: &str, reference: &Value) -> Option<&'a str> {
         let ws = self.placement(cwd)?;
         let placement = self.bound_review(ws, self.checkout(cwd)?, cwd, reference)?;
-        let source = placement.string("sourceCwd")?;
-        if checkout::top_level(cwd).ok()? != cwd
-            || checkout::common_dir(source).ok()? != placement.string("commonDirectory")?
-        {
-            return None;
-        }
-        checkout::adopted_branch(source, cwd).ok()?;
-        Some(source)
+        verified_source(cwd, placement)
     }
 
     // The session writer has committed the immutable binding. Publish the V1
@@ -245,10 +318,22 @@ impl State {
                 let sid = entry.string("sessionId")?;
                 let generation = entry.string("sessionGeneration")?;
                 let store = entry.string("storeId")?;
-                (self.review_launch(ws, sid).ok()?? == entry).then(
-                    || object! {"sessionId":sid,"sessionGeneration":generation,"storeId":store},
-                )
+                (self.review_launch(ws, sid).ok()?? == entry).then(|| {
+                    object! {"sessionId":sid,"sessionGeneration":generation,"storeId":store,
+                    "placement":entry.get("placement").unwrap().clone()}
+                })
             })
             .collect()
     }
+}
+
+fn verified_source<'a>(cwd: &str, placement: &'a Value) -> Option<&'a str> {
+    let source = placement.string("sourceCwd")?;
+    if checkout::top_level(cwd).ok()? != cwd
+        || checkout::common_dir(source).ok()? != placement.string("commonDirectory")?
+    {
+        return None;
+    }
+    checkout::adopted_branch(source, cwd).ok()?;
+    Some(source)
 }

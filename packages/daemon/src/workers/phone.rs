@@ -177,6 +177,58 @@ fn within(policy: &Value, ceiling: &Value) -> bool {
 }
 
 impl Registry {
+    // A structural intent writes the destination in the worker before the
+    // phone is redirected. The destination may not yet have a runtime.
+    pub(super) fn last_session(&self, state: &mut State, from: Id, request: &Value) -> Value {
+        let id = request.string("id").unwrap_or_default();
+        let Some((auth, current)) = request
+            .string("relayId")
+            .and_then(|relay| self.relays.authority(from, relay))
+        else {
+            return error(id, "not_found", "No active phone relay");
+        };
+        let Some(ws) = state
+            .phone_workspace(auth)
+            .filter(|_| self.hosts(from, current))
+        else {
+            return error(id, "revoked", "Phone authority changed");
+        };
+        let valid = |sid: &str| {
+            let agent = self
+                .workers
+                .iter()
+                .find(|w| w.connection == Some(from))?
+                .dir
+                .parent()?;
+            let (loc, row) = store::review_log(&self.command, &agent.join("sessions"), sid, "")?;
+            let Value::Number(created) = row.get("createdAt")? else {
+                return None;
+            };
+            state.stored_phone_placement(
+                ws,
+                &loc.cwd,
+                &loc.reference,
+                Some(*created),
+                row.get("member"),
+            )
+        };
+        let Some(sid) = request.string("sessionId").filter(|s| {
+            request.only(&["id", "type", "relayId", "sessionId"])
+                && state::phone_session_id(s)
+                && valid(s).is_some()
+        }) else {
+            return error(
+                id,
+                "invalid_session",
+                "No such stored session in this workspace",
+            );
+        };
+        if !state.remember_phone_session(auth, sid) {
+            return error(id, "failed", "Could not save the destination");
+        }
+        object! {"type":"ok","id":id}
+    }
+
     pub fn reserved(&self, sid: &str) -> bool {
         self.preparing
             .iter()
@@ -329,7 +381,7 @@ impl Registry {
                 if self.fenced(&ws.name)
                     || directory(&ws.path).as_deref() != Some(&ws.path)
                     || state
-                        .review_launch(&ws, prep.requested.as_deref().unwrap())
+                        .review_launch(&ws, launch.string("sessionId").unwrap())
                         .ok()
                         .flatten()
                         != Some(launch)
@@ -397,12 +449,17 @@ impl Registry {
                 open.reject(UNAVAILABLE);
                 continue;
             }
-            let Some(placement) = state.phone_placement(&ws, cwd, sid, Some(*created)) else {
+            let member = row.get("member");
+            let Some(placement) =
+                state.stored_phone_placement(&ws, cwd, reference, Some(*created), member)
+            else {
                 open.reject(UNAVAILABLE);
                 continue;
             };
-            if let Some(tree) = placement.tree.filter(|tree| state::review::recorded(tree))
-                && (review.is_none() || state.bound_review(&ws, tree, cwd, reference).is_none())
+            let derived = member.and_then(|m| state.member_launch(&ws, cwd, reference, m));
+            if derived.is_some()
+                && (open.target.string("target") == Some("new")
+                    || (prep.checkout.is_some() && derived != review))
             {
                 open.reject(UNAVAILABLE);
                 continue;
@@ -429,17 +486,22 @@ impl Registry {
                     reference: reference.clone(),
                     cwd: cwd.to_owned(),
                 };
-                if selection != "resumed" || state.prepare_checkout(cwd, &stored).is_err() {
+                let launch = derived.cloned();
+                if selection != "resumed"
+                    || (launch.is_none()
+                        && state.prepare_checkout(cwd, &stored, &self.command).is_err())
+                {
                     open.reject(UNAVAILABLE);
                     continue;
                 }
-                let Some(pin) = state
+                let Some(mut pin) = state
                     .checkout(cwd)
                     .and_then(|tree| Pinned::acquire(agent, &ws, tree, Some(stored.reference)))
                 else {
                     open.reject(UNAVAILABLE);
                     continue;
                 };
+                pin.review = launch;
                 let task = read_log(
                     &self.command,
                     agent,
@@ -500,7 +562,8 @@ impl Registry {
             let needs_binding = placement.tree.is_some_and(|tree| {
                 !matches!(tree.get("defaultSessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
             });
-            if needs_binding && state.bind(&ws.name, &root, reference).is_err() {
+            if review.is_none() && needs_binding && state.bind(&ws.name, &root, reference).is_err()
+            {
                 open.reject(UNAVAILABLE);
                 continue;
             }
@@ -528,7 +591,7 @@ impl Registry {
                 {
                     open.reject("conversation_in_use");
                 } else {
-                    worker.offer_phone(index, open, state, peers, &mut self.relays);
+                    worker.offer_phone(index, open, state, peers, &mut self.relays, &self.command);
                 }
                 continue;
             }
@@ -633,6 +696,7 @@ impl Worker {
         state: &mut State,
         peers: &Peers,
         relays: &mut Relays,
+        command: &[OsString],
     ) {
         if open.cancelled() {
             return;
@@ -644,10 +708,28 @@ impl Worker {
         let resolved = open.preamble.get("resolvedTarget").unwrap();
         let sid = resolved.string("sessionId").unwrap().to_owned();
         let cwd = group.spec.string("cwd").unwrap();
+        let Some(reference) = group.reference(&sid) else {
+            return open.reject(UNAVAILABLE);
+        };
+        let proof = if state.checkout(cwd).is_some_and(state::review::recorded)
+            && !state.review_reserved(&sid)
+        {
+            let default = self.dir.parent().unwrap().join("sessions");
+            store::review_log(command, &default, &sid, "")
+                .filter(|(loc, _)| loc.cwd == cwd && loc.reference == *reference)
+        } else {
+            None
+        };
         if directory(&ws.path).as_deref() != Some(&ws.path)
             || directory(cwd).as_deref() != Some(cwd)
             || state
-                .phone_placement(ws, cwd, &sid, None)
+                .stored_phone_placement(
+                    ws,
+                    cwd,
+                    reference,
+                    None,
+                    proof.as_ref().and_then(|(_, row)| row.get("member")),
+                )
                 .is_none_or(|placement| {
                     Some(placement.root) != group.spec.string("root")
                         || placement.tree.and_then(|t| t.string("id"))

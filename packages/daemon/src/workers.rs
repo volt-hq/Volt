@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod findings;
 mod phone;
 mod placement;
 use placement::{Handoff, Retry, Waiting};
@@ -485,6 +486,7 @@ struct Retirement {
 #[derive(Default)]
 pub struct Registry {
     stored: HashMap<String, Stored>,
+    chat_leases: Vec<findings::Lease>,
     preparing: Vec<phone::Preparation>,
     retiring: Vec<Retirement>,
     waiting: Vec<Waiting>,
@@ -700,6 +702,7 @@ impl Registry {
         } else {
             None
         };
+        let mut review_home = None;
         let cold = if hosted.is_none()
             && fork_source.is_none()
             && override_dir.is_none()
@@ -708,8 +711,8 @@ impl Registry {
         {
             if let Some(loc) = store::for_restore(&self.command, store_dir, &sid) {
                 if attached || loc.cwd == cwd {
-                    state
-                        .prepare_checkout(&loc.cwd, &loc)
+                    review_home = state
+                        .prepare_checkout(&loc.cwd, &loc, &self.command)
                         .map_err(|code| error(id, code, "Could not restore checkout"))?;
                 }
                 Some(Stored {
@@ -821,7 +824,9 @@ impl Registry {
                 return Err(unavailable());
             }
             session = stored.reference.clone();
-            if let Some(tree) = state.checkout(&cwd) {
+            if review_home.is_none()
+                && let Some(tree) = state.checkout(&cwd)
+            {
                 let name = tree.string("workspaceName").unwrap().to_owned();
                 let root = tree.string("path").unwrap().to_owned();
                 state
@@ -861,7 +866,7 @@ impl Registry {
             let project = cold
                 .as_ref()
                 .filter(|saved| saved.reference == session)
-                .and_then(|_| state.review_project(&cwd, &session))
+                .and(review_home)
                 .ok_or_else(|| {
                     error(
                         id,
@@ -869,7 +874,7 @@ impl Registry {
                         "Review checkout requires its saved session",
                     )
                 })?;
-            Some(project.to_owned())
+            Some(project)
         } else {
             None
         };
@@ -1172,6 +1177,27 @@ impl Registry {
         from: Id,
         request: &Value,
     ) -> Value {
+        if matches!(
+            request.string("type"),
+            Some(
+                "worker_findings_chat_open"
+                    | "worker_findings_chat_commit"
+                    | "worker_findings_chat_release"
+            )
+        ) {
+            return self
+                .findings_chat(state, from, request)
+                .unwrap_or_else(|code| {
+                    error(
+                        request.string("id").unwrap_or_default(),
+                        code,
+                        "Findings chat request failed",
+                    )
+                });
+        }
+        if request.string("type") == Some("worker_last_session") {
+            return self.last_session(state, from, request);
+        }
         if request.string("type") == Some("worker_authority") {
             let relay = request
                 .string("relayId")
@@ -1495,7 +1521,7 @@ impl Registry {
                     }
                 }
                 if let Some(open) = phone {
-                    worker.offer_phone(index, open, state, peers, &mut self.relays);
+                    worker.offer_phone(index, open, state, peers, &mut self.relays, &self.command);
                 }
                 for open in openings {
                     worker.offer(&worker.sessions[index], open, peers, &mut self.relays);
@@ -1565,6 +1591,17 @@ impl Registry {
                         .is_none_or(|owner| owner.generation != worker.workspace.generation)
                     {
                         return error(id, "not_found", "Session is not in this workspace");
+                    }
+                    if request.string("kind") == Some("sibling")
+                        && state
+                            .checkout(&location.cwd)
+                            .is_some_and(crate::state::review::recorded)
+                        && (s.spec.string("cwd") != Some(&location.cwd)
+                            || state
+                                .stored_review_project(&self.command, &location)
+                                .is_none_or(|source| s.spec.string("projectCwd") != Some(source)))
+                    {
+                        return error(id, "not_found", "Review sibling placement changed");
                     }
                     Some(location.reference)
                 };
@@ -1847,6 +1884,9 @@ impl Registry {
             }
             true
         });
+        // Leases belong to the worker socket, not its shorter-lived phone streams.
+        self.chat_leases
+            .retain(|lease| peers.contains_key(&lease.owner));
         for (generation, sid) in timed_out {
             self.close_conversation(peers, generation, &sid);
         }

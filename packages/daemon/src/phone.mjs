@@ -1,6 +1,7 @@
 // The source worker owns SQLite, including creation, writer locks and store
 // generations. Return only the log identity and placement, never its contents.
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { resolveIrohRemoteWorkspaceProjectTrusted } from "./src/core/remote/iroh/host-policy.ts";
 import { findSessionLocation, getDefaultSessionDir, SessionManager } from "./src/core/session-manager.ts";
@@ -17,7 +18,8 @@ const projectTrusted = resolveIrohRemoteWorkspaceProjectTrusted(
 const stored = requested && (await findSessionLocation(directory, requested));
 let result;
 if (stored) {
-	if (review) {
+	let member;
+	if (review && review.sessionId === requested) {
 		if (stored.cwd !== cwd || stored.cwdKey !== cwd) throw new Error("Review checkout changed");
 		const pending = review.sessionGeneration === undefined;
 		if (!pending && (stored.ref.storeId !== review.storeId || stored.ref.sessionGeneration !== review.sessionGeneration)) {
@@ -31,8 +33,17 @@ if (stored) {
 		} finally {
 			await manager.closePersistence();
 		}
+	} else if (stored.cwd !== root) {
+		// openSessionIndex is embedded with this adapter. Re-read on the
+		// second pass under the lease, not just before acquiring it.
+		const index = openSessionIndex(join(directory, "sessions.sqlite"));
+		try {
+			member = index.lookup(requested, "")?.member;
+		} finally {
+			index.close();
+		}
 	}
-	result = { reference: stored.ref, cwd: stored.cwd, cwdKey: stored.cwdKey, createdAt: stored.created.getTime(), selection: "resumed" };
+	result = { reference: stored.ref, cwd: stored.cwd, cwdKey: stored.cwdKey, createdAt: stored.created.getTime(), selection: "resumed", member };
 } else if (target !== "session" && (!review || (target === "new" && review.sessionGeneration === undefined))) {
 	const manager = await SessionManager.create(cwd, directory, target === "new" ? { id: requested } : undefined);
 	try {

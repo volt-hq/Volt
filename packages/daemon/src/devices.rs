@@ -415,6 +415,28 @@ impl Devices {
         state.set("revokedClients", self.revoked.clone());
     }
 
+    pub fn chats(&self, node: &str) -> &[Value] {
+        match self
+            .clients
+            .iter()
+            .find(|c| c.string("nodeId") == Some(node))
+            .and_then(|client| client.get("reviewFindingsChats"))
+        {
+            Some(Value::Array(chats)) => chats,
+            _ => &[],
+        }
+    }
+
+    pub fn set_chats(&mut self, node: &str, chats: Vec<Value>) -> Result<(), &'static str> {
+        let client = self
+            .clients
+            .iter_mut()
+            .find(|c| c.string("nodeId") == Some(node))
+            .ok_or("revoked")?;
+        client.set("reviewFindingsChats", chats);
+        Ok(())
+    }
+
     pub fn has_clients(&self) -> bool {
         !self.clients.is_empty()
     }

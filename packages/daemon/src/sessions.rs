@@ -271,10 +271,13 @@ impl Host {
             let Value::Number(created) = row.get("createdAt")? else {
                 return None;
             };
-            let placement = self.state.phone_placement(ws, cwd, sid, Some(*created))?;
-            if let Some(tree) = placement.tree.filter(|t| crate::state::review::recorded(t)) {
-                self.state.bound_review(ws, tree, cwd, reference)?;
-            }
+            let placement = self.state.stored_phone_placement(
+                ws,
+                cwd,
+                reference,
+                Some(*created),
+                row.get("member"),
+            )?;
             let mut item = row.get("item").filter(|v| v.fields().is_some())?.clone();
             item.set("sessionId", sid);
             let hosted = self.workers.runtime(ws, reference);

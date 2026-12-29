@@ -29,6 +29,7 @@ pub struct Grant {
 #[derive(Clone, PartialEq)]
 pub struct Authority {
     pub node: String,
+    pub paired_at: i64,
     pub workspace: String,
     pub generation: i64,
     pub rpc: Value,
@@ -189,8 +190,12 @@ impl Devices {
         if workspace.local || !allowed(client, workspace) {
             return None;
         }
+        let Value::Number(paired_at) = *client.get("pairedAt")? else {
+            return None;
+        };
         Some(Authority {
             node: node.to_owned(),
+            paired_at,
             workspace: workspace.name.clone(),
             generation: workspace.generation,
             rpc: client.get("rpcGrant")?.clone(),

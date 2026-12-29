@@ -14,6 +14,7 @@ use std::{
 };
 
 mod authority;
+pub mod findings;
 mod prune;
 pub(crate) mod review;
 #[cfg(test)]
@@ -505,9 +506,9 @@ impl State {
             .find(|ws| ws.name == auth.workspace && ws.generation == auth.generation)?;
         (self.devices.authority(&auth.node, ws).as_ref() == Some(auth)).then_some(ws)
     }
-    pub fn remember_phone_session(&mut self, auth: &pairing::Authority, sid: &str) {
+    pub fn remember_phone_session(&mut self, auth: &pairing::Authority, sid: &str) -> bool {
         if self.devices.last_session(&auth.node, &auth.workspace) == Some(sid) {
-            return;
+            return true;
         }
         let mut next = self.clone();
         next.devices.remember(&auth.node, &auth.workspace, sid);
@@ -517,7 +518,9 @@ impl State {
                 "warn",
                 "Could not remember last phone session",
             );
+            return false;
         }
+        true
     }
     pub fn administer(&mut self, request: &Value) -> Result<Value, &'static str> {
         let mut next = self.clone();
@@ -670,15 +673,17 @@ impl State {
         &mut self,
         cwd: &str,
         stored: &crate::store::Location,
-    ) -> Result<(), &'static str> {
+        command: &[std::ffi::OsString],
+    ) -> Result<Option<String>, &'static str> {
         let Some(tree) = self.checkout(cwd) else {
-            return Ok(());
+            return Ok(None);
         };
         if review::recorded(tree) {
-            if stored.cwd != cwd || self.review_project(cwd, &stored.reference).is_none() {
-                return Err("worktree_restore_failed");
-            }
-            return Ok(());
+            return self
+                .stored_review_project(command, stored)
+                .filter(|_| stored.cwd == cwd)
+                .map(|source| Some(source.to_owned()))
+                .ok_or("worktree_restore_failed");
         }
         let root = tree.string("path").unwrap().to_owned();
         let sid = stored.reference.string("sessionId").unwrap();
@@ -715,7 +720,7 @@ impl State {
         {
             return Err("worktree_restore_failed");
         }
-        Ok(())
+        Ok(None)
     }
     pub fn pin_checkout(
         &mut self,
@@ -740,7 +745,7 @@ impl State {
         if stored.reference != *reference {
             return Err("worktree_restore_failed");
         }
-        self.prepare_checkout(&cwd, &stored)?;
+        self.prepare_checkout(&cwd, &stored, command)?;
         let agent = self.path.parent().unwrap().parent().unwrap();
         let lease = crate::checkout::lease(agent, &root, true)?;
         Ok((root, lease))

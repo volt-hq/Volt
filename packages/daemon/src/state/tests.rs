@@ -526,6 +526,51 @@ fn launch(p: &Profile) -> Value {
 }
 
 #[test]
+fn review_membership_requires_the_completed_source_and_exact_target() {
+    let p = Profile::new();
+    let mut state = p.load();
+    let mut tree = p.tree("review");
+    let cwd = p.checkouts().join("review");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd = cwd.to_str().unwrap();
+    let mut receipt = launch(&p);
+    let reference = object! {"sessionId":"fix", "sessionGeneration":"target-gen", "storeId":"store",
+    "sessionDirectory":p.root.join("sessions").to_str().unwrap()};
+    let mut member = object! {"kind":"alias", "sessionId":"fix", "sessionGeneration":"target-gen", "storeId":"store",
+    "source":object!{"sessionId":"review-1","sessionGeneration":"source-gen"}, "placement":receipt.get("placement").unwrap().clone()};
+    let admitted = |state: &State, member: &Value| {
+        state
+            .member_launch(&state.workspaces[0], cwd, &reference, member)
+            .is_some()
+    };
+    tree.set("prReviewLaunches", vec![receipt.clone()]);
+    state.worktrees = vec![tree.clone()];
+    assert!(!admitted(&state, &member));
+    receipt.set("storeId", "store");
+    receipt.set("sessionGeneration", "source-gen");
+    tree.set("prReviewLaunches", vec![receipt.clone()]);
+    state.worktrees = vec![tree.clone()];
+    assert!(admitted(&state, &member));
+    member.set("kind", "discussion");
+    assert!(admitted(&state, &member));
+    for key in [
+        "storeId",
+        "sessionId",
+        "sessionGeneration",
+        "placement",
+        "kind",
+    ] {
+        let mut changed = member.clone();
+        changed.set(key, "different");
+        assert!(!admitted(&state, &changed));
+    }
+    receipt.set("sessionGeneration", "replacement");
+    tree.set("prReviewLaunches", vec![receipt]);
+    state.worktrees = vec![tree];
+    assert!(!admitted(&state, &member));
+}
+
+#[test]
 fn review_receipts_and_workspace_denials_survive_unrelated_changes() {
     let p = Profile::new();
     let mut data = p.snapshot();

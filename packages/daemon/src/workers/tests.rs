@@ -1,6 +1,7 @@
 //! Ports of worker-registry.test.ts. A process holds the real job/group;
 //! drive the registry at its message boundary and advance only its deadlines.
 mod checkout;
+mod findings;
 mod retirement;
 use super::*;
 use crate::{changes::Service, transport::Listener, wire};

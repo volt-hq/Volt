@@ -121,7 +121,19 @@ To start the review:
 2. Open a `new` conversation using the returned `sessionId`, `worktreeId` and `workingDirectory` (when present). Before first admission the daemon rechecks the PR and checkout and records the immutable review binding in the log. The worker runs in the checkout but loads project resources from the source repository. A changed PR or dirty checkout blocks the pending launch; Volt does not reset it.
 3. Send the protocol hello, subscribe to the session and confirm the model. In a trusted project, send the `review` intent with the current `expectedOrdinal` and input such as `{"target":"pr","number":"414"}`. A normal prompt does not start a review. `accepted.result.workId` identifies the work, not its outcome. Wait for the matching `work_finished` entry. Use that ID as `runId` for `review.result`, or list finished reviews with `review.runs` after reconnecting. If the head moved before capture, the worker fails before inference and saves no new review result. Resolve and prepare again with a new session ID.
 
-Resume the bound log by session ID on the phone or in the TUI. An interrupted launch with an existing log can finish binding on an authorized phone resume. After binding, resume preserves intentional edits and never switches to a newer PR head. Review checkouts are reserved for their recorded sessions and excluded from general removal and automated cleanup.
+Resume the bound log by session ID on the phone or in the TUI. An interrupted launch with an existing log can finish binding on an authorized phone resume. After binding, resume preserves intentional edits and never switches to a newer PR head. Review checkouts are excluded from general removal and automated cleanup.
+
+### Following up on findings
+
+Use the `runId` and finding IDs from `review.result` on the subscribed conversation. These intents serve different purposes:
+
+- `review_open_session` with `{ runId }` creates a **fresh** fix conversation each time. Pass `findingIds` to select a subset.
+- `review_start_discussions` with `{ runId, findingIds, requestId }` starts a separate discussion for each finding without moving the caller. Retry with the same request ID to recover the discussion without another kickoff. Open its returned session ID and query `review.discussion_source` to see the link back to the finding.
+- `review_open_findings_chat` with `{ runId }` opens **one chat per pairing and review run** in this workspace registration. The worker seeds and acknowledges the review without starting a model turn. Retry from the source, a fix conversation or the chat itself to get the same chat, even after a restart. If `accepted.result` is `{ unavailable: true, conversation }`, the caller stays put. To replace a deleted chat, send `{ runId, replaces: conversation }`. A stale retry cannot replace a newer chat.
+
+On a move, `accepted.conversation` names the destination and `ended` reports `reason: "moved"`. Reconnect with `target: "session"` and that ID, or `target: "last"` before selecting another session. The TUI can resume the same ID and continue the phone's history. The daemon verifies the stored review alias and PR binding, or the discussion link and its matching source record, against the completed launch. A shared directory alone never admits a log. Follow-ups use the original PR checkout and source project settings, not another PR launch.
+
+Rust saves the reserved chat ID in the paired client's V1 `reviewFindingsChats` before the worker writes the log. The worker connection holds the lease until commit, release or disconnect. A retry can finish an interrupted reservation under the same ID: the worker rebuilds an unprompted log and keeps one that has received input. The daemon retains the newest 256 records per client. Revoking a pairing drops its links, not the conversations.
 
 ### Loopback verification
 
@@ -130,10 +142,12 @@ To verify with temporary profiles and real loopback peers, run from `packages/da
 ```sh
 cargo test --locked --bin voltd iroh_transport::
 cargo test --locked --bin voltd state::tests::phone
+cargo test --locked --bin voltd workers::tests::findings
+node --test tests/review-membership.test.mjs
 cargo test --locked --test daemon -- loopback_iroh pairs_a_phone
 ```
 
-For the session discovery, review and phone-to-TUI handoff tests, use the native Iroh binding and a source build. These start an isolated Rust daemon, a loopback peer and real TypeScript workers with a faux provider. Review tests use a local bare Git remote and fixture PR metadata. They drive repository and PR discovery through both review passes and check the saved result after a test-daemon restart. From `packages/daemon` in Bash:
+For the session discovery, review and phone-to-TUI handoff tests, use the native Iroh binding and a source build. These start an isolated Rust daemon, a loopback peer and real TypeScript workers with a faux provider. Review tests use a local bare Git remote and fixture PR metadata. They drive discovery, review, verification and presentation, then follow a verified finding into a discussion and a chat. Restart tests reuse the same native phone identity, cancel the ticket used to refresh the host address and verify a TUI reply from the phone. From `packages/daemon` in Bash:
 
 ```bash
 cargo build --locked

@@ -4,25 +4,29 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileS
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import {
+	QUERY_SCHEMAS,
 	ReviewStartedSchema,
 	RpcListPullRequestsResponseSchema,
 	RpcListRepositoriesResponseSchema,
 	RpcPreparePrReviewResponseSchema,
 	RpcResolvePrReviewResponseSchema,
+	RpcStartReviewDiscussionsSchema,
 } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, type TestContext } from "vitest";
 import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
 import { PR_CHECKOUT_CHANGED } from "../src/core/pr-review-binding.ts";
+import { getReviewRun, REVIEW_ACKNOWLEDGMENT_CUSTOM_ENTRY_TYPE } from "../src/core/review-state.ts";
 import { findSessionLocation, getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import { parseVoltdState } from "../src/daemon/state.ts";
 import { connectHeadlessTui, createDaemonHarness, daemonImplementations } from "./suite/daemon-harness.ts";
 import { createPrReviewGitSeed } from "./suite/pr-review-git-fixture.ts";
-import { nativeIrohAvailable, pairPhone } from "./utilities/daemon-phone.ts";
+import { nativeIrohAvailable, type PairedPhone, pairPhone } from "./utilities/daemon-phone.ts";
 import type { RemotePhone } from "./utilities/remote-phone.ts";
+import { seedSession } from "./utilities/seed-log.ts";
 
 async function fixture(folder = "app") {
 	const harness = await createDaemonHarness({
@@ -81,7 +85,462 @@ async function runReview(phone: RemotePhone, number: string) {
 const unfenced = { expectedOrdinal: null };
 const prepare = "prepare_pr_review";
 
+async function verifiedReview(onTestFinished: TestContext["onTestFinished"]) {
+	const setup = await fixture();
+	const { harness, source, remote, base, input, head } = setup;
+	onTestFinished(() => harness.dispose());
+	new ProjectTrustStore(harness.agentDir).set(source, true);
+	writeFileSync(join(remote, "source"), source);
+	execFileSync("git", ["update-ref", "refs/heads/main", base], { cwd: remote, windowsHide: true });
+	const paired = await pairPhone(harness);
+	onTestFinished(() => paired.close());
+	const management = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+	await management.hello();
+	const prepared = await management.intent(prepare, input, unfenced);
+	if (prepared.type !== "accepted" || !Compile(RpcPreparePrReviewResponseSchema).Check(prepared.result))
+		throw new Error(JSON.stringify(prepared));
+	const { sessionId, worktreeId, workingDirectory } = prepared.result;
+	const opened = await paired.openConversation({ target: "new", sessionId, worktreeId, workingDirectory });
+	expect(opened.handshake).toMatchObject({ success: true });
+	const phone = opened.phone!;
+	await phone.hello();
+	await phone.subscribe(sessionId);
+	const prose = {
+		title: "The default value has changed",
+		body: "The new line replaces the default marker with a PR label.",
+		trigger: "Read value.txt as the default marker.",
+		impact: "The reader no longer sees the expected base marker.",
+		category: "correctness",
+		rootCauseKey: "default-marker-overwritten",
+	};
+	const candidateId = "candidate-1";
+	const rationale = "The diff replaces base with PR head on line one.";
+	const inspect = () => [
+		fauxAssistantMessage(fauxToolCall("review_context", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("review_diff", { path: "value.txt" }), { stopReason: "toolUse" }),
+	];
+	harness.faux.setResponses([
+		...inspect(),
+		fauxAssistantMessage(
+			fauxToolCall("report_review_candidates", {
+				summary: "Changed default",
+				candidates: [
+					{
+						...prose,
+						candidateId,
+						priority: 2,
+						confidence: 0.95,
+						changeLocation: { path: "value.txt", side: "head", startLine: 1, endLine: 1 },
+						evidenceLocations: [],
+					},
+				],
+				limitations: [],
+			}),
+			{ stopReason: "toolUse" },
+		),
+		...inspect(),
+		fauxAssistantMessage(
+			fauxToolCall("report_review_verification", {
+				summary: "Verified the change",
+				assessment: "complete",
+				decisions: [{ candidateId, outcome: "accept", method: "Compared the diff", rationale, confidence: 0.98 }],
+				priorFindingDecisions: [],
+				limitations: [],
+			}),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage(fauxToolCall("review_diff", { path: "value.txt" }), { stopReason: "toolUse" }),
+		(context) => {
+			const presentationId = /presentationId.{0,20}?([0-9a-f]{8}-[0-9a-f-]{27,})/i.exec(
+				JSON.stringify(context.messages),
+			)?.[1];
+			if (!presentationId) throw new Error("Missing review presentation ID");
+			return fauxAssistantMessage(
+				fauxToolCall("report_review_presentations", {
+					findings: [{ ...prose, presentationId, rationale }],
+				}),
+				{ stopReason: "toolUse" },
+			);
+		},
+	]);
+	const { runId, finished } = await runReview(phone, input.number);
+	expect(finished, JSON.stringify(finished)).toMatchObject({ workId: runId, outcome: "completed" });
+	expect(harness.faux.getPendingResponseCount()).toBe(0);
+	const result = await phone.query("review.result", { runId });
+	if (result.type !== "result" || !Compile(QUERY_SCHEMAS["review.result"].result).Check(result.data))
+		throw new Error(JSON.stringify(result));
+	expect(result.data).toMatchObject({
+		runId,
+		status: "completed",
+		completionStatus: "complete",
+		target: { pullRequest: { headRefOid: head } },
+		findings: [
+			{
+				title: prose.title,
+				changeLocation: { path: "value.txt", startLine: 1 },
+				verification: { outcome: "accepted" },
+			},
+		],
+	});
+	const finding = result.data.findings![0]!;
+	return { ...setup, paired, opened, phone, runId, sessionId, worktreeId, finding };
+}
+
+type Review = Awaited<ReturnType<typeof verifiedReview>>;
+
+async function attach(
+	review: Review,
+	sessionId: string,
+	target: "session" | "last" = "session",
+	paired: PairedPhone = review.paired,
+) {
+	const stream = await paired.openConversation(target === "last" ? { target } : { target, sessionId });
+	expect(stream.handshake).toMatchObject({
+		success: true,
+		sessionId,
+		conversation: { sessionId, worktreeId: review.worktreeId, selection: "resumed" },
+	});
+	const phone = stream.phone!;
+	await phone.hello();
+	await phone.subscribe(sessionId);
+	return phone;
+}
+
+async function redirect(
+	phone: RemotePhone,
+	intent: "review_open_session" | "review_open_findings_chat",
+	runId: string,
+	replaces?: string,
+) {
+	const accepted = await phone.intent(intent, { runId, replaces });
+	if (accepted.type !== "accepted" || !accepted.conversation) throw new Error(JSON.stringify(accepted));
+	await phone.ended;
+	const target = accepted.conversation;
+	expect(phone.frames.at(-1)).toMatchObject({ type: "ended", reason: "moved", target });
+	expect(phone.frames.indexOf(accepted)).toBeLessThan(phone.frames.length - 1);
+	return target;
+}
+
+async function discussion(review: Review) {
+	const { harness, phone, runId, finding, sessionId } = review;
+	const input = { runId, findingIds: [finding.id], requestId: randomUUID() };
+	const before = harness.faux.state.callCount;
+	harness.faux.setResponses([fauxAssistantMessage("Discussion kickoff reply")]);
+	const outcome = await phone.intent("review_start_discussions", input);
+	if (outcome.type !== "accepted" || !Compile(RpcStartReviewDiscussionsSchema).Check(outcome.result))
+		throw new Error(JSON.stringify(outcome));
+	const first = outcome.result.results[0]!;
+	expect(first).toMatchObject({ outcome: "created", findingId: finding.id });
+	const child = first.discussion!.sessionId;
+	expect(child).not.toBe(sessionId);
+	const link = {
+		sessionId: child,
+		sourceSessionId: sessionId,
+		runId,
+		findingId: finding.id,
+		discussionId: first.discussion!.discussionId,
+	};
+	const sibling = await attach(review, child);
+	await expect.poll(() => JSON.stringify(sibling.frames), { timeout: 15_000 }).toContain("Discussion kickoff reply");
+	expect(await sibling.query("review.discussion_source", {})).toMatchObject({
+		type: "result",
+		data: { discussion: link },
+	});
+	expect(await phone.intent("review_start_discussions", input)).toMatchObject({
+		type: "accepted",
+		result: { results: [{ outcome: "existing", discussion: link }] },
+	});
+	expect(harness.faux.state.callCount).toBe(before + 1);
+	return link;
+}
+
+async function restartReview(review: Review) {
+	const { harness, state, paired } = review;
+	const pairing = state().clients.find((client) => client.nodeId === paired.nodeId)!;
+	await harness.restart("clean");
+	await paired.refreshAddress();
+	expect(state().clients).toMatchObject([{ nodeId: paired.nodeId, pairedAt: pairing.pairedAt }]);
+	expect(state().pendingPairingTickets).toHaveLength(0);
+}
+
+async function seedInfo(review: Review, sessionId: string) {
+	const location = await findSessionLocation(getDefaultSessionDir(review.harness.agentDir), sessionId);
+	expect(location?.cwd).toBe(review.state().worktrees[0]!.path);
+	const log = await SessionManager.openReadOnly(location!.ref);
+	try {
+		const entries = log.getEntries();
+		const seeds = entries.filter((entry) => entry.type === "custom_message" && entry.customType === "review");
+		expect(seeds).toHaveLength(1);
+		expect(JSON.stringify(seeds)).toContain(review.finding.title);
+		const acknowledgments = entries.filter(
+			(entry) => entry.type === "custom" && entry.customType === REVIEW_ACKNOWLEDGMENT_CUSTOM_ENTRY_TYPE,
+		);
+		expect(acknowledgments).toHaveLength(1);
+		const acknowledgedAt = getReviewRun(log, review.runId)?.acknowledgedAt;
+		expect(acknowledgedAt).toEqual(expect.any(Number));
+		return { ref: location!.ref, acknowledgedAt, messages: entries.filter((entry) => entry.type === "message") };
+	} finally {
+		await log.closePersistence();
+	}
+}
+
 describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)("Rust Iroh PR reviews", () => {
+	it("persists a verified finding from the pinned PR review worker", async ({ onTestFinished }) => {
+		const { harness, sessionId, runId, finding } = await verifiedReview(onTestFinished);
+		const saved = await findSessionLocation(getDefaultSessionDir(harness.agentDir), sessionId);
+		const log = await SessionManager.openReadOnly(saved!.ref);
+		try {
+			expect(log.getReviewState().anchors.has(runId)).toBe(true);
+			expect(finding.id).not.toBe("");
+		} finally {
+			await log.closePersistence();
+		}
+	}, 120_000);
+
+	it("routes fresh fixes and one finding discussion only to the verified nested checkout", async ({
+		onTestFinished,
+	}) => {
+		const review = await verifiedReview(onTestFinished);
+		const { harness, paired, phone, sessionId, runId, worktreeId, state } = review;
+		const link = await discussion(review);
+		const before = harness.faux.state.callCount;
+		const fix = await redirect(phone, "review_open_session", runId);
+		const resumed = await attach(review, fix, "last");
+		expect((await seedInfo(review, fix)).messages).toHaveLength(0);
+		const second = await redirect(await attach(review, sessionId), "review_open_session", runId);
+		expect(new Set([fix, second, link.sessionId, sessionId]).size).toBe(4);
+		expect((await seedInfo(review, second)).messages).toHaveLength(0);
+		expect(harness.faux.state.callCount).toBe(before);
+		const { path } = state().worktrees[0]!;
+		const other = await SessionManager.create(path, getDefaultSessionDir(harness.agentDir));
+		const unrelated = other.getSessionRef()!.sessionId;
+		await seedSession(other, (log) => log.user("unrelated log"));
+		await other.closePersistence();
+		expect((await paired.openConversation({ target: "session", sessionId: unrelated })).handshake.success).toBe(
+			false,
+		);
+		const browser = (await paired.openWorkspace("workspaceDiscovery", "list_sessions")).phone!;
+		await browser.hello();
+		const page = await browser.query("sessions", { limit: 1 });
+		expect(page).toMatchObject({ data: { sessions: [{ sessionId: second, worktreeId, workingDirectory: "app" }] } });
+		const list = await resumed.query("sessions");
+		expect(JSON.stringify(list)).not.toMatch(/commonDirectory|sourceCwd|unrelated log|storeId/);
+		expect(list).toMatchObject({
+			data: {
+				sessions: expect.arrayContaining(
+					[fix, second, link.sessionId].map((id) =>
+						expect.objectContaining({ sessionId: id, worktreeId, workingDirectory: "app" }),
+					),
+				),
+			},
+		});
+		const contexts = (await paired.openWorkspace("workspaceDiscovery", "session_contexts")).phone!;
+		await contexts.hello();
+		expect(await contexts.query("session_contexts", { sessionIds: [fix, link.sessionId, unrelated] })).toMatchObject({
+			data: {
+				contexts: [
+					{ sessionId: fix, runtime: expect.any(Object) },
+					{ sessionId: link.sessionId, runtime: expect.any(Object) },
+					{ sessionId: unrelated, runtime: null, startingGitContext: null },
+				],
+			},
+		});
+		const tui = await connectHeadlessTui(harness);
+		const spawn = { cwd: harness.workspacePath, env: harness.workerEnv, persist: true, config: {}, session: {} };
+		expect(
+			await tui.request({
+				type: "conversation_open",
+				clientKey: "terminal",
+				target: { kind: "session", sessionId: unrelated },
+				spawn,
+			}),
+		).toMatchObject({ type: "error", code: "worktree_restore_failed" });
+		writeFileSync(join(path, "value.txt"), "intentional edit\n");
+		const { transport } = await openDaemonConversation(tui, {
+			clientKey: "terminal",
+			target: { kind: "session", sessionId: second },
+			spawn,
+		});
+		const client = new ProtocolClient({ followMoves: "reconnect" });
+		onTestFinished(() => client.stop());
+		await client.connect(transport);
+		expect(client.live.values.get("work_directory")).toMatchObject({ path });
+		expect(readFileSync(join(path, "value.txt"), "utf8")).toBe("intentional edit\n");
+		expect(state().worktrees[0]!.prReviewLaunches).toHaveLength(1);
+	}, 150_000);
+
+	it("links one acknowledged findings chat per pairing without starting inference", async ({ onTestFinished }) => {
+		const review = await verifiedReview(onTestFinished);
+		const { harness, paired, sessionId, phone, runId, state } = review;
+		const before = harness.faux.state.callCount;
+		const first = await redirect(phone, "review_open_findings_chat", runId);
+		const other = await pairPhone(harness, { label: "other" });
+		onTestFinished(() => other.close());
+		const second = await redirect(
+			await attach(review, sessionId, "session", other),
+			"review_open_findings_chat",
+			runId,
+		);
+		expect(new Set([sessionId, first, second]).size).toBe(3);
+		const source = await findSessionLocation(getDefaultSessionDir(harness.agentDir), sessionId);
+		const log = await SessionManager.openReadOnly(source!.ref);
+		try {
+			const acknowledgedAt = getReviewRun(log, runId)?.acknowledgedAt;
+			for (const [device, chat] of [
+				[paired, first],
+				[other, second],
+			] as const) {
+				const seed = await seedInfo(review, chat);
+				expect(seed.messages).toHaveLength(0);
+				expect(seed.acknowledgedAt).toBe(acknowledgedAt);
+				const client = state().clients.find((entry) => entry.nodeId === device.nodeId)!;
+				expect(client.reviewFindingsChats).toMatchObject([
+					{
+						workspace: harness.workspaceName,
+						runId,
+						sourceSessionId: sessionId,
+						sourceSessionGeneration: source!.ref.sessionGeneration,
+						sessionId: chat,
+						sessionGeneration: seed.ref.sessionGeneration,
+					},
+				]);
+			}
+		} finally {
+			await log.closePersistence();
+		}
+		expect(harness.faux.state.callCount).toBe(before);
+	}, 120_000);
+
+	it("retries one chat across restarts and continues its phone turn in the TUI", async ({ onTestFinished }) => {
+		const review = await verifiedReview(onTestFinished);
+		const { harness, state, phone, sessionId, runId, finding } = review;
+		const link = await discussion(review);
+		const before = harness.faux.state.callCount;
+		const alias = await redirect(phone, "review_open_session", runId);
+		const chat = await redirect(await attach(review, sessionId), "review_open_findings_chat", runId);
+		expect([sessionId, alias, link.sessionId]).not.toContain(chat);
+		const saved = await seedInfo(review, chat);
+		const linked = state().clients[0]!.reviewFindingsChats;
+		expect(linked).toMatchObject([{ sessionId: chat, sessionGeneration: saved.ref.sessionGeneration, runId }]);
+		await restartReview(review);
+		const onChat = await attach(review, chat, "last");
+		expect(await onChat.intent("review_open_findings_chat", { runId })).toMatchObject({
+			type: "accepted",
+			conversation: chat,
+		});
+		expect(onChat.frames.some((frame) => frame.type === "ended")).toBe(false);
+		for (const id of [sessionId, alias]) {
+			expect(await redirect(await attach(review, id), "review_open_findings_chat", runId)).toBe(chat);
+		}
+		const sibling = await attach(review, link.sessionId);
+		expect(await sibling.query("review.discussion_source", {})).toMatchObject({ data: { discussion: link } });
+		expect(JSON.stringify(sibling.frames)).toContain("Discussion kickoff reply");
+		expect(await seedInfo(review, chat)).toEqual(saved);
+		expect(state().clients[0]!.reviewFindingsChats).toEqual(linked);
+		expect(harness.faux.state.callCount).toBe(before);
+		harness.faux.setResponses([
+			fauxAssistantMessage("phone finding reply"),
+			fauxAssistantMessage("terminal finding reply"),
+		]);
+		expect(await onChat.intent("prompt", { message: "Explain this finding from my phone" })).toMatchObject({
+			type: "accepted",
+		});
+		await expect.poll(() => JSON.stringify(onChat.frames), { timeout: 15_000 }).toContain("phone finding reply");
+		await restartReview(review);
+		const tui = await connectHeadlessTui(harness);
+		const { opened, transport } = await openDaemonConversation(tui, {
+			clientKey: "terminal",
+			target: { kind: "session", sessionId: chat },
+			spawn: { cwd: harness.workspacePath, env: harness.workerEnv, persist: true, config: {}, session: {} },
+		});
+		expect(opened).toMatchObject({ selection: "resumed", sessionId: chat });
+		const client = new ProtocolClient({ followMoves: "reconnect" });
+		onTestFinished(() => client.stop());
+		await client.connect(transport);
+		expect(client.live.values.get("work_directory")).toMatchObject({ path: state().worktrees[0]!.path });
+		const history = JSON.stringify(client.state.entries);
+		for (const text of [finding.title, "Explain this finding from my phone", "phone finding reply"])
+			expect(history).toContain(text);
+		await client.promptAndWait("Continue from my terminal");
+		expect(JSON.stringify(client.state.entries)).toContain("terminal finding reply");
+		const back = await attach(review, chat);
+		expect(JSON.stringify(back.frames)).toContain("terminal finding reply");
+		const continued = await seedInfo(review, chat);
+		expect(continued.ref).toEqual(saved.ref);
+		expect(continued.messages).toHaveLength(4);
+		expect(state().clients[0]!.reviewFindingsChats).toEqual(linked);
+		expect(harness.faux.state.callCount).toBe(before + 2);
+	}, 240_000);
+
+	it("recovers interrupted reservations and replaces a deleted chat only once under contention", async ({
+		onTestFinished,
+	}) => {
+		const review = await verifiedReview(onTestFinished);
+		const { harness, state, statePath, phone, sessionId, runId } = review;
+		const store = getDefaultSessionDir(harness.agentDir);
+		const before = harness.faux.state.callCount;
+		const alias = await redirect(phone, "review_open_session", runId);
+		const chat = await redirect(await attach(review, sessionId), "review_open_findings_chat", runId);
+		const partial = await seedInfo(review, chat);
+		async function interruptLink() {
+			// Model a crash between writing the log and publishing its generation.
+			expect(await harness.shutdown()).toBe(0);
+			const snapshot = state();
+			const reservation = snapshot.clients[0]!.reviewFindingsChats![0]!;
+			expect(reservation.sessionId).toBe(chat);
+			delete reservation.sessionGeneration;
+			writeFileSync(statePath, JSON.stringify(snapshot));
+			await restartReview(review);
+		}
+		await interruptLink();
+		expect(await redirect(await attach(review, sessionId), "review_open_findings_chat", runId)).toBe(chat);
+		const rebuilt = await seedInfo(review, chat);
+		expect(rebuilt.ref.sessionGeneration).not.toBe(partial.ref.sessionGeneration);
+		expect(rebuilt.messages).toHaveLength(0);
+		expect(harness.faux.state.callCount).toBe(before);
+		const prompted = await attach(review, chat, "last");
+		harness.faux.setResponses([fauxAssistantMessage("Preserved answer")]);
+		expect(await prompted.intent("prompt", { message: "Preserve this turn" })).toMatchObject({ type: "accepted" });
+		await expect.poll(() => JSON.stringify(prompted.frames), { timeout: 15_000 }).toContain("Preserved answer");
+		await interruptLink();
+		expect(await redirect(await attach(review, alias), "review_open_findings_chat", runId)).toBe(chat);
+		const preserved = await seedInfo(review, chat);
+		expect(preserved.ref).toEqual(rebuilt.ref);
+		expect(JSON.stringify(preserved.messages)).toContain("Preserved answer");
+		const linked = state().clients[0]!.reviewFindingsChats;
+		expect(linked).toMatchObject([{ sessionId: chat, sessionGeneration: preserved.ref.sessionGeneration }]);
+		expect(await harness.shutdown()).toBe(0);
+		expect(await SessionManager.delete(preserved.ref)).toBe(true);
+		await restartReview(review);
+		const source = await attach(review, sessionId);
+		const unavailable = await source.intent("review_open_findings_chat", { runId });
+		expect(unavailable).toMatchObject({ type: "accepted", result: { unavailable: true, conversation: chat } });
+		expect(unavailable).not.toHaveProperty("conversation");
+		expect(source.frames.some((frame) => frame.type === "ended")).toBe(false);
+		expect(state().clients[0]!.reviewFindingsChats).toEqual(linked);
+		const ids = async () =>
+			(await SessionManager.listAll(store, undefined, { includeMessageFreeDurable: true }))
+				.map((session) => session.id)
+				.sort();
+		const previous = await ids();
+		const fromAlias = await attach(review, alias);
+		const [winner, other] = await Promise.all(
+			[source, fromAlias].map((peer) => redirect(peer, "review_open_findings_chat", runId, chat)),
+		);
+		expect(winner).toBe(other);
+		expect([sessionId, alias, chat]).not.toContain(winner);
+		expect(await redirect(await attach(review, sessionId), "review_open_findings_chat", runId, chat)).toBe(winner);
+		const replacement = await seedInfo(review, winner!);
+		expect(replacement.messages).toHaveLength(0);
+		expect(state().clients[0]!.reviewFindingsChats).toMatchObject([
+			{ sessionId: winner, sessionGeneration: replacement.ref.sessionGeneration },
+		]);
+		expect(await ids()).toEqual([...previous, winner].sort());
+		expect(await findSessionLocation(store, chat)).toBeUndefined();
+		expect(harness.faux.state.callCount).toBe(before + 1);
+	}, 240_000);
+
 	it("lists only owned checkouts, preferring root and main copies before limiting the list", async ({
 		onTestFinished,
 	}) => {

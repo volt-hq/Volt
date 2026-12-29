@@ -85,28 +85,70 @@ fn run_bounded(
     wire::parse(&output.join().ok()??)
 }
 
+const INDEX: &str = concat!(
+    include_str!("index.mjs"),
+    r#"
+const [, path, sessionId, runId] = process.argv;
+const index = openSessionIndex(path);
+try {
+    const row = index.lookup(sessionId, runId);
+    if (row) process.stdout.write(JSON.stringify(row));
+} finally {
+    index.close();
+}"#
+);
+
 // A fork or explicit cwd override needs the log identity, not access to
 // the original checkout. Never use an unchecked cwd for placement.
-fn indexed(command: &[OsString], store: &Path, sid: &str) -> Option<(Value, Value)> {
+fn indexed(
+    command: &[OsString],
+    store: &Path,
+    sid: &str,
+    run: Option<&str>,
+) -> Option<(Value, Value)> {
     let path = store.join("sessions.sqlite");
     if !store.is_absolute() || !path.is_file() {
         return None;
     }
-    let mut cmd = runtime(command, include_str!("index.mjs"))?;
-    let row = run(cmd.arg(path).arg(sid), Duration::from_secs(2))?;
+    let mut cmd = runtime(command, INDEX)?;
+    cmd.arg(path).arg(sid);
+    if let Some(run) = run {
+        cmd.arg(run);
+    }
+    let row = run_bounded(&mut cmd, Duration::from_secs(2), None, 131072)?;
     let reference = object! {"sessionDirectory":store.to_str()?,"sessionId":sid,"sessionGeneration":row.string("sessionGeneration")?,"storeId":row.string("storeId")?};
     (row.string("sessionId") == Some(sid) && valid_reference(&reference))
         .then_some((reference, row))
 }
 
 pub fn reference(command: &[OsString], store: &Path, sid: &str) -> Option<Value> {
-    Some(indexed(command, store, sid)?.0)
+    Some(indexed(command, store, sid, None)?.0)
 }
 
 // The only lookup allowed to return a missing directory. The caller must
 // match it to an archive and verify canonical placement after restoration.
 pub fn for_restore(command: &[OsString], store: &Path, sid: &str) -> Option<Location> {
-    let (reference, row) = indexed(command, store, sid)?;
+    let (reference, row) = indexed(command, store, sid, None)?;
+    location(reference, &row)
+}
+
+// An empty run selector asks for checkout membership; a specific run
+// additionally identifies the canonical source of a device's findings chat.
+pub fn review_log(
+    command: &[OsString],
+    store: &Path,
+    sid: &str,
+    run: &str,
+) -> Option<(Location, Value)> {
+    let (reference, row) = indexed(command, store, sid, Some(run))?;
+    let loc = location(reference, &row)?;
+    (row.string("cwd") == Some(&loc.cwd)
+        && row.string("cwdKey") == Some(&loc.cwd)
+        && directory(&loc.cwd)? == loc.cwd)
+        .then_some((loc, row))
+}
+
+fn location(reference: Value, row: &Value) -> Option<Location> {
     let raw = row.string("cwd")?;
     let key = row.string("cwdKey")?;
     let cwd = if let Some(actual) = directory(raw) {
@@ -150,7 +192,11 @@ fn source_runtime(command: &[OsString], agent: &Path, module: &str) -> Option<Co
 }
 
 pub fn sessions(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
-    let mut cmd = source_runtime(command, agent, include_str!("sessions.mjs"))?;
+    let mut cmd = source_runtime(
+        command,
+        agent,
+        concat!(include_str!("index.mjs"), include_str!("sessions.mjs")),
+    )?;
     run_bounded(
         &mut cmd,
         Duration::from_secs(10),
@@ -170,7 +216,11 @@ pub fn review(command: &[OsString], agent: &Path, input: Value) -> Option<Value>
 }
 
 pub fn phone(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
-    let mut cmd = source_runtime(command, agent, include_str!("phone.mjs"))?;
+    let mut cmd = source_runtime(
+        command,
+        agent,
+        concat!(include_str!("index.mjs"), include_str!("phone.mjs")),
+    )?;
     run_bounded(&mut cmd, Duration::from_secs(10), Some(input), 65536)
 }
 

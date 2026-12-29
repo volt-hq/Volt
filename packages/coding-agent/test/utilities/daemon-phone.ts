@@ -12,7 +12,7 @@ import type { IrohBiStreamLike } from "../../src/core/protocol/transport/iroh-tr
 import { readIrohJsonlLine } from "../../src/core/protocol/transport/iroh-transport.ts";
 import { IROH_REMOTE_ALPN } from "../../src/core/remote/iroh/protocol.ts";
 import { decodeIrohRemoteTicketPayload } from "../../src/core/remote/iroh/ticket.ts";
-import { createDaemonClient } from "../../src/daemon/control-client.ts";
+import { createDaemonClient, type DaemonClient } from "../../src/daemon/control-client.ts";
 import type { ControlEvent } from "../../src/daemon/control-protocol.ts";
 import { loadIrohModule } from "../../src/daemon/iroh-native.ts";
 import { probeDaemon } from "../../src/daemon/spawn.ts";
@@ -48,6 +48,8 @@ export interface PhoneConversation {
 
 export interface PairedPhone {
 	readonly nodeId: string;
+	/** Refresh the host address after restart, without redeeming another ticket. */
+	refreshAddress(): Promise<void>;
 	/**
 	 * Open a conversation stream with `conversation` as the hello's target, in the harness's workspace or
 	 * `workspace`, presenting the pairing code `secret` when one is given.
@@ -79,20 +81,7 @@ export async function pairPhone(
 ): Promise<PairedPhone> {
 	const iroh = native.iroh;
 	if (!iroh) throw new Error("native iroh unavailable");
-	const probe = await probeDaemon(harness.agentDir);
-	const events: ControlEvent[] = [];
-	const control = createDaemonClient({
-		socketPath: probe.socketPath,
-		client: "cli",
-		version: "test",
-		...(probe.authToken === undefined ? {} : { authToken: probe.authToken }),
-		reconnect: false,
-		onEvent: (event) => events.push(event),
-	});
-	const connections: PhoneConnectionLike[] = [];
-	let endpoint: PhoneEndpointLike | undefined;
-	try {
-		await control.connect();
+	async function readTicket(control: DaemonClient, events: ControlEvent[]) {
 		const request = {
 			type: "pair_request",
 			workspaceName: harness.workspaceName,
@@ -119,10 +108,25 @@ export async function pairPhone(
 			if (ticket === undefined) await delay(20);
 		}
 		if (ticket === undefined) throw new Error("no pairing ticket");
-		const payload = decodeIrohRemoteTicketPayload(ticket);
-		const address = (
-			iroh.EndpointTicket as unknown as { fromString(value: string): { endpointAddr(): unknown } }
-		).fromString(payload.irohTicket);
+		return { payload: decodeIrohRemoteTicketPayload(ticket), requestId: started.requestId };
+	}
+	const probe = await probeDaemon(harness.agentDir);
+	const events: ControlEvent[] = [];
+	const control = createDaemonClient({
+		socketPath: probe.socketPath,
+		client: "cli",
+		version: "test",
+		...(probe.authToken === undefined ? {} : { authToken: probe.authToken }),
+		reconnect: false,
+		onEvent: (event) => events.push(event),
+	});
+	const connections: PhoneConnectionLike[] = [];
+	let endpoint: PhoneEndpointLike | undefined;
+	try {
+		await control.connect();
+		const { payload } = await readTicket(control, events);
+		const tickets = iroh.EndpointTicket as unknown as { fromString(value: string): { endpointAddr(): unknown } };
+		let address = tickets.fromString(payload.irohTicket);
 		const builder = iroh.Endpoint.builder();
 		iroh.presetMinimal(builder);
 		builder.relayMode(iroh.RelayMode.disabled());
@@ -175,6 +179,18 @@ export async function pairPhone(
 
 		return {
 			nodeId,
+			async refreshAddress() {
+				const progress: ControlEvent[] = [];
+				const cli = await harness.connect("cli", { onEvent: (event) => progress.push(event) });
+				try {
+					const current = await readTicket(cli, progress);
+					const cancelled = await cli.request({ type: "pair_cancel", requestId: current.requestId });
+					if (cancelled.type !== "ok") throw new Error("Failed to cancel the address probe");
+					address = tickets.fromString(current.payload.irohTicket);
+				} finally {
+					await cli.close();
+				}
+			},
 			openConversation: (conversation, hello, initialFrame) => open({ conversation, ...hello }, initialFrame),
 			openWorkspace: (mode, purpose, initialFrame) => open({ [mode]: { purpose } }, initialFrame),
 			close: async () => {
