@@ -8,6 +8,9 @@ import { createInterface } from "node:readline";
 import { openDaemonConversation } from "../../coding-agent/src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../../coding-agent/src/client/protocol-client.ts";
 import { VERSION } from "../../coding-agent/src/config.ts";
+import { hashIrohRemotePairingSecret } from "../../coding-agent/src/core/remote/iroh/authorization.ts";
+import { parseIrohRemoteHandshakeResponseLine } from "../../coding-agent/src/core/remote/iroh/handshake.ts";
+import { decodeIrohRemoteTicketPayload } from "../../coding-agent/src/core/remote/iroh/ticket.ts";
 import { findSessionLocation, SessionManager } from "../../coding-agent/src/core/session-manager.ts";
 import { getResolvedThemeColors } from "../../coding-agent/src/core/theme/discovery.ts";
 import { parseChangesFile } from "../../coding-agent/src/daemon/changes-store.ts";
@@ -58,6 +61,7 @@ assert.equal(probe.pid, Number(pid));
 const { socketPath, authToken } = probe;
 const events = [];
 const snapshots = [];
+const progress = [];
 const cli = createDaemonClient({
 	socketPath,
 	authToken,
@@ -67,6 +71,7 @@ const cli = createDaemonClient({
 	onEvent(event) {
 		events.push(event.type);
 		if (event.type === "theme_snapshot") snapshots.push(event);
+		if (event.type === "pairing_progress") progress.push(event);
 	},
 });
 async function untilWorkers(expected) {
@@ -80,6 +85,43 @@ async function untilWorkers(expected) {
 		}
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
+}
+const readState = () => parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+async function registerForPairing() {
+	// Local readiness does not wait for the asynchronous UDP bind.
+	const deadline = Date.now() + 5000;
+	while (readState().settings.irohBindPort === undefined && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	const { irohSecretKey, settings } = readState();
+	assert.equal(irohSecretKey?.length, 32);
+	assert.ok(settings.irohBindPort);
+	const path = realpathSync.native(join(agentDir, "..", "workspace"));
+	assert.equal((await cli.request({ type: "workspace_register", name: "ws", path })).type, "ok");
+}
+async function pair(access) {
+	const start = progress.length;
+	const response = await cli.request({ type: "pair_request", workspaceName: "ws", ...access });
+	assert.equal(response.type, "pair_started");
+	// FIFO barrier for the ticket and waiting events on the same connection.
+	const status = await cli.request({ type: "status" });
+	const updates = progress.slice(start);
+	assert.deepEqual(updates.map((event) => event.phase), ["ticket", "waiting"]);
+	assert.ok(updates.every((event) => event.requestId === response.requestId));
+	const payload = decodeIrohRemoteTicketPayload(updates[0].ticket);
+	assert.ok(/^[A-Za-z0-9_-]{32}$/.test(payload.secret));
+	assert.equal(payload.relayMode, "disabled");
+	assert.equal(payload.relayCredentialClaim, undefined);
+	assert.equal(payload.relayAuthToken, undefined);
+	assert.equal(payload.workspace, "ws");
+	const saved = readState().pendingPairingTickets.find((t) => t.secretHash === hashIrohRemotePairingSecret(payload.secret));
+	assert.ok(saved);
+	assert.equal(payload.expiresAt, saved.createdAt + 600000);
+	assert.equal(payload.expiresAt, saved.expiresAt);
+	assert.equal(saved.rpcGrant.revision, 1);
+	assert.ok(!JSON.stringify(status).includes(saved.secretHash));
+	assert.ok(!readFileSync(statePath, "utf8").includes(payload.secret));
+	return { requestId: response.requestId, payload, saved };
 }
 let pending;
 if (scenario === "preferences" || scenario === "restored") {
@@ -215,28 +257,91 @@ if (scenario === "preferences" || scenario === "restored") {
 	assert.deepEqual(status.clients, []);
 	assert.ok(status.revokedClients[0].rePairApprovedAtMs);
 	assert.equal(parseVoltdState(JSON.parse(readFileSync(statePath, "utf8"))).revokedClients[0].rpcGrant.revision, 2);
+} else if (scenario === "paired-phone") {
+	await registerForPairing();
+	const cancelled = await pair({ access: "full" });
+	assert.equal((await cli.request({ type: "pair_cancel", requestId: cancelled.requestId })).type, "ok");
+	const { requestId, payload, saved } = await pair({ allowedTools: [], rpcCapabilities: ["conversation.observe.v1"] });
+	assert.equal(saved.allowedTools, "");
+	process.stdout.write(`${payload.irohTicket}\n${payload.secret}\n${cancelled.payload.secret}\n`);
+	const lines = [];
+	for await (const line of createInterface({ input: process.stdin })) lines.push(line);
+	const [host, node, ...frames] = lines;
+	assert.equal(host, payload.nodeId);
+	const [invalidated, denied, paired, reconnect, replay] = frames.map(parseIrohRemoteHandshakeResponseLine);
+	assert.equal(invalidated.outcome, "client_unknown");
+	assert.equal(denied.success, false);
+	assert.equal(denied.error, "rpc_capability_denied: model.select.v1");
+	assert.equal(denied.workspace, "ws");
+	assert.equal(denied.hostNodeId, host);
+	for (const response of [paired, reconnect]) {
+		assert.equal(response.success, true);
+		assert.equal(response.clientNodeId, node);
+		assert.equal(response.hostNodeId, host);
+		assert.deepEqual(response.workspaceDiscovery, { purpose: "list_sessions" });
+		assert.deepEqual(response.remoteHost.workspaceNames, ["ws"]);
+		assert.equal(response.remoteHost.cwd, "/workspace");
+	}
+	assert.equal(replay.outcome, "pairing_secret_consumed");
+	const state = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+	assert.equal(state.pendingPairingTickets.length, 0);
+	assert.equal(state.pairingSecretTombstones.length, 1);
+	assert.equal(state.pairingSecretTombstones[0].clientNodeId, node);
+	const status = await cli.request({ type: "status" });
+	assert.deepEqual(progress.filter((event) => event.phase === "completed"), [
+		{ type: "pairing_progress", requestId, phase: "completed", clientNodeId: node },
+	]);
+	assert.equal((await cli.request({ type: "pair_cancel", requestId })).code, "not_found");
+	assert.equal(status.phoneConnections, 1);
+	assert.equal(status.clients.length, 1);
+	assert.equal(status.clients[0].clientNodeId, node);
+	assert.deepEqual(status.clients[0].allowedTools, []);
+	assert.equal(status.clients[0].usesDefaultTools, false);
+	assert.equal((await cli.request({ type: "client_revoke", clientNodeId: node })).type, "ok");
+	assert.equal((await cli.request({ type: "status" })).phoneConnections, 0);
 } else if (scenario === "no-transport" || scenario === "loopback") {
-	const readState = () => parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+	const { remoteTransport } = await cli.request({ type: "status" });
+	assert.equal(remoteTransport.state, "unavailable");
+	const unavailable = [{ type: "relay_credential_check" }];
 	if (scenario === "loopback") {
-		// Local readiness does not wait for the asynchronous UDP bind.
+		await registerForPairing();
+		assert.equal((await cli.request({ type: "pair_request", workspaceName: "unknown" })).code, "pair_failed");
+		const otherProgress = [];
+		const other = createDaemonClient({socketPath, authToken, version: VERSION, client: "tui", reconnect: false,
+			onEvent(event) {
+				if (event.type === "pairing_progress") otherProgress.push(event.phase);
+			},
+		});
+		await other.request({ type: "status" });
+		const { requestId, saved } = await pair({});
+		assert.equal(saved.allowedTools, undefined);
+		assert.ok(saved.rpcGrant.capabilities.includes("worktrees.manage.v1"));
+		assert.equal((await other.request({ type: "pair_cancel", requestId })).code, "not_found");
+		assert.deepEqual(otherProgress, []);
+		assert.equal((await other.request({ type: "pair_request", workspaceName: "ws", access: "chat" })).type, "pair_started");
+		await other.request({ type: "status" });
+		assert.deepEqual(otherProgress, ["ticket", "waiting"]);
+		assert.equal(progress.length, 2);
+		assert.equal(readState().pendingPairingTickets.length, 2);
+		await other.close();
 		const deadline = Date.now() + 5000;
-		while (readState().settings.irohBindPort === undefined && Date.now() < deadline) {
+		while (readState().pendingPairingTickets.length > 1 && Date.now() < deadline) {
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}
-		const { irohSecretKey, settings } = readState();
-		assert.equal(irohSecretKey?.length, 32);
-		assert.ok(settings.irohBindPort);
+		assert.deepEqual(readState().pendingPairingTickets, [saved]);
+		assert.equal((await cli.request({ type: "workspace_unregister", name: "ws" })).type, "ok");
+		assert.equal(progress.at(-1).requestId, requestId);
+		assert.equal(progress.at(-1).phase, "failed");
+		assert.equal(readState().pendingPairingTickets.length, 0);
+		await registerForPairing();
+		assert.equal((await pair({ access: "review" })).saved.allowedTools, "read,grep,find,ls");
 	} else {
 		const state = readState();
 		assert.equal(state.irohSecretKey, undefined);
 		assert.equal(state.settings.irohBindPort, undefined);
+		unavailable.push({ type: "pair_request", workspaceName: "workspace", access: "coding" });
 	}
-	const { remoteTransport } = await cli.request({ type: "status" });
-	assert.equal(remoteTransport.state, "unavailable");
-	for (const request of [
-		{ type: "pair_request", workspaceName: "workspace", access: "coding" },
-		{ type: "relay_credential_check" },
-	]) {
+	for (const request of unavailable) {
 		const response = await cli.request(request);
 		assert.equal(response.code, "iroh_unavailable");
 		assert.equal(response.message, remoteTransport.message);
@@ -763,6 +868,7 @@ await pending;
 while (cli.connectionState !== "gone") await new Promise((resolve) => setTimeout(resolve, 10));
 assert.ok(events.includes("daemon_shutdown"));
 await cli.close();
+if (scenario === "loopback") assert.equal(readState().pendingPairingTickets.length, 0);
 if (scenario === "seed-archive") {
 	const state = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
 	state.worktrees[0].createdAt = 1;

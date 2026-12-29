@@ -1,15 +1,24 @@
-//! Native transport only. A successful QUIC handshake grants no Volt access.
+//! A successful QUIC handshake grants no Volt access. Authenticate each stream.
 use crate::{
     control::{Event, Sender},
     journal,
     state::State,
 };
 use iroh::{
-    Endpoint, SecretKey,
+    Endpoint, EndpointAddr, SecretKey,
     endpoint::{QuicTransportConfig, presets},
 };
-use std::{io, net::Ipv4Addr, path::Path, thread, time::Duration};
-use tokio::{runtime, sync::oneshot, task::JoinSet, time};
+use std::{io, net::Ipv4Addr, path::Path, sync::Arc, thread, time::Duration};
+use tokio::{
+    runtime,
+    sync::{Semaphore, oneshot},
+    task::JoinSet,
+    time,
+};
+
+mod handshake;
+mod tickets;
+pub use handshake::{Admission, Phones};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +63,10 @@ impl Transport {
         Ok(Self { stop, thread })
     }
 
+    pub fn stopped(&self) -> bool {
+        self.stop.is_closed()
+    }
+
     pub fn shutdown(self) {
         let _ = self.stop.send(());
         let _ = self.thread.join();
@@ -91,7 +104,7 @@ async fn bind(key: SecretKey, saved: Option<u16>) -> io::Result<Endpoint> {
             .secret_key(key.clone())
             .transport_config(
                 QuicTransportConfig::builder()
-                    .max_concurrent_bidi_streams(0u8.into())
+                    .max_concurrent_bidi_streams(1u8.into())
                     .max_concurrent_uni_streams(0u8.into())
                     .datagram_receive_buffer_size(None)
                     .build(),
@@ -119,16 +132,18 @@ pub struct Binding {
 }
 
 impl Binding {
-    pub fn publish(self, state: &mut State, dir: &Path) {
+    pub fn publish(self, state: &mut State, dir: &Path) -> Option<EndpointAddr> {
         let changed = state.iroh_port().is_some_and(|port| port != self.port);
+        let host = self.key.public();
         if state.persist_iroh(self.key, self.port).is_err() {
             journal::log(dir, "warn", "Iroh endpoint state could not be saved");
-            return;
+            return None;
         }
         if changed {
             journal::log(dir, "warn", "Iroh could not reuse the saved direct port");
         }
-        let _ = self.activate.send(());
+        self.activate.send(()).ok()?;
+        Some(EndpointAddr::new(host).with_ip_addr((Ipv4Addr::LOCALHOST, self.port).into()))
     }
 }
 
@@ -154,6 +169,8 @@ async fn serve(endpoint: &Endpoint, events: Sender) -> Result<(), &'static str> 
         return Ok(());
     }
     endpoint.set_alpns(vec![ALPN.to_vec()]);
+    let host = endpoint.id();
+    let handshakes = Arc::new(Semaphore::new(64));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -165,10 +182,11 @@ async fn serve(endpoint: &Endpoint, events: Sender) -> Result<(), &'static str> 
                     incoming.refuse();
                     continue;
                 }
+                let events = events.clone();
+                let handshakes = handshakes.clone();
                 tasks.spawn(async move {
                     if let Ok(Ok(connection)) = time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
-                        // No application streams until phone admission is implemented.
-                        connection.close(0u8.into(), b"iroh_unavailable");
+                        handshake::serve(connection, host, events, handshakes).await;
                     }
                 });
             }

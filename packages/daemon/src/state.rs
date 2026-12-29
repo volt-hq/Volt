@@ -1,7 +1,7 @@
 //! The local subset of VoltdStateFileV1. Unsupported authority or worktree
 //! records stop startup; a partial reader must never drop them on write.
 use crate::{
-    devices::{Devices, Pairings},
+    devices::{Devices, Pairings, pairing},
     instance::{now, publish},
     journal,
     wire::{self, Value, object},
@@ -109,7 +109,7 @@ fn lower_hex(s: &str) -> bool {
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() <= 64
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -132,7 +132,7 @@ pub(crate) fn valid_source_root(path: &str) -> bool {
         })
 }
 
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 255 && !s.bytes().any(|b| b.is_ascii_control())
 }
 
@@ -407,6 +407,64 @@ impl State {
         let mut next = self.clone();
         next.settings.set(key, value);
         self.commit(next)
+    }
+    pub fn issue_pairing(&mut self, request: &Value, hash: &str) -> Result<i64, &'static str> {
+        let mut next = self.clone();
+        let expires = next
+            .pairings
+            .issue(&next.workspaces, request, hash, now())?;
+        self.commit(next)?;
+        journal::record(
+            self.path.parent().unwrap(),
+            "pairing_ticket_created",
+            request.string("workspaceName"),
+            true,
+        );
+        Ok(expires)
+    }
+    pub fn cancel_pairings(&mut self, hashes: &HashSet<&str>) -> Result<(), &'static str> {
+        // A disconnected owner cannot retry. Deny redemption in this process
+        // even on disk failure; an explicit cancel still needs a durable save
+        // before we acknowledge it, including on retry.
+        self.pairings.cancel(hashes);
+        self.save().map_err(|_| "storage_error")
+    }
+    pub fn expire_pairings(&mut self, now: i64) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        if next.pairings.prune(now) {
+            self.commit(next)?;
+        }
+        Ok(())
+    }
+    pub fn admit_phone(
+        &mut self,
+        node: &str,
+        request: &pairing::Request,
+        current: impl Fn() -> bool,
+    ) -> Result<pairing::Grant, &'static str> {
+        let mut next = self.clone();
+        let now = now();
+        let pruned = next.pairings.prune(now);
+        let decision = next
+            .devices
+            .admit(&mut next.pairings, &next.workspaces, node, request, now);
+        if !current() {
+            return Err("cancelled");
+        }
+        if decision.is_ok() || pruned {
+            self.commit(next)?;
+        }
+        if let Ok(grant) = &decision
+            && grant.consumed
+        {
+            journal::record(
+                self.path.parent().unwrap(),
+                "pairing_ticket_consumed",
+                Some(&request.workspace),
+                true,
+            );
+        }
+        decision
     }
     pub fn administer(&mut self, request: &Value) -> Result<Value, &'static str> {
         let mut next = self.clone();
@@ -880,6 +938,8 @@ impl State {
                 }
                 let mut next = self.clone();
                 next.counter += 1;
+                // A pending ticket was issued for the previous registration.
+                next.pairings.unregister(name);
                 let moved = next.workspaces.iter_mut().find(|w| w.name == name).unwrap();
                 moved.path = path;
                 moved.local = false;

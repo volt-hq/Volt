@@ -46,6 +46,7 @@ struct Host {
     changes: changes::Service,
     workers: workers::Registry,
     peers: HashMap<Id, Peer>,
+    phones: iroh_transport::Phones,
     events: Sender,
     stopping: Option<&'static str>,
     awake: settings::Awake,
@@ -96,7 +97,7 @@ impl Host {
         object! {
             "type":"status_result", "id":id, "pid":i64::from(process::id()), "startedAtMs":self.instance.started,
             "protocolVersion":wire::VERSION, "version":self.instance.version.as_str(), "environment":self.environment.clone(),
-            "phoneConnections":0, "clients":self.state.devices.clients(), "revokedClients":self.state.devices.revoked(), "workspaces":self.state.list(), "workers":self.workers.status(),
+            "phoneConnections":self.phones.count(), "clients":self.state.devices.clients(), "revokedClients":self.state.devices.revoked(), "workspaces":self.state.list(), "workers":self.workers.status(),
             "remoteTransport":object!{"state":"unavailable", "reasonCode":"extension_missing", "message":NO_TRANSPORT},
             "remotePolicy":self.policy.clone(),
             "keepAwake":self.awake.status()
@@ -229,7 +230,15 @@ impl Host {
                     peer.send(e);
                 }
             }
-            Some("pair_request" | "relay_credential_check") => {
+            Some("pair_request") => {
+                self.phones
+                    .tickets
+                    .start(&mut self.state, from, peer, &request)
+            }
+            Some("pair_cancel") if request.only(&["type", "id", "requestId"]) => {
+                peer.send(self.phones.tickets.cancel(&mut self.state, from, &request))
+            }
+            Some("relay_credential_check") => {
                 peer.send(error(id, "iroh_unavailable", NO_TRANSPORT))
             }
             Some("theme_set") if request.only(&["type", "id", "theme"]) => {
@@ -264,6 +273,10 @@ impl Host {
             }
             Some(kind @ ("client_revoke" | "client_access_update" | "client_approve_repair")) => {
                 let result = self.state.administer(&request);
+                if result.is_ok() && matches!(kind, "client_revoke" | "client_access_update") {
+                    self.phones
+                        .disconnect(request.string("clientNodeId").unwrap());
+                }
                 let activity = match kind {
                     "client_revoke" => "client_revoked",
                     "client_access_update" => "client_access_updated",
@@ -363,6 +376,7 @@ impl Host {
                 match self.state.register(name, path, false) {
                     Ok(ws) => {
                         if let Some(old) = previous.filter(|old| old.generation != ws.generation) {
+                            self.phones.tickets.unregister(&self.peers, name);
                             return self.workers.unregister(&self.peers, from, id, &old);
                         }
                         self.workers.registered(&ws);
@@ -376,7 +390,10 @@ impl Host {
                     return peer.send(invalid());
                 };
                 match self.state.remove(name) {
-                    Ok(workspace) => self.workers.unregister(&self.peers, from, id, &workspace),
+                    Ok(workspace) => {
+                        self.phones.tickets.unregister(&self.peers, name);
+                        self.workers.unregister(&self.peers, from, id, &workspace)
+                    }
                     Err(code) => peer.send(error(id, code, "Could not unregister workspace")),
                 }
             }
@@ -394,6 +411,9 @@ impl Host {
     }
     fn begin_stopping(&mut self, reason: &'static str) {
         self.stopping = Some(reason);
+        self.phones
+            .tickets
+            .close(&mut self.state, None, &self.instance.dir);
         for peer in self.peers.values() {
             if matches!(peer.role.as_deref(), Some("tui" | "cli")) {
                 peer.send(object! {"type":"daemon_shutdown"});
@@ -427,13 +447,24 @@ impl Host {
                 }
                 Ok(Event::Incoming(_)) => (),
                 Ok(Event::Hello(id, input, hello)) => self.hello(id, input, hello),
-                Ok(Event::Request(id, request)) => self.request(id, request),
+                Ok(Event::Request(id, request)) => {
+                    if iroh
+                        .as_ref()
+                        .is_some_and(iroh_transport::Transport::stopped)
+                    {
+                        self.phones.tickets.address = None;
+                    }
+                    self.request(id, request);
+                }
                 Ok(Event::InvalidFrame(id)) => {
                     if let Some(peer) = self.peers.get(&id) {
                         peer.send(object! {"type":"fatal", "error":"frame_too_large"});
                     }
                 }
                 Ok(Event::Closed(id)) => {
+                    self.phones
+                        .tickets
+                        .close(&mut self.state, Some(id), &self.instance.dir);
                     if let Some(peer) = self.peers.remove(&id) {
                         peer.finish();
                     }
@@ -441,10 +472,19 @@ impl Host {
                 Ok(Event::RelayEnded(id)) => self.workers.relays.expire(&self.peers, Some(&id)),
                 Ok(Event::IrohBound(binding)) => {
                     if self.stopping.is_none() && !lifecycle::stopping() {
-                        binding.publish(&mut self.state, &self.instance.dir);
+                        self.phones.tickets.address =
+                            binding.publish(&mut self.state, &self.instance.dir);
+                    }
+                }
+                Ok(Event::Phone(event)) => {
+                    if self.stopping.is_none() && !lifecycle::stopping() {
+                        self.phones.handle(event, &mut self.state, &self.peers);
                     }
                 }
                 Ok(Event::Failure(e)) => {
+                    self.phones
+                        .tickets
+                        .close(&mut self.state, None, &self.instance.dir);
                     if let Some(transport) = iroh {
                         transport.shutdown();
                     }
@@ -463,6 +503,9 @@ impl Host {
                 needed = Instant::now();
             }
             if self.stopping.is_none() {
+                self.phones
+                    .tickets
+                    .tick(&mut self.state, &self.peers, &self.instance.dir);
                 self.changes
                     .set_client_activity(self.workers.relays.connected());
                 self.changes
@@ -587,6 +630,7 @@ fn main() -> io::Result<ExitCode> {
         workers,
         events,
         peers: HashMap::new(),
+        phones: Default::default(),
         stopping: None,
         environment,
         policy,

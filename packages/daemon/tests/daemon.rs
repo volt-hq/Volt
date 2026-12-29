@@ -1,7 +1,11 @@
 //! Process-level ports of the TypeScript daemon regressions. Drive the public
 //! socket with the real Volt client, not a copy of its handshake in Rust.
+use iroh::{Endpoint, EndpointAddr, endpoint::presets};
+use iroh_tickets::endpoint::EndpointTicket;
 use std::{
     env, fs,
+    io::{BufRead, BufReader, Write},
+    net::Ipv4Addr,
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -75,15 +79,18 @@ impl Fixture {
             .unwrap();
         assert!(seed.success());
     }
-    fn client(&self, scenario: &str) {
-        let result = Command::new("node")
+    fn client_command(&self, scenario: &str) -> Command {
+        let mut command = Command::new("node");
+        command
             .args(["--conditions=volt-source", "tests/client.mjs", scenario])
             .arg(self.root.join("agent"))
             .env("VOLT_CODING_AGENT_DIR", self.root.join("agent"))
             .env("VOLT_SYSTEM_TEMP_DIR", self.root.join("agent/tmp"))
-            .arg(self.daemon.as_ref().unwrap().id().to_string())
-            .status()
-            .unwrap();
+            .arg(self.daemon.as_ref().unwrap().id().to_string());
+        command
+    }
+    fn client(&self, scenario: &str) {
+        let result = self.client_command(scenario).status().unwrap();
         assert!(result.success(), "{scenario} client failed");
     }
     fn stopped(&mut self) {
@@ -364,8 +371,9 @@ fn unavailable_transport_refuses_pairing_with_status_guidance() {
 }
 
 #[test]
-fn loopback_iroh_publishes_v1_state_without_enabling_phone_access() {
+fn loopback_iroh_publishes_v1_state_and_cancels_owned_tickets() {
     let mut f = Fixture::new("loopback");
+    fs::create_dir(f.root.join("workspace")).unwrap();
     f.daemon = Some(
         f.command()
             .env("VOLT_IROH_RELAY_MODE", "disabled")
@@ -375,6 +383,87 @@ fn loopback_iroh_publishes_v1_state_without_enabling_phone_access() {
     f.wait_for(|f| f.root.join("agent/daemon/voltd.pid").is_file());
     f.client("loopback");
     f.stopped();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pairs_a_phone_rechecks_each_stream_and_disconnects_on_revoke() {
+    let mut f = Fixture::new("phone");
+    fs::create_dir(f.root.join("workspace")).unwrap();
+    f.daemon = Some(
+        f.command()
+            .env("VOLT_IROH_RELAY_MODE", "disabled")
+            .spawn()
+            .unwrap(),
+    );
+    let dir = f.root.join("agent/daemon");
+    f.wait_for(|_| dir.join("voltd.pid").is_file());
+    // Keep the authenticated control socket open while the Rust peer redeems
+    // the ticket. Exchange the synthetic secret over pipes, never the profile.
+    let mut client = f
+        .client_command("paired-phone")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+    let addr: EndpointAddr = lines
+        .next()
+        .unwrap()
+        .unwrap()
+        .parse::<EndpointTicket>()
+        .unwrap()
+        .into();
+    let secret = lines.next().unwrap().unwrap();
+    let cancelled = lines.next().unwrap().unwrap();
+    assert_eq!(addr.addrs.len(), 1);
+    assert_eq!(addr.ip_addrs().next().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    let peer = || {
+        Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+    };
+    let phone = peer().await.unwrap();
+    let other = peer().await.unwrap();
+    let connection = tokio::time::timeout(Duration::from_secs(10), async {
+        let connection = phone.connect(addr.clone(), b"volt/1").await.unwrap();
+        let second = other.connect(addr.clone(), b"volt/1").await.unwrap();
+        // The JSON label and advisory id cannot select another device's authority.
+        let hello = r#"{"type":"volt_iroh_hello","protocol":"volt/1","workspace":"ws","workspaceDiscovery":{"purpose":"list_sessions"},"clientNodeId":"advisory"}"#;
+        let ticket = hello.replace("\"advisory\"", &format!(r#""advisory","secret":"{secret}""#));
+        let mut frames = format!("{}\n{}\n", addr.id, phone.id());
+        for (conn, line) in [
+            (&connection, ticket.replace(&secret, &cancelled)),
+            (&connection, ticket.replace("list_sessions", "agent_options")),
+            (&connection, ticket.clone()),
+            (&connection, hello.to_owned()),
+            (&second, ticket.replace("advisory", &phone.id().to_string())),
+        ] {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(line.as_bytes()).await.unwrap();
+            send.write_all(b"\n").await.unwrap();
+            send.finish().unwrap();
+            let bytes = recv.read_to_end(16384).await.unwrap();
+            frames.push_str(std::str::from_utf8(&bytes).unwrap());
+        }
+        client.stdin.take().unwrap().write_all(frames.as_bytes()).unwrap();
+        connection
+    }).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(10), connection.closed()).await;
+    assert!(client.wait().unwrap().success());
+    f.stopped();
+    let Ok(iroh::endpoint::ConnectionError::ApplicationClosed(reason)) = closed else {
+        panic!("expected the daemon to disconnect the revoked client");
+    };
+    assert_eq!(&reason.reason[..], b"device_access_changed");
+    for file in ["state.json", "audit.jsonl", "voltd.log"] {
+        let contents = fs::read_to_string(dir.join(file)).unwrap();
+        assert!(!contents.contains(&secret) && !contents.contains(&cancelled));
+        assert!(!contents.contains("volt+iroh://"));
+    }
+    phone.close().await;
+    other.close().await;
 }
 
 // daemon-tui-workers.test.ts D11: a detached group expires independently.

@@ -2,6 +2,8 @@ use super::*;
 use crate::{checkout, instance, proof};
 use std::env;
 
+mod phone;
+
 struct Profile {
     root: PathBuf,
     daemon: PathBuf,

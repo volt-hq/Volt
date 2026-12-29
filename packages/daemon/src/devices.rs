@@ -1,8 +1,10 @@
-//! Offline administration of existing pairings. Keep the validated state records
+//! Device grants and pairing. Keep the validated state records
 //! separate from the much narrower control-socket projections. Preserve push
 //! authority offline; revocation must wait for a daemon that can contact the relay.
 use crate::wire::{Value, object};
 use std::collections::HashSet;
+
+pub mod pairing;
 
 const MAX_SAFE: i64 = (1 << 53) - 1;
 // packages/protocol/src/remote-access.ts and coding-agent's iroh/{access-grant,protocol}.ts.
@@ -119,8 +121,7 @@ fn valid_grant(grant: &Value) -> bool {
         && grant.get("capabilities").and_then(capabilities).is_some()
 }
 
-// Preserve pairing state even when the phone transport is offline. These
-// records never appear in control responses and cannot authorize a client.
+// These private records never appear in control responses.
 #[derive(Default, Clone)]
 pub struct Pairings {
     pending: Vec<Value>,
@@ -340,8 +341,21 @@ fn status(client: &Value) -> Value {
 }
 
 fn access(request: &Value) -> Option<(Option<String>, Vec<Value>)> {
-    if request.only(&["type", "id", "clientNodeId", "expectedRevision", "access"]) {
-        return match request.string("access")? {
+    let pairing = request.string("type") == Some("pair_request");
+    if !request.fields()?.keys().all(|key| match key.as_str() {
+        "type" | "id" | "access" | "allowedTools" | "rpcCapabilities" => true,
+        "workspaceName" => pairing,
+        "clientNodeId" | "expectedRevision" => !pairing,
+        _ => false,
+    }) {
+        return None;
+    }
+    if request.get("allowedTools").is_none() && request.get("rpcCapabilities").is_none() {
+        let preset = match request.get("access") {
+            None if pairing => "coding",
+            value => value?.text()?,
+        };
+        return match preset {
             "coding" => {
                 let mut caps = strings(STANDARD);
                 caps.extend(strings(&["worktrees.manage.v1", "code_host.write.v1"]));
@@ -353,14 +367,7 @@ fn access(request: &Value) -> Option<(Option<String>, Vec<Value>)> {
             _ => None,
         };
     }
-    if !request.only(&[
-        "type",
-        "id",
-        "clientNodeId",
-        "expectedRevision",
-        "allowedTools",
-        "rpcCapabilities",
-    ]) {
+    if request.get("access").is_some() {
         return None;
     }
     let caps = capabilities(request.get("rpcCapabilities")?)?;

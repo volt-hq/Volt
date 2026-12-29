@@ -55,10 +55,10 @@ pub fn uuid() -> io::Result<String> {
     ))
 }
 
-// All challenges, MACs and secrets are 32 bytes, unpadded base64url.
-fn encode(bytes: &[u8; 32]) -> String {
+// Unpadded base64url for control proofs and V1 pairing tickets.
+pub(crate) fn encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut encoded = String::with_capacity(43);
+    let mut encoded = String::with_capacity((bytes.len() * 8).div_ceil(6));
     let mut bits = 0u16;
     let mut len = 0;
     for &byte in bytes {
@@ -69,12 +69,18 @@ fn encode(bytes: &[u8; 32]) -> String {
             encoded.push(DIGITS[((bits >> len) & 63) as usize] as char);
         }
     }
-    encoded.push(DIGITS[((bits << 2) & 63) as usize] as char);
+    if len != 0 {
+        encoded.push(DIGITS[((bits << (6 - len)) & 63) as usize] as char);
+    }
     encoded
 }
 
 pub fn token() -> io::Result<String> {
-    Ok(encode(&random()?))
+    Ok(encode(&random::<32>()?))
+}
+
+pub fn pairing_secret() -> io::Result<String> {
+    Ok(encode(&random::<24>()?))
 }
 
 // RFC 2104 with SHA-256. The keys are always daemon-issued ASCII tokens

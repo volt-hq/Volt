@@ -131,6 +131,7 @@ fn drain_admits_worker_exit_but_no_other_worker_requests() {
         state: State::load(&f.instance.dir).unwrap(),
         changes: Service::load(&f.instance.dir, &[]).unwrap(),
         peers: std::mem::take(&mut f.peers),
+        phones: Default::default(),
         workers: std::mem::take(&mut f.registry),
         events,
         stopping: None,
