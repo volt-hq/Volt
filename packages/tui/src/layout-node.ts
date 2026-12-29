@@ -69,6 +69,12 @@ export interface ListViewport {
 	readonly lineOffset: number;
 }
 
+/** Identity and exact height of one row rendered into a `ListViewport` frame. */
+export interface ListViewportRow {
+	readonly key: string;
+	readonly height: number;
+}
+
 /** A list row's identity and position at the last laid-out width. */
 export interface ListRowInfo {
 	readonly key: string;
@@ -101,6 +107,10 @@ export interface ListLayoutState extends Scrollable {
 export interface ListLayoutNode {
 	type: "list";
 	state: ListLayoutState;
+	/** Rows included in the last `layoutViewport` frame, in order. */
+	viewportRows: () => readonly ListViewportRow[];
+	/** Exact reusable height at the current width, never a scroll-position estimate. */
+	cachedRowHeight: (position: number) => number | undefined;
 }
 
 export type LayoutNode = StackLayoutNode | ScrollLayoutNode | ListLayoutNode;

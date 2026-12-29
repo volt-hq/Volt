@@ -6,7 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isKeyRelease } from "./keys.ts";
-import type { LayoutBox, LayoutRect } from "./layout.ts";
+import type { FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
+import { compositeLayoutLine, type FrameLinks } from "./line-compositor.ts";
 import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
 import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
 import {
@@ -34,7 +35,7 @@ import {
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
 import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
-import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import { normalizeTerminalOutput, sliceByColumn, visibleWidth } from "./utils.ts";
 import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
 
 /** A mouse event as a component receives it. Coordinates are terminal cells, counted from 0. */
@@ -267,7 +268,6 @@ type OverlayStackEntry = {
 	component: Component;
 	options?: OverlayOptions;
 	preFocus: Component | null;
-	popupBounds?: LayoutRect;
 	hidden: boolean;
 	focusOrder: number;
 };
@@ -329,36 +329,6 @@ function workingDirectoryContext(): WorkingDirectoryContext {
 
 /** Ghostty drops a progress state it has not heard about for about 15 seconds, and asks for an update at least once a second. */
 const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
-
-/** Composite overlay content into a terminal line at a fixed column. */
-export function compositeTuiLine(
-	baseLine: string,
-	overlayLine: string,
-	startCol: number,
-	overlayWidth: number,
-	totalWidth: number,
-): string {
-	const afterStart = startCol + overlayWidth;
-	const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
-	const overlay = sliceWithWidth(overlayLine, 0, overlayWidth, true);
-	const beforePad = Math.max(0, startCol - base.beforeWidth);
-	const overlayPad = Math.max(0, overlayWidth - overlay.width);
-	const actualBeforeWidth = Math.max(startCol, base.beforeWidth);
-	const actualOverlayWidth = Math.max(overlayWidth, overlay.width);
-	const afterTarget = Math.max(0, totalWidth - actualBeforeWidth - actualOverlayWidth);
-	const afterPad = Math.max(0, afterTarget - base.afterWidth);
-	const result =
-		base.before +
-		" ".repeat(beforePad) +
-		SEGMENT_RESET +
-		overlay.text +
-		" ".repeat(overlayPad) +
-		SEGMENT_RESET +
-		base.after +
-		" ".repeat(afterPad);
-
-	return visibleWidth(result) <= totalWidth ? result : sliceByColumn(result, 0, totalWidth, true);
-}
 
 export type TuiMode = "regular" | "fullscreen";
 
@@ -820,7 +790,6 @@ export abstract class TuiBase extends Container implements TUI {
 			setHidden: (hidden: boolean) => {
 				if (entry.hidden === hidden) return;
 				entry.hidden = hidden;
-				delete entry.popupBounds;
 				// Update focus when hiding/showing
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
@@ -909,10 +878,10 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	/** A popup takes the pointer only while focused and in front of every visible overlay. */
-	protected focusedPopup() {
+	protected focusedPopup(bounds?: ReadonlyMap<object, LayoutRect>) {
 		const front = this.getTopmostVisibleOverlay(true);
 		if (!front?.options?.popup || front.options.nonCapturing || front.component !== this.focusedComponent) return;
-		return { component: front.component, popup: front.options.popup, bounds: front.popupBounds };
+		return { component: front.component, popup: front.options.popup, bounds: bounds?.get(front) };
 	}
 
 	/** Check if an overlay entry is currently visible */
@@ -1545,7 +1514,7 @@ export abstract class TuiBase extends Container implements TUI {
 		frame: RenderFrame,
 		termWidth: number,
 		termHeight: number,
-		root?: LayoutBox,
+		root?: LayoutBox & Partial<FrameTargets>,
 	): RenderFrame {
 		if (this.overlayStack.length === 0) return frame;
 		const result = [...frame.lines];
@@ -1568,7 +1537,6 @@ export abstract class TuiBase extends Container implements TUI {
 			let layout = options;
 			const popup = root && options?.popup;
 			if (popup) {
-				delete entry.popupBounds;
 				const anchor = popup.anchor();
 				const find = (box: LayoutBox): LayoutRect | undefined => {
 					if (box.component === anchor) return box.clip;
@@ -1617,7 +1585,8 @@ export abstract class TuiBase extends Container implements TUI {
 				row,
 				col,
 			} = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
-			if (popup) entry.popupBounds = { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length };
+			if (popup)
+				root.popupBounds?.set(entry, { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length });
 
 			rendered.push({ overlayFrame, row, col, w: finalWidth });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayFrame.lines.length);
@@ -1640,7 +1609,15 @@ export abstract class TuiBase extends Container implements TUI {
 				if (baseLine === undefined) continue;
 				const truncatedOverlayLine =
 					visibleWidth(overlayLine) > w ? sliceByColumn(overlayLine, 0, w, true) : overlayLine;
-				result[targetRow] = this.compositeLineAt(baseLine, truncatedOverlayLine, col, w, termWidth);
+				result[targetRow] = this.compositeLineAt(
+					baseLine,
+					truncatedOverlayLine,
+					col,
+					w,
+					termWidth,
+					root?.links,
+					targetRow,
+				);
 			}
 			// Occlude underlying images intersecting this overlay so terminal graphics do not bleed over modal content.
 			if (overlayBottom > overlayTop && overlayRight > col) {
@@ -1679,8 +1656,10 @@ export abstract class TuiBase extends Container implements TUI {
 		startCol: number,
 		overlayWidth: number,
 		totalWidth: number,
+		links?: FrameLinks,
+		row?: number,
 	): string {
-		return compositeTuiLine(baseLine, overlayLine, startCol, overlayWidth, totalWidth);
+		return compositeLayoutLine(baseLine, overlayLine, startCol, overlayWidth, totalWidth, links, row);
 	}
 
 	/**

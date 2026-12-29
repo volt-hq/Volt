@@ -58,7 +58,10 @@ export class VirtualTerminal implements Terminal {
 	/** OSC 0 window titles (the text after `0;`), in the order they were parsed. */
 	readonly titles: string[] = [];
 
-	constructor(columns = 80, rows = 24) {
+	private readonly rawWrites: string[] | undefined;
+
+	constructor(columns = 80, rows = 24, options: { ignoreOsc8?: boolean; rawWrites?: string[] } = {}) {
+		this.rawWrites = options.rawWrites;
 		this._columns = columns;
 		this._rows = rows;
 
@@ -70,6 +73,8 @@ export class VirtualTerminal implements Terminal {
 			disableStdin: true,
 			allowProposedApi: true,
 		});
+		// xterm underlines links itself. Consume OSC 8 to observe only the SGR emitted by Volt.
+		if (options.ignoreOsc8) this.xterm.parser.registerOscHandler(8, () => true);
 		this.xterm.parser.registerOscHandler(7501, (data) => {
 			this.programStatusEvents.push({ type: "report", body: data });
 			return true;
@@ -133,6 +138,7 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	write(data: string): void {
+		this.rawWrites?.push(data);
 		this.xterm.write(data);
 	}
 
@@ -283,6 +289,8 @@ export class VirtualTerminal implements Terminal {
 			foreground: cell.isFgDefault() ? undefined : cell.getFgColor(),
 			background: cell.isBgDefault() ? undefined : cell.getBgColor(),
 			bold: Boolean(cell.isBold()),
+			inverse: Boolean(cell.isInverse()),
+			underline: Boolean(cell.isUnderline()),
 		};
 	}
 

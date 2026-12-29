@@ -107,8 +107,6 @@ function getAltScreenSearchMatchKey(match: AltScreenSearchMatch): string {
 export interface AltScreenSearchContent {
 	readonly rowCount: number;
 	rowKey(position: number): string | undefined;
-	/** First content line of a row. */
-	rowStart(position: number): number;
 	/** Changes whenever the row's lines may have changed. */
 	rowRevision(position: number): unknown;
 	rowLines(position: number): readonly string[];
@@ -127,6 +125,10 @@ export interface AltScreenSearchMatchRef {
 	rowKey: string;
 	line: number;
 	col: number;
+}
+
+export interface IndexedSearchMatch extends AltScreenSearchMatch {
+	ref: AltScreenSearchMatchRef;
 }
 
 /**
@@ -198,13 +200,9 @@ export class AltScreenSearchIndex {
 		return false;
 	}
 
-	/**
-	 * Every match found so far, in content order, with rows in content lines, and the identity of each. Matches in a row
-	 * that changed since its scan stay until the row is scanned again. Drops rows no longer in `content`.
-	 */
-	collect(content: AltScreenSearchContent): { matches: AltScreenSearchMatch[]; refs: AltScreenSearchMatchRef[] } {
-		const matches: AltScreenSearchMatch[] = [];
-		const refs: AltScreenSearchMatchRef[] = [];
+	/** Keep segment lines local to their row: scanning other rows can change their absolute positions. */
+	collect(content: AltScreenSearchContent): IndexedSearchMatch[] {
+		const matches: IndexedSearchMatch[] = [];
 		const present = new Set<string>();
 		for (let position = 0; position < content.rowCount; position++) {
 			const key = content.rowKey(position);
@@ -212,16 +210,14 @@ export class AltScreenSearchIndex {
 			present.add(key);
 			const row = this.rows.get(key);
 			if (!row || row.matches.length === 0) continue;
-			const rowStart = content.rowStart(position);
 			for (const match of row.matches) {
-				matches.push({ segments: match.segments.map((segment) => ({ ...segment, row: rowStart + segment.row })) });
-				refs.push(getMatchRef(key, match));
+				matches.push({ segments: match.segments, ref: getMatchRef(key, match) });
 			}
 		}
 		if (present.size < this.rows.size) {
 			for (const key of this.rows.keys()) if (!present.has(key)) this.rows.delete(key);
 		}
-		return { matches, refs };
+		return matches;
 	}
 
 	/**

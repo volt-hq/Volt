@@ -104,7 +104,9 @@ export async function resolvePullRequestCheckoutWithGitHubCli(
 			![head.name, owner.login].every(
 				(part) => /^[A-Za-z0-9_.-]{1,100}$/.test(part) && part !== "." && part !== "..",
 			) ||
+			// gh pr view can return an empty nameWithOwner even when both parts are present.
 			(head.nameWithOwner !== undefined &&
+				head.nameWithOwner !== "" &&
 				(typeof head.nameWithOwner !== "string" ||
 					head.nameWithOwner.toLowerCase() !== `${owner.login}/${head.name}`.toLowerCase()))
 		) {

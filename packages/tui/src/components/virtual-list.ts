@@ -5,6 +5,7 @@ import {
 	type ListLayoutState,
 	type ListRowInfo,
 	type ListViewport,
+	type ListViewportRow,
 	type ScrollViewScrollbar,
 	type ScrollViewScrollToOptions,
 } from "../layout-node.ts";
@@ -113,6 +114,7 @@ export class VirtualList implements Component, ListLayoutState {
 	/** Rows holding a cached frame, least recently used first. */
 	private readonly frameCache = new Set<RowState>();
 	private cachedLines = 0;
+	private lastViewportRows: readonly ListViewportRow[] = [];
 
 	private requestRenderCallback: (() => void) | undefined;
 	private idleTimer: NodeJS.Timeout | undefined;
@@ -551,6 +553,7 @@ export class VirtualList implements Component, ListLayoutState {
 			this.anchorOffset = 0;
 			this.followingEnd = this.followEnd && !this.followSuppressedAtEnd;
 			this.scrollbarVisibility.hide();
+			this.lastViewportRows = [];
 			return { frame: createRenderFrame([]), lineOffset: 0 };
 		}
 
@@ -560,13 +563,20 @@ export class VirtualList implements Component, ListLayoutState {
 		this.anchorOffset = startOffset;
 
 		const windowFrames: RenderFrame[] = [];
+		const windowRows: ListViewportRow[] = [];
 		let covered = -startOffset;
 		for (let position = startPosition; position <= last && covered < height; position++) {
 			const frame = fresh(position);
 			windowFrames.push(frame);
+			windowRows.push({ key: this.rows[position]!.key, height: frame.lines.length });
 			covered += frame.lines.length;
 		}
-		if (windowFrames.length === 0) windowFrames.push(fresh(startPosition));
+		if (windowFrames.length === 0) {
+			const frame = fresh(startPosition);
+			windowFrames.push(frame);
+			windowRows.push({ key: this.rows[startPosition]!.key, height: frame.lines.length });
+		}
+		this.lastViewportRows = windowRows;
 
 		const scrollTop = this.index.prefix(startPosition) + startOffset;
 		const maxScrollTop = this.maxScrollTop;
@@ -581,7 +591,16 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	[LAYOUT_NODE](): ListLayoutNode {
-		return { type: "list", state: this };
+		return {
+			type: "list",
+			state: this,
+			viewportRows: () => this.lastViewportRows,
+			cachedRowHeight: (position) => {
+				const row = this.rows[position];
+				if (!row || row.live || this.width === undefined) return undefined;
+				return row.heights.get(this.width);
+			},
+		};
 	}
 
 	// --- Internals --------------------------------------------------------------------------------------------

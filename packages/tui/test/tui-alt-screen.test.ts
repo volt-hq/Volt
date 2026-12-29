@@ -1378,6 +1378,83 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("does not publish a Kitty upload from a discarded entry frame", async (t) => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = syntheticKittyPlacement(42);
+		const replacement = { render: () => createRenderFrame(["next"], [image]), invalidate() {} };
+		const aborted: ImagePlacement = {
+			...image,
+			renderSequence(...args) {
+				tui.setLayoutRoot(replacement);
+				return image.renderSequence(...args);
+			},
+		};
+		tui.setLayoutRoot({ render: () => createRenderFrame(["discard"], [aborted]), invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0], "next");
+		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,"]);
+		tui.setLayoutRoot({ render: () => createRenderFrame(["moved"], [{ ...image, left: 2 }]), invalidate() {} });
+		await terminal.waitForRender();
+		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,", "a=p,"]);
+	});
+
+	it("repaints text and uploads Kitty data again after a failed frame write", async (t) => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = syntheticKittyPlacement(42, { top: 1 });
+		let text = "original";
+		tui.setLayoutRoot({ render: () => createRenderFrame([text, "xx"], [image]), invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		assert.ok(terminal.writes.join("").includes("a=T,"));
+		const write = terminal.write.bind(terminal);
+		terminal.write = (data) => {
+			write(data);
+			if (data.includes("interrupted")) throw new Error("write failed");
+		};
+		text = "interrupted";
+		assert.throws(() => tui.renderNow(), /write failed/);
+		assert.equal((await terminal.flushAndGetViewport())[0], "interrupted");
+		// The last good frame matches what we want, but the terminal may have received the failed write.
+		const start = terminal.writes.length;
+		text = "original";
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0], "original");
+		const retry = terminal.writes.slice(start).join("");
+		assert.ok(retry.includes("\x1b[2J"));
+		assert.deepEqual(retry.match(/a=[Tp],/g), ["a=T,"]);
+		assert.doesNotMatch(retry, /\x1b\[\?(?:1049h|1006h)/);
+	});
+
+	it("keeps an uploaded Kitty image when its eviction frame is discarded", async (t) => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const image = syntheticKittyPlacement(1, { decodedBytes: 65 * 1024 * 1024 });
+		tui.setLayoutRoot({ render: () => createRenderFrame(["first"], [image]), invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		const other = syntheticKittyPlacement(2);
+		const aborted: ImagePlacement = {
+			...other,
+			renderSequence(...args) {
+				tui.setLayoutRoot({ render: () => createRenderFrame(["back"], [{ ...image, left: 2 }]), invalidate() {} });
+				return other.renderSequence(...args);
+			},
+		};
+		tui.setLayoutRoot({ render: () => createRenderFrame(["discard"], [aborted]), invalidate() {} });
+		await terminal.waitForRender();
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0], "back");
+		assert.deepEqual(terminal.writes.join("").match(/a=[Tp],/g), ["a=T,", "a=p,"]);
+	});
+
 	it("retains recently offscreen Kitty images for placement-only reuse", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		try {
@@ -1989,7 +2066,8 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("auto-scrolls and extends a drag selection held at the viewport edge", async () => {
+	it("auto-scrolls and extends a drag selection held at the viewport edge", async (t) => {
+		t.mock.timers.enable({ apis: ["setInterval"] });
 		const terminal = new RecordingTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
@@ -1999,11 +2077,15 @@ describe("TuiAltScreen", () => {
 
 		terminal.sendInput("\x1b[<0;1;3M");
 		terminal.sendInput("\x1b[<32;1;1M");
-		await new Promise((resolve) => setTimeout(resolve, 130));
+		t.mock.timers.tick(100);
 		await terminal.waitForRender();
 
 		const selectionTop = tui.viewportTop;
-		assert.ok(selectionTop < 6, `expected auto-scroll above row 6, got ${selectionTop}`);
+		assert.strictEqual(selectionTop, 4);
+		assert.strictEqual(terminal.getViewport()[0]?.trimEnd(), "line 5");
+		// A third tick changes scrollTop, but the release still targets the painted top line.
+		t.mock.timers.tick(50);
+		assert.strictEqual(tui.viewportTop, 3);
 		terminal.sendInput("\x1b[<0;1;1m");
 		await terminal.waitForRender();
 
