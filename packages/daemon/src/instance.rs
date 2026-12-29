@@ -221,17 +221,7 @@ impl Instance {
         if !agent.is_absolute() {
             return Err(io::Error::other("--agent-dir must be absolute"));
         }
-        // Only a dedicated development profile may be used until this binary
-        // implements all the services that own production state.
-        if agent.try_exists()? {
-            if !agent.join(".rust-voltd").is_file() {
-                return Err(io::Error::other("use a new agent directory for Rust voltd"));
-            }
-            private_dir(agent)?;
-        } else {
-            private_dir(agent)?;
-            file().create_new(true).open(agent.join(".rust-voltd"))?;
-        }
+        private_dir(agent)?;
         let dir = agent.join("daemon");
         private_dir(&dir)?;
         let started = now();

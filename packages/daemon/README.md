@@ -1,6 +1,6 @@
 # voltd
 
-Development-only Rust implementation of Volt's local daemon. The Cargo package builds independently. It is **not** installed or started by `volt`; the production daemon remains TypeScript. Never use this binary on an existing Volt profile.
+Development-only Rust implementation of Volt's local daemon. The Cargo package builds independently. It is **not** installed or started by `volt`; the production daemon remains TypeScript. Phone connections are not available in Rust.
 
 ## Run from the Volt checkout
 
@@ -14,7 +14,9 @@ printf 'Development profile: %s\n' "$profile"
 cargo run --locked -- --agent-dir "$profile" -- "$node_exe" "$launcher"
 ```
 
-`--agent-dir` must name a new absolute directory with an existing parent, or a profile this binary created (marked `.rust-voltd`). Keep the profile private. Long Unix socket paths fall back to a private runtime directory. The daemon runs in the foreground. Add `--service` after the profile to keep it running while idle and use the inherited login service environment as the Unix shell base. Otherwise it exits after five minutes without clients, paired devices or workers. A second shutdown signal forces exit. The command after `--` must be a trusted absolute executable followed by its fixed arguments. The daemon appends `daemon worker`. Without that command the control plane can run but cannot start conversations.
+`--agent-dir` accepts an absolute path to a new or existing private profile. The parent directory must exist. On Unix, the profile and its `daemon` directory must belong to the current user and allow no group or other access (0700). Stop the current daemon before switching. Startup runs the configured worktree and scratch cleanup described below, even on the first launch with an existing profile.
+
+Long Unix socket paths fall back to a private runtime directory. The daemon runs in the foreground. Add `--service` after the profile to keep it running while idle and use the inherited login service environment as the Unix shell base. Otherwise it exits after five minutes without clients, paired devices or workers. A second shutdown signal forces exit. The command after `--` must be a trusted absolute executable followed by its fixed arguments. The daemon appends `daemon worker`. Without that command the control plane can run but cannot start conversations.
 
 Use the matching Volt source version with `VOLT_CODING_AGENT_DIR` set **only for the client process**. For example, from a second shell with the same variable values, while the daemon is running:
 
@@ -25,13 +27,13 @@ VOLT_CODING_AGENT_DIR="$profile" "$node_exe" "$launcher" daemon stop
 
 `daemon status` reports the running daemon but exits 1 because `extension_missing` means phone access is unavailable. `daemon stop` should exit 0.
 
-Both implementations use `daemon/voltd.lock` and the worker lifetime gate. A second starter probes the published endpoint for up to 500 ms. It exits 3 for an authenticated, healthy daemon, 5 for a proven protocol mismatch, or 6 when startup is still contended (#395). Do not alternate implementations on a development profile: the Rust reader rejects unsupported state. The Cargo version is the version reported in the pidfile and on the wire. The process tests check it against the source client.
+Both implementations use `daemon/voltd.lock` and the worker lifetime gate. A second starter probes the published endpoint for up to 500 ms. It exits 3 for an authenticated, healthy daemon, 5 for a proven protocol mismatch, or 6 when startup is still contended (#395). The Cargo version is the version reported in the pidfile and on the wire. The process tests check it against the source client.
 
 ## Boundary
 
 Rust owns the local endpoint, control protocol 11, one-use worker admission, worker processes, assignment and retention, trust-question routing, local relay tickets, workspace registration and generation tracking. A relay forwards conversation protocol 1 bytes without decoding them. The existing TypeScript worker still owns project trust decisions, extensions, the session writer and providers.
 
-Rust and TypeScript use the same `VoltdStateFileV1` contract for `daemon/state.json`, without a migration. For supported records, unrelated writes preserve workspace generations, checkout bindings, identity, grants, pairings and relay data. Missing settings or a missing detached runtime TTL use the 30-minute default. When `allowedTools` is absent or lists exactly the current defaults, the grant tracks future defaults. An empty string denies all tools, and a saved list of previous defaults stays pinned. Rust rejects unsupported records without rewriting the file. This does not enable adoption of existing profiles; the `.rust-voltd` restriction still applies.
+Rust and TypeScript use the same `VoltdStateFileV1` contract for `daemon/state.json`, without a migration. For supported records, unrelated writes preserve workspace generations, checkout bindings, identity, grants, pairings and relay data. Missing settings or a missing detached runtime TTL use the 30-minute default. When `allowedTools` is absent or lists exactly the current defaults, the grant tracks future defaults. An empty string denies all tools, and a saved list of previous defaults stays pinned. Rust rejects unsupported records without rewriting the file.
 
 Local clients can create, adopt, list, resolve, bind and prune Git worktrees. Non-purging prune removes confirmed missing records and renames untracked checkout directories for recovery, without deleting their contents. It protects active leases, registered roots, review receipts and archived paths. Worker requests are scoped to the registered workspace and the Git repository containing the conversation directory. A worker can create a worktree for a hosted session, reuse a branch, and release its own pins. A pin checks the exact store, generation and directory or creator reference. Disconnect releases pins. Open conversations hold a shared checkout lock.
 

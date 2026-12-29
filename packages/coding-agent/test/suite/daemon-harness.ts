@@ -367,10 +367,6 @@ export async function createDaemonHarness(
 	try {
 		mkdirSync(workspacePath);
 		mkdirSync(agentDir, { mode: 0o700 });
-		if (options.implementation === "rust") {
-			// Opt in only the private profile we just created, once across all launches.
-			writeFileSync(join(agentDir, ".rust-voltd"), "", { flag: "wx", mode: 0o600 });
-		}
 		if (options.detachedRuntimeTtlMs !== undefined) {
 			const paths = getDaemonPaths(agentDir);
 			mkdirSync(paths.daemonDir, { recursive: true, mode: 0o700 });
