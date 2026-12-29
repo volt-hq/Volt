@@ -29,6 +29,7 @@ pub enum Event {
     RelayEnded(String),
     IrohBound(crate::iroh_transport::Binding),
     Phone(crate::iroh_transport::Admission),
+    Browse(Box<crate::sessions::Request>, Value),
 }
 
 pub fn listen(listener: Listener, events: Sender, done: Arc<AtomicBool>) -> thread::JoinHandle<()> {

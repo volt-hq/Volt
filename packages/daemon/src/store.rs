@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     ffi::OsString,
-    io::Read,
+    io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -45,11 +45,29 @@ fn runtime(command: &[OsString], module: &str) -> Option<Command> {
 }
 
 fn run(cmd: &mut Command, timeout: Duration) -> Option<Value> {
+    run_bounded(cmd, timeout, None, 65536)
+}
+
+fn run_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    input: Option<Value>,
+    limit: u64,
+) -> Option<Value> {
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take()?;
     let output = thread::spawn(move || {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            stdin.write_all(input.to_string().as_bytes()).ok()?;
+        }
         let mut data = String::new();
-        stdout.take(65536).read_to_string(&mut data).ok()?;
+        if stdout.take(limit + 1).read_to_string(&mut data).ok()? as u64 > limit {
+            return None;
+        }
         Some(data)
     });
     let start = Instant::now();
@@ -129,6 +147,16 @@ fn source_runtime(command: &[OsString], agent: &Path, module: &str) -> Option<Co
         .env("VOLT_CODING_AGENT_DIR", agent)
         .env("VOLT_SYSTEM_TEMP_DIR", agent.join("tmp"));
     Some(cmd)
+}
+
+pub fn sessions(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, include_str!("sessions.mjs"))?;
+    run_bounded(
+        &mut cmd,
+        Duration::from_secs(10),
+        Some(input),
+        wire::MAX_LINE as u64,
+    )
 }
 
 pub fn phone(

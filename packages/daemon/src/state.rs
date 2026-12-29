@@ -822,6 +822,31 @@ impl State {
             .find(|t| t.string("workspaceName") == Some(name) && t.string("id") == Some(id))?
             .string("path")
     }
+    // Filter before paging: a nested registration (even local-only) owns its
+    // own logs. Do not advertise managed checkouts until phones can open them.
+    pub fn session_scope(&self, ws: &Workspace) -> Value {
+        let roots = self
+            .workspaces
+            .iter()
+            .filter(|other| other.path != ws.path && Path::new(&other.path).starts_with(&ws.path))
+            .map(|other| Value::from(other.path.as_str()))
+            .chain(
+                self.worktrees
+                    .iter()
+                    .filter_map(|tree| tree.get("path").cloned()),
+            )
+            .collect::<Vec<_>>();
+        let bound = self
+            .worktrees
+            .iter()
+            .flat_map(|tree| match tree.get("sessionIds") {
+                Some(Value::Array(ids)) => ids.as_slice(),
+                _ => &[],
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        object! {"root":ws.path.as_str(), "excludeRoots":roots, "excludeIds":bound}
+    }
     pub fn checkout_session(&self, sid: &str) -> bool {
         self.worktrees.iter().any(|tree| matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid))))
     }

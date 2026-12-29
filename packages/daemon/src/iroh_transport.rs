@@ -16,6 +16,7 @@ use tokio::{
     time,
 };
 
+mod discovery;
 mod handshake;
 mod tickets;
 pub use handshake::{Admission, Conversation, Phones};

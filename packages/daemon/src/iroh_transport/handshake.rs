@@ -1,6 +1,6 @@
 //! One bounded volt/1 hello per stream. A connection is not a reusable
 //! authorization: every stream consults the current control-loop state.
-use super::{HANDSHAKE_TIMEOUT, tickets::Tickets};
+use super::{HANDSHAKE_TIMEOUT, discovery, tickets::Tickets};
 use crate::{
     control::{Event, Id, Peer, Sender},
     devices::pairing::{self, Authority, Request},
@@ -149,6 +149,7 @@ fn failure(host: &str, code: &'static str) -> Value {
 
 pub enum Reply {
     Handshake(Value),
+    Discovery(Value, Box<discovery::Stream>),
     Opening(oneshot::Receiver<Result<Bridge, Value>>),
 }
 
@@ -203,6 +204,7 @@ struct Session {
 pub struct Phones {
     pub tickets: Tickets,
     sessions: Vec<Session>,
+    discovery: Vec<(i64, oneshot::Sender<()>)>,
 }
 
 impl Phones {
@@ -222,6 +224,11 @@ impl Phones {
             .map(|(_, conn)| conn.remote_id())
             .collect::<HashSet<_>>()
             .len() as i64
+    }
+
+    pub fn retire_workspace(&mut self, generation: i64) {
+        self.discovery
+            .retain(|(g, stopped)| *g != generation && !stopped.is_closed());
     }
 
     pub fn disconnect(&self, node: &str) {
@@ -301,7 +308,12 @@ impl Phones {
                             );
                         }
                         let response = hello.success(&host, &node, &grant);
-                        if hello.mode == "conversation" {
+                        let query = match hello.target.string("purpose") {
+                            Some("list_sessions") => Some("sessions"),
+                            Some("session_contexts") => Some("session_contexts"),
+                            _ => None,
+                        };
+                        if hello.mode == "conversation" || query.is_some() {
                             let ws = state
                                 .workspaces
                                 .iter()
@@ -313,6 +325,26 @@ impl Phones {
                                 )));
                                 return None;
                             };
+                            if let Some(query) = query {
+                                self.discovery.retain(|(_, stop)| !stop.is_closed());
+                                if self.discovery.len() >= 64 {
+                                    let _ = reply.send(Reply::Handshake(failure(
+                                        &host,
+                                        "workspace_unavailable",
+                                    )));
+                                    return None;
+                                }
+                                let (stop, stopped) = oneshot::channel();
+                                self.discovery.push((ws.generation, stop));
+                                let stream = discovery::Stream {
+                                    auth,
+                                    query,
+                                    input: hello.initial_input,
+                                    stopped,
+                                };
+                                let _ = reply.send(Reply::Discovery(response, Box::new(stream)));
+                                return None;
+                            }
                             // Reconstruct the closed worker envelope. Neither an advisory ID
                             // nor the one-time pairing secret belongs beyond admission.
                             let parsed = object! {"type":"volt_iroh_hello","protocol":"volt/1","mode":"conversation",
@@ -440,6 +472,13 @@ pub(super) async fn serve(
                     send.write_all(line.as_bytes()).await.ok()?;
                     send.finish().ok()?;
                     Some(response.get("success") == Some(&Value::Bool(true)))
+                }
+                Reply::Discovery(response, stream) => {
+                    send.write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .ok()?;
+                    streams.spawn(stream.run(send, recv, events.clone()));
+                    Some(true)
                 }
                 Reply::Opening(opening) => {
                     streams.spawn(async move {

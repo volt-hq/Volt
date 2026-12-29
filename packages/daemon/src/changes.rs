@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod sessions;
+
 struct Observation<'a> {
     name: &'a str,
     generation: i64,
@@ -1001,6 +1003,8 @@ pub struct Service {
     store: Store,
     provider: Option<Provider>,
     active: HashMap<(Id, String), Active>,
+    // An unborn branch or detached HEAD still has a checkout, but no discovery.
+    checkouts: HashMap<(Id, String), Value>,
     jobs: HashMap<(Id, String), (Value, Job)>,
     poll: Poll,
     status_job: Option<(Batch, Job)>,
@@ -1012,6 +1016,7 @@ impl Service {
             store: Store::load(dir)?,
             provider: Provider::configured(command, dir.parent().unwrap()),
             active: HashMap::new(),
+            checkouts: HashMap::new(),
             jobs: HashMap::new(),
             poll: Poll::default(),
             status_job: None,
@@ -1149,6 +1154,7 @@ impl Service {
         }
         let ok = object! {"type":"ok","id":id};
         let key = (worker, sid.to_owned());
+        self.checkouts.remove(&key);
         let mut reject = |code: &str, message: &str| {
             self.retire(&key);
             error(id, code, message)
@@ -1156,10 +1162,7 @@ impl Service {
         let Some(ctx) = request.get("gitContext") else {
             return reject("invalid_request", "Missing Git context");
         };
-        if *ctx == Value::Null
-            || ctx.get("branch") == Some(&Value::Null)
-            || ctx.get("headOid") == Some(&Value::Null)
-        {
+        if *ctx == Value::Null {
             if let Some(active) = self.retire(&key)
                 && self.store.watching(&active.fence)
             {
@@ -1169,9 +1172,6 @@ impl Service {
         }
         let Some(location) = location else {
             return reject("not_found", "No such stored session");
-        };
-        let (Some(branch), Some(head)) = (ctx.string("branch"), ctx.string("headOid")) else {
-            return reject("invalid_request", "Invalid Git context");
         };
         // Project resources belong to the stored session. A worker's move
         // changes where Git runs, not which project must be trusted.
@@ -1206,9 +1206,21 @@ impl Service {
             }
             cwd = path;
         }
-        if checkout::top_level(cwd).is_err() {
+        let Ok(top) = checkout::top_level(cwd) else {
             return reject("not_git", "Session is not in Git");
-        }
+        };
+        let Some(context) = sessions::checkout(workspace, ctx, &common, &top) else {
+            return reject("invalid_request", "Invalid Git context");
+        };
+        self.checkouts.insert(key.clone(), context);
+        let (Some(branch), Some(head)) = (ctx.string("branch"), ctx.string("headOid")) else {
+            if let Some(active) = self.retire(&key)
+                && self.store.watching(&active.fence)
+            {
+                self.poll.request();
+            }
+            return ok;
+        };
         let mut input = object! {"cwd":cwd,"root":root,"workspace":workspace.status(),"branch":branch,"headOid":head};
         // Unmanaged moves still read refs at home. Their display name is
         // part of checkout identity, never a path to run Git in.
@@ -1244,6 +1256,7 @@ impl Service {
         ok
     }
     pub fn tick(&mut self, live: impl Fn(Id, &str) -> bool) {
+        self.checkouts.retain(|(worker, sid), _| live(*worker, sid));
         self.active.retain(|(worker, sid), active| {
             let keep = live(*worker, sid);
             if !keep && self.store.watching(&active.fence) {

@@ -222,6 +222,13 @@ impl Relays {
             .filter(|r| r.worker == worker && r.phone.is_some())
             .count()
     }
+    pub fn attached(&self, worker: Id, sid: &str) -> bool {
+        self.entries.values().any(|relay| {
+            relay.worker == worker
+                && relay.session == sid
+                && !matches!(relay.phase, Phase::Ticket { .. })
+        })
+    }
     pub fn connected(&self) -> bool {
         self.entries
             .values()

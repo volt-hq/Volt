@@ -58,7 +58,11 @@ export interface PairedPhone {
 		initialFrame?: object,
 	): Promise<PhoneConversation>;
 	/** Open a workspace stream for `purpose`, after its handshake. */
-	openWorkspace(mode: "workspaceDiscovery" | "workspaceManagement", purpose: string): Promise<PhoneConversation>;
+	openWorkspace(
+		mode: "workspaceDiscovery" | "workspaceManagement",
+		purpose: string,
+		initialFrame?: object,
+	): Promise<PhoneConversation>;
 	close(): Promise<void>;
 }
 
@@ -158,7 +162,7 @@ export async function pairPhone(
 		return {
 			nodeId,
 			openConversation: (conversation, hello, initialFrame) => open({ conversation, ...hello }, initialFrame),
-			openWorkspace: (mode, purpose) => open({ [mode]: { purpose } }),
+			openWorkspace: (mode, purpose, initialFrame) => open({ [mode]: { purpose } }, initialFrame),
 			close: async () => {
 				for (const connection of connections) {
 					try {

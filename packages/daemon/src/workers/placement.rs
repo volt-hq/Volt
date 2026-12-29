@@ -133,7 +133,7 @@ impl Registry {
             for s in worker.sessions.iter().filter(|s| s.dispatched) {
                 conversations += 1;
                 if !s.opening()
-                    && !s.active
+                    && !s.busy()
                     && s.closing.is_none()
                     && worker.stopping.is_none()
                     && worker

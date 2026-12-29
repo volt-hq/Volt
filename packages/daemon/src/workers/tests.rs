@@ -132,6 +132,7 @@ fn drain_admits_worker_exit_but_no_other_worker_requests() {
         changes: Service::load(&f.instance.dir, &[]).unwrap(),
         peers: std::mem::take(&mut f.peers),
         phones: Default::default(),
+        readings: vec![],
         workers: std::mem::take(&mut f.registry),
         events,
         stopping: None,
@@ -165,6 +166,34 @@ fn drain_admits_worker_exit_but_no_other_worker_requests() {
     let group = &f.registry.workers[0].sessions[0];
     assert_eq!(group.id, "s1");
     assert!(!group.active);
+}
+
+#[test]
+fn reports_activity_per_log_but_retains_the_whole_group() {
+    let mut f = Fixture::new();
+    f.ready("s1");
+    let ws = f.registry.workers[0].workspace.clone();
+    let group = &mut f.registry.workers[0].sessions[0];
+    let parent = group.reference("s1").unwrap().clone();
+    let mut child = parent.clone();
+    child.set("sessionId", "child");
+    group.claims.push(Claim {
+        id: "child".into(),
+        active: false,
+        reference: Some(child.clone()),
+    });
+    f.report(
+        object! {"id":"a","type":"worker_activity","activeSessionIds":vec![Value::from("child")]},
+    );
+    let state = |log| f.registry.runtime(&ws, log).unwrap().0;
+    assert!(state(&parent) == object! {"state":"detached","activity":"idle"});
+    assert!(state(&child) == object! {"state":"detached","activity":"running"});
+    child.set("sessionGeneration", "other");
+    assert!(f.registry.runtime(&ws, &child).is_none());
+    f.registry.relays = Relays::default();
+    f.registry
+        .tick(&f.instance, &mut f.state, &mut f.peers, Duration::ZERO);
+    assert!(f.registry.hosts(1, "s1"));
 }
 
 #[test]

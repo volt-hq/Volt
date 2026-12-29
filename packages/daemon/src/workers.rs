@@ -126,6 +126,7 @@ struct Open {
 }
 struct Claim {
     id: String,
+    active: bool,
     // The exact log at admission. A --no-session group may hold both
     // stored claims and sessions present only in the worker's memory.
     reference: Option<Value>,
@@ -149,6 +150,9 @@ struct Session {
     handoff: Handoff,
 }
 impl Session {
+    fn busy(&self) -> bool {
+        self.active || self.claims.iter().any(|claim| claim.active)
+    }
     fn opening(&self) -> bool {
         self.pending.is_some() || self.phone.is_some() || self.handoff == Handoff::Opening
     }
@@ -380,7 +384,7 @@ impl Worker {
         for session in &mut self.sessions {
             if let Some((_, since, _)) = &session.closing {
                 hung |= since.elapsed() >= OPEN_TIMEOUT;
-            } else if session.opening() || session.active {
+            } else if session.opening() || session.busy() {
                 session.idle_since = None;
             } else if isolated && session.process_required && session.claims.is_empty() {
                 // Local streams reconnect; a process-scoped resume waits for writer release.
@@ -1103,6 +1107,42 @@ impl Registry {
         }
         error(id, "not_found", "No such question")
     }
+    // Presence belongs to the exact stored log, not a namesake in a custom
+    // store. Activity is per log even though retention is per group.
+    pub fn runtime(&self, ws: &Workspace, reference: &Value) -> Option<(Value, Option<Id>)> {
+        let sid = reference.string("sessionId")?;
+        for worker in &self.workers {
+            if worker.workspace.generation != ws.generation || worker.authority_lost {
+                continue;
+            }
+            let Some(group) = worker
+                .sessions
+                .iter()
+                .find(|s| s.reference(sid) == Some(reference))
+            else {
+                continue;
+            };
+            let attached = !worker.ready
+                || group.opening()
+                || worker
+                    .connection
+                    .is_some_and(|id| self.relays.attached(id, sid));
+            let running = if group.id == sid {
+                group.active
+            } else {
+                group
+                    .claims
+                    .iter()
+                    .any(|claim| claim.id == sid && claim.active)
+            };
+            return Some((
+                object! {"state":if attached {"attached"} else {"detached"},
+                "activity":if running {"running"} else {"idle"}},
+                worker.connection,
+            ));
+        }
+        None
+    }
     pub fn hosts(&self, from: Id, sid: &str) -> bool {
         self.workers.iter().any(|w| {
             w.connection == Some(from)
@@ -1240,7 +1280,7 @@ impl Registry {
                 if worker.stopping.is_some()
                     || group.closing.is_some()
                     || (!group.opening()
-                        && !group.active
+                        && !group.busy()
                         && detached
                             .and_then(|id| peers.get(&id))
                             .is_some_and(|peer| group.close(peer, false, &worker.dir)))
@@ -1518,6 +1558,7 @@ impl Registry {
                 };
                 s.claims.push(Claim {
                     id: sid.to_owned(),
+                    active: false,
                     reference,
                 });
                 ok
@@ -1571,11 +1612,13 @@ impl Registry {
                 if active.iter().chain(required).any(|s| s.text().is_none()) {
                     return invalid();
                 }
+                let active: HashSet<_> = active.iter().filter_map(Value::text).collect();
                 for s in &mut worker.sessions {
                     s.process_required = required.iter().any(|v| v.text() == Some(&s.id));
-                    s.active = active
-                        .iter()
-                        .any(|v| v.text().is_some_and(|sid| s.owns(sid)));
+                    s.active = active.contains(s.id.as_str());
+                    for claim in &mut s.claims {
+                        claim.active = active.contains(claim.id.as_str());
+                    }
                 }
                 ok
             }

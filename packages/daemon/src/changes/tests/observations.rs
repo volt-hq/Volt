@@ -240,6 +240,40 @@ fn identical_worker_observation_shares_the_pending_discovery_and_accepts_its_res
 }
 
 #[test]
+fn session_context_keeps_a_historical_link_separate_from_the_current_checkout() {
+    let f = Fixture::new();
+    let (state, location, mut service) = repository(&f);
+    let ws = &state.workspaces[0];
+    report(&mut service, &state, &location, "topic", None);
+    let active = service.active.get_mut(&(1, "one".to_owned())).unwrap();
+    service.store.complete(active, &resolved(42, "open"), now());
+    let current = service.session_checkout(1, "one").unwrap();
+    assert!(current.get("pullRequest") == Some(&object! {"number":42,"status":"open"}));
+    assert!(service.session_checkout(2, "one").is_none());
+    report(&mut service, &state, &location, "other", None);
+    let moved = service.session_checkout(1, "one").unwrap();
+    assert_eq!(moved.string("branch"), Some("other"));
+    assert!(moved.get("pullRequest") == Some(&Value::Null));
+    service.tick(|_, _| false);
+    assert!(service.session_checkout(1, "one").is_none());
+    let history = service.session_changes(ws);
+    let id = history.get("bindings").unwrap().string("one").unwrap();
+    let change = history.get("changes").unwrap().get(id).unwrap();
+    assert_eq!(change.string("branch"), Some("topic"));
+    assert!(
+        change.get("pullRequest")
+            == Some(
+                &object! {"provider":"github","number":42,"title":"Review","status":"open","stale":false}
+            )
+    );
+    let mut replacement = ws.clone();
+    replacement.generation += 1;
+    assert!(
+        service.session_changes(&replacement) == object! {"bindings":object!{},"changes":object!{}}
+    );
+}
+
+#[test]
 fn changing_only_the_unmanaged_worktree_retires_the_pending_discovery() {
     let f = Fixture::new();
     let (state, location, mut service) = repository(&f);

@@ -14,6 +14,7 @@ mod proof;
 mod regressions;
 mod relay;
 mod scratch;
+mod sessions;
 mod settings;
 mod spawn;
 mod state;
@@ -47,6 +48,7 @@ struct Host {
     workers: workers::Registry,
     peers: HashMap<Id, Peer>,
     phones: iroh_transport::Phones,
+    readings: Vec<sessions::Reading>,
     events: Sender,
     stopping: Option<&'static str>,
     awake: settings::Awake,
@@ -196,6 +198,9 @@ impl Host {
             return peer.send(error(id, "shutting_down", "daemon is shutting down"));
         }
         if peer.role.as_deref() == Some("worker") {
+            if request.string("type") == Some("worker_forward") {
+                return self.forward_sessions(from, &request);
+            }
             if request.string("type") == Some("worker_host_request") {
                 if let Some(refusal) = self.workers.ask(&self.peers, from, &request) {
                     peer.send(refusal);
@@ -377,6 +382,7 @@ impl Host {
                 match self.state.register(name, path, false) {
                     Ok(ws) => {
                         if let Some(old) = previous.filter(|old| old.generation != ws.generation) {
+                            self.phones.retire_workspace(old.generation);
                             self.phones.tickets.unregister(&self.peers, name);
                             return self.workers.unregister(&self.peers, from, id, &old);
                         }
@@ -392,6 +398,7 @@ impl Host {
                 };
                 match self.state.remove(name) {
                     Ok(workspace) => {
+                        self.phones.retire_workspace(workspace.generation);
                         self.phones.tickets.unregister(&self.peers, name);
                         self.workers.unregister(&self.peers, from, id, &workspace)
                     }
@@ -430,7 +437,10 @@ impl Host {
         let mut last_checkout_sweep = Instant::now();
         let mut drain = None;
         let mut iroh = iroh_transport::start(&self.state, &self.instance.dir, self.events.clone());
-        while serving(drain.map(|t: Instant| t.elapsed()), !self.workers.empty()) {
+        while serving(
+            drain.map(|t: Instant| t.elapsed()),
+            !self.workers.empty() || !self.readings.is_empty(),
+        ) {
             if self.stopping.is_none() && last_sweep.elapsed() >= scratch::INTERVAL {
                 scratch::sweep(self.instance.dir.parent().unwrap());
                 last_sweep = Instant::now();
@@ -477,6 +487,7 @@ impl Host {
                             binding.publish(&mut self.state, &self.instance.dir);
                     }
                 }
+                Ok(Event::Browse(request, frame)) => self.browse(*request, &frame),
                 Ok(Event::Phone(event)) => {
                     if self.stopping.is_none()
                         && !lifecycle::stopping()
@@ -501,6 +512,7 @@ impl Host {
             let ttl = Duration::from_millis(self.state.ttl as u64);
             self.workers
                 .tick(&self.instance, &mut self.state, &mut self.peers, ttl);
+            self.finish_reads();
             if needed_now(
                 &self.state,
                 !self.workers.empty() || self.peers.values().any(|p| p.role.is_some()),
@@ -636,6 +648,7 @@ fn main() -> io::Result<ExitCode> {
         events,
         peers: HashMap::new(),
         phones: Default::default(),
+        readings: vec![],
         stopping: None,
         environment,
         policy,
