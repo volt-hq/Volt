@@ -101,6 +101,8 @@ export interface ListLayoutState extends Scrollable {
 export interface ListLayoutNode {
 	type: "list";
 	state: ListLayoutState;
+	/** Exact reusable height at the current width, never a scroll-position estimate. */
+	cachedRowHeight: (position: number) => number | undefined;
 }
 
 export type LayoutNode = StackLayoutNode | ScrollLayoutNode | ListLayoutNode;

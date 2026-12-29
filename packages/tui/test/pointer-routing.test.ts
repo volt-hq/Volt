@@ -140,6 +140,59 @@ it("clears the previous selection when a handled press opens a popup", async (t)
 	assert.equal(terminal.getCellStyle(15, 2).inverse, false);
 });
 
+for (const drag of ["selection", "scrollbar"]) {
+	for (const release of ["before", "after"]) {
+		it(`resize cancels a ${drag} drag released ${release} repaint`, async (t) => {
+			t.mock.timers.enable({ apis: ["setInterval"] });
+			const terminal = new VirtualTerminal(24, 6);
+			const copies: string[] = [];
+			const tui = new TuiAltScreen(terminal, false, undefined, {
+				copySelection: async (text) => {
+					copies.push(text);
+					return true;
+				},
+			});
+			const frame = createRenderFrame(Array.from({ length: 40 }, (_, i) => `row ${i}`));
+			const view = new ScrollView({ render: () => frame, invalidate() {} }, { scrollbar: "always" });
+			tui.setLayoutRoot(view);
+			tui.start();
+			t.after(() => tui.stop({ preserveScreen: true }));
+			await terminal.waitForRender();
+			if (drag === "selection") {
+				terminal.sendInput("\x1b[<0;1;2M");
+				terminal.sendInput("\x1b[<32;4;6M");
+				t.mock.timers.tick(50);
+			} else {
+				terminal.sendInput("\x1b[<0;24;1M");
+				terminal.sendInput("\x1b[<32;24;3M");
+			}
+			await terminal.waitForRender();
+			const top = view.scrollTop;
+			assert.ok(top > 0);
+			assert.equal(terminal.getCellStyle(1, 3).inverse, drag === "selection");
+			const lease = tui.suspendRendering();
+			terminal.resize(26, 7);
+			t.mock.timers.tick(150);
+			assert.equal(view.scrollTop, top);
+			if (release === "after") {
+				lease.release();
+				await terminal.waitForRender();
+			}
+			terminal.sendInput("\x1b[<32;24;6M");
+			terminal.sendInput("\x1b[<0;24;6m");
+			lease.release();
+			await terminal.waitForRender();
+			assert.equal(view.scrollTop, top);
+			assert.equal(terminal.getCellStyle(1, 3).inverse, false);
+			assert.deepEqual(copies, []);
+			terminal.sendInput("\x1b[<0;1;3M");
+			terminal.sendInput("\x1b[<32;3;3M");
+			terminal.sendInput("\x1b[<0;3;3m");
+			assert.deepEqual(copies, ["row"]);
+		});
+	}
+}
+
 for (const change of ["resize", "replace", "blur"] as const) {
 	it(`keeps a dismissed popup's gesture separate from the next click across ${change}`, async (t) => {
 		const terminal = new VirtualTerminal(20, 4);

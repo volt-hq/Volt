@@ -581,7 +581,15 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	[LAYOUT_NODE](): ListLayoutNode {
-		return { type: "list", state: this };
+		return {
+			type: "list",
+			state: this,
+			cachedRowHeight: (position) => {
+				const row = this.rows[position];
+				if (!row || row.live || this.width === undefined) return undefined;
+				return row.heights.get(this.width);
+			},
+		};
 	}
 
 	// --- Internals --------------------------------------------------------------------------------------------

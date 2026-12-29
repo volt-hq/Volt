@@ -1,20 +1,23 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
-import { VirtualList } from "../src/components/virtual-list.ts";
+import { ScrollView } from "../src/components/scroll-view.ts";
+import { VirtualList, type VirtualListRow } from "../src/components/virtual-list.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
-async function mount(t: TestContext, labels: string[]) {
+async function mount(t: TestContext, labels: string[], liveRow?: number) {
 	t.mock.timers.enable({ apis: ["setInterval"] });
 	const terminal = new VirtualTerminal(20, 3);
 	const copies: string[] = [];
 	const rendered: string[] = [];
-	const rows = (values: string[]) =>
-		values.map((value, i) => ({
+	const rows = (values: string[]): VirtualListRow[] =>
+		values.map((_, i) => ({
 			key: String(i),
+			live: i === liveRow,
 			component: {
 				render() {
+					const value = values[i]!;
 					rendered.push(value);
 					return createRenderFrame(value.split("\n"));
 				},
@@ -159,6 +162,29 @@ it("drops offscreen fragments after the drag contracts past them", async (t) => 
 	assert.deepEqual(copies, ["a\nb\nc\nD\nE\nF\ng\nh"]);
 });
 
+for (const change of ["pending", "measured", "live"]) {
+	it(`copies ${change} offscreen growth without changing the painted window`, async (t) => {
+		const labels = ["start", "tool", "next", "reply", "body", "end"];
+		const { terminal, list, copies, rendered } = await mount(t, labels, change === "live" ? 1 : undefined);
+		assert.deepEqual(terminal.getViewport(), ["start", "tool", "next"]);
+		terminal.sendInput("\x1b[<0;1;1M");
+		terminal.sendInput("\x1b[<32;4;3M");
+		list.scrollToEnd();
+		await terminal.waitForRender();
+		assert.deepEqual(terminal.getViewport(), ["reply", "body", "end"]);
+		labels[1] = "changed\nadded\nmore";
+		if (change !== "live") list.markDirty("1");
+		if (change === "measured") await terminal.waitForRender();
+		// A pending update cannot insert lines between two rows still on screen.
+		labels[3] = "reply\nnot painted";
+		list.markDirty("3");
+		rendered.length = 0;
+		terminal.sendInput("\x1b[<0;4;2m");
+		assert.deepEqual(copies, ["start\ntool\nadded\nmore\nnext\nreply\nbody"]);
+		assert.deepEqual(rendered, [labels[1]]);
+	});
+}
+
 it("keeps painted lines and skips a vanished unseen tail when an offscreen row shrinks", async (t) => {
 	const { terminal, list, rows, copies } = await mount(t, ["start", "one\ntwo\nthree\nfour", "reply", "next", "last"]);
 	assert.deepEqual(terminal.getViewport(), ["start", "one", "two"]);
@@ -225,3 +251,41 @@ it("fills never-painted gaps lazily without rendering the painted endpoints", as
 	assert.deepEqual(copies, ["a\nb\nc\nd\ne\nf\ng"]);
 	assert.deepEqual(rendered, ["d", "e"]);
 });
+
+for (const timing of ["before", "after"]) {
+	it(`copies the highlighted range ${timing} a ScrollView paints a shorter document`, async (t) => {
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		const terminal = new VirtualTerminal(24, 4);
+		const copies: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async (text) => {
+				copies.push(text);
+				return true;
+			},
+		});
+		let lines = ["alpha", "beta界", "gamma", "delta"];
+		tui.setLayoutRoot(new ScrollView({ render: () => createRenderFrame(lines), invalidate() {} }));
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<0;3;4M");
+		terminal.sendInput("\x1b[<32;2;1M");
+		await terminal.waitForRender();
+		const lease = tui.suspendRendering();
+		lines = lines.slice(0, 2);
+		tui.requestRender();
+		if (timing === "after") {
+			lease.release();
+			await terminal.waitForRender();
+		}
+		assert.equal(terminal.getViewport()[3], timing === "after" ? "" : "delta");
+		assert.equal(terminal.getCellStyle(0, 0).inverse, false);
+		assert.equal(terminal.getCellStyle(1, 0).inverse, true);
+		assert.equal(terminal.getCellStyle(4, 1).inverse, true);
+		terminal.sendInput("\x1b[<0;2;1m");
+		lease.release();
+		await terminal.waitForRender();
+		assert.deepEqual(copies, [timing === "after" ? "lpha\nbeta界" : "lpha\nbeta界\ngamma\ndel"]);
+		assert.ok(terminal.getViewport().some((line) => line.includes("Copied!")));
+	});
+}

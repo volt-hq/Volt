@@ -1519,12 +1519,20 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 	}
 
-	/** A point with its content line (or screen row) as of `layout`; none when its content row is gone. */
+	/** Resolve both highlight and copy against the same layout. A missing list key cannot be replaced. */
 	private resolvePoint(point: SelectionPoint, layout = this.currentLayout): ResolvedPoint | undefined {
 		if (!point.scroller) return { ...point, row: point.line };
 		const box = layout && getScrollerBox(layout, point.scroller);
 		if (!box) return undefined;
-		if (!box.list) return { ...point, row: point.line };
+		if (!box.list) {
+			const lines = box.scrollContentLines;
+			if (!lines?.length) return undefined;
+			if (point.line < lines.length) return { ...point, row: point.line };
+			// A ScrollView has a single, unkeyed document. Clip a removed suffix at its new end.
+			const line = lines.length - 1;
+			const source = lines[line]!;
+			return { ...point, line, row: line, source, col: visibleWidth(source), boundary: true };
+		}
 		const painted = box.visibleRowStarts?.get(point.key);
 		if (painted !== undefined) return { ...point, row: painted + point.line };
 
@@ -1873,10 +1881,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				const from = position === startPosition ? selection.start.line : 0;
 				let to = selection.end.line;
 				if (position !== endPosition) {
-					if (retained) to = retained.height - 1;
-					else {
+					// Only the current window fixes row boundaries. Offscreen rows can grow or shrink.
+					let height = box.visibleRowStarts?.has(key) ? retained?.height : box.cachedRowHeight?.(position);
+					if (height === undefined) {
 						gap = content.rowLines(position);
-						to = gap.length - 1;
+						height = gap.length;
+					}
+					to = height - 1;
+					// A shorter row can still have a selected, previously painted suffix.
+					if (retained) {
+						for (const offset of retained.lines.keys()) to = Math.max(to, offset);
 					}
 				}
 				for (let line = from; line <= to; line++) {

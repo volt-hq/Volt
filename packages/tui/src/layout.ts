@@ -1,6 +1,6 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
-import { getLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
+import { getLayoutNode, type ListLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
 import { compositeLayoutLine, FrameLinks } from "./line-compositor.ts";
 import type { ImagePlacement, RenderFrame } from "./render-frame.ts";
 import { type Component, CURSOR_MARKER } from "./tui.ts";
@@ -35,6 +35,7 @@ export interface LayoutBox {
 	scrollContentLines?: readonly string[];
 	/** Virtualized list whose visible rows are this box's `lines`, starting `lineOffset` lines above the viewport. */
 	list?: ListLayoutState;
+	cachedRowHeight?: ListLayoutNode["cachedRowHeight"];
 	layer: number;
 }
 
@@ -213,6 +214,7 @@ function layoutComponent(
 			images: viewport.frame.images,
 			lineOffset: viewport.lineOffset,
 			list: node.state,
+			cachedRowHeight: node.cachedRowHeight,
 			scrollTop: node.state.scrollTop,
 			layer: 0,
 		};
