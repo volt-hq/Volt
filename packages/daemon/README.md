@@ -31,7 +31,9 @@ Both implementations use `daemon/voltd.lock` and the worker lifetime gate. A sec
 
 Rust owns the local endpoint, control protocol 11, one-use worker admission, worker processes, assignment and retention, trust-question routing, local relay tickets, workspace registration and generation tracking. A relay forwards conversation protocol 1 bytes without decoding them. The existing TypeScript worker still owns project trust decisions, extensions, the session writer and providers.
 
-The state reader accepts a subset of version 1. Local clients can create, adopt, list, resolve, bind and prune Git worktrees. Non-purging prune removes confirmed missing records and renames untracked checkout directories for recovery, without deleting their contents. It protects active leases, registered roots, review receipts and archived paths. Worker requests are scoped to the registered workspace and the Git repository containing the conversation directory. A worker can create a worktree for a hosted session, reuse a branch, and release its own pins. A pin checks the exact store, generation and directory or creator reference. Disconnect releases pins. Open conversations hold a shared checkout lock.
+Rust and TypeScript use the same `VoltdStateFileV1` contract for `daemon/state.json`, without a migration. For supported records, unrelated writes preserve workspace generations, checkout bindings, identity, grants, pairings and relay data. Missing settings or a missing detached runtime TTL use the 30-minute default. When `allowedTools` is absent or lists exactly the current defaults, the grant tracks future defaults. An empty string denies all tools, and a saved list of previous defaults stays pinned. Rust rejects unsupported records without rewriting the file. This does not enable adoption of existing profiles; the `.rust-voltd` restriction still applies.
+
+Local clients can create, adopt, list, resolve, bind and prune Git worktrees. Non-purging prune removes confirmed missing records and renames untracked checkout directories for recovery, without deleting their contents. It protects active leases, registered roots, review receipts and archived paths. Worker requests are scoped to the registered workspace and the Git repository containing the conversation directory. A worker can create a worktree for a hosted session, reuse a branch, and release its own pins. A pin checks the exact store, generation and directory or creator reference. Disconnect releases pins. Open conversations hold a shared checkout lock.
 
 The daemon reconciles workspaces with checkout records or directories on startup unless `settings.worktreeCleanup.pruneOnStart` is `false`. At startup and once per minute, the daemon checks disposable checkouts against `settings.worktreeCleanup.retention` in `daemon/state.json` (default enabled, one hour). It parks eligible clean checkouts next to their original paths, keeping the Git branch and recording the recovery location before the move. Resume and explicit restore recheck repository identity, the branch, the session index and placement. A parked checkout still counts toward capacity. Explicit removal moves a clean, idle checkout into `worktrees/recovery` and retains its branch. Removal refuses adopted checkouts, ignored files and submodules, even with `force`. Recovery is capped at 32 entries; nothing is automatically purged.
 
@@ -63,7 +65,7 @@ Native tests cover stuck closes and retention races (#1490), authority escalatio
 
 ### Shared daemon integration tests
 
-From `packages/daemon` in Bash, build `voltd` once. Run the five files in default mode, then just the 23 shared cases per daemon (46 total):
+From `packages/daemon` in Bash, build `voltd` once. Run the five files in default mode, then just the 24 shared cases per daemon (48 total):
 
 ```bash
 cargo build --locked
@@ -75,7 +77,7 @@ VOLT_TEST_DAEMON_IMPL=both node ../../node_modules/vitest/dist/cli.js --run "${f
 
 `VOLT_TEST_DAEMON_IMPL` selects `typescript` (default), `rust`, or `both` for parameterized cases only. The name filter excludes TypeScript-only tests. Set `VOLT_TEST_RUST_VOLTD` to an absolute executable path to use a different build.
 
-The shared cases cover the control connection, connector and TUI sessions, workspace registration, Git worktrees, worker crashes, and clean and abrupt daemon restarts. Each case has a private profile. Rust starts TypeScript source workers. The TypeScript daemon also uses separate worker processes for crash and restart tests. All turns use the harness's faux provider.
+The shared cases cover the control connection, connector and TUI sessions, workspace registration, Git worktrees, worker crashes, clean and abrupt daemon restarts, and V1 state exchange with the TypeScript store between clean restarts. Each case has a private profile. Rust starts TypeScript source workers. The TypeScript daemon also uses separate worker processes for crash and restart tests. All turns use the harness's faux provider.
 
 To share another scenario, use `it.each(daemonImplementations())` with a `[%s]` label and `createDaemonHarness({ implementation })` from `test/suite/daemon-harness.ts`. For direct TUI opens, use `connectHeadlessTui(harness)` to dismiss startup questions and `harness.workerEnv` for `conversation_open`'s `spawn.env`. Dispose the harness after the test.
 

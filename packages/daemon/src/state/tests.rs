@@ -46,8 +46,10 @@ impl Profile {
 
     fn reject(&self, state: &Value) {
         self.write(state);
+        let path = self.daemon.join("state.json");
+        let before = fs::read(&path).unwrap();
         assert!(State::load(&self.daemon).is_err());
-        assert!(self.snapshot() == *state);
+        assert!(fs::read(path).unwrap() == before);
     }
 
     fn checkouts(&self) -> PathBuf {
@@ -89,6 +91,69 @@ fn claim() -> Value {
 fn endpoint() -> Value {
     object! {"schemaVersion":1, "claimId":"abcdefghijklmnopqrstuvwx", "nodeId":"b".repeat(64),
     "endpointId":"appendpointabcdefghijklm", "revocationPending":false}
+}
+
+#[test]
+fn missing_settings_or_ttl_use_the_fresh_profile_default() {
+    let p = Profile::new();
+    assert_eq!(p.load().ttl, 1_800_000);
+    let Value::Object(mut data) = p.snapshot() else {
+        unreachable!()
+    };
+    data.remove("settings");
+    let mut snapshot = Value::Object(data);
+    for settings in [None, Some(object! {"themeName":"dark"})] {
+        if let Some(value) = &settings {
+            snapshot.set("settings", value.clone());
+        }
+        p.write(&snapshot);
+        let mut loaded = p.load();
+        assert_eq!(loaded.ttl, 1_800_000);
+        loaded.setting("themeTokenPush", true).unwrap();
+        let mut expected = settings.unwrap_or_else(|| object! {});
+        expected.set("detachedRuntimeTtlMs", 1_800_000);
+        expected.set("themeTokenPush", true);
+        assert!(p.snapshot().get("settings") == Some(&expected));
+        assert!(p.load().settings == expected);
+    }
+    snapshot.set("settings", object! {"detachedRuntimeTtlMs":45000});
+    p.write(&snapshot);
+    assert_eq!(p.load().ttl, 45_000);
+}
+
+#[test]
+fn pairing_times_round_trip_as_finite_numbers_but_device_times_are_integers() {
+    let p = Profile::new();
+    let mut data = p.snapshot();
+    let time = wire::parse("123.25").unwrap();
+    let mut ticket = object! {"secretHash":"pending", "workspace":"ws", "createdAt":-1,
+    "expiresAt":time.clone(), "rpcGrant":object! {"schemaVersion":1, "revision":1, "capabilities":vec![]}};
+    let consumed = object! {"secretHash":"used", "workspace":"ws", "outcome":"pairing_secret_consumed",
+    "createdAt":time.clone(), "expiresAt":time.clone(), "consumedAt":time.clone(),
+    "clientNodeId":"phone", "retainUntil":wire::parse("1.5e10").unwrap()};
+    let mut expired = object! {"secretHash":"old", "workspace":"ws", "outcome":"pairing_secret_expired",
+    "expiredAt":time.clone(), "retainUntil":time.clone()};
+    data.set("pendingPairingTickets", vec![ticket.clone()]);
+    data.set("pairingSecretTombstones", vec![consumed, expired.clone()]);
+    p.write(&data);
+    p.load().setting("themeName", "dark").unwrap();
+    p.load().save().unwrap();
+    let saved = p.snapshot();
+    for key in ["pendingPairingTickets", "pairingSecretTombstones"] {
+        assert!(saved.get(key) == data.get(key));
+    }
+    let mut phone = client();
+    phone.set("pairedAt", time);
+    let mut invalid = data.clone();
+    invalid.set("clients", vec![phone]);
+    p.reject(&invalid);
+    expired.set("expiredAt", "123.25");
+    invalid = data.clone();
+    invalid.set("pairingSecretTombstones", vec![expired]);
+    p.reject(&invalid);
+    ticket.set("createdAt", Value::Null);
+    data.set("pendingPairingTickets", vec![ticket]);
+    p.reject(&data);
 }
 
 #[test]

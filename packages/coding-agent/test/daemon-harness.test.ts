@@ -1,6 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
+import { createControlClientStatus } from "../src/daemon/control-protocol.ts";
+import { getDaemonPaths } from "../src/daemon/paths.ts";
+import { DEFAULT_DETACHED_RUNTIME_TTL_MS, VoltdStateStore } from "../src/daemon/state.ts";
 import { createDaemonHarness, daemonImplementations } from "./suite/daemon-harness.ts";
 
 afterEach(() => {
@@ -43,6 +47,94 @@ describe("daemon integration harness", () => {
 				await harness.dispose();
 			}
 			expect(existsSync(harness.agentDir)).toBe(false);
+		},
+		60_000,
+	);
+
+	it.each(daemonImplementations())(
+		"[%s] exchanges V1 state with the TypeScript store across restarts",
+		async (implementation) => {
+			const harness = await createDaemonHarness({ implementation, restartable: true });
+			try {
+				// Only one writer owns the profile at a time. Keep the harness's workspace and generation.
+				expect(await harness.shutdown()).toBe(0);
+				const { agentDir, workspaceName, workspacePath } = harness;
+				const { statePath } = getDaemonPaths(agentDir);
+				const seed = new VoltdStateStore({ statePath });
+				await seed.load();
+				const { rpcGrant } = createIrohRemotePresetAccess("coding", 4);
+				const client = { label: "Phone", allowedWorkspaces: [workspaceName], rpcGrant, pairedAt: 1, lastSeenAt: 2 };
+				const nodeId = "a".repeat(64);
+				const claimId = "b".repeat(24);
+				seed.setHostState({
+					...seed.getHostState(),
+					hostSecretKey: Array.from({ length: 32 }, (_, i) => i),
+					workspaces: [{ name: workspaceName, path: workspacePath, toolsBlocked: true }],
+					worktrees: [
+						{
+							id: "topic",
+							workspaceName,
+							path: join(agentDir, "worktrees", "topic"),
+							branch: "volt/topic",
+							createdAt: 1,
+							sessionIds: ["session-1"],
+							defaultSessionIds: ["session-1"],
+						},
+					],
+					clients: [
+						{ ...client, nodeId },
+						{ ...client, nodeId: "c".repeat(64), allowedTools: "read,edit" },
+					],
+					revokedClients: [{ ...client, nodeId: "d".repeat(64), allowedTools: "", revokedAt: 3 }],
+					pendingPairingTickets: [
+						{
+							secretHash: "pending",
+							workspace: workspaceName,
+							rpcGrant,
+							allowedTools: "",
+							createdAt: 1.5,
+							expiresAt: 2.5,
+						},
+					],
+					pairingSecretTombstones: [
+						{
+							secretHash: "used",
+							workspace: workspaceName,
+							outcome: "pairing_secret_consumed",
+							clientNodeId: nodeId,
+							consumedAt: 2.5,
+							retainUntil: 3.5,
+						},
+					],
+				});
+				seed.updateSettings({
+					themeName: "dark",
+					worktreeCleanup: { pruneOnStart: false, retention: { enabled: false, ttlMs: 1 } },
+					relayCredentialAppEndpoints: [
+						{ schemaVersion: 1, claimId, nodeId, endpointId: "test-endpoint-id", revocationPending: true },
+					],
+				});
+				await seed.close();
+
+				await harness.restart("clean");
+				const status = await harness.status();
+				expect(status.remotePolicy.detachedRuntimeTtlMs).toBe(DEFAULT_DETACHED_RUNTIME_TTL_MS);
+				expect(status.workspaces).toEqual(seed.state.workspaces);
+				expect(status.clients).toEqual(seed.state.clients.map(createControlClientStatus));
+				expect(await harness.control.request({ type: "theme_set", theme: "light" })).toMatchObject({ type: "ok" });
+				expect(await harness.shutdown()).toBe(0);
+
+				const expected = { ...seed.state, settings: { ...seed.state.settings, themeName: "light" } };
+				expect(JSON.parse(readFileSync(statePath, "utf8"))).toEqual(expected);
+				const reopened = new VoltdStateStore({ statePath });
+				expect(await reopened.load()).toEqual(expected);
+				reopened.updateSettings({ detachedRuntimeTtlMs: 54_321 });
+				await reopened.close();
+				await harness.restart("clean");
+				expect((await harness.status()).remotePolicy.detachedRuntimeTtlMs).toBe(54_321);
+			} finally {
+				await harness.dispose();
+			}
 		},
 		60_000,
 	);

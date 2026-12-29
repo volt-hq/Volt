@@ -194,8 +194,14 @@ fn cleanup(record: &Value) -> bool {
         })
 }
 
-pub(super) fn settings(value: &Value) -> Option<Value> {
-    let mut fields = value.fields()?.clone();
+pub(super) fn settings(value: Option<&Value>) -> Option<Value> {
+    let mut fields = match value {
+        Some(settings) => settings.fields()?.clone(),
+        None => Default::default(),
+    };
+    fields
+        .entry("detachedRuntimeTtlMs".to_owned())
+        .or_insert(Value::Number(super::DEFAULT_DETACHED_RUNTIME_TTL_MS));
     if !fields.iter().all(|(key, value)| match key.as_str() {
         "detachedRuntimeTtlMs" => matches!(value, Value::Number(1..)),
         "themeName" => value.text().is_some(),

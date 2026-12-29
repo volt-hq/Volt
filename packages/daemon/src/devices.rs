@@ -30,6 +30,8 @@ const DEFAULT_TOOLS: &[&str] = &[
     "write",
     "image_gen",
     "display_image",
+    "present",
+    "video_read",
     "web_search",
     "web_fetch",
     "grep",
@@ -68,6 +70,21 @@ fn custom_tools(csv: &str) -> Option<Vec<&str>> {
     }
 }
 
+// Only the current default set may be omitted. A saved former default stays pinned.
+fn set_tools(record: &mut Value, csv: Option<&str>) {
+    if let Some(names) = csv.and_then(custom_tools) {
+        record.set("allowedTools", names.join(","));
+    } else if let Value::Object(fields) = record {
+        fields.remove("allowedTools");
+    }
+}
+
+fn normalized_record(record: &Value) -> Value {
+    let mut stored = record.clone();
+    set_tools(&mut stored, record.string("allowedTools"));
+    stored
+}
+
 fn capabilities(value: &Value) -> Option<&[Value]> {
     let Value::Array(values) = value else {
         return None;
@@ -88,6 +105,11 @@ fn nonempty(value: &Value) -> bool {
 
 fn timestamp(value: &Value) -> bool {
     matches!(value, Value::Number(0..=MAX_SAFE))
+}
+
+// Pairing and push times accept any finite number. The JSON parser rejects non-finite decimals.
+fn finite_time(value: &Value) -> bool {
+    matches!(value, Value::Number(_) | Value::Decimal(_))
 }
 
 fn valid_grant(grant: &Value) -> bool {
@@ -117,8 +139,8 @@ impl Pairings {
             if !nonempty(item.get("secretHash")?)
                 || !nonempty(item.get("workspace")?)
                 || !item.get("labelHint").is_none_or(nonempty)
-                || !item.get("createdAt").is_none_or(timestamp)
-                || !item.get("expiresAt").is_none_or(timestamp)
+                || !item.get("createdAt").is_none_or(finite_time)
+                || !item.get("expiresAt").is_none_or(finite_time)
             {
                 return None;
             }
@@ -156,15 +178,15 @@ impl Pairings {
         for entry in tombstones {
             let consumed = match entry.string("outcome")? {
                 "pairing_secret_consumed"
-                    if timestamp(entry.get("consumedAt")?)
+                    if finite_time(entry.get("consumedAt")?)
                         && nonempty(entry.get("clientNodeId")?) =>
                 {
                     true
                 }
-                "pairing_secret_expired" if timestamp(entry.get("expiredAt")?) => false,
+                "pairing_secret_expired" if finite_time(entry.get("expiredAt")?) => false,
                 _ => return None,
             };
-            if !timestamp(entry.get("retainUntil")?)
+            if !finite_time(entry.get("retainUntil")?)
                 || !entry.fields()?.keys().all(|k| match k.as_str() {
                     "secretHash" | "workspace" | "outcome" | "retainUntil" | "createdAt"
                     | "expiresAt" | "labelHint" => true,
@@ -177,7 +199,7 @@ impl Pairings {
             }
         }
         Some(Self {
-            pending: pending.clone(),
+            pending: pending.iter().map(normalized_record).collect(),
             tombstones: tombstones.clone(),
         })
     }
@@ -222,8 +244,15 @@ fn valid_chat(chat: &Value) -> bool {
 
 fn valid_push_target(target: &Value) -> bool {
     target.only(&[
-        "id", "provider", "platform", "pushTargetAuthToken", "relayUrl", "tokenHash",
-        "enabled", "createdAt", "updatedAt",
+        "id",
+        "provider",
+        "platform",
+        "pushTargetAuthToken",
+        "relayUrl",
+        "tokenHash",
+        "enabled",
+        "createdAt",
+        "updatedAt",
     ]) && target.string("provider") == Some("fcm")
         && target.string("platform") == Some("ios")
         && target.get("id").is_some_and(nonempty)
@@ -231,10 +260,8 @@ fn valid_push_target(target: &Value) -> bool {
         && target.get("relayUrl").is_none_or(nonempty)
         && target.get("tokenHash").is_none_or(nonempty)
         && matches!(target.get("enabled"), Some(Value::Bool(_)))
-        // Unlike pairedAt and lastSeenAt, these are finite numbers, not safe integers.
-        && ["createdAt", "updatedAt"].iter().all(|key| {
-            matches!(target.get(key), Some(Value::Number(_) | Value::Decimal(_)))
-        })
+        && target.get("createdAt").is_some_and(finite_time)
+        && target.get("updatedAt").is_some_and(finite_time)
 }
 
 fn validate(client: &Value, revoked: bool) -> Option<&str> {
@@ -345,10 +372,7 @@ fn access(request: &Value) -> Option<(Option<String>, Vec<Value>)> {
         .map(Value::text)
         .collect::<Option<Vec<_>>>()?
         .join(",");
-    Some((
-        custom_tools(&csv).map(|names| names.join(",")),
-        caps.to_vec(),
-    ))
+    Some((Some(csv), caps.to_vec()))
 }
 
 #[derive(Default, Clone)]
@@ -374,8 +398,8 @@ impl Devices {
             }
         }
         Some(Self {
-            clients: clients.clone(),
-            revoked: revoked.clone(),
+            clients: clients.iter().map(normalized_record).collect(),
+            revoked: revoked.iter().map(normalized_record).collect(),
         })
     }
 
@@ -447,11 +471,7 @@ impl Devices {
                 if expected == MAX_SAFE {
                     return Err("revision_exhausted");
                 }
-                if let Some(tools) = tools {
-                    client.set("allowedTools", tools);
-                } else if let Value::Object(fields) = client {
-                    fields.remove("allowedTools");
-                }
+                set_tools(client, tools.as_deref());
                 client.set(
                     "rpcGrant",
                     object! {"schemaVersion":1, "revision":expected + 1, "capabilities":caps},
@@ -467,6 +487,9 @@ impl Devices {
 mod tests {
     use super::*;
     use crate::wire::parse;
+
+    const FORMER_DEFAULTS: &str = "read,bash,edit,write,image_gen,display_image,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree";
+    const CURRENT_DEFAULTS: &str = "read,bash,edit,write,image_gen,display_image,present,video_read,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree";
 
     fn grant(revision: i64) -> Value {
         object! {"schemaVersion":1, "revision":revision, "capabilities":vec![]}
@@ -502,7 +525,8 @@ mod tests {
         old.set("nodeId", "old");
         old.set("revokedAt", 11);
         old.set("rePairApprovedAt", 12);
-        let data = object! {"clients":vec![active], "revokedClients":vec![old], "version":1};
+        let data =
+            object! {"clients":vec![active], "revokedClients":vec![old.clone()], "version":1};
         let devices = Devices::decode(&data).unwrap();
         assert!(
             devices.clients()
@@ -520,7 +544,54 @@ mod tests {
         );
         let mut out = object! {"version":1};
         devices.encode(&mut out);
-        assert!(out == data);
+        // Only the duplicate and whitespace in the active grant are normalized.
+        assert!(out == object! {"clients":vec![phone()], "revokedClients":vec![old], "version":1});
+    }
+
+    #[test]
+    fn persisted_grants_keep_the_same_intent_across_all_record_types() {
+        let reordered = format!(" worktree, {CURRENT_DEFAULTS},read ");
+        for (input, expected) in [
+            (None, None),
+            (Some(reordered.as_str()), None),
+            (Some(""), Some("")),
+            (Some(FORMER_DEFAULTS), Some(FORMER_DEFAULTS)),
+            (Some(" deploy, read,deploy, "), Some("deploy,read")),
+        ] {
+            let mut active = object! {"nodeId":"phone", "label":"Test", "pairedAt":0, "lastSeenAt":1,
+            "allowedWorkspaces":vec![], "rpcGrant":grant(1)};
+            let mut ticket = object! {"secretHash":"pending", "workspace":"ws", "createdAt":1,
+            "expiresAt":2, "rpcGrant":grant(1)};
+            if let Some(csv) = input {
+                active.set("allowedTools", csv);
+                ticket.set("allowedTools", csv);
+            }
+            let mut old = active.clone();
+            old.set("nodeId", "old");
+            old.set("revokedAt", 2);
+            let data = object! {"clients":vec![active], "revokedClients":vec![old],
+            "pendingPairingTickets":vec![ticket], "pairingSecretTombstones":vec![]};
+            let mut saved = snapshot(&Devices::decode(&data).unwrap());
+            Pairings::decode(&data).unwrap().encode(&mut saved);
+            for key in ["clients", "revokedClients", "pendingPairingTickets"] {
+                let Some(Value::Array(records)) = saved.get(key) else {
+                    panic!("missing {key}")
+                };
+                assert!(
+                    records[0].get("allowedTools") == expected.map(Value::from).as_ref(),
+                    "{key}: {input:?}"
+                );
+            }
+            let client = Devices::decode(&saved).unwrap().clients().remove(0);
+            assert!(client.get("usesDefaultTools") == Some(&Value::Bool(expected.is_none())));
+            let names = expected
+                .unwrap_or(CURRENT_DEFAULTS)
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(Value::from)
+                .collect();
+            assert!(client.get("allowedTools") == Some(&Value::Array(names)));
+        }
     }
 
     #[test]
@@ -637,8 +708,7 @@ mod tests {
     #[test]
     fn explicit_access_preserves_empty_and_custom_grants_and_tracks_only_the_default_set() {
         let mut devices = Devices::decode(&state(phone())).unwrap();
-        let defaults = "read,bash,edit,write,image_gen,display_image,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree";
-        let mut reversed = defaults
+        let mut reversed = CURRENT_DEFAULTS
             .split(',')
             .rev()
             .map(Value::from)
@@ -651,22 +721,30 @@ mod tests {
                 vec![Value::from(" \u{feff}read,deploy "), Value::from("read")],
                 "read,deploy",
             ),
-            (3, reversed, defaults),
+            (3, reversed, CURRENT_DEFAULTS),
+            (
+                4,
+                FORMER_DEFAULTS.split(',').map(Value::from).collect(),
+                FORMER_DEFAULTS,
+            ),
         ] {
             let request = object! {"type":"client_access_update", "id":"u", "clientNodeId":"phone",
             "expectedRevision":revision, "allowedTools":input, "rpcCapabilities":vec![Value::from("model.select.v1")]};
             devices.apply(&request, 20).unwrap();
-            let status = Devices::decode(&snapshot(&devices))
-                .unwrap()
-                .clients()
-                .remove(0);
+            let saved = snapshot(&devices);
+            let Some(Value::Array(clients)) = saved.get("clients") else {
+                panic!("missing clients")
+            };
+            let pinned = (output != CURRENT_DEFAULTS).then_some(Value::from(output));
+            assert!(clients[0].get("allowedTools") == pinned.as_ref());
+            let status = Devices::decode(&saved).unwrap().clients().remove(0);
             let tools = output
                 .split(',')
                 .filter(|s| !s.is_empty())
                 .map(Value::from)
                 .collect::<Vec<_>>();
             assert!(status.get("allowedTools") == Some(&Value::Array(tools)));
-            assert!(status.get("usesDefaultTools") == Some(&Value::Bool(output == defaults)));
+            assert!(status.get("usesDefaultTools") == Some(&Value::Bool(pinned.is_none())));
             assert!(
                 status.get("rpcGrant").unwrap().get("capabilities")
                     == request.get("rpcCapabilities")

@@ -19,6 +19,7 @@ mod review;
 mod tests;
 
 const MAX_GENERATION: i64 = (1 << 53) - 1;
+const DEFAULT_DETACHED_RUNTIME_TTL_MS: i64 = 1_800_000;
 
 #[derive(Clone)]
 pub struct Workspace {
@@ -149,11 +150,11 @@ impl State {
             generations: BTreeMap::new(),
             workspaces: vec![],
             worktrees: vec![],
-            settings: object! {"detachedRuntimeTtlMs":1800000},
+            settings: object! {"detachedRuntimeTtlMs":DEFAULT_DETACHED_RUNTIME_TTL_MS},
             devices: Devices::default(),
             pairings: Pairings::default(),
             identity: None,
-            ttl: 1800000,
+            ttl: DEFAULT_DETACHED_RUNTIME_TTL_MS,
         };
         state.save()?;
         Ok(state)
@@ -180,7 +181,7 @@ impl State {
         let identity = value.get("irohSecretKey").cloned();
         if identity.as_ref().is_some_and(|key|!matches!(key,Value::Array(bytes) if bytes.len()==32 && bytes.iter().all(|v|matches!(v,Value::Number(0..=255))))){return None;}
         let pairings = Pairings::decode(value)?;
-        let settings = authority::settings(value.get("settings")?)?;
+        let settings = authority::settings(value.get("settings"))?;
         let Value::Number(ttl) = *settings.get("detachedRuntimeTtlMs")? else {
             return None;
         };
