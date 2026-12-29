@@ -34,12 +34,14 @@ export function normalizeInlineButtons(buttons: readonly InlineButton[]): readon
 	if (buttons.length === 0) return EMPTY_BUTTONS;
 	const normalized: InlineButton[] = [];
 	for (const button of buttons) {
-		if (!Number.isFinite(button.x) || !Number.isFinite(button.y) || !Number.isFinite(button.width)) continue;
-		const row = Math.trunc(button.y);
+		if (!Number.isFinite(button.x) || !Number.isFinite(button.y) || !Number.isFinite(button.width) || button.y < 0) {
+			continue;
+		}
+		const row = Math.trunc(button.y) || 0;
 		const rawStart = Math.trunc(button.x);
 		const rawEnd = rawStart + Math.trunc(button.width);
-		const start = Math.max(0, rawStart);
-		if (row < 0 || rawEnd <= start) continue;
+		const start = Math.max(0, rawStart) || 0;
+		if (rawEnd <= start) continue;
 		normalized.push(
 			Object.freeze({
 				x: start,

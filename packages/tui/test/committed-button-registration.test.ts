@@ -14,6 +14,7 @@ import {
 	ScrollView,
 	Text,
 	TuiAltScreen,
+	VirtualList,
 	VStack,
 	withInlineButtons,
 } from "../src/index.ts";
@@ -52,6 +53,7 @@ describe("immutable frame button registration", () => {
 			{ x: 2, y: 0, width: 3, onPress: second },
 			{ x: 0, y: 0, width: 0, onPress: () => log.push("empty") },
 			{ x: 0, y: -1, width: 2, onPress: () => log.push("negRow") },
+			{ x: 0, y: -0.5, width: 2, onPress: () => log.push("negFracRow") },
 			{ x: -2, y: 1, width: 5, onPress: second },
 		];
 
@@ -84,6 +86,12 @@ describe("immutable frame button registration", () => {
 		assert.equal(cleared.images[0], image);
 		// Original registered frame remains intact.
 		assert.equal(inlineButtonAt(registered, 2, 0)?.onPress, first);
+
+		const negZero = withInlineButtons(base, [{ x: -0, y: -0, width: 2, onPress: first }]);
+		const [zeroBtn] = getInlineButtons(negZero);
+		assert.ok(zeroBtn);
+		assert.equal(Object.is(zeroBtn.x, 0), true);
+		assert.equal(Object.is(zeroBtn.y, 0), true);
 	});
 
 	it("isolates one component instance rendered at multiple widths and multiple placements", async (t) => {
@@ -446,6 +454,59 @@ describe("immutable frame button registration", () => {
 		click(terminal, 2, 2);
 		await terminal.waitForRender();
 		assert.deepEqual(events, ["imperative:consume", "imperative:decline", "card:2", "imperative:replace"]);
+	});
+
+	it("projects viewport-local VirtualList structural buttons across partial multi-line row offsets and scrollbar thumbs", async (t) => {
+		const events: string[] = [];
+		const rows = Array.from({ length: 6 }, (_, index) => ({
+			key: `item-${index}`,
+			component: {
+				invalidate() {},
+				render: (width: number) =>
+					createRenderFrame([
+						`item-${index}-a`.padEnd(width, "."),
+						`item-${index}-b`.padEnd(width, "."),
+						`item-${index}-c`.padEnd(width, "."),
+					]),
+			},
+		}));
+		const list = new VirtualList(rows, {
+			scrollbar: "always",
+			buttons: ({ width, height }) =>
+				Array.from({ length: height }, (_, y) => ({
+					x: 0,
+					y,
+					width,
+					onPress: () => events.push(`press:${y}`),
+					onHover: () => events.push(`hover:${y}`),
+				})),
+		});
+
+		const terminal = new VirtualTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(list);
+		tui.start();
+		t.after(() => {
+			tui.stop({ preserveScreen: true });
+			list.dispose();
+		});
+		await terminal.waitForRender();
+
+		// Scroll 1 line into the 3-line top item so viewport.lineOffset === 1 while buttons remain viewport-local (0..3).
+		list.scrollBy(1);
+		await terminal.waitForRender();
+		assert.equal(terminal.getViewport()[0]?.startsWith("item-0-b"), true);
+		for (let y = 0; y < 4; y++) {
+			assert.equal(tui.buttonAt(2, y)?.row, y);
+			assert.equal(tui.buttonAt(2, y)?.start, 0);
+			assert.equal(tui.buttonAt(2, y)?.end, 20);
+		}
+		// Thumb at column 19 takes precedence over the list's structural button on thumb rows.
+		assert.equal(tui.buttonAt(19, 0), undefined);
+		terminal.sendInput(sgr(35, 4, 1, "M"));
+		click(terminal, 4, 0);
+		click(terminal, 4, 3);
+		assert.deepEqual(events, ["hover:1", "press:0", "press:3"]);
 	});
 
 	it("gives scrollbar thumbs precedence over underlying buttons and recomputes stationary ownership without callbacks", async (t) => {
