@@ -82,17 +82,29 @@ type ReconciledSelection =
 			readonly box: LayoutBox;
 			readonly snapshot: CommittedScrollerSnapshot;
 			readonly mode: "committed" | "bridged";
+			readonly rawStartKey: string;
+			readonly rawEndKey: string;
 			readonly start: ReconciledEndpoint;
 			readonly end: ReconciledEndpoint;
 			readonly startClamped: boolean;
 			readonly endClamped: boolean;
 	  };
 
-function compareOrdered(posA: number, lineA: number, colA: number, posB: number, lineB: number, colB: number): number {
+function comparePoints(
+	posA: number,
+	lineA: number,
+	colA: number,
+	boundaryA: boolean,
+	posB: number,
+	lineB: number,
+	colB: number,
+	boundaryB: boolean,
+): number {
 	if (posA !== posB) return posA - posB;
 	if (lineA !== lineB) return lineA - lineB;
-	if (colA === colB) return 0;
-	return colA < colB ? -1 : 1;
+	if (colA !== colB) return colA < colB ? -1 : 1;
+	if (boundaryA === boundaryB) return 0;
+	return boundaryA ? -1 : 1;
 }
 
 function maxMapKey(map: ReadonlyMap<number, string> | undefined): number {
@@ -290,20 +302,24 @@ export class AltScreenSelection {
 	): void {
 		if (event.release) {
 			if (!this.pressActive) return;
-			this.pressActive = false;
 			this.stopAutoScroll();
-			if (!this.anchor) return;
+			if (!this.anchor) {
+				this.pressActive = false;
+				return;
+			}
 			this.setRange(this.extendedSelection(point, context.layout, context.previousScreen));
 			const clickedUrl =
 				!this.dragged &&
 				this.anchor.scroller === point.scroller &&
 				this.anchor.key === point.key &&
 				this.anchor.line === point.line &&
-				this.anchor.col === point.col
+				this.anchor.col === point.col &&
+				this.anchor.boundary === point.boundary
 					? this.pressedUrl
 					: undefined;
 			this.pressedUrl = undefined;
 			if (clickedUrl && context.openUrl) {
+				this.pressActive = false;
 				this.dragRows.clear();
 				this.anchor = undefined;
 				this.focus = undefined;
@@ -318,6 +334,7 @@ export class AltScreenSelection {
 				return;
 			}
 			const text = this.selectedText(context.layout, context.previousScreen);
+			this.pressActive = false;
 			this.dragRows.clear();
 			// Now that `dragRows` is cleared, reconcile and persist clamped endpoints for the completed selection.
 			this.persistClampedEndpoints(context.layout);
@@ -478,14 +495,16 @@ export class AltScreenSelection {
 
 		const scroller = this.anchor.scroller;
 		if (this.pressActive && previousLayout) {
-			const prevSnap = getScrollerBox(previousLayout, scroller)?.scrollerSnapshot;
-			if (prevSnap) this.captureVisibleLines(prevSnap);
+			const prevBox = getScrollerBox(previousLayout, scroller);
+			if (prevBox?.list && prevBox.scrollerSnapshot) {
+				this.captureVisibleLines(prevBox.scrollerSnapshot);
+			}
 		}
 
 		const reconciled = this.reconcile(nextLayout);
 		if (!reconciled || reconciled.domain !== "scroller") {
 			if (this.pressActive && this.isAliveZeroWidthPress(nextLayout)) {
-				this.dragRows.clear();
+				this.retainZeroWidthAnchorLines(nextLayout, scroller);
 				return;
 			}
 			this.clearRange();
@@ -578,6 +597,7 @@ export class AltScreenSelection {
 					const isFirst = w === start.pos && offset === from;
 					const isLast = w === end.pos && offset === to;
 					if (isFirst && !isLast && start.boundary && !Number.isFinite(start.col)) continue;
+					if (isLast && !isFirst && end.boundary && end.col === 0) continue;
 					const source = retained?.get(offset) ?? snapshot.frameLines[winRow.frameStart + offset];
 					if (source === undefined) continue;
 					pushLine(source, start, end, isFirst, isLast);
@@ -648,7 +668,7 @@ export class AltScreenSelection {
 			} else {
 				const nextNonEmpty = rowSlices.find((s) => s.height > 0);
 				if (!nextNonEmpty) return undefined;
-				effStart = { key: nextNonEmpty.key, pos: nextNonEmpty.pos, line: 0, col: 0, boundary: false };
+				effStart = { key: nextNonEmpty.key, pos: nextNonEmpty.pos, line: 0, col: 0, boundary: true };
 			}
 		}
 
@@ -672,7 +692,18 @@ export class AltScreenSelection {
 			};
 		}
 
-		if (compareOrdered(effStart.pos, effStart.line, effStart.col, effEnd.pos, effEnd.line, effEnd.col) >= 0) {
+		if (
+			comparePoints(
+				effStart.pos,
+				effStart.line,
+				effStart.col,
+				effStart.boundary,
+				effEnd.pos,
+				effEnd.line,
+				effEnd.col,
+				effEnd.boundary,
+			) >= 0
+		) {
 			return undefined;
 		}
 
@@ -684,6 +715,7 @@ export class AltScreenSelection {
 				const isFirst = slice.pos === effStart.pos && offset === from;
 				const isLast = slice.pos === effEnd.pos && offset === to;
 				if (isFirst && !isLast && effStart.boundary && !Number.isFinite(effStart.col)) continue;
+				if (isLast && !isFirst && effEnd.boundary && effEnd.col === 0) continue;
 				const source = slice.getLine(offset);
 				// An unseen interior line in an offscreen row may have disappeared before retained suffix lines.
 				if (source === undefined) continue;
@@ -730,7 +762,7 @@ export class AltScreenSelection {
 		if (lineWidth === 0) {
 			return {
 				start: { ...point, col: 0, boundary: false },
-				end: { ...point, col: 0, boundary: true },
+				end: { ...point, col: Number.POSITIVE_INFINITY, boundary: true },
 			};
 		}
 		const targetCol = Math.min(point.col, lineWidth - 1);
@@ -759,21 +791,23 @@ export class AltScreenSelection {
 	}
 
 	private isPointBefore(a: SelectionPoint, b: SelectionPoint, layout: LayoutFrame | undefined): boolean {
-		if (!a.scroller) return compareOrdered(0, a.line, a.col, 0, b.line, b.col) < 0;
+		if (!a.scroller) return comparePoints(0, a.line, a.col, a.boundary, 0, b.line, b.col, b.boundary) < 0;
 		const box = layout && getScrollerBox(layout, a.scroller);
 		const snap = box?.scrollerSnapshot;
 		if (!box || !snap) return false;
 		const winA = snap.rowByKey.get(a.key);
 		const winB = snap.rowByKey.get(b.key);
 		if (winA && winB) {
-			return compareOrdered(winA.windowIndex, a.line, a.col, winB.windowIndex, b.line, b.col) < 0;
+			return (
+				comparePoints(winA.windowIndex, a.line, a.col, a.boundary, winB.windowIndex, b.line, b.col, b.boundary) < 0
+			);
 		}
 		const list = box.list;
 		if (!list) return false;
 		const posA = list.rowPosition(a.key);
 		const posB = list.rowPosition(b.key);
 		if (posA === undefined || posB === undefined) return false;
-		return compareOrdered(posA, a.line, a.col, posB, b.line, b.col) < 0;
+		return comparePoints(posA, a.line, a.col, a.boundary, posB, b.line, b.col, b.boundary) < 0;
 	}
 
 	private extendedSelection(
@@ -890,11 +924,36 @@ export class AltScreenSelection {
 		}
 	}
 
+	private retainZeroWidthAnchorLines(nextLayout: LayoutFrame, scroller: Scrollable): void {
+		const anchorKey = this.anchor?.key;
+		const nextBox = getScrollerBox(nextLayout, scroller);
+		const nextSnap = nextBox?.scrollerSnapshot;
+		if (anchorKey === undefined || !nextBox?.list || !nextSnap) {
+			this.dragRows.clear();
+			return;
+		}
+		for (const key of this.dragRows.keys()) {
+			if (key !== anchorKey) this.dragRows.delete(key);
+		}
+		const lineMap = this.dragRows.get(anchorKey);
+		if (!lineMap) return;
+		for (const { key, offset } of nextSnap.visibleLines.values()) {
+			if (key === anchorKey) lineMap.delete(offset);
+		}
+		const committedRow = nextSnap.rowByKey.get(anchorKey);
+		if (committedRow !== undefined) {
+			for (const offset of lineMap.keys()) {
+				if (offset >= committedRow.height) lineMap.delete(offset);
+			}
+		}
+		if (lineMap.size === 0) this.dragRows.delete(anchorKey);
+	}
+
 	private isAliveZeroWidthPress(layout: LayoutFrame): boolean {
 		const a = this.anchor;
 		const b = this.focus;
 		if (!a || !b || !a.scroller || a.scroller !== b.scroller) return false;
-		if (a.key !== b.key || a.line !== b.line || a.col !== b.col) return false;
+		if (a.key !== b.key || a.line !== b.line || a.col !== b.col || a.boundary !== b.boundary) return false;
 		const box = getScrollerBox(layout, a.scroller);
 		const snap = box?.scrollerSnapshot;
 		if (!box || !snap) return false;
@@ -932,22 +991,24 @@ export class AltScreenSelection {
 
 	private persistReconciledClamps(reconciled: Extract<ReconciledSelection, { domain: "scroller" }>): void {
 		if (!this.anchor || !this.focus) return;
-		const { scroller, snapshot, start, end, startClamped, endClamped } = reconciled;
+		const { scroller, snapshot, rawStartKey, rawEndKey, start, end, startClamped, endClamped } = reconciled;
 		if (!startClamped && !endClamped) return;
 		// During an active drag, only clamp an endpoint once its row is visibly committed in `snapshot`
 		// so retained offscreen drag lines are never prematurely truncated.
-		const canClampStart = !this.pressActive || snapshot.rowByKey.has(start.key);
-		const canClampEnd = !this.pressActive || snapshot.rowByKey.has(end.key);
+		const canClampStart = !this.pressActive || snapshot.rowByKey.has(rawStartKey);
+		const canClampEnd = !this.pressActive || snapshot.rowByKey.has(rawEndKey);
 		if (!canClampStart && !canClampEnd) return;
 
 		const anchorBefore =
-			compareOrdered(
+			comparePoints(
 				this.lookupPos(this.anchor.key, reconciled) ?? 0,
 				this.anchor.line,
 				this.anchor.col,
+				this.anchor.boundary,
 				this.lookupPos(this.focus.key, reconciled) ?? 0,
 				this.focus.line,
 				this.focus.col,
+				this.focus.boundary,
 			) <= 0;
 
 		const toSelectionPoint = (ep: ReconciledEndpoint, fallback: SelectionPoint): SelectionPoint => ({
@@ -994,7 +1055,7 @@ export class AltScreenSelection {
 			}
 			const height = layout.height;
 			if (height <= 0) return undefined;
-			const cmp = compareOrdered(0, a.line, a.col, 0, b.line, b.col);
+			const cmp = comparePoints(0, a.line, a.col, a.boundary, 0, b.line, b.col, b.boundary);
 			if (cmp === 0) return undefined;
 			const rawStart = cmp < 0 ? a : b;
 			const rawEnd = cmp < 0 ? b : a;
@@ -1003,7 +1064,9 @@ export class AltScreenSelection {
 			const endRow = endClamped ? height - 1 : rawEnd.line;
 			const endCol = endClamped ? Number.POSITIVE_INFINITY : rawEnd.col;
 			const endBoundary = endClamped ? true : rawEnd.boundary;
-			if (compareOrdered(0, rawStart.line, rawStart.col, 0, endRow, endCol) >= 0) return undefined;
+			if (comparePoints(0, rawStart.line, rawStart.col, rawStart.boundary, 0, endRow, endCol, endBoundary) >= 0) {
+				return undefined;
+			}
 			return {
 				domain: "screen",
 				startRow: rawStart.line,
@@ -1025,7 +1088,16 @@ export class AltScreenSelection {
 		const winB = snapshot.rowByKey.get(b.key);
 
 		if (winA && winB) {
-			const cmp = compareOrdered(winA.windowIndex, a.line, a.col, winB.windowIndex, b.line, b.col);
+			const cmp = comparePoints(
+				winA.windowIndex,
+				a.line,
+				a.col,
+				a.boundary,
+				winB.windowIndex,
+				b.line,
+				b.col,
+				b.boundary,
+			);
 			if (cmp === 0) return undefined;
 			const rawStart = cmp < 0 ? a : b;
 			const rawEnd = cmp < 0 ? b : a;
@@ -1036,13 +1108,15 @@ export class AltScreenSelection {
 			const clampedEnd = this.clampWindowEnd(endWin, rawEnd, startWin.windowIndex, snapshot.rows);
 			if (!clampedStart || !clampedEnd) return undefined;
 			if (
-				compareOrdered(
+				comparePoints(
 					clampedStart.ep.pos,
 					clampedStart.ep.line,
 					clampedStart.ep.col,
+					clampedStart.ep.boundary,
 					clampedEnd.ep.pos,
 					clampedEnd.ep.line,
 					clampedEnd.ep.col,
+					clampedEnd.ep.boundary,
 				) >= 0
 			) {
 				return undefined;
@@ -1053,6 +1127,8 @@ export class AltScreenSelection {
 				box,
 				snapshot,
 				mode: "committed",
+				rawStartKey: rawStart.key,
+				rawEndKey: rawEnd.key,
 				start: clampedStart.ep,
 				end: clampedEnd.ep,
 				startClamped: clampedStart.clamped,
@@ -1066,22 +1142,22 @@ export class AltScreenSelection {
 		const posB = list.rowPosition(b.key);
 		if (posA === undefined || posB === undefined) return undefined;
 
-		const cmp = compareOrdered(posA, a.line, a.col, posB, b.line, b.col);
+		const cmp = comparePoints(posA, a.line, a.col, a.boundary, posB, b.line, b.col, b.boundary);
 		if (cmp === 0) return undefined;
 		const rawStart = cmp < 0 ? a : b;
 		const rawEnd = cmp < 0 ? b : a;
 		const startPos = cmp < 0 ? posA : posB;
 		const endPos = cmp < 0 ? posB : posA;
 
-		// Non-rendering height oracle: committed height for visible rows; cached height (plus retained drag lines
-		// during an active drag) for offscreen rows; `undefined` if unmeasured so we never force offscreen renders.
+		// Non-rendering height oracle: committed height for visible rows; cached height (plus any retained drag lines)
+		// for offscreen rows; `undefined` if unmeasured so we never force offscreen renders.
 		const knownHeight = (pos: number, key: string): number | undefined => {
 			const win = snapshot.rowByKey.get(key);
 			if (win) return win.height;
 			const cached = box.cachedRowHeight?.(pos);
 			if (cached === undefined) return undefined;
-			if (!this.pressActive) return cached;
-			return Math.max(cached, maxMapKey(this.dragRows.get(key)) + 1);
+			const retained = this.dragRows.get(key);
+			return retained ? Math.max(cached, maxMapKey(retained) + 1) : cached;
 		};
 
 		const clampedStart = this.clampBridgedStart(startPos, rawStart, endPos, list.rowCount, (p) => {
@@ -1094,13 +1170,15 @@ export class AltScreenSelection {
 		});
 		if (!clampedStart || !clampedEnd) return undefined;
 		if (
-			compareOrdered(
+			comparePoints(
 				clampedStart.ep.pos,
 				clampedStart.ep.line,
 				clampedStart.ep.col,
+				clampedStart.ep.boundary,
 				clampedEnd.ep.pos,
 				clampedEnd.ep.line,
 				clampedEnd.ep.col,
+				clampedEnd.ep.boundary,
 			) >= 0
 		) {
 			return undefined;
@@ -1111,6 +1189,8 @@ export class AltScreenSelection {
 			box,
 			snapshot,
 			mode: "bridged",
+			rawStartKey: rawStart.key,
+			rawEndKey: rawEnd.key,
 			start: clampedStart.ep,
 			end: clampedEnd.ep,
 			startClamped: clampedStart.clamped,
@@ -1152,7 +1232,7 @@ export class AltScreenSelection {
 			const next = rows[i]!;
 			if (next.height > 0) {
 				return {
-					ep: { key: next.key, pos: next.windowIndex, line: 0, col: 0, boundary: false },
+					ep: { key: next.key, pos: next.windowIndex, line: 0, col: 0, boundary: true },
 					clamped: true,
 				};
 			}
@@ -1228,7 +1308,7 @@ export class AltScreenSelection {
 			if (!candidate) return undefined;
 			if (candidate.height === undefined || candidate.height > 0) {
 				return {
-					ep: { key: candidate.key, pos: next, line: 0, col: 0, boundary: false },
+					ep: { key: candidate.key, pos: next, line: 0, col: 0, boundary: true },
 					clamped: true,
 				};
 			}

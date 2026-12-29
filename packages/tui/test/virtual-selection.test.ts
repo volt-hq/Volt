@@ -725,3 +725,166 @@ it("avoids offscreen row renders during pointer motion and paint across a 10,000
 	assert.equal(terminal.getCellStyle(0, 0).inverse, true);
 	assert.equal(terminal.getCellStyle(7, 3).inverse, true);
 });
+
+it("preserves retained offscreen lines and exact endpoint columns when offscreen start or end rows shrink before release", async (t) => {
+	for (const shrunkText of ["A0", ""]) {
+		const labels = ["A0\nA1\nA2\nA3_tail", "B0", "C0", "D0", "E0"];
+		const terminal = new VirtualTerminal(20, 4);
+		const copies: string[] = [];
+		const list = new VirtualList(
+			labels.map((_, i) => ({
+				key: String(i),
+				component: {
+					render: () => createRenderFrame(labels[i]!.length > 0 ? labels[i]!.split("\n") : []),
+					invalidate() {},
+				},
+			})),
+		);
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async (text) => {
+				copies.push(text);
+				return true;
+			},
+		});
+		tui.setLayoutRoot(list);
+		tui.start();
+		t.after(() => {
+			tui.stop({ preserveScreen: true });
+			list.dispose();
+		});
+		await terminal.waitForRender();
+		list.scrollTo(2);
+		await terminal.waitForRender();
+
+		// Forward drag from "A3_tail" col 2 ("_tail") to "B0", scroll row "0" offscreen, then shrink row "0".
+		terminal.sendInput("\x1b[<0;3;2M");
+		terminal.sendInput("\x1b[<32;2;3M");
+		await terminal.waitForRender();
+		list.scrollBy(2);
+		await terminal.waitForRender();
+		labels[0] = shrunkText;
+		list.markDirty("0");
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<0;2;1m");
+		await terminal.waitForRender();
+		assert.deepEqual(copies, ["_tail\nB0"]);
+	}
+
+	// Reverse drag: offscreen end row shrinks and is measured before release.
+	for (const shrunkEnd of ["B0_shrunk", ""]) {
+		const labels = ["top1", "top2", "top3", "B0\nB1\nB2_end"];
+		const terminal = new VirtualTerminal(20, 3);
+		const copies: string[] = [];
+		const list = new VirtualList(
+			labels.map((_, i) => ({
+				key: String(i),
+				component: {
+					render: () => createRenderFrame(labels[i]!.length > 0 ? labels[i]!.split("\n") : []),
+					invalidate() {},
+				},
+			})),
+			{ frameCacheLines: 1 },
+		);
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async (text) => {
+				copies.push(text);
+				return true;
+			},
+		});
+		tui.setLayoutRoot(list);
+		tui.start();
+		t.after(() => {
+			tui.stop({ preserveScreen: true });
+			list.dispose();
+		});
+		await terminal.waitForRender();
+		list.scrollToEnd();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<0;4;3M");
+		terminal.sendInput("\x1b[<32;1;1M");
+		list.scrollToStart();
+		await terminal.waitForRender();
+
+		labels[3] = shrunkEnd;
+		list.markDirty("3");
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<0;1;1m");
+		await terminal.waitForRender();
+		assert.deepEqual(copies, ["top1\ntop2\ntop3\nB0\nB1\nB2_e"]);
+	}
+});
+
+it("clamps a zero-height anchor at the start boundary without spilling into the next row on drag reversal", async (t) => {
+	const labels = ["A0_top", "B0_mid", "C0_bot"];
+	const terminal = new VirtualTerminal(20, 4);
+	const copies: string[] = [];
+	const list = new VirtualList(
+		labels.map((_, i) => ({
+			key: String(i),
+			component: {
+				render: () => createRenderFrame(labels[i]!.length > 0 ? labels[i]!.split("\n") : []),
+				invalidate() {},
+			},
+		})),
+	);
+	const tui = new TuiAltScreen(terminal, false, undefined, {
+		copySelection: async (text) => {
+			copies.push(text);
+			return true;
+		},
+	});
+	tui.setLayoutRoot(list);
+	tui.start();
+	t.after(() => {
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+	await terminal.waitForRender();
+
+	// Forward drag from "B0_mid" (y=2) to cell 0 ("C") of "C0_bot" (x=1, y=3).
+	terminal.sendInput("\x1b[<0;2;2M");
+	terminal.sendInput("\x1b[<32;1;3M");
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(0, 2).inverse, true);
+
+	// Shrink "B0_mid" to 0 lines: "C" on "C0_bot" (now at y=1) remains selected.
+	labels[1] = "";
+	list.markDirty("1");
+	await terminal.waitForRender();
+	assert.equal(terminal.getViewport()[1], "C0_bot");
+	assert.equal(terminal.getCellStyle(0, 1).inverse, true);
+	assert.equal(terminal.getCellStyle(1, 1).inverse, false);
+
+	// Reverse drag upward onto "A0_top" col 2 ("_top"): "C0_bot" must have zero highlighted cells and not copy.
+	terminal.sendInput("\x1b[<32;3;1M");
+	await terminal.waitForRender();
+	assert.equal(terminal.getCellStyle(2, 0).inverse, true);
+	assert.equal(terminal.getCellStyle(0, 1).inverse, false);
+
+	terminal.sendInput("\x1b[<0;3;1m");
+	await terminal.waitForRender();
+	assert.deepEqual(copies, ["_top"]);
+});
+
+it("retains painted anchor lines when the anchor scrolls offscreen before the first drag motion", async (t) => {
+	const { terminal, list, rows, copies } = await mount(t, ["one\ntwo", "three", "four", "five", "six"]);
+
+	// Press down on "one" col 1 without moving the pointer yet.
+	terminal.sendInput("\x1b[<0;2;1M");
+	await terminal.waitForRender();
+
+	// Scroll row "0" offscreen while pressed, then mutate row "0" while offscreen.
+	list.scrollBy(3);
+	await terminal.waitForRender();
+	list.setRows(rows(["OLD\nOLD", "three", "four", "five", "six"]));
+	await terminal.waitForRender();
+
+	// Now drag onto "five" and release.
+	terminal.sendInput("\x1b[<32;3;2M");
+	terminal.sendInput("\x1b[<0;3;2m");
+	await terminal.waitForRender();
+	assert.deepEqual(copies, ["ne\ntwo\nthree\nfour\nfiv"]);
+});

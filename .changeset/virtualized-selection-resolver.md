@@ -2,4 +2,4 @@
 "@hansjm10/volt-tui": patch
 ---
 
-internal(tui): Replaced projected scalar selection bounds with a row-keyed selection resolver.
+fix(tui): Fixed fullscreen selections spilling into neighboring rows when selected rows shrink, cleared stale highlights on row removal or width reflow, and avoided offscreen row renders during virtualized drags.
