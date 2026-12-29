@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 
-const EXPECTED_IROH_VERSION = "1.1.1-volt.7";
+const EXPECTED_IROH_VERSION = "1.1.1-volt.8";
 
 function parseArgs(args) {
 	if (args.length === 0) return { from: process.cwd() };
