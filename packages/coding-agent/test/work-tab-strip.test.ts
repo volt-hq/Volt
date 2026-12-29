@@ -13,12 +13,13 @@ import {
 	TuiAltScreen,
 	VStack,
 	visibleWidth,
+	withTerminalContext,
 } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
-import { WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
+import { SubagentPicker, WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
 import type { WorkItemView, WorkSource } from "../src/modes/interactive/components/work-inspector.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "../src/modes/interactive/components/work-tab-strip.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -635,6 +636,10 @@ describe("work tab strip mouse", () => {
 	const WIDTH = 120;
 	const TITLES = ["npm test", "🚀 deploy 👩‍💻 now", "修复终端中的滚动问题", "ascii again", "hidden one", "hidden two"];
 
+	function pointerShapes(rawWrites: string[]) {
+		return Array.from(rawWrites.join("").matchAll(/\x1b\]22;(\w*)\x1b\\/g), (match) => match[1]);
+	}
+
 	/** The strip between a transcript and an editor, as entries of the layout root. */
 	async function mount() {
 		// A still glyph, so that the text copied is known.
@@ -643,7 +648,8 @@ describe("work tab strip mouse", () => {
 			work(`work-${index}`, index + 1, { title, kind: index % 2 === 0 ? "job" : "review" }),
 		).reverse();
 		const strip = createStrip(views, "work-1");
-		const terminal = new VirtualTerminal(WIDTH, 6);
+		const rawWrites: string[] = [];
+		const terminal = new VirtualTerminal(WIDTH, 6, { rawWrites, ignoreOsc8: true });
 		const copied: string[] = [];
 		const tui = new TuiAltScreen(terminal, undefined, undefined, {
 			copySelection: async (text) => {
@@ -667,8 +673,79 @@ describe("work tab strip mouse", () => {
 		expect(y).toBe(4);
 		const send = (button: number, x: number, end: "M" | "m") =>
 			terminal.sendInput(`\x1b[<${button};${x + 1};${y + 1}${end}`);
-		return { ...strip, terminal, copied, send, tabs: bracketed(strip.row(WIDTH)!) };
+		return { ...strip, terminal, rawWrites, copied, send, tabs: bracketed(strip.row(WIDTH)!) };
 	}
+
+	it("shows the hand over tabs and overflow, but not the gap between them", async () => {
+		const { tabs, terminal, rawWrites, send, onSelect, onOpenInspector } = await withTerminalContext(
+			{ TERM_PROGRAM: "ghostty", REDUCE_MOTION: "1" },
+			mount,
+		);
+		const gap = tabs[1]!.last + 1;
+		for (const x of [tabs[0]!.first, tabs[1]!.last, gap, tabs.at(-1)!.first]) {
+			send(35, x, "M");
+			await terminal.waitForRender();
+			expect(terminal.getCellStyle(x, 4).underline).toBe(x !== gap);
+		}
+		expect(pointerShapes(rawWrites)).toEqual(["pointer", "", "pointer"]);
+		expect(onSelect).not.toHaveBeenCalled();
+		expect(onOpenInspector).not.toHaveBeenCalled();
+	});
+
+	it("follows the agent count between editor and strip, then lets keyboard selection win inside the popup", async () => {
+		vi.stubEnv("REDUCE_MOTION", "1");
+		const { strip, editor, state, onSelect } = createStrip([
+			work("second", 2, { kind: "subagent" }),
+			work("first", 1, { kind: "subagent" }),
+		]);
+		const rawWrites: string[] = [];
+		const terminal = new VirtualTerminal(60, 6, { rawWrites, ignoreOsc8: true });
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(new VStack([{ component: new Text("", 0, 0), basis: 0, grow: 1 }, strip, editor]));
+		const picker = new SubagentPicker({
+			agents: () => strip.agents(),
+			onSelect,
+			onCancel: () => tui.hideOverlay(),
+			requestRender: () => tui.requestRender(),
+		});
+		strip.count.onOpen = () =>
+			tui.showOverlay(picker, {
+				width: 32,
+				popup: {
+					anchor: () => strip.count.anchor,
+					onHeight: (height) => picker.setHeight(height),
+					onDismiss: () => tui.hideOverlay(),
+				},
+			});
+		withTerminalContext({ TERM_PROGRAM: "iTerm.app" }, () => tui.start());
+		disposals.push(() => tui.stop());
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<35;54;6M");
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 5).underline).toBe(true);
+		state.activeTab = "first";
+		tui.requestRender();
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 5).underline).toBe(false);
+		expect(terminal.getViewport()[4]).toContain("2 agents");
+		terminal.sendInput("\x1b[<35;54;5M");
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 4).underline).toBe(true);
+		terminal.sendInput("\x1b[<0;54;5M");
+		terminal.sendInput("\x1b[<0;54;5m");
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 4).underline).toBe(false);
+		terminal.sendInput("\x1b[<35;45;3M");
+		await terminal.waitForRender();
+		expect(pointerShapes(rawWrites)).toEqual(["hand2", "", "hand2", "", "hand2"]);
+		expect(terminal.getCellStyle(44, 2).underline).toBe(false);
+		expect(terminal.getViewport()[2]).toContain("› ⠊⠱ Work second");
+		terminal.sendInput("\x1b[A");
+		await terminal.waitForRender();
+		expect(terminal.getViewport()[1]).toContain("› ⠊⠱ Work first");
+		terminal.sendInput("\r");
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith("first");
+	});
 
 	it("reports a press on the first and the last cell of every tab", async () => {
 		const { tabs, send, onSelect, onOpenInspector, copied, terminal } = await mount();

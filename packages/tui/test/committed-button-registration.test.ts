@@ -19,6 +19,7 @@ import {
 	withInlineButtons,
 	withTerminalContext,
 } from "../src/index.ts";
+import { stripTerminalSequences } from "../src/utils.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 function sgr(button: number, x: number, y: number, end: "M" | "m" = "M"): string {
@@ -360,7 +361,7 @@ describe("immutable frame button registration", () => {
 		let restarted = false;
 		terminal.write = (data: string) => {
 			realWrite(data);
-			if (!restarted && data.includes("restarting")) {
+			if (!restarted && stripTerminalSequences(data).includes("restarting")) {
 				restarted = true;
 				tui.stop({ preserveScreen: true });
 				tui.start();
@@ -369,6 +370,7 @@ describe("immutable frame button registration", () => {
 		label = "restarting";
 		tui.renderNow();
 		terminal.write = realWrite;
+		assert.equal(restarted, true);
 		assert.equal(tui.buttonAt(1, 0), undefined);
 	});
 
@@ -381,7 +383,7 @@ describe("immutable frame button registration", () => {
 		const childButton: Component = {
 			invalidate() {},
 			render() {
-				return withInlineButtons(createRenderFrame(["[child] rest"]), [
+				return withInlineButtons(createRenderFrame(["[child]"]), [
 					{ x: 0, y: 0, width: 7, onPress: () => events.push("child-button") },
 				]);
 			},
@@ -412,7 +414,14 @@ describe("immutable frame button registration", () => {
 		const card = new VStack(
 			[
 				{ component: new Text("card header", 0, 0), basis: 1 },
-				{ component: childButton, basis: 1 },
+				// The exposed part of the card must not be inside the child's imperative handler.
+				{
+					component: new HStack([
+						{ component: childButton, basis: 7 },
+						{ component: new Text(" rest", 0, 0), basis: 0, grow: 1 },
+					]),
+					basis: 1,
+				},
 				{ component: imperativeChild, basis: 1 },
 			],
 			{
@@ -451,6 +460,9 @@ describe("immutable frame button registration", () => {
 		assert.deepEqual(events, ["child-right"]);
 		events.length = 0;
 
+		// An ordinary handler can veto the click, so don't advertise the fallback even if it declines a move.
+		terminal.sendInput(sgr(35, 2, 2, "M"));
+		assert.deepEqual(events, []);
 		// Imperative child handler runs before parent structural button: consume stops, decline bubbles, stale route stops.
 		childMode = "consume";
 		click(terminal, 2, 2);
@@ -491,7 +503,7 @@ describe("immutable frame button registration", () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.setLayoutRoot(list);
-		tui.start();
+		withTerminalContext({ TERM: "foot" }, () => tui.start());
 		t.after(() => {
 			tui.stop({ preserveScreen: true });
 			list.dispose();

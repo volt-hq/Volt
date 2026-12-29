@@ -91,6 +91,8 @@ export interface CommittedPopup {
 export interface FrameTargets {
 	links: FrameLinks;
 	popups: Map<object, CommittedPopup>;
+	/** Right-aligned flash coverage, including padding and any clipped wide cell. */
+	flashStarts?: Map<number, number>;
 }
 
 export interface LayoutFrame {
@@ -646,11 +648,17 @@ export function getScrollerBox(frame: LayoutFrame, scroller: Scrollable): Layout
 	return visit(frame.root);
 }
 
-/** The boxes whose visible part covers a cell: highest layer first, then deepest first. */
-export function hitTestBox(root: LayoutBox, x: number, y: number): LayoutBox[] {
+/** Highest layer first, then deepest first. Optionally bound the run until the hit set can change. */
+export function hitTestBox(root: LayoutBox, x: number, y: number, run?: { end: number }): LayoutBox[] {
 	const hits: Array<{ box: LayoutBox; depth: number }> = [];
 	const visit = (box: LayoutBox, depth: number): void => {
-		if (!containsPoint(box.clip, x, y)) return;
+		if (!containsPoint(box.clip, x, y)) {
+			if (run && box.clip.x > x && y >= box.clip.y && y < box.clip.y + box.clip.height) {
+				run.end = Math.min(run.end, box.clip.x);
+			}
+			return;
+		}
+		if (run) run.end = Math.min(run.end, box.clip.x + box.clip.width);
 		hits.push({ box, depth });
 		for (const child of box.children) visit(child, depth + 1);
 	};

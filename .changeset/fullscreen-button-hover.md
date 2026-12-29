@@ -1,5 +1,6 @@
 ---
+"@hansjm10/volt-coding-agent": patch
 "@hansjm10/volt-tui": patch
 ---
 
-fix(tui): Moving over a nested fullscreen button or scrollbar thumb no longer triggers hover feedback from the button underneath.
+improvement(tui): Fullscreen mode now highlights clickable buttons and links on hover and shows a pointing hand in supported terminals. ([#2119](https://github.com/volt-hq/Volt/issues/2119))

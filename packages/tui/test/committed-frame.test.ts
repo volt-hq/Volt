@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { PassThrough, Writable } from "node:stream";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import { VStack } from "../src/components/v-stack.ts";
 import { VirtualList } from "../src/components/virtual-list.ts";
+import { withInlineButtons } from "../src/inline-buttons.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import { ProcessTerminal } from "../src/terminal.ts";
+import { withTerminalContext } from "../src/terminal-context.ts";
 import type { Component } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -276,3 +278,144 @@ it("publishes identical-text target changes only at commit, not on resize or roo
 	move();
 	assert.deepEqual(events, ["first", "second", "second", "third"]);
 });
+
+const hand = "\x1b]22;pointer\x1b\\";
+const reset = "\x1b]22;\x1b\\";
+
+async function hoverSession(t: TestContext) {
+	const writes: string[] = [];
+	const terminal = new VirtualTerminal(20, 2, { rawWrites: writes });
+	const tui = new TuiAltScreen(terminal);
+	const start = () => withTerminalContext({ TERM: "foot" }, () => tui.start());
+	tui.setLayoutRoot({
+		render: () => withInlineButtons(createRenderFrame(["run"]), [{ x: 0, y: 0, width: 3, onPress() {} }]),
+		invalidate() {},
+	});
+	start();
+	t.after(() => tui.stop({ preserveScreen: true }));
+	await terminal.waitForRender();
+	const enter = () => terminal.sendInput("\x1b[<35;1;1M");
+	const leave = () => terminal.sendInput("\x1b[<35;9;1M");
+	const shapes = () => writes.join("").match(/\x1b\]22;\w*\x1b\\/g) ?? [];
+	return { terminal, tui, writes, start, enter, leave, shapes };
+}
+
+for (const action of ["stop", "restart", "blur", "resize", "replace", "leave", "repaint"] as const) {
+	it(`retains cleanup and newer input across synchronous ${action} in the first hand write`, async (t) => {
+		const { terminal, tui, writes, start, enter, leave, shapes } = await hoverSession(t);
+		const write = terminal.write.bind(terminal);
+		let interrupted = false;
+		terminal.write = (data) => {
+			write(data);
+			if (!data.includes(hand) || interrupted) return;
+			interrupted = true;
+			if (action === "stop" || action === "restart") {
+				tui.stop({ preserveScreen: true });
+				if (action === "restart") start();
+				assert.equal(tui.buttonAt(0, 0), undefined);
+			} else if (action === "blur") terminal.setFocus(false);
+			else if (action === "resize") terminal.resize(21, 2);
+			else if (action === "replace") {
+				tui.setLayoutRoot({ render: () => createRenderFrame(["new"]), invalidate() {} });
+			} else {
+				leave();
+				if (action === "repaint") tui.renderNow();
+			}
+		};
+		enter();
+		await terminal.waitForRender();
+		await terminal.waitForRender();
+		assert.ok(interrupted);
+		assert.deepEqual(shapes(), [hand, reset]);
+		if (action !== "stop") {
+			assert.equal(terminal.getCellStyle(0, 0).underline, false);
+			assert.equal(terminal.getViewport()[0], action === "replace" ? "new" : "run");
+			assert.equal(!!tui.buttonAt(0, 0), action !== "replace");
+		}
+		tui.stop({ preserveScreen: true });
+		const all = writes.join("");
+		assert.ok(all.indexOf(reset) < all.indexOf("\x1b[?1049l"));
+		assert.deepEqual(shapes(), [hand, reset]);
+		for (const code of ["?1049h", "?1006h", "?1049l"]) {
+			assert.equal(all.split(`\x1b[${code}`).length - 1, action === "restart" ? 2 : 1, code);
+		}
+	});
+}
+
+it("keeps the newer hover when a real move arrives inside a pointer reset", async (t) => {
+	const { terminal, enter, leave, shapes } = await hoverSession(t);
+	enter();
+	await terminal.waitForRender();
+	const write = terminal.write.bind(terminal);
+	terminal.write = (data) => {
+		write(data);
+		if (data.includes(reset)) {
+			terminal.write = write;
+			enter();
+		}
+	};
+	leave();
+	await terminal.waitForRender();
+	await terminal.waitForRender();
+	assert.deepEqual(shapes(), [hand, reset, hand]);
+	assert.equal(terminal.getCellStyle(0, 0).underline, true);
+});
+
+it("does not publish the outer frame over a nested equal-text button removal", async (t) => {
+	const { terminal, tui, enter, shapes } = await hoverSession(t);
+	let enabled = true;
+	tui.setLayoutRoot({
+		render: () =>
+			withInlineButtons(createRenderFrame(["run"]), enabled ? [{ x: 0, y: 0, width: 3, onPress() {} }] : []),
+		invalidate() {},
+	});
+	await terminal.waitForRender();
+	const write = terminal.write.bind(terminal);
+	terminal.write = (data) => {
+		write(data);
+		if (data.includes(hand)) {
+			enabled = false;
+			tui.renderNow();
+		}
+	};
+	enter();
+	await terminal.waitForRender();
+	assert.deepEqual(shapes(), [hand, reset]);
+	assert.equal(terminal.getCellStyle(0, 0).underline, false);
+	assert.equal(tui.buttonAt(0, 0), undefined);
+});
+
+for (const timing of ["before", "after"]) {
+	for (const recovery of ["stop", "retry", "blur"]) {
+		it(`repairs pointer state on ${recovery} when a hand write throws ${timing} forwarding`, async (t) => {
+			const { terminal, tui, writes, enter, leave, shapes } = await hoverSession(t);
+			const write = terminal.write.bind(terminal);
+			terminal.write = (data) => {
+				terminal.write = write;
+				assert.ok(data.includes(hand));
+				if (timing === "after") write(data);
+				throw new Error("interrupted hover");
+			};
+			enter();
+			// Catch a synchronous error rather than failing inside the scheduled timer.
+			assert.throws(() => tui.renderNow(), /interrupted hover/);
+			assert.equal(tui.buttonAt(0, 0), undefined);
+			if (recovery === "retry") {
+				tui.renderNow();
+				assert.ok(tui.buttonAt(0, 0));
+				assert.equal(shapes().at(-1), hand);
+				leave();
+				await terminal.waitForRender();
+				assert.equal(shapes().at(-1), reset);
+			} else if (recovery === "blur") {
+				terminal.setFocus(false);
+				assert.equal(shapes().at(-1), reset);
+			}
+			tui.stop({ preserveScreen: true });
+			assert.equal(shapes().at(-1), reset);
+			const all = writes.join("");
+			assert.ok(all.lastIndexOf(reset) < all.indexOf("\x1b[?1049l"));
+			for (const code of ["?1049h", "?1006h", "?1049l"]) assert.equal(all.split(`\x1b[${code}`).length - 1, 1);
+		});
+	}
+}
