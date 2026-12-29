@@ -2,15 +2,15 @@
 set -euo pipefail
 
 UPSTREAM_URL="https://github.com/n0-computer/iroh.git"
-UPSTREAM_COMMIT="f2eb930dda3779c6d852b72f3712aacd6e573ab1" # v1.0.3
+UPSTREAM_COMMIT="21eba9a79aacee3542db5ca2e820c8414e36f26f" # v1.7.0
 RUST_TOOLCHAIN="1.97.1"
 ZIG_VERSION="0.16.0"
 CARGO_ZIGBUILD_VERSION="0.23.0"
 LLVM_VERSION="22.1.8"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH_PATH="$SCRIPT_DIR/iroh-relay-1.0.3-jwt-access.patch"
+PATCH_PATH="$SCRIPT_DIR/iroh-relay-1.7.0-jwt-access.patch"
 MODE="${1:-test}"
-OUTPUT_PATH="${2:-/tmp/iroh-relay-1.0.3-volt-jwt}"
+OUTPUT_PATH="${2:-/tmp/iroh-relay-1.7.0-volt-jwt}"
 WORK_DIR="$(mktemp -d)"
 OUTPUT_TEMP=""
 MANIFEST_TEMP=""
@@ -57,11 +57,14 @@ git -C "$WORK_DIR/iroh" apply "$PATCH_PATH"
 	cd "$WORK_DIR/iroh"
 	rustup run "$RUST_TOOLCHAIN" cargo fmt --all -- --check
 	rustup run "$RUST_TOOLCHAIN" cargo test --locked -p iroh-relay --features server --bin iroh-relay
+	rustup run "$RUST_TOOLCHAIN" cargo test --locked -p iroh-relay --features server --lib -- \
+		server::client::tests:: server::http_server::tests:: \
+		server::tests::test_relay_access_control server::tests::test_relay_client_auth_token_forwarded
 	rustup run "$RUST_TOOLCHAIN" cargo clippy --locked -p iroh-relay --features server --bin iroh-relay -- -D warnings
 )
 
 if [[ "$MODE" == "test" ]]; then
-	echo "relay JWT patch validated against iroh-relay 1.0.3"
+	echo "relay JWT patch validated against iroh-relay 1.7.0"
 	exit 0
 fi
 

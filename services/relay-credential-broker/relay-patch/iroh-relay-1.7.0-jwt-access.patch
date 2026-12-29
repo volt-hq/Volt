@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 6d6686743636acd4365092763b8b040633d4c227..2cd71e1843e417942e8db68069442dff881f7870 100644
+index a834bd6496fb1fc21f4cf66d0ad0cb0be6fa1f25..603b0f9f8e15a7725add5d939dfc2e905f915965 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2479,6 +2479,7 @@ dependencies = [
+@@ -2513,6 +2513,7 @@ dependencies = [
   "serde_bytes",
   "serde_json",
   "sha1 0.11.0",
@@ -11,10 +11,10 @@ index 6d6686743636acd4365092763b8b040633d4c227..2cd71e1843e417942e8db68069442dff
   "strum",
   "test-strategy",
 diff --git a/iroh-relay/Cargo.toml b/iroh-relay/Cargo.toml
-index a9815c227f1f26171540b1d850df3d32758ce85b..d8eb56e4cf7c681f8e2f655cac749719010e31b9 100644
+index 639295292ffff1b120717e79a86c8cdd66aff925..0ca034892276acd81e56ab9fcd8cdbb371736dca 100644
 --- a/iroh-relay/Cargo.toml
 +++ b/iroh-relay/Cargo.toml
-@@ -80,6 +80,7 @@ tokio-rustls-acme = { version = "0.9", optional = true }
+@@ -81,6 +81,7 @@ tokio-rustls-acme = { version = "0.11", optional = true }
  tokio-websockets = { version = "0.13", features = ["rustls-bring-your-own-connector", "getrandom", "rand", "server", "sha1_smol"], optional = true } # server-side websocket implementation
  simdutf8 = { version = "0.1.5", optional = true } # minimal version fix
  sha1 = { version = "0.11.0", optional = true }
@@ -22,7 +22,7 @@ index a9815c227f1f26171540b1d850df3d32758ce85b..d8eb56e4cf7c681f8e2f655cac749719
  toml = { version = "1.0", optional = true }
  serde_json = { version = "1", optional = true }
  tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
-@@ -145,6 +146,7 @@ server = [
+@@ -146,6 +147,7 @@ server = [
      "dep:tokio-websockets",
      "dep:simdutf8",
      "dep:sha1",
@@ -32,10 +32,10 @@ index a9815c227f1f26171540b1d850df3d32758ce85b..d8eb56e4cf7c681f8e2f655cac749719
      "dep:tracing-subscriber",
 diff --git a/iroh-relay/src/jwt_access.rs b/iroh-relay/src/jwt_access.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f58861c88ae2
+index 0000000000000000000000000000000000000000..a2bb6de6fcde410389b10846745f10165638f829
 --- /dev/null
 +++ b/iroh-relay/src/jwt_access.rs
-@@ -0,0 +1,1121 @@
+@@ -0,0 +1,1198 @@
 +use std::{
 +    collections::{HashMap, HashSet},
 +    sync::Mutex,
@@ -575,7 +575,7 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +            streams::StreamError,
 +        },
 +        server::{
-+            Metrics, OnDisconnectGuard, RelayConfig, Server, ServerConfig,
++            Metrics, OnDisconnectGuard, RelayConfig, RelayUrls, Server, ServerConfig,
 +            client::Config as ClientConfig, clients::Clients, streams::RelayedStream,
 +        },
 +        tls::{CaTlsConfig, default_provider},
@@ -701,9 +701,16 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        }
 +    }
 +
++    #[derive(Clone, Copy, PartialEq, Eq)]
++    enum BlockAt {
++        Write,
++        Flush,
++        Neither,
++    }
++
 +    struct ControlledSink {
-+        block_writes: bool,
-+        write_selected: Option<oneshot::Sender<Instant>>,
++        block_at: BlockAt,
++        selected: Option<oneshot::Sender<Instant>>,
 +        dropped: Option<oneshot::Sender<Instant>>,
 +        flushes: Arc<AtomicUsize>,
 +    }
@@ -731,9 +738,9 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +            mut self: Pin<&mut Self>,
 +            _cx: &mut Context<'_>,
 +        ) -> Poll<Result<(), Self::Error>> {
-+            if self.block_writes {
-+                if let Some(write_selected) = self.write_selected.take() {
-+                    let _ = write_selected.send(Instant::now());
++            if self.block_at == BlockAt::Write {
++                if let Some(selected) = self.selected.take() {
++                    let _ = selected.send(Instant::now());
 +                }
 +                Poll::Pending
 +            } else {
@@ -746,11 +753,18 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        }
 +
 +        fn poll_flush(
-+            self: Pin<&mut Self>,
++            mut self: Pin<&mut Self>,
 +            _cx: &mut Context<'_>,
 +        ) -> Poll<Result<(), Self::Error>> {
 +            self.flushes.fetch_add(1, Ordering::SeqCst);
-+            Poll::Ready(Ok(()))
++            if self.block_at == BlockAt::Flush {
++                if let Some(selected) = self.selected.take() {
++                    let _ = selected.send(Instant::now());
++                }
++                Poll::Pending
++            } else {
++                Poll::Ready(Ok(()))
++            }
 +        }
 +
 +        fn poll_close(
@@ -777,6 +791,10 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        let relay_url: RelayUrl = format!("http://{}", server.http_addr().unwrap())
 +            .parse()
 +            .unwrap();
++        server
++            .relay_service()
++            .unwrap()
++            .set_relay_urls(RelayUrls::new([relay_url.clone()]).unwrap());
 +        let client_config = CaTlsConfig::default()
 +            .client_config(default_provider())
 +            .unwrap();
@@ -787,6 +805,7 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        let jwt = token(endpoint_id, json!({"iat": now, "exp": now + 2}));
 +        let client = ClientBuilder::new(relay_url, secret_key, DnsResolver::new())
 +            .tls_client_config(client_config)
++            .min_protocol_version(ProtocolVersion::V3)
 +            .auth_token(jwt)
 +            .connect()
 +            .await
@@ -822,8 +841,64 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        assert_eq!(access.on_connect(&third).await, Access::Allow);
 +    }
 +
++    #[tokio::test]
++    async fn enforces_grant_and_global_limits_across_endpoints() {
++        let mut policy = config();
++        policy.max_global_connections = 3;
++        let access = JwtAccess::new(policy).unwrap();
++        let make_request = |seed, grant| {
++            let id = SecretKey::from_bytes(&[seed; 32]).public();
++            request(id, &token(id, json!({"grant_id": grant})))
++        };
++        let first = make_request(1, "grant_identifier_one");
++        let second = make_request(2, "grant_identifier_one");
++        let third = make_request(3, "grant_identifier_one");
++        let other = make_request(4, "grant_identifier_two");
++        let extra = make_request(5, "grant_identifier_two");
++        assert_eq!(access.on_connect(&first).await, Access::Allow);
++        assert_eq!(access.on_connect(&second).await, Access::Allow);
++        assert_eq!(
++            access.on_connect(&third).await,
++            Access::Deny { reason: None }
++        );
++        assert_eq!(access.on_connect(&other).await, Access::Allow);
++        assert_eq!(
++            access.on_connect(&extra).await,
++            Access::Deny { reason: None }
++        );
++        access.on_disconnect(first.endpoint_id(), first.connection_id());
++        assert_eq!(access.on_connect(&third).await, Access::Allow);
++    }
++
++    #[tokio::test]
++    async fn rejects_other_authorities_and_untrusted_keys() {
++        let id = endpoint_key().public();
++        let access = JwtAccess::new(config()).unwrap();
++        for jwt in [
++            token(id, json!({"iss": "https://other.volt.test"})),
++            token(id, json!({"aud": "another-relay"})),
++            token(id, json!({"scope": "other"})),
++            token(id, json!({"endpoint_kind": "other"})),
++            token_with_key(id, json!({}), &retiring_signing_key()),
++        ] {
++            assert_eq!(
++                access.on_connect(&request(id, &jwt)).await,
++                Access::Deny { reason: None }
++            );
++        }
++    }
++
 +    #[tokio::test(start_paused = true)]
 +    async fn expiry_preempts_a_selected_blocked_write_and_releases_the_connection_slot() {
++        check_blocked_expiry(BlockAt::Write).await;
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn expiry_preempts_a_pending_flush_and_releases_the_connection_slot() {
++        check_blocked_expiry(BlockAt::Flush).await;
++    }
++
++    async fn check_blocked_expiry(block_at: BlockAt) {
 +        let endpoint_id = endpoint_key().public();
 +        let mut jwt_config = config();
 +        jwt_config.clock_skew_seconds = 0;
@@ -852,8 +927,8 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        let (write_selected_send, write_selected_recv) = oneshot::channel();
 +        let (stream_dropped_send, stream_dropped_recv) = oneshot::channel();
 +        let blocked_stream = ControlledSink {
-+            block_writes: true,
-+            write_selected: Some(write_selected_send),
++            block_at,
++            selected: Some(write_selected_send),
 +            dropped: Some(stream_dropped_send),
 +            flushes: blocked_flushes.clone(),
 +        };
@@ -868,8 +943,8 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        // Replacing the active connection queues a status frame for the expiring actor.
 +        // Its sink reports when that work has been selected, then holds the write pending.
 +        let normal_stream = ControlledSink {
-+            block_writes: false,
-+            write_selected: None,
++            block_at: BlockAt::Neither,
++            selected: None,
 +            dropped: None,
 +            flushes: normal_flushes.clone(),
 +        };
@@ -908,11 +983,13 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +        .expect("blocked actor remained alive past the authorization deadline");
 +        assert!(disconnected_at <= close_bound);
 +        assert!(stream_dropped_at <= close_bound);
-+        assert_eq!(
-+            blocked_flushes.load(Ordering::SeqCst),
-+            0,
-+            "expiry must drop the blocked stream without flushing"
-+        );
++        if block_at == BlockAt::Write {
++            assert_eq!(
++                blocked_flushes.load(Ordering::SeqCst),
++                0,
++                "expiry must drop the blocked stream without flushing"
++            );
++        }
 +        assert!(
 +            !clients.disconnect(endpoint_id, Some(first_connection_id)),
 +            "expired actor remained registered after its stream was dropped"
@@ -1158,7 +1235,7 @@ index 0000000000000000000000000000000000000000..509c7947ac0a19e0d6d2a5382ba0f588
 +    }
 +}
 diff --git a/iroh-relay/src/main.rs b/iroh-relay/src/main.rs
-index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082dddba8499 100644
+index cbde4d95165f65afa2779a2562a73c3a545efe05..e45d323a006b1116d9f566cf776452fc706def16 100644
 --- a/iroh-relay/src/main.rs
 +++ b/iroh-relay/src/main.rs
 @@ -3,6 +3,8 @@
@@ -1170,7 +1247,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
  use std::{
      net::{Ipv6Addr, SocketAddr},
      num::NonZeroU32,
-@@ -30,6 +32,8 @@ use tracing_subscriber::{EnvFilter, prelude::*};
+@@ -31,6 +33,8 @@ use tracing_subscriber::{EnvFilter, prelude::*};
  use url::Url;
  use webpki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
  
@@ -1179,7 +1256,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
  /// The default `http_bind_port` when using `--dev`.
  const DEV_MODE_HTTP_PORT: u16 = 3340;
  /// The header name for setting the endpoint id in HTTP auth requests.
-@@ -89,6 +93,7 @@ fn load_secret_key(
+@@ -93,6 +97,7 @@ fn load_secret_key(
  ///
  /// This is (de)serialised to/from a TOML config file.
  #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1187,15 +1264,15 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
  struct Config {
      /// Whether to enable the Relay server.
      ///
-@@ -151,7 +156,6 @@ struct Config {
+@@ -157,7 +162,6 @@ struct Config {
      /// Access control for relaying connections.
      ///
      /// This controls which endpoints are allowed to relay connections, other endpoints are not controlled by this.
 -    #[serde(default)]
      access: AccessConfig,
- }
- 
-@@ -173,6 +177,8 @@ enum AccessConfig {
+     /// Relay URLs clients use to reach this relay (e.g. `["https://relay.example.com/"]`).
+     ///
+@@ -250,6 +254,8 @@ enum AccessConfig {
      /// To grant access, the HTTP endpoint must return a `200` response with `true` as the response text.
      /// In all other cases, the endpoint will be denied access.
      Http(HttpAccessConfig),
@@ -1204,7 +1281,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
      #[serde(rename = "shared_token")]
      /// Allows only clients that present one of the configured bearer tokens.
      ///
-@@ -228,6 +234,10 @@ impl TryFrom<AccessConfig> for Arc<dyn iroh_relay::server::DynAccessControl> {
+@@ -308,6 +314,10 @@ impl TryFrom<AccessConfig> for Arc<dyn iroh_relay::server::DynAccessControl> {
                  }
                  Ok(Arc::new(HttpAccess { client, config }))
              }
@@ -1215,7 +1292,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
              AccessConfig::SharedToken(mut tokens) => {
                  // A single env var token replaces the entire list. A comma-separated list
                  // is intentionally not supported to avoid restricting the token character set.
-@@ -537,15 +547,16 @@ impl Config {
+@@ -655,15 +665,16 @@ impl Config {
      async fn load(opts: &Cli) -> Result<Self> {
          let config_path = if let Some(config_path) = &opts.config_path {
              config_path
@@ -1237,7 +1314,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
      }
  
      fn from_str(config: &str) -> Result<Self> {
-@@ -582,6 +593,7 @@ async fn main() -> Result<()> {
+@@ -690,6 +701,7 @@ async fn main() -> Result<()> {
  
      let cli = Cli::parse();
      let mut cfg = Config::load(&cli).await?;
@@ -1245,7 +1322,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
      if cfg.enable_quic_addr_discovery && cfg.tls.is_none() {
          bail_any!("TLS must be configured in order to spawn a QUIC endpoint");
      }
-@@ -612,6 +624,13 @@ async fn main() -> Result<()> {
+@@ -720,6 +732,13 @@ async fn main() -> Result<()> {
      Ok(())
  }
  
@@ -1257,9 +1334,9 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
 +}
 +
  async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
-     let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-         rustls::crypto::ring::default_provider(),
-@@ -794,6 +813,7 @@ mod tests {
+     let server_config =
+         rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+@@ -912,6 +931,7 @@ mod tests {
      #[tokio::test]
      async fn test_rate_limit_config() -> Result {
          let config = "
@@ -1267,7 +1344,51 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
              [limits.client.rx]
              bytes_per_second = 400
              max_burst_bytes = 800
-@@ -816,7 +836,7 @@ mod tests {
+@@ -934,7 +954,7 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn test_min_protocol_version_config() -> Result {
+-        let relay = build_relay_config(Config::from_str("")?)
++        let relay = build_relay_config(Config::from_str("access = \"everyone\"")?)
+             .await?
+             .relay
+             .expect("relay config");
+@@ -942,6 +962,7 @@ mod tests {
+         assert!(relay.relay_urls.is_none());
+ 
+         let config = r#"
++            access = "everyone"
+             min_protocol_version = "iroh-relay-v3"
+             relay_urls = ["wss://Relay.Example.com.:443"]
+         "#;
+@@ -963,11 +984,15 @@ mod tests {
+             r#"relay_urls = ["relay.example.com"]"#,
+             r#"relay_urls = ["foo://relay.example.com"]"#,
+         ] {
+-            assert!(Config::from_str(invalid).is_err(), "{invalid}");
++            assert!(
++                Config::from_str(&format!("access = \"everyone\"\n{invalid}")).is_err(),
++                "{invalid}"
++            );
+         }
+ 
+         // v3 can't be offered without relay URLs.
+-        let config = Config::from_str(r#"min_protocol_version = "iroh-relay-v3""#)?;
++        let config =
++            Config::from_str("access = \"everyone\"\nmin_protocol_version = \"iroh-relay-v3\"")?;
+         assert!(build_relay_config(config).await.is_err());
+         Ok(())
+     }
+@@ -975,7 +1000,7 @@ mod tests {
+     #[test]
+     fn test_relay_urls_tls_fallback() -> Result {
+         fn urls(config: &str) -> Result<Option<Vec<String>>> {
+-            let urls = Config::from_str(config)?.relay_urls();
++            let urls = Config::from_str(&format!("access = \"everyone\"\n{config}"))?.relay_urls();
+             Ok(urls.map(|urls| urls.iter().map(String::from).collect()))
+         }
+         let tls = "[tls]\ncert_mode = \"Manual\"\n";
+@@ -1007,7 +1032,7 @@ mod tests {
  
      #[tokio::test]
      async fn test_rate_limit_default() -> Result {
@@ -1276,7 +1397,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
          let relay_config = build_relay_config(config).await?;
  
          let relay = relay_config.relay.expect("no relay config");
-@@ -898,6 +918,42 @@ mod tests {
+@@ -1089,6 +1114,42 @@ mod tests {
              })
          );
  
@@ -1319,7 +1440,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
          let config = r#"
              access.shared_token = ["token-a", "token-b"]
          "#
-@@ -937,6 +993,7 @@ mod tests {
+@@ -1128,6 +1189,7 @@ mod tests {
      async fn test_enable_relay_config() -> Result {
          let config = "
              enable_relay = false
@@ -1327,7 +1448,7 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
          ";
          let config = Config::from_str(config)?;
          let relay_config = build_relay_config(config).await?;
-@@ -944,16 +1001,37 @@ mod tests {
+@@ -1135,16 +1197,37 @@ mod tests {
  
          let config = "
              enable_relay = true
@@ -1370,10 +1491,10 @@ index 2ca043df0229521f2232e24c299986b2ba20464b..7b798c6ba84e265643e05affab92082d
 +    }
  }
 diff --git a/iroh-relay/src/server.rs b/iroh-relay/src/server.rs
-index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d706b2155fe 100644
+index 4f1efa6332f80c67e58bc55fbcff6abe432d7173..46093d7c23f70a407d1833b476c3c6f1c0b56d85 100644
 --- a/iroh-relay/src/server.rs
 +++ b/iroh-relay/src/server.rs
-@@ -46,6 +46,7 @@ use serde::Serialize;
+@@ -47,6 +47,7 @@ use serde::Serialize;
  use tokio::{
      net::TcpListener,
      task::{JoinError, JoinSet},
@@ -1381,7 +1502,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
  };
  use tokio_rustls_acme::{
      acme::{LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY},
-@@ -292,6 +293,19 @@ pub trait AccessControl: std::fmt::Debug + Send + Sync + 'static {
+@@ -342,6 +343,19 @@ pub trait AccessControl: std::fmt::Debug + Send + Sync + 'static {
      /// Can be implemented as `async fn on_connect(&self, request: &ClientRequest) -> Access`.
      fn on_connect(&self, request: &ClientRequest) -> impl Future<Output = Access> + Send;
  
@@ -1401,7 +1522,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
      /// Notifies that a connection has ended.
      ///
      /// Called once for every connection that [`Self::on_connect`] admitted,
-@@ -316,6 +330,13 @@ pub trait DynAccessControl: std::fmt::Debug + Send + Sync + 'static {
+@@ -366,6 +380,13 @@ pub trait DynAccessControl: std::fmt::Debug + Send + Sync + 'static {
          request: &'a ClientRequest,
      ) -> Pin<Box<dyn Future<Output = Access> + Send + 'a>>;
  
@@ -1415,7 +1536,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
      /// See [`AccessControl::on_disconnect`].
      fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId);
  }
-@@ -328,6 +349,14 @@ impl<T: AccessControl> DynAccessControl for T {
+@@ -378,6 +399,14 @@ impl<T: AccessControl> DynAccessControl for T {
          Box::pin(<Self as AccessControl>::on_connect(self, request))
      }
  
@@ -1430,7 +1551,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
      fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
          <Self as AccessControl>::on_disconnect(self, endpoint_id, connection_id)
      }
-@@ -377,6 +406,7 @@ pub struct OnDisconnectGuard {
+@@ -427,6 +456,7 @@ pub struct OnDisconnectGuard {
      access: Option<Arc<dyn DynAccessControl>>,
      endpoint_id: EndpointId,
      connection_id: ConnectionId,
@@ -1438,7 +1559,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
  }
  
  impl OnDisconnectGuard {
-@@ -386,10 +416,14 @@ impl OnDisconnectGuard {
+@@ -436,10 +466,14 @@ impl OnDisconnectGuard {
      /// with the request's [`EndpointId`] and [`ConnectionId`]. Create it only
      /// once [`AccessControl::on_connect`] has admitted the connection.
      pub fn for_access_control(access: Arc<dyn DynAccessControl>, request: &ClientRequest) -> Self {
@@ -1455,7 +1576,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
          }
      }
  
-@@ -402,6 +436,7 @@ impl OnDisconnectGuard {
+@@ -452,6 +486,7 @@ impl OnDisconnectGuard {
              access: None,
              endpoint_id,
              connection_id: ConnectionId::next(),
@@ -1463,7 +1584,7 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
          }
      }
  
-@@ -414,6 +449,11 @@ impl OnDisconnectGuard {
+@@ -464,6 +499,11 @@ impl OnDisconnectGuard {
      pub fn connection_id(&self) -> ConnectionId {
          self.connection_id
      }
@@ -1476,193 +1597,125 @@ index 13d947edf1536d162f5cb29b18cbe82c4e62cf93..9bd52296264806ead778c4d9d6665d70
  
  impl Drop for OnDisconnectGuard {
 diff --git a/iroh-relay/src/server/client.rs b/iroh-relay/src/server/client.rs
-index 7d59088516ce98c3da06bc30a451151701fe674c..9170ff77be7671e7ca006cee30bffdfffcc07561 100644
+index 3282b909492bac3f2d641c91d5e5122f39e359c2..8ef8c83a690ed5e6081d2aaa9613bda2b00d8a0b 100644
 --- a/iroh-relay/src/server/client.rs
 +++ b/iroh-relay/src/server/client.rs
-@@ -333,6 +333,15 @@ where
+@@ -365,6 +365,22 @@ where
      }
  
      async fn run_inner(&mut self, done: CancellationToken) -> Result<(), RunError> {
-+        let deadline = self.guard.deadline();
-+        let expiry = async move {
-+            match deadline {
-+                Some(deadline) => tokio::time::sleep_until(deadline).await,
-+                None => std::future::pending().await,
-+            }
++        let Some(deadline) = self.guard.deadline() else {
++            return self.run_authorized(done).await;
 +        };
-+        tokio::pin!(expiry);
++        // Race the entire loop, including selected writes, rate-limit notices and
++        // shutdown flushes. On expiry, drop the stream without a final flush.
++        tokio::select! {
++            biased;
++            _ = tokio::time::sleep_until(deadline) => {
++                debug!("connection authorization expired");
++                Ok(())
++            }
++            result = self.run_authorized(done) => result,
++        }
++    }
 +
++    async fn run_authorized(&mut self, done: CancellationToken) -> Result<(), RunError> {
          // Add some jitter to ping pong interactions, to avoid all pings being sent at the same time
          let next_interval = || {
              let random_secs = rand::rng().random_range(1..=5);
-@@ -344,57 +353,107 @@ where
-         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+@@ -377,18 +393,27 @@ where
          ping_interval.tick().await;
  
--        loop {
--            tokio::select! {
--                biased;
-+        let authorization_expired =
-+            || deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+         let mut rate_limit_notified = false;
++        // Continuously ready traffic can run multiple iterations in a single poll.
++        let deadline = self.guard.deadline();
++        let expired = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
  
--                _ = done.cancelled() => {
--                    trace!("actor loop cancelled, exiting");
--                    // final flush
--                    self.stream.flush().await.map_err(|_| e!(RunError::Flush))?;
--                    break;
--                }
--                maybe_frame = self.stream.next() => {
--                    self
--                        .handle_frame(maybe_frame)
--                        .await?;
--                    // reset the ping interval, we just received a message
--                    ping_interval.reset();
--                }
--                // Second priority, sending regular packets
--                packet = self.packet_send_queue.recv() => {
--                    let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
--                    self.send_packet(packet)
--                        .await
--                        .map_err(|err| e!(RunError::PacketSend, err))?;
--                }
--                // Last priority, sending other message
--                message = self.message_send_queue.recv() => {
--                    let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
--                    trace!("send {message:?}");
--                    self.write_frame(message)
-+        loop {
-+            let traffic_operation = async {
-+                let should_exit = tokio::select! {
-+                    biased;
-+
-+                    _ = done.cancelled() => {
-+                        if authorization_expired() {
-+                            debug!("connection authorization expired, dropping connection without flushing");
-+                            return Ok(true);
-+                        }
-+                        trace!("actor loop cancelled, exiting");
-+                        // final flush
-+                        self.stream.flush().await.map_err(|_| e!(RunError::Flush))?;
-+                        true
+-        loop {
++        while !expired() {
+             tokio::select! {
+                 biased;
+ 
+                 _ = done.cancelled() => {
++                    if expired() {
++                        break;
 +                    }
-+                    maybe_frame = self.stream.next() => {
-+                        if authorization_expired() {
-+                            debug!("connection authorization expired, dropping connection without handling frame");
-+                            return Ok(true);
-+                        }
-+                        self
-+                            .handle_frame(maybe_frame)
-+                            .await?;
-+                        // reset the ping interval, we just received a message
-+                        ping_interval.reset();
-+                        false
+                     trace!("actor loop cancelled, exiting");
+                     // final flush
+                     self.flush().await.map_err(|_| e!(RunError::Flush))?;
+                     break;
+                 }
+                 limited = rate_limited_signal(&mut self.rate_limited), if !rate_limit_notified => {
++                    if expired() {
++                        break;
 +                    }
-+                    // Second priority, sending regular packets
-+                    packet = self.packet_send_queue.recv() => {
-+                        if authorization_expired() {
-+                            debug!("connection authorization expired, dropping connection without sending packet");
-+                            return Ok(true);
-+                        }
-+                        let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
-+                        self.send_packet(packet)
-+                            .await
-+                            .map_err(|err| e!(RunError::PacketSend, err))?;
-+                        false
+                     // Notify the client once per connection.
+                     // V1 clients are not notified.
+                     rate_limit_notified = true;
+@@ -400,6 +425,9 @@ where
+                     }
+                 }
+                 maybe_frame = self.stream.next() => {
++                    if expired() {
++                        break;
 +                    }
-+                    // Last priority, sending other message
-+                    message = self.message_send_queue.recv() => {
-+                        if authorization_expired() {
-+                            debug!("connection authorization expired, dropping connection without sending message");
-+                            return Ok(true);
-+                        }
-+                        let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
-+                        trace!("send {message:?}");
-+                        self.write_frame(message)
-+                            .await
-+                            .map_err(|err| e!(RunError::WriteFrame, err))?;
-+                        false
+                     self
+                         .handle_frame(maybe_frame)
+                         .await?;
+@@ -408,6 +436,9 @@ where
+                 }
+                 // Second priority, sending regular packets
+                 packet = self.packet_send_queue.recv() => {
++                    if expired() {
++                        break;
 +                    }
-+                    _ = self.ping_tracker.timeout() => {
-+                        if authorization_expired() {
-+                            debug!("connection authorization expired, dropping connection");
-+                        } else {
-+                            trace!("pong timed out");
-+                        }
-+                        true
-+                    }
-+                    _ = ping_interval.tick() => {
-+                        if authorization_expired() {
-+                            debug!("connection authorization expired, dropping connection without keepalive");
-+                            return Ok(true);
-+                        }
-+                        trace!("keep alive ping");
-+                        // new interval
-+                        ping_interval.reset_after(next_interval());
-+                        let data = self.ping_tracker.new_ping();
-+                        self.write_frame(RelayToClientMsg::Ping(data))
-+                            .await
-+                            .map_err(|err| e!(RunError::WriteFrame, err))?;
-+                        false
-+                    }
-+                };
-+
-+                if !should_exit {
-+                    self.stream
-+                        .flush()
+                     let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
+                     self.send_packet(packet)
                          .await
--                        .map_err(|err| e!(RunError::WriteFrame, err))?;
-+                        .map_err(|_| e!(RunError::TickFlush))?;
+@@ -415,6 +446,9 @@ where
                  }
--                _ = self.ping_tracker.timeout() => {
--                    trace!("pong timed out");
--                    break;
--                }
--                _ = ping_interval.tick() => {
--                    trace!("keep alive ping");
--                    // new interval
--                    ping_interval.reset_after(next_interval());
--                    let data = self.ping_tracker.new_ping();
--                    self.write_frame(RelayToClientMsg::Ping(data))
--                        .await
--                        .map_err(|err| e!(RunError::WriteFrame, err))?;
-+                Ok::<_, RunError>(should_exit)
-+            };
-+            tokio::pin!(traffic_operation);
-+
-+            let should_exit = tokio::select! {
-+                biased;
-+
-+                _ = &mut expiry => {
-+                    debug!("connection authorization expired, dropping connection without flushing");
-+                    return Ok(());
+                 // Last priority, sending other message
+                 message = self.message_send_queue.recv() => {
++                    if expired() {
++                        break;
++                    }
+                     let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
+                     trace!("send {message:?}");
+                     self.write_frame(message)
+@@ -426,6 +460,9 @@ where
+                     break;
                  }
-+                result = &mut traffic_operation => result?,
-+            };
-+            if should_exit {
-+                break;
+                 _ = ping_interval.tick() => {
++                    if expired() {
++                        break;
++                    }
+                     trace!("keep alive ping");
+                     // new interval
+                     ping_interval.reset_after(next_interval());
+@@ -436,6 +473,9 @@ where
+                 }
              }
--
--            self.stream
--                .flush()
--                .await
--                .map_err(|_| e!(RunError::TickFlush))?;
+ 
++            if expired() {
++                break;
++            }
+             self.flush().await.map_err(|_| e!(RunError::TickFlush))?;
          }
          Ok(())
-     }
 diff --git a/iroh-relay/src/server/http_server.rs b/iroh-relay/src/server/http_server.rs
-index 22384ebfb085f06b40c67c93596863ffa9b11589..374a3115aaad7d183fb046be030989699c22309e 100644
+index 6d34fc52df32e28fe8eb2db8d28826f59681a5f0..7693dcd8c61dc363f9f99855d75371e93817d4a3 100644
 --- a/iroh-relay/src/server/http_server.rs
 +++ b/iroh-relay/src/server/http_server.rs
 @@ -25,7 +25,7 @@ use n0_error::{e, ensure, stack_error};
  use n0_future::MaybeFuture;
  use tokio::{
-     net::{TcpListener, TcpStream},
+     net::{TcpListener, TcpSocket, TcpStream},
 -    sync::{Notify, watch},
-+    sync::{Notify, Semaphore, watch},
++    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
+     time::Instant,
  };
  use tokio_rustls_acme::AcmeAcceptor;
- use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
-@@ -73,7 +73,14 @@ const SEC_WEBSOCKET_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+@@ -80,7 +80,14 @@ const SEC_WEBSOCKET_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
  ///
  /// The connection is aborted if the connection does not complete the TLS handshake
  /// and establishes relay protocol WebSocket stream within this timeout.
@@ -1678,7 +1731,16 @@ index 22384ebfb085f06b40c67c93596863ffa9b11589..374a3115aaad7d183fb046be03098969
  
  /// Derives the accept key for WebSocket handshake according to RFC 6455.
  /// Takes the client's Sec-WebSocket-Key value and returns the calculated accept key.
-@@ -468,6 +475,7 @@ impl ServerBuilder {
+@@ -466,7 +473,7 @@ impl ServerBuilder {
+     /// to initiate the relay protocol. If the timeout expires before being cleared, the
+     /// connection is aborted.
+     ///
+-    /// Defaults to 30s.
++    /// Defaults to 10s.
+     #[cfg(test)]
+     pub(super) fn establish_timeout(mut self, timeout: Duration) -> Self {
+         self.establish_timeout = timeout;
+@@ -546,6 +553,7 @@ impl ServerBuilder {
  
          let cancel = cancel_token.clone();
          let loop_service = service.clone();
@@ -1686,7 +1748,7 @@ index 22384ebfb085f06b40c67c93596863ffa9b11589..374a3115aaad7d183fb046be03098969
          let task = tokio::task::spawn(
              async move {
                  let service = loop_service;
-@@ -488,11 +496,17 @@ impl ServerBuilder {
+@@ -566,13 +574,18 @@ impl ServerBuilder {
                          }
                          res = listener.accept() => match res {
                              Ok((stream, peer_addr)) => {
@@ -1700,11 +1762,83 @@ index 22384ebfb085f06b40c67c93596863ffa9b11589..374a3115aaad7d183fb046be03098969
                                  let service = service.clone();
                                  // spawn a task to handle the connection
                                  set.spawn(async move {
-+                                    let _pending_permit = pending_permit;
                                      service
-                                         .handle_connection(stream, tls_config, self.establish_timeout)
+-                                        .handle_connection(stream, tls_config, self.establish_timeout)
++                                        .handle_connection_inner(stream, tls_config, self.establish_timeout, Some(pending_permit))
                                          .await
-@@ -1117,7 +1131,11 @@ impl RelayServiceWithNotify {
+                                 }.instrument(info_span!("conn", peer = %peer_addr)));
+                             }
+@@ -855,8 +868,14 @@ impl RelayServiceWithNotify {
+         // waiting for it to complete to then return a response.
+         tokio::task::spawn({
+             let this = self.clone();
+-            let deadline = Instant::now() + this.establish_timeout;
++            let deadline = this.pending.as_ref().map_or_else(
++                || Instant::now() + this.establish_timeout,
++                |(deadline, _)| *deadline,
++            );
+             let establish = async move {
++                // Hyper releases the HTTP service on upgrade. Keep this connection's
++                // slot until the detached task finishes authentication and authorization.
++                let _pending = this.pending;
+                 match hyper::upgrade::on(&mut req).await {
+                     Ok(upgraded) => {
+                         let (parts, _) = req.into_parts();
+@@ -958,6 +977,7 @@ pub struct RelayServiceWithNotify {
+     service: RelayService,
+     on_establish: Arc<Notify>,
+     establish_timeout: Duration,
++    pending: Option<(Instant, Arc<OwnedSemaphorePermit>)>,
+ }
+ 
+ impl RelayServiceWithNotify {
+@@ -965,7 +985,7 @@ impl RelayServiceWithNotify {
+     ///
+     /// The `on_establish` notification is triggered once the connection is passed to the
+     /// relay protocol, i.e. after a WebSocket request on /relay is received and established.
+-    /// Upgraded connections must finish authentication and authorization within 30 seconds
++    /// Upgraded connections must finish authentication and authorization within 10 seconds
+     /// of receiving the upgrade request.
+     pub fn new(service: RelayService, on_establish: Arc<Notify>) -> Self {
+         Self::with_timeout(service, on_establish, ESTABLISH_TIMEOUT)
+@@ -988,6 +1008,7 @@ impl RelayServiceWithNotify {
+             service,
+             on_establish,
+             establish_timeout: timeout,
++            pending: None,
+         }
+     }
+ }
+@@ -1338,14 +1359,27 @@ impl RelayService {
+         stream: TcpStream,
+         tls_config: Option<TlsConfig>,
+         establish_timeout: Duration,
++    ) {
++        self.handle_connection_inner(stream, tls_config, establish_timeout, None)
++            .await;
++    }
++
++    async fn handle_connection_inner(
++        self,
++        stream: TcpStream,
++        tls_config: Option<TlsConfig>,
++        establish_timeout: Duration,
++        pending_permit: Option<OwnedSemaphorePermit>,
+     ) {
+         let metrics = self.0.metrics.clone();
+         metrics.http_connections.inc();
+         // We create a notification token to be triggered once the connection is fully established
+         // and passed to the relay server.
+         let on_establish = Arc::new(Notify::new());
+-        let service =
++        let mut service =
+             RelayServiceWithNotify::with_timeout(self, on_establish.clone(), establish_timeout);
++        service.pending =
++            pending_permit.map(|permit| (Instant::now() + establish_timeout, Arc::new(permit)));
+ 
+         // This is the main connection future, driving the connection to completion.
+         let serve_fut = async move {
+@@ -1439,7 +1473,11 @@ impl RelayServiceWithNotify {
  
      /// Wrapper for the actual http connection (with upgrades)
      async fn serve_connection(self, io: MaybeTlsStream) -> Result<(), ServeConnectionError> {
@@ -1717,3 +1851,46 @@ index 22384ebfb085f06b40c67c93596863ffa9b11589..374a3115aaad7d183fb046be03098969
              .serve_connection(hyper_util::rt::TokioIo::new(io), self)
              .with_upgrades()
              .await
+@@ -2211,6 +2249,42 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn pending_slot_covers_websocket_authentication() -> Result {
++        let listener = TcpListener::bind("127.0.0.1:0").await?;
++        let addr = listener.local_addr()?;
++        let slots = Arc::new(Semaphore::new(1));
++        let permit = slots.clone().try_acquire_owned().unwrap();
++        let server = RelayService::builder().build().anyerr()?;
++        let accept = async {
++            let (stream, _) = listener.accept().await.unwrap();
++            server
++                .handle_connection_inner(stream, None, ESTABLISH_TIMEOUT, Some(permit))
++                .await;
++        };
++        let client = tokio_websockets::ClientBuilder::new()
++            .uri(&format!("ws://{addr}/{RELAY_RELATIVE_PATH}"))
++            .anyerr()?
++            .add_header(
++                SEC_WEBSOCKET_PROTOCOL,
++                HeaderValue::from_static("iroh-relay-v2"),
++            )
++            .anyerr()?;
++        let ((), upgraded) = tokio::join!(accept, client.connect());
++        let (socket, _) = upgraded.anyerr()?;
++        assert_eq!(
++            slots.available_permits(),
++            0,
++            "HTTP upgrade released the slot before relay authentication"
++        );
++        drop(socket);
++        let _returned = tokio::time::timeout(Duration::from_secs(1), slots.acquire())
++            .await
++            .expect("disconnect did not release pending slot")
++            .unwrap();
++        Ok(())
++    }
++
+     #[tokio::test]
+     #[traced_test]
+     async fn test_establish_timeout() -> Result {

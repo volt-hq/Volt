@@ -174,7 +174,7 @@ test("app-facing paths outside the contract are flagged; their tests and docs ar
 		"packages/coding-agent/examples/remote/firebase-push-relay/functions/index.js",
 		brokerPath,
 		"services/relay-credential-broker/internal/database/migrations/0005_replaceable_app_endpoints.sql",
-		"services/relay-credential-broker/relay-patch/iroh-relay-1.0.3-jwt-access.patch",
+		"services/relay-credential-broker/relay-patch/iroh-relay-1.7.0-jwt-access.patch",
 	];
 	const ignored = [
 		"packages/coding-agent/src/core/remote/iroh/qr.ts",

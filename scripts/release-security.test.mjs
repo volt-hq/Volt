@@ -968,7 +968,7 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 		"min-release-age-exclude[]=@hansjm10/volt-iroh*",
 		"min-release-age-exclude[]=@hansjm10/volt-image*",
 	]);
-	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7");
+	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.8");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-iroh"], undefined);
 	assert.equal(codingAgentManifest.dependencies["@hansjm10/volt-image"], "0.2.3");
 	assert.equal(codingAgentManifest.optionalDependencies?.["@hansjm10/volt-image"], undefined);
@@ -982,9 +982,9 @@ test("npm policy requires the exact Iroh and image wrappers while quarantining t
 		const lock = JSON.parse(readFileSync(path, "utf8"));
 		const root = lock.packages[rootPath];
 		const wrapper = lock.packages["node_modules/@hansjm10/volt-iroh"];
-		assert.equal(root.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.7", `${path} requires the wrapper`);
+		assert.equal(root.dependencies["@hansjm10/volt-iroh"], "1.1.1-volt.8", `${path} requires the wrapper`);
 		assert.equal(root.optionalDependencies?.["@hansjm10/volt-iroh"], undefined, `${path} cannot omit the wrapper`);
-		assert.equal(wrapper.version, "1.1.1-volt.7");
+		assert.equal(wrapper.version, "1.1.1-volt.8");
 		assert.equal(wrapper.optional, undefined, `${path} marks the wrapper required`);
 		assert.match(wrapper.integrity, /^sha512-/);
 		assert.equal(

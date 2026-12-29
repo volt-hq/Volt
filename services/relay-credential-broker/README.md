@@ -11,7 +11,7 @@ The broker implements the accepted protocol in [Managed relay credentials produc
 - endpoint-local, host-authorized app, and grant-wide revocation;
 - short-lived Ed25519 JWTs bound to each endpoint's Iroh node ID;
 - a public JWKS endpoint for active and retiring relay keys; and
-- a pinned `iroh-relay 1.0.3` JWT `AccessControl` patch and reproducible canary build script.
+- a pinned `iroh-relay 1.7.0` JWT `AccessControl` patch and reproducible canary build script.
 
 ## Managed deployment authority
 
@@ -203,16 +203,18 @@ https://iroh-relay-us-central-canary.volt-cli.dev
 172.234.196.84
 ```
 
-Both run the JWT-only custom binary built from upstream commit `f2eb930dda3779c6d852b72f3712aacd6e573ab1` (`v1.0.3`) plus `relay-patch/iroh-relay-1.0.3-jwt-access.patch`. Production accepts only issuer `https://credentials.volt-cli.dev` and audience `volt-iroh-relay`; canary accepts only issuer `https://credentials-canary.volt-cli.dev` and audience `volt-iroh-relay-canary`.
+Both still run the JWT-only custom binary built from upstream commit `f2eb930dda3779c6d852b72f3712aacd6e573ab1` (`v1.0.3`) and the published Volt patch. Production accepts only issuer `https://credentials.volt-cli.dev` and audience `volt-iroh-relay`; canary accepts only issuer `https://credentials-canary.volt-cli.dev` and audience `volt-iroh-relay-canary`.
 
-Build and validate the patch with pinned Rust, Zig, cargo-zigbuild, and LLVM versions:
+The **undeployed 1.7.0 candidate** uses upstream commit `21eba9a79aacee3542db5ca2e820c8414e36f26f` plus [the JWT patch](relay-patch/iroh-relay-1.7.0-jwt-access.patch). Build and validate it with the pinned Rust, Zig, cargo-zigbuild, and LLVM versions:
 
 ```sh
 ./relay-patch/build.sh test
-./relay-patch/build.sh linux-x86_64 /tmp/iroh-relay-1.0.3-volt-jwt
+./relay-patch/build.sh linux-x86_64 /tmp/iroh-relay-1.7.0-volt-jwt
 ```
 
 The Linux build writes a sidecar manifest containing source, patch/tool versions, and hashes. The deployed production and canary binary SHA-256 is `e7dff08edd35abc7d66244682d3136e2cb4c3288ac455a2b424435646fe3e1ca`. The binary and manifest are published in Artifact Registry package `iroh-relay`, version `1.0.3-volt-jwt-f9462fa6ac39`.
+
+In 1.7, relay protocol v3 binds the handshake to the dialed URL. Configure the deployment’s own public URL in top-level `relay_urls` (or use the `tls.hostname` default). Without relay URLs the server offers v1/v2 only. The patch does not raise the minimum protocol version. URL binding does not replace JWT authorization.
 
 The relay access check requires one bearer JWT, selects one of at most eight configured Ed25519 keys by `kid`, validates issuer/audience/scope/time bounds, requires canonical `sub` equal to the proven endpoint ID, and enforces node/grant/global connection limits. It fails closed on malformed tokens, duplicate key IDs/public keys, or invalid access configuration. Configure rotation overlap with TOML array-of-table entries:
 
@@ -230,7 +232,7 @@ public_key = "<retiring-jwks-x>"
 
 The relay derives each `kid` from the public key using the broker's SHA-256 rule, preventing key-ID/public-key mismatches. The deployed canary uses this multi-key format with the active KMS public key.
 
-Relays built from the current patch verify locally instead of calling the credential service for each connection. At the verified JWT `exp` plus configured clock skew, the relay cancels the connection's complete traffic operation—including already-selected frame handling, queued or keepalive writes, and flushes—and drops the stream without a final flush, including under sustained traffic and backpressure. Ordinary shutdowns before that deadline still flush cleanly. Refreshing a token does not extend an existing connection. Short access-token lifetimes bound revocation delay and keep the broker out of the relay data path. The exact strict-expiry artifact above is deployed to both managed relays.
+Relays built from the current patch verify locally instead of calling the credential service for each connection. At the verified JWT `exp` plus configured clock skew, the relay cancels the connection's complete traffic operation—including already-selected frame handling, queued or keepalive writes, and flushes—and drops the stream without a final flush, including under sustained traffic and backpressure. Ordinary shutdowns before that deadline still flush cleanly. Refreshing a token does not extend an existing connection. Short access-token lifetimes bound revocation delay and keep the broker out of the relay data path. The 1.7 tests also cover a pending flush and ensure that the pending-connection limit continues through WebSocket authentication.
 
 ## Canary deployment
 
