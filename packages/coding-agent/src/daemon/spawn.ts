@@ -1,8 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
-import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isStandaloneBinary, VERSION } from "../config.ts";
+import { basename, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isBundledCli, isStandaloneBinary, VERSION } from "../config.ts";
 import { withoutSessionScratchEnv } from "../core/session-scratch.ts";
+import { defaultProbeExecutable } from "../utils/find-program.ts";
 import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts";
 import { readDaemonLockOwner } from "./daemon-lock.ts";
 import { createDaemonLogger } from "./log.ts";
@@ -17,6 +18,7 @@ const SPAWN_HEALTH_TIMEOUT_MS = 60_000;
 const SPAWN_HEALTH_POLL_MS = 100;
 const SPAWN_HEALTH_PROBE_TIMEOUT_MS = 500;
 const DAEMON_NODE_ARGS = ["--optimize-for-size"] as const;
+const SOURCE_RUNNER = "run-coding-agent-source.mjs";
 /**
  * How long a command waits for a daemon that stops, before it signals it: longer than all the daemon allows itself,
  * which is 86 s for its workers (`WORKERS_STOP_TIMEOUT_MS`), then 5 s to dispose its extensions
@@ -198,7 +200,7 @@ export function resolveDaemonCliInvocation(options: ResolveDaemonCliInvocationOp
 	if (options.standalone ?? isStandaloneBinary) return { command, nodeArgs: [], entryArgs: [] };
 	const packageDir = options.packageDir ?? getPackageDir();
 	const sourceEntry = join(packageDir, "src", "cli.ts");
-	const sourceRunner = join(packageDir, "..", "..", "scripts", "run-coding-agent-source.mjs");
+	const sourceRunner = resolve(packageDir, "..", "..", "scripts", SOURCE_RUNNER);
 	if (existsSync(sourceEntry) && existsSync(sourceRunner)) {
 		// Use the same tsconfig path resolution as volt-test, even from the agent directory.
 		// Native Node execution otherwise resolves workspace dependencies to stale dist files.
@@ -374,15 +376,18 @@ export function spawnDaemonProcess(agentDir: string, command: readonly [string, 
 }
 
 /** Start the daemon, on Windows outside this terminal's job if that is possible. */
-async function startDaemon(agentDir: string, paths: DaemonPaths): Promise<StartedDaemon> {
-	const { command, nodeArgs, entryArgs } = resolveDaemonCliInvocation();
-	const daemonCommand = [command, ...nodeArgs, ...entryArgs, "daemon", "run", "--foreground"] as const;
+async function startDaemon(
+	agentDir: string,
+	paths: DaemonPaths,
+	cliCommand: readonly string[],
+	daemonCommand: readonly [string, ...string[]],
+): Promise<StartedDaemon> {
 	if (process.platform === "win32") {
 		try {
 			return await startWindowsDaemon({
 				agentDir,
 				daemonCommand,
-				cliCommand: [command, ...entryArgs],
+				cliCommand,
 				env: daemonEnvironment(agentDir),
 			});
 		} catch (error) {
@@ -416,11 +421,36 @@ async function startDaemon(agentDir: string, paths: DaemonPaths): Promise<Starte
 
 /** Start a daemon that outlives this process and wait up to 60s for local control readiness, not phone transport readiness. */
 export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Promise<SpawnDaemonResult> {
-	const paths: DaemonPaths = getDaemonPaths(agentDir);
+	const { command, nodeArgs, entryArgs } = resolveDaemonCliInvocation();
+	const cliCommand = [command, ...entryArgs];
+	const source = !isBundledCli && entryArgs[0] !== undefined && basename(entryArgs[0]) === SOURCE_RUNNER;
+	const binary = source ? process.env.VOLT_VOLTD_PATH : undefined;
+	const profile = binary === undefined ? agentDir : resolve(agentDir);
+	const paths = getDaemonPaths(profile);
+	let daemonCommand: readonly [string, ...string[]];
+	if (binary === undefined) {
+		daemonCommand = [command, ...nodeArgs, ...entryArgs, "daemon", "run", "--foreground"];
+	} else {
+		// A drive-less rooted Windows path still depends on the launcher's current drive.
+		if (
+			!isAbsolute(binary) ||
+			(sep === "\\" && parse(binary).root.length === 1) ||
+			defaultProbeExecutable(binary, process.platform) !== "executable"
+		) {
+			return {
+				ok: false,
+				state: "not-running",
+				socketPath: paths.socketPath,
+				error: `VOLT_VOLTD_PATH must be an absolute path to an executable voltd binary (got ${JSON.stringify(binary)})`,
+			};
+		}
+		// Only the daemon changes. The Windows launcher and Rust's `daemon worker` still run the source CLI.
+		daemonCommand = [binary, "--agent-dir", profile, "--", ...cliCommand];
+	}
 	ensureDaemonDirs(paths);
-	const started = await startDaemon(agentDir, paths);
+	const started = await startDaemon(profile, paths, cliCommand, daemonCommand);
 	try {
-		return await waitForStartedDaemon(agentDir, paths, started);
+		return await waitForStartedDaemon(profile, paths, started);
 	} finally {
 		started.release();
 	}

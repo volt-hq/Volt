@@ -115,7 +115,8 @@ describe("a standalone binary re-executes itself", () => {
 	});
 
 	// On Windows it starts the real PowerShell, which has taken over 10 s on CI.
-	it("starts the daemon as `volt daemon run --foreground`", async () => {
+	it("starts the daemon as `volt daemon run --foreground` even with a source override", async () => {
+		vi.stubEnv("VOLT_VOLTD_PATH", "missing");
 		const agentDir = join(root, "agent");
 		await expect(spawnDetachedDaemon(agentDir)).resolves.toMatchObject({
 			ok: false,

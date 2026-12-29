@@ -1,5 +1,6 @@
 import * as childProcess from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleDaemonCommand } from "../../../src/daemon/cli.ts";
 import { type ControlSocketProbe, probeControlSocket } from "../../../src/daemon/control-server.ts";
@@ -61,6 +62,7 @@ function healthyProbe(pid = child.pid): ControlSocketProbe {
 }
 
 beforeEach(async () => {
+	vi.stubEnv("VOLT_VOLTD_PATH", undefined);
 	harness = await createHarness({ tools: [], settings: { lsp: { enabled: false } } });
 	// These process tests only need the isolated agent directory. Stop the
 	// session's background services before simulating the daemon's clock.
@@ -356,6 +358,78 @@ describe("#1237 which way a daemon is started", () => {
 		expect(childProcess.spawn).not.toHaveBeenCalled();
 		expect(started.release).toHaveBeenCalledOnce();
 		expect(terminalWarnings()).toEqual([]);
+	});
+
+	it.each(["win32", "linux"] as const)(
+		"starts the configured voltd with the source worker on %s",
+		async (platform) => {
+			const binary = join(harness.tempDir, "custom voltd.exe");
+			writeFileSync(binary, "", { mode: 0o700 });
+			vi.stubEnv("VOLT_VOLTD_PATH", binary);
+			stubPlatform(platform);
+			if (platform === "win32") handOver();
+			vi.mocked(probeControlSocket).mockResolvedValue(healthyProbe());
+			await expect(spawnDetachedDaemon(harness.tempDir)).resolves.toMatchObject({ ok: true });
+
+			const cliCommand = [
+				process.execPath,
+				resolve(import.meta.dirname, "../../../../../scripts/run-coding-agent-source.mjs"),
+			];
+			const args = ["--agent-dir", harness.tempDir, "--", ...cliCommand];
+			if (platform === "win32") {
+				expect(startWindowsDaemon).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ cliCommand, daemonCommand: [binary, ...args] }),
+				);
+				expect(childProcess.spawn).not.toHaveBeenCalled();
+			} else {
+				expect(childProcess.spawn).toHaveBeenCalledExactlyOnceWith(
+					binary,
+					args,
+					expect.objectContaining({ cwd: harness.tempDir, detached: true }),
+				);
+			}
+		},
+	);
+
+	it("rejects an invalid source override without trying another daemon", async () => {
+		for (const binary of ["", "voltd", "./voltd", harness.tempDir, join(harness.tempDir, "missing")]) {
+			vi.stubEnv("VOLT_VOLTD_PATH", binary);
+			await expect(ensureDaemonRunning(harness.tempDir)).resolves.toMatchObject({
+				healthy: false,
+				state: "not-running",
+				error: expect.stringContaining("VOLT_VOLTD_PATH"),
+			});
+		}
+		expect(startWindowsDaemon).not.toHaveBeenCalled();
+		expect(childProcess.spawn).not.toHaveBeenCalled();
+	});
+
+	it("reuses a healthy daemon before checking the override", async () => {
+		vi.stubEnv("VOLT_VOLTD_PATH", "missing");
+		vi.mocked(probeControlSocket).mockResolvedValue(healthyProbe(5151));
+		await expect(ensureDaemonRunning(harness.tempDir)).resolves.toMatchObject({
+			healthy: true,
+			pid: 5151,
+			spawned: false,
+		});
+		expect(startWindowsDaemon).not.toHaveBeenCalled();
+		expect(childProcess.spawn).not.toHaveBeenCalled();
+	});
+
+	it("ignores the source override for an installed CLI", async () => {
+		const bundled = join(harness.tempDir, "dist", "core", "npm", "cli.js");
+		mkdirSync(join(bundled, ".."), { recursive: true });
+		writeFileSync(bundled, "");
+		vi.stubEnv("VOLT_PACKAGE_DIR", harness.tempDir);
+		vi.stubEnv("VOLT_VOLTD_PATH", "missing");
+		stubPlatform("linux");
+		vi.mocked(probeControlSocket).mockResolvedValue(healthyProbe());
+		await expect(spawnDetachedDaemon(harness.tempDir)).resolves.toMatchObject({ ok: true });
+		expect(childProcess.spawn).toHaveBeenCalledExactlyOnceWith(
+			process.execPath,
+			["--optimize-for-size", bundled, "daemon", "run", "--foreground"],
+			expect.anything(),
+		);
 	});
 
 	it("reports at once that a daemon started that way ended", async () => {

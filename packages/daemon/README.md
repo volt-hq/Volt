@@ -1,10 +1,66 @@
 # voltd
 
-Development-only Rust implementation of Volt's local daemon. The Cargo package builds independently. It is **not** installed or started by `volt`; the production daemon remains TypeScript. Phone connections are not available in Rust.
+Development-only Rust implementation of Volt's local daemon. A source checkout can start it on demand. **TypeScript is still the default** and the only daemon shipped with Volt. Rust runs local conversations but does not provide phone access. See [what is not ported](#not-ready-for-production) before using an existing profile.
 
-## Run from the Volt checkout
+## Automatic startup from source
 
-Run `npm run setup` in the checkout first. Use Rust 1.97.1 or newer. From `packages/daemon`, in Bash:
+From the **repository root**, run `npm run setup` for a fresh checkout. With Rust 1.97.1 or newer, build the daemon from the same checkout as the client:
+
+```sh
+cargo build --locked --manifest-path packages/daemon/Cargo.toml
+```
+
+Use a fresh shell and a separate `VOLT_CODING_AGENT_DIR` so the test cannot stop your normal daemon or modify its state. `--profile` alone does not isolate daemon state. Set `VOLT_VOLTD_PATH` only to an absolute path to a binary you trust: it runs as you and manages the profile and its workers. Adjust the path if you use a custom Cargo target directory or a release build.
+
+**PowerShell (Windows)**
+
+```powershell
+$env:VOLT_CODING_AGENT_DIR = Join-Path $env:TEMP ("voltd-" + [guid]::NewGuid())
+$env:VOLT_VOLTD_PATH = (Resolve-Path .\packages\daemon\target\debug\voltd.exe).Path
+.\volt-test.ps1 --offline --no-approve --no-extensions -e packages/coding-agent/test/fixtures/faux-provider-extension.ts --model faux/faux-1
+```
+
+**Bash (including Git Bash)**
+
+```bash
+export VOLT_CODING_AGENT_DIR="$(node -p 'require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "voltd-"))')"
+export VOLT_VOLTD_PATH="$(node -p 'require("node:path").resolve("packages/daemon/target/debug", process.platform === "win32" ? "voltd.exe" : "voltd")')"
+./volt-test.sh --offline --no-approve --no-extensions -e packages/coding-agent/test/fixtures/faux-provider-extension.ts --model faux/faux-1
+```
+
+No separate daemon terminal is needed. The TUI starts Rust in the background if no daemon is running. Send a message to get `Faux reply to: …` from a real TypeScript conversation worker without a provider account. The flags select the test provider, not the daemon. You can also use `daemon start` instead of opening the TUI.
+
+### Verify, rebuild and switch back
+
+After quitting the TUI, run these commands **in the same shell**. In PowerShell use `.\volt-test.ps1` in place of `./volt-test.sh`.
+
+```bash
+./volt-test.sh daemon start
+./volt-test.sh daemon status --json
+./volt-test.sh daemon logs -n 20
+```
+
+- `daemon start` reuses a healthy daemon for that directory and prints its PID. Changing or unsetting `VOLT_VOLTD_PATH` does **not** replace it. To confirm the executable, use `Get-Process -Id <pid> | Select-Object Path` on Windows or `ps -p <pid> -o args=` on Unix.
+- With Rust, `daemon status --json` shows `running: true` and `remoteTransport.reasonCode` of `extension_missing`. **Exit code 1 is expected** for this status: phone access is unavailable, not a failure of local startup. Startup waits for local control only.
+- If a new daemon is needed, an empty, relative, missing or unusable path fails startup. Volt does not build Rust, search `PATH` or retry with TypeScript. Check the error and `<agentDir>/daemon/voltd.log`. To pick up Rust changes, stop the daemon, repeat the Cargo build and start again.
+
+To switch back to TypeScript, finish any work first: stopping the daemon also stops its workers. Keep the test directory selected while switching.
+
+```powershell
+.\volt-test.ps1 daemon stop
+Remove-Item Env:VOLT_VOLTD_PATH
+```
+
+```bash
+./volt-test.sh daemon stop
+unset VOLT_VOLTD_PATH
+```
+
+The next interactive source run or `daemon start` uses TypeScript. Close the test shell to restore your usual environment. The override affects only detached starts from source, not npm or standalone installations, `daemon run --foreground`, login services or the [integration test selectors](#shared-daemon-integration-tests).
+
+## Manual foreground startup
+
+For debugging the daemon directly, use the same prerequisites. From `packages/daemon`, in Bash:
 
 ```sh
 node_exe=$(node -p 'process.execPath')
@@ -14,7 +70,7 @@ printf 'Development profile: %s\n' "$profile"
 cargo run --locked -- --agent-dir "$profile" -- "$node_exe" "$launcher"
 ```
 
-`--agent-dir` accepts an absolute path to a new or existing private profile. The parent directory must exist. On Unix, the profile and its `daemon` directory must belong to the current user and allow no group or other access (0700). Stop the current daemon before switching. Startup runs the configured worktree and scratch cleanup described below, even on the first launch with an existing profile.
+The source launcher passes `--agent-dir` and the worker command after `--` for you. For either launch method, use a new or existing private profile. For manual startup the path must be absolute and its parent must exist. On Unix, the profile and its `daemon` directory must belong to the current user and allow no group or other access (0700). Stop the current daemon before switching. Startup runs the configured worktree and scratch cleanup described below, even on the first launch with an existing profile.
 
 Long Unix socket paths fall back to a private runtime directory. The daemon runs in the foreground. Add `--service` after the profile to keep it running while idle and use the inherited login service environment as the Unix shell base. Otherwise it exits after five minutes without clients, paired devices or workers. A second shutdown signal forces exit. The command after `--` must be a trusted absolute executable followed by its fixed arguments. The daemon appends `daemon worker`. Without that command the control plane can run but cannot start conversations.
 
@@ -25,7 +81,7 @@ VOLT_CODING_AGENT_DIR="$profile" "$node_exe" "$launcher" daemon status
 VOLT_CODING_AGENT_DIR="$profile" "$node_exe" "$launcher" daemon stop
 ```
 
-`daemon status` reports the running daemon but exits 1 because `extension_missing` means phone access is unavailable. `daemon stop` should exit 0.
+Expect the [same status and exit code](#verify-rebuild-and-switch-back) as for automatic startup. `daemon stop` should exit 0.
 
 Both implementations use `daemon/voltd.lock` and the worker lifetime gate. A second starter probes the published endpoint for up to 500 ms. It exits 3 for an authenticated, healthy daemon, 5 for a proven protocol mismatch, or 6 when startup is still contended (#395). The Cargo version is the version reported in the pidfile and on the wire. The process tests check it against the source client.
 
