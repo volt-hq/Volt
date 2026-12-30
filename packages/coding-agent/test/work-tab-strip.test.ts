@@ -669,7 +669,7 @@ describe("work tab strip mouse", () => {
 		disposals.push(() => tui.stop());
 		tui.renderNow();
 		await terminal.waitForRender();
-		const y = terminal.getViewport().findIndex((line) => line.startsWith("[ Main ]"));
+		const y = terminal.getViewport().findIndex((line) => line.startsWith("[ Main ]".slice(0, width)));
 		expect(y).toBe(4);
 		const send = (button: number, x: number, end: "M" | "m") =>
 			terminal.sendInput(`\x1b[<${button};${x + 1};${y + 1}${end}`);
@@ -697,6 +697,30 @@ describe("work tab strip mouse", () => {
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(onOpenInspector).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		{ line: "[ Mai", id: MAIN_WORK_TAB },
+		{ line: "[ Main ] [", id: "work-0" },
+	])(
+		"keeps the clipped tab in '$line' clickable and underlines through its last visible letter",
+		async ({ line, id }) => {
+			const { terminal, rawWrites, send, onSelect } = await withTerminalContext(
+				{ TERM_PROGRAM: "ghostty", REDUCE_MOTION: "1" },
+				() => mount(line.length, "work-0"),
+			);
+			expect(terminal.getViewport()[4]).toBe(line);
+			const bracket = line.lastIndexOf("[");
+			send(35, bracket, "M");
+			await terminal.waitForRender();
+			expect(pointerShapes(rawWrites)).toEqual(["pointer"]);
+			for (let col = 0; col < line.length; col++) {
+				expect(terminal.getCellStyle(col, 4).underline).toBe(col > bracket);
+			}
+			send(0, bracket, "M");
+			send(0, bracket, "m");
+			expect(onSelect).toHaveBeenCalledExactlyOnceWith(id);
+		},
+	);
 
 	it("follows the agent count between editor and strip, then lets keyboard selection win inside the popup", async () => {
 		vi.stubEnv("REDUCE_MOTION", "1");

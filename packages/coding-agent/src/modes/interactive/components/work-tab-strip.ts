@@ -251,7 +251,13 @@ export class WorkTabStrip implements Component {
 		for (const tab of showTabs ? fitTabs(main, works, this.options.onOpenInspector, space) : []) {
 			if (start >= space) break;
 			const end = start + tabWidth(tab);
-			buttons.push({ x: start, y: 0, width: Math.min(end, space) - start, onPress: tab.onClick });
+			buttons.push({
+				x: start,
+				y: 0,
+				width: Math.min(end, space) - start,
+				hoverInset: { left: 1, right: end <= space ? 1 : 0 },
+				onPress: tab.onClick,
+			});
 			drawn.push(drawTab(tab));
 			running ||= tab.running === true;
 			start = end + 1;

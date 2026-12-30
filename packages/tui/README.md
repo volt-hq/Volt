@@ -322,7 +322,9 @@ Structural layout parents (`VStack`, `HStack`, `ScrollView`, `VirtualList`) do n
 
 #### Fullscreen hover feedback
 
-With passive mouse tracking, `TuiAltScreen` underlines the visible cells of a button or an OSC 8 link with an `openUrl` handler. For buttons drawn as `[ label ]`, the underline stays inside the brackets, but the brackets are still clickable. It toggles inverse video on text that's already underlined, leaving search matches and selected text alone. Visible fragments of one link on the same row highlight together. Wrapped rows and separate links with the same URL are independent.
+With passive mouse tracking, `TuiAltScreen` underlines the visible cells of a button or an OSC 8 link with an `openUrl` handler. It toggles inverse video on text that's already underlined, leaving search matches and selected text alone. Visible fragments of one link on the same row highlight together. Wrapped rows and separate links with the same URL are independent.
+
+By default, hover covers the whole button. Set `hoverInset: { left: 1, right: 1 }` on an `InlineButton` drawn as `[ label ]` to leave the brackets undecorated but clickable. Count cells from each edge of the registered span, before layout clipping. If the component already truncated the closing bracket, use `right: 0`. Even if the insets leave no cells to decorate, the whole button still responds to the pointer.
 
 A button with `onHover` supplies its own emphasis instead. Only a real move with no button held calls it. Scrolling or repainting can change the target under a stationary pointer without replaying the callback or undoing keyboard navigation. If a `handleMouse` handler gets the first chance to consume a press, the renderer withholds feedback for the fallback button or link. The actual press still bubbles if the handler declines it.
 
