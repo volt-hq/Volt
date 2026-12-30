@@ -54,10 +54,23 @@ describe("MultiSelectList", () => {
 		const many = Array.from({ length: 10 }, (_, index) => ({ value: `v${index}`, label: `Item ${index}` }));
 		const list = new MultiSelectList(tagTheme, { items: many, maxVisible: 3 });
 		list.handleInput(KEYS.pageDown);
-		const lines = list.render(30).lines.map(showTags);
-		assert.strictEqual(lines.length, 4);
-		assert.ok(lines[1]!.startsWith("<accent>› </accent><accent>[ ] </accent><accent>Item 2</accent>"), lines[1]);
-		assert.strictEqual(lines[3], "<muted>  (3/10)</muted>");
+		const firstPage = list.render(30).lines.map(showTags);
+		assert.strictEqual(firstPage.length, 4);
+		assert.ok(
+			firstPage[2]!.startsWith("<accent>› </accent><accent>[ ] </accent><accent>Item 2</accent>"),
+			firstPage[2],
+		);
+		assert.strictEqual(firstPage[3], "<muted>  (3/10)</muted>");
+
+		list.handleInput(KEYS.pageDown);
+		const secondPage = list.render(30).lines.map(showTags);
+		assert.strictEqual(secondPage.length, 4);
+		assert.ok(secondPage[0]!.includes("Item 2"), secondPage[0]);
+		assert.ok(
+			secondPage[2]!.startsWith("<accent>› </accent><accent>[ ] </accent><accent>Item 4</accent>"),
+			secondPage[2],
+		);
+		assert.strictEqual(secondPage[3], "<muted>  (5/10)</muted>");
 	});
 
 	it("keeps user checks and the cursor across updates unless the selected prop changes", () => {

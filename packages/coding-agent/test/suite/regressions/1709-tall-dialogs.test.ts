@@ -79,7 +79,7 @@ function question(
 	lines: number,
 ): { request: HostRequest; answers: string[]; hint: string } {
 	const text = numbered("line", lines).join("\n");
-	const selectorHint = "↑↓ navigate  enter select  escape/ctrl+c cancel";
+	const selectorHint = "↑↓ navigate   enter select    escape cancel";
 	switch (kind) {
 		case "select":
 			return {
