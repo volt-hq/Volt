@@ -7091,6 +7091,7 @@ export class InteractiveMode {
 			const selector = new SettingsSelectorComponent(
 				project(initialSettings),
 				{
+					requestRender: () => this.ui.requestRender(),
 					allowInput: (data) =>
 						!closed &&
 						(this.keybindings.matches(data, "tui.select.cancel")

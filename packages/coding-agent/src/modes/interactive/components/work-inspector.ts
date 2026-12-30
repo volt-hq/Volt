@@ -438,6 +438,7 @@ export class WorkInspector implements Component {
 	private readonly timer: ReturnType<typeof setInterval>;
 	private readonly detailView = createUiNodeView();
 	private list?: SelectList;
+	private listScrollTop = 0;
 	private mode: Mode = "list";
 	private selectedId?: string;
 	private notice?: string;
@@ -928,12 +929,15 @@ export class WorkInspector implements Component {
 			maxVisible,
 			{
 				selectedPrefix: (text) => theme.fg("accent", text),
-				selectedText: (text) => theme.bg("selectedBg", theme.fg("accent", text)),
+				selectedText: (text) => theme.fg("accent", text),
+				selectedRow: (text) => theme.bg("selectedBg", text),
 				description: (text) => theme.fg("muted", text),
 				scrollInfo: (text) => theme.fg("dim", text),
 				noMatch: (text) => theme.fg("muted", text),
 			},
+			{ requestRender: () => this.options.requestRender() },
 		);
+		this.list.setScrollTop(this.listScrollTop);
 		this.list.setSelectedIndex(items.findIndex((view) => view.item.workId === this.selectedId));
 		this.list.onSelectionChange = (item) => {
 			this.selectedId = item.value;
@@ -946,6 +950,7 @@ export class WorkInspector implements Component {
 		};
 		const listStartY = lines.length;
 		const listFrame = this.list.render(width);
+		this.listScrollTop = this.list.getScrollTop();
 		for (const line of listFrame.lines) lines.push(line);
 		const buttons = getInlineButtons(listFrame).map((button) => ({ ...button, y: button.y + listStartY }));
 		if (selected) {

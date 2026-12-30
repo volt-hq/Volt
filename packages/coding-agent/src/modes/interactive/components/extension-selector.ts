@@ -43,7 +43,9 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 	onInput?: () => void;
 	private options: string[];
 	private selectedIndex = 0;
+	private scrollTop = 0;
 	private maxVisible: number;
+	private tui: TUI | undefined;
 	private listContainer: Container;
 	private onSelectCallback: (option: string) => void;
 	private onCancelCallback: () => void;
@@ -66,6 +68,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		this.options = options;
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
+		this.tui = opts?.tui;
 		this.onToggleToolsExpanded = opts?.onToggleToolsExpanded;
 		this.acceptsInputAt = opts?.typingGuard === undefined ? undefined : Date.now() + opts.typingGuard.ignoreInputMs;
 		this.baseTitle = title;
@@ -157,12 +160,17 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		this.listContainer.clear();
 
 		const total = this.options.length;
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), total - this.maxVisible),
-		);
+		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
+		const maxStart = Math.max(0, total - this.maxVisible);
+		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
+		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
+		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
+			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
+		}
+		const startIndex = this.scrollTop;
 		const endIndex = Math.min(startIndex + this.maxVisible, total);
 
+		const hoverSelects = this.tui !== undefined;
 		for (let i = startIndex; i < endIndex; i++) {
 			const option = this.options[i]!;
 			const isSelected = i === this.selectedIndex;
@@ -173,7 +181,13 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 			const rowComponent: Component = {
 				invalidate: () => rowText.invalidate(),
 				render: (width: number): RenderFrame => {
-					const frame = rowText.render(width);
+					const rawFrame = rowText.render(width);
+					const frame = isSelected
+						? createRenderFrame(
+								rawFrame.lines.map((rowLine) => theme.bg("selectedBg", rowLine)),
+								rawFrame.images,
+							)
+						: rawFrame;
 					const buttons: InlineButton[] = [];
 					const onPress = () => {
 						this.onInput?.();
@@ -183,16 +197,29 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 						this.updateList();
 						this.onSelectCallback(option);
 					};
+					const onHover = hoverSelects
+						? () => {
+								const currentIndex = this.options.indexOf(option);
+								if (currentIndex === -1 || this.selectedIndex === currentIndex) return;
+								this.selectedIndex = currentIndex;
+								this.updateList();
+								this.tui?.requestRender();
+							}
+						: undefined;
 					for (let y = 0; y < frame.lines.length; y++) {
-						const endX = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
-						if (endX > 1) {
-							buttons.push({
-								x: 1,
-								y,
-								width: endX - 1,
-								...(y === 0 ? { hoverInset: { left: 2, right: 0 } } : {}),
-								onPress,
-							});
+						if (hoverSelects) {
+							if (width > 0) buttons.push({ x: 0, y, width, onPress, onHover });
+						} else {
+							const endX = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
+							if (endX > 1) {
+								buttons.push({
+									x: 1,
+									y,
+									width: endX - 1,
+									...(y === 0 ? { hoverInset: { left: 2, right: 0 } } : {}),
+									onPress,
+								});
+							}
 						}
 					}
 					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;

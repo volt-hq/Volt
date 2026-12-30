@@ -2372,6 +2372,7 @@ export class Editor implements Component, Focusable {
 		this.autocompletePrefix = suggestions.prefix;
 		this.autocompleteList = this.createAutocompleteList(suggestions.prefix, suggestions.items);
 		const list = this.autocompleteList;
+		list.requestRender = () => this.tui.requestRender();
 		list.onSelect = (selected) => {
 			if (this.autocompleteList !== list || this.autocompletePrefix === undefined) return;
 			this.applyAutocompleteSelection(selected, true);

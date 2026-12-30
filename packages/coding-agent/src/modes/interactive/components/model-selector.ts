@@ -13,11 +13,9 @@ import {
 	Text,
 	type TUI,
 	truncateToWidth,
-	visibleWidth,
 	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
-import { stripAnsi } from "../../../utils/ansi.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -69,6 +67,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	private activeModels: ModelItem[] = [];
 	private filteredModels: ModelItem[] = [];
 	private selectedIndex: number = 0;
+	private scrollTop: number = 0;
 	private current: ModelSelectorCatalog["current"];
 	private onSelectCallback: (model: RpcCatalogModel) => void;
 	private onCancelCallback: () => void;
@@ -212,6 +211,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 		this.activeModels = this.scope === "scoped" ? this.scopedModelItems : this.allModels;
 		const currentIndex = this.activeModels.findIndex((item) => isCurrent(this.current, item.model));
 		this.selectedIndex = currentIndex >= 0 ? currentIndex : 0;
+		this.scrollTop = 0;
 		this.filterModels(this.searchInput.getValue());
 	}
 
@@ -224,6 +224,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 				)
 			: this.activeModels;
 		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredModels.length - 1));
+		this.scrollTop = 0;
 		this.updateList();
 	}
 
@@ -236,10 +237,14 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	private updateList(): void {
 		this.listContainer.clear();
 
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredModels.length - this.maxVisible),
-		);
+		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
+		const maxStart = Math.max(0, this.filteredModels.length - this.maxVisible);
+		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
+		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
+		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
+			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
+		}
+		const startIndex = this.scrollTop;
 		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredModels.length);
 
 		// Show visible slice of filtered models
@@ -268,7 +273,13 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 			const rowComponent: Component = {
 				invalidate: () => text.invalidate(),
 				render: (width: number): RenderFrame => {
-					const frame = text.render(width);
+					const rawFrame = text.render(width);
+					const frame = isSelected
+						? createRenderFrame(
+								rawFrame.lines.map((rowLine) => theme.bg("selectedBg", rowLine)),
+								rawFrame.images,
+							)
+						: rawFrame;
 					const buttons: InlineButton[] = [];
 					const onPress = () => {
 						const currentIndex = this.filteredModels.indexOf(item);
@@ -277,19 +288,15 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 						this.updateList();
 						this.onSelectCallback(item.model);
 					};
+					const onHover = () => {
+						const currentIndex = this.filteredModels.indexOf(item);
+						if (currentIndex === -1 || this.selectedIndex === currentIndex) return;
+						this.selectedIndex = currentIndex;
+						this.updateList();
+						this.tui.requestRender();
+					};
 					for (let y = 0; y < frame.lines.length; y++) {
-						const plain = stripAnsi(frame.lines[y]!).trimEnd();
-						const rowWidth = Math.min(width, visibleWidth(plain));
-						if (rowWidth <= 0) continue;
-						const leftInset = y === 0 ? 2 : 0;
-						const rightInset = current && y === frame.lines.length - 1 && plain.endsWith(" ✓") ? 2 : 0;
-						buttons.push({
-							x: 0,
-							y,
-							width: rowWidth,
-							...(leftInset > 0 || rightInset > 0 ? { hoverInset: { left: leftInset, right: rightInset } } : {}),
-							onPress,
-						});
+						if (width > 0) buttons.push({ x: 0, y, width, onPress, onHover });
 					}
 					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 				},

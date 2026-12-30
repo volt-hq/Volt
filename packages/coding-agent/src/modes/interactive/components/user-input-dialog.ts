@@ -300,15 +300,17 @@ export class UserInputDialog implements Component, Focusable {
 				lines.push((index === 0 ? prefix : "  ") + line);
 			}
 		};
-		const addChoice = (label: string, description: string, selected: boolean, onPress?: () => void) => {
+		const addChoice = (
+			label: string,
+			description: string,
+			selected: boolean,
+			onPress?: () => void,
+			onHover?: () => void,
+		) => {
 			if (selected) anchor = lines.length;
 			const start = lines.length;
 			addText(theme.fg(selected ? "accent" : "text", selected ? theme.bold(label) : label), selected ? "› " : "  ");
 			if (description) addText(theme.fg("muted", description));
-			const contentWidths: number[] = [];
-			for (let i = start; i < lines.length; i++) {
-				contentWidths.push(Math.min(panelWidth, visibleWidth(lines[i]!)));
-			}
 			if (selected) {
 				for (let i = start; i < lines.length; i++) {
 					lines[i] = theme.bg(
@@ -317,17 +319,14 @@ export class UserInputDialog implements Component, Focusable {
 					);
 				}
 			}
-			if (onPress) {
+			if (onPress && panelWidth > 0) {
 				for (let i = start; i < lines.length; i++) {
-					const rowWidth = Math.min(panelWidth, visibleWidth(lines[i]!));
-					if (rowWidth <= 0) continue;
-					const rightInset = Math.max(0, rowWidth - contentWidths[i - start]!);
 					bodyButtons.push({
 						x: 0,
 						y: i,
-						width: rowWidth,
-						hoverInset: { left: 2, right: rightInset },
+						width: panelWidth,
 						onPress,
+						...(onHover === undefined ? {} : { onHover }),
 					});
 				}
 			}
@@ -352,13 +351,30 @@ export class UserInputDialog implements Component, Focusable {
 						this.focused = this._focused;
 						this.tui.requestRender();
 					},
+					() => {
+						if (this.completed || !this.review || this.reviewIndex === index) return;
+						this.reviewIndex = index;
+						this.followSelection = false;
+						this.tui.requestRender();
+					},
 				);
 			});
-			addChoice("Submit answers", "", this.reviewIndex === this.drafts.length, () => {
-				if (this.completed || !this.review) return;
-				this.reviewIndex = this.drafts.length;
-				this.finish("answered");
-			});
+			addChoice(
+				"Submit answers",
+				"",
+				this.reviewIndex === this.drafts.length,
+				() => {
+					if (this.completed || !this.review) return;
+					this.reviewIndex = this.drafts.length;
+					this.finish("answered");
+				},
+				() => {
+					if (this.completed || !this.review || this.reviewIndex === this.drafts.length) return;
+					this.reviewIndex = this.drafts.length;
+					this.followSelection = false;
+					this.tui.requestRender();
+				},
+			);
 		} else {
 			addText(theme.bold(theme.fg("text", question.question)));
 			lines.push("");
@@ -387,6 +403,20 @@ export class UserInputDialog implements Component, Focusable {
 							this.focused = this._focused;
 							this.tui.requestRender();
 						},
+						() => {
+							if (
+								this.completed ||
+								this.review ||
+								this.editing ||
+								this.questionIndex !== renderedQuestionIndex ||
+								this.draft.selected === index
+							) {
+								return;
+							}
+							this.draft.selected = index;
+							this.followSelection = false;
+							this.tui.requestRender();
+						},
 					);
 				});
 				addChoice(
@@ -402,6 +432,20 @@ export class UserInputDialog implements Component, Focusable {
 						this.editing = "custom";
 						this.followSelection = true;
 						this.focused = this._focused;
+						this.tui.requestRender();
+					},
+					() => {
+						if (
+							this.completed ||
+							this.review ||
+							this.editing ||
+							this.questionIndex !== renderedQuestionIndex ||
+							this.draft.selected === question.options.length
+						) {
+							return;
+						}
+						this.draft.selected = question.options.length;
+						this.followSelection = false;
 						this.tui.requestRender();
 					},
 				);

@@ -160,6 +160,7 @@ export interface SettingsEdit {
 export interface SettingsCallbacks {
 	/** Check before the list advances a choice, including in an open submenu. */
 	allowInput?: (data: string) => boolean;
+	requestRender?: () => void;
 	onEdit: (edit: SettingsEdit) => void;
 	onAutoCompactChange: SettingChange<boolean>;
 	onCompactionThresholdChange: SettingChange<number>;
@@ -215,6 +216,7 @@ function settingsList(
 	onEdit: SettingsCallbacks["onEdit"],
 	onCancel: () => void,
 	kind: SettingsEdit["list"],
+	requestRender?: () => void,
 ): SettingsList {
 	let issued = 0;
 	let lastWarningsReadback = 0;
@@ -282,7 +284,7 @@ function settingsList(
 			});
 		},
 		onCancel,
-		{ enableSearch: kind === "main" },
+		{ enableSearch: kind === "main", ...(requestRender ? { requestRender } : {}) },
 	);
 	if (kind === "warnings") {
 		// A failed readback can mark the other row unverified before its first edit.
@@ -324,6 +326,7 @@ function warningSettings(config: SettingsConfig, callbacks: SettingsCallbacks, o
 		callbacks.onEdit,
 		onCancel,
 		"warnings",
+		callbacks.requestRender,
 	);
 }
 
@@ -338,6 +341,7 @@ class SelectSubmenu extends Container {
 		onSelect: (value: string) => void,
 		onCancel: () => void,
 		onSelectionChange?: (value: string) => void,
+		requestRender?: () => void,
 	) {
 		super();
 
@@ -354,12 +358,10 @@ class SelectSubmenu extends Container {
 		this.addChild(new Spacer(1));
 
 		// Select list
-		this.selectList = new SelectList(
-			options,
-			Math.min(options.length, 10),
-			getSelectListTheme(),
-			SETTINGS_SUBMENU_SELECT_LIST_LAYOUT,
-		);
+		this.selectList = new SelectList(options, Math.min(options.length, 10), getSelectListTheme(), {
+			...SETTINGS_SUBMENU_SELECT_LIST_LAYOUT,
+			...(requestRender ? { requestRender } : {}),
+		});
 
 		// Pre-select current value
 		const currentIndex = options.findIndex((o) => o.value === currentValue);
@@ -554,6 +556,8 @@ export class SettingsSelectorComponent extends Container {
 						currentValue,
 						done,
 						() => done(),
+						undefined,
+						callbacks.requestRender,
 					),
 			},
 			{
@@ -580,6 +584,8 @@ export class SettingsSelectorComponent extends Container {
 						currentValue,
 						done,
 						() => done(),
+						undefined,
+						callbacks.requestRender,
 					),
 			},
 			{
@@ -646,6 +652,7 @@ export class SettingsSelectorComponent extends Container {
 							this.themeBeforePreview ??= getCurrentThemeName() ?? currentValue;
 							callbacks.onThemePreview?.(value);
 						},
+						callbacks.requestRender,
 					);
 				},
 			},
@@ -901,6 +908,7 @@ export class SettingsSelectorComponent extends Container {
 			callbacks.onEdit,
 			callbacks.onCancel,
 			"main",
+			callbacks.requestRender,
 		);
 
 		this.handleInput = (data) => {

@@ -26,6 +26,7 @@ export interface SettingItem {
 export interface SettingsListTheme {
 	label: (text: string, selected: boolean) => string;
 	value: (text: string, selected: boolean) => string;
+	selectedRow?: (text: string) => string;
 	description: (text: string) => string;
 	cursor: string;
 	hint: (text: string) => string;
@@ -34,6 +35,7 @@ export interface SettingsListTheme {
 
 export interface SettingsListOptions {
 	enableSearch?: boolean;
+	requestRender?: () => void;
 }
 
 export class SettingsList implements Component {
@@ -41,11 +43,13 @@ export class SettingsList implements Component {
 	private filteredItems: SettingItem[];
 	private theme: SettingsListTheme;
 	private selectedIndex = 0;
+	private scrollTop = 0;
 	// A caller can reconcile the displayed item in place without losing the next step in a cycle.
 	private readonly choices = new Map<SettingItem, string>();
 	private maxVisible: number;
 	private onChange: (id: string, newValue: string) => void;
 	private onCancel: () => void;
+	private requestRender: (() => void) | undefined;
 	private searchInput?: Input;
 	private searchEnabled: boolean;
 
@@ -67,6 +71,7 @@ export class SettingsList implements Component {
 		this.theme = theme;
 		this.onChange = onChange;
 		this.onCancel = onCancel;
+		this.requestRender = options.requestRender;
 		this.searchEnabled = options.enableSearch ?? false;
 		if (this.searchEnabled) {
 			this.searchInput = new Input();
@@ -119,11 +124,14 @@ export class SettingsList implements Component {
 			return createRenderFrame(lines);
 		}
 
-		// Calculate visible range with scrolling
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), displayItems.length - this.maxVisible),
-		);
+		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
+		const maxStart = Math.max(0, displayItems.length - this.maxVisible);
+		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
+		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
+		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
+			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
+		}
+		const startIndex = this.scrollTop;
 		const endIndex = Math.min(startIndex + this.maxVisible, displayItems.length);
 
 		// Calculate max label width for alignment
@@ -133,6 +141,7 @@ export class SettingsList implements Component {
 		);
 
 		// Render visible items
+		const hoverSelects = this.requestRender !== undefined;
 		for (let i = startIndex; i < endIndex; i++) {
 			const item = displayItems[i];
 			if (!item) continue;
@@ -161,14 +170,29 @@ export class SettingsList implements Component {
 
 			const rowY = lines.length;
 			const rendered = truncateToWidth(prefix + labelText + separator + valueText, width);
-			lines.push(rendered);
-			const rowWidth = Math.min(width, visibleWidth(rendered));
+			if (isSelected && this.theme.selectedRow) {
+				const padded = rendered + " ".repeat(Math.max(0, width - visibleWidth(rendered)));
+				lines.push(this.theme.selectedRow(padded));
+			} else {
+				lines.push(rendered);
+			}
+			const rowWidth = hoverSelects ? width : Math.min(width, visibleWidth(rendered));
 			if (rowWidth > 0) {
 				buttons.push({
 					x: 0,
 					y: rowY,
 					width: rowWidth,
-					hoverInset: { left: visibleWidth(prefix), right: 0 },
+					...(hoverSelects
+						? {
+								onHover: () => {
+									const currentList = this.searchEnabled ? this.filteredItems : this.items;
+									const currentIndex = currentList.indexOf(item);
+									if (currentIndex === -1 || this.selectedIndex === currentIndex) return;
+									this.selectedIndex = currentIndex;
+									this.requestRender?.();
+								},
+							}
+						: { hoverInset: { left: visibleWidth(prefix), right: 0 } }),
 					onPress: () => {
 						const currentList = this.searchEnabled ? this.filteredItems : this.items;
 						const currentIndex = currentList.indexOf(item);
@@ -275,6 +299,7 @@ export class SettingsList implements Component {
 	private applyFilter(query: string): void {
 		this.filteredItems = fuzzyFilter(this.items, query, (item) => item.label);
 		this.selectedIndex = 0;
+		this.scrollTop = 0;
 	}
 
 	private addHintLine(lines: string[], width: number): void {

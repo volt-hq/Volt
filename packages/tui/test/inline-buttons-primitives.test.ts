@@ -130,6 +130,48 @@ describe("Slice 2 shared TUI inline button primitives", () => {
 		assert.deepEqual(selected, ["beta"]);
 	});
 
+	it("SelectList and SettingsList move selection on hover when requestRender is wired", () => {
+		let renders = 0;
+		const list = new SelectList(
+			[
+				{ value: "one", label: "One" },
+				{ value: "two", label: "Two" },
+			],
+			4,
+			{ ...defaultSelectListTheme, selectedRow: (text) => `[ROW:${text}]` },
+			{ requestRender: () => renders++ },
+		);
+		const listButtons = getInlineButtons(list.render(20));
+		listButtons[1]!.onHover?.();
+		assert.equal(list.getSelectedItem()?.value, "two");
+		assert.equal(renders, 1);
+		assert.ok(list.render(20).lines[1]?.startsWith("[ROW:"));
+
+		let settingsRenders = 0;
+		const settings = new SettingsList(
+			[
+				{ id: "a", label: "Alpha", currentValue: "1", values: ["1", "2"] },
+				{ id: "b", label: "Beta", currentValue: "x", values: ["x", "y"] },
+			],
+			4,
+			{
+				label: (text) => text,
+				value: (text) => text,
+				selectedRow: (text) => `[ROW:${text}]`,
+				description: (text) => text,
+				cursor: "> ",
+				hint: (text) => text,
+			},
+			() => {},
+			() => {},
+			{ requestRender: () => settingsRenders++ },
+		);
+		const settingsButtons = getInlineButtons(settings.render(30));
+		settingsButtons[1]!.onHover?.();
+		assert.equal(settingsRenders, 1);
+		assert.ok(settings.render(30).lines[1]?.startsWith("[ROW:> Beta"));
+	});
+
 	it("SettingsList attaches buttons only on setting rows and activates clicked items", () => {
 		const changes: Array<[string, string]> = [];
 		const settings = new SettingsList(
