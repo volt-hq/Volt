@@ -23,7 +23,7 @@ import { stripAnsi } from "../../../utils/ansi.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
-import { keyPillButton, keyText, pillHoverStyle, rawKeyHint } from "./keybinding-hints.ts";
+import { keyPillButton, pillHoverStyle, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
 
 export interface ExtensionSelectorOptions {
 	tui?: TUI;
@@ -117,7 +117,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		const parts: Array<{ text: string; onPress?: () => void }> = [
 			{ text: rawKeyHint("↑↓", "navigate") },
 			{
-				text: keyPillButton(keyText("tui.select.confirm"), "select"),
+				text: keyPillButton(primaryKeyText("tui.select.confirm"), "select"),
 				onPress: () => {
 					this.onInput?.();
 					const selected = this.options[this.selectedIndex];
@@ -125,7 +125,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 				},
 			},
 			{
-				text: keyPillButton(keyText("tui.select.cancel"), "cancel"),
+				text: keyPillButton(primaryKeyText("tui.select.cancel"), "cancel"),
 				onPress: () => {
 					this.onInput?.();
 					this.onCancelCallback();

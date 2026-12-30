@@ -607,13 +607,13 @@ describe("Plan TUI components", () => {
 				/←\/→ choose {2}enter confirm {2}up\/down scroll {2}pageUp\/pageDown page {2}escape back/,
 			);
 		}
-		// Too narrow for one row, the buttons wrap; moving the selection does not reflow them.
+		// Too narrow for one row, actions switch to a vertical list; moving the selection does not reflow them.
 		const narrow = createDetails(readyPlan(), 36);
 		const before = plain(narrow.render(40).lines);
-		expect(before).toMatch(/\[ Execute Plan \]\n +Execute Plan & Clear Context *\n +Change Plan/);
+		expect(before).toMatch(/› Execute Plan *\n +Execute Plan & Clear Context *\n +Change Plan/);
 		narrow.handleInput("\u001b[C");
 		const after = plain(narrow.render(40).lines);
-		expect(after).toMatch(/Execute Plan *\n \[ Execute Plan & Clear Context \]\n +Change Plan/);
+		expect(after).toMatch(/Execute Plan *\n › Execute Plan & Clear Context *\n +Change Plan/);
 		expect(after.split("\n")).toHaveLength(before.split("\n").length);
 
 		const completed = plain(createDetails(finishedPlan("completed"), 36).render(120).lines);

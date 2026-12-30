@@ -112,12 +112,17 @@ export function keyPillButton(key: string, label: string): string {
 	return theme.bg("userMessageBg", ` ${theme.fg("muted", key)} ${theme.fg("text", label)} `);
 }
 
+/** Transparent bracketed button for multi-row/wrapping action bars (e.g. `[ Esc cancel ]`). */
+export function keyBracketButton(key: string, label: string): string {
+	return `${theme.fg("borderMuted", "[")} ${theme.fg("muted", key)} ${theme.fg("text", label)} ${theme.fg("borderMuted", "]")}`;
+}
+
 /** Hover fill for filled pill buttons and interactive chrome triggers. */
 export function pillHoverStyle(text: string): string {
 	return theme.bg("selectedBg", theme.fg("accent", text));
 }
 
-/** Hover fill for an already-selected active pill button. */
+/** Hover fill for an already-selected active pill button (underline keeps it visible on light themes too). */
 export function activePillHoverStyle(text: string): string {
-	return theme.bg("selectedBg", theme.bold(theme.fg("borderAccent", text)));
+	return theme.bg("selectedBg", theme.bold(theme.underline(theme.fg("borderAccent", text))));
 }

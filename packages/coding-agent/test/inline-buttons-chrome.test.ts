@@ -166,10 +166,17 @@ describe("Slice 2 conversation chrome & transcript inline buttons", () => {
 		try {
 			await terminal.waitForRender();
 			const row0 = terminal.getViewport()[0]!;
-			click(terminal, row0.indexOf("claude-sonnet-4") + 2, 0);
+			expect(row0).toContain("claude-sonnet-4 ▾");
+			expect(row0).toContain("high ▾");
+			expect(row0).not.toContain("fast ▾");
+			// Clicking on the disclosure caret itself activates the model/thinking pickers.
+			click(terminal, row0.indexOf("claude-sonnet-4 ▾") + "claude-sonnet-4 ".length, 0);
 			click(terminal, row0.indexOf("fast") + 1, 0);
-			click(terminal, row0.indexOf("high") + 1, 0);
+			click(terminal, row0.indexOf("high ▾") + "high ".length, 0);
 			expect(events).toEqual(["model", "fast", "thinking"]);
+			// Narrow width drops decorative carets before dropping fast · high.
+			const narrowLine = footer.render(11).lines[0]!;
+			expect(narrowLine.replace(/\x1b\[[0-9;]*m/g, "")).toContain("fast · high");
 		} finally {
 			tui.stop({ preserveScreen: true });
 		}

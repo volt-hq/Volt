@@ -40,7 +40,7 @@ import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { assistantFailureText } from "./assistant-message.ts";
-import { keyDisplayText, keyPillButton, pillHoverStyle } from "./keybinding-hints.ts";
+import { keyBracketButton, keyDisplayText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 
 /** A live `work/<workId>` value: present while this host's executor runs the work. */
 export type LiveWorkValue = Extract<LiveValue, { kind: "work" }>;
@@ -1267,11 +1267,14 @@ export class WorkInspector implements Component {
 		const entries: Array<{ rendered: string; onPress?: () => void }> = [];
 		for (const item of items) {
 			const actions = typeof item.keys === "string" ? [item.keys] : item.keys;
-			const keys = actions.map(keyDisplayText).filter(Boolean).join(" / ");
+			const keys = actions
+				.map((action) => primaryKeyText(action, { capitalize: true }))
+				.filter(Boolean)
+				.join(" / ");
 			if (!keys) continue;
 			entries.push(
 				item.onPress
-					? { rendered: keyPillButton(keys, item.description), onPress: item.onPress }
+					? { rendered: keyBracketButton(keys, item.description), onPress: item.onPress }
 					: { rendered: theme.fg("dim", `${keys} ${item.description}`) },
 			);
 		}

@@ -217,8 +217,14 @@ export class FooterComponent implements Component {
 				: "";
 		const thinkingValue = activeModel?.reasoning ? view.thinkingLevel || "off" : "";
 		const thinkingSep = activeModel?.reasoning ? theme.fg("dim", " · ") : "";
-		const thinking = activeModel?.reasoning ? `${thinkingSep}${theme.fg("dim", thinkingValue)}` : "";
-		const model = theme.fg("text", modelName);
+		const modelCaret = this.actions?.onSelectModel ? theme.fg("dim", " ▾") : "";
+		const thinkingCaret = activeModel?.reasoning && this.actions?.onSelectThinking ? theme.fg("dim", " ▾") : "";
+		const bareModel = theme.fg("text", modelName);
+		const model = `${bareModel}${modelCaret}`;
+		const bareThinkingLabel = activeModel?.reasoning ? theme.fg("dim", thinkingValue) : "";
+		const thinkingLabel = activeModel?.reasoning ? `${bareThinkingLabel}${thinkingCaret}` : "";
+		const thinking = activeModel?.reasoning ? `${thinkingSep}${thinkingLabel}` : "";
+		const bareThinking = activeModel?.reasoning ? `${thinkingSep}${bareThinkingLabel}` : "";
 		const fastLabel = theme.bold(theme.fg("warning", "fast"));
 		const fastSep = fastModeEnabled ? theme.fg("dim", " · ") : "";
 		const fast = fastModeEnabled ? `${fastSep}${fastLabel}` : "";
@@ -236,11 +242,12 @@ export class FooterComponent implements Component {
 		let thinkingSpan: { offset: number; width: number } | undefined = activeModel?.reasoning
 			? {
 					offset: visibleWidth(provider) + visibleWidth(model) + visibleWidth(fast) + visibleWidth(thinkingSep),
-					width: visibleWidth(thinkingValue),
+					width: visibleWidth(thinkingLabel),
 				}
 			: undefined;
 		if (visibleWidth(modelSide) >= width) {
 			const modelWithoutProvider = `${model}${fast}${thinking}`;
+			const bareModelSide = `${bareModel}${fast}${bareThinking}`;
 			if (visibleWidth(modelWithoutProvider) < width) {
 				modelSide = modelWithoutProvider;
 				modelSpan = { offset: 0, width: visibleWidth(model) };
@@ -250,18 +257,31 @@ export class FooterComponent implements Component {
 				thinkingSpan = activeModel?.reasoning
 					? {
 							offset: visibleWidth(model) + visibleWidth(fast) + visibleWidth(thinkingSep),
-							width: visibleWidth(thinkingValue),
+							width: visibleWidth(thinkingLabel),
+						}
+					: undefined;
+			} else if (visibleWidth(bareModelSide) < width) {
+				// Drop decorative picker carets before truncating the model or dropping thinking.
+				modelSide = bareModelSide;
+				modelSpan = { offset: 0, width: visibleWidth(bareModel) };
+				fastSpan = fastModeEnabled
+					? { offset: visibleWidth(bareModel) + visibleWidth(fastSep), width: visibleWidth(fastLabel) }
+					: undefined;
+				thinkingSpan = activeModel?.reasoning
+					? {
+							offset: visibleWidth(bareModel) + visibleWidth(fast) + visibleWidth(thinkingSep),
+							width: visibleWidth(bareThinkingLabel),
 						}
 					: undefined;
 			} else if (fastModeEnabled) {
-				const fastAndThinking = `${fastLabel}${thinking}`;
+				const fastAndThinking = `${fastLabel}${bareThinking}`;
 				if (visibleWidth(fastAndThinking) > width) {
 					modelSide = truncateToWidth(fastLabel, width, "");
 					modelSpan = undefined;
 					fastSpan = { offset: 0, width: visibleWidth(modelSide) };
 					thinkingSpan = undefined;
 				} else {
-					const suffix = `${fast}${thinking}`;
+					const suffix = `${fast}${bareThinking}`;
 					if (visibleWidth(suffix) >= width) {
 						modelSide = fastAndThinking;
 						modelSpan = undefined;
@@ -269,12 +289,12 @@ export class FooterComponent implements Component {
 						thinkingSpan = activeModel?.reasoning
 							? {
 									offset: visibleWidth(fastLabel) + visibleWidth(thinkingSep),
-									width: visibleWidth(thinkingValue),
+									width: visibleWidth(bareThinkingLabel),
 								}
 							: undefined;
 					} else {
 						const modelWidth = width - visibleWidth(suffix);
-						const fittedModel = truncateToWidth(model, modelWidth, "");
+						const fittedModel = truncateToWidth(bareModel, modelWidth, "");
 						modelSide = `${fittedModel}${suffix}`;
 						modelSpan = { offset: 0, width: visibleWidth(fittedModel) };
 						fastSpan = {
@@ -284,14 +304,14 @@ export class FooterComponent implements Component {
 						thinkingSpan = activeModel?.reasoning
 							? {
 									offset: visibleWidth(fittedModel) + visibleWidth(fast) + visibleWidth(thinkingSep),
-									width: visibleWidth(thinkingValue),
+									width: visibleWidth(bareThinkingLabel),
 								}
 							: undefined;
 					}
 				}
 			} else {
-				modelSide = truncateToWidth(modelWithoutProvider, width, "");
-				const rawModelWidth = visibleWidth(model);
+				modelSide = truncateToWidth(bareModelSide, width, "");
+				const rawModelWidth = visibleWidth(bareModel);
 				const shownWidth = visibleWidth(modelSide);
 				modelSpan = shownWidth > 0 ? { offset: 0, width: Math.min(rawModelWidth, shownWidth) } : undefined;
 				fastSpan = undefined;
@@ -300,7 +320,7 @@ export class FooterComponent implements Component {
 					activeModel?.reasoning && shownWidth > thinkingOffset
 						? {
 								offset: thinkingOffset,
-								width: Math.min(visibleWidth(thinkingValue), shownWidth - thinkingOffset),
+								width: Math.min(visibleWidth(bareThinkingLabel), shownWidth - thinkingOffset),
 							}
 						: undefined;
 			}

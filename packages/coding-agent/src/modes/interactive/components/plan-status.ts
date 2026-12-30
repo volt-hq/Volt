@@ -15,14 +15,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { PlanningState, PlanPhase, PlanState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import {
-	activePillHoverStyle,
-	keyPillButton,
-	keyText,
-	pillHoverStyle,
-	primaryKeyText,
-	rawKeyHint,
-} from "./keybinding-hints.ts";
+import { activePillHoverStyle, keyText, pillHoverStyle, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
 import {
 	appendPlanItemLines,
 	appendPlanOutcomeLines,
@@ -283,50 +276,69 @@ export interface PlanActionRows {
 }
 
 /**
- * Plan actions as one row of buttons, wrapped onto further rows where they do
- * not fit `width`. The selected button is bracketed and the others pad to the
- * same width, so moving the selection never reflows the rows.
+ * Plan actions as one horizontal row of filled pills when all fit `width`,
+ * switching to a full-width vertical selector list in narrow panes so filled
+ * pills never wrap into vertically touching blocks.
  */
 export function renderPlanActionRows(
 	actions: ReadonlyArray<PlanActionItem>,
 	selected: number,
 	width: number,
 ): PlanActionRows {
+	const safeWidth = Math.max(0, width);
+	const singleRowWidth = actions.reduce(
+		(total, item, index) => total + visibleWidth(item.label) + 4 + (index > 0 ? 1 : 0),
+		0,
+	);
+	if (actions.length <= 1 || singleRowWidth <= safeWidth) {
+		const buttons: PlanActionButtonLayout[] = [];
+		let row = "";
+		let rowWidth = 0;
+		for (const [index, item] of actions.entries()) {
+			const isSelected = index === selected;
+			const cell = isSelected
+				? theme.bg("selectedBg", theme.bold(theme.fg("accent", `[ ${item.label} ]`)))
+				: theme.bg("userMessageBg", theme.fg("text", `  ${item.label}  `));
+			const cellWidth = visibleWidth(cell);
+			if (rowWidth > 0) {
+				row += " ";
+				rowWidth += 1;
+			}
+			const startCol = rowWidth;
+			row += cell;
+			rowWidth += cellWidth;
+			if (safeWidth > startCol) {
+				buttons.push({
+					x: startCol,
+					y: 0,
+					width: Math.min(cellWidth, Math.max(0, safeWidth - startCol)),
+					index,
+					action: item.action,
+				});
+			}
+		}
+		return {
+			rows: rowWidth > 0 ? [truncateToWidth(row, safeWidth, "")] : [],
+			selectedRow: 0,
+			buttons,
+		};
+	}
+
 	const rows: string[] = [];
 	const buttons: PlanActionButtonLayout[] = [];
-	let row = "";
-	let rowWidth = 0;
 	let selectedRow = 0;
 	for (const [index, item] of actions.entries()) {
 		const isSelected = index === selected;
-		const cell = isSelected
-			? theme.bg("selectedBg", theme.bold(theme.fg("accent", `[ ${item.label} ]`)))
-			: theme.bg("userMessageBg", theme.fg("text", `  ${item.label}  `));
-		const cellWidth = visibleWidth(cell);
-		if (rowWidth > 0 && rowWidth + 1 + cellWidth > width) {
-			rows.push(truncateToWidth(row, width, ""));
-			row = "";
-			rowWidth = 0;
+		const content = isSelected
+			? truncateToWidth(`${theme.fg("accent", "› ")}${theme.bold(theme.fg("accent", item.label))}`, safeWidth, "…")
+			: truncateToWidth(`  ${theme.fg("text", item.label)}`, safeWidth, "…");
+		const padded = content + " ".repeat(Math.max(0, safeWidth - visibleWidth(content)));
+		rows.push(isSelected ? theme.bg("selectedBg", padded) : padded);
+		if (safeWidth > 0) {
+			buttons.push({ x: 0, y: index, width: safeWidth, index, action: item.action });
 		}
-		if (rowWidth > 0) {
-			row += " ";
-			rowWidth += 1;
-		}
-		const startCol = rowWidth;
-		row += cell;
-		rowWidth += cellWidth;
-		if (width > startCol) {
-			buttons.push({
-				x: startCol,
-				y: rows.length,
-				width: Math.min(cellWidth, Math.max(0, width - startCol)),
-				index,
-				action: item.action,
-			});
-		}
-		if (isSelected) selectedRow = rows.length;
+		if (isSelected) selectedRow = index;
 	}
-	if (rowWidth > 0) rows.push(truncateToWidth(row, width, ""));
 	return { rows, selectedRow, buttons };
 }
 
@@ -348,9 +360,8 @@ function buildPlanChooserHint(
 	let backSpan: { x: number; width: number } | undefined;
 	if (options.back) {
 		const prefix = hints.join("  ");
-		const backHint = keyPillButton(primaryKeyText("tui.select.cancel"), "back");
-		// Single space before the pill plus the pill's own leading pad keeps two spaces before the key text.
-		const sep = prefix.length > 0 ? " " : "";
+		const backHint = `${theme.fg("muted", primaryKeyText("tui.select.cancel"))} ${theme.fg("text", "back")}`;
+		const sep = prefix.length > 0 ? "  " : "";
 		const startX = visibleWidth(prefix) + sep.length;
 		const spanWidth = Math.min(visibleWidth(backHint), Math.max(0, width - startX));
 		if (spanWidth > 0) backSpan = { x: startX, width: spanWidth };

@@ -29,7 +29,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import type { DraftImageAttachment } from "../draft-image-attachments.ts";
-import { keyDisplayText, keyPillButton, pillHoverStyle } from "./keybinding-hints.ts";
+import { keyPillButton, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 
 const LIGHTBOX_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
@@ -297,16 +297,16 @@ export class ImageLightbox implements Component {
 		const footerItems: Array<{ text: string; onPress: () => void }> = [];
 		if (this.items.length > 1) {
 			footerItems.push({
-				text: keyPillButton(keyDisplayText("tui.select.left"), "prev"),
+				text: keyPillButton(primaryKeyText("tui.select.left", { capitalize: true }), "prev"),
 				onPress: () => this.stepImage(-1),
 			});
 			footerItems.push({
-				text: keyPillButton(keyDisplayText("tui.select.right"), "next"),
+				text: keyPillButton(primaryKeyText("tui.select.right", { capitalize: true }), "next"),
 				onPress: () => this.stepImage(1),
 			});
 		}
 		footerItems.push({
-			text: keyPillButton(keyDisplayText("tui.select.cancel"), "close"),
+			text: keyPillButton(primaryKeyText("tui.select.cancel", { capitalize: true }), "close"),
 			onPress: () => this.options.onClose(),
 		});
 		const footerSep = "  ";

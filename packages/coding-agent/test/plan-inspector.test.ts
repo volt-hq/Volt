@@ -273,7 +273,7 @@ describe("PlanInspectorComponent", () => {
 		const inspector = createInspector(planning("ready"), { actions });
 		inspector.setViewportRows(7);
 		let output = text(inspector, 48);
-		expect(output).toContain("[ Execute Plan ]");
+		expect(output).toContain("› Execute Plan");
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["retain_context"]);
 
@@ -281,7 +281,7 @@ describe("PlanInspectorComponent", () => {
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["retain_context"]);
 		output = text(inspector, 48);
-		expect(output).toContain("[ Execute Plan & Clear Context ]");
+		expect(output).toContain("› Execute Plan & Clear Context");
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["retain_context", "new_session"]);
 
@@ -306,7 +306,7 @@ describe("PlanInspectorComponent", () => {
 		// Room for one button row and the hint: the selected button's row shows, the others do not.
 		narrow.setViewportRows(5);
 		const output = text(narrow, 48);
-		expect(output).toContain("[ Change Plan ]");
+		expect(output).toContain("› Change Plan");
 		expect(output).not.toContain("Execute Plan & Clear Context");
 		expect(output).toContain("choose");
 		narrow.handleInput("\r");
@@ -912,7 +912,7 @@ describe("PlanInspectorComponent", () => {
 		const inspector = createInspector(planning("ready"), { actions });
 		inspector.handleInput("\x1b[C");
 		inspector.handleInput("\x1b[C");
-		expect(text(inspector)).toContain("[ Change Plan ]");
+		expect(text(inspector)).toContain("› Change Plan");
 
 		inspector.setPlanning(planning("completed"));
 		const output = text(inspector);
@@ -1043,21 +1043,23 @@ describe("PlanInspectorComponent", () => {
 		try {
 			await terminal.waitForRender();
 			const lines = terminal.getViewport();
-			const actionRow = lines.findIndex((line) => line.includes("Execute Plan"));
-			expect(actionRow).toBeGreaterThan(0);
-			const clearCol = lines[actionRow]!.indexOf("Execute Plan & Clear Context");
+			const executeRow = lines.findIndex((line) => line.includes("› Execute Plan"));
+			const clearRow = lines.findIndex((line) => line.includes("Execute Plan & Clear Context"));
+			expect(executeRow).toBeGreaterThan(0);
+			expect(clearRow).toBeGreaterThan(executeRow);
+			const clearCol = lines[clearRow]!.indexOf("Execute Plan & Clear Context");
 			expect(clearCol).toBeGreaterThanOrEqual(0);
 			// Hover does not shift keyboard selection.
-			terminal.sendInput(`\x1b[<35;${clearCol + 2};${actionRow + 1}M`);
+			terminal.sendInput(`\x1b[<35;${clearCol + 2};${clearRow + 1}M`);
 			await terminal.waitForRender();
-			expect(terminal.getViewport()[actionRow]).toContain("[ Execute Plan ]");
+			expect(terminal.getViewport()[executeRow]).toContain("› Execute Plan");
 			// Click Execute Plan & Clear Context.
-			terminal.sendInput(`\x1b[<0;${clearCol + 2};${actionRow + 1}M`);
-			terminal.sendInput(`\x1b[<0;${clearCol + 2};${actionRow + 1}m`);
+			terminal.sendInput(`\x1b[<0;${clearCol + 2};${clearRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${clearCol + 2};${clearRow + 1}m`);
 			expect(actions).toEqual(["new_session"]);
 
 			// Stale button registration from previous phase must be ignored.
-			const staleButton = tui.buttonAt(clearCol + 2, actionRow);
+			const staleButton = tui.buttonAt(clearCol + 2, clearRow);
 			expect(staleButton).toBeDefined();
 			inspector.setPlanning(planning("active"));
 			staleButton!.button.onPress();

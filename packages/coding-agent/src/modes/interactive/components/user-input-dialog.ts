@@ -557,10 +557,12 @@ export class UserInputDialog implements Component, Focusable {
 		const formatHint = (entry: FooterHint): string => {
 			if (!entry.onPress) return theme.fg("muted", entry.text);
 			const space = entry.text.indexOf(" ");
-			if (space <= 0) return theme.bg("userMessageBg", ` ${theme.fg("text", entry.text)} `);
+			if (space <= 0) {
+				return `${theme.fg("borderMuted", "[")} ${theme.fg("text", entry.text)} ${theme.fg("borderMuted", "]")}`;
+			}
 			const key = entry.text.slice(0, space);
 			const label = entry.text.slice(space + 1);
-			return theme.bg("userMessageBg", ` ${theme.fg("muted", key)} ${theme.fg("text", label)} `);
+			return `${theme.fg("borderMuted", "[")} ${theme.fg("muted", key)} ${theme.fg("text", label)} ${theme.fg("borderMuted", "]")}`;
 		};
 		if (this.error) footerLines.unshift(theme.fg("warning", truncateToWidth(this.error, footerMaxWidth)));
 		const appendHintRow = (hints: readonly FooterHint[]) => {
