@@ -185,7 +185,15 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 					};
 					for (let y = 0; y < frame.lines.length; y++) {
 						const endX = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
-						if (endX > 1) buttons.push({ x: 1, y, width: endX - 1, onPress });
+						if (endX > 1) {
+							buttons.push({
+								x: 1,
+								y,
+								width: endX - 1,
+								...(y === 0 ? { hoverInset: { left: 2, right: 0 } } : {}),
+								onPress,
+							});
+						}
 					}
 					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 				},

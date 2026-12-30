@@ -129,6 +129,7 @@ export class TreeView implements Component, Focusable {
 					x: toggleX,
 					y: rowY,
 					width: Math.min(2, rowWidth - toggleX),
+					hoverInset: { left: 0, right: toggleX + 2 <= rowWidth ? 1 : 0 },
 					onPress: () => {
 						if (!this.rows().some((candidate) => candidate.item.id === itemId)) return;
 						this.selectedId = itemId;
@@ -153,6 +154,7 @@ export class TreeView implements Component, Focusable {
 					x: 0,
 					y: rowY,
 					width: rowWidth,
+					hoverInset: { left: 4 + depth * 2, right: 0 },
 					onPress: () => {
 						if (!this.rows().some((candidate) => candidate.item.id === itemId)) return;
 						this.selectedId = itemId;

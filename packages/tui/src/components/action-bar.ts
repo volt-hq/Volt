@@ -92,6 +92,7 @@ export class ActionBar implements Component, Focusable {
 						x: startCol,
 						y: lines.length,
 						width: buttonWidth,
+						hoverInset: { left: 1, right: startCol + labelWidth <= width ? 1 : 0 },
 						onPress: () => {
 							const current = this.props.actions.find((candidate) => candidate.id === actionId);
 							if (!current || current.disabled) return;

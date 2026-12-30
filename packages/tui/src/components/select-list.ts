@@ -108,6 +108,7 @@ export class SelectList implements Component {
 					x: 0,
 					y: rowY,
 					width: rowWidth,
+					hoverInset: { left: 2, right: 0 },
 					onPress: () => {
 						const currentIndex = this.filteredItems.indexOf(item);
 						if (currentIndex === -1) return;

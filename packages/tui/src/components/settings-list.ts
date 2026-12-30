@@ -168,6 +168,7 @@ export class SettingsList implements Component {
 					x: 0,
 					y: rowY,
 					width: rowWidth,
+					hoverInset: { left: visibleWidth(prefix), right: 0 },
 					onPress: () => {
 						const currentList = this.searchEnabled ? this.filteredItems : this.items;
 						const currentIndex = currentList.indexOf(item);

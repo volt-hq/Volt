@@ -254,14 +254,14 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 			if (isSelected) {
 				const prefix = theme.fg("accent", "→ ");
 				const modelText = `${item.id}`;
-				const providerBadge = theme.fg("muted", `[${item.provider}]`);
+				const providerBadge = theme.fg("muted", ` [${item.provider}]`);
 				const checkmark = current ? theme.fg("success", " ✓") : "";
-				line = `${prefix + theme.fg("accent", modelText)} ${providerBadge}${checkmark}`;
+				line = `${prefix + theme.fg("accent", modelText)}${providerBadge}${checkmark}`;
 			} else {
 				const modelText = `  ${item.id}`;
-				const providerBadge = theme.fg("muted", `[${item.provider}]`);
+				const providerBadge = theme.fg("muted", ` [${item.provider}]`);
 				const checkmark = current ? theme.fg("success", " ✓") : "";
-				line = `${modelText} ${providerBadge}${checkmark}`;
+				line = `${modelText}${providerBadge}${checkmark}`;
 			}
 
 			const text = new Text(line, 0, 0);
@@ -278,8 +278,18 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 						this.onSelectCallback(item.model);
 					};
 					for (let y = 0; y < frame.lines.length; y++) {
-						const rowWidth = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
-						if (rowWidth > 0) buttons.push({ x: 0, y, width: rowWidth, onPress });
+						const plain = stripAnsi(frame.lines[y]!).trimEnd();
+						const rowWidth = Math.min(width, visibleWidth(plain));
+						if (rowWidth <= 0) continue;
+						const leftInset = y === 0 ? 2 : 0;
+						const rightInset = current && y === frame.lines.length - 1 && plain.endsWith(" ✓") ? 2 : 0;
+						buttons.push({
+							x: 0,
+							y,
+							width: rowWidth,
+							...(leftInset > 0 || rightInset > 0 ? { hoverInset: { left: leftInset, right: rightInset } } : {}),
+							onPress,
+						});
 					}
 					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 				},

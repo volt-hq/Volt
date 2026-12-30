@@ -430,6 +430,19 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			// Starts in "scoped" view: only claude-opus-4 is listed.
 			expect(lines.some((line) => line.includes("gpt-5"))).toBe(false);
 
+			// Hover over the current selected model row: underline skips "→ " prefix and trailing " ✓".
+			const claudeRow = lines.findIndex((line) => line.includes("claude-opus-4"));
+			expect(claudeRow).toBeGreaterThanOrEqual(0);
+			const claudeLine = lines[claudeRow]!;
+			const claudeStart = claudeLine.indexOf("claude-opus-4");
+			const checkCol = claudeLine.indexOf("✓");
+			terminal.sendInput(sgr(35, claudeStart + 1, claudeRow, "M"));
+			await terminal.waitForRender();
+			expect(terminal.getCellStyle(0, claudeRow).underline).toBe(false);
+			expect(terminal.getCellStyle(1, claudeRow).underline).toBe(false);
+			expect(terminal.getCellStyle(claudeStart, claudeRow).underline).toBe(true);
+			expect(terminal.getCellStyle(checkCol, claudeRow).underline).toBe(false);
+
 			// Click "all" in the scope bar to reveal gpt-5.
 			const scopeRow = lines.findIndex((line) => line.includes("Scope: all | scoped"));
 			expect(scopeRow).toBeGreaterThanOrEqual(0);
@@ -438,9 +451,15 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			lines = terminal.getViewport();
 			const gptRow = lines.findIndex((line) => line.includes("gpt-5"));
 			expect(gptRow).toBeGreaterThanOrEqual(0);
+			const gptStart = lines[gptRow]!.indexOf("gpt-5");
+			terminal.sendInput(sgr(35, gptStart + 1, gptRow, "M"));
+			await terminal.waitForRender();
+			expect(terminal.getCellStyle(0, gptRow).underline).toBe(false);
+			expect(terminal.getCellStyle(1, gptRow).underline).toBe(false);
+			expect(terminal.getCellStyle(gptStart, gptRow).underline).toBe(true);
 
 			// Click gpt-5 row to select it.
-			click(terminal, lines[gptRow]!.indexOf("gpt-5") + 1, gptRow);
+			click(terminal, gptStart + 1, gptRow);
 			expect(selected).toEqual(["openai-codex/gpt-5"]);
 		} finally {
 			tui.stop({ preserveScreen: true });

@@ -115,6 +115,7 @@ export class MultiSelectList implements Component, Focusable {
 					x: 0,
 					y: rowY,
 					width: rowWidth,
+					hoverInset: { left: 2, right: 0 },
 					onPress: () => {
 						const currentIndex = this.props.items.findIndex((candidate) => candidate.value === value);
 						if (currentIndex === -1 || this.props.items[currentIndex]!.disabled) return;

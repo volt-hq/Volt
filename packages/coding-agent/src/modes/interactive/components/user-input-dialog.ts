@@ -305,6 +305,10 @@ export class UserInputDialog implements Component, Focusable {
 			const start = lines.length;
 			addText(theme.fg(selected ? "accent" : "text", selected ? theme.bold(label) : label), selected ? "› " : "  ");
 			if (description) addText(theme.fg("muted", description));
+			const contentWidths: number[] = [];
+			for (let i = start; i < lines.length; i++) {
+				contentWidths.push(Math.min(panelWidth, visibleWidth(lines[i]!)));
+			}
 			if (selected) {
 				for (let i = start; i < lines.length; i++) {
 					lines[i] = theme.bg(
@@ -316,7 +320,15 @@ export class UserInputDialog implements Component, Focusable {
 			if (onPress) {
 				for (let i = start; i < lines.length; i++) {
 					const rowWidth = Math.min(panelWidth, visibleWidth(lines[i]!));
-					if (rowWidth > 0) bodyButtons.push({ x: 0, y: i, width: rowWidth, onPress });
+					if (rowWidth <= 0) continue;
+					const rightInset = Math.max(0, rowWidth - contentWidths[i - start]!);
+					bodyButtons.push({
+						x: 0,
+						y: i,
+						width: rowWidth,
+						hoverInset: { left: 2, right: rightInset },
+						onPress,
+					});
 				}
 			}
 			lines.push("");
