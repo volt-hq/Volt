@@ -20,6 +20,7 @@ import {
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
+import { formatBracketButton, formatButtonHover, formatKeyBracketButton } from "../../../core/theme/buttons.ts";
 import type { Theme } from "../../../core/theme/theme.ts";
 import type { UserInputRequest, UserInputResponse } from "../../../core/user-input.ts";
 import { formatKeyText } from "./keybinding-hints.ts";
@@ -553,16 +554,12 @@ export class UserInputDialog implements Component, Focusable {
 		const footerMaxWidth = Math.max(1, panelWidth - 2);
 		const footerLines: string[] = [""];
 		const footerButtons: InlineButton[] = [];
-		const hoverFill = (text: string) => theme.bg("selectedBg", theme.fg("accent", text));
+		const hoverFill = (text: string) => formatButtonHover(theme, text);
 		const formatHint = (entry: FooterHint): string => {
 			if (!entry.onPress) return theme.fg("muted", entry.text);
 			const space = entry.text.indexOf(" ");
-			if (space <= 0) {
-				return `${theme.fg("borderMuted", "[")} ${theme.fg("text", entry.text)} ${theme.fg("borderMuted", "]")}`;
-			}
-			const key = entry.text.slice(0, space);
-			const label = entry.text.slice(space + 1);
-			return `${theme.fg("borderMuted", "[")} ${theme.fg("muted", key)} ${theme.fg("text", label)} ${theme.fg("borderMuted", "]")}`;
+			if (space <= 0) return formatBracketButton(theme, entry.text);
+			return formatKeyBracketButton(theme, entry.text.slice(0, space), entry.text.slice(space + 1));
 		};
 		if (this.error) footerLines.unshift(theme.fg("warning", truncateToWidth(this.error, footerMaxWidth)));
 		const appendHintRow = (hints: readonly FooterHint[]) => {

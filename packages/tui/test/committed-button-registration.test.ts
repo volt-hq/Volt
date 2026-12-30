@@ -944,6 +944,10 @@ describe("immutable frame button registration", () => {
 		const modal = tui.showOverlay(
 			{
 				invalidate() {},
+				handleWheel: (event) => {
+					events.push(`wheel:${event.direction}`);
+					return true;
+				},
 				render: () =>
 					withInlineButtons(createRenderFrame(["[ Ok ]"]), [
 						{ x: 0, y: 0, width: 6, onPress: () => events.push("ok") },
@@ -953,7 +957,6 @@ describe("immutable frame button registration", () => {
 				row: 2,
 				col: 4,
 				width: 10,
-				onWheel: (dir) => events.push(`wheel:${dir}`),
 			},
 		);
 		await terminal.waitForRender();

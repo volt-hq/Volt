@@ -223,8 +223,6 @@ export interface OverlayOptions {
 	};
 	/** Fullscreen only: close this overlay on an outside press. */
 	onDismiss?: () => void;
-	/** Fullscreen only: handle a mouse wheel step inside this overlay. */
-	onWheel?: (direction: -1 | 1) => void;
 	// === Sizing ===
 	/** Width in columns, or percentage of terminal width (e.g., "50%") */
 	width?: SizeValue;
@@ -931,7 +929,7 @@ export abstract class TuiBase extends Container implements TUI {
 			component: front.component,
 			isPopup: front.options?.popup !== undefined,
 			onDismiss: front.options?.popup?.onDismiss ?? front.options?.onDismiss,
-			onWheel: front.options?.popup?.onWheel ?? front.options?.onWheel,
+			onWheel: front.options?.popup?.onWheel,
 			committed: overlays?.get(front),
 		};
 	}
