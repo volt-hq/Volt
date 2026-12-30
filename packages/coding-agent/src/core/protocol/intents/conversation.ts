@@ -253,19 +253,49 @@ export const abortIntent = defineIntent({
 	accept: (withdrawn) => (withdrawn === undefined ? {} : { result: withdrawn }),
 });
 
-/** The run goes on, so what the host queued for the model stays queued: only the client's input is taken back. */
+/**
+ * The run goes on, so what the host queued for the model stays queued: only
+ * the client's input is taken back. A remote client takes back one input by
+ * its id: the whole queue with its images may not fit a frame, which would
+ * then drop the result and with it the only copy of the input.
+ */
 export const withdrawQueuedIntent = defineIntent({
 	name: "withdraw_queued",
 	label: "Edit queued messages",
-	description: "Take the queued steering and follow-up messages back without stopping the run",
+	description:
+		"Take one queued steering or follow-up message back by its id, or all of them, without stopping the run",
 	category: "session",
 	scope: "conversation",
 	fence: "none",
-	remote: "unsafe",
+	remote: "safe",
 	requires: control,
 	whileBusy: "run",
-	async run(ctx) {
-		return { messages: await withdrawQueuedInput(targetOf(ctx).session, { keepHostInput: true }) };
+	available: (view, input) =>
+		view.profile.name === "remote" && input !== undefined && input.clientMessageId === undefined
+			? {
+					enabled: false,
+					code: "not_allowed",
+					reason: "withdraw_queued without clientMessageId is not available over remote host",
+				}
+			: INTENT_ENABLED,
+	async run(ctx, input) {
+		const { session } = targetOf(ctx);
+		const { clientMessageId } = input;
+		if (clientMessageId === undefined) {
+			return { messages: await withdrawQueuedInput(session, { keepHostInput: true }) };
+		}
+		// The result is the only copy of the input: recorded under the intent's id, a retry gets it also after a restart.
+		const withdrawn = await session.withdrawInput(
+			clientMessageId,
+			ctx.intentId === undefined ? {} : { withdrawalId: ctx.intentId },
+		);
+		if (!withdrawn) {
+			throw new IntentRejectedError(
+				"unavailable",
+				`No queued message ${JSON.stringify(clientMessageId)} to take back: it was sent, taken back, or never queued`,
+			);
+		}
+		return { messages: [withdrawn] };
 	},
 	accept: (result) => ({ result }),
 });

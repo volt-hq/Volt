@@ -294,6 +294,14 @@ describe("conversation fold", () => {
 			{
 				type: "client_input_state",
 				visibility: "host",
+				payload: { receiptId: "e2", clientMessageId: "client-1", state: "started", withdrawalId: "request-1" },
+			},
+			/only a withdrawn client input carries a withdrawal id/,
+		);
+		reject(
+			{
+				type: "client_input_state",
+				visibility: "host",
 				payload: { receiptId: "e1", clientMessageId: "client-1", state: "started" },
 			},
 			/no matching client input receipt/,

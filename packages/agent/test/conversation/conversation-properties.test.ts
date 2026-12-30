@@ -16,6 +16,8 @@ type Step =
 	| { kind: "navigate"; pick: number; summarize: boolean; prepare: number }
 	| { kind: "setting"; which: number }
 	| { kind: "append" | "host" | "command" }
+	/** Take one input back by its id: the `back`-th newest steer or follow-up sent. */
+	| { kind: "withdraw"; back: number }
 	/** Reserve the settled conversation, then prompt with or cancel the reservation after `hold` more steps. */
 	| { kind: "reserve"; hold: number; use: boolean };
 
@@ -26,6 +28,7 @@ const stepArbitrary: fc.Arbitrary<Step> = fc.oneof(
 	{ weight: 2, arbitrary: fc.record({ kind: fc.constant("abort" as const) }) },
 	{ weight: 2, arbitrary: fc.record({ kind: fc.constant("continue" as const) }) },
 	fc.record({ kind: fc.constant("clear" as const) }),
+	{ weight: 3, arbitrary: fc.record({ kind: fc.constant("withdraw" as const), back: fc.nat({ max: 1 }) }) },
 	{ weight: 3, arbitrary: fc.record({ kind: fc.constant("settle" as const) }) },
 	{ weight: 2, arbitrary: fc.record({ kind: fc.constant("compact" as const) }) },
 	{
@@ -138,6 +141,10 @@ describe("Conversation properties", () => {
 						held = undefined;
 					};
 					let text = 0;
+					/** The ids of the steers and follow-ups sent. */
+					const sent: string[] = [];
+					/** The ids `withdrawInput` returned, once per return. */
+					const withdrawn: string[] = [];
 					for (const step of steps) {
 						const message = `input ${++text}`;
 						switch (step.kind) {
@@ -150,10 +157,12 @@ describe("Conversation properties", () => {
 								);
 								break;
 							case "steer":
-								pending.push(conversation.steer({ message }));
+								sent.push(message);
+								pending.push(conversation.steer({ clientMessageId: message, message }));
 								break;
 							case "followUp":
-								pending.push(conversation.followUp({ message }));
+								sent.push(message);
+								pending.push(conversation.followUp({ clientMessageId: message, message }));
 								break;
 							case "abort":
 								conversation.abort("host_action");
@@ -164,6 +173,16 @@ describe("Conversation properties", () => {
 							case "clear":
 								pending.push(conversation.clearQueue());
 								break;
+							case "withdraw": {
+								const id = sent.at(-1 - step.back);
+								if (id === undefined) break;
+								pending.push(
+									conversation.withdrawInput(id).then((taken) => {
+										if (taken) withdrawn.push(id);
+									}),
+								);
+								break;
+							}
 							case "compact":
 								pending.push(conversation.compact());
 								break;
@@ -264,6 +283,14 @@ describe("Conversation properties", () => {
 						event.type === "committed" ? event.entries : [],
 					);
 					expect(committed).toEqual(entries);
+					// A message is returned once, and never delivered as well.
+					expect(new Set(withdrawn).size).toBe(withdrawn.length);
+					for (const id of withdrawn) {
+						expect(conversation.state.clientInputs.inputs.get(id)?.state).toBe("withdrawn");
+						expect(entries.some((entry) => "clientMessageId" in entry && entry.clientMessageId === id)).toBe(
+							false,
+						);
+					}
 					await conversation.close();
 				},
 			),

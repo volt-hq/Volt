@@ -8819,7 +8819,7 @@
 					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
 				},
 				"input": {
-					"$ref": "#/$defs/EmptyInput"
+					"$ref": "#/$defs/IntentInput.withdraw_queued"
 				}
 			},
 			"additionalProperties": false
@@ -13093,7 +13093,13 @@
 			"additionalProperties": false
 		},
 		"IntentInput.withdraw_queued": {
-			"$ref": "#/$defs/EmptyInput"
+			"type": "object",
+			"properties": {
+				"clientMessageId": {
+					"$ref": "#/$defs/RpcClientMessageId"
+				}
+			},
+			"additionalProperties": false
 		},
 		"IntentName": {
 			"anyOf": [
@@ -16381,6 +16387,9 @@
 				},
 				"error": {
 					"type": "string"
+				},
+				"withdrawalId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
 				}
 			},
 			"additionalProperties": false
@@ -17292,7 +17301,7 @@
 					"x-volt-expected": "be a canonical ISO-8601 UTC timestamp"
 				},
 				"payload": {
-					"$ref": "#/$defs/LogEntryPayload.client_input_state"
+					"$ref": "#/$defs/ProjectedPayload.client_input_state"
 				}
 			},
 			"additionalProperties": false
@@ -18051,7 +18060,30 @@
 			"$ref": "#/$defs/LogEntryPayload.client_input_receipt"
 		},
 		"ProjectedPayload.client_input_state": {
-			"$ref": "#/$defs/LogEntryPayload.client_input_state"
+			"type": "object",
+			"required": [
+				"receiptId",
+				"clientMessageId",
+				"state"
+			],
+			"properties": {
+				"receiptId": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 512,
+					"pattern": "^[^\\u0000]+$"
+				},
+				"clientMessageId": {
+					"$ref": "#/$defs/RpcClientMessageId"
+				},
+				"state": {
+					"$ref": "#/$defs/ClientInputState"
+				},
+				"error": {
+					"type": "string"
+				}
+			},
+			"additionalProperties": false
 		},
 		"ProjectedPayload.compaction": {
 			"$ref": "#/$defs/LogEntryPayload.compaction"

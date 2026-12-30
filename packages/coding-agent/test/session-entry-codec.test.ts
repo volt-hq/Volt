@@ -682,6 +682,17 @@ describe("session entry codec", () => {
 		).toThrow("was persisted after dispatch started");
 	});
 
+	it("keeps the id of the request that withdrew an input, on a withdrawn input only", () => {
+		const withdrawn = entryOf("withdrawn", 1, { withdrawalId: "request-1" });
+		expect(parsePersistedSessionEntry(withdrawn)).toEqual(withdrawn);
+		for (const withdrawalId of ["", 1, null, "x".repeat(513)]) {
+			expect(() => parsePersistedSessionEntry({ ...withdrawn, withdrawalId })).toThrow("$.withdrawalId");
+		}
+		expect(() => parsePersistedSessionEntry({ ...withdrawn, state: "started" })).toThrow(
+			"only a withdrawn client input has one",
+		);
+	});
+
 	it("rejects invalid compaction, branch, Git-context, and child-session relationships", () => {
 		const root = validEntries()[0];
 		const sibling = {

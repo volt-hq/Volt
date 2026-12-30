@@ -304,6 +304,7 @@ Every prompt, steer, follow-up, and queued host message a session delivers is a 
 | `clientMessageId` | string | The receipt's identity. |
 | `state` | string | See below. |
 | `error` | string, optional | Present only on `failed`; at most 2,000 Unicode scalars. |
+| `withdrawalId` | string, optional | Present only on `withdrawn`: the id of the request (`withdraw_queued` with a `clientMessageId`) that took the input back. Repeating that request returns the input again. Clients are never sent it. |
 
 | State | Meaning |
 |-------|---------|

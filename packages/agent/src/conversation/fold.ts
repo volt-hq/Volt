@@ -85,6 +85,8 @@ export interface ClientInputRecord {
 	readonly state: ClientInputState;
 	/** Present only on `failed`. */
 	readonly error?: string;
+	/** The request that withdrew this input, when it had an id. Present only on `withdrawn`. */
+	readonly withdrawalId?: string;
 	/** The message entry that completed this input. */
 	readonly canonicalEntryId?: string;
 }
@@ -516,10 +518,14 @@ class StateBuilder {
 			if (entry.payload.error !== undefined && next !== "failed") {
 				throw new ConversationFoldError(entry, "only a failed client input carries an error");
 			}
+			if (entry.payload.withdrawalId !== undefined && next !== "withdrawn") {
+				throw new ConversationFoldError(entry, "only a withdrawn client input carries a withdrawal id");
+			}
 			return Object.freeze({
 				...withoutLifecycleFields(existing),
 				state: next,
 				...(entry.payload.error === undefined ? {} : { error: entry.payload.error }),
+				...(entry.payload.withdrawalId === undefined ? {} : { withdrawalId: entry.payload.withdrawalId }),
 			});
 		}
 		if (entry.type !== "message" || entry.clientMessageId === undefined) return undefined;
