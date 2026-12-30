@@ -8,6 +8,7 @@ import {
 	getKeybindings,
 	type InlineButton,
 	Input,
+	type MouseWheelEvent,
 	type RenderFrame,
 	Spacer,
 	Text,
@@ -324,6 +325,21 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 			this.listContainer.addChild(new Spacer(1));
 			this.listContainer.addChild(new Text(theme.fg("muted", `  Model Name: ${selected.model.name}`), 0, 0));
 		}
+	}
+
+	override handleWheel(event: MouseWheelEvent): boolean {
+		if (this.filteredModels.length <= this.maxVisible) return false;
+		const maxStart = this.filteredModels.length - this.maxVisible;
+		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
+		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+			this.updateList();
+			this.tui.requestRender();
+		}
+		return true;
 	}
 
 	handleInput(keyData: string): void {

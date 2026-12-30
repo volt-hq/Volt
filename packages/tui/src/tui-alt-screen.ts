@@ -1092,7 +1092,23 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				}
 			} else if (route.kind === "wheel") {
 				if (this.shouldDeferViewportInputToOverlay()) return undefined;
-				this.routeWheel(route.event, route.scrollers);
+				let handled = false;
+				for (const recipient of route.recipients) {
+					if (
+						recipient.component.handleWheel?.({
+							direction: route.event.direction,
+							x: recipient.x,
+							y: recipient.y,
+							screenX: route.event.x,
+							screenY: route.event.y,
+						}) === true
+					) {
+						handled = true;
+						this.requestRender();
+						break;
+					}
+				}
+				if (!handled) this.routeWheel(route.event, route.scrollers);
 			} else if (route.kind === "paste") {
 				try {
 					this.onRightClickPaste?.();
@@ -1347,7 +1363,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (target.kind === "none") return { kind: "consume" } as const;
 		if ("direction" in event) {
 			const scrollers = target.hits.map((box) => box.scrollView ?? box.list).filter((s) => s !== undefined);
-			return { kind: "wheel", event, scrollers } as const;
+			const recipients = target.overlay ? [] : target.recipients;
+			return { kind: "wheel", event, scrollers, recipients } as const;
 		}
 		const down = !event.release && !(event.button & 32);
 		const left = (event.button & 3) === 0;
@@ -1449,6 +1466,19 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if ("direction" in event) {
 			if (inside && target.onWheel) {
 				target.onWheel(event.direction);
+				this.requestRender();
+				return true;
+			}
+			if (
+				inside &&
+				component.handleWheel?.({
+					direction: event.direction,
+					x,
+					y,
+					screenX: event.x,
+					screenY: event.y,
+				}) === true
+			) {
 				this.requestRender();
 				return true;
 			}

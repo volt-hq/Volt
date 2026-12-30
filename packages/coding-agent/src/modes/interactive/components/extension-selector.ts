@@ -9,6 +9,7 @@ import {
 	createRenderFrame,
 	getKeybindings,
 	type InlineButton,
+	type MouseWheelEvent,
 	type RenderFrame,
 	Spacer,
 	Text,
@@ -232,6 +233,21 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		if (startIndex > 0 || endIndex < total) {
 			this.listContainer.addChild(new Text(theme.fg("muted", `  (${this.selectedIndex + 1}/${total})`), 1, 0));
 		}
+	}
+
+	override handleWheel(event: MouseWheelEvent): boolean {
+		if (this.options.length <= this.maxVisible) return false;
+		const maxStart = this.options.length - this.maxVisible;
+		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
+		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+			this.updateList();
+			this.tui?.requestRender();
+		}
+		return true;
 	}
 
 	handleInput(keyData: string): void {

@@ -1,7 +1,7 @@
 import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
-import type { Component } from "../tui.ts";
+import type { Component, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
@@ -189,6 +189,24 @@ export class SelectList implements Component {
 				this.onCancel();
 			}
 		}
+	}
+
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.filteredItems.length <= this.maxVisible) return false;
+		const maxStart = this.filteredItems.length - this.maxVisible;
+		const prev = clamp(this.scrollTop, 0, maxStart);
+		const next = clamp(prev + event.direction, 0, maxStart);
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			const nextSelected = clamp(this.selectedIndex + delta, next, next + this.maxVisible - 1);
+			if (nextSelected !== this.selectedIndex) {
+				this.selectedIndex = nextSelected;
+				this.notifySelectionChange();
+			}
+			this.requestRender?.();
+		}
+		return true;
 	}
 
 	private renderItem(

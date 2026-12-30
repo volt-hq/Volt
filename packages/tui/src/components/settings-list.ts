@@ -2,7 +2,7 @@ import { fuzzyFilter } from "../fuzzy.ts";
 import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
-import type { Component } from "../tui.ts";
+import type { Component, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 import { Input } from "./input.ts";
 
@@ -254,6 +254,24 @@ export class SettingsList implements Component {
 			// Filtering selects the first match, so a space after the search must not filter again.
 			if (this.searchQuery !== query) this.applyFilter(this.searchQuery);
 		}
+	}
+
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.submenuComponent) {
+			return this.submenuComponent.handleWheel?.(event) === true;
+		}
+		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
+		if (displayItems.length <= this.maxVisible) return false;
+		const maxStart = displayItems.length - this.maxVisible;
+		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
+		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+			this.requestRender?.();
+		}
+		return true;
 	}
 
 	/** The search without its outer spaces; empty in a list without a search field. */

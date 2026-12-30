@@ -24,6 +24,7 @@ import {
 	type InlineButton,
 	type Keybinding,
 	Markdown,
+	type MouseWheelEvent,
 	type RenderFrame,
 	SelectList,
 	STATE_GLYPHS,
@@ -698,15 +699,15 @@ export class WorkInspector implements Component {
 		);
 	}
 
-	handleWheel(direction: -1 | 1): void {
-		if (this.disposed) return;
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.disposed) return false;
 		if (this.nested) {
-			this.nested.handleWheel(direction);
-			return;
+			return this.nested.handleWheel(event);
 		}
+		const { direction } = event;
 		if (this.mode === "list") {
 			const rows = workRows(this.source.items());
-			if (rows.length === 0) return;
+			if (rows.length === 0) return true;
 			const current = Math.max(
 				0,
 				rows.findIndex((row) => row.item.workId === this.selectedId),
@@ -719,13 +720,13 @@ export class WorkInspector implements Component {
 				this.resetScroll();
 				this.options.requestRender();
 			}
-			return;
+			return true;
 		}
 		if (this.mode === "detail" || this.mode === "conversation") {
 			if (this.mode === "conversation" && direction < 0 && this.scrollTop === 0) {
 				this.triggerLoadEarlier();
 			}
-			if (this.mode === "detail" && this.rowCount === 0) return;
+			if (this.mode === "detail" && this.rowCount === 0) return true;
 			const movement = direction * 3;
 			this.follow = false;
 			this.scrollTop = Math.max(
@@ -734,7 +735,9 @@ export class WorkInspector implements Component {
 			);
 			if (movement > 0 && this.scrollTop >= this.rowCount - this.viewportRows) this.followLatest();
 			this.options.requestRender();
+			return true;
 		}
+		return true;
 	}
 
 	private resetScroll(): void {

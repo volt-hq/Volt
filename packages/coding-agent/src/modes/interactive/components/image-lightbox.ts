@@ -20,6 +20,7 @@ import {
 	type ImagePlacement,
 	type InlineButton,
 	isKeyRelease,
+	type MouseWheelEvent,
 	probeImageBytes,
 	type RenderFrame,
 	truncateToWidth,
@@ -203,7 +204,13 @@ export class ImageLightbox implements Component {
 		}
 	}
 
-	handleWheel(direction: -1 | 1): void {
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.disposed) return false;
+		this.stepImage(event.direction);
+		return true;
+	}
+
+	private stepImage(direction: -1 | 1): void {
 		if (this.disposed || this.items.length <= 1) return;
 		this.selectIndex((this.index + direction + this.items.length) % this.items.length);
 	}
@@ -291,11 +298,11 @@ export class ImageLightbox implements Component {
 		if (this.items.length > 1) {
 			footerItems.push({
 				text: `${theme.fg("dim", keyDisplayText("tui.select.left"))} ${theme.fg("muted", "prev")}`,
-				onPress: () => this.handleWheel(-1),
+				onPress: () => this.stepImage(-1),
 			});
 			footerItems.push({
 				text: `${theme.fg("dim", keyDisplayText("tui.select.right"))} ${theme.fg("muted", "next")}`,
-				onPress: () => this.handleWheel(1),
+				onPress: () => this.stepImage(1),
 			});
 		}
 		footerItems.push({

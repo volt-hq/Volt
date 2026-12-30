@@ -2,9 +2,9 @@ import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type StyledText, truncateStyledText } from "../styled-text.ts";
-import type { Component, Focusable } from "../tui.ts";
+import type { Component, Focusable, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
-import { selectionMarker, visibleRange } from "./view-utils.ts";
+import { selectionMarker } from "./view-utils.ts";
 
 export interface TreeItem {
 	id: string;
@@ -39,6 +39,7 @@ export class TreeView implements Component, Focusable {
 	private props: TreeViewProps;
 	private expanded: Set<string>;
 	private selectedId: string | undefined;
+	private scrollTop = 0;
 
 	constructor(theme: SemanticTheme, props: TreeViewProps) {
 		this.theme = theme;
@@ -95,6 +96,26 @@ export class TreeView implements Component, Focusable {
 
 	invalidate(): void {}
 
+	handleWheel(event: MouseWheelEvent): boolean {
+		const rows = this.rows();
+		const limit = Math.max(1, this.props.maxVisible ?? 12);
+		if (rows.length <= limit) return false;
+		const maxStart = rows.length - limit;
+		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
+		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
+		const delta = next - prev;
+		if (delta !== 0) {
+			this.scrollTop = next;
+			const current = Math.max(
+				0,
+				rows.findIndex((row) => row.item.id === this.selectedId),
+			);
+			const nextIndex = Math.max(next, Math.min(next + limit - 1, current + delta));
+			this.selectedId = rows[nextIndex]?.item.id;
+		}
+		return true;
+	}
+
 	render(width: number): RenderFrame {
 		const rows = this.rows();
 		if (rows.length === 0) return createRenderFrame([this.theme.muted(truncateToWidth("  Empty", width, ""))]);
@@ -102,7 +123,13 @@ export class TreeView implements Component, Focusable {
 			0,
 			rows.findIndex((row) => row.item.id === this.selectedId),
 		);
-		const { start, end } = visibleRange(selectedIndex, rows.length, Math.max(1, this.props.maxVisible ?? 12));
+		const limit = Math.max(1, this.props.maxVisible ?? 12);
+		const maxStart = Math.max(0, rows.length - limit);
+		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
+		if (selectedIndex < this.scrollTop) this.scrollTop = selectedIndex;
+		else if (selectedIndex >= this.scrollTop + limit) this.scrollTop = selectedIndex - limit + 1;
+		const start = this.scrollTop;
+		const end = Math.min(start + limit, rows.length);
 		const lines: string[] = [];
 		const buttons: InlineButton[] = [];
 		for (let index = start; index < end; index++) {

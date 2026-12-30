@@ -55,6 +55,18 @@ export interface MouseEvent {
 	alt: boolean;
 }
 
+/** A mouse wheel event as a component receives it. Coordinates are terminal cells, counted from 0. */
+export interface MouseWheelEvent {
+	/** -1 for wheel up, 1 for wheel down. */
+	direction: -1 | 1;
+	/** Column within the component. */
+	x: number;
+	/** Line of the component, as `render` returned it; for a `ScrollView` or `VirtualList`, the row of its viewport. */
+	y: number;
+	screenX: number;
+	screenY: number;
+}
+
 /**
  * Component interface - all components must implement this
  */
@@ -87,6 +99,12 @@ export interface Component {
 	 * A handled `down` or `up` renders. After a `move` the component requests a render itself.
 	 */
 	handleMouse?(event: MouseEvent): boolean | undefined;
+
+	/**
+	 * Optional handler for mouse wheel events over the component, in fullscreen mode only. Return true to consume the
+	 * wheel event before it bubbles to enclosing `ScrollView`/`VirtualList` scrollers.
+	 */
+	handleWheel?(event: MouseWheelEvent): boolean | undefined;
 
 	/**
 	 * If true, component receives key release events (Kitty protocol).
@@ -295,6 +313,7 @@ type OverlayFocusRestorePolicy = "clear" | "preserve";
  */
 export class Container implements Component {
 	children: Component[] = [];
+	private lastChildBounds: Array<{ child: Component; startY: number; endY: number }> = [];
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -309,6 +328,7 @@ export class Container implements Component {
 
 	clear(): void {
 		this.children = [];
+		this.lastChildBounds = [];
 	}
 
 	invalidate(): void {
@@ -317,8 +337,28 @@ export class Container implements Component {
 		}
 	}
 
+	handleWheel(event: MouseWheelEvent): boolean {
+		for (const bound of this.lastChildBounds) {
+			if (event.y >= bound.startY && event.y < bound.endY) {
+				if (bound.child.handleWheel?.({ ...event, y: event.y - bound.startY }) === true) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	render(width: number): RenderFrame {
-		return concatRenderFrames(this.children.map((child) => child.render(width)));
+		const bounds: Array<{ child: Component; startY: number; endY: number }> = [];
+		let y = 0;
+		const frames = this.children.map((child) => {
+			const frame = child.render(width);
+			bounds.push({ child, startY: y, endY: y + frame.lines.length });
+			y += frame.lines.length;
+			return frame;
+		});
+		this.lastChildBounds = bounds;
+		return concatRenderFrames(frames);
 	}
 }
 

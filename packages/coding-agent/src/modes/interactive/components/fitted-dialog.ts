@@ -1,4 +1,4 @@
-import { type Component, Container, type RenderFrame, type TUI } from "@hansjm10/volt-tui";
+import { type Component, Container, type MouseWheelEvent, type RenderFrame, type TUI } from "@hansjm10/volt-tui";
 
 /** A dialog with a list that can show fewer entries. */
 export interface ListDialog extends Component {
@@ -24,6 +24,10 @@ export class FittedDialog extends Container {
 		this.dialog = dialog;
 		this.tui = tui;
 		this.addChild(dialog);
+	}
+
+	override handleWheel(event: MouseWheelEvent): boolean {
+		return this.dialog.handleWheel?.(event) === true;
 	}
 
 	override render(width: number): RenderFrame {

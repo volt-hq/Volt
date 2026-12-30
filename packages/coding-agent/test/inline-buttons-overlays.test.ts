@@ -6,6 +6,7 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import type { UserInputRequest, UserInputResponse } from "../src/core/user-input.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
+import { FittedDialog } from "../src/modes/interactive/components/fitted-dialog.ts";
 import { ImageLightbox } from "../src/modes/interactive/components/image-lightbox.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
 import { ThinkingLevelPicker } from "../src/modes/interactive/components/thinking-level-picker.ts";
@@ -79,7 +80,6 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			margin: 1,
 			fitContentWidth: true,
 			onDismiss: onClose,
-			onWheel: (direction) => lightbox.handleWheel(direction),
 		});
 		tui.start();
 		try {
@@ -153,7 +153,6 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			width: "100%",
 			maxHeight: "100%",
 			margin: { top: 1, bottom: 1, left: 0, right: 0 },
-			onWheel: (direction) => inspector.handleWheel(direction),
 		});
 		tui.start();
 		try {
@@ -308,6 +307,12 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			const downRow = lines.findIndex((line) => line.includes("↓") && line.includes("more"));
 			expect(downRow).toBeGreaterThanOrEqual(0);
 			click(terminal, lines[downRow]!.indexOf("more"), downRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("↑") && line.includes("more"))).toBe(true);
+
+			// Wheel down scrolls the dialog body too.
+			wheel(terminal, 1, 10, 5);
 			await terminal.waitForRender();
 			lines = terminal.getViewport();
 			expect(lines.some((line) => line.includes("↑") && line.includes("more"))).toBe(true);
@@ -491,6 +496,62 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			expect(cancelled).toHaveBeenCalledTimes(1);
 		} finally {
 			selector.dispose();
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("ModelSelectorComponent and ExtensionSelectorComponent scroll with the wheel inside FittedDialog", async () => {
+		const models: RpcCatalogModel[] = Array.from({ length: 15 }, (_, index) => ({
+			provider: "anthropic",
+			id: `model-${String(index).padStart(2, "0")}`,
+			name: `Model ${index}`,
+			reasoning: true,
+			availableThinkingLevels: ["off", "high"],
+			contextWindow: 200_000,
+		})) as RpcCatalogModel[];
+		const terminal = new VirtualTerminal(80, 20);
+		const tui = new TuiAltScreen(terminal);
+		const modelSelector = new ModelSelectorComponent(
+			tui,
+			{ models, scoped: [], current: null },
+			() => {},
+			() => {},
+		);
+		tui.setLayoutRoot(new FittedDialog(modelSelector, tui));
+		tui.setFocus(modelSelector);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("model-00"))).toBe(true);
+			expect(lines.some((line) => line.includes("model-12"))).toBe(false);
+			const modelRow = lines.findIndex((line) => line.includes("model-00"));
+			wheel(terminal, 1, 10, modelRow);
+			wheel(terminal, 1, 10, modelRow);
+			wheel(terminal, 1, 10, modelRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("model-00"))).toBe(false);
+
+			const extSelector = new ExtensionSelectorComponent(
+				"Pick branch",
+				Array.from({ length: 20 }, (_, index) => `branch-${String(index).padStart(2, "0")}`),
+				() => {},
+				() => {},
+				{ tui },
+			);
+			tui.setLayoutRoot(new FittedDialog(extSelector, tui));
+			tui.setFocus(extSelector);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("branch-00"))).toBe(true);
+			const branchRow = lines.findIndex((line) => line.includes("branch-00"));
+			wheel(terminal, 1, 10, branchRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("branch-00"))).toBe(false);
+			extSelector.dispose();
+		} finally {
 			tui.stop({ preserveScreen: true });
 		}
 	});

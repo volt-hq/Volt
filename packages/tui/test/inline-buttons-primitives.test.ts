@@ -281,4 +281,61 @@ describe("Slice 2 shared TUI inline button primitives", () => {
 		await terminal.waitForRender();
 		assert.equal(editor.getText(), "/model ");
 	});
+
+	it("Editor autocomplete and SettingsList scroll with the mouse wheel when hovered", async (t) => {
+		const terminal = new VirtualTerminal(50, 12);
+		const tui = new TuiAltScreen(terminal);
+		const editor = new Editor(tui, defaultEditorTheme, { paddingX: 1, autocompleteMaxVisible: 3 });
+		editor.setAutocompleteProvider(
+			new CombinedAutocompleteProvider(
+				Array.from({ length: 8 }, (_, index) => ({ name: `cmd${index}`, description: `Command ${index}` })),
+				process.cwd(),
+			),
+		);
+		tui.setLayoutRoot(editor);
+		tui.setFocus(editor);
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+
+		editor.handleInput("/");
+		await terminal.waitForRender();
+		let lines = terminal.getViewport();
+		const firstAutoRow = lines.findIndex((line) => line.includes("cmd0"));
+		assert.ok(firstAutoRow >= 0);
+		assert.ok(!lines.some((line) => line.includes("cmd3")));
+
+		// Wheel down over the autocomplete dropdown scrolls items into view.
+		terminal.sendInput(sgr(65, 5, firstAutoRow, "M"));
+		await terminal.waitForRender();
+		lines = terminal.getViewport();
+		assert.ok(lines.some((line) => line.includes("cmd3")));
+
+		// SettingsList mounted in layout scrolls with the mouse wheel too.
+		const settings = new SettingsList(
+			Array.from({ length: 8 }, (_, index) => ({
+				id: `s${index}`,
+				label: `Setting ${index}`,
+				currentValue: "on",
+				values: ["on", "off"],
+			})),
+			3,
+			{
+				label: (text) => text,
+				value: (text) => text,
+				description: (text) => text,
+				cursor: "> ",
+				hint: (text) => text,
+			},
+			() => {},
+			() => {},
+			{ requestRender: () => tui.requestRender() },
+		);
+		tui.setLayoutRoot(settings);
+		await terminal.waitForRender();
+		assert.ok(!terminal.getViewport().some((line) => line.includes("Setting 3")));
+		terminal.sendInput(sgr(65, 5, 1, "M"));
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().some((line) => line.includes("Setting 3")));
+	});
 });

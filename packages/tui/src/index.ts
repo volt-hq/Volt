@@ -244,6 +244,7 @@ export {
 	isFocusable,
 	isViewportTUI,
 	type MouseEvent,
+	type MouseWheelEvent,
 	type OverlayAnchor,
 	type OverlayHandle,
 	type OverlayMargin,

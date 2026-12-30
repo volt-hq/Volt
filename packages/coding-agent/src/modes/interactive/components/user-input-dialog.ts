@@ -8,6 +8,7 @@ import {
 	type Focusable,
 	type InlineButton,
 	type Keybinding,
+	type MouseWheelEvent,
 	mapRenderFrameLines,
 	prefixRenderFrame,
 	type RenderFrame,
@@ -48,6 +49,7 @@ export class UserInputDialog implements Component, Focusable {
 	private scrollOffset = 0;
 	private followSelection = true;
 	private bodyHeight = 10;
+	private canScrollBody = false;
 	private _focused = false;
 
 	get focused(): boolean {
@@ -187,6 +189,14 @@ export class UserInputDialog implements Component, Focusable {
 			this.commit();
 		}
 		this.focused = this._focused;
+	}
+
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.completed || !this.canScrollBody) return false;
+		this.followSelection = false;
+		this.scrollOffset = Math.max(0, this.scrollOffset + event.direction * 3);
+		this.tui.requestRender();
+		return true;
 	}
 
 	handleInput(data: string): void {
@@ -577,7 +587,8 @@ export class UserInputDialog implements Component, Focusable {
 		const footer = footerButtons.length > 0 ? withInlineButtons(rawFooter, footerButtons) : rawFooter;
 		// Leave room for the host status/footer and a small amount of conversation.
 		this.bodyHeight = Math.max(3, this.tui.terminal.rows - 6 - header.lines.length - footer.lines.length);
-		if (body.lines.length > this.bodyHeight) {
+		this.canScrollBody = body.lines.length > this.bodyHeight;
+		if (this.canScrollBody) {
 			const visibleHeight = Math.max(1, this.bodyHeight - 2);
 			if (this.followSelection || editor) {
 				if (anchor < this.scrollOffset) this.scrollOffset = anchor;
