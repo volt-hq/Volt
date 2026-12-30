@@ -78,6 +78,30 @@ it("decorates the same visible cells as a press, including the trailing cell of 
 	assert.equal(style(7).underline, false);
 });
 
+it("insets only a padded button frame, not literal brackets or link text", async (t) => {
+	const label = `修\x1b[31m[ Go ]\x1b[0m end ] ${hyperlink("[ Go ]", url)}`;
+	const { move, style } = await mount(
+		t,
+		row(label, [
+			{ x: 2, y: 0, width: 6, onPress() {} },
+			{ x: 9, y: 0, width: 5, onPress() {} },
+		]),
+		{ openUrl() {} },
+		{ TERM: "foot" },
+		24,
+	);
+	await move(2);
+	assert.deepEqual(
+		[2, 3, 6, 7].map((x) => style(x).underline),
+		[false, true, true, false],
+	);
+	await move(13);
+	assert.equal(style(13).underline, true);
+	await move(15);
+	assert.equal(style(15).underline, true);
+	assert.equal(style(20).underline, true);
+});
+
 it("moves between a parent and its nested child without waiting for another paint", async (t) => {
 	const events: string[] = [];
 	const child = row("leftchildright", [{ x: 4, y: 0, width: 5, onPress: () => events.push("child") }]);

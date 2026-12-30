@@ -2,7 +2,7 @@ import { type PlacedInlineButton, placedButtonAt } from "./inline-buttons.ts";
 import { type CommittedPopup, hitTestBox, type LayoutBox, type LayoutFrame, type ScrollbarGeometry } from "./layout.ts";
 import type { Scrollable } from "./layout-node.ts";
 import type { Component, OverlayOptions } from "./tui.ts";
-import { decorateCells, type LinkSpan } from "./utils.ts";
+import { decorateCells, type LinkSpan, sliceByColumn, stripTerminalSequences } from "./utils.ts";
 
 export interface PopupTarget {
 	component: Component;
@@ -132,6 +132,18 @@ export function visibleHoverRuns(scene: PointerScene, row: number, target: Hover
 
 export function decorateHover(line: string, scene: PointerScene, row: number, target: HoverTarget): string {
 	if (!scene.layout || ("button" in target && target.button.onHover)) return line;
-	const ranges = scene.layout.root.links.hoverRanges(row, visibleHoverRuns(scene, row, target));
+	const runs = visibleHoverRuns(scene, row, target);
+	if ("button" in target) {
+		// A full-cell underline sticks out past the ink of [ and ]. Keep the frame of a [ label ]
+		// button clickable, but trim only its outer edges, never cuts made by other targets.
+		const text = stripTerminalSequences(sliceByColumn(line, target.start, target.end - target.start, true));
+		if (text.startsWith("[ ") && text.endsWith(" ]")) {
+			const first = runs[0];
+			const last = runs.at(-1);
+			if (first?.start === target.start) first.start++;
+			if (last?.end === target.end) last.end--;
+		}
+	}
+	const ranges = scene.layout.root.links.hoverRanges(row, runs);
 	return ranges.length ? decorateCells(line, ranges) : line;
 }

@@ -129,8 +129,9 @@ function drawTab({ active, glyph, text, time, waiting }: Tab): string {
 		active ? theme.bold(theme.fg(color, part)) : theme.fg(color, part);
 	const label = style(waiting ? "warning" : active ? "accent" : "muted");
 	const subtle = style(active ? "accent" : "dim");
-	const content = [glyph, text && label(text), time && subtle(time)].filter(Boolean).join(" ");
-	return `${subtle("[ ")}${content}${subtle(" ]")}`;
+	// Hover underlines each space in its foreground color, so keep separators inside the styled runs.
+	const title = text && label(glyph ? ` ${text}` : text);
+	return `${subtle("[ ")}${glyph ?? ""}${title}${subtle(time ? ` ${time} ]` : " ]")}`;
 }
 
 /** `Main`, `works` and the badge of those left out, in at most `width` cells where `Main` and the active one can. */
