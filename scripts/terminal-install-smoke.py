@@ -154,11 +154,15 @@ def check_windows_shims(prefix, package, launcher, env):
             raise ValueError(f"Broken installed shim {invocation}")
         calls = work / "calls"
         calls.unlink(missing_ok=True)
-        args = ["--profile", "work", "a quoted argument", "naïve"]
+        # Windows PowerShell 5.1 (-File) mangles non-ASCII arguments under redirected stdio and
+        # prepends a UTF-8 BOM when piping $input to native executables; cmd, pwsh, and Git Bash keep both intact.
+        legacy_ps = invocation[0] == "powershell.exe"
+        args = ["--profile", "work", "a quoted argument", "plain" if legacy_ps else "naïve"]
         child = subprocess.run([*invocation, *args], cwd=work, timeout=30, input=b"stdin\r\n",
                                env={**env, "NODE_OPTIONS": "--require=./preload.cjs"}, stdout=subprocess.PIPE)
         argv = json.loads(calls.read_text(encoding="utf-8"))
-        if (child.returncode != 64 or child.stdout.strip() != b"stdin" or
+        stdout = child.stdout.removeprefix(b"\xef\xbb\xbf") if legacy_ps else child.stdout
+        if (child.returncode != 64 or stdout.strip() != b"stdin" or
                 Path(argv[0]).resolve() != cli.resolve() or argv[1:] != args):
             raise ValueError(
                 f"Incorrect argument, stdin or exit handling in {invocation}: "
