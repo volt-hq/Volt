@@ -1030,14 +1030,15 @@ describe("PlanInspectorComponent", () => {
 		const toggled = vi.fn();
 		const returned = vi.fn();
 		const state = planning("ready");
+		const terminal = new VirtualTerminal(64, 24);
+		const tui = new TuiAltScreen(terminal);
 		const inspector = createInspector(state, {
 			actions,
 			onToggleFocus: toggled,
 			onReturnFocus: returned,
+			requestRender: () => tui.requestRender(),
 		});
 		inspector.setFullscreenActive(true);
-		const terminal = new VirtualTerminal(64, 24);
-		const tui = new TuiAltScreen(terminal);
 		tui.setLayoutRoot(inspector.getFullscreenLayout());
 		tui.start();
 		try {
@@ -1049,23 +1050,37 @@ describe("PlanInspectorComponent", () => {
 			expect(clearRow).toBeGreaterThan(executeRow);
 			const clearCol = lines[clearRow]!.indexOf("Execute Plan & Clear Context");
 			expect(clearCol).toBeGreaterThanOrEqual(0);
-			// Hover does not shift keyboard selection.
+			// Hover moves the active highlight cleanly so only one action is highlighted.
 			terminal.sendInput(`\x1b[<35;${clearCol + 2};${clearRow + 1}M`);
 			await terminal.waitForRender();
-			expect(terminal.getViewport()[executeRow]).toContain("› Execute Plan");
+			expect(terminal.getViewport()[executeRow]).not.toContain("› Execute Plan");
+			expect(terminal.getViewport()[clearRow]).toContain("› Execute Plan & Clear Context");
 			// Click Execute Plan & Clear Context.
 			terminal.sendInput(`\x1b[<0;${clearCol + 2};${clearRow + 1}M`);
 			terminal.sendInput(`\x1b[<0;${clearCol + 2};${clearRow + 1}m`);
 			expect(actions).toEqual(["new_session"]);
 
-			// Stale button registration from previous phase must be ignored.
+			// While an action is pending, action buttons disappear and stale/repeated presses are ignored.
 			const staleButton = tui.buttonAt(clearCol + 2, clearRow);
 			expect(staleButton).toBeDefined();
-			inspector.setPlanning(planning("active"));
+			inspector.setPendingAction("new_session");
+			await terminal.waitForRender();
+			expect(terminal.getViewport().some((line) => line.includes("Opening new session…"))).toBe(true);
 			staleButton!.button.onPress();
+			inspector.handleInput("\r");
+			expect(actions).toEqual(["new_session"]);
+
+			// Clearing pending action restores buttons, and stale phase buttons remain ignored.
+			inspector.setPendingAction(undefined);
+			await terminal.waitForRender();
+			const phaseButton = tui.buttonAt(clearCol + 2, clearRow);
+			expect(phaseButton).toBeDefined();
+			inspector.setPlanning(planning("active"));
+			phaseButton!.button.onPress();
 			expect(actions).toEqual(["new_session"]);
 
 			// Unfocused header hint calls onToggleFocus; focused header hint calls onReturnFocus.
+			tui.requestRender();
 			await terminal.waitForRender();
 			const headerLine = terminal.getViewport()[0]!;
 			const focusHintCol = headerLine.indexOf("focus");

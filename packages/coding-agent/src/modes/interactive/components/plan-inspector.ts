@@ -14,7 +14,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { PlanningState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { activePillHoverStyle, keyText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
+import { keyText, primaryKeyText } from "./keybinding-hints.ts";
 import {
 	appendWrappedPlanLine,
 	fitPlanSides,
@@ -33,6 +33,7 @@ import {
 	getPlanActions,
 	isComposerInput,
 	type PlanDetailsAction,
+	pendingPlanActionLabel,
 	renderPlanActionRows,
 	renderPlanChooserHint,
 } from "./plan-status.ts";
@@ -85,6 +86,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	private _focused = false;
 	private selected = false;
 	private actionIndex = 0;
+	private pendingAction: PlanDetailsAction | undefined;
 	private regularViewportRows = 1;
 	private regularPageSize = 1;
 	private selectedActionVisible = false;
@@ -158,10 +160,17 @@ export class PlanInspectorComponent implements Component, Focusable {
 		if (planBodyRestarts(this.planning.plan, planning.plan)) this.bodyScroll.scrollToStart();
 		if (planning.plan?.id !== this.planning.plan?.id || planning.plan?.phase !== this.planning.plan?.phase) {
 			this.actionIndex = 0;
+			this.pendingAction = undefined;
 			this.heldStepId = undefined;
 		}
 		this.planning = planning;
 		this.selectedActionVisible = false;
+	}
+
+	setPendingAction(action: PlanDetailsAction | undefined): void {
+		if (this.pendingAction === action) return;
+		this.pendingAction = action;
+		this.requestRender();
 	}
 
 	setViewportRows(rows: number): void {
@@ -247,6 +256,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 			}
 		}
 		if (actions.length > 0 && kb.matches(data, "tui.select.confirm")) {
+			if (this.pendingAction !== undefined) return;
 			const selected = actions[this.actionIndex];
 			if (selected && this.selectedActionVisible) this.onAction(selected.action);
 			return;
@@ -380,6 +390,11 @@ export class PlanInspectorComponent implements Component, Focusable {
 		const buttons: InlineButton[] = [];
 		let selectedRow: number | undefined;
 		const lines = insetPlanLines(width, (inner) => {
+			if (this.pendingAction !== undefined && actions.length > 0) {
+				const pendingLine = theme.fg("accent", `  ${pendingPlanActionLabel(this.pendingAction)}`);
+				const hint = renderPlanChooserHint([], inner, { back: false });
+				return [truncateToWidth(pendingLine, inner, "…"), hint];
+			}
 			const hint = renderPlanChooserHint(actions, inner, { back: false });
 			if (actions.length === 0) return [hint];
 			const selectedIndex = Math.min(this.actionIndex, actions.length - 1);
@@ -390,8 +405,17 @@ export class PlanInspectorComponent implements Component, Focusable {
 					x: inset + btn.x,
 					y: btn.y,
 					width: btn.width,
-					hoverStyle: btn.index === selectedIndex ? activePillHoverStyle : pillHoverStyle,
+					onHover: () => {
+						if (this.pendingAction !== undefined) return;
+						const current = this.planning.plan;
+						if (current?.id !== planId || current?.phase !== planPhase || current?.revision !== planRevision)
+							return;
+						if (this.actionIndex === btn.index) return;
+						this.actionIndex = btn.index;
+						this.requestRender();
+					},
 					onPress: () => {
+						if (this.pendingAction !== undefined) return;
 						const current = this.planning.plan;
 						if (current?.id !== planId || current?.phase !== planPhase || current?.revision !== planRevision)
 							return;

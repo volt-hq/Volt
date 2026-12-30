@@ -15,7 +15,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { PlanningState, PlanPhase, PlanState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { activePillHoverStyle, keyText, pillHoverStyle, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
+import { keyText, pillHoverStyle, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
 import {
 	appendPlanItemLines,
 	appendPlanOutcomeLines,
@@ -260,6 +260,21 @@ export function getPlanActions(phase: PlanPhase | undefined): ReadonlyArray<Plan
 	return [];
 }
 
+/** Status label shown in place of plan action buttons while a clicked/confirmed action is in flight. */
+export function pendingPlanActionLabel(action: PlanDetailsAction): string {
+	switch (action) {
+		case "retain_context":
+			return "Starting execution…";
+		case "new_session":
+			return "Opening new session…";
+		case "change":
+			return "Returning to draft…";
+		case "discard":
+		case "close":
+			return "Closing plan…";
+	}
+}
+
 export interface PlanActionButtonLayout {
 	readonly x: number;
 	readonly y: number;
@@ -430,6 +445,7 @@ export class PlanDetailsComponent implements Component {
 	private readonly bodyScroll: ScrollView;
 	private readonly fullscreenLayout: VStack;
 	private actionIndex = 0;
+	private pendingAction: PlanDetailsAction | undefined;
 	private awaitingPlanRender = false;
 	private regularPageSize = 1;
 	private fullscreenActive = false;
@@ -468,10 +484,19 @@ export class PlanDetailsComponent implements Component {
 
 	setPlan(plan: PlanState): void {
 		if (planBodyRestarts(this.plan, plan)) this.bodyScroll.scrollToStart();
-		if (plan.id !== this.plan.id || plan.phase !== this.plan.phase) this.actionIndex = 0;
+		if (plan.id !== this.plan.id || plan.phase !== this.plan.phase) {
+			this.actionIndex = 0;
+			this.pendingAction = undefined;
+		}
 		this.plan = plan;
 		// Enter on a displayed Discard Draft must not approve a plan submitted before the next frame.
 		this.awaitingPlanRender = true;
+	}
+
+	setPendingAction(action: PlanDetailsAction | undefined): void {
+		if (this.pendingAction === action) return;
+		this.pendingAction = action;
+		this.requestRender();
 	}
 
 	setFullscreenActive(active: boolean): void {
@@ -519,6 +544,7 @@ export class PlanDetailsComponent implements Component {
 		}
 		const actions = getPlanActions(this.plan.phase);
 		if (actions.length > 0 && kb.matches(data, "tui.select.confirm")) {
+			if (this.pendingAction !== undefined) return;
 			const selected = actions[Math.min(this.actionIndex, actions.length - 1)];
 			if (selected && !this.awaitingPlanRender) this.onAction(selected.action);
 			return;
@@ -590,6 +616,20 @@ export class PlanDetailsComponent implements Component {
 		const buttons: InlineButton[] = [];
 		const lines = [
 			...insetPlanLines(width, (inner) => {
+				if (this.pendingAction !== undefined && actions.length > 0) {
+					const pendingLine = theme.fg("accent", `  ${pendingPlanActionLabel(this.pendingAction)}`);
+					const hint = buildPlanChooserHint([], inner, { back: true });
+					if (hint.backSpan) {
+						buttons.push({
+							x: inset + hint.backSpan.x,
+							y: 2,
+							width: hint.backSpan.width,
+							hoverStyle: pillHoverStyle,
+							onPress: () => this.onClose(),
+						});
+					}
+					return ["", truncateToWidth(pendingLine, inner, "…"), hint.text];
+				}
 				const selectedIndex = Math.min(this.actionIndex, Math.max(0, actions.length - 1));
 				const actionRows = actions.length > 0 ? renderPlanActionRows(actions, selectedIndex, inner) : undefined;
 				if (actionRows) {
@@ -598,8 +638,21 @@ export class PlanDetailsComponent implements Component {
 							x: inset + btn.x,
 							y: btn.y + 1,
 							width: btn.width,
-							hoverStyle: btn.index === selectedIndex ? activePillHoverStyle : pillHoverStyle,
+							onHover: () => {
+								if (this.pendingAction !== undefined) return;
+								if (
+									this.plan.id !== planId ||
+									this.plan.phase !== planPhase ||
+									this.plan.revision !== planRevision
+								) {
+									return;
+								}
+								if (this.actionIndex === btn.index) return;
+								this.actionIndex = btn.index;
+								this.requestRender();
+							},
 							onPress: () => {
+								if (this.pendingAction !== undefined) return;
 								if (
 									this.plan.id !== planId ||
 									this.plan.phase !== planPhase ||

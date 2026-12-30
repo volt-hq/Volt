@@ -730,6 +730,7 @@ export class InteractiveMode {
 	private planStatus: PlanStatusComponent;
 	private planDetails: PlanDetailsComponent | undefined;
 	private planInspector: PlanInspectorComponent;
+	private planActionPending = false;
 	private mainView: ResponsivePlanLayoutComponent;
 	private planPaneReturnFocus: Component | undefined;
 	/** Whether the editor's border says that the plan panel has no row: until the next key, a row, or the panel closes. */
@@ -5959,52 +5960,62 @@ export class InteractiveMode {
 	}
 
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
-		if (action === "close" || action === "discard") {
-			await this.closePlan();
-			return;
-		}
-		const plan = this.planning().plan;
-		if (!plan || plan.phase !== "ready") {
-			this.showWarning("The ready plan changed; reopen Plan Details");
-			this.closePlanDetails();
-			return;
-		}
+		if (this.planActionPending) return;
+		this.planActionPending = true;
+		this.planInspector.setPendingAction(action);
+		this.planDetails?.setPendingAction(action);
 		try {
-			const revision = { planId: plan.id, expectedRevision: plan.revision };
-			if (action === "change") {
-				await this.store.client.intent("plan_change", revision);
-				this.closePlanDetails();
-				this.showStatus("Describe the changes you want in the normal composer");
+			if (action === "close" || action === "discard") {
+				await this.closePlan();
 				return;
 			}
-			this.closePlanDetails();
-			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
-			// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
-			if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
-			const approved = this.planning().plan;
-			if (
-				approved?.id !== plan.id ||
-				approved.execution?.approvedRevision !== plan.revision ||
-				approved.execution.strategy !== action ||
-				approved.execution.targetSessionId !== this.store.conversation
-			)
+			const plan = this.planning().plan;
+			if (!plan || plan.phase !== "ready") {
+				this.showWarning("The ready plan changed; reopen Plan Details");
+				this.closePlanDetails();
 				return;
-			// In place, the live transition announces completion. A new session opens on the completed snapshot.
-			if (approved.phase === "completed" && accepted.conversation !== undefined)
-				this.showStatus(PLAN_COMPLETE_STATUS);
-			if (approved.phase !== "active") return;
-			this.showStatus(
-				accepted.conversation !== undefined
-					? `Executing plan in session ${accepted.conversation}`
-					: accepted.result?.started
-						? "Plan execution started"
-						: "Plan execution was already started",
-			);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			// Offer the chooser again if the plan is still waiting on a decision.
-			this.readyPlanFocusKey = undefined;
-			this.refreshPlanningUi();
+			}
+			try {
+				const revision = { planId: plan.id, expectedRevision: plan.revision };
+				if (action === "change") {
+					await this.store.client.intent("plan_change", revision);
+					this.closePlanDetails();
+					this.showStatus("Describe the changes you want in the normal composer");
+					return;
+				}
+				this.closePlanDetails();
+				const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
+				// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
+				if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
+				const approved = this.planning().plan;
+				if (
+					approved?.id !== plan.id ||
+					approved.execution?.approvedRevision !== plan.revision ||
+					approved.execution.strategy !== action ||
+					approved.execution.targetSessionId !== this.store.conversation
+				)
+					return;
+				// In place, the live transition announces completion. A new session opens on the completed snapshot.
+				if (approved.phase === "completed" && accepted.conversation !== undefined)
+					this.showStatus(PLAN_COMPLETE_STATUS);
+				if (approved.phase !== "active") return;
+				this.showStatus(
+					accepted.conversation !== undefined
+						? `Executing plan in session ${accepted.conversation}`
+						: accepted.result?.started
+							? "Plan execution started"
+							: "Plan execution was already started",
+				);
+			} catch (error: unknown) {
+				this.showError(error instanceof Error ? error.message : String(error));
+				// Offer the chooser again if the plan is still waiting on a decision.
+				this.readyPlanFocusKey = undefined;
+				this.refreshPlanningUi();
+			}
+		} finally {
+			this.planActionPending = false;
+			this.planInspector.setPendingAction(undefined);
+			this.planDetails?.setPendingAction(undefined);
 		}
 	}
 
