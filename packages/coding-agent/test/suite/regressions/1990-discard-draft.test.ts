@@ -204,7 +204,7 @@ describe("#1990: discard a draft without leaving the conversation", () => {
 			expect(session.planningState).toEqual({ mode: "build", plan: draft });
 		} else if (scenario.origin === "ready" || scenario.origin === "active") {
 			const ready = await submitPlan(session, draft);
-			await waitForScreen(tui, "[ Execute Plan ]", "Change Plan");
+			await waitForScreen(tui, "Execute Plan", "Change Plan");
 			tui.terminal.sendInput(ESCAPE);
 			if (scenario.origin === "active") {
 				await session.activatePlan(ready.id, ready.revision, {
@@ -230,7 +230,10 @@ describe("#1990: discard a draft without leaving the conversation", () => {
 			if (scenario.origin === "ready") {
 				tui.terminal.sendInput(ALT_P);
 				tui.terminal.sendInput("\x1b[D");
-				await waitForScreen(tui, "[ Change Plan ]");
+				await waitForScreen(
+					tui,
+					scenario.tuiMode === "fullscreen" && scenario.columns === 160 ? "› Change Plan" : "[ Change Plan ]",
+				);
 				tui.terminal.sendInput(ENTER);
 				await waitForScreen(tui, "Describe the changes", "PLAN · DRAFT");
 				expect(editor.getText()).toBe(COMMAND);

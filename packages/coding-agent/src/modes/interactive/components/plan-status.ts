@@ -299,8 +299,10 @@ export function renderPlanActionRows(
 	actions: ReadonlyArray<PlanActionItem>,
 	selected: number,
 	width: number,
+	options?: { readonly focused?: boolean },
 ): PlanActionRows {
 	const safeWidth = Math.max(0, width);
+	const focused = options?.focused !== false;
 	const singleRowWidth = actions.reduce(
 		(total, item, index) => total + visibleWidth(item.label) + 4 + (index > 0 ? 1 : 0),
 		0,
@@ -310,10 +312,12 @@ export function renderPlanActionRows(
 		let row = "";
 		let rowWidth = 0;
 		for (const [index, item] of actions.entries()) {
-			const isSelected = index === selected;
+			const isSelected = focused && index === selected;
 			const cell = isSelected
 				? theme.bg("selectedBg", theme.bold(theme.fg("accent", `[ ${item.label} ]`)))
-				: theme.bg("userMessageBg", theme.fg("text", `  ${item.label}  `));
+				: !focused
+					? `${theme.fg("borderMuted", "[")} ${theme.fg("muted", item.label)} ${theme.fg("borderMuted", "]")}`
+					: theme.bg("userMessageBg", theme.fg("text", `  ${item.label}  `));
 			const cellWidth = visibleWidth(cell);
 			if (rowWidth > 0) {
 				row += " ";
@@ -343,16 +347,16 @@ export function renderPlanActionRows(
 	const buttons: PlanActionButtonLayout[] = [];
 	let selectedRow = 0;
 	for (const [index, item] of actions.entries()) {
-		const isSelected = index === selected;
+		const isSelected = focused && index === selected;
 		const content = isSelected
 			? truncateToWidth(`${theme.fg("accent", "› ")}${theme.bold(theme.fg("accent", item.label))}`, safeWidth, "…")
-			: truncateToWidth(`  ${theme.fg("text", item.label)}`, safeWidth, "…");
+			: truncateToWidth(`  ${theme.fg(focused ? "text" : "muted", item.label)}`, safeWidth, "…");
 		const padded = content + " ".repeat(Math.max(0, safeWidth - visibleWidth(content)));
 		rows.push(isSelected ? theme.bg("selectedBg", padded) : padded);
 		if (safeWidth > 0) {
 			buttons.push({ x: 0, y: index, width: safeWidth, index, action: item.action });
 		}
-		if (isSelected) selectedRow = index;
+		if (index === selected) selectedRow = index;
 	}
 	return { rows, selectedRow, buttons };
 }
@@ -638,19 +642,23 @@ export class PlanDetailsComponent implements Component {
 							x: inset + btn.x,
 							y: btn.y + 1,
 							width: btn.width,
-							onHover: () => {
-								if (this.pendingAction !== undefined) return;
-								if (
-									this.plan.id !== planId ||
-									this.plan.phase !== planPhase ||
-									this.plan.revision !== planRevision
-								) {
-									return;
-								}
-								if (this.actionIndex === btn.index) return;
-								this.actionIndex = btn.index;
-								this.requestRender();
-							},
+							...(actions.length > 1
+								? {
+										onHover: () => {
+											if (this.pendingAction !== undefined) return;
+											if (
+												this.plan.id !== planId ||
+												this.plan.phase !== planPhase ||
+												this.plan.revision !== planRevision
+											) {
+												return;
+											}
+											if (this.actionIndex === btn.index) return;
+											this.actionIndex = btn.index;
+											this.requestRender();
+										},
+									}
+								: { hoverStyle: pillHoverStyle }),
 							onPress: () => {
 								if (this.pendingAction !== undefined) return;
 								if (

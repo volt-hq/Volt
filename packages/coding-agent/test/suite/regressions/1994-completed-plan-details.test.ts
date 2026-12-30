@@ -107,7 +107,7 @@ describe("#1994: reviewing a completed checklist", () => {
 				steps: [{ text: formatter.text, substeps: formatter.substeps.map(({ text }) => ({ text })) }],
 			});
 			const ready = await session.submitPlan({ planId, expectedRevision: 1, title, summary });
-			await waitForScreen(tui, "[ Execute Plan ]");
+			await waitForScreen(tui, "Execute Plan", "Change Plan");
 			tui.terminal.sendInput("\r");
 			await waitForScreen(tui, "PLAN · EXECUTING", "Working on prices.");
 			await session.waitForIdle();

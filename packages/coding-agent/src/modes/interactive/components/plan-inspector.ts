@@ -14,7 +14,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { PlanningState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { keyText, primaryKeyText } from "./keybinding-hints.ts";
+import { keyText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 import {
 	appendWrappedPlanLine,
 	fitPlanSides,
@@ -398,22 +398,30 @@ export class PlanInspectorComponent implements Component, Focusable {
 			const hint = renderPlanChooserHint(actions, inner, { back: false });
 			if (actions.length === 0) return [hint];
 			const selectedIndex = Math.min(this.actionIndex, actions.length - 1);
-			const actionRows = renderPlanActionRows(actions, selectedIndex, inner);
+			const actionRows = renderPlanActionRows(actions, selectedIndex, inner, { focused: this.highlighted });
 			selectedRow = actionRows.selectedRow;
 			for (const btn of actionRows.buttons) {
 				buttons.push({
 					x: inset + btn.x,
 					y: btn.y,
 					width: btn.width,
-					onHover: () => {
-						if (this.pendingAction !== undefined) return;
-						const current = this.planning.plan;
-						if (current?.id !== planId || current?.phase !== planPhase || current?.revision !== planRevision)
-							return;
-						if (this.actionIndex === btn.index) return;
-						this.actionIndex = btn.index;
-						this.requestRender();
-					},
+					...(this.highlighted && actions.length > 1
+						? {
+								onHover: () => {
+									if (this.pendingAction !== undefined) return;
+									const current = this.planning.plan;
+									if (
+										current?.id !== planId ||
+										current?.phase !== planPhase ||
+										current?.revision !== planRevision
+									)
+										return;
+									if (this.actionIndex === btn.index) return;
+									this.actionIndex = btn.index;
+									this.requestRender();
+								},
+							}
+						: { hoverStyle: pillHoverStyle }),
 					onPress: () => {
 						if (this.pendingAction !== undefined) return;
 						const current = this.planning.plan;

@@ -254,6 +254,7 @@ describe("PlanInspectorComponent", () => {
 	it("does not execute a newly ready plan over the fullscreen pane's displayed Discard Draft", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("draft"), { actions });
+		inspector.focused = true;
 		inspector.setFullscreenActive(true);
 		const render = () => inspector.getFullscreenLayout().render(72).lines.map(stripAnsi).join("\n");
 		expect(render()).toContain("[ Discard Draft ]");
@@ -271,6 +272,7 @@ describe("PlanInspectorComponent", () => {
 	it("keeps the selected ready action visible before accepting confirmation", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("ready"), { actions });
+		inspector.focused = true;
 		inspector.setViewportRows(7);
 		let output = text(inspector, 48);
 		expect(output).toContain("› Execute Plan");
@@ -293,6 +295,7 @@ describe("PlanInspectorComponent", () => {
 
 	it("lays ready actions out as buttons that wrap in a narrow pane and keeps the selected one visible", () => {
 		const wide = createInspector(planning("ready"));
+		wide.focused = true;
 		const wideLines = wide.render(72).lines.map(stripAnsi);
 		const buttonRow = wideLines.find((line) => line.includes("[ Execute Plan ]"));
 		expect(buttonRow).toContain("Execute Plan & Clear Context");
@@ -301,6 +304,7 @@ describe("PlanInspectorComponent", () => {
 
 		const actions: PlanDetailsAction[] = [];
 		const narrow = createInspector(planning("ready"), { actions });
+		narrow.focused = true;
 		narrow.handleInput("\x1b[C");
 		narrow.handleInput("\x1b[C");
 		// Room for one button row and the hint: the selected button's row shows, the others do not.
@@ -897,6 +901,14 @@ describe("PlanInspectorComponent", () => {
 		const draft = text(inspector);
 		expect(draft).not.toMatch(/Close Plan|Execute Plan/);
 		expect(draft).toContain("[ Discard Draft ]");
+		// Unfocused draft pane keeps Discard Draft unhighlighted until focused or hovered.
+		const unfocusedRaw =
+			inspector.render(60).lines.find((line) => stripAnsi(line).includes("[ Discard Draft ]")) ?? "";
+		expect(unfocusedRaw).not.toContain("\x1b[48;");
+		inspector.focused = true;
+		const focusedRaw = inspector.render(60).lines.find((line) => stripAnsi(line).includes("[ Discard Draft ]")) ?? "";
+		expect(focusedRaw).toContain("\x1b[48;");
+		inspector.focused = false;
 		expect(draft).toContain("enter discard draft");
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["discard"]);
@@ -910,9 +922,17 @@ describe("PlanInspectorComponent", () => {
 	it("selects Close Plan when a ready plan with another action selected completes", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("ready"), { actions });
+		inspector.focused = true;
 		inspector.handleInput("\x1b[C");
 		inspector.handleInput("\x1b[C");
 		expect(text(inspector)).toContain("› Change Plan");
+
+		// Unfocused ready pane highlights no action row until focused.
+		inspector.focused = false;
+		const unfocusedReady = inspector.render(60).lines;
+		expect(unfocusedReady.some((line) => line.includes("\x1b[48;"))).toBe(false);
+		expect(unfocusedReady.map(stripAnsi).join("\n")).not.toContain("› ");
+		inspector.focused = true;
 
 		inspector.setPlanning(planning("completed"));
 		const output = text(inspector);
@@ -1038,6 +1058,7 @@ describe("PlanInspectorComponent", () => {
 			onReturnFocus: returned,
 			requestRender: () => tui.requestRender(),
 		});
+		inspector.focused = true;
 		inspector.setFullscreenActive(true);
 		tui.setLayoutRoot(inspector.getFullscreenLayout());
 		tui.start();
@@ -1080,6 +1101,7 @@ describe("PlanInspectorComponent", () => {
 			expect(actions).toEqual(["new_session"]);
 
 			// Unfocused header hint calls onToggleFocus; focused header hint calls onReturnFocus.
+			inspector.focused = false;
 			tui.requestRender();
 			await terminal.waitForRender();
 			const headerLine = terminal.getViewport()[0]!;
