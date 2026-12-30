@@ -85,13 +85,16 @@ impl Fixture {
             .unwrap()
             .unwrap()
     }
-    fn open(&mut self, sid: &str) {
+    fn open_request(&self, sid: &str) -> Value {
         let mut env = object! {"VOLT_TEST_HOLD_WORKER":"yes", "WT_SESSION":"opener"};
         if let Ok(root) = env::var("SystemRoot") {
             env.set("SystemRoot", root);
         }
         let spawn = object! {"cwd":self.root.join("workspace").to_str().unwrap(),"env":env,"persist":true,"config":object! {},"session":object! {}};
-        let request = object! {"id":sid,"type":"conversation_open","target":object! {"kind":"new","sessionId":sid},"clientKey":"test","spawn":spawn};
+        object! {"id":sid,"type":"conversation_open","target":object! {"kind":"new","sessionId":sid},"clientKey":"test","spawn":spawn}
+    }
+    fn open(&mut self, sid: &str) {
+        let request = self.open_request(sid);
         if let Err(e) =
             self.registry
                 .open(&self.instance, &mut self.state, &self.peers, 1, &request)
@@ -119,6 +122,26 @@ impl Fixture {
             Duration::from_secs(1800),
         );
     }
+    fn take_host(&mut self) -> crate::Host {
+        let (events, _inbox) = mpsc::sync_channel(16);
+        crate::Host {
+            instance: Instance::claim(&self.root.join("host")).unwrap().unwrap(),
+            state: State::load(&self.instance.dir).unwrap(),
+            changes: Service::load(&self.instance.dir, &[]).unwrap(),
+            peers: std::mem::take(&mut self.peers),
+            phones: Default::default(),
+            readings: vec![],
+            reviews: vec![],
+            inventory: vec![],
+            removals: vec![],
+            workers: std::mem::take(&mut self.registry),
+            events,
+            stopping: None,
+            awake: Default::default(),
+            environment: object! {},
+            policy: object! {},
+        }
+    }
 }
 
 #[test]
@@ -126,22 +149,7 @@ fn drain_admits_worker_exit_but_no_other_worker_requests() {
     let mut f = Fixture::new();
     f.ready("s1");
     f.peers.get_mut(&1).unwrap().role = Some("worker".into());
-    let (events, _inbox) = mpsc::sync_channel(16);
-    let mut host = crate::Host {
-        instance: Instance::claim(&f.root.join("host")).unwrap().unwrap(),
-        state: State::load(&f.instance.dir).unwrap(),
-        changes: Service::load(&f.instance.dir, &[]).unwrap(),
-        peers: std::mem::take(&mut f.peers),
-        phones: Default::default(),
-        readings: vec![],
-        reviews: vec![],
-        workers: std::mem::take(&mut f.registry),
-        events,
-        stopping: None,
-        awake: Default::default(),
-        environment: object! {},
-        policy: object! {},
-    };
+    let mut host = f.take_host();
     host.begin_stopping("cli");
     host.request(
         1,

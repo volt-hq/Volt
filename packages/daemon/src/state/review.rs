@@ -1,5 +1,6 @@
 //! Host-only PR receipts. A pending launch reserves one session, not a
-//! general-purpose checkout. A completed launch names the exact saved log.
+//! general-purpose checkout. A completed launch names the exact saved log;
+//! reuse preserves separate bindings for prior ordinary logs.
 use super::{
     HashSet, MAX_GENERATION, Path, State, Value, Workspace, directory, lower_hex, valid_id,
 };
@@ -121,6 +122,36 @@ pub(super) fn entries(tree: &Value) -> &[Value] {
     }
 }
 
+fn bind_defaults(tree: &mut Value, sessions: &[Value]) {
+    for key in ["sessionIds", "defaultSessionIds"] {
+        let mut ids = match tree.get(key) {
+            Some(Value::Array(ids)) => ids.clone(),
+            _ => Vec::new(),
+        };
+        for reference in sessions {
+            let id = reference.get("sessionId").unwrap();
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        tree.set(key, ids);
+    }
+}
+
+// An exact default-store reference supersedes its ID even when the store or
+// generation changes. Never downgrade a mismatched reference to an ID match.
+fn default_binding<'a>(tree: &'a Value, id: &'a Value, directory: &Path) -> &'a Value {
+    if let Some(Value::Array(refs)) = tree.get("customSessionRefs")
+        && let Some(exact) = refs.iter().find(|r| {
+            r.get("sessionId") == Some(id)
+                && r.string("sessionDirectory").map(Path::new) == Some(directory)
+        })
+    {
+        return exact;
+    }
+    id
+}
+
 impl State {
     pub fn review_reserved(&self, sid: &str) -> bool {
         self.worktrees.iter().any(|t| {
@@ -183,8 +214,33 @@ impl State {
         .then_some(placement)
     }
 
-    /// A handoff is not another launch. Its host-only records and the run
-    /// index must agree on the exact log that completed the launch.
+    // A checkout created for a PR cannot have prior logs. On a reused
+    // checkout they borrow the source project, never a PR binding.
+    fn reused_launch<'a>(&'a self, ws: &Workspace, tree: &Value) -> Option<&'a Value> {
+        let first = entries(tree).first()?;
+        if tree.string("workspaceName") != Some(&ws.name)
+            || first.string("disposition") != Some("reused")
+        {
+            return None;
+        }
+        let launch = self.review_launch(ws, first.string("sessionId")?).ok()??;
+        (launch == first).then_some(launch)
+    }
+
+    // V1 identifies default-store logs by membership in both ID lists.
+    fn ordinary_binding(&self, tree: &Value, id: &Value, default: bool) -> bool {
+        let Some(sid) = id.text() else {
+            return false;
+        };
+        let bound = |key| matches!(tree.get(key), Some(Value::Array(ids)) if ids.contains(id));
+        bound("sessionIds")
+            && (!default || bound("defaultSessionIds"))
+            && !self.review_reserved(sid)
+            && !self.bound_elsewhere(sid, Some(tree))
+    }
+
+    /// Ordinary logs need a prior binding. Handoffs instead need
+    /// host-only records and a run index pointing to the completed launch.
     pub fn member_launch<'a>(
         &'a self,
         ws: &Workspace,
@@ -194,14 +250,36 @@ impl State {
     ) -> Option<&'a Value> {
         let sid = reference.string("sessionId")?;
         let tree = self.checkout(cwd)?;
+        let directory = Path::new(reference.string("sessionDirectory")?);
+        let default = directory == self.path.parent()?.parent()?.join("sessions");
+        if ["sessionId", "sessionGeneration", "storeId"]
+            .iter()
+            .any(|key| reference.get(key) != member.get(key))
+        {
+            return None;
+        }
+        if member.string("kind") == Some("ordinary") {
+            let id = reference.get("sessionId")?;
+            let matches = if default {
+                let binding = default_binding(tree, id, directory);
+                binding == id || binding == reference
+            } else {
+                matches!(tree.get("customSessionRefs"), Some(Value::Array(refs)) if refs.contains(reference))
+            };
+            if member.string("cwd") != Some(cwd)
+                || !matches
+                || !self.ordinary_binding(tree, id, default)
+                || (tree.get("disposable") == Some(&Value::Bool(true))
+                    && !matches!((member.get("createdAt"), tree.get("createdAt")), (Some(Value::Number(time)), Some(Value::Number(start))) if time >= start))
+            {
+                return None;
+            }
+            return self.reused_launch(ws, tree);
+        }
         if !matches!(member.string("kind"), Some("alias" | "discussion"))
+            || !default
             || self.review_reserved(sid)
             || self.bound_elsewhere(sid, Some(tree))
-            || Path::new(reference.string("sessionDirectory")?)
-                != self.path.parent()?.parent()?.join("sessions")
-            || ["sessionId", "sessionGeneration", "storeId"]
-                .iter()
-                .any(|key| reference.get(key) != member.get(key))
         {
             return None;
         }
@@ -229,7 +307,23 @@ impl State {
         let sid = reference.string("sessionId")?;
         if let Some(tree) = self.checkout(cwd).filter(|tree| recorded(tree)) {
             if self.bound_review(ws, tree, cwd, reference).is_none() {
-                let launch = self.member_launch(ws, cwd, reference, member?)?;
+                let member = member?;
+                let launch = self.member_launch(ws, cwd, reference, member)?;
+                if member.string("kind") == Some("ordinary") {
+                    // A pending launch cannot authorize a new target. A prior
+                    // binding can still resume, including in a subfolder.
+                    if Path::new(reference.string("sessionDirectory")?)
+                        != self.path.parent()?.parent()?.join("sessions")
+                        || (tree.get("disposable") == Some(&Value::Bool(true))
+                            && matches!((created, tree.get("createdAt")), (Some(time), Some(Value::Number(start))) if time < *start))
+                    {
+                        return None;
+                    }
+                    return Some(super::PhonePlacement {
+                        root: tree.string("path")?,
+                        tree: Some(tree),
+                    });
+                }
                 return self.phone_placement(ws, cwd, launch.string("sessionId")?, created);
             }
         } else if self.review_reserved(sid) || member.is_some_and(|m| m.get("placement").is_some())
@@ -249,8 +343,8 @@ impl State {
         if self.review_reserved(sid) {
             return self.review_project(cwd, &stored.reference);
         }
-        let default = self.path.parent()?.parent()?.join("sessions");
-        let (current, row) = crate::store::review_log(command, &default, sid, "")?;
+        let store = Path::new(stored.reference.string("sessionDirectory")?);
+        let (current, row) = crate::store::review_log(command, store, sid, "")?;
         if current.reference != stored.reference || current.cwd != *cwd {
             return None;
         }
@@ -298,21 +392,12 @@ impl State {
         );
         entry.set("storeId", reference.get("storeId").ok_or(CONFLICT)?.clone());
         tree.set("prReviewLaunches", records);
-        for key in ["sessionIds", "defaultSessionIds"] {
-            let mut ids = match tree.get(key) {
-                Some(Value::Array(ids)) => ids.clone(),
-                _ => Vec::new(),
-            };
-            if !ids.iter().any(|id| id.text() == Some(sid)) {
-                ids.push(sid.into());
-            }
-            tree.set(key, ids);
-        }
+        bind_defaults(tree, std::slice::from_ref(reference));
         self.commit(next)
     }
 
     pub(super) fn review_refs(&self, ws: &Workspace, tree: &Value) -> Vec<Value> {
-        entries(tree)
+        let mut refs: Vec<_> = entries(tree)
             .iter()
             .filter_map(|entry| {
                 let sid = entry.string("sessionId")?;
@@ -323,17 +408,36 @@ impl State {
                     "placement":entry.get("placement").unwrap().clone()}
                 })
             })
-            .collect()
+            .collect();
+        if let Some(Value::Array(defaults)) = tree.get("defaultSessionIds")
+            && self.reused_launch(ws, tree).is_some()
+        {
+            let default = self
+                .path
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("sessions");
+            refs.extend(
+                defaults
+                    .iter()
+                    .filter(|id| self.ordinary_binding(tree, id, true))
+                    .map(|id| default_binding(tree, id, &default).clone()),
+            );
+        }
+        refs
     }
 }
 
 fn verified_source<'a>(cwd: &str, placement: &'a Value) -> Option<&'a str> {
     let source = placement.string("sourceCwd")?;
-    if checkout::top_level(cwd).ok()? != cwd
+    let root = placement.string("cwd")?;
+    if checkout::top_level(cwd).ok()? != root
         || checkout::common_dir(source).ok()? != placement.string("commonDirectory")?
     {
         return None;
     }
-    checkout::adopted_branch(source, cwd).ok()?;
+    checkout::adopted_branch(source, root).ok()?;
     Some(source)
 }

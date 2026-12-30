@@ -10,9 +10,11 @@ mod lifecycle;
 mod lock;
 mod policy;
 mod proof;
+mod push;
 #[cfg(test)]
 mod regressions;
 mod relay;
+mod removal;
 mod scratch;
 mod sessions;
 mod settings;
@@ -49,6 +51,8 @@ struct Host {
     peers: HashMap<Id, Peer>,
     phones: iroh_transport::Phones,
     readings: Vec<sessions::Reading>,
+    inventory: Vec<sessions::Inventory>,
+    removals: Vec<removal::Removal>,
     reviews: Vec<state::review::Preparation>,
     events: Sender,
     stopping: Option<&'static str>,
@@ -87,7 +91,16 @@ fn needed_now(state: &state::State, active: bool) -> bool {
 }
 
 impl Host {
+    fn shares_theme(&self) -> bool {
+        self.state.settings.get("themeTokenPush") == Some(&Value::Bool(true))
+            || env::var("VOLT_HOST_THEME_TOKENS").as_deref() == Ok("1")
+    }
     fn broadcast(&self, event: Value) {
+        if event.string("type") == Some("keep_awake_changed")
+            || (event.string("type") == Some("theme_snapshot") && self.shares_theme())
+        {
+            self.phones.host_changed.send_replace(());
+        }
         for peer in self
             .peers
             .values()
@@ -96,15 +109,17 @@ impl Host {
             peer.send(event.clone());
         }
     }
-    fn status(&self, id: &str) -> Value {
-        object! {
+    fn status(&self, id: &str, session: Option<&str>) -> Value {
+        let mut status = object! {
             "type":"status_result", "id":id, "pid":i64::from(process::id()), "startedAtMs":self.instance.started,
             "protocolVersion":wire::VERSION, "version":self.instance.version.as_str(), "environment":self.environment.clone(),
-            "phoneConnections":self.phones.count(), "clients":self.state.devices.clients(), "revokedClients":self.state.devices.revoked(), "workspaces":self.state.list(), "workers":self.workers.status(),
+            "phoneConnections":self.phones.count(), "clients":self.state.devices.clients(), "revokedClients":self.state.devices.revoked(), "workspaces":self.state.list(), "workers":self.workers.status_for(session),
             "remoteTransport":object!{"state":"unavailable", "reasonCode":"extension_missing", "message":NO_TRANSPORT},
             "remotePolicy":self.policy.clone(),
             "keepAwake":self.awake.status()
-        }
+        };
+        self.transport_status(&mut status);
+        status
     }
     fn hello(&mut self, id: Id, input: Input, hello: Value) {
         let Some(mut peer) = self.peers.remove(&id) else {
@@ -133,6 +148,12 @@ impl Host {
                 &self.peers,
                 &self.events,
             );
+            if let Some((worker, sid, auth)) = hello
+                .string("relayId")
+                .and_then(|id| self.workers.relays.served_phone(id))
+            {
+                self.phones.push.served(worker, sid, auth);
+            }
             return;
         }
         let mut first_open = None;
@@ -180,8 +201,9 @@ impl Host {
         };
         ack.set("connectionId", format!("c-{id}"));
         peer.send(ack);
-        if let Some(spec) = first_open {
-            peer.send(spec);
+        if let Some(open) = first_open {
+            self.phones.push.worker_opened(id, &open);
+            peer.send(open);
         }
         self.peers.insert(id, peer);
         control::requests(id, input, self.events.clone());
@@ -199,8 +221,11 @@ impl Host {
             return peer.send(error(id, "shutting_down", "daemon is shutting down"));
         }
         if peer.role.as_deref() == Some("worker") {
+            if request.string("type") == Some("worker_notification_delivery") {
+                return self.notify(from, request);
+            }
             if request.string("type") == Some("worker_forward") {
-                return self.forward_sessions(from, &request);
+                return self.forward(from, &request);
             }
             if request.string("type") == Some("worker_host_request") {
                 if let Some(refusal) = self.workers.ask(&self.peers, from, &request) {
@@ -236,16 +261,14 @@ impl Host {
                     peer.send(e);
                 }
             }
-            Some("pair_request") => {
-                self.phones
-                    .tickets
-                    .start(&mut self.state, from, peer, &request)
-            }
+            Some("pair_request") => self.pair(from, request),
             Some("pair_cancel") if request.only(&["type", "id", "requestId"]) => {
                 peer.send(self.phones.tickets.cancel(&mut self.state, from, &request))
             }
-            Some("relay_credential_check") => {
-                peer.send(error(id, "iroh_unavailable", NO_TRANSPORT))
+            Some("relay_credential_check" | "relay_credential_revoke")
+                if request.only(&["type", "id"]) =>
+            {
+                self.relay_control(from, &request)
             }
             Some("theme_set") if request.only(&["type", "id", "theme"]) => {
                 let Some(name) = request.string("theme") else {
@@ -278,31 +301,48 @@ impl Host {
                 );
             }
             Some(kind @ ("client_revoke" | "client_access_update" | "client_approve_repair")) => {
-                let result = self.state.administer(&request);
-                if result.is_ok() && matches!(kind, "client_revoke" | "client_access_update") {
-                    let node = request.string("clientNodeId").unwrap();
-                    self.phones.disconnect(node);
-                    self.workers.revoke_phone(&self.peers, node);
-                }
-                let activity = match kind {
-                    "client_revoke" => "client_revoked",
-                    "client_access_update" => "client_access_updated",
-                    _ => "client_repair_approved",
+                // Push cleanup uses the launcher, not the Iroh endpoint. Keep the
+                // state-only guard when no dispatcher is configured.
+                let revoke = kind == "client_revoke" && !self.workers.command.is_empty();
+                let targets = if revoke {
+                    self.state
+                        .devices
+                        .targets(request.string("clientNodeId").unwrap_or_default())
+                        .to_vec()
+                } else {
+                    vec![]
                 };
-                journal::record(&self.instance.dir, activity, None, result.is_ok());
-                peer.send(result.unwrap_or_else(|code| error(id, code, "Could not update device")));
+                let result = if revoke {
+                    self.state.revoke(&request)
+                } else {
+                    self.state.administer(&request)
+                };
+                self.state.devices.audit_update(
+                    &self.instance.dir,
+                    &request,
+                    result.as_ref().err().copied(),
+                );
+                match result {
+                    Err(code) => peer.send(error(id, code, "Could not update device")),
+                    Ok(reply) if kind == "client_approve_repair" => peer.send(reply),
+                    Ok(reply) => self.drain_access(from, request, reply, targets),
+                }
             }
             Some("worktree_prune") => peer.send(
                 self.state
                     .prune(&request)
                     .unwrap_or_else(|code| error(id, code, "Could not prune checkouts")),
             ),
-            Some("worktree_create" | "worktree_adopt") => match self.state.provision(&request) {
-                Ok(tree) => peer.send(object! {"type":"worktree_result","id":id,"worktree":tree}),
-                Err(code) => peer.send(error(id, code, "Could not provision checkout")),
-            },
+            Some("worktree_create" | "worktree_adopt") => {
+                match self.state.provision_for(&request, None, &self.workers) {
+                    Ok(tree) => {
+                        peer.send(object! {"type":"worktree_result","id":id,"worktree":tree})
+                    }
+                    Err(code) => peer.send(error(id, code, "Could not provision checkout")),
+                }
+            }
             Some("worktree_restore") if request.only(&["type", "id", "path", "sessionRef"]) => {
-                match self.state.pin_checkout(&request, &self.workers.command) {
+                match self.state.pin_checkout(&request, &self.workers) {
                     Ok((path, lease)) => {
                         let peer = self.peers.get_mut(&from).unwrap();
                         peer.checkouts.insert(path, lease);
@@ -314,17 +354,21 @@ impl Host {
             Some("worktree_remove")
                 if request.only(&["type", "id", "workspaceName", "worktreeId", "force"]) =>
             {
-                let result = self.state.remove_checkout(&request, &self.workers);
-                journal::record(
-                    &self.instance.dir,
-                    "worktree_removed",
+                let (Some(workspace), Some(tree)) = (
                     request.string("workspaceName"),
-                    result.is_ok(),
-                );
-                match result {
-                    Ok(()) => peer.send(object! {"type":"ok","id":id}),
-                    Err(code) => peer.send(error(id, code, "Could not remove checkout")),
+                    request.string("worktreeId"),
+                ) else {
+                    return peer.send(invalid());
+                };
+                if !matches!(request.get("force"), None | Some(Value::Bool(_))) {
+                    return peer.send(invalid());
                 }
+                self.remove_tree(
+                    removal::Caller::Local(from, id.to_owned()),
+                    workspace,
+                    tree,
+                    request.get("force") == Some(&Value::Bool(true)),
+                );
             }
             Some("worktree_bind")
                 if request.only(&["type", "id", "workspaceName", "worktreeId", "sessionId"]) =>
@@ -341,7 +385,10 @@ impl Host {
                 {
                     return peer.send(invalid());
                 }
-                match self.state.trees(request.string("workspaceName")) {
+                match self
+                    .state
+                    .trees(request.string("workspaceName"), &self.workers.command)
+                {
                     Some(trees) => {
                         peer.send(object! {"type":"worktrees_result","id":id,"worktrees":trees})
                     }
@@ -383,7 +430,7 @@ impl Host {
                 match self.state.register(name, path, false) {
                     Ok(ws) => {
                         if let Some(old) = previous.filter(|old| old.generation != ws.generation) {
-                            self.phones.retire_workspace(old.generation);
+                            self.phones.retire_workspace(old.generation, None);
                             self.phones.tickets.unregister(&self.peers, name);
                             return self.workers.unregister(&self.peers, from, id, &old);
                         }
@@ -399,15 +446,22 @@ impl Host {
                 };
                 match self.state.remove(name) {
                     Ok(workspace) => {
-                        self.phones.retire_workspace(workspace.generation);
+                        self.phones.retire_workspace(workspace.generation, None);
                         self.phones.tickets.unregister(&self.peers, name);
                         self.workers.unregister(&self.peers, from, id, &workspace)
                     }
                     Err(code) => peer.send(error(id, code, "Could not unregister workspace")),
                 }
             }
+            Some("status")
+                if request.only(&["type", "id", "sessionId"])
+                    && request
+                        .get("sessionId")
+                        .is_none_or(|v| v.text().is_some_and(workers::valid_session)) =>
+            {
+                peer.send(self.status(id, request.string("sessionId")))
+            }
             _ if !request.only(&["type", "id"]) => peer.send(invalid()),
-            Some("status") => peer.send(self.status(id)),
             Some("clients_list") => peer.send(
                 object! {"type":"clients_result", "id":id, "clients":self.state.devices.clients()},
             ),
@@ -437,11 +491,22 @@ impl Host {
         let mut last_sweep = Instant::now();
         let mut last_checkout_sweep = Instant::now();
         let mut drain = None;
-        let mut iroh = iroh_transport::start(&self.state, &self.instance.dir, self.events.clone());
+        let mut iroh = self.start_transport();
+        self.phones
+            .push
+            .configure(env::var_os("VOLT_PUSH_RELAY_URL"));
+        let mut delivery = self.visible_push_delivery();
         while serving(
             drain.map(|t: Instant| t.elapsed()),
-            !self.workers.empty() || !self.readings.is_empty() || !self.reviews.is_empty(),
+            !self.workers.empty()
+                || !self.readings.is_empty()
+                || !self.reviews.is_empty()
+                || !self.inventory.is_empty()
+                || self.phones.push.busy(),
         ) {
+            if let Some(transport) = &mut iroh {
+                transport.update(self);
+            }
             if self.stopping.is_none() && last_sweep.elapsed() >= scratch::INTERVAL {
                 scratch::sweep(self.instance.dir.parent().unwrap());
                 last_sweep = Instant::now();
@@ -460,12 +525,6 @@ impl Host {
                 Ok(Event::Incoming(_)) => (),
                 Ok(Event::Hello(id, input, hello)) => self.hello(id, input, hello),
                 Ok(Event::Request(id, request)) => {
-                    if iroh
-                        .as_ref()
-                        .is_some_and(iroh_transport::Transport::stopped)
-                    {
-                        self.phones.tickets.address = None;
-                    }
                     self.request(id, request);
                 }
                 Ok(Event::InvalidFrame(id)) => {
@@ -474,6 +533,7 @@ impl Host {
                     }
                 }
                 Ok(Event::Closed(id)) => {
+                    self.phones.push.worker_closed(id);
                     self.phones
                         .tickets
                         .close(&mut self.state, Some(id), &self.instance.dir);
@@ -484,18 +544,15 @@ impl Host {
                 Ok(Event::RelayEnded(id)) => self.workers.relays.expire(&self.peers, Some(&id)),
                 Ok(Event::IrohBound(binding)) => {
                     if self.stopping.is_none() && !lifecycle::stopping() {
-                        self.phones.tickets.address =
-                            binding.publish(&mut self.state, &self.instance.dir);
+                        self.phones
+                            .tickets
+                            .publish(binding, &mut self.state, &self.instance.dir);
                     }
                 }
                 Ok(Event::Browse(request, frame)) => self.browse(*request, &frame),
                 Ok(Event::Phone(event)) => {
-                    if self.stopping.is_none()
-                        && !lifecycle::stopping()
-                        && let Some(open) = self.phones.handle(event, &mut self.state, &self.peers)
-                    {
-                        self.workers
-                            .open_phone(&self.instance, &self.state, &self.policy, open);
+                    if self.stopping.is_none() && !lifecycle::stopping() {
+                        self.admit_stream(event);
                     }
                 }
                 Ok(Event::Failure(e)) => {
@@ -513,8 +570,12 @@ impl Host {
             let ttl = Duration::from_millis(self.state.ttl as u64);
             self.workers
                 .tick(&self.instance, &mut self.state, &mut self.peers, ttl);
+            self.finish_access_changes();
+            self.finish_removals();
             self.finish_reads();
+            self.finish_inventory();
             self.finish_reviews();
+            self.finish_pushes();
             if needed_now(
                 &self.state,
                 !self.workers.empty() || self.peers.values().any(|p| p.role.is_some()),
@@ -522,11 +583,19 @@ impl Host {
                 needed = Instant::now();
             }
             if self.stopping.is_none() {
+                self.tick_broker();
+                let current = self.visible_push_delivery();
+                if delivery != current {
+                    delivery = current;
+                    self.phones.host_changed.send_replace(());
+                }
                 self.phones
                     .tickets
                     .tick(&mut self.state, &self.peers, &self.instance.dir);
-                self.changes
-                    .set_client_activity(self.workers.relays.connected());
+                self.changes.set_client_activity(
+                    self.workers.relays.connected()
+                        || self.phones.host_changed.receiver_count() != 0,
+                );
                 self.changes
                     .tick(|worker, sid| self.workers.hosts(worker, sid));
             }
@@ -651,6 +720,8 @@ fn main() -> io::Result<ExitCode> {
         peers: HashMap::new(),
         phones: Default::default(),
         readings: vec![],
+        inventory: vec![],
+        removals: vec![],
         reviews: vec![],
         stopping: None,
         environment,

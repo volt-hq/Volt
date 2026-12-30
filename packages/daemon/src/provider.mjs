@@ -31,6 +31,7 @@ if (Array.isArray(input.pullRequests)) {
 		cwd: input.cwd,
 		branch: input.branch,
 		headOid: input.headOid,
+		review: input.review,
 		signal,
 	});
 	if (result.state === "resolved") {

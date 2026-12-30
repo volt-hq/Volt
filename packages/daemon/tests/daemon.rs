@@ -27,6 +27,7 @@ impl Fixture {
             .arg("--agent-dir")
             .arg(self.root.join("agent"))
             .env("VOLT_DAEMON_INHERIT_ENV", "1")
+            .env("VOLT_OFFLINE", "1")
             .env_remove("VOLT_IROH_RELAY_MODE")
             .env("VOLT_SYSTEM_TEMP_DIR", self.root.join("unrelated-temp"))
             .stdin(Stdio::null());

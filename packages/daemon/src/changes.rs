@@ -1229,6 +1229,30 @@ impl Service {
         } else if let Some(name) = worktree.and_then(|t| t.string("name")) {
             input.set("worktreeName", name);
         }
+        // Only the exact completed launch may identify a PR by its head ref.
+        // The local branch remains the key of the historical change.
+        let review = tree_id
+            .and_then(|id| state.tree_record(&workspace.name, id))
+            .filter(|tree| {
+                tree.string("branch") == Some(branch)
+                    && location.cwd == cwd
+                    && location.reference.string("sessionId") == Some(sid)
+            })
+            .and_then(|tree| state.bound_review(workspace, tree, cwd, &location.reference))
+            .filter(|place| {
+                place.string("commonDirectory") == Some(&common)
+                    && place
+                        .get("pullRequest")
+                        .and_then(|pr| pr.string("headRefOid"))
+                        == Some(head)
+            });
+        if let Some(place) = review {
+            let pr = place.get("pullRequest").unwrap();
+            input.set("branch", pr.string("headRefName").unwrap());
+            input.set("review", object! {"remote":place.string("remote").unwrap(),
+                "repositoryId":place.string("repositoryId").unwrap(),"headRepositoryId":place.string("headRepositoryId").unwrap(),
+                "number":pr.get("number").unwrap().clone()});
+        }
         let recorded = self
             .observe(
                 worker,
@@ -1245,9 +1269,8 @@ impl Service {
                 input,
             )
             .is_some();
-        // Bind the observation, but never infer a PR by the name of a
-        // generated branch. This daemon does not yet admit review launches.
-        if generated_review_branch(&common, branch) {
+        // Never infer a PR from the name of a generated branch.
+        if review.is_none() && generated_review_branch(&common, branch) {
             self.retire(&key);
         }
         if !recorded {

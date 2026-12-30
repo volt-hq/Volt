@@ -252,6 +252,15 @@ mod tests {
                 let _orphan = fixture("orphan").spawn().unwrap();
             }
             "orphan" | "sleeper" | "leaf" => {
+                #[cfg(windows)]
+                if role == "leaf" {
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+                    }
+                    // SAFETY: query only this fixture's console before signaling readiness.
+                    assert!(unsafe { GetConsoleWindow() }.is_null());
+                }
                 let marker = match role.as_str() {
                     "orphan" => b"O",
                     "sleeper" => b"P",
@@ -262,7 +271,12 @@ mod tests {
                 io::stderr().write_all(marker).unwrap();
             }
             "middle" => {
-                assert!(fixture("leaf").status().unwrap().success());
+                // A DETACHED_PROCESS middle has no console to inherit. Its
+                // child would otherwise open a new Windows Terminal window.
+                let mut leaf = fixture("leaf");
+                #[cfg(windows)]
+                leaf.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                assert!(leaf.status().unwrap().success());
             }
             event => {
                 install().unwrap();

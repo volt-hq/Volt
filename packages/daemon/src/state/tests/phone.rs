@@ -7,6 +7,7 @@ fn hello() -> pairing::Request {
         workspace: "ws".into(),
         label: None,
         secret_hash: Some(pairing::secret_hash("test-ticket")),
+        direct_only: false,
         capability: Some("conversation.observe.v1"),
     }
 }
@@ -22,6 +23,58 @@ fn seed(p: &Profile, tickets: Vec<Value>) -> State {
     data.set("pendingPairingTickets", tickets);
     p.write(&data);
     p.load()
+}
+
+#[test]
+fn connection_task_refusal_and_native_timeout_record_only_known_metadata() {
+    use crate::iroh_transport::{Admission, Phones};
+
+    let p = Profile::new();
+    let mut state = p.load();
+    let mut phones = Phones::default();
+    phones.handle(
+        Admission::ConnectionTaskLimit,
+        &mut state,
+        &Default::default(),
+    );
+    let refusal = p.last_audit();
+    assert_eq!(
+        refusal.string("type"),
+        Some("iroh_security_connection_limit")
+    );
+    assert!(refusal.get("success") == Some(&Value::Bool(false)));
+    assert!(refusal.get("clientNodeId").is_none() && refusal.get("workspace").is_none());
+    assert_eq!(
+        refusal.string("error"),
+        Some("incoming connection refused at daemon connection-task limit")
+    );
+    assert!(refusal.get("details") == Some(&object! {"scope":"global","limit":128,"refused":true}));
+
+    let node = SecretKey::generate().public();
+    phones.handle(
+        Admission::HandshakeTimeout {
+            node,
+            connection_id: "lost".into(),
+            deadline: None,
+        },
+        &mut state,
+        &Default::default(),
+    );
+    let timeout = p.last_audit();
+    assert_eq!(
+        timeout.string("type"),
+        Some("iroh_security_handshake_timeout")
+    );
+    assert_eq!(
+        timeout.string("clientNodeId"),
+        Some(node.to_string().as_str())
+    );
+    assert!(timeout.get("success") == Some(&Value::Bool(false)));
+    assert_eq!(
+        timeout.string("error"),
+        Some("connection timed out before opening a handshake stream")
+    );
+    assert!(timeout.get("details") == Some(&object! {"connectionId":"lost"}));
 }
 
 #[test]
@@ -167,6 +220,34 @@ fn expired_ticket_is_rejected_and_tombstoned_across_restart() {
 }
 
 #[test]
+fn reconnect_does_not_require_a_presence_write_but_pairing_does() {
+    let p = Profile::new();
+    let mut state = seed(&p, vec![ticket()]);
+    assert!(state.admit_phone(NODE, &hello(), || true).unwrap().consumed);
+    let mut reconnect = hello();
+    reconnect.secret_hash = None;
+    fs::rename(&state.path, p.daemon.join("original")).unwrap();
+    fs::create_dir(&state.path).unwrap();
+    assert!(
+        !state
+            .admit_phone(NODE, &reconnect, || true)
+            .unwrap()
+            .consumed
+    );
+    assert_eq!(
+        state.admit_phone("another", &reconnect, || true).err(),
+        Some("client_unknown")
+    );
+    assert_eq!(
+        state.issue_pairing(
+            &object! {"type":"pair_request","id":"id","workspaceName":"ws"},
+            "another"
+        ),
+        Err("storage_error")
+    );
+}
+
+#[test]
 fn pairing_does_not_publish_on_cancellation_or_storage_error() {
     let p = Profile::new();
     let mut state = seed(&p, vec![ticket()]);
@@ -266,6 +347,27 @@ fn relay_grant_survives_session_selection_but_not_access_or_workspace_changes() 
 }
 
 #[test]
+fn failed_phone_move_audits_the_destination_without_advancing_the_cursor() {
+    let p = Profile::new();
+    let mut state = seed(&p, vec![ticket()]);
+    state.admit_phone(NODE, &hello(), || true).unwrap();
+    let grant = state.devices.authority(NODE, &state.workspaces[0]).unwrap();
+    assert!(state.remember_phone_session(&grant, "current"));
+    fs::rename(&state.path, p.daemon.join("original")).unwrap();
+    fs::create_dir(&state.path).unwrap();
+    assert!(!state.remember_phone_move(&grant, "current", "destination"));
+    assert_eq!(state.devices.last_session(NODE, "ws"), Some("current"));
+    let event = p.last_audit();
+    assert_eq!(event.string("type"), Some("session_changed"));
+    assert_eq!(event.string("workspace"), Some("ws"));
+    assert_eq!(event.string("clientNodeId"), Some(NODE));
+    assert!(event.get("success") == Some(&Value::Bool(false)));
+    assert!(event.string("error").is_some());
+    let details = object! {"reason":"conversation_moved", "sessionId":"destination", "lastSessionUpdated":false};
+    assert!(event.get("details") == Some(&details));
+}
+
+#[test]
 fn repair_requires_a_current_approval_and_a_fresh_ticket_and_advances_the_revision() {
     let p = Profile::new();
     let mut previous = client();
@@ -350,6 +452,42 @@ fn phone_checkout_uses_its_source_repository_and_never_an_id_only_binding() {
             .phone_placement(&ws, cwd, "topic-log", Some(2))
             .is_none()
     );
+}
+
+#[test]
+fn a_missing_last_log_requires_one_live_ordinary_checkout_for_replacement() {
+    let p = Profile::new();
+    let mut state = p.load();
+    let ws = &state.workspaces[0];
+    let mut tree = p.tree("topic");
+    tree.set("sessionIds", vec![Value::from("deleted")]);
+    state.worktrees.push(tree.clone());
+    assert!(state.replacement_tree(ws, "deleted").is_none());
+    fs::create_dir_all(tree.string("path").unwrap()).unwrap();
+    assert!(state.replacement_tree(ws, "deleted") == Some(&tree));
+    assert!(state.id_only_tree(ws, "deleted") == Some(&tree));
+    state.worktrees[0].set("defaultSessionIds", vec![Value::from("deleted")]);
+    assert!(state.replacement_tree(ws, "deleted").is_some());
+    assert!(state.id_only_tree(ws, "deleted").is_none());
+    state.worktrees[0] = tree.clone();
+
+    let mut conflict = p.tree("other");
+    conflict.set("sessionIds", vec![Value::from("deleted")]);
+    state.worktrees.push(conflict);
+    assert!(state.replacement_tree(ws, "deleted").is_none());
+    state.worktrees.pop();
+    let custom = object! {"sessionId":"deleted", "sessionDirectory":p.root.join("custom").to_str().unwrap(),
+    "storeId":"store", "sessionGeneration":"gen"};
+    for (key, value) in [
+        ("workspaceName", Value::from("other")),
+        ("customSessionRefs", Value::Array(vec![custom])),
+        ("checkoutArchive", object! {}),
+        ("prReviewLaunches", Value::Array(vec![launch(&p)])),
+    ] {
+        state.worktrees[0] = tree.clone();
+        state.worktrees[0].set(key, value);
+        assert!(state.replacement_tree(ws, "deleted").is_none(), "{key}");
+    }
 }
 
 #[test]

@@ -89,7 +89,11 @@ fn scopes_worker_checkouts_to_the_served_repository() {
     );
     let mut reuse = create(inner, "inner");
     reuse.set("reuseBranch", true);
-    assert_eq!(f.report(reuse).string("type"), Some("worktree_result"));
+    let reused = f.report(reuse);
+    assert_eq!(reused.string("type"), Some("worktree_result"));
+    let replacement = reused.get("worktree").unwrap().string("path").unwrap();
+    assert_ne!(path, replacement);
+    let path = replacement;
     let subrepo = Path::new(path).join("nested");
     repository(&subrepo);
     assert_eq!(
@@ -179,5 +183,16 @@ fn creator_and_pins_are_scoped_to_the_worker() {
         f.report(object! {"type":"worker_worktree_release","id":"r","pinId":"missing"})
             .string("code"),
         Some("not_found")
+    );
+    assert!(loaded.checkout(path).unwrap().get("inactiveAt").is_none());
+    let released = instance::now();
+    assert_eq!(
+        f.report(object! {"type":"worker_released","id":"closed","sessionId":"s1"})
+            .string("type"),
+        Some("ok")
+    );
+    let loaded = State::load(&f.instance.dir).unwrap();
+    assert!(
+        matches!(loaded.checkout(path).unwrap().get("inactiveAt"), Some(Value::Number(t)) if *t >= released)
     );
 }

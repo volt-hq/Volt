@@ -14,7 +14,9 @@ const agent = process.env.VOLT_CODING_AGENT_DIR;
 const directory = getDefaultSessionDirPath(agent);
 const managed = join(agent, "worktrees");
 const bindingsById = new Map();
+const badgeIds = new Set();
 for (const tree of trees) {
+	for (const id of tree.badgeIds ?? []) badgeIds.add(id);
 	for (const id of tree.sessionIds) {
 		const bound = bindingsById.get(id);
 		bindingsById.set(id, bound === undefined || bound === tree ? tree : null);
@@ -44,17 +46,21 @@ function visible(info) {
 	// Rust sends the most specific checkout first, including excluded roots.
 	const tree = trees.find((entry) => inside(entry.path, cwd));
 	const bound = bindingsById.get(info.id);
-	if (bound !== undefined && bound !== tree) return false;
+	// An unambiguous badge never substitutes for the workspace ownership checks below.
+	const badge = tree === undefined && bound && badgeIds.has(info.id);
+	if (bound !== undefined && bound !== tree && !badge) return false;
 	if (tree?.reviewRefs) {
-		if (tree.path !== cwd || info.cwd !== cwd) return false;
+		if (info.cwd !== cwd || (tree.since !== undefined && !(info.created.getTime() >= tree.since))) return false;
 		const matches = (ref, log) => ref.sessionId === log.sessionId &&
 			ref.sessionGeneration === log.sessionGeneration && ref.storeId === info.ref.storeId;
-		if (tree.reviewRefs.some((ref) => matches(ref, info.ref))) return true;
+		if (tree.path === cwd && tree.reviewRefs.some((ref) => ref.placement && matches(ref, info.ref))) return true;
 		// The embedded read-only index shares one snapshot across the page.
 		reviewIndex ??= openSessionIndex(join(directory, SESSION_STORE_DATABASE_FILENAME));
 		const member = reviewIndex.lookup(info.id, "")?.member;
-		if (!member || !matches(member, info.ref) || !tree.reviewRefs.some((ref) =>
-			matches(ref, member.source) && sameRecord(ref.placement, member.placement))) return false;
+		if (member?.kind === "ordinary") {
+			if (!ordinaryLog(member, info, tree.reviewRefs)) return false;
+		} else if (tree.path !== cwd || !member || !matches(member, info.ref) || !tree.reviewRefs.some((ref) =>
+			ref.placement && matches(ref, member.source) && sameRecord(ref.placement, member.placement))) return false;
 		members.set(info.id, member);
 		return true;
 	}

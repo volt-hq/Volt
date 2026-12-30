@@ -1,5 +1,10 @@
-//! Non-purging worktree reconciliation. Never run repository-wide Git pruning:
-//! it could discard another workspace's metadata or a parked checkout's index.
+//! Worktree reconciliation. Purge marked copies only by explicit request or
+//! to admit a new recovery. Avoid Git pruning: it could discard another
+//! workspace's metadata or a parked checkout's index.
+mod purge;
+#[cfg(test)]
+mod tests;
+
 use super::{State, Value, Workspace, directory, journal, now, object, review};
 use crate::{checkout, instance};
 use std::{
@@ -22,11 +27,21 @@ fn checkout_dir(agent: &Path, ws: &Workspace) -> PathBuf {
         .join(format!("{name}-{}", &hash[..8]))
 }
 
+fn contains(root: &Path, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let root = root.to_string_lossy().to_lowercase();
+        Path::new(&path.to_string_lossy().to_lowercase()).starts_with(root)
+    }
+    #[cfg(not(windows))]
+    path.starts_with(root)
+}
+
 fn orphans(agent: &Path, ws: &Workspace, protected: &[PathBuf]) -> Vec<Value> {
     let parent = checkout_dir(agent, ws);
     // A registered or adopted checkout may occupy the segment itself. Never
     // scan its contents as orphans or follow a replacement directory.
-    if protected.iter().any(|root| parent.starts_with(root))
+    if protected.iter().any(|root| contains(root, &parent))
         || parent.to_str().and_then(directory).as_deref() != parent.to_str()
     {
         return vec![];
@@ -42,7 +57,7 @@ fn orphans(agent: &Path, ws: &Workspace, protected: &[PathBuf]) -> Vec<Value> {
         let path = entry.path();
         if name.contains(".orphan-")
             || !entry.file_type().is_ok_and(|t| t.is_dir())
-            || protected.iter().any(|owned| owned.starts_with(&path))
+            || protected.iter().any(|owned| contains(&path, owned))
         {
             continue;
         }
@@ -62,6 +77,41 @@ fn orphans(agent: &Path, ws: &Workspace, protected: &[PathBuf]) -> Vec<Value> {
     }
     moved.sort_unstable();
     moved.into_iter().map(Value::from).collect()
+}
+
+// Protect both recorded and resolved spellings, including other workspaces.
+fn protected_paths(workspaces: &[Workspace], records: &[Value]) -> Vec<PathBuf> {
+    workspaces
+        .iter()
+        .map(|ws| ws.path.as_str())
+        .chain(records.iter().flat_map(|tree| {
+            [
+                tree.string("path"),
+                tree.get("checkoutArchive")
+                    .and_then(|a| a.string("quarantinePath")),
+            ]
+            .into_iter()
+            .flatten()
+        }))
+        .flat_map(|path| {
+            [
+                Some(PathBuf::from(path)),
+                directory(path).map(PathBuf::from),
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .collect()
+}
+
+pub(crate) fn make_recovery_room(
+    agent: &Path,
+    workspaces: &[Workspace],
+    records: &[Value],
+    excess: usize,
+) -> Result<(), &'static str> {
+    let protected = protected_paths(workspaces, records);
+    purge::marked(agent, None, &protected, Some(excess)).map(|_| ())
 }
 
 impl State {
@@ -110,11 +160,11 @@ impl State {
         {
             return Err("invalid_request");
         }
-        match request.get("purgeRecovery") {
-            None | Some(Value::Bool(false)) => (),
-            Some(Value::Bool(true)) => return Err("unsupported"),
+        let purge_recovery = match request.get("purgeRecovery") {
+            None => false,
+            Some(Value::Bool(purge)) => *purge,
             _ => return Err("invalid_request"),
-        }
+        };
         let selected = request.string("workspaceName");
         if selected.is_some_and(|name| !self.workspaces.iter().any(|ws| ws.name == name)) {
             return Err("not_found");
@@ -127,28 +177,7 @@ impl State {
             .and_then(directory)
             .map(PathBuf::from)
             .ok_or("storage_error")?;
-        // Different workspace names can share a directory. Protect every
-        // registered root, adopted checkout and recovery path, not just this
-        // request's selection. Keep both recorded and resolved spellings.
-        let protected: Vec<_> = self
-            .workspaces
-            .iter()
-            .map(|ws| ws.path.as_str())
-            .chain(self.worktrees.iter().flat_map(|t| {
-                [
-                    t.string("path"),
-                    t.get("checkoutArchive")
-                        .and_then(|a| a.string("quarantinePath")),
-                ]
-                .into_iter()
-                .flatten()
-            }))
-            .flat_map(|p| {
-                [Some(PathBuf::from(p)), directory(p).map(PathBuf::from)]
-                    .into_iter()
-                    .flatten()
-            })
-            .collect();
+        let protected = protected_paths(&self.workspaces, &self.worktrees);
         let mut removed = std::collections::HashMap::<String, Vec<Value>>::new();
         let mut leases = Vec::new();
         let mut next = self.clone();
@@ -181,8 +210,8 @@ impl State {
                 .push(tree.get("id").unwrap().clone());
             false
         });
-        // Publish once, before moving any orphan. A failed write leaves all
-        // records and directories as they were and emits no success audit.
+        // Publish once, before moving any orphan or purging recovery. Keep
+        // the original protections even for records retired by this request.
         if !removed.is_empty() {
             self.commit(next)?;
         }
@@ -192,6 +221,9 @@ impl State {
             .iter()
             .filter(|ws| selected.is_none_or(|n| ws.name == n))
         {
+            let purged = purge_recovery
+                .then(|| purge::marked(&agent, Some(&ws.name), &protected, None))
+                .transpose()?;
             let mut details = object! {
                 "removedRecords":removed.remove(&ws.name).unwrap_or_default(),
                 "orphanCheckouts":orphans(&agent, ws, &protected),
@@ -203,6 +235,9 @@ impl State {
                 Some(details.clone()),
                 None,
             );
+            if let Some(names) = purged {
+                details.set("purgedRecoveryCheckouts", names);
+            }
             details.set("workspaceName", ws.name.as_str());
             results.push(details);
         }

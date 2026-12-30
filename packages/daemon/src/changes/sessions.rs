@@ -45,6 +45,9 @@ pub(super) fn checkout(
             .and_then(|t| t.string("id")),
     };
     if let Some(id) = id {
+        if crate::checkout::checkout_name(name, id) {
+            worktree.set("name", id);
+        }
         worktree.set("id", id);
     }
     Some(

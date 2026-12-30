@@ -1,28 +1,38 @@
 //! One bounded volt/1 hello per stream. A connection is not a reusable
 //! authorization: every stream consults the current control-loop state.
-use super::{HANDSHAKE_TIMEOUT, discovery, tickets::Tickets};
+use super::{
+    MAX_CONCURRENT_HANDSHAKES, MAX_CONNECTION_TASKS, StreamLimits, discovery, error_class,
+    tickets::Tickets,
+};
 use crate::{
     control::{Event, Id, Peer, Sender},
     devices::pairing::{self, Authority, Request},
-    lifecycle, proof,
+    journal, lifecycle, proof,
     relay::Bridge,
     state::{self, State},
     wire::{self, Value, object},
 };
 use iroh::{
     EndpointId,
-    endpoint::{Connection, RecvStream, WeakConnectionHandle},
+    endpoint::{
+        Connection, ConnectionError, ReadError, RecvStream, WeakConnectionHandle, WriteError,
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, oneshot},
-    time::{Instant, timeout_at},
+    sync::oneshot,
+    time::{Instant, timeout, timeout_at},
 };
 
 const MAX_LINE: usize = 16 * 1024;
+const MAX_CONNECTIONS_PER_NODE: usize = 16;
+const MAX_PENDING: usize = 32;
+const MAX_PENDING_PER_NODE: usize = 4;
 const INVALID: &str = "invalid_conversation_target";
 const TYPE: &str = "volt_iroh_handshake";
 
@@ -93,20 +103,37 @@ impl Hello {
                 workspace: workspace.to_owned(),
                 label: value.string("clientLabel").map(str::to_owned),
                 secret_hash: value.string("secret").map(pairing::secret_hash),
+                direct_only: false,
                 capability,
             },
         })
     }
 
-    fn success(&self, host: &str, node: &str, grant: &pairing::Grant) -> Value {
+    fn success(
+        &self,
+        host: &str,
+        node: &str,
+        grant: &pairing::Grant,
+        network: &super::Network,
+        host_name: Option<&str>,
+    ) -> Value {
         let workspace = self.request.workspace.as_str();
-        // Protocol 1 requires both features on any mode-specific success.
+        // Protocol 1 uses the same feature set on the response and remote host.
         let features = vec![
             Value::from("multi_streams.v1"),
             Value::from("conversation_streams.v1"),
+            Value::from("worktrees.v1"),
+            Value::from("working_directories.v1"),
+            Value::from("session_runtime_state.v1"),
+            Value::from("agent_options.v1"),
+            Value::from("work_directory.v1"),
         ];
-        let metadata = object! {"workspace":workspace, "hostNodeId":host, "cwd":"/workspace",
-        "relayMode":"disabled", "features":features.clone(), "workspaceNames":grant.names.clone(), "workspaces":grant.catalog.clone()};
+        let mut metadata = object! {"workspace":workspace, "hostNodeId":host, "cwd":"/workspace",
+        "features":features.clone(), "workspaceNames":grant.names.clone(), "workspaces":grant.catalog.clone()};
+        network.set_relay_metadata(&mut metadata);
+        if let Some(name) = host_name {
+            metadata.set("hostName", name);
+        }
         let mut response = object! {"type":TYPE, "success":true, "hostNodeId":host, "clientNodeId":node,
         "workspace":workspace, "features":features, "remoteHost":metadata};
         if self.mode != "conversation" {
@@ -142,6 +169,7 @@ fn failure(host: &str, code: &'static str) -> Value {
     let mut response = object! {"type":TYPE, "success":false, "hostNodeId":host, "error":code};
     match code {
         "storage_error" | "cancelled" => return response,
+        "host_storage_full" => response.set("error", super::STORAGE_FULL),
         "protocol_mismatch" => response.set("supportedProtocols", vec![Value::from("volt/1")]),
         "workspace_unavailable" => response.set("retryAfterMs", 5000),
         _ => (),
@@ -157,25 +185,65 @@ pub enum Reply {
 }
 
 pub struct Conversation {
+    journal_dir: PathBuf,
     pub auth: Authority,
+    pub fresh_pairing: bool,
     pub target: Value,
     pub preamble: Value,
     pub reply: oneshot::Sender<Result<Bridge, Value>>,
 }
 
 impl Conversation {
+    #[cfg(test)]
+    pub fn for_queue_test(
+        state: &State,
+        auth: Authority,
+        target: Value,
+        reply: oneshot::Sender<Result<Bridge, Value>>,
+    ) -> Self {
+        Self {
+            journal_dir: state.journal_dir().to_owned(),
+            auth,
+            fresh_pairing: false,
+            target,
+            preamble: object! {"hostNodeId":"host"},
+            reply,
+        }
+    }
+
     pub fn cancelled(&self) -> bool {
         self.reply.is_closed()
     }
 
     pub fn reject(self, outcome: &'static str) {
+        // The control loop rejects an open before replying. Only the validated
+        // target kind and public outcome belong here, not the ID, path or worker error.
+        if !self.cancelled() && !lifecycle::stopping() {
+            journal::activity(
+                &self.journal_dir,
+                "runtime_failure",
+                Some(&self.auth.workspace),
+                Some(
+                    object! {"clientNodeId":self.auth.node.as_str(),"runtime":"worker",
+                    "target":self.target.string("target").unwrap()},
+                ),
+                Some(outcome),
+            );
+        }
+        self.send_rejection(outcome);
+    }
+
+    // A duplicate in the relay registry is not a failed worker open.
+    pub fn send_rejection(self, outcome: &'static str) {
         let mut response = failure(self.preamble.string("hostNodeId").unwrap(), outcome);
         response.set("workspace", self.auth.workspace);
-        if let Some(sid) = self
-            .preamble
-            .get("resolvedTarget")
-            .and_then(|t| t.string("sessionId"))
-            .or_else(|| self.target.string("sessionId"))
+        // A workspace-wide failure says nothing about the identity of a saved pin.
+        if outcome != "workspace_unavailable"
+            && let Some(sid) = self
+                .preamble
+                .get("resolvedTarget")
+                .and_then(|t| t.string("sessionId"))
+                .or_else(|| self.target.string("sessionId"))
         {
             response.set("sessionId", sid);
         }
@@ -187,7 +255,45 @@ impl Conversation {
 }
 
 pub enum Admission {
-    Open(WeakConnectionHandle, oneshot::Sender<bool>),
+    Open {
+        handle: WeakConnectionHandle,
+        reply: oneshot::Sender<Option<String>>,
+        authenticated: oneshot::Sender<()>,
+    },
+    ConnectionTaskLimit,
+    TransportRejected {
+        relay_endpoint: Option<EndpointId>,
+        class: &'static str,
+    },
+    StreamRejected {
+        node: EndpointId,
+        connection_id: String,
+        first: bool,
+        class: &'static str,
+    },
+    HandshakeLimit {
+        node: EndpointId,
+        connection_id: String,
+    },
+    ClosedBeforeStream {
+        node: EndpointId,
+        connection_id: String,
+    },
+    Disconnected {
+        node: EndpointId,
+        connection_id: String,
+    },
+    HandshakeTimeout {
+        node: EndpointId,
+        connection_id: String,
+        deadline: Option<Duration>,
+    },
+    StreamLimit {
+        node: EndpointId,
+        connection_id: String,
+        scope: &'static str,
+        limit: usize,
+    },
     Stream {
         connection: WeakConnectionHandle,
         host: EndpointId,
@@ -197,17 +303,65 @@ pub enum Admission {
     },
 }
 
+impl Admission {
+    pub fn awaits_claim(&self, state: &State) -> bool {
+        let Self::Stream {
+            hello,
+            reply,
+            deadline,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        !hello.request.direct_only
+            && !reply.is_closed()
+            && Instant::now() < *deadline
+            && hello
+                .request
+                .secret_hash
+                .as_deref()
+                .and_then(|hash| state.pairing_claim(hash))
+                .is_some_and(|claim| {
+                    !super::broker::exchanged(&state.settings, claim)
+                        && state
+                            .settings
+                            .get("relayCredentialClaim")
+                            .and_then(|c| c.string("claimId"))
+                            == Some(claim)
+                })
+    }
+
+    pub(super) fn direct_only(&mut self) {
+        if let Self::Stream { hello, .. } = self {
+            hello.request.direct_only = true;
+        }
+    }
+}
+
 struct Session {
     id: String,
     handle: WeakConnectionHandle,
-    authenticated: bool,
+    pending: Option<oneshot::Sender<()>>,
+}
+
+struct WorkspaceStream {
+    generation: i64,
+    node: String,
+    workspace: String,
+    id: String,
+    stop: oneshot::Sender<&'static str>,
 }
 
 #[derive(Default)]
 pub struct Phones {
+    pub(super) host_name: Option<String>,
     pub tickets: Tickets,
+    pub push: crate::push::Push,
+    pub broker: super::broker::Broker,
+    pub host_changed: tokio::sync::watch::Sender<()>,
     sessions: Vec<Session>,
-    discovery: Vec<(i64, oneshot::Sender<()>)>,
+    discovery: Vec<WorkspaceStream>,
 }
 
 impl Phones {
@@ -223,23 +377,41 @@ impl Phones {
 
     pub fn count(&self) -> i64 {
         self.live()
-            .filter(|(session, _)| session.authenticated)
+            .filter(|(session, _)| session.pending.is_none())
             .map(|(_, conn)| conn.remote_id())
             .collect::<HashSet<_>>()
             .len() as i64
     }
 
-    pub fn retire_workspace(&mut self, generation: i64) {
-        self.discovery
-            .retain(|(g, stopped)| *g != generation && !stopped.is_closed());
+    pub fn retire_workspace(&mut self, generation: i64, keep: Option<&str>) -> i64 {
+        let mut closed = 0;
+        for stream in self
+            .discovery
+            .extract_if(.., |s| s.generation == generation && keep != Some(&s.id))
+        {
+            closed += i64::from(stream.stop.send("workspace_unregistered").is_ok());
+        }
+        closed
     }
 
-    pub fn disconnect(&self, node: &str) {
+    // Capture the admitted workspace and stream ID before closing the transport
+    // drops the receivers. Only streams still active at retirement count.
+    pub fn revoke_streams(&mut self, node: &str) -> Vec<(String, String)> {
+        self.discovery
+            .extract_if(.., |s| s.node == node)
+            .filter_map(|s| s.stop.send("revoked").ok().map(|()| (s.workspace, s.id)))
+            .collect()
+    }
+
+    pub fn disconnect(&self, node: &str) -> i64 {
+        let mut closed = 0;
         for (_, connection) in self.live() {
             if connection.remote_id().to_string() == node {
                 connection.close(0u8.into(), b"device_access_changed");
+                closed += 1;
             }
         }
+        closed
     }
 
     pub fn handle(
@@ -249,7 +421,116 @@ impl Phones {
         peers: &HashMap<Id, Peer>,
     ) -> Option<Conversation> {
         match event {
-            Admission::Open(handle, reply) => {
+            Admission::ConnectionTaskLimit => journal::activity(
+                state.journal_dir(),
+                "iroh_security_connection_limit",
+                None,
+                Some(object! {"limit":MAX_CONNECTION_TASKS as i64,"refused":true,"scope":"global"}),
+                Some("incoming connection refused at daemon connection-task limit"),
+            ),
+            Admission::TransportRejected {
+                relay_endpoint,
+                class,
+            } => {
+                let mut details = object! {"phase":"transport_connect","errorClass":class};
+                if let Some(endpoint) = relay_endpoint {
+                    details.set("relayEndpointId", endpoint.to_string());
+                }
+                journal::activity(
+                    state.journal_dir(),
+                    "iroh_security_transport_rejected",
+                    None,
+                    Some(details),
+                    Some("incoming transport handshake failed"),
+                );
+            }
+            Admission::StreamRejected {
+                node,
+                connection_id,
+                first,
+                class,
+            } => {
+                let (phase, error) = if first {
+                    (
+                        "first_stream",
+                        "connection failed before opening a handshake stream",
+                    )
+                } else {
+                    ("stream_handshake", "unauthenticated stream failed")
+                };
+                journal::activity(
+                    state.journal_dir(),
+                    "iroh_security_transport_rejected",
+                    None,
+                    Some(
+                        object! {"clientNodeId":node.to_string(),"connectionId":connection_id,
+                        "phase":phase,"errorClass":class},
+                    ),
+                    Some(error),
+                );
+            }
+            Admission::HandshakeLimit {
+                node,
+                connection_id,
+            } => journal::activity(
+                state.journal_dir(),
+                "iroh_security_handshake_limit",
+                None,
+                Some(
+                    object! {"clientNodeId":node.to_string(),"connectionId":connection_id,
+                    "scope":"global","limit":MAX_CONCURRENT_HANDSHAKES as i64},
+                ),
+                Some("stream refused at concurrent handshake limit"),
+            ),
+            Admission::ClosedBeforeStream {
+                node,
+                connection_id,
+            } => journal::activity(
+                state.journal_dir(),
+                "iroh_security_closed_before_stream",
+                None,
+                Some(object! {"clientNodeId":node.to_string(),"connectionId":connection_id}),
+                Some("connection closed by the peer before opening a handshake stream"),
+            ),
+            Admission::Disconnected {
+                node,
+                connection_id,
+            } => {
+                self.sessions.retain(|session| session.id != connection_id);
+                journal::activity(
+                    state.journal_dir(),
+                    "client_disconnected",
+                    None,
+                    Some(object! {"clientNodeId":node.to_string(),"connectionId":connection_id}),
+                    None,
+                );
+            }
+            Admission::HandshakeTimeout {
+                node,
+                connection_id,
+                deadline,
+            } => {
+                let mut details =
+                    object! {"clientNodeId":node.to_string(),"connectionId":connection_id};
+                let error = if let Some(duration) = deadline {
+                    details.set("timeoutMs", duration.as_millis() as i64);
+                    "connection did not authenticate before the handshake deadline"
+                } else {
+                    "connection timed out before opening a handshake stream"
+                };
+                journal::activity(
+                    state.journal_dir(),
+                    "iroh_security_handshake_timeout",
+                    None,
+                    Some(details),
+                    Some(error),
+                );
+            }
+            Admission::Open {
+                handle,
+                reply,
+                authenticated,
+            } => {
                 let connection = handle.upgrade()?;
                 self.sessions.retain(|s| {
                     s.handle
@@ -260,21 +541,60 @@ impl Phones {
                 let mut same = 0;
                 let mut same_pending = 0;
                 for (session, other) in self.live() {
-                    let unauthenticated = usize::from(!session.authenticated);
+                    let unauthenticated = usize::from(session.pending.is_some());
                     pending += unauthenticated;
                     if other.remote_id() == connection.remote_id() {
                         same += 1;
                         same_pending += unauthenticated;
                     }
                 }
-                let allowed = pending < 32 && same < 16 && same_pending < 4;
-                if reply.send(allowed).is_ok() && allowed {
+                if same >= MAX_CONNECTIONS_PER_NODE {
+                    let _ = reply.send(None);
+                    journal::activity(
+                        state.journal_dir(),
+                        "iroh_security_connection_limit",
+                        None,
+                        Some(object! {"clientNodeId":connection.remote_id().to_string(),
+                        "limit":MAX_CONNECTIONS_PER_NODE as i64,"scope":"node"}),
+                        Some("connection refused at per-node connection limit"),
+                    );
+                    return None;
+                }
+                let id = proof::uuid().ok()?;
+                if pending >= MAX_PENDING || same_pending >= MAX_PENDING_PER_NODE {
+                    let _ = reply.send(None);
+                    let (scope, limit) = if pending >= MAX_PENDING {
+                        ("global", MAX_PENDING)
+                    } else {
+                        ("node", MAX_PENDING_PER_NODE)
+                    };
+                    journal::activity(
+                        state.journal_dir(),
+                        "iroh_security_unauthenticated_connection_limit",
+                        None,
+                        Some(
+                            object! {"clientNodeId":connection.remote_id().to_string(), "connectionId":id,
+                            "limit":limit as i64,"scope":scope},
+                        ),
+                        Some("unauthenticated connection refused at admission limit"),
+                    );
+                    return None;
+                }
+                if reply.send(Some(id.clone())).is_ok() {
                     self.sessions.push(Session {
-                        id: proof::uuid().ok()?,
+                        id,
                         handle,
-                        authenticated: false,
+                        pending: Some(authenticated),
                     });
                 }
+            }
+            Admission::StreamLimit {
+                node,
+                connection_id,
+                scope,
+                limit,
+            } => {
+                state.record_stream_limit(&node.to_string(), &connection_id, scope, limit);
             }
             Admission::Stream {
                 connection,
@@ -300,9 +620,33 @@ impl Phones {
                 }
                 let node = connection.remote_id().to_string();
                 let host = host.to_string();
+                // An existing client can spend another ticket without pairing again.
+                // Snapshot its authority before admit_phone publishes a new grant.
+                let pairing = hello.mode == "conversation"
+                    && hello.request.secret_hash.is_some()
+                    && state
+                        .workspaces
+                        .iter()
+                        .find(|ws| ws.name == hello.request.workspace)
+                        .is_some_and(|ws| state.devices.authority(&node, ws).is_none());
                 let response = match state.admit_phone(&node, &hello.request, current) {
                     Ok(grant) => {
-                        session.authenticated = true;
+                        // End the connection deadline once, before journaling or
+                        // publishing any discovery stream or worker open.
+                        if current()
+                            && let Some(authenticated) = session.pending.take()
+                            && authenticated.send(()).is_ok()
+                        {
+                            journal::activity(
+                                state.journal_dir(),
+                                "client_connected",
+                                None,
+                                Some(
+                                    object! {"clientNodeId":node.as_str(),"connectionId":session.id.as_str()},
+                                ),
+                                None,
+                            );
+                        }
                         if grant.consumed {
                             self.tickets.completed(
                                 peers,
@@ -310,14 +654,33 @@ impl Phones {
                                 &node,
                             );
                         }
-                        let response = hello.success(&host, &node, &grant);
+                        let response = hello.success(
+                            &host,
+                            &node,
+                            &grant,
+                            &self.tickets.network,
+                            self.host_name.as_deref(),
+                        );
                         let route = match hello.target.string("purpose") {
                             Some("list_sessions") => Some(discovery::Route::Query("sessions")),
                             Some("session_contexts") => {
                                 Some(discovery::Route::Query("session_contexts"))
                             }
                             Some("review") => Some(discovery::Route::Review),
-                            Some("manage_worktrees") => Some(discovery::Route::Prepare),
+                            Some("manage_worktrees") => Some(discovery::Route::Worktrees),
+                            Some("agent_options") => Some(discovery::Route::Query("agent_options")),
+                            Some("extensions") => {
+                                Some(discovery::Route::Query("extension_inventory"))
+                            }
+                            Some("list_workspace_directories") => {
+                                Some(discovery::Route::Query("workspace_directories"))
+                            }
+                            Some("unregister_workspace") => {
+                                Some(discovery::Route::Intent("unregister_workspace"))
+                            }
+                            Some("code_host") => {
+                                Some(discovery::Route::Intent("merge_pull_request"))
+                            }
                             _ => None,
                         };
                         if hello.mode == "conversation" || route.is_some() {
@@ -333,20 +696,22 @@ impl Phones {
                                 return None;
                             };
                             if let Some(route) = route {
-                                self.discovery.retain(|(_, stop)| !stop.is_closed());
-                                if self.discovery.len() >= 64 {
-                                    let _ = reply.send(Reply::Handshake(failure(
-                                        &host,
-                                        "workspace_unavailable",
-                                    )));
-                                    return None;
-                                }
+                                self.discovery.retain(|s| !s.stop.is_closed());
                                 let (stop, stopped) = oneshot::channel();
-                                self.discovery.push((ws.generation, stop));
+                                let stream_id = proof::uuid().ok()?;
+                                self.discovery.push(WorkspaceStream {
+                                    generation: ws.generation,
+                                    node,
+                                    workspace: ws.name.clone(),
+                                    id: stream_id.clone(),
+                                    stop,
+                                });
                                 let stream = discovery::Stream {
+                                    stream_id,
                                     auth,
                                     route,
                                     input: hello.initial_input,
+                                    host_changed: self.host_changed.subscribe(),
                                     stopped,
                                 };
                                 let _ = reply.send(Reply::Discovery(response, Box::new(stream)));
@@ -361,17 +726,20 @@ impl Phones {
                                 .into_iter()
                                 .map(|b| Value::Number(i64::from(b)))
                                 .collect::<Vec<_>>();
-                            let preamble = object! {"type":"relay_preamble","kind":"phone","hostNodeId":host,"relayMode":"disabled",
+                            let mut preamble = object! {"type":"relay_preamble","kind":"phone","hostNodeId":host,
                             "connectionId":session.id.as_str(),"streamId":proof::uuid().ok()?,
                             "handshake":object!{"hello":parsed,"response":response,"initialInput":initial},
                             "authorization":object!{"clientNodeId":node,"allowedTools":auth.allowed_tools(),"rpcGrant":auth.rpc.clone(),
                                 "workspaceName":ws.name.as_str(),"workspacePath":ws.path.as_str(),"workspaceNames":grant.names,"workspaces":grant.catalog}};
-                            // End the unauthenticated deadline now. Store preparation,
-                            // worker readiness and offer redemption have their own limits.
+                            self.tickets.network.set_relay_metadata(&mut preamble);
+                            // Store preparation, worker readiness and offer
+                            // redemption have their own limits.
                             let (ready, opening) = oneshot::channel();
                             reply.send(Reply::Opening(opening)).ok()?;
                             return Some(Conversation {
+                                journal_dir: state.journal_dir().to_owned(),
                                 auth,
+                                fresh_pairing: pairing && grant.consumed,
                                 target: hello.target,
                                 preamble,
                                 reply: ready,
@@ -393,16 +761,28 @@ impl Phones {
     }
 }
 
-async fn read_hello(recv: &mut RecvStream) -> Result<Hello, &'static str> {
+enum HelloError {
+    Invalid(&'static str),
+    Read(ReadError),
+}
+
+async fn read_hello(recv: &mut RecvStream) -> Result<Hello, HelloError> {
     let mut line = Vec::new();
-    while let Ok(Some(chunk)) = recv.read_chunk(MAX_LINE + 2 - line.len()).await {
+    while let Some(chunk) = recv
+        .read_chunk(MAX_LINE + 2 - line.len())
+        .await
+        .map_err(HelloError::Read)?
+    {
         if let Some(end) = chunk.iter().position(|b| *b == b'\n') {
             line.extend_from_slice(&chunk[..end]);
             let line = line.strip_suffix(b"\r").unwrap_or(&line);
             if line.len() > MAX_LINE {
-                return Err(INVALID);
+                return Err(HelloError::Invalid(INVALID));
             }
-            let mut hello = Hello::parse(std::str::from_utf8(line).map_err(|_| INVALID)?)?;
+            let mut hello = std::str::from_utf8(line)
+                .map_err(|_| INVALID)
+                .and_then(Hello::parse)
+                .map_err(HelloError::Invalid)?;
             hello.initial_input.extend_from_slice(&chunk[end + 1..]);
             return Ok(hello);
         }
@@ -411,105 +791,228 @@ async fn read_hello(recv: &mut RecvStream) -> Result<Hello, &'static str> {
             break;
         }
     }
-    Err(INVALID)
+    Err(HelloError::Invalid(INVALID))
 }
 
 pub(super) async fn serve(
     connection: Connection,
     host: EndpointId,
     events: Sender,
-    handshakes: Arc<Semaphore>,
+    limits: Arc<StreamLimits>,
+    handshake_timeout: Duration,
 ) {
-    let first = Instant::now() + HANDSHAKE_TIMEOUT;
     let (reply, allowed) = oneshot::channel();
-    if events
-        .try_send(Event::Phone(Admission::Open(
-            connection.weak_handle(),
-            reply,
-        )))
-        .is_err()
-        || !matches!(timeout_at(first, allowed).await, Ok(Ok(true)))
-    {
+    let (authenticated, mut confirmed) = oneshot::channel();
+    let _ = events.try_send(Event::Phone(Admission::Open {
+        handle: connection.weak_handle(),
+        reply,
+        authenticated,
+    }));
+    let Ok(Ok(Some(connection_id))) = timeout(handshake_timeout, allowed).await else {
         connection.close(0u8.into(), b"connection_limit");
         return;
-    }
-    let mut authenticated = false;
-    let mut streams = tokio::task::JoinSet::new();
-    loop {
+    };
+    let first = Instant::now() + handshake_timeout;
+    let node = connection.remote_id();
+    let mut pending = true;
+    let mut accepted_stream = false;
+    let mut close_when_idle = false;
+    let mut streams = tokio::task::JoinSet::<Option<&'static str>>::new();
+    // None is reserved for Volt's deadline; transport timeouts carry a typed reason.
+    let reason = loop {
+        if close_when_idle && streams.is_empty() {
+            connection.close(0u8.into(), b"done");
+            break Some(ConnectionError::LocallyClosed);
+        }
         let (mut send, mut recv) = tokio::select! {
             biased;
-            _ = streams.join_next(), if !streams.is_empty() => continue,
-            _ = tokio::time::sleep_until(first), if !authenticated => break,
+            result = &mut confirmed, if pending => {
+                if result.is_err() {
+                    // The control loop may have pruned a closed connection on a new accept.
+                    break Some(connection.close_reason().unwrap_or(ConnectionError::LocallyClosed));
+                }
+                pending = false;
+                continue;
+            }
+            result = streams.join_next(), if !streams.is_empty() => {
+                if pending && let Some(Ok(Some(class))) = result {
+                    let _ = events.try_send(Event::Phone(Admission::StreamRejected {
+                        node, connection_id: connection_id.clone(), first: false, class,
+                    }));
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(first), if pending => {
+                // The control loop can authenticate between the two polls. Seal
+                // its sender before deciding which of the two events won.
+                confirmed.close();
+                if confirmed.try_recv().is_ok() {
+                    pending = false;
+                    continue;
+                }
+                break connection.close_reason();
+            }
             result = connection.accept_bi() => match result {
                 Ok(stream) => stream,
-                Err(_) => return,
+                Err(error) => break Some(error),
             },
         };
-        let Ok(_permit) = handshakes.try_acquire() else {
-            break;
-        };
-        let deadline = if authenticated {
-            Instant::now() + HANDSHAKE_TIMEOUT
-        } else {
-            first
-        };
-        let exchange = async {
-            let response = match read_hello(&mut recv).await {
-                Err(code) => Reply::Handshake(failure(&host.to_string(), code)),
-                Ok(hello) => {
-                    let (reply, result) = oneshot::channel();
-                    events
-                        .try_send(Event::Phone(Admission::Stream {
-                            connection: connection.weak_handle(),
-                            host,
-                            hello: Box::new(hello),
-                            deadline,
-                            reply,
-                        }))
-                        .ok()?;
-                    tokio::select! {
-                        _ = send.stopped() => return None,
-                        result = result => result.ok()?,
-                    }
-                }
-            };
-            match response {
-                Reply::Handshake(response) => {
-                    let line = format!("{response}\n");
-                    send.write_all(line.as_bytes()).await.ok()?;
-                    send.finish().ok()?;
-                    Some(response.get("success") == Some(&Value::Bool(true)))
-                }
-                Reply::Discovery(response, stream) => {
-                    send.write_all(format!("{response}\n").as_bytes())
-                        .await
-                        .ok()?;
-                    streams.spawn(stream.run(send, recv, events.clone()));
-                    Some(true)
-                }
-                Reply::Opening(opening) => {
-                    streams.spawn(async move {
-                        let opened = tokio::select! {
-                            _ = send.stopped() => return,
-                            result = opening => result,
-                        };
-                        // The worker, not this endpoint, writes conversation success.
-                        let response = match opened {
-                            Ok(Ok(bridge)) => return bridge.run(send, recv).await,
-                            Ok(Err(response)) => response,
-                            Err(_) => failure(&host.to_string(), "session_unavailable"),
-                        };
-                        let _ = send.write_all(format!("{response}\n").as_bytes()).await;
-                        let _ = send.finish();
-                    });
-                    Some(true)
-                }
+        accepted_stream = true;
+        let permit = match limits.try_acquire(node) {
+            Ok(permit) => permit,
+            Err((scope, limit)) => {
+                let _ = send.reset(0u8.into());
+                let _ = recv.stop(0u8.into());
+                // Use the same connection ID as accepted streams, even when this
+                // was the last stream and the connection closes before dispatch.
+                let _ = events.try_send(Event::Phone(Admission::StreamLimit {
+                    node,
+                    connection_id: connection_id.clone(),
+                    scope,
+                    limit,
+                }));
+                close_when_idle = true;
+                continue;
             }
         };
-        match timeout_at(deadline, exchange).await {
-            Ok(Some(success)) => authenticated |= success,
-            _ => break,
-        }
+        let Ok(handshake) = limits.handshakes.clone().try_acquire_owned() else {
+            let _ = send.reset(0u8.into());
+            let _ = recv.stop(0u8.into());
+            let _ = events.try_send(Event::Phone(Admission::HandshakeLimit {
+                node,
+                connection_id: connection_id.clone(),
+            }));
+            continue;
+        };
+        let deadline = if pending {
+            first
+        } else {
+            Instant::now() + handshake_timeout
+        };
+        let connection = connection.weak_handle();
+        let events = events.clone();
+        // A slow hello must not hide sibling streams from admission. One task
+        // owns both stream permits through discovery, worker opening and relay.
+        streams.spawn(async move {
+            let _active = permit;
+            // Connection loss is reported by accept_bi, not once per sibling.
+            // Keep the invalid-hello reply for a reset of just the read half.
+            let mut failed = None;
+            let exchange = async {
+                let hello = match read_hello(&mut recv).await {
+                    Ok(hello) => hello,
+                    Err(error) => {
+                        let code = match error {
+                            HelloError::Invalid(code) => code,
+                            HelloError::Read(error) => {
+                                failed = match error {
+                                    ReadError::Reset(code) if code != 0u8.into() => Some("closed"),
+                                    ReadError::ZeroRttRejected => Some("other"),
+                                    _ => None,
+                                };
+                                INVALID
+                            }
+                        };
+                        return Some(Reply::Handshake(failure(&host.to_string(), code)));
+                    }
+                };
+                let (reply, result) = oneshot::channel();
+                events
+                    .try_send(Event::Phone(Admission::Stream {
+                        connection,
+                        host,
+                        hello: Box::new(hello),
+                        deadline,
+                        reply,
+                    }))
+                    .ok()?;
+                result.await.ok()
+            };
+            let response = tokio::select! {
+                stop = send.stopped() => return match stop {
+                    Ok(Some(code)) if code != 0u8.into() => Some("closed"),
+                    _ => None,
+                },
+                result = timeout_at(deadline, exchange) => result.ok().flatten()?,
+            };
+            drop(handshake);
+            if let Reply::Handshake(line) | Reply::Discovery(line, _) = &response {
+                match timeout_at(deadline, send.write_all(format!("{line}\n").as_bytes())).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(WriteError::Stopped(code))) if code != 0u8.into() => {
+                        return Some("closed");
+                    }
+                    Ok(Err(WriteError::ZeroRttRejected)) => return Some("other"),
+                    _ => return failed,
+                }
+            }
+            match response {
+                Reply::Handshake(_) => {
+                    let _ = send.finish();
+                }
+                Reply::Discovery(_, stream) => stream.run(send, recv, events).await,
+                Reply::Opening(opening) => {
+                    let opened = tokio::select! {
+                        _ = send.stopped() => return None,
+                        result = opening => result,
+                    };
+                    // The worker, not this endpoint, writes conversation success.
+                    let response = match opened {
+                        Ok(Ok(bridge)) => {
+                            bridge.run(send, recv).await;
+                            return None;
+                        }
+                        Ok(Err(response)) => response,
+                        Err(_) => failure(&host.to_string(), "session_unavailable"),
+                    };
+                    let _ = send.write_all(format!("{response}\n").as_bytes()).await;
+                    let _ = send.finish();
+                }
+            }
+            failed
+        });
+    };
+    // A successful authentication send always has a matching client_connected,
+    // even when accept_bi finished before we could poll the receiver again.
+    if pending && !confirmed.is_terminated() {
+        confirmed.close();
+        pending = confirmed.try_recv().is_err();
     }
-    connection.close(0u8.into(), b"handshake_unavailable");
+    if reason.is_none() {
+        connection.close(0u8.into(), b"handshake_timeout");
+    }
+    streams.shutdown().await;
+    let terminal = match reason {
+        _ if !pending => Admission::Disconnected {
+            node,
+            connection_id,
+        },
+        None => Admission::HandshakeTimeout {
+            node,
+            connection_id,
+            deadline: Some(handshake_timeout),
+        },
+        Some(ConnectionError::LocallyClosed) => return,
+        Some(ConnectionError::TimedOut) if !accepted_stream => Admission::HandshakeTimeout {
+            node,
+            connection_id,
+            deadline: None,
+        },
+        Some(error) if !accepted_stream && error_class(&error) == "closed" => {
+            Admission::ClosedBeforeStream {
+                node,
+                connection_id,
+            }
+        }
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == 0u8.into() => return,
+        Some(error) => Admission::StreamRejected {
+            node,
+            connection_id,
+            first: !accepted_stream,
+            class: error_class(&error),
+        },
+    };
+    if !lifecycle::stopping() {
+        let _ = events.try_send(Event::Phone(terminal));
+    }
 }

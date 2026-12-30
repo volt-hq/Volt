@@ -11,6 +11,10 @@ use crate::{
 use std::{collections::HashSet, path::Path, thread};
 use tokio::sync::oneshot;
 
+mod inventory;
+mod management;
+pub use inventory::Inventory;
+
 pub const FRAME_BYTES: usize = 4 * 1024 * 1024 - 1;
 const MAX_READS: usize = 4;
 
@@ -21,7 +25,7 @@ pub struct Request {
 }
 
 enum Target {
-    Discovery(oneshot::Sender<Value>),
+    Discovery(String, oneshot::Sender<Value>),
     Worker {
         worker: Id,
         relay: String,
@@ -105,11 +109,16 @@ fn validate(query: &str, params: &Value) -> Result<(), &'static str> {
 }
 
 impl Request {
-    pub fn discovery(auth: Authority, query_id: &str, reply: oneshot::Sender<Value>) -> Self {
+    pub fn discovery(
+        auth: Authority,
+        query_id: &str,
+        stream_id: String,
+        reply: oneshot::Sender<Value>,
+    ) -> Self {
         Self {
             auth,
             query_id: query_id.to_owned(),
-            target: Target::Discovery(reply),
+            target: Target::Discovery(stream_id, reply),
         }
     }
 
@@ -117,7 +126,7 @@ impl Request {
     pub fn current<'a>(&self, host: &'a Host) -> Option<(&'a Workspace, Option<&'a str>)> {
         let ws = host.state.phone_workspace(&self.auth)?;
         let current = match &self.target {
-            Target::Discovery(reply) if !reply.is_closed() => None,
+            Target::Discovery(_, reply) if !reply.is_closed() => None,
             Target::Worker { worker, relay, .. } => {
                 let (auth, sid) = host.workers.relays.authority(*worker, relay)?;
                 if auth != &self.auth || !host.workers.hosts(*worker, sid) {
@@ -135,7 +144,7 @@ impl Request {
 
     pub fn send(self, host: &Host, frame: Option<Value>) {
         match self.target {
-            Target::Discovery(reply) => {
+            Target::Discovery(_, reply) => {
                 let _ =
                     reply.send(frame.unwrap_or_else(
                         || object! {"type":"fatal","code":"workspace_unregistered"},
@@ -156,15 +165,46 @@ impl Request {
 }
 
 impl Host {
-    pub fn forward_sessions(&mut self, worker: Id, request: &Value) {
+    pub fn forward(&mut self, worker: Id, request: &Value) {
         let id = request.string("id").unwrap();
         let relay = request.string("relayId").unwrap_or_default();
         let Some((auth, _)) = self.workers.relays.authority(worker, relay) else {
             return self.peers[&worker].send(error(id, "not_found", "No active phone relay"));
         };
         let frame = request.get("frame").unwrap_or(&Value::Null);
-        let Some(query_id) = query_id(frame).filter(|_| frame.string("query") == Some("sessions"))
-        else {
+        // Match ControlRelayFrame. Management-only operations never run on a relay.
+        let query_id = match frame.string("type") {
+            Some("query")
+                if matches!(
+                    frame.string("query"),
+                    Some("sessions" | "worktrees" | "host_status" | "web_search_status")
+                ) =>
+            {
+                query_id(frame)
+            }
+            Some(
+                "unregister_workspace"
+                | "create_worktree"
+                | "register_push_target"
+                | "request_relay_access"
+                | "set_keep_awake"
+                | "set_web_search_key"
+                | "upload_device_logs",
+            ) if frame.only(&[
+                "type",
+                "intentId",
+                "input",
+                "expectedOrdinal",
+                "conversation",
+            ]) =>
+            {
+                frame
+                    .string("intentId")
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+            }
+            _ => None,
+        };
+        let Some(query_id) = query_id else {
             return self.peers[&worker].send(error(id, "forbidden", "Unsupported relay request"));
         };
         let request = Request {
@@ -180,11 +220,23 @@ impl Host {
     }
 
     pub fn browse(&mut self, request: Request, frame: &Value) {
+        if frame.string("type") == Some("merge_pull_request") {
+            return self.begin_review(request, frame, Operation::Merge);
+        }
         if frame.string("type") == Some("prepare_pr_review") {
             return self.begin_review(request, frame, Operation::Prepare);
         }
         if let Some(operation) = frame.string("query").and_then(Operation::query) {
             return self.begin_review(request, frame, operation);
+        }
+        if matches!(
+            frame.string("query"),
+            Some("agent_options" | "extension_inventory")
+        ) {
+            return self.begin_inventory(request, frame);
+        }
+        if !matches!(frame.string("query"), Some("sessions" | "session_contexts")) {
+            return self.manage(request, frame);
         }
         let Some((ws, _)) = request.current(self) else {
             return request.send(self, None);
@@ -277,7 +329,16 @@ impl Host {
                 reference,
                 Some(*created),
                 row.get("member"),
-            )?;
+            );
+            // A badge does not move the stored cwd or confer checkout authority.
+            // Do not report the workspace-relative path as a checkout subfolder.
+            let (tree, relative) = match placement {
+                Some(home) => (home.tree, home.working_directory(cwd)?),
+                None if row.get("member").is_none() && self.state.owns_workspace_log(ws, cwd) => {
+                    (Some(self.state.id_only_tree(ws, sid)?), String::new())
+                }
+                None => return None,
+            };
             let mut item = row.get("item").filter(|v| v.fields().is_some())?.clone();
             item.set("sessionId", sid);
             let hosted = self.workers.runtime(ws, reference);
@@ -292,10 +353,9 @@ impl Host {
                 }
             } else {
                 item.set("current", current == Some(sid));
-                if let Some(tree) = placement.tree {
+                if let Some(tree) = tree {
                     item.set("worktreeId", tree.string("id")?);
                 }
-                let relative = placement.working_directory(cwd)?;
                 if !relative.is_empty() {
                     item.set("workingDirectory", relative);
                 }

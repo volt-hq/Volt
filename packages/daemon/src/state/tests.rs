@@ -588,7 +588,7 @@ fn review_receipts_and_workspace_denials_survive_unrelated_changes() {
     let mut state = p.load();
     assert!(state.list() == vec![ws]);
     assert!(
-        state.trees(None).unwrap()[0]
+        state.trees(None, &[]).unwrap()[0]
             .get("prReviewLaunches")
             .is_none()
     );
@@ -794,7 +794,7 @@ fn failed_prune_persistence_keeps_the_binding_and_orphan_in_place() {
 }
 
 #[test]
-fn rejects_purge_unknown_workspaces_and_invalid_requests_before_reconciliation() {
+fn rejects_unknown_workspaces_and_invalid_requests_before_reconciliation() {
     let p = Profile::new();
     let mut state = p.load();
     let path = p.checkouts().join("unowned");
@@ -802,7 +802,7 @@ fn rejects_purge_unknown_workspaces_and_invalid_requests_before_reconciliation()
     for (key, value, error) in [
         ("workspaceName", Value::from("absent"), "not_found"),
         ("workspaceName", Value::Bool(false), "invalid_request"),
-        ("purgeRecovery", Value::Bool(true), "unsupported"),
+        ("purgeRecovery", Value::from("true"), "invalid_request"),
         ("purgeRecovery", Value::Null, "invalid_request"),
         ("extra", Value::Bool(true), "invalid_request"),
     ] {

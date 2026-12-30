@@ -206,6 +206,150 @@ fn retiring_for_retention_escalates_only_the_group_losing_authority_1495() {
     assert!(f.registry.empty());
 }
 
+fn paired_host(f: &mut Fixture) -> crate::Host {
+    let mut host = f.take_host();
+    let grant = object! {"schemaVersion":1,"revision":1,"capabilities":vec![]};
+    let client = object! {"nodeId":"phone","label":"test","pairedAt":1,"lastSeenAt":1,"allowedWorkspaces":vec![],"rpcGrant":grant};
+    host.state.devices =
+        crate::devices::Devices::decode(&object! {"clients":vec![client],"revokedClients":vec![]})
+            .unwrap();
+    host
+}
+
+#[test]
+fn access_replies_wait_for_their_own_groups_not_close_acks_or_reopens() {
+    let mut f = Fixture::new();
+    f.ready("s1");
+    for sid in ["s2", "unrelated"] {
+        f.open(sid);
+        assert_eq!(f.message().string("type"), Some("worker_open"));
+        f.ready(sid);
+    }
+    let mut host = paired_host(&mut f);
+    let worker = &mut host.workers.workers[0];
+    for group in &mut worker.sessions[..2] {
+        group.phone_clients.insert("phone".into());
+    }
+    worker.sessions[0].claims.push(Claim {
+        id: "child".into(),
+        active: true,
+        reference: None,
+    });
+    let report = |host: &mut crate::Host, request: Value| {
+        let result =
+            host.workers
+                .report(&mut host.state, &mut host.changes, &host.peers, 1, &request);
+        assert_eq!(result.string("type"), Some("ok"), "{result}");
+        host.finish_access_changes();
+    };
+    let release = |sid: &str| object! {"type":"worker_released","id":"released","sessionId":sid};
+    host.request(1, object! {"type":"client_access_update","id":"update","clientNodeId":"phone","access":"review","expectedRevision":1});
+    host.finish_access_changes();
+    for sid in ["s1", "s2"] {
+        let close = f.message();
+        assert_eq!(close.string("sessionId"), Some(sid));
+        assert_eq!(close.string("reason"), Some("authority"));
+        report(
+            &mut host,
+            object! {"type":"worker_close_result","id":"ack","closeId":close.string("closeId").unwrap(),"outcome":"closed"},
+        );
+    }
+    report(&mut host, release("child"));
+    report(&mut host, release("s1"));
+    // Same control socket, while the writer of s2 still hasn't released.
+    host.request(1, object! {"type":"clients_list","id":"list"});
+    let status = f.message();
+    assert_eq!(status.string("id"), Some("list"));
+    let Some(Value::Array(clients)) = status.get("clients") else {
+        panic!("missing clients")
+    };
+    assert!(clients[0].get("rpcGrant").unwrap().get("revision") == Some(&Value::Number(2)));
+
+    // Reuse both the worker and session ID. Only the second request owns this open.
+    host.workers
+        .open(
+            &f.instance,
+            &mut host.state,
+            &host.peers,
+            1,
+            &f.open_request("s1"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(f.message().string("type"), Some("worker_open"));
+    let worker = &mut host.workers.workers[0];
+    let group = worker.sessions.last_mut().unwrap();
+    assert_eq!(group.id, "s1");
+    group.phone_clients.insert("phone".into());
+    host.request(
+        1,
+        object! {"type":"client_revoke","id":"revoke","clientNodeId":"phone"},
+    );
+    host.finish_access_changes();
+    assert_eq!(f.message().string("code"), Some("not_hosted")); // cancelled opening waiter
+    assert_eq!(f.message().string("sessionId"), Some("s1"));
+    report(&mut host, release("s2"));
+    host.request(1, object! {"type":"clients_list","id":"barrier"});
+    assert_eq!(f.message().string("type"), Some("client_access_updated"));
+    assert_eq!(f.message().string("id"), Some("barrier"));
+    report(
+        &mut host,
+        object! {"type":"worker_open_failed","id":"cancelled","sessionId":"s1","requiresProcess":true},
+    );
+    host.peers[&1].send(object! {"type":"barrier"});
+    assert_eq!(f.message().string("id"), Some("revoke"));
+    f.registry = host.workers;
+    f.peers = host.peers;
+    f.tick();
+    assert_eq!(f.registry.status().len(), 1);
+    assert!(f.registry.hosts(1, "unrelated"));
+    assert!(!f.registry.hosts(1, "s1"));
+}
+
+#[test]
+fn revoke_waits_for_process_exit_not_its_announcement() {
+    let mut f = Fixture::new();
+    f.ready("s1");
+    f.registry.workers[0].sessions[0]
+        .phone_clients
+        .insert("phone".into());
+    let mut host = paired_host(&mut f);
+    host.request(
+        1,
+        object! {"type":"client_revoke","id":"r","clientNodeId":"phone"},
+    );
+    assert_eq!(f.message().string("type"), Some("worker_close"));
+    let exit = object! {"id":"exit","type":"worker_exit","reason":"stopped"};
+    let result = host
+        .workers
+        .report(&mut host.state, &mut host.changes, &host.peers, 1, &exit);
+    assert_eq!(result.string("type"), Some("worker_exit_result"));
+    host.finish_access_changes();
+    host.peers[&1].send(object! {"type":"barrier"});
+    assert_eq!(f.message().string("type"), Some("barrier"));
+    let path = host.instance.dir.join("audit.jsonl");
+    let audit = || fs::read_to_string(&path).unwrap();
+    assert!(!audit().contains("active_connection_revoked"));
+    let worker = &mut host.workers.workers[0];
+    worker.connection = None; // keep the fixture's control socket
+    worker.force_stop();
+    worker.process.wait().unwrap();
+    host.workers.tick(
+        &f.instance,
+        &mut host.state,
+        &mut host.peers,
+        Duration::ZERO,
+    );
+    host.finish_access_changes();
+    host.peers[&1].send(object! {"type":"barrier"});
+    assert_eq!(f.message().string("id"), Some("r"));
+    let revoked = audit()
+        .lines()
+        .filter_map(wire::parse)
+        .find(|row| row.string("type") == Some("active_connection_revoked"))
+        .unwrap();
+    assert!(revoked.get("details").unwrap().get("stoppedRuntimeCount") == Some(&Value::Number(1)));
+}
+
 #[test]
 fn forced_group_close_replaces_retention_once_1495() {
     let mut f = closing();

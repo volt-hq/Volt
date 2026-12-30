@@ -48,7 +48,7 @@ fn run(cmd: &mut Command, timeout: Duration) -> Option<Value> {
     run_bounded(cmd, timeout, None, 65536)
 }
 
-fn run_bounded(
+pub(crate) fn run_bounded(
     cmd: &mut Command,
     timeout: Duration,
     input: Option<Value>,
@@ -177,7 +177,7 @@ pub fn lookup(command: &[OsString], store: &Path, sid: &str) -> Option<Location>
     (directory(&location.cwd)? == location.cwd).then_some(location)
 }
 
-fn source_runtime(command: &[OsString], agent: &Path, module: &str) -> Option<Command> {
+pub(crate) fn source_runtime(command: &[OsString], agent: &Path, module: &str) -> Option<Command> {
     let [_, launcher] = command else { return None };
     let launcher = Path::new(launcher);
     if !launcher.is_absolute() || launcher.file_name()? != "run-coding-agent-source.mjs" {
@@ -205,14 +205,121 @@ pub fn sessions(command: &[OsString], agent: &Path, input: Value) -> Option<Valu
     )
 }
 
-pub fn review(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
-    let mut cmd = source_runtime(command, agent, include_str!("review.mjs"))?;
-    cmd.envs(crate::environment::phone_worker());
-    let limit = match input.string("operation") {
-        Some("repositories" | "pull_requests") => crate::sessions::FRAME_BYTES as u64,
-        _ => 65536,
+// A cache lookup needs the same trust and profile resolution as a launch,
+// but not the model catalog, worker launcher or remote protocol runtime.
+const INVENTORY_CONTEXT: &str = r#"
+import { realpathSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { resolveIrohRemoteWorkspaceProjectTrusted } from "./src/core/remote/iroh/host-policy.ts";
+import { SettingsManager } from "./src/core/settings-manager.ts";
+import { ProjectTrustStore } from "./src/core/trust-manager.ts";
+
+const lines = createInterface({ input: process.stdin, terminal: false });
+const input = JSON.parse((await lines[Symbol.asyncIterator]().next()).value);
+const { workspace, root } = input;
+const agentDir = process.env.VOLT_CODING_AGENT_DIR;
+function inventoryContext() {
+    if (realpathSync.native(workspace) !== workspace || realpathSync.native(root) !== root) {
+        throw new Error("Project moved");
+    }
+    const projectTrusted = resolveIrohRemoteWorkspaceProjectTrusted(
+        { path: workspace },
+        { resourcesRoot: root, trustStore: new ProjectTrustStore(agentDir) },
+    );
+    const settingsManager = SettingsManager.create(root, agentDir, { projectTrusted });
+    return { projectTrusted, profile: settingsManager.getActiveProfile() ?? null, settingsManager };
+}
+"#;
+
+pub fn inventory(
+    command: &[OsString],
+    agent: &Path,
+    input: Value,
+    hold: Option<tokio::sync::oneshot::Sender<std::io::PipeWriter>>,
+) -> Option<Value> {
+    let read = if input.string("query") == Some("inventory_context") {
+        r#"const { projectTrusted, profile } = inventoryContext();
+        process.stdout.write(JSON.stringify({ projectTrusted, profile }));"#
+    } else {
+        include_str!("inventory.mjs")
     };
-    run_bounded(&mut cmd, Duration::from_secs(35), Some(input), limit)
+    let mut cmd = source_runtime(command, agent, &format!("{INVENTORY_CONTEXT}{read}"))?;
+    cmd.envs(crate::environment::phone_worker());
+    // Only a probe needs a live control pipe. Hand the writer to the host
+    // once the request has drained; dropping the receiver then sends EOF.
+    let input = if let Some(hold) = hold {
+        let (reader, mut writer) = std::io::pipe().ok()?;
+        cmd.stdin(reader);
+        thread::spawn(move || {
+            if writeln!(writer, "{input}").is_ok() {
+                let _ = hold.send(writer);
+            }
+        });
+        None
+    } else {
+        Some(input)
+    };
+    run_bounded(
+        &mut cmd,
+        Duration::from_secs(30),
+        input,
+        crate::sessions::FRAME_BYTES as u64,
+    )
+}
+
+pub fn checkout_output(
+    command: &[OsString],
+    agent: &Path,
+    input: Value,
+    deadline: Instant,
+) -> bool {
+    let Some(mut cmd) = source_runtime(command, agent, include_str!("checkout-output.mjs")) else {
+        return false;
+    };
+    let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    run_bounded(&mut cmd, timeout, Some(input), 16) == Some(Value::Bool(true))
+}
+
+pub fn broker(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, include_str!("broker.mjs"))?;
+    run_bounded(&mut cmd, Duration::from_secs(14), Some(input), 65536)
+}
+
+pub fn push(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, include_str!("push.mjs"))?;
+    for key in [
+        "VOLT_PUSH_RELAY_URL",
+        "VOLT_PUSH_RELAY_AUTH_TOKEN",
+        "VOLT_OFFLINE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    run_bounded(&mut cmd, Duration::from_secs(36), Some(input), 65536)
+}
+
+pub fn host_service(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, include_str!("host-service.mjs"))?;
+    run_bounded(
+        &mut cmd,
+        Duration::from_secs(10),
+        Some(input),
+        crate::sessions::FRAME_BYTES as u64,
+    )
+}
+
+pub(crate) const REVIEW: &str = concat!(include_str!("index.mjs"), include_str!("review.mjs"));
+
+// Conversation admission validates a pending receipt with one-shot input.
+// Workspace requests instead keep stdin open as a cancellation channel.
+pub fn review(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {
+    let mut cmd = source_runtime(command, agent, REVIEW)?;
+    cmd.envs(crate::environment::phone_worker())
+        .arg("admission");
+    run_bounded(&mut cmd, Duration::from_secs(35), Some(input), 65536)
 }
 
 pub fn phone(command: &[OsString], agent: &Path, input: Value) -> Option<Value> {

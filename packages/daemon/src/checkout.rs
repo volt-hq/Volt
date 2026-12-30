@@ -1,13 +1,16 @@
 //! Local control provisioning for ordinary v1 worktrees. The caller pins the
 //! registered workspace generation and serializes admission through publication.
 //! Archive and restore never discard a checkout left by a failed save.
+mod listing;
 mod recovery;
 use crate::{
     instance::private_dir,
     state::{directory, valid_source_root},
     wire::{Value, object},
 };
+pub(crate) use listing::{dirty, filter_bindings};
 pub use recovery::{archive, restore, retained, valid_archive};
+pub(crate) use recovery::{reclaim, remove};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -212,11 +215,11 @@ fn require_absent(path: &Path) -> Result<(), &'static str> {
     }
 }
 
-pub(crate) fn checkout_path(
-    agent: &Path,
-    workspace_path: &str,
-    id: &str,
-) -> Result<String, &'static str> {
+// The unsuffixed V1 path is an ownership check, never a new destination.
+fn checkout_base(agent: &Path, workspace_path: &str, id: &str) -> Result<String, &'static str> {
+    if !valid_id(id) {
+        return Err("invalid_worktree_id");
+    }
     let agent = agent.to_str().and_then(directory).ok_or("git_failed")?;
     let root = Path::new(&agent).join("worktrees");
     let name: String = Path::new(workspace_path)
@@ -233,6 +236,33 @@ pub(crate) fn checkout_path(
         .into_os_string()
         .into_string()
         .map_err(|_| "git_failed")
+}
+
+// Checkout identity must survive removal, a restart and reuse of the same
+// workspace path and id. Ordinary and PR checkouts share this allocator.
+pub(crate) fn checkout_path(
+    agent: &Path,
+    workspace_path: &str,
+    id: &str,
+) -> Result<String, &'static str> {
+    let base = checkout_base(agent, workspace_path, id)?;
+    let uuid = crate::proof::uuid().map_err(|_| "git_failed")?;
+    let nonce = crate::instance::digest(uuid.as_bytes());
+    Ok(format!("{base}@{}", &nonce[..16]))
+}
+
+// Match the whole historical or generated name, never just an id prefix.
+pub(crate) fn checkout_name(name: &str, base: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('@'))
+            .is_some_and(|nonce| {
+                nonce.len() == 16
+                    && nonce
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
 }
 
 // Match worktree-lock.ts: canonical parent plus basename, also when the
@@ -265,100 +295,39 @@ pub fn lease(agent: &Path, path: &str, shared: bool) -> Result<fs::File, &'stati
     Ok(lock)
 }
 
-pub fn dirty(path: &str) -> Result<bool, &'static str> {
-    if top_level(path)?.as_str() != path {
-        return Err("git_failed");
+pub fn listed_paths(source: &str) -> Option<HashSet<String>> {
+    let list = run_git(source, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    Some(
+        list.split("\0\0")
+            .filter_map(|record| directory(record.split('\0').next()?.strip_prefix("worktree ")?))
+            .collect(),
+    )
+}
+
+pub fn ahead_behind(source: &str, record: &Value) -> Option<Value> {
+    let base = record.string("baseRef").unwrap_or("HEAD");
+    let branch = record.string("branch")?;
+    if !valid_ref(base) || !valid_ref(branch) {
+        return None;
     }
-    let status = run_git(
-        path,
+    let output = run_git(
+        source,
         &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base}...{branch}"),
+            "--",
         ],
-    )?;
-    Ok(!status.is_empty())
-}
-
-fn clean_for_removal(path: &str) -> bool {
-    // Never discard an ignored output, a tracked purge marker, a submodule
-    // or a checkout whose status is uncertain.
-    let marker = Path::new(path).join(".volt-safe-to-purge.json");
-    require_absent(&marker).is_ok()
-        && dirty(path) == Ok(false)
-        && run_git(path, &["ls-files", "--stage", "-z"])
-            .is_ok_and(|entries| !entries.split('\0').any(|e| e.starts_with("160000 ")))
-}
-
-// Only fresh, profile-owned worktrees may move. Leave the recovery copy
-// intact even on a write failure. The caller keeps an exclusive lease until
-// the new state is durable and records the recovery path if a writer raced.
-pub fn quarantine(
-    agent: &Path,
-    workspace_path: &str,
-    source: &str,
-    id: &str,
-    path: &str,
-) -> Result<(String, bool), &'static str> {
-    if !valid_id(id)
-        || checkout_path(agent, workspace_path, id)? != path
-        || directory(path).as_deref() != Some(path)
-    {
-        return Err("worktree_source_unregistered");
-    }
-    adopted_branch(source, path)?;
-    if !clean_for_removal(path) {
-        return Err("worktree_dirty");
-    }
-    let root = Path::new(path)
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("git_failed")?
-        .join("recovery");
-    private_dir(&root).map_err(|_| "git_failed")?;
-    if root.to_str().and_then(directory).as_deref() != root.to_str()
-        || fs::read_dir(&root).map_err(|_| "git_failed")?.count() >= 32
-    {
-        return Err("git_failed");
-    }
-    let suffix = crate::proof::uuid().map_err(|_| "git_failed")?;
-    let destination = root.join(format!("{id}-{}-{}", crate::instance::now(), &suffix[..6]));
-    let destination = destination.to_str().ok_or("git_failed")?;
-    require_absent(Path::new(destination))?;
-    fs::rename(path, destination).map_err(|_| "git_failed")?;
-    let clean = clean_for_removal(destination);
-    Ok((destination.to_owned(), clean))
-}
-
-pub fn finish_removal(source: &str, path: &str, recovery: &str, workspace: &str) {
-    // A repository-wide prune could retire other, unrelated registrations.
-    // Skip it unless the sole prunable worktree is the one just moved.
-    if let Ok(list) = run_git(source, &["worktree", "list", "--porcelain", "-z"]) {
-        let mut missing = list
-            .split("\0\0")
-            .filter(|entry| entry.split('\0').any(|line| line.starts_with("prunable")));
-        if let Some(name) = missing
-            .next()
-            .and_then(|entry| entry.split('\0').next())
-            .and_then(|line| line.strip_prefix("worktree "))
-            && Path::new(name) == Path::new(path)
-            && missing.next().is_none()
-        {
-            let _ = run_git(source, &["worktree", "prune"]);
-        }
-    }
-    let marker = Path::new(recovery).join(".volt-safe-to-purge.json");
-    if let Ok(mut out) = crate::instance::file().create_new(true).open(marker) {
-        use std::io::Write;
-        let _ =
-            writeln!(out, "{}", object! {"workspaceName":workspace}).and_then(|_| out.sync_all());
-    }
+    )
+    .ok()?;
+    let mut columns = output.split_ascii_whitespace();
+    let behind = columns.next()?.parse::<u32>().ok()?;
+    let ahead = columns.next()?.parse::<u32>().ok()?;
+    columns
+        .next()
+        .is_none()
+        .then(|| object! {"behind":i64::from(behind),"ahead":i64::from(ahead)})
 }
 
 pub(crate) fn prepare_destination(path: &Path) -> Result<(), &'static str> {
@@ -374,6 +343,7 @@ pub(crate) fn prepare_destination(path: &Path) -> Result<(), &'static str> {
     require_absent(path)
 }
 
+#[derive(Clone)]
 pub struct WorkerOrigin<'a> {
     pub source: &'a str,
     pub reuse_branch: bool,
@@ -543,6 +513,8 @@ pub fn provision(
 #[cfg(test)]
 mod tests {
     mod recovery;
+    mod removal;
+    mod replacement;
 
     // Ported from daemon-worktree-manager.test.ts. All git operations,
     // including the fixture's linked worktrees, stay inside this test's root.
@@ -597,6 +569,7 @@ mod tests {
             f
         }
 
+        // The historical, unsuffixed V1 path. New fixtures use the published path.
         fn checkout(&self, id: &str) -> PathBuf {
             let path = self.repo.to_str().unwrap();
             let hash = crate::instance::digest(path.as_bytes());
@@ -626,6 +599,7 @@ mod tests {
             state.provision_for(
                 &object! {"type":"worktree_create", "workspaceName":"ws", "worktreeName":"topic"},
                 Some(origin),
+                &Default::default(),
             )
         }
 
@@ -647,7 +621,13 @@ mod tests {
         let f = Fixture::new();
         let request = object! {"type":"worktree_create","workspaceName":"ws","id":"req","worktreeName":"fix-login"};
         let created = f.run(&[], &request).unwrap();
-        let checkout = f.checkout("fix-login");
+        let checkout = PathBuf::from(created.string("path").unwrap());
+        let base = f.checkout("fix-login");
+        assert_ne!(checkout, base);
+        assert!(checkout_name(
+            checkout.to_str().unwrap(),
+            base.to_str().unwrap()
+        ));
         assert!(
             created
                 == object! {"id":"fix-login","workspaceName":"ws","path":checkout.to_str().unwrap(),
@@ -665,7 +645,8 @@ mod tests {
         assert_eq!(git(&f.repo, &["branch", "--show-current"]), "main");
         fs::write(checkout.join("keep"), "untracked").unwrap();
         // Even if the parent never published the record, don't reuse its directory.
-        assert_eq!(f.run(&[], &request).err(), Some("worktree_exists"));
+        assert_eq!(f.run(&[], &request).err(), Some("worktree_branch_conflict"));
+        assert_eq!(f.run(&[created], &request).err(), Some("worktree_exists"));
         assert_eq!(
             fs::read_to_string(checkout.join("keep")).unwrap(),
             "untracked"
@@ -865,7 +846,13 @@ mod tests {
         let request = object! {"type":"worktree_create","workspaceName":"ws","id":"req","worktreeName":"topic"};
         git(&f.repo, &["branch", "volt/topic"]);
         assert_eq!(f.run(&[], &request).err(), Some("worktree_branch_conflict"));
-        assert!(!f.checkout("topic").exists());
+        let base = f.checkout("topic");
+        assert!(
+            fs::read_dir(base.parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none()
+        );
         let child = f.repo.join("subdir");
         fs::create_dir(&child).unwrap();
         for (path, code) in [
@@ -904,12 +891,73 @@ mod tests {
         fs::remove_file(parent).unwrap();
         crate::instance::private_dir(parent).unwrap();
         symlink(f.root.join("missing"), &checkout).unwrap();
-        assert_eq!(f.run(&[], &request).err(), Some("worktree_exists"));
+        assert_eq!(prepare_destination(&checkout), Err("worktree_exists"));
         assert!(checkout.is_symlink());
     }
 
     #[test]
-    fn removal_refuses_ignored_files_and_preserves_unmanaged_checkouts() {
+    fn listing_compares_the_recorded_base_and_reports_retention_separately() {
+        let f = Fixture::new();
+        let dir = f.root.join("daemon");
+        private_dir(&dir).unwrap();
+        let mut state = State::load(&dir).unwrap();
+        state
+            .register("ws", f.repo.to_str().unwrap(), false)
+            .unwrap();
+        state
+            .setting(
+                "worktreeCleanup",
+                object! {"retention":object!{"enabled":true,"ttlMs":1}},
+            )
+            .unwrap();
+        let request =
+            object! {"type":"worktree_create","workspaceName":"ws","worktreeName":"counts"};
+        let created = state.provision(&request).unwrap();
+        let checkout = PathBuf::from(created.string("path").unwrap());
+        assert!(created.get("aheadBehind").is_none());
+        git(&checkout, &["commit", "--allow-empty", "-m", "ahead"]);
+        for message in ["one", "two"] {
+            git(&f.repo, &["commit", "--allow-empty", "-m", message]);
+        }
+        fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+        fs::write(f.repo.join(".git/info/exclude"), "private\n").unwrap();
+        fs::write(checkout.join("private"), "retain").unwrap();
+        state.sweep_checkouts(&crate::workers::Registry::default());
+        let list = state.trees(Some("ws"), &[]).unwrap();
+        assert!(
+            list[0].get("aheadBehind") == Some(&object! {"ahead":1,"behind":2}),
+            "{}",
+            list[0]
+        );
+        assert!(list[0].get("dirty") == Some(&Value::Bool(false)));
+        assert_eq!(list[0].string("cleanupSkipped"), Some("dirty"));
+        assert_eq!(
+            fs::read_to_string(checkout.join("private")).unwrap(),
+            "retain"
+        );
+        let state = State::load(&dir).unwrap();
+        assert!(
+            state.trees(None, &[]).unwrap()[0]
+                .get("cleanupSkipped")
+                .is_none()
+        );
+        git(
+            &f.repo,
+            &[
+                "worktree",
+                "move",
+                checkout.to_str().unwrap(),
+                f.root.join("moved").to_str().unwrap(),
+            ],
+        );
+        fs::create_dir(&checkout).unwrap();
+        let status = &state.trees(None, &[]).unwrap()[0];
+        assert!(status.get("available") == Some(&Value::Bool(false)));
+        assert!(status.get("aheadBehind").is_none());
+    }
+
+    #[test]
+    fn ordinary_removal_preserves_private_ignored_files_and_dirty_adoptions() {
         let f = Fixture::new();
         let dir = f.root.join("daemon");
         private_dir(&dir).unwrap();
@@ -918,16 +966,16 @@ mod tests {
             .register("ws", f.repo.to_str().unwrap(), false)
             .unwrap();
         let request = object! {"type":"worktree_create","workspaceName":"ws","id":"req","worktreeName":"ignored"};
-        state.provision(&request).unwrap();
-        let path = f.checkout("ignored");
+        let tree = state.provision(&request).unwrap();
+        let path = PathBuf::from(tree.string("path").unwrap());
         fs::create_dir_all(f.repo.join(".git/info")).unwrap();
         fs::write(f.repo.join(".git/info/exclude"), "private\n").unwrap();
         fs::write(path.join("private"), "retain").unwrap();
         assert!(git(&path, &["status", "--porcelain"]).is_empty());
         let remove = object! {"type":"worktree_remove","workspaceName":"ws","id":"req","worktreeId":"ignored"};
-        let mut forced = remove.clone();
-        forced.set("force", true);
-        for r in [remove, forced] {
+        let mut explicit = remove.clone();
+        explicit.set("force", false);
+        for r in [remove, explicit] {
             assert_eq!(
                 state.remove_checkout(&r, &crate::workers::Registry::default()),
                 Err("worktree_dirty")
@@ -946,17 +994,18 @@ mod tests {
             ],
         );
         state.provision(&object! {"type":"worktree_adopt", "workspaceName":"ws", "id":"req", "path":external.to_str().unwrap()}).unwrap();
+        fs::write(external.join("notes"), "keep").unwrap();
         let remove = object! {"type":"worktree_remove","workspaceName":"ws","id":"req","worktreeId":"manual"};
-        assert!(
-            state
-                .remove_checkout(&remove, &crate::workers::Registry::default())
-                .is_err()
+        assert_eq!(
+            state.remove_checkout(&remove, &crate::workers::Registry::default()),
+            Err("worktree_dirty")
         );
+        assert_eq!(fs::read_to_string(external.join("notes")).unwrap(), "keep");
         assert!(external.join("tracked").is_file());
         assert_eq!(
             crate::state::State::load(&dir)
                 .unwrap()
-                .trees(None)
+                .trees(None, &[])
                 .unwrap()
                 .len(),
             2
@@ -966,11 +1015,23 @@ mod tests {
     #[test]
     fn refuses_even_empty_existing_directories() {
         let f = Fixture::new();
-        let checkout = f.checkout("empty");
-        fs::create_dir_all(&checkout).unwrap();
-        let request = object! {"type":"worktree_create","workspaceName":"ws","id":"req","worktreeName":"empty"};
-        assert_eq!(f.run(&[], &request).err(), Some("worktree_exists"));
-        assert!(fs::read_dir(checkout).unwrap().next().is_none());
-        assert!(git(&f.repo, &["branch", "--list", "volt/empty"]).is_empty());
+        let checkout =
+            PathBuf::from(checkout_path(&f.root, f.repo.to_str().unwrap(), "empty").unwrap());
+        prepare_destination(&checkout).unwrap();
+        fs::create_dir(&checkout).unwrap();
+        assert_eq!(prepare_destination(&checkout), Err("worktree_exists"));
+        let historical = f.checkout("empty");
+        fs::create_dir(&historical).unwrap();
+        let request =
+            object! {"type":"worktree_create", "workspaceName":"ws", "worktreeName":"empty"};
+        let created = f.run(&[], &request).unwrap();
+        assert!(
+            Path::new(created.string("path").unwrap())
+                .join("tracked")
+                .is_file()
+        );
+        for existing in [checkout, historical] {
+            assert!(fs::read_dir(existing).unwrap().next().is_none());
+        }
     }
 }

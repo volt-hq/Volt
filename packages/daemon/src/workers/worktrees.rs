@@ -12,11 +12,12 @@ impl Registry {
     ) -> Result<Value, &'static str> {
         let id = request.string("id").ok_or("invalid_request")?;
         let kind = request.string("type").ok_or("invalid_request")?;
-        let worker = self
+        let index = self
             .workers
-            .iter_mut()
-            .find(|w| w.connection == Some(from))
+            .iter()
+            .position(|w| w.connection == Some(from))
             .ok_or("not_registered")?;
+        let worker = &mut self.workers[index];
         let ok = object! {"type":"ok", "id":id};
         if kind == "worker_worktree_release" && request.only(&["id", "type", "pinId"]) {
             let key = request.string("pinId").ok_or("invalid_request")?;
@@ -58,8 +59,8 @@ impl Registry {
                 return Err("worktree_restore_failed");
             }
             let key = proof::uuid().map_err(|_| "storage_error")?;
-            let (_, lease) = state.pin_checkout(request, &self.command)?;
-            worker.pins.insert(key.clone(), lease);
+            let (_, lease) = state.pin_checkout(request, self)?;
+            self.workers[index].pins.insert(key.clone(), lease);
             return Ok(object! {"type":"worker_worktree_pinned", "id":id, "pinId":key});
         }
         let cwd = request.string("cwd").ok_or("invalid_request")?;
@@ -115,11 +116,14 @@ impl Registry {
                         reuse_branch,
                         creator,
                     }),
+                    self,
                 )?;
                 Ok(object! {"type":"worktree_result", "id":id, "worktree":tree})
             }
             "worker_worktree_list" if request.only(&["type", "id", "cwd"]) => {
-                let mut trees = state.trees(Some(&ws.name)).ok_or("not_found")?;
+                let mut trees = state
+                    .trees(Some(&ws.name), &self.command)
+                    .ok_or("not_found")?;
                 trees.retain(|tree| {
                     tree.string("path")
                         .and_then(|p| state.checkout(p))

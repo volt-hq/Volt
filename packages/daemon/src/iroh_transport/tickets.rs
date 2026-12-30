@@ -8,7 +8,7 @@ use crate::{
     state::State,
     wire::{Value, object},
 };
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, Watcher};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{
     collections::{HashMap, HashSet},
@@ -19,17 +19,88 @@ struct Pending {
     owner: Id,
     workspace: String,
     hash: String,
+    managed: bool,
     expires: i64,
 }
 
 #[derive(Default)]
 pub struct Tickets {
     pub address: Option<EndpointAddr>,
+    pub network: super::Network,
+    pub endpoint: std::sync::Weak<iroh::Endpoint>,
+    pub connected: bool,
+    pub failed: bool,
+    activation: Option<tokio::sync::oneshot::Sender<()>>,
     requests: HashMap<String, Pending>,
 }
 
 impl Tickets {
-    pub fn start(&mut self, state: &mut State, owner: Id, peer: &Peer, request: &Value) {
+    pub fn managed(&self) -> bool {
+        self.network.managed()
+    }
+
+    pub fn publish(&mut self, binding: super::Binding, state: &mut State, dir: &Path) {
+        let changed = state.iroh_port().is_some_and(|port| port != binding.port);
+        if state.persist_iroh(binding.key, binding.port).is_err() {
+            journal::log(dir, "warn", "Iroh endpoint state could not be saved");
+            return;
+        }
+        if changed {
+            journal::log(dir, "warn", "Iroh could not reuse the saved direct port");
+        }
+        self.endpoint = binding.endpoint;
+        if self.network.loopback {
+            if let Some(endpoint) = self.endpoint.upgrade()
+                && binding.activate.send(()).is_ok()
+            {
+                self.address = Some(
+                    EndpointAddr::new(endpoint.id())
+                        .with_ip_addr((std::net::Ipv4Addr::LOCALHOST, binding.port).into()),
+                );
+            }
+        } else {
+            self.activation = Some(binding.activate);
+            self.refresh_address();
+        }
+    }
+
+    pub(super) fn refresh_address(&mut self) -> bool {
+        let Some(endpoint) = self.endpoint.upgrade() else {
+            return false;
+        };
+        let connected = self.network.mode != "disabled"
+            && endpoint
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|s| s.is_connected());
+        // Match Endpoint::online for unmanaged relays, without blocking the
+        // control loop. Managed hosts must be able to pair before enrollment.
+        if self.activation.is_some()
+            && self.network.mode != "disabled"
+            && !self.managed()
+            && !connected
+        {
+            return false;
+        }
+        if let Some(activate) = self.activation.take()
+            && activate.send(()).is_err()
+        {
+            self.endpoint = Default::default();
+            return false;
+        }
+        self.address = Some(endpoint.addr());
+        connected
+    }
+
+    pub fn start(
+        &mut self,
+        state: &mut State,
+        owner: Id,
+        peer: &Peer,
+        request: &Value,
+        claim: Option<&Value>,
+    ) {
         let id = request.string("id").unwrap();
         let Some(address) = &self.address else {
             return peer.send(error(id, "iroh_unavailable", NO_TRANSPORT));
@@ -41,9 +112,17 @@ impl Tickets {
             return peer.send(error(id, "pair_failed", "Could not create pairing secret"));
         };
         let hash = secret_hash(&secret);
-        let expires = match state.issue_pairing(request, &hash) {
+        let expires = match state.issue_ticket(request, &hash, claim) {
             Ok(expires) => expires,
             Err(code) => {
+                if claim.is_some() && state.settings.get("relayCredentialClaim") == claim {
+                    let _ = state.update_relay(|settings, _| {
+                        settings.remove("relayCredentialClaim");
+                    });
+                }
+                if code == "host_storage_full" {
+                    return peer.send(error(id, "iroh_unavailable", super::STORAGE_FULL));
+                }
                 let message = match code {
                     "workspace_local_only" => "Register a shared workspace to pair a device",
                     "invalid_request" => "Invalid pairing access",
@@ -53,18 +132,46 @@ impl Tickets {
                 return peer.send(error(id, code, message));
             }
         };
-        let payload = object! {"alpn":"volt/1", "expiresAt":expires,
-        "irohTicket":EndpointTicket::new(address.clone()).to_string(), "nodeId":address.id.to_string(),
-        "relayMode":"disabled", "secret":secret, "workspace":workspace};
+        let mut dial = address.clone();
+        if address.relay_urls().next().is_none()
+            && let Some(url) = self.network.urls.first()
+        {
+            dial = dial.with_relay_url(url.parse().expect("validated URL"));
+        }
+        let mut payload = object! {"alpn":"volt/1", "expiresAt":expires,
+        "irohTicket":EndpointTicket::new(dial).to_string(), "nodeId":address.id.to_string(),
+        "relayMode":self.network.mode, "secret":secret, "workspace":workspace};
+        if self.network.mode == "production" {
+            payload.set(
+                "relayUrls",
+                self.network
+                    .urls
+                    .iter()
+                    .cloned()
+                    .map(Value::from)
+                    .collect::<Vec<_>>(),
+            );
+            if let Some(token) = &self.network.token {
+                payload.set("relayAuthToken", token.as_str());
+            } else if let Some(claim) = claim {
+                payload.set("relayCredentialClaim",object!{"claimId":claim.string("claimId").unwrap(),"serviceUrl":claim.string("serviceUrl").unwrap()});
+            }
+        }
         let ticket = format!(
             "volt+iroh://v1/{}",
             proof::encode(payload.to_string().as_bytes())
         );
         let key = request_id.as_str();
         peer.send(object! {"type":"pair_started", "id":id, "requestId":key});
-        peer.send(
-            object! {"type":"pairing_progress", "requestId":key, "phase":"ticket", "ticket":ticket},
-        );
+        let mut progress =
+            object! {"type":"pairing_progress", "requestId":key, "phase":"ticket", "ticket":ticket};
+        if self.managed() && claim.is_none() {
+            progress.set(
+                "relayAccessUnavailable",
+                "Managed relay access unavailable. Pairing for direct connections only.",
+            );
+        }
+        peer.send(progress);
         peer.send(object! {"type":"pairing_progress", "requestId":key, "phase":"waiting"});
         self.requests.insert(
             request_id,
@@ -72,6 +179,7 @@ impl Tickets {
                 owner,
                 workspace: workspace.into(),
                 hash,
+                managed: claim.is_some(),
                 expires,
             },
         );
@@ -126,6 +234,10 @@ impl Tickets {
             }
             false
         });
+    }
+
+    pub fn reset_managed(&mut self, peers: &HashMap<Id, Peer>) {
+        self.fail(peers, |p| p.managed, "Managed relay access reset");
     }
 
     pub fn unregister(&mut self, peers: &HashMap<Id, Peer>, workspace: &str) {

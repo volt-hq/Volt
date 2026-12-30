@@ -20,8 +20,6 @@ use std::{
 };
 
 const LIFETIME: Duration = Duration::from_secs(10);
-// A redeemed phone relay owns two blocking socket pumps.
-const MAX_PHONE_RELAYS: usize = 64;
 
 #[derive(Default)]
 struct Traffic {
@@ -102,8 +100,59 @@ impl Relay {
             peer.send(object! {"type":"relay_closed","relayId":id,"reason":reason});
         }
     }
+    // Record only the daemon-resolved target, once the worker has an offer.
+    // Failed lookups and duplicate streams never selected a session.
+    fn audit_selection(&self, dir: &std::path::Path) {
+        let (Some(auth), Some(target)) = (&self.phone, self.preamble.get("resolvedTarget")) else {
+            return;
+        };
+        let record = |kind, mut details: Value, error| {
+            details.set("clientNodeId", auth.node.as_str());
+            journal::activity(dir, kind, Some(&self.workspace), Some(details), error);
+        };
+        let session = self.session.as_str();
+        let reason = match (
+            target.string("selection"),
+            target.string("requestedSessionId"),
+        ) {
+            (Some("resumed"), Some(id)) => {
+                return record(
+                    "session_resumed",
+                    object! {"requestedSessionId":id,"sessionId":session},
+                    None,
+                );
+            }
+            (Some("created_after_missing"), Some(id)) => {
+                record(
+                    "session_missing_on_resume",
+                    object! {"requestedSessionId":id},
+                    Some("session not found"),
+                );
+                "missing_on_resume"
+            }
+            (Some("created"), _) => "new_client_connection",
+            _ => return,
+        };
+        record(
+            "session_created",
+            object! {"reason":reason,"sessionId":session},
+            None,
+        );
+    }
+
     fn event(&self, dir: &std::path::Path, kind: &'static str, key: &str, failure: Option<&str>) {
         let mut details = object! {"workerId": self.worker_id.as_str(), "sessionId":self.session.as_str(), "relayId":key, "client":if self.phone.is_some() {"phone"} else {"tui"}};
+        if let Some(auth) = &self.phone {
+            details.set("clientNodeId", auth.node.as_str());
+            if failure.is_none() {
+                details.set("workspaceName", self.workspace.as_str());
+                for key in ["connectionId", "streamId"] {
+                    if let Some(id) = self.preamble.string(key) {
+                        details.set(key, id);
+                    }
+                }
+            }
+        }
         let mut error = None;
         if let Some(reason) = failure {
             let (up, down, elapsed) = if let Phase::Connected {
@@ -177,15 +226,12 @@ impl Relays {
         });
         if let Some((id, previous)) = existing {
             if previous.preamble.string("connectionId") == Some(connection) {
-                open.reject("duplicate_conversation_connection");
+                open.send_rejection("duplicate_conversation_connection");
                 return None;
             }
             let id = id.clone();
             let previous = self.entries.remove(&id)?;
             previous.end_phone(&self.journal_dir, &id, peers, "error");
-        } else if self.entries.values().filter(|r| r.phone.is_some()).count() >= MAX_PHONE_RELAYS {
-            open.reject("workspace_unavailable");
-            return None;
         }
         peer.send(object! {"type":"relay_offer","clientKind":"phone","relayId":key.as_str(),"relayToken":token.as_str(),
             "workspaceName":open.auth.workspace.as_str(),"sessionId":session,"clientNodeId":open.auth.node.as_str(),
@@ -203,9 +249,15 @@ impl Relays {
             },
             deadline: Instant::now() + LIFETIME,
         };
+        relay.audit_selection(&self.journal_dir);
         relay.event(&self.journal_dir, "relay_opened", &key, None);
         self.entries.insert(key, relay);
         Some(())
+    }
+    pub fn served_phone(&self, id: &str) -> Option<(Id, &str, &Authority)> {
+        let relay = self.entries.get(id)?;
+        let (auth, sid) = self.authority(relay.worker, id)?;
+        Some((relay.worker, sid, auth))
     }
     pub fn authority(&self, worker: Id, id: &str) -> Option<(&Authority, &str)> {
         let relay = self.entries.get(id)?;
@@ -216,10 +268,12 @@ impl Relays {
         }
         Some((relay.phone.as_ref()?, &relay.session))
     }
-    pub fn remote_count(&self, worker: Id) -> usize {
+    pub fn remote_count(&self, worker: Id, session: Option<&str>) -> usize {
         self.entries
             .values()
-            .filter(|r| r.worker == worker && r.phone.is_some())
+            .filter(|r| {
+                r.worker == worker && r.phone.is_some() && session.is_none_or(|s| s == r.session)
+            })
             .count()
     }
     pub fn attached(&self, worker: Id, sid: &str) -> bool {
@@ -355,20 +409,27 @@ impl Relays {
         self.entries.insert(key, relay);
         Ok(())
     }
-    pub fn revoke_phone(&mut self, node: &str, peers: &HashMap<Id, Peer>) {
+    pub fn revoke_phone(&mut self, node: &str, peers: &HashMap<Id, Peer>) -> (i64, i64) {
+        let (mut active, mut pending) = (0, 0);
         self.entries.retain(|id, relay| {
             if relay.phone.as_ref().is_none_or(|auth| auth.node != node) {
                 return true;
             }
+            match relay.phase {
+                Phase::Connected { .. } => active += 1,
+                Phase::PhoneOffered { .. } => pending += 1,
+                _ => unreachable!("phone relays are offered or connected"),
+            }
             relay.end_phone(&self.journal_dir, id, peers, "error");
             false
         });
+        (active, pending)
     }
     // Stop accepting both halves of an outstanding offer at the instant
     // authority is lost. The worker closes established local streams.
-    pub fn fence(&mut self, worker: Id, peers: &HashMap<Id, Peer>) {
+    pub fn fence(&mut self, worker: Id, peers: &HashMap<Id, Peer>, keep: Option<&str>) {
         self.entries.retain(|id, r| {
-            if r.worker != worker {
+            if r.worker != worker || keep == Some(id) {
                 return true;
             }
             if r.phone.is_some() {

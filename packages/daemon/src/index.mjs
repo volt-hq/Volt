@@ -43,6 +43,16 @@ export function openSessionIndex(path) {
 	}
 }
 
+// Match the summary and the read-only index across their separate snapshots.
+// Before first reuse there are no review bindings yet. For browsing, the host
+// supplies each eligible default ID or its stronger, generation-qualified ref.
+export function ordinaryLog(member, log, bindings) {
+	return member?.kind === "ordinary" && member.cwd === log.cwd && log.cwd === log.cwdKey &&
+		member.sessionId === log.ref.sessionId && member.sessionGeneration === log.ref.sessionGeneration &&
+		member.storeId === log.ref.storeId && (bindings === undefined ||
+			bindings.some((ref) => ref === log.ref.sessionId || sameRecord(ref, log.ref)));
+}
+
 // The indexes corroborate the host's own alias/link, never a displayed run
 // or a shared directory. An empty selector looks for a derived PR log; a
 // specific run also accepts its canonical source (for findings-chat opens).
@@ -50,6 +60,12 @@ export function reviewMembership(db, row, runId) {
 	const { sessionId, sessionGeneration, storeId, cwd } = row;
 	if (cwd !== row.cwdKey) return undefined;
 	const member = { sessionId, sessionGeneration, storeId };
+	// Classification is not placement. The host separately checks the binding
+	// and, for disposable paths, the checkout's lifetime.
+	if (runId === "" && !db.prepare(`SELECT 1 FROM entries WHERE session_id=?
+		AND entry_type IN ('pr_review_binding','review_alias','review_discussion_link') LIMIT 1`).get(sessionId)) {
+		return { ...member, kind: "ordinary", cwd, createdAt: row.createdAt };
+	}
 	const binding = db.prepare(`SELECT payload_json FROM entries WHERE session_id=? AND entry_type='pr_review_binding'
 		AND is_host_only=1 AND length(CAST(payload_json AS BLOB))<=65536`);
 	const placementOf = (id) => JSON.parse(binding.get(id)?.payload_json ?? "null")?.placement;

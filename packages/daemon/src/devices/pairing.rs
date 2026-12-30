@@ -16,6 +16,8 @@ pub struct Request {
     pub workspace: String,
     pub label: Option<String>,
     pub secret_hash: Option<String>,
+    // Set only by the host after waiting for the ticket's optional relay exchange.
+    pub direct_only: bool,
     pub capability: Option<&'static str>,
 }
 
@@ -116,6 +118,7 @@ impl Pairings {
         request: &Value,
         hash: &str,
         now: i64,
+        claim: Option<&Value>,
     ) -> Result<i64, &'static str> {
         let name = request.string("workspaceName").ok_or("invalid_request")?;
         let (tools, caps) = super::access(request).ok_or("invalid_request")?;
@@ -129,13 +132,50 @@ impl Pairings {
         if availability(workspace) != "available" {
             return Err("pair_failed");
         }
-        let expires = now + 10 * 60 * 1000;
+        let mut expires = now + 10 * 60 * 1000;
+        if let Some(claim) = claim {
+            let Some(Value::Number(end)) = claim.get("expiresAt") else {
+                return Err("pair_failed");
+            };
+            expires = expires.min(*end);
+            if expires <= now {
+                return Err("pair_failed");
+            }
+        }
         let mut ticket = object! {"secretHash":hash, "workspace":name, "createdAt":now,
         "expiresAt":expires, "rpcGrant":object! {"schemaVersion":1, "revision":1, "capabilities":caps}};
+        if let Some(claim) = claim {
+            ticket.set(
+                "relayCredentialClaimId",
+                claim.string("claimId").ok_or("pair_failed")?,
+            );
+        }
         super::set_tools(&mut ticket, tools.as_deref());
         self.prune(now);
         self.pending.push(ticket);
         Ok(expires)
+    }
+
+    pub fn claim(&self, hash: &str) -> Option<&str> {
+        self.pending
+            .iter()
+            .find(|t| proof::matches(hash, t.string("secretHash").unwrap()))?
+            .string("relayCredentialClaimId")
+    }
+
+    pub fn release_claim(&mut self, claim: &str) {
+        for ticket in &mut self.pending {
+            if ticket.string("relayCredentialClaimId") == Some(claim)
+                && let Value::Object(fields) = ticket
+            {
+                fields.remove("relayCredentialClaimId");
+            }
+        }
+    }
+
+    pub fn cancel_managed(&mut self) {
+        self.pending
+            .retain(|t| t.get("relayCredentialClaimId").is_none());
     }
 
     pub fn cancel(&mut self, hashes: &HashSet<&str>) {
@@ -238,6 +278,7 @@ impl Devices {
         node: &str,
         request: &Request,
         now: i64,
+        approved_claim: Option<&str>,
     ) -> Result<Grant, &'static str> {
         if !(0..=MAX_SAFE).contains(&now) {
             return Err("client_unknown");
@@ -261,10 +302,14 @@ impl Devices {
                 return Err("client_revoked");
             }
         }
-        // A managed claim needs independent broker approval. Never convert
-        // it to a direct grant, or pick between conflicting saved records.
+        // The host must explicitly resolve this ticket's claim. Never pick
+        // between conflicting saved records.
         if matching.next().is_some()
-            || ticket.is_some_and(|t| t.get("relayCredentialClaimId").is_some() || spent.is_some())
+            || ticket.is_some_and(|t| {
+                t.string("relayCredentialClaimId")
+                    .is_some_and(|id| Some(id) != approved_claim)
+                    || spent.is_some()
+            })
         {
             return Err("client_unknown");
         }

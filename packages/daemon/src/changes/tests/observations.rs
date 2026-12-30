@@ -366,6 +366,73 @@ fn managed_move_uses_the_destination_for_git_but_the_stored_home_for_trust() {
 }
 
 #[test]
+fn generated_review_branch_discovers_only_the_exact_completed_launch() {
+    let f = Fixture::new();
+    let (mut state, mut location, mut service) = repository(&f);
+    let source = Path::new(&location.cwd);
+    let branch = "volt/review-0123456789abcdef01234567";
+    let path = f.0.join("review");
+    git(
+        source,
+        &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+    );
+    git(
+        source,
+        &[
+            "update-ref",
+            "refs/volt/reviews/review-0123456789abcdef01234567/head",
+            "HEAD",
+        ],
+    );
+    state.provision(&object! {"type":"worktree_adopt","id":"a","workspaceName":"ws","worktreeName":"review","path":path.to_str().unwrap()}).unwrap();
+    let cwd = state.tree_path("ws", "review").unwrap();
+    let pr = object! {"provider":"github","url":"https://github.com/org/repo/pull/42","number":42,
+    "title":"Review","repository":"org/repo","headRefName":"topic","headRefOid":OID};
+    let place = object! {"workspaceName":"ws","workspaceGeneration":1,"worktreeId":"review",
+    "cwd":cwd,"sourceCwd":location.cwd.as_str(),"commonDirectory":checkout::common_dir(cwd).unwrap(),
+    "pullRequest":pr,"repositoryId":"github:org/repo","headRepositoryId":"github:fork/repo","remote":"origin"};
+    let launch = object! {"sessionId":"one","sessionGeneration":"gen","storeId":"store",
+    "requestFingerprint":"b".repeat(64),"placement":place,"disposition":"reused"};
+    let mut reviewed = state.checkout(cwd).unwrap().clone();
+    reviewed.set("prReviewLaunches", vec![launch]);
+    let path = f.0.join("state.json");
+    let mut snapshot = wire::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    snapshot.set("worktrees", vec![reviewed]);
+    publish(&path, &snapshot).unwrap();
+    let saved = State::load(&f.0).unwrap();
+    location.cwd = cwd.to_owned();
+    location.reference.set(
+        "sessionDirectory",
+        f.0.parent().unwrap().join("sessions").to_str().unwrap(),
+    );
+    let tree = object! {"name":"review","id":"review"};
+    report(&mut service, &saved, &location, branch, Some(tree.clone()));
+    let key = (1, "one".to_owned());
+    let input = &service.active[&key].input;
+    assert_eq!(input.string("branch"), Some("topic"));
+    assert_eq!(
+        input.string("root"),
+        Some(state.workspaces[0].path.as_str())
+    );
+    assert!(
+        input.get("review")
+            == Some(
+                &object! {"remote":"origin","repositoryId":"github:org/repo",
+                "headRepositoryId":"github:fork/repo","number":42}
+            )
+    );
+    assert_eq!(
+        service.store.bindings[0].string("observedBranch"),
+        Some(branch)
+    );
+    let complete = pending(&mut service, &f);
+    location.reference.set("sessionGeneration", "replacement");
+    report(&mut service, &saved, &location, branch, Some(tree));
+    assert!(complete.send(Some(resolved(42, "open"))).is_err());
+    assert!(!service.active.contains_key(&key));
+}
+
+#[test]
 fn generated_review_ref_blocks_name_based_discovery_even_without_a_checkout_record() {
     let f = Fixture::new();
     let (state, location, mut service) = repository(&f);

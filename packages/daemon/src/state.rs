@@ -16,6 +16,7 @@ use std::{
 mod authority;
 pub mod findings;
 mod prune;
+pub(crate) use prune::make_recovery_room;
 pub(crate) mod review;
 #[cfg(test)]
 mod tests;
@@ -69,10 +70,13 @@ pub fn directory(input: &str) -> Option<String> {
 #[derive(Clone)]
 pub struct State {
     path: PathBuf,
+    pub storage_full: bool,
     counter: i64,
     generations: BTreeMap<String, i64>,
     pub workspaces: Vec<Workspace>,
     worktrees: Vec<Value>,
+    // Diagnostics for this run only; do not extend the V1 record.
+    cleanup_skipped: BTreeMap<String, (i64, &'static str)>,
     pub settings: Value,
     pub devices: Devices,
     pairings: Pairings,
@@ -180,10 +184,12 @@ impl State {
         }
         let state = Self {
             path,
+            storage_full: false,
             counter: 0,
             generations: BTreeMap::new(),
             workspaces: vec![],
             worktrees: vec![],
+            cleanup_skipped: BTreeMap::new(),
             settings: object! {"detachedRuntimeTtlMs":DEFAULT_DETACHED_RUNTIME_TTL_MS},
             devices: Devices::default(),
             pairings: Pairings::default(),
@@ -363,10 +369,12 @@ impl State {
         }
         Some(Self {
             path,
+            storage_full: false,
             counter,
             generations,
             workspaces,
             worktrees: worktrees.clone(),
+            cleanup_skipped: BTreeMap::new(),
             settings,
             devices,
             pairings,
@@ -396,8 +404,18 @@ impl State {
         publish(&self.path, &data)
     }
     fn commit(&mut self, next: Self) -> Result<(), &'static str> {
-        next.save().map_err(|_| "storage_error")?;
+        if let Err(error) = next.save() {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ) {
+                self.storage_full = true;
+                return Err("host_storage_full");
+            }
+            return Err("storage_error");
+        }
         *self = next;
+        self.storage_full = false;
         Ok(())
     }
     pub fn iroh_key(&self) -> io::Result<SecretKey> {
@@ -441,11 +459,49 @@ impl State {
         next.settings.set(key, value);
         self.commit(next)
     }
+    pub fn pairing_claim(&self, hash: &str) -> Option<&str> {
+        self.pairings.claim(hash)
+    }
+
+    pub fn validate_pairing(&self, request: &Value) -> Result<i64, &'static str> {
+        Pairings::default().issue(&self.workspaces, request, "", now(), None)?;
+        Ok(self
+            .workspaces
+            .iter()
+            .find(|ws| Some(ws.name.as_str()) == request.string("workspaceName"))
+            .unwrap()
+            .generation)
+    }
+
+    pub fn update_relay(
+        &mut self,
+        change: impl FnOnce(&mut BTreeMap<String, Value>, &mut Pairings),
+    ) -> Result<(), &'static str> {
+        let mut next = self.clone();
+        let Value::Object(fields) = &mut next.settings else {
+            unreachable!()
+        };
+        change(fields, &mut next.pairings);
+        authority::settings(Some(&next.settings)).ok_or("invalid_relay_authority")?;
+        next.iroh_key().map_err(|_| "iroh_identity_changed")?;
+        self.commit(next)
+    }
+
+    #[cfg(test)]
     pub fn issue_pairing(&mut self, request: &Value, hash: &str) -> Result<i64, &'static str> {
+        self.issue_ticket(request, hash, None)
+    }
+
+    pub fn issue_ticket(
+        &mut self,
+        request: &Value,
+        hash: &str,
+        claim: Option<&Value>,
+    ) -> Result<i64, &'static str> {
         let mut next = self.clone();
         let expires = next
             .pairings
-            .issue(&next.workspaces, request, hash, now())?;
+            .issue(&next.workspaces, request, hash, now(), claim)?;
         self.commit(next)?;
         journal::record(
             self.path.parent().unwrap(),
@@ -459,6 +515,15 @@ impl State {
         // A disconnected owner cannot retry. Deny redemption in this process
         // even on disk failure; an explicit cancel still needs a durable save
         // before we acknowledge it, including on retry.
+        if let Some(claim) = self
+            .settings
+            .get("relayCredentialClaim")
+            .and_then(|c| c.string("claimId"))
+            && hashes.iter().any(|h| self.pairings.claim(h) == Some(claim))
+            && let Value::Object(fields) = &mut self.settings
+        {
+            fields.remove("relayCredentialClaim");
+        }
         self.pairings.cancel(hashes);
         self.save().map_err(|_| "storage_error")
     }
@@ -478,13 +543,53 @@ impl State {
         let mut next = self.clone();
         let now = now();
         let pruned = next.pairings.prune(now);
-        let decision = next
-            .devices
-            .admit(&mut next.pairings, &next.workspaces, node, request, now);
+        let approved = request
+            .secret_hash
+            .as_deref()
+            .and_then(|hash| self.pairings.claim(hash))
+            .filter(|claim| {
+                if self.settings.get("relayCredentialRevocation").is_some() {
+                    return false;
+                }
+                // An approval always wins over an earlier timeout. A direct-only
+                // decision is for this hello, not a change to the stored ticket.
+                if let Some(Value::Array(endpoints)) =
+                    self.settings.get("relayCredentialAppEndpoints")
+                    && let Some(endpoint) = endpoints
+                        .iter()
+                        .find(|e| e.string("claimId") == Some(*claim))
+                {
+                    return endpoint.string("nodeId") == Some(node)
+                        && endpoint.get("revocationPending") == Some(&Value::Bool(false));
+                }
+                request.direct_only
+                    && self.settings.get("relayCredentialClaim").is_some_and(|c| {
+                        c.string("claimId") == Some(*claim) && c.get("clientNodeId").is_none()
+                    })
+            });
+        let decision = next.devices.admit(
+            &mut next.pairings,
+            &next.workspaces,
+            node,
+            request,
+            now,
+            approved,
+        );
         if !current() {
             return Err("cancelled");
         }
-        if decision.is_ok() || pruned {
+        if !pruned && decision.as_ref().is_ok_and(|grant| !grant.consumed) {
+            // A plain reconnect changes only the label and last-seen time.
+            // A failed presence write must not strand a paired device.
+            self.devices = next.devices;
+            if self.save().is_err() {
+                journal::log(
+                    self.path.parent().unwrap(),
+                    "warn",
+                    "Could not save phone presence",
+                );
+            }
+        } else if decision.is_ok() || pruned {
             self.commit(next)?;
         }
         if let Ok(grant) = &decision
@@ -498,6 +603,20 @@ impl State {
             );
         }
         decision
+    }
+    pub fn journal_dir(&self) -> &Path {
+        self.path.parent().unwrap()
+    }
+    pub fn record_stream_limit(&self, node: &str, connection: &str, scope: &str, limit: usize) {
+        journal::activity(
+            self.path.parent().unwrap(),
+            "iroh_security_stream_limit",
+            None,
+            Some(
+                object! {"clientNodeId":node,"connectionId":connection,"scope":scope,"limit":limit as i64},
+            ),
+            Some("stream refused at daemon active-stream limit"),
+        );
     }
     pub fn phone_workspace(&self, auth: &pairing::Authority) -> Option<&Workspace> {
         let ws = self
@@ -522,6 +641,90 @@ impl State {
         }
         true
     }
+    // Only an accepted structural move reports a change. The previous session
+    // belongs to this relay, not necessarily the device's most recent open.
+    pub fn remember_phone_move(
+        &mut self,
+        auth: &pairing::Authority,
+        previous: &str,
+        sid: &str,
+    ) -> bool {
+        let saved = self.remember_phone_session(auth, sid);
+        let mut details = object! {"clientNodeId":auth.node.as_str(),"reason":"conversation_moved","sessionId":sid};
+        if saved {
+            details.set("previousSessionId", previous);
+        } else {
+            details.set("lastSessionUpdated", false);
+        }
+        journal::activity(
+            self.path.parent().unwrap(),
+            "session_changed",
+            Some(&auth.workspace),
+            Some(details),
+            (!saved).then_some("Could not save the destination"),
+        );
+        saved
+    }
+    pub fn register_push_target(
+        &mut self,
+        node: &str,
+        input: &Value,
+    ) -> Result<Value, &'static str> {
+        let mut next = self.clone();
+        let result = next.devices.register_target(node, input, now())?;
+        self.commit(next)?;
+        Ok(result)
+    }
+    // A late invalidation must not disable a replacement registration.
+    pub fn invalidate_target(
+        &mut self,
+        node: &str,
+        snapshot: &[Value],
+        id: &str,
+    ) -> Result<(), &'static str> {
+        if self.devices.targets(node) != snapshot {
+            return Ok(());
+        }
+        let mut targets = snapshot.to_vec();
+        for target in targets.iter_mut().filter(|t| t.string("id") == Some(id)) {
+            target.set("enabled", false);
+            target.set("updatedAt", now());
+        }
+        let mut next = self.clone();
+        next.devices.replace_targets(node, targets);
+        self.commit(next)
+    }
+
+    // Local authority disappears durably before the host sends the bounded,
+    // best-effort relay cleanup. Without a dispatcher administer fails closed.
+    pub fn revoke(&mut self, request: &Value) -> Result<Value, &'static str> {
+        let mut next = self.clone();
+        let node = request.string("clientNodeId").ok_or("invalid_request")?;
+        next.devices.replace_targets(node, vec![]);
+        next.devices.apply(request, now())?;
+        if authority::requires_broker(&self.settings, node)
+            && let Value::Object(fields) = &mut next.settings
+        {
+            if fields
+                .get("relayCredentialClaim")
+                .and_then(|claim| claim.string("clientNodeId"))
+                == Some(node)
+            {
+                fields.remove("relayCredentialClaim");
+            }
+            if let Some(Value::Array(endpoints)) = fields.get_mut("relayCredentialAppEndpoints") {
+                for endpoint in endpoints
+                    .iter_mut()
+                    .filter(|e| e.string("nodeId") == Some(node))
+                {
+                    endpoint.set("revocationPending", true);
+                }
+            }
+        }
+        self.commit(next)?;
+        Ok(object! {"type":"ok", "id":request.string("id").unwrap()})
+    }
+
     pub fn administer(&mut self, request: &Value) -> Result<Value, &'static str> {
         let mut next = self.clone();
         next.devices.apply(request, now())?;
@@ -548,34 +751,45 @@ impl State {
         self.commit(next)?;
         Ok(result)
     }
+    #[cfg(test)]
     pub fn provision(&mut self, request: &Value) -> Result<Value, &'static str> {
-        self.provision_for(request, None)
+        self.provision_for(request, None, &Default::default())
     }
     pub fn provision_for(
         &mut self,
         request: &Value,
         origin: Option<crate::checkout::WorkerOrigin<'_>>,
+        workers: &crate::workers::Registry,
     ) -> Result<Value, &'static str> {
         let name = request.string("workspaceName").ok_or("invalid_request")?;
-        let ws = self
-            .workspaces
-            .iter()
-            .find(|w| w.name == name)
-            .ok_or("not_found")?;
         // No events interleave the generation check, Git operation and publication.
-        let record = crate::checkout::provision(
-            self.path.parent().unwrap().parent().unwrap(),
-            name,
-            &ws.path,
-            &self.worktrees,
-            request,
-            now(),
-            origin,
-        )?;
+        let attempt = |state: &mut Self| {
+            let ws = state
+                .workspaces
+                .iter()
+                .find(|w| w.name == name)
+                .ok_or("not_found")?;
+            crate::checkout::provision(
+                state.path.parent().unwrap().parent().unwrap(),
+                name,
+                &ws.path,
+                &state.worktrees,
+                request,
+                now(),
+                origin.clone(),
+            )
+        };
+        let record = if request.string("type") == Some("worktree_create") {
+            self.with_capacity(name, workers, attempt)?
+        } else {
+            attempt(self)?
+        };
+        let status = Self::tree_status(&record, true);
         let mut next = self.clone();
+        next.cleanup_skipped.remove(record.string("path").unwrap());
         next.worktrees.push(record);
         self.commit(next)?;
-        Ok(self.trees(Some(name)).unwrap().pop().unwrap())
+        Ok(status)
     }
     pub fn source_path(ws: &Workspace, tree: &Value) -> PathBuf {
         let mut root = PathBuf::from(&ws.path);
@@ -620,67 +834,164 @@ impl State {
         next.worktrees[index] = tree;
         self.commit(next)
     }
-    pub fn sweep_checkouts(&mut self, workers: &crate::workers::Registry) {
-        let retention = self
+    pub fn runtime_disposed(&mut self, ws: &Workspace, sid: &str, root: Option<&str>) {
+        if self
             .settings
             .get("worktreeCleanup")
-            .and_then(|c| c.get("retention"));
+            .and_then(|c| c.get("retention"))
+            .and_then(|r| r.get("enabled"))
+            == Some(&Value::Bool(false))
+            || !self
+                .workspaces
+                .iter()
+                .any(|w| w.generation == ws.generation)
+        {
+            return;
+        }
+        let mut next = None;
+        let at = now();
+        for (index, tree) in self.worktrees.iter().enumerate() {
+            if tree.string("workspaceName") == Some(&ws.name)
+                && (tree.string("path") == root || tree.string("createdBySessionId") == Some(sid))
+            {
+                let state = next.get_or_insert_with(|| self.clone());
+                state.worktrees[index].set("inactiveAt", at);
+            }
+        }
+        if let Some(next) = next
+            && self.commit(next).is_err()
+        {
+            journal::log(
+                self.path.parent().unwrap(),
+                "warn",
+                "Could not persist checkout inactivity",
+            );
+        }
+    }
+    fn with_capacity<T>(
+        &mut self,
+        workspace: &str,
+        workers: &crate::workers::Registry,
+        mut attempt: impl FnMut(&mut Self) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        // Only retry after admission has validated the request and reported a
+        // full workspace. Each retry must have freed one slot in that workspace.
+        for _ in 0..crate::checkout::WORKSPACE_LIMIT {
+            match attempt(self) {
+                Err("worktree_limit_reached") if self.sweep_expired(workers, Some(workspace)) => (),
+                result => return result,
+            }
+        }
+        attempt(self)
+    }
+    pub fn sweep_checkouts(&mut self, workers: &crate::workers::Registry) {
+        self.cleanup_skipped.clear();
+        self.sweep_expired(workers, None);
+    }
+    fn sweep_expired(
+        &mut self,
+        workers: &crate::workers::Registry,
+        capacity: Option<&str>,
+    ) -> bool {
+        let cleanup = self.settings.get("worktreeCleanup").cloned();
+        let retention = cleanup.as_ref().and_then(|c| c.get("retention"));
         let ttl = match retention {
-            None => 3_600_000,
+            None if capacity.is_none() => 3_600_000,
             Some(policy) if policy.get("enabled") == Some(&Value::Bool(true)) => {
                 let Some(Value::Number(ms @ 1..=MAX_GENERATION)) = policy.get("ttlMs") else {
-                    return;
+                    return false;
                 };
                 *ms
             }
-            _ => return,
+            _ => return false,
         };
         let cutoff = now() - ttl;
         let agent = self.path.parent().unwrap().parent().unwrap().to_owned();
-        for index in 0..self.worktrees.len() {
-            let tree = &self.worktrees[index];
-            if tree.get("checkoutArchive").is_some()
+        let mut candidates = Vec::new();
+        for (index, tree) in self.worktrees.iter().enumerate() {
+            if capacity.is_some_and(|name| tree.string("workspaceName") != Some(name))
+                || tree.get("checkoutArchive").is_some()
                 || review::recorded(tree)
                 || tree.get("disposable") != Some(&Value::Bool(true))
-                || !matches!(tree.get("inactiveAt").or_else(|| tree.get("createdAt")), Some(Value::Number(t)) if *t <= cutoff)
             {
                 continue;
             }
+            if let Some(Value::Number(t)) = tree.get("inactiveAt").or_else(|| tree.get("createdAt"))
+                && *t <= cutoff
+            {
+                candidates.push((*t, index));
+            }
+        }
+        if capacity.is_some() {
+            candidates.sort_unstable();
+        }
+        for (_, index) in candidates {
+            let tree = &self.worktrees[index];
             let name = tree.string("workspaceName").unwrap().to_owned();
-            let Some(source) = self
+            let source = self
                 .workspaces
                 .iter()
                 .find(|w| w.name == name)
-                .and_then(|w| Self::source(w, tree))
-            else {
-                continue;
-            };
+                .and_then(|w| Self::source(w, tree));
             let records = self.worktrees.clone();
-            let result = crate::checkout::archive(&agent, &source, &records, index, workers, |v| {
-                self.save_tree(index, v)
+            // Default retention parks a recoverable copy. Only an explicit
+            // retention policy authorizes reclaiming regenerable output.
+            let persist = |v| self.save_tree(index, v);
+            let result = match (source, cleanup.as_ref().filter(|_| retention.is_some())) {
+                (None, _) => Err("source_unavailable"),
+                (Some(source), Some(policy)) => crate::checkout::reclaim(
+                    &agent, &source, &records, index, workers, policy, persist,
+                ),
+                (Some(source), None) => {
+                    crate::checkout::archive(&agent, &source, &records, index, workers, persist)
+                }
+            };
+            let record = &records[index];
+            let mut details = object! {"worktreeId":record.string("id").unwrap()};
+            let failure = result.err().map(|code| {
+                if code == "worktree_busy" {
+                    "busy"
+                } else {
+                    code
+                }
             });
+            if let Some(reason) = failure {
+                details.set("reason", reason);
+                self.cleanup_skipped
+                    .insert(record.string("path").unwrap().into(), (now(), reason));
+            } else {
+                self.cleanup_skipped.remove(record.string("path").unwrap());
+            }
             journal::activity(
                 self.path.parent().unwrap(),
-                "worktree_archive",
+                if failure.is_some() {
+                    "worktree_retention_skipped"
+                } else {
+                    "worktree_retention_removed"
+                },
                 Some(&name),
-                None,
-                result.err(),
+                Some(details),
+                failure,
             );
+            if capacity.is_some() && failure.is_none() {
+                return true;
+            }
         }
+        false
     }
     // Only a current, independently indexed session may initiate recovery.
     pub fn prepare_checkout(
         &mut self,
         cwd: &str,
         stored: &crate::store::Location,
-        command: &[std::ffi::OsString],
+        workers: &crate::workers::Registry,
     ) -> Result<Option<String>, &'static str> {
         let Some(tree) = self.checkout(cwd) else {
             return Ok(None);
         };
         if review::recorded(tree) {
             return self
-                .stored_review_project(command, stored)
+                .stored_review_project(&workers.command, stored)
                 .filter(|_| stored.cwd == cwd)
                 .map(|source| Some(source.to_owned()))
                 .ok_or("worktree_restore_failed");
@@ -706,12 +1017,15 @@ impl State {
                 .and_then(|w| Self::source(w, tree))
                 .ok_or("worktree_source_unregistered")?;
             let agent = self.path.parent().unwrap().parent().unwrap().to_owned();
-            let records = self.worktrees.clone();
-            crate::checkout::restore(&agent, &source, &records, index, |mut v| {
-                if v.get("checkoutArchive").is_none() {
-                    v.set("inactiveAt", now());
-                }
-                self.save_tree(index, v)
+            let name = name.to_owned();
+            self.with_capacity(&name, workers, |state| {
+                let records = state.worktrees.clone();
+                crate::checkout::restore(&agent, &source, &records, index, |mut v| {
+                    if v.get("checkoutArchive").is_none() {
+                        v.set("inactiveAt", now());
+                    }
+                    state.save_tree(index, v)
+                })
             })?;
         }
         if directory(cwd).as_deref() != Some(cwd)
@@ -725,7 +1039,7 @@ impl State {
     pub fn pin_checkout(
         &mut self,
         request: &Value,
-        command: &[std::ffi::OsString],
+        workers: &crate::workers::Registry,
     ) -> Result<(String, fs::File), &'static str> {
         let path = request.string("path").ok_or("invalid_request")?;
         let cwd = directory(path).unwrap_or_else(|| path.to_owned());
@@ -737,7 +1051,7 @@ impl State {
         let root = tree.string("path").unwrap().to_owned();
         let sid = reference.string("sessionId").unwrap();
         let stored = crate::store::for_restore(
-            command,
+            &workers.command,
             Path::new(reference.string("sessionDirectory").unwrap()),
             sid,
         )
@@ -745,7 +1059,7 @@ impl State {
         if stored.reference != *reference {
             return Err("worktree_restore_failed");
         }
-        self.prepare_checkout(&cwd, &stored, command)?;
+        self.prepare_checkout(&cwd, &stored, workers)?;
         let agent = self.path.parent().unwrap().parent().unwrap();
         let lease = crate::checkout::lease(agent, &root, true)?;
         Ok((root, lease))
@@ -757,17 +1071,26 @@ impl State {
     ) -> Result<(), &'static str> {
         let name = request.string("workspaceName").ok_or("invalid_request")?;
         let id = request.string("worktreeId").ok_or("invalid_request")?;
-        if request
-            .get("force")
-            .is_some_and(|v| !matches!(v, Value::Bool(_)))
-        {
-            return Err("invalid_request");
+        // Only Host::remove_tree constructs a control selection after local
+        // authentication or a scoped worktrees.manage grant. Workers cannot force.
+        let management = match request.get("type") {
+            None => false,
+            Some(kind)
+                if kind.text() == Some("worktree_remove")
+                    && request.only(&["type", "id", "workspaceName", "worktreeId", "force"]) =>
+            {
+                true
+            }
+            _ => return Err("invalid_request"),
+        };
+        let force = match request.get("force") {
+            None => false,
+            Some(Value::Bool(value)) => management && *value,
+            _ => return Err("invalid_request"),
+        };
+        if !self.workspaces.iter().any(|w| w.name == name) {
+            return Err("not_found");
         }
-        let ws = self
-            .workspaces
-            .iter()
-            .find(|w| w.name == name)
-            .ok_or("not_found")?;
         let index = self
             .worktrees
             .iter()
@@ -776,45 +1099,70 @@ impl State {
             })
             .ok_or("worktree_not_found")?;
         let tree = &self.worktrees[index];
-        if review::recorded(tree) {
+        if !management && review::recorded(tree) {
             return Err("worktree_busy");
         }
-        if tree.get("checkoutArchive").is_some() {
-            return Err("recovery_required");
+        if let Some(archive) = tree.get("checkoutArchive") {
+            if !management {
+                return Err("recovery_required");
+            }
+            let quarantine = archive.string("quarantinePath").ok_or("storage_error")?;
+            if !fs::symlink_metadata(quarantine).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err("worktree_dirty");
+            }
         }
-        let path = tree.string("path").unwrap().to_owned();
         let Some(Value::Array(ids)) = tree.get("sessionIds") else {
             return Err("storage_error");
         };
-        if workers.checkout_busy(&path, ids) {
+        let path = tree.string("path").unwrap();
+        if workers.checkout_busy(path, ids)
+            || ids
+                .iter()
+                .any(|id| id.text().is_some_and(|sid| workers.reserved(sid)))
+            || review::entries(tree).iter().any(|launch| {
+                (!force && launch.get("sessionGeneration").is_none())
+                    || launch
+                        .string("sessionId")
+                        .is_some_and(|sid| workers.reserved(sid))
+            })
+        {
             return Err("worktree_busy");
         }
-        let agent = self.path.parent().unwrap().parent().unwrap();
-        let _lease = crate::checkout::lease(agent, &path, false)?;
-        if tree.get("disposable") != Some(&Value::Bool(true)) {
+        if !management && tree.get("disposable") != Some(&Value::Bool(true)) {
             return Err("worktree_source_unregistered");
         }
-        // Force never authorizes discarding data in an isolated profile.
-        let source = Self::source(ws, tree).ok_or("worktree_source_unregistered")?;
-        let (recovery, clean) = crate::checkout::quarantine(agent, &ws.path, &source, id, &path)?;
-        let mut next = self.clone();
-        if clean {
-            next.worktrees.remove(index);
-        } else {
-            next.worktrees[index].set("path", recovery.as_str());
-        }
-        if let Err(e) = self.commit(next) {
-            // No state was published. Only roll back to an unoccupied path.
-            if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                let _ = fs::rename(&recovery, &path);
-            }
-            return Err(e);
-        }
-        if !clean {
-            return Err("worktree_dirty");
-        }
-        crate::checkout::finish_removal(&source, &path, &recovery, name);
-        Ok(())
+        let agent = self.path.parent().unwrap().parent().unwrap().to_owned();
+        let records = self.worktrees.clone();
+        let workspaces = self.workspaces.clone();
+        let cleanup = management.then(|| {
+            self.settings
+                .get("worktreeCleanup")
+                .cloned()
+                .unwrap_or(Value::Null)
+        });
+        crate::checkout::remove(
+            &agent,
+            &workspaces,
+            &records,
+            index,
+            force,
+            cleanup.as_ref().map(|settings| (settings, workers)),
+            |recovery| {
+                let mut next = self.clone();
+                if let Some(path) = recovery {
+                    // A late writer left a live copy, not a cold archive.
+                    let Value::Object(fields) = &mut next.worktrees[index] else {
+                        return Err("storage_error");
+                    };
+                    fields.remove("checkoutArchive");
+                    fields.insert("path".into(), path.into());
+                } else {
+                    next.worktrees.remove(index);
+                }
+                self.commit(next)
+            },
+        )
     }
     pub fn bind_id(&mut self, request: &Value) -> Result<(), &'static str> {
         let name = request.string("workspaceName").ok_or("invalid_request")?;
@@ -850,16 +1198,18 @@ impl State {
         record.set("sessionIds", ids);
         self.commit(next)
     }
-    pub fn tree_path(&self, name: &str, id: &str) -> Option<&str> {
+    pub fn tree_record(&self, name: &str, id: &str) -> Option<&Value> {
         self.worktrees
             .iter()
-            .find(|t| t.string("workspaceName") == Some(name) && t.string("id") == Some(id))?
-            .string("path")
+            .find(|t| t.string("workspaceName") == Some(name) && t.string("id") == Some(id))
+    }
+    pub fn tree_path(&self, name: &str, id: &str) -> Option<&str> {
+        self.tree_record(name, id)?.string("path")
     }
     // Never lend the parent's grant to a nested repository registered separately.
     // Browsing does not run Git or restore archives. Opening also verifies the
     // linked checkout against the source repository under a shared lease.
-    fn phone_tree(&self, ws: &Workspace, tree: &Value) -> bool {
+    pub fn phone_tree(&self, ws: &Workspace, tree: &Value) -> bool {
         if tree.string("workspaceName") != Some(&ws.name) {
             return false;
         }
@@ -868,6 +1218,47 @@ impl State {
         self.placement(source.to_str().unwrap())
             .is_some_and(|owner| owner.path == ws.path)
             && (tree.get("checkoutArchive").is_some() || directory(root).as_deref() == Some(root))
+    }
+
+    // A bare sessionIds binding can place a fresh log after a store miss,
+    // never authorize a resume or restoration.
+    pub fn replacement_tree(&self, ws: &Workspace, sid: &str) -> Option<&Value> {
+        let mut bindings = self
+            .worktrees
+            .iter()
+            .filter(|t| Self::binds_session(t, sid));
+        let tree = bindings.next()?;
+        if bindings.next().is_some()
+            || review::recorded(tree)
+            || tree.get("checkoutArchive").is_some()
+            || !self.phone_tree(ws, tree)
+            || self.checkout(tree.string("path")?) != Some(tree)
+        {
+            return None;
+        }
+        // A known custom-only namesake is not an unqualified binding.
+        let custom = matches!(tree.get("customSessionRefs"), Some(Value::Array(refs)) if refs.iter().any(|r| r.string("sessionId") == Some(sid)));
+        let default = matches!(tree.get("defaultSessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)));
+        (!custom || default).then_some(tree)
+    }
+
+    // `last` can replace a deleted default log with a fresh ID. Only an
+    // unqualified binding can name a new log or badge a workspace log.
+    pub fn id_only_tree(&self, ws: &Workspace, sid: &str) -> Option<&Value> {
+        let tree = self.replacement_tree(ws, sid)?;
+        (!matches!(tree.get("defaultSessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid))))
+            .then_some(tree)
+    }
+
+    pub fn owns_workspace_log(&self, ws: &Workspace, cwd: &str) -> bool {
+        let Some(agent) = self.path.parent().and_then(Path::parent) else {
+            return false;
+        };
+        self.checkout(cwd).is_none()
+            && self
+                .placement(cwd)
+                .is_some_and(|owner| owner.path == ws.path)
+            && !Path::new(cwd).starts_with(agent.join("worktrees"))
     }
 
     pub fn phone_placement<'a>(
@@ -896,8 +1287,7 @@ impl State {
             }
             tree.string("path")?
         } else {
-            let managed = self.path.parent()?.parent()?.join("worktrees");
-            if self.placement(cwd)?.path != ws.path || Path::new(cwd).starts_with(managed) {
+            if !self.owns_workspace_log(ws, cwd) {
                 return None;
             }
             &ws.path
@@ -908,6 +1298,31 @@ impl State {
             return None;
         }
         Some(PhonePlacement { root, tree })
+    }
+
+    // A binding with a known store cannot badge a namesake outside the
+    // checkout. The reader also requires uniqueness across all registrations.
+    fn badge_ids(&self, tree: &Value) -> Vec<Value> {
+        let Some(Value::Array(ids)) = tree.get("sessionIds") else {
+            return vec![];
+        };
+        if ids.is_empty()
+            || tree.get("checkoutArchive").is_some()
+            || self.checkout(tree.string("path").unwrap()) != Some(tree)
+        {
+            return vec![];
+        }
+        let mut qualified = HashSet::<&str>::new();
+        if let Some(Value::Array(defaults)) = tree.get("defaultSessionIds") {
+            qualified.extend(defaults.iter().filter_map(Value::text));
+        }
+        if let Some(Value::Array(refs)) = tree.get("customSessionRefs") {
+            qualified.extend(refs.iter().filter_map(|r| r.string("sessionId")));
+        }
+        ids.iter()
+            .filter(|id| !qualified.contains(id.text().unwrap()))
+            .cloned()
+            .collect()
     }
 
     // The store filters before pagination. Keep ineligible roots as exclusions
@@ -926,6 +1341,9 @@ impl State {
                     let refs = self.review_refs(ws, tree);
                     if refs.is_empty() { return entry; }
                     entry.set("reviewRefs", refs);
+                } else {
+                    let badges = self.badge_ids(tree);
+                    if !badges.is_empty() { entry.set("badgeIds", badges); }
                 }
                 entry.set("id", tree.string("id").unwrap());
                 if tree.get("disposable") == Some(&Value::Bool(true)) {
@@ -937,11 +1355,16 @@ impl State {
         trees.sort_by_key(|t| std::cmp::Reverse(t.string("path").unwrap().len()));
         object! {"root":ws.path.as_str(), "excludeRoots":roots, "trees":trees}
     }
+    fn binds_session(tree: &Value, sid: &str) -> bool {
+        matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
+            || review::entries(tree)
+                .iter()
+                .any(|entry| entry.string("sessionId") == Some(sid))
+    }
     pub fn bound_elsewhere(&self, sid: &str, home: Option<&Value>) -> bool {
         self.worktrees.iter().any(|tree| {
             tree.string("path") != home.and_then(|t| t.string("path"))
-                && (matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if ids.iter().any(|id| id.text() == Some(sid)))
-                    || review::entries(tree).iter().any(|entry| entry.string("sessionId") == Some(sid)))
+                && Self::binds_session(tree, sid)
         })
     }
     pub fn checkout(&self, cwd: &str) -> Option<&Value> {
@@ -958,43 +1381,91 @@ impl State {
             object! {"type":"worktree_resolve_result","id":id,"workspaceName":ws.name.as_str(),"workspacePath":ws.path.as_str(),"worktreePath":tree.string("path")?,"worktreeId":tree.string("id")?},
         )
     }
-    pub fn trees(&self, name: Option<&str>) -> Option<Vec<Value>> {
+    fn tree_status(tree: &Value, available: bool) -> Value {
+        let mut status = object! {"available":available};
+        for key in [
+            "id",
+            "workspaceName",
+            "path",
+            "branch",
+            "baseRef",
+            "createdAt",
+            "createdBySessionId",
+            "sessionIds",
+        ] {
+            if let Some(v) = tree.get(key) {
+                status.set(key, v.clone());
+            }
+        }
+        status
+    }
+    // Adopted checkouts can be older than their records. Older generated PR
+    // checkouts have a creation receipt instead of the disposable flag.
+    fn daemon_created(tree: &Value) -> bool {
+        if let Some(flag) = tree.get("disposable") {
+            return flag == &Value::Bool(true);
+        }
+        let id = tree.string("id");
+        tree.string("branch").and_then(|b| b.strip_prefix("volt/")) == id
+            && review::entries(tree).iter().any(|launch| {
+                launch.string("disposition") == Some("created")
+                    && launch.get("placement").and_then(|p| p.string("worktreeId")) == id
+            })
+    }
+    pub fn trees(&self, name: Option<&str>, command: &[std::ffi::OsString]) -> Option<Vec<Value>> {
         if name.is_some_and(|n| !self.workspaces.iter().any(|ws| ws.name == n)) {
             return None;
         }
-        Some(
-            self.worktrees
+        let mut checkouts = BTreeMap::new();
+        let mut statuses = Vec::new();
+        let mut bound = Vec::new();
+        for tree in self
+            .worktrees
+            .iter()
+            .filter(|tree| name.is_none() || tree.string("workspaceName") == name)
+        {
+            let ws = self
+                .workspaces
                 .iter()
-                .filter(|tree| name.is_none() || tree.string("workspaceName") == name)
-                .map(|tree| {
-                    let mut status = object! {};
-                    for key in [
-                        "id",
-                        "workspaceName",
-                        "path",
-                        "branch",
-                        "baseRef",
-                        "createdAt",
-                        "createdBySessionId",
-                        "sessionIds",
-                    ] {
-                        if let Some(v) = tree.get(key) {
-                            status.set(key, v.clone());
-                        }
-                    }
-                    let path = tree.string("path").unwrap();
-                    let available = Path::new(path).is_dir();
-                    status.set("available", available);
-                    if available
-                        && !review::recorded(tree)
-                        && let Ok(dirty) = crate::checkout::dirty(path)
-                    {
-                        status.set("dirty", dirty);
-                    }
-                    status
-                })
-                .collect(),
-        )
+                .find(|w| Some(w.name.as_str()) == tree.string("workspaceName"))?;
+            let path = tree.string("path")?;
+            let source = Self::source_path(ws, tree);
+            let source = source.to_str()?;
+            let available = directory(path).as_deref() == Some(path)
+                && directory(source).as_deref() == Some(source)
+                && checkouts
+                    .entry(source.to_owned())
+                    .or_insert_with(|| crate::checkout::listed_paths(source))
+                    .as_ref()
+                    .is_none_or(|paths| paths.contains(path));
+            let mut status = Self::tree_status(tree, available);
+            if available {
+                if let Ok(dirty) = crate::checkout::dirty(path, review::recorded(tree)) {
+                    status.set("dirty", dirty);
+                }
+                if let Some(counts) = crate::checkout::ahead_behind(source, tree) {
+                    status.set("aheadBehind", counts);
+                }
+            }
+            if let Some((at, reason)) = self.cleanup_skipped.get(path)
+                && matches!(tree.get("createdAt"), Some(Value::Number(t)) if t <= at)
+                && crate::checkout::retained(tree)
+            {
+                status.set("cleanupSkipped", *reason);
+            }
+            if matches!(tree.get("sessionIds"), Some(Value::Array(ids)) if !ids.is_empty())
+                && Self::daemon_created(tree)
+            {
+                bound.push((statuses.len(), tree));
+            }
+            statuses.push(status);
+        }
+        if !bound.is_empty()
+            && let Some(agent) = self.path.parent().and_then(Path::parent)
+        {
+            crate::checkout::filter_bindings(command, agent, &bound, &mut statuses);
+        }
+        Some(statuses)
     }
     pub fn bind(&mut self, workspace: &str, root: &str, reference: &Value) -> io::Result<()> {
         let Some(index) = self.worktrees.iter().position(|tree| {
@@ -1156,13 +1627,30 @@ impl State {
     }
     pub fn remove(&mut self, name: &str) -> Result<Workspace, &'static str> {
         let mut details = object! {"source":"state_only_fallback"};
+        let result = self.remove_with_details(name, &mut details);
+        journal::activity(
+            self.path.parent().unwrap(),
+            "workspace_unregistered",
+            Some(name),
+            Some(details),
+            result.as_ref().err().copied(),
+        );
+        result
+    }
+    // The caller owns the audit: a phone also reports the requesting stream
+    // and the effects of retiring the registration after the durable change.
+    pub(crate) fn remove_with_details(
+        &mut self,
+        name: &str,
+        details: &mut Value,
+    ) -> Result<Workspace, &'static str> {
         let mut ids: Vec<_> = self
             .worktrees
             .iter()
             .filter(|tree| tree.string("workspaceName") == Some(name))
             .filter_map(|tree| tree.string("id"))
             .collect();
-        let result = if !ids.is_empty() {
+        if !ids.is_empty() {
             ids.sort_unstable();
             details.set("worktreeCount", ids.len() as i64);
             details.set(
@@ -1177,14 +1665,6 @@ impl State {
             self.commit(next).map(|()| removed)
         } else {
             Err("not_found")
-        };
-        journal::activity(
-            self.path.parent().unwrap(),
-            "workspace_unregistered",
-            Some(name),
-            Some(details),
-            result.as_ref().err().copied(),
-        );
-        result
+        }
     }
 }

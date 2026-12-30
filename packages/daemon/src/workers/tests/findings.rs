@@ -17,6 +17,7 @@ fn pair(f: &mut Fixture) -> Run {
                 workspace: ws.name.clone(),
                 label: None,
                 secret_hash: Some(hash),
+                direct_only: false,
                 capability: Some("conversation.control.v1"),
             },
             || true,

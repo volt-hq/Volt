@@ -46,6 +46,8 @@ async function fixture(folder = "app") {
 			seed.dispose();
 		}
 		const { head, base } = commits;
+		// Retention checks ignore host Git config. Keep .gitattributes itself LF in linked checkouts too.
+		execFileSync("git", ["config", "--local", "core.autocrlf", "false"], { cwd: source, windowsHide: true });
 		execFileSync("git", ["remote", "add", "origin", remote], { cwd: source, windowsHide: true });
 		writeFileSync(join(remote, "head-oid"), head);
 		harness.workerEnv.VOLT_TEST_REVIEW_REMOTE = remote;
@@ -62,6 +64,34 @@ async function fixture(folder = "app") {
 	} catch (error) {
 		await harness.dispose();
 		throw error;
+	}
+}
+
+async function adopt({ harness, source }: Awaited<ReturnType<typeof fixture>>, id: string, ...branch: string[]) {
+	const path = join(harness.agentDir, id);
+	execFileSync("git", ["-c", "core.hooksPath=/dev/null", "worktree", "add", ...branch, "--", path, "topic"], {
+		cwd: source,
+		env: harness.workerEnv,
+		windowsHide: true,
+	});
+	expect(
+		await harness.control.request({
+			type: "worktree_adopt",
+			workspaceName: harness.workspaceName,
+			worktreeName: id,
+			path,
+		}),
+	).toMatchObject({ type: "worktree_result", worktree: { id, path } });
+	return path;
+}
+
+async function saveOrdinary(store: string, cwd: string, message?: string, id?: string) {
+	const log = await SessionManager.create(cwd, store, { id });
+	try {
+		if (message) await seedSession(log, (seed) => seed.user(message));
+		return log.getSessionRef()!;
+	} finally {
+		await log.closePersistence();
 	}
 }
 
@@ -82,7 +112,8 @@ async function runReview(phone: RemotePhone, number: string) {
 	return { runId: workId, finished: finished() };
 }
 
-const unfenced = { expectedOrdinal: null };
+// Preparation spans provider resolution, fetch, checkout and a final provider recheck.
+const unfenced = { expectedOrdinal: null, timeout: 45_000 };
 const prepare = "prepare_pr_review";
 
 async function verifiedReview(onTestFinished: TestContext["onTestFinished"]) {
@@ -633,6 +664,29 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 		);
 	}, 90_000);
 
+	it("counts a separately registered folder toward the 64 visible folders before probing repositories", async ({
+		onTestFinished,
+	}) => {
+		const { harness } = await fixture("z-last");
+		onTestFinished(() => harness.dispose());
+		const nested = join(harness.workspacePath, "a-foreign");
+		mkdirSync(nested);
+		expect(
+			await harness.control.request({ type: "workspace_register", name: "foreign", path: nested }),
+		).toMatchObject({ type: "ok" });
+		mkdirSync(join(harness.workspacePath, ".hidden"));
+		for (let i = 0; i < 62; i++) mkdirSync(join(harness.workspacePath, `middle-${i}`));
+		const paired = await pairPhone(harness);
+		onTestFinished(() => paired.close());
+		const review = (await paired.openWorkspace("workspaceDiscovery", "review")).phone!;
+		await review.hello();
+		expect(await review.query("repositories")).toMatchObject({
+			data: { repositories: [{ workingDirectory: "z-last" }], truncated: false },
+		});
+		mkdirSync(join(harness.workspacePath, "middle-more"));
+		expect(await review.query("repositories")).toMatchObject({ data: { repositories: [], truncated: true } });
+	}, 60_000);
+
 	it("lists open PRs for an observer and resolves a listed number again before preparing", async ({
 		onTestFinished,
 	}) => {
@@ -747,19 +801,79 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 		}
 		writeFileSync(join(remote, "listing"), "hold");
 		review.send({ type: "query", queryId: "held", query: "pull_requests", params: source });
-		try {
-			const marker = join(remote, "listing-started");
-			await expect.poll(() => existsSync(marker)).toBe(true);
-			expect(readFileSync(marker, "utf8")).toBe(created.worktree.path);
-			expect(await harness.control.request({ type: "client_revoke", clientNodeId: paired.nodeId })).toMatchObject({
-				type: "ok",
-			});
-		} finally {
-			writeFileSync(join(remote, "release"), "");
-		}
+		const marker = join(remote, "listing-started");
+		await expect.poll(() => existsSync(marker)).toBe(true);
+		expect(readFileSync(marker, "utf8")).toBe(created.worktree.path);
+		expect(await harness.control.request({ type: "client_revoke", clientNodeId: paired.nodeId })).toMatchObject({
+			type: "ok",
+		});
+		await expect.poll(() => existsSync(join(remote, "listing-cancelled"))).toBe(true);
 		await review.ended;
 		expect(review.frames).not.toContainEqual(expect.objectContaining({ type: "result", queryId: "held" }));
 	}, 60_000);
+
+	it.for(["resolve", "fetch", "create", "created", "validate"])(
+		"cancels disconnected PR preparation at %s and can retry the same session",
+		{ timeout: 90_000 },
+		async (stage, { onTestFinished }) => {
+			const { harness, source, input, state, remote } = await fixture();
+			onTestFinished(() => harness.dispose());
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const attempt = await paired.openWorkspace("workspaceManagement", "manage_worktrees");
+			await attempt.phone!.hello();
+			const hold = join(remote, "hold");
+			writeFileSync(hold, stage);
+			attempt.phone!.send({ type: prepare, intentId: "held", input });
+			const marker = join(remote, `${stage}-started`);
+			await expect.poll(() => existsSync(marker), { timeout: 25_000 }).toBe(true);
+			const created = stage === "created" || stage === "validate";
+			const checkout = stage === "created" ? readFileSync(marker, "utf8") : undefined;
+			if (checkout) {
+				expect(state().worktrees).toEqual([]);
+				expect(readFileSync(join(checkout, "value.txt"), "utf8")).toBe("PR head\n");
+				writeFileSync(join(checkout, "value.txt"), "local change\n");
+			}
+			await attempt.close();
+			if (stage !== "created") {
+				await expect.poll(() => existsSync(join(remote, `${stage}-cancelled`))).toBe(true);
+			}
+			if (created) {
+				await expect
+					.poll(() => state().worktrees)
+					.toMatchObject([{ prReviewLaunches: [{ sessionId: input.sessionId, disposition: "created" }] }]);
+				expect(state().worktrees[0]!.prReviewLaunches![0]!.sessionGeneration).toBeUndefined();
+			} else {
+				expect(state().worktrees).toEqual([]);
+				expect(
+					execFileSync("git", ["branch", "--list", "volt/review-*"], {
+						cwd: source,
+						encoding: "utf8",
+						windowsHide: true,
+					}),
+				).toBe("");
+			}
+			const before = state().worktrees;
+			writeFileSync(hold, "");
+			const retry = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+			await retry.hello();
+			if (checkout) {
+				expect(before[0]!.path).toBe(checkout);
+				expect(await retry.intent(prepare, input, unfenced)).toMatchObject({
+					type: "rejected",
+					reason: { message: "review_preparation_stale" },
+				});
+				expect(readFileSync(join(checkout, "value.txt"), "utf8")).toBe("local change\n");
+				writeFileSync(join(checkout, "value.txt"), "PR head\n");
+			}
+			expect(await retry.intent(prepare, input, unfenced)).toMatchObject({
+				type: "accepted",
+				result: { disposition: "created", sessionId: input.sessionId },
+			});
+			expect(state().worktrees).toHaveLength(1);
+			if (created) expect(state().worktrees).toEqual(before);
+		},
+	);
 
 	it("runs a discovered PR review through the worker, persists it and refuses a moved head before inference", async ({
 		onTestFinished,
@@ -869,6 +983,375 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 		expect(await resumed.query("review.result", { runId: stale.runId })).toMatchObject({ type: "query_error" });
 		expect(await resumed.query("review.runs", {})).toMatchObject(runs);
 	}, 150_000);
+
+	it("serializes concurrent retries on one adopted checkout across restart", async ({ onTestFinished }) => {
+		const setup = await fixture("");
+		const { harness, input, state } = setup;
+		onTestFinished(() => harness.dispose());
+		const path = await adopt(setup, "existing");
+		const paired = await pairPhone(harness);
+		onTestFinished(() => paired.close());
+		async function management() {
+			const phone = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+			await phone.hello();
+			return phone;
+		}
+		// One stream processes frames serially. Two independent streams race for the same receipt.
+		const left = await management();
+		const right = await management();
+		const request = { ...input, sourceWorktreeId: "existing" };
+		const [first, second] = await Promise.all([
+			left.intent(prepare, request, unfenced),
+			right.intent(prepare, request, unfenced),
+		]);
+		expect(first).toMatchObject({ type: "accepted", result: { disposition: "reused", worktreeId: "existing" } });
+		expect(second).toEqual({ ...first, intentId: expect.any(String) });
+		await harness.restart("clean");
+		await paired.refreshAddress();
+		const restarted = await management();
+		expect(await restarted.intent(prepare, request, unfenced)).toEqual({ ...first, intentId: expect.any(String) });
+		expect(state().worktrees).toMatchObject([
+			{ id: "existing", path, prReviewLaunches: [{ sessionId: input.sessionId, placement: { cwd: path } }] },
+		]);
+	}, 60_000);
+
+	it("resumes V1 default-store bindings while a reused review is pending and after it completes", async ({
+		onTestFinished,
+	}) => {
+		const setup = await fixture("");
+		const { harness, input, state, statePath } = setup;
+		onTestFinished(() => harness.dispose());
+		const worktreeId = "existing";
+		const path = await adopt(setup, worktreeId);
+		const store = getDefaultSessionDir(harness.agentDir);
+		const { sessionId } = await saveOrdinary(store, path, "saved before review");
+		const paired = await pairPhone(harness);
+		onTestFinished(() => paired.close());
+		const management = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+		await management.hello();
+		expect(await management.intent(prepare, input, unfenced)).toMatchObject({
+			type: "accepted",
+			result: { disposition: "reused", worktreeId },
+		});
+		expect(await harness.shutdown()).toBe(0);
+		// Seed the V1 record: reuse appends the launch without adding exact
+		// references for sessions already bound to the default store.
+		const snapshot = state();
+		const tree = snapshot.worktrees[0]!;
+		const late = randomUUID();
+		tree.sessionIds = [sessionId, late];
+		tree.defaultSessionIds = [sessionId];
+		delete tree.customSessionRefs;
+		writeFileSync(statePath, JSON.stringify(snapshot));
+		await saveOrdinary(store, path, "later namesake of an ID-only binding", late);
+		await harness.restart("clean");
+		await paired.refreshAddress();
+		const browser = (await paired.openWorkspace("workspaceDiscovery", "list_sessions")).phone!;
+		await browser.hello();
+		expect(await browser.query("sessions", { limit: 1 })).toMatchObject({
+			data: { sessions: [{ sessionId, worktreeId }], hasMore: false },
+		});
+		expect((await paired.openConversation({ target: "session", sessionId: late })).handshake.success).toBe(false);
+		const resumed = await paired.openConversation({ target: "session", sessionId });
+		expect(resumed.handshake).toMatchObject({ success: true, conversation: { selection: "resumed", worktreeId } });
+		await resumed.phone!.hello();
+		await resumed.phone!.subscribe(sessionId);
+		expect(JSON.stringify(resumed.phone!.frames)).toContain("saved before review");
+		expect(state().worktrees[0]!.prReviewLaunches![0]!.sessionGeneration).toBeUndefined();
+		await resumed.close();
+		const review = await paired.openConversation({ target: "new", sessionId: input.sessionId, worktreeId });
+		expect(review.handshake.success).toBe(true);
+		await review.close();
+		await harness.restart("clean");
+		expect(state().worktrees[0]!.prReviewLaunches![0]!.sessionGeneration).toBeDefined();
+		const tui = await connectHeadlessTui(harness);
+		const { transport } = await openDaemonConversation(tui, {
+			clientKey: "terminal",
+			target: { kind: "session", sessionId },
+			spawn: { cwd: harness.workspacePath, env: harness.workerEnv, persist: true, config: {}, session: {} },
+		});
+		const client = new ProtocolClient({ followMoves: "reconnect" });
+		onTestFinished(() => client.stop());
+		await client.connect(transport);
+		expect(client.live.values.get("work_directory")).toMatchObject({ path });
+		expect(JSON.stringify(client.state.entries)).toContain("saved before review");
+		expect(state().worktrees[0]!.customSessionRefs).toBeUndefined();
+	}, 120_000);
+
+	it("reuses an idle checkout without losing ordinary logs or admitting later namesakes", async ({
+		onTestFinished,
+	}) => {
+		const setup = await fixture("");
+		const { harness, input, state } = setup;
+		onTestFinished(() => harness.dispose());
+		const worktreeId = "existing";
+		const path = await adopt(setup, worktreeId);
+		const store = getDefaultSessionDir(harness.agentDir);
+		const sub = join(path, "sub");
+		mkdirSync(sub);
+		const existing = await saveOrdinary(store, path, "ordinary before review");
+		const unbound = await saveOrdinary(store, sub);
+		const late = randomUUID();
+		for (const sessionId of [existing.sessionId, late]) {
+			expect(
+				await harness.control.request({
+					type: "worktree_bind",
+					workspaceName: harness.workspaceName,
+					worktreeId,
+					sessionId,
+				}),
+			).toMatchObject({ type: "ok" });
+		}
+		const paired = await pairPhone(harness);
+		onTestFinished(() => paired.close());
+		async function reuse(sessionId: string) {
+			const phone = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+			await phone.hello();
+			expect(await phone.intent(prepare, { ...input, sessionId }, unfenced)).toMatchObject({
+				type: "accepted",
+				result: { disposition: "reused", worktreeId, sessionId },
+			});
+		}
+		await reuse(input.sessionId);
+		const tree = state().worktrees[0]!;
+		expect(tree.customSessionRefs).toEqual(expect.arrayContaining([existing, unbound]));
+		expect(tree.defaultSessionIds).toEqual(expect.arrayContaining([existing.sessionId, unbound.sessionId]));
+		expect(tree.defaultSessionIds).not.toContain(late);
+		// A prior message-free session may resume while the review itself is still pending.
+		const old = await paired.openConversation({ target: "session", sessionId: unbound.sessionId });
+		expect(old.handshake).toMatchObject({
+			success: true,
+			conversation: { selection: "resumed", worktreeId, workingDirectory: "sub" },
+		});
+		await old.phone!.hello();
+		expect(state().worktrees[0]!.prReviewLaunches![0]!.sessionGeneration).toBeUndefined();
+		await old.close();
+		const opened = await paired.openConversation({ target: "new", worktreeId, sessionId: input.sessionId });
+		expect(opened.handshake).toMatchObject({ success: true, conversation: { selection: "created", worktreeId } });
+		await opened.phone!.hello();
+		await opened.close();
+		expect(await harness.shutdown()).toBe(0);
+		expect(await SessionManager.delete(unbound)).toBe(true);
+		const replaced = await saveOrdinary(store, sub, "replaced ordinary", unbound.sessionId);
+		expect(replaced.sessionGeneration).not.toBe(unbound.sessionGeneration);
+		await saveOrdinary(store, path, "unrelated late log", late);
+		await harness.restart("clean");
+		await paired.refreshAddress();
+		// Further reviews must not refresh the original allowlist from the directory.
+		await reuse(randomUUID());
+		const fresh = randomUUID();
+		expect((await paired.openConversation({ target: "new", sessionId: fresh, worktreeId })).handshake.success).toBe(
+			false,
+		);
+		expect(await findSessionLocation(store, fresh)).toBeUndefined();
+		const browser = (await paired.openWorkspace("workspaceDiscovery", "list_sessions")).phone!;
+		await browser.hello();
+		const page = await browser.query("sessions");
+		expect(page).toMatchObject({
+			data: {
+				sessions: expect.arrayContaining([expect.objectContaining({ sessionId: existing.sessionId, worktreeId })]),
+			},
+		});
+		expect(JSON.stringify(page)).not.toMatch(/replaced ordinary|unrelated late log|storeId|sessionDirectory/);
+		const tui = await connectHeadlessTui(harness);
+		const spawn = { cwd: harness.workspacePath, env: harness.workerEnv, persist: true, config: {}, session: {} };
+		for (const sessionId of [replaced.sessionId, late]) {
+			expect((await paired.openConversation({ target: "session", sessionId })).handshake.success).toBe(false);
+			expect(
+				await tui.request({
+					type: "conversation_open",
+					clientKey: "terminal",
+					target: { kind: "session", sessionId },
+					spawn,
+				}),
+			).toMatchObject({ type: "error", code: "worktree_restore_failed" });
+		}
+		const { transport } = await openDaemonConversation(tui, {
+			clientKey: "terminal",
+			target: { kind: "session", sessionId: existing.sessionId },
+			spawn,
+		});
+		const client = new ProtocolClient({ followMoves: "reconnect" });
+		onTestFinished(() => client.stop());
+		await client.connect(transport);
+		expect(client.live.values.get("work_directory")).toMatchObject({ path });
+		expect(JSON.stringify(client.state.entries)).toContain("ordinary before review");
+		expect((await findSessionLocation(store, existing.sessionId))?.ref).toEqual(existing);
+		const log = await SessionManager.openReadOnly(existing);
+		try {
+			expect(log.getPrReviewBinding()).toBeUndefined();
+		} finally {
+			await log.closePersistence();
+		}
+	}, 150_000);
+
+	it.for(["dirty", "active", "missing a default log"])(
+		"skips a different branch at the same commit and a matching checkout that is %s",
+		{ timeout: 60_000 },
+		async (kind, { onTestFinished }) => {
+			const setup = await fixture("");
+			const { harness, input, state, statePath } = setup;
+			onTestFinished(() => harness.dispose());
+			await adopt(setup, "other", "-b", "other");
+			const path = await adopt(setup, "existing");
+			if (kind === "missing a default log") {
+				expect(await harness.shutdown()).toBe(0);
+				const snapshot = state();
+				const tree = snapshot.worktrees.find((entry) => entry.path === path)!;
+				tree.sessionIds = [randomUUID()];
+				tree.defaultSessionIds = [...tree.sessionIds];
+				writeFileSync(statePath, JSON.stringify(snapshot));
+				await harness.restart("clean");
+			}
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const dirty = join(path, "local.txt");
+			if (kind === "dirty") writeFileSync(dirty, "keep");
+			else if (kind === "active") {
+				const live = await paired.openConversation({
+					target: "new",
+					sessionId: randomUUID(),
+					worktreeId: "existing",
+				});
+				expect(live.handshake).toMatchObject({ success: true });
+				await live.phone!.hello();
+			}
+			const phone = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+			await phone.hello();
+			expect(await phone.intent(prepare, input, unfenced)).toMatchObject({
+				type: "accepted",
+				result: { disposition: "created" },
+			});
+			const ordinary = state().worktrees.filter((tree) => !tree.prReviewLaunches);
+			expect(ordinary.map((tree) => tree.id)).toEqual(["other", "existing"]);
+			if (kind === "dirty") expect(readFileSync(dirty, "utf8")).toBe("keep");
+		},
+	);
+
+	it("rejects a provider head change after creation and keeps the pinned checkout retryable", async ({
+		onTestFinished,
+	}) => {
+		const { harness, input, remote, state, base, head } = await fixture();
+		onTestFinished(() => harness.dispose());
+		const paired = await pairPhone(harness);
+		onTestFinished(() => paired.close());
+		const phone = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+		await phone.hello();
+		const recheck = join(remote, "recheck-head-oid");
+		writeFileSync(recheck, base);
+		expect(await phone.intent(prepare, input, unfenced)).toMatchObject({
+			type: "rejected",
+			reason: { code: "failed", message: "review_preparation_stale" },
+		});
+		const tree = state().worktrees[0]!;
+		expect(tree.prReviewLaunches![0]!.sessionGeneration).toBeUndefined();
+		expect(readFileSync(join(tree.path, "value.txt"), "utf8")).toBe("PR head\n");
+		expect(await findSessionLocation(getDefaultSessionDir(harness.agentDir), input.sessionId)).toBeUndefined();
+		writeFileSync(recheck, head);
+		expect(await phone.intent(prepare, input, unfenced)).toMatchObject({
+			type: "accepted",
+			result: { disposition: "created", worktreeId: tree.id },
+		});
+		expect(state().worktrees).toEqual([tree]);
+	}, 60_000);
+
+	it.for([false, true])(
+		"reclaims one idle checkout for review only with explicit retention (configured: %s)",
+		{ timeout: 120_000 },
+		async (configured, { onTestFinished }) => {
+			const { harness, input, state, statePath } = await fixture("");
+			onTestFinished(() => harness.dispose());
+			if (configured) {
+				await harness.shutdown();
+				const snapshot = state();
+				snapshot.settings.worktreeCleanup = { retention: { enabled: true, ttlMs: 1 } };
+				writeFileSync(statePath, JSON.stringify(snapshot));
+				await harness.restart("clean");
+			}
+			// Fill the workspace after startup so its scheduled sweep cannot take credit for admission.
+			const store = getDefaultSessionDir(harness.agentDir);
+			for (let i = 0; i < 16; i++) {
+				const created = await harness.control.request({
+					type: "worktree_create",
+					workspaceName: harness.workspaceName,
+					worktreeName: `ordinary-${i}`,
+				});
+				if (created.type !== "worktree_result") throw new Error(JSON.stringify(created));
+				if (i < 3) {
+					// Real stored sessions distinguish idle checkouts from pending launches.
+					const session = await SessionManager.create(created.worktree.path, store);
+					await session.closePersistence();
+				}
+			}
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const phone = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+			await phone.hello();
+			const result = await phone.intent(prepare, { ...input, sourceWorktreeId: "ordinary-0" }, unfenced);
+			const { worktrees } = state();
+			if (configured) {
+				const retention = harness.audit().filter((event) => event.type.startsWith("worktree_retention_"));
+				expect(result, JSON.stringify({ result, retention })).toMatchObject({
+					type: "accepted",
+					result: { disposition: "created" },
+				});
+				// The oldest checkout is the source and must stay pinned; only the next one may be reclaimed.
+				expect(worktrees.filter((tree) => tree.checkoutArchive).map((tree) => tree.id)).toEqual(["ordinary-1"]);
+			} else {
+				expect(result).toMatchObject({ type: "rejected", reason: { message: "worktree_limit_reached" } });
+				expect(worktrees.some((tree) => tree.checkoutArchive || tree.prReviewLaunches)).toBe(false);
+			}
+			expect(worktrees.filter((tree) => existsSync(tree.path))).toHaveLength(16);
+		},
+	);
+
+	it("uses workspace trust for nested PR source resources on phone open and resume", async ({ onTestFinished }) => {
+		const { harness, source, input } = await fixture();
+		onTestFinished(() => harness.dispose());
+		const paired = await pairPhone(harness);
+		onTestFinished(() => paired.close());
+		const management = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+		await management.hello();
+		const prepared = await management.intent(prepare, input, unfenced);
+		if (prepared.type !== "accepted" || !Compile(RpcPreparePrReviewResponseSchema).Check(prepared.result))
+			throw new Error(JSON.stringify(prepared));
+		const { sessionId, worktreeId, workingDirectory } = prepared.result;
+
+		// Only the source needs trust. Probing the workspace root or checkout would grant it implicitly.
+		const marker = "nested-review-source-marker";
+		mkdirSync(join(source, ".volt"));
+		writeFileSync(join(source, ".volt", "APPEND_SYSTEM.md"), marker);
+		const trust = new ProjectTrustStore(harness.agentDir);
+		const loaded: boolean[] = [];
+		async function prompt(target: "new" | "session", workspaceApproved: boolean) {
+			trust.setMany([
+				{ path: harness.workspacePath, decision: workspaceApproved },
+				{ path: source, decision: !workspaceApproved },
+			]);
+			const opened = await paired.openConversation(
+				target === "new" ? { target, sessionId, worktreeId, workingDirectory } : { target, sessionId },
+			);
+			expect(opened.handshake).toMatchObject({ success: true, conversation: { sessionId, worktreeId } });
+			const phone = opened.phone!;
+			await phone.hello();
+			await phone.subscribe(sessionId);
+			const reply = `Review reply for ${target}`;
+			harness.faux.setResponses([
+				(context) => {
+					loaded.push((context.systemPrompt ?? "").includes(marker));
+					return fauxAssistantMessage(reply);
+				},
+			]);
+			expect(await phone.intent("prompt", { message: "Review this change" })).toMatchObject({ type: "accepted" });
+			await expect.poll(() => JSON.stringify(phone.frames), { timeout: 15_000 }).toContain(reply);
+			await opened.close();
+		}
+		await prompt("new", false);
+		await harness.restart("clean");
+		await paired.refreshAddress();
+		await prompt("session", true);
+		expect(loaded).toEqual([false, true]);
+	}, 120_000);
 
 	it("prepares a pinned nested checkout and reopens the bound review from the TUI after restart", async ({
 		onTestFinished,

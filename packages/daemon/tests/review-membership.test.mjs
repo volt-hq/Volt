@@ -2,7 +2,32 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { SESSION_STORE_SCHEMA_SQL } from "../../coding-agent/src/core/session-store/schema.ts";
-import { reviewMembership } from "../src/index.mjs";
+import { ordinaryLog, reviewMembership } from "../src/index.mjs";
+
+test("an ordinary log must agree with both the store snapshot and its exact indexed checkout", (t) => {
+	const db = new DatabaseSync(":memory:");
+	t.after(() => db.close());
+	db.exec(SESSION_STORE_SCHEMA_SQL);
+	const ref = { sessionId: "saved", sessionGeneration: "original", storeId: "store", sessionDirectory: "sessions" };
+	const log = { ref, cwd: "review/sub", cwdKey: "review/sub" };
+	const row = { ...ref, cwd: log.cwd, cwdKey: log.cwdKey };
+	const member = reviewMembership(db, row, "");
+	assert.equal(ordinaryLog(member, log), true);
+	assert.equal(ordinaryLog(member, log, [ref.sessionId]), true);
+	assert.equal(ordinaryLog(member, log, [ref]), true);
+	assert.equal(ordinaryLog(member, log, []), false);
+	assert.equal(ordinaryLog(member, log, ["other"]), false);
+	assert.equal(ordinaryLog(undefined, log), false);
+	for (const key of ["sessionId", "sessionGeneration", "storeId"]) {
+		const changed = { ...ref, [key]: "different" };
+		assert.equal(ordinaryLog(member, { ...log, ref: changed }, [changed.sessionId]), false);
+		assert.equal(ordinaryLog(member, log, [changed]), false);
+	}
+	assert.equal(ordinaryLog(member, { ...log, cwd: "other" }), false);
+	assert.equal(ordinaryLog(member, { ...log, cwdKey: "other" }), false);
+	assert.equal(reviewMembership(db, { ...row, cwdKey: "other" }, ""), undefined);
+	assert.equal(reviewMembership(db, row, "not-a-run"), undefined);
+});
 
 test("only reciprocal host records can derive review placement from a source", (t) => {
 	const db = new DatabaseSync(":memory:");
@@ -23,7 +48,8 @@ test("only reciprocal host records can derive review placement from a source", (
 	const member = (id, run = "") => reviewMembership(db, row(id), run);
 	record("source", 1, "pr_review_binding", { placement });
 	assert.equal(member("source", "run").kind, "source");
-	assert.equal(member("other"), undefined);
+	assert.equal(member("source"), undefined);
+	assert.equal(member("other").kind, "ordinary");
 	record("alias", 1, "review_alias", { source, runId: "run" });
 	assert.equal(member("alias"), undefined);
 	record("alias", 2, "pr_review_binding", { placement });

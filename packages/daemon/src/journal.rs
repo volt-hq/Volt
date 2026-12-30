@@ -111,8 +111,16 @@ pub fn outcome(
 ) {
     let time = now();
     let mut event = object! {"type":kind,"timestamp":time,"success":success};
-    if let Some(fields) = details {
-        event.set("details", fields);
+    if let Some(mut fields) = details {
+        if let Value::Object(values) = &mut fields
+            && let Some(node) = values.remove("clientNodeId")
+        {
+            event.set("clientNodeId", node);
+        }
+        // A failed log upload has an authenticated caller but no public details.
+        if event.get("clientNodeId").is_none() || !fields.only(&[]) {
+            event.set("details", fields);
+        }
     }
     if let Some(code) = failure {
         event.set("error", code);

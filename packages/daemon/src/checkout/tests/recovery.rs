@@ -313,7 +313,7 @@ fn missing_branch_identity_or_occupied_path_blocks_mutation() {
 
 // Exercise the same source runtime as a development daemon. No real profile,
 // provider, or production database is used, including by the store workers.
-fn source_runtime(f: &Fixture, cwd: &str) -> (Registry, Value, Value) {
+pub(super) fn source_runtime(f: &Fixture, cwd: &str) -> (Registry, Value, Value) {
     let node = Command::new("node")
         .args(["-p", "process.execPath"])
         .output()
@@ -366,7 +366,7 @@ fn source_runtime(f: &Fixture, cwd: &str) -> (Registry, Value, Value) {
 fn archive_accounts_for_unbound_default_and_exact_custom_sessions_before_moving() {
     let f = Fixture::new();
     let mut record = f.live_tree();
-    let path = f.checkout("topic");
+    let path = PathBuf::from(record.string("path").unwrap());
     let (workers, default, custom) = source_runtime(&f, record.string("path").unwrap());
     record.set("sessionIds", vec![Value::from("unknown")]);
     let refuse = |tree: &Value| f.park(tree, &workers, |_| panic!("unknown binding was archived"));
@@ -432,7 +432,7 @@ fn creator_restores_and_pins_its_checkout_without_a_cwd_binding() {
         reuse_branch: false,
         creator: Some((creator.string("sessionId").unwrap(), creator.clone())),
     };
-    let tree = state.provision_for(&object! {"type":"worktree_create", "workspaceName":"ws", "id":"r","worktreeName":"topic"},Some(origin)).unwrap();
+    let tree = state.provision_for(&object! {"type":"worktree_create", "workspaceName":"ws", "id":"r","worktreeName":"topic"},Some(origin), &workers).unwrap();
     let path = tree.string("path").unwrap();
     let record = state.checkout(path).unwrap();
     let mut snapshot =
@@ -446,11 +446,11 @@ fn creator_restores_and_pins_its_checkout_without_a_cwd_binding() {
     let mut state = crate::state::State::load(&dir).unwrap();
     let pin = |session: Value| object! {"type":"worktree_restore","path":path,"sessionRef":session};
     assert_eq!(
-        state.pin_checkout(&pin(other), &workers.command).err(),
+        state.pin_checkout(&pin(other), &workers).err(),
         Some("worktree_restore_failed")
     );
     assert!(!Path::new(path).exists());
-    let (_, lease_guard) = state.pin_checkout(&pin(creator), &workers.command).unwrap();
+    let (_, lease_guard) = state.pin_checkout(&pin(creator), &workers).unwrap();
     assert!(Path::new(path).join("tracked").exists());
     assert_eq!(lease(&f.root, path, false).err(), Some("worktree_busy"));
     assert!(state.checkout(path).unwrap().get("sessionIds") == Some(&Value::Array(vec![])));
@@ -460,10 +460,80 @@ fn creator_restores_and_pins_its_checkout_without_a_cwd_binding() {
 
 #[test]
 #[ignore = "requires the matching Volt source checkout and Node runtime"]
+fn capacity_retries_create_and_cold_restore_with_only_expired_unpinned_checkouts() {
+    let f = Fixture::new();
+    let dir = f.root.join("daemon");
+    private_dir(&dir).unwrap();
+    let mut state = State::load(&dir).unwrap();
+    let source = f.repo.to_str().unwrap();
+    state.register("ws", source, false).unwrap();
+    let (workers, creator, _) = source_runtime(&f, source);
+    let request =
+        |id: &str| object! {"type":"worktree_create","workspaceName":"ws","worktreeName":id};
+    let mut records = vec![];
+    for (id, age) in [("second", 3), ("pinned", 1), ("first", 2)] {
+        let origin = WorkerOrigin {
+            source,
+            reuse_branch: false,
+            creator: Some((creator.string("sessionId").unwrap(), creator.clone())),
+        };
+        state
+            .provision_for(&request(id), Some(origin), &workers)
+            .unwrap();
+        let mut tree = state.tree_record("ws", id).unwrap().clone();
+        tree.set("createdAt", age);
+        records.push(tree);
+    }
+    for i in records.len()..WORKSPACE_LIMIT {
+        let id = format!("external-{i}");
+        let path = f.root.join(&id);
+        fs::create_dir(&path).unwrap();
+        records.push(object! {"workspaceName":"ws","path":path.to_str().unwrap(),"branch":id.as_str(),"id":id,"createdAt":0,"sessionIds":vec![]});
+    }
+    let file = dir.join("state.json");
+    let mut snapshot = crate::wire::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+    snapshot.set("worktrees", records);
+    crate::instance::publish(&file, &snapshot).unwrap();
+    let mut state = State::load(&dir).unwrap();
+    let pinned = PathBuf::from(state.tree_path("ws", "pinned").unwrap());
+    let first = PathBuf::from(state.tree_path("ws", "first").unwrap());
+    let second = PathBuf::from(state.tree_path("ws", "second").unwrap());
+    let _pin = lease(&f.root, pinned.to_str().unwrap(), true).unwrap();
+    let next = request("next");
+    assert_eq!(
+        state.provision_for(&next, None, &workers).err(),
+        Some("worktree_limit_reached")
+    );
+    assert!(first.is_dir());
+    state
+        .setting(
+            "worktreeCleanup",
+            object! {"retention":object! {"enabled":true,"ttlMs":3600000}},
+        )
+        .unwrap();
+    let created = state.provision_for(&next, None, &workers).unwrap();
+    assert!(!first.exists());
+    assert!(second.is_dir());
+    let mut state = State::load(&dir).unwrap();
+    let restore =
+        object! {"type":"worktree_restore","path":first.to_str().unwrap(),"sessionRef":creator};
+    let (_, _lease) = state.pin_checkout(&restore, &workers).unwrap();
+    assert!(first.join("tracked").is_file());
+    assert!(pinned.is_dir());
+    assert!(!second.exists());
+    assert!(Path::new(created.string("path").unwrap()).is_dir());
+    assert_eq!(
+        state.provision_for(&request("extra"), None, &workers).err(),
+        Some("worktree_limit_reached")
+    );
+}
+
+#[test]
+#[ignore = "requires the matching Volt source checkout and Node runtime"]
 fn protects_a_message_free_session_in_an_empty_subdirectory() {
     let f = Fixture::new();
     let record = f.live_tree();
-    let cwd = f.checkout("topic").join("notes");
+    let cwd = Path::new(record.string("path").unwrap()).join("notes");
     fs::create_dir(&cwd).unwrap();
     let (workers, _, _) = source_runtime(&f, cwd.to_str().unwrap());
     assert_eq!(
@@ -479,8 +549,8 @@ fn protects_a_message_free_session_in_an_empty_subdirectory() {
 fn refuses_pin_ignored_data_hidden_index_changes_and_locked_worktrees() {
     let f = Fixture::new();
     let record = f.live_tree();
-    let path = f.checkout("topic");
     let cwd = record.string("path").unwrap();
+    let path = PathBuf::from(cwd);
     let workers = Registry::default();
     let refuse = || {
         f.park(&record, &workers, |_| {

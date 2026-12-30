@@ -16,7 +16,7 @@ import {
 	type DaemonClientHarness,
 	daemonImplementations,
 } from "./suite/daemon-harness.ts";
-import { nativeIrohAvailable, pairPhone } from "./utilities/daemon-phone.ts";
+import { nativeIrohAvailable, type PairedPhone, pairPhone } from "./utilities/daemon-phone.ts";
 import { gitFixture } from "./utilities/git-fixture.ts";
 
 const repository = gitFixture((cwd) => {
@@ -40,6 +40,16 @@ async function managedCheckout(harness: DaemonClientHarness, branch = "topic", w
 	return created.worktree;
 }
 
+async function bindId(
+	harness: DaemonClientHarness,
+	worktreeId: string,
+	sessionId: string,
+	workspaceName = harness.workspaceName,
+) {
+	const result = await harness.control.request({ type: "worktree_bind", workspaceName, worktreeId, sessionId });
+	expect(result).toMatchObject({ type: "ok" });
+}
+
 async function storedSession(dir: string, cwd: string, content: string, context?: RpcGitContext): Promise<string> {
 	const manager = await SessionManager.create(cwd, dir);
 	try {
@@ -54,6 +64,488 @@ async function storedSession(dir: string, cwd: string, content: string, context?
 describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 	"Rust Iroh conversation routing",
 	() => {
+		it("moves only the requesting phone and resumes each destination after restart", async ({ onTestFinished }) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true, restartable: true });
+			onTestFinished(() => harness.dispose());
+			const a = await pairPhone(harness);
+			onTestFinished(() => a.close());
+			const b = await pairPhone(harness);
+			onTestFinished(() => b.close());
+			const { sessionId } = await harness.createSession();
+			const source = { target: "session", sessionId };
+			const [left, right] = await Promise.all([a.openConversation(source), b.openConversation(source)]);
+			expect(left.handshake).toMatchObject({ success: true, sessionId, clientNodeId: a.nodeId });
+			expect(right.handshake).toMatchObject({ success: true, sessionId, clientNodeId: b.nodeId });
+			expect((await harness.status()).workers).toMatchObject([{ sessionIds: [sessionId], clients: { remote: 2 } }]);
+			const first = left.phone!;
+			const second = right.phone!;
+			for (const phone of [first, second]) {
+				await phone.hello();
+				await phone.subscribe(sessionId);
+			}
+			const store = getDefaultSessionDir(harness.agentDir);
+			const outside = await storedSession(store, harness.agentDir, "not in the workspace");
+			expect(await first.intent("switch_session", { sessionId: outside })).toMatchObject({ type: "rejected" });
+			for (const intent of ["fork", "clone"]) {
+				expect(await first.intent(intent, intent === "fork" ? { entryId: randomUUID() } : {})).toMatchObject({
+					type: "rejected",
+					reason: { code: "not_allowed" },
+				});
+			}
+			const created = await first.intent("new_session", {});
+			if (created.type !== "accepted" || !created.conversation) throw new Error(JSON.stringify(created));
+			expect(created.conversation).not.toBe(sessionId);
+			await first.ended;
+			expect(first.frames.at(-1)).toMatchObject({ type: "ended", reason: "moved", target: created.conversation });
+			harness.faux.setResponses([fauxAssistantMessage("still here")]);
+			expect(await second.intent("prompt", { message: "source" })).toMatchObject({ type: "accepted" });
+			await expect.poll(() => JSON.stringify(second.frames)).toContain("still here");
+			const next = await a.openConversation({ target: "last" });
+			expect(next.handshake).toMatchObject({ success: true, sessionId: created.conversation });
+			expect(await harness.control.request({ type: "status", sessionId })).toMatchObject({
+				workers: [{ clients: { remote: 2 }, sessionClients: { sessionId, local: 0, remote: 1 } }],
+			});
+			await next.phone!.hello();
+			await next.phone!.subscribe(created.conversation);
+			const subdir = join(harness.workspacePath, "subdir");
+			mkdirSync(subdir);
+			const saved = await storedSession(store, subdir, "switch across directories");
+			expect(await next.phone!.intent("switch_session", { sessionId: saved })).toMatchObject({
+				type: "accepted",
+				conversation: saved,
+			});
+			await next.phone!.ended;
+			const moved = (previousSessionId: string, destination: string) => ({
+				type: "session_changed",
+				clientNodeId: a.nodeId,
+				workspace: harness.workspaceName,
+				timestamp: expect.any(Number),
+				success: true,
+				details: { reason: "conversation_moved", previousSessionId, sessionId: destination },
+			});
+			await expect
+				.poll(() => harness.audit().filter((event) => event.type === "session_changed"))
+				.toEqual([moved(sessionId, created.conversation), moved(created.conversation, saved)]);
+			expect((await harness.status()).workers.flatMap((w) => w.sessionIds)).not.toContain(saved);
+			expect(await harness.shutdown()).toBe(0);
+			await harness.restart("clean");
+			for (const [paired, id, text] of [
+				[a, saved, "switch across directories"],
+				[b, sessionId, "still here"],
+			] as const) {
+				await paired.refreshAddress();
+				const resumed = await paired.openConversation({ target: "last" });
+				expect(resumed.handshake).toMatchObject({ success: true, sessionId: id });
+				await resumed.phone!.hello();
+				await resumed.phone!.subscribe(id);
+				expect(JSON.stringify(resumed.phone!.frames)).toContain(text);
+			}
+		}, 100_000);
+
+		it("shares one new writer across five simultaneous phone opens and replaces it on fresh pairing", async ({
+			onTestFinished,
+		}) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
+			onTestFinished(() => harness.dispose());
+			const devices: PairedPhone[] = [];
+			for (let i = 0; i < 5; i++) {
+				const device = await pairPhone(harness);
+				onTestFinished(() => device.close());
+				devices.push(device);
+			}
+			const nodes = new Set(devices.map((device) => device.nodeId));
+			expect(nodes.size).toBe(5);
+			const sessionId = randomUUID();
+			const target = { target: "new", sessionId };
+			const start = harness.audit().length;
+			const streams = await Promise.all(devices.map((device) => device.openConversation(target)));
+			for (const [i, stream] of streams.entries()) {
+				expect(stream.handshake).toMatchObject({ success: true, sessionId, clientNodeId: devices[i]!.nodeId });
+				await stream.phone!.hello();
+				await stream.phone!.subscribe(sessionId);
+			}
+			const audit = harness.audit().slice(start);
+			const firstOffer = audit.findIndex((event) => event.type === "session_created");
+			const connected = audit.slice(0, firstOffer).filter((event) => event.type === "client_connected");
+			expect(new Set(connected.map((event) => event.clientNodeId))).toEqual(nodes);
+			expect(audit.filter((event) => event.type === "session_created")).toHaveLength(1);
+			expect(audit.filter((event) => event.type === "session_resumed")).toHaveLength(4);
+			expect((await harness.status()).workers).toMatchObject([{ sessionIds: [sessionId], clients: { remote: 5 } }]);
+			harness.faux.setResponses([fauxAssistantMessage("shared phone reply")]);
+			expect(await streams[4]!.phone!.intent("prompt", { message: "from phone five" })).toMatchObject({
+				type: "accepted",
+			});
+			await expect
+				.poll(() => streams.every((stream) => JSON.stringify(stream.phone!.frames).includes("shared phone reply")))
+				.toBe(true);
+			const store = getDefaultSessionDir(harness.agentDir);
+			const saved = await findSessionLocation(store, sessionId);
+			expect(saved?.cwd).toBe(harness.workspacePath);
+			// A new ticket presented on the conversation stream replaces the wider
+			// phone policy instead of inheriting it or rejecting the new pairing.
+			const fresh = await pairPhone(harness, { access: "chat", pairOnFirstConversation: true });
+			onTestFinished(() => fresh.close());
+			const replacement = await fresh.openConversation({ target: "session", sessionId });
+			expect(replacement.handshake).toMatchObject({ success: true, sessionId, clientNodeId: fresh.nodeId });
+			await replacement.phone!.hello();
+			await replacement.phone!.subscribe(sessionId);
+			await Promise.all(streams.map((stream) => stream.phone!.ended));
+			expect(harness.audit()).toContainEqual({
+				type: "session_resumed",
+				clientNodeId: fresh.nodeId,
+				workspace: harness.workspaceName,
+				timestamp: expect.any(Number),
+				success: true,
+				details: { requestedSessionId: sessionId, sessionId },
+			});
+			expect((await findSessionLocation(store, sessionId))?.ref).toEqual(saved!.ref);
+			expect((await harness.status()).workers.flatMap((w) => w.sessionIds)).toEqual([sessionId]);
+		}, 120_000);
+
+		it("creates a caller-named log only in its explicitly selected ID-only checkout", async ({ onTestFinished }) => {
+			const harness = await createDaemonHarness({
+				implementation: "rust",
+				loopbackIroh: true,
+				remote: { pullRequestDiscovery: false },
+			});
+			onTestFinished(() => harness.dispose());
+			repository(harness.workspacePath);
+			const { id: worktreeId, path } = await managedCheckout(harness);
+			const sessionId = randomUUID();
+			await bindId(harness, worktreeId, sessionId);
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const store = getDefaultSessionDir(harness.agentDir);
+			for (const target of ["session", "new"]) {
+				expect((await paired.openConversation({ target, sessionId })).handshake).toMatchObject({ success: false });
+				expect(await findSessionLocation(store, sessionId)).toBeUndefined();
+			}
+			const target = { target: "new", sessionId, worktreeId, workingDirectory: "src" };
+			const created = await paired.openConversation(target);
+			expect(created.handshake).toMatchObject({ success: true, conversation: { ...target, selection: "created" } });
+			await created.phone!.hello();
+			await created.phone!.subscribe(sessionId);
+			const saved = await findSessionLocation(store, sessionId);
+			expect(saved?.cwd).toBe(join(path, "src"));
+			const { statePath } = getDaemonPaths(harness.agentDir);
+			const state = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+			expect(state.worktrees).toMatchObject([
+				{ id: worktreeId, sessionIds: [sessionId], defaultSessionIds: [sessionId] },
+			]);
+			await created.close();
+			const retry = await paired.openConversation(target);
+			expect(retry.handshake).toMatchObject({ success: true, conversation: { ...target, selection: "resumed" } });
+			await retry.phone!.hello();
+			expect((await findSessionLocation(store, sessionId))?.ref).toEqual(saved!.ref);
+		}, 90_000);
+
+		it.for(["defaultSessionIds", "sessionIds only"])(
+			"replaces a deleted last log inside the same managed checkout (%s)",
+			{ timeout: 120_000 },
+			async (binding, { onTestFinished }) => {
+				const harness = await createDaemonHarness({
+					implementation: "rust",
+					loopbackIroh: true,
+					restartable: true,
+					remote: { pullRequestDiscovery: false },
+				});
+				onTestFinished(() => harness.dispose());
+				repository(harness.workspacePath);
+				const { id: worktreeId, path } = await managedCheckout(harness);
+				const store = getDefaultSessionDir(harness.agentDir);
+				const paired = await pairPhone(harness);
+				onTestFinished(() => paired.close());
+				const sessionId = randomUUID();
+				const opened = await paired.openConversation({ target: "new", sessionId, worktreeId });
+				expect(opened.handshake).toMatchObject({ success: true, sessionId });
+				await opened.phone!.hello();
+				await opened.close();
+				expect(await harness.shutdown()).toBe(0);
+				const saved = await findSessionLocation(store, sessionId);
+				expect(saved?.cwd).toBe(path);
+				expect(await SessionManager.delete(saved!.ref)).toBe(true);
+				if (binding === "sessionIds only") {
+					// An ID-only worktree_bind leaves the same cursor but no store qualification.
+					const { statePath } = getDaemonPaths(harness.agentDir);
+					const state = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+					expect(state.worktrees).toMatchObject([{ id: worktreeId, sessionIds: [sessionId] }]);
+					delete state.worktrees[0]!.defaultSessionIds;
+					writeFileSync(statePath, JSON.stringify(state));
+				}
+				await harness.restart("clean");
+				await paired.refreshAddress();
+				const last = await paired.openConversation({ target: "last" });
+				expect(last.handshake).toMatchObject({
+					success: true,
+					conversation: { target: "last", worktreeId, selection: "created_missing_last" },
+				});
+				const replacement = last.handshake.sessionId;
+				if (typeof replacement !== "string") throw new Error("Missing replacement ID");
+				expect(replacement).not.toBe(sessionId);
+				expect((await findSessionLocation(store, replacement))?.cwd).toBe(path);
+				expect(await findSessionLocation(store, sessionId)).toBeUndefined();
+				await last.phone!.hello();
+				await last.phone!.subscribe(replacement);
+				const caller = {
+					clientNodeId: paired.nodeId,
+					workspace: harness.workspaceName,
+					timestamp: expect.any(Number),
+				};
+				expect(
+					harness.audit().filter((event) => ["session_created", "session_missing_on_resume"].includes(event.type)),
+				).toEqual([
+					{
+						...caller,
+						type: "session_created",
+						success: true,
+						details: { reason: "new_client_connection", sessionId },
+					},
+					{
+						...caller,
+						type: "session_missing_on_resume",
+						success: false,
+						error: "session not found",
+						details: { requestedSessionId: sessionId },
+					},
+					{
+						...caller,
+						type: "session_created",
+						success: true,
+						details: { reason: "missing_on_resume", sessionId: replacement },
+					},
+				]);
+				expect(
+					await harness.control.request({ type: "worktree_list", workspaceName: harness.workspaceName }),
+				).toMatchObject({
+					worktrees: [{ id: worktreeId, sessionIds: expect.arrayContaining([replacement]) }],
+				});
+			},
+		);
+
+		it("rejects a new target naming another workspace's stored or live log", async ({ onTestFinished }) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
+			onTestFinished(() => harness.dispose());
+			const path = join(harness.workspacePath, "other");
+			mkdirSync(path);
+			expect(await harness.control.request({ type: "workspace_register", name: "other", path })).toMatchObject({
+				type: "ok",
+			});
+			const store = getDefaultSessionDir(harness.agentDir);
+			const sessionId = await storedSession(store, path, "other workspace");
+			const saved = await findSessionLocation(store, sessionId);
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const reject = async () => {
+				const refused = await paired.openConversation({ target: "new", sessionId });
+				expect(refused.handshake).toMatchObject({
+					success: false,
+					outcome: "invalid_conversation_target",
+					sessionId,
+				});
+				expect((await findSessionLocation(store, sessionId))?.ref).toEqual(saved!.ref);
+			};
+			await reject();
+			expect((await harness.status()).workers).toHaveLength(0);
+			const owner = await paired.openConversation({ target: "session", sessionId }, { workspace: "other" });
+			expect(owner.handshake).toMatchObject({ success: true, sessionId });
+			await owner.phone!.hello();
+			await reject();
+			expect((await harness.status()).workers).toMatchObject([{ sessionIds: [sessionId], clients: { remote: 1 } }]);
+		}, 60_000);
+
+		it("requires the nested repository path on a new target resuming a checkout-root log", async ({
+			onTestFinished,
+		}) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
+			onTestFinished(() => harness.dispose());
+			repository(join(harness.workspacePath, "app"));
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const trees = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+			await trees.hello();
+			expect(
+				await trees.intent("create_worktree", { worktreeName: "topic", workingDirectory: "app" }),
+			).toMatchObject({ type: "accepted" });
+			const target = { target: "new", sessionId: randomUUID(), worktreeId: "topic" };
+			const first = await paired.openConversation(target);
+			expect(first.handshake).toMatchObject({ success: true, sessionId: target.sessionId });
+			await first.phone!.hello();
+			const retry = await pairPhone(harness);
+			onTestFinished(() => retry.close());
+			expect((await retry.openConversation(target)).handshake).toMatchObject({
+				success: false,
+				outcome: "invalid_conversation_target",
+			});
+			const resumed = await retry.openConversation({ ...target, workingDirectory: "app" });
+			expect(resumed.handshake).toMatchObject({
+				success: true,
+				sessionId: target.sessionId,
+				conversation: { workingDirectory: "app", worktreeId: "topic" },
+			});
+			await resumed.phone!.hello();
+		}, 90_000);
+
+		it("scopes folder browsing and worktree management to the grant and workspace", async ({ onTestFinished }) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
+			onTestFinished(() => harness.dispose());
+			const { workspaceName, workspacePath } = harness;
+			const app = join(workspacePath, "app");
+			repository(app);
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const reader = await pairPhone(harness, { access: "chat" });
+			onTestFinished(() => reader.close());
+			const manage = async (purpose: string, device = paired) => {
+				const stream = await device.openWorkspace("workspaceManagement", purpose);
+				if (!stream.phone) throw new Error(JSON.stringify(stream.handshake));
+				await stream.phone.hello();
+				return stream.phone;
+			};
+			const folders = await manage("list_workspace_directories", reader);
+			expect(await folders.query("workspace_directories", { path: "app" })).toMatchObject({
+				data: { path: "app", directories: [{ name: "src", path: "app/src" }] },
+			});
+			for (const path of ["..", "app/.git", workspacePath]) {
+				expect(await folders.query("workspace_directories", { path })).toMatchObject({ type: "query_error" });
+			}
+			const input = { workingDirectory: "app", worktreeName: "phone", branch: "topic" };
+			const observe = await manage("manage_worktrees", reader);
+			expect(await observe.intent("create_worktree", input)).toMatchObject({
+				type: "rejected",
+				reason: { code: "not_allowed" },
+			});
+			expect(await folders.intent("create_worktree", input)).toMatchObject({
+				type: "rejected",
+				reason: { code: "unavailable" },
+			});
+			const trees = await manage("manage_worktrees");
+			const summary = { id: "phone", branch: "topic", repositoryPath: "app", sessionIds: [] };
+			const created = await trees.intent("create_worktree", input);
+			expect(created).toMatchObject({ type: "accepted", result: { worktree: summary } });
+			expect(created).not.toHaveProperty("result.worktree.path");
+			const listed = await observe.query("worktrees");
+			expect(listed).toMatchObject({
+				type: "result",
+				data: { worktrees: [{ ...summary, available: true, dirty: false }] },
+			});
+			expect(JSON.stringify(listed)).not.toContain(harness.agentDir.split(/[/\\]/).at(-1));
+			const registration = await manage("unregister_workspace");
+			expect(await registration.intent("unregister_workspace", { workspaceName: "other" })).toMatchObject({
+				type: "rejected",
+				reason: { code: "invalid_input" },
+			});
+			expect(await registration.intent("unregister_workspace", { workspaceName })).toMatchObject({
+				type: "rejected",
+				reason: { message: "workspace_has_worktrees" },
+			});
+			expect(await trees.intent("remove_worktree", { worktreeId: "phone" })).toMatchObject({
+				type: "accepted",
+				result: { removed: true, worktreeId: "phone" },
+			});
+			expect(await registration.intent("unregister_workspace", { workspaceName })).toMatchObject({
+				type: "accepted",
+				result: { workspaceName, unregistered: true },
+			});
+			await Promise.all([registration.ended, trees.ended, folders.ended]);
+			expect((await harness.status()).workspaces).toEqual([]);
+		}, 60_000);
+
+		it("invalidates host status on open discovery streams when theme sharing is enabled", async ({
+			onTestFinished,
+		}) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true, restartable: true });
+			onTestFinished(() => harness.dispose());
+			expect(await harness.shutdown()).toBe(0);
+			const { statePath } = getDaemonPaths(harness.agentDir);
+			const state = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
+			state.settings.themeTokenPush = true;
+			writeFileSync(statePath, JSON.stringify(state));
+			await harness.restart("clean");
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const discovery = (await paired.openWorkspace("workspaceDiscovery", "list_sessions")).phone!;
+			await discovery.hello();
+			expect(await harness.status()).toMatchObject({
+				remoteTransport: { state: "ready" },
+				relayEnvironment: { inUse: "disabled" },
+			});
+			expect(await harness.control.request({ type: "theme_set", theme: "light" })).toMatchObject({ type: "ok" });
+			await expect.poll(() => discovery.frames.at(-1)).toMatchObject({ type: "changed", catalog: "host" });
+			expect(await discovery.query("sessions")).toMatchObject({ type: "result", data: { sessions: [] } });
+		}, 45_000);
+
+		it("forwards only authorized conversation services and drains a self-unregister", async ({ onTestFinished }) => {
+			const harness = await createDaemonHarness({
+				implementation: "rust",
+				loopbackIroh: true,
+				remote: { pullRequestDiscovery: false },
+			});
+			onTestFinished(() => harness.dispose());
+			const { workspacePath, workspaceName } = harness;
+			repository(workspacePath);
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const { sessionId } = await harness.createSession();
+			const phone = (await paired.openConversation({ target: "session", sessionId })).phone!;
+			await phone.hello();
+			await phone.subscribe(sessionId);
+			expect(await phone.query("host_status")).toMatchObject({ data: { keepAwake: { enabled: false } } });
+			expect(await phone.intent("set_keep_awake", { enabled: false })).toMatchObject({
+				type: "accepted",
+				result: { state: "disabled" },
+			});
+			expect(await phone.intent("set_web_search_key", { apiKey: "test-only-search" })).toMatchObject({
+				type: "accepted",
+				result: { configured: true },
+			});
+			expect(await phone.query("web_search_status")).toMatchObject({ data: { webSearch: { configured: true } } });
+			expect(await phone.intent("set_web_search_key", { apiKey: null })).toMatchObject({
+				result: { configured: false },
+			});
+			const content = "sample log";
+			expect(await phone.intent("upload_device_logs", { content, fileName: "phone.log" })).toMatchObject({
+				type: "accepted",
+				result: { path: ".volt/device-logs/phone.log", byteCount: content.length },
+			});
+			expect(readFileSync(join(workspacePath, ".volt", "device-logs", "phone.log"), "utf8")).toBe(content);
+			expect(await phone.intent("upload_device_logs", { content, fileName: "../outside" })).toMatchObject({
+				type: "rejected",
+			});
+			expect(await phone.intent("request_relay_access", {})).toMatchObject({
+				type: "rejected",
+				reason: { code: "unavailable" },
+			});
+			const push = {
+				provider: "fcm",
+				platform: "ios",
+				pushTargetId: "test-id",
+				pushTargetAuthToken: "test-only-notifications",
+				enabled: false,
+			};
+			expect(await phone.intent("register_push_target", push)).toMatchObject({
+				type: "accepted",
+				result: { status: "registered", pushTargetId: "test-id" },
+			});
+			expect(JSON.stringify([phone.frames, await harness.status(), harness.audit()])).not.toMatch(
+				/test-only-(search|notifications)/,
+			);
+			expect(await phone.intent("create_worktree", { worktreeName: "chat" })).toMatchObject({
+				type: "accepted",
+				result: { worktree: { id: "chat" } },
+			});
+			expect(await phone.query("worktrees")).toMatchObject({ data: { worktrees: [{ id: "chat" }] } });
+			expect(await phone.intent("remove_worktree", { worktreeId: "chat" })).toMatchObject({ type: "rejected" });
+			expect(
+				await harness.control.request({ type: "worktree_remove", workspaceName, worktreeId: "chat" }),
+			).toMatchObject({ type: "ok" });
+			expect(await phone.intent("unregister_workspace", { workspaceName })).toMatchObject({
+				type: "accepted",
+				result: { unregistered: true },
+			});
+			await phone.ended;
+			await expect.poll(async () => (await harness.status()).workers).toHaveLength(0);
+		}, 90_000);
+
 		it("pages only the workspace's stored sessions without starting workers", async ({ onTestFinished }) => {
 			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
 			onTestFinished(() => harness.dispose());
@@ -75,7 +567,7 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 			const root = harness.workspacePath;
 			const src = join(root, "src");
 			const nested = join(root, "private");
-			mkdirSync(src);
+			repository(root);
 			mkdirSync(nested);
 			const startingGitContext: RpcGitContext = {
 				repository: "project",
@@ -170,6 +662,25 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 					reason: { code: "invalid_input" },
 				});
 			}
+			// A binding can badge a workspace log but cannot pull a nested workspace's log into the page.
+			const { id: worktreeId } = await managedCheckout(harness);
+			for (const sessionId of [first, second, other]) await bindId(harness, worktreeId, sessionId);
+			const badged = await phone.query("sessions", { limit: 2 });
+			expect(badged).toMatchObject({
+				type: "result",
+				data: {
+					sessions: [
+						{ sessionId: second, worktreeId },
+						{ sessionId: first, worktreeId },
+					],
+					hasMore: false,
+					nextCursor: null,
+				},
+			});
+			expect(badged).not.toHaveProperty("data.sessions.0.workingDirectory");
+			const mismatch = await paired.openConversation({ target: "new", sessionId: first, worktreeId });
+			expect(mismatch.handshake).toMatchObject({ success: false, outcome: "invalid_conversation_target" });
+			expect((await findSessionLocation(store, first))?.cwd).toBe(root);
 			const sessionIds = [other, "missing", second];
 			expect(await contexts.query("session_contexts", { sessionIds })).toMatchObject({
 				type: "result",
@@ -184,6 +695,13 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 				},
 			});
 			expect((await harness.status()).workers).toHaveLength(0);
+			expect(
+				await harness.control.request({
+					type: "worktree_remove",
+					workspaceName: harness.workspaceName,
+					worktreeId,
+				}),
+			).toMatchObject({ type: "ok" });
 			expect(
 				await harness.control.request({ type: "workspace_unregister", name: harness.workspaceName }),
 			).toMatchObject({ type: "ok" });
@@ -364,6 +882,51 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 			]);
 		}, 90_000);
 
+		for (const origin of ["local", "phone"]) {
+			it(`drains only the forced checkout from ${origin} management`, async ({ onTestFinished }) => {
+				const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
+				onTestFinished(() => harness.dispose());
+				repository(harness.workspacePath);
+				const { path, id: worktreeId } = await managedCheckout(harness);
+				const paired = await pairPhone(harness);
+				onTestFinished(() => paired.close());
+				const sessionId = randomUUID();
+				const checkout = (await paired.openConversation({ target: "new", sessionId, worktreeId })).phone!;
+				await checkout.hello();
+				await checkout.subscribe(sessionId);
+				const other = randomUUID();
+				const sibling = (await paired.openConversation({ target: "new", sessionId: other })).phone!;
+				await sibling.hello();
+				await sibling.subscribe(other);
+				const trees = (await paired.openWorkspace("workspaceManagement", "manage_worktrees")).phone!;
+				await trees.hello();
+				expect(await trees.intent("remove_worktree", { worktreeId })).toMatchObject({
+					type: "rejected",
+					reason: { message: "worktree_busy" },
+				});
+				writeFileSync(join(path, "dirty"), "uncommitted");
+				if (origin === "local") {
+					expect(
+						await harness.control.request({
+							type: "worktree_remove",
+							workspaceName: harness.workspaceName,
+							worktreeId,
+							force: true,
+						}),
+					).toMatchObject({ type: "ok" });
+				} else {
+					expect(await trees.intent("remove_worktree", { worktreeId, force: true })).toMatchObject({
+						type: "accepted",
+						result: { worktreeId, removed: true, closedStreamCount: 1, stoppedRuntimeCount: 1 },
+					});
+				}
+				await checkout.ended;
+				expect(existsSync(path)).toBe(false);
+				expect((await harness.status()).workers.flatMap((worker) => worker.sessionIds)).toEqual([other]);
+				expect(await sibling.query("worktrees")).toMatchObject({ data: { worktrees: [] } });
+			}, 90_000);
+		}
+
 		it("browses an unbound checkout log and restores its archive only on resume", async ({ onTestFinished }) => {
 			const harness = await createDaemonHarness({
 				implementation: "rust",
@@ -424,13 +987,14 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 			onTestFinished(() => harness.dispose());
 			const { workspaceName, workspacePath, control } = harness;
 			repository(workspacePath);
-			const { path, id } = await managedCheckout(harness);
+			const { path: previous, id } = await managedCheckout(harness);
 			const store = getDefaultSessionDir(harness.agentDir);
-			const stale = await storedSession(store, path, "previous checkout");
+			const stale = await storedSession(store, previous, "previous checkout");
 			expect(await control.request({ type: "worktree_remove", workspaceName, worktreeId: id })).toMatchObject({
 				type: "ok",
 			});
-			expect((await managedCheckout(harness, "replacement")).path).toBe(path);
+			const { path } = await managedCheckout(harness, "replacement");
+			expect(path).not.toBe(previous);
 			const missing = await storedSession(store, path, "missing checkout");
 			const other = join(workspacePath, "other");
 			repository(other);
@@ -439,6 +1003,8 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 			});
 			const foreign = await managedCheckout(harness, "topic", "other");
 			const hidden = await storedSession(store, foreign.path, "foreign checkout");
+			const foreignBinding = await storedSession(store, workspacePath, "bound to another workspace");
+			await bindId(harness, foreign.id, foreignBinding, "other");
 			const paired = await pairPhone(harness);
 			onTestFinished(() => paired.close());
 			const listing = (await paired.openWorkspace("workspaceDiscovery", "list_sessions")).phone!;
@@ -455,22 +1021,38 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 			};
 			await reject(stale);
 			await reject(hidden);
+			await bindId(harness, id, foreignBinding);
+			expect(await listing.query("sessions")).toMatchObject({
+				type: "result",
+				data: { sessions: [{ sessionId: missing }], hasMore: false },
+			});
 			const fresh = randomUUID();
 			for (const worktreeId of ["unknown", "../topic"]) {
 				expect(
 					(await paired.openConversation({ target: "new", sessionId: fresh, worktreeId })).handshake,
 				).toMatchObject({ success: false, outcome: "invalid_conversation_target" });
 			}
+			const rejectBound = async (sessionId: string) => {
+				for (const worktreeId of [id, undefined]) {
+					const refused = await paired.openConversation({ target: "new", sessionId, worktreeId });
+					expect(refused.handshake).toMatchObject({ success: false });
+					expect(await findSessionLocation(store, sessionId)).toBeUndefined();
+				}
+			};
+			const conflict = randomUUID();
+			for (const name of ["other", workspaceName]) {
+				await bindId(harness, id, conflict, name);
+				await rejectBound(conflict);
+			}
+			await bindId(harness, id, fresh);
 			renameSync(path, `${path}-away`);
 			await reject(missing);
-			expect(
-				(await paired.openConversation({ target: "new", sessionId: fresh, worktreeId: id })).handshake,
-			).toMatchObject({ success: false });
-			expect(await findSessionLocation(store, fresh)).toBeUndefined();
+			await rejectBound(fresh);
 			expect(await listing.query("sessions")).toMatchObject({ type: "result", data: { sessions: [] } });
 			// A different Git repository at the same path is not the registered linked checkout.
 			repository(path);
 			await reject(missing);
+			await rejectBound(fresh);
 			expect((await harness.status()).workers).toHaveLength(0);
 		}, 60_000);
 
@@ -582,6 +1164,31 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 				success: false,
 				error: "rpc_capability_denied: conversation.observe.v1",
 			});
+		}, 60_000);
+
+		it("reports an unavailable store as retryable without losing session identity", async ({ onTestFinished }) => {
+			const harness = await createDaemonHarness({ implementation: "rust", loopbackIroh: true });
+			onTestFinished(() => harness.dispose());
+			const paired = await pairPhone(harness);
+			onTestFinished(() => paired.close());
+			const { sessionId } = await harness.createSession();
+			const store = getDefaultSessionDir(harness.agentDir);
+			const path = join(store, "sessions.sqlite");
+			renameSync(path, `${path}.saved`);
+			mkdirSync(path);
+			const target = { target: "session", sessionId };
+			const failed = await paired.openConversation(target);
+			expect(failed.handshake).toMatchObject({
+				success: false,
+				outcome: "workspace_unavailable",
+				retryAfterMs: 5000,
+			});
+			expect(failed.handshake).not.toHaveProperty("sessionId");
+			expect(JSON.stringify(failed.handshake)).not.toContain("sessions.sqlite");
+			expect((await harness.status()).workers).toHaveLength(0);
+			renameSync(path, `${path}.blocked`);
+			renameSync(`${path}.saved`, path);
+			expect((await paired.openConversation(target)).handshake).toMatchObject({ success: true, sessionId });
 		}, 60_000);
 
 		it("checks the selected log, attaching grant and detached opener's authority", async ({ onTestFinished }) => {

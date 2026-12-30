@@ -1,6 +1,14 @@
 //! Recovery for workspace-root checkouts created by this isolated profile.
 //! The caller serializes the operation and durably replaces one record per
-//! `persist` callback. Never delete parked files or force a checkout.
+//! `persist` callback. Only explicit retention may reclaim a freshly moved,
+//! reverified copy. Never force removal or retry deletion of a parked copy.
+mod output;
+mod removal;
+pub(crate) use removal::remove;
+#[cfg(test)]
+mod tests;
+
+use self::output::Output;
 use super::*;
 use crate::{instance, proof, wire, workers::Registry};
 use std::{
@@ -19,6 +27,13 @@ fn oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn overlaps(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (a, b): (&Path, &Path) = (a.as_ref(), b.as_ref());
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Syntactic v1 validation at load time. Ownership and repository identity are
@@ -60,7 +75,10 @@ pub fn valid_archive(record: &Value) -> bool {
             .is_some_and(|p| Path::new(p).is_absolute() && !p.contains(['\0', '\r', '\n']))
         && Path::new(path).is_absolute()
         && !path.contains(['\0', '\r', '\n'])
-        && Path::new(path).file_name().is_some_and(|n| n == id)
+        && Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| checkout_name(name, id))
         && uuid.len() == 36
         && uuid.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -88,7 +106,7 @@ pub fn retained(record: &Value) -> bool {
 
 // One budget covers all Git probes and the session query, not one timeout
 // per command. Reject truncated or non-UTF8 observations, never log stderr.
-fn capture(cmd: &mut Command, deadline: Instant) -> Result<String> {
+fn capture(cmd: &mut Command, deadline: Instant, quiet: bool) -> Result<String> {
     if Instant::now() >= deadline {
         return Err("git_failed");
     }
@@ -103,11 +121,12 @@ fn capture(cmd: &mut Command, deadline: Instant) -> Result<String> {
     }
     let mut child = cmd
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if quiet { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| "git_failed")?;
     let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take();
     let (send, recv) = mpsc::channel();
     thread::spawn(move || {
         const LIMIT: usize = 1024 * 1024;
@@ -117,6 +136,8 @@ fn capture(cmd: &mut Command, deadline: Instant) -> Result<String> {
             .read_to_string(&mut text)
             .is_ok()
             && text.len() <= LIMIT
+            // Warnings can indicate an incomplete worktree listing.
+            && stderr.is_none_or(|mut stream| matches!(stream.read(&mut [0]), Ok(0)))
         {
             let _ = send.send(text);
         }
@@ -139,12 +160,19 @@ fn capture(cmd: &mut Command, deadline: Instant) -> Result<String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Inspection {
+    Clean,
+    Populate,
+    Removal { strip: bool },
+}
+
 struct Checkout<'a> {
     path: &'a str,
     source: &'a str,
     branch: &'a str,
     deadline: Instant,
-    _leases: [fs::File; 2],
+    _leases: Vec<fs::File>,
 }
 
 impl<'a> Checkout<'a> {
@@ -173,7 +201,10 @@ impl<'a> Checkout<'a> {
             || branch == "HEAD"
             || (cfg!(windows) && id.ends_with('.'))
             || record.get("disposable") != Some(&Value::Bool(true))
-            || checkout_path(agent, workspace.to_str().ok_or(FAILED)?, id)? != path
+            || !checkout_name(
+                path,
+                &checkout_base(agent, workspace.to_str().ok_or(FAILED)?, id)?,
+            )
             || directory(source).as_deref() != Some(source)
             || Path::new(path)
                 .parent()
@@ -192,10 +223,8 @@ impl<'a> Checkout<'a> {
             .into_iter()
             .flatten()
             {
-                if [path, quarantine]
-                    .iter()
-                    .any(|p| Path::new(p).starts_with(entry) || Path::new(entry).starts_with(p))
-                {
+                let conflicts = |p: &str| overlaps(path, p) || overlaps(quarantine, p);
+                if conflicts(entry) || directory(entry).as_deref().is_some_and(conflicts) {
                     return Err("ownership_changed");
                 }
             }
@@ -205,7 +234,7 @@ impl<'a> Checkout<'a> {
             source,
             branch,
             deadline: Instant::now() + Duration::from_secs(30),
-            _leases: [lease(agent, path, false)?, lease(agent, quarantine, false)?],
+            _leases: vec![lease(agent, path, false)?, lease(agent, quarantine, false)?],
         })
     }
 
@@ -240,7 +269,11 @@ impl<'a> Checkout<'a> {
                 "submodule.recurse=false",
             ])
             .args(args);
-        let mut s = capture(&mut cmd, self.deadline)?;
+        let mut s = capture(
+            &mut cmd,
+            self.deadline,
+            args.starts_with(&["worktree", "list"]),
+        )?;
         if s.ends_with('\n') {
             s.pop();
         }
@@ -288,7 +321,9 @@ impl<'a> Checkout<'a> {
         if directory(path).as_deref() != Some(path)
             || !fs::symlink_metadata(Path::new(path).join(".git")).is_ok_and(|m| m.is_file())
             || self.repository(path)? != common
-            || self.git(path, &["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.branch)
+            || (self.branch != "HEAD"
+                && self.git(path, &["symbolic-ref", "HEAD"])?
+                    != format!("refs/heads/{}", self.branch))
             || self.git(path, &["rev-parse", "--verify", "HEAD"])? != head
         {
             return Err("ownership_changed");
@@ -304,7 +339,11 @@ impl<'a> Checkout<'a> {
                 == Some(path)
         });
         let entry = entries.next().ok_or("ownership_changed")?;
-        let branch = format!("branch refs/heads/{}", self.branch);
+        let branch = if self.branch == "HEAD" {
+            "detached".to_owned()
+        } else {
+            format!("branch refs/heads/{}", self.branch)
+        };
         if entries.next().is_some() || !entry.split('\0').any(|s| s == branch) {
             return Err("ownership_changed");
         }
@@ -352,18 +391,29 @@ impl<'a> Checkout<'a> {
         Ok(())
     }
 
-    fn inspect(&self, path: &str, allow_missing: bool) -> Result<HashSet<PathBuf>> {
+    fn inspect(
+        &self,
+        path: &str,
+        mode: Inspection,
+        output: Option<&Output<'_>>,
+    ) -> Result<(HashSet<PathBuf>, String)> {
         self.check_filters(path)?;
         let index = self.git(path, &["ls-files", "-v", "--stage", "-z"])?;
         let mut dirs = HashSet::from([PathBuf::from(path)]);
+        let mut submodules = HashSet::new();
         for entry in index.split_terminator('\0') {
             if !entry.starts_with("H ") {
                 return Err("index_flags");
             }
-            if entry.starts_with("H 160000 ") {
-                return Err("submodule");
-            }
             let (_, file) = entry.split_once('\t').ok_or("git_failed")?;
+            if entry.starts_with("H 160000 ") {
+                // Archival and worker operations always retain submodules. An
+                // explicit clean removal can preserve an unused gitlink.
+                if !matches!(mode, Inspection::Removal { .. }) || output.is_none() {
+                    return Err("submodule");
+                }
+                submodules.insert(file);
+            }
             if file
                 .rsplit('/')
                 .next()
@@ -378,20 +428,62 @@ impl<'a> Checkout<'a> {
                 }
             }
         }
+        if !submodules.is_empty() {
+            for line in self
+                .git(path, &["submodule", "status", "--recursive"])?
+                .lines()
+            {
+                let (head, file) = line
+                    .strip_prefix('-')
+                    .and_then(|s| s.split_once(' '))
+                    .ok_or("submodule")?;
+                if !oid(head) || !submodules.remove(file) {
+                    return Err("submodule");
+                }
+                let dir = Path::new(path).join(file);
+                if require_absent(&dir).is_err()
+                    && (dir.to_str().and_then(directory).as_deref() != dir.to_str()
+                        || fs::read_dir(&dir)
+                            .map_err(|_| "submodule")?
+                            .next()
+                            .is_some())
+                {
+                    return Err("submodule");
+                }
+            }
+            if !submodules.is_empty() {
+                return Err("submodule");
+            }
+        }
         let status = self.git(
             path,
             &[
                 "status",
                 "--porcelain=v1",
                 "-z",
-                "--ignored",
+                "--ignored=matching",
                 "--untracked-files=all",
                 "--ignore-submodules=all",
             ],
         )?;
-        if status
+        if let Some(output) = output {
+            if let Some((command, agent, settings)) = output.source
+                && !status.is_empty()
+            {
+                let mut input = object! {"operation":"ignored","path":path,"index":index,"status":status.as_str(),
+                "strip":matches!(mode, Inspection::Removal { strip: true })};
+                if let Some(patterns) = settings.get("regenerableIgnored") {
+                    input.set("patterns", patterns.clone());
+                }
+                if !crate::store::checkout_output(command, agent, input, self.deadline) {
+                    return Err("dirty");
+                }
+            } else {
+                output.check(Path::new(path), &status, &dirs, self.deadline)?;
+            }
+        } else if status
             .split_terminator('\0')
-            .any(|line| !allow_missing || !line.starts_with(" D "))
+            .any(|line| !matches!(mode, Inspection::Populate) || !line.starts_with(" D "))
         {
             return Err("dirty");
         }
@@ -403,7 +495,7 @@ impl<'a> Checkout<'a> {
         {
             return Err("dirty");
         }
-        Ok(dirs)
+        Ok((dirs, status))
     }
 
     fn bindings(
@@ -446,7 +538,7 @@ impl<'a> Checkout<'a> {
                 "--",
             ])
             .arg(record.to_string());
-        let output = capture(&mut cmd, self.deadline).map_err(|_| "session_directory")?;
+        let output = capture(&mut cmd, self.deadline, false).map_err(|_| "session_directory")?;
         let sessions = wire::parse(&output).ok_or("session_directory")?;
         let (
             Some(Value::Array(ids)),
@@ -460,7 +552,7 @@ impl<'a> Checkout<'a> {
         else {
             return Err("session_directory");
         };
-        if ids.is_empty() && record.get("createdBySessionRef").is_none() {
+        if ids.is_empty() && record.get("createdBySessionId").is_none() {
             return Err("pending_launch");
         }
         if workers.checkout_busy(self.path, ids)
@@ -497,11 +589,11 @@ impl<'a> Checkout<'a> {
             }
             _ => return Err(FAILED),
         }
-        self.inspect(path, true)?;
+        self.inspect(path, Inspection::Populate, None)?;
         // Non-force writes only missing files. Existing tracked files can
         // yield nonzero status; the complete final inspection is decisive.
         let _ = self.git(path, &["checkout-index", "--all"]);
-        self.inspect(path, false)?;
+        self.inspect(path, Inspection::Clean, None)?;
         Ok(())
     }
 }
@@ -514,9 +606,59 @@ pub fn archive(
     records: &[Value],
     index: usize,
     workers: &Registry,
+    persist: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    park(agent, source, records, index, workers, None, persist)
+}
+
+/// Explicitly configured retention may make a cold archive. Default sweeps
+/// still park the checkout; disabling retention never opts into deletion.
+pub(crate) fn reclaim(
+    agent: &Path,
+    source: &str,
+    records: &[Value],
+    index: usize,
+    workers: &Registry,
+    cleanup: &Value,
+    persist: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let record = records.get(index).ok_or("worktree_not_found")?;
+    let retention = cleanup.get("retention").ok_or("retention_disabled")?;
+    let Some(Value::Number(ttl @ 1..=9_007_199_254_740_991)) = retention.get("ttlMs") else {
+        return Err("retention_disabled");
+    };
+    if retention.get("enabled") != Some(&Value::Bool(true)) {
+        return Err("retention_disabled");
+    }
+    let last_active = record.get("inactiveAt").or_else(|| record.get("createdAt"));
+    if !matches!(last_active, Some(Value::Number(at)) if *at >= 0 && *at <= instance::now() - *ttl)
+    {
+        return Err("not_expired");
+    }
+    park(
+        agent,
+        source,
+        records,
+        index,
+        workers,
+        Some(Output::configured(cleanup, agent, workers)),
+        persist,
+    )
+}
+
+fn park(
+    agent: &Path,
+    source: &str,
+    records: &[Value],
+    index: usize,
+    workers: &Registry,
+    output: Option<Output<'_>>,
     mut persist: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let record = records.get(index).ok_or("worktree_not_found")?;
+    if crate::state::review::recorded(record) {
+        return Err("worktree_busy");
+    }
     if record.get("checkoutArchive").is_some() {
         return Err(if retained(record) {
             "recovery_required"
@@ -541,7 +683,21 @@ pub fn archive(
     let common = checkout.repository(source)?;
     let head = checkout.head()?;
     checkout.identity(path, &common, &head)?;
-    let tracked = checkout.inspect(path, false)?;
+    let inspect = |location: &str| {
+        let (dirs, _) = checkout.inspect(location, Inspection::Clean, output.as_ref())?;
+        // An ID alone cannot locate a creator's cwd. Keep even ignored or
+        // empty directories when the creator's location cannot be queried.
+        if record.get("createdBySessionId").is_some()
+            && record.get("createdBySessionRef").is_none()
+            && !checkout
+                .git(location, &["ls-files", "--others", "--directory", "-z"])?
+                .is_empty()
+        {
+            return Err("session_directory");
+        }
+        Ok(dirs)
+    };
+    let tracked = inspect(path)?;
     let mut bound = checkout.bindings(agent, workers, record, &tracked)?;
     let pin = format!(
         "refs/volt/archives/{}/{head}",
@@ -576,10 +732,29 @@ pub fn archive(
     require_absent(&quarantine)?;
     persist(bound)?;
     checkout.identity(path, &common, &head)?;
-    checkout.inspect(path, false)?;
+    inspect(path)?;
     require_absent(&quarantine)?;
     checkout.git(source, &["worktree", "move", "--", path, q])?;
     checkout.identity(q, &common, &head)?;
+    if output.is_some() {
+        // The original path is no longer the deletion target. A late write,
+        // failed check or Git refusal leaves the durable recovery intent in
+        // place; resume can move that exact checkout back without resetting.
+        if checkout.repository(source)? != common
+            || checkout.head()? != head
+            || checkout.git(source, &["rev-parse", "--verify", &pin])? != head
+            || inspect(q).is_err()
+            || require_absent(Path::new(path)).is_err()
+        {
+            return Err("recovery_required");
+        }
+        checkout
+            .git(source, &["worktree", "remove", "--", q])
+            .map_err(|_| "recovery_required")?;
+        if require_absent(&quarantine).is_err() || require_absent(Path::new(path)).is_err() {
+            return Err("recovery_required");
+        }
+    }
     Ok(())
 }
 

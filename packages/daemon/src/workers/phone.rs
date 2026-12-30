@@ -5,14 +5,40 @@ use super::*;
 use crate::{checkout, environment, iroh_transport::Conversation, state};
 use std::thread;
 
+#[cfg(test)]
+mod tests;
+
 const UNAVAILABLE: &str = "session_unavailable";
 const INVALID: &str = "invalid_conversation_target";
 const RETRY: &str = "duplicate_conversation_connection";
 const MAX_PREPARATIONS: usize = 4;
 const MAX_PHONE_WORKERS: usize = 16;
 
+// Only protocol outcomes cross the phone boundary, never worker or store messages.
+pub(super) fn failure_outcome(code: &str) -> &'static str {
+    match code {
+        "workspace_unregistered" => "workspace_unregistered",
+        "workspace_unavailable" => "workspace_unavailable",
+        "host_storage_full" => "host_storage_full",
+        "conversation_locked" => "conversation_locked",
+        "conversation_in_use" => "conversation_in_use",
+        RETRY => RETRY,
+        _ => UNAVAILABLE,
+    }
+}
+
+// Only one lookup/create for a session ID may be in flight. A fresh pairing
+// also waits for the prior phone writer to release the exact log it resolved.
+pub(super) struct Deferred {
+    open: Conversation,
+    requested: Option<String>,
+    policy: Value,
+    replacing: Option<Value>,
+}
+
 pub(super) struct Preparation {
     pub open: Option<Conversation>,
+    replacing: Option<Value>,
     task: thread::JoinHandle<Option<Value>>,
     cwd: String,
     requested: Option<String>,
@@ -74,7 +100,8 @@ fn read_log(
     let target = target.to_owned();
     let id = requested.map(str::to_owned);
     thread::spawn(move || {
-        let (trust, resources) = if let Some((source, root)) = &checkout {
+        // The workspace owns phone approval. Only the resource location varies.
+        let resources = if let Some((source, root)) = &checkout {
             if directory(&cwd)? != cwd || checkout::top_level(&cwd).ok()? != *root {
                 return None;
             }
@@ -83,18 +110,18 @@ fn read_log(
                 let place = launch.get("placement")?;
                 if place.string("commonDirectory")? != checkout::common_dir(source).ok()?
                     || place.string("sourceCwd")? != directory(source)?
-                    || root != &cwd
+                    || place.string("cwd")? != root
                 {
                     return None;
                 }
-                (source, source)
+                source
             } else {
-                (&workspace, root)
+                root
             }
         } else {
-            (&workspace, &workspace)
+            &workspace
         };
-        let mut input = object! {"root":trust.as_str(),"resourcesRoot":resources.as_str(),"cwd":cwd,"target":target};
+        let mut input = object! {"root":workspace.as_str(),"resourcesRoot":resources.as_str(),"cwd":cwd,"target":target};
         if let Some(id) = id {
             input.set("requested", id);
         }
@@ -179,7 +206,7 @@ fn within(policy: &Value, ceiling: &Value) -> bool {
 impl Registry {
     // A structural intent writes the destination in the worker before the
     // phone is redirected. The destination may not yet have a runtime.
-    pub(super) fn last_session(&self, state: &mut State, from: Id, request: &Value) -> Value {
+    pub(super) fn phone_destination(&self, state: &mut State, from: Id, request: &Value) -> Value {
         let id = request.string("id").unwrap_or_default();
         let Some((auth, current)) = request
             .string("relayId")
@@ -223,16 +250,24 @@ impl Registry {
                 "No such stored session in this workspace",
             );
         };
-        if !state.remember_phone_session(auth, sid) {
+        // A switch asks for ownership before the worker accepts the move.
+        // Only the separate post-acceptance report advances this device's cursor.
+        if request.string("type") == Some("worker_last_session")
+            && !state.remember_phone_move(auth, current, sid)
+        {
             return error(id, "failed", "Could not save the destination");
         }
         object! {"type":"ok","id":id}
     }
 
     pub fn reserved(&self, sid: &str) -> bool {
-        self.preparing
+        self.deferred_phones
             .iter()
             .any(|p| p.requested.as_deref() == Some(sid))
+            || self
+                .preparing
+                .iter()
+                .any(|p| p.requested.as_deref() == Some(sid))
             || self
                 .workers
                 .iter()
@@ -255,9 +290,55 @@ impl Registry {
         } else {
             open.target.string("sessionId")
         };
-        if self.fenced(&ws.name) || self.preparing.len() >= MAX_PREPARATIONS {
-            return open.reject("workspace_unavailable");
+        // The accepted stream holds its global and per-node permits until the
+        // relay ends. Snapshot the cursor here, not when a preparation slot opens.
+        let pending = Deferred {
+            requested: requested.map(str::to_owned),
+            policy: open.auth.policy(ws, global),
+            replacing: None,
+            open,
+        };
+        if self.deferred_phones.is_empty() {
+            self.start_phone(instance, state, pending);
+        } else {
+            self.deferred_phones.push(pending);
         }
+    }
+
+    fn start_phone(&mut self, instance: &Instance, state: &State, pending: Deferred) {
+        if pending.open.cancelled() {
+            return;
+        }
+        let Some(ws) = state.phone_workspace(&pending.open.auth) else {
+            return pending.open.reject("workspace_unregistered");
+        };
+        if self.fenced(&ws.name) {
+            return pending.open.reject("workspace_unavailable");
+        }
+        if self.preparing.len() >= MAX_PREPARATIONS
+            || pending.requested.as_deref().is_some_and(|sid| {
+                self.preparing
+                    .iter()
+                    .any(|p| p.requested.as_deref() == Some(sid))
+                    || self.workers.iter().any(|worker| {
+                        worker.sessions.iter().any(|s| {
+                            s.owns(sid) && (s.closing.is_some() || worker.stopping.is_some())
+                        })
+                    })
+            })
+        {
+            self.deferred_phones.push(pending);
+            return;
+        }
+        let Deferred {
+            open,
+            requested: selected,
+            policy,
+            replacing,
+        } = pending;
+        let target = open.target.string("target").unwrap();
+        let requested = selected.as_deref();
+        let mut lookup_only = replacing.is_some();
         if let Some(id) = requested {
             if !state::phone_session_id(id) {
                 return open.reject(UNAVAILABLE);
@@ -265,15 +346,23 @@ impl Registry {
             // Do not create a default-store namesake for an in-memory or private log.
             let default = instance.dir.parent().unwrap().join("sessions");
             for worker in &self.workers {
-                if let Some(group) = worker.sessions.iter().find(|s| s.owns(id))
-                    && (worker.workspace.generation != ws.generation
-                        || worker.exclusive.is_some()
-                        || group
-                            .reference(id)
-                            .and_then(|r| r.string("sessionDirectory"))
-                            .map(Path::new)
-                            != Some(&default))
+                let Some(group) = worker.sessions.iter().find(|s| s.owns(id)) else {
+                    continue;
+                };
+                if worker.exclusive.is_some()
+                    || group
+                        .reference(id)
+                        .and_then(|r| r.string("sessionDirectory"))
+                        .map(Path::new)
+                        != Some(&default)
                 {
+                    return open.reject(UNAVAILABLE);
+                }
+                if target == "new" {
+                    // Classify a live collision by the stored placement, just like
+                    // a cold retry. A missing log here is not a license to create.
+                    lookup_only = true;
+                } else if worker.workspace.generation != ws.generation {
                     return open.reject(UNAVAILABLE);
                 }
             }
@@ -313,9 +402,17 @@ impl Registry {
         } else {
             return open.reject(INVALID);
         };
-        // A stale binding is never a reason to create a namesake at home.
-        let target = if (checkout.is_none() && open.target.get("worktreeId").is_some())
-            || requested.is_some_and(|id| state.bound_elsewhere(id, None))
+        // A bare binding permits creation only in the explicitly requested,
+        // pinned checkout. The store still looks up the exact ID first.
+        let bound = requested.filter(|id| state.bound_elsewhere(id, None));
+        let named_creation = target == "new"
+            && checkout.is_some()
+            && bound
+                .and_then(|id| state.id_only_tree(ws, id))
+                .is_some_and(|tree| tree.string("id") == open.target.string("worktreeId"));
+        let target = if lookup_only
+            || (checkout.is_none() && open.target.get("worktreeId").is_some())
+            || (bound.is_some() && !named_creation)
         {
             "session"
         } else {
@@ -343,14 +440,14 @@ impl Registry {
                 checkout.as_ref(),
             )
         };
-        let requested = requested.map(str::to_owned);
         self.preparing.push(Preparation {
             task,
             cwd,
             checkout,
-            requested,
+            requested: selected,
             validating_review,
-            policy: open.auth.policy(ws, global),
+            replacing,
+            policy,
             open: Some(open),
         });
     }
@@ -375,8 +472,46 @@ impl Registry {
                 open.reject(UNAVAILABLE);
                 continue;
             };
+            if let Some(outcome) = row.string("failure") {
+                open.reject(failure_outcome(outcome));
+                continue;
+            }
             let review = prep.checkout.as_ref().and_then(|pin| pin.review.as_ref());
             let agent = instance.dir.parent().unwrap();
+            if row.get("missing") == Some(&Value::Bool(true))
+                && open.target.string("target") == Some("last")
+                && prep.checkout.is_none()
+                && prep.replacing.is_none()
+                && let Some(id) = prep.requested.as_deref()
+            {
+                // A deleted default-store log retains its checkout. An ambiguous,
+                // custom-only, archived or foreign binding never redirects creation.
+                let Some(pin) = state
+                    .replacement_tree(&ws, id)
+                    .and_then(|tree| Pinned::acquire(agent, &ws, tree, None))
+                else {
+                    open.reject(UNAVAILABLE);
+                    continue;
+                };
+                let cwd = pin.root.clone();
+                let task = read_log(
+                    &self.command,
+                    agent,
+                    &ws,
+                    &cwd,
+                    "last",
+                    Some(id),
+                    Some(&pin),
+                );
+                self.preparing.push(Preparation {
+                    open: Some(open),
+                    task,
+                    cwd,
+                    checkout: Some(pin),
+                    ..prep
+                });
+                continue;
+            }
             if let Some(launch) = review {
                 if self.fenced(&ws.name)
                     || directory(&ws.path).as_deref() != Some(&ws.path)
@@ -431,6 +566,10 @@ impl Registry {
             };
             let sid = reference.string("sessionId").unwrap();
             if reference.string("sessionDirectory").map(Path::new) != Some(&agent.join("sessions"))
+                || prep
+                    .replacing
+                    .as_ref()
+                    .is_some_and(|expected| expected != reference)
                 || open.target.string("sessionId").is_some_and(|id| id != sid)
                 || (selection == "resumed" && prep.requested.as_deref() != Some(sid))
                 || row.string("cwd") != Some(cwd)
@@ -443,10 +582,18 @@ impl Registry {
             if let Some(launch) = review
                 && (prep.cwd != cwd
                     || prep.requested.as_deref() != Some(sid)
-                    || (launch.get("sessionGeneration").is_none()
+                    || (launch.string("sessionId") == Some(sid)
+                        && launch.get("sessionGeneration").is_none()
                         && state.complete_review(&ws, launch, reference).is_err()))
             {
                 open.reject(UNAVAILABLE);
+                continue;
+            }
+            // A new target names a specific destination. A log in another
+            // workspace is a conflicting target, not an unavailable resume.
+            let new = open.target.string("target") == Some("new");
+            if new && prep.cwd != cwd {
+                open.reject(INVALID);
                 continue;
             }
             let member = row.get("member");
@@ -457,10 +604,7 @@ impl Registry {
                 continue;
             };
             let derived = member.and_then(|m| state.member_launch(&ws, cwd, reference, m));
-            if derived.is_some()
-                && (open.target.string("target") == Some("new")
-                    || (prep.checkout.is_some() && derived != review))
-            {
+            if derived.is_some() && (new || (prep.checkout.is_some() && derived != review)) {
                 open.reject(UNAVAILABLE);
                 continue;
             }
@@ -468,12 +612,16 @@ impl Registry {
                 open.reject(UNAVAILABLE);
                 continue;
             };
-            let new = open.target.string("target") == Some("new");
+            // On retry compare the workspace-relative name as well as the
+            // absolute path: a nested checkout's root is named by its source.
             if (!relative.is_empty() && !state::valid_source_root(&relative))
                 || (new
-                    && (prep.cwd != cwd
-                        || open.target.string("worktreeId")
-                            != placement.tree.and_then(|t| t.string("id"))))
+                    && selection == "resumed"
+                    && open.target.string("workingDirectory")
+                        != (!relative.is_empty()).then_some(relative.as_str()))
+                || (new
+                    && open.target.string("worktreeId")
+                        != placement.tree.and_then(|t| t.string("id")))
             {
                 open.reject(INVALID);
                 continue;
@@ -488,8 +636,7 @@ impl Registry {
                 };
                 let launch = derived.cloned();
                 if selection != "resumed"
-                    || (launch.is_none()
-                        && state.prepare_checkout(cwd, &stored, &self.command).is_err())
+                    || (launch.is_none() && state.prepare_checkout(cwd, &stored, self).is_err())
                 {
                     open.reject(UNAVAILABLE);
                     continue;
@@ -516,6 +663,7 @@ impl Registry {
                     task,
                     cwd: cwd.to_owned(),
                     requested: prep.requested,
+                    replacing: prep.replacing,
                     validating_review: false,
                     policy: prep.policy,
                     checkout: Some(pin),
@@ -549,7 +697,7 @@ impl Registry {
                 resolved.set("workingDirectory", relative);
             }
             if selection != "created"
-                && let Some(id) = prep.requested
+                && let Some(id) = prep.requested.as_deref()
             {
                 resolved.set("requestedSessionId", id);
             }
@@ -573,8 +721,8 @@ impl Registry {
                 .find(|w| w.sessions.iter().any(|s| s.owns(sid)))
             {
                 let index = worker.sessions.iter().position(|s| s.owns(sid)).unwrap();
-                let group = &worker.sessions[index];
-                if !worker.live() || group.opening() || group.closing.is_some() {
+                let group = &mut worker.sessions[index];
+                if worker.stopping.is_some() || group.closing.is_some() {
                     open.reject(RETRY);
                 } else if worker.workspace.generation != ws.generation
                     || worker.exclusive.is_some()
@@ -584,14 +732,44 @@ impl Registry {
                     || (review.is_some() && group.spec.string("projectCwd") != Some(project))
                 {
                     open.reject(UNAVAILABLE);
+                } else if open.fresh_pairing && !new && worker.origin == "phone" {
+                    // A pairing is a new authority, not a reconnect. Close only
+                    // the selected phone group, then recheck the log and grant.
+                    self.close_conversation(peers, ws.generation, sid);
+                    open.fresh_pairing = false;
+                    // Resume this exact-log check before younger opens of the same ID.
+                    let next = self
+                        .deferred_phones
+                        .iter()
+                        .position(|p| p.requested.as_deref() == Some(sid))
+                        .unwrap_or(self.deferred_phones.len());
+                    self.deferred_phones.insert(
+                        next,
+                        Deferred {
+                            open,
+                            requested: Some(sid.to_owned()),
+                            policy: prep.policy,
+                            replacing: Some(reference.clone()),
+                        },
+                    );
                 } else if group
                     .spec
                     .get("toolPolicy")
                     .is_some_and(|p| !within(p, &prep.policy))
                 {
                     open.reject("conversation_in_use");
-                } else {
+                } else if group.opening() {
+                    // Share a single writer. Each waiter has its own authority and
+                    // receives a separate relay only after a validated worker_ready.
+                    if group.phones.len() >= 64 {
+                        open.reject("workspace_unavailable");
+                    } else {
+                        group.phones.push(open);
+                    }
+                } else if worker.ready {
                     worker.offer_phone(index, open, state, peers, &mut self.relays, &self.command);
+                } else {
+                    open.reject(RETRY);
                 }
                 continue;
             }
@@ -617,7 +795,8 @@ impl Registry {
                 dispatched: true,
                 pending: None,
                 phone_clients: HashSet::from([open.auth.node.clone()]),
-                phone: Some(open),
+                phone_drain: None,
+                phones: vec![open],
                 _checkout: prep.checkout.map(|pin| pin.lease),
                 waiters: vec![],
                 claims: vec![],
@@ -629,6 +808,11 @@ impl Registry {
                 handoff: Handoff::None,
             });
             self.audit_assignment(index, sid, reason, false);
+        }
+        // Collect completions first, including any continued checkout/receipt
+        // checks. Scan FIFO once: a blocked ID must not stall unrelated IDs.
+        for pending in std::mem::take(&mut self.deferred_phones) {
+            self.start_phone(instance, state, pending);
         }
     }
 
@@ -670,21 +854,6 @@ impl Registry {
         )?;
         self.workers.push(worker);
         Ok((self.workers.len() - 1, "first_worker"))
-    }
-
-    pub fn revoke_phone(&mut self, peers: &Peers, node: &str) {
-        self.relays.revoke_phone(node, peers);
-        let mut closing = Vec::new();
-        for w in &self.workers {
-            for s in &w.sessions {
-                if s.phone_clients.contains(node) {
-                    closing.push((w.workspace.generation, s.id.clone()));
-                }
-            }
-        }
-        for (generation, sid) in closing {
-            self.close_conversation(peers, generation, &sid);
-        }
     }
 }
 
@@ -744,6 +913,10 @@ impl Worker {
         let Some(connection) = self.connection else {
             return open.reject(RETRY);
         };
+        // A review proof can outlive the requesting stream.
+        if open.cancelled() {
+            return;
+        }
         let auth = open.auth.clone();
         if relays
             .offer_phone(connection, &self.id, peers, &sid, open)

@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod access;
 mod findings;
 mod phone;
 mod placement;
@@ -36,7 +37,7 @@ pub const EXIT_TIMEOUT: Duration = Duration::from_secs(75);
 
 type Peers = HashMap<Id, Peer>;
 
-fn valid_session(s: &str) -> bool {
+pub fn valid_session(s: &str) -> bool {
     let bytes = s.as_bytes();
     s.len() <= 512
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
@@ -135,9 +136,10 @@ struct Claim {
 struct Session {
     id: String,
     pending: Option<Open>,
-    phone: Option<crate::iroh_transport::Conversation>,
+    phones: Vec<crate::iroh_transport::Conversation>,
     // A phone's turn may outlive its stream. Keep its membership until release.
     phone_clients: HashSet<String>,
+    phone_drain: Option<access::GroupDrain>,
     _checkout: Option<std::fs::File>,
     dispatched: bool,
     waiters: Vec<Open>,
@@ -155,7 +157,14 @@ impl Session {
         self.active || self.claims.iter().any(|claim| claim.active)
     }
     fn opening(&self) -> bool {
-        self.pending.is_some() || self.phone.is_some() || self.handoff == Handoff::Opening
+        self.pending.is_some() || !self.phones.is_empty() || self.handoff == Handoff::Opening
+    }
+    fn released(&self, state: &mut State, workspace: &Workspace, sid: &str) {
+        // A forced drain must keep its exact removal snapshot, and a handoff
+        // continues in another worker without starting a retention deadline.
+        if self.handoff == Handoff::None && !matches!(self.closing, Some((_, _, true))) {
+            state.runtime_disposed(workspace, sid, self.spec.string("root"));
+        }
     }
     fn ids(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str()).chain(self.claims.iter().map(|c| c.id.as_str()))
@@ -170,13 +179,8 @@ impl Session {
         self.claims.iter().find(|c| c.id == id)?.reference.as_ref()
     }
     fn fail(&mut self, peers: &Peers, code: &str, message: &str) {
-        if let Some(open) = self.phone.take() {
-            open.reject(match code {
-                "workspace_unregistered" => "workspace_unregistered",
-                "conversation_locked" => "conversation_locked",
-                "conversation_in_use" => "conversation_in_use",
-                _ => "session_unavailable",
-            });
+        for open in self.phones.drain(..) {
+            open.reject(phone::failure_outcome(code));
         }
         for open in self
             .pending
@@ -476,8 +480,8 @@ struct Stored {
 }
 
 struct Retirement {
-    from: Id,
-    request: String,
+    reply: Option<(Id, String)>,
+    drain: Option<(Id, String, Instant)>,
     name: String,
     generation: i64,
     path: String,
@@ -488,6 +492,8 @@ pub struct Registry {
     stored: HashMap<String, Stored>,
     chat_leases: Vec<findings::Lease>,
     preparing: Vec<phone::Preparation>,
+    deferred_phones: Vec<phone::Deferred>,
+    access_changes: Vec<access::AccessChange>,
     retiring: Vec<Retirement>,
     waiting: Vec<Waiting>,
     retries: Vec<Retry>,
@@ -497,7 +503,7 @@ pub struct Registry {
 }
 impl Registry {
     pub fn empty(&self) -> bool {
-        self.workers.is_empty() && self.preparing.is_empty()
+        self.workers.is_empty() && self.preparing.is_empty() && self.deferred_phones.is_empty()
     }
     // Resolve a child or moved session to its group. A retention stop keeps
     // the original kill deadline, but does not supersede an authority close.
@@ -523,6 +529,16 @@ impl Registry {
         worker.stop(peers, "authority");
     }
     pub fn unregister(&mut self, peers: &Peers, from: Id, id: &str, workspace: &Workspace) {
+        self.retire(peers, workspace, Some((from, id.to_owned())), None);
+    }
+    pub fn retire(
+        &mut self,
+        peers: &Peers,
+        workspace: &Workspace,
+        reply: Option<(Id, String)>,
+        keep: Option<(Id, String)>,
+    ) -> i64 {
+        let mut retired = 0;
         self.stored
             .retain(|_, s| s.generation != Some(workspace.generation));
         for worker in self
@@ -530,23 +546,33 @@ impl Registry {
             .iter_mut()
             .filter(|w| w.workspace.generation == workspace.generation)
         {
+            retired += 1;
             worker.fail_pending(
                 peers,
                 "workspace_unregistered",
                 "The workspace was unregistered",
             );
             if let Some(connection) = worker.connection {
-                self.relays.fence(connection, peers);
+                let relay = keep
+                    .as_ref()
+                    .filter(|(id, _)| *id == connection)
+                    .map(|(_, key)| key.as_str());
+                self.relays.fence(connection, peers, relay);
+                if relay.is_some() {
+                    // serve-phone ends this stream immediately after writing the acknowledgement.
+                    continue;
+                }
             }
             worker.stop(peers, "authority");
         }
         self.retiring.push(Retirement {
-            from,
-            request: id.to_owned(),
+            reply,
+            drain: keep.map(|(id, key)| (id, key, Instant::now())),
             name: workspace.name.clone(),
             generation: workspace.generation,
             path: workspace.path.clone(),
         });
+        retired
     }
     pub fn registered(&mut self, workspace: &Workspace) {
         for w in &mut self.workers {
@@ -554,6 +580,31 @@ impl Registry {
                 w.workspace = workspace.clone();
             }
         }
+    }
+    // ID-only bindings can block removal, but cannot authorize stopping a
+    // conversation in another checkout, even within the same workspace.
+    pub fn checkout_groups(&self, generation: i64, path: &str) -> (Vec<String>, usize) {
+        let mut groups = Vec::new();
+        let mut streams = 0;
+        for worker in self
+            .workers
+            .iter()
+            .filter(|w| w.workspace.generation == generation)
+        {
+            for session in worker
+                .sessions
+                .iter()
+                .filter(|s| s.spec.string("root") == Some(path))
+            {
+                groups.push(session.id.clone());
+                if let Some(connection) = worker.connection {
+                    for id in session.ids() {
+                        streams += self.relays.remote_count(connection, Some(id));
+                    }
+                }
+            }
+        }
+        (groups, streams)
     }
     pub fn checkout_busy(&self, path: &str, bound: &[Value]) -> bool {
         self.workers.iter().any(|w| {
@@ -568,13 +619,26 @@ impl Registry {
     pub fn fenced(&self, name: &str) -> bool {
         self.retiring.iter().any(|w| w.name == name)
     }
-    pub fn status(&self) -> Vec<Value> {
+    #[cfg(test)]
+    fn status(&self) -> Vec<Value> {
+        self.status_for(None)
+    }
+    pub fn status_for(&self, session: Option<&str>) -> Vec<Value> {
         self.workers.iter().map(|w| {
             let state = if w.stopping.is_some() {"retiring"} else if w.live() {"live"} else {"starting"};
-            let remote = w.connection.map_or(0, |id| self.relays.remote_count(id));
-            let local = w.connection.map_or(0,|id|self.relays.count(id,None)) - remote;
-            object!{"workerId":w.id.as_str(),"state":state,"pid":i64::from(w.process.id()),"origin":w.origin,"workspaceName":w.workspace.name.as_str(),
-                "sessionIds":w.sessions.iter().flat_map(Session::ids).map(Value::from).collect::<Vec<_>>(), "logPath":w.log.as_str(),"clients":object!{"local":local as i64,"remote":remote as i64}}
+            let counts = |sid: Option<&str>| {
+                let remote = w.connection.map_or(0, |id| self.relays.remote_count(id, sid));
+                let local = w.connection.map_or(0, |id| self.relays.count(id, sid)) - remote;
+                object!{"local":local as i64,"remote":remote as i64}
+            };
+            let mut row = object!{"workerId":w.id.as_str(),"state":state,"pid":i64::from(w.process.id()),"origin":w.origin,"workspaceName":w.workspace.name.as_str(),
+                "sessionIds":w.sessions.iter().flat_map(Session::ids).map(Value::from).collect::<Vec<_>>(), "logPath":w.log.as_str(),"clients":counts(None)};
+            if let Some(sid) = session.filter(|sid| w.sessions.iter().any(|s| s.owns(sid))) {
+                let mut clients = counts(Some(sid));
+                clients.set("sessionId", sid);
+                row.set("sessionClients", clients);
+            }
+            row
         }).collect()
     }
     pub fn open(
@@ -674,8 +738,8 @@ impl Registry {
         };
         let hosted = self
             .workers
-            .iter_mut()
-            .find(|w| w.sessions.iter().any(|s| s.owns(&sid)));
+            .iter()
+            .position(|w| w.sessions.iter().any(|s| s.owns(&sid)));
         let default_dir = instance.dir.parent().unwrap().join("sessions");
         let store_dir = target
             .string("sessionDir")
@@ -712,7 +776,7 @@ impl Registry {
             if let Some(loc) = store::for_restore(&self.command, store_dir, &sid) {
                 if attached || loc.cwd == cwd {
                     review_home = state
-                        .prepare_checkout(&loc.cwd, &loc, &self.command)
+                        .prepare_checkout(&loc.cwd, &loc, self)
                         .map_err(|code| error(id, code, "Could not restore checkout"))?;
                 }
                 Some(Stored {
@@ -758,7 +822,8 @@ impl Registry {
             model_scope: scope.cloned(),
             questions: HashMap::new(),
         };
-        if let Some(w) = hosted {
+        if let Some(worker) = hosted {
+            let w = &mut self.workers[worker];
             let index = w.sessions.iter().position(|s| s.owns(&sid)).unwrap();
             let s = &mut w.sessions[index];
             if w.exclusive.as_ref().is_some_and(|owner| owner != key)
@@ -997,8 +1062,9 @@ impl Registry {
             spec,
             dispatched,
             pending: Some(open),
-            phone: None,
+            phones: vec![],
             phone_clients: HashSet::new(),
+            phone_drain: None,
             _checkout: checkout,
             waiters: vec![],
             claims: vec![],
@@ -1195,8 +1261,11 @@ impl Registry {
                     )
                 });
         }
-        if request.string("type") == Some("worker_last_session") {
-            return self.last_session(state, from, request);
+        if matches!(
+            request.string("type"),
+            Some("worker_last_session" | "worker_session_owned")
+        ) {
+            return self.phone_destination(state, from, request);
         }
         if request.string("type") == Some("worker_authority") {
             let relay = request
@@ -1390,14 +1459,15 @@ impl Registry {
             {
                 let Some(index) = worker.sessions.iter().position(|s| {
                     Some(s.id.as_str()) == request.string("sessionId")
-                        && s.opening()
                         && s.dispatched
+                        && (s.opening() || s.phone_drain.as_ref().is_some_and(|d| d.opening))
                 }) else {
                     return invalid();
                 };
                 let starting = !worker.live();
                 if request.string("type") == Some("worker_open_failed") {
                     let retry = request.get("requiresProcess") == Some(&Value::Bool(true))
+                        && worker.sessions[index].phone_drain.is_none()
                         && worker.isolated();
                     let mut s = worker.sessions.remove(index);
                     worker.event("worker_open", Some(&s.id), Some("open_failed"));
@@ -1419,6 +1489,12 @@ impl Registry {
                     return ok;
                 }
                 let s = &mut worker.sessions[index];
+                if let Some(drain) = &mut s.phone_drain {
+                    // The forced close raced a successful open. No relay may be
+                    // offered, and the writer still owes us a release.
+                    drain.opening = false;
+                    return ok;
+                }
                 let preflight = s
                     .spec
                     .get("session")
@@ -1503,7 +1579,7 @@ impl Registry {
                     );
                 }
                 s.handoff = Handoff::None;
-                let phone = s.phone.take();
+                let phones = std::mem::take(&mut s.phones);
                 let openings = s
                     .pending
                     .take()
@@ -1520,7 +1596,7 @@ impl Registry {
                         routed.push(queued.id.clone());
                     }
                 }
-                if let Some(open) = phone {
+                for open in phones {
                     worker.offer_phone(index, open, state, peers, &mut self.relays, &self.command);
                 }
                 for open in openings {
@@ -1714,12 +1790,15 @@ impl Registry {
                     return invalid();
                 };
                 let group = &mut worker.sessions[index];
+                if group.id == sid && !group.claims.is_empty() {
+                    return error(id, "group_open", "The group must close first");
+                }
+                if worker.stopping.is_none() {
+                    group.released(state, &worker.workspace, sid);
+                }
                 if group.id != sid {
                     group.claims.retain(|child| child.id != sid);
                     return ok;
-                }
-                if !group.claims.is_empty() {
-                    return error(id, "group_open", "The group must close first");
                 }
                 let session = worker.sessions.remove(index);
                 let mut details = object! {"workerId":worker.id.as_str(),"sessionId":sid};
@@ -1762,6 +1841,7 @@ impl Registry {
         }
     }
     pub fn shutdown(&mut self, peers: &Peers) {
+        self.deferred_phones.clear();
         for preparation in &mut self.preparing {
             preparation.open = None;
         }
@@ -1819,6 +1899,13 @@ impl Registry {
                 }
             }
             if let Some(status) = exited {
+                if w.stopping.is_none() {
+                    for group in w.sessions.iter().filter(|s| !s.opening()) {
+                        for sid in group.ids() {
+                            group.released(state, &w.workspace, sid);
+                        }
+                    }
+                }
                 let (reason,failure)=w.announced.take().unwrap_or_else(|| match status.code() {
                     Some(4)=>("failed".into(),None),
                     Some(5)=>("daemon_lost".into(),None),
@@ -1893,7 +1980,19 @@ impl Registry {
         for worker in self.workers.iter_mut().filter(|w| w.stopping.is_none()) {
             worker.retain(peers, &self.relays, ttl);
         }
-        self.retiring.retain(|r| {
+        self.retiring.retain_mut(|r| {
+            if let Some((id, relay, started)) = &r.drain {
+                if started.elapsed() < Duration::from_secs(2)
+                    && self.relays.authority(*id, relay).is_some()
+                {
+                    return true;
+                }
+                if let Some(worker) = self.workers.iter_mut().find(|w| w.connection == Some(*id)) {
+                    self.relays.fence(*id, peers, None);
+                    worker.stop(peers, "authority");
+                }
+                r.drain = None;
+            }
             if self
                 .workers
                 .iter()
@@ -1901,8 +2000,10 @@ impl Registry {
             {
                 return true;
             }
-            if let Some(peer) = peers.get(&r.from) {
-                peer.send(object! {"type":"ok","id":r.request.as_str()});
+            if let Some((from, request)) = &r.reply
+                && let Some(peer) = peers.get(from)
+            {
+                peer.send(object! {"type":"ok","id":request.as_str()});
             }
             false
         });

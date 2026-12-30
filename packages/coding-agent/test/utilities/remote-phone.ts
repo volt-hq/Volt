@@ -34,7 +34,7 @@ export interface RemotePhone {
 	intent(
 		type: string,
 		input?: unknown,
-		options?: { intentId?: string; conversation?: string; expectedOrdinal?: number | null },
+		options?: { intentId?: string; conversation?: string; expectedOrdinal?: number | null; timeout?: number },
 	): Promise<IntentOutcome>;
 	query(query: string, params?: unknown, conversation?: string): Promise<QueryOutcome>;
 	/** The first frame from `from` on that matches `predicate`. */
@@ -104,6 +104,7 @@ export function connectRemotePhone(stream: IrohBiStreamLike, initialInput?: Iroh
 		},
 		position,
 		async intent(type, input, options = {}) {
+			const from = frames.length;
 			const intentId = options.intentId ?? `i-${randomUUID()}`;
 			const expectedOrdinal = options.expectedOrdinal === undefined ? position() : options.expectedOrdinal;
 			send({
@@ -116,6 +117,7 @@ export function connectRemotePhone(stream: IrohBiStreamLike, initialInput?: Iroh
 			return waitFor(
 				(frame): frame is IntentOutcome =>
 					(frame.type === "accepted" || frame.type === "rejected") && frame.intentId === intentId,
+				{ from, timeout: options.timeout },
 			);
 		},
 		async query(query, params, conversation) {
@@ -130,6 +132,8 @@ export function connectRemotePhone(stream: IrohBiStreamLike, initialInput?: Iroh
 			return waitFor(
 				(frame): frame is QueryOutcome =>
 					(frame.type === "result" || frame.type === "query_error") && frame.queryId === queryId,
+				// A cold source extension probe has its own 20s deadline, plus launcher startup.
+				query === "extension_inventory" ? { timeout: 35_000 } : undefined,
 			);
 		},
 		waitFor,

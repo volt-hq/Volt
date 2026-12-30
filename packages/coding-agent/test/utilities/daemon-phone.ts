@@ -77,7 +77,7 @@ async function writeJsonLine(stream: IrohBiStreamLike, value: object, initialFra
 /** Pair a phone with the harness daemon's workspace and the given access preset. */
 export async function pairPhone(
 	harness: DaemonClientHarness,
-	options: { access?: RemoteAccessPresetName; label?: string } = {},
+	options: { access?: RemoteAccessPresetName; label?: string; pairOnFirstConversation?: boolean } = {},
 ): Promise<PairedPhone> {
 	const iroh = native.iroh;
 	if (!iroh) throw new Error("native iroh unavailable");
@@ -132,22 +132,29 @@ export async function pairPhone(
 		builder.relayMode(iroh.RelayMode.disabled());
 		const bound = (await builder.bind()) as unknown as PhoneEndpointLike & { id(): { toString(): string } };
 		endpoint = bound;
-		const pairing = await bound.connect(address.endpointAddr(), ALPN);
-		const pairingStream = await pairing.openBi();
-		await writeJsonLine(pairingStream, {
-			type: "volt_iroh_hello",
-			protocol: IROH_REMOTE_ALPN,
-			workspace: harness.workspaceName,
+		if (!payload.secret) throw new Error("No pairing secret");
+		let ticket: { secret: string; clientLabel: string } | undefined = {
 			secret: payload.secret,
 			clientLabel: options.label ?? "vitest-phone",
-			workspaceDiscovery: { purpose: "list_sessions" },
-		});
-		const paired = await readIrohJsonlLine(pairingStream.recv, Buffer.alloc(0), { maxLineBytes: 1024 * 1024 });
-		if (paired.line === undefined || (JSON.parse(paired.line) as { success?: unknown }).success !== true) {
-			throw new Error(`pairing failed: ${paired.line}`);
+		};
+		if (!options.pairOnFirstConversation) {
+			const pairing = await bound.connect(address.endpointAddr(), ALPN);
+			const pairingStream = await pairing.openBi();
+			await writeJsonLine(pairingStream, {
+				type: "volt_iroh_hello",
+				protocol: IROH_REMOTE_ALPN,
+				workspace: harness.workspaceName,
+				...ticket,
+				workspaceDiscovery: { purpose: "list_sessions" },
+			});
+			const paired = await readIrohJsonlLine(pairingStream.recv, Buffer.alloc(0), { maxLineBytes: 1024 * 1024 });
+			if (paired.line === undefined || (JSON.parse(paired.line) as { success?: unknown }).success !== true) {
+				throw new Error(`pairing failed: ${paired.line}`);
+			}
+			pairing.close(0n, Array.from(Buffer.from("done", "utf8")));
+			await pairing.closed().catch(() => undefined);
+			ticket = undefined;
 		}
-		pairing.close(0n, Array.from(Buffer.from("done", "utf8")));
-		await pairing.closed().catch(() => undefined);
 		const nodeId = bound.id().toString();
 
 		const open = async (hello: Record<string, unknown>, initialFrame?: object): Promise<PhoneConversation> => {
@@ -191,7 +198,11 @@ export async function pairPhone(
 					await cli.close();
 				}
 			},
-			openConversation: (conversation, hello, initialFrame) => open({ conversation, ...hello }, initialFrame),
+			openConversation(conversation, hello, initialFrame) {
+				const pairing = ticket;
+				ticket = undefined;
+				return open({ conversation, ...pairing, ...hello }, initialFrame);
+			},
 			openWorkspace: (mode, purpose, initialFrame) => open({ [mode]: { purpose } }, initialFrame),
 			close: async () => {
 				for (const connection of connections) {

@@ -171,6 +171,7 @@ impl Registry {
                         .as_ref()
                         .is_some_and(|o| peers.contains_key(&o.from))
                     || s.waiters.iter().any(|o| peers.contains_key(&o.from))
+                    || s.phones.iter().any(|open| !open.cancelled())
             });
             let Some(first) = queued.first() else {
                 continue;

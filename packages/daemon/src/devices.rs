@@ -1,8 +1,11 @@
 //! Device grants and pairing. Keep the validated state records
-//! separate from the much narrower control-socket projections. Preserve push
-//! authority offline; revocation must wait for a daemon that can contact the relay.
-use crate::wire::{Value, object};
-use std::collections::HashSet;
+//! separate from the much narrower control-socket projections. Push target
+//! secrets are passed only to the host's delivery and revocation adapter.
+use crate::{
+    journal,
+    wire::{Value, object},
+};
+use std::{collections::HashSet, path::Path};
 
 pub mod pairing;
 
@@ -437,6 +440,72 @@ impl Devices {
         Ok(())
     }
 
+    pub fn targets(&self, node: &str) -> &[Value] {
+        match self
+            .clients
+            .iter()
+            .find(|c| c.string("nodeId") == Some(node))
+            .and_then(|c| c.get("pushTargets"))
+        {
+            Some(Value::Array(targets)) => targets,
+            _ => &[],
+        }
+    }
+
+    pub fn replace_targets(&mut self, node: &str, targets: Vec<Value>) {
+        if let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|c| c.string("nodeId") == Some(node))
+        {
+            client.set("pushTargets", targets);
+        }
+    }
+
+    pub fn register_target(
+        &mut self,
+        node: &str,
+        input: &Value,
+        now: i64,
+    ) -> Result<Value, &'static str> {
+        let client = self
+            .clients
+            .iter_mut()
+            .find(|c| c.string("nodeId") == Some(node))
+            .ok_or("not_found")?;
+        let id = input.string("pushTargetId").ok_or("invalid_input")?;
+        let Value::Object(mut fields) = input.clone() else {
+            return Err("invalid_input");
+        };
+        if !input.only(&[
+            "pushTargetId",
+            "provider",
+            "platform",
+            "pushTargetAuthToken",
+            "relayUrl",
+            "tokenHash",
+            "enabled",
+        ]) {
+            return Err("invalid_input");
+        }
+        fields.remove("pushTargetId");
+        let mut target = Value::Object(fields);
+        target.set("id", id);
+        target.set("createdAt", now);
+        target.set("updatedAt", now);
+        if !valid_push_target(&target) {
+            return Err("invalid_input");
+        }
+        // V1 has a single provider/platform slot (fcm/ios). Rotation keeps its age.
+        if let Some(Value::Array(previous)) = client.get("pushTargets")
+            && let Some(created) = previous.last().and_then(|p| p.get("createdAt"))
+        {
+            target.set("createdAt", created.clone());
+        }
+        client.set("pushTargets", vec![target]);
+        Ok(object! {"status":"registered","pushTargetId":id})
+    }
+
     pub fn has_clients(&self) -> bool {
         !self.clients.is_empty()
     }
@@ -449,6 +518,58 @@ impl Devices {
         self.revoked.iter().map(status).collect()
     }
 
+    // Read the committed grant, never the requested tool list or private client fields.
+    pub fn audit_update(&self, dir: &Path, request: &Value, failure: Option<&str>) {
+        let event = match request.string("type") {
+            Some("client_revoke") => "client_revoked",
+            Some("client_approve_repair") => "client_repair_approved",
+            Some("client_access_update") => "client_access_updated",
+            _ => unreachable!(),
+        };
+        if failure == Some("invalid_request") {
+            return journal::activity(dir, event, None, None, failure);
+        }
+        let node = request.string("clientNodeId").unwrap();
+        let mut details = object! {"clientNodeId":node};
+        if event == "client_access_updated" {
+            details.set(
+                "expectedRevision",
+                request.get("expectedRevision").unwrap().clone(),
+            );
+            if let Some(client) = self
+                .clients
+                .iter()
+                .find(|c| c.string("nodeId") == Some(node))
+            {
+                let grant = client.get("rpcGrant").unwrap();
+                let revision = grant.get("revision").unwrap().clone();
+                if failure.is_none() {
+                    let tools = client.string("allowedTools");
+                    details.set("revision", revision);
+                    details.set(
+                        "allowedTools",
+                        tools
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| DEFAULT_TOOLS.join(",")),
+                    );
+                    details.set("usesDefaultTools", tools.is_none());
+                    details.set(
+                        "rpcCapabilities",
+                        grant.get("capabilities").unwrap().clone(),
+                    );
+                } else if matches!(failure, Some("revision_conflict" | "revision_exhausted")) {
+                    details.set("currentRevision", revision);
+                }
+            }
+        }
+        let error = match (event, failure) {
+            ("client_revoked", Some("not_found")) => Some("client not found"),
+            ("client_repair_approved", Some("not_found")) => Some("revoked client not found"),
+            _ => failure,
+        };
+        journal::activity(dir, event, None, Some(details), error);
+    }
+
     pub fn apply(&mut self, request: &Value, now: i64) -> Result<(), &'static str> {
         let node = request.string("clientNodeId").ok_or("invalid_request")?;
         if request.string("id").is_none() || !(0..=MAX_SAFE).contains(&now) {
@@ -459,8 +580,8 @@ impl Devices {
         match request.string("type") {
             Some("client_revoke") if simple => {
                 let index = self.clients.iter().position(matches).ok_or("not_found")?;
-                // Even disabled targets have relay-side authority to revoke. No
-                // revoked-client record can carry their outstanding cleanup.
+                // State-only edits cannot discard relay-side authority, even for
+                // disabled targets. The host snapshots them before State::revoke.
                 if matches!(self.clients[index].get("pushTargets"), Some(Value::Array(targets)) if !targets.is_empty())
                 {
                     return Err("iroh_unavailable");
