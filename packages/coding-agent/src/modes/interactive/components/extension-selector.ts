@@ -4,17 +4,18 @@
  */
 
 import {
+	buildInlineRow,
 	type Component,
 	Container,
 	createRenderFrame,
 	getKeybindings,
 	type InlineButton,
+	ListWindow,
 	type MouseWheelEvent,
 	type RenderFrame,
 	Spacer,
 	Text,
 	type TUI,
-	truncateToWidth,
 	visibleWidth,
 	withInlineButtons,
 } from "@hansjm10/volt-tui";
@@ -44,7 +45,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 	onInput?: () => void;
 	private options: string[];
 	private selectedIndex = 0;
-	private scrollTop = 0;
+	private readonly listWindow = new ListWindow();
 	private maxVisible: number;
 	private tui: TUI | undefined;
 	private listContainer: Container;
@@ -113,42 +114,30 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 	}
 
 	private renderHints(width: number): RenderFrame {
-		const maxInner = Math.max(0, width - 2);
-		const parts: Array<{ text: string; onPress?: () => void }> = [
-			{ text: rawKeyHint("↑↓", "navigate") },
-			{
-				text: keyPillButton(primaryKeyText("tui.select.confirm"), "select"),
-				onPress: () => {
-					this.onInput?.();
-					const selected = this.options[this.selectedIndex];
-					if (selected) this.onSelectCallback(selected);
+		return buildInlineRow(
+			[
+				{ text: rawKeyHint("↑↓", "navigate") },
+				{
+					text: keyPillButton(primaryKeyText("tui.select.confirm"), "select"),
+					hoverStyle: pillHoverStyle,
+					onPress: () => {
+						this.onInput?.();
+						const selected = this.options[this.selectedIndex];
+						if (selected) this.onSelectCallback(selected);
+					},
 				},
-			},
-			{
-				text: keyPillButton(primaryKeyText("tui.select.cancel"), "cancel"),
-				onPress: () => {
-					this.onInput?.();
-					this.onCancelCallback();
+				{
+					text: keyPillButton(primaryKeyText("tui.select.cancel"), "cancel"),
+					hoverStyle: pillHoverStyle,
+					onPress: () => {
+						this.onInput?.();
+						this.onCancelCallback();
+					},
 				},
-			},
-		];
-		const sep = "  ";
-		const buttons: InlineButton[] = [];
-		let x = 1;
-		const maxEnd = 1 + maxInner;
-		for (const [index, part] of parts.entries()) {
-			if (index > 0) x += sep.length;
-			if (x >= maxEnd) break;
-			const partWidth = visibleWidth(part.text);
-			const spanWidth = Math.min(partWidth, maxEnd - x);
-			if (part.onPress && spanWidth > 0) {
-				buttons.push({ x, y: 0, width: spanWidth, hoverStyle: pillHoverStyle, onPress: part.onPress });
-			}
-			x += partWidth;
-		}
-		const line = ` ${truncateToWidth(parts.map((part) => part.text).join(sep), maxInner, "")}`;
-		const frame = createRenderFrame([line]);
-		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+			],
+			Math.max(0, width - 1),
+			{ prefix: " ", separator: "  " },
+		);
 	}
 
 	showEntries(count: number): void {
@@ -162,14 +151,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 
 		const total = this.options.length;
 		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
-		const maxStart = Math.max(0, total - this.maxVisible);
-		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
-		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
-		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
-			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
-		}
-		const startIndex = this.scrollTop;
-		const endIndex = Math.min(startIndex + this.maxVisible, total);
+		const { start: startIndex, end: endIndex } = this.listWindow.fit(total, this.maxVisible, this.selectedIndex);
 
 		const hoverSelects = this.tui !== undefined;
 		for (let i = startIndex; i < endIndex; i++) {
@@ -236,14 +218,10 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 	}
 
 	override handleWheel(event: MouseWheelEvent): boolean {
-		if (this.options.length <= this.maxVisible) return false;
-		const maxStart = this.options.length - this.maxVisible;
-		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
-		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
-		const delta = next - prev;
-		if (delta !== 0) {
-			this.scrollTop = next;
-			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+		const result = this.listWindow.wheel(this.options.length, this.maxVisible, this.selectedIndex, event.direction);
+		if (!result.handled) return false;
+		if (result.changed) {
+			this.selectedIndex = result.selectedIndex;
 			this.updateList();
 			this.tui?.requestRender();
 		}

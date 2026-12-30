@@ -15,13 +15,15 @@
  */
 
 import {
+	buildInlineRow,
 	type Component,
 	createRenderFrame,
 	type Focusable,
 	getKeybindings,
-	type InlineButton,
+	type InlineRowItem,
 	isKeyRepeat,
 	type Keybinding,
+	mapRenderFrameLines,
 	type RenderFrame,
 	type ScrollViewScrollbar,
 	truncateToWidth,
@@ -29,7 +31,6 @@ import {
 	type VirtualListRow,
 	VStack,
 	visibleWidth,
-	withInlineButtons,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
@@ -368,31 +369,15 @@ export class WorkTabBar implements Component, Focusable {
 
 	render(width: number): RenderFrame {
 		const maxWidth = Math.max(1, width);
-		type BarPart = { text: string; onPress?: () => void };
 		const separator = " · ";
-		const hint = (keybinding: Keybinding, description: string, onPress?: () => void): BarPart[] => {
+		const hint = (keybinding: Keybinding, description: string, onPress?: () => void): InlineRowItem[] => {
 			const key = primaryKeyText(keybinding, { capitalize: true }).replace(/^Escape$/, "Esc");
 			return key ? [{ text: `${key} ${description}`, ...(onPress ? { onPress } : {}) }] : [];
 		};
-		const lineOf = (parts: readonly BarPart[]): string => parts.map((part) => part.text).join(separator);
-		const buildButtons = (parts: readonly BarPart[], prefixWidth: number): InlineButton[] => {
-			const buttons: InlineButton[] = [];
-			let x = prefixWidth;
-			for (const [index, part] of parts.entries()) {
-				if (index > 0) x += separator.length;
-				if (x >= maxWidth) break;
-				const partWidth = visibleWidth(part.text);
-				const spanWidth = Math.min(partWidth, maxWidth - x);
-				if (part.onPress && spanWidth > 0) {
-					buttons.push({ x, y: 0, width: spanWidth, onPress: part.onPress });
-				}
-				x += partWidth;
-			}
-			return buttons;
-		};
+		const lineOf = (parts: readonly InlineRowItem[]): string => parts.map((part) => part.text).join(separator);
 		const asked = this.question();
 		if (asked !== undefined) {
-			const answers: BarPart[] = [
+			const answers: InlineRowItem[] = [
 				...hint("tui.select.confirm", "confirm", () => {
 					const id = this.question();
 					if (id === undefined) return;
@@ -403,15 +388,14 @@ export class WorkTabBar implements Component, Focusable {
 					this.asked = undefined;
 				}),
 			];
-			const prefix = "Cancel this work? ";
-			const question = `${prefix}${lineOf(answers)}`;
-			const frame = createRenderFrame([truncateToWidth(theme.fg("warning", question), maxWidth)]);
-			const buttons = buildButtons(answers, prefix.length);
-			return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+			return mapRenderFrameLines(
+				buildInlineRow(answers, maxWidth, { prefix: "Cancel this work? ", separator, ellipsis: "…" }),
+				(line) => theme.fg("warning", line),
+			);
 		}
 		const cancelId = this.options.cancelId();
 		const back = hint("tui.select.cancel", "back to Main", () => this.options.onClose());
-		const parts: BarPart[] = [
+		const parts: InlineRowItem[] = [
 			{ text: `Viewing ${workNoun(this.options.pill()?.item.kind ?? "")} (read-only)` },
 			...back,
 			...(cancelId === undefined
@@ -429,8 +413,8 @@ export class WorkTabBar implements Component, Focusable {
 		// The hints give way from the right, then what the tab shows; the way back stays.
 		while (parts.length > 1 + back.length && visibleWidth(lineOf(parts)) > maxWidth) parts.pop();
 		if (back.length > 0 && visibleWidth(lineOf(parts)) > maxWidth) parts.shift();
-		const frame = createRenderFrame([truncateToWidth(theme.fg("dim", lineOf(parts)), maxWidth)]);
-		const buttons = buildButtons(parts, 0);
-		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+		return mapRenderFrameLines(buildInlineRow(parts, maxWidth, { separator, ellipsis: "…" }), (line) =>
+			theme.fg("dim", line),
+		);
 	}
 }

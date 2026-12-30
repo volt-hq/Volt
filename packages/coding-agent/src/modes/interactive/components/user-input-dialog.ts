@@ -7,6 +7,7 @@ import {
 	Editor,
 	type Focusable,
 	type InlineButton,
+	type InlineRowItem,
 	type Keybinding,
 	type MouseWheelEvent,
 	mapRenderFrameLines,
@@ -17,6 +18,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	withInlineButtons,
+	wrapInlineRows,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
@@ -552,56 +554,32 @@ export class UserInputDialog implements Component, Focusable {
 			},
 		];
 		const footerMaxWidth = Math.max(1, panelWidth - 2);
-		const footerLines: string[] = [""];
-		const footerButtons: InlineButton[] = [];
 		const hoverFill = (text: string) => formatButtonHover(theme, text);
-		const formatHint = (entry: FooterHint): string => {
-			if (!entry.onPress) return theme.fg("muted", entry.text);
+		const toRowItem = (entry: FooterHint): InlineRowItem => {
+			if (!entry.onPress) return { text: theme.fg("muted", entry.text) };
 			const space = entry.text.indexOf(" ");
-			if (space <= 0) return formatBracketButton(theme, entry.text);
-			return formatKeyBracketButton(theme, entry.text.slice(0, space), entry.text.slice(space + 1));
+			const text =
+				space <= 0
+					? formatBracketButton(theme, entry.text)
+					: formatKeyBracketButton(theme, entry.text.slice(0, space), entry.text.slice(space + 1));
+			return { text, hoverStyle: hoverFill, onPress: entry.onPress };
 		};
-		if (this.error) footerLines.unshift(theme.fg("warning", truncateToWidth(this.error, footerMaxWidth)));
+		const footerParts: RenderFrame[] = [
+			createRenderFrame(this.error ? [theme.fg("warning", truncateToWidth(this.error, footerMaxWidth)), ""] : [""]),
+		];
 		const appendHintRow = (hints: readonly FooterHint[]) => {
-			const visible = hints.filter((entry) => entry.text.length > 0);
+			const visible = hints.filter((entry) => entry.text.length > 0).map(toRowItem);
 			if (visible.length === 0) return;
-			let line = "";
-			let lineWidth = 0;
-			let prevClickable = false;
-			for (const entry of visible) {
-				const clickable = entry.onPress !== undefined;
-				const rendered = formatHint(entry);
-				const entryWidth = visibleWidth(rendered);
-				const sep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("muted", " · ");
-				const sepWidth = visibleWidth(sep);
-				if (lineWidth > 0 && lineWidth + sepWidth + entryWidth > footerMaxWidth) {
-					footerLines.push(line);
-					line = "";
-					lineWidth = 0;
-				}
-				const nextSep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("muted", " · ");
-				const nextSepWidth = visibleWidth(nextSep);
-				const startX = lineWidth + nextSepWidth;
-				line += nextSep + rendered;
-				lineWidth = startX + entryWidth;
-				const spanWidth = Math.min(entryWidth, footerMaxWidth - startX);
-				if (entry.onPress && spanWidth > 0) {
-					footerButtons.push({
-						x: 1 + startX,
-						y: footerLines.length,
-						width: spanWidth,
-						hoverStyle: hoverFill,
-						onPress: entry.onPress,
-					});
-				}
-				prevClickable = clickable;
-			}
-			if (line.length > 0) footerLines.push(line);
+			footerParts.push(
+				wrapInlineRows(visible, footerMaxWidth + 1, {
+					prefix: " ",
+					separator: (prev, next) => (prev.onPress || next.onPress ? "  " : theme.fg("muted", " · ")),
+				}),
+			);
 		};
 		appendHintRow(primaryHints);
 		appendHintRow(secondaryHints);
-		const rawFooter = createRenderFrame(footerLines.map((line) => (line.length > 0 ? ` ${line}` : "")));
-		const footer = footerButtons.length > 0 ? withInlineButtons(rawFooter, footerButtons) : rawFooter;
+		const footer = concatRenderFrames(footerParts);
 		// Leave room for the host status/footer and a small amount of conversation.
 		this.bodyHeight = Math.max(3, this.tui.terminal.rows - 6 - header.lines.length - footer.lines.length);
 		this.canScrollBody = body.lines.length > this.bodyHeight;

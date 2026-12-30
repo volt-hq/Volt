@@ -1,5 +1,6 @@
 import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
+import { ListWindow } from "../list-window.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import type { Component, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
@@ -45,7 +46,7 @@ export class SelectList implements Component {
 	private items: SelectItem[] = [];
 	private filteredItems: SelectItem[] = [];
 	private selectedIndex: number = 0;
-	private scrollTop: number = 0;
+	private readonly listWindow = new ListWindow();
 	private maxVisible: number = 5;
 	private theme: SelectListTheme;
 	private layout: SelectListLayoutOptions;
@@ -68,7 +69,7 @@ export class SelectList implements Component {
 		this.filteredItems = this.items.filter((item) => item.value.toLowerCase().startsWith(filter.toLowerCase()));
 		// Reset selection when filter changes
 		this.selectedIndex = 0;
-		this.scrollTop = 0;
+		this.listWindow.reset();
 	}
 
 	setSelectedIndex(index: number): void {
@@ -76,11 +77,11 @@ export class SelectList implements Component {
 	}
 
 	getScrollTop(): number {
-		return this.scrollTop;
+		return this.listWindow.scrollTop;
 	}
 
 	setScrollTop(offset: number): void {
-		this.scrollTop = Math.max(0, Math.floor(offset));
+		this.listWindow.scrollTop = Math.max(0, Math.floor(offset));
 	}
 
 	invalidate(): void {
@@ -99,14 +100,11 @@ export class SelectList implements Component {
 		const primaryColumnWidth = this.getPrimaryColumnWidth();
 
 		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
-		const maxStart = Math.max(0, this.filteredItems.length - this.maxVisible);
-		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
-		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
-		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
-			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
-		}
-		const startIndex = this.scrollTop;
-		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredItems.length);
+		const { start: startIndex, end: endIndex } = this.listWindow.fit(
+			this.filteredItems.length,
+			this.maxVisible,
+			this.selectedIndex,
+		);
 
 		// Render visible items
 		const buttons: InlineButton[] = [];
@@ -192,16 +190,16 @@ export class SelectList implements Component {
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
-		if (this.filteredItems.length <= this.maxVisible) return false;
-		const maxStart = this.filteredItems.length - this.maxVisible;
-		const prev = clamp(this.scrollTop, 0, maxStart);
-		const next = clamp(prev + event.direction, 0, maxStart);
-		const delta = next - prev;
-		if (delta !== 0) {
-			this.scrollTop = next;
-			const nextSelected = clamp(this.selectedIndex + delta, next, next + this.maxVisible - 1);
-			if (nextSelected !== this.selectedIndex) {
-				this.selectedIndex = nextSelected;
+		const result = this.listWindow.wheel(
+			this.filteredItems.length,
+			this.maxVisible,
+			this.selectedIndex,
+			event.direction,
+		);
+		if (!result.handled) return false;
+		if (result.changed) {
+			if (result.selectedIndex !== this.selectedIndex) {
+				this.selectedIndex = result.selectedIndex;
 				this.notifySelectionChange();
 			}
 			this.requestRender?.();

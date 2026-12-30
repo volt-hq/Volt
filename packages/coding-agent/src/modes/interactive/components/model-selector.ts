@@ -1,5 +1,6 @@
 import type { RpcCatalogModel, ScopedModel } from "@hansjm10/volt-protocol";
 import {
+	buildInlineRow,
 	type Component,
 	Container,
 	createRenderFrame,
@@ -8,12 +9,12 @@ import {
 	getKeybindings,
 	type InlineButton,
 	Input,
+	ListWindow,
 	type MouseWheelEvent,
 	type RenderFrame,
 	Spacer,
 	Text,
 	type TUI,
-	truncateToWidth,
 	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
@@ -68,7 +69,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	private activeModels: ModelItem[] = [];
 	private filteredModels: ModelItem[] = [];
 	private selectedIndex: number = 0;
-	private scrollTop: number = 0;
+	private readonly listWindow = new ListWindow();
 	private current: ModelSelectorCatalog["current"];
 	private onSelectCallback: (model: RpcCatalogModel) => void;
 	private onCancelCallback: () => void;
@@ -169,38 +170,30 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	}
 
 	private renderScopeBar(width: number): RenderFrame {
-		const safeWidth = Math.max(0, width);
-		const prefix = "Scope: ";
-		const allLabel = "all";
-		const sep = " | ";
-		const scopedLabel = "scoped";
-		const line = truncateToWidth(this.getScopeText(), safeWidth, "");
-		const buttons: InlineButton[] = [];
-		const addButton = (x: number, labelWidth: number, target: ModelScope) => {
-			if (x >= safeWidth) return;
-			const spanWidth = Math.min(labelWidth, safeWidth - x);
-			if (spanWidth <= 0) return;
-			buttons.push({
-				x,
-				y: 0,
-				width: spanWidth,
-				hoverStyle: pillHoverStyle,
-				onPress: () => {
-					this.setScope(target);
-					this.tui.requestRender();
-				},
-			});
-		};
-		addButton(prefix.length, allLabel.length, "all");
-		addButton(prefix.length + allLabel.length + sep.length, scopedLabel.length, "scoped");
-		const frame = createRenderFrame([line]);
-		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
-	}
-
-	private getScopeText(): string {
 		const allText = this.scope === "all" ? theme.fg("accent", "all") : theme.fg("muted", "all");
 		const scopedText = this.scope === "scoped" ? theme.fg("accent", "scoped") : theme.fg("muted", "scoped");
-		return `${theme.fg("muted", "Scope: ")}${allText}${theme.fg("muted", " | ")}${scopedText}`;
+		return buildInlineRow(
+			[
+				{
+					text: allText,
+					hoverStyle: pillHoverStyle,
+					onPress: () => {
+						this.setScope("all");
+						this.tui.requestRender();
+					},
+				},
+				{
+					text: scopedText,
+					hoverStyle: pillHoverStyle,
+					onPress: () => {
+						this.setScope("scoped");
+						this.tui.requestRender();
+					},
+				},
+			],
+			width,
+			{ prefix: theme.fg("muted", "Scope: "), separator: theme.fg("muted", " | ") },
+		);
 	}
 
 	private getScopeHintText(): string {
@@ -213,7 +206,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 		this.activeModels = this.scope === "scoped" ? this.scopedModelItems : this.allModels;
 		const currentIndex = this.activeModels.findIndex((item) => isCurrent(this.current, item.model));
 		this.selectedIndex = currentIndex >= 0 ? currentIndex : 0;
-		this.scrollTop = 0;
+		this.listWindow.reset();
 		this.filterModels(this.searchInput.getValue());
 	}
 
@@ -226,7 +219,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 				)
 			: this.activeModels;
 		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredModels.length - 1));
-		this.scrollTop = 0;
+		this.listWindow.reset();
 		this.updateList();
 	}
 
@@ -240,14 +233,11 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 		this.listContainer.clear();
 
 		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
-		const maxStart = Math.max(0, this.filteredModels.length - this.maxVisible);
-		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
-		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
-		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
-			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
-		}
-		const startIndex = this.scrollTop;
-		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredModels.length);
+		const { start: startIndex, end: endIndex } = this.listWindow.fit(
+			this.filteredModels.length,
+			this.maxVisible,
+			this.selectedIndex,
+		);
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {
@@ -329,14 +319,15 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	}
 
 	override handleWheel(event: MouseWheelEvent): boolean {
-		if (this.filteredModels.length <= this.maxVisible) return false;
-		const maxStart = this.filteredModels.length - this.maxVisible;
-		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
-		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
-		const delta = next - prev;
-		if (delta !== 0) {
-			this.scrollTop = next;
-			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+		const result = this.listWindow.wheel(
+			this.filteredModels.length,
+			this.maxVisible,
+			this.selectedIndex,
+			event.direction,
+		);
+		if (!result.handled) return false;
+		if (result.changed) {
+			this.selectedIndex = result.selectedIndex;
 			this.updateList();
 			this.tui.requestRender();
 		}

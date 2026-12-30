@@ -98,6 +98,15 @@ export {
 	type PlacedInlineButton,
 	withInlineButtons,
 } from "./inline-buttons.ts";
+export {
+	buildInlineRow,
+	buildSplitInlineRow,
+	type InlineRowItem,
+	type InlineRowOptions,
+	type InlineRowSeparator,
+	type SplitInlineRowOptions,
+	wrapInlineRows,
+} from "./inline-row.ts";
 // Keybindings
 export {
 	getKeybindings,
@@ -134,6 +143,7 @@ export type {
 	ScrollViewScrollbar,
 	ScrollViewScrollToOptions,
 } from "./layout-node.ts";
+export { ListWindow } from "./list-window.ts";
 // Program resume reports (OSC 7577)
 export { type ProgramResume, type ProgramResumeReport, programResumeSequence } from "./program-resume.ts";
 // Program status reports (OSC 7501)

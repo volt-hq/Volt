@@ -22,6 +22,7 @@ import {
 	getInlineButtons,
 	getKeybindings,
 	type InlineButton,
+	type InlineRowItem,
 	type Keybinding,
 	Markdown,
 	type MouseWheelEvent,
@@ -32,6 +33,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	withInlineButtons,
+	wrapInlineRows,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
@@ -1263,8 +1265,7 @@ export class WorkInspector implements Component {
 		}[],
 		width: number,
 	): RenderFrame {
-		const maxWidth = Math.max(1, width);
-		const entries: Array<{ rendered: string; onPress?: () => void }> = [];
+		const entries: InlineRowItem[] = [];
 		for (const item of items) {
 			const actions = typeof item.keys === "string" ? [item.keys] : item.keys;
 			const keys = actions
@@ -1274,45 +1275,17 @@ export class WorkInspector implements Component {
 			if (!keys) continue;
 			entries.push(
 				item.onPress
-					? { rendered: keyBracketButton(keys, item.description), onPress: item.onPress }
-					: { rendered: theme.fg("dim", `${keys} ${item.description}`) },
+					? {
+							text: keyBracketButton(keys, item.description),
+							hoverStyle: pillHoverStyle,
+							onPress: item.onPress,
+						}
+					: { text: theme.fg("dim", `${keys} ${item.description}`) },
 			);
 		}
 		if (entries.length === 0) return createRenderFrame([]);
-		const lines: string[] = [];
-		const buttons: InlineButton[] = [];
-		let line = "";
-		let lineWidth = 0;
-		let prevClickable = false;
-		for (const entry of entries) {
-			const clickable = entry.onPress !== undefined;
-			const entryWidth = visibleWidth(entry.rendered);
-			const sep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("dim", " · ");
-			const sepWidth = visibleWidth(sep);
-			if (lineWidth > 0 && lineWidth + sepWidth + entryWidth > maxWidth) {
-				lines.push(truncateToWidth(line, maxWidth));
-				line = "";
-				lineWidth = 0;
-			}
-			const nextSep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("dim", " · ");
-			const nextSepWidth = visibleWidth(nextSep);
-			const startX = lineWidth + nextSepWidth;
-			line += nextSep + entry.rendered;
-			lineWidth = startX + entryWidth;
-			const spanWidth = Math.min(entryWidth, maxWidth - startX);
-			if (entry.onPress && spanWidth > 0) {
-				buttons.push({
-					x: startX,
-					y: lines.length,
-					width: spanWidth,
-					hoverStyle: pillHoverStyle,
-					onPress: entry.onPress,
-				});
-			}
-			prevClickable = clickable;
-		}
-		if (line.length > 0) lines.push(truncateToWidth(line, maxWidth));
-		const frame = createRenderFrame(lines);
-		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+		return wrapInlineRows(entries, Math.max(1, width), {
+			separator: (prev, next) => (prev.onPress || next.onPress ? "  " : theme.fg("dim", " · ")),
+		});
 	}
 }

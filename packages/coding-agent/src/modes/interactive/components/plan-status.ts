@@ -317,7 +317,7 @@ export function renderPlanActionRows(
 				? theme.bg("selectedBg", theme.bold(theme.fg("accent", `[ ${item.label} ]`)))
 				: !focused
 					? `${theme.fg("borderMuted", "[")} ${theme.fg("muted", item.label)} ${theme.fg("borderMuted", "]")}`
-					: theme.bg("userMessageBg", theme.fg("text", `  ${item.label}  `));
+					: theme.bg("buttonBg", theme.fg("text", `  ${item.label}  `));
 			const cellWidth = visibleWidth(cell);
 			if (rowWidth > 0) {
 				row += " ";

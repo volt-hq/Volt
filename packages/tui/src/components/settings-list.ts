@@ -1,6 +1,8 @@
 import { fuzzyFilter } from "../fuzzy.ts";
-import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
+import { getInlineButtons, type InlineButton, withInlineButtons } from "../inline-buttons.ts";
+import { buildSplitInlineRow } from "../inline-row.ts";
 import { getKeybindings } from "../keybindings.ts";
+import { ListWindow } from "../list-window.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import type { Component, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
@@ -52,7 +54,7 @@ export class SettingsList implements Component {
 	private filteredItems: SettingItem[];
 	private theme: SettingsListTheme;
 	private selectedIndex = 0;
-	private scrollTop = 0;
+	private readonly listWindow = new ListWindow();
 	private listStartY = 0;
 	// A caller can reconcile the displayed item in place without losing the next step in a cycle.
 	private readonly choices = new Map<SettingItem, string>();
@@ -140,17 +142,8 @@ export class SettingsList implements Component {
 		const visibleCount = Math.max(1, this.maxVisible);
 		// Keep the visible window sticky in visual rows (including section headings and separators)
 		// so scrolling across section boundaries moves one line at a time at a constant height.
-		const maxStart = Math.max(0, rows.length - visibleCount);
-		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
 		const selectedRowIndex = rows.findIndex((row) => row.kind === "item" && row.itemIndex === this.selectedIndex);
-		if (selectedRowIndex !== -1) {
-			if (selectedRowIndex < this.scrollTop) this.scrollTop = selectedRowIndex;
-			else if (selectedRowIndex >= this.scrollTop + visibleCount) {
-				this.scrollTop = selectedRowIndex - visibleCount + 1;
-			}
-		}
-		const startRow = this.scrollTop;
-		const endRow = Math.min(startRow + visibleCount, rows.length);
+		const { start: startRow, end: endRow } = this.listWindow.fit(rows.length, visibleCount, selectedRowIndex);
 
 		// Calculate max label width for alignment
 		const maxLabelWidth = Math.min(
@@ -269,7 +262,7 @@ export class SettingsList implements Component {
 		} else if (kb.matches(data, "tui.select.down")) {
 			if (displayItems.length === 0) return;
 			this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
-			if (this.selectedIndex === 0) this.scrollTop = 0;
+			if (this.selectedIndex === 0) this.listWindow.reset();
 		} else if (kb.matches(data, "tui.select.confirm") || (data === " " && !query)) {
 			this.activateItem();
 		} else if (kb.matches(data, "tui.select.cancel")) {
@@ -287,29 +280,17 @@ export class SettingsList implements Component {
 		}
 		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
 		const rows = this.buildRows(displayItems);
-		const visibleCount = Math.max(1, this.maxVisible);
-		if (rows.length <= visibleCount) return false;
-		const maxStart = rows.length - visibleCount;
-		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
-		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
-		const delta = next - prev;
-		if (delta !== 0) {
-			this.scrollTop = next;
-			const windowEnd = next + visibleCount - 1;
-			const localRow = event.y - this.listStartY;
-			const hoveredRow = localRow >= 0 && localRow < visibleCount ? rows[next + localRow] : undefined;
-			if (hoveredRow?.kind === "item") {
-				this.selectedIndex = hoveredRow.itemIndex;
-			} else {
-				const selectedRow = rows.findIndex((row) => row.kind === "item" && row.itemIndex === this.selectedIndex);
-				if (selectedRow < next) {
-					const firstVisible = rows.slice(next, windowEnd + 1).find((row) => row.kind === "item");
-					if (firstVisible) this.selectedIndex = firstVisible.itemIndex;
-				} else if (selectedRow > windowEnd) {
-					const lastVisible = rows.slice(next, windowEnd + 1).findLast((row) => row.kind === "item");
-					if (lastVisible) this.selectedIndex = lastVisible.itemIndex;
-				}
-			}
+		const result = this.listWindow.wheelRows(
+			rows,
+			this.maxVisible,
+			this.selectedIndex,
+			event.direction,
+			event.y - this.listStartY,
+			(row) => (row.kind === "item" ? row.itemIndex : undefined),
+		);
+		if (!result.handled) return false;
+		if (result.changed) {
+			this.selectedIndex = result.selectedIndex;
 			this.requestRender?.();
 		}
 		return true;
@@ -334,8 +315,9 @@ export class SettingsList implements Component {
 	private revealSelectedHeading(displayItems: readonly SettingItem[]): void {
 		const rows = this.buildRows(displayItems);
 		const selectedRow = rows.findIndex((row) => row.kind === "item" && row.itemIndex === this.selectedIndex);
-		if (selectedRow !== -1 && selectedRow < this.scrollTop) {
-			this.scrollTop = selectedRow > 0 && rows[selectedRow - 1]?.kind === "section" ? selectedRow - 1 : selectedRow;
+		if (selectedRow !== -1 && selectedRow < this.listWindow.scrollTop) {
+			this.listWindow.scrollTop =
+				selectedRow > 0 && rows[selectedRow - 1]?.kind === "section" ? selectedRow - 1 : selectedRow;
 		}
 	}
 
@@ -382,7 +364,7 @@ export class SettingsList implements Component {
 	private applyFilter(query: string): void {
 		this.filteredItems = fuzzyFilter(this.items, query, (item) => item.label);
 		this.selectedIndex = 0;
-		this.scrollTop = 0;
+		this.listWindow.reset();
 	}
 
 	private addHintLine(lines: string[], buttons: InlineButton[], width: number): void {
@@ -392,38 +374,19 @@ export class SettingsList implements Component {
 			? `  Type to search · ${this.searchQuery ? "Enter" : "Enter/Space"} to change`
 			: "  Enter/Space to change";
 		if (this.theme.button) {
-			const cancelPill = this.theme.button("Cancel", "Esc");
-			const cancelWidth = visibleWidth(cancelPill);
-			if (cancelWidth >= width) {
-				const truncated = truncateToWidth(cancelPill, width, "");
-				lines.push(truncated);
-				const spanWidth = visibleWidth(truncated);
-				if (spanWidth > 0) {
-					buttons.push({
-						x: 0,
-						y: rowY,
-						width: spanWidth,
-						...(this.theme.buttonHover ? { hoverStyle: this.theme.buttonHover } : {}),
-						onPress: () => this.onCancel(),
-					});
-				}
-				return;
-			}
-			const rightMargin = width - cancelWidth >= 4 ? 2 : 0;
-			const maxPrefixWidth = Math.max(0, width - cancelWidth - rightMargin - 2);
-			const prefixText = maxPrefixWidth > 0 ? truncateToWidth(changeHint, maxPrefixWidth, "…") : "";
-			const prefixWidth = visibleWidth(prefixText);
-			const gap = Math.max(prefixWidth > 0 ? 2 : 0, width - prefixWidth - cancelWidth - rightMargin);
-			const cancelX = prefixWidth + gap;
-			lines.push(`${prefixText ? this.theme.hint(prefixText) : ""}${" ".repeat(gap)}${cancelPill}`);
-			if (cancelX < width && cancelWidth > 0) {
-				buttons.push({
-					x: cancelX,
-					y: rowY,
-					width: Math.min(cancelWidth, width - cancelX),
+			const rowFrame = buildSplitInlineRow(
+				this.theme.hint(changeHint),
+				{
+					text: this.theme.button("Cancel", "Esc"),
 					...(this.theme.buttonHover ? { hoverStyle: this.theme.buttonHover } : {}),
 					onPress: () => this.onCancel(),
-				});
+				},
+				width,
+				{ rightMargin: 2 },
+			);
+			lines.push(rowFrame.lines[0] ?? "");
+			for (const button of getInlineButtons(rowFrame)) {
+				buttons.push({ ...button, y: rowY });
 			}
 			return;
 		}

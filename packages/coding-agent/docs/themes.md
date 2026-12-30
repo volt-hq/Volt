@@ -145,13 +145,13 @@ vim ~/.volt/agent/themes/my-theme.json
 
 - `name` is required and must be unique.
 - `vars` is optional. Define reusable colors here, then reference them in `colors`.
-- `colors` must define all 54 required tokens. `scrollbarThumb`, `searchMatchBg`, and `searchMatchText` are optional and use the fallbacks below.
+- `colors` must define all 54 required tokens. `scrollbarThumb`, `searchMatchBg`, `searchMatchText`, `buttonBg`, and `buttonHoverBg` are optional and use the fallbacks below.
 
 The `$schema` field enables editor auto-completion and validation.
 
 ## Color Tokens
 
-Every theme must define all 54 required color tokens. Fullscreen's optional `scrollbarThumb` and `searchMatchBg` tokens fall back to `selectedBg`; optional `searchMatchText` falls back to `text`. Existing custom themes therefore remain valid. Transcript search renders ordinary matches as underlined `searchMatchText` on `searchMatchBg`, and renders the current match as bold text with that foreground/background pair reversed.
+Every theme must define all 54 required color tokens. Fullscreen's optional `scrollbarThumb`, `searchMatchBg`, and `buttonHoverBg` tokens fall back to `selectedBg`; optional `buttonBg` falls back to `userMessageBg`; optional `searchMatchText` falls back to `text`. Existing custom themes therefore remain valid. Transcript search renders ordinary matches as underlined `searchMatchText` on `searchMatchBg`, and renders the current match as bold text with that foreground/background pair reversed.
 
 ### Core UI (12 colors)
 
@@ -170,7 +170,7 @@ Every theme must define all 54 required color tokens. Fullscreen's optional `scr
 | `text` | Default text (usually `""`) |
 | `thinkingText` | Thinking block text |
 
-### Backgrounds & Content (12 required, 3 optional)
+### Backgrounds & Content (12 required, 5 optional)
 
 | Token | Purpose |
 |-------|---------|
@@ -178,6 +178,8 @@ Every theme must define all 54 required color tokens. Fullscreen's optional `scr
 | `scrollbarThumb` | Fullscreen scrollbar thumb background; optional, falls back to `selectedBg` |
 | `searchMatchBg` | Transcript search match background and current-match text; optional, falls back to `selectedBg` |
 | `searchMatchText` | Transcript search match text and current-match background; optional, falls back to `text` |
+| `buttonBg` | Interactive button surface background at rest; optional, falls back to `userMessageBg` |
+| `buttonHoverBg` | Interactive button background on hover; optional, falls back to `selectedBg` |
 | `userMessageBg` | User message background in `/export` HTML; tints the rule above prompts in the terminal |
 | `userMessageText` | User message text |
 | `customMessageBg` | Extension message background |

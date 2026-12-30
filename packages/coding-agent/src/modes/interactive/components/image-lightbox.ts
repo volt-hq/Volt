@@ -10,15 +10,17 @@ import { readFile } from "node:fs/promises";
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import type { ProjectedEntry, UiNodeStyledText } from "@hansjm10/volt-protocol";
 import {
+	buildInlineRow,
 	type Component,
 	createRenderFrame,
 	getCapabilities,
 	getImageDimensions,
+	getInlineButtons,
 	getKeybindings,
 	Image,
 	type ImageDimensions,
 	type ImagePlacement,
-	type InlineButton,
+	type InlineRowItem,
 	isKeyRelease,
 	type MouseWheelEvent,
 	probeImageBytes,
@@ -294,19 +296,22 @@ export class ImageLightbox implements Component {
 		const metaParts = [item.mimeType, ...(dims ? [`${dims.widthPx}×${dims.heightPx}`] : []), renderMode];
 		const metaRaw = metaParts.join(" · ");
 
-		const footerItems: Array<{ text: string; onPress: () => void }> = [];
+		const footerItems: InlineRowItem[] = [];
 		if (this.items.length > 1) {
 			footerItems.push({
 				text: keyPillButton(primaryKeyText("tui.select.left", { capitalize: true }), "prev"),
+				hoverStyle: pillHoverStyle,
 				onPress: () => this.stepImage(-1),
 			});
 			footerItems.push({
 				text: keyPillButton(primaryKeyText("tui.select.right", { capitalize: true }), "next"),
+				hoverStyle: pillHoverStyle,
 				onPress: () => this.stepImage(1),
 			});
 		}
 		footerItems.push({
 			text: keyPillButton(primaryKeyText("tui.select.cancel", { capitalize: true }), "close"),
+			hoverStyle: pillHoverStyle,
 			onPress: () => this.options.onClose(),
 		});
 		const footerSep = "  ";
@@ -391,29 +396,16 @@ export class ImageLightbox implements Component {
 			}
 		}
 
-		const footerText = truncateToWidth(footerRaw, innerWidth, "…");
-		const footerRow = `${border("│")} ${padRight(footerText, innerWidth)} ${border("│")}`;
+		const footerBuilt = buildInlineRow(footerItems, innerWidth, { separator: footerSep, ellipsis: "…" });
+		const footerRow = `${border("│")} ${padRight(footerBuilt.lines[0] ?? "", innerWidth)} ${border("│")}`;
 		const bottomBorder = border(`╰${"─".repeat(Math.max(0, boxWidth - 2))}╯`);
 
 		const footerRowY = 2 + bodyLines.length;
-		const buttons: InlineButton[] = [];
-		let buttonX = 2;
-		const maxButtonEnd = 2 + innerWidth;
-		for (const entry of footerItems) {
-			if (buttonX >= maxButtonEnd) break;
-			const entryWidth = visibleWidth(entry.text);
-			const spanWidth = Math.min(entryWidth, maxButtonEnd - buttonX);
-			if (spanWidth > 0) {
-				buttons.push({
-					x: buttonX,
-					y: footerRowY,
-					width: spanWidth,
-					hoverStyle: pillHoverStyle,
-					onPress: entry.onPress,
-				});
-			}
-			buttonX += entryWidth + footerSep.length;
-		}
+		const buttons = getInlineButtons(footerBuilt).map((button) => ({
+			...button,
+			x: button.x + 2,
+			y: footerRowY,
+		}));
 		const frame = createRenderFrame([topBorder, metaRow, ...bodyLines, footerRow, bottomBorder], placements);
 		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}

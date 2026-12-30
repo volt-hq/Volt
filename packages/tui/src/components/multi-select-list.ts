@@ -1,5 +1,6 @@
 import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
+import { ListWindow } from "../list-window.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type StyledText, styledTextWidth, truncateStyledText } from "../styled-text.ts";
 import type { Component, Focusable, MouseWheelEvent } from "../tui.ts";
@@ -31,7 +32,7 @@ export class MultiSelectList implements Component, Focusable {
 	private props: MultiSelectListProps;
 	private checked: Set<string>;
 	private cursor = 0;
-	private scrollTop = 0;
+	private readonly listWindow = new ListWindow();
 
 	constructor(theme: SemanticTheme, props: MultiSelectListProps) {
 		this.theme = theme;
@@ -81,30 +82,16 @@ export class MultiSelectList implements Component, Focusable {
 	invalidate(): void {}
 
 	handleWheel(event: MouseWheelEvent): boolean {
-		const count = this.props.items.length;
-		const limit = this.maxVisible();
-		if (count <= limit) return false;
-		const maxStart = count - limit;
-		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
-		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
-		const delta = next - prev;
-		if (delta !== 0) {
-			this.scrollTop = next;
-			this.cursor = Math.max(next, Math.min(next + limit - 1, this.cursor + delta));
-		}
+		const result = this.listWindow.wheel(this.props.items.length, this.maxVisible(), this.cursor, event.direction);
+		if (!result.handled) return false;
+		if (result.changed) this.cursor = result.selectedIndex;
 		return true;
 	}
 
 	render(width: number): RenderFrame {
 		const { items } = this.props;
 		if (items.length === 0) return createRenderFrame([this.theme.muted(truncateToWidth("  No items", width, ""))]);
-		const limit = this.maxVisible();
-		const maxStart = Math.max(0, items.length - limit);
-		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
-		if (this.cursor < this.scrollTop) this.scrollTop = this.cursor;
-		else if (this.cursor >= this.scrollTop + limit) this.scrollTop = this.cursor - limit + 1;
-		const start = this.scrollTop;
-		const end = Math.min(start + limit, items.length);
+		const { start, end } = this.listWindow.fit(items.length, this.maxVisible(), this.cursor);
 		const labelWidth = Math.min(
 			items.reduce((max, item) => Math.max(max, styledTextWidth(item.label)), 0),
 			Math.max(1, Math.floor((width - 6) * 0.6)),

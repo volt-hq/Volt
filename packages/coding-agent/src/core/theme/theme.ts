@@ -28,11 +28,13 @@ export const ThemeJsonSchema = Type.Object({
 		dim: ColorValueSchema,
 		text: ColorValueSchema,
 		thinkingText: ColorValueSchema,
-		// Backgrounds & Content Text (12 required, 3 optional)
+		// Backgrounds & Content Text (12 required, 5 optional)
 		selectedBg: ColorValueSchema,
 		scrollbarThumb: Type.Optional(ColorValueSchema),
 		searchMatchBg: Type.Optional(ColorValueSchema),
 		searchMatchText: Type.Optional(ColorValueSchema),
+		buttonBg: Type.Optional(ColorValueSchema),
+		buttonHoverBg: Type.Optional(ColorValueSchema),
 		userMessageBg: ColorValueSchema,
 		userMessageText: ColorValueSchema,
 		customMessageBg: ColorValueSchema,
@@ -98,6 +100,8 @@ export const THEME_BG_COLOR_KEYS: ReadonlySet<string> = new Set([
 	"selectedBg",
 	"scrollbarThumb",
 	"searchMatchBg",
+	"buttonBg",
+	"buttonHoverBg",
 	"userMessageBg",
 	"customMessageBg",
 	"toolPendingBg",
@@ -106,7 +110,7 @@ export const THEME_BG_COLOR_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 type OptionalThemeColor = "searchMatchText";
-type OptionalThemeBg = "scrollbarThumb" | "searchMatchBg";
+type OptionalThemeBg = "scrollbarThumb" | "searchMatchBg" | "buttonBg" | "buttonHoverBg";
 type ThemeForegrounds = Record<Exclude<ThemeColor, OptionalThemeColor>, ThemeColorValue> &
 	Partial<Record<OptionalThemeColor, ThemeColorValue>>;
 type ThemeBackgrounds = Record<Exclude<ThemeBg, OptionalThemeBg>, ThemeColorValue> &
@@ -116,12 +120,16 @@ export function withThemeColorFallbacks(colors: ThemeJson["colors"]): ThemeJson[
 	scrollbarThumb: ThemeColorValue;
 	searchMatchBg: ThemeColorValue;
 	searchMatchText: ThemeColorValue;
+	buttonBg: ThemeColorValue;
+	buttonHoverBg: ThemeColorValue;
 } {
 	return {
 		...colors,
 		scrollbarThumb: colors.scrollbarThumb ?? colors.selectedBg,
 		searchMatchBg: colors.searchMatchBg ?? colors.selectedBg,
 		searchMatchText: colors.searchMatchText ?? colors.text,
+		buttonBg: colors.buttonBg ?? colors.userMessageBg,
+		buttonHoverBg: colors.buttonHoverBg ?? colors.selectedBg,
 	};
 }
 
@@ -153,6 +161,8 @@ export class Theme {
 			...bgColors,
 			scrollbarThumb: bgColors.scrollbarThumb ?? bgColors.selectedBg,
 			searchMatchBg: bgColors.searchMatchBg ?? bgColors.selectedBg,
+			buttonBg: bgColors.buttonBg ?? bgColors.userMessageBg,
+			buttonHoverBg: bgColors.buttonHoverBg ?? bgColors.selectedBg,
 		};
 		this.resolvedColors = { ...foregrounds, ...backgrounds };
 		this.fgColors = new Map();

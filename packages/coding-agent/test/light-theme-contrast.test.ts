@@ -95,6 +95,11 @@ describe("built-in light theme contrast", () => {
 		expectContrast(theme, "userMessageText", "userMessageBg");
 		expectContrast(theme, "customMessageText", "customMessageBg");
 		expectContrast(theme, "customMessageLabel", "customMessageBg");
+		for (const token of ["accent", "muted", "text"]) {
+			expectContrast(theme, token, "buttonBg");
+			expectContrast(theme, token, "buttonHoverBg");
+		}
+		expect(resolveColor(theme, "borderAccent")).not.toBe(resolveColor(theme, "accent"));
 		for (const surface of ["toolPendingBg", "toolSuccessBg", "toolErrorBg"]) {
 			expectContrast(theme, "toolTitle", surface);
 			expectContrast(theme, "toolTarget", surface);
