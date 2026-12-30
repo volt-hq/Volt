@@ -8819,7 +8819,7 @@
 					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
 				},
 				"input": {
-					"$ref": "#/$defs/EmptyInput"
+					"$ref": "#/$defs/IntentInput.withdraw_queued"
 				}
 			},
 			"additionalProperties": false
@@ -13093,7 +13093,13 @@
 			"additionalProperties": false
 		},
 		"IntentInput.withdraw_queued": {
-			"$ref": "#/$defs/EmptyInput"
+			"type": "object",
+			"properties": {
+				"clientMessageId": {
+					"$ref": "#/$defs/RpcClientMessageId"
+				}
+			},
+			"additionalProperties": false
 		},
 		"IntentName": {
 			"anyOf": [

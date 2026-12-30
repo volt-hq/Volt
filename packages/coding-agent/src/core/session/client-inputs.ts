@@ -404,6 +404,24 @@ export class SessionClientInputs {
 		return { steering: inputs(cleared.steer), followUp: inputs(cleared.followUp) };
 	}
 
+	/**
+	 * Take one queued steering or follow-up input back by its id, with its
+	 * images; the others stay queued in their order. Undefined, with nothing
+	 * changed, when no client has input of that id waiting: it is unknown,
+	 * delivered or being committed, already withdrawn, ambiguous, or the host's.
+	 * Input the conversation gave up is returned also when its withdrawal could
+	 * not be recorded: this is the only copy left of it.
+	 */
+	async withdrawInput(clientMessageId: string): Promise<WithdrawnInput | undefined> {
+		if (this.host.isDisposed() || this.host.isLost()) return undefined;
+		// Input still being admitted can be taken back too.
+		await Promise.allSettled([...this.admissions]);
+		const withdrawn = await this.host.conversation().withdrawInput(clientMessageId);
+		if (!withdrawn) return undefined;
+		const { message, images } = withdrawn.queuedInput;
+		return { text: message, ...(images.length === 0 ? {} : { images: images.map((image) => ({ ...image })) }) };
+	}
+
 	/** Track queued input while its admission commits, so `waitForIdle` joins the turn it starts. */
 	trackQueueAdmission<T>(admission: Promise<T>): Promise<T> {
 		this.admissions.add(admission);

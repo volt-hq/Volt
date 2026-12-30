@@ -2399,6 +2399,16 @@ export class AgentSession {
 		return [...steering, ...followUp];
 	}
 
+	/**
+	 * Take one queued steering or follow-up input back by its client message id,
+	 * with its images. The others stay queued in their order, and the run goes on.
+	 * @returns The input, or undefined when none of that id can be taken back: it is unknown, delivered or being
+	 * committed, already withdrawn, ambiguous, or queued by the host
+	 */
+	withdrawInput(clientMessageId: string): Promise<WithdrawnInput | undefined> {
+		return this._clientInputs.withdrawInput(clientMessageId);
+	}
+
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
 		this._assertNotDisposed();

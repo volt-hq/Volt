@@ -104,6 +104,7 @@ import {
 	type ConversationStreamOptions,
 	type ConversationSummarizer,
 	type ConversationTurnReservation,
+	type ConversationWithdrawnInput,
 	type ConversationWork,
 	type ConversationWorkCheckpoint,
 	type ConversationWorkFinish,
@@ -401,6 +402,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private readonly admitting = new Map<string, Promise<unknown>>();
 	/** Inputs admitted without delivery in this runtime that the host may still deliver. */
 	private readonly undelivered = new Set<string>();
+	/** Input a previous runtime queued that an ambiguous input holds back: queued in the log, not yet in the inbox. */
+	private readonly heldInputs = new Set<string>();
 	/** Entries `prepareDelivery` returned, by prepared delivery, committed with it. */
 	private readonly deliveryEntries = new Map<string, readonly EntryBody[]>();
 	/** Turns whose host input is refused, newest last; changed only in the commit lane. */
@@ -477,6 +480,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			withdrawHostInput: (clientMessageId: string) => this.withdrawHostInput(clientMessageId),
 		});
 		void this.log.lost.then((error) => this.handleLoss(error));
+		const recovery = clientInputRecovery(state);
+		if (recovery.kind === "blocked") {
+			for (const record of recovery.records) this.heldInputs.add(record.clientMessageId);
+		}
 		this.seedRecoveredInputs();
 	}
 
@@ -875,6 +882,53 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	}
 
 	/**
+	 * Withdraw one queued steer or follow-up of a client by its id; the others
+	 * keep their order. It may be leased by a turn that has not begun to commit
+	 * it, or held back by an ambiguous input. Resolves undefined, with nothing
+	 * changed, for any other id: unknown, not queued, delivered or being
+	 * committed, already withdrawn, or queued by the host. Rejects when the
+	 * withdrawal of held input could not be recorded: it stays queued.
+	 */
+	async withdrawInput(clientMessageId: string): Promise<ConversationWithdrawnInput | undefined> {
+		this.assertActive();
+		// Decided in the lane: neither a commit of the input nor the replay of held input can come in between.
+		return await this.enqueueLane(async () => {
+			const record = this.foldState.clientInputs.inputs.get(clientMessageId);
+			const queuedInput = record?.queuedInput;
+			if (record?.state !== "accepted" || queuedInput === undefined || record.origin === "host") return undefined;
+			const recordWithdrawal = async (): Promise<void> => {
+				await this.commitInLane((drafts) => {
+					drafts.add({
+						type: "client_input_state",
+						visibility: "host",
+						payload: { receiptId: record.receiptId, clientMessageId, state: "withdrawn" },
+					});
+				});
+				this.settleWaiter(clientMessageId, { state: "withdrawn" });
+			};
+			if (this.heldInputs.has(clientMessageId)) {
+				await recordWithdrawal();
+				this.heldInputs.delete(clientMessageId);
+				return { queuedInput };
+			}
+			const matches = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>): boolean =>
+				this.deliveryMeta.get(deliveryId)?.clientMessageId === clientMessageId;
+			const [revoked] = [...this.inbox.revoke("steer", matches), ...this.inbox.revoke("followUp", matches)];
+			// A turn is committing it, or a clear took it and has not recorded that yet.
+			if (!revoked) return undefined;
+			// The attempt id stays, as in `clearQueue`: it refuses the commit of a turn that prepared the delivery.
+			this.deliveryMeta.delete(revoked.deliveryId);
+			this.publishQueue();
+			try {
+				await recordWithdrawal();
+			} catch (error) {
+				return { queuedInput, unrecorded: toError(error) };
+			}
+			return { queuedInput };
+		});
+	}
+
+	/**
 	 * Record a client input's outcome without delivering it: the host handled
 	 * it (`completed`), rejected it (`failed`), or took it back (`withdrawn`).
 	 */
@@ -1151,6 +1205,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private seedRecoveredInputs(): void {
 		const recovery = clientInputRecovery(this.foldState);
 		if (recovery.kind !== "replay") return;
+		this.heldInputs.clear();
 		const pending = new Set([...this.deliveryMeta.values()].map((meta) => meta.clientMessageId));
 		for (const record of recovery.records) {
 			const queued = record.queuedInput;
