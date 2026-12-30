@@ -1,4 +1,5 @@
 import { fuzzyFilter } from "../fuzzy.ts";
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import type { Component } from "../tui.ts";
@@ -91,11 +92,12 @@ export class SettingsList implements Component {
 			return this.submenuComponent.render(width);
 		}
 
-		return createRenderFrame(this.renderMainList(width));
+		return this.renderMainList(width);
 	}
 
-	private renderMainList(width: number): string[] {
+	private renderMainList(width: number): RenderFrame {
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 
 		if (this.searchEnabled && this.searchInput) {
 			for (const line of this.searchInput.render(width).lines) lines.push(line);
@@ -107,14 +109,14 @@ export class SettingsList implements Component {
 			if (this.searchEnabled) {
 				this.addHintLine(lines, width);
 			}
-			return lines;
+			return createRenderFrame(lines);
 		}
 
 		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
 		if (displayItems.length === 0) {
 			lines.push(truncateToWidth(this.theme.hint("  No matching settings"), width));
 			this.addHintLine(lines, width);
-			return lines;
+			return createRenderFrame(lines);
 		}
 
 		// Calculate visible range with scrolling
@@ -157,7 +159,24 @@ export class SettingsList implements Component {
 
 			const valueText = this.theme.value(truncateToWidth(item.currentValue, valueMaxWidth, ""), isSelected);
 
-			lines.push(truncateToWidth(prefix + labelText + separator + valueText, width));
+			const rowY = lines.length;
+			const rendered = truncateToWidth(prefix + labelText + separator + valueText, width);
+			lines.push(rendered);
+			const rowWidth = Math.min(width, visibleWidth(rendered));
+			if (rowWidth > 0) {
+				buttons.push({
+					x: 0,
+					y: rowY,
+					width: rowWidth,
+					onPress: () => {
+						const currentList = this.searchEnabled ? this.filteredItems : this.items;
+						const currentIndex = currentList.indexOf(item);
+						if (currentIndex === -1) return;
+						this.selectedIndex = currentIndex;
+						this.activateItem();
+					},
+				});
+			}
 		}
 
 		// Add scroll indicator if needed
@@ -179,7 +198,8 @@ export class SettingsList implements Component {
 		// Add hint
 		this.addHintLine(lines, width);
 
-		return lines;
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	handleInput(data: string): void {

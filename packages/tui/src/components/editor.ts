@@ -1,5 +1,11 @@
-import { type AutocompleteProvider, type AutocompleteSuggestions, extractPathPrefix } from "../autocomplete.ts";
+import {
+	type AutocompleteItem,
+	type AutocompleteProvider,
+	type AutocompleteSuggestions,
+	extractPathPrefix,
+} from "../autocomplete.ts";
 import type { EditorComponent } from "../editor-component.ts";
+import { getInlineButtons, type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { decodePrintableKey, matchesKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
@@ -658,7 +664,10 @@ export class Editor implements Component, Focusable {
 		}
 
 		// Add autocomplete list if active
+		const autocompleteButtons: InlineButton[] = [];
 		if (this.autocompleteState && this.autocompleteList) {
+			const startY = result.length;
+			const offsetX = 1 + leftPadding.length;
 			const autocompleteResult = this.autocompleteList.render(contentWidth);
 			for (const line of autocompleteResult.lines) {
 				const lineWidth = visibleWidth(line);
@@ -666,9 +675,18 @@ export class Editor implements Component, Focusable {
 				// Indent by 1 to align with the box interior
 				result.push(` ${leftPadding}${line}${linePadding}${rightPadding} `);
 			}
+			for (const button of getInlineButtons(autocompleteResult)) {
+				const x = Math.max(offsetX, button.x + offsetX);
+				const maxEnd = Math.min(width, offsetX + contentWidth);
+				const end = Math.min(maxEnd, button.x + offsetX + button.width);
+				if (end > x) {
+					autocompleteButtons.push({ ...button, x, y: button.y + startY, width: end - x });
+				}
+			}
 		}
 
-		return createRenderFrame(result);
+		const frame = createRenderFrame(result);
+		return autocompleteButtons.length > 0 ? withInlineButtons(frame, autocompleteButtons) : frame;
 	}
 
 	handleInput(data: string): void {
@@ -770,27 +788,8 @@ export class Editor implements Component, Focusable {
 
 			if (tab || kb.matches(data, "tui.select.confirm")) {
 				const selected = this.autocompleteList.getSelectedItem();
-				if (selected && this.autocompleteProvider) {
-					this.pushUndoSnapshot();
-					this.lastAction = null;
-					const result = this.autocompleteProvider.applyCompletion(
-						this.state.lines,
-						this.state.cursorLine,
-						this.state.cursorCol,
-						selected,
-						this.autocompletePrefix,
-					);
-					this.state.lines = result.lines;
-					this.state.cursorLine = result.cursorLine;
-					this.setCursorCol(result.cursorCol);
-
-					// Only confirming a slash command falls through to submit.
-					const submit = !tab && this.autocompletePrefix.startsWith("/");
-					this.cancelAutocomplete();
-					if (!submit) {
-						if (this.onChange) this.onChange(this.getText());
-						return;
-					}
+				if (selected && this.applyAutocompleteSelection(selected, tab)) {
+					return;
 				}
 			}
 		}
@@ -2343,9 +2342,41 @@ export class Editor implements Component, Focusable {
 		return this.state.cursorLine === line && this.state.cursorCol === col && this.getText() === text;
 	}
 
+	/** Returns true if completion was handled without falling through to submit. */
+	private applyAutocompleteSelection(selected: AutocompleteItem, tab: boolean): boolean {
+		if (!this.autocompleteProvider || this.autocompletePrefix === undefined) return false;
+		this.pushUndoSnapshot();
+		this.lastAction = null;
+		const result = this.autocompleteProvider.applyCompletion(
+			this.state.lines,
+			this.state.cursorLine,
+			this.state.cursorCol,
+			selected,
+			this.autocompletePrefix,
+		);
+		this.state.lines = result.lines;
+		this.state.cursorLine = result.cursorLine;
+		this.setCursorCol(result.cursorCol);
+
+		// Only confirming a slash command falls through to submit.
+		const submit = !tab && this.autocompletePrefix.startsWith("/");
+		this.cancelAutocomplete();
+		if (!submit) {
+			if (this.onChange) this.onChange(this.getText());
+			return true;
+		}
+		return false;
+	}
+
 	private applyAutocompleteSuggestions(suggestions: AutocompleteSuggestions, state: "regular" | "force"): void {
 		this.autocompletePrefix = suggestions.prefix;
 		this.autocompleteList = this.createAutocompleteList(suggestions.prefix, suggestions.items);
+		const list = this.autocompleteList;
+		list.onSelect = (selected) => {
+			if (this.autocompleteList !== list || this.autocompletePrefix === undefined) return;
+			this.applyAutocompleteSelection(selected, true);
+			this.tui.requestRender();
+		};
 
 		const bestMatchIndex = this.getBestAutocompleteMatchIndex(suggestions.items, suggestions.prefix);
 		if (bestMatchIndex >= 0) {

@@ -1,3 +1,4 @@
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type SemanticToken, sanitizeText } from "../styled-text.ts";
@@ -64,6 +65,7 @@ export class ActionBar implements Component, Focusable {
 
 	render(width: number): RenderFrame {
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 		let line = "";
 		let lineWidth = 0;
 		for (const action of this.props.actions) {
@@ -79,11 +81,30 @@ export class ActionBar implements Component, Focusable {
 				line += ACTION_GAP;
 				lineWidth += ACTION_GAP.length;
 			}
+			const startCol = lineWidth;
+			const actionId = action.id;
 			line += this.styleAction(action, label);
 			lineWidth += labelWidth;
+			if (!action.disabled && width > startCol) {
+				const buttonWidth = Math.min(labelWidth, width - startCol);
+				if (buttonWidth > 0) {
+					buttons.push({
+						x: startCol,
+						y: lines.length,
+						width: buttonWidth,
+						onPress: () => {
+							const current = this.props.actions.find((candidate) => candidate.id === actionId);
+							if (!current || current.disabled) return;
+							this.selectedId = actionId;
+							this.onAction?.(actionId);
+						},
+					});
+				}
+			}
 		}
 		if (lineWidth > 0) lines.push(line);
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	private styleAction(action: ActionItem, label: string): string {

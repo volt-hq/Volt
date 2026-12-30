@@ -36,6 +36,7 @@ import {
 	truncateToWidth,
 	type ViewReconciler,
 	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
@@ -91,6 +92,8 @@ export interface ToolCardProps {
 	readonly expandHint?: boolean;
 	/** The call runs a shell command: the title's code shows highlighted as Bash. */
 	readonly shellTitle?: boolean;
+	/** Toggle this card's expanded state when the expand hint is clicked. */
+	readonly onToggleExpand?: () => void;
 }
 
 /** Narrowest title, in cells, the header keeps beside the activity and elapsed time before it moves them below. */
@@ -299,7 +302,15 @@ export class ToolCard implements Component {
 		const contentWidth = Math.max(1, width - 1 - CONTENT_INDENT.length);
 		const content = [(expanded ? this.expandedContent : this.collapsedContent).render(contentWidth)];
 		if (expandHint && !expanded && (presentation.body?.length ?? 0) > 0) {
-			content.push(createRenderFrame([truncateToWidth(keyHint("app.tools.expand", "to expand"), contentWidth, "")]));
+			const hintLine = truncateToWidth(keyHint("app.tools.expand", "to expand"), contentWidth, "");
+			const hintFrame = createRenderFrame([hintLine]);
+			const hintWidth = visibleWidth(hintLine);
+			const toggle = this.props.onToggleExpand;
+			content.push(
+				toggle && hintWidth > 0
+					? withInlineButtons(hintFrame, [{ x: 0, y: 0, width: hintWidth, onPress: toggle }])
+					: hintFrame,
+			);
 		}
 		content.push(this.extras.render(contentWidth));
 		const frame = prefixRenderFrame(concatRenderFrames(content), CONTENT_INDENT);

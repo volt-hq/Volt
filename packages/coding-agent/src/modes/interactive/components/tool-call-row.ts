@@ -37,6 +37,8 @@ export interface ToolCallRowOptions {
 	readonly intents?: UiIntentSink;
 	/** The row's rendered content changed: its state, time, images, work, expansion, or card. */
 	readonly onChange?: () => void;
+	/** Toggle this card's expanded state when the expand hint is clicked. */
+	readonly onToggleExpand?: () => void;
 }
 
 /** How the call is now. */
@@ -126,6 +128,11 @@ export class ToolCallRow implements Component {
 	get expandable(): boolean {
 		const presentation = this.current.presentation;
 		return presentation?.hidden !== true && (presentation?.body?.length ?? 0) > 0;
+	}
+
+	/** Whether this row is currently expanded. */
+	get isExpanded(): boolean {
+		return this.expanded;
 	}
 
 	/** The same captioned images draw beneath the card or stand for it in a folded turn. */
@@ -274,6 +281,7 @@ export class ToolCallRow implements Component {
 			...(elapsedMs === undefined ? {} : { elapsedMs }),
 			images: this.showImages && !this.gallery ? this.images() : [],
 			...(work.length === 0 ? {} : { work }),
+			...(this.options.onToggleExpand === undefined ? {} : { onToggleExpand: this.options.onToggleExpand }),
 		};
 	}
 

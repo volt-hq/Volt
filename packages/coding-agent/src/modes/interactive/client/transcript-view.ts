@@ -130,6 +130,8 @@ export interface TranscriptViewHost {
 	workNoticeShown(): void;
 	/** Whether fullscreen folds finished turns now. */
 	collapseFinishedTurns(): boolean;
+	/** Expand or collapse finished turns. */
+	toggleTurns?(): void;
 }
 
 /** The assistant messages of one turn, up to the one that ended it. */
@@ -583,12 +585,15 @@ export class TranscriptView {
 		) {
 			return shown;
 		}
-		return new TurnSummaryComponent({
-			...(durationMs === undefined ? {} : { durationMs }),
-			toolCalls: turn.toolCalls,
-			failedToolCalls: turn.failedToolCalls,
-			expandHint,
-		});
+		return new TurnSummaryComponent(
+			{
+				...(durationMs === undefined ? {} : { durationMs }),
+				toolCalls: turn.toolCalls,
+				failedToolCalls: turn.failedToolCalls,
+				expandHint,
+			},
+			this.host.toggleTurns ? () => this.host.toggleTurns?.() : undefined,
+		);
 	}
 
 	/** A folded turn's reply as the fold shows it: its text, without its thinking. */
@@ -1034,6 +1039,10 @@ export class TranscriptView {
 			imageWidthCells: this.host.imageWidthCells(),
 			work: () => this.host.toolCallWork(toolCallId),
 			onChange: () => this.container.markDirty(row),
+			onToggleExpand: () => {
+				row.setExpanded(!row.isExpanded);
+				this.host.ui.requestRender();
+			},
 		});
 		this.tools.set(toolCallId, row);
 		this.addExpandable(row, {

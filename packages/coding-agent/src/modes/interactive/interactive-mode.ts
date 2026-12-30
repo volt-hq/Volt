@@ -808,6 +808,10 @@ export class InteractiveMode {
 		onCancel: (workId) => this.cancelWorkInTab(workId),
 		onDetail: () => this.showWorkInspector(this.workTab?.workId),
 		onToggleFollow: () => this.workTab?.toggleFollow(),
+		onNextTab: () => {
+			const next = this.nextWorkTab();
+			if (next !== undefined) this.selectWorkTab(next);
+		},
 	});
 	private unsubscribeWorkSource: (() => void) | undefined;
 
@@ -1035,6 +1039,7 @@ export class InteractiveMode {
 			pendingShellRows: this.pendingShellRows,
 			workNoticeShown: () => this.updatePendingMessagesDisplay(),
 			collapseFinishedTurns: () => this.settingsManager.getCollapseFinishedTurns() && !this.finishedTurnsExpanded,
+			toggleTurns: () => this.toggleFinishedTurns(),
 		});
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
@@ -1071,6 +1076,7 @@ export class InteractiveMode {
 		this.imageAttachmentStrip = new ImageAttachmentStrip({
 			getAttachments: () => this.draftImages.activeInText(this.editor.getText()),
 			isVisible: () => this.offersImageAttachments(),
+			onInspect: (attachmentIndex) => this.showImageLightbox(attachmentIndex),
 		});
 		this.planStatus = new PlanStatusComponent(this.planning(), {
 			getTerminalRows: () => this.ui.terminal.rows,
@@ -1103,6 +1109,11 @@ export class InteractiveMode {
 		this.footer = new FooterComponent(
 			() => this.footerViewModel(),
 			() => this.ui.requestRender(),
+			{
+				onSelectModel: () => this.runKeyAction(() => this.handleModelCommand()),
+				onCycleThinking: () => this.runKeyAction(() => this.cycleThinkingLevel()),
+				onToggleFast: () => this.runKeyAction(() => this.handleFastCommand("")),
+			},
 		);
 		this.footerContainer.addChild(this.footer);
 		const workTabStatus = new WorkTabStatus(
@@ -6685,24 +6696,28 @@ export class InteractiveMode {
 	}
 
 	/** Open the high-quality image lightbox over the conversation, or focus it when open. */
-	private showImageLightbox(): void {
+	private showImageLightbox(initialDraftIndex?: number): void {
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.imageLightboxOverlay) {
 			this.imageLightboxOverlay.focus();
 			return;
 		}
-		const items = collectLightboxImages(
-			this.store.transcript(),
-			this.draftImages.activeInText(this.editor.getText()),
-		);
+		const draftAttachments = this.draftImages.activeInText(this.editor.getText());
+		const items = collectLightboxImages(this.store.transcript(), draftAttachments);
 		if (items.length === 0) {
 			this.showStatus("No images in this conversation or draft to inspect");
 			return;
 		}
+		const draftOffset = Math.max(0, items.length - draftAttachments.length);
+		const initialIndex =
+			initialDraftIndex !== undefined && initialDraftIndex >= 0 && initialDraftIndex < draftAttachments.length
+				? draftOffset + initialDraftIndex
+				: undefined;
 		let closed = false;
 		let overlay: OverlayHandle | undefined;
 		const lightbox = new ImageLightbox({
 			items,
+			...(initialIndex === undefined ? {} : { initialIndex }),
 			getMaxHeight: () => Math.max(6, Math.floor(this.ui.terminal.rows * 0.92) - 2),
 			requestRender: () => this.ui.requestRender(),
 			onClose: () => close(),

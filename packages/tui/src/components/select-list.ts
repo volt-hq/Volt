@@ -1,3 +1,4 @@
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import type { Component } from "../tui.ts";
@@ -91,13 +92,31 @@ export class SelectList implements Component {
 		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredItems.length);
 
 		// Render visible items
+		const buttons: InlineButton[] = [];
 		for (let i = startIndex; i < endIndex; i++) {
 			const item = this.filteredItems[i];
 			if (!item) continue;
 
 			const isSelected = i === this.selectedIndex;
 			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
-			lines.push(this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth));
+			const rowY = lines.length;
+			const rendered = this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth);
+			lines.push(rendered);
+			const rowWidth = Math.min(width, visibleWidth(rendered));
+			if (rowWidth > 0) {
+				buttons.push({
+					x: 0,
+					y: rowY,
+					width: rowWidth,
+					onPress: () => {
+						const currentIndex = this.filteredItems.indexOf(item);
+						if (currentIndex === -1) return;
+						this.selectedIndex = currentIndex;
+						this.notifySelectionChange();
+						this.onSelect?.(item);
+					},
+				});
+			}
 		}
 
 		// Add scroll indicators if needed
@@ -107,7 +126,8 @@ export class SelectList implements Component {
 			lines.push(this.theme.scrollInfo(truncateToWidth(scrollText, width - 2, "")));
 		}
 
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	handleInput(keyData: string): void {

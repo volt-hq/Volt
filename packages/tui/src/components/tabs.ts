@@ -1,4 +1,5 @@
 import { type FocusDirection, type FocusScope, isFocusScope } from "../focus.ts";
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { concatRenderFrames, createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type StyledText, truncateStyledText } from "../styled-text.ts";
@@ -106,13 +107,14 @@ export class Tabs implements Component, Focusable, FocusScope {
 	}
 
 	render(width: number): RenderFrame {
-		const strip = this.renderStrip(width);
+		const stripFrame = this.renderStrip(width);
+		const rule = createRenderFrame([this.theme.muted("─".repeat(Math.max(0, width)))]);
+		const header = concatRenderFrames([stripFrame, rule]);
 		const content = this.activeContent();
-		const header = createRenderFrame([strip, this.theme.muted("─".repeat(Math.max(0, width)))]);
 		return content ? concatRenderFrames([header, content.render(width)]) : header;
 	}
 
-	private renderStrip(width: number): string {
+	private renderStrip(width: number): RenderFrame {
 		const { tabs } = this.props;
 		const activeIndex = tabs.findIndex((tab) => tab.id === this.activeId);
 		const labels = tabs.map((tab, index) => {
@@ -131,8 +133,30 @@ export class Tabs implements Component, Focusable, FocusScope {
 			(start > 0 ? 2 : 0);
 		while (first < activeIndex && stripWidth(first) > width) first++;
 		const separator = this.theme.muted(TAB_SEPARATOR);
+		const buttons: InlineButton[] = [];
+		let x = first > 0 ? 2 : 0;
+		for (let index = first; index < tabs.length; index++) {
+			if (index > first) x += TAB_SEPARATOR.length;
+			if (x >= width) break;
+			const tab = tabs[index]!;
+			const labelWidth = visibleWidth(labels[index]!);
+			const spanWidth = Math.min(labelWidth, Math.max(0, width - x));
+			if (spanWidth > 0) {
+				const tabId = tab.id;
+				buttons.push({
+					x,
+					y: 0,
+					width: spanWidth,
+					onPress: () => {
+						this.selectTab(tabId);
+					},
+				});
+			}
+			x += labelWidth;
+		}
 		const strip = (first > 0 ? this.theme.muted("… ") : "") + labels.slice(first).join(separator);
-		return truncateToWidth(strip, width, this.theme.muted("…"));
+		const frame = createRenderFrame([truncateToWidth(strip, width, this.theme.muted("…"))]);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	private resolveActive(preferred: string | undefined): string | undefined {

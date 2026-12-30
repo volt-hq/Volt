@@ -10,8 +10,11 @@ import {
 	type Component,
 	createRenderFrame,
 	type Focusable,
+	type InlineButton,
 	type RenderFrame,
 	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
@@ -22,6 +25,7 @@ export interface TranscriptViewerActions {
 	toggleToolOutput(): void;
 	toggleThinking(): void;
 	toggleTurns(): void;
+	openSearch?(): void;
 }
 
 export class TranscriptViewerBar implements Component, Focusable {
@@ -46,14 +50,33 @@ export class TranscriptViewerBar implements Component, Focusable {
 	}
 
 	render(width: number): RenderFrame {
-		const hints = [
-			theme.bold("Transcript"),
-			`${keyText("tui.select.cancel")} close`,
-			`${keyText("tui.altScreen.search")} find`,
-			`${keyText("app.tools.expand")} tool output`,
-			`${keyText("app.thinking.toggle")} thinking`,
-			`${keyText("app.turns.expand")} turns`,
+		const maxWidth = Math.max(1, width);
+		const separator = " · ";
+		const hints: Array<{ text: string; onPress?: () => void }> = [
+			{ text: theme.bold("Transcript") },
+			{ text: `${keyText("tui.select.cancel")} close`, onPress: () => this.actions.close() },
+			{
+				text: `${keyText("tui.altScreen.search")} find`,
+				...(this.actions.openSearch ? { onPress: () => this.actions.openSearch?.() } : {}),
+			},
+			{ text: `${keyText("app.tools.expand")} tool output`, onPress: () => this.actions.toggleToolOutput() },
+			{ text: `${keyText("app.thinking.toggle")} thinking`, onPress: () => this.actions.toggleThinking() },
+			{ text: `${keyText("app.turns.expand")} turns`, onPress: () => this.actions.toggleTurns() },
 		];
-		return createRenderFrame([truncateToWidth(theme.fg("dim", hints.join(" · ")), Math.max(1, width))]);
+		const buttons: InlineButton[] = [];
+		let x = 0;
+		for (const [index, hint] of hints.entries()) {
+			if (index > 0) x += separator.length;
+			if (x >= maxWidth) break;
+			const hintWidth = visibleWidth(hint.text);
+			const spanWidth = Math.min(hintWidth, maxWidth - x);
+			if (hint.onPress && spanWidth > 0) {
+				buttons.push({ x, y: 0, width: spanWidth, onPress: hint.onPress });
+			}
+			x += hintWidth;
+		}
+		const line = hints.map((hint) => hint.text).join(separator);
+		const frame = createRenderFrame([truncateToWidth(theme.fg("dim", line), maxWidth)]);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 }

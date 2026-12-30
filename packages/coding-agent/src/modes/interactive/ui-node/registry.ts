@@ -44,6 +44,7 @@ import {
 	type FormProps,
 	getCapabilities,
 	getImageDimensions,
+	getInlineButtons,
 	Image,
 	Markdown,
 	ProgressBar,
@@ -60,6 +61,7 @@ import {
 	ViewReconciler,
 	ViewRegistry,
 	visibleWidth,
+	withInlineButtons,
 	wrapStyledText,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
@@ -170,9 +172,12 @@ class ListView implements Component {
 			const frame = prefixRenderFrame(item.render(Math.max(1, width - marker.length)), indent);
 			const [first, ...rest] = frame.lines;
 			if (first === undefined) return;
-			frames.push(
-				createRenderFrame([`${this.semantic.muted(marker)}${first.slice(indent.length)}`, ...rest], frame.images),
+			const raw = createRenderFrame(
+				[`${this.semantic.muted(marker)}${first.slice(indent.length)}`, ...rest],
+				frame.images,
 			);
+			const buttons = getInlineButtons(frame);
+			frames.push(buttons.length > 0 ? withInlineButtons(raw, buttons) : raw);
 		});
 		return concatRenderFrames(frames);
 	}

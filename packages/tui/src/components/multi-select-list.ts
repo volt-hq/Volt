@@ -1,3 +1,4 @@
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type StyledText, styledTextWidth, truncateStyledText } from "../styled-text.ts";
@@ -87,6 +88,7 @@ export class MultiSelectList implements Component, Focusable {
 			Math.max(1, Math.floor((width - 6) * 0.6)),
 		);
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 		for (let index = start; index < end; index++) {
 			const item = items[index]!;
 			const box = this.checked.has(item.value) ? "[x] " : "[ ] ";
@@ -94,19 +96,39 @@ export class MultiSelectList implements Component, Focusable {
 			const token = item.disabled ? "muted" : current ? "accent" : "text";
 			const prefix = `${selectionMarker(this.theme, current)}${this.theme[token](box)}`;
 			const available = Math.max(1, width - 6);
+			const rowY = lines.length;
+			let rawLine: string;
 			if (!item.description || available - labelWidth < 12) {
-				lines.push(prefix + truncateStyledText(item.label, available, this.theme, token));
-				continue;
+				rawLine = prefix + truncateStyledText(item.label, available, this.theme, token);
+			} else {
+				const label = truncateStyledText(item.label, labelWidth, this.theme, token);
+				const padding = " ".repeat(Math.max(0, labelWidth - visibleWidth(label)) + 2);
+				const description = truncateStyledText(item.description, available - labelWidth - 2, this.theme, "muted");
+				rawLine = `${prefix}${label}${padding}${description}`;
 			}
-			const label = truncateStyledText(item.label, labelWidth, this.theme, token);
-			const padding = " ".repeat(Math.max(0, labelWidth - visibleWidth(label)) + 2);
-			const description = truncateStyledText(item.description, available - labelWidth - 2, this.theme, "muted");
-			lines.push(`${prefix}${label}${padding}${description}`);
+			const rendered = truncateToWidth(rawLine, width, "");
+			lines.push(rendered);
+			const rowWidth = Math.min(width, visibleWidth(rendered));
+			if (!item.disabled && rowWidth > 0) {
+				const value = item.value;
+				buttons.push({
+					x: 0,
+					y: rowY,
+					width: rowWidth,
+					onPress: () => {
+						const currentIndex = this.props.items.findIndex((candidate) => candidate.value === value);
+						if (currentIndex === -1 || this.props.items[currentIndex]!.disabled) return;
+						this.cursor = currentIndex;
+						this.toggleCurrent();
+					},
+				});
+			}
 		}
 		if (start > 0 || end < items.length) {
 			lines.push(this.theme.muted(truncateToWidth(`  (${this.cursor + 1}/${items.length})`, width, "")));
 		}
-		return createRenderFrame(lines.map((line) => truncateToWidth(line, width, "")));
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	private maxVisible(): number {
