@@ -1,11 +1,13 @@
-import type { ClientWorkItem } from "@hansjm10/volt-protocol";
+import type { ClientWorkItem, RpcCatalogModel } from "@hansjm10/volt-protocol";
 import { createRenderFrame, setKeybindings, TuiAltScreen, VStack } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import type { UserInputRequest, UserInputResponse } from "../src/core/user-input.ts";
+import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
 import { ImageLightbox } from "../src/modes/interactive/components/image-lightbox.ts";
+import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
 import { ThinkingLevelPicker } from "../src/modes/interactive/components/thinking-level-picker.ts";
 import { UserInputDialog } from "../src/modes/interactive/components/user-input-dialog.ts";
 import {
@@ -383,6 +385,97 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			expect(onCancel).toHaveBeenCalledTimes(1);
 			overlay.hide();
 		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("ModelSelectorComponent switches scope and selects clicked models", async () => {
+		const models: RpcCatalogModel[] = [
+			{
+				provider: "anthropic",
+				id: "claude-opus-4",
+				name: "Claude Opus 4",
+				reasoning: true,
+				availableThinkingLevels: ["off", "high"],
+				contextWindow: 200_000,
+			} as RpcCatalogModel,
+			{
+				provider: "openai-codex",
+				id: "gpt-5",
+				name: "GPT 5",
+				reasoning: true,
+				availableThinkingLevels: ["low", "high"],
+				contextWindow: 200_000,
+			} as RpcCatalogModel,
+		];
+		const selected: string[] = [];
+		const terminal = new VirtualTerminal(80, 20);
+		const tui = new TuiAltScreen(terminal);
+		const selector = new ModelSelectorComponent(
+			tui,
+			{
+				models,
+				scoped: [{ provider: "anthropic", modelId: "claude-opus-4" }],
+				current: { provider: "anthropic", modelId: "claude-opus-4" },
+			},
+			(model) => selected.push(`${model.provider}/${model.id}`),
+			() => {},
+		);
+		tui.setLayoutRoot(selector);
+		tui.setFocus(selector);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+			// Starts in "scoped" view: only claude-opus-4 is listed.
+			expect(lines.some((line) => line.includes("gpt-5"))).toBe(false);
+
+			// Click "all" in the scope bar to reveal gpt-5.
+			const scopeRow = lines.findIndex((line) => line.includes("Scope: all | scoped"));
+			expect(scopeRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[scopeRow]!.indexOf("all") + 1, scopeRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			const gptRow = lines.findIndex((line) => line.includes("gpt-5"));
+			expect(gptRow).toBeGreaterThanOrEqual(0);
+
+			// Click gpt-5 row to select it.
+			click(terminal, lines[gptRow]!.indexOf("gpt-5") + 1, gptRow);
+			expect(selected).toEqual(["openai-codex/gpt-5"]);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("ExtensionSelectorComponent selects clicked options and handles cancel hint click", async () => {
+		const selected: string[] = [];
+		const cancelled = vi.fn();
+		const terminal = new VirtualTerminal(80, 16);
+		const tui = new TuiAltScreen(terminal);
+		const selector = new ExtensionSelectorComponent(
+			"Choose an option",
+			["First choice", "Second choice", "Third choice"],
+			(option) => selected.push(option),
+			cancelled,
+			{ tui },
+		);
+		tui.setLayoutRoot(selector);
+		tui.setFocus(selector);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const lines = terminal.getViewport();
+			const secondRow = lines.findIndex((line) => line.includes("Second choice"));
+			expect(secondRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[secondRow]!.indexOf("Second choice") + 1, secondRow);
+			expect(selected).toEqual(["Second choice"]);
+
+			const cancelRow = lines.findIndex((line) => line.includes("cancel"));
+			expect(cancelRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[cancelRow]!.indexOf("cancel") + 1, cancelRow);
+			expect(cancelled).toHaveBeenCalledTimes(1);
+		} finally {
+			selector.dispose();
 			tui.stop({ preserveScreen: true });
 		}
 	});

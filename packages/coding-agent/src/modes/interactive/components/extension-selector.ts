@@ -3,8 +3,22 @@
  * Displays a list of string options with keyboard navigation.
  */
 
-import { Container, getKeybindings, Spacer, Text, type TUI } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	Container,
+	createRenderFrame,
+	getKeybindings,
+	type InlineButton,
+	type RenderFrame,
+	Spacer,
+	Text,
+	type TUI,
+	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
+} from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
+import { stripAnsi } from "../../../utils/ansi.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
@@ -84,21 +98,53 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		this.listContainer = new Container();
 		this.addChild(this.listContainer);
 		this.addChild(new Spacer(1));
-		this.addChild(
-			new Text(
-				rawKeyHint("↑↓", "navigate") +
-					"  " +
-					keyHint("tui.select.confirm", "select") +
-					"  " +
-					keyHint("tui.select.cancel", "cancel"),
-				1,
-				0,
-			),
-		);
+		this.addChild({
+			invalidate() {},
+			render: (width: number): RenderFrame => this.renderHints(width),
+		});
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 
 		this.updateList();
+	}
+
+	private renderHints(width: number): RenderFrame {
+		const maxInner = Math.max(0, width - 2);
+		const parts: Array<{ text: string; onPress?: () => void }> = [
+			{ text: rawKeyHint("↑↓", "navigate") },
+			{
+				text: keyHint("tui.select.confirm", "select"),
+				onPress: () => {
+					this.onInput?.();
+					const selected = this.options[this.selectedIndex];
+					if (selected) this.onSelectCallback(selected);
+				},
+			},
+			{
+				text: keyHint("tui.select.cancel", "cancel"),
+				onPress: () => {
+					this.onInput?.();
+					this.onCancelCallback();
+				},
+			},
+		];
+		const sep = "  ";
+		const buttons: InlineButton[] = [];
+		let x = 1;
+		const maxEnd = 1 + maxInner;
+		for (const [index, part] of parts.entries()) {
+			if (index > 0) x += sep.length;
+			if (x >= maxEnd) break;
+			const partWidth = visibleWidth(part.text);
+			const spanWidth = Math.min(partWidth, maxEnd - x);
+			if (part.onPress && spanWidth > 0) {
+				buttons.push({ x, y: 0, width: spanWidth, onPress: part.onPress });
+			}
+			x += partWidth;
+		}
+		const line = ` ${truncateToWidth(parts.map((part) => part.text).join(sep), maxInner, "")}`;
+		const frame = createRenderFrame([line]);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	showEntries(count: number): void {
@@ -118,11 +164,33 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		const endIndex = Math.min(startIndex + this.maxVisible, total);
 
 		for (let i = startIndex; i < endIndex; i++) {
+			const option = this.options[i]!;
 			const isSelected = i === this.selectedIndex;
 			const text = isSelected
-				? theme.fg("accent", "→ ") + theme.fg("accent", this.options[i])
-				: `  ${theme.fg("text", this.options[i])}`;
-			this.listContainer.addChild(new Text(text, 1, 0));
+				? theme.fg("accent", "→ ") + theme.fg("accent", option)
+				: `  ${theme.fg("text", option)}`;
+			const rowText = new Text(text, 1, 0);
+			const rowComponent: Component = {
+				invalidate: () => rowText.invalidate(),
+				render: (width: number): RenderFrame => {
+					const frame = rowText.render(width);
+					const buttons: InlineButton[] = [];
+					const onPress = () => {
+						this.onInput?.();
+						const currentIndex = this.options.indexOf(option);
+						if (currentIndex === -1) return;
+						this.selectedIndex = currentIndex;
+						this.updateList();
+						this.onSelectCallback(option);
+					};
+					for (let y = 0; y < frame.lines.length; y++) {
+						const endX = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
+						if (endX > 1) buttons.push({ x: 1, y, width: endX - 1, onPress });
+					}
+					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+				},
+			};
+			this.listContainer.addChild(rowComponent);
 		}
 
 		// Show a position indicator when the list is scrolled/windowed.

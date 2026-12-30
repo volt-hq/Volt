@@ -1,15 +1,23 @@
 import type { RpcCatalogModel, ScopedModel } from "@hansjm10/volt-protocol";
 import {
+	type Component,
 	Container,
+	createRenderFrame,
 	type Focusable,
 	fuzzyFilter,
 	getKeybindings,
+	type InlineButton,
 	Input,
+	type RenderFrame,
 	Spacer,
 	Text,
 	type TUI,
+	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
+import { stripAnsi } from "../../../utils/ansi.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -66,7 +74,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	private onCancelCallback: () => void;
 	private errorMessage?: string;
 	private scope: ModelScope = "all";
-	private scopeText?: Text;
+	private tui: TUI;
 	private scopeHintText?: Text;
 
 	constructor(
@@ -78,6 +86,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 	) {
 		super();
 
+		this.tui = tui;
 		this.current = catalog.current;
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
@@ -99,8 +108,10 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 
 		// Add hint about model filtering
 		if (this.scopedModelItems.length > 0) {
-			this.scopeText = new Text(this.getScopeText(), 0, 0);
-			this.addChild(this.scopeText);
+			this.addChild({
+				invalidate() {},
+				render: (width: number): RenderFrame => this.renderScopeBar(width),
+			});
 			this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
 			this.addChild(this.scopeHintText);
 		} else {
@@ -157,6 +168,34 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 		return sorted;
 	}
 
+	private renderScopeBar(width: number): RenderFrame {
+		const safeWidth = Math.max(0, width);
+		const prefix = "Scope: ";
+		const allLabel = "all";
+		const sep = " | ";
+		const scopedLabel = "scoped";
+		const line = truncateToWidth(this.getScopeText(), safeWidth, "");
+		const buttons: InlineButton[] = [];
+		const addButton = (x: number, labelWidth: number, target: ModelScope) => {
+			if (x >= safeWidth) return;
+			const spanWidth = Math.min(labelWidth, safeWidth - x);
+			if (spanWidth <= 0) return;
+			buttons.push({
+				x,
+				y: 0,
+				width: spanWidth,
+				onPress: () => {
+					this.setScope(target);
+					this.tui.requestRender();
+				},
+			});
+		};
+		addButton(prefix.length, allLabel.length, "all");
+		addButton(prefix.length + allLabel.length + sep.length, scopedLabel.length, "scoped");
+		const frame = createRenderFrame([line]);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+	}
+
 	private getScopeText(): string {
 		const allText = this.scope === "all" ? theme.fg("accent", "all") : theme.fg("muted", "all");
 		const scopedText = this.scope === "scoped" ? theme.fg("accent", "scoped") : theme.fg("muted", "scoped");
@@ -174,9 +213,6 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 		const currentIndex = this.activeModels.findIndex((item) => isCurrent(this.current, item.model));
 		this.selectedIndex = currentIndex >= 0 ? currentIndex : 0;
 		this.filterModels(this.searchInput.getValue());
-		if (this.scopeText) {
-			this.scopeText.setText(this.getScopeText());
-		}
 	}
 
 	private filterModels(query: string): void {
@@ -228,7 +264,27 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 				line = `${modelText} ${providerBadge}${checkmark}`;
 			}
 
-			this.listContainer.addChild(new Text(line, 0, 0));
+			const text = new Text(line, 0, 0);
+			const rowComponent: Component = {
+				invalidate: () => text.invalidate(),
+				render: (width: number): RenderFrame => {
+					const frame = text.render(width);
+					const buttons: InlineButton[] = [];
+					const onPress = () => {
+						const currentIndex = this.filteredModels.indexOf(item);
+						if (currentIndex === -1) return;
+						this.selectedIndex = currentIndex;
+						this.updateList();
+						this.onSelectCallback(item.model);
+					};
+					for (let y = 0; y < frame.lines.length; y++) {
+						const rowWidth = Math.min(width, visibleWidth(stripAnsi(frame.lines[y]!).trimEnd()));
+						if (rowWidth > 0) buttons.push({ x: 0, y, width: rowWidth, onPress });
+					}
+					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+				},
+			};
+			this.listContainer.addChild(rowComponent);
 		}
 
 		// Add scroll indicator if needed
