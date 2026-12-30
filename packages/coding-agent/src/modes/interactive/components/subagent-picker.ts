@@ -82,7 +82,7 @@ export class WorkEditorContainer extends Container {
 		this.prepared = { width, frame };
 		const top = frame.lines[0] ?? "";
 		// Replace only spare horizontal strokes, preserving the styled corners, mode and scroll label.
-		const spare = /─+(?=╮$)/u.exec(stripAnsi(top))?.[0].length ?? 0;
+		const spare = /\u2500+(?=\u256e$)/u.exec(stripAnsi(top))?.[0].length ?? 0;
 		const right = width - 3;
 		const badge = this.count.place(this, agents, right, width - spare + 1);
 		if (!badge) return false;

@@ -429,12 +429,14 @@ function assertStagedVoltImageAddon(stageDirectory, target) {
 		"ConvertToPngTask",
 		"PrepareTerminalImageTask",
 		"PreparedTerminalImage",
+		"ReadClipboardImageTask",
 		"ResizeImageTask",
 		"calculateImageLayout",
 		"convertToPng",
 		"prepareTerminalImage",
 		"prepareTerminalImageSync",
 		"probeImage",
+		"readClipboardImage",
 		"resizeImage",
 	];
 	if (JSON.stringify(exports) !== JSON.stringify(expectedExports)) {
