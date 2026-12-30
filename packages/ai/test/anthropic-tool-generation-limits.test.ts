@@ -4,21 +4,34 @@ import { getModel } from "../src/models.ts";
 import { streamAnthropic } from "../src/providers/anthropic.ts";
 
 describe("Anthropic tool generation limit cancellation", () => {
-	it.each(["silent", "oversize-native"] as const)(
+	it.each(["silent", "oversize-native", "whitespace"] as const)(
 		"cancels a %s SSE body and preserves the limit failure",
 		async (kind) => {
+			const limit = {
+				silent: "maxDurationMs",
+				"oversize-native": "maxBytes",
+				whitespace: "maxStructuralWhitespaceBytes",
+			}[kind];
 			const cancel = vi.fn();
 			const input = kind === "oversize-native" ? { text: "private-input".repeat(100) } : {};
 			const body = new ReadableStream<Uint8Array>({
 				start(controller) {
-					for (const event of [
+					const events: { type: string; [key: string]: unknown }[] = [
 						{ type: "message_start", message: { id: "msg", usage: { input_tokens: 1, output_tokens: 0 } } },
 						{
 							type: "content_block_start",
 							index: 0,
 							content_block: { type: "tool_use", id: "call", name: "edit", input },
 						},
-					]) {
+					];
+					if (kind === "whitespace") {
+						events.push({
+							type: "content_block_delta",
+							index: 0,
+							delta: { type: "input_json_delta", partial_json: " ".repeat(2049) },
+						});
+					}
+					for (const event of events) {
 						controller.enqueue(
 							new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
 						);
@@ -40,7 +53,8 @@ describe("Anthropic tool generation limit cancellation", () => {
 				{ messages: [] },
 				{
 					client,
-					toolArgumentLimits: { maxBytes: 32, maxDurationMs: 30 },
+					toolArgumentLimits:
+						kind === "whitespace" ? { maxDurationMs: 1000 } : { maxBytes: 32, maxDurationMs: 30 },
 				},
 			);
 			const result = await stream.result();
@@ -51,7 +65,7 @@ describe("Anthropic tool generation limit cancellation", () => {
 				diagnostics: [
 					expect.objectContaining({
 						type: "tool_argument_generation_limit",
-						details: expect.objectContaining({ limit: kind === "silent" ? "maxDurationMs" : "maxBytes" }),
+						details: expect.objectContaining({ limit }),
 					}),
 				],
 			});

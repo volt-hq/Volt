@@ -41,13 +41,18 @@ const REJECTED: AssistantMessageDiagnostic = {
 	details: { contentIndex: 0 },
 };
 const QUEUE_LIMIT: AssistantMessageDiagnostic = { type: "assistant_stream_queue_limit", timestamp: 1 };
+const WHITESPACE: AssistantMessageDiagnostic = {
+	type: "tool_argument_generation_limit",
+	timestamp: 1,
+	details: { limit: "maxStructuralWhitespaceBytes", limitValue: 2048 },
+};
 
 function success(): AssistantMessage {
 	return { ...failure(), content: [{ type: "text", text: "done" }], stopReason: "stop", error: undefined };
 }
 
 describe("retry policy", () => {
-	it("retries retryable provider failures and rejected tool calls, never local stream failures", () => {
+	it("retries retryable provider failures and rejected tool calls, never queue failures", () => {
 		expect(isRetryableError(failure())).toBe(true);
 		expect(isRetryableError(failure({ retryable: false }))).toBe(false);
 		expect(isRetryableError(failure({ retryable: false, diagnostics: [REJECTED] }))).toBe(true);
@@ -58,6 +63,31 @@ describe("retry policy", () => {
 		expect(hasLocalStreamFailure(undefined)).toBe(false);
 		expect(isRejectedToolCallResponse([REJECTED])).toBe(true);
 		expect(isRejectedToolCallResponse([REJECTED, QUEUE_LIMIT])).toBe(false);
+	});
+
+	it("allows corrective feedback only for a typed structural whitespace limit within the retry budget", () => {
+		const stalled = failure({ retryable: false, kind: "stream_limit", diagnostics: [WHITESPACE] });
+		expect(retryDelayMs(stalled, 1, SETTINGS)).toBe(0);
+		expect(retryDelayMs(stalled, 4, SETTINGS)).toBeUndefined();
+		expect(retryDelayMs(stalled, 1, { ...SETTINGS, enabled: false })).toBeUndefined();
+		expect(retryDelayMs({ ...stalled, stopReason: "aborted" }, 1, SETTINGS)).toBeUndefined();
+		expect(retryDelayMs(failure({ diagnostics: [WHITESPACE] }), 1, SETTINGS)).toBeUndefined();
+		expect(retryDelayMs(failure({ kind: "stream_limit", diagnostics: [REJECTED] }), 1, SETTINGS)).toBeUndefined();
+		const mixed = { ...stalled, diagnostics: [REJECTED, WHITESPACE] };
+		expect(isRejectedToolCallResponse(mixed.diagnostics)).toBe(false);
+		expect(retryDelayMs(mixed, 2, SETTINGS)).toBe(0);
+	});
+
+	it.each([
+		QUEUE_LIMIT,
+		{ type: "assistant_stream_processing_error", timestamp: 1 },
+		{ type: "runtime_abort", timestamp: 1 },
+		{ type: "runtime_final_response", timestamp: 1 },
+		{ ...WHITESPACE, details: { limit: "maxBytes" } },
+		{ ...WHITESPACE, details: { code: "invalid_configuration" } },
+	])("suppresses stall recovery alongside $type", (veto) => {
+		const mixed = failure({ kind: "stream_limit", diagnostics: [WHITESPACE, veto] });
+		expect(retryDelayMs(mixed, 1, SETTINGS)).toBeUndefined();
 	});
 
 	it("backs off exponentially up to the retry limit and retries rejected tool calls and empty replies at once", () => {

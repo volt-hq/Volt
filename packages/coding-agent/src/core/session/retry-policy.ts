@@ -24,15 +24,15 @@ export interface RetrySettings {
 	readonly baseDelayMs: number;
 }
 
-/** Local stream limits and processing failures: a new attempt would repeat them unchanged. */
-const NON_RETRYABLE_STREAM_DIAGNOSTICS: ReadonlySet<string> = new Set([
+/** These failures must never take the ordinary provider or rejected-call retry paths. */
+const LOCAL_STREAM_DIAGNOSTICS: ReadonlySet<string> = new Set([
 	"tool_argument_generation_limit",
 	"assistant_stream_queue_limit",
 	"assistant_stream_processing_error",
 ]);
 
 export function hasLocalStreamFailure(diagnostics?: readonly AssistantMessageDiagnostic[]): boolean {
-	return diagnostics?.some((diagnostic) => NON_RETRYABLE_STREAM_DIAGNOSTICS.has(diagnostic.type)) === true;
+	return diagnostics?.some((diagnostic) => LOCAL_STREAM_DIAGNOSTICS.has(diagnostic.type)) === true;
 }
 
 /**
@@ -51,10 +51,22 @@ export function isRejectedToolCallResponse(diagnostics?: readonly AssistantMessa
  * Whether a failed response retries: provider failures classified as retryable (rate limits, overload,
  * server, network, and timeout errors) or tool calls rejected before execution, which retry with
  * feedback explaining the rejection. Context overflow is never retryable; compaction handles it, and
- * a local stream limit or processing failure would repeat unchanged.
+ * only structural whitespace can be corrected among local stream failures.
  */
 export function isRetryableError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.error || hasLocalStreamFailure(message.diagnostics)) return false;
+	if (message.stopReason !== "error" || !message.error) return false;
+	if (message.error.kind === "stream_limit") {
+		let stalled = false;
+		for (const { type, details } of message.diagnostics ?? []) {
+			if (type === "runtime_final_response" || type === "runtime_abort") return false;
+			if (!LOCAL_STREAM_DIAGNOSTICS.has(type)) continue;
+			if (type !== "tool_argument_generation_limit" || details?.limit !== "maxStructuralWhitespaceBytes")
+				return false;
+			stalled = true;
+		}
+		return stalled;
+	}
+	if (hasLocalStreamFailure(message.diagnostics)) return false;
 	return message.error.retryable || isRejectedToolCallResponse(message.diagnostics);
 }
 
@@ -67,7 +79,12 @@ export function isRetryableError(message: AssistantMessage): boolean {
  */
 export function retryDelayMs(message: AssistantMessage, attempt: number, settings: RetrySettings): number | undefined {
 	if (!settings.enabled || attempt > settings.maxRetries || !isRetryableError(message)) return undefined;
-	if (isRejectedToolCallResponse(message.diagnostics) || message.error?.providerCode === EMPTY_RESPONSE_CODE) return 0;
+	if (
+		message.error?.kind === "stream_limit" ||
+		isRejectedToolCallResponse(message.diagnostics) ||
+		message.error?.providerCode === EMPTY_RESPONSE_CODE
+	)
+		return 0;
 	return settings.baseDelayMs * 2 ** (attempt - 1);
 }
 
@@ -91,6 +108,9 @@ export class SessionRetry {
 	/** The retry policy scheduled a retry of the turn's last failed request. */
 	private scheduled = false;
 	private currentAttempt = 0;
+	/** A successful tool response resets the attempt counter, not the operation's stall allowance. */
+	private whitespaceRetryOperationId?: string;
+	private whitespaceFeedbackPending = false;
 	/** Between a retry's start and its request: the backoff is running. */
 	private retrying = false;
 
@@ -115,7 +135,8 @@ export class SessionRetry {
 	 * compacted for once is reported as exhausted recovery.
 	 */
 	delay(message: AssistantMessage, attempt: number): number | undefined {
-		const operationId = this.host.conversation().operation?.id;
+		const operation = this.host.conversation().operation;
+		const operationId = operation?.id;
 		const model = this.host.model();
 		if (
 			operationId !== undefined &&
@@ -134,9 +155,28 @@ export class SessionRetry {
 					"Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
 			});
 		}
-		const delayMs = retryDelayMs(message, attempt, this.host.settingsManager.getRetrySettings());
+		let delayMs = retryDelayMs(message, attempt, this.host.settingsManager.getRetrySettings());
+		if (delayMs !== undefined && message.error?.kind === "stream_limit") {
+			if (
+				operation?.kind !== "turn" ||
+				operation.signal.aborted ||
+				this.whitespaceRetryOperationId === operation.id
+			) {
+				delayMs = undefined;
+			} else {
+				this.whitespaceRetryOperationId = operation.id;
+				this.whitespaceFeedbackPending = true;
+			}
+		}
 		this.scheduled = delayMs !== undefined;
 		return delayMs;
+	}
+
+	/** Consume only at dispatch, not while preparing a request that may be rebuilt. */
+	takeWhitespaceFeedback(operationId: string): boolean {
+		if (!this.whitespaceFeedbackPending || this.whitespaceRetryOperationId !== operationId) return false;
+		this.whitespaceFeedbackPending = false;
+		return true;
 	}
 
 	/** The conversation started a retry: its backoff runs. */
@@ -157,6 +197,7 @@ export class SessionRetry {
 	ended(event: Extract<ConversationEvent, { type: "retry_end" }>): void {
 		this.retrying = false;
 		this.currentAttempt = 0;
+		this.whitespaceFeedbackPending = false;
 		this.host.emit({
 			type: "auto_retry_end",
 			success: event.success,
@@ -179,6 +220,8 @@ export class SessionRetry {
 
 	/** The turn settled: no retry is pending or backing off. */
 	reset(): void {
+		this.whitespaceRetryOperationId = undefined;
+		this.whitespaceFeedbackPending = false;
 		this.retrying = false;
 		this.scheduled = false;
 	}

@@ -25,7 +25,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function installBody(progressing: boolean, finalArguments?: string, incompleteItem = false) {
+function installBody(progressing: boolean | "whitespace", finalArguments?: string, incompleteItem = false) {
 	const cancelled = vi.fn();
 	let producer: ReturnType<typeof setInterval> | undefined;
 	const encode = (event: Record<string, unknown>) => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -39,7 +39,7 @@ function installBody(progressing: boolean, finalArguments?: string, incompleteIt
 						type: "function_call",
 						id: "fc_test",
 						call_id: "call_test",
-						name: "edit",
+						name: progressing === "whitespace" ? "run_code" : "edit",
 						arguments: "",
 					},
 				}),
@@ -68,6 +68,10 @@ function installBody(progressing: boolean, finalArguments?: string, incompleteIt
 								},
 					),
 				);
+			} else if (progressing === "whitespace") {
+				for (const delta of ['{"code":"return 1;"', " \n".repeat(1024), " "]) {
+					controller.enqueue(encode({ type: "response.function_call_arguments.delta", output_index: 0, delta }));
+				}
 			} else if (progressing) {
 				producer = setInterval(
 					() =>
@@ -128,6 +132,18 @@ describe("Codex tool generation transport shutdown", () => {
 		},
 		2000,
 	);
+
+	it("cancels an open run_code stream as soon as structural whitespace exceeds the budget", async () => {
+		const cancelled = installBody("whitespace");
+		const stream = streamOpenAICodexResponses(model, { messages: [] }, { apiKey: mockToken, transport: "sse" });
+		const message = await stream.result();
+		expect(message.error?.kind).toBe("stream_limit");
+		expect(message.diagnostics?.[0]?.details).toMatchObject({
+			limit: "maxStructuralWhitespaceBytes",
+			whitespaceBytes: 2049,
+		});
+		await vi.waitFor(() => expect(cancelled).toHaveBeenCalledOnce());
+	}, 2000);
 
 	it("rejects oversized authoritative arguments before waiting for output-item completion", async () => {
 		const cancelled = installBody(false, `{"text":"${"private".repeat(1000)}"}`);
