@@ -8,7 +8,8 @@
  *
  * `parentId`, and a `leaf` entry's target, name the nearest ancestor the
  * projection includes, so a client's tree never points at a hidden entry. A
- * full-fidelity projection sends payloads whole; a transcript projection
+ * full-fidelity projection sends payloads whole, except the id of the request that
+ * withdrew an input, which no projection sends; a transcript projection
  * sends message-like entries as their transcript view only, the first one it
  * shows of a run marked `startsRun`, and work entries without input, locators,
  * output, or result data.
@@ -24,6 +25,7 @@
 import {
 	type ClientInputQueuedEntryPayload,
 	type ClientInputReceiptEntryPayload,
+	type ClientInputStateEntryPayload,
 	type CustomMessageEntryPayload,
 	type FoldEntry,
 	type ProjectedEntry,
@@ -320,6 +322,9 @@ function projectEnvelope(
 			} satisfies CustomMessageEntryPayload & { startsRun?: true };
 		} else if (entry.type === "leaf") {
 			payload = { targetId: visibleAncestor(entry.targetId, source, projection) };
+		} else if (entry.type === "client_input_state") {
+			const { withdrawalId: _withdrawalId, ...state } = log.payload as ClientInputStateEntryPayload;
+			payload = state;
 		} else if (projection.fidelity === "transcript" && entry.type === "client_input_receipt") {
 			const receipt = log.payload as ClientInputReceiptEntryPayload;
 			payload = { ...receipt, input: { ...receipt.input, images: withoutImageData(receipt.input.images) } };

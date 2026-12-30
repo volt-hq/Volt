@@ -24,9 +24,10 @@ import {
 
 const IMAGE: ImageContent = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
 
-/** A log whose next append rolls back once `rollBackNext` is set, or waits for `hold`. */
+/** A log whose next append rolls back once `rollBackNext` is set, or waits for `hold` and may then roll back. */
 class ControlledLog extends InMemoryConversationLog {
 	rollBackNext = false;
+	rollBackHeld = false;
 	hold: { readonly started: () => void; readonly released: Promise<void> } | undefined;
 
 	override async append(batch: ConversationLogAppend): Promise<ConversationLogAppendResult> {
@@ -39,6 +40,7 @@ class ControlledLog extends InMemoryConversationLog {
 		if (hold) {
 			hold.started();
 			await hold.released;
+			if (this.rollBackHeld) return { status: "rolled_back", error: new Error("Injected rollback") };
 		}
 		return await super.append(batch);
 	}
@@ -149,12 +151,8 @@ describe("Conversation.withdrawInput", () => {
 	it("takes back a waiting steer and follow-up; the others are delivered in order", async () => {
 		const { conversation, log, requests, s1, finish } = await queued();
 
-		expect(await conversation.withdrawInput("s1")).toEqual({
-			queuedInput: { delivery: "steer", message: "s1", images: [IMAGE] },
-		});
-		expect(await conversation.withdrawInput("f1")).toEqual({
-			queuedInput: { delivery: "follow_up", message: "f1", images: [] },
-		});
+		expect(await conversation.withdrawInput("s1")).toEqual({ delivery: "steer", message: "s1", images: [IMAGE] });
+		expect(await conversation.withdrawInput("f1")).toEqual({ delivery: "follow_up", message: "f1", images: [] });
 		await expect(s1.completion).resolves.toEqual({ state: "withdrawn" });
 		expect(conversation.queue.steer.map(textOf)).toEqual(["s2"]);
 		expect(conversation.queue.followUp.map(textOf)).toEqual(["f2"]);
@@ -176,7 +174,7 @@ describe("Conversation.withdrawInput", () => {
 			code: "busy",
 		});
 
-		expect((await conversation.withdrawInput("s1"))?.queuedInput.message).toBe("s1");
+		expect((await conversation.withdrawInput("s1"))?.message).toBe("s1");
 		expect(stateOf(conversation, "s1")).toBe("withdrawn");
 
 		await finish();
@@ -189,7 +187,9 @@ describe("Conversation.withdrawInput", () => {
 		const { conversation, faux, log } = await held();
 
 		expect(await conversation.withdrawInput("held-steer")).toEqual({
-			queuedInput: { delivery: "steer", message: "held steer", images: [IMAGE] },
+			delivery: "steer",
+			message: "held steer",
+			images: [IMAGE],
 		});
 		expect(stateOf(conversation, "held-steer")).toBe("withdrawn");
 		expect(clientInputRecovery(conversation.state)).toMatchObject({
@@ -214,7 +214,7 @@ describe("Conversation.withdrawInput", () => {
 			const discard = () => conversation.settleClientInput("lost", { state: "failed", error: "discarded" });
 			const withdrawing = first === "the withdrawal" ? withdraw() : undefined;
 			const discarding = discard();
-			expect((await (withdrawing ?? withdraw()))?.queuedInput.message).toBe("held follow");
+			expect((await (withdrawing ?? withdraw()))?.message).toBe("held follow");
 			await discarding;
 
 			expect(conversation.queue.followUp).toEqual([]);
@@ -298,26 +298,157 @@ describe("Conversation.withdrawInput", () => {
 			const early = first === "the clear" ? clear() : undefined;
 			const withdrawing = conversation.withdrawInput("s1");
 			const cleared = await (early ?? clear());
-			const returned = [...cleared.steer.map(textOf), (await withdrawing)?.queuedInput.message];
+			const returned = [...cleared.steer.map(textOf), (await withdrawing)?.message];
 			expect(returned.filter((text) => text === "s1")).toEqual(["s1"]);
 			expect(stateOf(conversation, "s1")).toBe("withdrawn");
 			await finish();
 		},
 	);
 
-	it("still returns queued input whose withdrawal could not be recorded", async () => {
-		const { conversation, log, requests, finish } = await queued();
+	it.each(["waiting", "leased"] as const)(
+		"leaves %s input queued in its place when its withdrawal could not be recorded",
+		async (place) => {
+			const { conversation, log, requests, s1, leaseS1, finish } = await queued();
+			await conversation.admitInput("prompt", { clientMessageId: "command", message: "/run" }, { deliver: false });
+			if (place === "leased") await leaseS1();
+			log.rollBackNext = true;
+			await expect(conversation.withdrawInput("s1")).rejects.toMatchObject({ code: "commit_rolled_back" });
+			expect(conversation.queue.steer.map(textOf)).toEqual(["s1", "s2"]);
+			// Settling another input looks for input to replay: s1 still waits, so it is not queued twice.
+			await conversation.settleClientInput("command", { state: "completed" });
+			expect(conversation.queue.steer.map(textOf)).toEqual(["s1", "s2"]);
+
+			await finish();
+			expect(requests.at(-1)).toEqual(["p1", "s1", "s2", "f1", "f2"]);
+			await expect(s1.completion).resolves.toMatchObject({ state: "completed" });
+			expect(conversation.state).toEqual(fold(await readLog(log)));
+		},
+	);
+
+	it("settles the input withdrawn when a repeated withdrawal is recorded after a rollback", async () => {
+		const { conversation, log, requests, s1, finish } = await queued();
 		log.rollBackNext = true;
-		const withdrawn = await conversation.withdrawInput("s1");
-		expect(withdrawn).toMatchObject({
-			queuedInput: { message: "s1", images: [IMAGE] },
-			unrecorded: { code: "commit_rolled_back" },
-		});
-		expect(conversation.queue.steer.map(textOf)).toEqual(["s2"]);
+		await expect(conversation.withdrawInput("s1")).rejects.toMatchObject({ code: "commit_rolled_back" });
+		expect((await conversation.withdrawInput("s1"))?.message).toBe("s1");
+		await expect(s1.completion).resolves.toEqual({ state: "withdrawn" });
 		await finish();
 		expect(requests.flat()).not.toContain("s1");
-		// Unrecorded, it is still queued in the log: a later runtime replays it.
-		expect(stateOf(conversation, "s1")).toBe("accepted");
+	});
+
+	it.each(["recorded", "rolled back"] as const)(
+		"returns the message to one caller when a clear runs while its withdrawal is being %s",
+		async (outcome) => {
+			const { conversation, log, requests, finish } = await queued();
+			const started = deferred();
+			const released = deferred();
+			log.hold = { started: started.resolve, released: released.promise };
+			const withdrawing = observe(conversation.withdrawInput("s1"));
+			await started.promise;
+			const clearing = conversation.clearQueue();
+			log.rollBackHeld = outcome === "rolled back";
+			released.resolve();
+
+			const withdrawn = await withdrawing;
+			const cleared = (await clearing).steer.map(textOf);
+			if (outcome === "recorded") {
+				expect(withdrawn).toMatchObject({ status: "fulfilled", value: { message: "s1", images: [IMAGE] } });
+				expect(cleared).toEqual(["s2"]);
+			} else {
+				expect(withdrawn).toMatchObject({ status: "rejected", reason: { code: "commit_rolled_back" } });
+				expect(cleared).toEqual(["s1", "s2"]);
+			}
+			expect(stateOf(conversation, "s1")).toBe("withdrawn");
+			await finish();
+			expect(requests).toEqual([]);
+			expect(conversation.state).toEqual(fold(await readLog(log)));
+		},
+	);
+
+	it("does not deliver input a turn asks to commit while its withdrawal is being recorded", async () => {
+		const { conversation, log, requests, prepared, leaseS1, finish } = await queued();
+		await leaseS1();
+		const started = deferred();
+		const released = deferred();
+		log.hold = { started: started.resolve, released: released.promise };
+		const withdrawing = conversation.withdrawInput("s1");
+		await started.promise;
+		prepared.resolve();
+		// The turn finishes preparing s1 and asks to commit it.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		released.resolve();
+
+		expect((await withdrawing)?.message).toBe("s1");
+		await finish();
+		expect(requests.at(-1)).toEqual(["p1", "s2", "f1", "f2"]);
+		expect(conversation.state.context.messages.some((m) => m.role === "assistant" && m.stopReason === "error")).toBe(
+			false,
+		);
+	});
+
+	it.each(["a withdrawal", "a clear"] as const)(
+		"delivers the rest when %s takes input a turn chose while it decided",
+		async (taker) => {
+			const deciding = deferred();
+			const decided = deferred();
+			let armed = true;
+			const log = new ControlledLog("withdraw-deciding");
+			const { conversation, faux } = await openConversation({
+				log,
+				policy: {
+					nextAction: async () => {
+						if (!armed) return undefined;
+						armed = false;
+						deciding.resolve();
+						await decided.promise;
+						return undefined;
+					},
+				},
+			});
+			faux.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+			const reservation = conversation.reserve();
+			await conversation.steer({ clientMessageId: "s1", message: "s1" });
+			await conversation.steer({ clientMessageId: "s2", message: "s2" });
+			const started = deferred();
+			const released = deferred();
+			log.hold = { started: started.resolve, released: released.promise };
+			// The withdrawal is being recorded, so s1 is still queued when the turn chooses it.
+			const taking = taker === "a withdrawal" ? conversation.withdrawInput("s1") : undefined;
+			if (taking) await started.promise;
+			reservation.cancel();
+			await deciding.promise;
+			released.resolve();
+			if (taking) expect((await taking)?.message).toBe("s1");
+			else expect((await conversation.clearQueue()).steer.map(textOf)).toEqual(["s1", "s2"]);
+			decided.resolve();
+			await conversation.waitForIdle();
+
+			const { messages } = conversation.state.context;
+			expect(messages.filter((message) => message.role === "assistant" && message.stopReason === "error")).toEqual(
+				[],
+			);
+			expect(userTexts(messages)).toEqual(taking ? ["s2"] : []);
+			expect(conversation.queue.steer).toEqual([]);
+			expect(conversation.state).toEqual(fold(await readLog(log)));
+		},
+	);
+
+	it("returns the input again to the withdrawal that took it, also once reopened", async () => {
+		const { conversation, log, finish } = await queued();
+		const taken = { delivery: "steer", message: "s1", images: [IMAGE] };
+		expect(await conversation.withdrawInput("s1", { withdrawalId: "take-s1" })).toEqual(taken);
+		await conversation.withdrawInput("s2");
+		await finish();
+		const reopened = (await openConversation({ log })).conversation;
+		for (const each of [conversation, reopened]) {
+			const before = log.head();
+			expect(await each.withdrawInput("s1", { withdrawalId: "take-s1" })).toEqual(taken);
+			expect(await each.withdrawInput("s1", { withdrawalId: "another" })).toBeUndefined();
+			expect(await each.withdrawInput("s1")).toBeUndefined();
+			// Withdrawn without an id, and delivered: nobody's withdrawal took them.
+			expect(await each.withdrawInput("s2", { withdrawalId: "take-s1" })).toBeUndefined();
+			expect(await each.withdrawInput("f1", { withdrawalId: "take-s1" })).toBeUndefined();
+			expect(log.head()).toBe(before);
+		}
 	});
 
 	it("keeps held input queued when its withdrawal could not be recorded", async () => {
@@ -328,7 +459,7 @@ describe("Conversation.withdrawInput", () => {
 			reason: { code: "commit_rolled_back" },
 		});
 		expect(stateOf(conversation, "held-steer")).toBe("accepted");
-		expect((await conversation.withdrawInput("held-steer"))?.queuedInput.message).toBe("held steer");
+		expect((await conversation.withdrawInput("held-steer"))?.message).toBe("held steer");
 		expect(stateOf(conversation, "held-steer")).toBe("withdrawn");
 	});
 });

@@ -149,6 +149,12 @@ export const ProjectedCustomMessagePayloadSchema = Type.Object(
 	closed,
 );
 
+const { withdrawalId: _withdrawalId, ...projectedInputState } =
+	CORE_LOG_ENTRY_TYPES.client_input_state.payload.properties;
+
+/** A projected input state leaves out which request withdrew the input: only that request's client knows its id. */
+export const ProjectedClientInputStatePayloadSchema = Type.Object(projectedInputState, closed);
+
 const parentIdSchema = Type.Union([LogEntryIdSchema, Type.Null()]);
 
 type ProjectedEnvelope<K extends string, P extends TSchema> = {
@@ -220,7 +226,7 @@ export const PROJECTED_ENTRY_TYPES = {
 	message: projectedViewEntryType("message", ProjectedMessagePayloadSchema),
 	client_input_receipt: projectedEntryType("client_input_receipt", core.client_input_receipt.payload),
 	client_input_queued: projectedEntryType("client_input_queued", core.client_input_queued.payload),
-	client_input_state: projectedEntryType("client_input_state", core.client_input_state.payload),
+	client_input_state: projectedEntryType("client_input_state", ProjectedClientInputStatePayloadSchema),
 	thinking_level_change: projectedEntryType("thinking_level_change", core.thinking_level_change.payload),
 	fast_mode_change: projectedEntryType("fast_mode_change", core.fast_mode_change.payload),
 	model_change: projectedEntryType("model_change", core.model_change.payload),

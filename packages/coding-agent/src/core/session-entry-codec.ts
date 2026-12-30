@@ -500,6 +500,10 @@ function parseSessionEntry(
 					fail("$.error", "invalid client input error");
 				}
 			}
+			if (entry.withdrawalId !== undefined) {
+				idValue(entry.withdrawalId, "$.withdrawalId");
+				if (entry.state !== "withdrawn") fail("$.withdrawalId", "only a withdrawn client input has one");
+			}
 			break;
 		case "thinking_level_change":
 			if (!Check(THINKING_LEVEL_SCHEMA, entry.thinkingLevel)) {

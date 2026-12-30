@@ -25,7 +25,6 @@ import type {
 	UserMessage,
 } from "@hansjm10/volt-ai";
 import type {
-	ClientInputQueuedPayload,
 	LogEntryType,
 	WorkCheckpointEntryPayload,
 	WorkFinishedEntryPayload,
@@ -455,18 +454,6 @@ export interface ConversationInputAdmission {
 	readonly ordinals: readonly number[];
 	/** Settles with the input's outcome; rejects when the conversation ends first. */
 	readonly completion: Promise<ConversationInputOutcome>;
-}
-
-/** One queued client input taken back by its id. */
-export interface ConversationWithdrawnInput {
-	/** What was queued for the model: its message and images. */
-	readonly queuedInput: ClientInputQueuedPayload;
-	/**
-	 * Why the withdrawal could not be recorded. The input has left this
-	 * runtime's queue, but a conversation opened over the log later queues it
-	 * again.
-	 */
-	readonly unrecorded?: Error;
 }
 
 /** Pending deliveries in admission order, durable client inputs and host messages alike. */

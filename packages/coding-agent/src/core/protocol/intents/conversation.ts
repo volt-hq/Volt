@@ -284,7 +284,11 @@ export const withdrawQueuedIntent = defineIntent({
 		if (clientMessageId === undefined) {
 			return { messages: await withdrawQueuedInput(session, { keepHostInput: true }) };
 		}
-		const withdrawn = await session.withdrawInput(clientMessageId);
+		// The result is the only copy of the input: recorded under the intent's id, a retry gets it also after a restart.
+		const withdrawn = await session.withdrawInput(
+			clientMessageId,
+			ctx.intentId === undefined ? {} : { withdrawalId: ctx.intentId },
+		);
 		if (!withdrawn) {
 			throw new IntentRejectedError(
 				"unavailable",
