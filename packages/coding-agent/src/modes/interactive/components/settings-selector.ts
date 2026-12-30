@@ -1,8 +1,10 @@
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Transport } from "@hansjm10/volt-ai";
 import {
+	buildSplitInlineRow,
 	Container,
 	getCapabilities,
+	type RenderFrame,
 	type ScrollViewScrollbar,
 	type SelectItem,
 	SelectList,
@@ -24,7 +26,7 @@ import type {
 } from "../../../core/settings-manager.ts";
 import { getCurrentThemeName, getSelectListTheme, getSettingsListTheme, theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyDisplayText, pillButton, pillHoverStyle } from "./keybinding-hints.ts";
 
 const SETTINGS_SUBMENU_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 12,
@@ -160,6 +162,7 @@ export interface SettingsEdit {
 export interface SettingsCallbacks {
 	/** Check before the list advances a choice, including in an open submenu. */
 	allowInput?: (data: string) => boolean;
+	requestRender?: () => void;
 	onEdit: (edit: SettingsEdit) => void;
 	onAutoCompactChange: SettingChange<boolean>;
 	onCompactionThresholdChange: SettingChange<number>;
@@ -215,6 +218,7 @@ function settingsList(
 	onEdit: SettingsCallbacks["onEdit"],
 	onCancel: () => void,
 	kind: SettingsEdit["list"],
+	requestRender?: () => void,
 ): SettingsList {
 	let issued = 0;
 	let lastWarningsReadback = 0;
@@ -282,7 +286,7 @@ function settingsList(
 			});
 		},
 		onCancel,
-		{ enableSearch: kind === "main" },
+		{ enableSearch: kind === "main", ...(requestRender ? { requestRender } : {}) },
 	);
 	if (kind === "warnings") {
 		// A failed readback can mark the other row unverified before its first edit.
@@ -324,6 +328,7 @@ function warningSettings(config: SettingsConfig, callbacks: SettingsCallbacks, o
 		callbacks.onEdit,
 		onCancel,
 		"warnings",
+		callbacks.requestRender,
 	);
 }
 
@@ -338,6 +343,7 @@ class SelectSubmenu extends Container {
 		onSelect: (value: string) => void,
 		onCancel: () => void,
 		onSelectionChange?: (value: string) => void,
+		requestRender?: () => void,
 	) {
 		super();
 
@@ -354,12 +360,10 @@ class SelectSubmenu extends Container {
 		this.addChild(new Spacer(1));
 
 		// Select list
-		this.selectList = new SelectList(
-			options,
-			Math.min(options.length, 10),
-			getSelectListTheme(),
-			SETTINGS_SUBMENU_SELECT_LIST_LAYOUT,
-		);
+		this.selectList = new SelectList(options, Math.min(options.length, 10), getSelectListTheme(), {
+			...SETTINGS_SUBMENU_SELECT_LIST_LAYOUT,
+			...(requestRender ? { requestRender } : {}),
+		});
 
 		// Pre-select current value
 		const currentIndex = options.findIndex((o) => o.value === currentValue);
@@ -381,9 +385,18 @@ class SelectSubmenu extends Container {
 
 		this.addChild(this.selectList);
 
-		// Hint
+		// Hint + clickable Back pill
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", "  Enter to select · Esc to go back"), 0, 0));
+		this.addChild({
+			invalidate() {},
+			render: (width: number): RenderFrame =>
+				buildSplitInlineRow(
+					theme.fg("dim", "  Enter to select"),
+					{ text: pillButton("Back", "Esc"), hoverStyle: pillHoverStyle, onPress: onCancel },
+					width,
+					{ rightMargin: 2 },
+				),
+		});
 	}
 
 	handleInput(data: string): void {
@@ -554,6 +567,8 @@ export class SettingsSelectorComponent extends Container {
 						currentValue,
 						done,
 						() => done(),
+						undefined,
+						callbacks.requestRender,
 					),
 			},
 			{
@@ -580,6 +595,8 @@ export class SettingsSelectorComponent extends Container {
 						currentValue,
 						done,
 						() => done(),
+						undefined,
+						callbacks.requestRender,
 					),
 			},
 			{
@@ -646,6 +663,7 @@ export class SettingsSelectorComponent extends Container {
 							this.themeBeforePreview ??= getCurrentThemeName() ?? currentValue;
 							callbacks.onThemePreview?.(value);
 						},
+						callbacks.requestRender,
 					);
 				},
 			},
@@ -897,10 +915,11 @@ export class SettingsSelectorComponent extends Container {
 		this.settingsList = settingsList(
 			items,
 			config,
-			Math.max(5, Math.min(12, terminalRows - 16)),
+			Math.max(5, Math.min(16, terminalRows - 16)),
 			callbacks.onEdit,
 			callbacks.onCancel,
 			"main",
+			callbacks.requestRender,
 		);
 
 		this.handleInput = (data) => {

@@ -1,7 +1,42 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { compositeLayoutLine } from "../src/line-compositor.ts";
-import { extractSegments, sliceByColumn, visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
+import { decorateCells, extractSegments, sliceByColumn, visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
+import { VirtualTerminal } from "./virtual-terminal.ts";
+
+it("restores the original underline, intensity and inverse before adjacent text", async () => {
+	for (const [sgr, on, off] of [
+		["21", 7, 27],
+		["1;21", 7, 27],
+		["21;1", 7, 27],
+		["1;21;24", 4, 24],
+		["1;21;24;21", 7, 27],
+		["4:3;58;2;4;7;24", 7, 27],
+		["7;4:2", 27, 7],
+		["4:3;4:0", 4, 24],
+		["38;2;7;21;4", 4, 24],
+		["7;4;;31", 4, 24],
+	] as const) {
+		const style = `\x1b[${sgr}m`;
+		const output = decorateCells(`${style}AB`, [{ start: 0, end: 1, style: "hover" }]);
+		assert.equal(output, `${style}\x1b[${on}mA\x1b[${off}mB`, sgr);
+		const terminal = new VirtualTerminal(8, 2);
+		terminal.write(`${output}\x1b[0m${style}C`);
+		await terminal.flush();
+		assert.deepEqual(terminal.getCellStyle(1, 0), terminal.getCellStyle(2, 0), sgr);
+	}
+});
+
+it("re-evaluates emphasis after a reset without reopening OSC 8 or splitting a wide glyph", () => {
+	const open = "\x1b]8;id=one;https://example.org/\x1b\\";
+	const close = "\x1b]8;;\x1b\\";
+	const line = `${open}\x1b[4:3;7m界\x1b[mAB${close}`;
+	assert.equal(
+		decorateCells(line, [{ start: 0, end: 3, style: "hover" }]),
+		`${open}\x1b[4:3;7m\x1b[27m界\x1b[7m\x1b[m\x1b[4mA\x1b[24mB${close}`,
+	);
+	assert.equal(decorateCells(line, [{ start: 1, end: 2, style: "hover" }]), line);
+});
 
 it("restores the same ordered SGR state after wrapping, slicing and an overlay cut", () => {
 	for (const [source, active] of [

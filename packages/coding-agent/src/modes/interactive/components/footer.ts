@@ -1,8 +1,17 @@
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import type { RpcPromptCacheStatus } from "@hansjm10/volt-protocol";
-import { type Component, createRenderFrame, type RenderFrame, truncateToWidth, visibleWidth } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	createRenderFrame,
+	type InlineButton,
+	type RenderFrame,
+	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
+} from "@hansjm10/volt-tui";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import { theme } from "../../../core/theme/runtime.ts";
+import { pillHoverStyle } from "./keybinding-hints.ts";
 
 /**
  * Sanitize text for display in a single-line status.
@@ -129,6 +138,12 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 	return relativeToHome === "" ? "~" : `~/${relativeToHome.replace(/\\/g, "/")}`;
 }
 
+export interface FooterActions {
+	readonly onSelectModel?: () => void;
+	readonly onSelectThinking?: () => void;
+	readonly onToggleFast?: () => void;
+}
+
 /**
  * Footer component that shows the workspace, the model, token stats, context
  * usage, and status items: a view of its view model, read at every render.
@@ -136,13 +151,15 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 export class FooterComponent implements Component {
 	private readonly model: () => FooterViewModel;
 	private readonly requestRender: (() => void) | undefined;
+	private readonly actions: FooterActions | undefined;
 	private cacheRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	private cacheRefreshAt: number | undefined;
 
 	/** `requestRender` lets the prompt-cache countdown refresh while the conversation is idle. */
-	constructor(model: () => FooterViewModel, requestRender?: () => void) {
+	constructor(model: () => FooterViewModel, requestRender?: () => void, actions?: FooterActions) {
 		this.model = model;
 		this.requestRender = requestRender;
+		this.actions = actions;
 	}
 
 	invalidate(): void {}
@@ -198,39 +215,143 @@ export class FooterComponent implements Component {
 			width >= 100 && view.availableProviderCount > 1 && activeModel
 				? theme.fg("dim", `(${activeModel.provider}) `)
 				: "";
-		const thinking = activeModel?.reasoning ? theme.fg("dim", ` · ${view.thinkingLevel || "off"}`) : "";
-		const model = theme.fg("text", modelName);
+		const thinkingValue = activeModel?.reasoning ? view.thinkingLevel || "off" : "";
+		const thinkingSep = activeModel?.reasoning ? theme.fg("dim", " · ") : "";
+		const modelCaret = this.actions?.onSelectModel ? theme.fg("dim", " ▾") : "";
+		const thinkingCaret = activeModel?.reasoning && this.actions?.onSelectThinking ? theme.fg("dim", " ▾") : "";
+		const bareModel = theme.fg("text", modelName);
+		const model = `${bareModel}${modelCaret}`;
+		const bareThinkingLabel = activeModel?.reasoning ? theme.fg("dim", thinkingValue) : "";
+		const thinkingLabel = activeModel?.reasoning ? `${bareThinkingLabel}${thinkingCaret}` : "";
+		const thinking = activeModel?.reasoning ? `${thinkingSep}${thinkingLabel}` : "";
+		const bareThinking = activeModel?.reasoning ? `${thinkingSep}${bareThinkingLabel}` : "";
 		const fastLabel = theme.bold(theme.fg("warning", "fast"));
-		const fast = fastModeEnabled ? `${theme.fg("dim", " · ")}${fastLabel}` : "";
+		const fastSep = fastModeEnabled ? theme.fg("dim", " · ") : "";
+		const fast = fastModeEnabled ? `${fastSep}${fastLabel}` : "";
 		let modelSide = `${provider}${model}${fast}${thinking}`;
+		let modelSpan: { offset: number; width: number } | undefined = {
+			offset: 0,
+			width: visibleWidth(provider) + visibleWidth(model),
+		};
+		let fastSpan: { offset: number; width: number } | undefined = fastModeEnabled
+			? {
+					offset: visibleWidth(provider) + visibleWidth(model) + visibleWidth(fastSep),
+					width: visibleWidth(fastLabel),
+				}
+			: undefined;
+		let thinkingSpan: { offset: number; width: number } | undefined = activeModel?.reasoning
+			? {
+					offset: visibleWidth(provider) + visibleWidth(model) + visibleWidth(fast) + visibleWidth(thinkingSep),
+					width: visibleWidth(thinkingLabel),
+				}
+			: undefined;
 		if (visibleWidth(modelSide) >= width) {
 			const modelWithoutProvider = `${model}${fast}${thinking}`;
+			const bareModelSide = `${bareModel}${fast}${bareThinking}`;
 			if (visibleWidth(modelWithoutProvider) < width) {
 				modelSide = modelWithoutProvider;
+				modelSpan = { offset: 0, width: visibleWidth(model) };
+				fastSpan = fastModeEnabled
+					? { offset: visibleWidth(model) + visibleWidth(fastSep), width: visibleWidth(fastLabel) }
+					: undefined;
+				thinkingSpan = activeModel?.reasoning
+					? {
+							offset: visibleWidth(model) + visibleWidth(fast) + visibleWidth(thinkingSep),
+							width: visibleWidth(thinkingLabel),
+						}
+					: undefined;
+			} else if (visibleWidth(bareModelSide) < width) {
+				// Drop decorative picker carets before truncating the model or dropping thinking.
+				modelSide = bareModelSide;
+				modelSpan = { offset: 0, width: visibleWidth(bareModel) };
+				fastSpan = fastModeEnabled
+					? { offset: visibleWidth(bareModel) + visibleWidth(fastSep), width: visibleWidth(fastLabel) }
+					: undefined;
+				thinkingSpan = activeModel?.reasoning
+					? {
+							offset: visibleWidth(bareModel) + visibleWidth(fast) + visibleWidth(thinkingSep),
+							width: visibleWidth(bareThinkingLabel),
+						}
+					: undefined;
 			} else if (fastModeEnabled) {
-				const fastAndThinking = `${fastLabel}${thinking}`;
+				const fastAndThinking = `${fastLabel}${bareThinking}`;
 				if (visibleWidth(fastAndThinking) > width) {
 					modelSide = truncateToWidth(fastLabel, width, "");
+					modelSpan = undefined;
+					fastSpan = { offset: 0, width: visibleWidth(modelSide) };
+					thinkingSpan = undefined;
 				} else {
-					const suffix = `${fast}${thinking}`;
+					const suffix = `${fast}${bareThinking}`;
 					if (visibleWidth(suffix) >= width) {
 						modelSide = fastAndThinking;
+						modelSpan = undefined;
+						fastSpan = { offset: 0, width: visibleWidth(fastLabel) };
+						thinkingSpan = activeModel?.reasoning
+							? {
+									offset: visibleWidth(fastLabel) + visibleWidth(thinkingSep),
+									width: visibleWidth(bareThinkingLabel),
+								}
+							: undefined;
 					} else {
 						const modelWidth = width - visibleWidth(suffix);
-						modelSide = `${truncateToWidth(model, modelWidth, "")}${suffix}`;
+						const fittedModel = truncateToWidth(bareModel, modelWidth, "");
+						modelSide = `${fittedModel}${suffix}`;
+						modelSpan = { offset: 0, width: visibleWidth(fittedModel) };
+						fastSpan = {
+							offset: visibleWidth(fittedModel) + visibleWidth(fastSep),
+							width: visibleWidth(fastLabel),
+						};
+						thinkingSpan = activeModel?.reasoning
+							? {
+									offset: visibleWidth(fittedModel) + visibleWidth(fast) + visibleWidth(thinkingSep),
+									width: visibleWidth(bareThinkingLabel),
+								}
+							: undefined;
 					}
 				}
 			} else {
-				modelSide = truncateToWidth(modelWithoutProvider, width, "");
+				modelSide = truncateToWidth(bareModelSide, width, "");
+				const rawModelWidth = visibleWidth(bareModel);
+				const shownWidth = visibleWidth(modelSide);
+				modelSpan = shownWidth > 0 ? { offset: 0, width: Math.min(rawModelWidth, shownWidth) } : undefined;
+				fastSpan = undefined;
+				const thinkingOffset = rawModelWidth + visibleWidth(thinkingSep);
+				thinkingSpan =
+					activeModel?.reasoning && shownWidth > thinkingOffset
+						? {
+								offset: thinkingOffset,
+								width: Math.min(visibleWidth(bareThinkingLabel), shownWidth - thinkingOffset),
+							}
+						: undefined;
 			}
 		}
 
 		const modelWidth = visibleWidth(modelSide);
+		const modelSideStart = Math.max(0, width - modelWidth);
 		const availableWorkspaceWidth = Math.max(0, width - modelWidth - (modelWidth > 0 ? 2 : 0));
 		const fittedWorkspace = truncateToWidth(workspaceSide, availableWorkspaceWidth, theme.fg("dim", "…"));
 		const workspaceWidth = visibleWidth(fittedWorkspace);
 		const workspacePadding = " ".repeat(Math.max(0, width - workspaceWidth - modelWidth));
 		const workspaceLine = `${fittedWorkspace}${workspacePadding}${modelSide}`;
+		const buttons: InlineButton[] = [];
+		const addModelButton = (
+			span: { offset: number; width: number } | undefined,
+			onPress: (() => void) | undefined,
+		) => {
+			if (!span || !onPress || span.width <= 0) return;
+			const start = modelSideStart + span.offset;
+			if (start >= width) return;
+			buttons.push({
+				x: start,
+				y: 0,
+				width: Math.min(span.width, width - start),
+				hoverStyle: pillHoverStyle,
+				onPress,
+			});
+		};
+		addModelButton(modelSpan, this.actions?.onSelectModel);
+		addModelButton(fastSpan, this.actions?.onToggleFast);
+		addModelButton(thinkingSpan, this.actions?.onSelectThinking);
 
 		const contextUsage = usage.contextUsage;
 		const contextWindow = contextUsage?.contextWindow ?? activeModel?.contextWindow ?? 0;
@@ -280,6 +401,7 @@ export class FooterComponent implements Component {
 			lines.push(truncateToWidth(sortedStatuses.join(" "), width, theme.fg("dim", "…")));
 		}
 
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 }

@@ -3,10 +3,12 @@ import {
 	Editor,
 	type EditorOptions,
 	type EditorTheme,
+	getInlineButtons,
 	isKeyRelease,
 	isKeyRepeat,
 	type RenderFrame,
 	type TUI,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
@@ -58,7 +60,9 @@ export class CustomEditor extends Editor {
 				lines[i] = `${left}${inner}${right}`;
 			}
 		}
-		return createRenderFrame(lines, frame.images);
+		const result = createRenderFrame(lines, frame.images);
+		const buttons = getInlineButtons(frame);
+		return buttons.length > 0 ? withInlineButtons(result, buttons) : result;
 	}
 
 	/**

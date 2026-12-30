@@ -2,6 +2,7 @@
 import type { EditorTheme, MarkdownTheme, SelectListTheme, SettingsListTheme } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { highlight, supportsLanguage } from "../../utils/syntax-highlight.ts";
+import { formatButtonHover, formatPillButton } from "./buttons.ts";
 import { theme } from "./state.ts";
 import type { Theme } from "./theme.ts";
 import type { ThemeColor } from "./types.ts";
@@ -272,6 +273,7 @@ export function getSelectListTheme(): SelectListTheme {
 	return {
 		selectedPrefix: (text: string) => theme.fg("accent", text),
 		selectedText: (text: string) => theme.fg("accent", text),
+		selectedRow: (text: string) => theme.bg("selectedBg", text),
 		description: (text: string) => theme.fg("muted", text),
 		scrollInfo: (text: string) => theme.fg("muted", text),
 		noMatch: (text: string) => theme.fg("muted", text),
@@ -290,9 +292,12 @@ export function getSettingsListTheme(): SettingsListTheme {
 	return {
 		label: (text: string, selected: boolean) => (selected ? theme.fg("accent", text) : text),
 		value: (text: string, selected: boolean) => (selected ? theme.fg("accent", text) : theme.fg("muted", text)),
+		selectedRow: (text: string) => theme.bg("selectedBg", text),
 		description: (text: string) => theme.fg("dim", text),
 		cursor: theme.fg("accent", "→ "),
 		hint: (text: string) => theme.fg("dim", text),
 		section: (text: string) => theme.bold(theme.fg("muted", text)),
+		button: (label: string, key?: string) => formatPillButton(theme, label, key),
+		buttonHover: (text: string) => formatButtonHover(theme, text),
 	};
 }

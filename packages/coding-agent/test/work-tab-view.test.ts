@@ -213,7 +213,7 @@ describe("a subagent's tab", () => {
 		await source.answer(conversation);
 		expect((await screen()).join("\n")).toMatch(/⠊⠱ read {2}a\.ts\n⠊⠱ read {2}b\.ts/);
 		conversation.show([...messages, result("b", true), result("a")]);
-		expect((await screen()).join("\n")).toMatch(/⢾⡷ read {2}a\.ts\n⡱⢎ read {2}b\.ts/);
+		expect((await screen()).join("\n")).toMatch(/⠰⠆ read {2}a\.ts\n⡱⢎ read {2}b\.ts/);
 		expect([0, 1].map((position) => view.list.rowAt(position)?.prompt)).toEqual([true, false]);
 		expect(view.list.rowCount).toBe(2);
 	});

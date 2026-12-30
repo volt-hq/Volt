@@ -1,9 +1,11 @@
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
+import { ListWindow } from "../list-window.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type StyledText, truncateStyledText } from "../styled-text.ts";
-import type { Component, Focusable } from "../tui.ts";
+import type { Component, Focusable, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
-import { selectionMarker, visibleRange } from "./view-utils.ts";
+import { selectionMarker } from "./view-utils.ts";
 
 export interface TreeItem {
 	id: string;
@@ -38,6 +40,7 @@ export class TreeView implements Component, Focusable {
 	private props: TreeViewProps;
 	private expanded: Set<string>;
 	private selectedId: string | undefined;
+	private readonly listWindow = new ListWindow();
 
 	constructor(theme: SemanticTheme, props: TreeViewProps) {
 		this.theme = theme;
@@ -94,6 +97,18 @@ export class TreeView implements Component, Focusable {
 
 	invalidate(): void {}
 
+	handleWheel(event: MouseWheelEvent): boolean {
+		const rows = this.rows();
+		const current = Math.max(
+			0,
+			rows.findIndex((row) => row.item.id === this.selectedId),
+		);
+		const result = this.listWindow.wheel(rows.length, this.props.maxVisible ?? 12, current, event.direction);
+		if (!result.handled) return false;
+		if (result.changed) this.selectedId = rows[result.selectedIndex]?.item.id;
+		return true;
+	}
+
 	render(width: number): RenderFrame {
 		const rows = this.rows();
 		if (rows.length === 0) return createRenderFrame([this.theme.muted(truncateToWidth("  Empty", width, ""))]);
@@ -101,12 +116,14 @@ export class TreeView implements Component, Focusable {
 			0,
 			rows.findIndex((row) => row.item.id === this.selectedId),
 		);
-		const { start, end } = visibleRange(selectedIndex, rows.length, Math.max(1, this.props.maxVisible ?? 12));
+		const { start, end } = this.listWindow.fit(rows.length, this.props.maxVisible ?? 12, selectedIndex);
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 		for (let index = start; index < end; index++) {
 			const { item, depth } = rows[index]!;
 			const current = index === selectedIndex;
-			const marker = (item.children?.length ?? 0) === 0 ? "  " : this.expanded.has(item.id) ? "▾ " : "▸ ";
+			const hasChildren = (item.children?.length ?? 0) > 0;
+			const marker = !hasChildren ? "  " : this.expanded.has(item.id) ? "▾ " : "▸ ";
 			const prefix = `${selectionMarker(this.theme, current)}${"  ".repeat(depth)}${this.theme.muted(marker)}`;
 			const available = Math.max(1, width - visibleWidth(prefix));
 			const label = truncateStyledText(item.label, available, this.theme, current ? "accent" : "text");
@@ -115,12 +132,56 @@ export class TreeView implements Component, Focusable {
 				item.description && descriptionWidth >= 8
 					? `  ${truncateStyledText(item.description, descriptionWidth, this.theme, "muted")}`
 					: "";
-			lines.push(truncateToWidth(prefix + label + description, width, ""));
+			const rowY = lines.length;
+			const rendered = truncateToWidth(prefix + label + description, width, "");
+			lines.push(rendered);
+			const rowWidth = Math.min(width, visibleWidth(rendered));
+			const itemId = item.id;
+			const toggleX = 2 + depth * 2;
+			if (hasChildren && toggleX < rowWidth) {
+				buttons.push({
+					x: toggleX,
+					y: rowY,
+					width: Math.min(2, rowWidth - toggleX),
+					hoverInset: { left: 0, right: toggleX + 2 <= rowWidth ? 1 : 0 },
+					onPress: () => {
+						if (!this.rows().some((candidate) => candidate.item.id === itemId)) return;
+						this.selectedId = itemId;
+						this.setExpanded(itemId, !this.expanded.has(itemId));
+					},
+				});
+				const labelX = toggleX + 2;
+				if (rowWidth > labelX) {
+					buttons.push({
+						x: labelX,
+						y: rowY,
+						width: rowWidth - labelX,
+						onPress: () => {
+							if (!this.rows().some((candidate) => candidate.item.id === itemId)) return;
+							this.selectedId = itemId;
+							this.onSelect?.(itemId);
+						},
+					});
+				}
+			} else if (rowWidth > 0) {
+				buttons.push({
+					x: 0,
+					y: rowY,
+					width: rowWidth,
+					hoverInset: { left: 4 + depth * 2, right: 0 },
+					onPress: () => {
+						if (!this.rows().some((candidate) => candidate.item.id === itemId)) return;
+						this.selectedId = itemId;
+						this.onSelect?.(itemId);
+					},
+				});
+			}
 		}
 		if (start > 0 || end < rows.length) {
 			lines.push(this.theme.muted(truncateToWidth(`  (${selectedIndex + 1}/${rows.length})`, width, "")));
 		}
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	private rows(): TreeRow[] {

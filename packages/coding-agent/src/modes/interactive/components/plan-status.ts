@@ -3,6 +3,7 @@ import {
 	createRenderFrame,
 	decodePrintableKey,
 	getKeybindings,
+	type InlineButton,
 	type RenderFrame,
 	ScrollView,
 	type ScrollViewScrollbar,
@@ -10,10 +11,11 @@ import {
 	truncateToWidth,
 	VStack,
 	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import type { PlanningState, PlanPhase, PlanState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { keyText, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
+import { keyText, pillHoverStyle, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
 import {
 	appendPlanItemLines,
 	appendPlanOutcomeLines,
@@ -59,10 +61,21 @@ const STRIP_OUTCOME_MIN_ROWS = 32;
 export class PlanStatusComponent implements Component {
 	private planning: PlanningState;
 	private readonly getTerminalRows: () => number;
+	private readonly onOpenDetails: (() => void) | undefined;
+	private readonly onClosePlan: (() => void) | undefined;
 
-	constructor(planning: PlanningState, options: { getTerminalRows?: () => number } = {}) {
+	constructor(
+		planning: PlanningState,
+		options: {
+			getTerminalRows?: () => number;
+			onOpenDetails?: () => void;
+			onClosePlan?: () => void;
+		} = {},
+	) {
 		this.planning = planning;
 		this.getTerminalRows = options.getTerminalRows ?? (() => Number.POSITIVE_INFINITY);
+		this.onOpenDetails = options.onOpenDetails;
+		this.onClosePlan = options.onClosePlan;
 	}
 
 	setPlanning(planning: PlanningState): void {
@@ -85,8 +98,48 @@ export class PlanStatusComponent implements Component {
 		const left =
 			plan.title && visibleWidth(right) + 2 < metaWidth ? `${badge}  ${theme.fg("text", plan.title)}` : badge;
 		const lines = [fitPlanSides(left, right, width, "…")];
-		const footer = (parts: readonly string[]): string =>
-			truncateToWidth(theme.fg("dim", `${" ".repeat(STRIP_INDENT)}${parts.join(" · ")}`), width, "");
+		const buttons: InlineButton[] = [];
+		const planId = plan.id;
+		const planPhase = plan.phase;
+		const planRevision = plan.revision;
+		const matchesCurrentPlan = (requirePhase: boolean): boolean => {
+			const current = this.planning.plan;
+			if (!current || current.id !== planId || current.revision !== planRevision) return false;
+			return !requirePhase || current.phase === planPhase;
+		};
+		if (this.onOpenDetails) {
+			const rightWidth = visibleWidth(right);
+			const headerWidth =
+				rightWidth >= width
+					? Math.min(width, visibleWidth(lines[0]!))
+					: Math.min(width, visibleWidth(truncateToWidth(left, Math.max(0, width - rightWidth - 1), "…")));
+			if (headerWidth > 0) {
+				buttons.push({
+					x: 0,
+					y: 0,
+					width: headerWidth,
+					onPress: () => {
+						if (!matchesCurrentPlan(false)) return;
+						this.onOpenDetails?.();
+					},
+				});
+			}
+		}
+		const pushFooter = (parts: readonly string[], action?: { label: string; onPress: () => void }): void => {
+			const indent = " ".repeat(STRIP_INDENT);
+			const row = lines.length;
+			lines.push(truncateToWidth(theme.fg("dim", `${indent}${parts.join(" · ")}`), width, ""));
+			if (!action) return;
+			const actionIndex = parts.lastIndexOf(action.label);
+			if (actionIndex < 0) return;
+			const prefixParts = parts.slice(0, actionIndex);
+			const prefix = `${indent}${prefixParts.length > 0 ? `${prefixParts.join(" · ")} · ` : ""}`;
+			const startX = visibleWidth(prefix);
+			const buttonWidth = Math.min(visibleWidth(action.label), width - startX);
+			if (startX < width && buttonWidth > 0) {
+				buttons.push({ x: startX, y: row, width: buttonWidth, onPress: action.onPress });
+			}
+		};
 		switch (plan.phase) {
 			case "draft": {
 				const shown = plan.steps.slice(0, draftOutcomeRows(this.getTerminalRows()));
@@ -96,12 +149,18 @@ export class PlanStatusComponent implements Component {
 				});
 				const more = plan.steps.length - shown.length;
 				const details = keyText("app.plan.togglePane");
-				lines.push(
-					footer([
-						...(more > 0 ? [`… ${more} more`] : []),
-						`revision ${plan.revision}`,
-						details ? `${details} details` : "/plan-details to inspect",
-					]),
+				const detailsLabel = details ? `${details} details` : "/plan-details to inspect";
+				pushFooter(
+					[...(more > 0 ? [`… ${more} more`] : []), `revision ${plan.revision}`, detailsLabel],
+					this.onOpenDetails
+						? {
+								label: detailsLabel,
+								onPress: () => {
+									if (!matchesCurrentPlan(false)) return;
+									this.onOpenDetails?.();
+								},
+							}
+						: undefined,
 				);
 				break;
 			}
@@ -134,18 +193,44 @@ export class PlanStatusComponent implements Component {
 				if (next) row(next);
 				break;
 			}
-			case "completed":
-				lines.push(footer(["All steps complete", "/plan-close to close"]));
+			case "completed": {
+				const closeLabel = "/plan-close to close";
+				pushFooter(
+					["All steps complete", closeLabel],
+					this.onClosePlan
+						? {
+								label: closeLabel,
+								onPress: () => {
+									if (!matchesCurrentPlan(true)) return;
+									this.onClosePlan?.();
+								},
+							}
+						: undefined,
+				);
 				break;
+			}
 			case "handed_off":
 				if (plan.execution) {
-					lines.push(footer([planHandoffLabel(plan), "/plan-close to close"]));
+					const closeLabel = "/plan-close to close";
+					pushFooter(
+						[planHandoffLabel(plan), closeLabel],
+						this.onClosePlan
+							? {
+									label: closeLabel,
+									onPress: () => {
+										if (!matchesCurrentPlan(true)) return;
+										this.onClosePlan?.();
+									},
+								}
+							: undefined,
+					);
 				}
 				break;
 			default:
 				break;
 		}
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 }
 
@@ -175,55 +260,112 @@ export function getPlanActions(phase: PlanPhase | undefined): ReadonlyArray<Plan
 	return [];
 }
 
-/** The action buttons of a plan chooser, and the row of them holding the selected one. */
+/** Status label shown in place of plan action buttons while a clicked/confirmed action is in flight. */
+export function pendingPlanActionLabel(action: PlanDetailsAction): string {
+	switch (action) {
+		case "retain_context":
+			return "Starting execution…";
+		case "new_session":
+			return "Opening new session…";
+		case "change":
+			return "Returning to draft…";
+		case "discard":
+		case "close":
+			return "Closing plan…";
+	}
+}
+
+export interface PlanActionButtonLayout {
+	readonly x: number;
+	readonly y: number;
+	readonly width: number;
+	readonly index: number;
+	readonly action: PlanDetailsAction;
+}
+
+/** The action buttons of a plan chooser, their cell positions, and the row of them holding the selected one. */
 export interface PlanActionRows {
 	readonly rows: string[];
 	readonly selectedRow: number;
+	readonly buttons: readonly PlanActionButtonLayout[];
 }
 
 /**
- * Plan actions as one row of buttons, wrapped onto further rows where they do
- * not fit `width`. The selected button is bracketed and the others pad to the
- * same width, so moving the selection never reflows the rows.
+ * Plan actions as one horizontal row of filled pills when all fit `width`,
+ * switching to a full-width vertical selector list in narrow panes so filled
+ * pills never wrap into vertically touching blocks.
  */
 export function renderPlanActionRows(
 	actions: ReadonlyArray<PlanActionItem>,
 	selected: number,
 	width: number,
+	options?: { readonly focused?: boolean },
 ): PlanActionRows {
+	const safeWidth = Math.max(0, width);
+	const focused = options?.focused !== false;
+	const singleRowWidth = actions.reduce(
+		(total, item, index) => total + visibleWidth(item.label) + 4 + (index > 0 ? 1 : 0),
+		0,
+	);
+	if (actions.length <= 1 || singleRowWidth <= safeWidth) {
+		const buttons: PlanActionButtonLayout[] = [];
+		let row = "";
+		let rowWidth = 0;
+		for (const [index, item] of actions.entries()) {
+			const isSelected = focused && index === selected;
+			const cell = isSelected
+				? theme.bg("selectedBg", theme.bold(theme.fg("accent", `[ ${item.label} ]`)))
+				: !focused
+					? `${theme.fg("borderMuted", "[")} ${theme.fg("muted", item.label)} ${theme.fg("borderMuted", "]")}`
+					: theme.bg("buttonBg", theme.fg("text", `  ${item.label}  `));
+			const cellWidth = visibleWidth(cell);
+			if (rowWidth > 0) {
+				row += " ";
+				rowWidth += 1;
+			}
+			const startCol = rowWidth;
+			row += cell;
+			rowWidth += cellWidth;
+			if (safeWidth > startCol) {
+				buttons.push({
+					x: startCol,
+					y: 0,
+					width: Math.min(cellWidth, Math.max(0, safeWidth - startCol)),
+					index,
+					action: item.action,
+				});
+			}
+		}
+		return {
+			rows: rowWidth > 0 ? [truncateToWidth(row, safeWidth, "")] : [],
+			selectedRow: 0,
+			buttons,
+		};
+	}
+
 	const rows: string[] = [];
-	let row = "";
-	let rowWidth = 0;
+	const buttons: PlanActionButtonLayout[] = [];
 	let selectedRow = 0;
 	for (const [index, item] of actions.entries()) {
-		const isSelected = index === selected;
-		const cell = isSelected
-			? theme.bold(theme.fg("accent", `[ ${item.label} ]`))
-			: theme.fg("muted", `  ${item.label}  `);
-		const cellWidth = visibleWidth(cell);
-		if (rowWidth > 0 && rowWidth + 1 + cellWidth > width) {
-			rows.push(truncateToWidth(row, width, ""));
-			row = "";
-			rowWidth = 0;
+		const isSelected = focused && index === selected;
+		const content = isSelected
+			? truncateToWidth(`${theme.fg("accent", "› ")}${theme.bold(theme.fg("accent", item.label))}`, safeWidth, "…")
+			: truncateToWidth(`  ${theme.fg(focused ? "text" : "muted", item.label)}`, safeWidth, "…");
+		const padded = content + " ".repeat(Math.max(0, safeWidth - visibleWidth(content)));
+		rows.push(isSelected ? theme.bg("selectedBg", padded) : padded);
+		if (safeWidth > 0) {
+			buttons.push({ x: 0, y: index, width: safeWidth, index, action: item.action });
 		}
-		if (rowWidth > 0) {
-			row += " ";
-			rowWidth += 1;
-		}
-		row += cell;
-		rowWidth += cellWidth;
-		if (isSelected) selectedRow = rows.length;
+		if (index === selected) selectedRow = index;
 	}
-	if (rowWidth > 0) rows.push(truncateToWidth(row, width, ""));
-	return { rows, selectedRow };
+	return { rows, selectedRow, buttons };
 }
 
-/** The one hint row under a plan chooser: how to choose or confirm its actions, scroll it, and (`back`) leave it. */
-export function renderPlanChooserHint(
+function buildPlanChooserHint(
 	actions: ReadonlyArray<PlanActionItem>,
 	width: number,
 	options: { back: boolean },
-): string {
+): { text: string; backSpan?: { x: number; width: number } } {
 	const hints: string[] = [];
 	if (actions.length > 1) {
 		hints.push(rawKeyHint("←/→", "choose"), rawKeyHint(primaryKeyText("tui.select.confirm"), "confirm"));
@@ -234,8 +376,31 @@ export function renderPlanChooserHint(
 		rawKeyHint(`${primaryKeyText("tui.select.up")}/${primaryKeyText("tui.select.down")}`, "scroll"),
 		rawKeyHint(`${primaryKeyText("tui.editor.pageUp")}/${primaryKeyText("tui.editor.pageDown")}`, "page"),
 	);
-	if (options.back) hints.push(rawKeyHint(primaryKeyText("tui.select.cancel"), "back"));
-	return truncateToWidth(hints.join("  "), width, "");
+	let backSpan: { x: number; width: number } | undefined;
+	if (options.back) {
+		const prefix = hints.join("  ");
+		const backHint = `${theme.fg("muted", primaryKeyText("tui.select.cancel"))} ${theme.fg("text", "back")}`;
+		const sep = prefix.length > 0 ? "  " : "";
+		const startX = visibleWidth(prefix) + sep.length;
+		const spanWidth = Math.min(visibleWidth(backHint), Math.max(0, width - startX));
+		if (spanWidth > 0) backSpan = { x: startX, width: spanWidth };
+		return {
+			text: truncateToWidth(`${prefix}${sep}${backHint}`, width, ""),
+			...(backSpan === undefined ? {} : { backSpan }),
+		};
+	}
+	return {
+		text: truncateToWidth(hints.join("  "), width, ""),
+	};
+}
+
+/** The one hint row under a plan chooser: how to choose or confirm its actions, scroll it, and (`back`) leave it. */
+export function renderPlanChooserHint(
+	actions: ReadonlyArray<PlanActionItem>,
+	width: number,
+	options: { back: boolean },
+): string {
+	return buildPlanChooserHint(actions, width, options).text;
 }
 
 /** Printable keystrokes and pastes that belong in the composer rather than the ready-plan chooser. */
@@ -244,9 +409,9 @@ export function isComposerInput(data: string): boolean {
 }
 
 class PlanDetailsSection implements Component {
-	private readonly renderSection: (width: number) => string[];
+	private readonly renderSection: (width: number) => RenderFrame;
 
-	constructor(renderSection: (width: number) => string[]) {
+	constructor(renderSection: (width: number) => RenderFrame) {
 		this.renderSection = renderSection;
 	}
 
@@ -255,7 +420,7 @@ class PlanDetailsSection implements Component {
 	}
 
 	render(width: number): RenderFrame {
-		return createRenderFrame(this.renderSection(width));
+		return this.renderSection(width);
 	}
 }
 
@@ -284,6 +449,7 @@ export class PlanDetailsComponent implements Component {
 	private readonly bodyScroll: ScrollView;
 	private readonly fullscreenLayout: VStack;
 	private actionIndex = 0;
+	private pendingAction: PlanDetailsAction | undefined;
 	private awaitingPlanRender = false;
 	private regularPageSize = 1;
 	private fullscreenActive = false;
@@ -305,13 +471,13 @@ export class PlanDetailsComponent implements Component {
 		this.onTextInput = options.onTextInput;
 		this.requestRender = options.requestRender;
 
-		const body = new PlanDetailsSection((width) => this.renderBody(width));
+		const body = new PlanDetailsSection((width) => createRenderFrame(this.renderBody(width)));
 		this.bodyScroll = new ScrollView(body, {
 			overscroll: "contain",
 			scrollbar: options.fullscreenScrollbar ?? "auto",
 			scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
 		});
-		const header = new PlanDetailsSection((width) => this.renderFullscreenHeader(width));
+		const header = new PlanDetailsSection((width) => createRenderFrame(this.renderFullscreenHeader(width)));
 		const actions = new PlanDetailsSection((width) => this.renderFooter(width));
 		this.fullscreenLayout = new VStack([
 			{ component: header, shrink: 1, minSize: 0 },
@@ -322,10 +488,19 @@ export class PlanDetailsComponent implements Component {
 
 	setPlan(plan: PlanState): void {
 		if (planBodyRestarts(this.plan, plan)) this.bodyScroll.scrollToStart();
-		if (plan.id !== this.plan.id || plan.phase !== this.plan.phase) this.actionIndex = 0;
+		if (plan.id !== this.plan.id || plan.phase !== this.plan.phase) {
+			this.actionIndex = 0;
+			this.pendingAction = undefined;
+		}
 		this.plan = plan;
 		// Enter on a displayed Discard Draft must not approve a plan submitted before the next frame.
 		this.awaitingPlanRender = true;
+	}
+
+	setPendingAction(action: PlanDetailsAction | undefined): void {
+		if (this.pendingAction === action) return;
+		this.pendingAction = action;
+		this.requestRender();
 	}
 
 	setFullscreenActive(active: boolean): void {
@@ -348,12 +523,12 @@ export class PlanDetailsComponent implements Component {
 		if (width <= 0) return createRenderFrame([]);
 		const bodyContent = this.renderBody(width);
 		const footer = this.renderFooter(width);
-		const minRows = PlanDetailsComponent.HEADER_ROWS + footer.length + PlanDetailsComponent.MIN_BODY_ROWS;
+		const minRows = PlanDetailsComponent.HEADER_ROWS + footer.lines.length + PlanDetailsComponent.MIN_BODY_ROWS;
 		const targetRows = Math.max(minRows, this.getTerminalRows() - PlanDetailsComponent.RESERVED_OUTSIDE_ROWS);
 		// The current step takes a row only where the view has one to spare.
 		const stepRows = targetRows > minRows ? renderPlanCurrentStep(this.plan, width).length : 0;
 		const headerRows = PlanDetailsComponent.HEADER_ROWS + stepRows;
-		const pageSize = targetRows - headerRows - footer.length;
+		const pageSize = targetRows - headerRows - footer.lines.length;
 		this.regularPageSize = pageSize;
 		this.bodyScroll.updateLayout(bodyContent.length, pageSize, this.requestRender);
 		const end = Math.min(bodyContent.length, this.bodyScroll.scrollTop + pageSize);
@@ -361,7 +536,7 @@ export class PlanDetailsComponent implements Component {
 		return createRenderFrame([
 			...this.renderHeader(width, bodyContent.length, end).slice(0, headerRows),
 			...bodyContent.slice(this.bodyScroll.scrollTop, end),
-			...footer,
+			...footer.lines,
 		]);
 	}
 
@@ -373,6 +548,7 @@ export class PlanDetailsComponent implements Component {
 		}
 		const actions = getPlanActions(this.plan.phase);
 		if (actions.length > 0 && kb.matches(data, "tui.select.confirm")) {
+			if (this.pendingAction !== undefined) return;
 			const selected = actions[Math.min(this.actionIndex, actions.length - 1)];
 			if (selected && !this.awaitingPlanRender) this.onAction(selected.action);
 			return;
@@ -434,18 +610,86 @@ export class PlanDetailsComponent implements Component {
 		];
 	}
 
-	private renderFooter(width: number): string[] {
+	private renderFooter(width: number): RenderFrame {
 		this.awaitingPlanRender = false;
-		const actions = getPlanActions(this.plan.phase);
-		return [
-			...insetPlanLines(width, (inner) => [
-				"",
-				...(actions.length > 0
-					? renderPlanActionRows(actions, Math.min(this.actionIndex, actions.length - 1), inner).rows
-					: []),
-				renderPlanChooserHint(actions, inner, { back: true }),
-			]),
+		const planId = this.plan.id;
+		const planPhase = this.plan.phase;
+		const planRevision = this.plan.revision;
+		const actions = getPlanActions(planPhase);
+		const inset = width >= 3 ? 1 : 0;
+		const buttons: InlineButton[] = [];
+		const lines = [
+			...insetPlanLines(width, (inner) => {
+				if (this.pendingAction !== undefined && actions.length > 0) {
+					const pendingLine = theme.fg("accent", `  ${pendingPlanActionLabel(this.pendingAction)}`);
+					const hint = buildPlanChooserHint([], inner, { back: true });
+					if (hint.backSpan) {
+						buttons.push({
+							x: inset + hint.backSpan.x,
+							y: 2,
+							width: hint.backSpan.width,
+							hoverStyle: pillHoverStyle,
+							onPress: () => this.onClose(),
+						});
+					}
+					return ["", truncateToWidth(pendingLine, inner, "…"), hint.text];
+				}
+				const selectedIndex = Math.min(this.actionIndex, Math.max(0, actions.length - 1));
+				const actionRows = actions.length > 0 ? renderPlanActionRows(actions, selectedIndex, inner) : undefined;
+				if (actionRows) {
+					for (const btn of actionRows.buttons) {
+						buttons.push({
+							x: inset + btn.x,
+							y: btn.y + 1,
+							width: btn.width,
+							...(actions.length > 1
+								? {
+										onHover: () => {
+											if (this.pendingAction !== undefined) return;
+											if (
+												this.plan.id !== planId ||
+												this.plan.phase !== planPhase ||
+												this.plan.revision !== planRevision
+											) {
+												return;
+											}
+											if (this.actionIndex === btn.index) return;
+											this.actionIndex = btn.index;
+											this.requestRender();
+										},
+									}
+								: { hoverStyle: pillHoverStyle }),
+							onPress: () => {
+								if (this.pendingAction !== undefined) return;
+								if (
+									this.plan.id !== planId ||
+									this.plan.phase !== planPhase ||
+									this.plan.revision !== planRevision
+								) {
+									return;
+								}
+								this.actionIndex = btn.index;
+								this.onAction(btn.action);
+							},
+						});
+					}
+				}
+				const hintRowY = 1 + (actionRows ? actionRows.rows.length : 0);
+				const hint = buildPlanChooserHint(actions, inner, { back: true });
+				if (hint.backSpan) {
+					buttons.push({
+						x: inset + hint.backSpan.x,
+						y: hintRowY,
+						width: hint.backSpan.width,
+						hoverStyle: pillHoverStyle,
+						onPress: () => this.onClose(),
+					});
+				}
+				return ["", ...(actionRows ? actionRows.rows : []), hint.text];
+			}),
 			renderPlanRule(width),
 		];
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 }

@@ -7,11 +7,12 @@
  */
 
 import {
+	buildInlineRow,
 	type Component,
-	createRenderFrame,
 	type Focusable,
+	type InlineRowItem,
+	mapRenderFrameLines,
 	type RenderFrame,
-	truncateToWidth,
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
@@ -22,6 +23,7 @@ export interface TranscriptViewerActions {
 	toggleToolOutput(): void;
 	toggleThinking(): void;
 	toggleTurns(): void;
+	openSearch?(): void;
 }
 
 export class TranscriptViewerBar implements Component, Focusable {
@@ -46,14 +48,20 @@ export class TranscriptViewerBar implements Component, Focusable {
 	}
 
 	render(width: number): RenderFrame {
-		const hints = [
-			theme.bold("Transcript"),
-			`${keyText("tui.select.cancel")} close`,
-			`${keyText("tui.altScreen.search")} find`,
-			`${keyText("app.tools.expand")} tool output`,
-			`${keyText("app.thinking.toggle")} thinking`,
-			`${keyText("app.turns.expand")} turns`,
+		const maxWidth = Math.max(1, width);
+		const hints: InlineRowItem[] = [
+			{ text: theme.bold("Transcript") },
+			{ text: `${keyText("tui.select.cancel")} close`, onPress: () => this.actions.close() },
+			{
+				text: `${keyText("tui.altScreen.search")} find`,
+				...(this.actions.openSearch ? { onPress: () => this.actions.openSearch?.() } : {}),
+			},
+			{ text: `${keyText("app.tools.expand")} tool output`, onPress: () => this.actions.toggleToolOutput() },
+			{ text: `${keyText("app.thinking.toggle")} thinking`, onPress: () => this.actions.toggleThinking() },
+			{ text: `${keyText("app.turns.expand")} turns`, onPress: () => this.actions.toggleTurns() },
 		];
-		return createRenderFrame([truncateToWidth(theme.fg("dim", hints.join(" · ")), Math.max(1, width))]);
+		return mapRenderFrameLines(buildInlineRow(hints, maxWidth, { separator: " · ", ellipsis: "…" }), (line) =>
+			theme.fg("dim", line),
+		);
 	}
 }

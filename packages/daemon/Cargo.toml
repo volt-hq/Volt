@@ -1,6 +1,6 @@
 [package]
 name = "voltd"
-version = "0.9.5"
+version = "0.10.0"
 description = "Volt local daemon and conversation worker supervisor"
 repository = "https://github.com/volt-hq/Volt"
 include = ["src/**", "Cargo.lock", "README.md"]

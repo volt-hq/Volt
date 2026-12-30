@@ -528,6 +528,8 @@ class AnsiCodeTracker {
 	// Last assignment per attribute, in source order. In particular 1;21 and 21;1
 	// differ on terminals that interpret double underline as bold-off.
 	private readonly styles = new Map<number, string>();
+	// A retained 21 can still affect intensity after 24. Track its underline effect in input order.
+	private underlined = false;
 	private activeHyperlink: ActiveHyperlink | null = null;
 
 	process(ansiCode: string): void {
@@ -543,6 +545,8 @@ class AnsiCodeTracker {
 			let value = parts[i]!;
 			const code = Number.parseInt(value || "0", 10);
 			let attribute = code;
+			if (code === 0 || code === 24 || value === "4:0") this.underlined = false;
+			else if (code === 4 || code === 21) this.underlined = true;
 			if (code === 0) {
 				this.styles.clear(); // SGR resets never close OSC 8.
 				continue;
@@ -591,7 +595,14 @@ class AnsiCodeTracker {
 
 	clear(): void {
 		this.styles.clear();
+		this.underlined = false;
 		this.activeHyperlink = null;
+	}
+
+	hover(text: string): string {
+		// Restore just the attribute we changed before the next source escape or neighboring cell.
+		if (!this.underlined) return `\x1b[4m${text}\x1b[24m`;
+		return this.styles.has(7) ? `\x1b[27m${text}\x1b[7m` : `\x1b[7m${text}\x1b[27m`;
 	}
 
 	getSgrCodes(): string {
@@ -612,7 +623,7 @@ class AnsiCodeTracker {
 export interface CellDecoration {
 	start: number;
 	end: number;
-	style: ((text: string) => string) | "selection";
+	style: ((text: string) => string) | "selection" | "hover";
 }
 
 /** Paint sorted, non-overlapping cell ranges. Source controls pass through exactly once. */
@@ -651,6 +662,8 @@ export function decorateCells(line: string, ranges: readonly CellDecoration[]): 
 			const text = line.slice(start, until);
 			if (!active) {
 				result += text;
+			} else if (active.style === "hover") {
+				result += tracker.hover(text);
 			} else if (active.style === "selection") {
 				// Keep inverse through embedded styles, including a search callback's resets.
 				result += `\x1b[7m${text}`;

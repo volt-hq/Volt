@@ -1,3 +1,4 @@
+import type { InlineButton } from "./inline-buttons.ts";
 import type { RenderFrame } from "./render-frame.ts";
 import type { Component } from "./tui.ts";
 
@@ -8,6 +9,8 @@ export interface LayoutViewport {
 	height: number;
 }
 
+export type LayoutButtonsProvider = (viewport: LayoutViewport) => readonly InlineButton[];
+
 export interface StackLayoutEntry {
 	component: Component;
 	basis?: number | "auto";
@@ -16,6 +19,7 @@ export interface StackLayoutEntry {
 	minSize?: number;
 	maxSize?: number;
 	visible?: (viewport: LayoutViewport) => boolean;
+	onPointerDown?: () => void;
 }
 
 export interface StackLayoutNode {
@@ -23,6 +27,8 @@ export interface StackLayoutNode {
 	entries: readonly StackLayoutEntry[];
 	gap: number;
 	align: "stretch" | "start" | "center" | "end";
+	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -59,6 +65,8 @@ export interface ScrollLayoutNode {
 	type: "scroll";
 	component: Component;
 	state: ScrollLayoutState;
+	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 /** The rows a list shows in its viewport. */
@@ -111,6 +119,8 @@ export interface ListLayoutNode {
 	viewportRows: () => readonly ListViewportRow[];
 	/** Exact reusable height at the current width, never a scroll-position estimate. */
 	cachedRowHeight: (position: number) => number | undefined;
+	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 export type LayoutNode = StackLayoutNode | ScrollLayoutNode | ListLayoutNode;

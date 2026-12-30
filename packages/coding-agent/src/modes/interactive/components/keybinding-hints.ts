@@ -5,6 +5,12 @@
 import type { GoalState } from "@hansjm10/volt-protocol";
 import { getKeybindings, type Keybinding, type KeyId } from "@hansjm10/volt-tui";
 import { goalProgress } from "../../../core/goal.ts";
+import {
+	formatButtonHover,
+	formatKeyBracketButton,
+	formatKeyPillButton,
+	formatPillButton,
+} from "../../../core/theme/buttons.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 
 export interface KeyTextFormatOptions {
@@ -99,4 +105,24 @@ export function keyHint(keybinding: Keybinding, description: string): string {
 
 export function rawKeyHint(key: string, description: string): string {
 	return theme.fg("dim", formatKeyText(key)) + theme.fg("muted", ` ${description}`);
+}
+
+/** Filled pill button at rest: subtle surface fill with readable label and optional muted key badge. */
+export function pillButton(label: string, key?: string): string {
+	return formatPillButton(theme, label, key);
+}
+
+/** Key-first filled pill button at rest (e.g. ` ← prev `, ` Esc close `). */
+export function keyPillButton(key: string, label: string): string {
+	return formatKeyPillButton(theme, key, label);
+}
+
+/** Transparent bracketed button for multi-row/wrapping action bars (e.g. `[ Esc cancel ]`). */
+export function keyBracketButton(key: string, label: string): string {
+	return formatKeyBracketButton(theme, key, label);
+}
+
+/** Hover fill for filled pill buttons and interactive chrome triggers. */
+export function pillHoverStyle(text: string): string {
+	return formatButtonHover(theme, text);
 }

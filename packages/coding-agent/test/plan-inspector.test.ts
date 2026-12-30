@@ -107,7 +107,7 @@ describe("PlanInspectorComponent", () => {
 			expect(output).toContain(`${phase} lifecycle title`);
 			expect(output).toContain(`Canonical ${phase} lifecycle summary`);
 			// Items read as the cards draw them: glyph, checklist number, text; notes below.
-			expect(output).toMatch(/^ ⢾⡷ 1 Lifecycle step 1$/m);
+			expect(output).toMatch(/^ ⠰⠆ 1 Lifecycle step 1$/m);
 			expect(output).toMatch(/^ {5,}↳ Observed verification note$/m);
 			expect(output).not.toContain("Elapsed");
 			expect(output).not.toContain("Pause");
@@ -254,6 +254,7 @@ describe("PlanInspectorComponent", () => {
 	it("does not execute a newly ready plan over the fullscreen pane's displayed Discard Draft", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("draft"), { actions });
+		inspector.focused = true;
 		inspector.setFullscreenActive(true);
 		const render = () => inspector.getFullscreenLayout().render(72).lines.map(stripAnsi).join("\n");
 		expect(render()).toContain("[ Discard Draft ]");
@@ -271,9 +272,10 @@ describe("PlanInspectorComponent", () => {
 	it("keeps the selected ready action visible before accepting confirmation", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("ready"), { actions });
+		inspector.focused = true;
 		inspector.setViewportRows(7);
 		let output = text(inspector, 48);
-		expect(output).toContain("[ Execute Plan ]");
+		expect(output).toContain("› Execute Plan");
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["retain_context"]);
 
@@ -281,7 +283,7 @@ describe("PlanInspectorComponent", () => {
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["retain_context"]);
 		output = text(inspector, 48);
-		expect(output).toContain("[ Execute Plan & Clear Context ]");
+		expect(output).toContain("› Execute Plan & Clear Context");
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["retain_context", "new_session"]);
 
@@ -293,6 +295,7 @@ describe("PlanInspectorComponent", () => {
 
 	it("lays ready actions out as buttons that wrap in a narrow pane and keeps the selected one visible", () => {
 		const wide = createInspector(planning("ready"));
+		wide.focused = true;
 		const wideLines = wide.render(72).lines.map(stripAnsi);
 		const buttonRow = wideLines.find((line) => line.includes("[ Execute Plan ]"));
 		expect(buttonRow).toContain("Execute Plan & Clear Context");
@@ -301,12 +304,13 @@ describe("PlanInspectorComponent", () => {
 
 		const actions: PlanDetailsAction[] = [];
 		const narrow = createInspector(planning("ready"), { actions });
+		narrow.focused = true;
 		narrow.handleInput("\x1b[C");
 		narrow.handleInput("\x1b[C");
 		// Room for one button row and the hint: the selected button's row shows, the others do not.
 		narrow.setViewportRows(5);
 		const output = text(narrow, 48);
-		expect(output).toContain("[ Change Plan ]");
+		expect(output).toContain("› Change Plan");
 		expect(output).not.toContain("Execute Plan & Clear Context");
 		expect(output).toContain("choose");
 		narrow.handleInput("\r");
@@ -337,7 +341,7 @@ describe("PlanInspectorComponent", () => {
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
 		const output = lines.map(stripAnsi).join("\n");
 		expect(output).not.toContain("FINISHED_DETAIL");
-		expect(output).toMatch(/^ ⢾⡷ 1 Parse config\n {5,}↳ Verified$/m);
+		expect(output).toMatch(/^ ⠰⠆ 1 Parse config\n {5,}↳ Verified$/m);
 		// Each detail starts under its item's text and wraps there.
 		expect(output).toMatch(/^( +)⠊⠱ 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m);
 		const leaf = /^( +⠊⠱ 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(output);
@@ -500,7 +504,7 @@ describe("PlanInspectorComponent", () => {
 				expect(top).toContain(`Sent to session ${target}`);
 				expect(top).toContain("Checklist · 40 steps");
 				expect(top).toContain(
-					progress === "partial" ? "⢾⡷ 1 Lifecycle step 1 ↳ Observed verification note" : "⢎⡱ 1 Lifecycle step 1",
+					progress === "partial" ? "⠰⠆ 1 Lifecycle step 1 ↳ Observed verification note" : "⢎⡱ 1 Lifecycle step 1",
 				);
 				expect(after[1]).toMatch(/rows (?!1–)\d+–/);
 				expect(after.join("\n")).not.toMatch(/Lifecycle step 1\b/);
@@ -679,7 +683,7 @@ describe("PlanInspectorComponent", () => {
 	it("shows a step that fills the page or more from its first row, without moving back and forth", () => {
 		// A page of 8 rows; each word of the detail takes one.
 		for (const [detailRows, first] of [
-			[6, " ⢾⡷ 2  Lifecycle step 2"],
+			[6, " ⠰⠆ 2  Lifecycle step 2"],
 			[7, " ⠊⠱ 3  Lifecycle step 3"],
 			[12, " ⠊⠱ 3  Lifecycle step 3"],
 		] as const) {
@@ -897,6 +901,14 @@ describe("PlanInspectorComponent", () => {
 		const draft = text(inspector);
 		expect(draft).not.toMatch(/Close Plan|Execute Plan/);
 		expect(draft).toContain("[ Discard Draft ]");
+		// Unfocused draft pane keeps Discard Draft unhighlighted until focused or hovered.
+		const unfocusedRaw =
+			inspector.render(60).lines.find((line) => stripAnsi(line).includes("[ Discard Draft ]")) ?? "";
+		expect(unfocusedRaw).not.toContain("\x1b[48;");
+		inspector.focused = true;
+		const focusedRaw = inspector.render(60).lines.find((line) => stripAnsi(line).includes("[ Discard Draft ]")) ?? "";
+		expect(focusedRaw).toContain("\x1b[48;");
+		inspector.focused = false;
 		expect(draft).toContain("enter discard draft");
 		inspector.handleInput("\r");
 		expect(actions).toEqual(["discard"]);
@@ -910,9 +922,17 @@ describe("PlanInspectorComponent", () => {
 	it("selects Close Plan when a ready plan with another action selected completes", () => {
 		const actions: PlanDetailsAction[] = [];
 		const inspector = createInspector(planning("ready"), { actions });
+		inspector.focused = true;
 		inspector.handleInput("\x1b[C");
 		inspector.handleInput("\x1b[C");
-		expect(text(inspector)).toContain("[ Change Plan ]");
+		expect(text(inspector)).toContain("› Change Plan");
+
+		// Unfocused ready pane highlights no action row until focused.
+		inspector.focused = false;
+		const unfocusedReady = inspector.render(60).lines;
+		expect(unfocusedReady.some((line) => line.includes("\x1b[48;"))).toBe(false);
+		expect(unfocusedReady.map(stripAnsi).join("\n")).not.toContain("› ");
+		inspector.focused = true;
 
 		inspector.setPlanning(planning("completed"));
 		const output = text(inspector);
@@ -960,7 +980,7 @@ describe("PlanInspectorComponent", () => {
 		inspector.setPlanning(progressed);
 		const updated = text(inspector, 48);
 		expect(updated).toContain("2/30");
-		expect(updated.split("\n").slice(3, 5)).toEqual([" ⢾⡷ 2  Lifecycle step 2", " ⠊⠱ 3  Lifecycle step 3"]);
+		expect(updated.split("\n").slice(3, 5)).toEqual([" ⠰⠆ 2  Lifecycle step 2", " ⠊⠱ 3  Lifecycle step 3"]);
 		inspector.setPlanning({ ...progressed, plan: { ...progressed.plan!, id: "plan-2" } });
 		expect(text(inspector, 48)).toContain("rows 1–");
 	});
@@ -1022,6 +1042,85 @@ describe("PlanInspectorComponent", () => {
 			expect(returned).toHaveBeenCalledTimes(1);
 		} finally {
 			setKeybindings(new KeybindingsManager());
+		}
+	});
+
+	it("clicks action buttons, ignores stale phase clicks, and handles header focus/back hint in fullscreen", async () => {
+		const actions: PlanDetailsAction[] = [];
+		const toggled = vi.fn();
+		const returned = vi.fn();
+		const state = planning("ready");
+		const terminal = new VirtualTerminal(64, 24);
+		const tui = new TuiAltScreen(terminal);
+		const inspector = createInspector(state, {
+			actions,
+			onToggleFocus: toggled,
+			onReturnFocus: returned,
+			requestRender: () => tui.requestRender(),
+		});
+		inspector.focused = true;
+		inspector.setFullscreenActive(true);
+		tui.setLayoutRoot(inspector.getFullscreenLayout());
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const lines = terminal.getViewport();
+			const executeRow = lines.findIndex((line) => line.includes("› Execute Plan"));
+			const clearRow = lines.findIndex((line) => line.includes("Execute Plan & Clear Context"));
+			expect(executeRow).toBeGreaterThan(0);
+			expect(clearRow).toBeGreaterThan(executeRow);
+			const clearCol = lines[clearRow]!.indexOf("Execute Plan & Clear Context");
+			expect(clearCol).toBeGreaterThanOrEqual(0);
+			// Hover moves the active highlight cleanly so only one action is highlighted.
+			terminal.sendInput(`\x1b[<35;${clearCol + 2};${clearRow + 1}M`);
+			await terminal.waitForRender();
+			expect(terminal.getViewport()[executeRow]).not.toContain("› Execute Plan");
+			expect(terminal.getViewport()[clearRow]).toContain("› Execute Plan & Clear Context");
+			// Click Execute Plan & Clear Context.
+			terminal.sendInput(`\x1b[<0;${clearCol + 2};${clearRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${clearCol + 2};${clearRow + 1}m`);
+			expect(actions).toEqual(["new_session"]);
+
+			// While an action is pending, action buttons disappear and stale/repeated presses are ignored.
+			const staleButton = tui.buttonAt(clearCol + 2, clearRow);
+			expect(staleButton).toBeDefined();
+			inspector.setPendingAction("new_session");
+			await terminal.waitForRender();
+			expect(terminal.getViewport().some((line) => line.includes("Opening new session…"))).toBe(true);
+			staleButton!.button.onPress();
+			inspector.handleInput("\r");
+			expect(actions).toEqual(["new_session"]);
+
+			// Clearing pending action restores buttons, and stale phase buttons remain ignored.
+			inspector.setPendingAction(undefined);
+			await terminal.waitForRender();
+			const phaseButton = tui.buttonAt(clearCol + 2, clearRow);
+			expect(phaseButton).toBeDefined();
+			inspector.setPlanning(planning("active"));
+			phaseButton!.button.onPress();
+			expect(actions).toEqual(["new_session"]);
+
+			// Unfocused header hint calls onToggleFocus; focused header hint calls onReturnFocus.
+			inspector.focused = false;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const headerLine = terminal.getViewport()[0]!;
+			const focusHintCol = headerLine.indexOf("focus");
+			expect(focusHintCol).toBeGreaterThan(0);
+			terminal.sendInput(`\x1b[<0;${focusHintCol + 1};1M`);
+			terminal.sendInput(`\x1b[<0;${focusHintCol + 1};1m`);
+			expect(toggled).toHaveBeenCalledTimes(1);
+
+			inspector.focused = true;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const backHintCol = terminal.getViewport()[0]!.indexOf("back");
+			expect(backHintCol).toBeGreaterThan(0);
+			terminal.sendInput(`\x1b[<0;${backHintCol + 1};1M`);
+			terminal.sendInput(`\x1b[<0;${backHintCol + 1};1m`);
+			expect(returned).toHaveBeenCalledTimes(1);
+		} finally {
+			tui.stop({ preserveScreen: true });
 		}
 	});
 });

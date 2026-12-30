@@ -160,6 +160,8 @@ function createLayout(options: {
 	footer?: Component;
 	actions?: PlanDetailsAction[];
 	onSplitChange?: (split: boolean) => void;
+	onFocusConversation?: () => void;
+	onFocusPlan?: () => void;
 }) {
 	let rows = options.rows;
 	const planning = options.planning ?? { mode: "build", plan: plan() };
@@ -189,6 +191,8 @@ function createLayout(options: {
 			splitChanges.push(split);
 			options.onSplitChange?.(split);
 		},
+		onFocusConversation: options.onFocusConversation,
+		onFocusPlan: options.onFocusPlan,
 	});
 	return {
 		layout,
@@ -1202,5 +1206,57 @@ describe("ResponsivePlanLayoutComponent", () => {
 		layout.setPlanning(compactPlanning);
 		inspector.setPlanning(compactPlanning);
 		expect(frame()).toEqual({ text, transcriptRows: 14, replay: false });
+	});
+
+	it("focuses conversation or plan pane on passive left-click while keeping action buttons clickable", async () => {
+		const events: string[] = [];
+		const actions: PlanDetailsAction[] = [];
+		let planFocused = false;
+		const { layout, inspector } = createLayout({
+			columns: 140,
+			rows: 24,
+			planning: { mode: "plan", plan: plan("ready") },
+			actions,
+			onFocusConversation: () => {
+				if (planFocused) {
+					planFocused = false;
+					inspector.focused = false;
+					events.push("focus-conversation");
+				}
+			},
+			onFocusPlan: () => {
+				if (!planFocused) {
+					planFocused = true;
+					inspector.focused = true;
+					events.push("focus-plan");
+				}
+			},
+		});
+		inspector.setFullscreenActive(true);
+		const terminal = new VirtualTerminal(140, 24);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(layout.getFullscreenLayout());
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const viewport = terminal.getViewport();
+			const actionRow = viewport.findIndex((line) => line.includes("Execute Plan"));
+			expect(actionRow).toBeGreaterThan(0);
+			const execCol = viewport[actionRow]!.indexOf("Execute Plan");
+			expect(execCol).toBeGreaterThan(80);
+
+			// Clicking Execute Plan in unfocused plan pane focuses the pane AND invokes the action.
+			terminal.sendInput(`\x1b[<0;${execCol + 2};${actionRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${execCol + 2};${actionRow + 1}m`);
+			expect(events).toEqual(["focus-plan"]);
+			expect(actions).toEqual(["retain_context"]);
+
+			// Clicking the conversation pane returns focus to conversation.
+			terminal.sendInput(`\x1b[<0;5;2M`);
+			terminal.sendInput(`\x1b[<0;5;2m`);
+			expect(events).toEqual(["focus-plan", "focus-conversation"]);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
 	});
 });

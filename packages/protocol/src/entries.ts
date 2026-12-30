@@ -33,6 +33,7 @@ import { opaque, stringEnum } from "./helpers.ts";
 import { RpcPlanningStateSchema } from "./planning.ts";
 import {
 	RpcClientMessageIdSchema,
+	RpcConversationIdentifierSchema,
 	RpcConversationInputImagesSchema,
 	RpcSafeNonNegativeIntegerSchema,
 	RpcStreamingBehaviorSchema,
@@ -324,6 +325,11 @@ export const ClientInputStateEntryPayloadSchema = Type.Object(
 		state: ClientInputStateSchema,
 		/** Present only on `failed`; at most 2,000 Unicode scalars. */
 		error: Type.Optional(Type.String()),
+		/**
+		 * Present only on `withdrawn`: the id of the request that took the input
+		 * back, which gets the input again when it is repeated. Never projected.
+		 */
+		withdrawalId: Type.Optional(RpcConversationIdentifierSchema),
 	},
 	closed,
 );

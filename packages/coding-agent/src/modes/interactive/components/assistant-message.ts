@@ -2,6 +2,8 @@ import type { AssistantMessage, DeepReadonly } from "@hansjm10/volt-ai";
 import {
 	type Component,
 	Container,
+	concatRenderFrames,
+	createRenderFrame,
 	Markdown,
 	type MarkdownTheme,
 	mapRenderFrameLines,
@@ -9,6 +11,8 @@ import {
 	type RenderFrame,
 	Spacer,
 	Text,
+	truncateToWidth,
+	visibleWidth,
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
 
@@ -59,7 +63,7 @@ const THINKING_MARK = "⠔⠔";
 /** What a thinking block's text moves in by: it sits under its label, as a tool call's content sits under its title. */
 const THINKING_INDENT = "  ";
 
-/** A thinking block's text, under its label. */
+/** Keep a short Markdown line beside its label, without reflowing longer blocks. */
 class ThinkingText implements Component {
 	private readonly markdown: Markdown;
 	private indented: { source: RenderFrame; frame: RenderFrame } | undefined;
@@ -79,13 +83,25 @@ class ThinkingText implements Component {
 	render(width: number): RenderFrame {
 		const source = this.markdown.render(this.textWidth(width));
 		if (this.indented?.source !== source) {
-			this.indented = { source, frame: prefixRenderFrame(source, THINKING_INDENT) };
+			const label = `${theme.fg("accent", THINKING_MARK)} ${theme.italic(theme.fg("accent", "thinking"))}`;
+			// Markdown supplies its own left margin and pads the line to the available width.
+			const inline = source.lines.length === 1 ? label + source.lines[0]!.trimEnd() : undefined;
+			const frame =
+				inline !== undefined && visibleWidth(inline) <= width
+					? createRenderFrame([inline])
+					: concatRenderFrames([
+							createRenderFrame([truncateToWidth(label, width)]),
+							prefixRenderFrame(source, THINKING_INDENT),
+						]);
+			this.indented = { source, frame };
 		}
 		return this.indented.frame;
 	}
 
 	settledLines(width: number): number {
-		return this.markdown.settledLines(this.textWidth(width));
+		// While a single line can still move below its label, neither is settled.
+		if (this.render(width).lines.length <= 1) return 0;
+		return 1 + this.markdown.settledLines(this.textWidth(width));
 	}
 
 	private textWidth(width: number): number {
@@ -104,6 +120,8 @@ export class AssistantMessageComponent extends Container {
 	private lastMessage?: DeepReadonly<AssistantMessage>;
 	private contentDirty = false;
 	private hasToolCalls = false;
+	private activityGap = false;
+	private lastBlock: "text" | "thinking" | undefined;
 	/**
 	 * The Markdown view of each text and thinking block, by content index. A streaming message is
 	 * rebuilt on every update; keeping the views lets each one reuse what it already rendered.
@@ -148,6 +166,7 @@ export class AssistantMessageComponent extends Container {
 		const frame = super.render(width);
 		if (this.hasToolCalls || frame.lines.length === 0) return frame;
 		return mapRenderFrameLines(frame, (line, row) => {
+			if (frame.lines.length === 1) return OSC133_ZONE_START + line + OSC133_ZONE_END + OSC133_ZONE_FINAL;
 			if (row === 0) return OSC133_ZONE_START + line;
 			if (row === frame.lines.length - 1) return OSC133_ZONE_END + OSC133_ZONE_FINAL + line;
 			return line;
@@ -169,8 +188,24 @@ export class AssistantMessageComponent extends Container {
 		return settled;
 	}
 
+	get trailingBlock(): "text" | "thinking" | undefined {
+		return this.lastBlock;
+	}
+
+	setActivityGap(gap: boolean): boolean {
+		if (this.activityGap === gap) return false;
+		this.activityGap = gap;
+		this.contentDirty = true;
+		return true;
+	}
+
 	updateContent(message: DeepReadonly<AssistantMessage>): void {
 		this.lastMessage = message;
+		const last = message.content.findLast(
+			(part) => (part.type === "text" && part.text.trim()) || (part.type === "thinking" && part.thinking.trim()),
+		);
+		const failed = assistantFailureText(message) && !message.content.some((part) => part.type === "toolCall");
+		this.lastBlock = failed ? "text" : last?.type === "thinking" ? "thinking" : last ? "text" : undefined;
 		this.contentDirty = true;
 	}
 
@@ -199,18 +234,15 @@ export class AssistantMessageComponent extends Container {
 			return existing.view;
 		};
 
-		const hasVisibleContent = message.content.some(
-			(c) => (c.type === "text" && c.text.trim()) || (c.type === "thinking" && c.thinking.trim()),
-		);
-
-		if (hasVisibleContent) {
-			this.contentContainer.addChild(new Spacer(1));
-		}
+		let afterProse = this.activityGap;
 
 		// Render content in order
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
 			if (content.type === "text" && content.text.trim()) {
+				if (this.contentContainer.children.length === 0 || !afterProse)
+					this.contentContainer.addChild(new Spacer(1));
+				afterProse = true;
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
 				const text = content.text.trim();
@@ -218,24 +250,14 @@ export class AssistantMessageComponent extends Container {
 					blockView(`text:${i}`, text, () => new Markdown(text, 1, 0, this.markdownTheme)),
 				);
 			} else if (content.type === "thinking" && content.thinking.trim()) {
-				// Add spacing only when another visible assistant content block follows.
-				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
-				const hasVisibleContentAfter = message.content
-					.slice(i + 1)
-					.some((c) => (c.type === "text" && c.text.trim()) || (c.type === "thinking" && c.thinking.trim()));
-
-				const thinkingMark = theme.fg("accent", THINKING_MARK);
+				if (afterProse) this.contentContainer.addChild(new Spacer(1));
+				afterProse = false;
 				if (this.hideThinkingBlock) {
+					const thinkingMark = theme.fg("accent", THINKING_MARK);
 					this.contentContainer.addChild(
 						new Text(`${thinkingMark} ${theme.italic(theme.fg("thinkingText", "Thinking..."))}`, 0, 0),
 					);
-					if (hasVisibleContentAfter) {
-						this.contentContainer.addChild(new Spacer(1));
-					}
 				} else {
-					this.contentContainer.addChild(
-						new Text(`${thinkingMark} ${theme.italic(theme.fg("accent", "thinking"))}`, 0, 0),
-					);
 					const thinking = content.thinking.trim();
 					this.contentContainer.addChild(
 						blockView(
@@ -250,9 +272,6 @@ export class AssistantMessageComponent extends Container {
 								),
 						),
 					);
-					if (hasVisibleContentAfter) {
-						this.contentContainer.addChild(new Spacer(1));
-					}
 				}
 			}
 		}

@@ -1,9 +1,11 @@
+import { type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { getKeybindings } from "../keybindings.ts";
+import { ListWindow } from "../list-window.ts";
 import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type StyledText, styledTextWidth, truncateStyledText } from "../styled-text.ts";
-import type { Component, Focusable } from "../tui.ts";
+import type { Component, Focusable, MouseWheelEvent } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
-import { selectionMarker, visibleRange } from "./view-utils.ts";
+import { selectionMarker } from "./view-utils.ts";
 
 export interface MultiSelectItem {
 	value: string;
@@ -30,6 +32,7 @@ export class MultiSelectList implements Component, Focusable {
 	private props: MultiSelectListProps;
 	private checked: Set<string>;
 	private cursor = 0;
+	private readonly listWindow = new ListWindow();
 
 	constructor(theme: SemanticTheme, props: MultiSelectListProps) {
 		this.theme = theme;
@@ -78,15 +81,23 @@ export class MultiSelectList implements Component, Focusable {
 
 	invalidate(): void {}
 
+	handleWheel(event: MouseWheelEvent): boolean {
+		const result = this.listWindow.wheel(this.props.items.length, this.maxVisible(), this.cursor, event.direction);
+		if (!result.handled) return false;
+		if (result.changed) this.cursor = result.selectedIndex;
+		return true;
+	}
+
 	render(width: number): RenderFrame {
 		const { items } = this.props;
 		if (items.length === 0) return createRenderFrame([this.theme.muted(truncateToWidth("  No items", width, ""))]);
-		const { start, end } = visibleRange(this.cursor, items.length, this.maxVisible());
+		const { start, end } = this.listWindow.fit(items.length, this.maxVisible(), this.cursor);
 		const labelWidth = Math.min(
 			items.reduce((max, item) => Math.max(max, styledTextWidth(item.label)), 0),
 			Math.max(1, Math.floor((width - 6) * 0.6)),
 		);
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 		for (let index = start; index < end; index++) {
 			const item = items[index]!;
 			const box = this.checked.has(item.value) ? "[x] " : "[ ] ";
@@ -94,19 +105,40 @@ export class MultiSelectList implements Component, Focusable {
 			const token = item.disabled ? "muted" : current ? "accent" : "text";
 			const prefix = `${selectionMarker(this.theme, current)}${this.theme[token](box)}`;
 			const available = Math.max(1, width - 6);
+			const rowY = lines.length;
+			let rawLine: string;
 			if (!item.description || available - labelWidth < 12) {
-				lines.push(prefix + truncateStyledText(item.label, available, this.theme, token));
-				continue;
+				rawLine = prefix + truncateStyledText(item.label, available, this.theme, token);
+			} else {
+				const label = truncateStyledText(item.label, labelWidth, this.theme, token);
+				const padding = " ".repeat(Math.max(0, labelWidth - visibleWidth(label)) + 2);
+				const description = truncateStyledText(item.description, available - labelWidth - 2, this.theme, "muted");
+				rawLine = `${prefix}${label}${padding}${description}`;
 			}
-			const label = truncateStyledText(item.label, labelWidth, this.theme, token);
-			const padding = " ".repeat(Math.max(0, labelWidth - visibleWidth(label)) + 2);
-			const description = truncateStyledText(item.description, available - labelWidth - 2, this.theme, "muted");
-			lines.push(`${prefix}${label}${padding}${description}`);
+			const rendered = truncateToWidth(rawLine, width, "");
+			lines.push(rendered);
+			const rowWidth = Math.min(width, visibleWidth(rendered));
+			if (!item.disabled && rowWidth > 0) {
+				const value = item.value;
+				buttons.push({
+					x: 0,
+					y: rowY,
+					width: rowWidth,
+					hoverInset: { left: 2, right: 0 },
+					onPress: () => {
+						const currentIndex = this.props.items.findIndex((candidate) => candidate.value === value);
+						if (currentIndex === -1 || this.props.items[currentIndex]!.disabled) return;
+						this.cursor = currentIndex;
+						this.toggleCurrent();
+					},
+				});
+			}
 		}
 		if (start > 0 || end < items.length) {
 			lines.push(this.theme.muted(truncateToWidth(`  (${this.cursor + 1}/${items.length})`, width, "")));
 		}
-		return createRenderFrame(lines.map((line) => truncateToWidth(line, width, "")));
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	private maxVisible(): number {

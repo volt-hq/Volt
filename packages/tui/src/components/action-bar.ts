@@ -1,5 +1,6 @@
+import { type InlineRowItem, wrapInlineRows } from "../inline-row.ts";
 import { getKeybindings } from "../keybindings.ts";
-import { createRenderFrame, type RenderFrame } from "../render-frame.ts";
+import type { RenderFrame } from "../render-frame.ts";
 import { type SemanticTheme, type SemanticToken, sanitizeText } from "../styled-text.ts";
 import type { Component, Focusable } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
@@ -63,27 +64,23 @@ export class ActionBar implements Component, Focusable {
 	invalidate(): void {}
 
 	render(width: number): RenderFrame {
-		const lines: string[] = [];
-		let line = "";
-		let lineWidth = 0;
-		for (const action of this.props.actions) {
+		const items: InlineRowItem[] = this.props.actions.map((action) => {
 			const label = truncateToWidth(`[ ${sanitizeText(action.label).replace(/\n/g, " ")} ]`, width, "…");
-			const labelWidth = visibleWidth(label);
-			const gapWidth = lineWidth === 0 ? 0 : ACTION_GAP.length;
-			if (lineWidth > 0 && lineWidth + gapWidth + labelWidth > width) {
-				lines.push(line);
-				line = "";
-				lineWidth = 0;
-			}
-			if (lineWidth > 0) {
-				line += ACTION_GAP;
-				lineWidth += ACTION_GAP.length;
-			}
-			line += this.styleAction(action, label);
-			lineWidth += labelWidth;
-		}
-		if (lineWidth > 0) lines.push(line);
-		return createRenderFrame(lines);
+			const text = this.styleAction(action, label);
+			if (action.disabled) return { text };
+			const actionId = action.id;
+			return {
+				text,
+				hoverInset: { left: 1, right: visibleWidth(label) <= width ? 1 : 0 },
+				onPress: () => {
+					const current = this.props.actions.find((candidate) => candidate.id === actionId);
+					if (!current || current.disabled) return;
+					this.selectedId = actionId;
+					this.onAction?.(actionId);
+				},
+			};
+		});
+		return wrapInlineRows(items, width, { separator: ACTION_GAP });
 	}
 
 	private styleAction(action: ActionItem, label: string): string {

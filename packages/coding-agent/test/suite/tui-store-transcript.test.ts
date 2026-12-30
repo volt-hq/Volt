@@ -119,6 +119,7 @@ afterEach(() => {
 describe("the TUI's transcript from its store", () => {
 	it("draws the conversation's log at startup from the snapshot: messages, and calls as the host presented them", async () => {
 		const { tui } = await start({
+			globalSettings: { ...SETTINGS, collapseFinishedTurns: false },
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				await writer.appendMessage({ role: "user", content: "list the files", timestamp: Date.now() });
@@ -143,7 +144,10 @@ describe("the TUI's transcript from its store", () => {
 			},
 		});
 
-		const shown = await waitForScreen(tui, "list the files", "⢾⡷ $ ls -la", "file-b", "Two files.");
+		const shown = await waitForScreen(tui, "list the files", "⠰⠆ $ ls -la · passed", "Two files.");
+		expect(shown).not.toContain("file-b");
+		tui.terminal.sendInput("\x0f");
+		await waitForScreen(tui, "file-a", "file-b", "Two files.");
 		expect(occurrences(shown, "ls -la")).toBe(1);
 		expect(tui.store.transcript().map((entry) => entry.type)).toEqual(["message", "message", "message", "message"]);
 	});
@@ -167,7 +171,10 @@ describe("the TUI's transcript from its store", () => {
 			await waitForScreen(tui, "run it", "⠊⠱ $ printf", "first");
 			await run;
 			await session.waitForIdle();
-			const shown = await waitForScreen(tui, "⢾⡷ $ printf", "second", "finished");
+			const shown = await waitForScreen(tui, "⠰⠆ $ printf", "· passed", "finished");
+			expect(shown).not.toContain("\n   second");
+			tui.terminal.sendInput("\x0f");
+			await waitForScreen(tui, "\n   first", "\n   second", "finished");
 			expect(shown).not.toContain("⠊⠱ $ printf");
 			expect(occurrences(shown, "sleep 3")).toBe(1);
 		},

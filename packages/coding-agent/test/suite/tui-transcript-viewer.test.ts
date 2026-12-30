@@ -6,9 +6,10 @@
  * so the tool output and thinking toggles reach it.
  */
 
-import { fauxAssistantMessage, fauxText, fauxThinking } from "@hansjm10/volt-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
+import { presentJobs } from "../../src/core/tools/work-presenters.ts";
 import type { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
 import { stripAnsi } from "../../src/utils/ansi.ts";
 import { seedSession } from "../utilities/seed-log.ts";
@@ -128,6 +129,92 @@ function expectCleanConversation(screen: string, completedReply: string): void {
 }
 
 describe("the transcript's rows", () => {
+	it.each(["regular", "fullscreen"] as const)(
+		"shows six routine actions in six consecutive rows in %s mode",
+		async (tuiMode) => {
+			const harness = await createTuiHarness({
+				globalSettings: { ...SETTINGS, collapseFinishedTurns: false },
+				startup: {
+					seed: async (writer) => {
+						await writer.appendMessage({ role: "user", content: "Check Rust linting", timestamp: Date.now() });
+						const calls = [
+							{
+								call: fauxToolCall("read", { path: "packages/coding-agent/package.json" }),
+								output: "manifest\n".repeat(141),
+							},
+							{
+								call: fauxToolCall("read", { path: "packages/daemon/src/push.rs", offset: 223, limit: 122 }),
+								thinking: "Checking for clippy warnings",
+								output: "rust source\n".repeat(122),
+							},
+							{
+								call: fauxToolCall("bash", {
+									command: "cargo clippy",
+									description: "Check edited Rust linting",
+								}),
+								thinking: "Checking purpose length",
+								output: "Finished dev profile",
+							},
+						];
+						for (const { call, output, thinking } of calls) {
+							await writer.appendMessage(
+								fauxAssistantMessage(thinking ? [fauxThinking(thinking), call] : [call], {
+									stopReason: "toolUse",
+								}),
+							);
+							await writer.appendMessage({
+								role: "toolResult",
+								toolCallId: call.id,
+								toolName: call.name,
+								content: [{ type: "text", text: output }],
+								isError: false,
+								durationMs: 15_700,
+								timestamp: Date.now(),
+							});
+						}
+					},
+				},
+			});
+			harnesses.push(harness);
+			const tui = await harness.startMode({ tuiMode, columns: 120, rows: 24 });
+			const args = { action: "wait", ids: ["job_1"] };
+			const jobs = [{ id: "job_1", tool: "bash", label: "Verify both revoke paths", status: "running" }];
+			harness.startup.liveState.stream([
+				{
+					type: "tool",
+					op: "start",
+					toolCallId: "wait",
+					toolName: "jobs",
+					startedAt: Date.now() - 34_000,
+					presentation: presentJobs({
+						args,
+						argsComplete: true,
+						state: "running",
+						cwd: harness.tempDir,
+						result: { content: [], details: { jobs }, partial: true, isError: false },
+					}),
+				},
+			]);
+			const screen = await waitForScreen(tui, "wait for Verify both revoke paths", "141 lines");
+			const lines = screen.split("\n").map((line) => line.trimEnd());
+			const first = lines.findIndex((line) => line.includes("141 lines"));
+			expect(lines[first - 1]).toBe("");
+			expect(lines.slice(first, first + 6)).toEqual([
+				"⠰⠆ read packages/coding-agent/package.json · 141 lines",
+				"⠔⠔ thinking Checking for clippy warnings",
+				"⠰⠆ read packages/daemon/src/push.rs:223-344 · 122 lines",
+				"⠔⠔ thinking Checking purpose length",
+				"⠰⠆ Check edited Rust linting · passed · (15.7s) ctrl+o to expand",
+				expect.stringMatching(/wait for Verify both revoke paths .*\(\d+s\)$/),
+			]);
+			expect(screen).not.toMatch(/cargo clippy|Finished dev profile|rust source/);
+			tui.terminal.resize(80, 24);
+			await waitForScreen(tui, "Check edited Rust linting", "Verify both revoke paths");
+			tui.terminal.sendInput(TOGGLE_TOOL_OUTPUT);
+			await waitForScreen(tui, "$ cargo clippy", "Finished dev profile", "rust source");
+		},
+	);
+
 	it("lays out fullscreen's transcript as a list whose user messages are prompt rows", async () => {
 		const tui = await start("fullscreen", 12);
 		const access = tui.mode as unknown as ModeAccess;

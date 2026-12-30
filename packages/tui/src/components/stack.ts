@@ -1,4 +1,10 @@
-import { LAYOUT_NODE, type LayoutViewport, type StackLayoutEntry, type StackLayoutNode } from "../layout-node.ts";
+import {
+	LAYOUT_NODE,
+	type LayoutButtonsProvider,
+	type LayoutViewport,
+	type StackLayoutEntry,
+	type StackLayoutNode,
+} from "../layout-node.ts";
 import { type Component, Container } from "../tui.ts";
 
 export interface StackEntryOptions {
@@ -8,6 +14,7 @@ export interface StackEntryOptions {
 	minSize?: number;
 	maxSize?: number;
 	visible?: (viewport: LayoutViewport) => boolean;
+	onPointerDown?: () => void;
 }
 
 export interface StackEntry extends StackEntryOptions {
@@ -19,6 +26,8 @@ export type StackChild = Component | StackEntry;
 export interface StackOptions {
 	gap?: number;
 	align?: "stretch" | "start" | "center" | "end";
+	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 function isStackEntry(child: StackChild): child is StackEntry {
@@ -33,12 +42,16 @@ export abstract class Stack extends Container {
 	protected readonly entries: StackLayoutEntry[] = [];
 	protected readonly gap: number;
 	protected readonly align: "stretch" | "start" | "center" | "end";
+	protected readonly buttons: LayoutButtonsProvider | undefined;
+	protected readonly onPointerDown: (() => void) | undefined;
 	protected abstract readonly layoutType: "vstack" | "hstack";
 
 	constructor(children: StackChild[] = [], options: StackOptions = {}) {
 		super();
 		this.gap = normalizeSize(options.gap, 0);
 		this.align = options.align ?? "stretch";
+		this.buttons = options.buttons;
+		this.onPointerDown = options.onPointerDown;
 		for (const child of children) {
 			if (isStackEntry(child)) this.addChild(child.component, child);
 			else this.addChild(child);
@@ -55,6 +68,7 @@ export abstract class Stack extends Container {
 			...(options.minSize === undefined ? {} : { minSize: normalizeSize(options.minSize, 0) }),
 			...(options.maxSize === undefined ? {} : { maxSize: normalizeSize(options.maxSize, Number.MAX_SAFE_INTEGER) }),
 			...(options.visible === undefined ? {} : { visible: options.visible }),
+			...(options.onPointerDown === undefined ? {} : { onPointerDown: options.onPointerDown }),
 		});
 	}
 
@@ -75,6 +89,8 @@ export abstract class Stack extends Container {
 			entries: this.entries,
 			gap: this.gap,
 			align: this.align,
+			...(this.buttons === undefined ? {} : { buttons: this.buttons }),
+			...(this.onPointerDown === undefined ? {} : { onPointerDown: this.onPointerDown }),
 		};
 	}
 }

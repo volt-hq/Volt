@@ -46,15 +46,40 @@ describe("AssistantMessageComponent", () => {
 
 		const visible = new AssistantMessageComponent(message).render(60).lines;
 		expect(visible.join("\n")).toContain(theme.italic(theme.fg("accent", "thinking")));
-		// The text sits under the label, past the mark.
-		expect(visible.map((line) => stripAnsi(line).trimEnd()).slice(-2)).toEqual([
-			"⠔⠔ thinking",
-			"   Check the render hierarchy",
-		]);
+		expect(visible.map(stripAnsi)).toEqual(["⠔⠔ thinking Check the render hierarchy"]);
+		expect(visible[0]).toContain(OSC133_ZONE_START);
+		expect(visible[0]).toContain(OSC133_ZONE_END + OSC133_ZONE_FINAL);
 
 		const hidden = stripAnsi(new AssistantMessageComponent(message, true).render(60).lines.join("\n"));
 		expect(hidden).toContain("⠔⠔ Thinking...");
 		expect(hidden).not.toContain("Check the render hierarchy");
+	});
+
+	test("keeps adjacent thoughts together and settles only stable rows as Markdown grows", () => {
+		initTheme("dark");
+		const component = new AssistantMessageComponent();
+		const update = (thinking: string) =>
+			component.updateContent(createAssistantMessage([{ type: "thinking", thinking }]));
+		const lines = () => component.render(40).lines.map((line) => stripAnsi(line).trimEnd());
+		update("Checking `files`");
+		expect(lines()).toEqual(["⠔⠔ thinking Checking files"]);
+		expect(component.settledLines(40)).toBe(0);
+		update("Checking `files`\n\nNext paragraph");
+		const settled = component.settledLines(40);
+		expect(settled).toBeGreaterThan(1);
+		const prefix = lines().slice(0, settled);
+		expect(prefix.slice(0, 2)).toEqual(["⠔⠔ thinking", "   Checking files"]);
+		update("Checking `files`\n\nNext paragraph grows");
+		expect(lines().slice(0, settled)).toEqual(prefix);
+		component.updateContent(
+			createAssistantMessage([
+				{ type: "text", text: "Starting" },
+				{ type: "thinking", thinking: "First" },
+				{ type: "thinking", thinking: "Second" },
+				{ type: "text", text: "Done" },
+			]),
+		);
+		expect(lines()).toEqual(["", " Starting", "", "⠔⠔ thinking First", "⠔⠔ thinking Second", "", " Done"]);
 	});
 
 	test("renders thinking markdown elements in the thinking text color only", () => {

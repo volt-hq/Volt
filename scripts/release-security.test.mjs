@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -2559,7 +2572,7 @@ for (const windows of [false, true]) {
 		if (windows && !isWindows && spawnSync(powershell, ["-Version"]).error?.code === "ENOENT") {
 			return t.skip("PowerShell is unavailable");
 		}
-		const directory = mkdtempSync(join(tmpdir(), "volt-installer-test-"));
+		const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "volt-installer-test-")));
 		t.after(() => rmSync(directory, { force: true, recursive: true }));
 		const home = join(directory, "home");
 		const bin = join(home, ".volt", "bin");

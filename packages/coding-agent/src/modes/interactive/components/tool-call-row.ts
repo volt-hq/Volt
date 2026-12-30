@@ -6,6 +6,10 @@
  * result's images once it is done, and the work the call started, read at
  * every render. The row keeps no clock of its own: without the host's times it
  * shows no duration.
+ *
+ * Most `run_code` scripts end within a second, too soon to read what they do
+ * meanwhile. So for its first second a running script's card shows only its
+ * title and script, and a script that ends by then goes straight to its result.
  */
 
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
@@ -23,6 +27,7 @@ import type { UiIntentSink } from "../ui-node/intents.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
 import { runningOrbitAnimates } from "./art/running-orbit.ts";
+import { compactToolSummary } from "./compact-tool-summary.ts";
 
 export interface ToolCallRowOptions {
 	readonly showImages?: boolean;
@@ -33,6 +38,8 @@ export interface ToolCallRowOptions {
 	readonly intents?: UiIntentSink;
 	/** The row's rendered content changed: its state, time, images, work, expansion, or card. */
 	readonly onChange?: () => void;
+	/** Toggle this card's expanded state when the expand hint is clicked. */
+	readonly onToggleExpand?: () => void;
 }
 
 /** How the call is now. */
@@ -54,6 +61,8 @@ export interface ToolCallRowUpdate {
 }
 
 const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/** How long after a script started its card says that it runs, for how long, and what it calls. */
+const RUN_CODE_REVEAL_MS = 1000;
 /** Work states that never change again. */
 const ENDED_WORK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
@@ -62,18 +71,28 @@ function toolCardImage(block: TextContent | ImageContent | undefined): ToolCardI
 	return { data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] };
 }
 
+/** A running script's presentation without what it does now: its title and script stay. */
+function withoutRunDetails(presentation: ToolPresentation): ToolPresentation {
+	const { activity: _activity, showsDuration: _showsDuration, summary: _summary, body, ...kept } = presentation;
+	const script = body?.filter((node) => node.type !== "progress" && node.type !== "terminal") ?? [];
+	return script.length === 0 ? kept : { ...kept, body: script };
+}
+
 export class ToolCallRow implements Component {
 	readonly toolName: string;
 	private readonly ui: TUI;
 	private readonly options: ToolCallRowOptions;
 	private current: ToolCallRowUpdate = { state: "pending" };
 	private expanded = false;
+	private leadingGap = false;
 	private expandHint = true;
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private card: ToolCard;
 	private gallery: ViewReconciler<UiNode> | undefined;
 	private ticker: ReturnType<typeof setInterval> | undefined;
+	/** Set while a script that just started shows no run details; it ends that. */
+	private revealTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Ends the redraws of the running call's mark as it orbits. */
 	private endOrbit: (() => void) | undefined;
 	private disposed = false;
@@ -107,10 +126,14 @@ export class ToolCallRow implements Component {
 		return this.card.work.every((work) => ENDED_WORK_STATUSES.has(work.status) && work.reading !== true);
 	}
 
-	/** Expanding shows more of the call: its presentation has a body. */
+	/** Includes short results folded locally even when the host supplied no separate body. */
 	get expandable(): boolean {
-		const presentation = this.current.presentation;
-		return presentation?.hidden !== true && (presentation?.body?.length ?? 0) > 0;
+		return this.card.expandable;
+	}
+
+	/** Whether this row is currently expanded. */
+	get isExpanded(): boolean {
+		return this.expanded;
 	}
 
 	/** The same captioned images draw beneath the card or stand for it in a folded turn. */
@@ -120,8 +143,11 @@ export class ToolCallRow implements Component {
 
 	update(update: ToolCallRowUpdate): void {
 		if (this.disposed) return;
+		const starts = update.state === "running" && this.current.state !== "running";
 		this.current = update;
 		this.updateGallery();
+		if (update.state !== "running") this.stopRevealTimer();
+		else if (starts) this.startRevealTimer(update.startedAt);
 		// A running call's time ticks from when the host started it.
 		if (update.state !== "running" || update.startedAt === undefined) {
 			this.stopTicker();
@@ -140,6 +166,12 @@ export class ToolCallRow implements Component {
 				this.ui.requestRender();
 			});
 		}
+		this.sync();
+	}
+
+	setActivityGap(gap: boolean): void {
+		if (this.leadingGap === gap) return;
+		this.leadingGap = gap;
 		this.sync();
 	}
 
@@ -179,6 +211,7 @@ export class ToolCallRow implements Component {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.stopTicker();
+		this.stopRevealTimer();
 		this.stopOrbit();
 		this.card.dispose();
 		this.gallery?.dispose();
@@ -193,6 +226,24 @@ export class ToolCallRow implements Component {
 	private stopTicker(): void {
 		if (this.ticker !== undefined) clearInterval(this.ticker);
 		this.ticker = undefined;
+	}
+
+	/** Hold a script's run details back for what is left of its first second, by the host's clock. */
+	private startRevealTimer(startedAt: number | undefined): void {
+		if (this.toolName !== "run_code" || startedAt === undefined) return;
+		const leftMs = Math.min(RUN_CODE_REVEAL_MS, startedAt + RUN_CODE_REVEAL_MS - Date.now());
+		if (leftMs <= 0) return;
+		this.revealTimer = setTimeout(() => {
+			this.revealTimer = undefined;
+			this.sync();
+			this.ui.requestRender();
+		}, leftMs);
+		this.revealTimer.unref?.();
+	}
+
+	private stopRevealTimer(): void {
+		if (this.revealTimer !== undefined) clearTimeout(this.revealTimer);
+		this.revealTimer = undefined;
 	}
 
 	private stopOrbit(): void {
@@ -223,19 +274,24 @@ export class ToolCallRow implements Component {
 	}
 
 	private props() {
-		const { presentation, state, isError } = this.current;
+		const { state, isError } = this.current;
+		const presentation = this.current.presentation ?? { title: this.toolName };
 		const elapsedMs = this.elapsedMs();
 		const work = this.options.work?.() ?? [];
 		return {
-			presentation: presentation ?? { title: this.toolName },
+			presentation: this.revealTimer === undefined ? presentation : withoutRunDetails(presentation),
+			compact:
+				state === "done" && !work.length ? compactToolSummary(this.toolName, presentation, isError) : undefined,
 			state,
 			isError: state === "done" && isError === true,
 			expanded: this.expanded,
+			leadingGap: this.leadingGap,
 			expandHint: this.expandHint,
 			shellTitle: this.toolName === "bash",
 			...(elapsedMs === undefined ? {} : { elapsedMs }),
 			images: this.showImages && !this.gallery ? this.images() : [],
 			...(work.length === 0 ? {} : { work }),
+			...(this.options.onToggleExpand === undefined ? {} : { onToggleExpand: this.options.onToggleExpand }),
 		};
 	}
 

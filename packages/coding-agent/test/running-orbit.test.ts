@@ -78,13 +78,13 @@ describe("a running tool call's mark", () => {
 		expect(onChange).toHaveBeenCalledTimes(1);
 		expect(requestRender).toHaveBeenCalledTimes(1);
 		const second = shown();
-		expect(second[1]).not.toBe(first[1]);
-		expect(second[1]!.slice(2)).toBe(" probe");
-		expect(second.slice(2)).toEqual(["   output"]);
-		expect(second.slice(2)).toEqual(first.slice(2));
+		expect(second[0]).not.toBe(first[0]);
+		expect(second[0]!.slice(2)).toBe(" probe");
+		expect(second.slice(1)).toEqual(["   output"]);
+		expect(second.slice(1)).toEqual(first.slice(1));
 
 		component.update({ presentation, state: "done" });
-		expect(shown()[1]).toBe("⢾⡷ probe");
+		expect(shown()[0]).toBe("⠰⠆ probe");
 		expect(vi.getTimerCount()).toBe(0);
 		component.dispose();
 	});
@@ -101,7 +101,7 @@ describe("a running tool call's mark", () => {
 		const still = row();
 		still.component.update({ presentation, state: "running" });
 		expect(vi.getTimerCount()).toBe(0);
-		expect(still.shown()[1]).toBe(`${STILL} probe`);
+		expect(still.shown()[0]).toBe(`${STILL} probe`);
 		still.component.dispose();
 	});
 });

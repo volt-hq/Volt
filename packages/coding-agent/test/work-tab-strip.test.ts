@@ -3,20 +3,23 @@
 import type { ClientWorkItem } from "@hansjm10/volt-protocol";
 import {
 	ANIMATION_INTERVAL_MS,
+	createRenderFrame,
+	inlineButtonAt,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
-	type MouseEvent,
+	type RenderFrame,
 	sliceByColumn,
 	Text,
 	TuiAltScreen,
 	VStack,
 	visibleWidth,
+	withTerminalContext,
 } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
-import { WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
+import { SubagentPicker, WorkEditorContainer } from "../src/modes/interactive/components/subagent-picker.ts";
 import type { WorkItemView, WorkSource } from "../src/modes/interactive/components/work-inspector.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "../src/modes/interactive/components/work-tab-strip.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -113,27 +116,27 @@ function createStrip(views: readonly WorkItemView[] | undefined, activeTab: stri
 		invalidate() {},
 	});
 	disposals.push(() => strip.dispose());
+	let lastFrame: RenderFrame = createRenderFrame([]);
 	/** The row as plain text; undefined when the strip takes none. */
 	const row = (width = 200): string | undefined => {
-		const { lines } = strip.render(width);
+		lastFrame = strip.render(width);
+		const { lines } = lastFrame;
 		expect(lines.length).toBeLessThanOrEqual(1);
 		return lines[0] === undefined ? undefined : stripAnsi(lines[0]);
 	};
-	return { strip, editor, state, onSelect, onOpenInspector, requestRender, row };
-}
-
-function mouse(x: number, overrides: Partial<MouseEvent> = {}): MouseEvent {
-	const modifiers = { shift: false, ctrl: false, alt: false };
-	return { kind: "down", button: "left", x, y: 0, screenX: x, screenY: 0, ...modifiers, ...overrides };
+	return { strip, editor, state, onSelect, onOpenInspector, requestRender, row, frame: () => lastFrame };
 }
 
 /** The tabs a left press reaches in the row last drawn, with their first and last column. */
-function probe({ strip, onSelect, onOpenInspector }: ReturnType<typeof createStrip>, width: number) {
+function probe({ frame, onSelect, onOpenInspector }: ReturnType<typeof createStrip>, width: number) {
+	const current = frame();
 	const tabs: { id: string; first: number; last: number }[] = [];
 	for (let x = 0; x < width + 3; x++) {
 		onSelect.mockClear();
 		onOpenInspector.mockClear();
-		const handled = strip.handleMouse(mouse(x));
+		const button = inlineButtonAt(current, x, 0);
+		button?.onPress();
+		const handled = button !== undefined;
 		const ids = [...onSelect.mock.calls.map(([id]) => id), ...onOpenInspector.mock.calls.map(() => BADGE)];
 		if (ids.length !== (handled ? 1 : 0)) throw new Error(`Column ${x} of ${width}: ${handled}, ${ids.join(", ")}`);
 		const [id] = ids;
@@ -203,7 +206,7 @@ describe("work tab strip content", () => {
 	});
 
 	it("uses the strip in a read-only view or with no border, keeping Main and job overflow clickable", () => {
-		const { row, state, strip, editor, onSelect, onOpenInspector } = createStrip(
+		const { row, frame, state, strip, editor, onSelect, onOpenInspector } = createStrip(
 			[agent(1), agent(2), work("job-2", 3, { title: "Long task for the queue" })],
 			"agent-1",
 		);
@@ -213,19 +216,24 @@ describe("work tab strip content", () => {
 			state.activeTab = active;
 			editor.clear();
 			const line = row(36)!;
+			const current = frame();
 			expect(line).toMatch(/^\[ Main \] \[ \+1 \] +⠋ 2 agents ▴$/u);
 			expect(strip.count.anchor).toBe(strip);
-			expect(strip.handleMouse(mouse(4))).toBe(true);
+			inlineButtonAt(current, 4, 0)?.onPress();
 			expect(onSelect).toHaveBeenCalledWith(MAIN_WORK_TAB);
-			expect(strip.handleMouse(mouse(line.indexOf("+")))).toBe(true);
+			inlineButtonAt(current, line.indexOf("+"), 0)?.onPress();
 			expect(onOpenInspector).toHaveBeenCalled();
-			for (let x = 16; x < 38; x++) expect(strip.handleMouse(mouse(x))).toBe(x >= line.indexOf("⠋") && x < 36);
+			for (let x = 16; x < 38; x++) {
+				const button = inlineButtonAt(current, x, 0);
+				expect(button !== undefined).toBe(x >= line.indexOf("⠋") && x < 36);
+				button?.onPress();
+			}
 		}
 		expect(toggle).toHaveBeenCalledTimes(2 * visibleWidth("⠋ 2 agents ▴"));
 		state.activeTab = "agent-1";
 		state.views = [ended(agent(1))];
 		expect(row()).toBe("[ Main ]");
-		expect(strip.handleMouse(mouse(35))).toBe(false);
+		expect(inlineButtonAt(frame(), 35, 0)).toBeUndefined();
 	});
 
 	it("shows the running wrapper alone between steps, then hands off to the next open child", () => {
@@ -278,7 +286,7 @@ describe("work tab strip content", () => {
 		const { row, state } = strip;
 		expect(row()).toBe("[ Main ] [ ⠋ Job: npm ci 20s ] [ ⠋ Job: npm test 10s ]");
 		state.views = [second, ended(first)];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(row()).toBe("[ Main ] [ ⠰⠆ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
 		expect(probe(strip, 200)).toEqual([
 			{ id: "main", first: 0, last: 7 },
 			{ id: "job-1", first: 9, last: 31 },
@@ -286,9 +294,9 @@ describe("work tab strip content", () => {
 		]);
 		// The client keeps only the newest finished work.
 		state.views = [second];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(row()).toBe("[ Main ] [ ⠰⠆ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
 		state.views = [];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ]");
+		expect(row()).toBe("[ Main ] [ ⠰⠆ Job: npm ci 5.0s ]");
 		state.activeTab = MAIN_WORK_TAB;
 		expect(row()).toBeUndefined();
 		state.activeTab = "job-1";
@@ -478,9 +486,7 @@ describe("work tab strip style", () => {
 		const of = (text: string, from = 0) => {
 			const start = row.indexOf(text, from);
 			expect(start, `${text} in ${row}`).toBeGreaterThanOrEqual(0);
-			return Array.from(text, (_, index) => terminal.getCellStyle(start + index, 0)).filter(
-				(_, index) => text[index] !== " ",
-			);
+			return Array.from(text, (_, index) => terminal.getCellStyle(start + index, 0));
 		};
 		return { row, of, active: { ...accent, bold: true }, muted, dim, warning };
 	}
@@ -496,12 +502,14 @@ describe("work tab strip style", () => {
 		const { row, of, active, muted, dim } = await styles(strip);
 		expect(active.foreground).not.toBe(muted!.foreground);
 		expect(row).toMatch(/^\[ Main \] \[ . Job: npm run another… 16m 40s \] \[ . Job: npm run a long … 16m 40s \]$/);
-		for (const style of of(row.slice(row.indexOf("Job:"), row.indexOf("] [", 10) + 1))) expect(style).toEqual(active);
+		// Hover underlines spaces in their foreground color, including the gaps around the title.
+		for (const style of of(row.slice(row.indexOf(" Job:"), row.indexOf("] [", 10) + 1)))
+			expect(style).toEqual(active);
 		const second = row.lastIndexOf("[");
-		for (const style of of(row.slice(row.indexOf("Job:", second), row.indexOf("…", second) + 1), second)) {
+		for (const style of of(row.slice(row.indexOf(" Job:", second), row.indexOf("…", second) + 1), second)) {
 			expect(style).toEqual(muted);
 		}
-		for (const style of [...of("[", second), ...of("16m 40s ]", second), ...of("[")]) expect(style).toEqual(dim);
+		for (const style of [...of("[", second), ...of(" 16m 40s ]", second), ...of("[")]) expect(style).toEqual(dim);
 		for (const style of of("Main")) expect(style).toEqual(muted);
 
 		strip.state.activeTab = MAIN_WORK_TAB;
@@ -546,7 +554,7 @@ describe("work tab strip spinner", () => {
 		for (let step = 0; step <= LOADER_FRAMES.length; step++) {
 			vi.setSystemTime(NOW + step * LOADER_INTERVAL_MS);
 			const frame = LOADER_FRAMES[step % LOADER_FRAMES.length];
-			const expected = `[ Main ] [ ⢾⡷ Job: ended ] [ ${frame} Job: runs ] [ ? Job: asks ]`;
+			const expected = `[ Main ] [ ⠰⠆ Job: ended ] [ ${frame} Job: runs ] [ ? Job: asks ]`;
 			expect(row()).toBe(expected);
 			expect(row()).toBe(expected);
 			vi.setSystemTime(NOW + (step + 1) * LOADER_INTERVAL_MS - 1);
@@ -628,15 +636,20 @@ describe("work tab strip mouse", () => {
 	const WIDTH = 120;
 	const TITLES = ["npm test", "🚀 deploy 👩‍💻 now", "修复终端中的滚动问题", "ascii again", "hidden one", "hidden two"];
 
+	function pointerShapes(rawWrites: string[]) {
+		return Array.from(rawWrites.join("").matchAll(/\x1b\]22;(\w*)\x1b\\/g), (match) => match[1]);
+	}
+
 	/** The strip between a transcript and an editor, as entries of the layout root. */
-	async function mount() {
+	async function mount(width = WIDTH, activeTab = "work-1") {
 		// A still glyph, so that the text copied is known.
 		vi.stubEnv("REDUCE_MOTION", "1");
 		const views = TITLES.map((title, index) =>
 			work(`work-${index}`, index + 1, { title, kind: index % 2 === 0 ? "job" : "review" }),
 		).reverse();
-		const strip = createStrip(views, "work-1");
-		const terminal = new VirtualTerminal(WIDTH, 6);
+		const strip = createStrip(views, activeTab);
+		const rawWrites: string[] = [];
+		const terminal = new VirtualTerminal(width, 6, { rawWrites, ignoreOsc8: true });
 		const copied: string[] = [];
 		const tui = new TuiAltScreen(terminal, undefined, undefined, {
 			copySelection: async (text) => {
@@ -656,12 +669,113 @@ describe("work tab strip mouse", () => {
 		disposals.push(() => tui.stop());
 		tui.renderNow();
 		await terminal.waitForRender();
-		const y = terminal.getViewport().findIndex((line) => line.startsWith("[ Main ]"));
+		const y = terminal.getViewport().findIndex((line) => line.startsWith("[ Main ]".slice(0, width)));
 		expect(y).toBe(4);
 		const send = (button: number, x: number, end: "M" | "m") =>
 			terminal.sendInput(`\x1b[<${button};${x + 1};${y + 1}${end}`);
-		return { ...strip, terminal, copied, send, tabs: bracketed(strip.row(WIDTH)!) };
+		return { ...strip, terminal, rawWrites, copied, send, tabs: bracketed(strip.row(width)!) };
 	}
+
+	it("shows the hand over the whole tab or overflow but underlines only inside the brackets", async () => {
+		const { tabs, terminal, rawWrites, send, onSelect, onOpenInspector } = await withTerminalContext(
+			{ TERM_PROGRAM: "ghostty", REDUCE_MOTION: "1" },
+			// Fit Main, the first job and overflow. Headless xterm counts the next title's rocket as one cell.
+			() => mount(40, "work-0"),
+		);
+		expect(tabs.at(-1)?.text).toBe("[ +5 ]");
+		const gap = tabs[1]!.last + 1;
+		for (const x of [tabs[0]!.first, tabs[1]!.last, gap, tabs.at(-1)!.first]) {
+			send(35, x, "M");
+			await terminal.waitForRender();
+			const hovered = tabs.find(({ first, last }) => x >= first && x <= last);
+			for (let col = 0; col < terminal.columns; col++) {
+				const inside = hovered !== undefined && col > hovered.first && col < hovered.last;
+				expect(terminal.getCellStyle(col, 4).underline, `pointer ${x}, column ${col}`).toBe(inside);
+			}
+		}
+		expect(pointerShapes(rawWrites)).toEqual(["pointer", "", "pointer"]);
+		expect(onSelect).not.toHaveBeenCalled();
+		expect(onOpenInspector).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ line: "[ Mai", id: MAIN_WORK_TAB },
+		{ line: "[ Main ] [", id: "work-0" },
+	])(
+		"keeps the clipped tab in '$line' clickable and underlines through its last visible letter",
+		async ({ line, id }) => {
+			const { terminal, rawWrites, send, onSelect } = await withTerminalContext(
+				{ TERM_PROGRAM: "ghostty", REDUCE_MOTION: "1" },
+				() => mount(line.length, "work-0"),
+			);
+			expect(terminal.getViewport()[4]).toBe(line);
+			const bracket = line.lastIndexOf("[");
+			send(35, bracket, "M");
+			await terminal.waitForRender();
+			expect(pointerShapes(rawWrites)).toEqual(["pointer"]);
+			for (let col = 0; col < line.length; col++) {
+				expect(terminal.getCellStyle(col, 4).underline).toBe(col > bracket);
+			}
+			send(0, bracket, "M");
+			send(0, bracket, "m");
+			expect(onSelect).toHaveBeenCalledExactlyOnceWith(id);
+		},
+	);
+
+	it("follows the agent count between editor and strip, then lets keyboard selection win inside the popup", async () => {
+		vi.stubEnv("REDUCE_MOTION", "1");
+		const { strip, editor, state, onSelect } = createStrip([
+			work("second", 2, { kind: "subagent" }),
+			work("first", 1, { kind: "subagent" }),
+		]);
+		const rawWrites: string[] = [];
+		const terminal = new VirtualTerminal(60, 6, { rawWrites, ignoreOsc8: true });
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(new VStack([{ component: new Text("", 0, 0), basis: 0, grow: 1 }, strip, editor]));
+		const picker = new SubagentPicker({
+			agents: () => strip.agents(),
+			onSelect,
+			onCancel: () => tui.hideOverlay(),
+			requestRender: () => tui.requestRender(),
+		});
+		strip.count.onOpen = () =>
+			tui.showOverlay(picker, {
+				width: 32,
+				popup: {
+					anchor: () => strip.count.anchor,
+					onHeight: (height) => picker.setHeight(height),
+					onDismiss: () => tui.hideOverlay(),
+				},
+			});
+		withTerminalContext({ TERM_PROGRAM: "iTerm.app" }, () => tui.start());
+		disposals.push(() => tui.stop());
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<35;54;6M");
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 5).underline).toBe(true);
+		state.activeTab = "first";
+		tui.requestRender();
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 5).underline).toBe(false);
+		expect(terminal.getViewport()[4]).toContain("2 agents");
+		terminal.sendInput("\x1b[<35;54;5M");
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 4).underline).toBe(true);
+		terminal.sendInput("\x1b[<0;54;5M");
+		terminal.sendInput("\x1b[<0;54;5m");
+		await terminal.waitForRender();
+		expect(terminal.getCellStyle(53, 4).underline).toBe(false);
+		terminal.sendInput("\x1b[<35;45;3M");
+		await terminal.waitForRender();
+		expect(pointerShapes(rawWrites)).toEqual(["hand2", "", "hand2", "", "hand2"]);
+		expect(terminal.getCellStyle(44, 2).underline).toBe(false);
+		expect(terminal.getViewport()[2]).toContain("› ⠊⠱ Work second");
+		terminal.sendInput("\x1b[A");
+		await terminal.waitForRender();
+		expect(terminal.getViewport()[1]).toContain("› ⠊⠱ Work first");
+		terminal.sendInput("\r");
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith("first");
+	});
 
 	it("reports a press on the first and the last cell of every tab", async () => {
 		const { tabs, send, onSelect, onOpenInspector, copied, terminal } = await mount();
@@ -703,23 +817,24 @@ describe("work tab strip mouse", () => {
 	});
 
 	it("handles only a left press on a tab", async () => {
-		const { strip, tabs, onSelect, onOpenInspector } = await mount();
+		const { tabs, send, terminal, onSelect, onOpenInspector } = await mount();
 		const { first, last } = tabs[1]!;
-		for (const event of [
-			mouse(first, { button: "right" }),
-			mouse(first, { button: "middle" }),
-			mouse(first, { kind: "up" }),
-			mouse(first, { kind: "move" }),
-			mouse(first, { kind: "move", button: "none" }),
-			mouse(first, { y: 1 }),
-			mouse(last + 1),
-			mouse(tabs.at(-1)!.last + 1),
-		]) {
-			expect(strip.handleMouse(event), JSON.stringify(event)).toBe(false);
-		}
+		send(2, first, "M"); // right press
+		send(2, first, "m");
+		send(1, first, "M"); // middle press
+		send(1, first, "m");
+		send(0, first, "m"); // release without press
+		send(35, first, "M"); // passive move
+		terminal.sendInput(`\x1b[<0;${first + 1};6M`); // row below strip
+		terminal.sendInput(`\x1b[<0;${first + 1};6m`);
+		send(0, last + 1, "M"); // gap between tabs
+		send(0, last + 1, "m");
+		send(0, tabs.at(-1)!.last + 1, "M"); // past last tab
+		send(0, tabs.at(-1)!.last + 1, "m");
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(onOpenInspector).not.toHaveBeenCalled();
-		expect(strip.handleMouse(mouse(first))).toBe(true);
+		send(0, first, "M");
+		send(0, first, "m");
 		expect(onSelect).toHaveBeenCalledExactlyOnceWith("work-0");
 	});
 });

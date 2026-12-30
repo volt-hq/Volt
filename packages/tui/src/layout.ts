@@ -1,7 +1,15 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import {
+	getInlineButtons,
+	type InlineButton,
+	normalizeInlineButtons,
+	type PlacedInlineButton,
+	placeInlineButtons,
+} from "./inline-buttons.ts";
+import {
 	getLayoutNode,
+	type LayoutButtonsProvider,
 	type ListLayoutNode,
 	type ListLayoutState,
 	type ListViewportRow,
@@ -55,6 +63,10 @@ export interface LayoutBox {
 	parent?: LayoutBox;
 	lines?: readonly string[];
 	images?: readonly ImagePlacement[];
+	localButtons?: readonly InlineButton[];
+	listRowButtons?: readonly InlineButton[];
+	buttons?: readonly PlacedInlineButton[];
+	onPointerDown?: readonly (() => void)[];
 	lineOffset?: number;
 	/** Paint-time values: the backing scroller can change before the next frame. */
 	scrollTop?: number;
@@ -73,9 +85,16 @@ export interface LayoutBox {
 	layer: number;
 }
 
+export interface CommittedOverlay {
+	readonly bounds: LayoutRect;
+	readonly buttons: readonly PlacedInlineButton[];
+}
+
 export interface FrameTargets {
 	links: FrameLinks;
-	popupBounds: Map<object, LayoutRect>;
+	overlays: Map<object, CommittedOverlay>;
+	/** Right-aligned flash coverage, including padding and any clipped wide cell. */
+	flashStarts?: Map<number, number>;
 }
 
 export interface LayoutFrame {
@@ -164,6 +183,21 @@ function updateClips(box: LayoutBox, parentClip: LayoutRect): void {
 	for (const child of box.children) updateClips(child, box.clip);
 }
 
+function addPointerDown(box: LayoutBox, handler: (() => void) | undefined): void {
+	if (!handler) return;
+	box.onPointerDown = box.onPointerDown ? [...box.onPointerDown, handler] : [handler];
+}
+
+function resolveStructuralButtons(
+	provider: LayoutButtonsProvider | undefined,
+	width: number,
+	height: number,
+): readonly InlineButton[] | undefined {
+	if (!provider || width <= 0 || height <= 0) return undefined;
+	const buttons = normalizeInlineButtons(provider({ width, height }));
+	return buttons.length > 0 ? buttons : undefined;
+}
+
 function layoutComponent(
 	context: LayoutContext,
 	component: Component,
@@ -183,6 +217,7 @@ function layoutComponent(
 			const cursorLine = frame.lines.findIndex((line) => line.includes(CURSOR_MARKER));
 			if (cursorLine >= allocatedHeight) lineOffset = cursorLine - allocatedHeight + 1;
 		}
+		const localButtons = getInlineButtons(frame);
 		return {
 			component,
 			rect: { x, y, width: safeWidth, height: allocatedHeight },
@@ -190,6 +225,7 @@ function layoutComponent(
 			children: [],
 			lines: frame.lines,
 			images: frame.images,
+			...(localButtons.length > 0 ? { localButtons } : {}),
 			lineOffset,
 			layer: 0,
 		};
@@ -217,11 +253,14 @@ function layoutComponent(
 		if (node.state.primary || !context.primaryScroller) context.primaryScroller = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);
+		const localButtons = resolveStructuralButtons(node.buttons, safeWidth, viewportHeight);
 		const box: LayoutBox = {
 			component,
 			rect,
 			clip: childClip,
 			children: [childBox],
+			...(localButtons === undefined ? {} : { localButtons }),
+			...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 			scrollView,
 			contentWidth,
 			scrollTop: scrollView.scrollTop,
@@ -241,6 +280,8 @@ function layoutComponent(
 		const viewportRows = node.viewportRows();
 		if (node.state.primary || !context.primaryScroller) context.primaryScroller = node.state;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
+		const localButtons = resolveStructuralButtons(node.buttons, safeWidth, viewportHeight);
+		const rowButtons = getInlineButtons(viewport.frame);
 		return {
 			component,
 			rect,
@@ -248,6 +289,9 @@ function layoutComponent(
 			children: [],
 			lines: viewport.frame.lines,
 			images: viewport.frame.images,
+			...(localButtons === undefined ? {} : { localButtons }),
+			...(rowButtons.length > 0 ? { listRowButtons: rowButtons } : {}),
+			...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 			lineOffset: viewport.lineOffset,
 			list: node.state,
 			contentWidth,
@@ -270,21 +314,25 @@ function layoutComponent(
 		const naturalHeight = sizes.reduce((sum, size) => sum + size, 0) + gapTotal;
 		const allocatedHeight = height === undefined ? naturalHeight : Math.max(0, Math.floor(height));
 		const rect = { x, y, width: safeWidth, height: allocatedHeight };
+		const localButtons = resolveStructuralButtons(node.buttons, safeWidth, allocatedHeight);
 		const box: LayoutBox = {
 			component,
 			rect,
 			clip: intersect(clip, rect),
 			children: [],
+			...(localButtons === undefined ? {} : { localButtons }),
+			...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 			layer: 0,
 		};
 		let childY = y;
 		for (let index = 0; index < entries.length; index++) {
-			box.children.push(
-				withParent(
-					layoutComponent(context, entries[index]!.component, x, childY, safeWidth, sizes[index]!, box.clip),
-					box,
-				),
+			const entry = entries[index]!;
+			const childBox = withParent(
+				layoutComponent(context, entry.component, x, childY, safeWidth, sizes[index]!, box.clip),
+				box,
 			);
+			addPointerDown(childBox, entry.onPointerDown);
+			box.children.push(childBox);
 			childY += sizes[index]! + node.gap;
 		}
 		return box;
@@ -303,15 +351,19 @@ function layoutComponent(
 			? entries.reduce((max, _entry, index) => Math.max(max, intrinsicHeight(index)), 0)
 			: Math.max(0, height);
 	const rect = { x, y, width: safeWidth, height: allocatedHeight };
+	const localButtons = resolveStructuralButtons(node.buttons, safeWidth, allocatedHeight);
 	const box: LayoutBox = {
 		component,
 		rect,
 		clip: intersect(clip, rect),
 		children: [],
+		...(localButtons === undefined ? {} : { localButtons }),
+		...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 		layer: 0,
 	};
 	let childX = x;
 	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
 		const childHeight =
 			node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, intrinsicHeight(index));
 		let childY = y;
@@ -319,21 +371,23 @@ function layoutComponent(
 		else if (node.align === "end") childY += allocatedHeight - childHeight;
 		const childWidth = widths[index]!;
 		if (childWidth === 0) {
-			box.children.push({
-				component: entries[index]!.component,
+			const childBox: LayoutBox = {
+				component: entry.component,
 				rect: { x: childX, y: childY, width: 0, height: childHeight },
 				clip: { x: childX, y: childY, width: 0, height: 0 },
 				children: [],
 				parent: box,
 				layer: 0,
-			});
+			};
+			addPointerDown(childBox, entry.onPointerDown);
+			box.children.push(childBox);
 		} else {
-			box.children.push(
-				withParent(
-					layoutComponent(context, entries[index]!.component, childX, childY, childWidth, childHeight, box.clip),
-					box,
-				),
+			const childBox = withParent(
+				layoutComponent(context, entry.component, childX, childY, childWidth, childHeight, box.clip),
+				box,
 			);
+			addPointerDown(childBox, entry.onPointerDown);
+			box.children.push(childBox);
 		}
 		childX += childWidth + node.gap;
 	}
@@ -418,6 +472,36 @@ function paintBox(
 	}
 	let firstPaintedRow = Number.POSITIVE_INFINITY;
 	let lastPaintedRow = -1;
+	if ((box.localButtons || box.listRowButtons) && box.clip.width > 0 && box.clip.height > 0) {
+		const screenClip = intersect(box.clip, { x: 0, y: 0, width: totalWidth, height: screen.length });
+		const placedRows =
+			box.list && box.listRowButtons
+				? placeInlineButtons(
+						box.listRowButtons,
+						box.rect.x,
+						box.rect.y - (box.lineOffset ?? 0),
+						box.lines?.length ?? 0,
+						intersect(screenClip, {
+							x: box.rect.x,
+							y: box.rect.y,
+							width: box.contentWidth ?? box.rect.width,
+							height: box.rect.height,
+						}),
+					)
+				: [];
+		const offset = box.list ? 0 : (box.lineOffset ?? 0);
+		const maxLocalRows = !box.list && box.lines ? box.lines.length : box.rect.height;
+		const placedStructural = box.localButtons
+			? placeInlineButtons(box.localButtons, box.rect.x, box.rect.y - offset, maxLocalRows, screenClip)
+			: [];
+		if (placedRows.length > 0 && placedStructural.length > 0) {
+			box.buttons = [...placedRows, ...placedStructural];
+		} else if (placedRows.length > 0) {
+			box.buttons = placedRows;
+		} else if (placedStructural.length > 0) {
+			box.buttons = placedStructural;
+		}
+	}
 	if (box.lines && box.clip.width > 0) {
 		const offset = box.lineOffset ?? 0;
 		const firstRow = Math.max(box.rect.y, box.clip.y, 0);
@@ -576,7 +660,7 @@ export function renderLayoutFrame(
 		const links = new FrameLinks();
 		paintBox(rootBox, lines, safeWidth, images, links);
 		return {
-			root: Object.assign(rootBox, { links, popupBounds: new Map<object, LayoutRect>() }),
+			root: Object.assign(rootBox, { links, overlays: new Map<object, CommittedOverlay>() }),
 			width: safeWidth,
 			height: safeHeight,
 			lines,
@@ -604,11 +688,17 @@ export function getScrollerBox(frame: LayoutFrame, scroller: Scrollable): Layout
 	return visit(frame.root);
 }
 
-/** The boxes whose visible part covers a cell: highest layer first, then deepest first. */
-export function hitTestBox(root: LayoutBox, x: number, y: number): LayoutBox[] {
+/** Highest layer first, then deepest first. Optionally bound the run until the hit set can change. */
+export function hitTestBox(root: LayoutBox, x: number, y: number, run?: { end: number }): LayoutBox[] {
 	const hits: Array<{ box: LayoutBox; depth: number }> = [];
 	const visit = (box: LayoutBox, depth: number): void => {
-		if (!containsPoint(box.clip, x, y)) return;
+		if (!containsPoint(box.clip, x, y)) {
+			if (run && box.clip.x > x && y >= box.clip.y && y < box.clip.y + box.clip.height) {
+				run.end = Math.min(run.end, box.clip.x);
+			}
+			return;
+		}
+		if (run) run.end = Math.min(run.end, box.clip.x + box.clip.width);
 		hits.push({ box, depth });
 		for (const child of box.children) visit(child, depth + 1);
 	};

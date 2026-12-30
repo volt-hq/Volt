@@ -53,6 +53,8 @@ export type ThemeBg =
 	| "selectedBg"
 	| "scrollbarThumb"
 	| "searchMatchBg"
+	| "buttonBg"
+	| "buttonHoverBg"
 	| "userMessageBg"
 	| "customMessageBg"
 	| "toolPendingBg"

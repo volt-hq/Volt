@@ -281,7 +281,7 @@ describe("switching to a work tab", () => {
 			await waitForScreen(tui, "The login flow has two callers.", " ls");
 			children.release(task);
 			// The tab outlives its work.
-			const done = await waitForScreen(tui, `Report of ${task}`, "⢾⡷ completed · read-only", "[ Main ]", BAR);
+			const done = await waitForScreen(tui, `Report of ${task}`, "⠰⠆ completed · read-only", "[ Main ]", BAR);
 			expect(done).not.toContain("1 agent ▴");
 		},
 	);
@@ -409,7 +409,7 @@ describe("switching to a work tab", () => {
 		tui.terminal.sendInput(ALT_J);
 		await waitForScreen(tui, BAR);
 		children.release(task);
-		await waitForScreen(tui, "⢾⡷ completed", BAR);
+		await waitForScreen(tui, "⠰⠆ completed", BAR);
 		// The client keeps the newest 64 finished items.
 		for (let index = 0; index < 65; index++) {
 			const { workId } = await session.work.start(
@@ -727,7 +727,7 @@ describe("live agent picker", () => {
 		await waitForScreenWithout(tui, "agent ▴", "[ Main ]");
 		await waitForScreen(tui, "The work runs in the background.", EDITOR);
 		tui.terminal.sendInput(ALT_O);
-		await waitForScreen(tui, "⢾⡷ scout · inspect one  done", "⡱⢎ scout · inspect two  failed");
+		await waitForScreen(tui, "⠰⠆ scout · inspect one  done", "⡱⢎ scout · inspect two  failed");
 	});
 
 	it("does not reappear after starting and ending behind a dialog", async () => {
@@ -838,7 +838,7 @@ describe("a subagent's response that failed", () => {
 		const { tui, children } = await retrying(1);
 		children.fail(TASK, { error: LIMIT });
 		children.release(TASK);
-		expect(transcript(await waitForScreen(tui, "Report of", "⢾⡷ completed · read-only"))).toEqual([
+		expect(transcript(await waitForScreen(tui, "Report of", "⠰⠆ completed · read-only"))).toEqual([
 			`› ${TASK}`,
 			"",
 			"[failure] Too many requests",

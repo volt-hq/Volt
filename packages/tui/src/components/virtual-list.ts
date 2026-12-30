@@ -1,6 +1,7 @@
 import { HeightIndex } from "../height-index.ts";
 import {
 	LAYOUT_NODE,
+	type LayoutButtonsProvider,
 	type ListLayoutNode,
 	type ListLayoutState,
 	type ListRowInfo,
@@ -46,6 +47,8 @@ export interface VirtualListOptions {
 	frameCacheLines?: number;
 	/** Time one idle batch may spend measuring rows that only have estimated heights. Default 8 ms. */
 	idleBatchMs?: number;
+	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 interface RowState {
@@ -93,6 +96,8 @@ export class VirtualList implements Component, ListLayoutState {
 	private readonly estimatedRowHeight: number;
 	private readonly frameCacheLines: number;
 	private readonly idleBatchMs: number;
+	private readonly buttons: LayoutButtonsProvider | undefined;
+	private readonly onPointerDown: (() => void) | undefined;
 
 	private rows: RowState[] = [];
 	private readonly keyIndex = new Map<string, number>();
@@ -140,6 +145,8 @@ export class VirtualList implements Component, ListLayoutState {
 		this.estimatedRowHeight = Math.max(0, Math.floor(options.estimatedRowHeight ?? 1));
 		this.frameCacheLines = Math.max(0, Math.floor(options.frameCacheLines ?? 10_000));
 		this.idleBatchMs = Math.max(0, options.idleBatchMs ?? 8);
+		this.buttons = options.buttons;
+		this.onPointerDown = options.onPointerDown;
 		this.setRows(rows);
 	}
 
@@ -600,6 +607,8 @@ export class VirtualList implements Component, ListLayoutState {
 				if (!row || row.live || this.width === undefined) return undefined;
 				return row.heights.get(this.width);
 			},
+			...(this.buttons === undefined ? {} : { buttons: this.buttons }),
+			...(this.onPointerDown === undefined ? {} : { onPointerDown: this.onPointerDown }),
 		};
 	}
 

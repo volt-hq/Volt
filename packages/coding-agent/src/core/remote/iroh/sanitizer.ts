@@ -7,7 +7,7 @@ export const IROH_REMOTE_REDACTED_EXPORT_PATH = "[redacted export path]";
 export const IROH_REMOTE_REDACTED_SESSION_FILE = "[redacted session file]";
 
 /** Where the host cut a value: "…", or what JSON text that escapes it has for it, however deep that text is nested. */
-export const IROH_REMOTE_CUT_MARK = /…|(?<!\\)\\+u2026/;
+export const IROH_REMOTE_CUT_MARK = /\u2026|(?<!\\)\\+u2026/;
 
 // Match exact host-local locator fields; suffix matching would over-redact
 // unrelated public IDs.

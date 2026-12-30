@@ -1,3 +1,4 @@
+import { getInlineButtons, inlineButtonsEqual, withInlineButtons } from "../inline-buttons.ts";
 import {
 	concatRenderFrames,
 	createRenderFrame,
@@ -69,7 +70,8 @@ export class Box implements Component {
 			cache.bgSample === bgSample &&
 			cache.childFrame.lines.length === childFrame.lines.length &&
 			cache.childFrame.lines.every((line, index) => line === childFrame.lines[index]) &&
-			imagePlacementListsEqual(cache.childFrame.images, childFrame.images)
+			imagePlacementListsEqual(cache.childFrame.images, childFrame.images) &&
+			inlineButtonsEqual(getInlineButtons(cache.childFrame), getInlineButtons(childFrame))
 		);
 	}
 
@@ -101,11 +103,13 @@ export class Box implements Component {
 			contentFrame,
 			createRenderFrame(paddingLines),
 		]);
+		const childButtons = getInlineButtons(childFrame);
+		const cachedChildFrame = createRenderFrame(
+			[...childFrame.lines],
+			childFrame.images.map((image) => ({ ...image })),
+		);
 		this.cache = {
-			childFrame: createRenderFrame(
-				[...childFrame.lines],
-				childFrame.images.map((image) => ({ ...image })),
-			),
+			childFrame: childButtons.length > 0 ? withInlineButtons(cachedChildFrame, childButtons) : cachedChildFrame,
 			width,
 			bgSample,
 			frame,

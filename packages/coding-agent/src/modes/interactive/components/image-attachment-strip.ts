@@ -3,7 +3,15 @@
  * more `[Image #N]` draft attachments are active.
  */
 
-import { type Component, createRenderFrame, type RenderFrame, truncateToWidth, visibleWidth } from "@hansjm10/volt-tui";
+import {
+	type Component,
+	createRenderFrame,
+	type InlineButton,
+	type RenderFrame,
+	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
+} from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import type { DraftImageAttachment } from "../draft-image-attachments.ts";
 import { MAX_PROMPT_IMAGE_ATTACHMENTS } from "../prompt-image-attachments.ts";
@@ -30,15 +38,18 @@ function formatAttachmentChip(attachment: DraftImageAttachment): string {
 export interface ImageAttachmentStripOptions {
 	getAttachments: () => readonly DraftImageAttachment[];
 	isVisible?: () => boolean;
+	onInspect?: (attachmentIndex?: number) => void;
 }
 
 export class ImageAttachmentStrip implements Component {
 	private readonly getAttachments: () => readonly DraftImageAttachment[];
 	private readonly isVisible: (() => boolean) | undefined;
+	private readonly onInspect: ((attachmentIndex?: number) => void) | undefined;
 
 	constructor(options: ImageAttachmentStripOptions) {
 		this.getAttachments = options.getAttachments;
 		this.isVisible = options.isVisible;
+		this.onInspect = options.onInspect;
 	}
 
 	hasAttachments(): boolean {
@@ -65,8 +76,15 @@ export class ImageAttachmentStrip implements Component {
 		const inspectHint = keyHint("app.images.inspect", "to inspect");
 
 		const lines: string[] = [];
+		const buttons: InlineButton[] = [];
 		let current = "";
 		let currentWidth = 0;
+
+		const recordButton = (startCol: number, spanWidth: number, row: number, onPress: () => void): void => {
+			if (startCol >= innerWidth || spanWidth <= 0) return;
+			const clippedWidth = Math.min(spanWidth, innerWidth - startCol);
+			if (clippedWidth > 0) buttons.push({ x: 1 + startCol, y: row, width: clippedWidth, onPress });
+		};
 
 		const pushLine = (line: string) => {
 			lines.push(` ${truncateToWidth(line, innerWidth, "…")}`);
@@ -75,12 +93,24 @@ export class ImageAttachmentStrip implements Component {
 		for (let i = 0; i < chips.length; i++) {
 			const chip = chips[i]!;
 			const chipWidth = visibleWidth(chip);
+			const isAttachmentChip = i < attachments.length;
+			const marker = isAttachmentChip ? attachments[i]!.marker : undefined;
+			const onPress =
+				this.onInspect && isAttachmentChip
+					? () => {
+							const currentIndex = this.getAttachments().findIndex((item) => item.marker === marker);
+							if (currentIndex === -1) return;
+							this.onInspect?.(currentIndex);
+						}
+					: undefined;
 			if (currentWidth === 0) {
+				if (onPress) recordButton(0, chipWidth, lines.length, onPress);
 				current = chip;
 				currentWidth = chipWidth;
 				continue;
 			}
 			if (currentWidth + sepWidth + chipWidth <= innerWidth) {
+				if (onPress) recordButton(currentWidth + sepWidth, chipWidth, lines.length, onPress);
 				current += separator + chip;
 				currentWidth += sepWidth + chipWidth;
 				continue;
@@ -90,6 +120,9 @@ export class ImageAttachmentStrip implements Component {
 				if (remaining > 0) {
 					const more = theme.fg("muted", `+${remaining} more`);
 					if (currentWidth + sepWidth + visibleWidth(more) <= innerWidth) {
+						if (this.onInspect) {
+							recordButton(currentWidth + sepWidth, visibleWidth(more), lines.length, () => this.onInspect?.());
+						}
 						current += separator + more;
 						currentWidth += sepWidth + visibleWidth(more);
 					}
@@ -97,6 +130,7 @@ export class ImageAttachmentStrip implements Component {
 				break;
 			}
 			pushLine(current);
+			if (onPress) recordButton(0, chipWidth, lines.length, onPress);
 			current = chip;
 			currentWidth = chipWidth;
 		}
@@ -105,11 +139,15 @@ export class ImageAttachmentStrip implements Component {
 			const hintGap = "  ";
 			const hintWidth = visibleWidth(inspectHint);
 			if (currentWidth + hintGap.length + hintWidth <= innerWidth) {
+				if (this.onInspect) {
+					recordButton(currentWidth + hintGap.length, hintWidth, lines.length, () => this.onInspect?.());
+				}
 				current += hintGap + inspectHint;
 			}
 			pushLine(current);
 		}
 
-		return createRenderFrame(lines);
+		const frame = createRenderFrame(lines);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 }

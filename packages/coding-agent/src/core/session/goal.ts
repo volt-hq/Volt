@@ -333,7 +333,7 @@ export class SessionGoal {
 		try {
 			const { goal } = await this.host.planning().endGoalIncomplete(reason);
 			if (goal === undefined || goal.id !== run.goal?.id) return;
-			const text = formatGoalEnd(`The goal ended as incomplete: ${reason}${/[.!?…]$/.test(reason) ? "" : "."}`);
+			const text = formatGoalEnd(`The goal ended as incomplete: ${reason}${/[.!?\u2026]$/.test(reason) ? "" : "."}`);
 			await this.host.prompting().sendCustomMessage(createGoalMessage(text, goal), undefined, false);
 		} catch {
 			// The session closed or its branch moved, so the goal is no longer this run's to end.

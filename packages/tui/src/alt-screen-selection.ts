@@ -170,6 +170,11 @@ export class AltScreenSelection {
 		return this.pressActive;
 	}
 
+	/** A single press stays on its link until it becomes a drag or a text selection. */
+	get pendingLink(): string | undefined {
+		return this.pressedUrl;
+	}
+
 	get currentAnchor(): SelectionPoint | undefined {
 		return this.anchor;
 	}
@@ -412,6 +417,7 @@ export class AltScreenSelection {
 					safeColumns,
 				);
 				if (columns.end <= columns.start) return line;
+				layout.root.links.protect(row, columns);
 				return decorateCells(line, [{ ...columns, style: "selection" }]);
 			});
 			return createRenderFrame(
@@ -455,6 +461,7 @@ export class AltScreenSelection {
 			);
 			if (columns.end <= columns.start) return line;
 			changed = true;
+			layout.root.links.protect(row, columns);
 			return decorateCells(line, [{ ...columns, style: "selection" }]);
 		});
 

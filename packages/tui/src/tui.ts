@@ -5,8 +5,9 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import { getInlineButtons, placeInlineButtons } from "./inline-buttons.ts";
 import { isKeyRelease } from "./keys.ts";
-import type { FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
+import type { CommittedOverlay, FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
 import { compositeLayoutLine, type FrameLinks } from "./line-compositor.ts";
 import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
 import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
@@ -54,6 +55,18 @@ export interface MouseEvent {
 	alt: boolean;
 }
 
+/** A mouse wheel event as a component receives it. Coordinates are terminal cells, counted from 0. */
+export interface MouseWheelEvent {
+	/** -1 for wheel up, 1 for wheel down. */
+	direction: -1 | 1;
+	/** Column within the component. */
+	x: number;
+	/** Line of the component, as `render` returned it; for a `ScrollView` or `VirtualList`, the row of its viewport. */
+	y: number;
+	screenX: number;
+	screenY: number;
+}
+
 /**
  * Component interface - all components must implement this
  */
@@ -76,7 +89,8 @@ export interface Component {
 	 *
 	 * Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and
 	 * `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList`, and components added with
-	 * `tui.addChild()` get none. An overlay blocks these events; only a focused `popup` can receive them itself.
+	 * `tui.addChild()` get none. A focused, visually frontmost overlay receives events inside its own bounds;
+	 * underlying components are blocked while an overlay is visible.
 	 *
 	 * Act on `down`: `up` goes to whatever is under the pointer by then. A `down` that no component handles starts a
 	 * text selection, which keeps the mouse until the release. Nothing needed may depend on hover: there is no leave
@@ -85,6 +99,12 @@ export interface Component {
 	 * A handled `down` or `up` renders. After a `move` the component requests a render itself.
 	 */
 	handleMouse?(event: MouseEvent): boolean | undefined;
+
+	/**
+	 * Optional handler for mouse wheel events over the component, in fullscreen mode only. Return true to consume the
+	 * wheel event before it bubbles to enclosing `ScrollView`/`VirtualList` scrollers.
+	 */
+	handleWheel?(event: MouseWheelEvent): boolean | undefined;
 
 	/**
 	 * If true, component receives key release events (Kitty protocol).
@@ -201,6 +221,8 @@ export interface OverlayOptions {
 		/** One wheel step inside the popup. */
 		onWheel?: (direction: -1 | 1) => void;
 	};
+	/** Fullscreen only: close this overlay on an outside press. */
+	onDismiss?: () => void;
 	// === Sizing ===
 	/** Width in columns, or percentage of terminal width (e.g., "50%") */
 	width?: SizeValue;
@@ -289,6 +311,7 @@ type OverlayFocusRestorePolicy = "clear" | "preserve";
  */
 export class Container implements Component {
 	children: Component[] = [];
+	private lastChildBounds: Array<{ child: Component; startY: number; endY: number }> = [];
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -303,6 +326,7 @@ export class Container implements Component {
 
 	clear(): void {
 		this.children = [];
+		this.lastChildBounds = [];
 	}
 
 	invalidate(): void {
@@ -311,8 +335,28 @@ export class Container implements Component {
 		}
 	}
 
+	handleWheel(event: MouseWheelEvent): boolean {
+		for (const bound of this.lastChildBounds) {
+			if (event.y >= bound.startY && event.y < bound.endY) {
+				if (bound.child.handleWheel?.({ ...event, y: event.y - bound.startY }) === true) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	render(width: number): RenderFrame {
-		return concatRenderFrames(this.children.map((child) => child.render(width)));
+		const bounds: Array<{ child: Component; startY: number; endY: number }> = [];
+		let y = 0;
+		const frames = this.children.map((child) => {
+			const frame = child.render(width);
+			bounds.push({ child, startY: y, endY: y + frame.lines.length });
+			y += frame.lines.length;
+			return frame;
+		});
+		this.lastChildBounds = bounds;
+		return concatRenderFrames(frames);
 	}
 }
 
@@ -877,11 +921,17 @@ export abstract class TuiBase extends Container implements TUI {
 		);
 	}
 
-	/** A popup takes the pointer only while focused and in front of every visible overlay. */
-	protected focusedPopup(bounds?: ReadonlyMap<object, LayoutRect>) {
+	/** A visible overlay takes the pointer only while focused and in front of every visible overlay. */
+	protected focusedOverlay(overlays?: ReadonlyMap<object, CommittedOverlay>) {
 		const front = this.getTopmostVisibleOverlay(true);
-		if (!front?.options?.popup || front.options.nonCapturing || front.component !== this.focusedComponent) return;
-		return { component: front.component, popup: front.options.popup, bounds: bounds?.get(front) };
+		if (!front || front.options?.nonCapturing || front.component !== this.focusedComponent) return;
+		return {
+			component: front.component,
+			isPopup: front.options?.popup !== undefined,
+			onDismiss: front.options?.popup?.onDismiss ?? front.options?.onDismiss,
+			onWheel: front.options?.popup?.onWheel,
+			committed: overlays?.get(front),
+		};
 	}
 
 	/** Check if an overlay entry is currently visible */
@@ -1563,7 +1613,8 @@ export abstract class TuiBase extends Container implements TUI {
 			const { width, maxHeight } = this.resolveOverlayLayout(layout, 0, termWidth, termHeight);
 			if (popup && maxHeight !== undefined) popup.onHeight(maxHeight);
 
-			let overlayFrame = component.render(width);
+			const rawOverlayFrame = component.render(width);
+			let overlayFrame = rawOverlayFrame;
 			if (maxHeight !== undefined && overlayFrame.lines.length > maxHeight) {
 				overlayFrame = sliceRenderFrame(overlayFrame, 0, maxHeight);
 			}
@@ -1585,8 +1636,19 @@ export abstract class TuiBase extends Container implements TUI {
 				row,
 				col,
 			} = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
-			if (popup)
-				root.popupBounds?.set(entry, { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length });
+			if (root?.overlays) {
+				const bounds: LayoutRect = { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length };
+				const clipX = Math.max(0, bounds.x);
+				const clipY = Math.max(0, bounds.y);
+				const clip: LayoutRect = {
+					x: clipX,
+					y: clipY,
+					width: Math.max(0, Math.min(termWidth, bounds.x + bounds.width) - clipX),
+					height: Math.max(0, Math.min(termHeight, bounds.y + bounds.height) - clipY),
+				};
+				const buttons = placeInlineButtons(getInlineButtons(overlayFrame), bounds.x, bounds.y, bounds.height, clip);
+				root.overlays.set(entry, { bounds, buttons });
+			}
 
 			rendered.push({ overlayFrame, row, col, w: finalWidth });
 			minLinesNeeded = Math.max(minLinesNeeded, row + overlayFrame.lines.length);

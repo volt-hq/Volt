@@ -10,6 +10,7 @@ import {
 	type Card,
 	type Component,
 	type Form,
+	getInlineButtons,
 	getKeybindings,
 	resetCapabilitiesCache,
 	setCapabilities,
@@ -461,28 +462,55 @@ describe("tool card", () => {
 
 	it("shows the summary collapsed and the body expanded, under the state glyph and title", () => {
 		const toolCard = card(base);
-		expect(lines(toolCard, 60)).toEqual(["", "⠊⠱ $ npm test Executing (2s)", "   last line", "   ctrl+o to expand"]);
+		expect(lines(toolCard, 60)).toEqual(["⠊⠱ $ npm test Executing (2s)", "   last line", "   ctrl+o to expand"]);
 		toolCard.setProps({ ...base, expanded: true });
 		expect(text(toolCard)).toContain("   first line\n   last line");
 		expect(text(toolCard)).not.toContain("to expand");
 		// A card the transcript does not ask to say how to expand stays quiet about it.
 		toolCard.setProps({ ...base, expandHint: false });
-		expect(lines(toolCard, 60)).toEqual(["", "⠊⠱ $ npm test Executing (2s)", "   last line"]);
+		expect(lines(toolCard, 60)).toEqual(["⠊⠱ $ npm test Executing (2s)", "   last line"]);
 
 		// A finished call shows its duration from a second on, and only when the presentation asks.
 		toolCard.setProps({ ...base, state: "done", elapsedMs: 400 });
-		expect(lines(toolCard, 60)[1]).toBe("⢾⡷ $ npm test Executing");
+		expect(lines(toolCard, 60)[0]).toBe("⠰⠆ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "done", isError: true });
-		expect(lines(toolCard, 60)[1]).toBe("⡱⢎ $ npm test Executing (2.5s)");
+		expect(lines(toolCard, 60)[0]).toBe("⡱⢎ $ npm test Executing (2.5s)");
 		toolCard.setProps({ ...base, presentation: { ...base.presentation, showsDuration: false } });
-		expect(lines(toolCard, 60)[1]).toBe("⠊⠱ $ npm test Executing");
+		expect(lines(toolCard, 60)[0]).toBe("⠊⠱ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "pending", elapsedMs: undefined });
-		expect(lines(toolCard, 60)[1]).toBe("⢎⡱ $ npm test Executing");
+		expect(lines(toolCard, 60)[0]).toBe("⢎⡱ $ npm test Executing");
 		// Where the title would shrink to almost nothing, the activity goes on its own line, under the title.
-		expect(lines(toolCard, 20).slice(1, 3)).toEqual(["⢎⡱ $ npm test", "   Executing"]);
-		expect(lines(toolCard, 24)[1]).toBe("⢎⡱ $ npm test Executing");
+		expect(lines(toolCard, 20).slice(0, 2)).toEqual(["⢎⡱ $ npm test", "   Executing"]);
+		expect(lines(toolCard, 24)[0]).toBe("⢎⡱ $ npm test Executing");
 		toolCard.setProps({ ...base, presentation: { ...base.presentation, hidden: true } });
 		expect(toolCard.render(60).lines).toEqual([]);
+	});
+
+	it("expands a compact summary without a host body and keeps its hint aligned after resize and rebinding", () => {
+		const bindings = new KeybindingsManager({ "app.tools.expand": "f6" });
+		setKeybindings(bindings);
+		const props: ToolCardProps = {
+			state: "done",
+			leadingGap: true,
+			presentation: { title: "read 日本.ts", summary: [{ type: "code", key: "code", code: "the result" }] },
+			compact: { metadata: "1 line", folded: true },
+			onToggleExpand: () => toolCard.setProps({ ...props, expanded: true }),
+		};
+		const toolCard = card(props);
+		expect(toolCard.expandable).toBe(true);
+		const full = "⠰⠆ read 日本.ts · 1 line f6 to expand";
+		expect(lines(toolCard, 80)).toEqual(["", full]);
+		const [button] = getInlineButtons(toolCard.render(80));
+		expect(button).toMatchObject({ x: visibleWidth(full.split("f6")[0]!), y: 1, width: 12 });
+		expect(lines(toolCard, 28)).toEqual(["", full.replace(" to expand", "")]);
+		expect(lines(toolCard, 16)).toEqual(["", "⠰⠆ read 日本.ts", "   1 line f6"]);
+		button!.onPress();
+		expect(text(toolCard)).toContain("the result");
+		expect(getInlineButtons(toolCard.render(80))).toHaveLength(0);
+		toolCard.setProps(props);
+		bindings.setUserBindings({ "app.tools.expand": "f8" });
+		toolCard.invalidate();
+		expect(lines(toolCard, 80)).toEqual(["", full.replace("f6", "f8")]);
 	});
 
 	it("bounds a long terminal line to three rows collapsed and shows it whole expanded", () => {
@@ -501,8 +529,7 @@ describe("tool card", () => {
 		const toolCard = card(props);
 		const collapsed = lines(toolCard, 40);
 		expect(collapsed).toEqual([
-			"",
-			"⢾⡷ $ x",
+			"⠰⠆ $ x",
 			"   Traceback",
 			"   word0 word1 word2 word3 word4 word5",
 			"   word6 word7 word8 word9 word10",
@@ -554,7 +581,7 @@ describe("tool card", () => {
 		toolCard.setProps({ ...base, state: "done", isError: true });
 		const afterProps = toolCard.render(60);
 		expect(afterProps).not.toBe(before);
-		expect(stripAnsi(afterProps.lines[1] ?? "")).toContain("⡱⢎ $ npm test");
+		expect(stripAnsi(afterProps.lines[0] ?? "")).toContain("⡱⢎ $ npm test");
 
 		// A theme change recolors the card, and the app invalidates the transcript when the theme changes.
 		initTheme("light");

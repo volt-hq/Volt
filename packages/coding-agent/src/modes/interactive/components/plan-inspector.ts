@@ -3,16 +3,18 @@ import {
 	createRenderFrame,
 	type Focusable,
 	getKeybindings,
+	type InlineButton,
 	type RenderFrame,
 	ScrollView,
 	type ScrollViewScrollbar,
 	truncateToWidth,
 	VStack,
 	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import type { PlanningState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { keyText, primaryKeyText } from "./keybinding-hints.ts";
+import { keyText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 import {
 	appendWrappedPlanLine,
 	fitPlanSides,
@@ -31,6 +33,7 @@ import {
 	getPlanActions,
 	isComposerInput,
 	type PlanDetailsAction,
+	pendingPlanActionLabel,
 	renderPlanActionRows,
 	renderPlanChooserHint,
 } from "./plan-status.ts";
@@ -40,12 +43,13 @@ interface InspectorFooter {
 	readonly lines: string[];
 	/** The index in `lines` of the row holding the selected action, when there are actions. */
 	readonly selectedRow: number | undefined;
+	readonly buttons: readonly InlineButton[];
 }
 
 class PlanInspectorSection implements Component {
-	private readonly renderSection: (width: number) => string[];
+	private readonly renderSection: (width: number) => RenderFrame;
 
-	constructor(renderSection: (width: number) => string[]) {
+	constructor(renderSection: (width: number) => RenderFrame) {
 		this.renderSection = renderSection;
 	}
 
@@ -54,7 +58,7 @@ class PlanInspectorSection implements Component {
 	}
 
 	render(width: number): RenderFrame {
-		return createRenderFrame(this.renderSection(width));
+		return this.renderSection(width);
 	}
 }
 
@@ -82,6 +86,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	private _focused = false;
 	private selected = false;
 	private actionIndex = 0;
+	private pendingAction: PlanDetailsAction | undefined;
 	private regularViewportRows = 1;
 	private regularPageSize = 1;
 	private selectedActionVisible = false;
@@ -109,11 +114,14 @@ export class PlanInspectorComponent implements Component, Focusable {
 		this.onHidden = options.onHidden;
 		this.requestRender = options.requestRender;
 
-		this.bodyScroll = new ScrollView(new PlanInspectorSection((width) => this.renderBody(width).lines), {
-			overscroll: "contain",
-			scrollbar: options.fullscreenScrollbar ?? "auto",
-			scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
-		});
+		this.bodyScroll = new ScrollView(
+			new PlanInspectorSection((width) => createRenderFrame(this.renderBody(width).lines)),
+			{
+				overscroll: "contain",
+				scrollbar: options.fullscreenScrollbar ?? "auto",
+				scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
+			},
+		);
 		this.fullscreenLayout = new VStack([
 			{ component: new PlanInspectorSection((width) => this.renderFullscreenHeader(width)), shrink: 1, minSize: 0 },
 			{ component: this.bodyScroll, basis: 0, grow: 1, shrink: 1, minSize: 0 },
@@ -121,7 +129,8 @@ export class PlanInspectorComponent implements Component, Focusable {
 				component: new PlanInspectorSection((width) => {
 					const footer = this.renderFooter(width);
 					this.selectedActionVisible = footer.selectedRow !== undefined;
-					return footer.lines;
+					const frame = createRenderFrame(footer.lines);
+					return footer.buttons.length > 0 ? withInlineButtons(frame, footer.buttons) : frame;
 				}),
 				shrink: 1,
 				minSize: 0,
@@ -151,10 +160,17 @@ export class PlanInspectorComponent implements Component, Focusable {
 		if (planBodyRestarts(this.planning.plan, planning.plan)) this.bodyScroll.scrollToStart();
 		if (planning.plan?.id !== this.planning.plan?.id || planning.plan?.phase !== this.planning.plan?.phase) {
 			this.actionIndex = 0;
+			this.pendingAction = undefined;
 			this.heldStepId = undefined;
 		}
 		this.planning = planning;
 		this.selectedActionVisible = false;
+	}
+
+	setPendingAction(action: PlanDetailsAction | undefined): void {
+		if (this.pendingAction === action) return;
+		this.pendingAction = action;
+		this.requestRender();
 	}
 
 	setViewportRows(rows: number): void {
@@ -202,7 +218,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		this.bodyScroll.updateLayout(body.length, pageSize, this.requestRender);
 		if (runningStep) this.followRunningStep(runningStep, pageSize);
 		const end = Math.min(body.length, this.bodyScroll.scrollTop + pageSize);
-		const header = this.renderHeader(width, body.length, end).slice(0, headerRows);
+		const header = this.renderHeader(width, body.length, end).lines.slice(0, headerRows);
 		const page = body.slice(this.bodyScroll.scrollTop, end);
 		const shownRows = this.selectVisibleFooterRows(footer, footerRows);
 		const visibleFooter = shownRows.map((row) => footer.lines[row] ?? "");
@@ -240,6 +256,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 			}
 		}
 		if (actions.length > 0 && kb.matches(data, "tui.select.confirm")) {
+			if (this.pendingAction !== undefined) return;
 			const selected = actions[this.actionIndex];
 			if (selected && this.selectedActionVisible) this.onAction(selected.action);
 			return;
@@ -279,22 +296,25 @@ export class PlanInspectorComponent implements Component, Focusable {
 		return Math.max(1, this.fullscreenActive ? this.bodyScroll.viewportHeight : this.regularPageSize);
 	}
 
-	private renderFullscreenHeader(width: number): string[] {
+	private renderFullscreenHeader(width: number): RenderFrame {
 		const bodyLength = this.renderBody(this.bodyScroll.getContentWidth(width)).lines.length;
 		const end = Math.min(bodyLength, this.bodyScroll.scrollTop + this.bodyScroll.viewportHeight);
 		return this.renderHeader(width, bodyLength, end);
 	}
 
-	private renderHeader(width: number, bodyRows: number, end: number): string[] {
+	private renderHeader(width: number, bodyRows: number, end: number): RenderFrame {
 		const plan = this.planning.plan;
-		const hint = this.highlighted
+		const wasHighlighted = this.highlighted;
+		const hint = wasHighlighted
 			? `${primaryKeyText("tui.select.cancel")} back`
 			: `${keyText("app.plan.togglePane")} ${plan?.phase === "ready" ? "choose" : "focus"}`;
 		const position =
 			bodyRows > this.getPageSize()
 				? theme.fg("dim", `rows ${this.bodyScroll.scrollTop + 1}–${end}/${bodyRows}`)
 				: "";
-		return insetPlanLines(width, (inner) => {
+		const inset = width >= 3 ? 1 : 0;
+		const innerWidth = width >= 3 ? width - 2 : width;
+		const lines = insetPlanLines(width, (inner) => {
 			const metaWidth = Math.max(1, inner - visibleWidth(position) - (position ? 1 : 0));
 			return [
 				fitPlanSides(renderPlanBadge(plan), theme.fg("dim", hint), inner),
@@ -302,6 +322,20 @@ export class PlanInspectorComponent implements Component, Focusable {
 				...renderPlanCurrentStep(plan, inner),
 			];
 		});
+		const hintWidth = Math.min(innerWidth, visibleWidth(hint));
+		const frame = createRenderFrame(lines);
+		if (hintWidth <= 0) return frame;
+		return withInlineButtons(frame, [
+			{
+				x: inset + (innerWidth - hintWidth),
+				y: 0,
+				width: hintWidth,
+				onPress: () => {
+					if (wasHighlighted) this.onReturnFocus();
+					else if (!this.highlighted) this.onToggleFocus();
+				},
+			},
+		]);
 	}
 
 	/** The shared plan body, inset, after a blank row below the header. */
@@ -348,15 +382,58 @@ export class PlanInspectorComponent implements Component, Focusable {
 	}
 
 	private renderFooter(width: number): InspectorFooter {
-		const actions = getPlanActions(this.planning.plan?.phase);
+		const planId = this.planning.plan?.id;
+		const planPhase = this.planning.plan?.phase;
+		const planRevision = this.planning.plan?.revision;
+		const actions = getPlanActions(planPhase);
+		const inset = width >= 3 ? 1 : 0;
+		const buttons: InlineButton[] = [];
 		let selectedRow: number | undefined;
 		const lines = insetPlanLines(width, (inner) => {
+			if (this.pendingAction !== undefined && actions.length > 0) {
+				const pendingLine = theme.fg("accent", `  ${pendingPlanActionLabel(this.pendingAction)}`);
+				const hint = renderPlanChooserHint([], inner, { back: false });
+				return [truncateToWidth(pendingLine, inner, "…"), hint];
+			}
 			const hint = renderPlanChooserHint(actions, inner, { back: false });
 			if (actions.length === 0) return [hint];
-			const buttons = renderPlanActionRows(actions, Math.min(this.actionIndex, actions.length - 1), inner);
-			selectedRow = buttons.selectedRow;
-			return [...buttons.rows, hint];
+			const selectedIndex = Math.min(this.actionIndex, actions.length - 1);
+			const actionRows = renderPlanActionRows(actions, selectedIndex, inner, { focused: this.highlighted });
+			selectedRow = actionRows.selectedRow;
+			for (const btn of actionRows.buttons) {
+				buttons.push({
+					x: inset + btn.x,
+					y: btn.y,
+					width: btn.width,
+					...(this.highlighted && actions.length > 1
+						? {
+								onHover: () => {
+									if (this.pendingAction !== undefined) return;
+									const current = this.planning.plan;
+									if (
+										current?.id !== planId ||
+										current?.phase !== planPhase ||
+										current?.revision !== planRevision
+									)
+										return;
+									if (this.actionIndex === btn.index) return;
+									this.actionIndex = btn.index;
+									this.requestRender();
+								},
+							}
+						: { hoverStyle: pillHoverStyle }),
+					onPress: () => {
+						if (this.pendingAction !== undefined) return;
+						const current = this.planning.plan;
+						if (current?.id !== planId || current?.phase !== planPhase || current?.revision !== planRevision)
+							return;
+						this.actionIndex = btn.index;
+						this.onAction(btn.action);
+					},
+				});
+			}
+			return [...actionRows.rows, hint];
 		});
-		return { lines, selectedRow };
+		return { lines, selectedRow, buttons };
 	}
 }

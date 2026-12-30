@@ -9,7 +9,7 @@
 import type { UiNode, UiNodeStyledText } from "@hansjm10/volt-protocol";
 import type { UiStyledLine } from "../ui/ansi-tokens.ts";
 import { outputLines, resultText, serializedBytes, type ToolPresenter } from "../ui/presentation.ts";
-import { activityOf, errorNode, isRecord, oneLine, stringArg, textNode } from "./present-utils.ts";
+import { errorNode, isRecord, oneLine, stringArg, textNode } from "./present-utils.ts";
 import { formatDuration } from "./render-utils.ts";
 
 type Step = Extract<UiNode, { type: "progress"; kind: "steps" }>["steps"][number];
@@ -67,6 +67,8 @@ interface CardCall {
 	endedAt?: number;
 	/** Final details only. */
 	durationMs?: number;
+	/** Final details only: the call could change state. */
+	changesState: boolean;
 	error?: string;
 }
 
@@ -113,6 +115,7 @@ function parseCall(value: unknown, statuses: ReadonlySet<CallStatus>): CardCall 
 		seq: value.seq as number,
 		tool: value.tool,
 		status: value.status as CallStatus,
+		changesState: value.readOnly === false,
 		...(argsPreview === undefined ? {} : { argsPreview }),
 		...(startedAt === undefined ? {} : { startedAt }),
 		...(endedAt === undefined || startedAt === undefined || endedAt < startedAt ? {} : { endedAt }),
@@ -213,7 +216,10 @@ function callsNode(card: Card, key: string, max: number, maxBytes: number, title
 	];
 }
 
-/** How a run that ended went: its failure, its calls, and how long it took. */
+/**
+ * How a run that ended went: its failure, its calls, and how long it took. A failed run does not undo its calls, unlike
+ * a call that never ran, so it says when they could change something.
+ */
 function statusText(card: Card): string {
 	const parts = [plural(card.total, "tool call")];
 	if (card.totals.failed > 0) parts.push(`${card.totals.failed} failed`);
@@ -223,7 +229,8 @@ function statusText(card: Card): string {
 	const counts = parts.join(", ");
 	if (!card.failed) return counts;
 	const failure = (card.failureKind && FAILURE_LABELS[card.failureKind]) ?? "Failed";
-	return `${failure} · ${counts}`;
+	const applied = card.calls.some((call) => call.changesState) ? " · earlier calls may have applied" : "";
+	return `${failure} · ${counts}${applied}`;
 }
 
 function title(args: Record<string, unknown>): UiNodeStyledText {
@@ -237,6 +244,17 @@ function title(args: Record<string, unknown>): UiNodeStyledText {
 		{ text: "run_code", bold: true },
 		{ text: " …", token: "muted" },
 	];
+}
+
+/**
+ * What a call does before its script runs. While the script is written, the count says it still grows once the preview
+ * no longer does. It counts what was parsed of the script, not the arguments' JSON, in thousands, so it seldom changes.
+ * A script written in full shows nothing: it mostly starts within milliseconds, too soon to read that it waits.
+ */
+function writingActivity(code: string | undefined, argsComplete: boolean): string | undefined {
+	if (argsComplete) return undefined;
+	const thousands = Math.floor((code?.length ?? 0) / 1000);
+	return thousands === 0 ? "Writing script" : `Writing script · ${thousands}k chars`;
 }
 
 /** `text` cut to `max` characters, ending in `…`, never between the halves of a surrogate pair. */
@@ -262,12 +280,15 @@ function cutLine(line: UiStyledLine, max: number): UiStyledLine {
 	return spans;
 }
 
-/** The script as the card carries it: its start, cut at a line when it is long. */
-function scriptText(code: string): string {
-	if (code.length <= SCRIPT_CHARS) return code;
+/** The script as the card carries it: whole, or when it is long its start, cut at a line, and a line that says so. */
+function scriptNodes(code: string, language: "javascript" | "typescript"): UiNode[] {
+	if (code.length <= SCRIPT_CHARS) return [{ type: "code", key: "script", language, code }];
 	const start = cut(code, SCRIPT_CHARS).slice(0, -1);
 	const line = start.lastIndexOf("\n");
-	return `${line > 0 ? start.slice(0, line) : start}\n…`;
+	return [
+		{ type: "code", key: "script", language, code: `${line > 0 ? start.slice(0, line) : start}\n…` },
+		textNode("script-cut", "Preview cut: the rest of the script is not shown.", "muted"),
+	];
 }
 
 /** The newest output lines as a terminal node, with the rest counted. */
@@ -280,9 +301,10 @@ function outputNode(output: string, totalLines: number | undefined): UiNode[] {
 }
 
 /**
- * run_code: titled by the call's description, else the script's first line. Running, it says how many calls the
- * script made and how many still run, and collapsed shows the newest five; once it ends, collapsed shows how it went.
- * Expanded: the script, the newest 50 calls (with their times while it runs, their durations and errors once it
+ * run_code: titled by the call's description, else the script's first line. While the script is written, it says so
+ * and how long the script is so far. Running, it says how many calls the script made and how many still run, and
+ * collapsed shows the newest five; once it ends, collapsed shows how it went.
+ * Expanded: the script, or its start and that it is cut, the newest 50 calls (with their times while it runs, their durations and errors once it
  * ends), and the newest 100 lines of output while it runs, or of the result once it ends.
  */
 export const presentRunCode: ToolPresenter = (input) => {
@@ -290,24 +312,23 @@ export const presentRunCode: ToolPresenter = (input) => {
 	const card = parseCard(result?.details);
 	const live = card?.running === true && input.state === "running" ? card : undefined;
 	const ended = input.state === "done" && card !== undefined && !card.running ? card : undefined;
+	const code = stringArg(input.args, "code");
 
-	const activity =
-		input.state === "running"
-			? live === undefined
-				? "Running script"
-				: `Running script: ${plural(live.total, "call")}, ${live.totals.running} running`
-			: activityOf(input, "Writing script", "Running script");
+	let activity: string | undefined;
+	if (input.state === "pending") activity = writingActivity(code, input.argsComplete);
+	else if (live !== undefined)
+		activity = `Running script: ${plural(live.total, "call")}, ${live.totals.running} running`;
+	else if (input.state === "running") activity = "Running script";
 
 	let summary: UiNode[] = [];
 	if (live !== undefined) summary = callsNode(live, "recent", RECENT_CALLS, RECENT_CALLS_BYTES, false);
 	else if (ended !== undefined) summary = [textNode("status", statusText(ended), ended.failed ? "error" : undefined)];
 	else if (input.state === "done" && result?.isError === true) summary = errorNode(input).slice(0, 1);
 
-	const code = stringArg(input.args, "code");
 	const language = (live ?? ended)?.language ?? "javascript";
 	const shownCard = live ?? ended;
 	const body: UiNode[] = [
-		...(code ? [{ type: "code" as const, key: "script", language, code: scriptText(code) }] : []),
+		...(code ? scriptNodes(code, language) : []),
 		...(shownCard === undefined ? [] : callsNode(shownCard, "calls", CARD_CALLS, CALLS_BYTES, true)),
 		...(ended?.complete === false
 			? [textNode("incomplete", "Some read-only call records were dropped to keep the record small.", "muted")]

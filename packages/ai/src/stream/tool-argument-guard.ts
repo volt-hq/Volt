@@ -8,11 +8,17 @@ export const DEFAULT_TOOL_ARGUMENT_LIMITS = Object.freeze({
 	maxIdleMs: 5 * 60 * 1000,
 });
 
+// JSON allows unlimited padding. Bound a single run that can otherwise keep the idle timer alive.
+const MAX_STRUCTURAL_WHITESPACE_BYTES = 2048;
+
 interface CallBudget {
 	startedAt: number;
 	lastProgressAt: number;
 	bytes: number;
 	lastHighSurrogate: boolean;
+	inString: boolean;
+	escaped: boolean;
+	whitespaceBytes: number;
 	events: number;
 	timer?: ReturnType<typeof setTimeout>;
 }
@@ -51,7 +57,16 @@ export class ToolArgumentGuard {
 	start(contentIndex: number): void {
 		if (this.disposed || this.calls.has(contentIndex)) return;
 		const now = performance.now();
-		const call: CallBudget = { startedAt: now, lastProgressAt: now, bytes: 0, lastHighSurrogate: false, events: 0 };
+		const call: CallBudget = {
+			startedAt: now,
+			lastProgressAt: now,
+			bytes: 0,
+			lastHighSurrogate: false,
+			inString: false,
+			escaped: false,
+			whitespaceBytes: 0,
+			events: 0,
+		};
 		this.calls.set(contentIndex, call);
 		this.scheduleDeadline(contentIndex, call);
 	}
@@ -76,7 +91,7 @@ export class ToolArgumentGuard {
 		call.events++;
 		const correction = call.lastHighSurrogate && isLowSurrogate(text.charCodeAt(0)) ? 2 : 0;
 		const allowance = Math.min(this.limits.maxBytes - call.bytes, this.limits.maxTotalBytes - this.totalBytes);
-		const added = utf8Bytes(text, allowance + correction) - correction;
+		const added = scanArguments(call, text, allowance + correction) - correction;
 		call.bytes += added;
 		this.totalBytes += added;
 		if (!this.checkBytes(contentIndex) || !this.checkDeadline(contentIndex)) return false;
@@ -89,7 +104,13 @@ export class ToolArgumentGuard {
 
 	/** A final authoritative string replaces the preview, but cannot refund its consumed budget. */
 	replace(contentIndex: number, text: string): boolean {
-		return this.replaceBytes(contentIndex, (allowance) => utf8Bytes(text, allowance));
+		return this.replaceBytes(contentIndex, (allowance, call) => {
+			call.inString = false;
+			call.escaped = false;
+			call.whitespaceBytes = 0;
+			call.lastHighSurrogate = isHighSurrogate(text.charCodeAt(text.length - 1));
+			return scanArguments(call, text, allowance);
+		});
 	}
 
 	/** Native structured providers have already decoded JSON; bound it before cloning/validation. */
@@ -101,13 +122,17 @@ export class ToolArgumentGuard {
 		return this.replaceBytes(contentIndex, (allowance) => jsonBytes(value, allowance), false);
 	}
 
-	private replaceBytes(contentIndex: number, count: (allowance: number) => number, retain = true): boolean {
+	private replaceBytes(
+		contentIndex: number,
+		count: (allowance: number, call: CallBudget) => number,
+		retain = true,
+	): boolean {
 		if (!this.checkDeadline(contentIndex)) return false;
 		const call = this.calls.get(contentIndex);
 		if (!call) return false;
 		call.events++;
 		const allowance = Math.min(this.limits.maxBytes, this.limits.maxTotalBytes - this.totalBytes + call.bytes);
-		const bytes = count(allowance);
+		const bytes = count(allowance, call);
 		// A pre-serialization inspection checks the prospective size. The ensuing raw
 		// delta accounts for those bytes, so a successful inspection must not charge twice.
 		if (!retain && bytes <= allowance) return this.checkDeadline(contentIndex);
@@ -163,11 +188,16 @@ export class ToolArgumentGuard {
 			this.fail(contentIndex, "maxTotalBytes");
 			return false;
 		}
+		if (call && call.whitespaceBytes > MAX_STRUCTURAL_WHITESPACE_BYTES) {
+			this.fail(contentIndex, "maxStructuralWhitespaceBytes");
+			return false;
+		}
 		return true;
 	}
 
-	private fail(contentIndex: number, limit: keyof Required<ToolArgumentLimits>): void {
-		const limitValue = this.limits[limit];
+	private fail(contentIndex: number, limit: keyof ToolArgumentLimits | "maxStructuralWhitespaceBytes"): void {
+		const limitValue =
+			limit === "maxStructuralWhitespaceBytes" ? MAX_STRUCTURAL_WHITESPACE_BYTES : this.limits[limit];
 		if (this.disposed || limitValue === undefined) return;
 		const call = this.calls.get(contentIndex);
 		const diagnostic: AssistantMessageDiagnostic = {
@@ -177,6 +207,7 @@ export class ToolArgumentGuard {
 				contentIndex,
 				limit,
 				limitValue,
+				...(limit === "maxStructuralWhitespaceBytes" && { whitespaceBytes: call?.whitespaceBytes ?? 0 }),
 				bytes: call?.bytes ?? 0,
 				totalBytes: this.totalBytes,
 				events: call?.events ?? 0,
@@ -186,14 +217,17 @@ export class ToolArgumentGuard {
 		};
 		this.dispose();
 		this.onFailure({
-			message: `Tool argument preparation exceeded ${limit} (${limitValue}). No tools from this response were executed. Retry explicitly or adjust toolArgumentLimits.`,
+			message:
+				limit === "maxStructuralWhitespaceBytes"
+					? `Tool arguments exceeded ${limitValue} consecutive whitespace bytes outside JSON strings. No tools from this response were executed.`
+					: `Tool argument preparation exceeded ${limit} (${limitValue}). No tools from this response were executed. Retry explicitly or adjust toolArgumentLimits.`,
 			diagnostic,
 		});
 	}
 }
 
 /** Stops scanning at the first byte over budget, without allocating an encoded copy. */
-function utf8Bytes(text: string, limit: number): number {
+function scanArguments(call: CallBudget, text: string, limit: number): number {
 	let bytes = 0;
 	for (let index = 0; index < text.length; index++) {
 		const code = text.charCodeAt(index);
@@ -204,6 +238,17 @@ function utf8Bytes(text: string, limit: number): number {
 			index++;
 		} else bytes += 3;
 		if (bytes > limit) break;
+
+		if (call.inString) {
+			if (call.escaped) call.escaped = false;
+			else if (code === 0x5c) call.escaped = true;
+			else if (code === 0x22) call.inString = false;
+		} else if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+			if (++call.whitespaceBytes > MAX_STRUCTURAL_WHITESPACE_BYTES) break;
+		} else {
+			call.whitespaceBytes = 0;
+			if (code === 0x22) call.inString = true;
+		}
 	}
 	return bytes;
 }

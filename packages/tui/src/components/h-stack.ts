@@ -1,3 +1,4 @@
+import { getInlineButtons, type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { compositeLayoutLine } from "../line-compositor.ts";
 import { createRenderFrame, type ImagePlacement, type RenderFrame } from "../render-frame.ts";
 import { visibleWidth } from "../utils.ts";
@@ -30,6 +31,7 @@ export class HStack extends Stack {
 		const height = rendered.reduce((max, frame) => Math.max(max, frame.lines.length), 0);
 		const result = Array.from({ length: height }, () => "");
 		const images: ImagePlacement[] = [];
+		const buttons: InlineButton[] = [];
 		let x = 0;
 		for (let index = 0; index < rendered.length; index++) {
 			const frame = rendered[index]!;
@@ -52,8 +54,25 @@ export class HStack extends Stack {
 					left,
 				});
 			}
+			for (const button of getInlineButtons(frame)) {
+				if (button.y >= frame.lines.length) continue;
+				const targetY = button.y + offset;
+				if (targetY < 0 || targetY >= result.length) continue;
+				const localStart = Math.max(0, button.x);
+				const localEnd = Math.min(childWidth, button.x + button.width);
+				const start = Math.max(0, x + localStart);
+				const end = Math.min(safeWidth, x + localEnd);
+				if (end <= start) continue;
+				buttons.push({ ...button, x: start, y: targetY, width: end - start });
+			}
 			x += childWidth + this.gap;
 		}
-		return createRenderFrame(result, images);
+		if (this.buttons && safeWidth > 0 && result.length > 0) {
+			for (const button of this.buttons({ width: safeWidth, height: result.length })) {
+				buttons.push(button);
+			}
+		}
+		const output = createRenderFrame(result, images);
+		return buttons.length > 0 ? withInlineButtons(output, buttons) : output;
 	}
 }

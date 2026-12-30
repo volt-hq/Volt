@@ -879,6 +879,7 @@ export class AgentSession {
 			compactionDecision: (cause, check) => this._compaction.decision(cause, check),
 		});
 		this._providerStream = new SessionProviderStream({
+			retry: this._retry,
 			diagnostics: this._diagnostics,
 			toolProgressDiagnostics: this._toolProgressDiagnostics,
 			providerStream: (model, context, options) => this._streamFn(model, context, options),
@@ -2396,6 +2397,22 @@ export class AgentSession {
 	async withdrawQueue(options?: { readonly keepHostInput?: boolean }): Promise<WithdrawnInput[]> {
 		const { steering, followUp } = await this._clientInputs.withdrawQueue(options);
 		return [...steering, ...followUp];
+	}
+
+	/**
+	 * Take one queued steering or follow-up input back by its client message id,
+	 * with its images. The others stay queued in their order, and the run goes on.
+	 * @param options.withdrawalId Identifies this withdrawal in the log: repeated with it, also after a restart, the
+	 * withdrawal returns the input again
+	 * @returns The input, or undefined when none of that id can be taken back: it is unknown, delivered or being
+	 * committed, already withdrawn, ambiguous, or queued by the host
+	 * @throws When the withdrawal could not be persisted; the input stays queued
+	 */
+	withdrawInput(
+		clientMessageId: string,
+		options?: { readonly withdrawalId?: string },
+	): Promise<WithdrawnInput | undefined> {
+		return this._clientInputs.withdrawInput(clientMessageId, options);
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */

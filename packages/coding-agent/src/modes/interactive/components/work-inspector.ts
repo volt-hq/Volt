@@ -19,14 +19,21 @@ import type { ClientWorkItem, LiveValue, UiNode } from "@hansjm10/volt-protocol"
 import {
 	type Component,
 	createRenderFrame,
+	getInlineButtons,
 	getKeybindings,
+	type InlineButton,
+	type InlineRowItem,
 	type Keybinding,
 	Markdown,
+	type MouseWheelEvent,
 	type RenderFrame,
 	SelectList,
 	STATE_GLYPHS,
+	sliceRenderFrame,
 	truncateToWidth,
 	visibleWidth,
+	withInlineButtons,
+	wrapInlineRows,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
@@ -35,7 +42,7 @@ import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { assistantFailureText } from "./assistant-message.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyBracketButton, keyDisplayText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 
 /** A live `work/<workId>` value: present while this host's executor runs the work. */
 export type LiveWorkValue = Extract<LiveValue, { kind: "work" }>;
@@ -434,6 +441,7 @@ export class WorkInspector implements Component {
 	private readonly timer: ReturnType<typeof setInterval>;
 	private readonly detailView = createUiNodeView();
 	private list?: SelectList;
+	private listScrollTop = 0;
 	private mode: Mode = "list";
 	private selectedId?: string;
 	private notice?: string;
@@ -664,15 +672,19 @@ export class WorkInspector implements Component {
 
 	/** Moving up from the top of a conversation that has older entries loads them. */
 	private loadEarlierAtTop(data: string): void {
-		const view = this.conversation?.view;
-		if (!view?.earlier || !view.loadEarlier || (this.follow && this.rowCount > this.viewportRows)) return;
-		if (this.scrollTop > 0) return;
 		const keys = getKeybindings();
 		const upward =
 			keys.matches(data, "tui.select.up") ||
 			keys.matches(data, "tui.select.pageUp") ||
 			keys.matches(data, "tui.altScreen.top");
 		if (!upward) return;
+		this.triggerLoadEarlier();
+	}
+
+	private triggerLoadEarlier(): void {
+		const view = this.conversation?.view;
+		if (!view?.earlier || !view.loadEarlier || (this.follow && this.rowCount > this.viewportRows)) return;
+		if (this.scrollTop > 0) return;
 		const before = this.rowCount;
 		void view.loadEarlier().then(
 			() => {
@@ -687,6 +699,47 @@ export class WorkInspector implements Component {
 				this.options.requestRender();
 			},
 		);
+	}
+
+	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.disposed) return false;
+		if (this.nested) {
+			return this.nested.handleWheel(event);
+		}
+		const { direction } = event;
+		if (this.mode === "list") {
+			const rows = workRows(this.source.items());
+			if (rows.length === 0) return true;
+			const current = Math.max(
+				0,
+				rows.findIndex((row) => row.item.workId === this.selectedId),
+			);
+			const next = Math.max(0, Math.min(rows.length - 1, current + direction));
+			const nextId = rows[next]?.item.workId;
+			if (nextId !== undefined && nextId !== this.selectedId) {
+				this.selectedId = nextId;
+				this.notice = undefined;
+				this.resetScroll();
+				this.options.requestRender();
+			}
+			return true;
+		}
+		if (this.mode === "detail" || this.mode === "conversation") {
+			if (this.mode === "conversation" && direction < 0 && this.scrollTop === 0) {
+				this.triggerLoadEarlier();
+			}
+			if (this.mode === "detail" && this.rowCount === 0) return true;
+			const movement = direction * 3;
+			this.follow = false;
+			this.scrollTop = Math.max(
+				0,
+				Math.min(this.scrollTop + movement, Math.max(0, this.rowCount - this.viewportRows)),
+			);
+			if (movement > 0 && this.scrollTop >= this.rowCount - this.viewportRows) this.followLatest();
+			this.options.requestRender();
+			return true;
+		}
+		return true;
 	}
 
 	private resetScroll(): void {
@@ -736,42 +789,63 @@ export class WorkInspector implements Component {
 		const view = this.ensureSelection(rows);
 		if (this.mode !== "list" && !view) this.mode = "list";
 		let lines: string[];
-		let footer: string[];
+		let bodyButtons: InlineButton[] | undefined;
+		let footer: RenderFrame;
 		switch (this.mode) {
 			case "confirm":
 				({ lines, footer } = this.renderConfirm(view!, innerWidth));
 				break;
 			case "conversation":
-				({ lines, footer } = this.renderConversation(innerWidth, height));
+				({ lines, buttons: bodyButtons, footer } = this.renderConversation(innerWidth, height));
 				break;
 			case "detail":
-				({ lines, footer } = this.renderDetail(view!, innerWidth, height));
+				({ lines, buttons: bodyButtons, footer } = this.renderDetail(view!, innerWidth, height));
 				break;
 			default:
-				({ lines, footer } = this.renderList(rows, view, innerWidth, height));
+				({ lines, buttons: bodyButtons, footer } = this.renderList(rows, view, innerWidth, height));
 		}
 		if (this.notice) {
 			for (const line of wrapTextWithAnsi(theme.fg("warning", this.notice), innerWidth)) lines.push(line);
 		}
 		// Fixed-height framing keeps the overlay stationary as work reports progress; controls are reserved first.
 		if (height < 6 || width < 8) {
-			return createRenderFrame([...lines, ...footer].slice(-height).map((line) => truncateToWidth(line, width)));
+			return createRenderFrame(
+				[...lines, ...footer.lines].slice(-height).map((line) => truncateToWidth(line, width)),
+			);
 		}
-		const visibleFooter = footer.slice(-Math.min(footer.length, height - 4));
-		const bodyRows = Math.max(0, height - visibleFooter.length - 3);
+		const footerCount = Math.min(footer.lines.length, height - 4);
+		const visibleFooterFrame = sliceRenderFrame(footer, footer.lines.length - footerCount);
+		const bodyRows = Math.max(0, height - footerCount - 3);
 		const body = lines.slice(0, bodyRows);
 		while (body.length < bodyRows) body.push("");
 		const heading = this.options.title === undefined ? "Work" : `Work · ${workDisplayText(this.options.title)}`;
 		const title = truncateToWidth(`─ ${heading.replace(/\s+/g, " ")} `, width - 2, "");
 		const border = (text: string) => theme.fg("borderAccent", text);
-		return createRenderFrame([
+		const frame = createRenderFrame([
 			border(`╭${title}${"─".repeat(Math.max(0, width - 2 - visibleWidth(title)))}╮`),
-			...[...body, "", ...visibleFooter].map((line) => {
+			...[...body, "", ...visibleFooterFrame.lines].map((line) => {
 				const content = truncateToWidth(line, innerWidth);
 				return `${border("│")} ${content}${" ".repeat(Math.max(0, innerWidth - visibleWidth(content)))} ${border("│")}`;
 			}),
 			border(`╰${"─".repeat(width - 2)}╯`),
 		]);
+		const buttons: InlineButton[] = [];
+		if (bodyButtons) {
+			for (const button of bodyButtons) {
+				if (button.y < 0 || button.y >= bodyRows || button.x >= innerWidth) continue;
+				const x = Math.max(0, button.x);
+				const end = Math.min(innerWidth, button.x + button.width);
+				if (end > x) buttons.push({ ...button, x: x + 2, y: button.y + 1, width: end - x });
+			}
+		}
+		const footerY = bodyRows + 2;
+		for (const button of getInlineButtons(visibleFooterFrame)) {
+			if (button.x >= innerWidth) continue;
+			const x = Math.max(0, button.x);
+			const end = Math.min(innerWidth, button.x + button.width);
+			if (end > x) buttons.push({ ...button, x: x + 2, y: button.y + footerY, width: end - x });
+		}
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 
 	private heading(view: WorkItemView): string {
@@ -784,15 +858,60 @@ export class WorkInspector implements Component {
 		selected: WorkItemView | undefined,
 		width: number,
 		height: number,
-	): { lines: string[]; footer: string[] } {
+	): { lines: string[]; buttons?: InlineButton[]; footer: RenderFrame } {
 		const lines: string[] = [];
+		const currentSelected = () =>
+			this.mode === "list" ? workRow(workRows(this.source.items()), this.selectedId) : undefined;
 		const footer = this.hints(
 			[
-				[["tui.select.up", "tui.select.down"], "select"],
-				["tui.select.confirm", "details"],
-				...(selected?.actions.cancel ? [["app.work.cancel", "cancel"] as const] : []),
-				...(selected?.actions.resume ? [["app.work.resume", "resume"] as const] : []),
-				["tui.select.cancel", "close"],
+				{ keys: ["tui.select.up", "tui.select.down"], description: "select" },
+				{
+					keys: "tui.select.confirm",
+					description: "details",
+					onPress: () => {
+						const row = currentSelected();
+						if (!row) return;
+						this.showDetail(row.item.workId);
+						this.options.requestRender();
+					},
+				},
+				...(selected?.actions.cancel
+					? [
+							{
+								keys: "app.work.cancel" as const,
+								description: "cancel",
+								onPress: () => {
+									const row = currentSelected();
+									if (!row?.actions.cancel) return;
+									this.mode = "confirm";
+									this.notice = undefined;
+									this.options.requestRender();
+								},
+							},
+						]
+					: []),
+				...(selected?.actions.resume
+					? [
+							{
+								keys: "app.work.resume" as const,
+								description: "resume",
+								onPress: () => {
+									const row = currentSelected();
+									if (!row?.actions.resume) return;
+									this.act(() => this.source.resume(row.item.workId), "This work could not resume");
+									this.options.requestRender();
+								},
+							},
+						]
+					: []),
+				{
+					keys: "tui.select.cancel",
+					description: "close",
+					onPress: () => {
+						if (this.disposed || this.mode !== "list") return;
+						this.close();
+					},
+				},
 			],
 			width,
 		);
@@ -804,7 +923,7 @@ export class WorkInspector implements Component {
 		const counts = new Map<string, number>();
 		for (const view of items) counts.set(workStateLabel(view), (counts.get(workStateLabel(view)) ?? 0) + 1);
 		lines.push(theme.fg("muted", [...counts].map(([label, count]) => `${count} ${label}`).join(" · ")));
-		const maxVisible = Math.max(1, Math.min(8, height - footer.length - 10));
+		const maxVisible = Math.max(1, Math.min(8, height - footer.lines.length - 10));
 		this.list = new SelectList(
 			items.map((view) => ({
 				value: view.item.workId,
@@ -815,24 +934,35 @@ export class WorkInspector implements Component {
 			maxVisible,
 			{
 				selectedPrefix: (text) => theme.fg("accent", text),
-				selectedText: (text) => theme.bg("selectedBg", theme.fg("accent", text)),
+				selectedText: (text) => theme.fg("accent", text),
+				selectedRow: (text) => theme.bg("selectedBg", text),
 				description: (text) => theme.fg("muted", text),
 				scrollInfo: (text) => theme.fg("dim", text),
 				noMatch: (text) => theme.fg("muted", text),
 			},
+			{ requestRender: () => this.options.requestRender() },
 		);
+		this.list.setScrollTop(this.listScrollTop);
 		this.list.setSelectedIndex(items.findIndex((view) => view.item.workId === this.selectedId));
 		this.list.onSelectionChange = (item) => {
 			this.selectedId = item.value;
 			this.notice = undefined;
 		};
-		this.list.onSelect = (item) => this.showDetail(item.value);
-		for (const line of this.list.render(width).lines) lines.push(line);
+		this.list.onSelect = (item) => {
+			if (this.disposed || this.mode !== "list") return;
+			this.showDetail(item.value);
+			this.options.requestRender();
+		};
+		const listStartY = lines.length;
+		const listFrame = this.list.render(width);
+		this.listScrollTop = this.list.getScrollTop();
+		for (const line of listFrame.lines) lines.push(line);
+		const buttons = getInlineButtons(listFrame).map((button) => ({ ...button, y: button.y + listStartY }));
 		if (selected) {
 			lines.push("", this.heading(selected), truncateToWidth(workTitle(selected.item), width));
 			for (const line of this.summaryLines(selected, width).slice(0, 4)) lines.push(line);
 		}
-		return { lines, footer };
+		return { lines, buttons, footer };
 	}
 
 	/** Progress while open; the result summary or error once finished. */
@@ -855,31 +985,99 @@ export class WorkInspector implements Component {
 		return lines;
 	}
 
-	private renderDetail(view: WorkItemView, width: number, height: number): { lines: string[]; footer: string[] } {
+	private renderDetail(
+		view: WorkItemView,
+		width: number,
+		height: number,
+	): { lines: string[]; buttons?: InlineButton[]; footer: RenderFrame } {
+		const currentDetail = () =>
+			this.mode === "detail" ? workRow(workRows(this.source.items()), this.selectedId) : undefined;
 		const footer = this.hints(
 			[
-				[["tui.select.up", "tui.select.down"], "scroll"],
-				["app.work.follow", "follow"],
-				...(view.actions.open ? [["tui.select.confirm", "open"] as const] : []),
-				...(view.actions.cancel ? [["app.work.cancel", "cancel"] as const] : []),
-				...(view.actions.resume ? [["app.work.resume", "resume"] as const] : []),
-				["tui.select.cancel", "back"],
+				{ keys: ["tui.select.up", "tui.select.down"], description: "scroll" },
+				{
+					keys: "app.work.follow",
+					description: "follow",
+					onPress: () => {
+						if (this.mode !== "detail") return;
+						this.followLatest();
+						this.options.requestRender();
+					},
+				},
+				...(view.actions.open
+					? [
+							{
+								keys: "tui.select.confirm" as const,
+								description: "open",
+								onPress: () => {
+									const row = currentDetail();
+									if (row) this.open(row);
+								},
+							},
+						]
+					: []),
+				...(view.actions.cancel
+					? [
+							{
+								keys: "app.work.cancel" as const,
+								description: "cancel",
+								onPress: () => {
+									const row = currentDetail();
+									if (!row?.actions.cancel) return;
+									this.mode = "confirm";
+									this.notice = undefined;
+									this.options.requestRender();
+								},
+							},
+						]
+					: []),
+				...(view.actions.resume
+					? [
+							{
+								keys: "app.work.resume" as const,
+								description: "resume",
+								onPress: () => {
+									const row = currentDetail();
+									if (!row?.actions.resume) return;
+									this.act(() => this.source.resume(row.item.workId), "This work could not resume");
+									this.options.requestRender();
+								},
+							},
+						]
+					: []),
+				{
+					keys: "tui.select.cancel",
+					description: "back",
+					onPress: () => {
+						if (this.mode !== "detail") return;
+						this.mode = "list";
+						this.resetScroll();
+						this.notice = undefined;
+						this.options.requestRender();
+					},
+				},
 			],
 			width,
 		);
 		const lines = [this.heading(view), ...wrapTextWithAnsi(workTitle(view.item), width)];
 		lines.push(theme.fg("dim", view.item.workId));
-		let detail: string[];
+		let detail: string[] = [];
+		let detailButtons: InlineButton[] = [];
+		let detailStartY = 0;
 		try {
 			this.detailView.update(workProgressNodes(view));
-			detail = [...this.detailView.render(width).lines];
+			const detailFrame = this.detailView.render(width);
+			detail = [...detailFrame.lines];
+			detailButtons = [...getInlineButtons(detailFrame)];
 		} catch {
 			// Detail the mapping cannot reconcile shows nothing rather than stopping the inspector.
 			this.detailView.dispose();
 			detail = [];
+			detailButtons = [];
 		}
 		if (detail.length > 0) {
 			lines.push("");
+			detailStartY = lines.length;
 			for (const line of detail) lines.push(line);
 		}
 		const summary = view.item.outcome === undefined ? [] : this.summaryLines(view, width);
@@ -887,10 +1085,14 @@ export class WorkInspector implements Component {
 			lines.push("");
 			for (const line of summary) lines.push(line);
 		}
-		const footerRows = Math.min(footer.length, Math.max(1, height - 4));
+		const footerRows = Math.min(footer.lines.length, Math.max(1, height - 4));
 		// Metadata keeps at most half the body; the output scrolls below it.
 		const metadataRows = Math.max(1, Math.floor((height - footerRows - 4) / 2));
+		const keptLimit = lines.length <= metadataRows ? metadataRows : metadataRows - 1;
 		const kept = lines.length <= metadataRows ? lines : [...lines.slice(0, metadataRows - 1), theme.fg("dim", "…")];
+		const buttons = detailButtons
+			.map((button) => ({ ...button, y: button.y + detailStartY }))
+			.filter((button) => button.y >= 0 && button.y < keptLimit && button.x < width);
 		const latest = this.source.newestOutputTail(view.item.workId, { retryFailed: this.retryOutput });
 		this.retryOutput = false;
 		const paused = this.follow ? undefined : this.displayedOutput;
@@ -902,10 +1104,11 @@ export class WorkInspector implements Component {
 			if (message) kept.push("", theme.fg("dim", message));
 			this.displayedOutput = undefined;
 			this.rowCount = 0;
-			return { lines: kept, footer };
+			return { lines: kept, buttons, footer };
 		}
 		const outputLines = text.split("\n").flatMap((line) => wrapTextWithAnsi(line, width));
 		kept.push("");
+		let metadataLimit = keptLimit;
 		const fixed = paused?.width === width && paused.height === height;
 		if (fixed) {
 			// Live progress can wrap or disappear. Keep its original space, using the blank separator for a
@@ -913,6 +1116,7 @@ export class WorkInspector implements Component {
 			const room = Math.min(metadataRows + 1, paused.metadataRows);
 			if (kept.length > room && kept[room - 1] === "") kept.splice(room - 1, 1);
 			kept.splice(room);
+			metadataLimit = Math.min(metadataLimit, room);
 			while (kept.length < room) kept.push("");
 		} else {
 			this.displayedOutput = { tail: output, width, height, metadataRows: kept.length };
@@ -932,10 +1136,10 @@ export class WorkInspector implements Component {
 		for (const line of outputLines.slice(this.scrollTop, this.scrollTop + this.viewportRows)) {
 			kept.push(theme.fg("toolOutput", line));
 		}
-		return { lines: kept, footer };
+		return { lines: kept, buttons: buttons.filter((button) => button.y < metadataLimit), footer };
 	}
 
-	private renderConfirm(view: WorkItemView, width: number): { lines: string[]; footer: string[] } {
+	private renderConfirm(view: WorkItemView, width: number): { lines: string[]; footer: RenderFrame } {
 		return {
 			lines: [
 				"",
@@ -945,23 +1149,76 @@ export class WorkInspector implements Component {
 			],
 			footer: this.hints(
 				[
-					["tui.select.confirm", "confirm cancellation"],
-					["tui.select.cancel", "keep it"],
+					{
+						keys: "tui.select.confirm",
+						description: "confirm cancellation",
+						onPress: () => {
+							if (this.mode !== "confirm") return;
+							const row = workRow(workRows(this.source.items()), this.selectedId);
+							if (!row) return;
+							this.mode = "detail";
+							const { workId } = (workToCancel(this.source.items(), row.item.workId) ?? row).item;
+							this.act(() => this.source.cancel(workId), "This work can no longer be cancelled");
+							this.options.requestRender();
+						},
+					},
+					{
+						keys: "tui.select.cancel",
+						description: "keep it",
+						onPress: () => {
+							if (this.mode !== "confirm") return;
+							this.mode = "detail";
+							this.options.requestRender();
+						},
+					},
 				],
 				width,
 			),
 		};
 	}
 
-	private renderConversation(width: number, height: number): { lines: string[]; footer: string[] } {
+	private renderConversation(
+		width: number,
+		height: number,
+	): { lines: string[]; buttons?: InlineButton[]; footer: RenderFrame } {
 		const conversation = this.conversation?.view;
 		const work = workRows(conversation?.work?.items() ?? []).length;
 		const footer = this.hints(
 			[
-				[["tui.select.up", "tui.select.down"], "scroll"],
-				["app.work.follow", "follow"],
-				...(work > 0 ? [["tui.select.confirm", `its work (${work})`] as const] : []),
-				["tui.select.cancel", "back"],
+				{ keys: ["tui.select.up", "tui.select.down"], description: "scroll" },
+				{
+					keys: "app.work.follow",
+					description: "follow",
+					onPress: () => {
+						if (this.mode !== "conversation") return;
+						this.followLatest();
+						this.options.requestRender();
+					},
+				},
+				...(work > 0
+					? [
+							{
+								keys: "tui.select.confirm" as const,
+								description: `its work (${work})`,
+								onPress: () => {
+									if (this.mode !== "conversation") return;
+									this.openNested();
+									this.options.requestRender();
+								},
+							},
+						]
+					: []),
+				{
+					keys: "tui.select.cancel",
+					description: "back",
+					onPress: () => {
+						if (this.mode !== "conversation") return;
+						this.closeConversation();
+						this.mode = "detail";
+						this.resetScroll();
+						this.options.requestRender();
+					},
+				},
 			],
 			width,
 		);
@@ -969,35 +1226,66 @@ export class WorkInspector implements Component {
 		const heading = `${theme.bold(theme.fg("accent", workDisplayText(conversation.title)))}${theme.fg("dim", conversation.live ? " · read-only" : " · closed, read-only")}`;
 		const transcript = conversationLines(conversation.messages(), width);
 		const content = transcript.length > 0 ? transcript : ["", theme.fg("muted", "No messages yet.")];
-		if (conversation.earlier) {
-			content.unshift(
-				theme.fg("dim", `↑ Earlier entries: ${keyDisplayText("tui.select.up")} at the top loads them`),
-			);
-		}
-		const footerRows = Math.min(footer.length, Math.max(1, height - 4));
+		const earlierBanner = conversation.earlier
+			? theme.fg("dim", `↑ Earlier entries: ${keyDisplayText("tui.select.up")} at the top loads them`)
+			: undefined;
+		if (earlierBanner !== undefined) content.unshift(earlierBanner);
+		const footerRows = Math.min(footer.lines.length, Math.max(1, height - 4));
 		this.viewportRows = Math.max(1, height - footerRows - 5);
 		this.rowCount = content.length;
 		const maximum = Math.max(0, content.length - this.viewportRows);
 		this.scrollTop = this.follow ? maximum : Math.min(this.scrollTop, maximum);
+		const buttons: InlineButton[] = [];
+		if (earlierBanner !== undefined && this.scrollTop === 0) {
+			const bannerWidth = Math.min(width, visibleWidth(earlierBanner));
+			if (bannerWidth > 0) {
+				buttons.push({
+					x: 0,
+					y: 1,
+					width: bannerWidth,
+					onPress: () => {
+						if (this.mode !== "conversation") return;
+						this.triggerLoadEarlier();
+					},
+				});
+			}
+		}
 		return {
 			lines: [truncateToWidth(heading, width), ...content.slice(this.scrollTop, this.scrollTop + this.viewportRows)],
+			buttons,
 			footer,
 		};
 	}
 
-	private hints(items: readonly (readonly [Keybinding | readonly Keybinding[], string])[], width: number): string[] {
-		return wrapTextWithAnsi(
-			theme.fg(
-				"dim",
-				items
-					.flatMap(([action, description]) => {
-						const actions = typeof action === "string" ? [action] : action;
-						const keys = actions.map(keyDisplayText).filter(Boolean).join(" / ");
-						return keys ? [`${keys} ${description}`] : [];
-					})
-					.join(" · "),
-			),
-			width,
-		);
+	private hints(
+		items: readonly {
+			readonly keys: Keybinding | readonly Keybinding[];
+			readonly description: string;
+			readonly onPress?: () => void;
+		}[],
+		width: number,
+	): RenderFrame {
+		const entries: InlineRowItem[] = [];
+		for (const item of items) {
+			const actions = typeof item.keys === "string" ? [item.keys] : item.keys;
+			const keys = actions
+				.map((action) => primaryKeyText(action, { capitalize: true }))
+				.filter(Boolean)
+				.join(" / ");
+			if (!keys) continue;
+			entries.push(
+				item.onPress
+					? {
+							text: keyBracketButton(keys, item.description),
+							hoverStyle: pillHoverStyle,
+							onPress: item.onPress,
+						}
+					: { text: theme.fg("dim", `${keys} ${item.description}`) },
+			);
+		}
+		if (entries.length === 0) return createRenderFrame([]);
+		return wrapInlineRows(entries, Math.max(1, width), {
+			separator: (prev, next) => (prev.onPress || next.onPress ? "  " : theme.fg("dim", " · ")),
+		});
 	}
 }

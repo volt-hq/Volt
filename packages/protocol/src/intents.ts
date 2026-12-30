@@ -368,8 +368,16 @@ export const INTENT_SCHEMAS = {
 		/** Present with `withdrawQueued`. */
 		output: WithdrawnQueueSchema,
 	},
-	/** Take the queued steering and follow-up input back, without stopping the run. */
-	withdraw_queued: { input: EmptyInputSchema, output: WithdrawnQueueSchema },
+	/**
+	 * Take the queued steering and follow-up input back, without stopping the
+	 * run. With `clientMessageId`, only that input: the others stay queued in
+	 * their order, and an id that names no input a client has waiting is
+	 * rejected `unavailable`. A remote client must name one.
+	 */
+	withdraw_queued: {
+		input: Type.Object({ clientMessageId: Type.Optional(RpcClientMessageIdSchema) }, closed),
+		output: WithdrawnQueueSchema,
+	},
 	/**
 	 * Discard an input whose outcome is ambiguous: its dispatch started and the
 	 * host was lost before recording an outcome. It fails without being sent

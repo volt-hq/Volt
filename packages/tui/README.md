@@ -281,6 +281,55 @@ Text-only components return `createRenderFrame(lines)`. Components that combine 
 
 The TUI appends a full SGR reset and OSC 8 reset at the end of each rendered line. Styles do not carry across lines. If you emit multi-line text with styling, reapply styles per line or use `wrapTextWithAnsi()` so styles are preserved for each wrapped line.
 
+### Inline Buttons
+
+Bind clickable spans to the exact `RenderFrame` that produced their visible text with `withInlineButtons(frame, buttons)`. Registrations are copied and frozen with that frame result rather than stored on the component instance, so framework render caches, component-owned frame caches, multi-width measurement passes, and uncommitted renders never overwrite the targets of what is currently painted on screen.
+
+```typescript check
+import {
+  type Component,
+  createRenderFrame,
+  type RenderFrame,
+  truncateToWidth,
+  visibleWidth,
+  withInlineButtons,
+} from "@hansjm10/volt-tui";
+
+class DetailsToggle implements Component {
+  expanded = false;
+
+  invalidate(): void {}
+
+  render(width: number): RenderFrame {
+    const label = truncateToWidth(this.expanded ? "[ Less ]" : "[ More ]", width, "");
+    return withInlineButtons(createRenderFrame([label]), [
+      {
+        x: 0,
+        y: 0,
+        width: visibleWidth(label),
+        onPress: () => {
+          this.expanded = !this.expanded;
+        },
+      },
+    ]);
+  }
+}
+```
+
+Measure `x` and `width` in **visible terminal cells** (`visibleWidth()`), not UTF-16 code units, against the final fitted label. Returning `createRenderFrame(lines)` (or passing `[]` to `withInlineButtons()`) produces an authoritative frame with no button registrations. Wrap the final `RenderFrame` returned by a component with its own layout box (or an anchored popup): frame helpers (`concatRenderFrames()`, `sliceRenderFrame()`, `mapRenderFrameLines()`, `prefixRenderFrame()`) return fresh frames without propagating button metadata, and `Container` children or `VirtualList` rows do not own layout boxes. Supply `onHover` when a control updates component state on passive pointer motion (`button === "none"`) and call `requestRender()` when that state changes.
+
+Structural layout parents (`VStack`, `HStack`, `ScrollView`, `VirtualList`) do not run `render(width)` during fullscreen layout; pass `buttons: ({ width, height }) => [...]` in their options to register placement-local spans for each laid-out box. `TuiAltScreen` resolves buttons only from the last committed frame and popup snapshot: scrollbar thumbs and modal overlays take precedence over layout buttons, nested boxes prefer the deepest eligible registration (with first-match precedence within a single owner), and declined or non-button events continue to ordinary `handleMouse` handlers along the parent chain.
+
+#### Fullscreen hover feedback
+
+With passive mouse tracking, `TuiAltScreen` underlines the visible cells of a button or an OSC 8 link with an `openUrl` handler. It toggles inverse video on text that's already underlined, leaving search matches and selected text alone. Visible fragments of one link on the same row highlight together. Wrapped rows and separate links with the same URL are independent.
+
+By default, hover covers the whole button. Set `hoverInset: { left: 1, right: 1 }` on an `InlineButton` drawn as `[ label ]` to leave the brackets undecorated but clickable. Count cells from each edge of the registered span, before layout clipping. If the component already truncated the closing bracket, use `right: 0`. Even if the insets leave no cells to decorate, the whole button still responds to the pointer.
+
+A button with `onHover` supplies its own emphasis instead. Only a real move with no button held calls it. Scrolling or repainting can change the target under a stationary pointer without replaying the callback or undoing keyboard navigation. If a `handleMouse` handler gets the first chance to consume a press, the renderer withholds feedback for the fallback button or link. The actual press still bubbles if the handler declines it.
+
+Ghostty, kitty, foot and iTerm2 also show a pointing hand. Other terminals get styling only. Hover is unavailable with mouse input disabled or under tmux, GNU screen or Zellij. Don't require hover to operate a control.
+
 ### Focusable Interface (IME Support)
 
 Components that display a text cursor and need IME (Input Method Editor) support should implement the `Focusable` interface:

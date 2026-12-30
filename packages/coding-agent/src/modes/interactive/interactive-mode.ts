@@ -253,6 +253,7 @@ import {
 import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { SubagentPicker, WorkEditorContainer } from "./components/subagent-picker.ts";
+import { ThinkingLevelPicker } from "./components/thinking-level-picker.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
@@ -729,6 +730,7 @@ export class InteractiveMode {
 	private planStatus: PlanStatusComponent;
 	private planDetails: PlanDetailsComponent | undefined;
 	private planInspector: PlanInspectorComponent;
+	private planActionPending = false;
 	private mainView: ResponsivePlanLayoutComponent;
 	private planPaneReturnFocus: Component | undefined;
 	/** Whether the editor's border says that the plan panel has no row: until the next key, a row, or the panel closes. */
@@ -781,6 +783,7 @@ export class InteractiveMode {
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
 	private subagentOverlay: OverlayHandle | undefined;
+	private thinkingOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
 	private imageLightbox: ImageLightbox | undefined;
 	private imageLightboxOverlay: OverlayHandle | undefined;
@@ -808,6 +811,10 @@ export class InteractiveMode {
 		onCancel: (workId) => this.cancelWorkInTab(workId),
 		onDetail: () => this.showWorkInspector(this.workTab?.workId),
 		onToggleFollow: () => this.workTab?.toggleFollow(),
+		onNextTab: () => {
+			const next = this.nextWorkTab();
+			if (next !== undefined) this.selectWorkTab(next);
+		},
 	});
 	private unsubscribeWorkSource: (() => void) | undefined;
 
@@ -1035,6 +1042,7 @@ export class InteractiveMode {
 			pendingShellRows: this.pendingShellRows,
 			workNoticeShown: () => this.updatePendingMessagesDisplay(),
 			collapseFinishedTurns: () => this.settingsManager.getCollapseFinishedTurns() && !this.finishedTurnsExpanded,
+			toggleTurns: () => this.toggleFinishedTurns(),
 		});
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
@@ -1071,8 +1079,15 @@ export class InteractiveMode {
 		this.imageAttachmentStrip = new ImageAttachmentStrip({
 			getAttachments: () => this.draftImages.activeInText(this.editor.getText()),
 			isVisible: () => this.offersImageAttachments(),
+			onInspect: (attachmentIndex) => this.showImageLightbox(attachmentIndex),
 		});
-		this.planStatus = new PlanStatusComponent(this.planning(), { getTerminalRows: () => this.ui.terminal.rows });
+		this.planStatus = new PlanStatusComponent(this.planning(), {
+			getTerminalRows: () => this.ui.terminal.rows,
+			onOpenDetails: () => this.showPlanDetails(),
+			onClosePlan: () => {
+				void this.handlePlanDetailsAction("close");
+			},
+		});
 		this.planStatusContainer.addChild(this.planStatus);
 		this.planInspector = new PlanInspectorComponent({
 			planning: this.planning(),
@@ -1097,6 +1112,11 @@ export class InteractiveMode {
 		this.footer = new FooterComponent(
 			() => this.footerViewModel(),
 			() => this.ui.requestRender(),
+			{
+				onSelectModel: () => this.runKeyAction(() => this.handleModelCommand()),
+				onSelectThinking: () => this.toggleThinkingPicker(),
+				onToggleFast: () => this.runKeyAction(() => this.handleFastCommand("")),
+			},
 		);
 		this.footerContainer.addChild(this.footer);
 		const workTabStatus = new WorkTabStatus(
@@ -1167,6 +1187,17 @@ export class InteractiveMode {
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
 			onSplitChange: (split) => this.handlePlanSplitChange(split),
+			onFocusConversation: () => {
+				if (this.planInspector.focused) {
+					this.focusConversation();
+					this.ui.requestRender();
+				}
+			},
+			onFocusPlan: () => {
+				if (!this.planInspector.focused && this.focusPlanInspector()) {
+					this.ui.requestRender();
+				}
+			},
 		});
 		this.conversationView = {
 			regularComponents: [this.mainView],
@@ -5929,52 +5960,62 @@ export class InteractiveMode {
 	}
 
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
-		if (action === "close" || action === "discard") {
-			await this.closePlan();
-			return;
-		}
-		const plan = this.planning().plan;
-		if (!plan || plan.phase !== "ready") {
-			this.showWarning("The ready plan changed; reopen Plan Details");
-			this.closePlanDetails();
-			return;
-		}
+		if (this.planActionPending) return;
+		this.planActionPending = true;
+		this.planInspector?.setPendingAction(action);
+		this.planDetails?.setPendingAction(action);
 		try {
-			const revision = { planId: plan.id, expectedRevision: plan.revision };
-			if (action === "change") {
-				await this.store.client.intent("plan_change", revision);
-				this.closePlanDetails();
-				this.showStatus("Describe the changes you want in the normal composer");
+			if (action === "close" || action === "discard") {
+				await this.closePlan();
 				return;
 			}
-			this.closePlanDetails();
-			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
-			// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
-			if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
-			const approved = this.planning().plan;
-			if (
-				approved?.id !== plan.id ||
-				approved.execution?.approvedRevision !== plan.revision ||
-				approved.execution.strategy !== action ||
-				approved.execution.targetSessionId !== this.store.conversation
-			)
+			const plan = this.planning().plan;
+			if (!plan || plan.phase !== "ready") {
+				this.showWarning("The ready plan changed; reopen Plan Details");
+				this.closePlanDetails();
 				return;
-			// In place, the live transition announces completion. A new session opens on the completed snapshot.
-			if (approved.phase === "completed" && accepted.conversation !== undefined)
-				this.showStatus(PLAN_COMPLETE_STATUS);
-			if (approved.phase !== "active") return;
-			this.showStatus(
-				accepted.conversation !== undefined
-					? `Executing plan in session ${accepted.conversation}`
-					: accepted.result?.started
-						? "Plan execution started"
-						: "Plan execution was already started",
-			);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			// Offer the chooser again if the plan is still waiting on a decision.
-			this.readyPlanFocusKey = undefined;
-			this.refreshPlanningUi();
+			}
+			try {
+				const revision = { planId: plan.id, expectedRevision: plan.revision };
+				if (action === "change") {
+					await this.store.client.intent("plan_change", revision);
+					this.closePlanDetails();
+					this.showStatus("Describe the changes you want in the normal composer");
+					return;
+				}
+				this.closePlanDetails();
+				const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
+				// A plan executed in a new session moves the TUI there: the status shows in it, unless the user went back.
+				if (accepted.conversation !== undefined && !(await this.store.showing(accepted.conversation))) return;
+				const approved = this.planning().plan;
+				if (
+					approved?.id !== plan.id ||
+					approved.execution?.approvedRevision !== plan.revision ||
+					approved.execution.strategy !== action ||
+					approved.execution.targetSessionId !== this.store.conversation
+				)
+					return;
+				// In place, the live transition announces completion. A new session opens on the completed snapshot.
+				if (approved.phase === "completed" && accepted.conversation !== undefined)
+					this.showStatus(PLAN_COMPLETE_STATUS);
+				if (approved.phase !== "active") return;
+				this.showStatus(
+					accepted.conversation !== undefined
+						? `Executing plan in session ${accepted.conversation}`
+						: accepted.result?.started
+							? "Plan execution started"
+							: "Plan execution was already started",
+				);
+			} catch (error: unknown) {
+				this.showError(error instanceof Error ? error.message : String(error));
+				// Offer the chooser again if the plan is still waiting on a decision.
+				this.readyPlanFocusKey = undefined;
+				this.refreshPlanningUi();
+			}
+		} finally {
+			this.planActionPending = false;
+			this.planInspector?.setPendingAction(undefined);
+			this.planDetails?.setPendingAction(undefined);
 		}
 	}
 
@@ -5987,6 +6028,78 @@ export class InteractiveMode {
 			this.updateEditorBorderColor();
 			this.showStatus(`Thinking level: ${newLevel}`);
 		}
+	}
+
+	private activeModelThinkingLevels(): readonly ClientState["thinkingLevel"][] {
+		const ref = this.store.state.model;
+		if (ref === null) return [];
+		const model = this.catalogs.models?.models.find((m) => m.provider === ref.provider && m.id === ref.modelId);
+		return model?.reasoning ? model.availableThinkingLevels : [];
+	}
+
+	private closeThinkingPicker(): void {
+		this.thinkingOverlay?.hide();
+		this.thinkingOverlay = undefined;
+	}
+
+	private toggleThinkingPicker(): void {
+		if (this.thinkingOverlay) {
+			this.closeThinkingPicker();
+			return;
+		}
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		const levels = this.activeModelThinkingLevels();
+		if (this.ui.mode !== "fullscreen" || levels.length <= 1) {
+			this.runKeyAction(() => this.cycleThinkingLevel());
+			return;
+		}
+		this.closeSubagentPicker();
+		const close = () => this.closeThinkingPicker();
+		const picker = new ThinkingLevelPicker(
+			{
+				levels: () => this.activeModelThinkingLevels(),
+				current: () => this.store.state.thinkingLevel,
+				requestRender: () => this.ui.requestRender(),
+				onCancel: close,
+				onSelect: (level) => {
+					close();
+					this.runKeyAction(() => this.selectThinkingLevel(level));
+				},
+			},
+			this.store.state.thinkingLevel,
+		);
+		this.thinkingOverlay = this.ui.showOverlay(picker, {
+			width: 24,
+			maxHeight: 10,
+			popup: {
+				anchor: () =>
+					this.thinkingOverlay?.isFocused() && this.activeView === this.conversationView
+						? this.footerContainer
+						: undefined,
+				onHeight: (rows) => picker.setHeight(rows),
+				onWheel: (direction) => picker.scroll(direction),
+				onDismiss: close,
+			},
+		});
+	}
+
+	private async selectThinkingLevel(level: ClientState["thinkingLevel"]): Promise<void> {
+		await this.clientConnected.promise;
+		const conversation = this.store.conversation;
+		const stale = Symbol("stale-thinking-pick");
+		let effective: ClientState["thinkingLevel"];
+		try {
+			effective = await this.input.selectThinkingLevel(level, async (write) => {
+				if (this.store.conversation !== conversation) throw stale;
+				return write();
+			});
+		} catch (error) {
+			if (error === stale) return;
+			throw error;
+		}
+		if (this.store.conversation !== conversation) return;
+		this.updateEditorBorderColor();
+		this.showStatus(`Thinking level: ${effective}`);
 	}
 
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
@@ -6260,6 +6373,9 @@ export class InteractiveMode {
 		if (this.renderer.hasOverlayEntries) return;
 		const bar = new TranscriptViewerBar(this.keybindings, {
 			close: () => this.closeTranscriptViewer(),
+			openSearch: () => {
+				if (this.renderer instanceof TuiAltScreen) this.renderer.openSearch();
+			},
 			toggleToolOutput: () => this.toggleToolOutputExpansion(),
 			toggleThinking: () => this.toggleThinkingBlockVisibility(),
 			toggleTurns: () => this.toggleFinishedTurns(),
@@ -6300,6 +6416,7 @@ export class InteractiveMode {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
 		this.closeSubagentPicker();
+		this.closeThinkingPicker();
 		if (previousUi.hasOverlayEntries) return false;
 
 		const focus = previousUi.getFocusedComponent();
@@ -6364,7 +6481,12 @@ export class InteractiveMode {
 			view = this.loadingView;
 		}
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
-		if (focus === this.workInspector || focus === this.workTabBar || focus instanceof SubagentPicker)
+		if (
+			focus === this.workInspector ||
+			focus === this.workTabBar ||
+			focus instanceof SubagentPicker ||
+			focus instanceof ThinkingLevelPicker
+		)
 			focus = this.editor;
 		// A work inspector over retiring settings keeps the keyboard; only its return target changes.
 		const covered =
@@ -6446,6 +6568,7 @@ export class InteractiveMode {
 	/** Return to the conversation from what shows its work: the inspector closes, and `Main` shows. */
 	private leaveWorkViews(): void {
 		this.closeSubagentPicker();
+		this.closeThinkingPicker();
 		this.dismissWorkInspector?.();
 		this.dismissImageLightbox?.();
 		this.showMainTab();
@@ -6478,6 +6601,7 @@ export class InteractiveMode {
 			return;
 		}
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		this.closeThinkingPicker();
 		const close = () => this.closeSubagentPicker();
 		const picker = new SubagentPicker(
 			{
@@ -6623,6 +6747,7 @@ export class InteractiveMode {
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
 	private showWorkInspector(workId?: string): void {
 		this.closeSubagentPicker();
+		this.closeThinkingPicker();
 		// Not over a conversation the TUI is leaving: rendering waits, or the loading screen shows.
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.workOverlay) {
@@ -6668,24 +6793,28 @@ export class InteractiveMode {
 	}
 
 	/** Open the high-quality image lightbox over the conversation, or focus it when open. */
-	private showImageLightbox(): void {
+	private showImageLightbox(initialDraftIndex?: number): void {
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.imageLightboxOverlay) {
 			this.imageLightboxOverlay.focus();
 			return;
 		}
-		const items = collectLightboxImages(
-			this.store.transcript(),
-			this.draftImages.activeInText(this.editor.getText()),
-		);
+		const draftAttachments = this.draftImages.activeInText(this.editor.getText());
+		const items = collectLightboxImages(this.store.transcript(), draftAttachments);
 		if (items.length === 0) {
 			this.showStatus("No images in this conversation or draft to inspect");
 			return;
 		}
+		const draftOffset = Math.max(0, items.length - draftAttachments.length);
+		const initialIndex =
+			initialDraftIndex !== undefined && initialDraftIndex >= 0 && initialDraftIndex < draftAttachments.length
+				? draftOffset + initialDraftIndex
+				: undefined;
 		let closed = false;
 		let overlay: OverlayHandle | undefined;
 		const lightbox = new ImageLightbox({
 			items,
+			...(initialIndex === undefined ? {} : { initialIndex }),
 			getMaxHeight: () => Math.max(6, Math.floor(this.ui.terminal.rows * 0.92) - 2),
 			requestRender: () => this.ui.requestRender(),
 			onClose: () => close(),
@@ -6709,6 +6838,7 @@ export class InteractiveMode {
 				anchor: "center",
 				margin: 1,
 				fitContentWidth: true,
+				onDismiss: () => close(),
 			});
 		} catch (error) {
 			lightbox.dispose();
@@ -6970,6 +7100,7 @@ export class InteractiveMode {
 			const selector = new SettingsSelectorComponent(
 				project(initialSettings),
 				{
+					requestRender: () => this.ui.requestRender(),
 					allowInput: (data) =>
 						!closed &&
 						(this.keybindings.matches(data, "tui.select.cancel")

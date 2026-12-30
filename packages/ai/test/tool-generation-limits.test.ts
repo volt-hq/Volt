@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { applyReplayPolicy } from "../src/replay-policy.ts";
 import { AssistantStreamNormalizer } from "../src/stream/normalizer.ts";
 import { createProviderError } from "../src/stream/provider-errors.ts";
 import type { AssistantMessageEvent, StreamOptions } from "../src/types.ts";
@@ -41,6 +42,44 @@ describe("tool generation limits in the provider stream", () => {
 		expect(normalizer.signal.aborted).toBe(false);
 		expect(events.filter((event) => event.type === "toolcall_end")).toHaveLength(1);
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("preserves long padding in a script and accepts exactly 2048 bytes outside it", async () => {
+		const normalizer = start();
+		const code = `return "${" ".repeat(10_000)}";`;
+		normalizer.push({ type: "toolcall_start", contentIndex: 0, id: "script", name: "run_code" });
+		normalizer.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: JSON.stringify({ code }) });
+		normalizer.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: " ".repeat(2048) });
+		normalizer.push({ type: "toolcall_end", contentIndex: 0 });
+		normalizer.push({ type: "done", reason: "toolUse" });
+		const { message } = await collect(normalizer);
+		expect(message.stopReason).toBe("toolUse");
+		expect(message.content[0]).toMatchObject({ arguments: { code } });
+	});
+
+	it("drops a stalled response with both completed and rejected siblings, even after late completion", async () => {
+		const normalizer = start();
+		normalizer.push({ type: "toolcall_end", contentIndex: 0, argumentsText: '{"text":"completed"}' });
+		normalizer.push({ type: "toolcall_end", contentIndex: 1, argumentsText: '{"text":' });
+		normalizer.push({ type: "toolcall_start", contentIndex: 2, id: "script", name: "run_code" });
+		for (const argsTextDelta of ['{"code":"private script"', " ".repeat(2048), "\n"]) {
+			normalizer.push({ type: "toolcall_delta", contentIndex: 2, argsTextDelta });
+		}
+		expect(normalizer.signal.aborted).toBe(true);
+		normalizer.push({ type: "toolcall_end", contentIndex: 2, argumentsText: "{}" });
+		normalizer.push({ type: "done", reason: "toolUse" });
+		const { events, message } = await collect(normalizer);
+		expect(events.filter((event) => event.type === "error")).toHaveLength(1);
+		expect(events.some((event) => event.type === "toolcall_end" && event.contentIndex === 2)).toBe(false);
+		expect(message.stopReason).toBe("error");
+		expect(message.error).toMatchObject({
+			kind: "stream_limit",
+			retryable: false,
+			message: expect.stringMatching(/whitespace.*No tools/),
+		});
+		expect(message.diagnostics).toContainEqual(expect.objectContaining({ type: "invalid_tool_arguments" }));
+		expect(JSON.stringify([message.error, message.diagnostics])).not.toContain("private script");
+		expect(applyReplayPolicy([message])).toEqual([]);
 	});
 
 	it("aborts stalled argument generation despite empty deltas and unrelated text", async () => {

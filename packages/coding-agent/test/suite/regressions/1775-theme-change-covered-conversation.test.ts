@@ -67,7 +67,7 @@ const MESSAGES = [
 	"A heading of the reply",
 	"answer = 42",
 	"prompt 9 asks",
-	"$ seq 3",
+	"$ seq 0",
 	"The last reply",
 ];
 
@@ -101,7 +101,9 @@ async function seed(writer: LogWriter): Promise<void> {
 		fauxAssistantMessage("## A heading of the reply\n\n- an item\n\n> a quote\n\n```ts\nconst answer = 42;\n```"),
 	);
 	await prompt("prompt 9 asks");
-	await seedShellCall(writer, 3);
+	// A silent call has no expand hint. Otherwise answering the question moves the hint after the
+	// theme replay, and a fresh redraw differs from immutable scrollback even with identical colors.
+	await seedShellCall(writer, 0);
 	await writer.appendMessage(fauxAssistantMessage("The last reply"));
 }
 

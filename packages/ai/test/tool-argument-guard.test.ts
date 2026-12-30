@@ -160,6 +160,65 @@ describe("tool argument generation budgets", () => {
 		expect(failure.mock.calls[0]?.[0].diagnostic.details).toMatchObject({ bytes: 7, limit: "maxBytes" });
 	});
 
+	it.each(["", '{"code":"return 1;"', '{"n":1,', "{}"])(
+		"limits consecutive structural whitespace after %j across chunks",
+		(prefix) => {
+			const failure = vi.fn();
+			const guard = new ToolArgumentGuard(undefined, failure);
+			expect(guard.append(0, prefix + " \t\r\n".repeat(512))).toBe(true);
+			expect(guard.append(0, "")).toBe(true);
+			expect(guard.append(0, "\n".repeat(100_000))).toBe(false);
+			expect(failure).toHaveBeenCalledOnce();
+			expect(failure.mock.calls[0]?.[0].diagnostic.details).toMatchObject({
+				limit: "maxStructuralWhitespaceBytes",
+				limitValue: 2048,
+				bytes: prefix.length + 2049,
+				whitespaceBytes: 2049,
+			});
+		},
+	);
+
+	it("ignores whitespace inside strings across split escapes and isolates calls", () => {
+		const failure = vi.fn();
+		const guard = new ToolArgumentGuard(undefined, failure);
+		const spaces = " ".repeat(2048);
+		expect(guard.append(0, '{"code":"λ\\')).toBe(true);
+		expect(guard.append(1, `{${spaces}`)).toBe(true);
+		expect(guard.append(0, `"${spaces.repeat(5)}\\`)).toBe(true);
+		expect(guard.append(1, `"key"${spaces}:1}`)).toBe(true);
+		expect(guard.complete(1)).toBe(true);
+		expect(guard.append(0, `\\"${spaces}`)).toBe(true);
+		expect(guard.append(0, " ")).toBe(false);
+		expect(failure.mock.calls[0]?.[0].diagnostic.details).toMatchObject({ contentIndex: 0, whitespaceBytes: 2049 });
+	});
+
+	it("scans authoritative text from scratch and retains the byte high-water mark", () => {
+		const failure = vi.fn();
+		const guard = new ToolArgumentGuard(undefined, failure);
+		const preview = `{"key":"${" ".repeat(4096)}`;
+		expect(guard.append(0, preview)).toBe(true);
+		expect(guard.replace(0, `${" ".repeat(2048)}{}`)).toBe(true);
+		expect(guard.replace(0, preview)).toBe(true);
+		expect(guard.replace(0, `{${" ".repeat(2049)}}`)).toBe(false);
+		expect(failure.mock.calls[0]?.[0].diagnostic.details).toMatchObject({
+			limit: "maxStructuralWhitespaceBytes",
+			bytes: preview.length,
+			totalBytes: preview.length,
+		});
+	});
+
+	it.each([
+		{ maxBytes: 2047, limit: "maxBytes" },
+		{ maxBytes: 2048, limit: "maxBytes" },
+		{ maxTotalBytes: 2048, limit: "maxTotalBytes" },
+		{ maxBytes: 2049, limit: "maxStructuralWhitespaceBytes" },
+	])("reports the first exceeded limit on a final-only payload: $limit", ({ limit, ...options }) => {
+		const failure = vi.fn();
+		const guard = new ToolArgumentGuard(options, failure);
+		expect(guard.replace(0, " ".repeat(4096))).toBe(false);
+		expect(failure.mock.calls[0]?.[0].diagnostic.details.limit).toBe(limit);
+	});
+
 	it("checks final-only input and replacement payloads without double counting", () => {
 		const failure = vi.fn();
 		const guard = new ToolArgumentGuard({ maxBytes: 8, maxTotalBytes: 8 }, failure);

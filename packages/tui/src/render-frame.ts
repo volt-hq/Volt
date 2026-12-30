@@ -1,4 +1,9 @@
+import { getInlineButtons, type InlineButton, withInlineButtons } from "./inline-buttons.ts";
 import { visibleWidth } from "./utils.ts";
+
+function attachButtons(frame: RenderFrame, buttons: readonly InlineButton[]): RenderFrame {
+	return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+}
 
 export interface ImagePlacementRenderOptions {
 	/** Kitty only: emit a placement-only command (`a=p`) instead of transmitting image bytes. */
@@ -66,21 +71,34 @@ export function imagePlacementListsEqual(a: readonly ImagePlacement[], b: readon
 
 export function translateRenderFrame(frame: RenderFrame, rows: number, columns: number): RenderFrame {
 	if (rows === 0 && columns === 0) return frame;
-	return createRenderFrame(
-		frame.lines,
-		frame.images.map((image) => ({
-			...image,
-			top: image.top + rows,
-			left: image.left + columns,
-		})),
+	const sourceButtons = getInlineButtons(frame);
+	const buttons =
+		sourceButtons.length > 0
+			? sourceButtons.map((button) => ({
+					...button,
+					x: button.x + columns,
+					y: button.y + rows,
+				}))
+			: sourceButtons;
+	return attachButtons(
+		createRenderFrame(
+			frame.lines,
+			frame.images.map((image) => ({
+				...image,
+				top: image.top + rows,
+				left: image.left + columns,
+			})),
+		),
+		buttons,
 	);
 }
 
-/** Concatenate frames vertically and translate every image by its output row. */
+/** Concatenate frames vertically and translate every image and inline button by its output row. */
 export function concatRenderFrames(frames: readonly RenderFrame[], gap = 0): RenderFrame {
 	const safeGap = Math.max(0, Math.floor(gap));
 	const lines: string[] = [];
 	const images: ImagePlacement[] = [];
+	const buttons: InlineButton[] = [];
 	for (const [index, frame] of frames.entries()) {
 		if (index > 0) {
 			for (let row = 0; row < safeGap; row++) lines.push("");
@@ -91,12 +109,17 @@ export function concatRenderFrames(frames: readonly RenderFrame[], gap = 0): Ren
 		for (const image of frame.images) {
 			images.push({ ...image, top: image.top + top });
 		}
+		for (const button of getInlineButtons(frame)) {
+			if (button.y < frame.lines.length) {
+				buttons.push({ ...button, y: button.y + top });
+			}
+		}
 	}
-	return createRenderFrame(lines, images);
+	return attachButtons(createRenderFrame(lines, images), buttons);
 }
 
 /**
- * Slice frame rows and clip placements to the visible range.
+ * Slice frame rows and clip placements and inline buttons to the visible range.
  * iTerm2 placements are dropped when partially clipped because OSC 1337 cannot crop vertically.
  */
 export function sliceRenderFrame(frame: RenderFrame, start: number, end = frame.lines.length): RenderFrame {
@@ -121,10 +144,16 @@ export function sliceRenderFrame(frame: RenderFrame, start: number, end = frame.
 			hiddenTopRows: image.hiddenTopRows + hiddenDelta,
 		});
 	}
-	return createRenderFrame(lines, images);
+	const buttons: InlineButton[] = [];
+	for (const button of getInlineButtons(frame)) {
+		if (button.y >= safeStart && button.y < safeEnd) {
+			buttons.push({ ...button, y: button.y - safeStart });
+		}
+	}
+	return attachButtons(createRenderFrame(lines, images), buttons);
 }
 
-/** Insert or replace complete rows while translating placements below an image-safe edit boundary. */
+/** Insert or replace complete rows while translating placements and inline buttons below an image-safe edit boundary. */
 export function spliceRenderFrameRows(
 	frame: RenderFrame,
 	start: number,
@@ -153,27 +182,55 @@ export function spliceRenderFrameRows(
 		images.push(image.top >= deleteEnd ? { ...image, top: image.top + delta } : { ...image });
 	}
 
+	const buttons: InlineButton[] = [];
+	const existingButtons = getInlineButtons(frame);
+	for (const button of existingButtons) {
+		if (button.y < safeStart) buttons.push(button);
+	}
+	for (const button of getInlineButtons(insert)) {
+		if (button.y < insert.lines.length) {
+			buttons.push({ ...button, y: button.y + safeStart });
+		}
+	}
+	for (const button of existingButtons) {
+		if (button.y >= deleteEnd) {
+			buttons.push({ ...button, y: button.y + delta });
+		}
+	}
+
 	images.sort((left, right) => left.top - right.top || left.left - right.left);
-	return createRenderFrame(
-		[...frame.lines.slice(0, safeStart), ...insert.lines, ...frame.lines.slice(deleteEnd)],
-		images,
+	return attachButtons(
+		createRenderFrame([...frame.lines.slice(0, safeStart), ...insert.lines, ...frame.lines.slice(deleteEnd)], images),
+		buttons,
 	);
 }
 
-/** Replace line text without changing row count or image positions. */
+/** Replace line text without changing row count, image positions, or inline buttons. */
 export function mapRenderFrameLines(frame: RenderFrame, mapLine: (line: string, row: number) => string): RenderFrame {
-	return createRenderFrame(
-		frame.lines.map(mapLine),
-		frame.images.map((image) => ({ ...image })),
+	return attachButtons(
+		createRenderFrame(
+			frame.lines.map(mapLine),
+			frame.images.map((image) => ({ ...image })),
+		),
+		getInlineButtons(frame),
 	);
 }
 
-/** Prefix every row and translate image columns by the prefix's visible width. */
+/** Prefix every row and translate image and inline button columns by the prefix's visible width. */
 export function prefixRenderFrame(frame: RenderFrame, prefix: string): RenderFrame {
 	if (!prefix) return frame;
-	return createRenderFrame(
-		frame.lines.map((line) => `${prefix}${line}`),
-		frame.images.map((image) => ({ ...image, left: image.left + visibleWidth(prefix) })),
+	const prefixWidth = visibleWidth(prefix);
+	const sourceButtons = getInlineButtons(frame);
+	const buttons =
+		sourceButtons.length > 0
+			? sourceButtons.map((button) => ({ ...button, x: button.x + prefixWidth }))
+			: sourceButtons;
+	return attachButtons(
+		createRenderFrame(
+			frame.lines.map((line) => `${prefix}${line}`),
+			frame.images.map((image) => ({ ...image, left: image.left + prefixWidth })),
+		),
+		buttons,
 	);
 }
 

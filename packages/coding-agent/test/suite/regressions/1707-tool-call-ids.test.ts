@@ -164,7 +164,7 @@ function occurrences(text: string, part: string): number {
 
 /** Expect one finished row for each of `steps`, with its own output below it. */
 async function expectRows(tui: TuiModeFixture, steps: readonly string[]): Promise<void> {
-	const shown = await waitForScreen(tui, ...steps.flatMap((name) => [`⢾⡷ step ${name}`, `out-${name}`]));
+	const shown = await waitForScreen(tui, ...steps.flatMap((name) => [`⠰⠆ step ${name}`, `out-${name}`]));
 	for (const name of steps) {
 		expect(occurrences(shown, `step ${name}`), `rows of ${name}`).toBe(1);
 		expect(occurrences(shown, `out-${name}`), `outputs of ${name}`).toBe(1);
@@ -234,7 +234,7 @@ describe("regression #1707: every tool call has an id of its own", () => {
 
 		const running = run(conversation, "go");
 		try {
-			const shown = await waitForScreen(tui, "⢾⡷ step a1", "⢾⡷ step a2", "⢾⡷ step b1", "⠊⠱ step b2");
+			const shown = await waitForScreen(tui, "⠰⠆ step a1", "⠰⠆ step a2", "⠰⠆ step b1", "⠊⠱ step b2");
 			expect(shown).not.toContain("out-b2");
 		} finally {
 			gate.resolve();

@@ -15,12 +15,15 @@
  */
 
 import {
+	buildInlineRow,
 	type Component,
 	createRenderFrame,
 	type Focusable,
 	getKeybindings,
+	type InlineRowItem,
 	isKeyRepeat,
 	type Keybinding,
+	mapRenderFrameLines,
 	type RenderFrame,
 	type ScrollViewScrollbar,
 	truncateToWidth,
@@ -318,6 +321,7 @@ export interface WorkTabBarOptions {
 	readonly onCancel: (workId: string) => void;
 	readonly onDetail: () => void;
 	readonly onToggleFollow: () => void;
+	readonly onNextTab?: () => void;
 }
 
 /**
@@ -364,28 +368,53 @@ export class WorkTabBar implements Component, Focusable {
 	}
 
 	render(width: number): RenderFrame {
-		const hint = (keybinding: Keybinding, description: string): string[] => {
+		const maxWidth = Math.max(1, width);
+		const separator = " · ";
+		const hint = (keybinding: Keybinding, description: string, onPress?: () => void): InlineRowItem[] => {
 			const key = primaryKeyText(keybinding, { capitalize: true }).replace(/^Escape$/, "Esc");
-			return key ? [`${key} ${description}`] : [];
+			return key ? [{ text: `${key} ${description}`, ...(onPress ? { onPress } : {}) }] : [];
 		};
-		const line = (parts: readonly string[]): string => parts.join(" · ");
-		if (this.question() !== undefined) {
-			const answers = [...hint("tui.select.confirm", "confirm"), ...hint("tui.select.cancel", "keep")];
-			const question = `Cancel this work? ${line(answers)}`;
-			return createRenderFrame([truncateToWidth(theme.fg("warning", question), Math.max(1, width))]);
+		const lineOf = (parts: readonly InlineRowItem[]): string => parts.map((part) => part.text).join(separator);
+		const asked = this.question();
+		if (asked !== undefined) {
+			const answers: InlineRowItem[] = [
+				...hint("tui.select.confirm", "confirm", () => {
+					const id = this.question();
+					if (id === undefined) return;
+					this.asked = undefined;
+					this.options.onCancel(id);
+				}),
+				...hint("tui.select.cancel", "keep", () => {
+					this.asked = undefined;
+				}),
+			];
+			return mapRenderFrameLines(
+				buildInlineRow(answers, maxWidth, { prefix: "Cancel this work? ", separator, ellipsis: "…" }),
+				(line) => theme.fg("warning", line),
+			);
 		}
-		const back = hint("tui.select.cancel", "back to Main");
-		const parts = [
-			`Viewing ${workNoun(this.options.pill()?.item.kind ?? "")} (read-only)`,
+		const cancelId = this.options.cancelId();
+		const back = hint("tui.select.cancel", "back to Main", () => this.options.onClose());
+		const parts: InlineRowItem[] = [
+			{ text: `Viewing ${workNoun(this.options.pill()?.item.kind ?? "")} (read-only)` },
 			...back,
-			...(this.options.cancelId() === undefined ? [] : hint("app.work.tab.cancel", "cancel")),
-			...hint("app.work.tab.detail", "detail"),
-			...hint("app.work.tab.follow", this.options.following() ? "pause" : "follow"),
-			...hint("app.work.tab.next", "next tab"),
+			...(cancelId === undefined
+				? []
+				: hint("app.work.tab.cancel", "cancel", () => {
+						const current = this.options.cancelId();
+						if (current !== undefined) this.asked = current;
+					})),
+			...hint("app.work.tab.detail", "detail", () => this.options.onDetail()),
+			...hint("app.work.tab.follow", this.options.following() ? "pause" : "follow", () =>
+				this.options.onToggleFollow(),
+			),
+			...hint("app.work.tab.next", "next tab", this.options.onNextTab),
 		];
 		// The hints give way from the right, then what the tab shows; the way back stays.
-		while (parts.length > 1 + back.length && visibleWidth(line(parts)) > width) parts.pop();
-		if (back.length > 0 && visibleWidth(line(parts)) > width) parts.shift();
-		return createRenderFrame([truncateToWidth(theme.fg("dim", line(parts)), Math.max(1, width))]);
+		while (parts.length > 1 + back.length && visibleWidth(lineOf(parts)) > maxWidth) parts.pop();
+		if (back.length > 0 && visibleWidth(lineOf(parts)) > maxWidth) parts.shift();
+		return mapRenderFrameLines(buildInlineRow(parts, maxWidth, { separator, ellipsis: "…" }), (line) =>
+			theme.fg("dim", line),
+		);
 	}
 }

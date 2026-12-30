@@ -1,13 +1,15 @@
-import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
+import { getInlineButtons, setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
 import { describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanState } from "../src/core/planning.ts";
 import { initTheme, setTheme } from "../src/core/theme/runtime.ts";
 import {
+	type PlanActionItem,
 	type PlanDetailsAction,
 	PlanDetailsComponent,
 	PlanStatusComponent,
+	renderPlanActionRows,
 } from "../src/modes/interactive/components/plan-status.ts";
 
 function readyPlan(stepCount = 12): PlanState {
@@ -97,7 +99,7 @@ describe("Plan TUI components", () => {
 		const rendered = new PlanStatusComponent({ mode: "build", plan: active }).render(80).lines;
 		expect(plain(rendered)).toMatch(/PLAN · EXECUTING {2}Native Plan Mode +\S+ 4\/12\n/);
 		// The item execution is on, numbered as the cards number it, between the one before it and the one after.
-		expect(plain(rendered.slice(1))).toMatch(/^ {3}⢾⡷ 4 Plan step 4\n {3}⠊⠱ 5 Plan step 5\n {3}⢎⡱ 6 Plan step 6$/);
+		expect(plain(rendered.slice(1))).toMatch(/^ {3}⠰⠆ 4 Plan step 4\n {3}⠊⠱ 5 Plan step 5\n {3}⢎⡱ 6 Plan step 6$/);
 		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 
 		// The strip keeps to an item's text; its detail is the plan pane's to show.
@@ -136,7 +138,7 @@ describe("Plan TUI components", () => {
 		let rows = 40;
 		const status = new PlanStatusComponent({ mode: "build", plan }, { getTerminalRows: () => rows });
 		const body = (): string[] => plain(status.render(80).lines.slice(1)).split("\n");
-		const [done, on, todo] = ["⢾⡷", "⠊⠱", "⢎⡱"];
+		const [done, on, todo] = ["⠰⠆", "⠊⠱", "⢎⡱"];
 		const matches = (lines: string[], patterns: string[]): void => {
 			expect(lines).toHaveLength(patterns.length);
 			for (const [index, pattern] of patterns.entries()) expect(lines[index]).toMatch(new RegExp(`^${pattern}$`));
@@ -222,7 +224,7 @@ describe("Plan TUI components", () => {
 				const rendered = status.render(width).lines;
 				const text = plain(rendered);
 				expect(text).toMatch(/PLAN · DRAFT {2}Native Plan Mode +12 steps\n/);
-				expect(text).toMatch(/^ {3}⢾⡷ 1 Plan step 1$/m);
+				expect(text).toMatch(/^ {3}⠰⠆ 1 Plan step 1$/m);
 				expect(text).toMatch(/^ {3}⠊⠱ 5 Plan step 5$/m);
 				expect(text).not.toContain("Plan step 6");
 				expect(text).toMatch(/^ {3}… 7 more · revision 4 · (alt|option)\+x details$/m);
@@ -605,13 +607,13 @@ describe("Plan TUI components", () => {
 				/←\/→ choose {2}enter confirm {2}up\/down scroll {2}pageUp\/pageDown page {2}escape back/,
 			);
 		}
-		// Too narrow for one row, the buttons wrap; moving the selection does not reflow them.
+		// Too narrow for one row, actions switch to a vertical list; moving the selection does not reflow them.
 		const narrow = createDetails(readyPlan(), 36);
 		const before = plain(narrow.render(40).lines);
-		expect(before).toMatch(/\[ Execute Plan \]\n +Execute Plan & Clear Context *\n +Change Plan/);
+		expect(before).toMatch(/› Execute Plan *\n +Execute Plan & Clear Context *\n +Change Plan/);
 		narrow.handleInput("\u001b[C");
 		const after = plain(narrow.render(40).lines);
-		expect(after).toMatch(/Execute Plan *\n \[ Execute Plan & Clear Context \]\n +Change Plan/);
+		expect(after).toMatch(/Execute Plan *\n › Execute Plan & Clear Context *\n +Change Plan/);
 		expect(after.split("\n")).toHaveLength(before.split("\n").length);
 
 		const completed = plain(createDetails(finishedPlan("completed"), 36).render(120).lines);
@@ -746,7 +748,7 @@ describe("Plan TUI components", () => {
 			expect(rendered).not.toContain("Execute Plan");
 		}
 		for (const width of [100, 120]) {
-			expect(plain(details.render(width).lines)).toMatch(/^ enter close plan {2}up\/down scroll .*escape back$/m);
+			expect(plain(details.render(width).lines)).toMatch(/^ enter close plan {2}up\/down scroll .*escape back ?$/m);
 		}
 
 		expect(plain(details.render(80).lines)).toContain("rows 1–");
@@ -826,7 +828,7 @@ describe("Plan TUI components", () => {
 			expect(body).toContain("⢎⡱ 3 Plan step 3");
 			expect(body).toContain("[ Close Plan ]");
 			if (progress === "partial") {
-				expect(body).toContain("⢾⡷ 1 Plan step 1 ↳ Checked before handoff");
+				expect(body).toContain("⠰⠆ 1 Plan step 1 ↳ Checked before handoff");
 				expect(body).toContain("⠊⠱ 2 Plan step 2 1/2 tasks");
 			} else {
 				expect(body).toContain("⢎⡱ 1 Plan step 1 ⢎⡱ 2 Plan step 2");
@@ -872,9 +874,91 @@ describe("Plan TUI components", () => {
 	it("renders Unicode markers in plan details", () => {
 		initTheme("dark");
 		const rendered = plain(createDetails(longPlan(), 60).render(120).lines);
-		expect(rendered).toContain("⢾⡷");
+		expect(rendered).toContain("⠰⠆");
 		expect(rendered).toContain("⠊⠱");
 		expect(rendered).toContain("→");
 		expect(rendered).toContain("⢎⡱");
+	});
+
+	it("returns exact button layouts from renderPlanActionRows for single-row and wrapped layouts", () => {
+		initTheme("dark");
+		const actions: PlanActionItem[] = [
+			{ label: "Execute Plan", action: "retain_context" },
+			{ label: "Execute Plan & Clear Context", action: "new_session" },
+			{ label: "Change Plan", action: "change" },
+		];
+		const wide = renderPlanActionRows(actions, 0, 100);
+		expect(wide.rows).toHaveLength(1);
+		expect(wide.buttons).toHaveLength(3);
+		expect(wide.buttons.map((b) => b.y)).toEqual([0, 0, 0]);
+		expect(wide.buttons.map((b) => b.action)).toEqual(["retain_context", "new_session", "change"]);
+
+		const narrow = renderPlanActionRows(actions, 1, 36);
+		expect(narrow.rows.length).toBeGreaterThan(1);
+		expect(narrow.buttons).toHaveLength(3);
+		for (const btn of narrow.buttons) {
+			const rowText = plain([narrow.rows[btn.y]!]);
+			expect(rowText.slice(btn.x, btn.x + btn.width)).toContain(actions[btn.index]!.label);
+		}
+	});
+
+	it("binds clickable buttons on PlanDetailsComponent and compact PlanStatusComponent", async () => {
+		initTheme("dark");
+		const actions: PlanDetailsAction[] = [];
+		let closed = 0;
+		const details = new PlanDetailsComponent({
+			plan: readyPlan(),
+			getTerminalRows: () => 24,
+			onAction: (action) => actions.push(action),
+			onClose: () => {
+				closed++;
+			},
+			requestRender: () => undefined,
+		});
+		details.setFullscreenActive(true);
+		const terminal = new VirtualTerminal(80, 24);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(details.getFullscreenLayout());
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const lines = terminal.getViewport();
+			const actionRow = lines.findIndex((line) => line.includes("Change Plan"));
+			expect(actionRow).toBeGreaterThan(0);
+			const changeCol = lines[actionRow]!.indexOf("Change Plan");
+			terminal.sendInput(`\x1b[<0;${changeCol + 2};${actionRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${changeCol + 2};${actionRow + 1}m`);
+			expect(actions).toEqual(["change"]);
+
+			const backRow = lines.findIndex((line) => line.includes("back"));
+			expect(backRow).toBeGreaterThan(0);
+			const backCol = lines[backRow]!.indexOf("back");
+			terminal.sendInput(`\x1b[<0;${backCol + 1};${backRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${backCol + 1};${backRow + 1}m`);
+			expect(closed).toBe(1);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+
+		let opened = 0;
+		let closedStrip = 0;
+		const status = new PlanStatusComponent(
+			{ mode: "build", plan: finishedPlan("completed") },
+			{
+				onOpenDetails: () => {
+					opened++;
+				},
+				onClosePlan: () => {
+					closedStrip++;
+				},
+			},
+		);
+		const frame = status.render(80);
+		const buttons = getInlineButtons(frame);
+		expect(buttons.length).toBeGreaterThanOrEqual(2);
+		buttons[0]!.onPress();
+		buttons[1]!.onPress();
+		expect(opened).toBe(1);
+		expect(closedStrip).toBe(1);
 	});
 });

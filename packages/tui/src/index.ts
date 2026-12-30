@@ -89,6 +89,24 @@ export {
 } from "./focus.ts";
 // Fuzzy matching
 export { type FuzzyMatch, fuzzyFilter, fuzzyMatch } from "./fuzzy.ts";
+// Immutable frame-bound inline button registrations
+export {
+	getInlineButtons,
+	type InlineButton,
+	inlineButtonAt,
+	inlineButtonsEqual,
+	type PlacedInlineButton,
+	withInlineButtons,
+} from "./inline-buttons.ts";
+export {
+	buildInlineRow,
+	buildSplitInlineRow,
+	type InlineRowItem,
+	type InlineRowOptions,
+	type InlineRowSeparator,
+	type SplitInlineRowOptions,
+	wrapInlineRows,
+} from "./inline-row.ts";
 // Keybindings
 export {
 	getKeybindings,
@@ -117,12 +135,15 @@ export {
 	setKittyProtocolActive,
 } from "./keys.ts";
 export type {
+	LayoutButtonsProvider,
+	LayoutViewport,
 	ListRowInfo,
 	ListViewport,
 	Scrollable,
 	ScrollViewScrollbar,
 	ScrollViewScrollToOptions,
 } from "./layout-node.ts";
+export { ListWindow } from "./list-window.ts";
 // Program resume reports (OSC 7577)
 export { type ProgramResume, type ProgramResumeReport, programResumeSequence } from "./program-resume.ts";
 // Program status reports (OSC 7501)
@@ -233,6 +254,7 @@ export {
 	isFocusable,
 	isViewportTUI,
 	type MouseEvent,
+	type MouseWheelEvent,
 	type OverlayAnchor,
 	type OverlayHandle,
 	type OverlayMargin,

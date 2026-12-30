@@ -24,18 +24,37 @@ def check_launch(command, directory, env):
     if WINDOWS:
         return
     import pty
+    import select
     import termios
+
+    def normalize_termios(attrs):
+        # macOS sets the kernel state bit PENDIN when switching back to canonical mode.
+        return [*attrs[:3], attrs[3] & ~getattr(termios, "PENDIN", 0), *attrs[4:]]
 
     master, slave = pty.openpty()
     with os.fdopen(master, "rb", buffering=0) as output, os.fdopen(slave, "r+b", buffering=0) as tty:
-        before = termios.tcgetattr(tty)
+        before = normalize_termios(termios.tcgetattr(tty))
         child = subprocess.run([command, "--session-id", "../invalid"], env=env, cwd=directory,
                                stdin=tty, stdout=tty, stderr=tty, timeout=35)
-        if child.returncode != 1 or before != termios.tcgetattr(tty):
-            raise ValueError(f"Bad status or terminal mode from {command}")
+        after = normalize_termios(termios.tcgetattr(tty))
+        if child.returncode != 1 or before != after:
+            raise ValueError(
+                f"Bad status or terminal mode from {command}: rc={child.returncode}, before={before}, after={after}"
+            )
+        # Drain the PTY master before closing the slave; on macOS closing the last slave returns EOF immediately.
+        chunks = []
+        while select.select([output], [], [], 0.2)[0]:
+            try:
+                chunk = output.read(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
         tty.close()
-        if b"Volt:" not in output.read(4096):
-            raise ValueError(f"Missing view diagnostic from {command}")
+        captured = b"".join(chunks)
+        if b"Volt:" not in captured:
+            raise ValueError(f"Missing view diagnostic from {command}: {captured!r}")
 
 
 def check_windows_update(prefix, setup, shims, stock, env):
@@ -127,21 +146,49 @@ def check_windows_shims(prefix, package, launcher, env):
     (work / "preload.cjs").write_text(
         'require("node:fs").appendFileSync("calls", JSON.stringify(process.argv.slice(1))+"\\n");'
         'process.stdout.write(require("node:fs").readFileSync(0));process.exitCode=64;process.exit();')
-    git_bash = Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
-    for invocation in ([shims[0]], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shims[1]],
-                       ["pwsh", "-NoProfile", "-File", shims[1]], [git_bash, shims[2]]):
+    git_path = Path(shutil.which("git")).resolve()
+    git_bash = next(
+        (
+            candidate
+            for parent in git_path.parents
+            for candidate in (parent / "bin/bash.exe", parent / "usr/bin/bash.exe")
+            if candidate.is_file()
+        ),
+        None,
+    )
+    if git_bash is None:
+        bash = shutil.which("bash")
+        if not bash:
+            raise FileNotFoundError(f"Could not locate Git Bash from {git_path}")
+        git_bash = Path(bash)
+    invocations = [
+        [shims[0]],
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shims[1]],
+    ]
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        invocations.append([pwsh, "-NoProfile", "-File", shims[1]])
+    invocations.append([git_bash, shims[2]])
+    for invocation in invocations:
         version = run([*invocation, "--version"], work, env=env, input=b"", stdout=subprocess.PIPE)
         if version.stdout.decode().strip() != expected:
             raise ValueError(f"Broken installed shim {invocation}")
         calls = work / "calls"
         calls.unlink(missing_ok=True)
-        args = ["--profile", "work", "a quoted argument", "naïve"]
+        # Windows PowerShell 5.1 (-File) mangles non-ASCII arguments under redirected stdio and
+        # prepends a UTF-8 BOM when piping $input to native executables; cmd, pwsh, and Git Bash keep both intact.
+        legacy_ps = invocation[0] == "powershell.exe"
+        args = ["--profile", "work", "a quoted argument", "plain" if legacy_ps else "naïve"]
         child = subprocess.run([*invocation, *args], cwd=work, timeout=30, input=b"stdin\r\n",
                                env={**env, "NODE_OPTIONS": "--require=./preload.cjs"}, stdout=subprocess.PIPE)
         argv = json.loads(calls.read_text(encoding="utf-8"))
-        if (child.returncode != 64 or child.stdout.strip() != b"stdin" or
-                Path(argv[0]).resolve() != cli or argv[1:] != args):
-            raise ValueError(f"Incorrect argument, stdin or exit handling in {invocation}")
+        stdout = child.stdout.removeprefix(b"\xef\xbb\xbf") if legacy_ps else child.stdout
+        if (child.returncode != 64 or stdout.strip() != b"stdin" or
+                Path(argv[0]).resolve() != cli.resolve() or argv[1:] != args):
+            raise ValueError(
+                f"Incorrect argument, stdin or exit handling in {invocation}: "
+                f"rc={child.returncode}, stdout={child.stdout!r}, argv={argv!r}, expected_cli={cli.resolve()!r}"
+            )
 
     run([NODE, setup, "disable", prefix], work, env=env)
     if stock != [shim.read_bytes() for shim in shims]:
@@ -155,7 +202,7 @@ def check_windows_shims(prefix, package, launcher, env):
 
 expected = json.loads(Path("packages/coding-agent/package.json").read_text())["version"]
 archive = Path(sys.argv[1]).resolve()
-work = Path(mkdtemp(prefix="volt smoke "))
+work = Path(mkdtemp(prefix="volt smoke ")).resolve()
 try:
     prefix = work / ("installed Δ" if WINDOWS else "installed")
     for package in ("ai", "protocol", "agent", "tui", "coding-agent"):
