@@ -5962,7 +5962,7 @@ export class InteractiveMode {
 	private async handlePlanDetailsAction(action: PlanDetailsAction): Promise<void> {
 		if (this.planActionPending) return;
 		this.planActionPending = true;
-		this.planInspector.setPendingAction(action);
+		this.planInspector?.setPendingAction(action);
 		this.planDetails?.setPendingAction(action);
 		try {
 			if (action === "close" || action === "discard") {
@@ -6014,7 +6014,7 @@ export class InteractiveMode {
 			}
 		} finally {
 			this.planActionPending = false;
-			this.planInspector.setPendingAction(undefined);
+			this.planInspector?.setPendingAction(undefined);
 			this.planDetails?.setPendingAction(undefined);
 		}
 	}
