@@ -41,9 +41,10 @@ function assistantEntry(id: string, calls: readonly string[]): ProjectedEntry {
 }
 
 /** A call's result, presented with a body (`more`) or as its summary only. */
-function resultEntry(call: string, more: boolean): ProjectedEntry {
+function resultEntry(call: string, more: boolean, hidden = false): ProjectedEntry {
 	const presentation: ToolPresentation = {
 		title: `probe ${call}`,
+		hidden,
 		summary: [{ type: "text", key: "out", text: `${call} summary` }],
 		...(more ? { body: [{ type: "text" as const, key: "out", text: `${call} body` }] } : {}),
 	};
@@ -120,6 +121,19 @@ describe("the transcript's expand hint", () => {
 	});
 	afterEach(() => {
 		setKeybindings(previousBindings);
+	});
+
+	it("keeps calls adjacent across tool-only messages and hidden results", () => {
+		const { view, lines } = createView([
+			assistantEntry("a1", ["c1", "c2"]),
+			resultEntry("c1", false),
+			resultEntry("c2", true, true),
+			assistantEntry("a2", ["c3"]),
+			resultEntry("c3", false),
+		]);
+		view.show();
+		expect(lines()).toEqual(["⢾⡷ probe c1", "   c1 summary", "⢾⡷ probe c3", "   c3 summary"]);
+		view.dispose();
 	});
 
 	it("shows only under the newest call that expanding shows more of", () => {

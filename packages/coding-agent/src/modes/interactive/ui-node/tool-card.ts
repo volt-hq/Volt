@@ -37,12 +37,14 @@ import {
 	type ViewReconciler,
 	visibleWidth,
 	withInlineButtons,
+	wrapStyledText,
+	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripTerminalControls } from "../../../core/ui/ansi-tokens.ts";
 import { renderRunningOrbit, runningOrbitAnimates } from "../components/art/running-orbit.ts";
-import { keyHint } from "../components/keybinding-hints.ts";
+import { keyHint, primaryKeyText } from "../components/keybinding-hints.ts";
 import { createUiNodeView, isRenderVolatile, type UiNodeViewOptions } from "./registry.ts";
 import {
 	SHELL_TOOL_TITLE_SEMANTIC_THEME,
@@ -76,9 +78,21 @@ export interface ToolCardWork {
 	readonly reading?: boolean;
 }
 
+/** A terminal-only alternative to the host summary. Expansion always uses the original nodes. */
+export interface CompactToolSummary {
+	readonly metadata?: UiNodeStyledText;
+	readonly preview?: UiNode[];
+	/** Shell failures show the tail; file and search errors show the start. */
+	readonly diagnostic?: { lines: readonly UiNodeStyledText[]; tail: boolean };
+	/** Some output from the original summary is only available on expansion. */
+	readonly folded: boolean;
+}
+
 export interface ToolCardProps {
+	readonly compact?: CompactToolSummary;
 	readonly presentation: ToolPresentation;
 	readonly state: ToolCardState;
+	readonly leadingGap?: boolean;
 	/** The call is done and its result is an error. */
 	readonly isError?: boolean;
 	readonly expanded?: boolean;
@@ -248,6 +262,19 @@ export class ToolCard implements Component {
 		this.sync();
 	}
 
+	get expandable(): boolean {
+		const { presentation, compact } = this.props;
+		return (
+			!presentation.hidden && Boolean(presentation.body?.length || (compact?.folded && presentation.summary?.length))
+		);
+	}
+
+	private get inlineHint(): boolean {
+		return (
+			this.props.compact !== undefined || (this.props.state === "done" && !this.props.presentation.summary?.length)
+		);
+	}
+
 	/** The work the card draws. */
 	get work(): readonly ToolCardWork[] {
 		return this.props.work ?? [];
@@ -289,19 +316,42 @@ export class ToolCard implements Component {
 	private renderFrame(width: number): RenderFrame {
 		if (this.props.presentation.hidden) return createRenderFrame([]);
 		// A column of margin at the right; the glyph takes the left one.
-		return concatRenderFrames([
-			createRenderFrame(["", ...this.header(Math.max(1, width - 1))]),
-			this.contentFrame(width),
-		]);
+		return concatRenderFrames([this.headerFrame(Math.max(1, width - 1)), this.contentFrame(width)]);
+	}
+
+	private headerFrame(width: number): RenderFrame {
+		const { leadingGap, expanded, expandHint = true, onToggleExpand } = this.props;
+		const lines = this.header(width);
+		if (leadingGap) lines.unshift("");
+		if (!this.inlineHint || expanded || !expandHint || !this.expandable) return createRenderFrame(lines);
+
+		// Do not shorten the title to advertise a shortcut. Try the primary binding alone first on tight rows.
+		const y = lines.length - 1;
+		const x = visibleWidth(lines[y]!) + 1;
+		const full = keyHint("app.tools.expand", "to expand");
+		const hint = x + visibleWidth(full) <= width ? full : theme.fg("dim", primaryKeyText("app.tools.expand"));
+		const cells = visibleWidth(hint);
+		if (!cells || x + cells > width) return createRenderFrame(lines);
+		lines[y] += ` ${hint}`;
+		const frame = createRenderFrame(lines);
+		return onToggleExpand ? withInlineButtons(frame, [{ x, y, width: cells, onPress: onToggleExpand }]) : frame;
 	}
 
 	/** The content, under the title. */
 	private contentFrame(width: number): RenderFrame {
 		if (this.contentCache?.width === width) return this.contentCache.frame;
-		const { presentation, expanded, expandHint = true } = this.props;
+		const { expanded, expandHint = true } = this.props;
 		const contentWidth = Math.max(1, width - 1 - CONTENT_INDENT.length);
 		const content = [(expanded ? this.expandedContent : this.collapsedContent).render(contentWidth)];
-		if (expandHint && !expanded && (presentation.body?.length ?? 0) > 0) {
+		const diagnostic = !expanded && this.props.compact?.diagnostic;
+		if (diagnostic) {
+			const { lines, tail } = diagnostic;
+			const rows = lines.flatMap((line) =>
+				wrapStyledText(line, contentWidth, TOOL_OUTPUT_SEMANTIC_THEME, tail ? "text" : "error"),
+			);
+			content.push(createRenderFrame(tail ? rows.slice(-3) : rows.slice(0, 3)));
+		}
+		if (expandHint && !expanded && !this.inlineHint && this.expandable) {
 			const hintLine = truncateToWidth(keyHint("app.tools.expand", "to expand"), contentWidth, "");
 			const hintFrame = createRenderFrame([hintLine]);
 			const hintWidth = visibleWidth(hintLine);
@@ -322,7 +372,11 @@ export class ToolCard implements Component {
 		this.cache = undefined;
 		this.contentCache = undefined;
 		const { presentation, expanded, images = [], work = [] } = this.props;
-		const shown = expanded && presentation.body !== undefined ? presentation.body : (presentation.summary ?? []);
+		const shown = expanded
+			? (presentation.body ?? presentation.summary ?? [])
+			: this.props.compact
+				? (this.props.compact.preview ?? [])
+				: (presentation.summary ?? []);
 		// Only the shown view retains components; the other is reconciled afresh when the card toggles.
 		(expanded ? this.expandedContent : this.collapsedContent).update(shown);
 		(expanded ? this.collapsedContent : this.expandedContent).update([]);
@@ -351,6 +405,8 @@ export class ToolCard implements Component {
 		if (presentation.activity !== undefined) {
 			meta.push(renderStyledText(presentation.activity, TUI_SEMANTIC_THEME, "muted").replace(/\n/g, " "));
 		}
+		const compact = !this.props.expanded ? this.props.compact : undefined;
+		if (compact?.metadata) meta.push(renderStyledText(compact.metadata, TUI_SEMANTIC_THEME, "muted"));
 		const showsElapsed =
 			presentation.showsDuration === true &&
 			elapsedMs !== undefined &&
@@ -360,18 +416,21 @@ export class ToolCard implements Component {
 			meta.push(theme.fg("dim", `(${formatDuration(elapsedMs, { wholeSeconds: state === "running" })})`));
 		}
 		if (meta.length === 0) return [truncateToWidth(glyph + this.title(titleWidth), width, "…")];
-		const suffix = meta.join(" ");
+		const suffix = meta.join(compact ? " · " : " ");
 		const fullWidth = styledTextWidth(presentation.title);
-		const room = titleWidth - visibleWidth(suffix) - 1;
+		const separator = compact ? theme.fg("dim", " · ") : " ";
+		const room = titleWidth - visibleWidth(suffix) - visibleWidth(separator);
 		// Where the title would shrink to almost nothing, the rest goes on its own line, so it never hides the title.
 		if (room < Math.min(fullWidth, HEADER_TITLE_MIN_WIDTH)) {
 			return [
 				truncateToWidth(glyph + this.title(titleWidth), width, "…"),
-				truncateToWidth(CONTENT_INDENT + suffix, width, "…"),
+				...(compact
+					? wrapTextWithAnsi(suffix, titleWidth).map((part) => truncateToWidth(CONTENT_INDENT + part, width, "…"))
+					: [truncateToWidth(CONTENT_INDENT + suffix, width, "…")]),
 			];
 		}
 		const title = this.title(Math.min(fullWidth, Math.max(1, room)));
-		return [truncateToWidth(`${glyph}${title} ${suffix}`, width, "…")];
+		return [truncateToWidth(`${glyph}${title}${separator}${suffix}`, width, "…")];
 	}
 
 	/** The title within `width`: styled as its spans say, or bold when it is plain text. */

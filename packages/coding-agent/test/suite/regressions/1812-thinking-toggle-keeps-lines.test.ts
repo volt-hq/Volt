@@ -74,9 +74,7 @@ function chat(tui: TuiModeFixture): string[] {
 
 /** The lines of `shown`, a chat that shows its thinking, once that is hidden: every other line stays in its place. */
 function hidden(shown: readonly string[]): string[] {
-	return shown
-		.filter((line) => !line.endsWith(" thought."))
-		.map((line) => line.replace("⠔⠔ thinking", "⠔⠔ Thinking..."));
+	return shown.map((line) => line.replace(/^⠔⠔ thinking .* thought\.$/, "⠔⠔ Thinking..."));
 }
 
 /** Expect `lines` to hold each text once, one below the other. */
@@ -87,12 +85,18 @@ function expectOnceInOrder(lines: readonly string[], ...texts: string[]): void {
 	expect(places).toEqual(places.toSorted((a, b) => a - b));
 }
 
-async function writeExchange(writer: Pick<LogWriter, "appendMessage">, name: string): Promise<void> {
+async function writeExchange(writer: Pick<LogWriter, "appendMessage">, name: string, multiline = false): Promise<void> {
 	await writer.appendMessage({ role: "user", content: `${name} question.`, timestamp: Date.now() });
 	await writer.appendMessage(
-		fauxAssistantMessage([fauxThinking(`${name} thought.`), fauxText(`${name} answer.`)], {
-			timestamp: Date.now(),
-		}),
+		fauxAssistantMessage(
+			[
+				fauxThinking(multiline ? `${name} thought.\n\nMore detail.` : `${name} thought.`),
+				fauxText(`${name} answer.`),
+			],
+			{
+				timestamp: Date.now(),
+			},
+		),
 	);
 }
 
@@ -314,7 +318,7 @@ describe("regression #1812: what the user looks at", () => {
 			{
 				startup: {
 					seed: async (writer) => {
-						for (let number = 1; number <= 12; number++) await writeExchange(writer, `number ${number}`);
+						for (let number = 1; number <= 12; number++) await writeExchange(writer, `number ${number}`, true);
 					},
 				},
 			},

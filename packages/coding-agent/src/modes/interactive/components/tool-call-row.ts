@@ -27,6 +27,7 @@ import type { UiIntentSink } from "../ui-node/intents.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
 import { runningOrbitAnimates } from "./art/running-orbit.ts";
+import { compactToolSummary } from "./compact-tool-summary.ts";
 
 export interface ToolCallRowOptions {
 	readonly showImages?: boolean;
@@ -83,6 +84,7 @@ export class ToolCallRow implements Component {
 	private readonly options: ToolCallRowOptions;
 	private current: ToolCallRowUpdate = { state: "pending" };
 	private expanded = false;
+	private leadingGap = false;
 	private expandHint = true;
 	private showImages: boolean;
 	private imageWidthCells: number;
@@ -124,10 +126,9 @@ export class ToolCallRow implements Component {
 		return this.card.work.every((work) => ENDED_WORK_STATUSES.has(work.status) && work.reading !== true);
 	}
 
-	/** Expanding shows more of the call: its presentation has a body. */
+	/** Includes short results folded locally even when the host supplied no separate body. */
 	get expandable(): boolean {
-		const presentation = this.current.presentation;
-		return presentation?.hidden !== true && (presentation?.body?.length ?? 0) > 0;
+		return this.card.expandable;
 	}
 
 	/** Whether this row is currently expanded. */
@@ -165,6 +166,12 @@ export class ToolCallRow implements Component {
 				this.ui.requestRender();
 			});
 		}
+		this.sync();
+	}
+
+	setActivityGap(gap: boolean): void {
+		if (this.leadingGap === gap) return;
+		this.leadingGap = gap;
 		this.sync();
 	}
 
@@ -273,9 +280,12 @@ export class ToolCallRow implements Component {
 		const work = this.options.work?.() ?? [];
 		return {
 			presentation: this.revealTimer === undefined ? presentation : withoutRunDetails(presentation),
+			compact:
+				state === "done" && !work.length ? compactToolSummary(this.toolName, presentation, isError) : undefined,
 			state,
 			isError: state === "done" && isError === true,
 			expanded: this.expanded,
+			leadingGap: this.leadingGap,
 			expandHint: this.expandHint,
 			shellTitle: this.toolName === "bash",
 			...(elapsedMs === undefined ? {} : { elapsedMs }),

@@ -9,10 +9,12 @@ import {
 	presentBackground,
 	presentBash,
 	presentDisplayImage,
+	presentEdit,
 	presentRead,
 	presentVideoRead,
 	presentWrite,
 } from "../src/core/tools/presenters.ts";
+import { presentFind, presentGrep, presentLs } from "../src/core/tools/query-presenters.ts";
 import type { RunCodeDetails, RunCodeProgress } from "../src/core/tools/run-code.ts";
 import { presentRunCode } from "../src/core/tools/run-code-presenter.ts";
 import {
@@ -92,6 +94,77 @@ afterEach(() => {
 });
 
 describe("host-presented tool rows", () => {
+	it.each([
+		{
+			name: "read",
+			present: presentRead,
+			output: "secret\nsecond\n\n[8 more lines in file. Use offset=3 to continue.]",
+			count: "2 lines · [8 more lines in file]",
+			detail: "secret",
+		},
+		{ name: "write", present: presentWrite, output: "", count: "2 lines", detail: "secret" },
+		{ name: "edit", present: presentEdit, output: "", count: "+1 -1", detail: "added" },
+		{ name: "grep", present: presentGrep, output: "a.ts:1: secret", count: "1 match", detail: "secret" },
+		{ name: "find", present: presentFind, output: "a.ts\nb.ts", count: "2 files", detail: "b.ts" },
+		{ name: "ls", present: presentLs, output: "a.ts\nb.ts", count: "2 entries", detail: "b.ts" },
+		{
+			name: "ls",
+			present: presentLs,
+			output: Array.from({ length: 30 }, (_, i) => `file-${i}`).join("\n"),
+			count: "30 entries",
+			detail: "file-29",
+		},
+		{ name: "read", present: presentRead, output: "secret\n".repeat(25), count: "25 lines", detail: "secret" },
+	])("folds $name to $count and restores its payload on demand", ({ name, present, output, count, detail }) => {
+		const { component } = row(name, present, {
+			args: { path: "src", pattern: "*.ts", content: "secret\nsecond" },
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [{ type: "text", text: output }],
+				details: { diff: "-1 removed\n+1 added" },
+				isError: false,
+				partial: false,
+			},
+		});
+		const collapsed = text(component, 120);
+		expect(collapsed).not.toContain("\n");
+		expect(collapsed).toContain(count);
+		expect(collapsed).not.toContain(detail);
+		expect(component.expandable).toBe(true);
+		component.setExpanded(true);
+		expect(text(component)).toContain(detail);
+		component.setExpanded(false);
+		expect(text(component, 120)).toBe(collapsed);
+		component.dispose();
+	});
+
+	it("keeps diagnostics, empty search counts, truncation and replacement summaries visible", () => {
+		const input = {
+			args: { path: "file", content: "payload", pattern: "absent" },
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [{ type: "text", text: "No matches found" }],
+				details: { diagnostics: "Check types", searchIncomplete: true },
+				isError: false,
+				partial: false,
+			},
+		} as const;
+		const { component } = row("grep", presentGrep, input);
+		expect(text(component)).toContain("No matches found");
+		expect(text(component)).toContain("some files could not be searched");
+		expect(component.expandable).toBe(false);
+		component.dispose();
+		const write = row("write", presentWrite, input).component;
+		expect(text(write)).toContain("Check types");
+		expect(text(write)).not.toContain("payload");
+		update(write, () => ({ title: "Replacement", summary: [{ type: "code", key: "code", code: "custom" }] }), input);
+		expect(text(write)).toContain("custom");
+		expect(write.expandable).toBe(false);
+		write.dispose();
+	});
+
 	it("labels a growing write preview as generation until execution begins", () => {
 		const args = { path: "story.txt", content: "First line\nSecond line" };
 		const { component } = row("write", presentWrite, { args, argsComplete: false, state: "pending" });
@@ -391,6 +464,156 @@ describe("host-presented tool rows", () => {
 		short.dispose();
 	});
 
+	it.each(["", "one line", "one\ntwo\nthree\nfour\nfive\nsix"])(
+		"folds the command only after success and restores retained output: %j",
+		(output) => {
+			const args = { command: "echo hello", description: "Check greeting" };
+			const { component } = row("bash", presentBash, {
+				args,
+				argsComplete: true,
+				state: "running",
+				result: { isError: false, partial: true, content: [{ type: "text", text: "in progress" }] },
+			});
+			expect(text(component)).toContain("$ echo hello");
+			expect(text(component)).toContain("in progress");
+			expect(text(component)).not.toContain("passed");
+			update(component, presentBash, {
+				args,
+				argsComplete: true,
+				state: "done",
+				result: { isError: false, partial: false, content: [{ type: "text", text: output }] },
+			});
+			const final = {
+				presentation: component.presentation,
+				state: "done",
+				isError: false,
+				durationMs: 15_700,
+			} as const;
+			component.update(final);
+			const collapsed = text(component);
+			expect(collapsed).toMatch(/^⢾⡷ Check greeting · passed · \(15\.7s\).*to expand$/);
+			expect(collapsed).not.toContain("echo hello");
+			expect(collapsed).not.toContain("one");
+			expect(component.expandable).toBe(true);
+			component.setExpanded(true);
+			expect(text(component)).toContain("$ echo hello");
+			for (const line of output.split("\n")) expect(text(component)).toContain(line);
+			component.dispose();
+			const replay = new ToolCallRow("bash", { requestRender: vi.fn() } as unknown as TUI);
+			replay.update(final);
+			expect(text(replay)).toBe(collapsed);
+			replay.dispose();
+		},
+	);
+
+	it("keeps a failed command visible above its last three nonempty diagnostic rows", () => {
+		const long = `${"error ".repeat(70)}last`;
+		const { component } = row("bash", presentBash, {
+			args: { command: "make", description: "Check build" },
+			argsComplete: true,
+			state: "done",
+			result: {
+				isError: true,
+				partial: false,
+				content: [{ type: "text", text: `early\nsecond\nthird\n\n${long}\n\nCommand exited with code 2` }],
+			},
+		});
+		const narrow = text(component, 40).split("\n");
+		expect(narrow[0]).toContain("exit 2");
+		expect(narrow[1]).toContain("$ make");
+		expect(narrow).toHaveLength(5);
+		expect(narrow.at(-1)).toContain("last");
+		const wide = text(component, 600);
+		expect(wide).not.toContain("early");
+		expect(wide).toContain("second\n   third\n   error");
+		component.setExpanded(true);
+		expect(text(component)).toContain("early");
+		component.dispose();
+	});
+
+	it.each([
+		["Command aborted", "aborted"],
+		["Command timed out after 30 seconds", "timed out after 30s"],
+	])("preserves a silent failure: %s", (output, status) => {
+		const { component } = row("bash", presentBash, {
+			args: { command: "make" },
+			argsComplete: true,
+			state: "done",
+			result: { isError: true, partial: false, content: [{ type: "text", text: output }] },
+		});
+		expect(text(component, 24)).toContain(status);
+		expect(text(component)).toContain("$ make");
+		expect(text(component)).not.toContain("passed");
+		component.dispose();
+	});
+
+	it("does not report a background handoff as passed and keeps truncation warnings", () => {
+		const args = { command: "make", description: "Check build" };
+		const { component } = row("bash", presentBash, {
+			args,
+			argsComplete: true,
+			state: "done",
+			result: {
+				isError: false,
+				partial: false,
+				details: { job: { id: "job_1", tool: "bash", status: "running" } },
+				content: [
+					{
+						type: "text",
+						text: "Command produced no output for 300 seconds and is still running as background job job_1.",
+					},
+				],
+			},
+		});
+		expect(text(component)).toContain("moved to background");
+		expect(text(component)).not.toContain("passed");
+		update(component, presentBash, {
+			args,
+			argsComplete: true,
+			state: "done",
+			result: {
+				isError: false,
+				partial: false,
+				details: { fullOutputPath: "log.txt" },
+				content: [{ type: "text", text: "secret" }],
+			},
+		});
+		expect(text(component)).toContain("Full output: log.txt");
+		expect(text(component)).not.toContain("secret");
+		component.dispose();
+	});
+
+	it.each([
+		{ name: "write", present: presentWrite },
+		{ name: "grep", present: presentGrep },
+	])("previews the start of a $name failure, not its payload", ({ name, present }) => {
+		const { component } = row(name, present, {
+			args: { content: "payload", path: "a", pattern: "test" },
+			argsComplete: true,
+			state: "done",
+			result: { isError: true, partial: false, content: [{ type: "text", text: "first\n\nsecond\nthird\nfourth" }] },
+		});
+		expect(text(component).split("\n").slice(1)).toEqual(["   first", "   second", "   third"]);
+		component.setExpanded(true);
+		expect(text(component)).toContain("fourth");
+		if (name === "write") expect(text(component)).toContain("payload");
+		component.dispose();
+	});
+
+	it("shows a silent failed write without showing the rejected payload", () => {
+		const { component } = row("write", presentWrite, {
+			args: { path: "config", content: "rejected" },
+			argsComplete: true,
+			state: "done",
+			result: { isError: true, partial: false, content: [] },
+		});
+		expect(text(component)).toContain("failed");
+		expect(text(component)).not.toContain("rejected");
+		component.setExpanded(true);
+		expect(text(component)).toContain("rejected");
+		component.dispose();
+	});
+
 	it("hides a sub-second host duration once the call ended", () => {
 		const { component } = row("bash", presentBash, {
 			args: { command: "true" },
@@ -398,7 +621,9 @@ describe("host-presented tool rows", () => {
 			state: "done",
 			result: { content: [], isError: false, partial: false },
 		});
+		expect(text(component)).toContain("$ true · passed");
 		component.update({ presentation: component.presentation, state: "done", durationMs: 400 });
+		expect(text(component)).not.toContain("passed");
 		expect(text(component)).toContain("⢾⡷ $ true");
 		expect(text(component)).not.toContain("0.4s");
 		component.dispose();

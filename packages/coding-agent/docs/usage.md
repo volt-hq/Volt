@@ -14,6 +14,8 @@ The interface has four main areas:
 - **Editor** - where you type; border color indicates the current thinking level
 - **Footer** - working directory, session name, token/cache usage, prompt-cache expiry, cost, context usage, current model, and active Fast mode
 
+Consecutive tool calls and short thinking blocks appear together without blank rows. Successful reads, writes, edits, and file searches show counts instead of file contents, diffs, or listings. Warnings stay visible. Failed calls preview up to three rows of error output. Use Ctrl+O to expand or collapse tool details and Ctrl+T to hide or show thinking. In regular mode, these shortcuts also open `/transcript` if earlier rows are already in scrollback.
+
 The editor can be replaced temporarily by built-in UI such as `/settings` or by an extension's dialogs and forms.
 
 When the provider documents how long it retains the prompt cache, the footer counts down to expiry (`cache 4m`). `cache expired`, or `cache cold` after a model switch, means your next message resends the whole conversation without cache hits, which costs more tokens than usual. Providers that publish no retention window show no countdown. Where the provider supports it, Volt keeps the cache warm while work runs and for 15 minutes after it finishes, shown as `cache warm 12m` (see [prompt-cache keepalive](settings.md#prompt-cache)). After a response has sat idle for a minute, the transcript records how long the work took and when it finished, for example `Worked for 3m 12s · done 3:42 PM`.
@@ -156,7 +158,7 @@ Native `bash` and `subagent` spawning calls accept `background: true`. Volt retu
 
 The `description` is a short label for the job. Job lists, the work status, `jobs` cards, and completion notices show it instead of the raw command or task. Without one, the job is labeled by its command or task.
 
-`bash` requires `description` on every call, not only background ones, unless the `requireBashDescription` [setting](settings.md#shell) is `false`; then it is optional. A foreground call's card shows it as the title, with the command beneath it so you can always see what actually runs. For `subagent`, `description` is optional and applies only to background calls.
+`bash` requires `description` on every call, not only background ones, unless the `requireBashDescription` [setting](settings.md#shell) is `false`; then it is optional. In the terminal, a foreground call shows the command while it runs and if it fails. After success, the collapsed row shows the description (or the command if there's no description), the outcome, and the duration for calls lasting at least a second. Press Ctrl+O to see the command and retained output. For `subagent`, `description` is optional and applies only to background calls.
 
 A foreground `bash` command that produces no output for its silence timeout (`stallTimeout`, 300 seconds by default) is not killed while `jobs` is active. It keeps running as a background job, and the call returns only the handoff status and job ID, without partial output or its details. Use `jobs wait` to collect the final output after the original tool's result hooks have run. A moved command is not killed for further silence, but its wall-clock `timeout` still applies. Without `jobs`, or while the conversation already runs 8 jobs, the command is killed as hung.
 
