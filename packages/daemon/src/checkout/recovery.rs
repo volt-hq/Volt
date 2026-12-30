@@ -10,13 +10,17 @@ mod tests;
 
 use self::output::Output;
 use super::*;
-use crate::{instance, proof, wire, workers::Registry};
+use crate::{
+    instance, proof, wire,
+    workers::{
+        Registry,
+        jobs::{Step, checkpoint},
+    },
+};
 use std::{
     io::Read,
     path::PathBuf,
-    process::{Command, Stdio},
-    sync::mpsc,
-    thread,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -107,57 +111,17 @@ pub fn retained(record: &Value) -> bool {
 // One budget covers all Git probes and the session query, not one timeout
 // per command. Reject truncated or non-UTF8 observations, never log stderr.
 fn capture(cmd: &mut Command, deadline: Instant, quiet: bool) -> Result<String> {
-    if Instant::now() >= deadline {
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").ok_or("git_failed")?,
+    );
+    let output = process::capture(cmd, deadline, &std::sync::atomic::AtomicBool::new(false))?;
+    // Warnings can indicate an incomplete worktree listing.
+    if !output.status.success() || (quiet && !output.stderr.is_empty()) {
         return Err("git_failed");
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.env(
-            "SystemRoot",
-            std::env::var_os("SystemRoot").ok_or("git_failed")?,
-        )
-        .creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stderr(if quiet { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| "git_failed")?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take();
-    let (send, recv) = mpsc::channel();
-    thread::spawn(move || {
-        const LIMIT: usize = 1024 * 1024;
-        let mut text = String::new();
-        if stdout
-            .take(LIMIT as u64 + 1)
-            .read_to_string(&mut text)
-            .is_ok()
-            && text.len() <= LIMIT
-            // Warnings can indicate an incomplete worktree listing.
-            && stderr.is_none_or(|mut stream| matches!(stream.read(&mut [0]), Ok(0)))
-        {
-            let _ = send.send(text);
-        }
-    });
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                return recv
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|_| "git_failed");
-            }
-            Ok(Some(_)) => return Err("git_failed"),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("git_failed");
-            }
-        }
-    }
+    String::from_utf8(output.stdout).map_err(|_| "git_failed")
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +177,19 @@ impl<'a> Checkout<'a> {
         {
             return Err("ownership_changed");
         }
+        let checkout = Self {
+            path,
+            source,
+            branch,
+            deadline: Instant::now() + Duration::from_secs(30),
+            _leases: vec![lease(agent, path, false)?],
+        };
+        checkout.check_paths(records, index, quarantine)?;
+        Ok(checkout)
+    }
+
+    fn check_paths(&self, records: &[Value], index: usize, quarantine: &str) -> Result<()> {
+        let path = self.path;
         for (_, other) in records.iter().enumerate().filter(|(i, _)| *i != index) {
             for entry in [
                 other.string("path"),
@@ -229,13 +206,7 @@ impl<'a> Checkout<'a> {
                 }
             }
         }
-        Ok(Self {
-            path,
-            source,
-            branch,
-            deadline: Instant::now() + Duration::from_secs(30),
-            _leases: vec![lease(agent, path, false)?, lease(agent, quarantine, false)?],
-        })
+        Ok(())
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<String> {
@@ -699,6 +670,16 @@ fn park(
     };
     let tracked = inspect(path)?;
     let mut bound = checkout.bindings(agent, workers, record, &tracked)?;
+    checkpoint(Step::Archive(record.clone(), bound.clone()))?;
+    // Only eligible moves need a second permanent lock file. Keep the
+    // original lease throughout, including both host checkpoints.
+    let _destination = lease(agent, q, false)?;
+    checkout.check_paths(records, index, q)?;
+    require_absent(&quarantine)?;
+    checkout.identity(path, &common, &head)?;
+    let tracked = inspect(path)?;
+    bound = checkout.bindings(agent, workers, record, &tracked)?;
+    checkpoint(Step::Archive(record.clone(), bound.clone()))?;
     let pin = format!(
         "refs/volt/archives/{}/{head}",
         instance::digest(path.as_bytes())
@@ -730,10 +711,11 @@ fn park(
         return Err("ownership_changed");
     }
     require_absent(&quarantine)?;
-    persist(bound)?;
+    persist(bound.clone())?;
     checkout.identity(path, &common, &head)?;
     inspect(path)?;
     require_absent(&quarantine)?;
+    checkpoint(Step::Archive(bound.clone(), bound))?;
     checkout.git(source, &["worktree", "move", "--", path, q])?;
     checkout.identity(q, &common, &head)?;
     if output.is_some() {
@@ -778,6 +760,8 @@ pub fn restore(
     let common = a.string("commonDirectory").unwrap();
     let head = a.string("head").unwrap();
     let checkout = Checkout::acquire(agent, source, records, index, q)?;
+    let _destination = lease(agent, q, false)?;
+    checkout.check_paths(records, index, q)?;
     let path = checkout.path;
     let cold = require_absent(Path::new(path)).is_ok() && require_absent(Path::new(q)).is_ok();
     let restoring = a.get("restoring") == Some(&Value::Bool(true));
@@ -813,6 +797,7 @@ pub fn restore(
         }
         Ok(())
     };
+    checkpoint(Step::Restore(record.clone()))?;
     if cold && !restoring {
         preflight()?;
         let mut reserved = record.clone();

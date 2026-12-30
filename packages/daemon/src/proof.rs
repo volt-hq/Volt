@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::io;
 
 #[cfg(unix)]
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     use std::io::Read;
     let mut bytes = [0; N];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -12,7 +12,7 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 }
 
 #[cfg(windows)]
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(

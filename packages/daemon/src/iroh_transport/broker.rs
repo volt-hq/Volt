@@ -455,14 +455,7 @@ impl Host {
             list.retain(|e| e.string("endpointId") != endpoint.string("endpointId"));
             let mut new = endpoint.clone();
             if let Some(node) = claim.string("clientNodeId") {
-                if new.string("nodeId") != Some(node)
-                    || !self
-                        .state
-                        .devices
-                        .clients()
-                        .iter()
-                        .any(|c| c.string("nodeId") == Some(node))
-                {
+                if new.string("nodeId") != Some(node) || !self.state.devices.is_paired(node) {
                     new.set("revocationPending", true);
                 } else {
                     for old in list.iter_mut().filter(|e| e.string("nodeId") == Some(node)) {

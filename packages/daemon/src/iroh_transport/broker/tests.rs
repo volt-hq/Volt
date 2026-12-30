@@ -318,6 +318,48 @@ fn hold_removal(host: &mut Host, expected: &Value) -> impl FnOnce(&mut Host, Val
 }
 
 #[test]
+fn device_enrollment_keeps_only_the_approved_active_endpoint() {
+    for (paired_now, matches) in [(true, true), (true, false), (false, true)] {
+        let (_root, mut host) = fixture();
+        let revoke = paired(&mut host);
+        let node = revoke.string("clientNodeId").unwrap();
+        let old = endpoints(&host.state.settings)[0].clone();
+        host.create_claim(Some(node)).unwrap();
+        let mut claim = host.state.settings.get(CLAIM).unwrap().clone();
+        claim.set("claimId", "n".repeat(24));
+        claim.set("expiresAt", now() + 300_000);
+        host.state.setting(CLAIM, claim).unwrap();
+        if !paired_now {
+            host.state.devices.apply(&revoke, now()).unwrap();
+        }
+        let mut new = old.clone();
+        new.set("claimId", "n".repeat(24));
+        new.set("endpointId", "f".repeat(24));
+        if !matches {
+            new.set("nodeId", "d".repeat(64));
+        }
+        let reply = object! {"credential":host.state.settings.get(CREDENTIAL).unwrap().clone(),
+        "endpoint":new.clone(), "refreshAt":now()+200_000};
+        assert!(host.settle_broker(Action::Exchange(Instant::now()), &reply));
+        host.state = State::load(&host.instance.dir).unwrap();
+        host.phones.tickets.connected = true;
+        host.tick_broker();
+        assert!(host.state.settings.get(CLAIM).is_none());
+        let (keep, mut remove) = if paired_now && matches {
+            (new, old)
+        } else {
+            (old, new)
+        };
+        remove.set("revocationPending", true);
+        host.tick_broker();
+        hold_removal(&mut host, &remove)(&mut host, object! {"status":"removed"});
+        host.tick_broker();
+        assert!(host.phones.broker.job.is_none());
+        assert!(endpoints(&State::load(&host.instance.dir).unwrap().settings) == [keep]);
+    }
+}
+
+#[test]
 fn revoke_waits_for_each_attempt_but_not_retry_backoff() {
     let (_root, mut host) = fixture();
     let mut next = control(&mut host);

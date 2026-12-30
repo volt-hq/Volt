@@ -388,8 +388,7 @@ fn loopback_iroh_publishes_v1_state_and_cancels_owned_tickets() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn pairs_a_phone_rechecks_each_stream_and_disconnects_on_revoke() {
-    let mut f = Fixture::new("phone");
-    fs::create_dir(f.root.join("workspace")).unwrap();
+    let mut f = gated_checkout("phone");
     f.daemon = Some(
         f.command()
             .env("VOLT_IROH_RELAY_MODE", "disabled")
@@ -622,6 +621,17 @@ fn forks_the_stored_active_branch_and_binds_the_checkout_585() {
     f.start();
     f.client("fork-reopen");
     f.stopped();
+}
+
+#[test]
+fn hosted_session_does_not_shadow_another_store() {
+    let mut f = Fixture::new("stores");
+    fs::create_dir(f.root.join("workspace")).unwrap();
+    for scenario in ["stores", "stores-reopen"] {
+        f.start();
+        f.client(scenario);
+        f.stopped();
+    }
 }
 
 #[test]
@@ -971,6 +981,40 @@ fn git_fixture(case: &str) -> Fixture {
         assert!(result.status.success(), "{result:?}");
     }
     f
+}
+
+fn gated_checkout(case: &str) -> Fixture {
+    let f = git_fixture(case);
+    let hooks = f.root.join("workspace/.git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+set -e
+gate=$(git rev-parse --git-common-dir)
+touch "$gate/started"
+while test ! -f "$gate/released"; do sleep 0.05; done
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f
+}
+
+#[test]
+fn shutdown_drains_authorized_checkout_and_cancels_waiters() {
+    let mut f = gated_checkout("checkout-stop");
+    f.start();
+    f.client("checkout-stop");
+    f.stopped();
+    let data = fs::read_to_string(f.root.join("agent/daemon/state.json")).unwrap();
+    assert!(data.contains(r#""id":"gated""#));
+    assert!(!data.contains("cancelled"));
 }
 
 // daemon-worktree-manager.test.ts: removal and pinning share one OS lock;

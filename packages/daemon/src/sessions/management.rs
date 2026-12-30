@@ -133,6 +133,20 @@ impl Host {
                 );
             }
             failure(id, false, "invalid_input", "invalid_input", None)
+        } else if name == "worktrees" && query && input.only(&[]) {
+            return self.queue_remote(request, ws, input.clone(), true);
+        } else if name == "create_worktree"
+            && !query
+            && input.only(&["worktreeName", "branch", "baseRef", "workingDirectory"])
+            && input
+                .fields()
+                .is_some_and(|fields| fields.values().all(|v| v.text().is_some()))
+            && input.string("worktreeName").is_none_or(state::valid_id)
+            && input
+                .string("workingDirectory")
+                .is_none_or(valid_working_directory)
+        {
+            return self.queue_remote(request, ws, input.clone(), false);
         } else {
             match self.workspace_operation(&request, &ws, name, input) {
                 Err(code) if matches!(code.as_str(), "invalid_input" | "session_mismatch") => {
@@ -145,6 +159,45 @@ impl Host {
                 }
             }
         };
+        self.management_reply(request, query, result);
+    }
+    pub(crate) fn remote_checkout_reply(
+        &self,
+        request: Request,
+        query: bool,
+        result: Result<Value, &'static str>,
+    ) {
+        if request.current(self).is_none() {
+            return request.send(self, None);
+        }
+        let id = request.query_id.as_str();
+        if !query {
+            let details = match &result {
+                Ok(tree) => {
+                    object! {"worktreeId":tree.string("id").unwrap(),"branch":tree.string("branch").unwrap()}
+                }
+                Err(_) => object! {},
+            };
+            request.audit_management(
+                self,
+                "worktree_created",
+                details,
+                result.as_ref().err().copied(),
+            );
+        }
+        let response = match result {
+            Err(code) => failure(id, query, "failed", code, None),
+            Ok(Value::Array(trees)) if query => {
+                object! {"type":"result","queryId":id,"data":object!{"worktrees":trees.iter().map(|t|summary(self,t)).collect::<Vec<_>>() }}
+            }
+            Ok(tree) => {
+                object! {"type":"accepted","intentId":id,"ordinals":vec![],"result":object!{"worktree":summary(self,&tree)}}
+            }
+        };
+        self.management_reply(request, query, response);
+    }
+    fn management_reply(&self, request: Request, query: bool, result: Value) {
+        let id = &request.query_id;
         let result = if result.to_string().len() > FRAME_BYTES {
             failure(
                 id,
@@ -210,6 +263,9 @@ impl Host {
                 if name != workspace {
                     return Err("session_mismatch".into());
                 }
+                if self.workers.checkouts.busy() {
+                    return Err("worktree_busy".into());
+                }
                 let mut details = object! {};
                 let result = self.state.remove_with_details(workspace, &mut details);
                 if let Ok(removed) = &result {
@@ -233,41 +289,6 @@ impl Host {
                 );
                 result?;
                 Ok(object! {"workspaceName":workspace,"unregistered":true})
-            }
-            "worktrees" if input.only(&[]) => {
-                let trees = self
-                    .state
-                    .trees(Some(workspace), &self.workers.command)
-                    .ok_or("workspace_unregistered")?;
-                Ok(object! {"worktrees":trees.iter().map(|t| summary(self,t)).collect::<Vec<_>>()})
-            }
-            "create_worktree"
-                if input.only(&["worktreeName", "branch", "baseRef", "workingDirectory"]) =>
-            {
-                if input.fields().unwrap().values().any(|v| v.text().is_none())
-                    || input
-                        .string("worktreeName")
-                        .is_some_and(|id| !state::valid_id(id))
-                    || input
-                        .string("workingDirectory")
-                        .is_some_and(|path| !valid_working_directory(path))
-                {
-                    return Err("invalid_input".into());
-                }
-                let result = self.create_remote_tree(ws, input);
-                let details = match &result {
-                    Ok(tree) => {
-                        object! {"worktreeId":tree.string("id").unwrap(),"branch":tree.string("branch").unwrap()}
-                    }
-                    Err(_) => object! {},
-                };
-                request.audit_management(
-                    self,
-                    "worktree_created",
-                    details,
-                    result.as_ref().err().copied(),
-                );
-                Ok(object! {"worktree":summary(self, &result?)})
             }
             "register_push_target" => {
                 let node = request.auth.node.as_str();
@@ -372,7 +393,12 @@ impl Host {
         }
     }
 
-    fn create_remote_tree(&mut self, ws: &Workspace, input: &Value) -> Result<Value, &'static str> {
+    pub(crate) fn create_remote_tree(
+        state: &mut state::State,
+        workers: &crate::workers::Registry,
+        ws: &Workspace,
+        input: &Value,
+    ) -> Result<Value, &'static str> {
         let mut command = object! {"type":"worktree_create","workspaceName":ws.name.as_str()};
         for key in ["worktreeName", "branch", "baseRef"] {
             if let Some(value) = input.string(key) {
@@ -387,18 +413,18 @@ impl Host {
             path.extend(relative.split('/'));
         }
         let cwd = path.to_str().ok_or("invalid_working_directory")?;
-        if state::directory(cwd).as_deref() != Some(cwd) || self.state.checkout(cwd).is_some() {
+        if state::directory(cwd).as_deref() != Some(cwd) || state.checkout(cwd).is_some() {
             return Err("invalid_working_directory");
         }
-        let source = self.state.repository(ws, cwd)?;
-        self.state.provision_for(
+        let source = state.repository(ws, cwd)?;
+        state.provision_for(
             &command,
             Some(checkout::WorkerOrigin {
                 source: &source,
                 reuse_branch: false,
                 creator: None,
             }),
-            &self.workers,
+            workers,
         )
     }
 }

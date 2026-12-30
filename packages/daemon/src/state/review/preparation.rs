@@ -13,7 +13,7 @@ use crate::{
 use std::{fs::File, thread};
 
 pub struct Preparation {
-    request: Request,
+    pub(crate) request: Request,
     review: Review,
     // Queued prepares count against the same admission limit but hold no leases.
     task: Option<thread::JoinHandle<Option<Value>>>,
@@ -75,6 +75,7 @@ enum Step {
 }
 
 enum Next {
+    Capacity,
     Run(Value),
     Reply(Value),
 }
@@ -260,7 +261,10 @@ impl Host {
             return request.send(self, Some(denied));
         } else if !valid(&input, operation) {
             Err("invalid_input")
-        } else if self.reviews.len() >= 4 {
+        } else if self.reviews.len() >= 4
+            || self.workers.checkouts.busy()
+            || self.workers.checkouts.review_pending()
+        {
             Err("unavailable")
         } else {
             let mut review = Review {
@@ -311,6 +315,24 @@ impl Host {
                 object! {"type":"accepted","intentId":id,"ordinals":vec![],"result":data}
             }
             Ok((_, Next::Reply(data))) => object! {"type":"result","queryId":id,"data":data},
+            Ok((review, Next::Capacity)) => {
+                let ws = self
+                    .state
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.generation == request.auth.generation)
+                    .unwrap()
+                    .clone();
+                return self.queue_review_capacity(
+                    ws,
+                    Preparation {
+                        request,
+                        review,
+                        task: None,
+                        control: None,
+                    },
+                );
+            }
             Ok((review, Next::Run(input))) => {
                 let command = self.workers.command.clone();
                 let agent = self.instance.dir.parent().unwrap().to_owned();
@@ -331,6 +353,33 @@ impl Host {
         request.send(self, Some(frame));
     }
 
+    pub(crate) fn review_capacity_ready(
+        &mut self,
+        pending: Preparation,
+        result: Result<(), &'static str>,
+    ) {
+        let Preparation {
+            request, review, ..
+        } = pending;
+        let Some((ws, _)) = request.current(self) else {
+            return request.send(self, None);
+        };
+        let next = result.and_then(|()| {
+            let Step::Create(place) = &review.step else {
+                return Err(FAILED);
+            };
+            if !review.current(&self.state, ws) || !review.available(self, ws, place) {
+                return Err(STALE);
+            }
+            if at_capacity(&self.state, ws) {
+                return Err("worktree_limit_reached");
+            }
+            Ok(Next::Run(
+                object! {"operation":"create","placement":place.clone()},
+            ))
+        });
+        self.dispatch_review(request, review.operation, next.map(|next| (review, next)));
+    }
     pub fn finish_reviews(&mut self) {
         for i in 0..self.reviews.len() {
             let Some(mut control) = self.reviews[i].control.take() else {
@@ -365,6 +414,10 @@ impl Host {
                 .as_ref()
                 .is_some_and(|task| !task.is_finished())
             {
+                self.reviews.push(pending);
+                continue;
+            }
+            if pending.task.is_none() && self.workers.checkouts.review_pending() {
                 self.reviews.push(pending);
                 continue;
             }
@@ -733,14 +786,11 @@ impl Review {
                 self.leases.clear();
                 checkout::prepare_destination(Path::new(cwd))?;
                 self.leases.push(checkout::lease(agent, cwd, false)?);
-                if at_capacity(&host.state, ws)
-                    && (!host.state.sweep_expired(&host.workers, Some(&ws.name))
-                        || at_capacity(&host.state, ws))
-                {
-                    return Err("worktree_limit_reached");
-                }
                 let input = object! {"operation":"create","placement":placement.clone()};
                 self.step = Step::Create(placement.clone());
+                if at_capacity(&host.state, ws) {
+                    return Ok(Next::Capacity);
+                }
                 Ok(Next::Run(input))
             }
             Step::Create(place) => {

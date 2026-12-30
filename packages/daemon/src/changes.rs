@@ -115,28 +115,26 @@ fn generated_review_branch(common: &str, branch: &str) -> bool {
     if suffix.len() != 24 || !hex(suffix) {
         return false;
     }
-    crate::environment::command("git")
-        .current_dir(common)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_NAMESPACE")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/volt/reviews/review-{suffix}/head"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    checkout::run_command(
+        crate::environment::command("git")
+            .current_dir(common)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/volt/reviews/review-{suffix}/head"),
+            ]),
+    )
+    .is_ok_and(|output| output.status.success())
 }
 fn watched(c: &Value) -> bool {
     c.string("resolutionState") == Some("resolved")

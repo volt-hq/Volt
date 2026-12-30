@@ -351,6 +351,53 @@ fn revoke_waits_for_process_exit_not_its_announcement() {
 }
 
 #[test]
+fn checkout_drain_distinguishes_failed_open_from_unreleased_writer() {
+    for (ready, release) in [(false, false), (true, true), (true, false)] {
+        let mut f = Fixture::new();
+        f.ready("s1");
+        f.open("s2");
+        assert_eq!(f.message().string("type"), Some("worker_open"));
+        f.registry.close_conversation(&f.peers, 1, "s2");
+        assert_eq!(f.message().string("code"), Some("not_hosted"));
+        let close = f.message();
+        let kind = if ready {
+            "worker_ready"
+        } else {
+            "worker_open_failed"
+        };
+        let reply = f.report(object! {"type":kind,"id":"late","sessionId":"s2"});
+        assert_eq!(reply.string("type"), Some("ok"));
+        let ack=f.report(object!{"type":"worker_close_result","id":"ack","closeId":close.string("closeId").unwrap(),"outcome":"closed"});
+        f.peers[&1].send(object! {"type":"barrier"});
+        assert_eq!(f.message().string("type"), Some("barrier"));
+        if ready {
+            assert_eq!(ack.string("type"), Some("ok"));
+            assert_eq!(f.registry.workers[0].sessions.len(), 2);
+            let failed =
+                f.report(object! {"type":"worker_open_failed","id":"duplicate","sessionId":"s2"});
+            assert_eq!(failed.string("type"), Some("error"));
+            f.registry.workers[0].sessions[1]
+                .closing
+                .as_mut()
+                .unwrap()
+                .1 -= OPEN_TIMEOUT;
+            if release {
+                let released =
+                    f.report(object! {"type":"worker_released","id":"released","sessionId":"s2"});
+                assert_eq!(released.string("type"), Some("ok"));
+            }
+        }
+        f.tick();
+        if ready && !release {
+            assert_eq!(f.message().string("type"), Some("worker_stop"));
+        } else {
+            assert!(f.registry.hosts(1, "s1"));
+            assert_eq!(f.registry.workers[0].sessions.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn forced_group_close_replaces_retention_once_1495() {
     let mut f = closing();
     let generation = f.registry.workers[0].workspace.generation;

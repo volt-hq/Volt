@@ -103,6 +103,27 @@ impl Fixture {
         }
     }
     fn report(&mut self, req: Value) -> Value {
+        if req
+            .string("type")
+            .is_some_and(|kind| kind.starts_with("worker_worktree_"))
+        {
+            let mut host = self.take_host();
+            host.peers.get_mut(&1).unwrap().role = Some("worker".into());
+            host.request(1, req);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                host.poll_checkouts();
+                if !host.workers.checkouts.busy() {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.state = host.state;
+            self.registry = host.workers;
+            self.peers = host.peers;
+            return self.message();
+        }
         self.registry
             .report(&mut self.state, &mut self.changes, &self.peers, 1, &req)
     }
@@ -457,6 +478,46 @@ fn compatible_launch_shares_the_first_worker_within_the_budget() {
 }
 
 #[test]
+fn pending_and_claimed_sessions_must_match_the_requested_store() {
+    let mut f = Fixture::new();
+    let wrong = f.root.join("workspace");
+    let mut request = f.open_request("s1");
+    request.set(
+        "target",
+        object! {"kind":"session","sessionId":"s1","sessionDir":wrong.to_str().unwrap()},
+    );
+    f.registry
+        .open(&f.instance, &mut f.state, &f.peers, 1, &request)
+        .unwrap_or_else(|e| panic!("{e}"));
+    f.ready("s1");
+    assert_eq!(f.message().string("code"), Some("conversation_in_use"));
+    let session = &mut f.registry.workers[0].sessions[0];
+    let mut reference = session.reference("s1").unwrap().clone();
+    reference.set("sessionId", "child");
+    session.claims.push(Claim {
+        id: "child".into(),
+        active: false,
+        reference: Some(reference),
+    });
+    request.set(
+        "target",
+        object! {"kind":"session","sessionId":"child","sessionDir":wrong.to_str().unwrap()},
+    );
+    for closing in [false, true] {
+        if closing {
+            f.registry.workers[0].sessions[0].closing =
+                Some(("close".into(), Instant::now(), false));
+        }
+        let denied = f
+            .registry
+            .open(&f.instance, &mut f.state, &f.peers, 1, &request)
+            .unwrap_err();
+        assert_eq!(denied.string("code"), Some("conversation_in_use"));
+        assert!(f.registry.waiting.is_empty());
+    }
+}
+
+#[test]
 fn routed_timeout_only_closes_that_group() {
     let mut f = Fixture::new();
     f.ready("s1");
@@ -471,6 +532,18 @@ fn routed_timeout_only_closes_that_group() {
     assert_eq!(close.string("type"), Some("worker_close"));
     assert_eq!(close.string("sessionId"), Some("s2"));
     assert!(close.get("force") == Some(&Value::Bool(true)));
+    let ack = f.report(object!{"type":"worker_close_result","id":"ack","closeId":close.string("closeId").unwrap(),"outcome":"closed"});
+    assert_eq!(ack.string("type"), Some("ok"));
+    f.registry.workers[0].sessions[1]
+        .closing
+        .as_mut()
+        .unwrap()
+        .1 -= OPEN_TIMEOUT;
+    let failed = f.report(object! {"type":"worker_open_failed","id":"failed","sessionId":"s2"});
+    assert_eq!(failed.string("type"), Some("ok"));
+    f.tick();
+    assert!(f.registry.hosts(1, "s1"));
+    assert_eq!(f.registry.workers[0].sessions.len(), 1);
 }
 
 #[test]

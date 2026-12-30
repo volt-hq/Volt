@@ -30,8 +30,8 @@ pub(super) fn failure_outcome(code: &str) -> &'static str {
 // Only one lookup/create for a session ID may be in flight. A fresh pairing
 // also waits for the prior phone writer to release the exact log it resolved.
 pub(super) struct Deferred {
-    open: Conversation,
-    requested: Option<String>,
+    pub(super) open: Conversation,
+    pub(super) requested: Option<String>,
     policy: Value,
     replacing: Option<Value>,
 }
@@ -261,9 +261,11 @@ impl Registry {
     }
 
     pub fn reserved(&self, sid: &str) -> bool {
-        self.deferred_phones
-            .iter()
-            .any(|p| p.requested.as_deref() == Some(sid))
+        self.checkouts.restoring(sid)
+            || self
+                .deferred_phones
+                .iter()
+                .any(|p| p.requested.as_deref() == Some(sid))
             || self
                 .preparing
                 .iter()
@@ -305,7 +307,7 @@ impl Registry {
         }
     }
 
-    fn start_phone(&mut self, instance: &Instance, state: &State, pending: Deferred) {
+    pub(super) fn start_phone(&mut self, instance: &Instance, state: &State, pending: Deferred) {
         if pending.open.cancelled() {
             return;
         }
@@ -317,9 +319,11 @@ impl Registry {
         }
         if self.preparing.len() >= MAX_PREPARATIONS
             || pending.requested.as_deref().is_some_and(|sid| {
-                self.preparing
-                    .iter()
-                    .any(|p| p.requested.as_deref() == Some(sid))
+                self.checkouts.restoring(sid)
+                    || self
+                        .preparing
+                        .iter()
+                        .any(|p| p.requested.as_deref() == Some(sid))
                     || self.workers.iter().any(|worker| {
                         worker.sessions.iter().any(|s| {
                             s.owns(sid) && (s.closing.is_some() || worker.stopping.is_some())
@@ -635,6 +639,24 @@ impl Registry {
                     cwd: cwd.to_owned(),
                 };
                 let launch = derived.cloned();
+                if selection == "resumed"
+                    && launch.is_none()
+                    && placement
+                        .tree
+                        .is_some_and(|tree| tree.get("checkoutArchive").is_some())
+                {
+                    self.checkouts.phone_resume(
+                        state,
+                        stored,
+                        Deferred {
+                            open,
+                            requested: Some(sid.to_owned()),
+                            policy: prep.policy,
+                            replacing: Some(reference.clone()),
+                        },
+                    );
+                    continue;
+                }
                 if selection != "resumed"
                     || (launch.is_none() && state.prepare_checkout(cwd, &stored, self).is_err())
                 {
@@ -793,6 +815,7 @@ impl Registry {
                 id: sid.to_owned(),
                 spec,
                 dispatched: true,
+                opening: true,
                 pending: None,
                 phone_clients: HashSet::from([open.auth.node.clone()]),
                 phone_drain: None,

@@ -146,6 +146,92 @@ fn review_checkout_never_becomes_the_project_for_a_new_worker() {
 }
 
 #[test]
+#[ignore = "runs 13 real Git retention passes over seven worktrees"]
+fn dirty_sweeps_keep_locks_stable_and_status_responsive() {
+    let mut f = Fixture::new();
+    f.ready("s1");
+    repository(&f.root.join("workspace"));
+    let mut host = f.take_host();
+    let mut edits = vec![];
+    for i in 0..7 {
+        let tree=host.state.provision(&object!{"type":"worktree_create","workspaceName":"workspace","worktreeName":format!("dirty-{i}")}).unwrap();
+        let path = Path::new(tree.string("path").unwrap()).join("mine");
+        fs::write(&path, "user edit").unwrap();
+        edits.push(path);
+    }
+    let state_path = f.instance.dir.join("state.json");
+    let mut snapshot = wire::parse(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let Some(Value::Array(mut records)) = snapshot.get("worktrees").cloned() else {
+        unreachable!()
+    };
+    for record in &mut records {
+        record.set("createdAt", 1i64);
+    }
+    snapshot.set("worktrees", records);
+    instance::publish(&state_path, &snapshot).unwrap();
+    host.state = State::load(&f.instance.dir).unwrap();
+    let locks = f.instance.dir.parent().unwrap().join("worktree-locks");
+    for sweep in 1..=13 {
+        host.schedule_sweep();
+        host.poll_checkouts();
+        assert!(host.workers.checkouts.busy());
+        host.schedule_sweep();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while host.workers.checkouts.busy() {
+            let start = Instant::now();
+            host.request(1, object! {"type":"status","id":"probe"});
+            assert_eq!(f.message().string("type"), Some("status_result"));
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            host.poll_checkouts();
+        }
+        assert_eq!(fs::read_dir(&locks).unwrap().count(), 7, "sweep {sweep}");
+        let audit = fs::read_to_string(f.instance.dir.join("audit.jsonl")).unwrap();
+        assert_eq!(
+            audit.matches("worktree_retention_skipped").count(),
+            sweep * 7
+        );
+        for edit in &edits {
+            assert_eq!(fs::read_to_string(edit).unwrap(), "user edit");
+        }
+    }
+    f.registry = host.workers;
+}
+
+#[test]
+fn stale_checkout_publication_preserves_live_state() {
+    let mut f = Fixture::new();
+    f.ready("s1");
+    let path = f.root.join("workspace");
+    repository(&path);
+    let request = create(path.to_str().unwrap(), "original");
+    let created = f.report(request);
+    let root = created.get("worktree").unwrap().string("path").unwrap();
+    let record = f.state.checkout(root).unwrap().clone();
+    let mut ws = f.state.workspaces[0].clone();
+    ws.generation += 1;
+    assert_eq!(
+        f.state.publish_tree(&ws, Some(&record), None),
+        Err("workspace_unregistered")
+    );
+    ws.generation -= 1;
+    f.state.runtime_disposed(&ws, "s1", Some(root));
+    assert_eq!(
+        f.state.publish_tree(&ws, Some(&record), None),
+        Err("worktree_busy")
+    );
+    assert!(
+        State::load(&f.instance.dir)
+            .unwrap()
+            .checkout(root)
+            .unwrap()
+            .get("inactiveAt")
+            .is_some()
+    );
+}
+
+#[test]
 fn creator_and_pins_are_scoped_to_the_worker() {
     let mut f = Fixture::new();
     f.ready("s1");

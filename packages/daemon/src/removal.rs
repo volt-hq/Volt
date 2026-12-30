@@ -24,7 +24,7 @@ pub struct Removal {
 }
 
 impl Caller {
-    fn reply(
+    pub(crate) fn reply(
         self,
         host: &Host,
         workspace: &str,
@@ -80,7 +80,10 @@ impl Host {
         if matches!(caller, Caller::Phone(_)) && !self.state.phone_tree(ws, record) {
             return caller.reply(self, workspace, tree, force, Err("worktree_not_found"));
         }
-        if self.removals.iter().any(|r| r.record == *record) {
+        if self.workers.checkouts.full()
+            || self.removals.len() >= 16
+            || self.removals.iter().any(|r| r.record == *record)
+        {
             return caller.reply(self, workspace, tree, force, Err("worktree_busy"));
         }
         if force {
@@ -103,9 +106,7 @@ impl Host {
                 return;
             }
         }
-        let command = object! {"type":"worktree_remove","workspaceName":workspace,"worktreeId":tree,"force":force};
-        let result = self.state.remove_checkout(&command, &self.workers);
-        caller.reply(self, workspace, tree, force, result.map(|()| (0, 0)));
+        self.queue_removal(caller, ws.clone(), record.clone(), force, 0, 0);
     }
 
     pub fn finish_removals(&mut self) {
@@ -141,10 +142,22 @@ impl Host {
             } else {
                 // Recheck reservations, unrelated ID-only bindings and on-disk
                 // identity under the exclusive lease, not just the snapshot.
-                let command = object! {"type":"worktree_remove","workspaceName":workspace,"worktreeId":tree,"force":true};
-                self.state
-                    .remove_checkout(&command, &self.workers)
-                    .map(|()| (removal.runtimes, removal.streams))
+                let ws = self
+                    .state
+                    .workspaces
+                    .iter()
+                    .find(|w| w.generation == removal.generation)
+                    .unwrap()
+                    .clone();
+                self.queue_removal(
+                    removal.caller,
+                    ws,
+                    removal.record,
+                    true,
+                    removal.runtimes,
+                    removal.streams,
+                );
+                continue;
             };
             removal.caller.reply(self, workspace, tree, true, result);
         }

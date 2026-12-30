@@ -2,6 +2,8 @@
 //! registered workspace generation and serializes admission through publication.
 //! Archive and restore never discard a checkout left by a failed save.
 mod listing;
+mod process;
+pub(crate) use process::run as run_command;
 mod recovery;
 use crate::{
     instance::private_dir,
@@ -102,21 +104,21 @@ fn adopted_id(path: &str, used: &HashSet<&str>) -> String {
 // The daemon can have been launched from a different Git checkout. Do not
 // inherit a hook's repository, worktree, object store or index selection.
 fn run_git(cwd: &str, args: &[&str]) -> Result<String, &'static str> {
-    let output = crate::environment::command("git")
-        .current_dir(cwd)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_NAMESPACE")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("LC_ALL", "C")
-        .args(args)
-        .output()
-        .map_err(|_| "git_failed")?;
+    let output = run_command(
+        crate::environment::command("git")
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("LC_ALL", "C")
+            .args(args),
+    )?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
         return Err(if error.contains("not a git repository") {
@@ -455,6 +457,7 @@ pub fn provision(
     }) {
         return Err("worktree_exists");
     }
+    use crate::workers::jobs::{Step, checkpoint};
     let recorded_base = base.map(str::to_owned).or_else(|| default_base(source));
     if !adopt {
         let reuse = origin.as_ref().is_some_and(|o| o.reuse_branch)
@@ -468,7 +471,9 @@ pub fn provision(
                 ],
             )
             .is_ok();
+        checkpoint(Step::Create(id.clone(), path.clone()))?;
         prepare_destination(Path::new(&path))?;
+        crate::workers::jobs::reserve_destination(agent, &path)?;
         if reuse {
             run_git(
                 source,
@@ -491,6 +496,9 @@ pub fn provision(
         if directory(&path).as_ref() != Some(&path) {
             return Err("git_failed");
         }
+    } else {
+        crate::workers::jobs::reserve_destination(agent, &path)?;
+        checkpoint(Step::Create(id.clone(), path.clone()))?;
     }
     let mut record = object! {"id":id, "workspaceName":workspace_name, "path":path,
     "branch":branch, "createdAt":now, "sessionIds":vec![]};
@@ -551,6 +559,56 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap().trim_end().into()
+    }
+
+    #[test]
+    fn bounded_git_handles_hooks_pipe_inheritance_and_output_limits() {
+        use std::{
+            sync::atomic::AtomicBool,
+            time::{Duration, Instant},
+        };
+        let f = Fixture::new();
+        let cwd = f.repo.to_str().unwrap();
+        assert_eq!(
+            run_git(f.root.to_str().unwrap(), &["status"]),
+            Err("not_a_git_repository")
+        );
+        let hook = f.repo.join(".git/hooks");
+        fs::create_dir_all(&hook).unwrap();
+        let script = hook.join("post-checkout");
+        fs::write(&script, "#!/bin/sh\necho started > ran\nsleep 15\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd)
+            .args(["-c", "core.hooksPath=.git/hooks", "checkout", "main"]);
+        assert!(process::capture(&mut cmd, start + Duration::from_secs(2), &cancelled).is_err());
+        assert!(f.repo.join("ran").exists());
+        for alias in [
+            "!sleep 15 >&2 &",
+            "!yes x | head -c 1200000",
+            "!yes y | head -c 1200000 >&2",
+        ] {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(cwd)
+                .args(["-c", &format!("alias.probe={alias}"), "probe"]);
+            assert!(
+                process::capture(
+                    &mut cmd,
+                    Instant::now() + Duration::from_secs(2),
+                    &cancelled
+                )
+                .is_err(),
+                "{alias}"
+            );
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+        assert_eq!(run_git(cwd, &["branch", "--show-current"]).unwrap(), "main");
     }
 
     impl Fixture {

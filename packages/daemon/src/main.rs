@@ -233,6 +233,17 @@ impl Host {
                 }
                 return;
             }
+            if matches!(
+                request.string("type"),
+                Some(
+                    "worker_worktree_create"
+                        | "worker_worktree_list"
+                        | "worker_worktree_restore"
+                        | "worker_worktree_remove"
+                )
+            ) {
+                return self.checkout_request(from, request, true);
+            }
             return peer.send(self.workers.report(
                 &mut self.state,
                 &mut self.changes,
@@ -328,28 +339,21 @@ impl Host {
                     Ok(reply) => self.drain_access(from, request, reply, targets),
                 }
             }
+            Some(
+                "worktree_prune" | "workspace_unregister" | "workspace_register" | "worktree_bind",
+            ) if self.workers.checkouts.busy() => {
+                peer.send(error(id, "worktree_busy", "Checkout operation in progress"))
+            }
             Some("worktree_prune") => peer.send(
                 self.state
                     .prune(&request)
                     .unwrap_or_else(|code| error(id, code, "Could not prune checkouts")),
             ),
             Some("worktree_create" | "worktree_adopt") => {
-                match self.state.provision_for(&request, None, &self.workers) {
-                    Ok(tree) => {
-                        peer.send(object! {"type":"worktree_result","id":id,"worktree":tree})
-                    }
-                    Err(code) => peer.send(error(id, code, "Could not provision checkout")),
-                }
+                self.checkout_request(from, request, false)
             }
             Some("worktree_restore") if request.only(&["type", "id", "path", "sessionRef"]) => {
-                match self.state.pin_checkout(&request, &self.workers) {
-                    Ok((path, lease)) => {
-                        let peer = self.peers.get_mut(&from).unwrap();
-                        peer.checkouts.insert(path, lease);
-                        peer.send(object! {"type":"ok","id":id});
-                    }
-                    Err(code) => peer.send(error(id, code, "Could not pin checkout")),
-                }
+                self.checkout_request(from, request, false)
             }
             Some("worktree_remove")
                 if request.only(&["type", "id", "workspaceName", "worktreeId", "force"]) =>
@@ -385,15 +389,7 @@ impl Host {
                 {
                     return peer.send(invalid());
                 }
-                match self
-                    .state
-                    .trees(request.string("workspaceName"), &self.workers.command)
-                {
-                    Some(trees) => {
-                        peer.send(object! {"type":"worktrees_result","id":id,"worktrees":trees})
-                    }
-                    None => peer.send(error(id, "not_found", "Workspace not registered")),
-                }
+                self.checkout_request(from, request, false);
             }
             Some("worktree_resolve") if request.only(&["type", "id", "path"]) => {
                 let Some(path) = request.string("path") else {
@@ -490,6 +486,8 @@ impl Host {
         let mut needed = Instant::now();
         let mut last_sweep = Instant::now();
         let mut last_checkout_sweep = Instant::now();
+        self.schedule_sweep();
+        self.poll_checkouts();
         let mut drain = None;
         let mut iroh = self.start_transport();
         self.phones
@@ -499,6 +497,7 @@ impl Host {
         while serving(
             drain.map(|t: Instant| t.elapsed()),
             !self.workers.empty()
+                || self.workers.checkouts.busy()
                 || !self.readings.is_empty()
                 || !self.reviews.is_empty()
                 || !self.inventory.is_empty()
@@ -512,10 +511,15 @@ impl Host {
                 last_sweep = Instant::now();
             }
             if self.stopping.is_none() && last_checkout_sweep.elapsed() >= Duration::from_secs(60) {
-                self.state.sweep_checkouts(&self.workers);
+                self.schedule_sweep();
                 last_checkout_sweep = Instant::now();
             }
-            match inbox.recv_timeout(Duration::from_millis(100)) {
+            let wait = if self.workers.checkouts.busy() {
+                10
+            } else {
+                100
+            };
+            match inbox.recv_timeout(Duration::from_millis(wait)) {
                 Ok(Event::Incoming(socket)) if self.peers.len() < 240 => {
                     next += 1;
                     if let Ok(peer) = Peer::greet(next, socket, self.events.clone()) {
@@ -572,6 +576,7 @@ impl Host {
                 .tick(&self.instance, &mut self.state, &mut self.peers, ttl);
             self.finish_access_changes();
             self.finish_removals();
+            self.poll_checkouts();
             self.finish_reads();
             self.finish_inventory();
             self.finish_reviews();
@@ -699,11 +704,10 @@ fn main() -> io::Result<ExitCode> {
     if lifecycle::stopping() {
         return Ok(ExitCode::FAILURE);
     }
-    // Announce the endpoint only once the loop can answer a probe. The
-    // synchronous startup sweeps can exceed a contender's entire budget.
+    // Reconcile missing records before serving. Retention runs incrementally
+    // after publication so checkout inspection cannot stall the first probe.
     state.prune_on_start(&agent);
     scratch::sweep(&agent);
-    state.sweep_checkouts(&workers);
     if lifecycle::stopping() {
         return Ok(ExitCode::FAILURE);
     }

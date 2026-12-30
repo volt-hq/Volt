@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Waiting {
     pub from: Id,
     pub request: Value,
+    pub reference: Option<Value>,
     pub generation: i64,
 }
 
@@ -47,6 +48,7 @@ impl Worker {
         if resume {
             fields.remove("sessionStart");
             session.handoff = Handoff::Opening;
+            session.opening = true;
             session.closing = None;
             session.process_required = false;
             session.idle_since = None;
@@ -276,6 +278,18 @@ impl Registry {
             {
                 self.waiting.push(waiting);
                 continue;
+            }
+            if let Some(expected) = &waiting.reference {
+                let path = Path::new(expected.string("sessionDirectory").unwrap());
+                let sid = expected.string("sessionId").unwrap();
+                if store::reference(&self.command, path, sid).as_ref() != Some(expected) {
+                    peer.send(error(
+                        id,
+                        "conversation_in_use",
+                        "Session changed while waiting for release",
+                    ));
+                    continue;
+                }
             }
             if let Err(e) = self.open(instance, state, peers, waiting.from, &waiting.request) {
                 peer.send(e);

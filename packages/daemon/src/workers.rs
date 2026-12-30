@@ -23,6 +23,7 @@ use std::{
 
 mod access;
 mod findings;
+pub(crate) mod jobs;
 mod phone;
 mod placement;
 use placement::{Handoff, Retry, Waiting};
@@ -117,6 +118,7 @@ struct Open {
     id: String,
     client_key: String,
     session_id: String,
+    requested_store: Option<RequestedStore>,
     spawned: bool,
     attached: bool,
     resumed: bool,
@@ -126,6 +128,57 @@ struct Open {
     // Prompt id seen by the TUI -> request id on this worker connection.
     questions: HashMap<String, String>,
 }
+// Explicit stores are constraints, not hints. A pending create may only learn
+// its final store from the worker after resolving project settings.
+struct RequestedStore {
+    path: PathBuf,
+    reference: Option<Value>,
+    create: bool,
+}
+
+impl Open {
+    fn check_store(&self, session: &Session) -> Result<(), Value> {
+        let Some(expected) = &self.requested_store else {
+            return Ok(());
+        };
+        let reference = session.reference(&self.session_id);
+        let pending = session.opening() && session.id == self.session_id;
+        let actual = reference
+            .and_then(|r| r.string("sessionDirectory"))
+            .or_else(|| {
+                pending
+                    .then(|| session.spec.get("session")?.string("sessionDir"))
+                    .flatten()
+            });
+        let same_path = actual.is_some_and(|dir| {
+            let path = Path::new(dir);
+            path == expected.path
+                || path
+                    .canonicalize()
+                    .is_ok_and(|p| expected.path.canonicalize().as_ref().ok() == Some(&p))
+        });
+        if (same_path || (pending && actual.is_none()))
+            && reference
+                .zip(expected.reference.as_ref())
+                .is_none_or(|(a, b)| {
+                    a.get("storeId") == b.get("storeId")
+                        && a.get("sessionGeneration") == b.get("sessionGeneration")
+                })
+        {
+            return Ok(());
+        }
+        Err(error(
+            &self.id,
+            if expected.create {
+                "session_exists"
+            } else {
+                "conversation_in_use"
+            },
+            "This session ID is already hosted from a different store or generation",
+        ))
+    }
+}
+
 struct Claim {
     id: String,
     active: bool,
@@ -142,6 +195,8 @@ struct Session {
     phone_drain: Option<access::GroupDrain>,
     _checkout: Option<std::fs::File>,
     dispatched: bool,
+    // Client cancellation drains waiters, not the worker's outstanding reply.
+    opening: bool,
     waiters: Vec<Open>,
     claims: Vec<Claim>,
     spec: Value,
@@ -157,7 +212,7 @@ impl Session {
         self.active || self.claims.iter().any(|claim| claim.active)
     }
     fn opening(&self) -> bool {
-        self.pending.is_some() || !self.phones.is_empty() || self.handoff == Handoff::Opening
+        self.opening
     }
     fn released(&self, state: &mut State, workspace: &Workspace, sid: &str) {
         // A forced drain must keep its exact removal snapshot, and a handoff
@@ -418,6 +473,9 @@ impl Worker {
         let Some(connection) = self.connection else {
             return;
         };
+        if let Err(refusal) = open.check_store(session) {
+            return peer.send(refusal);
+        }
         let mut preamble = object! {"type":"relay_preamble","kind":"local","sessionId":open.session_id.as_str(),"clientKey":open.client_key};
         if let Some(scope) = open.model_scope {
             preamble.set("modelScopePatterns", scope);
@@ -489,6 +547,7 @@ struct Retirement {
 
 #[derive(Default)]
 pub struct Registry {
+    pub checkouts: jobs::Queue,
     stored: HashMap<String, Stored>,
     chat_leases: Vec<findings::Lease>,
     preparing: Vec<phone::Preparation>,
@@ -649,6 +708,17 @@ impl Registry {
         from: Id,
         request: &Value,
     ) -> Result<(), Value> {
+        self.open_prepared(instance, state, peers, from, request, None)
+    }
+    fn open_prepared(
+        &mut self,
+        instance: &Instance,
+        state: &mut State,
+        peers: &Peers,
+        from: Id,
+        request: &Value,
+        prepared: Option<(&Value, Option<String>)>,
+    ) -> Result<(), Value> {
         let id = request.string("id").unwrap_or_default();
         let invalid = || error(id, "invalid_request", "Invalid conversation open");
         let preflight = request.string("type") == Some("project_trust_preflight");
@@ -775,9 +845,27 @@ impl Registry {
         {
             if let Some(loc) = store::for_restore(&self.command, store_dir, &sid) {
                 if attached || loc.cwd == cwd {
-                    review_home = state
-                        .prepare_checkout(&loc.cwd, &loc, self)
-                        .map_err(|code| error(id, code, "Could not restore checkout"))?;
+                    if let Some((reference, home)) = prepared {
+                        if loc.reference != *reference {
+                            return Err(error(
+                                id,
+                                "conversation_in_use",
+                                "Session changed during checkout recovery",
+                            ));
+                        }
+                        review_home = home;
+                    } else if state.checkout(&loc.cwd).is_some_and(|t| {
+                        t.get("checkoutArchive").is_some() || crate::state::review::recorded(t)
+                    }) {
+                        return self
+                            .checkouts
+                            .resume(state, loc, from, request)
+                            .map_err(|code| error(id, code, "Could not restore checkout"));
+                    } else {
+                        review_home = state
+                            .prepare_checkout(&loc.cwd, &loc, self)
+                            .map_err(|code| error(id, code, "Could not restore checkout"))?;
+                    }
                 }
                 Some(Stored {
                     generation: state.placement(&loc.cwd).map(|ws| ws.generation),
@@ -809,7 +897,18 @@ impl Registry {
             }
             attached = true;
         }
+        // An unqualified move may name an in-memory or project-store log.
+        // Bind it to the default store only if that log actually exists there.
+        let requested_store = hosted.and_then(|_| {
+            let reference = store::reference(&self.command, store_dir, &sid);
+            (target.get("sessionDir").is_some() || reference.is_some()).then(|| RequestedStore {
+                path: store_dir.to_owned(),
+                reference,
+                create: target.string("kind") == Some("new"),
+            })
+        });
         let mut open = Open {
+            requested_store,
             from,
             id: id.to_owned(),
             session_id: sid.clone(),
@@ -837,6 +936,7 @@ impl Registry {
                     "Conversation is unavailable to this client",
                 ));
             }
+            open.check_store(s)?;
             if w.stopping.is_some() || s.closing.is_some() {
                 if self.waiting.len() >= 64 {
                     return Err(error(id, "busy", "Too many concurrent opens"));
@@ -854,11 +954,12 @@ impl Registry {
                 {
                     retry.set(
                         "target",
-                        object! {"kind":"session","sessionId":sid.as_str(),"sessionDir":dir},
+                        object! {"kind":"session","sessionId":sid.as_str(),"sessionDir":target.string("sessionDir").unwrap_or(dir)},
                     );
                 }
                 self.waiting.push(Waiting {
                     from,
+                    reference: open.requested_store.and_then(|r| r.reference),
                     request: retry,
                     generation: w.workspace.generation,
                 });
@@ -889,15 +990,6 @@ impl Registry {
                 return Err(unavailable());
             }
             session = stored.reference.clone();
-            if review_home.is_none()
-                && let Some(tree) = state.checkout(&cwd)
-            {
-                let name = tree.string("workspaceName").unwrap().to_owned();
-                let root = tree.string("path").unwrap().to_owned();
-                state
-                    .bind(&name, &root, &session)
-                    .map_err(|_| error(id, "storage_error", "Could not repair worktree binding"))?;
-            }
         } else if persist && fork_source.is_none() {
             session.set("create", true);
             if let Some(dir) = target.get("sessionDir") {
@@ -943,6 +1035,9 @@ impl Registry {
         } else {
             None
         };
+        if self.checkouts.busy() && state.placement(&cwd).is_none() {
+            return Err(error(id, "worktree_busy", "Checkout operation in progress"));
+        }
         let ws = place(instance, state, &cwd, request, &env)?;
         // A replacement is already in state, but may not start serving until
         // the previous generation exits. This includes trust preflights.
@@ -952,6 +1047,7 @@ impl Registry {
             }
             self.waiting.push(Waiting {
                 from,
+                reference: stored.map(|s| s.reference.clone()),
                 request: request.clone(),
                 generation: ws.generation,
             });
@@ -963,6 +1059,15 @@ impl Registry {
             .map(|root| crate::checkout::lease(instance.dir.parent().unwrap(), root, true))
             .transpose()
             .map_err(|code| error(id, code, "Could not pin checkout"))?;
+        if attached
+            && review.is_none()
+            && let Some(tree) = state.checkout(&cwd)
+        {
+            let root = tree.string("path").unwrap().to_owned();
+            state
+                .bind(&ws.name, &root, &session)
+                .map_err(|_| error(id, "storage_error", "Could not repair worktree binding"))?;
+        }
         if let Some(source) = fork_source {
             // Resolve placement and any sensitive-directory confirmation before
             // allowing the store to create a target. Release its writer before
@@ -1061,6 +1166,7 @@ impl Registry {
             id: sid.clone(),
             spec,
             dispatched,
+            opening: true,
             pending: Some(open),
             phones: vec![],
             phone_clients: HashSet::new(),
@@ -1293,15 +1399,13 @@ impl Registry {
             .string("type")
             .is_some_and(|kind| kind.starts_with("worker_worktree_"))
         {
-            return self
-                .worktree_request(state, from, request)
-                .unwrap_or_else(|code| {
-                    error(
-                        request.string("id").unwrap_or_default(),
-                        code,
-                        "Could not manage checkout",
-                    )
-                });
+            return self.release_checkout(from, request).unwrap_or_else(|code| {
+                error(
+                    request.string("id").unwrap_or_default(),
+                    code,
+                    "Could not manage checkout",
+                )
+            });
         }
         if request.string("type") == Some("worker_hosts")
             && (!request.only(&[
@@ -1460,14 +1564,14 @@ impl Registry {
                 let Some(index) = worker.sessions.iter().position(|s| {
                     Some(s.id.as_str()) == request.string("sessionId")
                         && s.dispatched
-                        && (s.opening() || s.phone_drain.as_ref().is_some_and(|d| d.opening))
+                        && s.opening()
                 }) else {
                     return invalid();
                 };
                 let starting = !worker.live();
                 if request.string("type") == Some("worker_open_failed") {
                     let retry = request.get("requiresProcess") == Some(&Value::Bool(true))
-                        && worker.sessions[index].phone_drain.is_none()
+                        && worker.sessions[index].closing.is_none()
                         && worker.isolated();
                     let mut s = worker.sessions.remove(index);
                     worker.event("worker_open", Some(&s.id), Some("open_failed"));
@@ -1489,10 +1593,10 @@ impl Registry {
                     return ok;
                 }
                 let s = &mut worker.sessions[index];
-                if let Some(drain) = &mut s.phone_drain {
+                if s.closing.is_some() {
                     // The forced close raced a successful open. No relay may be
                     // offered, and the writer still owes us a release.
-                    drain.opening = false;
+                    s.opening = false;
                     return ok;
                 }
                 let preflight = s
@@ -1578,6 +1682,7 @@ impl Registry {
                         None,
                     );
                 }
+                s.opening = false;
                 s.handoff = Handoff::None;
                 let phones = std::mem::take(&mut s.phones);
                 let openings = s
@@ -1942,7 +2047,7 @@ impl Registry {
                 let mut stop = lost;
                 for s in &mut w.sessions {
                     if s.dispatched
-                        && s.opening() && s.pending.as_ref().is_none_or(|o| o.questions.is_empty())
+                        && s.closing.is_none() && s.opening() && s.pending.as_ref().is_none_or(|o| o.questions.is_empty())
                         && s.started.elapsed() >= OPEN_TIMEOUT
                     {
                         s.fail(

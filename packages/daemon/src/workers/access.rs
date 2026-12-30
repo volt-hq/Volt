@@ -6,9 +6,6 @@ use std::sync::{Arc, Weak};
 
 pub(super) struct GroupDrain {
     lifetime: Arc<()>,
-    // A forced close drops the open's waiters. Still accept the worker's
-    // open failure: an aborted open has no writer to report worker_released.
-    pub(super) opening: bool,
 }
 
 pub(super) struct AccessChange {
@@ -39,10 +36,8 @@ impl Registry {
                 }
                 // Only this assignment holds the strong reference. Concurrent
                 // revocations share it; a reopen of the same ID never does.
-                let opening = group.opening();
                 let drain = group.phone_drain.get_or_insert_with(|| GroupDrain {
                     lifetime: Arc::new(()),
-                    opening,
                 });
                 groups.push(Arc::downgrade(&drain.lifetime));
                 closing.push((worker.workspace.generation, group.id.clone()));

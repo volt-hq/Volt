@@ -5,6 +5,7 @@ use crate::{
     instance::{now, publish},
     journal,
     wire::{self, Value, object},
+    workers::jobs::{self, Step},
 };
 use iroh::SecretKey;
 use std::{
@@ -762,7 +763,7 @@ impl State {
         workers: &crate::workers::Registry,
     ) -> Result<Value, &'static str> {
         let name = request.string("workspaceName").ok_or("invalid_request")?;
-        // No events interleave the generation check, Git operation and publication.
+        // Jobs ask the host again before mutation and before publication.
         let attempt = |state: &mut Self| {
             let ws = state
                 .workspaces
@@ -785,10 +786,7 @@ impl State {
             attempt(self)?
         };
         let status = Self::tree_status(&record, true);
-        let mut next = self.clone();
-        next.cleanup_skipped.remove(record.string("path").unwrap());
-        next.worktrees.push(record);
-        self.commit(next)?;
+        self.change_tree(None, Some(record))?;
         Ok(status)
     }
     pub fn source_path(ws: &Workspace, tree: &Value) -> PathBuf {
@@ -829,10 +827,136 @@ impl State {
         }
         Ok(root)
     }
-    fn save_tree(&mut self, index: usize, tree: Value) -> Result<(), &'static str> {
+    pub(crate) fn allow_add(
+        &self,
+        ws: &Workspace,
+        id: &str,
+        path: &str,
+    ) -> Result<(), &'static str> {
+        if self.tree_record(&ws.name, id).is_some()
+            || self.worktrees.iter().any(|tree| {
+                tree.string("path") == Some(path)
+                    || tree
+                        .get("checkoutArchive")
+                        .and_then(|a| a.string("quarantinePath"))
+                        == Some(path)
+            })
+        {
+            return Err("worktree_exists");
+        }
+        self.allow_restore(ws, &Value::Null)
+    }
+    pub(crate) fn allow_restore(&self, ws: &Workspace, record: &Value) -> Result<(), &'static str> {
+        if self
+            .worktrees
+            .iter()
+            .filter(|t| {
+                t.string("workspaceName") == Some(&ws.name)
+                    && *t != record
+                    && crate::checkout::retained(t)
+            })
+            .count()
+            >= crate::checkout::WORKSPACE_LIMIT
+        {
+            return Err("worktree_limit_reached");
+        }
+        Ok(())
+    }
+    pub(crate) fn publish_tree(
+        &mut self,
+        ws: &Workspace,
+        before: Option<&Value>,
+        after: Option<Value>,
+    ) -> Result<(), &'static str> {
+        if !self
+            .workspaces
+            .iter()
+            .any(|w| w.generation == ws.generation && w.path == ws.path && w.name == ws.name)
+        {
+            return Err("workspace_unregistered");
+        }
+        let index = if let Some(tree) = before {
+            if tree.string("workspaceName") != Some(&ws.name) {
+                return Err("not_current");
+            }
+            Some(
+                self.worktrees
+                    .iter()
+                    .position(|t| t == tree)
+                    .ok_or("worktree_busy")?,
+            )
+        } else {
+            None
+        };
+        if let Some(tree) = &after {
+            let id = tree.string("id").ok_or("invalid_request")?;
+            if tree.string("workspaceName") != Some(&ws.name)
+                || before.is_some_and(|old| old.string("id") != Some(id))
+            {
+                return Err("not_current");
+            }
+            if index.is_none() {
+                self.allow_add(ws, id, tree.string("path").ok_or("invalid_request")?)?;
+            } else if before.is_some_and(|old| !crate::checkout::retained(old))
+                && crate::checkout::retained(tree)
+            {
+                self.allow_restore(ws, before.unwrap())?;
+            }
+        }
+        self.change_tree(index, after)
+    }
+    fn change_tree(
+        &mut self,
+        index: Option<usize>,
+        after: Option<Value>,
+    ) -> Result<(), &'static str> {
+        let job = jobs::budget().is_some();
+        if job {
+            jobs::checkpoint(Step::Publish(
+                index.map(|i| self.worktrees[i].clone()),
+                after.clone(),
+            ))?;
+        }
         let mut next = self.clone();
-        next.worktrees[index] = tree;
-        self.commit(next)
+        match (index, after) {
+            (Some(i), Some(tree)) => next.worktrees[i] = tree,
+            (Some(i), None) => {
+                next.worktrees.remove(i);
+            }
+            (None, Some(tree)) => {
+                next.cleanup_skipped.remove(tree.string("path").unwrap());
+                next.worktrees.push(tree);
+            }
+            (None, None) => return Err("not_current"),
+        }
+        if job {
+            *self = next;
+            Ok(())
+        } else {
+            self.commit(next)
+        }
+    }
+    pub(crate) fn note_cleanup(&mut self, record: &Value, reason: Option<&'static str>) {
+        let path = record.string("path").unwrap();
+        if let Some(reason) = reason {
+            self.cleanup_skipped.insert(path.into(), (now(), reason));
+        } else {
+            self.cleanup_skipped.remove(path);
+        }
+    }
+    pub(crate) fn tree_busy(&self, tree: &Value, workers: &crate::workers::Registry) -> bool {
+        let Some(Value::Array(ids)) = tree.get("sessionIds") else {
+            return true;
+        };
+        workers.checkout_busy(tree.string("path").unwrap(), ids)
+            || ids
+                .iter()
+                .any(|id| id.text().is_some_and(|sid| workers.reserved(sid)))
+            || review::entries(tree).iter().any(|launch| {
+                launch
+                    .string("sessionId")
+                    .is_some_and(|sid| workers.reserved(sid))
+            })
     }
     pub fn runtime_disposed(&mut self, ws: &Workspace, sid: &str, root: Option<&str>) {
         if self
@@ -884,29 +1008,53 @@ impl State {
         }
         attempt(self)
     }
+    #[cfg(test)]
     pub fn sweep_checkouts(&mut self, workers: &crate::workers::Registry) {
         self.cleanup_skipped.clear();
         self.sweep_expired(workers, None);
     }
-    fn sweep_expired(
+    pub(crate) fn begin_sweep(&mut self) -> std::collections::VecDeque<Value> {
+        self.cleanup_skipped.clear();
+        self.expired(None)
+            .into_iter()
+            .map(|(_, i)| self.worktrees[i].clone())
+            .collect()
+    }
+    pub(crate) fn sweep_expired(
         &mut self,
         workers: &crate::workers::Registry,
         capacity: Option<&str>,
     ) -> bool {
+        for (_, index) in self.expired(capacity) {
+            if self.sweep_one(workers, index) && capacity.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+    pub(crate) fn sweep_candidate(&mut self, workers: &crate::workers::Registry, record: &Value) {
+        if let Some((_, index)) = self
+            .expired(None)
+            .into_iter()
+            .find(|(_, index)| self.worktrees[*index] == *record)
+        {
+            self.sweep_one(workers, index);
+        }
+    }
+    fn expired(&self, capacity: Option<&str>) -> Vec<(i64, usize)> {
         let cleanup = self.settings.get("worktreeCleanup").cloned();
         let retention = cleanup.as_ref().and_then(|c| c.get("retention"));
         let ttl = match retention {
             None if capacity.is_none() => 3_600_000,
             Some(policy) if policy.get("enabled") == Some(&Value::Bool(true)) => {
                 let Some(Value::Number(ms @ 1..=MAX_GENERATION)) = policy.get("ttlMs") else {
-                    return false;
+                    return vec![];
                 };
                 *ms
             }
-            _ => return false,
+            _ => return vec![],
         };
         let cutoff = now() - ttl;
-        let agent = self.path.parent().unwrap().parent().unwrap().to_owned();
         let mut candidates = Vec::new();
         for (index, tree) in self.worktrees.iter().enumerate() {
             if capacity.is_some_and(|name| tree.string("workspaceName") != Some(name))
@@ -925,59 +1073,61 @@ impl State {
         if capacity.is_some() {
             candidates.sort_unstable();
         }
-        for (_, index) in candidates {
-            let tree = &self.worktrees[index];
-            let name = tree.string("workspaceName").unwrap().to_owned();
-            let source = self
-                .workspaces
-                .iter()
-                .find(|w| w.name == name)
-                .and_then(|w| Self::source(w, tree));
-            let records = self.worktrees.clone();
-            // Default retention parks a recoverable copy. Only an explicit
-            // retention policy authorizes reclaiming regenerable output.
-            let persist = |v| self.save_tree(index, v);
-            let result = match (source, cleanup.as_ref().filter(|_| retention.is_some())) {
-                (None, _) => Err("source_unavailable"),
-                (Some(source), Some(policy)) => crate::checkout::reclaim(
-                    &agent, &source, &records, index, workers, policy, persist,
-                ),
-                (Some(source), None) => {
-                    crate::checkout::archive(&agent, &source, &records, index, workers, persist)
-                }
-            };
-            let record = &records[index];
-            let mut details = object! {"worktreeId":record.string("id").unwrap()};
-            let failure = result.err().map(|code| {
-                if code == "worktree_busy" {
-                    "busy"
-                } else {
-                    code
-                }
-            });
-            if let Some(reason) = failure {
-                details.set("reason", reason);
-                self.cleanup_skipped
-                    .insert(record.string("path").unwrap().into(), (now(), reason));
+        candidates
+    }
+    fn sweep_one(&mut self, workers: &crate::workers::Registry, index: usize) -> bool {
+        let cleanup = self.settings.get("worktreeCleanup").cloned();
+        let retention = cleanup.as_ref().and_then(|c| c.get("retention"));
+        let agent = self.path.parent().unwrap().parent().unwrap().to_owned();
+        let tree = &self.worktrees[index];
+        let name = tree.string("workspaceName").unwrap().to_owned();
+        let source = self
+            .workspaces
+            .iter()
+            .find(|w| w.name == name)
+            .and_then(|w| Self::source(w, tree));
+        let records = self.worktrees.clone();
+        // Default retention parks a recoverable copy. Only an explicit
+        // retention policy authorizes reclaiming regenerable output.
+        let persist = |v| self.change_tree(Some(index), Some(v));
+        let result = match (source, cleanup.as_ref().filter(|_| retention.is_some())) {
+            (None, _) => Err("source_unavailable"),
+            (Some(source), Some(policy)) => {
+                crate::checkout::reclaim(&agent, &source, &records, index, workers, policy, persist)
+            }
+            (Some(source), None) => {
+                crate::checkout::archive(&agent, &source, &records, index, workers, persist)
+            }
+        };
+        let record = &records[index];
+        let mut details = object! {"worktreeId":record.string("id").unwrap()};
+        let failure = result.err().map(|code| {
+            if code == "worktree_busy" {
+                "busy"
             } else {
-                self.cleanup_skipped.remove(record.string("path").unwrap());
+                code
             }
-            journal::activity(
-                self.path.parent().unwrap(),
-                if failure.is_some() {
-                    "worktree_retention_skipped"
-                } else {
-                    "worktree_retention_removed"
-                },
-                Some(&name),
-                Some(details),
-                failure,
-            );
-            if capacity.is_some() && failure.is_none() {
-                return true;
-            }
+        });
+        if let Some(reason) = failure {
+            details.set("reason", reason);
         }
-        false
+        if jobs::budget().is_some() {
+            let _ = jobs::checkpoint(Step::Cleanup(record.clone(), failure));
+        } else {
+            self.note_cleanup(record, failure);
+        }
+        journal::activity(
+            self.path.parent().unwrap(),
+            if failure.is_some() {
+                "worktree_retention_skipped"
+            } else {
+                "worktree_retention_removed"
+            },
+            Some(&name),
+            Some(details),
+            failure,
+        );
+        failure.is_none()
     }
     // Only a current, independently indexed session may initiate recovery.
     pub fn prepare_checkout(
@@ -1024,7 +1174,7 @@ impl State {
                     if v.get("checkoutArchive").is_none() {
                         v.set("inactiveAt", now());
                     }
-                    state.save_tree(index, v)
+                    state.change_tree(Some(index), Some(v))
                 })
             })?;
         }
@@ -1112,20 +1262,11 @@ impl State {
                 return Err("worktree_dirty");
             }
         }
-        let Some(Value::Array(ids)) = tree.get("sessionIds") else {
-            return Err("storage_error");
-        };
-        let path = tree.string("path").unwrap();
-        if workers.checkout_busy(path, ids)
-            || ids
-                .iter()
-                .any(|id| id.text().is_some_and(|sid| workers.reserved(sid)))
-            || review::entries(tree).iter().any(|launch| {
-                (!force && launch.get("sessionGeneration").is_none())
-                    || launch
-                        .string("sessionId")
-                        .is_some_and(|sid| workers.reserved(sid))
-            })
+        if self.tree_busy(tree, workers)
+            || (!force
+                && review::entries(tree)
+                    .iter()
+                    .any(|launch| launch.get("sessionGeneration").is_none()))
         {
             return Err("worktree_busy");
         }
@@ -1149,18 +1290,19 @@ impl State {
             force,
             cleanup.as_ref().map(|settings| (settings, workers)),
             |recovery| {
-                let mut next = self.clone();
-                if let Some(path) = recovery {
+                let replacement = if let Some(path) = recovery {
+                    let mut tree = self.worktrees[index].clone();
                     // A late writer left a live copy, not a cold archive.
-                    let Value::Object(fields) = &mut next.worktrees[index] else {
+                    let Value::Object(fields) = &mut tree else {
                         return Err("storage_error");
                     };
                     fields.remove("checkoutArchive");
                     fields.insert("path".into(), path.into());
+                    Some(tree)
                 } else {
-                    next.worktrees.remove(index);
-                }
-                self.commit(next)
+                    None
+                };
+                self.change_tree(Some(index), replacement)
             },
         )
     }

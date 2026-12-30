@@ -74,6 +74,18 @@ const cli = createDaemonClient({
 		if (event.type === "pairing_progress") progress.push(event);
 	},
 });
+async function gateCheckout() {
+	const git = join(agentDir, "..", "workspace", ".git");
+	const create = { type: "worktree_create", workspaceName: "ws", worktreeName: "gated" };
+	const active = cli.request(create);
+	const deadline = Date.now() + 5000;
+	while (!existsSync(join(git, "started"))) {
+		assert.ok(Date.now() < deadline, "post-checkout did not start");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal((await cli.request({ type: "status" })).type, "status_result");
+	return { active, create, release: () => writeFileSync(join(git, "released"), "") };
+}
 async function untilWorkers(expected) {
 	const deadline = Date.now() + 5000;
 	while (true) {
@@ -257,12 +269,28 @@ if (scenario === "preferences" || scenario === "restored") {
 	assert.deepEqual(status.clients, []);
 	assert.ok(status.revokedClients[0].rePairApprovedAtMs);
 	assert.equal(parseVoltdState(JSON.parse(readFileSync(statePath, "utf8"))).revokedClients[0].rpcGrant.revision, 2);
+} else if (scenario === "checkout-stop") {
+	const path = join(agentDir, "..", "workspace");
+	assert.equal((await cli.request({ type: "workspace_register", name: "ws", path })).type, "ok");
+	const { active, create, release } = await gateCheckout();
+	const requests = Promise.allSettled([active, cli.request({ ...create, worktreeName: "cancelled" })]);
+	assert.equal((await cli.request({ type: "shutdown" })).type, "ok");
+	release();
+	await requests;
 } else if (scenario === "paired-phone") {
 	await registerForPairing();
 	const cancelled = await pair({ access: "full" });
 	assert.equal((await cli.request({ type: "pair_cancel", requestId: cancelled.requestId })).type, "ok");
 	const { requestId, payload, saved } = await pair({ allowedTools: [], rpcCapabilities: ["conversation.observe.v1"] });
 	assert.equal(saved.allowedTools, "");
+	const { active, create, release } = await gateCheckout();
+	const queued = createDaemonClient({ socketPath, authToken, client: "cli", version: VERSION, reconnect: false });
+	await queued.connect();
+	const abandoned = Promise.allSettled(Array.from({ length: 16 }, (_, i) => queued.request({ ...create, worktreeName: `cancelled-${i}` })));
+	assert.equal((await queued.request({ type: "status" })).type, "status_result");
+	assert.equal((await cli.request({ type: "worktree_list" })).code, "busy");
+	await queued.close();
+	await abandoned;
 	process.stdout.write(`${payload.irohTicket}\n${payload.secret}\n${cancelled.payload.secret}\n`);
 	const lines = [];
 	for await (const line of createInterface({ input: process.stdin })) lines.push(line);
@@ -283,6 +311,9 @@ if (scenario === "preferences" || scenario === "restored") {
 		assert.equal(response.remoteHost.cwd, "/workspace");
 	}
 	assert.equal(replay.outcome, "pairing_secret_consumed");
+	release();
+	assert.equal((await active).type, "worktree_result");
+	assert.deepEqual((await cli.request({ type: "worktree_list" })).worktrees.map((t) => t.id), ["gated"]);
 	const state = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
 	assert.equal(state.pendingPairingTickets.length, 0);
 	assert.equal(state.pairingSecretTombstones.length, 1);
@@ -357,6 +388,8 @@ if (scenario === "preferences" || scenario === "restored") {
 		"trust",
 		"options",
 		"concurrent",
+		"stores",
+		"stores-reopen",
 		"checkout",
 		"repair",
 		"fork",
@@ -444,7 +477,38 @@ if (scenario === "preferences" || scenario === "restored") {
 			assert.equal(client.conversation, opened.sessionId);
 			return opened;
 		}
-		if (scenario === "fork" || scenario === "fork-reopen") {
+		if (scenario === "stores" || scenario === "stores-reopen") {
+			const sessionId = "daily";
+			const [a, b] = ["first", "second"].map((name) => ({ kind: "session", sessionId, sessionDir: join(agentDir, name) }));
+			if (scenario === "stores") {
+				for (const target of [a, b]) {
+					const manager = await SessionManager.create(cwd, target.sessionDir, { id: sessionId });
+					await manager.logWriter.appendMessage({ role: "user", content: target.sessionDir, timestamp: Date.now() });
+					await manager.closePersistence();
+				}
+				await tui.connect();
+				const [first] = await Promise.all([
+					open({ ...request, target: a }),
+					assert.rejects(openDaemonConversation(tui, { ...request, target: b }), { code: "conversation_in_use" }),
+				]);
+				assert.equal(first.sessionDir, a.sessionDir);
+				await assert.rejects(openDaemonConversation(tui, { ...request, target: { ...b, kind: "new" } }), { code: "session_exists" });
+				const alias = process.platform === "win32" ? a.sessionDir.toUpperCase() : a.sessionDir;
+				assert.equal((await open({ ...request, target: { ...a, sessionDir: alias } })).sessionDir, a.sessionDir);
+			} else {
+				const reopened = await open({ ...request, target: b });
+				assert.equal(reopened.sessionDir, b.sessionDir);
+				const location = await findSessionLocation(reopened.sessionDir, sessionId);
+				const reader = await SessionManager.openReadOnly(location.ref);
+				try {
+					const { entries } = await reader.readEntries(0, 100);
+					assert.equal(entries.find((e) => e.type === "message").message.content, b.sessionDir);
+				} finally {
+					await reader.closePersistence();
+				}
+			}
+			for (const client of clients) await client.stop();
+		} else if (scenario === "fork" || scenario === "fork-reopen") {
 			const source = { sessionDir: join(agentDir, "stored"), sessionId: "source" };
 			const dest = { sessionDir: join(agentDir, "forks"), sessionId: "requested-fork" };
 			const target = { kind: "fork", source, ...dest };
@@ -863,7 +927,7 @@ if (scenario === "preferences" || scenario === "restored") {
 	assert.equal(clients.type, "clients_result");
 	assert.deepEqual(clients.clients, []);
 }
-if (scenario !== "stop-opening") assert.equal((await cli.request({ type: "shutdown" })).type, "ok");
+if (!["stop-opening", "checkout-stop"].includes(scenario)) assert.equal((await cli.request({ type: "shutdown" })).type, "ok");
 await pending;
 while (cli.connectionState !== "gone") await new Promise((resolve) => setTimeout(resolve, 10));
 assert.ok(events.includes("daemon_shutdown"));

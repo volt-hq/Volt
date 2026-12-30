@@ -506,6 +506,12 @@ impl Devices {
         Ok(object! {"status":"registered","pushTargetId":id})
     }
 
+    pub fn is_paired(&self, node: &str) -> bool {
+        self.clients
+            .iter()
+            .any(|c| c.string("nodeId") == Some(node))
+    }
+
     pub fn has_clients(&self) -> bool {
         !self.clients.is_empty()
     }

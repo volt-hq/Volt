@@ -957,7 +957,8 @@ describe.runIf(daemonImplementations().includes("rust") && nativeIrohAvailable)(
 			state.worktrees = state.worktrees.map((tree) => ({ ...tree, createdAt: 1 }));
 			writeFileSync(statePath, JSON.stringify(state));
 			await harness.restart("clean");
-			expect(existsSync(path)).toBe(false);
+			// The control endpoint is ready before background retention finishes.
+			await expect.poll(() => existsSync(path), { timeout: 15_000 }).toBe(false);
 			const paired = await browse();
 			const fresh = randomUUID();
 			expect(

@@ -318,6 +318,7 @@ pub(crate) fn remove(
     if absent(root) {
         // A lost checkout or completed cold archive has no data to discard.
         // A broken link or an access error is not absence.
+        checkpoint(Step::Remove(record.clone()))?;
         persist(None)?;
         if owned {
             checkout.prune_missing();
@@ -357,6 +358,7 @@ pub(crate) fn remove(
     }
     let output = cleanup.map(|(settings, workers)| Output::configured(settings, agent, workers));
     if force {
+        checkpoint(Step::Remove(record.clone()))?;
         checkout
             .force(&common, record, output.as_ref())
             .map_err(|_| FAILED)?;
@@ -366,6 +368,7 @@ pub(crate) fn remove(
     checkout
         .clean(path, output.as_ref(), false)
         .map_err(|_| DIRTY)?;
+    checkpoint(Step::Remove(record.clone()))?;
     let trees = agent.join("worktrees");
     let recovery = trees.join("recovery");
     private_dir(&trees).map_err(|_| FAILED)?;
