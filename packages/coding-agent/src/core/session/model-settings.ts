@@ -37,6 +37,11 @@ export interface ModelSelectOptions extends DefaultPersistenceOptions {
 	source?: "set" | "cycle";
 }
 
+/** The terminal host resolves a cycle's level before the switch commits and extensions see it. */
+export interface HostModelSelectOptions extends ModelSelectOptions {
+	cycleThinkingLevel?: ThinkingLevel;
+}
+
 export interface ModelSettingsHost {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
@@ -169,7 +174,7 @@ export class ModelSettings {
 	 * Validates that auth is configured, saves to session, and persists as the default unless disabled.
 	 * @throws Error if no auth is configured for the model
 	 */
-	async setModel(model: Model<Api>, options?: ModelSelectOptions): Promise<void> {
+	async setModel(model: Model<Api>, options?: HostModelSelectOptions): Promise<void> {
 		this.host.assertActive();
 		if (!this.host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -178,7 +183,7 @@ export class ModelSettings {
 		const previousModel = this.model;
 		const previousThinkingLevel = this.thinkingLevel;
 		const persistDefault = options?.persistDefault !== false;
-		const thinkingLevel = this.thinkingLevelForModelSwitch(model);
+		const thinkingLevel = this.thinkingLevelForModelSwitch(model, options?.cycleThinkingLevel);
 		await this.commitModelAndThinkingLevel(model, thinkingLevel);
 		this.host.assertActive();
 		const settings = this.host.settingsManager;

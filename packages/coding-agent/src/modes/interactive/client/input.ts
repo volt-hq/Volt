@@ -381,19 +381,7 @@ export class TuiInput {
 		const next = cycleScope[direction === "forward" ? (index + 1) % count : (index - 1 + count) % count];
 		const model = models.find((candidate) => candidate.provider === next?.provider && candidate.id === next.modelId);
 		if (next === undefined || model === undefined) throw new Error("The model to cycle to is not available");
-		const selection = { provider: next.provider, modelId: next.modelId };
-		const selected = await client.intent("set_model", { ...selection, source: "cycle" });
-		const leveled =
-			next.thinkingLevel === undefined
-				? undefined
-				: await client.intent("set_thinking_level", { level: next.thinkingLevel });
-		// The level the model runs with, as the host clamped it.
-		await this.applied([...selected.ordinals, ...(leveled?.ordinals ?? [])]);
-		const thinkingLevel = this.store.state.thinkingLevel;
-		await client.intent("set_default_model", selection);
-		if (model.reasoning || thinkingLevel !== "off") {
-			await client.intent("set_default_thinking_level", { level: thinkingLevel });
-		}
+		const thinkingLevel = await this.selectModel(model, "cycle");
 		return { kind: "switched", model, thinkingLevel };
 	}
 
@@ -417,16 +405,14 @@ export class TuiInput {
 	 * Switch the conversation to `model`, and keep it, with the thinking level
 	 * it runs with, as the default for new conversations; resolves that level.
 	 */
-	async selectModel(model: RpcCatalogModel): Promise<ThinkingLevel> {
-		const client = this.store.client;
-		const selection = { provider: model.provider, modelId: model.id };
-		await this.applied((await client.intent("set_model", selection)).ordinals);
-		const thinkingLevel = this.store.state.thinkingLevel;
-		await client.intent("set_default_model", selection);
-		if (model.reasoning || thinkingLevel !== "off") {
-			await client.intent("set_default_thinking_level", { level: thinkingLevel });
-		}
-		return thinkingLevel;
+	async selectModel(model: RpcCatalogModel, source: "set" | "cycle" = "set"): Promise<ThinkingLevel> {
+		const selected = await this.store.client.intent("set_model", {
+			provider: model.provider,
+			modelId: model.id,
+			source,
+		});
+		await this.applied(selected.ordinals);
+		return this.store.state.thinkingLevel;
 	}
 
 	/**

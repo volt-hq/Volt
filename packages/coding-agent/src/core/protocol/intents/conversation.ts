@@ -4,7 +4,7 @@
  */
 
 import { statSync } from "node:fs";
-import type { Api, Model } from "@hansjm10/volt-ai";
+import { type Api, type Model, modelsAreEqual } from "@hansjm10/volt-ai";
 import type { WithdrawnInput } from "@hansjm10/volt-protocol";
 import { resolvePath } from "../../../utils/paths.ts";
 import type { AgentSession } from "../../agent-session.ts";
@@ -13,6 +13,7 @@ import { executePlan } from "../../host/plan-handoff.ts";
 import { findStoredSession, openFork, openNewSession, openStoredSessionById } from "../../host/session-intents.ts";
 import { acknowledgeReviewRun, appendReviewRun, getCanonicalReviewRun } from "../../review-state.ts";
 import { QueueClearPersistenceError } from "../../session/client-inputs.ts";
+import type { HostModelSelectOptions } from "../../session/model-settings.ts";
 import { MissingSessionCwdError } from "../../session-cwd.ts";
 import { renameStoredSession } from "../../session-rename.ts";
 import type { SessionWriter } from "../../session-writer.ts";
@@ -438,10 +439,16 @@ export const setModelIntent = defineIntent({
 	async run(ctx, input) {
 		const { session } = targetOf(ctx);
 		const model = await findAvailableModel(session, input.provider, input.modelId, ctx.assertCurrent);
-		await session.setModel(model, {
-			persistDefault: false,
+		// Save a terminal pick before model_select can delay the reply or the terminal disconnects.
+		const options: HostModelSelectOptions = {
+			persistDefault: ctx.profile.name === "local" && ctx.inputSource === "interactive",
 			...(input.source === undefined ? {} : { source: input.source }),
-		});
+		};
+		if (options.persistDefault && input.source === "cycle") {
+			const scoped = session.scopedModels.find((entry) => modelsAreEqual(entry.model, model));
+			if (scoped?.thinkingLevel !== undefined) options.cycleThinkingLevel = scoped.thinkingLevel;
+		}
+		await session.setModel(model, options);
 		return model;
 	},
 });
