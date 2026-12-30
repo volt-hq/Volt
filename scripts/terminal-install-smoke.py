@@ -146,9 +146,30 @@ def check_windows_shims(prefix, package, launcher, env):
     (work / "preload.cjs").write_text(
         'require("node:fs").appendFileSync("calls", JSON.stringify(process.argv.slice(1))+"\\n");'
         'process.stdout.write(require("node:fs").readFileSync(0));process.exitCode=64;process.exit();')
-    git_bash = Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
-    for invocation in ([shims[0]], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shims[1]],
-                       ["pwsh", "-NoProfile", "-File", shims[1]], [git_bash, shims[2]]):
+    git_path = Path(shutil.which("git")).resolve()
+    git_bash = next(
+        (
+            candidate
+            for parent in git_path.parents
+            for candidate in (parent / "bin/bash.exe", parent / "usr/bin/bash.exe")
+            if candidate.is_file()
+        ),
+        None,
+    )
+    if git_bash is None:
+        bash = shutil.which("bash")
+        if not bash:
+            raise FileNotFoundError(f"Could not locate Git Bash from {git_path}")
+        git_bash = Path(bash)
+    invocations = [
+        [shims[0]],
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shims[1]],
+    ]
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        invocations.append([pwsh, "-NoProfile", "-File", shims[1]])
+    invocations.append([git_bash, shims[2]])
+    for invocation in invocations:
         version = run([*invocation, "--version"], work, env=env, input=b"", stdout=subprocess.PIPE)
         if version.stdout.decode().strip() != expected:
             raise ValueError(f"Broken installed shim {invocation}")
