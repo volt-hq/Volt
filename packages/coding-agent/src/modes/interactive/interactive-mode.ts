@@ -6288,6 +6288,9 @@ export class InteractiveMode {
 		if (this.renderer.hasOverlayEntries) return;
 		const bar = new TranscriptViewerBar(this.keybindings, {
 			close: () => this.closeTranscriptViewer(),
+			openSearch: () => {
+				if (this.renderer instanceof TuiAltScreen) this.renderer.openSearch();
+			},
 			toggleToolOutput: () => this.toggleToolOutputExpansion(),
 			toggleThinking: () => this.toggleThinkingBlockVisibility(),
 			toggleTurns: () => this.toggleFinishedTurns(),
@@ -6685,6 +6688,7 @@ export class InteractiveMode {
 				width: "100%",
 				maxHeight: "100%",
 				margin: { top: 1, bottom: 1, left: 0, right: 0 },
+				onWheel: (direction) => inspector.handleWheel(direction),
 			});
 		} catch (error) {
 			inspector.dispose();
@@ -6741,6 +6745,8 @@ export class InteractiveMode {
 				anchor: "center",
 				margin: 1,
 				fitContentWidth: true,
+				onDismiss: () => close(),
+				onWheel: (direction) => lightbox.handleWheel(direction),
 			});
 		} catch (error) {
 			lightbox.dispose();

@@ -18,11 +18,13 @@ import {
 	Image,
 	type ImageDimensions,
 	type ImagePlacement,
+	type InlineButton,
 	isKeyRelease,
 	probeImageBytes,
 	type RenderFrame,
 	truncateToWidth,
 	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import type { DraftImageAttachment } from "../draft-image-attachments.ts";
@@ -201,6 +203,11 @@ export class ImageLightbox implements Component {
 		}
 	}
 
+	handleWheel(direction: -1 | 1): void {
+		if (this.disposed || this.items.length <= 1) return;
+		this.selectIndex((this.index + direction + this.items.length) % this.items.length);
+	}
+
 	private selectIndex(nextIndex: number): void {
 		if (nextIndex === this.index) return;
 		this.index = nextIndex;
@@ -280,14 +287,23 @@ export class ImageLightbox implements Component {
 		const metaParts = [item.mimeType, ...(dims ? [`${dims.widthPx}×${dims.heightPx}`] : []), renderMode];
 		const metaRaw = metaParts.join(" · ");
 
-		const footerParts: string[] = [];
+		const footerItems: Array<{ text: string; onPress: () => void }> = [];
 		if (this.items.length > 1) {
-			footerParts.push(
-				`${theme.fg("dim", `${keyDisplayText("tui.select.left")}/${keyDisplayText("tui.select.right")}`)} ${theme.fg("muted", "prev/next")}`,
-			);
+			footerItems.push({
+				text: `${theme.fg("dim", keyDisplayText("tui.select.left"))} ${theme.fg("muted", "prev")}`,
+				onPress: () => this.handleWheel(-1),
+			});
+			footerItems.push({
+				text: `${theme.fg("dim", keyDisplayText("tui.select.right"))} ${theme.fg("muted", "next")}`,
+				onPress: () => this.handleWheel(1),
+			});
 		}
-		footerParts.push(`${theme.fg("dim", keyDisplayText("tui.select.cancel"))} ${theme.fg("muted", "close")}`);
-		const footerRaw = footerParts.join(theme.fg("dim", " · "));
+		footerItems.push({
+			text: `${theme.fg("dim", keyDisplayText("tui.select.cancel"))} ${theme.fg("muted", "close")}`,
+			onPress: () => this.options.onClose(),
+		});
+		const footerSep = theme.fg("dim", " · ");
+		const footerRaw = footerItems.map((entry) => entry.text).join(footerSep);
 
 		const chromeInnerWidth = Math.max(visibleWidth(titleCore) - 2, visibleWidth(metaRaw), visibleWidth(footerRaw));
 
@@ -372,6 +388,20 @@ export class ImageLightbox implements Component {
 		const footerRow = `${border("│")} ${padRight(footerText, innerWidth)} ${border("│")}`;
 		const bottomBorder = border(`╰${"─".repeat(Math.max(0, boxWidth - 2))}╯`);
 
-		return createRenderFrame([topBorder, metaRow, ...bodyLines, footerRow, bottomBorder], placements);
+		const footerRowY = 2 + bodyLines.length;
+		const buttons: InlineButton[] = [];
+		let buttonX = 2;
+		const maxButtonEnd = 2 + innerWidth;
+		for (const entry of footerItems) {
+			if (buttonX >= maxButtonEnd) break;
+			const entryWidth = visibleWidth(entry.text);
+			const spanWidth = Math.min(entryWidth, maxButtonEnd - buttonX);
+			if (spanWidth > 0) {
+				buttons.push({ x: buttonX, y: footerRowY, width: spanWidth, onPress: entry.onPress });
+			}
+			buttonX += entryWidth + 3;
+		}
+		const frame = createRenderFrame([topBorder, metaRow, ...bodyLines, footerRow, bottomBorder], placements);
+		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}
 }

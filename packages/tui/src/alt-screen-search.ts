@@ -1,4 +1,5 @@
 import { Input } from "./components/input.ts";
+import { type InlineButton, withInlineButtons } from "./inline-buttons.ts";
 import { concatRenderFrames, createRenderFrame, type RenderFrame } from "./render-frame.ts";
 import type { Component, Focusable } from "./tui.ts";
 import { getGraphemeSegmenter, stripTerminalSequences, truncateToWidth, visibleWidth } from "./utils.ts";
@@ -255,16 +256,24 @@ export class AltScreenSearchIndex {
 	}
 }
 
+export interface AltScreenSearchControls {
+	readonly onPrevious?: () => void;
+	readonly onNext?: () => void;
+	readonly onClose?: () => void;
+}
+
 export class AltScreenSearchComponent implements Component, Focusable {
 	private readonly input = new Input();
 	private readonly onQueryChange: (query: string) => void;
+	private readonly controls: AltScreenSearchControls | undefined;
 	private resultCount = 0;
 	private resultIndex = -1;
 	private resultPending = false;
 	private _focused = false;
 
-	constructor(onQueryChange: (query: string) => void) {
+	constructor(onQueryChange: (query: string) => void, controls?: AltScreenSearchControls) {
 		this.onQueryChange = onQueryChange;
+		this.controls = controls;
 	}
 
 	get focused(): boolean {
@@ -311,9 +320,35 @@ export class AltScreenSearchComponent implements Component, Focusable {
 		const gap = " ".repeat(Math.max(1, safeWidth - labelWidth - statusWidth));
 		const title = truncateToWidth(`${label}${gap}${status}`, safeWidth, "");
 		const padding = " ".repeat(Math.max(0, safeWidth - visibleWidth(title)));
-		return concatRenderFrames([
-			createRenderFrame([`\x1b[7m${title}${padding}\x1b[27m`]),
-			this.input.render(safeWidth),
-		]);
+		const titleFrame = createRenderFrame([`\x1b[7m${title}${padding}\x1b[27m`]);
+		const controlItems: Array<{ text: string; onPress: () => void }> = [];
+		if (query.length > 0 && this.controls?.onPrevious) {
+			controlItems.push({ text: "↑ prev", onPress: this.controls.onPrevious });
+		}
+		if (query.length > 0 && this.controls?.onNext) {
+			controlItems.push({ text: "↓ next", onPress: this.controls.onNext });
+		}
+		if (this.controls?.onClose) {
+			controlItems.push({ text: query.length > 0 ? "×" : "× close", onPress: this.controls.onClose });
+		}
+		if (controlItems.length === 0) {
+			return concatRenderFrames([titleFrame, this.input.render(safeWidth)]);
+		}
+		const sep = " · ";
+		const rawControls = ` ${controlItems.map((item) => item.text).join(sep)}`;
+		const controlsLine = truncateToWidth(rawControls, safeWidth, "");
+		const controlsPadding = " ".repeat(Math.max(0, safeWidth - visibleWidth(controlsLine)));
+		const buttons: InlineButton[] = [];
+		let x = 1;
+		for (const item of controlItems) {
+			if (x >= safeWidth) break;
+			const itemWidth = visibleWidth(item.text);
+			const spanWidth = Math.min(itemWidth, safeWidth - x);
+			if (spanWidth > 0) buttons.push({ x, y: 0, width: spanWidth, onPress: item.onPress });
+			x += itemWidth + sep.length;
+		}
+		const rawControlsFrame = createRenderFrame([`\x1b[2m${controlsLine}${controlsPadding}\x1b[22m`]);
+		const controlsFrame = buttons.length > 0 ? withInlineButtons(rawControlsFrame, buttons) : rawControlsFrame;
+		return concatRenderFrames([titleFrame, this.input.render(safeWidth), controlsFrame]);
 	}
 }

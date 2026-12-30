@@ -851,12 +851,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return located && key !== undefined ? { key, line: located.offset } : undefined;
 	}
 
-	private openSearch(): void {
+	openSearch(): void {
 		if (this.activeSearch) {
 			this.activeSearch.overlay?.focus();
 			return;
 		}
-		const component = new AltScreenSearchComponent((query) => this.updateSearchQuery(query));
+		const component = new AltScreenSearchComponent((query) => this.updateSearchQuery(query), {
+			onPrevious: () => this.navigateSearch(-1),
+			onNext: () => this.navigateSearch(1),
+			onClose: () => this.closeSearch(),
+		});
 		const search: ActiveSearch = {
 			component,
 			overlay: undefined,
@@ -1077,6 +1081,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (route.kind === "overlay") {
 				const button = "button" in event && event.button & 32 && route.button !== hover ? undefined : route.button;
 				const handled = this.dispatchOverlayMouse(event, route.target, route.x, route.y, route.inside, button);
+				if (!handled && "direction" in event) {
+					if (!route.target.isPopup && !route.target.onDismiss && this.shouldDeferViewportInputToOverlay()) {
+						return undefined;
+					}
+					return { consume: true };
+				}
 				if (!handled && "button" in event && route.point) {
 					this.handleSelectionMouseEvent(event, route.point, route.link?.url);
 				}
@@ -1440,8 +1450,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (inside && target.onWheel) {
 				target.onWheel(event.direction);
 				this.requestRender();
+				return true;
 			}
-			return true;
+			return false;
 		}
 		if (event.button < 64) {
 			const mouse = this.mouseFields(event);

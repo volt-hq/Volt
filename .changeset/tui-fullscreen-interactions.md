@@ -3,4 +3,8 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-feature(tui): Added clickable inline buttons and pane focus across fullscreen terminals, starting with Plan Mode actions, hints, and dual-pane focus.
+feature(tui): Added clickable controls, wheel scrolling, and pane focus across fullscreen terminals.
+
+- Plan Mode supports clicking either pane to focus it and clicking actions and hints directly.
+- Shared TUI controls (`ActionBar`, `Tabs`, `SelectList`, `SettingsList`, `MultiSelectList`, `TreeView`, and editor autocomplete), transcript summaries, tool cards, image attachment chips, footer model/fast/thinking items, work tabs, and the transcript viewer bar respond to clicks.
+- Fullscreen search supports clickable previous, next, and close controls; the image lightbox supports clickable navigation/close, wheel stepping, and click-outside dismissal; the work inspector supports clickable rows, actions, and wheel scrolling; and the user input dialog supports clickable choices, review entries, scroll bars, and footer actions.

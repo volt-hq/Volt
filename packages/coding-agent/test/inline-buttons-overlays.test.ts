@@ -1,0 +1,321 @@
+import type { ClientWorkItem } from "@hansjm10/volt-protocol";
+import { createRenderFrame, setKeybindings, TuiAltScreen } from "@hansjm10/volt-tui";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { initTheme, theme } from "../src/core/theme/runtime.ts";
+import type { UserInputRequest, UserInputResponse } from "../src/core/user-input.ts";
+import { ImageLightbox } from "../src/modes/interactive/components/image-lightbox.ts";
+import { UserInputDialog } from "../src/modes/interactive/components/user-input-dialog.ts";
+import {
+	WorkInspector,
+	type WorkItemView,
+	type WorkOutputTail,
+	type WorkSource,
+} from "../src/modes/interactive/components/work-inspector.ts";
+
+const TINY_PNG =
+	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAQMAAABIeJ9nAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGUExURf8AAP///0EdNBEAAAABYktHRAH/Ai3eAAAAB3RJTUUH6gEOADM5Ddoh/wAAAAxJREFUCNdjYGBgAAAABAABJzQnCgAAACV0RVh0ZGF0ZTpjcmVhdGUAMjAyNi0wMS0xNFQwMDo1MTo1NyswMDowMOnKzHgAAAAldEVYdGRhdGU6bW9kaWZ5ADIwMjYtMDEtMTRUMDA6NTE6NTcrMDA6MDCYl3TEAAAAKHRFWHRkYXRlOnRpbWVzdGFtcAAyMDI2LTAxLTE0VDAwOjUxOjU3KzAwOjAwz4JVGwAAAABJRU5ErkJggg==";
+
+function sgr(button: number, x: number, y: number, end: "M" | "m" = "M"): string {
+	return `\x1b[<${button};${x + 1};${y + 1}${end}`;
+}
+
+function click(terminal: VirtualTerminal, x: number, y: number): void {
+	terminal.sendInput(sgr(0, x, y, "M"));
+	terminal.sendInput(sgr(0, x, y, "m"));
+}
+
+function wheel(terminal: VirtualTerminal, direction: -1 | 1, x: number, y: number): void {
+	terminal.sendInput(sgr(direction < 0 ? 64 : 65, x, y, "M"));
+}
+
+function workItem(workId: string, overrides: Partial<ClientWorkItem> = {}): WorkItemView {
+	return {
+		item: {
+			workId,
+			kind: "job",
+			title: `Job ${workId}`,
+			cancellable: true,
+			delivery: "wake",
+			resume: false,
+			state: "running",
+			startedOrdinal: 1,
+			updatedOrdinal: 1,
+			...overrides,
+		},
+		suspended: false,
+		actions: { cancel: true, resume: false, open: false },
+	};
+}
+
+beforeAll(() => {
+	initTheme("dark");
+	setKeybindings(new KeybindingsManager());
+});
+
+describe("Slice 3 fullscreen overlay and dialog interactions", () => {
+	it("ImageLightbox handles prev/next/close clicks, wheel stepping, and click-outside dismiss", async () => {
+		const onClose = vi.fn();
+		const terminal = new VirtualTerminal(80, 20);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot({ invalidate() {}, render: () => createRenderFrame(["base"]) });
+		const lightbox = new ImageLightbox({
+			items: [
+				{ label: "First shot", mimeType: "image/png", data: TINY_PNG },
+				{ label: "Second shot", mimeType: "image/png", data: TINY_PNG },
+			],
+			getMaxHeight: () => 14,
+			requestRender: () => tui.requestRender(),
+			onClose,
+		});
+		const overlay = tui.showOverlay(lightbox, {
+			width: "92%",
+			maxHeight: "92%",
+			anchor: "center",
+			margin: 1,
+			fitContentWidth: true,
+			onDismiss: onClose,
+			onWheel: (direction) => lightbox.handleWheel(direction),
+		});
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("2/2") && line.includes("Second shot"))).toBe(true);
+
+			const footerY = lines.findIndex((line) => line.includes("prev") && line.includes("next"));
+			expect(footerY).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[footerY]!.indexOf("prev") + 1, footerY);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("1/2") && line.includes("First shot"))).toBe(true);
+
+			click(terminal, lines[footerY]!.indexOf("next") + 1, footerY);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("2/2") && line.includes("Second shot"))).toBe(true);
+
+			// Wheel up rewinds, wheel down advances.
+			wheel(terminal, -1, 40, footerY - 1);
+			await terminal.waitForRender();
+			expect(terminal.getViewport().some((line) => line.includes("1/2"))).toBe(true);
+			wheel(terminal, 1, 40, footerY - 1);
+			await terminal.waitForRender();
+			expect(terminal.getViewport().some((line) => line.includes("2/2"))).toBe(true);
+
+			// Clicking close button calls onClose.
+			lines = terminal.getViewport();
+			click(terminal, lines[footerY]!.indexOf("close") + 1, footerY);
+			expect(onClose).toHaveBeenCalledTimes(1);
+
+			// Clicking outside the centered lightbox calls onDismiss.
+			click(terminal, 0, 0);
+			expect(onClose).toHaveBeenCalledTimes(2);
+			overlay.hide();
+		} finally {
+			lightbox.dispose();
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("WorkInspector clicks list rows, wheels selection and output, confirms cancel, and navigates back/close", async () => {
+		const cancelled: string[] = [];
+		const onClose = vi.fn();
+		const output: WorkOutputTail = {
+			text: Array.from({ length: 30 }, (_, index) => `line-${index + 1}`).join("\n"),
+			truncated: false,
+			partial: false,
+			final: false,
+		};
+		const source: WorkSource = {
+			items: () => [workItem("one"), workItem("two", { startedOrdinal: 2, updatedOrdinal: 2 })],
+			subscribe: () => () => {},
+			newestOutputTail: () => output,
+			cancel: async (workId) => {
+				cancelled.push(workId);
+			},
+			resume: async () => {},
+			open: async () => ({ kind: "moved" }),
+		};
+		const terminal = new VirtualTerminal(100, 24);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot({ invalidate() {}, render: () => createRenderFrame(["base"]) });
+		const inspector = new WorkInspector(source, {
+			getHeight: () => 22,
+			requestRender: () => tui.requestRender(),
+			onClose,
+		});
+		tui.showOverlay(inspector, {
+			width: "100%",
+			maxHeight: "100%",
+			margin: { top: 1, bottom: 1, left: 0, right: 0 },
+			onWheel: (direction) => inspector.handleWheel(direction),
+		});
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+
+			// Wheel down selects second item in list mode.
+			wheel(terminal, 1, 20, 4);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			const secondRow = lines.findIndex((line) => line.includes("Job two"));
+			expect(secondRow).toBeGreaterThanOrEqual(0);
+
+			// Click second row to open detail view.
+			click(terminal, lines[secondRow]!.indexOf("Job two") + 1, secondRow);
+			await terminal.waitForRender();
+			expect(inspector.detailWorkId).toBe("two");
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("Following latest"))).toBe(true);
+
+			// Wheel up in detail view pauses follow and scrolls output up.
+			wheel(terminal, -1, 20, 12);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("Scroll paused"))).toBe(true);
+
+			// Click cancel -> confirm cancellation.
+			const cancelRow = lines.findIndex((line) => line.includes("cancel") && line.includes("back"));
+			expect(cancelRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[cancelRow]!.indexOf("cancel") + 1, cancelRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			const confirmRow = lines.findIndex((line) => line.includes("confirm cancellation"));
+			expect(confirmRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[confirmRow]!.indexOf("confirm cancellation") + 1, confirmRow);
+			await terminal.waitForRender();
+			expect(cancelled).toEqual(["two"]);
+
+			// Click back -> list mode, then close -> onClose.
+			lines = terminal.getViewport();
+			const backRow = lines.findIndex((line) => line.includes("back"));
+			click(terminal, lines[backRow]!.indexOf("back") + 1, backRow);
+			await terminal.waitForRender();
+			expect(inspector.detailWorkId).toBeUndefined();
+
+			lines = terminal.getViewport();
+			const closeRow = lines.findIndex((line) => line.includes("close"));
+			click(terminal, lines[closeRow]!.indexOf("close") + 1, closeRow);
+			expect(onClose).toHaveBeenCalledTimes(1);
+		} finally {
+			inspector.dispose();
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("UserInputDialog clicks choices, review items, Submit answers, custom editor, and footer actions", async () => {
+		const request: UserInputRequest = {
+			questions: [
+				{
+					id: "storage",
+					header: "Storage",
+					question: "Where should data live?",
+					options: [
+						{ label: "SQLite", description: "Local file" },
+						{ label: "Memory", description: "In-memory only" },
+					],
+				},
+				{
+					id: "scope",
+					header: "Scope",
+					question: "Which scope?",
+					options: [
+						{ label: "Project", description: "Current repo" },
+						{ label: "Global", description: "Every repo" },
+					],
+				},
+			],
+		};
+
+		const done = vi.fn<(response: UserInputResponse) => void>();
+		const terminal = new VirtualTerminal(80, 24);
+		const tui = new TuiAltScreen(terminal);
+		const dialog = new UserInputDialog(tui, theme, new KeybindingsManager(), request, done);
+		tui.setLayoutRoot(dialog);
+		tui.setFocus(dialog);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+			const memRow = lines.findIndex((line) => line.includes("Memory"));
+			click(terminal, lines[memRow]!.indexOf("Memory") + 1, memRow);
+			await terminal.waitForRender();
+
+			// Question 2: click Project -> review screen.
+			lines = terminal.getViewport();
+			const projRow = lines.findIndex((line) => line.includes("Project"));
+			click(terminal, lines[projRow]!.indexOf("Project") + 1, projRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("Review answers"))).toBe(true);
+
+			// Click question 1 in review to edit it, then choose SQLite.
+			const q1Row = lines.findIndex((line) => line.includes("1. Storage"));
+			click(terminal, lines[q1Row]!.indexOf("1. Storage") + 1, q1Row);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			const sqliteRow = lines.findIndex((line) => line.includes("SQLite"));
+			click(terminal, lines[sqliteRow]!.indexOf("SQLite") + 1, sqliteRow);
+			await terminal.waitForRender();
+
+			// Back on review: click Submit answers.
+			lines = terminal.getViewport();
+			const submitRow = lines.findIndex((line) => line.includes("Submit answers"));
+			click(terminal, lines[submitRow]!.indexOf("Submit answers") + 1, submitRow);
+			expect(done).toHaveBeenCalledWith({
+				status: "answered",
+				answers: {
+					storage: { answers: ["SQLite"] },
+					scope: { answers: ["Project"] },
+				},
+			});
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("UserInputDialog supports clicking custom answer, scroll bars, skip all, and cancel", async () => {
+		const manyOptions: UserInputRequest = {
+			questions: [
+				{
+					id: "pick",
+					header: "Pick",
+					question: "Choose an option",
+					options: Array.from({ length: 12 }, (_, index) => ({
+						label: `Option ${index + 1}`,
+						description: `Description ${index + 1}`,
+					})),
+				},
+			],
+		};
+
+		const done = vi.fn<(response: UserInputResponse) => void>();
+		const terminal = new VirtualTerminal(70, 18);
+		const tui = new TuiAltScreen(terminal);
+		const dialog = new UserInputDialog(tui, theme, new KeybindingsManager(), manyOptions, done);
+		tui.setLayoutRoot(dialog);
+		tui.setFocus(dialog);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+			const downRow = lines.findIndex((line) => line.includes("↓") && line.includes("more"));
+			expect(downRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[downRow]!.indexOf("more"), downRow);
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("↑") && line.includes("more"))).toBe(true);
+
+			// Click skip all in footer.
+			const skipRow = lines.findIndex((line) => line.includes("skip all"));
+			expect(skipRow).toBeGreaterThanOrEqual(0);
+			click(terminal, lines[skipRow]!.indexOf("skip all") + 1, skipRow);
+			expect(done).toHaveBeenCalledWith({ status: "skipped", answers: {} });
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+});
