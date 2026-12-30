@@ -3,4 +3,4 @@
 "@hansjm10/volt-protocol": patch
 ---
 
-feature(tui): Images the agent selects with `present` stay with the final reply when a turn folds, even after you reopen the conversation.
+improvement(tui): Images the agent selects with `present` stay with the final reply when a turn folds, even after you reopen the conversation.

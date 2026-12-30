@@ -2,4 +2,4 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-fix(installer): Fixed standalone installation of Volt v0.9.5 on macOS, Linux and Windows.
+fix(installer): Fixed standalone archive layout handling in the macOS, Linux, and Windows installers. ([#1461](https://github.com/volt-hq/Volt/issues/1461))
