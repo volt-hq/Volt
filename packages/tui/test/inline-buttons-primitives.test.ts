@@ -13,6 +13,7 @@ import {
 	Tabs,
 	TreeView,
 	TuiAltScreen,
+	withInlineButtons,
 } from "../src/index.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
 import { defaultEditorTheme, defaultSelectListTheme } from "./test-themes.ts";
@@ -172,8 +173,9 @@ describe("Slice 2 shared TUI inline button primitives", () => {
 		assert.ok(settings.render(30).lines[1]?.startsWith("[ROW:> Beta"));
 	});
 
-	it("SettingsList attaches buttons only on setting rows and activates clicked items", () => {
+	it("SettingsList attaches buttons on setting rows and cancel hint, skipping section headings", () => {
 		const changes: Array<[string, string]> = [];
+		let cancelled = 0;
 		const settings = new SettingsList(
 			[
 				{ id: "theme", label: "Theme", currentValue: "dark", values: ["dark", "light"], section: "Look" },
@@ -189,21 +191,26 @@ describe("Slice 2 shared TUI inline button primitives", () => {
 				section: (text) => text,
 			},
 			(id, next) => changes.push([id, next]),
-			() => {},
+			() => {
+				cancelled++;
+			},
 		);
 
 		const frame = settings.render(40);
 		const plain = frame.lines.map(stripTerminalSequences);
 		const buttons = getInlineButtons(frame);
-		assert.equal(buttons.length, 2);
+		assert.equal(buttons.length, 3);
 		assert.equal(plain[buttons[0]!.y]?.includes("Theme"), true);
 		assert.equal(plain[buttons[1]!.y]?.includes("Mode"), true);
+		assert.equal(plain[buttons[2]!.y]?.includes("Esc to cancel"), true);
 		buttons[0]!.onPress();
 		buttons[1]!.onPress();
+		buttons[2]!.onPress();
 		assert.deepEqual(changes, [
 			["theme", "light"],
 			["mode", "build"],
 		]);
+		assert.equal(cancelled, 1);
 	});
 
 	it("MultiSelectList toggles clicked enabled rows and skips disabled rows", () => {
@@ -337,5 +344,36 @@ describe("Slice 2 shared TUI inline button primitives", () => {
 		terminal.sendInput(sgr(65, 5, 1, "M"));
 		await terminal.waitForRender();
 		assert.ok(terminal.getViewport().some((line) => line.includes("Setting 3")));
+	});
+
+	it("applies custom InlineButton.hoverStyle on hover entry and clears it on exit", async (t) => {
+		const terminal = new VirtualTerminal(40, 4);
+		const tui = new TuiAltScreen(terminal);
+		const hoverFill = (text: string) => `\x1b[48;2;57;48;79m\x1b[38;2;191;90;242m${text}\x1b[39m\x1b[49m`;
+		tui.setLayoutRoot({
+			invalidate() {},
+			render: () =>
+				withInlineButtons(createRenderFrame(["  Cancel Esc  "]), [
+					{ x: 1, y: 0, width: 12, hoverStyle: hoverFill, onPress: () => {} },
+				]),
+		});
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+
+		// Move pointer onto the button -> custom background fill appears without underline.
+		terminal.sendInput(sgr(35, 3, 0, "M"));
+		await terminal.waitForRender();
+		const hovered = terminal.getCellStyle(3, 0);
+		assert.strictEqual(hovered.background, (57 << 16) | (48 << 8) | 79);
+		assert.strictEqual(hovered.foreground, (191 << 16) | (90 << 8) | 242);
+		assert.strictEqual(hovered.underline, false);
+
+		// Move pointer off the button -> custom background fill clears.
+		terminal.sendInput(sgr(35, 25, 0, "M"));
+		await terminal.waitForRender();
+		const unhovered = terminal.getCellStyle(3, 0);
+		assert.strictEqual(unhovered.background, undefined);
+		assert.strictEqual(unhovered.foreground, undefined);
 	});
 });

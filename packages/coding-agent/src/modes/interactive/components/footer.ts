@@ -11,6 +11,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import { theme } from "../../../core/theme/runtime.ts";
+import { pillHoverStyle } from "./keybinding-hints.ts";
 
 /**
  * Sanitize text for display in a single-line status.
@@ -320,7 +321,13 @@ export class FooterComponent implements Component {
 			if (!span || !onPress || span.width <= 0) return;
 			const start = modelSideStart + span.offset;
 			if (start >= width) return;
-			buttons.push({ x: start, y: 0, width: Math.min(span.width, width - start), onPress });
+			buttons.push({
+				x: start,
+				y: 0,
+				width: Math.min(span.width, width - start),
+				hoverStyle: pillHoverStyle,
+				onPress,
+			});
 		};
 		addModelButton(modelSpan, this.actions?.onSelectModel);
 		addModelButton(fastSpan, this.actions?.onToggleFast);

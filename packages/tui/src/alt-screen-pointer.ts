@@ -161,6 +161,8 @@ export function visibleHoverRuns(scene: PointerScene, row: number, target: Hover
 
 export function decorateHover(line: string, scene: PointerScene, row: number, target: HoverTarget): string {
 	if (!scene.layout || ("button" in target && target.button.onHover)) return line;
-	const ranges = scene.layout.root.links.hoverRanges(row, visibleHoverRuns(scene, row, target));
+	const style = "button" in target ? target.button.hoverStyle : undefined;
+	const runs = visibleHoverRuns(scene, row, target);
+	const ranges = style ? runs.map((run) => ({ ...run, style })) : scene.layout.root.links.hoverRanges(row, runs);
 	return ranges.length ? decorateCells(line, ranges) : line;
 }

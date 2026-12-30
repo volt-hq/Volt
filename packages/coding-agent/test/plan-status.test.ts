@@ -748,7 +748,7 @@ describe("Plan TUI components", () => {
 			expect(rendered).not.toContain("Execute Plan");
 		}
 		for (const width of [100, 120]) {
-			expect(plain(details.render(width).lines)).toMatch(/^ enter close plan {2}up\/down scroll .*escape back$/m);
+			expect(plain(details.render(width).lines)).toMatch(/^ enter close plan {2}up\/down scroll .*escape back ?$/m);
 		}
 
 		expect(plain(details.render(80).lines)).toContain("rows 1–");

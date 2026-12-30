@@ -29,7 +29,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import type { DraftImageAttachment } from "../draft-image-attachments.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyDisplayText, keyPillButton, pillHoverStyle } from "./keybinding-hints.ts";
 
 const LIGHTBOX_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
@@ -297,19 +297,19 @@ export class ImageLightbox implements Component {
 		const footerItems: Array<{ text: string; onPress: () => void }> = [];
 		if (this.items.length > 1) {
 			footerItems.push({
-				text: `${theme.fg("dim", keyDisplayText("tui.select.left"))} ${theme.fg("muted", "prev")}`,
+				text: keyPillButton(keyDisplayText("tui.select.left"), "prev"),
 				onPress: () => this.stepImage(-1),
 			});
 			footerItems.push({
-				text: `${theme.fg("dim", keyDisplayText("tui.select.right"))} ${theme.fg("muted", "next")}`,
+				text: keyPillButton(keyDisplayText("tui.select.right"), "next"),
 				onPress: () => this.stepImage(1),
 			});
 		}
 		footerItems.push({
-			text: `${theme.fg("dim", keyDisplayText("tui.select.cancel"))} ${theme.fg("muted", "close")}`,
+			text: keyPillButton(keyDisplayText("tui.select.cancel"), "close"),
 			onPress: () => this.options.onClose(),
 		});
-		const footerSep = theme.fg("dim", " · ");
+		const footerSep = "  ";
 		const footerRaw = footerItems.map((entry) => entry.text).join(footerSep);
 
 		const chromeInnerWidth = Math.max(visibleWidth(titleCore) - 2, visibleWidth(metaRaw), visibleWidth(footerRaw));
@@ -404,9 +404,15 @@ export class ImageLightbox implements Component {
 			const entryWidth = visibleWidth(entry.text);
 			const spanWidth = Math.min(entryWidth, maxButtonEnd - buttonX);
 			if (spanWidth > 0) {
-				buttons.push({ x: buttonX, y: footerRowY, width: spanWidth, onPress: entry.onPress });
+				buttons.push({
+					x: buttonX,
+					y: footerRowY,
+					width: spanWidth,
+					hoverStyle: pillHoverStyle,
+					onPress: entry.onPress,
+				});
 			}
-			buttonX += entryWidth + 3;
+			buttonX += entryWidth + footerSep.length;
 		}
 		const frame = createRenderFrame([topBorder, metaRow, ...bodyLines, footerRow, bottomBorder], placements);
 		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;

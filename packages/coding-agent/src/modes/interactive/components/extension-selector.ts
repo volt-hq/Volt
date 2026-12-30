@@ -23,7 +23,7 @@ import { stripAnsi } from "../../../utils/ansi.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
-import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
+import { keyPillButton, keyText, pillHoverStyle, rawKeyHint } from "./keybinding-hints.ts";
 
 export interface ExtensionSelectorOptions {
 	tui?: TUI;
@@ -117,7 +117,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 		const parts: Array<{ text: string; onPress?: () => void }> = [
 			{ text: rawKeyHint("↑↓", "navigate") },
 			{
-				text: keyHint("tui.select.confirm", "select"),
+				text: keyPillButton(keyText("tui.select.confirm"), "select"),
 				onPress: () => {
 					this.onInput?.();
 					const selected = this.options[this.selectedIndex];
@@ -125,7 +125,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 				},
 			},
 			{
-				text: keyHint("tui.select.cancel", "cancel"),
+				text: keyPillButton(keyText("tui.select.cancel"), "cancel"),
 				onPress: () => {
 					this.onInput?.();
 					this.onCancelCallback();
@@ -142,7 +142,7 @@ export class ExtensionSelectorComponent extends Container implements ListDialog 
 			const partWidth = visibleWidth(part.text);
 			const spanWidth = Math.min(partWidth, maxEnd - x);
 			if (part.onPress && spanWidth > 0) {
-				buttons.push({ x, y: 0, width: spanWidth, onPress: part.onPress });
+				buttons.push({ x, y: 0, width: spanWidth, hoverStyle: pillHoverStyle, onPress: part.onPress });
 			}
 			x += partWidth;
 		}

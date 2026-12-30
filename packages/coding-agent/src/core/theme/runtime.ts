@@ -296,5 +296,10 @@ export function getSettingsListTheme(): SettingsListTheme {
 		cursor: theme.fg("accent", "→ "),
 		hint: (text: string) => theme.fg("dim", text),
 		section: (text: string) => theme.bold(theme.fg("muted", text)),
+		button: (label: string, key?: string) => {
+			const inner = key ? `${theme.fg("text", label)} ${theme.fg("muted", key)}` : theme.fg("text", label);
+			return theme.bg("userMessageBg", ` ${inner} `);
+		},
+		buttonHover: (text: string) => theme.bg("selectedBg", theme.fg("accent", text)),
 	};
 }

@@ -40,7 +40,7 @@ import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { assistantFailureText } from "./assistant-message.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyDisplayText, keyPillButton, pillHoverStyle } from "./keybinding-hints.ts";
 
 /** A live `work/<workId>` value: present while this host's executor runs the work. */
 export type LiveWorkValue = Extract<LiveValue, { kind: "work" }>;
@@ -1264,39 +1264,51 @@ export class WorkInspector implements Component {
 		width: number,
 	): RenderFrame {
 		const maxWidth = Math.max(1, width);
-		const entries: Array<{ text: string; onPress?: () => void }> = [];
+		const entries: Array<{ rendered: string; onPress?: () => void }> = [];
 		for (const item of items) {
 			const actions = typeof item.keys === "string" ? [item.keys] : item.keys;
 			const keys = actions.map(keyDisplayText).filter(Boolean).join(" / ");
 			if (!keys) continue;
-			entries.push({ text: `${keys} ${item.description}`, ...(item.onPress ? { onPress: item.onPress } : {}) });
+			entries.push(
+				item.onPress
+					? { rendered: keyPillButton(keys, item.description), onPress: item.onPress }
+					: { rendered: theme.fg("dim", `${keys} ${item.description}`) },
+			);
 		}
 		if (entries.length === 0) return createRenderFrame([]);
-		const sep = " · ";
 		const lines: string[] = [];
 		const buttons: InlineButton[] = [];
 		let line = "";
 		let lineWidth = 0;
+		let prevClickable = false;
 		for (const entry of entries) {
-			const entryWidth = visibleWidth(entry.text);
-			if (lineWidth > 0 && lineWidth + sep.length + entryWidth > maxWidth) {
-				lines.push(theme.fg("dim", truncateToWidth(line, maxWidth)));
+			const clickable = entry.onPress !== undefined;
+			const entryWidth = visibleWidth(entry.rendered);
+			const sep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("dim", " · ");
+			const sepWidth = visibleWidth(sep);
+			if (lineWidth > 0 && lineWidth + sepWidth + entryWidth > maxWidth) {
+				lines.push(truncateToWidth(line, maxWidth));
 				line = "";
 				lineWidth = 0;
 			}
-			const startX = lineWidth === 0 ? 0 : lineWidth + sep.length;
-			if (lineWidth > 0) {
-				line += sep;
-				lineWidth += sep.length;
-			}
-			line += entry.text;
-			lineWidth += entryWidth;
+			const nextSep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("dim", " · ");
+			const nextSepWidth = visibleWidth(nextSep);
+			const startX = lineWidth + nextSepWidth;
+			line += nextSep + entry.rendered;
+			lineWidth = startX + entryWidth;
 			const spanWidth = Math.min(entryWidth, maxWidth - startX);
 			if (entry.onPress && spanWidth > 0) {
-				buttons.push({ x: startX, y: lines.length, width: spanWidth, onPress: entry.onPress });
+				buttons.push({
+					x: startX,
+					y: lines.length,
+					width: spanWidth,
+					hoverStyle: pillHoverStyle,
+					onPress: entry.onPress,
+				});
 			}
+			prevClickable = clickable;
 		}
-		if (line.length > 0) lines.push(theme.fg("dim", truncateToWidth(line, maxWidth)));
+		if (line.length > 0) lines.push(truncateToWidth(line, maxWidth));
 		const frame = createRenderFrame(lines);
 		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 	}

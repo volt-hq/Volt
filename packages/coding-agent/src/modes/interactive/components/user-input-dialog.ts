@@ -553,37 +553,55 @@ export class UserInputDialog implements Component, Focusable {
 		const footerMaxWidth = Math.max(1, panelWidth - 2);
 		const footerLines: string[] = [""];
 		const footerButtons: InlineButton[] = [];
+		const hoverFill = (text: string) => theme.bg("selectedBg", theme.fg("accent", text));
+		const formatHint = (entry: FooterHint): string => {
+			if (!entry.onPress) return theme.fg("muted", entry.text);
+			const space = entry.text.indexOf(" ");
+			if (space <= 0) return theme.bg("userMessageBg", ` ${theme.fg("text", entry.text)} `);
+			const key = entry.text.slice(0, space);
+			const label = entry.text.slice(space + 1);
+			return theme.bg("userMessageBg", ` ${theme.fg("muted", key)} ${theme.fg("text", label)} `);
+		};
 		if (this.error) footerLines.unshift(theme.fg("warning", truncateToWidth(this.error, footerMaxWidth)));
 		const appendHintRow = (hints: readonly FooterHint[]) => {
 			const visible = hints.filter((entry) => entry.text.length > 0);
 			if (visible.length === 0) return;
-			const sep = " · ";
 			let line = "";
 			let lineWidth = 0;
+			let prevClickable = false;
 			for (const entry of visible) {
-				const entryWidth = visibleWidth(entry.text);
-				if (lineWidth > 0 && lineWidth + sep.length + entryWidth > footerMaxWidth) {
+				const clickable = entry.onPress !== undefined;
+				const rendered = formatHint(entry);
+				const entryWidth = visibleWidth(rendered);
+				const sep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("muted", " · ");
+				const sepWidth = visibleWidth(sep);
+				if (lineWidth > 0 && lineWidth + sepWidth + entryWidth > footerMaxWidth) {
 					footerLines.push(line);
 					line = "";
 					lineWidth = 0;
 				}
-				const startX = lineWidth === 0 ? 0 : lineWidth + sep.length;
-				if (lineWidth > 0) {
-					line += sep;
-					lineWidth += sep.length;
-				}
-				line += entry.text;
-				lineWidth += entryWidth;
+				const nextSep = lineWidth === 0 ? "" : clickable || prevClickable ? "  " : theme.fg("muted", " · ");
+				const nextSepWidth = visibleWidth(nextSep);
+				const startX = lineWidth + nextSepWidth;
+				line += nextSep + rendered;
+				lineWidth = startX + entryWidth;
 				const spanWidth = Math.min(entryWidth, footerMaxWidth - startX);
 				if (entry.onPress && spanWidth > 0) {
-					footerButtons.push({ x: 1 + startX, y: footerLines.length, width: spanWidth, onPress: entry.onPress });
+					footerButtons.push({
+						x: 1 + startX,
+						y: footerLines.length,
+						width: spanWidth,
+						hoverStyle: hoverFill,
+						onPress: entry.onPress,
+					});
 				}
+				prevClickable = clickable;
 			}
 			if (line.length > 0) footerLines.push(line);
 		};
 		appendHintRow(primaryHints);
 		appendHintRow(secondaryHints);
-		const rawFooter = createRenderFrame(footerLines.map((line) => ` ${theme.fg("muted", line)}`));
+		const rawFooter = createRenderFrame(footerLines.map((line) => (line.length > 0 ? ` ${line}` : "")));
 		const footer = footerButtons.length > 0 ? withInlineButtons(rawFooter, footerButtons) : rawFooter;
 		// Leave room for the host status/footer and a small amount of conversation.
 		this.bodyHeight = Math.max(3, this.tui.terminal.rows - 6 - header.lines.length - footer.lines.length);

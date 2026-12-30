@@ -9,6 +9,8 @@ export interface InlineButton {
 	readonly onPress: () => void;
 	/** Cells to exclude from automatic hover decoration at each edge, not from pointer input. */
 	readonly hoverInset?: { readonly left: number; readonly right: number };
+	/** Custom ANSI formatter applied to the hovered span instead of the default underline. */
+	readonly hoverStyle?: (text: string) => string;
 	/** Handle passive pointer motion over the span. */
 	readonly onHover?: () => void;
 }
@@ -64,6 +66,7 @@ export function normalizeInlineButtons(buttons: readonly InlineButton[]): readon
 				width: rawEnd - start,
 				onPress: button.onPress,
 				...(hoverInset && { hoverInset }),
+				...(button.hoverStyle === undefined ? {} : { hoverStyle: button.hoverStyle }),
 				...(button.onHover === undefined ? {} : { onHover: button.onHover }),
 			}),
 		);
@@ -81,6 +84,7 @@ export function inlineButtonsEqual(a: readonly InlineButton[], b: readonly Inlin
 			left.y !== right.y ||
 			left.width !== right.width ||
 			left.onPress !== right.onPress ||
+			left.hoverStyle !== right.hoverStyle ||
 			left.onHover !== right.onHover
 		) {
 			return false;

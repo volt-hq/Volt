@@ -2,7 +2,10 @@ import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Transport } from "@hansjm10/volt-ai";
 import {
 	Container,
+	createRenderFrame,
 	getCapabilities,
+	type InlineButton,
+	type RenderFrame,
 	type ScrollViewScrollbar,
 	type SelectItem,
 	SelectList,
@@ -11,6 +14,9 @@ import {
 	SettingsList,
 	Spacer,
 	Text,
+	truncateToWidth,
+	visibleWidth,
+	withInlineButtons,
 } from "@hansjm10/volt-tui";
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { PERSONALITIES, type Personality } from "../../../core/personality.ts";
@@ -24,7 +30,7 @@ import type {
 } from "../../../core/settings-manager.ts";
 import { getCurrentThemeName, getSelectListTheme, getSettingsListTheme, theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { keyDisplayText } from "./keybinding-hints.ts";
+import { keyDisplayText, pillButton, pillHoverStyle } from "./keybinding-hints.ts";
 
 const SETTINGS_SUBMENU_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 12,
@@ -383,9 +389,42 @@ class SelectSubmenu extends Container {
 
 		this.addChild(this.selectList);
 
-		// Hint
+		// Hint + clickable Back pill
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", "  Enter to select · Esc to go back"), 0, 0));
+		this.addChild({
+			invalidate() {},
+			render: (width: number): RenderFrame => {
+				const backPill = pillButton("Back", "Esc");
+				const backWidth = visibleWidth(backPill);
+				const buttons: InlineButton[] = [];
+				if (backWidth >= width) {
+					const truncated = truncateToWidth(backPill, width, "");
+					const spanWidth = visibleWidth(truncated);
+					if (spanWidth > 0) {
+						buttons.push({ x: 0, y: 0, width: spanWidth, hoverStyle: pillHoverStyle, onPress: onCancel });
+					}
+					const frame = createRenderFrame([truncated]);
+					return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+				}
+				const rightMargin = width - backWidth >= 4 ? 2 : 0;
+				const maxPrefix = Math.max(0, width - backWidth - rightMargin - 2);
+				const prefixText = maxPrefix > 0 ? truncateToWidth("  Enter to select", maxPrefix, "…") : "";
+				const prefixWidth = visibleWidth(prefixText);
+				const gap = Math.max(prefixWidth > 0 ? 2 : 0, width - prefixWidth - backWidth - rightMargin);
+				const backX = prefixWidth + gap;
+				const line = `${prefixText ? theme.fg("dim", prefixText) : ""}${" ".repeat(gap)}${backPill}`;
+				if (backX < width && backWidth > 0) {
+					buttons.push({
+						x: backX,
+						y: 0,
+						width: Math.min(backWidth, width - backX),
+						hoverStyle: pillHoverStyle,
+						onPress: onCancel,
+					});
+				}
+				return withInlineButtons(createRenderFrame([line]), buttons);
+			},
+		});
 	}
 
 	handleInput(data: string): void {

@@ -19,7 +19,7 @@ import {
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import type { ListDialog } from "./fitted-dialog.ts";
-import { keyHint } from "./keybinding-hints.ts";
+import { keyHint, pillHoverStyle } from "./keybinding-hints.ts";
 
 interface ModelItem {
 	provider: string;
@@ -184,6 +184,7 @@ export class ModelSelectorComponent extends Container implements Focusable, List
 				x,
 				y: 0,
 				width: spanWidth,
+				hoverStyle: pillHoverStyle,
 				onPress: () => {
 					this.setScope(target);
 					this.tui.requestRender();

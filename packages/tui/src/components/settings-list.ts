@@ -31,6 +31,10 @@ export interface SettingsListTheme {
 	cursor: string;
 	hint: (text: string) => string;
 	section?: (text: string) => string;
+	/** Optional pill/button formatter for actionable footer controls such as Cancel. */
+	button?: (label: string, key?: string) => string;
+	/** Optional hover decoration applied to footer buttons. */
+	buttonHover?: (text: string) => string;
 }
 
 export interface SettingsListOptions {
@@ -118,16 +122,18 @@ export class SettingsList implements Component {
 		if (this.items.length === 0) {
 			lines.push(this.theme.hint("  No settings available"));
 			if (this.searchEnabled) {
-				this.addHintLine(lines, width);
+				this.addHintLine(lines, buttons, width);
 			}
-			return createRenderFrame(lines);
+			const frame = createRenderFrame(lines);
+			return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 		}
 
 		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
 		if (displayItems.length === 0) {
 			lines.push(truncateToWidth(this.theme.hint("  No matching settings"), width));
-			this.addHintLine(lines, width);
-			return createRenderFrame(lines);
+			this.addHintLine(lines, buttons, width);
+			const frame = createRenderFrame(lines);
+			return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 		}
 
 		const rows = this.buildRows(displayItems);
@@ -238,7 +244,7 @@ export class SettingsList implements Component {
 		}
 
 		// Add hint
-		this.addHintLine(lines, width);
+		this.addHintLine(lines, buttons, width);
 
 		const frame = createRenderFrame(lines);
 		return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
@@ -379,17 +385,63 @@ export class SettingsList implements Component {
 		this.scrollTop = 0;
 	}
 
-	private addHintLine(lines: string[], width: number): void {
+	private addHintLine(lines: string[], buttons: InlineButton[], width: number): void {
 		lines.push("");
-		lines.push(
-			truncateToWidth(
-				this.theme.hint(
-					this.searchEnabled
-						? `  Type to search · ${this.searchQuery ? "Enter" : "Enter/Space"} to change · Esc to cancel`
-						: "  Enter/Space to change · Esc to cancel",
-				),
-				width,
-			),
-		);
+		const rowY = lines.length;
+		const changeHint = this.searchEnabled
+			? `  Type to search · ${this.searchQuery ? "Enter" : "Enter/Space"} to change`
+			: "  Enter/Space to change";
+		if (this.theme.button) {
+			const cancelPill = this.theme.button("Cancel", "Esc");
+			const cancelWidth = visibleWidth(cancelPill);
+			if (cancelWidth >= width) {
+				const truncated = truncateToWidth(cancelPill, width, "");
+				lines.push(truncated);
+				const spanWidth = visibleWidth(truncated);
+				if (spanWidth > 0) {
+					buttons.push({
+						x: 0,
+						y: rowY,
+						width: spanWidth,
+						...(this.theme.buttonHover ? { hoverStyle: this.theme.buttonHover } : {}),
+						onPress: () => this.onCancel(),
+					});
+				}
+				return;
+			}
+			const rightMargin = width - cancelWidth >= 4 ? 2 : 0;
+			const maxPrefixWidth = Math.max(0, width - cancelWidth - rightMargin - 2);
+			const prefixText = maxPrefixWidth > 0 ? truncateToWidth(changeHint, maxPrefixWidth, "…") : "";
+			const prefixWidth = visibleWidth(prefixText);
+			const gap = Math.max(prefixWidth > 0 ? 2 : 0, width - prefixWidth - cancelWidth - rightMargin);
+			const cancelX = prefixWidth + gap;
+			lines.push(`${prefixText ? this.theme.hint(prefixText) : ""}${" ".repeat(gap)}${cancelPill}`);
+			if (cancelX < width && cancelWidth > 0) {
+				buttons.push({
+					x: cancelX,
+					y: rowY,
+					width: Math.min(cancelWidth, width - cancelX),
+					...(this.theme.buttonHover ? { hoverStyle: this.theme.buttonHover } : {}),
+					onPress: () => this.onCancel(),
+				});
+			}
+			return;
+		}
+		const cancelText = "Esc to cancel";
+		const prefix = `${changeHint} · `;
+		const fullHint = `${prefix}${cancelText}`;
+		const rendered = truncateToWidth(fullHint, width);
+		lines.push(this.theme.hint(rendered));
+		const cancelX = visibleWidth(prefix);
+		const cancelWidth = Math.min(visibleWidth(cancelText), Math.max(0, visibleWidth(rendered) - cancelX));
+		if (cancelWidth > 0) {
+			buttons.push({
+				x: cancelX,
+				y: rowY,
+				width: cancelWidth,
+				...(this.theme.buttonHover ? { hoverStyle: this.theme.buttonHover } : {}),
+				onPress: () => this.onCancel(),
+			});
+		}
 	}
 }

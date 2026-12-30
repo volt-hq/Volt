@@ -100,3 +100,24 @@ export function keyHint(keybinding: Keybinding, description: string): string {
 export function rawKeyHint(key: string, description: string): string {
 	return theme.fg("dim", formatKeyText(key)) + theme.fg("muted", ` ${description}`);
 }
+
+/** Filled pill button at rest: subtle surface fill with readable label and optional muted key badge. */
+export function pillButton(label: string, key?: string): string {
+	const inner = key ? `${theme.fg("text", label)} ${theme.fg("muted", key)}` : theme.fg("text", label);
+	return theme.bg("userMessageBg", ` ${inner} `);
+}
+
+/** Key-first filled pill button at rest (e.g. ` ← prev `, ` Esc close `). */
+export function keyPillButton(key: string, label: string): string {
+	return theme.bg("userMessageBg", ` ${theme.fg("muted", key)} ${theme.fg("text", label)} `);
+}
+
+/** Hover fill for filled pill buttons and interactive chrome triggers. */
+export function pillHoverStyle(text: string): string {
+	return theme.bg("selectedBg", theme.fg("accent", text));
+}
+
+/** Hover fill for an already-selected active pill button. */
+export function activePillHoverStyle(text: string): string {
+	return theme.bg("selectedBg", theme.bold(theme.fg("borderAccent", text)));
+}

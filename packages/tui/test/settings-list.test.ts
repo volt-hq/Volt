@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { describe, it } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { SettingsList, type SettingsListTheme } from "../src/components/settings-list.ts";
+import { inlineButtonAt } from "../src/inline-buttons.ts";
 import { visibleWidth } from "../src/utils.ts";
 
 const theme: SettingsListTheme = {
@@ -248,5 +249,52 @@ describe("SettingsList", () => {
 			assert.deepStrictEqual(next.slice(0, 5).map(stripCursor), prev.slice(1, 6).map(stripCursor));
 			prev = next;
 		}
+	});
+
+	it("exposes a clickable Cancel button on the hint row in both plain and pill-button themes", () => {
+		let cancelled = 0;
+		const plainList = new SettingsList(
+			[{ id: "a", label: "Alpha", currentValue: "true", values: ["true", "false"] }],
+			5,
+			theme,
+			() => {},
+			() => {
+				cancelled++;
+			},
+			{ enableSearch: true },
+		);
+		const plainFrame = plainList.render(80);
+		const plainHintY = plainFrame.lines.findIndex((line) => stripVTControlCharacters(line).includes("Esc to cancel"));
+		assert.ok(plainHintY >= 0);
+		const plainCancelX = stripVTControlCharacters(plainFrame.lines[plainHintY]!).indexOf("Esc to cancel");
+		const plainButton = inlineButtonAt(plainFrame, plainCancelX + 1, plainHintY);
+		assert.ok(plainButton);
+		plainButton.onPress();
+		assert.strictEqual(cancelled, 1);
+
+		const pillHover = (text: string) => `[HOVER:${text}]`;
+		const pillList = new SettingsList(
+			[{ id: "a", label: "Alpha", currentValue: "true", values: ["true", "false"] }],
+			5,
+			{
+				...theme,
+				button: (label, key) => (key ? ` ${label} ${key} ` : ` ${label} `),
+				buttonHover: pillHover,
+			},
+			() => {},
+			() => {
+				cancelled++;
+			},
+			{ enableSearch: true },
+		);
+		const pillFrame = pillList.render(80);
+		const pillHintY = pillFrame.lines.findIndex((line) => stripVTControlCharacters(line).includes("Cancel Esc"));
+		assert.ok(pillHintY >= 0);
+		const pillCancelX = stripVTControlCharacters(pillFrame.lines[pillHintY]!).indexOf(" Cancel Esc ");
+		const pillButton = inlineButtonAt(pillFrame, pillCancelX + 2, pillHintY);
+		assert.ok(pillButton);
+		assert.strictEqual(pillButton.hoverStyle, pillHover);
+		pillButton.onPress();
+		assert.strictEqual(cancelled, 2);
 	});
 });

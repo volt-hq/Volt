@@ -15,7 +15,14 @@ import {
 } from "@hansjm10/volt-tui";
 import type { PlanningState, PlanPhase, PlanState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { keyText, primaryKeyText, rawKeyHint } from "./keybinding-hints.ts";
+import {
+	activePillHoverStyle,
+	keyPillButton,
+	keyText,
+	pillHoverStyle,
+	primaryKeyText,
+	rawKeyHint,
+} from "./keybinding-hints.ts";
 import {
 	appendPlanItemLines,
 	appendPlanOutcomeLines,
@@ -293,8 +300,8 @@ export function renderPlanActionRows(
 	for (const [index, item] of actions.entries()) {
 		const isSelected = index === selected;
 		const cell = isSelected
-			? theme.bold(theme.fg("accent", `[ ${item.label} ]`))
-			: theme.fg("muted", `  ${item.label}  `);
+			? theme.bg("selectedBg", theme.bold(theme.fg("accent", `[ ${item.label} ]`)))
+			: theme.bg("userMessageBg", theme.fg("text", `  ${item.label}  `));
 		const cellWidth = visibleWidth(cell);
 		if (rowWidth > 0 && rowWidth + 1 + cellWidth > width) {
 			rows.push(truncateToWidth(row, width, ""));
@@ -341,15 +348,19 @@ function buildPlanChooserHint(
 	let backSpan: { x: number; width: number } | undefined;
 	if (options.back) {
 		const prefix = hints.join("  ");
-		const backHint = rawKeyHint(primaryKeyText("tui.select.cancel"), "back");
-		const startX = prefix.length > 0 ? visibleWidth(prefix) + 2 : 0;
+		const backHint = keyPillButton(primaryKeyText("tui.select.cancel"), "back");
+		// Single space before the pill plus the pill's own leading pad keeps two spaces before the key text.
+		const sep = prefix.length > 0 ? " " : "";
+		const startX = visibleWidth(prefix) + sep.length;
 		const spanWidth = Math.min(visibleWidth(backHint), Math.max(0, width - startX));
 		if (spanWidth > 0) backSpan = { x: startX, width: spanWidth };
-		hints.push(backHint);
+		return {
+			text: truncateToWidth(`${prefix}${sep}${backHint}`, width, ""),
+			...(backSpan === undefined ? {} : { backSpan }),
+		};
 	}
 	return {
 		text: truncateToWidth(hints.join("  "), width, ""),
-		...(backSpan === undefined ? {} : { backSpan }),
 	};
 }
 
@@ -568,16 +579,15 @@ export class PlanDetailsComponent implements Component {
 		const buttons: InlineButton[] = [];
 		const lines = [
 			...insetPlanLines(width, (inner) => {
-				const actionRows =
-					actions.length > 0
-						? renderPlanActionRows(actions, Math.min(this.actionIndex, actions.length - 1), inner)
-						: undefined;
+				const selectedIndex = Math.min(this.actionIndex, Math.max(0, actions.length - 1));
+				const actionRows = actions.length > 0 ? renderPlanActionRows(actions, selectedIndex, inner) : undefined;
 				if (actionRows) {
 					for (const btn of actionRows.buttons) {
 						buttons.push({
 							x: inset + btn.x,
 							y: btn.y + 1,
 							width: btn.width,
+							hoverStyle: btn.index === selectedIndex ? activePillHoverStyle : pillHoverStyle,
 							onPress: () => {
 								if (
 									this.plan.id !== planId ||
@@ -599,6 +609,7 @@ export class PlanDetailsComponent implements Component {
 						x: inset + hint.backSpan.x,
 						y: hintRowY,
 						width: hint.backSpan.width,
+						hoverStyle: pillHoverStyle,
 						onPress: () => this.onClose(),
 					});
 				}
