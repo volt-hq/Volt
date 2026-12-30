@@ -257,6 +257,15 @@ interface Streaming {
 	readonly timestamp: number;
 	/** The tool calls the message made so far, whose rows leave with it unless it commits. */
 	readonly calls: string[];
+	/** The retry attempt the message is of, 0 for none: a higher one retries the message itself. */
+	readonly retryAttempt: number;
+}
+
+/** Scripts of a reply that a stream limit stopped, while it can still be retried. */
+interface StoppedScripts {
+	readonly toolCallIds: readonly string[];
+	/** The retry attempt the reply was of. */
+	readonly retryAttempt: number;
 }
 
 /** A user shell command shown before its entry commits. */
@@ -344,6 +353,8 @@ export class TranscriptView {
 	/** The running calls as their rows show them: a call the live lane did not change draws nothing new. */
 	private readonly shownTools = new Map<string, LiveStreamingTool>();
 	private streaming: Streaming | undefined;
+	/** Set from when a stream limit stopped a reply until another reply follows or the conversation is idle. */
+	private stoppedScripts: StoppedScripts | undefined;
 	/** Shell commands shown before their entries commit, oldest first. */
 	private shellRows: ShellRow[] = [];
 	/** The row of the shell command the live `bash` value shows. */
@@ -603,6 +614,7 @@ export class TranscriptView {
 	dispose(): void {
 		this.streaming?.coalescer.dispose();
 		this.streaming = undefined;
+		this.stoppedScripts = undefined;
 		for (const row of this.shellRows) this.removeShell(row);
 		this.shellRows = [];
 		this.liveShell = undefined;
@@ -811,6 +823,17 @@ export class TranscriptView {
 			this.assistants.set(entryId, component);
 			this.add(component, { key });
 		}
+		// Another reply follows the one before, also where the terminal did not see it stream.
+		this.labelStoppedScripts("Not run");
+		this.stoppedScripts =
+			live && streaming !== undefined && message.stopReason === "error" && message.error?.kind === "stream_limit"
+				? {
+						toolCallIds: message.content.flatMap((block) =>
+							block.type === "toolCall" && block.name === "run_code" ? [block.id] : [],
+						),
+						retryAttempt: streaming.retryAttempt,
+					}
+				: undefined;
 		for (const block of message.content) {
 			if (block.type !== "toolCall") continue;
 			const row = this.tools.get(block.id) ?? this.createRow(block.name, block.id);
@@ -819,12 +842,36 @@ export class TranscriptView {
 				row.update({
 					presentation: {
 						title: row.presentation?.title ?? block.name,
+						// A script that ran and failed says so otherwise: its calls may have applied.
+						...(block.name === "run_code" ? { activity: "Not run" } : {}),
 						summary: [{ type: "text", key: "error", text: reason, token: "error" }],
 					},
 					state: "done",
 					isError: true,
 				});
 			}
+		}
+	}
+
+	/**
+	 * Say on the scripts of a reply a stream limit stopped whether the reply is retried now. Such a reply is retried
+	 * once at most, at once, so nothing else says it: other failures show their countdown. From when the retry's reply
+	 * streams, or the conversation is idle, they only did not run. A transcript drawn afresh meanwhile says that too.
+	 */
+	private showStoppedScripts(): void {
+		if (this.stoppedScripts === undefined) return;
+		const { phase, live } = this.store;
+		const waiting = phase?.busy === true && live.assistant === undefined;
+		const retried = (phase?.retry?.attempt ?? 0) > this.stoppedScripts.retryAttempt;
+		this.labelStoppedScripts(waiting && retried ? "Retrying once" : "Not run");
+		if (!waiting) this.stoppedScripts = undefined;
+	}
+
+	private labelStoppedScripts(activity: "Retrying once" | "Not run"): void {
+		for (const toolCallId of this.stoppedScripts?.toolCallIds ?? []) {
+			const row = this.tools.get(toolCallId);
+			if (row?.presentation === undefined || row.presentation.activity === activity) continue;
+			row.update({ presentation: { ...row.presentation, activity }, state: "done", isError: true });
 		}
 	}
 
@@ -989,13 +1036,17 @@ export class TranscriptView {
 			onChange: () => this.container.markDirty(row),
 		});
 		this.tools.set(toolCallId, row);
-		this.addExpandable(row, { key: this.toolKey(toolCallId), final: () => row.settled });
+		this.addExpandable(row, {
+			key: this.toolKey(toolCallId),
+			final: () => row.settled && this.stoppedScripts?.toolCallIds.includes(toolCallId) !== true,
+		});
 		return row;
 	}
 
 	/** What streams: the assistant message the live lane builds, with its calls, the calls that run, and the shell command that runs. */
 	private showLive(items: readonly LiveItem[]): void {
 		this.showShell();
+		this.showStoppedScripts();
 		const live = this.store.live;
 		const assistant = live.assistant;
 		let streaming = this.streaming;
@@ -1022,7 +1073,13 @@ export class TranscriptView {
 					this.container.markDirty(component);
 					this.host.ui.requestRender();
 				});
-				streaming = { component, coalescer, timestamp: assistant.message.timestamp, calls: [] };
+				streaming = {
+					component,
+					coalescer,
+					timestamp: assistant.message.timestamp,
+					calls: [],
+					retryAttempt: this.store.phase?.retry?.attempt ?? 0,
+				};
 				this.streaming = streaming;
 				coalescer.commitNow(assistant.message);
 			} else if (items.some(isStreamBoundary)) {

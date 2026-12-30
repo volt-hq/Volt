@@ -1,3 +1,4 @@
+import { parseStreamingJson } from "@hansjm10/volt-ai";
 import type { ToolPresentation, UiNode } from "@hansjm10/volt-protocol";
 import { PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import { describe, expect, it } from "vitest";
@@ -97,7 +98,8 @@ describe("run_code presenter", () => {
 			argsComplete: true,
 		});
 		expect(described.title).toStrictEqual([{ text: "Count the TS files" }]);
-		expect(described.activity).toBe("Waiting to run");
+		// Written in full, the script starts too soon to read that it waits.
+		expect(described.activity).toBeUndefined();
 
 		const streaming = presentRunCode({ ...input({ code: "\n\n  const a" }, "pending"), argsComplete: false });
 		expect(streaming.title).toStrictEqual([{ text: "const a", code: true }]);
@@ -110,6 +112,44 @@ describe("run_code presenter", () => {
 		expect(blank.showsDuration).toBe(true);
 
 		expect(plain(presentRunCode(input({}, "pending")).title)).toBe("run_code …");
+	});
+
+	it("counts the script while it is written, in thousands of its own characters", () => {
+		const writing = (argsText: string) =>
+			presentRunCode({ ...input(parseStreamingJson(argsText), "pending"), argsComplete: false });
+		const argsOf = (length: number) => JSON.stringify({ code: "x".repeat(length) }).slice(0, -2);
+
+		expect(writing("").activity).toBe("Writing script");
+		expect(writing(argsOf(999)).activity).toBe("Writing script");
+		expect(writing(argsOf(1_000)).activity).toBe("Writing script · 1k chars");
+		expect(writing(argsOf(1_999)).activity).toBe("Writing script · 1k chars");
+		// The preview stops at 16,384 characters; the count goes on.
+		expect(writing(argsOf(262_000)).activity).toBe("Writing script · 262k chars");
+
+		// JSON escapes count as the one character they stand for, and whitespace outside the script not at all.
+		expect(writing(`{"code":"${"\\n".repeat(999)}`).activity).toBe("Writing script");
+		const closed = `{"code":"${"x".repeat(1_500)}"`;
+		expect(writing(`${closed}${" \n".repeat(4_000)}`)).toStrictEqual(writing(closed));
+		expect(writing(closed).activity).toBe("Writing script · 1k chars");
+	});
+
+	it("says that a script over 16,384 characters is cut, in every state", () => {
+		const line = `${"x".repeat(63)}\n`;
+		const whole = line.repeat(256);
+		expect(whole).toHaveLength(16_384);
+		const bodies = (code: string) => [
+			presentRunCode({ ...input({ code }, "pending"), argsComplete: false }).body,
+			presentRunCode(input({ code }, "running")).body,
+			presentRunCode(done(finalDetails({}), "", { code })).body,
+		];
+		for (const body of bodies(whole)) {
+			expect(body).toStrictEqual([{ type: "code", key: "script", language: "javascript", code: whole }]);
+		}
+		for (const body of bodies(`${whole}y`)) {
+			expect(body?.map((child) => child.key)).toStrictEqual(["script", "script-cut"]);
+			expect(node(body, "script", "code").code).toMatch(/^x+\n[x\n]*x\n…$/);
+			expect(plain(node(body, "script-cut", "text").text)).toBe("Preview cut: the rest of the script is not shown.");
+		}
 	});
 
 	it("shows a running script's newest calls with their times, and its newest output", () => {
@@ -256,7 +296,7 @@ describe("run_code presenter", () => {
 			{
 				type: "text",
 				key: "status",
-				text: "Timed out · 3 tool calls, 1 failed, 1 cancelled, 1 still running at the end, 6.4s",
+				text: "Timed out · 3 tool calls, 1 failed, 1 cancelled, 1 still running at the end, 6.4s · earlier calls may have applied",
 				token: "error",
 			},
 		]);
@@ -271,6 +311,27 @@ describe("run_code presenter", () => {
 		expect(output.lines).toHaveLength(100);
 		expect(output.lines[0]).toBe("result line 51");
 		expect(output.omittedLines).toBe(50);
+	});
+
+	it("says that a failed run's calls may have applied only when one could change something", () => {
+		const status = (outcome: Partial<RunCodeDetails>, ...readOnly: boolean[]) => {
+			const calls = readOnly.map((value, index) => ({
+				seq: index + 1,
+				tool: value ? "read" : "edit",
+				status: "completed" as const,
+				readOnly: value,
+				startMs: 0,
+				durationMs: 1,
+			}));
+			return plain(
+				node(presentRunCode(done(finalDetails({ ...outcome, calls }), "")).summary, "status", "text").text,
+			);
+		};
+		const failed = { status: "failed", failureKind: "script_error" } as const;
+		expect(status(failed, true, false)).toBe("Script error · 2 tool calls, 1.2s · earlier calls may have applied");
+		expect(status(failed, true, true)).toBe("Script error · 2 tool calls, 1.2s");
+		expect(status(failed)).toBe("Script error · 0 tool calls, 1.2s");
+		expect(status({}, true, false)).toBe("2 tool calls, 1.2s");
 	});
 
 	it("lists at most the newest 50 calls and counts every call in its title", () => {
@@ -348,6 +409,7 @@ describe("run_code presenter", () => {
 			const code = node(presented.body, "script", "code").code;
 			expect(code.startsWith('const v0 = "')).toBe(true);
 			expect(code.endsWith("\n…")).toBe(true);
+			expect(plain(node(presented.body, "script-cut", "text").text)).toContain("Preview cut");
 			expect(plain(node(presented.body, "output", "terminal").lines.at(-1))).toMatch(/^2999: x+…$/);
 		};
 

@@ -13,6 +13,8 @@ import {
 	presentVideoRead,
 	presentWrite,
 } from "../src/core/tools/presenters.ts";
+import type { RunCodeDetails, RunCodeProgress } from "../src/core/tools/run-code.ts";
+import { presentRunCode } from "../src/core/tools/run-code-presenter.ts";
 import {
 	HOST_UI_POLICY,
 	presentToolCall,
@@ -528,5 +530,191 @@ describe("host-presented custom messages", () => {
 		expect(plain).toContain("plain text");
 		expect(plain).not.toContain("styled by ext");
 		message.dispose();
+	});
+});
+
+describe("a running script's first second", () => {
+	const NOW = 1_000_000;
+	const CODE = "const text = await tools.read({ path: 'a.ts' });\nreturn text.length;";
+	const WIDTHS = [20, 32, 80, 140];
+	/** What the card says only of a script that runs. */
+	const RUN_DETAILS = /Running|\d+s\)|tool call|a\.ts"|first line/;
+
+	const present = (input: Omit<ToolPresentInput, "cwd" | "args">) =>
+		presentToolCall(
+			{ present: presentRunCode, policy: HOST_UI_POLICY },
+			"run_code",
+			{ args: { code: CODE, description: "Measure a file" }, cwd: process.cwd(), ...input },
+			PRESENTATION_MAX_SERIALIZED_BYTES,
+		);
+	/** The script made two calls, one of which still runs, and wrote a line. */
+	const progress = () =>
+		present({
+			argsComplete: true,
+			state: "running",
+			result: {
+				content: [{ type: "text", text: "first line" }],
+				details: {
+					status: "running",
+					language: "javascript",
+					calls: [
+						{
+							seq: 1,
+							tool: "read",
+							argsPreview: 'path="a.ts"',
+							status: "completed",
+							startedAt: NOW + 10,
+							endedAt: NOW + 20,
+						},
+						{ seq: 2, tool: "wait", argsPreview: "", status: "running", startedAt: NOW + 30 },
+					],
+					callTotals: { running: 1, completed: 1, failed: 0, cancelled: 0 },
+					outputLines: 1,
+				} satisfies RunCodeProgress,
+				isError: false,
+				partial: true,
+			},
+		});
+	const result = (status: "completed" | "failed", wallMs: number) =>
+		present({
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [{ type: "text", text: "Return value: 7" }],
+				details: {
+					status,
+					...(status === "failed" ? { failureKind: "aborted" } : {}),
+					language: "javascript",
+					wallMs,
+					calls: [],
+					callTotals: { completed: 0, failed: 0, cancelled: 0, unsettled: 0 },
+					complete: true,
+					output: { truncated: false, items: 0, characters: 0 },
+					images: { shown: [], unshown: [] },
+				} satisfies RunCodeDetails,
+				isError: status === "failed",
+				partial: false,
+			},
+		});
+	/** The card at every width, collapsed or expanded, on one line each. */
+	const shown = (component: ToolCallRow) => WIDTHS.map((width) => text(component, width).replace(/\s+/g, " ").trim());
+
+	/** A script written in full, which the host then started at `startedAt`. */
+	function started(expanded: boolean, startedAt = NOW) {
+		const requestRender = vi.fn();
+		const component = new ToolCallRow("run_code", { requestRender } as unknown as TUI);
+		component.setExpanded(expanded);
+		component.update({ presentation: present({ argsComplete: false, state: "pending" }), state: "pending" });
+		for (const card of shown(component)) expect(card).toContain("Writing");
+		component.update({
+			presentation: present({ argsComplete: true, state: "running" }),
+			state: "running",
+			startedAt,
+		});
+		return { component, requestRender };
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.setSystemTime(NOW);
+	});
+
+	describe.each([false, true])("expanded: %s", (expanded) => {
+		it("goes from the script straight to the result of a fast run", () => {
+			const { component } = started(expanded);
+			const opened = shown(component);
+			for (const card of opened) expect(card).not.toMatch(/Writing|Waiting|Running/);
+
+			vi.advanceTimersByTime(300);
+			component.update({ presentation: progress(), state: "running", startedAt: NOW });
+			// Its first calls and output change nothing yet.
+			expect(shown(component)).toStrictEqual(opened);
+
+			vi.advanceTimersByTime(100);
+			component.update({
+				presentation: result("completed", 400),
+				state: "done",
+				startedAt: NOW,
+				endedAt: NOW + 400,
+			});
+			for (const card of shown(component)) expect(card).toContain(expanded ? "Return value: 7" : "0 tool calls");
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(5_000);
+			for (const card of shown(component)) expect(card).not.toContain("Running");
+			component.dispose();
+		});
+
+		it("says what a slower run does from one second on", () => {
+			const { component, requestRender } = started(expanded);
+			const opened = shown(component);
+			vi.advanceTimersByTime(500);
+			component.update({ presentation: progress(), state: "running", startedAt: NOW });
+			vi.advanceTimersByTime(499);
+			expect(shown(component)).toStrictEqual(opened);
+			for (const card of opened) expect(card).not.toMatch(RUN_DETAILS);
+
+			requestRender.mockClear();
+			vi.advanceTimersByTime(1);
+			expect(requestRender).toHaveBeenCalled();
+			for (const [index, card] of shown(component).entries()) {
+				expect(card).toContain("Running");
+				expect(card).toContain("wait");
+				if (WIDTHS[index]! < 80) continue;
+				expect(card).toContain("Running script: 2 calls, 1 running (1s)");
+				expect(card).toContain('read path="a.ts"');
+				if (expanded) expect(card).toContain("first line");
+			}
+			vi.advanceTimersByTime(2_000);
+			expect(shown(component)[2]).toContain("(3s)");
+			component.dispose();
+			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it("says at once what a script runs that started over a second ago, or at a time the host does not say", () => {
+			for (const startedAt of [NOW - 3_000, NOW - 1_000, undefined]) {
+				const component = new ToolCallRow("run_code", { requestRender: vi.fn() } as unknown as TUI);
+				component.setExpanded(expanded);
+				component.update({
+					presentation: progress(),
+					state: "running",
+					...(startedAt === undefined ? {} : { startedAt }),
+				});
+				expect(shown(component)[2]).toContain("Running script: 2 calls, 1 running");
+				component.dispose();
+			}
+			expect(vi.getTimerCount()).toBe(0);
+		});
+	});
+
+	it("waits a second at most, whatever the host's clock says", () => {
+		const { component } = started(false, NOW + 60_000);
+		vi.advanceTimersByTime(1_000);
+		expect(shown(component)[2]).toContain("Running script");
+		component.dispose();
+	});
+
+	it("shows an aborted script's outcome at once, and leaves no timer when it ends or its row goes", () => {
+		const aborted = started(false).component;
+		vi.advanceTimersByTime(200);
+		aborted.update({ presentation: result("failed", 200), state: "done", isError: true });
+		expect(shown(aborted)[2]).toContain("Aborted · 0 tool calls");
+		expect(vi.getTimerCount()).toBe(0);
+		aborted.dispose();
+
+		const dropped = started(false).component;
+		expect(vi.getTimerCount()).toBeGreaterThan(0);
+		dropped.dispose();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("holds back nothing of another tool", () => {
+		const component = new ToolCallRow("write", { requestRender: vi.fn() } as unknown as TUI);
+		component.update({
+			presentation: { title: "write a.ts", activity: "Writing file", showsDuration: true },
+			state: "running",
+			startedAt: NOW,
+		});
+		expect(text(component)).toContain("write a.ts Writing file (0s)");
+		component.dispose();
 	});
 });
