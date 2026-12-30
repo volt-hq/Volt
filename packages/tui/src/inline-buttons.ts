@@ -1,4 +1,4 @@
-import { createRenderFrame, type RenderFrame } from "./render-frame.ts";
+import type { RenderFrame } from "./render-frame.ts";
 import type { MouseEvent } from "./tui.ts";
 
 /** One horizontal span of terminal cells in a component's local coordinates. */
@@ -55,12 +55,30 @@ export function normalizeInlineButtons(buttons: readonly InlineButton[]): readon
 	return normalized.length > 0 ? Object.freeze(normalized) : EMPTY_BUTTONS;
 }
 
+export function inlineButtonsEqual(a: readonly InlineButton[], b: readonly InlineButton[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		const left = a[i]!;
+		const right = b[i]!;
+		if (
+			left.x !== right.x ||
+			left.y !== right.y ||
+			left.width !== right.width ||
+			left.onPress !== right.onPress ||
+			left.onHover !== right.onHover
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /**
  * Bind an immutable snapshot of button registrations to a fresh `RenderFrame` wrapper.
  * Passing an empty list produces an authoritative frame with no button registrations.
  */
 export function withInlineButtons(frame: RenderFrame, buttons: readonly InlineButton[]): RenderFrame {
-	const wrapped = createRenderFrame(frame.lines, frame.images);
+	const wrapped: RenderFrame = { lines: frame.lines, images: frame.images };
 	frameButtons.set(wrapped, normalizeInlineButtons(buttons));
 	return wrapped;
 }

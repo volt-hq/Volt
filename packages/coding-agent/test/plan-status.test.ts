@@ -1,13 +1,15 @@
-import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
+import { getInlineButtons, setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
 import { describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanState } from "../src/core/planning.ts";
 import { initTheme, setTheme } from "../src/core/theme/runtime.ts";
 import {
+	type PlanActionItem,
 	type PlanDetailsAction,
 	PlanDetailsComponent,
 	PlanStatusComponent,
+	renderPlanActionRows,
 } from "../src/modes/interactive/components/plan-status.ts";
 
 function readyPlan(stepCount = 12): PlanState {
@@ -876,5 +878,87 @@ describe("Plan TUI components", () => {
 		expect(rendered).toContain("⠊⠱");
 		expect(rendered).toContain("→");
 		expect(rendered).toContain("⢎⡱");
+	});
+
+	it("returns exact button layouts from renderPlanActionRows for single-row and wrapped layouts", () => {
+		initTheme("dark");
+		const actions: PlanActionItem[] = [
+			{ label: "Execute Plan", action: "retain_context" },
+			{ label: "Execute Plan & Clear Context", action: "new_session" },
+			{ label: "Change Plan", action: "change" },
+		];
+		const wide = renderPlanActionRows(actions, 0, 100);
+		expect(wide.rows).toHaveLength(1);
+		expect(wide.buttons).toHaveLength(3);
+		expect(wide.buttons.map((b) => b.y)).toEqual([0, 0, 0]);
+		expect(wide.buttons.map((b) => b.action)).toEqual(["retain_context", "new_session", "change"]);
+
+		const narrow = renderPlanActionRows(actions, 1, 36);
+		expect(narrow.rows.length).toBeGreaterThan(1);
+		expect(narrow.buttons).toHaveLength(3);
+		for (const btn of narrow.buttons) {
+			const rowText = plain([narrow.rows[btn.y]!]);
+			expect(rowText.slice(btn.x, btn.x + btn.width)).toContain(actions[btn.index]!.label);
+		}
+	});
+
+	it("binds clickable buttons on PlanDetailsComponent and compact PlanStatusComponent", async () => {
+		initTheme("dark");
+		const actions: PlanDetailsAction[] = [];
+		let closed = 0;
+		const details = new PlanDetailsComponent({
+			plan: readyPlan(),
+			getTerminalRows: () => 24,
+			onAction: (action) => actions.push(action),
+			onClose: () => {
+				closed++;
+			},
+			requestRender: () => undefined,
+		});
+		details.setFullscreenActive(true);
+		const terminal = new VirtualTerminal(80, 24);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(details.getFullscreenLayout());
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const lines = terminal.getViewport();
+			const actionRow = lines.findIndex((line) => line.includes("Change Plan"));
+			expect(actionRow).toBeGreaterThan(0);
+			const changeCol = lines[actionRow]!.indexOf("Change Plan");
+			terminal.sendInput(`\x1b[<0;${changeCol + 2};${actionRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${changeCol + 2};${actionRow + 1}m`);
+			expect(actions).toEqual(["change"]);
+
+			const backRow = lines.findIndex((line) => line.includes("back"));
+			expect(backRow).toBeGreaterThan(0);
+			const backCol = lines[backRow]!.indexOf("back");
+			terminal.sendInput(`\x1b[<0;${backCol + 1};${backRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${backCol + 1};${backRow + 1}m`);
+			expect(closed).toBe(1);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+
+		let opened = 0;
+		let closedStrip = 0;
+		const status = new PlanStatusComponent(
+			{ mode: "build", plan: finishedPlan("completed") },
+			{
+				onOpenDetails: () => {
+					opened++;
+				},
+				onClosePlan: () => {
+					closedStrip++;
+				},
+			},
+		);
+		const frame = status.render(80);
+		const buttons = getInlineButtons(frame);
+		expect(buttons.length).toBeGreaterThanOrEqual(2);
+		buttons[0]!.onPress();
+		buttons[1]!.onPress();
+		expect(opened).toBe(1);
+		expect(closedStrip).toBe(1);
 	});
 });

@@ -478,3 +478,39 @@ it("never acquires hover in mouse-disabled or button-motion-only terminals", asy
 		assert.ok(!rawWrites.join("").includes("\x1b]22;"));
 	}
 });
+
+it("runs passive onPointerDown before button press without blocking link hover or text selection", async (t) => {
+	const events: string[] = [];
+	const copied: string[] = [];
+	const pane = new VStack(
+		[row(`btn  ${hyperlink("link", url)}  selectme`, [{ x: 0, y: 0, width: 3, onPress: () => events.push("btn") }])],
+		{ onPointerDown: () => events.push("focus-pane") },
+	);
+	const { terminal, send, move, click, style } = await mount(
+		t,
+		pane,
+		{
+			openUrl: () => events.push("open-url"),
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		},
+		{ TERM: "foot" },
+		30,
+	);
+	// Hovering over OSC 8 link is NOT suppressed by onPointerDown.
+	await move(6);
+	assert.equal(style(6).underline, true);
+	// Clicking button runs onPointerDown before button.onPress.
+	click(1);
+	assert.deepEqual(events, ["focus-pane", "btn"]);
+	// Drag selection still works inside the pane.
+	events.length = 0;
+	send(0, 11);
+	send(32, 18);
+	send(0, 18, 0, "m");
+	await terminal.waitForRender();
+	assert.deepEqual(events, ["focus-pane"]);
+	assert.deepEqual(copied, ["selectme"]);
+});

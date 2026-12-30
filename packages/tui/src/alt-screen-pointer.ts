@@ -1,13 +1,21 @@
 import { type PlacedInlineButton, placedButtonAt } from "./inline-buttons.ts";
-import { type CommittedPopup, hitTestBox, type LayoutBox, type LayoutFrame, type ScrollbarGeometry } from "./layout.ts";
+import {
+	type CommittedOverlay,
+	hitTestBox,
+	type LayoutBox,
+	type LayoutFrame,
+	type ScrollbarGeometry,
+} from "./layout.ts";
 import type { Scrollable } from "./layout-node.ts";
-import type { Component, OverlayOptions } from "./tui.ts";
+import type { Component } from "./tui.ts";
 import { decorateCells, type LinkSpan } from "./utils.ts";
 
-export interface PopupTarget {
+export interface OverlayTarget {
 	component: Component;
-	popup: NonNullable<OverlayOptions["popup"]>;
-	committed: CommittedPopup | undefined;
+	isPopup: boolean;
+	onDismiss: (() => void) | undefined;
+	onWheel: ((direction: -1 | 1) => void) | undefined;
+	committed: CommittedOverlay | undefined;
 }
 
 export interface MouseRecipient {
@@ -24,7 +32,7 @@ export interface ScrollbarTarget {
 
 export interface PointerScene {
 	layout: LayoutFrame | undefined;
-	popup: PopupTarget | undefined;
+	focusedOverlay: OverlayTarget | undefined;
 	overlay: boolean;
 	linksEnabled: boolean;
 }
@@ -55,22 +63,35 @@ export function thumbAt(hits: readonly LayoutBox[], x: number, y: number, run?: 
 }
 
 /** Pure geometry shared by committed input and next-frame painting. */
-export function resolveCellTargets({ layout, popup, overlay }: PointerScene, x: number, y: number, run?: Run) {
-	if (popup) {
-		const committed = popup.committed;
-		if (!layout || !committed) return { kind: "popup-uncommitted", target: popup } as const;
+export function resolveCellTargets({ layout, focusedOverlay, overlay }: PointerScene, x: number, y: number, run?: Run) {
+	if (focusedOverlay) {
+		const committed = focusedOverlay.committed;
+		if (!layout || !committed) return { kind: "overlay-uncommitted", target: focusedOverlay } as const;
 		const { bounds, buttons } = committed;
 		const localX = x - bounds.x;
 		const localY = y - bounds.y;
 		const inside = localX >= 0 && localX < bounds.width && localY >= 0 && localY < bounds.height;
-		if (run) boundButtons(run, buttons, y);
-		const button = inside ? placedButtonAt(buttons, x, y) : undefined;
-		return { kind: "popup", target: popup, x: localX, y: localY, inside, button } as const;
+		if (inside || focusedOverlay.isPopup || focusedOverlay.onDismiss) {
+			if (run) {
+				if (inside) {
+					run.end = Math.min(run.end, bounds.x + bounds.width);
+					boundButtons(run, buttons, y);
+				} else if (y >= bounds.y && y < bounds.y + bounds.height && x < bounds.x) {
+					run.end = Math.min(run.end, bounds.x);
+				}
+			}
+			const button = inside ? placedButtonAt(buttons, x, y) : undefined;
+			return { kind: "overlay", layout, target: focusedOverlay, x: localX, y: localY, inside, button } as const;
+		}
+		if (run && y >= bounds.y && y < bounds.y + bounds.height && x < bounds.x) {
+			run.end = Math.min(run.end, bounds.x);
+		}
 	}
 	if (!layout) return { kind: "none" } as const;
 	const hits = hitTestBox(layout.root, x, y, run);
 	const thumb = overlay ? undefined : thumbAt(hits, x, y, run);
 	const recipients: MouseRecipient[] = [];
+	const pointerDownHandlers: Array<() => void> = [];
 	let button: PlacedInlineButton | undefined;
 	if (!overlay) {
 		// Other hits can belong to covered siblings. Only bubble along the deepest hit's parent chain.
@@ -81,9 +102,12 @@ export function resolveCellTargets({ layout, popup, overlay }: PointerScene, x: 
 			const placed = thumb || button ? undefined : placedButtonAt(box.buttons, x, y);
 			button ??= placed;
 			recipients.push({ component: box.component, x: x - box.rect.x, y: y - box.rect.y + offset, button: placed });
+			if (box.onPointerDown) {
+				for (const handler of box.onPointerDown) pointerDownHandlers.push(handler);
+			}
 		}
 	}
-	return { kind: "layout", layout, overlay, hits, thumb, recipients, button } as const;
+	return { kind: "layout", layout, overlay, hits, thumb, recipients, pointerDownHandlers, button } as const;
 }
 
 export type CellTargets = ReturnType<typeof resolveCellTargets>;
@@ -100,7 +124,12 @@ export function hoverTargetAt(
 	const target = cells ?? resolveCellTargets(scene, x, y, run);
 	const flash = layout.root.flashStarts?.get(y) ?? layout.width;
 	if (run && x < flash) run.end = Math.min(run.end, flash);
-	if (target.kind === "popup") return x < flash ? target.button : undefined;
+	if (target.kind === "overlay") {
+		if (target.button) return x < flash ? target.button : undefined;
+		if (target.target.isPopup || !target.inside) return undefined;
+		if (target.target.component.handleMouse) return undefined;
+		return scene.linksEnabled && x < flash ? layout.root.links.at(y, x) : undefined;
+	}
 	if (target.kind !== "layout" || target.thumb) return undefined;
 	for (const recipient of target.recipients) {
 		if (recipient.button) return x < flash ? recipient.button : undefined;

@@ -102,6 +102,8 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 		getTerminalRows: () => number;
 		/** The plan panel or pane opened (`true`) or closed since the last render. */
 		onSplitChange: (split: boolean) => void;
+		onFocusConversation?: () => void;
+		onFocusPlan?: () => void;
 	}) {
 		super();
 		this.planning = options.planning;
@@ -122,6 +124,7 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 				grow: 1,
 				shrink: 1,
 				minSize: CONVERSATION_PANE_MIN_COLUMNS,
+				...(options.onFocusConversation ? { onPointerDown: options.onFocusConversation } : {}),
 			},
 			{
 				component: new PlanPaneDivider(options.getTerminalRows, () => options.inspector.highlighted),
@@ -138,6 +141,7 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 				shrink: 1,
 				minSize: PLAN_PANE_MIN_COLUMNS,
 				maxSize: PLAN_PANE_MAX_COLUMNS,
+				...(options.onFocusPlan ? { onPointerDown: options.onFocusPlan } : {}),
 			},
 		]);
 		const fullscreenBody = new VStack([

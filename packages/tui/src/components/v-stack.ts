@@ -1,3 +1,4 @@
+import { getInlineButtons, type InlineButton, withInlineButtons } from "../inline-buttons.ts";
 import { createRenderFrame, type ImagePlacement, type RenderFrame } from "../render-frame.ts";
 import { allocateStackSizes, Stack, type StackChild, type StackOptions, visibleStackEntries } from "./stack.ts";
 
@@ -20,6 +21,7 @@ export class VStack extends Stack {
 		);
 		const lines: string[] = [];
 		const images: ImagePlacement[] = [];
+		const buttons: InlineButton[] = [];
 		for (let index = 0; index < entries.length; index++) {
 			if (index > 0) {
 				for (let gap = 0; gap < this.gap; gap++) lines.push("");
@@ -40,9 +42,20 @@ export class VStack extends Stack {
 					rows: visibleRows,
 				});
 			}
+			for (const button of getInlineButtons(frame)) {
+				if (button.y < childSize) {
+					buttons.push({ ...button, y: button.y + top });
+				}
+			}
 			for (let padding = childRows; padding < childSize; padding++) lines.push("");
 		}
-		return createRenderFrame(lines, images);
+		if (this.buttons && viewport.width > 0 && lines.length > 0) {
+			for (const button of this.buttons({ width: viewport.width, height: lines.length })) {
+				buttons.push(button);
+			}
+		}
+		const result = createRenderFrame(lines, images);
+		return buttons.length > 0 ? withInlineButtons(result, buttons) : result;
 	}
 }
 

@@ -2,6 +2,7 @@ import {
 	type Component,
 	Container,
 	createRenderFrame,
+	getInlineButtons,
 	getKeybindings,
 	type InlineButton,
 	LOADER_FRAMES,
@@ -90,7 +91,7 @@ export class WorkEditorContainer extends Container {
 		const suffix = sliceByColumn(top, right + 1, 3, true);
 		this.prepared.frame = withInlineButtons(
 			createRenderFrame([`${prefix}\x1b[0m ${badge.text} ${suffix}`, ...frame.lines.slice(1)], frame.images),
-			[badge.button],
+			[badge.button, ...getInlineButtons(frame)],
 		);
 		return true;
 	}

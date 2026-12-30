@@ -19,6 +19,7 @@ export interface StackLayoutEntry {
 	minSize?: number;
 	maxSize?: number;
 	visible?: (viewport: LayoutViewport) => boolean;
+	onPointerDown?: () => void;
 }
 
 export interface StackLayoutNode {
@@ -27,6 +28,7 @@ export interface StackLayoutNode {
 	gap: number;
 	align: "stretch" | "start" | "center" | "end";
 	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -64,6 +66,7 @@ export interface ScrollLayoutNode {
 	component: Component;
 	state: ScrollLayoutState;
 	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 /** The rows a list shows in its viewport. */
@@ -117,6 +120,7 @@ export interface ListLayoutNode {
 	/** Exact reusable height at the current width, never a scroll-position estimate. */
 	cachedRowHeight: (position: number) => number | undefined;
 	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 export type LayoutNode = StackLayoutNode | ScrollLayoutNode | ListLayoutNode;

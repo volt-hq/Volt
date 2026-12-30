@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { getInlineButtons, placeInlineButtons } from "./inline-buttons.ts";
 import { isKeyRelease } from "./keys.ts";
-import type { CommittedPopup, FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
+import type { CommittedOverlay, FrameTargets, LayoutBox, LayoutRect } from "./layout.ts";
 import { compositeLayoutLine, type FrameLinks } from "./line-compositor.ts";
 import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
 import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
@@ -77,7 +77,8 @@ export interface Component {
 	 *
 	 * Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and
 	 * `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList`, and components added with
-	 * `tui.addChild()` get none. An overlay blocks these events; only a focused `popup` can receive them itself.
+	 * `tui.addChild()` get none. A focused, visually frontmost overlay receives events inside its own bounds;
+	 * underlying components are blocked while an overlay is visible.
 	 *
 	 * Act on `down`: `up` goes to whatever is under the pointer by then. A `down` that no component handles starts a
 	 * text selection, which keeps the mouse until the release. Nothing needed may depend on hover: there is no leave
@@ -202,6 +203,10 @@ export interface OverlayOptions {
 		/** One wheel step inside the popup. */
 		onWheel?: (direction: -1 | 1) => void;
 	};
+	/** Fullscreen only: close this overlay on an outside press. */
+	onDismiss?: () => void;
+	/** Fullscreen only: handle a mouse wheel step inside this overlay. */
+	onWheel?: (direction: -1 | 1) => void;
 	// === Sizing ===
 	/** Width in columns, or percentage of terminal width (e.g., "50%") */
 	width?: SizeValue;
@@ -878,11 +883,17 @@ export abstract class TuiBase extends Container implements TUI {
 		);
 	}
 
-	/** A popup takes the pointer only while focused and in front of every visible overlay. */
-	protected focusedPopup(popups?: ReadonlyMap<object, CommittedPopup>) {
+	/** A visible overlay takes the pointer only while focused and in front of every visible overlay. */
+	protected focusedOverlay(overlays?: ReadonlyMap<object, CommittedOverlay>) {
 		const front = this.getTopmostVisibleOverlay(true);
-		if (!front?.options?.popup || front.options.nonCapturing || front.component !== this.focusedComponent) return;
-		return { component: front.component, popup: front.options.popup, committed: popups?.get(front) };
+		if (!front || front.options?.nonCapturing || front.component !== this.focusedComponent) return;
+		return {
+			component: front.component,
+			isPopup: front.options?.popup !== undefined,
+			onDismiss: front.options?.popup?.onDismiss ?? front.options?.onDismiss,
+			onWheel: front.options?.popup?.onWheel ?? front.options?.onWheel,
+			committed: overlays?.get(front),
+		};
 	}
 
 	/** Check if an overlay entry is currently visible */
@@ -1587,7 +1598,7 @@ export abstract class TuiBase extends Container implements TUI {
 				row,
 				col,
 			} = this.resolveOverlayLayout(layout, overlayFrame.lines.length, termWidth, termHeight, measuredWidth);
-			if (popup) {
+			if (root?.overlays) {
 				const bounds: LayoutRect = { x: col, y: row, width: finalWidth, height: overlayFrame.lines.length };
 				const clipX = Math.max(0, bounds.x);
 				const clipY = Math.max(0, bounds.y);
@@ -1597,14 +1608,8 @@ export abstract class TuiBase extends Container implements TUI {
 					width: Math.max(0, Math.min(termWidth, bounds.x + bounds.width) - clipX),
 					height: Math.max(0, Math.min(termHeight, bounds.y + bounds.height) - clipY),
 				};
-				const buttons = placeInlineButtons(
-					getInlineButtons(rawOverlayFrame),
-					bounds.x,
-					bounds.y,
-					bounds.height,
-					clip,
-				);
-				root.popups?.set(entry, { bounds, buttons });
+				const buttons = placeInlineButtons(getInlineButtons(overlayFrame), bounds.x, bounds.y, bounds.height, clip);
+				root.overlays.set(entry, { bounds, buttons });
 			}
 
 			rendered.push({ overlayFrame, row, col, w: finalWidth });

@@ -94,6 +94,7 @@ export {
 	getInlineButtons,
 	type InlineButton,
 	inlineButtonAt,
+	inlineButtonsEqual,
 	type PlacedInlineButton,
 	withInlineButtons,
 } from "./inline-buttons.ts";

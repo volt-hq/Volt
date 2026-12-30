@@ -64,7 +64,9 @@ export interface LayoutBox {
 	lines?: readonly string[];
 	images?: readonly ImagePlacement[];
 	localButtons?: readonly InlineButton[];
+	listRowButtons?: readonly InlineButton[];
 	buttons?: readonly PlacedInlineButton[];
+	onPointerDown?: readonly (() => void)[];
 	lineOffset?: number;
 	/** Paint-time values: the backing scroller can change before the next frame. */
 	scrollTop?: number;
@@ -83,14 +85,14 @@ export interface LayoutBox {
 	layer: number;
 }
 
-export interface CommittedPopup {
+export interface CommittedOverlay {
 	readonly bounds: LayoutRect;
 	readonly buttons: readonly PlacedInlineButton[];
 }
 
 export interface FrameTargets {
 	links: FrameLinks;
-	popups: Map<object, CommittedPopup>;
+	overlays: Map<object, CommittedOverlay>;
 	/** Right-aligned flash coverage, including padding and any clipped wide cell. */
 	flashStarts?: Map<number, number>;
 }
@@ -181,6 +183,11 @@ function updateClips(box: LayoutBox, parentClip: LayoutRect): void {
 	for (const child of box.children) updateClips(child, box.clip);
 }
 
+function addPointerDown(box: LayoutBox, handler: (() => void) | undefined): void {
+	if (!handler) return;
+	box.onPointerDown = box.onPointerDown ? [...box.onPointerDown, handler] : [handler];
+}
+
 function resolveStructuralButtons(
 	provider: LayoutButtonsProvider | undefined,
 	width: number,
@@ -253,6 +260,7 @@ function layoutComponent(
 			clip: childClip,
 			children: [childBox],
 			...(localButtons === undefined ? {} : { localButtons }),
+			...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 			scrollView,
 			contentWidth,
 			scrollTop: scrollView.scrollTop,
@@ -273,6 +281,7 @@ function layoutComponent(
 		if (node.state.primary || !context.primaryScroller) context.primaryScroller = node.state;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const localButtons = resolveStructuralButtons(node.buttons, safeWidth, viewportHeight);
+		const rowButtons = getInlineButtons(viewport.frame);
 		return {
 			component,
 			rect,
@@ -281,6 +290,8 @@ function layoutComponent(
 			lines: viewport.frame.lines,
 			images: viewport.frame.images,
 			...(localButtons === undefined ? {} : { localButtons }),
+			...(rowButtons.length > 0 ? { listRowButtons: rowButtons } : {}),
+			...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 			lineOffset: viewport.lineOffset,
 			list: node.state,
 			contentWidth,
@@ -310,16 +321,18 @@ function layoutComponent(
 			clip: intersect(clip, rect),
 			children: [],
 			...(localButtons === undefined ? {} : { localButtons }),
+			...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 			layer: 0,
 		};
 		let childY = y;
 		for (let index = 0; index < entries.length; index++) {
-			box.children.push(
-				withParent(
-					layoutComponent(context, entries[index]!.component, x, childY, safeWidth, sizes[index]!, box.clip),
-					box,
-				),
+			const entry = entries[index]!;
+			const childBox = withParent(
+				layoutComponent(context, entry.component, x, childY, safeWidth, sizes[index]!, box.clip),
+				box,
 			);
+			addPointerDown(childBox, entry.onPointerDown);
+			box.children.push(childBox);
 			childY += sizes[index]! + node.gap;
 		}
 		return box;
@@ -345,10 +358,12 @@ function layoutComponent(
 		clip: intersect(clip, rect),
 		children: [],
 		...(localButtons === undefined ? {} : { localButtons }),
+		...(node.onPointerDown === undefined ? {} : { onPointerDown: [node.onPointerDown] }),
 		layer: 0,
 	};
 	let childX = x;
 	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
 		const childHeight =
 			node.align === "stretch" ? allocatedHeight : Math.min(allocatedHeight, intrinsicHeight(index));
 		let childY = y;
@@ -356,21 +371,23 @@ function layoutComponent(
 		else if (node.align === "end") childY += allocatedHeight - childHeight;
 		const childWidth = widths[index]!;
 		if (childWidth === 0) {
-			box.children.push({
-				component: entries[index]!.component,
+			const childBox: LayoutBox = {
+				component: entry.component,
 				rect: { x: childX, y: childY, width: 0, height: childHeight },
 				clip: { x: childX, y: childY, width: 0, height: 0 },
 				children: [],
 				parent: box,
 				layer: 0,
-			});
+			};
+			addPointerDown(childBox, entry.onPointerDown);
+			box.children.push(childBox);
 		} else {
-			box.children.push(
-				withParent(
-					layoutComponent(context, entries[index]!.component, childX, childY, childWidth, childHeight, box.clip),
-					box,
-				),
+			const childBox = withParent(
+				layoutComponent(context, entry.component, childX, childY, childWidth, childHeight, box.clip),
+				box,
 			);
+			addPointerDown(childBox, entry.onPointerDown);
+			box.children.push(childBox);
 		}
 		childX += childWidth + node.gap;
 	}
@@ -455,12 +472,35 @@ function paintBox(
 	}
 	let firstPaintedRow = Number.POSITIVE_INFINITY;
 	let lastPaintedRow = -1;
-	if (box.localButtons && box.clip.width > 0 && box.clip.height > 0) {
+	if ((box.localButtons || box.listRowButtons) && box.clip.width > 0 && box.clip.height > 0) {
+		const screenClip = intersect(box.clip, { x: 0, y: 0, width: totalWidth, height: screen.length });
+		const placedRows =
+			box.list && box.listRowButtons
+				? placeInlineButtons(
+						box.listRowButtons,
+						box.rect.x,
+						box.rect.y - (box.lineOffset ?? 0),
+						box.lines?.length ?? 0,
+						intersect(screenClip, {
+							x: box.rect.x,
+							y: box.rect.y,
+							width: box.contentWidth ?? box.rect.width,
+							height: box.rect.height,
+						}),
+					)
+				: [];
 		const offset = box.list ? 0 : (box.lineOffset ?? 0);
 		const maxLocalRows = !box.list && box.lines ? box.lines.length : box.rect.height;
-		const screenClip = intersect(box.clip, { x: 0, y: 0, width: totalWidth, height: screen.length });
-		const placed = placeInlineButtons(box.localButtons, box.rect.x, box.rect.y - offset, maxLocalRows, screenClip);
-		if (placed.length > 0) box.buttons = placed;
+		const placedStructural = box.localButtons
+			? placeInlineButtons(box.localButtons, box.rect.x, box.rect.y - offset, maxLocalRows, screenClip)
+			: [];
+		if (placedRows.length > 0 && placedStructural.length > 0) {
+			box.buttons = [...placedRows, ...placedStructural];
+		} else if (placedRows.length > 0) {
+			box.buttons = placedRows;
+		} else if (placedStructural.length > 0) {
+			box.buttons = placedStructural;
+		}
 	}
 	if (box.lines && box.clip.width > 0) {
 		const offset = box.lineOffset ?? 0;
@@ -620,7 +660,7 @@ export function renderLayoutFrame(
 		const links = new FrameLinks();
 		paintBox(rootBox, lines, safeWidth, images, links);
 		return {
-			root: Object.assign(rootBox, { links, popups: new Map<object, CommittedPopup>() }),
+			root: Object.assign(rootBox, { links, overlays: new Map<object, CommittedOverlay>() }),
 			width: safeWidth,
 			height: safeHeight,
 			lines,

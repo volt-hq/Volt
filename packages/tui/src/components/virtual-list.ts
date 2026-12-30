@@ -48,6 +48,7 @@ export interface VirtualListOptions {
 	/** Time one idle batch may spend measuring rows that only have estimated heights. Default 8 ms. */
 	idleBatchMs?: number;
 	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 interface RowState {
@@ -96,6 +97,7 @@ export class VirtualList implements Component, ListLayoutState {
 	private readonly frameCacheLines: number;
 	private readonly idleBatchMs: number;
 	private readonly buttons: LayoutButtonsProvider | undefined;
+	private readonly onPointerDown: (() => void) | undefined;
 
 	private rows: RowState[] = [];
 	private readonly keyIndex = new Map<string, number>();
@@ -144,6 +146,7 @@ export class VirtualList implements Component, ListLayoutState {
 		this.frameCacheLines = Math.max(0, Math.floor(options.frameCacheLines ?? 10_000));
 		this.idleBatchMs = Math.max(0, options.idleBatchMs ?? 8);
 		this.buttons = options.buttons;
+		this.onPointerDown = options.onPointerDown;
 		this.setRows(rows);
 	}
 
@@ -605,6 +608,7 @@ export class VirtualList implements Component, ListLayoutState {
 				return row.heights.get(this.width);
 			},
 			...(this.buttons === undefined ? {} : { buttons: this.buttons }),
+			...(this.onPointerDown === undefined ? {} : { onPointerDown: this.onPointerDown }),
 		};
 	}
 

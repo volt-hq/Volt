@@ -35,7 +35,7 @@ it("resolves one physical opening at a time and masks an overlapping button", ()
 	const lines = wrapTextWithAnsi(hyperlink("ABCDEFGH", url), 4);
 	const frame = withInlineButtons(createRenderFrame(lines), [{ x: 1, y: 0, width: 2, onPress() {} }]);
 	const layout = renderLayoutFrame({ render: () => frame, invalidate() {} }, 4, 2, () => {});
-	const scene: PointerScene = { layout, popup: undefined, overlay: false, linksEnabled: true };
+	const scene: PointerScene = { layout, focusedOverlay: undefined, overlay: false, linksEnabled: true };
 	const first = hoverTargetAt(scene, 0, 0);
 	assert.ok(first);
 	const second = hoverTargetAt(scene, 0, 1);
@@ -68,7 +68,7 @@ it("masks earlier registrations, deeper buttons, handlers and flashes inside a p
 	});
 	const layout = renderLayoutFrame(root, 12, 1, () => {});
 	layout.root.flashStarts = new Map([[0, 11]]);
-	const scene: PointerScene = { layout, popup: undefined, overlay: false, linksEnabled: true };
+	const scene: PointerScene = { layout, focusedOverlay: undefined, overlay: false, linksEnabled: true };
 	const parent = hoverTargetAt(scene, 0, 0);
 	assert.ok(parent);
 	assert.equal(hoverTargetAt(scene, 7, 0), undefined);
@@ -87,7 +87,7 @@ it("protects higher-priority styles only on surviving cells after overlays and t
 	const painted = compositeLayoutLine(line, hyperlink("X", url), 2, 1, 5, links, 1);
 	links.cropTop(1);
 	links.protect(0, { start: 3, end: 5 });
-	const scene: PointerScene = { layout, overlay: true, popup: undefined, linksEnabled: true };
+	const scene: PointerScene = { layout, overlay: true, focusedOverlay: undefined, linksEnabled: true };
 	const original = hoverTargetAt(scene, 1, 0);
 	const top = hoverTargetAt(scene, 2, 0);
 	assert.ok(original && top);

@@ -1072,7 +1072,13 @@ export class InteractiveMode {
 			getAttachments: () => this.draftImages.activeInText(this.editor.getText()),
 			isVisible: () => this.offersImageAttachments(),
 		});
-		this.planStatus = new PlanStatusComponent(this.planning(), { getTerminalRows: () => this.ui.terminal.rows });
+		this.planStatus = new PlanStatusComponent(this.planning(), {
+			getTerminalRows: () => this.ui.terminal.rows,
+			onOpenDetails: () => this.showPlanDetails(),
+			onClosePlan: () => {
+				void this.handlePlanDetailsAction("close");
+			},
+		});
 		this.planStatusContainer.addChild(this.planStatus);
 		this.planInspector = new PlanInspectorComponent({
 			planning: this.planning(),
@@ -1167,6 +1173,17 @@ export class InteractiveMode {
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
 			onSplitChange: (split) => this.handlePlanSplitChange(split),
+			onFocusConversation: () => {
+				if (this.planInspector.focused) {
+					this.focusConversation();
+					this.ui.requestRender();
+				}
+			},
+			onFocusPlan: () => {
+				if (!this.planInspector.focused && this.focusPlanInspector()) {
+					this.ui.requestRender();
+				}
+			},
 		});
 		this.conversationView = {
 			regularComponents: [this.mainView],

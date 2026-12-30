@@ -5,8 +5,8 @@ import {
 	type HoverTarget,
 	hoverTargetAt,
 	type MouseRecipient,
+	type OverlayTarget,
 	type PointerScene,
-	type PopupTarget,
 	resolveCellTargets,
 	type ScrollbarTarget,
 	thumbAt,
@@ -323,7 +323,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private submittingFrame = false;
 	private uploadedKittyImages = new Map<number, CachedKittyImage>();
 	private readonly selection = new AltScreenSelection();
-	private popupPress: Component | undefined;
+	private overlayPress: Component | undefined;
 	private pointerGeneration = 0;
 	private pointer: { x: number; y: number } | undefined;
 	private paintedHover: HoverTarget | undefined;
@@ -1046,8 +1046,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.paintedHover = undefined;
 			this.requestRender();
 		}
-		// Popup suppression belongs to the press, not to the geometry it dismissed.
-		if (reason === "gesture") this.popupPress = undefined;
+		// Overlay suppression belongs to the press, not to the geometry it dismissed.
+		if (reason === "gesture") this.overlayPress = undefined;
 		this.stopScrollbarHover();
 		this.stopScrollbarDrag();
 		if (this.selection.cancelInteraction(reason, this.currentLayout)) {
@@ -1063,10 +1063,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const route = this.resolvePointer(event, cells);
 			if ("button" in event) {
 				this.wheelPointer = undefined;
-				if (event.release || !(event.button & 32)) this.popupPress = undefined;
+				if (event.release || !(event.button & 32)) this.overlayPress = undefined;
 			}
-			// A dismissed popup consumes the release but can expose a new hover target underneath.
-			if (route.kind === "consume" && (cells.kind === "none" || cells.kind === "popup-uncommitted")) {
+			// A dismissed overlay consumes the release but can expose a new hover target underneath.
+			if (route.kind === "consume" && (cells.kind === "none" || cells.kind === "overlay-uncommitted")) {
 				return { consume: true };
 			}
 			if (this.mouseSequence === ENABLE_ALL_MOTION_MOUSE && this.terminal.focusState !== "unfocused") {
@@ -1074,9 +1074,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 			const hover = this.hoverAtPointer(scene, cells);
 			if (hover !== this.paintedHover) this.requestRender();
-			if (route.kind === "popup") {
+			if (route.kind === "overlay") {
 				const button = "button" in event && event.button & 32 && route.button !== hover ? undefined : route.button;
-				this.dispatchPopupMouse(event, route.target, route.x, route.y, route.inside, button);
+				const handled = this.dispatchOverlayMouse(event, route.target, route.x, route.y, route.inside, button);
+				if (!handled && "button" in event && route.point) {
+					this.handleSelectionMouseEvent(event, route.point, route.link?.url);
+				}
 			} else if (route.kind === "wheel") {
 				if (this.shouldDeferViewportInputToOverlay()) return undefined;
 				this.routeWheel(route.event, route.scrollers);
@@ -1087,6 +1090,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					// Clipboard paste is best-effort.
 				}
 			} else if (route.kind === "mouse") {
+				for (const handler of route.pointerDownHandlers) {
+					if (this.stopped || this.hasOverlay()) break;
+					handler();
+				}
 				const handled = this.handleScrollbarMouseEvent(route.event, route.thumbPress, route.dragGeometry);
 				if (!this.scrollbarDrag) this.setScrollbarHover(route.thumb?.scroller);
 				if (!handled && !this.dispatchMouseEvent(route.event, route.recipients, hover) && route.point) {
@@ -1250,12 +1257,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!Number.isInteger(x) || !Number.isInteger(y)) return undefined;
 		if (this.scrollbarDrag || this.selection.isPressActive) return undefined;
 		const target = resolveCellTargets(this.pointerScene(), x, y);
-		if (target.kind === "popup") {
-			if (this.popupPress && this.popupPress !== target.target.component) return undefined;
+		if (target.kind === "overlay") {
+			if (this.overlayPress && this.overlayPress !== target.target.component) return undefined;
 			return target.button;
 		}
 		if (target.kind === "layout") {
-			if (this.popupPress || target.thumb) return undefined;
+			if (this.overlayPress || target.thumb) return undefined;
 			if (x < 0 || x >= target.layout.width || y < 0 || y >= target.layout.height) return undefined;
 			return target.button;
 		}
@@ -1265,7 +1272,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private pointerScene(layout = this.previousScreenWidth ? this.currentLayout : undefined): PointerScene {
 		return {
 			layout,
-			popup: this.selection.isPressActive || this.scrollbarDrag ? undefined : this.focusedPopup(layout?.root.popups),
+			focusedOverlay:
+				this.selection.isPressActive || this.scrollbarDrag ? undefined : this.focusedOverlay(layout?.root.overlays),
 			overlay: this.hasOverlay(),
 			linksEnabled: this.openUrl !== undefined,
 		};
@@ -1273,7 +1281,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private hoverAtPointer(scene: PointerScene, cells?: CellTargets): HoverTarget | undefined {
 		if (!this.pointer || this.scrollbarDrag || this.terminal.focusState === "unfocused") return undefined;
-		if (this.popupPress && this.popupPress !== scene.popup?.component) return undefined;
+		if (this.overlayPress && this.overlayPress !== scene.focusedOverlay?.component) return undefined;
 		const target = hoverTargetAt(scene, this.pointer.x, this.pointer.y, cells);
 		if (!this.selection.isPressActive) return target;
 		return target && "url" in target && target.url === this.selection.pendingLink ? target : undefined;
@@ -1281,27 +1289,50 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	/** Resolve candidates from one committed layout. Only dispatch can decide whether a handler consumes the event. */
 	private resolvePointer(event: SgrMouseEvent | WheelEvent, target: CellTargets) {
-		const popup = target.kind === "popup" || target.kind === "popup-uncommitted" ? target.target : undefined;
+		const overlay = target.kind === "overlay" || target.kind === "overlay-uncommitted" ? target.target : undefined;
 		if (
 			!this.selection.isPressActive &&
 			!this.scrollbarDrag &&
 			"button" in event &&
-			this.popupPress &&
-			this.popupPress !== popup?.component &&
+			this.overlayPress &&
+			this.overlayPress !== overlay?.component &&
 			(event.release || event.button & 32)
 		) {
 			return { kind: "consume" } as const;
 		}
-		if (target.kind === "popup-uncommitted") return { kind: "consume" } as const;
-		if (target.kind === "popup") return target;
+		if (target.kind === "overlay-uncommitted") return { kind: "consume" } as const;
 		if (
 			"button" in event &&
 			this.onRightClickPaste &&
 			process.platform === "win32" &&
 			!event.release &&
-			event.button === 2
+			event.button === 2 &&
+			!overlay?.isPopup
 		) {
 			return { kind: "paste" } as const;
+		}
+		if (target.kind === "overlay") {
+			if ("direction" in event) {
+				return { ...target, point: undefined, link: undefined } as const;
+			}
+			const down = !event.release && !(event.button & 32);
+			const left = (event.button & 3) === 0;
+			let point: SelectionPoint | undefined;
+			if (!target.target.isPopup && target.inside && (left || (event.release && (event.button & 3) === 3))) {
+				if (down || this.selection.isPressActive) {
+					point = this.selection.resolvePointerPoint(
+						event,
+						undefined,
+						down,
+						target.layout,
+						target.layout.width,
+						target.layout.height,
+						this.previousScreen,
+					);
+				}
+			}
+			const link = down && point ? target.layout.root.links.at(event.y, event.x) : undefined;
+			return { ...target, point, link } as const;
 		}
 		if (target.kind === "none") return { kind: "consume" } as const;
 		if ("direction" in event) {
@@ -1314,6 +1345,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const dragGeometry = this.scrollbarDrag && getScrollerBox(target.layout, this.scrollbarDrag.scroller)?.scrollbar;
 		const thumbPress = down && left && !captured ? target.thumb : undefined;
 		const recipients = !captured && !thumbPress && event.button < 64 ? target.recipients : [];
+		const pointerDownHandlers = down && left && !captured ? target.pointerDownHandlers : [];
 		let point: SelectionPoint | undefined;
 		if (!this.scrollbarDrag && !thumbPress && (left || (event.release && (event.button & 3) === 3))) {
 			if (down || this.selection.isPressActive) {
@@ -1330,7 +1362,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 		}
 		const link = down && point ? target.layout.root.links.at(event.y, event.x) : undefined;
-		return { kind: "mouse", event, thumb: target.thumb, thumbPress, dragGeometry, recipients, point, link } as const;
+		return {
+			kind: "mouse",
+			event,
+			thumb: target.thumb,
+			thumbPress,
+			dragGeometry,
+			recipients,
+			pointerDownHandlers,
+			point,
+			link,
+		} as const;
 	}
 
 	private setScrollbarHover(scroller: Scrollable | undefined): void {
@@ -1384,33 +1426,67 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.scrollbarDrag = undefined;
 	}
 
-	/** A focused popup owns even the outside press that closes it, including the subsequent release. */
-	private dispatchPopupMouse(
+	/** A focused overlay owns presses inside its bounds; popups and dismissible overlays also own outside presses. */
+	private dispatchOverlayMouse(
 		event: SgrMouseEvent | WheelEvent,
-		target: PopupTarget,
+		target: OverlayTarget,
 		x: number,
 		y: number,
 		inside: boolean,
 		button: PlacedInlineButton | undefined,
-	): void {
-		const { popup, component } = target;
+	): boolean {
+		const { component } = target;
 		if ("direction" in event) {
-			if (inside) {
-				popup.onWheel?.(event.direction);
+			if (inside && target.onWheel) {
+				target.onWheel(event.direction);
 				this.requestRender();
 			}
-		} else if (event.button < 64) {
-			const mouse = this.mouseFields(event);
-			if (mouse.kind === "down") {
-				this.selection.clear();
-				this.popupPress = component;
-				if (!inside) popup.onDismiss();
-			}
-			if (inside && !activatePlacedButton(button, mouse)) {
-				component.handleMouse?.({ ...mouse, x, y });
-			}
-			if (mouse.kind !== "move") this.requestRender();
+			return true;
 		}
+		if (event.button < 64) {
+			const mouse = this.mouseFields(event);
+			if (target.isPopup) {
+				if (mouse.kind === "down") {
+					this.selection.clear();
+					this.overlayPress = component;
+					if (!inside) target.onDismiss?.();
+				}
+				if (inside && !activatePlacedButton(button, mouse)) {
+					component.handleMouse?.({ ...mouse, x, y });
+				}
+				if (mouse.kind !== "move") this.requestRender();
+				return true;
+			}
+			if (!inside) {
+				if (mouse.kind === "down") {
+					this.selection.clear();
+					this.overlayPress = component;
+					target.onDismiss?.();
+				}
+				if (mouse.kind !== "move") this.requestRender();
+				return true;
+			}
+			const previousAnchor = this.selection.currentAnchor;
+			const activated = activatePlacedButton(button, mouse);
+			if (activated) {
+				if (activated === "press") {
+					if (this.selection.currentAnchor === previousAnchor) this.selection.clear();
+					this.overlayPress = component;
+					this.requestRender();
+				}
+				return true;
+			}
+			if (component.handleMouse?.({ ...mouse, x, y }) === true) {
+				if (mouse.kind === "down") {
+					if (this.selection.currentAnchor === previousAnchor) this.selection.clear();
+					this.overlayPress = component;
+				}
+				if (mouse.kind !== "move") this.requestRender();
+				return true;
+			}
+			return false;
+		}
+		return true;
 	}
 
 	private mouseFields(event: SgrMouseEvent): Omit<MouseEvent, "x" | "y"> {
@@ -1462,7 +1538,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				!this.previousScreenWidth ||
 				this.selection.isPressActive ||
 				this.scrollbarDrag ||
-				this.popupPress ||
+				this.overlayPress ||
 				this.hasOverlay()
 			) {
 				return true;

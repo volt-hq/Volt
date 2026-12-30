@@ -2,18 +2,26 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import {
+	Box,
 	type Component,
+	concatRenderFrames,
 	createRenderFrame,
 	getInlineButtons,
 	HStack,
 	type ImagePlacement,
 	type InlineButton,
 	inlineButtonAt,
+	mapRenderFrameLines,
 	ProcessTerminal,
+	padRenderFrameRows,
+	prefixRenderFrame,
 	type RenderFrame,
 	ScrollView,
+	sliceRenderFrame,
+	spliceRenderFrameRows,
 	Text,
 	TuiAltScreen,
+	translateRenderFrame,
 	VirtualList,
 	VStack,
 	withInlineButtons,
@@ -698,5 +706,258 @@ describe("immutable frame button registration", () => {
 		// Next press reaches the anchor button normally.
 		click(terminal, 1, 3);
 		assert.deepEqual(actions, ["anchor"]);
+	});
+
+	it("propagates inline buttons through RenderFrame combinators and Box/VStack/HStack", () => {
+		const events: string[] = [];
+		const a = () => events.push("a");
+		const b = () => events.push("b");
+		const frameA = withInlineButtons(createRenderFrame(["aaa", "bbb"]), [
+			{ x: 0, y: 0, width: 3, onPress: a },
+			{ x: 1, y: 1, width: 2, onPress: b },
+		]);
+		const frameB = withInlineButtons(createRenderFrame(["ccc"]), [{ x: 0, y: 0, width: 2, onPress: b }]);
+
+		const translated = translateRenderFrame(frameA, 2, 3);
+		assert.equal(getInlineButtons(translated)[0]?.x, 3);
+		assert.equal(getInlineButtons(translated)[0]?.y, 2);
+
+		const concatenated = concatRenderFrames([frameA, frameB], 1);
+		assert.deepEqual(
+			getInlineButtons(concatenated).map((btn) => [btn.x, btn.y, btn.width]),
+			[
+				[0, 0, 3],
+				[1, 1, 2],
+				[0, 3, 2],
+			],
+		);
+
+		const sliced = sliceRenderFrame(concatenated, 1, 4);
+		assert.deepEqual(
+			getInlineButtons(sliced).map((btn) => [btn.x, btn.y, btn.width]),
+			[
+				[1, 0, 2],
+				[0, 2, 2],
+			],
+		);
+
+		const spliced = spliceRenderFrameRows(
+			concatenated,
+			1,
+			1,
+			withInlineButtons(createRenderFrame(["x", "y"]), [{ x: 0, y: 1, width: 1, onPress: a }]),
+		);
+		assert.deepEqual(
+			getInlineButtons(spliced).map((btn) => [btn.x, btn.y, btn.width]),
+			[
+				[0, 0, 3],
+				[0, 2, 1],
+				[0, 4, 2],
+			],
+		);
+
+		const mapped = mapRenderFrameLines(frameA, (line) => line.toUpperCase());
+		assert.equal(getInlineButtons(mapped).length, 2);
+
+		const prefixed = prefixRenderFrame(frameA, ">> ");
+		assert.equal(getInlineButtons(prefixed)[0]?.x, 3);
+		assert.equal(getInlineButtons(prefixed)[1]?.x, 4);
+
+		const padded = padRenderFrameRows(frameA, 2, 1);
+		assert.equal(getInlineButtons(padded)[0]?.y, 2);
+		assert.equal(getInlineButtons(padded)[1]?.y, 3);
+
+		// Box preserves buttons and invalidates its cache when button callbacks change on identical text.
+		let boxCallback = a;
+		const box = new Box(2, 1);
+		box.addChild({
+			invalidate() {},
+			render: () => withInlineButtons(createRenderFrame(["hi"]), [{ x: 0, y: 0, width: 2, onPress: boxCallback }]),
+		});
+		const boxFrame1 = box.render(10);
+		assert.equal(getInlineButtons(boxFrame1)[0]?.x, 2);
+		assert.equal(getInlineButtons(boxFrame1)[0]?.y, 1);
+		assert.equal(getInlineButtons(boxFrame1)[0]?.onPress, a);
+		boxCallback = b;
+		const boxFrame2 = box.render(10);
+		assert.equal(getInlineButtons(boxFrame2)[0]?.onPress, b);
+
+		// VStack.render and HStack.render propagate child buttons with gap and alignment.
+		const childA: Component = {
+			invalidate() {},
+			render: () => withInlineButtons(createRenderFrame(["AA"]), [{ x: 0, y: 0, width: 2, onPress: a }]),
+		};
+		const childB: Component = {
+			invalidate() {},
+			render: () => withInlineButtons(createRenderFrame(["BB"]), [{ x: 0, y: 0, width: 2, onPress: b }]),
+		};
+		const vstack = new VStack([childA, childB], { gap: 1 });
+		assert.deepEqual(
+			getInlineButtons(vstack.render(10)).map((btn) => [btn.x, btn.y, btn.width]),
+			[
+				[0, 0, 2],
+				[0, 2, 2],
+			],
+		);
+		const hstack = new HStack(
+			[
+				{ component: childA, basis: 4, shrink: 0 },
+				{ component: childB, basis: 4, shrink: 0 },
+			],
+			{ gap: 1 },
+		);
+		assert.deepEqual(
+			getInlineButtons(hstack.render(10)).map((btn) => [btn.x, btn.y, btn.width]),
+			[
+				[0, 0, 2],
+				[5, 0, 2],
+			],
+		);
+	});
+
+	it("routes VirtualList row-level buttons with scroll clipping, scrollbar exclusion, and structural fallback", async (t) => {
+		const events: string[] = [];
+		const list = new VirtualList(
+			[
+				{
+					key: "r0",
+					component: {
+						invalidate() {},
+						render: () =>
+							withInlineButtons(createRenderFrame(["row0"]), [
+								{ x: 0, y: 0, width: 10, onPress: () => events.push("row0") },
+							]),
+					},
+				},
+				{
+					key: "r1",
+					component: {
+						invalidate() {},
+						render: () =>
+							withInlineButtons(createRenderFrame(["row1"]), [
+								{ x: 0, y: 0, width: 4, onPress: () => events.push("row1") },
+							]),
+					},
+				},
+				{
+					key: "r2",
+					component: {
+						invalidate() {},
+						render: () => createRenderFrame(["row2"]),
+					},
+				},
+				{
+					key: "r3",
+					component: {
+						invalidate() {},
+						render: () => createRenderFrame(["row3"]),
+					},
+				},
+			],
+			{
+				scrollbar: "always",
+				buttons: () => [{ x: 0, y: 0, width: 10, onPress: () => events.push("structural") }],
+			},
+		);
+
+		const terminal = new VirtualTerminal(10, 2);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(list);
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+
+		// Row button beats structural button; column 9 is scrollbar thumb, excluded from row buttons.
+		click(terminal, 1, 0);
+		assert.deepEqual(events, ["row0"]);
+		assert.equal(tui.buttonAt(9, 0), undefined);
+		click(terminal, 1, 1);
+		assert.deepEqual(events, ["row0", "row1"]);
+
+		// Scroll down so r0 scrolls off; r1 is now at y=0, r2 (no row button) is at y=1.
+		list.scrollTo(1);
+		await terminal.waitForRender();
+		click(terminal, 1, 0);
+		assert.deepEqual(events, ["row0", "row1", "row1"]);
+		assert.equal(tui.buttonAt(1, 1), undefined);
+	});
+
+	it("routes buttons, wheel, and outside dismiss/block on non-popup overlays and preserves search outside wheel", async (t) => {
+		const events: string[] = [];
+		const scroll = new ScrollView(
+			{
+				invalidate() {},
+				render: () =>
+					withInlineButtons(createRenderFrame(Array.from({ length: 20 }, (_, i) => `line ${i}`)), [
+						{ x: 0, y: 0, width: 6, onPress: () => events.push("underlying") },
+					]),
+			},
+			{ primary: true },
+		);
+
+		const terminal = new VirtualTerminal(40, 8);
+		const tui = new TuiAltScreen(terminal, false, undefined, { mouse: true });
+		tui.setLayoutRoot(scroll);
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+
+		// 1. Modal overlay without onDismiss blocks underlying buttons/wheel and handles its own buttons and wheel.
+		const modal = tui.showOverlay(
+			{
+				invalidate() {},
+				render: () =>
+					withInlineButtons(createRenderFrame(["[ Ok ]"]), [
+						{ x: 0, y: 0, width: 6, onPress: () => events.push("ok") },
+					]),
+			},
+			{
+				row: 2,
+				col: 4,
+				width: 10,
+				onWheel: (dir) => events.push(`wheel:${dir}`),
+			},
+		);
+		await terminal.waitForRender();
+		click(terminal, 0, 0);
+		assert.equal(tui.hasOverlay(), true);
+		click(terminal, 5, 2);
+		terminal.sendInput(sgr(65, 5, 2, "M"));
+		terminal.sendInput(sgr(65, 0, 0, "M"));
+		assert.equal(scroll.scrollTop, 0);
+		assert.deepEqual(events, ["ok", "wheel:1"]);
+		modal.hide();
+		await terminal.waitForRender();
+
+		// 2. Non-popup overlay with onDismiss closes on outside press.
+		const dismissible = tui.showOverlay(
+			{
+				invalidate() {},
+				render: () => createRenderFrame(["notice"]),
+			},
+			{
+				row: 2,
+				col: 4,
+				width: 10,
+				onDismiss: () => {
+					events.push("dismiss");
+					dismissible.hide();
+				},
+			},
+		);
+		await terminal.waitForRender();
+		click(terminal, 0, 0);
+		await terminal.waitForRender();
+		assert.equal(tui.hasOverlay(), false);
+		assert.deepEqual(events, ["ok", "wheel:1", "dismiss"]);
+
+		// 3. AltScreen search overlay lets wheel events outside the search bar scroll the transcript.
+		terminal.sendInput("\x1b[102;6u"); // ctrl+shift+f
+		await terminal.waitForRender();
+		assert.equal(tui.hasOverlay(), true);
+		assert.equal(scroll.scrollTop, 0);
+		terminal.sendInput(sgr(65, 0, 7, "M")); // wheel down outside top-right search bar
+		await terminal.waitForRender();
+		assert.ok(scroll.scrollTop > 0);
 	});
 });

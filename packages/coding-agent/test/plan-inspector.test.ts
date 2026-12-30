@@ -1024,4 +1024,64 @@ describe("PlanInspectorComponent", () => {
 			setKeybindings(new KeybindingsManager());
 		}
 	});
+
+	it("clicks action buttons, ignores stale phase clicks, and handles header focus/back hint in fullscreen", async () => {
+		const actions: PlanDetailsAction[] = [];
+		const toggled = vi.fn();
+		const returned = vi.fn();
+		const state = planning("ready");
+		const inspector = createInspector(state, {
+			actions,
+			onToggleFocus: toggled,
+			onReturnFocus: returned,
+		});
+		inspector.setFullscreenActive(true);
+		const terminal = new VirtualTerminal(64, 24);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(inspector.getFullscreenLayout());
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const lines = terminal.getViewport();
+			const actionRow = lines.findIndex((line) => line.includes("Execute Plan"));
+			expect(actionRow).toBeGreaterThan(0);
+			const clearCol = lines[actionRow]!.indexOf("Execute Plan & Clear Context");
+			expect(clearCol).toBeGreaterThanOrEqual(0);
+			// Hover does not shift keyboard selection.
+			terminal.sendInput(`\x1b[<35;${clearCol + 2};${actionRow + 1}M`);
+			await terminal.waitForRender();
+			expect(terminal.getViewport()[actionRow]).toContain("[ Execute Plan ]");
+			// Click Execute Plan & Clear Context.
+			terminal.sendInput(`\x1b[<0;${clearCol + 2};${actionRow + 1}M`);
+			terminal.sendInput(`\x1b[<0;${clearCol + 2};${actionRow + 1}m`);
+			expect(actions).toEqual(["new_session"]);
+
+			// Stale button registration from previous phase must be ignored.
+			const staleButton = tui.buttonAt(clearCol + 2, actionRow);
+			expect(staleButton).toBeDefined();
+			inspector.setPlanning(planning("active"));
+			staleButton!.button.onPress();
+			expect(actions).toEqual(["new_session"]);
+
+			// Unfocused header hint calls onToggleFocus; focused header hint calls onReturnFocus.
+			await terminal.waitForRender();
+			const headerLine = terminal.getViewport()[0]!;
+			const focusHintCol = headerLine.indexOf("focus");
+			expect(focusHintCol).toBeGreaterThan(0);
+			terminal.sendInput(`\x1b[<0;${focusHintCol + 1};1M`);
+			terminal.sendInput(`\x1b[<0;${focusHintCol + 1};1m`);
+			expect(toggled).toHaveBeenCalledTimes(1);
+
+			inspector.focused = true;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const backHintCol = terminal.getViewport()[0]!.indexOf("back");
+			expect(backHintCol).toBeGreaterThan(0);
+			terminal.sendInput(`\x1b[<0;${backHintCol + 1};1M`);
+			terminal.sendInput(`\x1b[<0;${backHintCol + 1};1m`);
+			expect(returned).toHaveBeenCalledTimes(1);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
 });

@@ -19,6 +19,7 @@ export interface ScrollViewOptions {
 	scrollbarStyle?: (text: string) => string;
 	scrollbarHideDelayMs?: number;
 	buttons?: LayoutButtonsProvider;
+	onPointerDown?: () => void;
 }
 
 export class ScrollView extends Container implements ScrollLayoutState {
@@ -28,6 +29,7 @@ export class ScrollView extends Container implements ScrollLayoutState {
 	readonly overscroll: "chain" | "contain";
 	private readonly scrollbarVisibility: ScrollbarVisibility;
 	private readonly buttons: LayoutButtonsProvider | undefined;
+	private readonly onPointerDown: (() => void) | undefined;
 	private currentScrollTop = 0;
 	private contentHeight = 0;
 	private currentViewportHeight = 0;
@@ -47,6 +49,7 @@ export class ScrollView extends Container implements ScrollLayoutState {
 		this.currentPrimary = options.primary ?? false;
 		this.overscroll = options.overscroll ?? "chain";
 		this.buttons = options.buttons;
+		this.onPointerDown = options.onPointerDown;
 		this.scrollbarVisibility = new ScrollbarVisibility({
 			mode: options.scrollbar,
 			style: options.scrollbarStyle,
@@ -220,6 +223,7 @@ export class ScrollView extends Container implements ScrollLayoutState {
 			component: this.child,
 			state: this,
 			...(this.buttons === undefined ? {} : { buttons: this.buttons }),
+			...(this.onPointerDown === undefined ? {} : { onPointerDown: this.onPointerDown }),
 		};
 	}
 }
