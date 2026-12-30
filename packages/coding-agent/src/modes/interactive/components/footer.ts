@@ -139,7 +139,7 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 
 export interface FooterActions {
 	readonly onSelectModel?: () => void;
-	readonly onCycleThinking?: () => void;
+	readonly onSelectThinking?: () => void;
 	readonly onToggleFast?: () => void;
 }
 
@@ -324,7 +324,7 @@ export class FooterComponent implements Component {
 		};
 		addModelButton(modelSpan, this.actions?.onSelectModel);
 		addModelButton(fastSpan, this.actions?.onToggleFast);
-		addModelButton(thinkingSpan, this.actions?.onCycleThinking);
+		addModelButton(thinkingSpan, this.actions?.onSelectThinking);
 
 		const contextUsage = usage.contextUsage;
 		const contextWindow = contextUsage?.contextWindow ?? activeModel?.contextWindow ?? 0;

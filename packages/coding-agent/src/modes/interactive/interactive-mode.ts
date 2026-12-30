@@ -253,6 +253,7 @@ import {
 import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { SubagentPicker, WorkEditorContainer } from "./components/subagent-picker.ts";
+import { ThinkingLevelPicker } from "./components/thinking-level-picker.ts";
 import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
@@ -781,6 +782,7 @@ export class InteractiveMode {
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
 	private subagentOverlay: OverlayHandle | undefined;
+	private thinkingOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
 	private imageLightbox: ImageLightbox | undefined;
 	private imageLightboxOverlay: OverlayHandle | undefined;
@@ -1111,7 +1113,7 @@ export class InteractiveMode {
 			() => this.ui.requestRender(),
 			{
 				onSelectModel: () => this.runKeyAction(() => this.handleModelCommand()),
-				onCycleThinking: () => this.runKeyAction(() => this.cycleThinkingLevel()),
+				onSelectThinking: () => this.toggleThinkingPicker(),
 				onToggleFast: () => this.runKeyAction(() => this.handleFastCommand("")),
 			},
 		);
@@ -6017,6 +6019,78 @@ export class InteractiveMode {
 		}
 	}
 
+	private activeModelThinkingLevels(): readonly ClientState["thinkingLevel"][] {
+		const ref = this.store.state.model;
+		if (ref === null) return [];
+		const model = this.catalogs.models?.models.find((m) => m.provider === ref.provider && m.id === ref.modelId);
+		return model?.reasoning ? model.availableThinkingLevels : [];
+	}
+
+	private closeThinkingPicker(): void {
+		this.thinkingOverlay?.hide();
+		this.thinkingOverlay = undefined;
+	}
+
+	private toggleThinkingPicker(): void {
+		if (this.thinkingOverlay) {
+			this.closeThinkingPicker();
+			return;
+		}
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		const levels = this.activeModelThinkingLevels();
+		if (this.ui.mode !== "fullscreen" || levels.length <= 1) {
+			this.runKeyAction(() => this.cycleThinkingLevel());
+			return;
+		}
+		this.closeSubagentPicker();
+		const close = () => this.closeThinkingPicker();
+		const picker = new ThinkingLevelPicker(
+			{
+				levels: () => this.activeModelThinkingLevels(),
+				current: () => this.store.state.thinkingLevel,
+				requestRender: () => this.ui.requestRender(),
+				onCancel: close,
+				onSelect: (level) => {
+					close();
+					this.runKeyAction(() => this.selectThinkingLevel(level));
+				},
+			},
+			this.store.state.thinkingLevel,
+		);
+		this.thinkingOverlay = this.ui.showOverlay(picker, {
+			width: 24,
+			maxHeight: 10,
+			popup: {
+				anchor: () =>
+					this.thinkingOverlay?.isFocused() && this.activeView === this.conversationView
+						? this.footerContainer
+						: undefined,
+				onHeight: (rows) => picker.setHeight(rows),
+				onWheel: (direction) => picker.scroll(direction),
+				onDismiss: close,
+			},
+		});
+	}
+
+	private async selectThinkingLevel(level: ClientState["thinkingLevel"]): Promise<void> {
+		await this.clientConnected.promise;
+		const conversation = this.store.conversation;
+		const stale = Symbol("stale-thinking-pick");
+		let effective: ClientState["thinkingLevel"];
+		try {
+			effective = await this.input.selectThinkingLevel(level, async (write) => {
+				if (this.store.conversation !== conversation) throw stale;
+				return write();
+			});
+		} catch (error) {
+			if (error === stale) return;
+			throw error;
+		}
+		if (this.store.conversation !== conversation) return;
+		this.updateEditorBorderColor();
+		this.showStatus(`Thinking level: ${effective}`);
+	}
+
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
 		await this.clientConnected.promise;
 		const cycle = await this.input.cycleModel(direction);
@@ -6331,6 +6405,7 @@ export class InteractiveMode {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
 		this.closeSubagentPicker();
+		this.closeThinkingPicker();
 		if (previousUi.hasOverlayEntries) return false;
 
 		const focus = previousUi.getFocusedComponent();
@@ -6395,7 +6470,12 @@ export class InteractiveMode {
 			view = this.loadingView;
 		}
 		// A dedicated view must never receive input behind the work overlay, and none returns to a work tab.
-		if (focus === this.workInspector || focus === this.workTabBar || focus instanceof SubagentPicker)
+		if (
+			focus === this.workInspector ||
+			focus === this.workTabBar ||
+			focus instanceof SubagentPicker ||
+			focus instanceof ThinkingLevelPicker
+		)
 			focus = this.editor;
 		// A work inspector over retiring settings keeps the keyboard; only its return target changes.
 		const covered =
@@ -6477,6 +6557,7 @@ export class InteractiveMode {
 	/** Return to the conversation from what shows its work: the inspector closes, and `Main` shows. */
 	private leaveWorkViews(): void {
 		this.closeSubagentPicker();
+		this.closeThinkingPicker();
 		this.dismissWorkInspector?.();
 		this.dismissImageLightbox?.();
 		this.showMainTab();
@@ -6509,6 +6590,7 @@ export class InteractiveMode {
 			return;
 		}
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
+		this.closeThinkingPicker();
 		const close = () => this.closeSubagentPicker();
 		const picker = new SubagentPicker(
 			{
@@ -6654,6 +6736,7 @@ export class InteractiveMode {
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
 	private showWorkInspector(workId?: string): void {
 		this.closeSubagentPicker();
+		this.closeThinkingPicker();
 		// Not over a conversation the TUI is leaving: rendering waits, or the loading screen shows.
 		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.workOverlay) {

@@ -1,11 +1,12 @@
 import type { ClientWorkItem } from "@hansjm10/volt-protocol";
-import { createRenderFrame, setKeybindings, TuiAltScreen } from "@hansjm10/volt-tui";
+import { createRenderFrame, setKeybindings, TuiAltScreen, VStack } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import type { UserInputRequest, UserInputResponse } from "../src/core/user-input.ts";
 import { ImageLightbox } from "../src/modes/interactive/components/image-lightbox.ts";
+import { ThinkingLevelPicker } from "../src/modes/interactive/components/thinking-level-picker.ts";
 import { UserInputDialog } from "../src/modes/interactive/components/user-input-dialog.ts";
 import {
 	WorkInspector,
@@ -314,6 +315,73 @@ describe("Slice 3 fullscreen overlay and dialog interactions", () => {
 			expect(skipRow).toBeGreaterThanOrEqual(0);
 			click(terminal, lines[skipRow]!.indexOf("skip all") + 1, skipRow);
 			expect(done).toHaveBeenCalledWith({ status: "skipped", answers: {} });
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("ThinkingLevelPicker floats above anchor, highlights on hover, selects on click, and dismisses outside", async () => {
+		const selected: string[] = [];
+		const onCancel = vi.fn();
+		const terminal = new VirtualTerminal(80, 16);
+		const tui = new TuiAltScreen(terminal);
+		const footer = { invalidate() {}, render: () => createRenderFrame(["footer · high"]) };
+		tui.setLayoutRoot(
+			new VStack([
+				{
+					component: { invalidate() {}, render: () => createRenderFrame(["body"]) },
+					grow: 1,
+					basis: 0,
+					minSize: 1,
+				},
+				{ component: footer, shrink: 0, minSize: 1 },
+			]),
+		);
+		const picker = new ThinkingLevelPicker(
+			{
+				levels: () => ["off", "low", "medium", "high", "xhigh"],
+				current: () => "high",
+				requestRender: () => tui.requestRender(),
+				onSelect: (level) => selected.push(level),
+				onCancel,
+			},
+			"high",
+		);
+		const overlay = tui.showOverlay(picker, {
+			width: 24,
+			maxHeight: 10,
+			popup: {
+				anchor: () => footer,
+				onHeight: (rows) => picker.setHeight(rows),
+				onWheel: (direction) => picker.scroll(direction),
+				onDismiss: onCancel,
+			},
+		});
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			let lines = terminal.getViewport();
+			expect(lines.some((line) => line.includes("Thinking"))).toBe(true);
+			const highRow = lines.findIndex((line) => line.includes("high") && line.includes("✓"));
+			expect(highRow).toBeGreaterThanOrEqual(0);
+
+			const lowRow = lines.findIndex((line) => line.includes("low"));
+			expect(lowRow).toBeGreaterThanOrEqual(0);
+			// Hover moves highlight to "low".
+			const lowX = lines[lowRow]!.indexOf("low") + 1;
+			terminal.sendInput(sgr(35, lowX, lowRow, "M"));
+			await terminal.waitForRender();
+			lines = terminal.getViewport();
+			expect(lines[lowRow]!).toContain("› low");
+
+			// Click selects "low".
+			click(terminal, lowX, lowRow);
+			expect(selected).toEqual(["low"]);
+
+			// Clicking outside the popup triggers onDismiss.
+			click(terminal, 0, 0);
+			expect(onCancel).toHaveBeenCalledTimes(1);
+			overlay.hide();
 		} finally {
 			tui.stop({ preserveScreen: true });
 		}

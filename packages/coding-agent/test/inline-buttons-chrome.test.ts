@@ -157,7 +157,7 @@ describe("Slice 2 conversation chrome & transcript inline buttons", () => {
 		const footer = new FooterComponent(() => footerModel(), undefined, {
 			onSelectModel: () => events.push("model"),
 			onToggleFast: () => events.push("fast"),
-			onCycleThinking: () => events.push("thinking"),
+			onSelectThinking: () => events.push("thinking"),
 		});
 		const terminal = new VirtualTerminal(120, 3);
 		const tui = new TuiAltScreen(terminal);
