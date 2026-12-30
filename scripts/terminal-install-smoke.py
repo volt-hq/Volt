@@ -24,18 +24,37 @@ def check_launch(command, directory, env):
     if WINDOWS:
         return
     import pty
+    import select
     import termios
+
+    def normalize_termios(attrs):
+        # macOS sets the kernel state bit PENDIN when switching back to canonical mode.
+        return [*attrs[:3], attrs[3] & ~getattr(termios, "PENDIN", 0), *attrs[4:]]
 
     master, slave = pty.openpty()
     with os.fdopen(master, "rb", buffering=0) as output, os.fdopen(slave, "r+b", buffering=0) as tty:
-        before = termios.tcgetattr(tty)
+        before = normalize_termios(termios.tcgetattr(tty))
         child = subprocess.run([command, "--session-id", "../invalid"], env=env, cwd=directory,
                                stdin=tty, stdout=tty, stderr=tty, timeout=35)
-        if child.returncode != 1 or before != termios.tcgetattr(tty):
-            raise ValueError(f"Bad status or terminal mode from {command}")
+        after = normalize_termios(termios.tcgetattr(tty))
+        if child.returncode != 1 or before != after:
+            raise ValueError(
+                f"Bad status or terminal mode from {command}: rc={child.returncode}, before={before}, after={after}"
+            )
+        # Drain the PTY master before closing the slave; on macOS closing the last slave returns EOF immediately.
+        chunks = []
+        while select.select([output], [], [], 0.2)[0]:
+            try:
+                chunk = output.read(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
         tty.close()
-        if b"Volt:" not in output.read(4096):
-            raise ValueError(f"Missing view diagnostic from {command}")
+        captured = b"".join(chunks)
+        if b"Volt:" not in captured:
+            raise ValueError(f"Missing view diagnostic from {command}: {captured!r}")
 
 
 def check_windows_update(prefix, setup, shims, stock, env):
@@ -140,8 +159,11 @@ def check_windows_shims(prefix, package, launcher, env):
                                env={**env, "NODE_OPTIONS": "--require=./preload.cjs"}, stdout=subprocess.PIPE)
         argv = json.loads(calls.read_text(encoding="utf-8"))
         if (child.returncode != 64 or child.stdout.strip() != b"stdin" or
-                Path(argv[0]).resolve() != cli or argv[1:] != args):
-            raise ValueError(f"Incorrect argument, stdin or exit handling in {invocation}")
+                Path(argv[0]).resolve() != cli.resolve() or argv[1:] != args):
+            raise ValueError(
+                f"Incorrect argument, stdin or exit handling in {invocation}: "
+                f"rc={child.returncode}, stdout={child.stdout!r}, argv={argv!r}, expected_cli={cli.resolve()!r}"
+            )
 
     run([NODE, setup, "disable", prefix], work, env=env)
     if stock != [shim.read_bytes() for shim in shims]:
@@ -155,7 +177,7 @@ def check_windows_shims(prefix, package, launcher, env):
 
 expected = json.loads(Path("packages/coding-agent/package.json").read_text())["version"]
 archive = Path(sys.argv[1]).resolve()
-work = Path(mkdtemp(prefix="volt smoke "))
+work = Path(mkdtemp(prefix="volt smoke ")).resolve()
 try:
     prefix = work / ("installed Δ" if WINDOWS else "installed")
     for package in ("ai", "protocol", "agent", "tui", "coding-agent"):
