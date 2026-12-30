@@ -472,7 +472,7 @@ describe("tool card", () => {
 
 		// A finished call shows its duration from a second on, and only when the presentation asks.
 		toolCard.setProps({ ...base, state: "done", elapsedMs: 400 });
-		expect(lines(toolCard, 60)[0]).toBe("⢾⡷ $ npm test Executing");
+		expect(lines(toolCard, 60)[0]).toBe("⠰⠆ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "done", isError: true });
 		expect(lines(toolCard, 60)[0]).toBe("⡱⢎ $ npm test Executing (2.5s)");
 		toolCard.setProps({ ...base, presentation: { ...base.presentation, showsDuration: false } });
@@ -498,12 +498,12 @@ describe("tool card", () => {
 		};
 		const toolCard = card(props);
 		expect(toolCard.expandable).toBe(true);
-		const full = "⢾⡷ read 日本.ts · 1 line f6 to expand";
+		const full = "⠰⠆ read 日本.ts · 1 line f6 to expand";
 		expect(lines(toolCard, 80)).toEqual(["", full]);
 		const [button] = getInlineButtons(toolCard.render(80));
 		expect(button).toMatchObject({ x: visibleWidth(full.split("f6")[0]!), y: 1, width: 12 });
 		expect(lines(toolCard, 28)).toEqual(["", full.replace(" to expand", "")]);
-		expect(lines(toolCard, 16)).toEqual(["", "⢾⡷ read 日本.ts", "   1 line f6"]);
+		expect(lines(toolCard, 16)).toEqual(["", "⠰⠆ read 日本.ts", "   1 line f6"]);
 		button!.onPress();
 		expect(text(toolCard)).toContain("the result");
 		expect(getInlineButtons(toolCard.render(80))).toHaveLength(0);
@@ -529,7 +529,7 @@ describe("tool card", () => {
 		const toolCard = card(props);
 		const collapsed = lines(toolCard, 40);
 		expect(collapsed).toEqual([
-			"⢾⡷ $ x",
+			"⠰⠆ $ x",
 			"   Traceback",
 			"   word0 word1 word2 word3 word4 word5",
 			"   word6 word7 word8 word9 word10",

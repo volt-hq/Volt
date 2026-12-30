@@ -132,7 +132,7 @@ describe("the transcript's expand hint", () => {
 			resultEntry("c3", false),
 		]);
 		view.show();
-		expect(lines()).toEqual(["⢾⡷ probe c1", "   c1 summary", "⢾⡷ probe c3", "   c3 summary"]);
+		expect(lines()).toEqual(["⠰⠆ probe c1", "   c1 summary", "⠰⠆ probe c3", "   c3 summary"]);
 		view.dispose();
 	});
 

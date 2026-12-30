@@ -158,8 +158,8 @@ describe("tool call durations in the transcript", () => {
 			resultEntry("c2"),
 		]);
 		view.show();
-		expect(header("c1")).toBe("⢾⡷ probe c1 (6.0s)");
-		expect(header("c2")).toBe("⢾⡷ probe c2");
+		expect(header("c1")).toBe("⠰⠆ probe c1 (6.0s)");
+		expect(header("c2")).toBe("⠰⠆ probe c2");
 		expect(vi.getTimerCount()).toBe(0);
 		view.dispose();
 	});
@@ -175,20 +175,20 @@ describe("tool call durations in the transcript", () => {
 		view.show();
 		// The TUI saw the call only now: it still counts from the host's start.
 		expect(header("c1")).toBe("⠊⠱ probe c1 (3s)");
-		expect(header("c2")).toBe("⢾⡷ probe c2 (3.5s)");
+		expect(header("c2")).toBe("⠰⠆ probe c2 (3.5s)");
 		// Without the host's start a call shows no time.
 		expect(header("c3")).toBe("⠊⠱ probe c3");
 		expect(vi.getTimerCount()).toBe(1);
 
 		vi.advanceTimersByTime(1_000);
 		expect(header("c1")).toBe("⠊⠱ probe c1 (4s)");
-		expect(header("c2")).toBe("⢾⡷ probe c2 (3.5s)");
+		expect(header("c2")).toBe("⠰⠆ probe c2 (3.5s)");
 
 		state.live = foldLiveItems(state.live, [end("c1", NOW + 1_200), end("c3", NOW + 1_200)]);
 		view.sync();
 		vi.advanceTimersByTime(5_000);
-		expect(header("c1")).toBe("⢾⡷ probe c1 (4.2s)");
-		expect(header("c3")).toBe("⢾⡷ probe c3");
+		expect(header("c1")).toBe("⠰⠆ probe c1 (4.2s)");
+		expect(header("c3")).toBe("⠰⠆ probe c3");
 		expect(vi.getTimerCount()).toBe(0);
 		view.dispose();
 	});
@@ -201,12 +201,12 @@ describe("tool call durations in the transcript", () => {
 		);
 		view.show();
 		vi.advanceTimersByTime(2_000);
-		expect(header("c1")).toBe("⢾⡷ probe c1 (6.0s)");
+		expect(header("c1")).toBe("⠰⠆ probe c1 (6.0s)");
 		expect(header("c2")).toBe("⠊⠱ probe c2 (5s)");
 
 		// Toggling the thinking blocks or reloading draws every row afresh.
 		view.rebuild();
-		expect(header("c1")).toBe("⢾⡷ probe c1 (6.0s)");
+		expect(header("c1")).toBe("⠰⠆ probe c1 (6.0s)");
 		expect(header("c2")).toBe("⠊⠱ probe c2 (5s)");
 		expect(vi.getTimerCount()).toBe(1);
 		vi.advanceTimersByTime(1_000);
@@ -215,7 +215,7 @@ describe("tool call durations in the transcript", () => {
 		// A snapshot of the same conversation presents the drawn entries again.
 		state.transcript = [assistantEntry("a1", ["c1"]), resultEntry("c1", 6_000), assistantEntry("a2", ["c2"])];
 		view.refresh();
-		expect(header("c1")).toBe("⢾⡷ probe c1 (6.0s)");
+		expect(header("c1")).toBe("⠰⠆ probe c1 (6.0s)");
 		expect(header("c2")).toBe("⠊⠱ probe c2 (6s)");
 		view.dispose();
 	});

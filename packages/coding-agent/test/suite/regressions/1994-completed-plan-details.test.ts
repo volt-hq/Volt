@@ -55,10 +55,10 @@ const mixed: PlanState = {
 };
 
 const formatterRows = [
-	"⢾⡷ 1 Fix the formatter  2/2 tasks",
-	"     ⢾⡷ 1.1 Add examples for 0, 10 and 100",
+	"⠰⠆ 1 Fix the formatter  2/2 tasks",
+	"     ⠰⠆ 1.1 Add examples for 0, 10 and 100",
 	"            ↳ Checked the zero case.",
-	"     ⢾⡷ 1.2 Use toFixed in dollars",
+	"     ⠰⠆ 1.2 Use toFixed in dollars",
 	"            ↳ Checked the dime case.",
 ];
 
@@ -173,7 +173,7 @@ describe("#1994: reviewing a completed checklist", () => {
 		expect(await planPage(tui, surface, "\x1b[A")).toBe(first);
 		const last = await planPage(tui, surface, PAGE_DOWN);
 		expect(last).toMatch(/rows (?!1–)\d+–/);
-		expect(last.replace(/\s+/g, " ")).toContain(`⢾⡷ 3.2 ${longTask} ↳ ${longNote} ${summary}`);
+		expect(last.replace(/\s+/g, " ")).toContain(`⠰⠆ 3.2 ${longTask} ↳ ${longNote} ${summary}`);
 		expect(await planPage(tui, surface, "\x1b[5~")).toBe(first);
 	});
 });
@@ -188,15 +188,15 @@ describe("#1994: grouped and standalone steps in the shared plan body", () => {
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 		const body = lines.map(stripAnsi).join("\n");
 		expect(body).not.toContain("PLANNING_DETAIL");
-		expect(body).toMatch(/⢾⡷ 3\.1 List inputs\n +⢾⡷ 3\.2 /);
+		expect(body).toMatch(/⠰⠆ 3\.1 List inputs\n +⠰⠆ 3\.2 /);
 		const expected = [
 			title,
 			"Checklist · 5/5 complete",
 			...formatterRows,
-			"⢾⡷ 2 Update docs ↳ Read the examples.",
-			"⢾⡷ 3 Check rounding  2/2 tasks",
-			"⢾⡷ 3.1 List inputs",
-			`⢾⡷ 3.2 ${longTask} ↳ ${longNote}`,
+			"⠰⠆ 2 Update docs ↳ Read the examples.",
+			"⠰⠆ 3 Check rounding  2/2 tasks",
+			"⠰⠆ 3.1 List inputs",
+			`⠰⠆ 3.2 ${longTask} ↳ ${longNote}`,
 			summary,
 		].join(" ");
 		expect(body.replace(/\s+/g, " ").trim()).toBe(expected.replace(/\s+/g, " "));

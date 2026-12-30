@@ -37,7 +37,7 @@ describe("StepProgress", () => {
 		const progress = new StepProgress(PLAIN_SEMANTIC_THEME, { steps, title: "Release" });
 		assert.deepStrictEqual(progress.render(40).lines, [
 			"Release (1/5)",
-			"⢾⡷ Fetch  1.2s",
+			"⠰⠆ Fetch  1.2s",
 			"⠊⠱ Build  compiling 12 packages",
 			"⡱⢎ Test",
 			"⢎⡱ Deploy",
@@ -62,7 +62,7 @@ describe("StepProgress", () => {
 			"Release (1/3)",
 			"Ship the build to every",
 			"region.",
-			"⢾⡷ Fetch  1.2s",
+			"⠰⠆ Fetch  1.2s",
 			"⠊⠱ Build",
 			"   Compile all twelve",
 			"   packages in",
@@ -81,7 +81,7 @@ describe("StepProgress", () => {
 	it("resolves step status tokens", () => {
 		const progress = new StepProgress(tagTheme, { steps });
 		const lines = progress.render(40).lines.map(showTags);
-		assert.strictEqual(lines[0], "<success>⢾⡷</success> Fetch  <muted>1.2s</muted>");
+		assert.strictEqual(lines[0], "<success>⠰⠆</success> Fetch  <muted>1.2s</muted>");
 		assert.strictEqual(lines[2], "<error>⡱⢎</error> Test");
 		assert.strictEqual(lines[3], "<muted>⢎⡱</muted> <muted>Deploy</muted>");
 	});

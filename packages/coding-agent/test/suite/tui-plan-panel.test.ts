@@ -224,7 +224,7 @@ describe("the plan panel in regular mode", () => {
 		await startStep(5);
 		await waitForStep(tui, 5);
 		expect(await position(tui)).toBe("rows 8–15/18");
-		expect(await page(tui)).toMatch(/^ ⢾⡷ 4 +Panel step 4\n ⠊⠱ 5 +Panel step 5\n/);
+		expect(await page(tui)).toMatch(/^ ⠰⠆ 4 +Panel step 4\n ⠊⠱ 5 +Panel step 5\n/);
 	});
 
 	it("stays where the user scrolled it until the next step starts", async () => {

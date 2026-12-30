@@ -328,7 +328,7 @@ describe("what regular mode writes to scrollback while the last row changes (#16
 		terminal.commit(entry("result", result, view));
 		terminal.draw(room);
 		expect(terminal.shown()).toEqual(terminal.rendered());
-		expect(matching(terminal.shown(), "print rows")).toEqual([expect.stringContaining("⢾⡷ print rows")]);
+		expect(matching(terminal.shown(), "print rows")).toEqual([expect.stringContaining("⠰⠆ print rows")]);
 		expect(matching(terminal.scrollback, "print rows")).toHaveLength(1);
 		expect(outputRows(terminal.shown())).toEqual(output(40));
 		expect(terminal.replays).toBe(0);

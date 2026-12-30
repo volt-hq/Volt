@@ -107,7 +107,7 @@ describe("PlanInspectorComponent", () => {
 			expect(output).toContain(`${phase} lifecycle title`);
 			expect(output).toContain(`Canonical ${phase} lifecycle summary`);
 			// Items read as the cards draw them: glyph, checklist number, text; notes below.
-			expect(output).toMatch(/^ ⢾⡷ 1 Lifecycle step 1$/m);
+			expect(output).toMatch(/^ ⠰⠆ 1 Lifecycle step 1$/m);
 			expect(output).toMatch(/^ {5,}↳ Observed verification note$/m);
 			expect(output).not.toContain("Elapsed");
 			expect(output).not.toContain("Pause");
@@ -341,7 +341,7 @@ describe("PlanInspectorComponent", () => {
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
 		const output = lines.map(stripAnsi).join("\n");
 		expect(output).not.toContain("FINISHED_DETAIL");
-		expect(output).toMatch(/^ ⢾⡷ 1 Parse config\n {5,}↳ Verified$/m);
+		expect(output).toMatch(/^ ⠰⠆ 1 Parse config\n {5,}↳ Verified$/m);
 		// Each detail starts under its item's text and wraps there.
 		expect(output).toMatch(/^( +)⠊⠱ 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m);
 		const leaf = /^( +⠊⠱ 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(output);
@@ -504,7 +504,7 @@ describe("PlanInspectorComponent", () => {
 				expect(top).toContain(`Sent to session ${target}`);
 				expect(top).toContain("Checklist · 40 steps");
 				expect(top).toContain(
-					progress === "partial" ? "⢾⡷ 1 Lifecycle step 1 ↳ Observed verification note" : "⢎⡱ 1 Lifecycle step 1",
+					progress === "partial" ? "⠰⠆ 1 Lifecycle step 1 ↳ Observed verification note" : "⢎⡱ 1 Lifecycle step 1",
 				);
 				expect(after[1]).toMatch(/rows (?!1–)\d+–/);
 				expect(after.join("\n")).not.toMatch(/Lifecycle step 1\b/);
@@ -683,7 +683,7 @@ describe("PlanInspectorComponent", () => {
 	it("shows a step that fills the page or more from its first row, without moving back and forth", () => {
 		// A page of 8 rows; each word of the detail takes one.
 		for (const [detailRows, first] of [
-			[6, " ⢾⡷ 2  Lifecycle step 2"],
+			[6, " ⠰⠆ 2  Lifecycle step 2"],
 			[7, " ⠊⠱ 3  Lifecycle step 3"],
 			[12, " ⠊⠱ 3  Lifecycle step 3"],
 		] as const) {
@@ -980,7 +980,7 @@ describe("PlanInspectorComponent", () => {
 		inspector.setPlanning(progressed);
 		const updated = text(inspector, 48);
 		expect(updated).toContain("2/30");
-		expect(updated.split("\n").slice(3, 5)).toEqual([" ⢾⡷ 2  Lifecycle step 2", " ⠊⠱ 3  Lifecycle step 3"]);
+		expect(updated.split("\n").slice(3, 5)).toEqual([" ⠰⠆ 2  Lifecycle step 2", " ⠊⠱ 3  Lifecycle step 3"]);
 		inspector.setPlanning({ ...progressed, plan: { ...progressed.plan!, id: "plan-2" } });
 		expect(text(inspector, 48)).toContain("rows 1–");
 	});

@@ -147,7 +147,7 @@ describe("work inspector", () => {
 		expect(rendered).toContain("⠊⠱ running · job");
 		expect(rendered).toContain("⡇⢸ suspended · subagent");
 		expect(rendered).toContain("? awaiting approval · host_action");
-		expect(rendered).toContain("⢾⡷ completed · review");
+		expect(rendered).toContain("⠰⠆ completed · review");
 		expect(rendered).toContain("⡱⢎ failed · ext:swarm-review/run");
 		for (const width of [20, 40, 80, 120]) {
 			text(component, width);
@@ -200,7 +200,7 @@ describe("work inspector", () => {
 		expect(rendered).toContain("Discovery pass: read");
 		expect(rendered).not.toContain("Checkpointed phase");
 		expect(rendered).toContain("25%");
-		expect(rendered).toContain("⢾⡷ Wave 1");
+		expect(rendered).toContain("⠰⠆ Wave 1");
 		expect(rendered).toContain("Requests: 3 (1 pending)");
 		expect(rendered).toContain("Following latest · older output dropped");
 		component.handleInput(PAGE_UP);
@@ -528,7 +528,7 @@ describe("conversation transcript lines", () => {
 			.map(stripAnsi)
 			.join("\n");
 		expect(lines).toContain("› task red");
-		expect(lines).toContain("⢾⡷ bash  ls");
+		expect(lines).toContain("⠰⠆ bash  ls");
 		expect(lines).toContain("⡱⢎ read  missing");
 		expect(lines).not.toContain("\x1b");
 	});
@@ -564,7 +564,7 @@ describe("conversation transcript lines", () => {
 		expect(lines).not.toContain("echo first");
 		expect(lines).not.toContain("echo second");
 		expect(lines).toContain("⡱⢎ bash  echo third");
-		expect(lines).toContain("⢾⡷ bash  echo fixed");
+		expect(lines).toContain("⠰⠆ bash  echo fixed");
 	});
 
 	/** Why the provider layer says a response failed. */
@@ -619,7 +619,7 @@ describe("conversation transcript lines", () => {
 			),
 			{ role: "toolResult", toolCallId: "answered", isError: false, content: [] },
 		]);
-		expect(lines.slice(0, 2)).toEqual(["⢾⡷ bash  ls", `${response.unanswered} read  README.md`]);
+		expect(lines.slice(0, 2)).toEqual(["⠰⠆ bash  ls", `${response.unanswered} read  README.md`]);
 	});
 
 	it.each([
@@ -964,7 +964,7 @@ describe("a background subagent call", () => {
 	function rows(component: WorkInspector): string[] {
 		return text(component)
 			.split("\n")
-			.flatMap((line) => /^│\s+(?:→ )?((?:⠊⠱|⢎⡱|⡇⢸|⢾⡷|⡱⢎|⠒⠒|\?) .*?)\s*│$/.exec(line)?.[1] ?? []);
+			.flatMap((line) => /^│\s+(?:→ )?((?:⠊⠱|⢎⡱|⡇⢸|⠰⠆|⡱⢎|⠒⠒|\?) .*?)\s*│$/.exec(line)?.[1] ?? []);
 	}
 
 	const conversation = (work?: WorkSource): WorkConversation => ({
@@ -1086,7 +1086,7 @@ describe("a background subagent call", () => {
 		]);
 		expect(footer(source)).toEqual([""]);
 		const { component } = inspector(source);
-		expect(rows(component)).toEqual([`⢾⡷ completed · subagent · 5.5s · ${TITLE}`]);
+		expect(rows(component)).toEqual([`⠰⠆ completed · subagent · 5.5s · ${TITLE}`]);
 		expect(text(component)).toMatch(/│ 1 completed\s+│/);
 		expect(text(component)).toContain("The scroll follows again.");
 		// Cancelled by itself, the subagent fails its job: the row says what happened to the subagent.
@@ -1139,7 +1139,7 @@ describe("a background subagent call", () => {
 		expect(rows(component)).toEqual([
 			"⠊⠱ running · subagent · general: task 2",
 			`⠊⠱ running · job · ${TITLE}`,
-			"⢾⡷ completed · subagent · general: task 1",
+			"⠰⠆ completed · subagent · general: task 1",
 		]);
 	});
 

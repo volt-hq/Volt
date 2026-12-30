@@ -144,7 +144,7 @@ describe("the TUI's transcript from its store", () => {
 			},
 		});
 
-		const shown = await waitForScreen(tui, "list the files", "⢾⡷ $ ls -la · passed", "Two files.");
+		const shown = await waitForScreen(tui, "list the files", "⠰⠆ $ ls -la · passed", "Two files.");
 		expect(shown).not.toContain("file-b");
 		tui.terminal.sendInput("\x0f");
 		await waitForScreen(tui, "file-a", "file-b", "Two files.");
@@ -171,7 +171,7 @@ describe("the TUI's transcript from its store", () => {
 			await waitForScreen(tui, "run it", "⠊⠱ $ printf", "first");
 			await run;
 			await session.waitForIdle();
-			const shown = await waitForScreen(tui, "⢾⡷ $ printf", "· passed", "finished");
+			const shown = await waitForScreen(tui, "⠰⠆ $ printf", "· passed", "finished");
 			expect(shown).not.toContain("\n   second");
 			tui.terminal.sendInput("\x0f");
 			await waitForScreen(tui, "\n   first", "\n   second", "finished");

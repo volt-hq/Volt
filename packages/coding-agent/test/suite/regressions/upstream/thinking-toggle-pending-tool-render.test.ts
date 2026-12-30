@@ -141,7 +141,7 @@ describe("the transcript drawn afresh while a call runs", () => {
 
 		const shown = text();
 		expect(shown).toContain("FINAL_RESULT");
-		expect(shown).toContain(`⢾⡷ ${TOOL_NAME}`);
+		expect(shown).toContain(`⠰⠆ ${TOOL_NAME}`);
 		expect(shown).not.toContain(`⠊⠱ ${TOOL_NAME}`);
 		expect(shown.split(TOOL_NAME).length - 1).toBe(1);
 	});
@@ -151,6 +151,6 @@ describe("the transcript drawn afresh while a call runs", () => {
 		view.show();
 
 		expect(text()).toContain("HISTORICAL_RESULT");
-		expect(text()).toContain(`⢾⡷ ${TOOL_NAME}`);
+		expect(text()).toContain(`⠰⠆ ${TOOL_NAME}`);
 	});
 });

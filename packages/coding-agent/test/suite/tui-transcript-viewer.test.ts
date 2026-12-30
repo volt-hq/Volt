@@ -200,11 +200,11 @@ describe("the transcript's rows", () => {
 			const first = lines.findIndex((line) => line.includes("141 lines"));
 			expect(lines[first - 1]).toBe("");
 			expect(lines.slice(first, first + 6)).toEqual([
-				"⢾⡷ read packages/coding-agent/package.json · 141 lines",
+				"⠰⠆ read packages/coding-agent/package.json · 141 lines",
 				"⠔⠔ thinking Checking for clippy warnings",
-				"⢾⡷ read packages/daemon/src/push.rs:223-344 · 122 lines",
+				"⠰⠆ read packages/daemon/src/push.rs:223-344 · 122 lines",
 				"⠔⠔ thinking Checking purpose length",
-				"⢾⡷ Check edited Rust linting · passed · (15.7s) ctrl+o to expand",
+				"⠰⠆ Check edited Rust linting · passed · (15.7s) ctrl+o to expand",
 				expect.stringMatching(/wait for Verify both revoke paths .*\(\d+s\)$/),
 			]);
 			expect(screen).not.toMatch(/cargo clippy|Finished dev profile|rust source/);

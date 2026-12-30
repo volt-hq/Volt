@@ -58,7 +58,7 @@ describe("regression #757: plan views and the footer draw the same symbols in ev
 		const panel = planPanelRows(split).join("\n");
 		expect(panel).toMatch(/^ ⠭⠭ PLAN · EXECUTING /);
 		expect(panel).toMatch(/^ ⠒+⠂+ 1\/3/m);
-		expect(panel).toMatch(/^ ⢾⡷ 1 First step/m);
+		expect(panel).toMatch(/^ ⠰⠆ 1 First step/m);
 		expect(panel).toMatch(/^ +↳ Verified first/m);
 		expect(panel).toMatch(/^ ⠊⠱ 2 Second step/m);
 		expect(panel).toMatch(/^ ⢎⡱ 3 Third step/m);
@@ -67,7 +67,7 @@ describe("regression #757: plan views and the footer draw the same symbols in ev
 		tui.terminal.resize(110, 36);
 		const strip = await waitForScreen(tui, "⠭⠭ PLAN · EXECUTING  Symbol check");
 		expect(strip).toMatch(/⠒+⠂+ 1\/3/);
-		expect(strip).toMatch(/^ {3}⢾⡷ 1 First step/m);
+		expect(strip).toMatch(/^ {3}⠰⠆ 1 First step/m);
 		expect(strip).toMatch(/^ {3}⠊⠱ 2 Second step/m);
 		expect(strip).toMatch(/^ {3}⢎⡱ 3 Third step/m);
 

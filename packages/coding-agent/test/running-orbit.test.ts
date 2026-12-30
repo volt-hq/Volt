@@ -84,7 +84,7 @@ describe("a running tool call's mark", () => {
 		expect(second.slice(1)).toEqual(first.slice(1));
 
 		component.update({ presentation, state: "done" });
-		expect(shown()[0]).toBe("⢾⡷ probe");
+		expect(shown()[0]).toBe("⠰⠆ probe");
 		expect(vi.getTimerCount()).toBe(0);
 		component.dispose();
 	});

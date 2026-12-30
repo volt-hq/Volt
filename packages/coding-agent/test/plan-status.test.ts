@@ -99,7 +99,7 @@ describe("Plan TUI components", () => {
 		const rendered = new PlanStatusComponent({ mode: "build", plan: active }).render(80).lines;
 		expect(plain(rendered)).toMatch(/PLAN · EXECUTING {2}Native Plan Mode +\S+ 4\/12\n/);
 		// The item execution is on, numbered as the cards number it, between the one before it and the one after.
-		expect(plain(rendered.slice(1))).toMatch(/^ {3}⢾⡷ 4 Plan step 4\n {3}⠊⠱ 5 Plan step 5\n {3}⢎⡱ 6 Plan step 6$/);
+		expect(plain(rendered.slice(1))).toMatch(/^ {3}⠰⠆ 4 Plan step 4\n {3}⠊⠱ 5 Plan step 5\n {3}⢎⡱ 6 Plan step 6$/);
 		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 
 		// The strip keeps to an item's text; its detail is the plan pane's to show.
@@ -138,7 +138,7 @@ describe("Plan TUI components", () => {
 		let rows = 40;
 		const status = new PlanStatusComponent({ mode: "build", plan }, { getTerminalRows: () => rows });
 		const body = (): string[] => plain(status.render(80).lines.slice(1)).split("\n");
-		const [done, on, todo] = ["⢾⡷", "⠊⠱", "⢎⡱"];
+		const [done, on, todo] = ["⠰⠆", "⠊⠱", "⢎⡱"];
 		const matches = (lines: string[], patterns: string[]): void => {
 			expect(lines).toHaveLength(patterns.length);
 			for (const [index, pattern] of patterns.entries()) expect(lines[index]).toMatch(new RegExp(`^${pattern}$`));
@@ -224,7 +224,7 @@ describe("Plan TUI components", () => {
 				const rendered = status.render(width).lines;
 				const text = plain(rendered);
 				expect(text).toMatch(/PLAN · DRAFT {2}Native Plan Mode +12 steps\n/);
-				expect(text).toMatch(/^ {3}⢾⡷ 1 Plan step 1$/m);
+				expect(text).toMatch(/^ {3}⠰⠆ 1 Plan step 1$/m);
 				expect(text).toMatch(/^ {3}⠊⠱ 5 Plan step 5$/m);
 				expect(text).not.toContain("Plan step 6");
 				expect(text).toMatch(/^ {3}… 7 more · revision 4 · (alt|option)\+x details$/m);
@@ -828,7 +828,7 @@ describe("Plan TUI components", () => {
 			expect(body).toContain("⢎⡱ 3 Plan step 3");
 			expect(body).toContain("[ Close Plan ]");
 			if (progress === "partial") {
-				expect(body).toContain("⢾⡷ 1 Plan step 1 ↳ Checked before handoff");
+				expect(body).toContain("⠰⠆ 1 Plan step 1 ↳ Checked before handoff");
 				expect(body).toContain("⠊⠱ 2 Plan step 2 1/2 tasks");
 			} else {
 				expect(body).toContain("⢎⡱ 1 Plan step 1 ⢎⡱ 2 Plan step 2");
@@ -874,7 +874,7 @@ describe("Plan TUI components", () => {
 	it("renders Unicode markers in plan details", () => {
 		initTheme("dark");
 		const rendered = plain(createDetails(longPlan(), 60).render(120).lines);
-		expect(rendered).toContain("⢾⡷");
+		expect(rendered).toContain("⠰⠆");
 		expect(rendered).toContain("⠊⠱");
 		expect(rendered).toContain("→");
 		expect(rendered).toContain("⢎⡱");

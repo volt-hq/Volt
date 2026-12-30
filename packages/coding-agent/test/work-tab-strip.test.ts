@@ -286,7 +286,7 @@ describe("work tab strip content", () => {
 		const { row, state } = strip;
 		expect(row()).toBe("[ Main ] [ ⠋ Job: npm ci 20s ] [ ⠋ Job: npm test 10s ]");
 		state.views = [second, ended(first)];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(row()).toBe("[ Main ] [ ⠰⠆ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
 		expect(probe(strip, 200)).toEqual([
 			{ id: "main", first: 0, last: 7 },
 			{ id: "job-1", first: 9, last: 31 },
@@ -294,9 +294,9 @@ describe("work tab strip content", () => {
 		]);
 		// The client keeps only the newest finished work.
 		state.views = [second];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(row()).toBe("[ Main ] [ ⠰⠆ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
 		state.views = [];
-		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ]");
+		expect(row()).toBe("[ Main ] [ ⠰⠆ Job: npm ci 5.0s ]");
 		state.activeTab = MAIN_WORK_TAB;
 		expect(row()).toBeUndefined();
 		state.activeTab = "job-1";
@@ -554,7 +554,7 @@ describe("work tab strip spinner", () => {
 		for (let step = 0; step <= LOADER_FRAMES.length; step++) {
 			vi.setSystemTime(NOW + step * LOADER_INTERVAL_MS);
 			const frame = LOADER_FRAMES[step % LOADER_FRAMES.length];
-			const expected = `[ Main ] [ ⢾⡷ Job: ended ] [ ${frame} Job: runs ] [ ? Job: asks ]`;
+			const expected = `[ Main ] [ ⠰⠆ Job: ended ] [ ${frame} Job: runs ] [ ? Job: asks ]`;
 			expect(row()).toBe(expected);
 			expect(row()).toBe(expected);
 			vi.setSystemTime(NOW + (step + 1) * LOADER_INTERVAL_MS - 1);

@@ -258,7 +258,7 @@ describe.each(["regular", "fullscreen"] as const)(
 			await renderedScreen(tui);
 			const shown = chat(tui);
 			const titles = (): string[] => chat(tui).filter((line) => line.includes("look_up"));
-			expect(titles()).toEqual(["⢾⡷ look_up", "⠊⠱ look_up"]);
+			expect(titles()).toEqual(["⠰⠆ look_up", "⠊⠱ look_up"]);
 
 			const saidHidden = await pressKey(tui, "hidden");
 			expect(chat(tui)).toEqual([...hidden(shown), ...saidHidden]);
@@ -269,7 +269,7 @@ describe.each(["regular", "fullscreen"] as const)(
 			release.resolve();
 			await run;
 			await waitForScreen(tui, "found alpha", "found beta", "Both looked up.");
-			expect(titles()).toEqual(["⢾⡷ look_up", "⢾⡷ look_up"]);
+			expect(titles()).toEqual(["⠰⠆ look_up", "⠰⠆ look_up"]);
 			expect(chat(tui).join("\n")).not.toContain("thought.");
 		});
 	},

@@ -15,7 +15,7 @@ import { getBoltPalette } from "./volt-bolt.ts";
 
 /**
  * The mark of a running tool call: an arc of the pending ring that orbits
- * clockwise until the filled ring of a finished call takes its place. A
+ * clockwise until the call finishes and the result mark takes its place. A
  * terminal colors whole cells, not dots, so the arc shimmers by cell: the half
  * of the ring its head enters flashes, then fades into the tail.
  *

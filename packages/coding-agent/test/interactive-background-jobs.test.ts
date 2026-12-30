@@ -419,7 +419,7 @@ function expectCommitted(lines: readonly string[], status: string, output?: stri
 	const card = lines.findIndex((line) => line.startsWith(`${status} · Run focused integration checks`));
 	expect(card).toBeGreaterThan(0);
 	expect(lines.slice(card - 1)).toEqual([
-		"⢾⡷ $ Run focused integration checks",
+		"⠰⠆ $ Run focused integration checks",
 		lines[card],
 		...(output === undefined ? [] : [output]),
 		"ROW BELOW THE CARD",
@@ -823,7 +823,7 @@ describe("interactive background jobs", () => {
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
 			await access.defaultEditor.onSubmit?.("/work");
 			await terminal.waitForRender();
-			expect(terminal.getViewport().join("\n")).toContain("⢾⡷ completed");
+			expect(terminal.getViewport().join("\n")).toContain("⠰⠆ completed");
 			terminal.sendInput("\r");
 			await vi.waitFor(async () => {
 				await terminal.waitForRender();

@@ -491,7 +491,7 @@ describe("host-presented tool rows", () => {
 			} as const;
 			component.update(final);
 			const collapsed = text(component);
-			expect(collapsed).toMatch(/^⢾⡷ Check greeting · passed · \(15\.7s\).*to expand$/);
+			expect(collapsed).toMatch(/^⠰⠆ Check greeting · passed · \(15\.7s\).*to expand$/);
 			expect(collapsed).not.toContain("echo hello");
 			expect(collapsed).not.toContain("one");
 			expect(component.expandable).toBe(true);
@@ -624,7 +624,7 @@ describe("host-presented tool rows", () => {
 		expect(text(component)).toContain("$ true · passed");
 		component.update({ presentation: component.presentation, state: "done", durationMs: 400 });
 		expect(text(component)).not.toContain("passed");
-		expect(text(component)).toContain("⢾⡷ $ true");
+		expect(text(component)).toContain("⠰⠆ $ true");
 		expect(text(component)).not.toContain("0.4s");
 		component.dispose();
 	});
