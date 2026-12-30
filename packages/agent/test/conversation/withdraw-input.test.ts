@@ -408,16 +408,10 @@ describe("Conversation.withdrawInput", () => {
 			const reservation = conversation.reserve();
 			await conversation.steer({ clientMessageId: "s1", message: "s1" });
 			await conversation.steer({ clientMessageId: "s2", message: "s2" });
-			const started = deferred();
-			const released = deferred();
-			log.hold = { started: started.resolve, released: released.promise };
-			// The withdrawal is being recorded, so s1 is still queued when the turn chooses it.
-			const taking = taker === "a withdrawal" ? conversation.withdrawInput("s1") : undefined;
-			if (taking) await started.promise;
 			reservation.cancel();
 			await deciding.promise;
-			released.resolve();
-			if (taking) expect((await taking)?.message).toBe("s1");
+			// The turn chose s1, which is queued until the turn leases it.
+			if (taker === "a withdrawal") expect((await conversation.withdrawInput("s1"))?.message).toBe("s1");
 			else expect((await conversation.clearQueue()).steer.map(textOf)).toEqual(["s1", "s2"]);
 			decided.resolve();
 			await conversation.waitForIdle();
@@ -426,7 +420,7 @@ describe("Conversation.withdrawInput", () => {
 			expect(messages.filter((message) => message.role === "assistant" && message.stopReason === "error")).toEqual(
 				[],
 			);
-			expect(userTexts(messages)).toEqual(taking ? ["s2"] : []);
+			expect(userTexts(messages)).toEqual(taker === "a withdrawal" ? ["s2"] : []);
 			expect(conversation.queue.steer).toEqual([]);
 			expect(conversation.state).toEqual(fold(await readLog(log)));
 		},

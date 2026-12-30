@@ -71,8 +71,12 @@ describe("regression #2135: taking back one queued message by its id", () => {
 		return client;
 	}
 
-	/** A paired phone that may observe and control the conversation; it is the same device on every connection. */
-	async function connectPhone(harness: HostHarness, conversation: HostedConversation): Promise<RemotePhone> {
+	/** A paired phone that may observe and control the conversation; `clientKey` is the same device on every connection. */
+	async function connectPhone(
+		harness: HostHarness,
+		conversation: HostedConversation,
+		clientKey = "phone",
+	): Promise<RemotePhone> {
 		const pair = createIrohStreamPair();
 		const connection = serveIrohRemoteConnection({
 			host: harness.host,
@@ -85,7 +89,7 @@ describe("regression #2135: taking back one queued message by its id", () => {
 			},
 			redaction: { workspacePath: conversation.cwd },
 			redirect: {},
-			clientKey: "phone",
+			clientKey,
 		});
 		const phone = connectRemotePhone(pair.phone);
 		cleanups.push(async () => {
@@ -302,13 +306,42 @@ describe("regression #2135: taking back one queued message by its id", () => {
 		await withdrawal.started;
 		log.failNext("rolled_back", records("s2", "withdrawn"));
 		const clearing = expect(conversation.session.withdrawQueue()).rejects.toMatchObject({
-			code: "queue_clear_persistence_failed",
-			steering: ["text of s2"],
-			followUp: [],
+			code: "commit_rolled_back",
 		});
 		withdrawal.release();
 		expect((await withdrawing).result).toEqual({ messages: [{ text: "text of s1" }] });
 		await clearing;
+		// The clear changed nothing: s2 stays queued.
+		await vi.waitFor(() => expect(queuedIds(client)).toEqual(["s2"]));
+	});
+
+	it("runs no turn again for a prompt a hook failed when that cannot be recorded", async () => {
+		let hooks = 0;
+		const { harness, conversation, log } = await open({
+			extension: (volt) => {
+				volt.on("message_end", (event) => {
+					if (event.message.role !== "user" || getMessageText(event.message) !== "bad") return undefined;
+					hooks++;
+					// The wrong role fails the turn before it delivers the prompt.
+					return { message: fauxAssistantMessage("wrong role") };
+				});
+			},
+		});
+		const requests: string[][] = [];
+		harness.faux.setResponses([
+			(context: Context) => {
+				requests.push(userTexts(context));
+				return fauxAssistantMessage("reply");
+			},
+		]);
+		log.failNext("rolled_back", records("bad", "failed"));
+		await expect(conversation.session.prompt("bad", { clientMessageId: "bad" })).rejects.toThrow();
+		await vi.waitFor(() => expect(conversation.session.isBusy).toBe(false));
+		expect(hooks).toBe(1);
+
+		await conversation.session.prompt("good", { clientMessageId: "good" });
+		expect(hooks).toBe(1);
+		expect(requests).toEqual([["good"]]);
 	});
 
 	it("hands the message back once when the session is disposed while its withdrawal is being recorded", async () => {
@@ -327,6 +360,52 @@ describe("regression #2135: taking back one queued message by its id", () => {
 		expect(await withdrawing).toEqual({ text: "take me back" });
 		expect(await handingBack).toEqual([{ text: "keep me" }]);
 	});
+
+	it("rejects a whole-queue withdrawal it cannot record and leaves the queue; a stop that asks for it still stops", async () => {
+		const { log, client, steer, stateOf } = await run();
+		await steer("s1");
+		await steer("s2");
+		log.failNext("rolled_back", records("s1", "withdrawn"));
+		await expect(client.intent("withdraw_queued", {})).rejects.toMatchObject({ reason: { code: "failed" } });
+		expect(queuedIds(client)).toEqual(["s1", "s2"]);
+
+		log.failNext("rolled_back", records("s1", "withdrawn"));
+		await expect(
+			client.intent("abort", { withdrawQueued: true }, { expectedOrdinal: client.state.ordinal }),
+		).rejects.toMatchObject({ reason: { code: "failed" } });
+		// The run stopped; what stayed queued is delivered, as after any stop.
+		await vi.waitFor(() => expect(["s1", "s2"].map(stateOf)).toEqual(["completed", "completed"]));
+	});
+
+	it.each([false, true])(
+		"hands back no message a withdrawal was recording when the log was lost, and a retry after a restart gets it (committed: %s)",
+		async (committed) => {
+			const first = await createHarness({ log: "sqlite" });
+			let second: Harness | undefined;
+			cleanups.push(async () => {
+				await second?.cleanup();
+				await first.cleanup();
+			});
+			// The claimed conversation starts no turn, so both messages wait.
+			first.control.conversation.reserve();
+			await first.session.steer("take me back", undefined, "s1");
+			await first.session.steer("keep me", undefined, "s2");
+			first.log!.failNext(lose("closed", { committed }), records("s1", "withdrawn"));
+			await expect(first.session.withdrawInput("s1", { withdrawalId: "take-s1" })).rejects.toMatchObject({
+				code: "ended",
+			});
+			// Whether the withdrawal committed is unknown: the handback leaves the message to the withdrawal's retry.
+			await expect(first.session.withdrawQueue()).resolves.toEqual([{ text: "keep me" }]);
+			const sessionRef = first.sessionManager.getSessionRef()!;
+			first.session.dispose();
+			await first.session.waitForClosed().catch(() => undefined);
+
+			second = await createHarness({ sessionManager: await SessionManager.open(sessionRef) });
+			await expect(second.session.withdrawInput("s1", { withdrawalId: "take-s1" })).resolves.toEqual({
+				text: "take me back",
+			});
+		},
+	);
 
 	describe("from a paired phone", () => {
 		it("lists the intent, and takes one message back by its id", async () => {
@@ -355,6 +434,25 @@ describe("regression #2135: taking back one queued message by its id", () => {
 			release();
 			await client.waitForIdle(10_000);
 			expect(requests).toEqual([["long run", "text of s2"]]);
+		});
+
+		it("answers a repeated intent id only to the device that sent it", async () => {
+			const { harness, conversation, client, steer } = await run();
+			await steer("s1", [IMAGE]);
+			await steer("s2");
+			const input = { clientMessageId: "s1" };
+			const mine = await connectPhone(harness, conversation, "phone-a");
+			const other = await connectPhone(harness, conversation, "phone-b");
+			expect(await mine.intent("withdraw_queued", input, { intentId: "1" })).toMatchObject({
+				type: "accepted",
+				result: { messages: [{ text: "text of s1", images: [IMAGE] }] },
+			});
+			// Each device's intent ids are its own: another device's "1" is another request.
+			expect(await other.intent("withdraw_queued", input, { intentId: "1" })).toMatchObject({
+				type: "rejected",
+				...UNAVAILABLE,
+			});
+			await vi.waitFor(() => expect(queuedIds(client)).toEqual(["s2"]));
 		});
 
 		it("may not take the whole queue back", async () => {

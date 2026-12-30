@@ -2377,12 +2377,9 @@ export class AgentSession {
 	 * Clear all queued messages and return them.
 	 * Useful for restoring to editor when user aborts.
 	 *
-	 * Every queued input is withdrawn durably. The conversation drops them from
-	 * its queue before that commit, so a persistence failure cannot put the text
-	 * back; it is instead carried on the thrown {@link QueueClearPersistenceError}
-	 * for callers that must not lose it.
+	 * Every queued input is withdrawn durably, before it leaves the queue.
 	 * @returns Object with steering and followUp arrays
-	 * @throws QueueClearPersistenceError when the cleared state could not be persisted
+	 * @throws When the withdrawal could not be persisted; the queue stays as it was
 	 */
 	clearQueue(): Promise<{ steering: string[]; followUp: string[] }> {
 		return this._clientInputs.clearQueue();
@@ -2392,7 +2389,7 @@ export class AgentSession {
 	 * Take every queued input back, with its images, steering first: what a
 	 * client restores to its editor. Withdrawn durably, as {@link clearQueue}.
 	 * @param options.keepHostInput Leave what the host queued (notices of finished work, extension messages) queued
-	 * @throws QueueClearPersistenceError when the cleared state could not be persisted
+	 * @throws When the withdrawal could not be persisted; the queue stays as it was
 	 */
 	async withdrawQueue(options?: { readonly keepHostInput?: boolean }): Promise<WithdrawnInput[]> {
 		const { steering, followUp } = await this._clientInputs.withdrawQueue(options);
