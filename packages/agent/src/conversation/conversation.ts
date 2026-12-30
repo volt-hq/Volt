@@ -403,6 +403,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private readonly undelivered = new Set<string>();
 	/** Input a previous runtime queued that an ambiguous input holds back: queued in the log, not yet in the inbox. */
 	private readonly heldInputs = new Set<string>();
+	/** The queued deliveries whose outcome is being recorded, by the step that records it; see {@link hold}. */
+	private readonly holds = new Set<{ readonly deliveryIds: ReadonlySet<string>; readonly recorded: Promise<void> }>();
+	/** A turn start that waits for the outcomes being recorded, if any; a stop drops it. */
+	private deferredStart: object | undefined;
 	/** Entries `prepareDelivery` returned, by prepared delivery, committed with it. */
 	private readonly deliveryEntries = new Map<string, readonly EntryBody[]>();
 	/** Turns whose host input is refused, newest last; changed only in the commit lane. */
@@ -546,10 +550,11 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 
 	/**
 	 * Whether queued steering or follow-up input would start a turn: quiet host
-	 * input (a `message` work notice) alone never does.
+	 * input (a `message` work notice) alone never does, nor does input whose
+	 * outcome is being recorded.
 	 */
 	get queueWakes(): boolean {
-		return this.hasWakingInput("steer") || this.hasWakingInput("followUp");
+		return this.hasStartingInput("steer") || this.hasStartingInput("followUp");
 	}
 
 	get activeTools(): readonly TTool[] {
@@ -642,7 +647,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			cancel: () => {
 				if (this.reservation?.handle !== handle) return false;
 				this.releaseReservation();
-				if (this.hasWakingInput()) this.startTurnForQueuedInput();
+				if (this.hasStartingInput()) this.startTurnForQueuedInput();
+				else this.startOnceRecorded();
 				return true;
 			},
 		});
@@ -752,7 +758,9 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	 * until it finishes, and withdraws the turn's queued host inputs that no
 	 * turn took yet; host input of the turn admitted afterwards is refused.
 	 * The newest {@link FENCED_TURNS_MAX} fences are remembered for host input
-	 * that arrives after its fence.
+	 * that arrives after its fence. The withdrawn input leaves the queue once
+	 * that is recorded: when it cannot be, this rejects and the input stays
+	 * queued.
 	 */
 	async fenceTurn(turnId: string): Promise<void> {
 		this.assertActive();
@@ -764,30 +772,77 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			for (const [workId, workTurn] of this.workTurns) {
 				if (workTurn === turnId) this.fencedWork.add(workId);
 			}
-			const withdrawn: string[] = [];
+			/** The client message id of each delivery the fence withdraws. */
+			const withdrawn = new Map<string, string>();
 			for (const [deliveryId, meta] of this.deliveryMeta) {
 				if (meta.turnId !== turnId || meta.clientMessageId === undefined) continue;
 				// A delivery a turn already leased is being delivered.
-				if (!this.inbox.withdraw(deliveryId)) continue;
-				this.deliveryMeta.delete(deliveryId);
-				this.attemptIds.delete(deliveryId);
-				withdrawn.push(meta.clientMessageId);
+				if (this.waits(deliveryId, meta.kind)) withdrawn.set(deliveryId, meta.clientMessageId);
 			}
-			if (withdrawn.length === 0) return;
-			this.publishQueue();
-			await this.commitInLane((drafts, state) => {
-				for (const clientMessageId of withdrawn) {
-					const record = state.clientInputs.inputs.get(clientMessageId);
-					if (record?.state !== "accepted") continue;
-					drafts.add({
-						type: "client_input_state",
-						visibility: "host",
-						payload: { receiptId: record.receiptId, clientMessageId, state: "withdrawn" },
-					});
-				}
-			});
-			for (const clientMessageId of withdrawn) this.settleWaiter(clientMessageId, { state: "withdrawn" });
+			if (withdrawn.size === 0) return;
+			const release = this.hold(withdrawn.keys());
+			try {
+				await this.commitInLane((drafts, state) => {
+					for (const clientMessageId of withdrawn.values()) {
+						const record = state.clientInputs.inputs.get(clientMessageId);
+						if (record?.state !== "accepted") continue;
+						drafts.add({
+							type: "client_input_state",
+							visibility: "host",
+							payload: { receiptId: record.receiptId, clientMessageId, state: "withdrawn" },
+						});
+					}
+				});
+				// A turn that leased one meanwhile is refused its commit.
+				this.revokeDeliveries(({ deliveryId }) => withdrawn.has(deliveryId));
+			} finally {
+				release();
+			}
+			for (const clientMessageId of withdrawn.values()) this.settleWaiter(clientMessageId, { state: "withdrawn" });
 		});
+	}
+
+	/**
+	 * Hold queued deliveries while their outcome is being recorded. They stay
+	 * queued, but start no turn, and a running turn waits for the outcome
+	 * before it decides on its input. Release them once the outcome is recorded
+	 * and they are revoked, or could not be recorded and they stay queued.
+	 */
+	private hold(deliveryIds: Iterable<string>): () => void {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const hold = { deliveryIds: new Set(deliveryIds), recorded: promise };
+		if (hold.deliveryIds.size > 0) this.holds.add(hold);
+		return () => {
+			this.holds.delete(hold);
+			resolve();
+		};
+	}
+
+	/** Wait until no queued delivery is held. */
+	private async outcomesRecorded(): Promise<void> {
+		while (this.holds.size > 0) await Promise.all([...this.holds].map((hold) => hold.recorded));
+	}
+
+	/** Whether a delivery waits in the inbox: queued, and no turn leased it. */
+	private waits(deliveryId: string, kind: AgentDeliveryKind): boolean {
+		return this.inbox.select(kind, "all").some((delivery) => delivery.deliveryId === deliveryId);
+	}
+
+	/**
+	 * Revoke the uncommitted steers and follow-ups that match, waiting or
+	 * leased, once their outcome is recorded; in the commit lane only, where no delivery
+	 * begins to commit. The attempt id stays until the loop ends: a turn that
+	 * already prepared a delivery is refused its commit by it.
+	 */
+	private revokeDeliveries(
+		matches: (delivery: InboxDelivery<AgentDeliveryKind, AgentMessage>) => boolean,
+	): InboxDelivery<AgentDeliveryKind, AgentMessage>[] {
+		const revoked = [...this.inbox.revoke("steer", matches), ...this.inbox.revoke("followUp", matches)].sort(
+			(left, right) => left.sequence - right.sequence,
+		);
+		for (const { deliveryId } of revoked) this.deliveryMeta.delete(deliveryId);
+		if (revoked.length > 0) this.publishQueue();
+		return revoked;
 	}
 
 	/** Whether host input of `turnId` is refused. Read only in the commit lane. */
@@ -837,53 +892,55 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	 * Withdraw every queued steer and follow-up; durable inputs record
 	 * `withdrawn`. With `keepHostInput`, input with a host origin stays queued,
 	 * in its order, and is delivered as if the queue had not been cleared.
+	 * The input leaves the queue once that is recorded: when it cannot be,
+	 * this rejects and the queue stays as it was.
 	 */
 	async clearQueue(options: { readonly keepHostInput?: boolean } = {}): Promise<ConversationQueue> {
 		this.assertActive();
-		const matches = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>): boolean => {
-			if (options.keepHostInput !== true) return true;
-			const clientMessageId = this.deliveryMeta.get(deliveryId)?.clientMessageId;
-			return (
-				clientMessageId === undefined || this.foldState.clientInputs.inputs.get(clientMessageId)?.origin !== "host"
-			);
-		};
-		const revoked = [...this.inbox.revoke("steer", matches), ...this.inbox.revoke("followUp", matches)].sort(
-			(left, right) => left.sequence - right.sequence,
-		);
-		if (revoked.length === 0) return { prompt: [], steer: [], followUp: [] };
-		/** The client message id of each delivery that has one. */
-		const withdrawn = new Map<string, string>();
-		for (const delivery of revoked) {
-			const meta = this.deliveryMeta.get(delivery.deliveryId);
-			// The attempt id stays until the loop ends: a turn that already prepared the delivery is refused its commit by it.
-			this.deliveryMeta.delete(delivery.deliveryId);
-			if (meta?.clientMessageId !== undefined) withdrawn.set(delivery.deliveryId, meta.clientMessageId);
-		}
-		this.publishQueue();
-		/** Deliveries whose input `withdrawInput` was already recording: it returns them. */
-		const returned = new Set<string>();
-		if (withdrawn.size > 0) {
-			await this.commit((drafts, state) => {
-				for (const [deliveryId, clientMessageId] of withdrawn) {
-					const record = state.clientInputs.inputs.get(clientMessageId);
-					if (record?.state === "withdrawn") returned.add(deliveryId);
-					if (record?.state !== "accepted") continue;
-					drafts.add({
-						type: "client_input_state",
-						visibility: "host",
-						payload: { receiptId: record.receiptId, clientMessageId, state: "withdrawn" },
-					});
-				}
+		const inputOf = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>) =>
+			this.deliveryMeta.get(deliveryId)?.clientMessageId;
+		const clearable = () =>
+			this.inbox.list().filter((delivery) => {
+				if (delivery.kind === "prompt") return false;
+				const clientMessageId = inputOf(delivery);
+				return (
+					options.keepHostInput !== true ||
+					clientMessageId === undefined ||
+					this.foldState.clientInputs.inputs.get(clientMessageId)?.origin !== "host"
+				);
 			});
-			for (const clientMessageId of withdrawn.values()) this.settleWaiter(clientMessageId, { state: "withdrawn" });
-		}
-		const messages = (kind: AgentDeliveryKind) =>
-			cloneAgentMessages(
-				revoked
-					.filter((delivery) => delivery.kind === kind && !returned.has(delivery.deliveryId))
-					.flatMap((delivery) => delivery.messages),
-			);
-		return { prompt: [], steer: messages("steer"), followUp: messages("followUp") };
+		// Nothing to clear: a stop that clears first does not wait for the lane.
+		if (clearable().length === 0) return { prompt: [], steer: [], followUp: [] };
+		// Decided in the lane, where no delivery begins to commit and no other withdrawal comes in between.
+		return await this.enqueueLane(async () => {
+			const cleared = clearable();
+			const withdrawn = cleared.flatMap((delivery) => inputOf(delivery) ?? []);
+			const ids = new Set(cleared.map((delivery) => delivery.deliveryId));
+			const release = this.hold(ids);
+			let revoked: InboxDelivery<AgentDeliveryKind, AgentMessage>[];
+			try {
+				await this.commitInLane((drafts, state) => {
+					for (const clientMessageId of withdrawn) {
+						const record = state.clientInputs.inputs.get(clientMessageId);
+						if (record?.state !== "accepted") continue;
+						drafts.add({
+							type: "client_input_state",
+							visibility: "host",
+							payload: { receiptId: record.receiptId, clientMessageId, state: "withdrawn" },
+						});
+					}
+				});
+				revoked = this.revokeDeliveries(({ deliveryId }) => ids.has(deliveryId));
+			} finally {
+				release();
+			}
+			for (const clientMessageId of withdrawn) this.settleWaiter(clientMessageId, { state: "withdrawn" });
+			const messages = (kind: AgentDeliveryKind) =>
+				cloneAgentMessages(
+					revoked.filter((delivery) => delivery.kind === kind).flatMap((delivery) => delivery.messages),
+				);
+			return { prompt: [], steer: messages("steer"), followUp: messages("followUp") };
+		});
 	}
 
 	/**
@@ -915,25 +972,28 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			if (record?.state !== "accepted") return undefined;
 			const matches = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>): boolean =>
 				this.deliveryMeta.get(deliveryId)?.clientMessageId === clientMessageId;
-			// A clear took it and has not recorded that yet.
-			if (!this.heldInputs.has(clientMessageId) && !this.inbox.list().some(matches)) return undefined;
-			await this.commitInLane((drafts) => {
-				drafts.add({
-					type: "client_input_state",
-					visibility: "host",
-					payload: {
-						receiptId: record.receiptId,
-						clientMessageId,
-						state: "withdrawn",
-						...(withdrawalId === undefined ? {} : { withdrawalId }),
-					},
+			const queued = this.inbox.list().filter(matches);
+			// Neither queued nor held back: a turn is delivering it, or failed to.
+			if (!this.heldInputs.has(clientMessageId) && queued.length === 0) return undefined;
+			const release = this.hold(queued.map((delivery) => delivery.deliveryId));
+			try {
+				await this.commitInLane((drafts) => {
+					drafts.add({
+						type: "client_input_state",
+						visibility: "host",
+						payload: {
+							receiptId: record.receiptId,
+							clientMessageId,
+							state: "withdrawn",
+							...(withdrawalId === undefined ? {} : { withdrawalId }),
+						},
+					});
 				});
-			});
-			this.heldInputs.delete(clientMessageId);
-			const revoked = [...this.inbox.revoke("steer", matches), ...this.inbox.revoke("followUp", matches)];
-			// The attempt id stays, as in `clearQueue`: it refuses the commit of a turn that prepared the delivery.
-			for (const { deliveryId } of revoked) this.deliveryMeta.delete(deliveryId);
-			if (revoked.length > 0) this.publishQueue();
+				this.heldInputs.delete(clientMessageId);
+				this.revokeDeliveries(matches);
+			} finally {
+				release();
+			}
 			this.settleWaiter(clientMessageId, { state: "withdrawn" });
 			return queuedInput;
 		});
@@ -942,6 +1002,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Record a client input's outcome without delivering it: the host handled
 	 * it (`completed`), rejected it (`failed`), or took it back (`withdrawn`).
+	 * Queued input leaves the queue once that is recorded: when it cannot be,
+	 * this rejects and the input stays queued. A prompt a turn did not deliver
+	 * is dropped either way: the log holds no queued copy of it. Rejects
+	 * `busy` while a turn has leased the input.
 	 */
 	async settleClientInput(
 		clientMessageId: string,
@@ -953,47 +1017,61 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			  },
 	): Promise<void> {
 		this.assertActive();
-		const record = this.foldState.clientInputs.inputs.get(clientMessageId);
-		if (record?.state !== "accepted" && (record?.state !== "started" || outcome.state === "withdrawn")) {
-			throw new ConversationError(
+		const settleable = (record: ClientInputRecord | undefined): record is ClientInputRecord =>
+			record?.state === "accepted" || (record?.state === "started" && outcome.state !== "withdrawn");
+		const refusal = () =>
+			new ConversationError(
 				"invalid_argument",
 				`Client input ${JSON.stringify(clientMessageId)} cannot become ${outcome.state}`,
 			);
-		}
+		if (!settleable(this.foldState.clientInputs.inputs.get(clientMessageId))) throw refusal();
+		const matches = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>): boolean =>
+			this.deliveryMeta.get(deliveryId)?.clientMessageId === clientMessageId;
+		// Decided as the call comes in, so no turn takes the input after it.
 		const pending = [...this.deliveryMeta].find(([, meta]) => meta.clientMessageId === clientMessageId);
-		if (pending) {
-			if (!this.inbox.withdraw(pending[0])) {
-				throw new ConversationError("busy", `Client input ${clientMessageId} is being delivered`);
-			}
+		if (pending && !this.waits(pending[0], pending[1].kind)) {
+			throw new ConversationError("busy", `Client input ${clientMessageId} is being delivered`);
+		}
+		if (pending?.[1].kind === "prompt") {
+			this.inbox.withdraw(pending[0]);
 			this.deliveryMeta.delete(pending[0]);
 			this.publishQueue();
 		}
-		const [entry] = await this.commit((drafts, state) => {
-			const record = state.clientInputs.inputs.get(clientMessageId);
-			if (!record) throw new ConversationError("invalid_argument", `Unknown client input ${clientMessageId}`);
-			drafts.add({
-				type: "client_input_state",
-				visibility: "host",
-				payload: {
-					receiptId: record.receiptId,
+		const release = this.hold(pending ? [pending[0]] : []);
+		try {
+			await this.enqueueLane(async () => {
+				const record = this.foldState.clientInputs.inputs.get(clientMessageId);
+				if (!settleable(record)) throw refusal();
+				const [entry] = await this.commitInLane((drafts) => {
+					drafts.add({
+						type: "client_input_state",
+						visibility: "host",
+						payload: {
+							receiptId: record.receiptId,
+							clientMessageId,
+							state: outcome.state,
+							...(outcome.state === "failed" ? { error: outcome.error } : {}),
+						},
+					});
+				});
+				// A turn that leased it meanwhile is refused its commit.
+				this.revokeDeliveries(matches);
+				this.undelivered.delete(clientMessageId);
+				this.settleWaiter(
 					clientMessageId,
-					state: outcome.state,
-					...(outcome.state === "failed" ? { error: outcome.error } : {}),
-				},
+					outcome.state !== "completed"
+						? outcome
+						: {
+								state: "completed",
+								entryId: entry?.id ?? clientMessageId,
+								ordinal: entry?.ordinal ?? this.foldState.ordinal,
+							},
+				);
+				this.seedRecoveredInputs();
 			});
-		});
-		this.undelivered.delete(clientMessageId);
-		this.settleWaiter(
-			clientMessageId,
-			outcome.state !== "completed"
-				? outcome
-				: {
-						state: "completed",
-						entryId: entry?.id ?? clientMessageId,
-						ordinal: entry?.ordinal ?? this.foldState.ordinal,
-					},
-		);
-		this.seedRecoveredInputs();
+		} finally {
+			release();
+		}
 	}
 
 	/** Take the held reservation for a prompt; it is consumed even when admission then fails. */
@@ -1257,12 +1335,25 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		void successor.ready.then(() => {
 			if (this.successorTurn === successor) this.successorTurn = undefined;
 			if (this.coordinator.current !== successor.lease) return;
-			if (!this.hasWakingInput()) {
-				// The previous turn delivered the input after all.
+			if (!this.hasStartingInput()) {
+				// The previous turn delivered the input after all, or its outcome is being recorded.
 				this.coordinator.finish(successor.lease);
+				this.startOnceRecorded();
 				return;
 			}
 			void this.runTurn(successor.lease, this.continueStart()).catch(() => undefined);
+		});
+	}
+
+	/** Make up for a turn that did not start because its input was held, if the input stays queued after all. */
+	private startOnceRecorded(): void {
+		if (this.deferredStart || !this.hasWakingInput()) return;
+		const start = {};
+		this.deferredStart = start;
+		void this.outcomesRecorded().then(() => {
+			if (this.deferredStart !== start) return;
+			this.deferredStart = undefined;
+			if (this.hasWakingInput()) this.startTurnForQueuedInput();
 		});
 	}
 
@@ -1283,6 +1374,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 
 	private hasWakingInput(kind?: AgentDeliveryKind): boolean {
 		return this.inbox.list(kind).some((delivery) => this.wakes(delivery));
+	}
+
+	/** Whether waking input is queued that no step is recording an outcome for. */
+	private hasStartingInput(kind?: AgentDeliveryKind): boolean {
+		const held = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>) =>
+			[...this.holds].some((hold) => hold.deliveryIds.has(deliveryId));
+		return this.inbox.list(kind).some((delivery) => this.wakes(delivery) && !held(delivery));
 	}
 
 	// ==========================================================================
@@ -1324,6 +1422,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	abort(source?: AgentAbortSource): AgentAbortAcceptance {
 		this.successorTurn?.cancel();
 		this.successorTurn = undefined;
+		this.deferredStart = undefined;
 		const acceptance = this.coordinator.requestAbort(source);
 		this.releaseReservation();
 		return acceptance;
@@ -1408,6 +1507,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			run.holdPrompts = false;
 			if (this.continuation === undefined && this.inbox.hasPending("prompt")) return this.continueStart();
 		}
+		await this.outcomesRecorded();
 		if (!this.continuesForInput(run)) return undefined;
 		// A failed final request with no recovery ended the run. Mark the first queued
 		// delivery as fresh input, even when it is a custom notice rather than a user message.
@@ -1559,8 +1659,12 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			...(policy.beforeToolCall === undefined ? {} : { beforeToolCall: policy.beforeToolCall }),
 			...(policy.afterToolCall === undefined ? {} : { afterToolCall: policy.afterToolCall }),
 			nextAction: async (context) => {
+				// Input whose outcome is being recorded is either gone or queued in its place once that is decided.
+				await this.outcomesRecorded();
+				// What the decision goes by: it does not cover input that arrives while the policy decides.
+				const decided = this.pendingWakingDeliveries();
 				const action = await this.resolveNextAction(run, context, start);
-				run.stopDecision = action.type === "request" ? undefined : this.pendingWakingDeliveries();
+				run.stopDecision = action.type === "request" ? undefined : decided;
 				return action;
 			},
 			beginDelivery: async (delivery) => await this.beginDelivery(run, delivery),
@@ -2909,6 +3013,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		return finished;
 	}
 
+	/** Recorded before the input leaves the queue: when that fails, this rejects and the input stays queued. */
 	private async withdrawHostInput(clientMessageId: string): Promise<boolean> {
 		this.assertActive();
 		const record = this.foldState.clientInputs.inputs.get(clientMessageId);
@@ -2916,25 +3021,32 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			throw new ConversationError("invalid_argument", `${JSON.stringify(clientMessageId)} is not a host input`);
 		}
 		if (record.state !== "accepted") return false;
+		const matches = ({ deliveryId }: InboxDelivery<AgentDeliveryKind, AgentMessage>): boolean =>
+			this.deliveryMeta.get(deliveryId)?.clientMessageId === clientMessageId;
+		// Decided as the call comes in, so no turn takes the input after it.
 		const pending = [...this.deliveryMeta].find(([, meta]) => meta.clientMessageId === clientMessageId);
-		if (pending) {
-			// A delivery a turn already leased is being delivered.
-			if (!this.inbox.withdraw(pending[0])) return false;
-			this.deliveryMeta.delete(pending[0]);
-			this.publishQueue();
-		}
-		const entries = await this.commit((drafts, state) => {
-			const current = state.clientInputs.inputs.get(clientMessageId);
-			if (current?.state !== "accepted") return;
-			drafts.add({
-				type: "client_input_state",
-				visibility: "host",
-				payload: { receiptId: current.receiptId, clientMessageId, state: "withdrawn" },
+		// A delivery a turn already leased is being delivered.
+		if (pending && !this.waits(pending[0], pending[1].kind)) return false;
+		const release = this.hold(pending ? [pending[0]] : []);
+		try {
+			return await this.enqueueLane(async () => {
+				const current = this.foldState.clientInputs.inputs.get(clientMessageId);
+				if (current?.state !== "accepted") return false;
+				await this.commitInLane((drafts) => {
+					drafts.add({
+						type: "client_input_state",
+						visibility: "host",
+						payload: { receiptId: current.receiptId, clientMessageId, state: "withdrawn" },
+					});
+				});
+				// A turn that leased it meanwhile is refused its commit.
+				this.revokeDeliveries(matches);
+				this.settleWaiter(clientMessageId, { state: "withdrawn" });
+				return true;
 			});
-		});
-		if (entries.length === 0) return false;
-		this.settleWaiter(clientMessageId, { state: "withdrawn" });
-		return true;
+		} finally {
+			release();
+		}
 	}
 
 	// ==========================================================================

@@ -3,6 +3,7 @@
  * (entries on its branch), agent mode, plans, and goals, and structural moves.
  */
 
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import type { Api, Model } from "@hansjm10/volt-ai";
 import type { WithdrawnInput } from "@hansjm10/volt-protocol";
@@ -12,7 +13,6 @@ import { ClientScope } from "../../host/client-scope.ts";
 import { executePlan } from "../../host/plan-handoff.ts";
 import { findStoredSession, openFork, openNewSession, openStoredSessionById } from "../../host/session-intents.ts";
 import { acknowledgeReviewRun, appendReviewRun, getCanonicalReviewRun } from "../../review-state.ts";
-import { QueueClearPersistenceError } from "../../session/client-inputs.ts";
 import { MissingSessionCwdError } from "../../session-cwd.ts";
 import { renameStoredSession } from "../../session-rename.ts";
 import type { SessionWriter } from "../../session-writer.ts";
@@ -81,24 +81,6 @@ export async function rejectingMissingCwd<T>(open: () => Promise<T>): Promise<T>
 	} catch (error) {
 		if (error instanceof MissingSessionCwdError) throw new IntentRejectedError("unavailable", error.message);
 		throw error;
-	}
-}
-
-/**
- * Take the conversation's queued input back, steering first. What the host
- * queued is withdrawn too, unless `keepHostInput` leaves it queued. When the
- * withdrawal could not be recorded, the input is still taken back: the
- * error carries its text, the only copy left.
- */
-export async function withdrawQueuedInput(
-	session: AgentSession,
-	options?: { readonly keepHostInput?: boolean },
-): Promise<WithdrawnInput[]> {
-	try {
-		return await session.withdrawQueue(options);
-	} catch (error) {
-		if (!(error instanceof QueueClearPersistenceError)) throw error;
-		return [...error.steering, ...error.followUp].map((text) => ({ text }));
 	}
 }
 
@@ -241,11 +223,14 @@ export const abortIntent = defineIntent({
 		if (input.operation === undefined && !abortRun) throw new Error("Cancelling a run is not available in this host");
 		const goalStopped = input.operation === "navigation" ? undefined : session.stopGoal();
 		const abort = async () => {
-			const withdrawn = input.withdrawQueued === true ? { messages: await withdrawQueuedInput(session) } : undefined;
-			if (input.operation === "compaction") session.abortCompaction();
-			else if (input.operation === "navigation") session.abortBranchSummary();
-			else await abortRun?.(session);
-			return withdrawn;
+			try {
+				return input.withdrawQueued === true ? { messages: await session.withdrawQueue() } : undefined;
+			} finally {
+				// A queue whose withdrawal cannot be recorded stays queued, and the intent fails; the run stops all the same.
+				if (input.operation === "compaction") session.abortCompaction();
+				else if (input.operation === "navigation") session.abortBranchSummary();
+				else await abortRun?.(session);
+			}
 		};
 		const [withdrawn] = await Promise.all([abort(), goalStopped]);
 		return withdrawn;
@@ -282,12 +267,19 @@ export const withdrawQueuedIntent = defineIntent({
 		const { session } = targetOf(ctx);
 		const { clientMessageId } = input;
 		if (clientMessageId === undefined) {
-			return { messages: await withdrawQueuedInput(session, { keepHostInput: true }) };
+			return { messages: await session.withdrawQueue({ keepHostInput: true }) };
 		}
-		// The result is the only copy of the input: recorded under the intent's id, a retry gets it also after a restart.
+		// The result is the only copy of the input: recorded under the intent's id, a retry gets it also after a
+		// restart. The id is the intent's within its client, as retries are answered, digested to fit an identifier.
+		const withdrawalId =
+			ctx.intentId === undefined
+				? undefined
+				: createHash("sha256")
+						.update(JSON.stringify([ctx.clientKey ?? null, ctx.intentId]))
+						.digest("hex");
 		const withdrawn = await session.withdrawInput(
 			clientMessageId,
-			ctx.intentId === undefined ? {} : { withdrawalId: ctx.intentId },
+			withdrawalId === undefined ? {} : { withdrawalId },
 		);
 		if (!withdrawn) {
 			throw new IntentRejectedError(

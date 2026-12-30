@@ -738,7 +738,6 @@ export {
 	type WhenUnattached,
 	type WorkspaceSessionSummary,
 } from "./core/sdk.ts";
-export { QueueClearPersistenceError } from "./core/session/client-inputs.ts";
 export type { ExtensionClient } from "./core/session/extension-binding.ts";
 export type { HostActionOutcome, HostActionRequest, HostActions } from "./core/session/host-actions.ts";
 export {

@@ -105,7 +105,6 @@ import { SessionManager } from "../../session-manager.ts";
 import { SubscriptionUsageService } from "../../subscription-usage.ts";
 import { EDITOR_TEXT_TIMEOUT_MS } from "../../ui/extension-ui.ts";
 import { type ClosedChildLink, findClosedDescendant, linkedChildConversation } from "../../work/children.ts";
-import { withdrawQueuedInput } from "../intents/conversation.ts";
 import { intentRegistry, isBuiltinIntentName } from "../intents/index.ts";
 import { type IntentContext, IntentRejectedError, type IntentServices } from "../intents/types.ts";
 import type { Profile } from "../profiles.ts";
@@ -989,7 +988,9 @@ export function serveHostConnection(
 		}
 		let withdrawn: WithdrawnInput[] = [];
 		try {
-			withdrawn = await withdrawQueuedInput(session);
+			withdrawn = await session.withdrawQueue();
+		} catch {
+			// A queue whose withdrawal cannot be recorded stays queued; the run stops all the same.
 		} finally {
 			void session.abort("host_action").catch(() => undefined);
 		}
@@ -1193,6 +1194,7 @@ export function serveHostConnection(
 		profile: profile.intents,
 		subscriber: profile,
 		...(intentId === undefined ? {} : { intentId }),
+		...(options.clientKey === undefined ? {} : { clientKey: options.clientKey }),
 		...(options.inputSource === undefined ? {} : { inputSource: options.inputSource }),
 	});
 

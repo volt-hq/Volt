@@ -252,6 +252,11 @@ export interface IntentContext {
 	readonly profile: IntentProfile;
 	/** The frame's intent id: for input intents, the input's durable `clientMessageId`. */
 	readonly intentId?: string;
+	/**
+	 * The client the frame came from, when the host knows it across its
+	 * connections (a paired device): the intent ids it sends are its own.
+	 */
+	readonly clientKey?: string;
 	/** Recheck the caller's authority (transport lease, branch) before a mutation; throws when stale. */
 	readonly assertCurrent?: () => void;
 	/** A protocol connection's subscriber profile: what `history` and `content` project. */

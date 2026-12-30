@@ -19,11 +19,7 @@ import { projectEntry, sessionProjectionSource } from "../src/core/protocol/proj
 import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../src/core/remote/iroh/authorization.ts";
 import { IrohRemoteHostStateManager } from "../src/core/remote/iroh/state-manager.ts";
-import {
-	ClientInputConflictError,
-	ClientInputOutcomeAmbiguousError,
-	QueueClearPersistenceError,
-} from "../src/core/session/client-inputs.ts";
+import { ClientInputConflictError, ClientInputOutcomeAmbiguousError } from "../src/core/session/client-inputs.ts";
 import {
 	CLIENT_INPUT_MAX_OUTSTANDING_ENTRIES,
 	type ClientInputCommand,
@@ -644,26 +640,24 @@ describe("durable client input idempotency", () => {
 		turn.cancel();
 	});
 
-	it("revokes runtime queue ownership before awaiting cleared-input durability", async () => {
+	it("does not deliver input whose clearing is being recorded", async () => {
 		const harness = await createHarness({ log: "memory" });
 		harnesses.push(harness);
 		const turn = holdConversation(harness);
-		await harness.session.steer("must not dequeue", undefined, "clear-before-flush");
+		await harness.session.steer("must not be delivered", undefined, "clear-before-flush");
 		const withdrawal = harness.log!.holdNext(recordsClientInputState("clear-before-flush", "withdrawn"));
 
 		const clearing = harness.session.clearQueue();
-		try {
-			await withdrawal.started;
-			await vi.waitFor(() => expect(queueOf(harness.session).steering).toEqual([]));
-			expect(queueOf(harness.session).followUp).toEqual([]);
-			expect(harness.control.hasQueuedMessages()).toBe(false);
-			expect(harness.sessionManager.getClientInput("clear-before-flush")?.state).toBe("accepted");
-		} finally {
-			withdrawal.release();
-		}
-		await expect(clearing).resolves.toEqual({ steering: ["must not dequeue"], followUp: [] });
-		expect(harness.sessionManager.getClientInput("clear-before-flush")?.state).toBe("withdrawn");
+		await withdrawal.started;
+		// Freed while the clearing is recorded, the conversation starts a turn for the input; the clearing wins.
 		turn.cancel();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		withdrawal.release();
+		await expect(clearing).resolves.toEqual({ steering: ["must not be delivered"], followUp: [] });
+		await harness.session.waitForIdle();
+		expect(harness.sessionManager.getClientInput("clear-before-flush")?.state).toBe("withdrawn");
+		expect(getUserTexts(harness)).toEqual([]);
+		expect(queueOf(harness.session).steering).toEqual([]);
 	});
 
 	it.each([
@@ -728,7 +722,7 @@ describe("durable client input idempotency", () => {
 		turn.cancel();
 	});
 
-	it("carries the cleared queue text on the error when cancellation cannot be persisted", async () => {
+	it("leaves the queue as it was when its clearing cannot be persisted", async () => {
 		const harness = await createHarness({ log: "memory" });
 		harnesses.push(harness);
 		const turn = holdConversation(harness);
@@ -736,24 +730,23 @@ describe("durable client input idempotency", () => {
 		await harness.session.followUp("follow-up draft", undefined, "clear-follow-flush-failure");
 
 		harness.log!.failNext("rolled_back", appendsEntryType("client_input_state"));
-		let thrown: unknown;
-		try {
-			await harness.session.clearQueue();
-		} catch (error) {
-			thrown = error;
+		await expect(harness.session.clearQueue()).rejects.toMatchObject({
+			code: "commit_rolled_back",
+			message: "Injected rollback",
+		});
+		expect(queueOf(harness.session)).toMatchObject({
+			steering: [{ clientMessageId: "clear-steer-flush-failure", text: "steered draft" }],
+			followUp: [{ clientMessageId: "clear-follow-flush-failure", text: "follow-up draft" }],
+		});
+		for (const clientMessageId of ["clear-steer-flush-failure", "clear-follow-flush-failure"]) {
+			expect(harness.sessionManager.getClientInput(clientMessageId)?.state).toBe("accepted");
 		}
 
-		// The runtime queues are revoked before durability is awaited, so the error
-		// holds the only surviving copy of what the user typed.
-		expect(thrown).toBeInstanceOf(QueueClearPersistenceError);
-		const persistenceError = thrown as QueueClearPersistenceError;
-		expect(persistenceError.steering).toEqual(["steered draft"]);
-		expect(persistenceError.followUp).toEqual(["follow-up draft"]);
-		expect(persistenceError.cause).toMatchObject({ code: "commit_rolled_back", message: "Injected rollback" });
-		expect(queueOf(harness.session).steering).toEqual([]);
-		expect(queueOf(harness.session).followUp).toEqual([]);
-		expect(harness.control.hasQueuedMessages()).toBe(false);
+		// Still queued, both are delivered once the conversation is free.
+		harness.setResponses([fauxAssistantMessage("steered"), fauxAssistantMessage("followed")]);
 		turn.cancel();
+		await harness.session.waitForIdle();
+		expect(getUserTexts(harness)).toEqual(["steered draft", "follow-up draft"]);
 	});
 
 	it("hands back identified queues once when the session's log was closed under it", async () => {

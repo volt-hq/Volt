@@ -17,10 +17,14 @@ import type {
 	Conversation,
 	ConversationInput,
 	ConversationInputAdmission,
-	ConversationQueue,
 	ConversationState,
 } from "@hansjm10/volt-agent-core";
-import { ConversationError, clientInputDigest, clientInputRecovery } from "@hansjm10/volt-agent-core";
+import {
+	ConversationError,
+	ConversationLogLostError,
+	clientInputDigest,
+	clientInputRecovery,
+} from "@hansjm10/volt-agent-core";
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import type { WorkNoticeDetails } from "@hansjm10/volt-protocol/entries";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol/work";
@@ -166,24 +170,6 @@ export interface AmbiguousClientInput {
 export const DISCARDED_CLIENT_INPUT_ERROR =
 	"client_input_discarded: discarded after an ambiguous interruption; not replayed";
 
-/**
- * Raised when {@link AgentSession.clearQueue} revoked the runtime queues but their
- * cancellation could not be made durable. The queues are already gone, so the
- * captured text is carried on the error: it is the only remaining copy of what the
- * user typed, and callers restoring input to an editor must recover it from here.
- */
-export class QueueClearPersistenceError extends Error {
-	readonly code = "queue_clear_persistence_failed";
-	readonly steering: string[];
-	readonly followUp: string[];
-
-	constructor(cause: Error, queues: { steering: string[]; followUp: string[] }) {
-		super(cause.message, { cause });
-		this.steering = queues.steering;
-		this.followUp = queues.followUp;
-	}
-}
-
 export interface SessionClientInputsHost {
 	readonly admissionGate: AdmissionGate;
 	conversation(): Conversation<AgentTool>;
@@ -223,8 +209,14 @@ export class SessionClientInputs {
 	 * the log is lost. Once it is set, the session shows no queue.
 	 */
 	private disposedQueueHandback: QueueEntries | undefined;
-	/** Withdrawals by id being recorded: an input one records is its caller's, not a handback's. */
+	/** Withdrawals being recorded, by id or of the whole queue: input one records is its caller's, not a handback's. */
 	private readonly withdrawals = new Set<Promise<unknown>>();
+	/**
+	 * Input a withdrawal by id was recording when the log was lost, so whether
+	 * that committed is unknown. No handback returns it: its client asks again,
+	 * also after a restart, and gets it from the log, or the log delivers it.
+	 */
+	private readonly unknownWithdrawals = new Set<string>();
 
 	constructor(host: SessionClientInputsHost) {
 		this.host = host;
@@ -358,14 +350,26 @@ export class SessionClientInputs {
 		this.host.emit({ type: "queue_update", ...queue });
 	}
 
-	/** The text of queue entries, without input a withdrawal by id recorded meanwhile: that withdrawal returns it. */
+	/** The text of queue entries, without input a withdrawal returns instead. */
 	private unreturnedText(queue: QueueEntries): { steering: string[]; followUp: string[] } {
 		const { inputs } = this.host.conversation().state.clientInputs;
 		const texts = (entries: readonly AgentSessionQueuedMessage[]) =>
 			entries.flatMap(({ clientMessageId, text }) =>
-				inputs.get(clientMessageId)?.state === "withdrawn" ? [] : [text],
+				inputs.get(clientMessageId)?.state === "withdrawn" || this.unknownWithdrawals.has(clientMessageId)
+					? []
+					: [text],
 			);
 		return { steering: texts(queue.steering), followUp: texts(queue.followUp) };
+	}
+
+	/** `withdrawal`, tracked while it is recorded: a handback waits for it. */
+	private async recording<T>(withdrawal: Promise<T>): Promise<T> {
+		this.withdrawals.add(withdrawal);
+		try {
+			return await withdrawal;
+		} finally {
+			this.withdrawals.delete(withdrawal);
+		}
 	}
 
 	/** The disposal fence: the queue's text is handed back from here on, and the session shows no queue. */
@@ -376,8 +380,8 @@ export class SessionClientInputs {
 
 	/**
 	 * Clear all queued messages and return them. Every queued input is
-	 * withdrawn durably; a persistence failure carries the text back on
-	 * {@link QueueClearPersistenceError}.
+	 * withdrawn durably, before it leaves the queue: when that cannot be
+	 * recorded, this rejects and the queue stays as it was.
 	 */
 	async clearQueue(): Promise<{ steering: string[]; followUp: string[] }> {
 		const withdrawn = await this.withdrawQueue();
@@ -388,9 +392,9 @@ export class SessionClientInputs {
 	/**
 	 * {@link clearQueue}, with each input's images: what a client takes back
 	 * into its editor. With `keepHostInput`, only what {@link queueView} shows
-	 * as steering and follow-up is withdrawn; host messages stay queued. A
-	 * persistence failure carries the text back on
-	 * {@link QueueClearPersistenceError}.
+	 * as steering and follow-up is withdrawn; host messages stay queued. Once
+	 * the session is disposed or lost, the queue's text is handed back once,
+	 * without what a withdrawal being recorded returns instead.
 	 */
 	async withdrawQueue(
 		options: { readonly keepHostInput?: boolean } = {},
@@ -399,24 +403,14 @@ export class SessionClientInputs {
 		if (this.host.isDisposed() || this.host.isLost()) {
 			const { steering, followUp } = this.disposedQueueHandback ?? this.queueView();
 			this.disposedQueueHandback = { steering: [], followUp: [] };
-			// A withdrawal by id that is being recorded returns its input, unless it fails.
+			// A withdrawal being recorded returns its input, unless it fails.
 			await Promise.allSettled([...this.withdrawals]);
 			const handback = this.unreturnedText({ steering, followUp });
 			return { steering: textOnly(handback.steering), followUp: textOnly(handback.followUp) };
 		}
 		// Input still being admitted is part of the queue being cleared.
 		await Promise.allSettled([...this.admissions]);
-		const queued = this.queueView();
-		let cleared: ConversationQueue;
-		try {
-			cleared = await this.host.conversation().clearQueue(options);
-		} catch (error) {
-			// The conversation no longer holds the input, so the thrown error carries its text back.
-			throw new QueueClearPersistenceError(
-				error instanceof Error ? error : new Error(String(error)),
-				this.unreturnedText(queued),
-			);
-		}
+		const cleared = await this.recording(this.host.conversation().clearQueue(options));
 		// Client input delivers a user message with its identity; host messages show no text.
 		const inputs = (messages: readonly AgentMessage[]) =>
 			messages.flatMap((message) => (getClientMessageId(message) === undefined ? [] : [withdrawnInput(message)]));
@@ -439,13 +433,16 @@ export class SessionClientInputs {
 		if (this.host.isDisposed() || this.host.isLost()) return undefined;
 		// Input still being admitted can be taken back too.
 		await Promise.allSettled([...this.admissions]);
-		const withdrawal = this.host.conversation().withdrawInput(clientMessageId, options);
-		this.withdrawals.add(withdrawal);
-		let withdrawn: Awaited<typeof withdrawal>;
+		let withdrawn: Awaited<ReturnType<Conversation["withdrawInput"]>>;
 		try {
-			withdrawn = await withdrawal;
-		} finally {
-			this.withdrawals.delete(withdrawal);
+			withdrawn = await this.recording(this.host.conversation().withdrawInput(clientMessageId, options));
+		} catch (error) {
+			const lost =
+				error instanceof ConversationError &&
+				error.code === "ended" &&
+				error.cause instanceof ConversationLogLostError;
+			if (lost && options?.withdrawalId !== undefined) this.unknownWithdrawals.add(clientMessageId);
+			throw error;
 		}
 		if (!withdrawn) return undefined;
 		const { message, images } = withdrawn;
