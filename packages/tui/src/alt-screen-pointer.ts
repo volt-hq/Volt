@@ -142,7 +142,7 @@ export function hoverTargetAt(
 /** Only walk ownership boundaries inside this occurrence, not the entire row or screen. */
 export function visibleHoverRuns(scene: PointerScene, row: number, target: HoverTarget): Run[] {
 	if (!scene.layout) return [];
-	const spans = "button" in target ? [target] : scene.layout.root.links.runs(row, target);
+	const spans = "button" in target ? [target.hoverRange ?? target] : scene.layout.root.links.runs(row, target);
 	const runs: Run[] = [];
 	for (const span of spans) {
 		let start = span.start;

@@ -486,9 +486,7 @@ describe("work tab strip style", () => {
 		const of = (text: string, from = 0) => {
 			const start = row.indexOf(text, from);
 			expect(start, `${text} in ${row}`).toBeGreaterThanOrEqual(0);
-			return Array.from(text, (_, index) => terminal.getCellStyle(start + index, 0)).filter(
-				(_, index) => text[index] !== " ",
-			);
+			return Array.from(text, (_, index) => terminal.getCellStyle(start + index, 0));
 		};
 		return { row, of, active: { ...accent, bold: true }, muted, dim, warning };
 	}
@@ -504,12 +502,14 @@ describe("work tab strip style", () => {
 		const { row, of, active, muted, dim } = await styles(strip);
 		expect(active.foreground).not.toBe(muted!.foreground);
 		expect(row).toMatch(/^\[ Main \] \[ . Job: npm run another… 16m 40s \] \[ . Job: npm run a long … 16m 40s \]$/);
-		for (const style of of(row.slice(row.indexOf("Job:"), row.indexOf("] [", 10) + 1))) expect(style).toEqual(active);
+		// Hover underlines spaces in their foreground color, including the gaps around the title.
+		for (const style of of(row.slice(row.indexOf(" Job:"), row.indexOf("] [", 10) + 1)))
+			expect(style).toEqual(active);
 		const second = row.lastIndexOf("[");
-		for (const style of of(row.slice(row.indexOf("Job:", second), row.indexOf("…", second) + 1), second)) {
+		for (const style of of(row.slice(row.indexOf(" Job:", second), row.indexOf("…", second) + 1), second)) {
 			expect(style).toEqual(muted);
 		}
-		for (const style of [...of("[", second), ...of("16m 40s ]", second), ...of("[")]) expect(style).toEqual(dim);
+		for (const style of [...of("[", second), ...of(" 16m 40s ]", second), ...of("[")]) expect(style).toEqual(dim);
 		for (const style of of("Main")) expect(style).toEqual(muted);
 
 		strip.state.activeTab = MAIN_WORK_TAB;
@@ -641,15 +641,15 @@ describe("work tab strip mouse", () => {
 	}
 
 	/** The strip between a transcript and an editor, as entries of the layout root. */
-	async function mount() {
+	async function mount(width = WIDTH, activeTab = "work-1") {
 		// A still glyph, so that the text copied is known.
 		vi.stubEnv("REDUCE_MOTION", "1");
 		const views = TITLES.map((title, index) =>
 			work(`work-${index}`, index + 1, { title, kind: index % 2 === 0 ? "job" : "review" }),
 		).reverse();
-		const strip = createStrip(views, "work-1");
+		const strip = createStrip(views, activeTab);
 		const rawWrites: string[] = [];
-		const terminal = new VirtualTerminal(WIDTH, 6, { rawWrites, ignoreOsc8: true });
+		const terminal = new VirtualTerminal(width, 6, { rawWrites, ignoreOsc8: true });
 		const copied: string[] = [];
 		const tui = new TuiAltScreen(terminal, undefined, undefined, {
 			copySelection: async (text) => {
@@ -669,28 +669,58 @@ describe("work tab strip mouse", () => {
 		disposals.push(() => tui.stop());
 		tui.renderNow();
 		await terminal.waitForRender();
-		const y = terminal.getViewport().findIndex((line) => line.startsWith("[ Main ]"));
+		const y = terminal.getViewport().findIndex((line) => line.startsWith("[ Main ]".slice(0, width)));
 		expect(y).toBe(4);
 		const send = (button: number, x: number, end: "M" | "m") =>
 			terminal.sendInput(`\x1b[<${button};${x + 1};${y + 1}${end}`);
-		return { ...strip, terminal, rawWrites, copied, send, tabs: bracketed(strip.row(WIDTH)!) };
+		return { ...strip, terminal, rawWrites, copied, send, tabs: bracketed(strip.row(width)!) };
 	}
 
-	it("shows the hand over tabs and overflow, but not the gap between them", async () => {
+	it("shows the hand over the whole tab or overflow but underlines only inside the brackets", async () => {
 		const { tabs, terminal, rawWrites, send, onSelect, onOpenInspector } = await withTerminalContext(
 			{ TERM_PROGRAM: "ghostty", REDUCE_MOTION: "1" },
-			mount,
+			// Fit Main, the first job and overflow. Headless xterm counts the next title's rocket as one cell.
+			() => mount(40, "work-0"),
 		);
+		expect(tabs.at(-1)?.text).toBe("[ +5 ]");
 		const gap = tabs[1]!.last + 1;
 		for (const x of [tabs[0]!.first, tabs[1]!.last, gap, tabs.at(-1)!.first]) {
 			send(35, x, "M");
 			await terminal.waitForRender();
-			expect(terminal.getCellStyle(x, 4).underline).toBe(x !== gap);
+			const hovered = tabs.find(({ first, last }) => x >= first && x <= last);
+			for (let col = 0; col < terminal.columns; col++) {
+				const inside = hovered !== undefined && col > hovered.first && col < hovered.last;
+				expect(terminal.getCellStyle(col, 4).underline, `pointer ${x}, column ${col}`).toBe(inside);
+			}
 		}
 		expect(pointerShapes(rawWrites)).toEqual(["pointer", "", "pointer"]);
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(onOpenInspector).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		{ line: "[ Mai", id: MAIN_WORK_TAB },
+		{ line: "[ Main ] [", id: "work-0" },
+	])(
+		"keeps the clipped tab in '$line' clickable and underlines through its last visible letter",
+		async ({ line, id }) => {
+			const { terminal, rawWrites, send, onSelect } = await withTerminalContext(
+				{ TERM_PROGRAM: "ghostty", REDUCE_MOTION: "1" },
+				() => mount(line.length, "work-0"),
+			);
+			expect(terminal.getViewport()[4]).toBe(line);
+			const bracket = line.lastIndexOf("[");
+			send(35, bracket, "M");
+			await terminal.waitForRender();
+			expect(pointerShapes(rawWrites)).toEqual(["pointer"]);
+			for (let col = 0; col < line.length; col++) {
+				expect(terminal.getCellStyle(col, 4).underline).toBe(col > bracket);
+			}
+			send(0, bracket, "M");
+			send(0, bracket, "m");
+			expect(onSelect).toHaveBeenCalledExactlyOnceWith(id);
+		},
+	);
 
 	it("follows the agent count between editor and strip, then lets keyboard selection win inside the popup", async () => {
 		vi.stubEnv("REDUCE_MOTION", "1");

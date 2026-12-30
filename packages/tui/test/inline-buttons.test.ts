@@ -78,6 +78,56 @@ it("decorates the same visible cells as a press, including the trailing cell of 
 	assert.equal(style(7).underline, false);
 });
 
+it("insets only the opted-in button, not identical button or link text", async (t) => {
+	let presses = 0;
+	const label = `修\x1b[31m[ Go ]\x1b[0m [ Go ] ${hyperlink("[ Go ]", url)}`;
+	const { move, click, style } = await mount(
+		t,
+		row(label, [
+			{ x: 2, y: 0, width: 6, hoverInset: { left: 1, right: 1 }, onPress: () => presses++ },
+			{ x: 9, y: 0, width: 6, onPress() {} },
+		]),
+		{ openUrl() {} },
+		{ TERM: "foot" },
+		24,
+	);
+	await move(2);
+	assert.deepEqual(
+		[2, 3, 6, 7].map((x) => style(x).underline),
+		[false, true, true, false],
+	);
+	assert.equal(style(3).foreground, 1);
+	click(2);
+	click(7);
+	assert.equal(presses, 2);
+	await move(9);
+	assert.equal(style(9).underline, true);
+	assert.equal(style(14).underline, true);
+	await move(16);
+	assert.equal(style(16).underline, true);
+	assert.equal(style(21).underline, true);
+});
+
+it("does not inset clipped edges or cuts around an overlapping button", async (t) => {
+	let presses = 0;
+	const hoverInset = { left: 1, right: 1 };
+	const root = row("abcdefghijklmnopqrst", [
+		{ x: 8, y: 0, width: 2, hoverInset, onPress: () => presses++ },
+		{ x: -1, y: 0, width: 22, hoverInset, onPress: () => assert.fail("wrong button") },
+	]);
+	const { move, click, style } = await mount(t, root);
+	// Both original edges are offscreen. The first registration owns columns 8 and 9.
+	await move(0);
+	assert.deepEqual(
+		[0, 7, 8, 9, 10, 19].map((x) => style(x).underline),
+		[true, true, false, false, true, true],
+	);
+	await move(8);
+	for (let x = 0; x < 20; x++) assert.equal(style(x).underline, false);
+	click(8);
+	assert.equal(presses, 1, "an empty hover range is still clickable");
+});
+
 it("moves between a parent and its nested child without waiting for another paint", async (t) => {
 	const events: string[] = [];
 	const child = row("leftchildright", [{ x: 4, y: 0, width: 5, onPress: () => events.push("child") }]);
@@ -312,15 +362,21 @@ it("a focused popup replaces the hover owner and dismissal does not click throug
 	await move(1);
 	assert.equal(style(1).underline, true);
 	const show = (label: string) =>
-		tui.showOverlay(row(label, [{ x: 0, y: 0, width: 5, onPress: () => events.push(label) }]), {
-			width: 5,
-			popup: { anchor: () => anchor, onHeight() {}, onDismiss: () => tui.hideOverlay() },
-		});
+		tui.showOverlay(
+			row(label, [{ x: 0, y: 0, width: 5, hoverInset: { left: 1, right: 2 }, onPress: () => events.push(label) }]),
+			{
+				width: 5,
+				popup: { anchor: () => anchor, onHeight() {}, onDismiss: () => tui.hideOverlay() },
+			},
+		);
 	const first = show("first");
 	await terminal.waitForRender();
 	assert.equal(style(1).underline, false);
-	await move(16, 2);
-	assert.equal(style(16, 2).underline, true);
+	await move(15, 2);
+	assert.deepEqual(
+		[15, 16, 17, 18, 19].map((x) => style(x, 2).underline),
+		[false, true, true, false, false],
+	);
 	first.hide();
 	show("other");
 	await terminal.waitForRender();

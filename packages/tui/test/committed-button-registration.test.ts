@@ -104,6 +104,44 @@ describe("immutable frame button registration", () => {
 		assert.equal(Object.is(zeroBtn.y, 0), true);
 	});
 
+	it("snapshots normalized hover insets without shrinking the committed press target", async (t) => {
+		const hoverInset = { left: 3.9, right: 1.5 };
+		let presses = 0;
+		const onPress = () => presses++;
+		const frame = withInlineButtons(createRenderFrame(["abcd", "efgh", "ijkl"]), [
+			{ x: -2, y: 0, width: 8, hoverInset, onPress },
+			{ x: 0, y: 1, width: 4, hoverInset: { left: -1, right: Number.POSITIVE_INFINITY }, onPress },
+			{ x: 0, y: 2, width: 4, hoverInset: { left: 8, right: 1 }, onPress },
+		]);
+		hoverInset.left = 0;
+		hoverInset.right = 0;
+		const [first, second] = getInlineButtons(frame);
+		// Two cells of the left inset were already removed by normalization at column zero.
+		assert.deepEqual(first?.hoverInset, { left: 1, right: 1 });
+		assert.ok(Object.isFrozen(first?.hoverInset));
+		assert.deepEqual(second?.hoverInset, { left: 0, right: 0 });
+
+		const terminal = new VirtualTerminal(4, 3);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot({ render: () => frame, invalidate() {} });
+		tui.start();
+		t.after(() => tui.stop({ preserveScreen: true }));
+		await terminal.waitForRender();
+
+		// The right inset falls outside the screen, so the last visible cell still paints.
+		const placed = tui.buttonAt(0, 0);
+		assert.equal(placed?.button, first);
+		assert.equal(tui.buttonAt(3, 0), placed);
+		assert.deepEqual(placed?.hoverRange, { start: 1, end: 4 });
+		assert.ok(Object.isFrozen(placed?.hoverRange));
+		assert.deepEqual(tui.buttonAt(0, 1)?.hoverRange, { start: 0, end: 4 });
+		assert.deepEqual(tui.buttonAt(0, 2)?.hoverRange, { start: 4, end: 4 });
+		click(terminal, 0, 0);
+		click(terminal, 3, 0);
+		click(terminal, 0, 2);
+		assert.equal(presses, 3);
+	});
+
 	it("isolates one component instance rendered at multiple widths and multiple placements", async (t) => {
 		const pressed: string[] = [];
 		const shared: Component = {
