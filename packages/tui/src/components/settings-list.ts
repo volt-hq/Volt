@@ -38,12 +38,18 @@ export interface SettingsListOptions {
 	requestRender?: () => void;
 }
 
+type SettingsRow =
+	| { kind: "blank" }
+	| { kind: "section"; title: string }
+	| { kind: "item"; item: SettingItem; itemIndex: number };
+
 export class SettingsList implements Component {
 	private items: SettingItem[];
 	private filteredItems: SettingItem[];
 	private theme: SettingsListTheme;
 	private selectedIndex = 0;
 	private scrollTop = 0;
+	private listStartY = 0;
 	// A caller can reconcile the displayed item in place without losing the next step in a cycle.
 	private readonly choices = new Map<SettingItem, string>();
 	private maxVisible: number;
@@ -124,15 +130,21 @@ export class SettingsList implements Component {
 			return createRenderFrame(lines);
 		}
 
-		// Keep the visible window sticky so pointer hover does not scroll rows out from under the cursor.
-		const maxStart = Math.max(0, displayItems.length - this.maxVisible);
+		const rows = this.buildRows(displayItems);
+		const visibleCount = Math.max(1, this.maxVisible);
+		// Keep the visible window sticky in visual rows (including section headings and separators)
+		// so scrolling across section boundaries moves one line at a time at a constant height.
+		const maxStart = Math.max(0, rows.length - visibleCount);
 		this.scrollTop = Math.max(0, Math.min(this.scrollTop, maxStart));
-		if (this.selectedIndex < this.scrollTop) this.scrollTop = this.selectedIndex;
-		else if (this.selectedIndex >= this.scrollTop + this.maxVisible) {
-			this.scrollTop = this.selectedIndex - this.maxVisible + 1;
+		const selectedRowIndex = rows.findIndex((row) => row.kind === "item" && row.itemIndex === this.selectedIndex);
+		if (selectedRowIndex !== -1) {
+			if (selectedRowIndex < this.scrollTop) this.scrollTop = selectedRowIndex;
+			else if (selectedRowIndex >= this.scrollTop + visibleCount) {
+				this.scrollTop = selectedRowIndex - visibleCount + 1;
+			}
 		}
-		const startIndex = this.scrollTop;
-		const endIndex = Math.min(startIndex + this.maxVisible, displayItems.length);
+		const startRow = this.scrollTop;
+		const endRow = Math.min(startRow + visibleCount, rows.length);
 
 		// Calculate max label width for alignment
 		const maxLabelWidth = Math.min(
@@ -140,20 +152,25 @@ export class SettingsList implements Component {
 			this.items.reduce((max, item) => Math.max(max, visibleWidth(item.label)), 0),
 		);
 
-		// Render visible items
+		this.listStartY = lines.length;
+		// Render visible rows
 		const hoverSelects = this.requestRender !== undefined;
-		for (let i = startIndex; i < endIndex; i++) {
-			const item = displayItems[i];
-			if (!item) continue;
+		for (let r = startRow; r < endRow; r++) {
+			const row = rows[r];
+			if (!row) continue;
 
-			const previousSection = i > startIndex ? displayItems[i - 1]?.section : undefined;
-			if (item.section && (i === startIndex || item.section !== previousSection)) {
-				if (i > startIndex) lines.push("");
-				const sectionText = `  ${item.section.toUpperCase()}`;
+			if (row.kind === "blank") {
+				lines.push("");
+				continue;
+			}
+			if (row.kind === "section") {
+				const sectionText = `  ${row.title.toUpperCase()}`;
 				lines.push(truncateToWidth(this.theme.section?.(sectionText) ?? this.theme.hint(sectionText), width));
+				continue;
 			}
 
-			const isSelected = i === this.selectedIndex;
+			const { item, itemIndex } = row;
+			const isSelected = itemIndex === this.selectedIndex;
 			const prefix = isSelected ? this.theme.cursor : "  ";
 			const prefixWidth = visibleWidth(prefix);
 
@@ -205,7 +222,7 @@ export class SettingsList implements Component {
 		}
 
 		// Add scroll indicator if needed
-		if (startIndex > 0 || endIndex < displayItems.length) {
+		if (rows.length > visibleCount) {
 			const scrollText = `  (${this.selectedIndex + 1}/${displayItems.length})`;
 			lines.push(this.theme.hint(truncateToWidth(scrollText, width - 2, "")));
 		}
@@ -242,9 +259,11 @@ export class SettingsList implements Component {
 		if (kb.matches(data, "tui.select.up")) {
 			if (displayItems.length === 0) return;
 			this.selectedIndex = this.selectedIndex === 0 ? displayItems.length - 1 : this.selectedIndex - 1;
+			this.revealSelectedHeading(displayItems);
 		} else if (kb.matches(data, "tui.select.down")) {
 			if (displayItems.length === 0) return;
 			this.selectedIndex = this.selectedIndex === displayItems.length - 1 ? 0 : this.selectedIndex + 1;
+			if (this.selectedIndex === 0) this.scrollTop = 0;
 		} else if (kb.matches(data, "tui.select.confirm") || (data === " " && !query)) {
 			this.activateItem();
 		} else if (kb.matches(data, "tui.select.cancel")) {
@@ -261,17 +280,57 @@ export class SettingsList implements Component {
 			return this.submenuComponent.handleWheel?.(event) === true;
 		}
 		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
-		if (displayItems.length <= this.maxVisible) return false;
-		const maxStart = displayItems.length - this.maxVisible;
+		const rows = this.buildRows(displayItems);
+		const visibleCount = Math.max(1, this.maxVisible);
+		if (rows.length <= visibleCount) return false;
+		const maxStart = rows.length - visibleCount;
 		const prev = Math.max(0, Math.min(this.scrollTop, maxStart));
 		const next = Math.max(0, Math.min(prev + event.direction, maxStart));
 		const delta = next - prev;
 		if (delta !== 0) {
 			this.scrollTop = next;
-			this.selectedIndex = Math.max(next, Math.min(next + this.maxVisible - 1, this.selectedIndex + delta));
+			const windowEnd = next + visibleCount - 1;
+			const localRow = event.y - this.listStartY;
+			const hoveredRow = localRow >= 0 && localRow < visibleCount ? rows[next + localRow] : undefined;
+			if (hoveredRow?.kind === "item") {
+				this.selectedIndex = hoveredRow.itemIndex;
+			} else {
+				const selectedRow = rows.findIndex((row) => row.kind === "item" && row.itemIndex === this.selectedIndex);
+				if (selectedRow < next) {
+					const firstVisible = rows.slice(next, windowEnd + 1).find((row) => row.kind === "item");
+					if (firstVisible) this.selectedIndex = firstVisible.itemIndex;
+				} else if (selectedRow > windowEnd) {
+					const lastVisible = rows.slice(next, windowEnd + 1).findLast((row) => row.kind === "item");
+					if (lastVisible) this.selectedIndex = lastVisible.itemIndex;
+				}
+			}
 			this.requestRender?.();
 		}
 		return true;
+	}
+
+	private buildRows(displayItems: readonly SettingItem[]): SettingsRow[] {
+		const rows: SettingsRow[] = [];
+		for (let i = 0; i < displayItems.length; i++) {
+			const item = displayItems[i];
+			if (!item) continue;
+			const previousSection = i > 0 ? displayItems[i - 1]?.section : undefined;
+			if (item.section && (i === 0 || item.section !== previousSection)) {
+				if (rows.length > 0) rows.push({ kind: "blank" });
+				rows.push({ kind: "section", title: item.section });
+			}
+			rows.push({ kind: "item", item, itemIndex: i });
+		}
+		return rows;
+	}
+
+	/** When navigating up to the first item of a section above the viewport, include its heading. */
+	private revealSelectedHeading(displayItems: readonly SettingItem[]): void {
+		const rows = this.buildRows(displayItems);
+		const selectedRow = rows.findIndex((row) => row.kind === "item" && row.itemIndex === this.selectedIndex);
+		if (selectedRow !== -1 && selectedRow < this.scrollTop) {
+			this.scrollTop = selectedRow > 0 && rows[selectedRow - 1]?.kind === "section" ? selectedRow - 1 : selectedRow;
+		}
 	}
 
 	/** The search without its outer spaces; empty in a list without a search field. */

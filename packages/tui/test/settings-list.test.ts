@@ -216,4 +216,37 @@ describe("SettingsList", () => {
 		for (let index = 0; index < "tui".length; index++) list.press(BACKSPACE);
 		assert.ok(list.screen().endsWith(emptyHint));
 	});
+
+	it("keeps a constant visual height and scrolls one row at a time across section headings", () => {
+		const list = new SettingsList(
+			[
+				{ id: "a1", label: "Alpha 1", currentValue: "true", section: "Alpha" },
+				{ id: "a2", label: "Alpha 2", currentValue: "true", section: "Alpha" },
+				{ id: "b1", label: "Beta 1", currentValue: "false", section: "Beta" },
+				{ id: "b2", label: "Beta 2", currentValue: "false", section: "Beta" },
+				{ id: "c1", label: "Gamma 1", currentValue: "auto", section: "Gamma" },
+				{ id: "c2", label: "Gamma 2", currentValue: "auto", section: "Gamma" },
+			],
+			6,
+			theme,
+			() => {},
+			() => {},
+			{ requestRender: () => {} },
+		);
+
+		const plain = () => list.render(50).lines.map((line) => stripVTControlCharacters(line).trimEnd());
+		let prev = plain();
+		const initialHeight = prev.length;
+
+		// Scroll down one row at a time across blank separators and section headings.
+		for (let step = 0; step < 5; step++) {
+			assert.strictEqual(list.handleWheel({ direction: 1, x: 4, y: 2, screenX: 4, screenY: 2 }), true);
+			const next = plain();
+			assert.strictEqual(next.length, initialHeight);
+			// Visible window shifted by exactly one visual row (ignoring the cursor marker on the moved row).
+			const stripCursor = (line: string) => line.replace(/^→ /, "  ");
+			assert.deepStrictEqual(next.slice(0, 5).map(stripCursor), prev.slice(1, 6).map(stripCursor));
+			prev = next;
+		}
+	});
 });

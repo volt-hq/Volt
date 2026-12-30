@@ -904,7 +904,7 @@ export class SettingsSelectorComponent extends Container {
 		this.settingsList = settingsList(
 			items,
 			config,
-			Math.max(5, Math.min(12, terminalRows - 16)),
+			Math.max(5, Math.min(16, terminalRows - 16)),
 			callbacks.onEdit,
 			callbacks.onCancel,
 			"main",
