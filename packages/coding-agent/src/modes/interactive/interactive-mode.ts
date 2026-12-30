@@ -149,7 +149,7 @@ import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
 import { type GoalEnd, goalEnd, planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
-import { SettingsManager } from "../../core/settings-manager.ts";
+import { createHostDisplaySettings, followHostProfile, SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
 import {
@@ -2606,26 +2606,24 @@ export class InteractiveMode {
 	private async followSettings(scope: TuiSettingsScope, check?: SettingsCheck): Promise<boolean> {
 		const current = this.settingsScope;
 		const sameProject = current.cwd === scope.cwd && current.projectTrusted === scope.projectTrusted;
-		if (
+		const settings = this.settingsManager;
+		const unchanged =
 			sameProject &&
 			current.profile === scope.profile &&
-			this.settingsManager.getRequestedProfile() === scope.profile
-		)
-			return false;
+			settings.getRequestedProfile() === scope.profile &&
+			settings.getActiveProfile() === scope.profile;
+		// Even an unchanged base selection must override local defaults on the next resource reload.
+		if (sameProject) followHostProfile(settings, scope.profile);
+		if (unchanged) return false;
 
 		// Even a settings-only notification now needs the full display refresh, including if another check takes over.
 		if (check) check.reason = !sameProject || check.reason === "move" ? "move" : "resources";
 		this.retireSettings();
 		if (sameProject) {
-			const settings = this.settingsManager;
-			// An explicit profile overrides an invalid default on disk. Clear it only after reading any repair,
-			// since setActiveProfile(undefined) immediately applies the cached default.
-			if (scope.profile !== undefined) settings.setActiveProfile(scope.profile);
 			await settings.reload();
 			if (settings !== this.settingsManager || (check && check !== this.settingsCheck)) return false;
-			if (scope.profile === undefined) settings.setActiveProfile(undefined);
 		} else {
-			this.settingsManager = this.createDisplaySettings(scope);
+			this.settingsManager = createHostDisplaySettings(scope.cwd, scope.projectTrusted, scope.profile);
 		}
 		this.settingsScope = scope;
 		return true;
