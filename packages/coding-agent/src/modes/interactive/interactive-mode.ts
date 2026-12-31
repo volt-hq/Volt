@@ -3207,6 +3207,7 @@ export class InteractiveMode {
 			case "high":
 				return "thinkingHigh";
 			case "xhigh":
+			case "max":
 				return "thinkingXhigh";
 			default:
 				return "thinkingOff";
