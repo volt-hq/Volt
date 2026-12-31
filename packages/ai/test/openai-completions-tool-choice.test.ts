@@ -1167,10 +1167,8 @@ describe("openai-completions tool_choice", () => {
 		expect(messages[0]).not.toHaveProperty("reasoning");
 	});
 
-	// OpenCode Zen retired Kimi K2.6, which these two cases used. Moonshot serves the same model
-	// with the same thinking contract.
-	it("sends thinking disabled for moonshotai Kimi K2.6 when thinking is off", async () => {
-		const model = getModel("moonshotai", "kimi-k2.6")!;
+	it("sends thinking disabled for Moonshot Kimi K3.2 Flash when thinking is off", async () => {
+		const model = getModel("moonshotai", "kimi-k3.2-flash");
 		let payload: unknown;
 
 		await streamSimple(
@@ -1191,8 +1189,8 @@ describe("openai-completions tool_choice", () => {
 		expect(params.reasoning_effort).toBeUndefined();
 	});
 
-	it("sends thinking enabled for moonshotai Kimi K2.6 when thinking is enabled", async () => {
-		const model = getModel("moonshotai", "kimi-k2.6")!;
+	it("sends thinking enabled for Moonshot Kimi K3.2 Flash when thinking is enabled", async () => {
+		const model = getModel("moonshotai", "kimi-k3.2-flash");
 		let payload: unknown;
 
 		await streamSimple(
@@ -1215,7 +1213,10 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("omits disabled thinking for Moonshot Kimi K2.7 Code models", async () => {
-		const cases = [getModel("moonshotai", "kimi-k2.7-code"), getModel("moonshotai-cn", "kimi-k2.7-code")];
+		const cases = [
+			getModel("moonshotai-cn", "kimi-k2.7-code"),
+			getModel("moonshotai-cn", "kimi-k2.7-code-highspeed"),
+		];
 
 		for (const model of cases) {
 			expect(model).toBeDefined();

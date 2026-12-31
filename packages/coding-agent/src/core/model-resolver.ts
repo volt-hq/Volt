@@ -33,7 +33,7 @@ export const defaultModelPerProvider: { [P in KnownProvider]: KnownModelId<P> } 
 	mistral: "mistral-large-latest",
 	minimax: "MiniMax-M2.7",
 	"minimax-cn": "MiniMax-M2.7",
-	moonshotai: "kimi-k2.6",
+	moonshotai: "kimi-k3.2-flash",
 	"moonshotai-cn": "kimi-k2.6",
 	huggingface: "moonshotai/Kimi-K2.6",
 	fireworks: "accounts/fireworks/models/deepseek-v4p1-flash",

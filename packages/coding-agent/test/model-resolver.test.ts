@@ -560,9 +560,13 @@ describe("default model selection", () => {
 		expect(defaultModelPerProvider["cloudflare-ai-gateway"]).toBe("claude-opus-5.5");
 	});
 
-	test("findInitialModel selects Kimi K3 from the current OpenCode Go catalog", async () => {
+	test.each([
+		["opencode-go", "kimi-k3"],
+		["moonshotai", "kimi-k3.2-flash"],
+		["moonshotai-cn", "kimi-k2.6"],
+	] as const)("findInitialModel selects the %s default %s", async (provider, modelId) => {
 		const registry = {
-			getAvailable: async () => getModels("opencode-go"),
+			getAvailable: async () => getModels(provider),
 		} as unknown as Parameters<typeof findInitialModel>[0]["modelRegistry"];
 
 		const result = await findInitialModel({
@@ -571,8 +575,8 @@ describe("default model selection", () => {
 			modelRegistry: registry,
 		});
 
-		expect(result.model?.provider).toBe("opencode-go");
-		expect(result.model?.id).toBe("kimi-k3");
+		expect(result.model?.provider).toBe(provider);
+		expect(result.model?.id).toBe(modelId);
 	});
 
 	test("every provider default exists in the model catalog", () => {
