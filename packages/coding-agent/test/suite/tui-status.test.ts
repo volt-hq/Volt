@@ -1139,10 +1139,15 @@ async function waitForResumeReport(tui: TuiModeFixture, token: string, expected:
 describe("the TUI's program resume (OSC 7577)", () => {
 	const token = "resume-token-for-tests-0123";
 
+	// The harness stores its conversation in a temporary directory, not the process's launch directory.
+	function startupArgs({ startup }: TuiHarness): string[] {
+		return ["--session-dir", startup.session.sessionManager.getSessionDir(), "--session", startup.id];
+	}
+
 	it("reports the conversation's resume command once it shows, and stopping leaves it", async () => {
 		const { harness, tui } = await start({ programResumeToken: token });
 		await waitForResumeReport(tui, token, {
-			argv: [APP_NAME, "--session", harness.startup.session.sessionId],
+			argv: [APP_NAME, ...startupArgs(harness)],
 			cwd: harness.startup.cwd,
 		});
 
@@ -1156,23 +1161,26 @@ describe("the TUI's program resume (OSC 7577)", () => {
 	it("reports the conversation the TUI moves to", async () => {
 		const { harness, tui } = await start({ programResumeToken: token });
 		await waitForResumeReport(tui, token, {
-			argv: [APP_NAME, "--session", harness.startup.session.sessionId],
+			argv: [APP_NAME, ...startupArgs(harness)],
 			cwd: harness.startup.cwd,
 		});
 
 		const ref = await harness.storeSession();
 		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
-		await waitForResumeReport(tui, token, { argv: [APP_NAME, "--session", ref.sessionId], cwd: harness.startup.cwd });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--session-dir", ref.sessionDirectory, "--session", ref.sessionId],
+			cwd: harness.startup.cwd,
+		});
 	});
 
 	it("names the profile the conversation switches to", async () => {
 		const { harness, tui } = await start({ programResumeToken: token });
-		const id = harness.startup.session.sessionId;
-		await waitForResumeReport(tui, token, { argv: [APP_NAME, "--session", id], cwd: harness.startup.cwd });
+		const args = startupArgs(harness);
+		await waitForResumeReport(tui, token, { argv: [APP_NAME, ...args], cwd: harness.startup.cwd });
 
 		await tui.store.client.intent("set_profile", { name: "work", create: true });
 		await waitForResumeReport(tui, token, {
-			argv: [APP_NAME, "--profile", "work", "--session", id],
+			argv: [APP_NAME, "--profile", "work", ...args],
 			cwd: harness.startup.cwd,
 		});
 	});

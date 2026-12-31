@@ -1,5 +1,5 @@
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import type { ConversationInfo } from "@hansjm10/volt-protocol";
 import { describe, expect, it } from "vitest";
 import { APP_NAME, CONFIG_DIR_NAME } from "../src/config.ts";
@@ -11,9 +11,9 @@ const DEFAULT_AGENT_DIR = join(homedir(), CONFIG_DIR_NAME, "agent");
 function conversationInfo(overrides: Partial<ConversationInfo> = {}): ConversationInfo {
 	return {
 		id: "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9d3",
-		cwd: "/home/user/project",
+		cwd: process.cwd(),
 		projectTrusted: true,
-		sessionDir: "/home/user/.volt/agent/sessions",
+		sessionDir: join(DEFAULT_AGENT_DIR, "sessions"),
 		persisted: true,
 		defaultSessionDir: true,
 		...overrides,
@@ -66,11 +66,28 @@ describe("programResumeOf", () => {
 	});
 
 	it("names the active profile and a session directory that is not the default", () => {
-		const info = conversationInfo({ sessionDir: "/srv/sessions", defaultSessionDir: false });
+		const info = conversationInfo({ sessionDir: join(tmpdir(), "custom sessions"), defaultSessionDir: false });
 		expect(programResumeOf({ info, settings: { profile: "work" }, token: TOKEN })).toEqual({
 			type: "report",
 			resume: {
-				argv: [APP_NAME, "--profile", "work", "--session-dir", "/srv/sessions", "--session", info.id],
+				argv: [APP_NAME, "--profile", "work", "--session-dir", info.sessionDir, "--session", info.id],
+				cwd: info.cwd,
+				token: TOKEN,
+			},
+		});
+	});
+
+	it("keeps the original Windows directory, store and profile as raw arguments", () => {
+		const profile = "Sam's work";
+		const info = conversationInfo({
+			id: "task.jsonl",
+			cwd: win32.join("C:\\", "Sam's project"),
+			sessionDir: win32.join("D:\\", "Sam's sessions"),
+		});
+		expect(programResumeOf({ info, settings: { profile }, token: TOKEN })).toEqual({
+			type: "report",
+			resume: {
+				argv: [APP_NAME, "--profile", profile, "--session-dir", info.sessionDir, "--session-id", info.id],
 				cwd: info.cwd,
 				token: TOKEN,
 			},

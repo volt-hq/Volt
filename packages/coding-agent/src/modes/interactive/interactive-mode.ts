@@ -170,7 +170,7 @@ import {
 import type { ThemeColor } from "../../core/theme/types.ts";
 import { formatDuration } from "../../core/tools/render-utils.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
-import { stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
+import { escapedControl, stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
 import type { UserInputResponse } from "../../core/user-input.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
@@ -284,7 +284,7 @@ import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
 import { type LiveViewHost, TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
-import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
+import { programResumeOf, resumeCommandOf } from "./program-resume.ts";
 import {
 	blockedKindOf,
 	PROGRAM_STATUS_APP,
@@ -472,7 +472,8 @@ function quoteIfNeeded(value: string): string {
 	if (value.length > 0 && !/[^a-zA-Z0-9_\-./~:@]/.test(value)) {
 		return value;
 	}
-	return `'${value.replace(/'/g, `'\\''`)}'`;
+	const visible = value.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, escapedControl);
+	return `'${visible.replace(/'/g, `'\\''`)}'`;
 }
 
 /**
@@ -481,7 +482,21 @@ function quoteIfNeeded(value: string): string {
  */
 export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
 	if (!terminalView() && !process.stdout.isTTY) return undefined;
-	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
+	const resume = resumeCommandOf(info, profile);
+	if (!resume) return undefined;
+	// A worker can still report the old folder after a rename. Only the picker can resume it from here.
+	const missing = resume.differentDirectory && !fs.existsSync(resume.cwd);
+	const argv = missing ? [APP_NAME, "-r", ...resume.options] : resume.argv;
+	const command = argv.map(quoteIfNeeded).join(" ");
+	const shell =
+		process.platform === "win32" && (resume.differentDirectory || command.includes("'")) ? "in Git Bash, " : "";
+	if (missing) {
+		// A quoted search also matches IDs too short for the picker's prefix search.
+		const key = keyDisplayText("tui.input.tab");
+		return `${shell}from the current folder, run ${command} — switch to All${key ? ` (${key})` : ""} and search for "${quoteIfNeeded(info.id)}" (include the quotes).`;
+	}
+	const from = resume.differentDirectory ? `from ${quoteIfNeeded(resume.cwd)}, ` : "";
+	return from || shell ? `${shell}${from}run ${command}` : command;
 }
 
 /**
