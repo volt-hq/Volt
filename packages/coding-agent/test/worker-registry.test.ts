@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ControlEvent, type ControlResponse, createHelloProof } from "../src/daemon/control-protocol.ts";
@@ -19,6 +20,7 @@ import {
 } from "../src/daemon/worker-registry.ts";
 
 const SESSION_DIR = "/sessions";
+const checkout = { workspaceName: "ws", id: "feature", path: resolve("checkout") };
 
 function ref(sessionId: string) {
 	return { sessionDirectory: SESSION_DIR, storeId: "store", sessionId, sessionGeneration: "gen" };
@@ -31,7 +33,7 @@ interface FakeWorker {
 	exit(exit?: WorkerExit): void;
 }
 
-function setup(options: { ttlMs?: number } = {}) {
+function setup(options: { ttlMs?: number; duringLookup?: () => Promise<void> } = {}) {
 	const generations = new Map<string, number>([["ws", 1]]);
 	const events = new Map<string, ControlEvent[]>();
 	const audits: WorkerRegistryAuditEvent[] = [];
@@ -71,8 +73,12 @@ function setup(options: { ttlMs?: number } = {}) {
 		currentGeneration: (workspaceName) => generations.get(workspaceName),
 		detachedRuntimeTtlMs: () => options.ttlMs ?? 60_000,
 		// Sessions s1-s9 are the workspace's; "ws2" is registered at the same path, sharing its store.
-		sessionInWorkspace: async (workspaceName, sessionId) =>
-			(workspaceName === "ws" || workspaceName === "ws2") && /^s\d$/.test(sessionId) ? ref(sessionId) : undefined,
+		sessionInWorkspace: async (workspaceName, sessionId) => {
+			if ((workspaceName !== "ws" && workspaceName !== "ws2") || !/^s\d$/.test(sessionId)) return undefined;
+			const placement = { worktree: { ...checkout, workspaceName } };
+			if (options.duringLookup) await options.duringLookup();
+			return { ref: ref(sessionId), placement };
+		},
 		audit: (event) => audits.push(event),
 	});
 
@@ -289,6 +295,7 @@ describe("worker registry", () => {
 			{
 				compatibility: { origin: "tui", config, terminalEnv: {} },
 				env: { WT_SESSION: "original", PATH: "base" },
+				worktree: checkout,
 				client: "owner",
 				prepare: async () => ({
 					origin: "tui",
@@ -329,6 +336,7 @@ describe("worker registry", () => {
 		expect(replacement).toMatchObject({ clientKey: "owner", session: ref("s1"), sessionOptions: retained });
 		expect(replacement).not.toHaveProperty("sessionOptions.plan");
 		expect((await reconnect).worker.workerId).toBe(second.request.workerId);
+		expect(h.registry.openedSessions("ws")).toEqual([{ sessionId: "s1", sessionRef: ref("s1"), worktree: checkout }]);
 		expect(JSON.stringify(h.audits)).not.toContain("original");
 		first.exit();
 		second.exit();
@@ -576,6 +584,118 @@ describe("worker registry", () => {
 		});
 		expect(await send(worker, { type: "worker_ready", sessionId: "s2" })).toMatchObject({
 			code: "invalid_sessions",
+		});
+	});
+
+	it.each(["child", "sibling", "moved"])(
+		"counts only the owner's committed %s claim until release or exit (#2055)",
+		async (kind) => {
+			const { registry, open, start, send } = setup();
+			const changed = vi.fn();
+			registry.onHostsChanged(changed);
+			const opened = open("s1", "local");
+			expect(registry.openedSessions("ws")).toEqual([]);
+			const worker = await start(0);
+			await opened;
+			const second = open("s9");
+			const other = await start(1);
+			await second;
+			const claim = (sessionId: string) =>
+				send(worker, { type: "worker_hosts", sessionId, kind, parentSessionId: "s1" });
+			const release = { type: "worker_released", sessionId: "s2" };
+			const commit = { type: "worker_ready", sessionId: "s2" };
+			expect(await claim("s2")).toMatchObject({ type: "ok" });
+			expect(registry.hosts("ws", "s2")).toBe(true);
+			expect(await send(other, commit)).toMatchObject({ code: "invalid_sessions" });
+			expect(await send(worker, { ...commit, sessionRef: ref("s2") })).toMatchObject({ code: "invalid_sessions" });
+			expect(registry.openedSessions("ws").map((s) => s.sessionId)).toEqual(["s1", "s9"]);
+			expect(await send(worker, release)).toMatchObject({ type: "ok" });
+			expect(changed).toHaveBeenLastCalledWith("ws", "s2", false, undefined);
+			expect(await send(worker, commit)).toMatchObject({ code: "invalid_sessions" });
+			expect(await claim("s2")).toMatchObject({ type: "ok" });
+			expect(await send(worker, commit)).toMatchObject({ type: "ok" });
+			expect(await send(worker, commit)).toMatchObject({ code: "invalid_sessions" });
+			const user = { sessionId: "s2", sessionRef: ref("s2"), worktree: checkout };
+			expect(registry.openedSessions("ws")).toContainEqual(user);
+			expect(await send(worker, release)).toMatchObject({ type: "ok" });
+			expect(changed).toHaveBeenLastCalledWith("ws", "s2", false, user);
+			await claim("s2");
+			await send(worker, commit);
+			await claim("s3");
+			changed.mockClear();
+			worker.exit({ reason: "crashed" });
+			await waitUntil(() => registry.size === 1);
+			expect(changed).toHaveBeenCalledWith("ws", "s2", false, user);
+			expect(changed).toHaveBeenCalledWith("ws", "s3", false, undefined);
+		},
+	);
+
+	it("keeps the original checkout on attach and forgets only retired placements, including pending claims (#2055)", async () => {
+		const { registry, spawnInput, start, send } = setup();
+		const input = spawnInput("s1");
+		const top = { ...checkout, path: resolve("other") };
+		const open = (worktree: typeof checkout) =>
+			registry.open(
+				{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
+				{ worktree, compatibility: input, prepare: async () => input, attach: (_, outcome) => outcome },
+			);
+		const first = open(top);
+		const worker = await start(0);
+		await first;
+		expect(await open(checkout)).toBe("attached");
+		for (const sessionId of ["s2", "s3"])
+			await send(worker, { type: "worker_hosts", sessionId, kind: "child", parentSessionId: "s1" });
+		await send(worker, { type: "worker_ready", sessionId: "s2" });
+		registry.retireWorktree(checkout);
+		await send(worker, { type: "worker_ready", sessionId: "s3" });
+		expect(registry.openedSessions("ws").map((s) => s.worktree)).toEqual([top, undefined, undefined]);
+		registry.retireWorktree(top);
+		expect(registry.openedSessions("ws").map((s) => s.worktree)).toEqual([undefined, undefined, undefined]);
+	});
+
+	it("retires a placement during log lookup without refusing the claim or losing its verified log (#2055)", async () => {
+		const lookup = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const { registry, open, start, send } = setup({
+			duringLookup: () => {
+				lookup.resolve();
+				return resume.promise;
+			},
+		});
+		const opened = open("s1");
+		const worker = await start(0);
+		await opened;
+		const claim = (sessionId: string) =>
+			send(worker, { type: "worker_hosts", kind: "child", sessionId, parentSessionId: "s1" });
+		const pending = claim("s2");
+		await lookup.promise;
+		registry.retireWorktree(checkout);
+		resume.resolve();
+		expect(await pending).toMatchObject({ type: "ok" });
+		// A lookup started after re-adoption at the same location is not retired.
+		expect(await claim("s3")).toMatchObject({ type: "ok" });
+		for (const sessionId of ["s2", "s3"]) {
+			expect(await send(worker, { type: "worker_ready", sessionId })).toMatchObject({ type: "ok" });
+			expect(registry.hostedSessions("ws")).toContainEqual({
+				sessionId,
+				kind: "child",
+				top: "s1",
+				sessionDirectory: SESSION_DIR,
+			});
+		}
+		const changed = vi.fn();
+		registry.onHostsChanged(changed);
+		worker.exit({ reason: "crashed" });
+		await waitUntil(() => registry.size === 0);
+		expect(changed).toHaveBeenCalledWith("ws", "s2", false, {
+			sessionId: "s2",
+			sessionRef: ref("s2"),
+			worktree: undefined,
+		});
+		expect(changed).toHaveBeenCalledWith("ws", "s3", false, {
+			sessionId: "s3",
+			sessionRef: ref("s3"),
+			worktree: checkout,
 		});
 	});
 
@@ -1397,6 +1517,8 @@ describe("worker registry", () => {
 		const first = open("s1", "remote", "ws", "shared");
 		const worker = await start(0);
 		await first;
+		const changed = vi.fn();
+		registry.onHostsChanged(changed);
 		const locked = open("s2", "remote", "ws", "shared");
 		await waitUntil(() => opensOf(worker).length === 2);
 		await send(worker, {
@@ -1406,6 +1528,7 @@ describe("worker registry", () => {
 			message: "locked elsewhere",
 		});
 		await expect(locked).rejects.toMatchObject({ outcome: "conversation_locked" });
+		expect(changed).toHaveBeenLastCalledWith("ws", "s2", false, undefined);
 		expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1"] }]);
 
 		vi.useFakeTimers();

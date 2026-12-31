@@ -83,7 +83,7 @@ interface TestWorker {
 /** A worker's daemon client whose claims the daemon grants. */
 function grantingDaemonClient(): WorkerDaemonClient {
 	const ok = async () => ({ type: "ok" as const, id: "granted" });
-	return { hosts: ok, released: ok, changeObserve: ok } as unknown as WorkerDaemonClient;
+	return { hosts: ok, ready: ok, released: ok, changeObserve: ok } as unknown as WorkerDaemonClient;
 }
 
 type ConversationTarget = Extract<IrohRemoteHello, { mode: "conversation" }>["conversation"];

@@ -490,15 +490,18 @@ describe("#442 local archived-worktree resume", () => {
 				manager,
 				stateManager: state,
 				getRetentionPolicy: () => ({ enabled: true, ttlMs: 60_000 }),
-				now: () => Date.now() + 120_000,
+				now: () => f.record.createdAt + 120_000,
 			});
 			try {
-				await vi.waitFor(() => expect(archive).toHaveBeenCalledWith(f.workspace.name, f.record.id), {
-					timeout: 20_000,
-				});
+				await vi.waitFor(
+					() => expect(archive).toHaveBeenCalledWith(f.workspace.name, f.record.id, expect.any(Function)),
+					{
+						timeout: 20_000,
+					},
+				);
 				expect(await archive.mock.results[0]?.value).toEqual({ removed: false, reason: "busy" });
 			} finally {
-				sweeper.dispose();
+				await sweeper.dispose();
 			}
 			expect(existsSync(f.record.path)).toBe(true);
 			expect(runtime.session.isStreaming).toBe(true);

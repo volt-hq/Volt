@@ -532,8 +532,8 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			return hostState.workspaceGenerations.find((record) => record.workspaceName === workspaceName)?.generation;
 		},
 		detachedRuntimeTtlMs: () => state.state.settings.detachedRuntimeTtlMs,
-		sessionInWorkspace: async (workspaceName, sessionId, sessionDirectory) =>
-			(await workspaceSessions.find(workspaceName, sessionId, sessionDirectory))?.ref,
+		sessionInWorkspace: (workspaceName, sessionId, sessionDirectory) =>
+			workspaceSessions.find(workspaceName, sessionId, sessionDirectory),
 		audit: (event) => void auditLogger.log(event).catch(() => {}),
 		log: (level, message, details) => logger.log(level, "workers", message, details),
 	});

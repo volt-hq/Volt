@@ -18,6 +18,7 @@ import {
 	WorktreeManager,
 	WorktreeRetentionSweeper,
 } from "../../../src/daemon/worktree-manager.ts";
+import { checkoutTimers } from "../../utilities/checkout-timers.ts";
 import { createIrohRemoteHostStateFixture } from "../../utilities/iroh-host-state.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
@@ -111,6 +112,29 @@ async function fixture(maxWorktreesPerWorkspace = 16) {
 		},
 		now: () => now,
 	};
+}
+
+const ttlMs = 60_000;
+
+async function retention(f: Awaited<ReturnType<typeof fixture>>, host = f.open()) {
+	const timers = checkoutTimers(f.now);
+	const policy = { enabled: true, ttlMs };
+	const sweeper = new WorktreeRetentionSweeper({
+		manager: host.manager,
+		stateManager: host.state,
+		getRetentionPolicy: () => policy,
+		...timers.options,
+	});
+	cleanups.push(() => sweeper.dispose());
+	await sweeper.reconcile();
+	const next = async (remaining = ttlMs) => {
+		await vi.waitFor(() => expect(timers.pending().map((t) => t.at)).toEqual([f.now() + remaining]), {
+			timeout: 10_000,
+		});
+		return timers.pending()[0];
+	};
+	const events = () => f.events.filter((e) => e.type.startsWith("worktree_retention_"));
+	return { ...host, sweeper, next, policy, events, pending: timers.pending };
 }
 
 function reviewManager(f: Awaited<ReturnType<typeof fixture>>, runGit: WorktreeGitRunner = runPrReviewGit) {
@@ -313,7 +337,7 @@ describe("#426 disposable checkout lifecycle", () => {
 			} finally {
 				await runtime.cleanup();
 			}
-			await f.manager.markWorktreeInactive(f.workspace.name, record.id);
+			await f.manager.markWorktreeInactive(record);
 		}
 		const records = await f.state.listWorktrees();
 		expect(records).toHaveLength(18);
@@ -395,12 +419,26 @@ describe("#426 disposable checkout lifecycle", () => {
 			reason: "pending_launch",
 		});
 		const record = (await f.state.listWorktrees())[0];
+		const t = await retention(f, f);
+		const due = await t.next(0);
+		due.fire();
+		const retry = await t.next();
+		expect(t.events().at(-1)).toMatchObject({
+			type: "worktree_retention_skipped",
+			details: { reason: "pending_launch" },
+		});
+		expect(existsSync(record.path)).toBe(true);
 		const session = await SessionManager.create(record.path, getDefaultSessionDirPath(f.agentDir), {
 			id: request.sessionId,
 		});
 		await r.reviews.bind(f.workspace, session.logWriter, record.prReviewLaunches![0].placement, r.authority);
 		await session.closePersistence();
-		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
+		f.advance(ttlMs);
+		retry.fire();
+		await vi.waitFor(() => expect(t.events().at(-1)).toMatchObject({ type: "worktree_retention_removed" }), {
+			timeout: 10_000,
+		});
+		expect(existsSync(record.path)).toBe(false);
 		expect(await r.reviews.prepare(f.workspace, request, r.authority)).toEqual(prepared);
 		expect(existsSync(record.path)).toBe(true);
 	});
@@ -424,10 +462,350 @@ describe("#426 disposable checkout lifecycle", () => {
 		expect(existsSync(record.path)).toBe(false);
 	});
 
+	it("supersedes queued and locked deadlines and recovers the last close across restart (#2055)", async () => {
+		const f = await fixture();
+		const record = await f.create("last");
+		const first = await retention(f, f);
+		const creation = await first.next();
+		f.advance(ttlMs - 2_000);
+		first.sweeper.onRuntimeDisposed(record);
+		const old = await first.next();
+		f.advance(2_000);
+		creation.fire();
+		expect(first.pending()).toEqual([old]);
+		// A due callback waits behind a workspace operation. A later release must win even
+		// though its inactivity write queues behind the callback in the very same lock.
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const locked = f.state.runWorkspaceWorktreeLifecycle(f.workspace.name, async () => {
+			entered.resolve();
+			await resume.promise;
+			return { result: undefined };
+		});
+		await entered.promise;
+		f.advance(ttlMs - 2_000);
+		old.fire();
+		first.sweeper.onRuntimeDisposed(record);
+		const closed = f.now();
+		f.advance(500);
+		resume.resolve();
+		await locked;
+		const latest = await first.next(ttlMs - 500);
+		expect((await f.state.listWorktrees())[0].inactiveAt).toBe(closed);
+		await first.sweeper.dispose();
+		const restarted = await retention(f);
+		const early = await restarted.next(ttlMs - 500);
+		f.advance(ttlMs - 501);
+		early.fire();
+		const due = await restarted.next(1);
+		expect(first.events()).toEqual([]);
+		expect(existsSync(record.path)).toBe(true);
+		f.advance(1);
+		latest.fire();
+		due.fire();
+		await vi.waitFor(
+			() =>
+				expect(first.events()).toMatchObject([
+					{ type: "worktree_retention_removed", details: { worktreeId: record.id } },
+				]),
+			{ timeout: 10_000 },
+		);
+		expect(existsSync(record.path)).toBe(false);
+		expect((await restarted.state.listWorktrees())[0]).toMatchObject({
+			inactiveAt: closed,
+			sessionIds: ["session-last"],
+			checkoutArchive: { head: f.base },
+		});
+		expect((await restarted.manager.resolveSessionWorktree(f.workspace.name, "session-last"))?.path).toBe(
+			record.path,
+		);
+		expect(git(record.path, "rev-parse", "HEAD")).toBe(f.base);
+		expect(JSON.stringify(first.events())).not.toContain(f.root);
+	});
+
+	it("stops queued cleanup but drains a final close behind the lifecycle lock on shutdown (#2055)", async () => {
+		const f = await fixture();
+		const due = await f.create("due");
+		const t = await retention(f, f);
+		const timer = await t.next();
+		const closing = await f.create("closing");
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const locked = f.state.runWorkspaceWorktreeLifecycle(f.workspace.name, async () => {
+			entered.resolve();
+			await resume.promise;
+			return { result: undefined };
+		});
+		await entered.promise;
+		f.advance(ttlMs);
+		timer.fire();
+		t.sweeper.onRuntimeDisposed(closing);
+		const closed = f.now();
+		t.sweeper.stopTimers();
+		const disposing = t.sweeper.dispose();
+		f.advance(2_000);
+		resume.resolve();
+		await Promise.all([locked, disposing]);
+		expect(t.pending()).toEqual([]);
+		expect(t.events()).toEqual([]);
+		expect(existsSync(due.path)).toBe(true);
+		const restarted = await retention(f);
+		expect((await restarted.manager.findWorktree(f.workspace.name, closing.id))?.inactiveAt).toBe(closed);
+		expect(restarted.pending().map((timer) => timer.at)).toEqual([f.now(), closed + ttlMs]);
+	});
+
+	it("neither retries a stale busy result nor lets a cancelled retry replace a newer close (#2055)", async () => {
+		const f = await fixture();
+		const record = await f.create("held");
+		const t = await retention(f, f);
+		const prepared = await f.manager.beginRuntimePreparation(f.workspace.name, record, "session-held");
+		const creation = await t.next();
+		f.advance(ttlMs);
+		creation.fire();
+		const retry = await t.next();
+		expect(t.events()).toMatchObject([{ type: "worktree_retention_skipped", details: { reason: "busy" } }]);
+		expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBe("busy");
+		f.advance(ttlMs - 2_000);
+		t.sweeper.onRuntimeDisposed(record);
+		const deadline = await t.next();
+		f.advance(2_000);
+		retry.fire();
+		expect(t.pending()).toEqual([deadline]);
+		const archive = f.manager.archiveDisposable.bind(f.manager);
+		const finish = Promise.withResolvers<void>();
+		const result = Promise.withResolvers<void>();
+		const attempt = vi.spyOn(f.manager, "archiveDisposable").mockImplementationOnce(async (...args) => {
+			const skipped = await archive(...args);
+			result.resolve();
+			await finish.promise;
+			return skipped;
+		});
+		f.advance(ttlMs - 2_000);
+		deadline.fire();
+		await result.promise;
+		await prepared.release();
+		f.advance(100);
+		t.sweeper.onRuntimeDisposed(record);
+		const fresh = await t.next();
+		f.advance(1_000);
+		finish.resolve();
+		await attempt.mock.results[0].value;
+		expect(t.pending()).toEqual([fresh]);
+		f.advance(ttlMs - 1_000);
+		fresh.fire();
+		await vi.waitFor(
+			() =>
+				expect(t.events().map((e) => e.type)).toEqual([
+					"worktree_retention_skipped",
+					"worktree_retention_skipped",
+					"worktree_retention_removed",
+				]),
+			{ timeout: 10_000 },
+		);
+		expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBeUndefined();
+	});
+
+	it.each(["remove", "prune"])(
+		"retires retries, late writes and skip reasons on %s even for identical adoption (#2055)",
+		async (mode) => {
+			const f = await fixture();
+			const path = join(f.root, "adopted");
+			git(f.source, "worktree", "add", "-b", "manual", path);
+			const adopt = async () => {
+				const added = await f.manager.adopt(f.workspace, { id: "manual", path });
+				if (!added.ok) throw new Error(added.error);
+				return added.worktree;
+			};
+			const record = await adopt();
+			const t = await retention(f, f);
+			const timer = await t.next();
+			f.advance(ttlMs);
+			timer.fire();
+			const retry = await t.next();
+			expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBe("not_disposable");
+			const mark = f.manager.markWorktreeInactive.bind(f.manager);
+			const resume = Promise.withResolvers<void>();
+			const snapshot = await f.state.listWorktrees();
+			vi.spyOn(f.state, "listWorktrees").mockImplementationOnce(async () => {
+				await resume.promise;
+				return snapshot;
+			});
+			const reconciling = t.sweeper.reconcile();
+			const delayed = vi.spyOn(f.manager, "markWorktreeInactive").mockImplementationOnce(async (...args) => {
+				await resume.promise;
+				return mark(...args);
+			});
+			if (mode === "remove") {
+				writeFileSync(join(path, "scratch"), "keep");
+				expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ error: "worktree_dirty" });
+				expect(t.pending()).toEqual([retry]);
+				expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBe("not_disposable");
+				t.sweeper.onRuntimeDisposed(record);
+				expect(await f.manager.remove(f.workspace, record.id, { force: true })).toEqual({ ok: true });
+			} else {
+				git(f.source, "worktree", "remove", path);
+				expect((await f.manager.prune(f.workspace)).removedRecords).toEqual([record.id]);
+			}
+			expect(t.pending()).toEqual([]);
+			f.advance(-ttlMs);
+			git(f.source, "worktree", "add", path, "manual");
+			const replacement = await adopt();
+			expect(replacement.createdAt).toBe(record.createdAt);
+			resume.resolve();
+			await delayed.mock.results[0]?.value;
+			await reconciling;
+			expect(t.pending()).toEqual([]);
+			await t.sweeper.reconcile();
+			const current = await t.next();
+			f.advance(ttlMs * 2);
+			retry.fire();
+			expect((await f.state.listWorktrees())[0].inactiveAt).toBeUndefined();
+			expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBeUndefined();
+			expect(t.events()).toHaveLength(1);
+			expect(t.pending()).toEqual([current]);
+			current.fire();
+			await t.next();
+			expect(t.events()).toHaveLength(2);
+		},
+	);
+
+	it("does not mark or inspect a different generated checkout under the same id (#2055)", async () => {
+		const f = await fixture();
+		const old = await f.create("replaced");
+		const t = await retention(f, f);
+		const stale = await t.next();
+		expect(await f.manager.remove(f.workspace, old.id, { force: true })).toEqual({ ok: true });
+		f.advance(-1);
+		const created = await f.manager.create(f.workspace, { id: old.id, branch: "replacement" });
+		if (!created.ok) throw new Error(created.error);
+		const current = created.worktree;
+		expect(current.path).not.toBe(old.path);
+		await f.manager.bindSession(f.workspace.name, current, "replacement-session");
+		t.sweeper.onRuntimeDisposed(old);
+		await t.sweeper.reconcile();
+		const due = await t.next();
+		f.advance(ttlMs + 1);
+		stale.fire();
+		expect((await f.state.listWorktrees())[0].inactiveAt).toBeUndefined();
+		expect(existsSync(current.path)).toBe(true);
+		expect(t.events()).toEqual([]);
+		due.fire();
+		await vi.waitFor(() => expect(t.events()).toMatchObject([{ type: "worktree_retention_removed" }]), {
+			timeout: 10_000,
+		});
+	});
+
+	it("checks the path inside the lifecycle lock even when both checkouts are due (#2055)", async () => {
+		const f = await fixture();
+		const old = await f.create("queued");
+		writeFileSync(join(old.path, "scratch"), "keep");
+		expect(await f.manager.archiveDisposable(f.workspace.name, old.id)).toEqual({ removed: false, reason: "dirty" });
+		expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBe("dirty");
+		// Keep both checkouts on disk so either record can be scheduled.
+		await f.state.runWorkspaceWorktreeLifecycle(f.workspace.name, async () => ({
+			result: undefined,
+			removeWorktreeIds: [old.id],
+		}));
+		const created = await f.manager.create(f.workspace, { id: old.id, branch: "replacement" });
+		if (!created.ok) throw new Error(created.error);
+		await f.manager.bindSession(f.workspace.name, created.worktree, "replacement-session");
+		const current = { ...(await f.state.listWorktrees())[0], inactiveAt: f.now() + 1_000 };
+		expect(current.path).not.toBe(old.path);
+		expect(current.createdAt).toBe(old.createdAt);
+		writeFileSync(join(f.source, ".git", "info", "exclude"), "node_modules/\n");
+		mkdirSync(join(current.path, "node_modules"));
+		const output = join(current.path, "node_modules", "dependency");
+		writeFileSync(output, "installed");
+
+		// Stage the two real records without a retirement notification. The old callback must
+		// still own its schedule when the transaction ahead of it publishes the new location.
+		await f.state.upsertWorktree(old);
+		const t = await retention(f, f);
+		const stale = await t.next();
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const replacing = f.state.runWorkspaceWorktreeLifecycle(f.workspace.name, async () => {
+			entered.resolve();
+			await resume.promise;
+			return { result: undefined, worktree: current };
+		});
+		await entered.promise;
+		f.advance(ttlMs + 1_000);
+		stale.fire();
+		resume.resolve();
+		await replacing;
+		await t.sweeper.reconcile();
+		expect(await f.state.listWorktrees()).toEqual([current]);
+		expect(readFileSync(join(current.path, "value.txt"), "utf8").trim()).toBe("base");
+		expect(readFileSync(output, "utf8")).toBe("installed");
+		expect(git(current.path, "branch", "--show-current")).toBe(current.branch);
+		expect(git(current.path, "rev-parse", "HEAD")).toBe(f.base);
+		expect(t.events()).toMatchObject([{ type: "worktree_retention_skipped", details: { reason: "dirty" } }]);
+		expect((await f.manager.list(f.workspace))[0].cleanupSkipped).toBeUndefined();
+		const due = await t.next(0);
+		expect(due.at).toBe(current.inactiveAt + ttlMs);
+		due.fire();
+		await vi.waitFor(
+			() =>
+				expect(t.events().map((event) => event.type)).toEqual([
+					"worktree_retention_skipped",
+					"worktree_retention_removed",
+				]),
+			{
+				timeout: 10_000,
+			},
+		);
+		expect(existsSync(current.path)).toBe(false);
+	});
+
+	it("retries a failed inactivity write with the actual close time, not the retry time (#2055)", async () => {
+		const f = await fixture();
+		const record = await f.create("retry");
+		const t = await retention(f, f);
+		const stale = await t.next();
+		vi.spyOn(f.manager, "markWorktreeInactive").mockRejectedValueOnce(new Error("write failed"));
+		f.advance(ttlMs - 2_000);
+		const closed = f.now();
+		t.sweeper.onRuntimeDisposed(record);
+		const retry = await t.next();
+		f.advance(ttlMs);
+		stale.fire();
+		expect((await f.state.listWorktrees())[0].inactiveAt).toBeUndefined();
+		expect(t.events()).toEqual([]);
+		retry.fire();
+		const due = await t.next(0);
+		expect((await f.open().state.listWorktrees())[0].inactiveAt).toBe(closed);
+		expect(existsSync(record.path)).toBe(true);
+		due.fire();
+		await vi.waitFor(() => expect(t.events()).toMatchObject([{ type: "worktree_retention_removed" }]), {
+			timeout: 10_000,
+		});
+	});
+
+	it("leaves pending checkouts alone and rechecks a disabled policy (#2055)", async () => {
+		const f = await fixture();
+		const result = await f.manager.create(f.workspace, { id: "pending" });
+		if (!result.ok) throw new Error(result.error);
+		const t = await retention(f, f);
+		const timer = await t.next();
+		f.advance(ttlMs);
+		timer.fire();
+		const retry = await t.next();
+		expect(t.events()).toMatchObject([{ type: "worktree_retention_skipped", details: { reason: "pending_launch" } }]);
+		t.policy.enabled = false;
+		f.advance(ttlMs);
+		retry.fire();
+		t.sweeper.onRuntimeDisposed(result.worktree);
+		expect((await f.state.listWorktrees())[0].inactiveAt).toBeUndefined();
+		expect(t.pending()).toEqual([]);
+		expect(t.events()).toHaveLength(1);
+		expect(existsSync(result.worktree.path)).toBe(true);
+	});
+
 	it("reconstructs overdue retention from durable state after restart without another disposal", async () => {
 		const f = await fixture();
 		const record = await f.create("old");
-		await f.manager.markWorktreeInactive(f.workspace.name, record.id);
+		await f.manager.markWorktreeInactive(record);
 		f.advance(3_600_001);
 		const restarted = f.open();
 		const sweeper = new WorktreeRetentionSweeper({
@@ -447,7 +825,7 @@ describe("#426 disposable checkout lifecycle", () => {
 				checkoutArchive: { head: f.base },
 			});
 		} finally {
-			sweeper.dispose();
+			await sweeper.dispose();
 		}
 	});
 

@@ -306,6 +306,7 @@ export class TuiConversations {
 				{ workspaceName, workspaceGeneration: generation, sessionId: resolved.sessionId },
 				{
 					compatibility: { origin: "tui", config, ...(isolated && { terminalEnv: {} }) },
+					worktree,
 					signal: this.stopping.signal,
 					client: request.clientKey,
 					exclusive: resolved.inMemory,

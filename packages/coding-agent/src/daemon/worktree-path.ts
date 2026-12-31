@@ -1,6 +1,14 @@
 import { basename, join, relative, resolve } from "node:path";
+import type { IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import { isPathInside } from "./workspace-directory.ts";
+
+/** The exact recorded checkout, not just its reusable name. */
+export type WorktreeLocation = Pick<IrohRemoteWorkspaceWorktree, "workspaceName" | "id" | "path">;
+
+export function worktreeKey({ workspaceName, id, path }: WorktreeLocation): string {
+	return `${workspaceName}\0${id}\0${path}`;
+}
 
 /** The recorded root. Checkout allocation and removal keep the `worktrees` component as spelled. */
 export function getWorktreesRoot(agentDir: string): string {

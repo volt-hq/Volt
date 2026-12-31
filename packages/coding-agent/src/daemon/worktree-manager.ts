@@ -43,7 +43,9 @@ import {
 	checkRegenerableOutput,
 	classifyWorktreeStatus,
 	hasRetainedWorktreeCheckout,
+	type RetentionEligibility,
 	type StoredWorktreeSession,
+	type WorktreeArchiveResult,
 	WorktreeLifecycle,
 	WorktreeRestorePreflightError,
 	worktreeBindings,
@@ -53,6 +55,8 @@ import {
 	CHECKOUT_NONCE,
 	getWorktreesRoot,
 	getWorktreesRootSpellings,
+	type WorktreeLocation,
+	worktreeKey,
 	worktreePathSpellings,
 	worktreesRootForPath,
 } from "./worktree-path.ts";
@@ -265,6 +269,8 @@ export interface WorktreeManagerOptions {
 	maxWorktreesPerWorkspace?: number;
 	/** Whether a conversation worker hosts the session (wired to the daemon's worker registry). */
 	hasActiveRuntimeForSession?: (workspaceName: string, sessionId: string) => boolean;
+	/** Timed cleanup waits for the last hosted conversation, including those without a binding. */
+	hasHostedWorktreeUser?: (record: IrohRemoteWorkspaceWorktree) => boolean;
 	/** Keep the sessions from opening while their worktree is removed; undefined when one is in use. */
 	reserveSessionsForRemoval?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
 	/** Durable-write seam (VoltdStateStore.flush); records must survive a crash the moment they exist. */
@@ -430,6 +436,7 @@ export class WorktreeManager {
 	private readonly localRuntimeReservations = new Map<string, number>();
 	private readonly reviewSourceReservations = new Map<string, Set<symbol>>();
 	private readonly lifecycle: WorktreeLifecycle;
+	private readonly retirementListeners = new Set<(record: WorktreeLocation) => void>();
 
 	constructor(options: WorktreeManagerOptions) {
 		this.agentDir = options.agentDir;
@@ -455,6 +462,7 @@ export class WorktreeManager {
 				this.localRuntimeReservations.has(`${workspaceName}\0${id}`) ||
 				this.reviewSourceReservations.has(`${workspaceName}\0${id}`),
 			hasActiveSession: this.hasActiveRuntimeForSession,
+			hasHostedWorktreeUser: options.hasHostedWorktreeUser,
 			reserveSessions: this.reserveSessionsForRemoval,
 			storedSessions: (_workspace, record) => this.storedSessions(record, "archive"),
 			creatorWorkDirectory: async (ref) => {
@@ -486,7 +494,7 @@ export class WorktreeManager {
 		const records = await this.stateManager.listWorktrees(workspaceName);
 		for (const record of records.sort((a, b) => (a.inactiveAt ?? a.createdAt) - (b.inactiveAt ?? b.createdAt))) {
 			if (record.id === excludedId || !hasRetainedWorktreeCheckout(record)) continue;
-			if ((await this.lifecycle.archive(workspaceName, record.id)).removed) return true;
+			if ((await this.lifecycle.archive(workspaceName, record.id))?.removed) return true;
 		}
 		return false;
 	}
@@ -494,15 +502,32 @@ export class WorktreeManager {
 	async archiveDisposable(
 		workspaceName: string,
 		id: string,
-	): Promise<{ removed: true } | { removed: false; reason: string }> {
-		return this.lifecycle.archive(workspaceName, id);
+		eligible?: RetentionEligibility,
+	): Promise<WorktreeArchiveResult | undefined> {
+		return this.lifecycle.archive(workspaceName, id, eligible);
 	}
 
-	async markWorktreeInactive(workspaceName: string, id: string): Promise<void> {
-		await this.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async ({ worktrees }) => {
-			const record = worktrees.find((entry) => entry.id === id);
-			return { result: undefined, ...(record ? { worktree: { ...record, inactiveAt: this.now() } } : {}) };
+	async markWorktreeInactive(
+		expected: WorktreeLocation,
+		inactiveAt = this.now(),
+		current = () => true,
+	): Promise<boolean> {
+		return this.stateManager.runWorkspaceWorktreeLifecycle(expected.workspaceName, async ({ worktrees }) => {
+			const record = worktrees.find((entry) => entry.id === expected.id);
+			if (!current() || record?.path !== expected.path || record.checkoutArchive) return { result: false };
+			return { result: true, worktree: { ...record, inactiveAt } };
 		});
+	}
+
+	/** Durable removal or relocation retires a location. Archiving and restoring keep the same record. */
+	onWorktreeRetired(listener: (record: WorktreeLocation) => void): () => void {
+		this.retirementListeners.add(listener);
+		return () => this.retirementListeners.delete(listener);
+	}
+
+	private retireWorktree(record: WorktreeLocation): void {
+		this.lifecycle.clearCleanupSkip(record);
+		for (const listener of this.retirementListeners) listener(record);
 	}
 
 	private async restoreForResume(
@@ -1549,6 +1574,7 @@ export class WorktreeManager {
 											detail: `checkout changed during removal and was preserved at ${recoveryPath}`,
 										},
 										worktree: { ...record, path: recoveryPath },
+										afterPersistWhileLocked: async () => this.retireWorktree(record),
 									};
 								}
 								cleanRecoveryPath = recoveryPath;
@@ -1573,6 +1599,7 @@ export class WorktreeManager {
 						// The removal is durable here. Mark before the lock is released so the next removal can
 						// evict this checkout; a failed mark only keeps it as preserved and must not undo the removal.
 						afterPersistWhileLocked: async () => {
+							this.retireWorktree(record);
 							if (cleanRecoveryPath === undefined) return;
 							await this.markRecoverySafeToPurge(cleanRecoveryPath, workspace.name).catch(() => undefined);
 						},
@@ -1624,18 +1651,24 @@ export class WorktreeManager {
 					purgedRecoveryCheckouts.push(basename(recoveryPath));
 				}
 			}
-			const removedRecords: string[] = [];
+			const retired: WorktreeLocation[] = [];
 			const orphanCheckouts: string[] = [];
-			const outcome = () => ({
-				result: { removedRecords, orphanCheckouts },
-				...(removedRecords.length === 0 ? {} : { removeWorktreeIds: removedRecords }),
-			});
+			const outcome = () => {
+				const removedRecords = retired.map((record) => record.id);
+				return {
+					result: { removedRecords, orphanCheckouts },
+					removeWorktreeIds: removedRecords.length ? removedRecords : undefined,
+					afterPersistWhileLocked: async () => {
+						for (const record of retired) this.retireWorktree(record);
+					},
+				};
+			};
 			const sourceRootPaths = new Set<string>();
 			for (const record of current.worktrees) {
 				const sourceRootPath = await this.resolveRecordSourceRootPath(current.workspace, record);
 				if (signal?.aborted) return outcome();
 				if (sourceRootPath !== undefined) sourceRootPaths.add(sourceRootPath);
-				if (!record.checkoutArchive && !existsSync(record.path)) removedRecords.push(record.id);
+				if (!record.checkoutArchive && !existsSync(record.path)) retired.push(record);
 			}
 			const parentSourceRootPath = await this.resolveRecordSourceRootPath(current.workspace, {
 				id: "root",
@@ -2233,87 +2266,151 @@ export interface WorktreeRetentionSweeperOptions {
 	clearTimer?: (timer: NodeJS.Timeout) => void;
 }
 
-/**
- * Reconstruct retention deadlines after restart and retry protected checkouts.
- * Checkout reclamation retains durable session bindings and review provenance.
- */
+interface RetentionSchedule {
+	readonly key: string;
+	readonly checkout: WorktreeLocation;
+	timer?: NodeJS.Timeout;
+}
+
+/** One owner per checkout, including while persisting inactivity or waiting for the lifecycle lock. */
 export class WorktreeRetentionSweeper {
 	private readonly options: WorktreeRetentionSweeperOptions;
-	private readonly timers = new Map<string, NodeJS.Timeout>();
+	private readonly now: () => number;
+	private readonly schedules = new Map<string, RetentionSchedule>();
+	private readonly pending = new Set<Promise<void>>();
+	private readonly unsubscribe: () => void;
+	private stopping = false;
 	private disposed = false;
 
 	constructor(options: WorktreeRetentionSweeperOptions) {
 		this.options = options;
+		this.now = options.now ?? Date.now;
+		this.unsubscribe = options.manager.onWorktreeRetired((record) => this.cancel(worktreeKey(record)));
 		void this.reconcile().catch(() => undefined);
 	}
 
 	async reconcile(): Promise<void> {
-		const policy = this.options.getRetentionPolicy();
-		if (this.disposed || !policy?.enabled) return;
-		const records = await this.options.stateManager.listWorktrees();
+		if (this.stopping || !this.options.getRetentionPolicy()?.enabled) return;
+		// A startup read can still be returning a record that prune just retired. Even its path can be reused.
+		const retired = new Set<string>();
+		const stop = this.options.manager.onWorktreeRetired((record) => retired.add(worktreeKey(record)));
+		const records = await this.options.stateManager.listWorktrees().finally(stop);
+		if (this.stopping) return;
 		for (const record of records) {
-			if (!hasRetainedWorktreeCheckout(record)) continue;
-			if (this.timers.has(`${record.workspaceName}\0${record.id}`)) continue;
-			this.schedule(
-				record.workspaceName,
-				record.id,
-				Math.max(0, (record.inactiveAt ?? record.createdAt) + policy.ttlMs - (this.options.now ?? Date.now)()),
-			);
+			const key = worktreeKey(record);
+			if (retired.has(key) || this.schedules.has(key) || !hasRetainedWorktreeCheckout(record)) continue;
+			this.schedule(this.begin(record), record.inactiveAt ?? record.createdAt);
 		}
 	}
 
-	/** A conversation a phone opened in the worktree closed in its worker. */
-	onRuntimeDisposed(workspaceName: string, worktreeId: string): void {
-		if (this.disposed) {
-			return;
-		}
-		const policy = this.options.getRetentionPolicy();
-		if (policy === undefined || !policy.enabled) {
-			return;
-		}
-		void this.options.manager.markWorktreeInactive(workspaceName, worktreeId).catch(() => undefined);
-		this.schedule(workspaceName, worktreeId, policy.ttlMs);
+	private cancel(key: string): void {
+		const owner = this.schedules.get(key);
+		this.schedules.delete(key);
+		if (owner?.timer) (this.options.clearTimer ?? clearTimeout)(owner.timer);
 	}
 
-	private schedule(workspaceName: string, worktreeId: string, delay: number): void {
-		if (this.disposed) return;
-		const key = `${workspaceName}\0${worktreeId}`;
-		const existing = this.timers.get(key);
-		if (existing !== undefined) {
-			(this.options.clearTimer ?? clearTimeout)(existing);
-		}
-		const timer = (this.options.setTimer ?? setTimeout)(() => {
-			this.timers.delete(key);
-			void this.sweep(workspaceName, worktreeId);
-		}, delay);
-		timer.unref?.();
-		this.timers.set(key, timer);
+	private begin(checkout: WorktreeLocation): RetentionSchedule {
+		const key = worktreeKey(checkout);
+		this.cancel(key);
+		const owner = { key, checkout };
+		this.schedules.set(key, owner);
+		return owner;
 	}
 
-	private async sweep(workspaceName: string, worktreeId: string): Promise<void> {
-		if (this.disposed) {
-			return;
-		}
+	/** A close counts only when retention is enabled at the time of release. */
+	closeTime(): number | undefined {
+		return !this.disposed && this.options.getRetentionPolicy()?.enabled ? this.now() : undefined;
+	}
+
+	/** The last conversation using this checkout closed. Supersede even a sweep already in flight. */
+	onRuntimeDisposed(checkout: WorktreeLocation, missedCloseAt?: number): void {
+		const now = this.closeTime();
+		if (now === undefined) return;
+		// A creator's delayed notification must never replace a close already seen for this checkout.
+		if (missedCloseAt !== undefined && this.schedules.has(worktreeKey(checkout))) return;
+		this.track(this.persist(this.begin(checkout), missedCloseAt ?? now));
+	}
+
+	private track(task: Promise<void>): void {
+		this.pending.add(task);
+		void task.finally(() => this.pending.delete(task));
+	}
+
+	private async persist(owner: RetentionSchedule, inactiveAt: number): Promise<void> {
+		const current = () => this.schedules.get(owner.key) === owner && !!this.options.getRetentionPolicy()?.enabled;
 		try {
-			if (!this.options.getRetentionPolicy()?.enabled) return;
-			// The result is audited where it is decided, which also covers reclamation at the capacity limit.
-			const result = await this.options.manager.archiveDisposable(workspaceName, worktreeId);
-			if (result.removed || result.reason === "worktree_not_found" || result.reason === "already_archived") {
-				return;
-			}
+			const marked = await this.options.manager.markWorktreeInactive(owner.checkout, inactiveAt, current);
+			if (marked) this.schedule(owner, inactiveAt);
+			else if (this.schedules.get(owner.key) === owner) this.cancel(owner.key);
+		} catch {
+			// Retry the write, not reclamation against an older deadline.
+			this.schedule(owner, this.now(), () => this.persist(owner, inactiveAt));
+		}
+	}
+
+	private schedule(owner: RetentionSchedule, since: number, run = () => this.sweep(owner)): void {
+		if (this.stopping || this.schedules.get(owner.key) !== owner) return;
+		const policy = this.options.getRetentionPolicy();
+		if (!policy?.enabled) {
+			this.cancel(owner.key);
+			return;
+		}
+		// Longer delays overflow Node timers; an early callback rechecks the durable deadline.
+		const delay = Math.max(0, Math.min(2_147_483_647, since + policy.ttlMs - this.now()));
+		const timer = (this.options.setTimer ?? setTimeout)(() => {
+			if (this.schedules.get(owner.key) !== owner || owner.timer !== timer) return;
+			owner.timer = undefined;
+			this.track(run());
+		}, delay);
+		owner.timer = timer;
+		timer.unref?.();
+	}
+
+	private async sweep(owner: RetentionSchedule): Promise<void> {
+		const { key, checkout } = owner;
+		let early: number | undefined;
+		try {
+			const result = await this.options.manager.archiveDisposable(checkout.workspaceName, checkout.id, (record) => {
+				const policy = this.options.getRetentionPolicy();
+				if (this.stopping || this.schedules.get(key) !== owner || !policy?.enabled || worktreeKey(record) !== key)
+					return false;
+				if (record.checkoutArchive && !hasRetainedWorktreeCheckout(record)) return false;
+				const since = record.inactiveAt ?? record.createdAt;
+				if (since + policy.ttlMs <= this.now()) return true;
+				early = since;
+				return false;
+			});
+			if (this.schedules.get(key) !== owner) return;
+			if (early !== undefined) return this.schedule(owner, early);
+			if (
+				!result ||
+				result.removed ||
+				result.reason === "worktree_not_found" ||
+				result.reason === "already_archived"
+			)
+				return this.cancel(key);
 		} catch {
 			// Retry transient inspection or persistence failures without losing the deadline.
 		}
-		const policy = this.options.getRetentionPolicy();
-		if (policy?.enabled) this.schedule(workspaceName, worktreeId, policy.ttlMs);
+		this.schedule(owner, this.now());
 	}
 
-	dispose(): void {
-		this.disposed = true;
-		for (const timer of this.timers.values()) {
-			(this.options.clearTimer ?? clearTimeout)(timer);
+	/** Freeze reclamation, but keep accepting the last closes as workers exit. */
+	stopTimers(): void {
+		this.stopping = true;
+		for (const owner of this.schedules.values()) {
+			if (owner.timer) (this.options.clearTimer ?? clearTimeout)(owner.timer);
+			owner.timer = undefined;
 		}
-		this.timers.clear();
+	}
+
+	async dispose(): Promise<void> {
+		this.disposed = true;
+		this.stopTimers();
+		// A queued write still needs its scheduling owner and retirement listener under the lock.
+		await Promise.all(this.pending);
+		this.unsubscribe();
+		this.schedules.clear();
 	}
 }
 

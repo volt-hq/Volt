@@ -197,6 +197,7 @@ import { sanitizeHostThemeTokens } from "./theme-push.ts";
 import {
 	type LiveWorker,
 	MAX_WORKER_HOSTED_SESSIONS,
+	type OpenedWorkerSession,
 	WorkerOpenError,
 	type WorkerRegistry,
 } from "./worker-registry.ts";
@@ -212,7 +213,9 @@ import {
 	WorktreeManager,
 	type WorktreeResult,
 	WorktreeRetentionSweeper,
+	type WorktreeRetentionSweeperOptions,
 } from "./worktree-manager.ts";
+import { worktreeKey } from "./worktree-path.ts";
 
 const ACTIVE_REVOKE_CLOSE_REASON = "revoked";
 /** How long a worker may take to end a relay whose client lost its authority before the daemon closes it (D4). */
@@ -284,6 +287,19 @@ function conversationKey(workspaceName: string, sessionId: string): string {
 	return `${workspaceName}\0${sessionId}`;
 }
 
+/** A tool-created checkout belongs to the creator's exact log, but is not its binding. */
+function usesWorktree(session: OpenedWorkerSession, record: IrohRemoteWorkspaceWorktree): boolean {
+	if (session.worktree && worktreeKey(session.worktree) === worktreeKey(record)) return true;
+	if (record.createdBySessionId !== session.sessionId) return false;
+	const creator = record.createdBySessionRef;
+	return (
+		creator === undefined ||
+		(creator === null
+			? session.sessionRef === null
+			: session.sessionRef !== null && sameStoredSession(creator, session.sessionRef))
+	);
+}
+
 function parseConversationKey(key: string): { readonly workspaceName: string; readonly sessionId: string } {
 	const separator = key.indexOf("\0");
 	return { workspaceName: key.slice(0, separator), sessionId: key.slice(separator + 1) };
@@ -349,6 +365,8 @@ export interface IrohDaemonServiceConfig {
 
 export interface IrohDaemonServiceDependencies {
 	lanDiscovery?: LanDiscoveryDependencies;
+	/** Control checkout deadlines independently of worker lifetimes and socket timeouts. */
+	worktreeRetention?: Pick<WorktreeRetentionSweeperOptions, "now" | "setTimer" | "clearTimer">;
 	/** Override native module loading for deterministic missing-binding tests. */
 	loadIrohModule?: typeof loadIrohModule;
 	/** Decorate a freshly bound endpoint (used to exercise native lifecycle failures). */
@@ -1077,8 +1095,6 @@ class IrohDaemonService {
 	private readonly conversationOpeners = new Map<string, string>();
 	/** Every client each hosted conversation served a relay for: revoking one, or changing its access, closes it too. */
 	private readonly conversationClients = new Map<string, Set<string>>();
-	/** Conversations a phone opened in a managed worktree: their close lets the worktree's retention run. */
-	private readonly conversationWorktrees = new Map<string, { workspaceName: string; worktreeId: string }>();
 	/** Checkouts workers restored, by pin id: pinned until the worker releases them or its connection ends. */
 	private readonly workerWorktreePins = new Map<
 		string,
@@ -1260,7 +1276,7 @@ class IrohDaemonService {
 				if (loss !== undefined) this.endWorkerRelay(relayId, loss);
 			}
 		});
-		this.workers.onHostsChanged((workspaceName, sessionId, hosted) => {
+		this.workers.onHostsChanged((workspaceName, sessionId, hosted, released) => {
 			if (hosted) return;
 			// Its observations no longer come from a worker hosting it: the claim retires, as the worker's exit retires it.
 			const changeKey = this.tuiChangeKey(workspaceName, sessionId);
@@ -1274,28 +1290,15 @@ class IrohDaemonService {
 			const key = conversationKey(workspaceName, sessionId);
 			this.conversationOpeners.delete(key);
 			this.conversationClients.delete(key);
-			const worktree = this.conversationWorktrees.get(key);
-			this.conversationWorktrees.delete(key);
-			if (worktree !== undefined) {
-				this.worktreeRetention.onRuntimeDisposed(worktree.workspaceName, worktree.worktreeId);
-			}
-			// So does the retention of the worktrees it created for itself with its `worktree` tool.
-			void this.stateManager
-				.listWorktrees(workspaceName)
-				.then((records) => {
-					for (const record of records) {
-						if (record.createdBySessionId === sessionId) {
-							this.worktreeRetention.onRuntimeDisposed(workspaceName, record.id);
-						}
-					}
-				})
-				.catch(() => {});
+			// Snapshot creator associations now, not after an async lookup that could see a replacement.
+			if (released) this.releaseWorktrees(workspaceName, released);
 		});
 		this.worktrees = new WorktreeManager({
 			agentDir: services.agentDir,
 			stateManager: this.stateManager,
 			auditLogger: services.auditLogger,
 			hasActiveRuntimeForSession: (workspaceName, sessionId) => this.workers.hosts(workspaceName, sessionId),
+			hasHostedWorktreeUser: (record) => this.hasHostedWorktreeUser(record),
 			reserveSessionsForRemoval: (workspaceName, sessionIds) =>
 				this.reserveSessionsForWorktreeRemoval(workspaceName, sessionIds),
 			flushState: () => services.state.flush(),
@@ -1308,7 +1311,9 @@ class IrohDaemonService {
 			worktrees: this.worktrees,
 			hasActiveSession: (workspaceName, sessionId) => this.workers.hosts(workspaceName, sessionId),
 		});
+		this.worktrees.onWorktreeRetired((record) => this.workers.retireWorktree(record));
 		this.worktreeRetention = new WorktreeRetentionSweeper({
+			...dependencies.worktreeRetention,
 			manager: this.worktrees,
 			stateManager: this.stateManager,
 			getRetentionPolicy: () => resolveWorktreeCleanupPolicy(services.state.state.settings).retention,
@@ -1321,6 +1326,28 @@ class IrohDaemonService {
 		});
 		readyPromise.catch(() => {});
 		this.ready = { promise: readyPromise, resolve: readyResolve, reject: readyReject };
+	}
+
+	private hasHostedWorktreeUser(
+		record: IrohRemoteWorkspaceWorktree,
+		sessions = this.workers.openedSessions(record.workspaceName),
+	): boolean {
+		return sessions.some((session) => usesWorktree(session, record));
+	}
+
+	private releaseWorktrees(
+		workspaceName: string,
+		released: OpenedWorkerSession,
+		missed?: { created: IrohRemoteWorkspaceWorktree; at: number },
+	): void {
+		const remaining = this.workers.openedSessions(workspaceName);
+		for (const record of this.services.state.state.worktrees) {
+			if (record.workspaceName !== workspaceName || !usesWorktree(released, record)) continue;
+			if (missed && (worktreeKey(missed.created) !== worktreeKey(record) || record.inactiveAt !== undefined))
+				continue;
+			if (!this.hasHostedWorktreeUser(record, remaining))
+				this.worktreeRetention.onRuntimeDisposed(record, missed?.at);
+		}
 	}
 
 	/**
@@ -4514,6 +4541,7 @@ class IrohDaemonService {
 				{ workspaceName, workspaceGeneration, sessionId },
 				{
 					compatibility: resolved.compatibility,
+					worktree: resolved.worktree,
 					signal: admission.signal,
 					prepare: async () => {
 						assertNotBeingRemoved();
@@ -4551,9 +4579,6 @@ class IrohDaemonService {
 						if (outcome !== "attached") {
 							const key = conversationKey(workspaceName, sessionId);
 							this.conversationOpeners.set(key, authorization.client.nodeId);
-							if (resolved.worktree !== undefined) {
-								this.conversationWorktrees.set(key, { workspaceName, worktreeId: resolved.worktree.id });
-							}
 						}
 						const relay = this.mintWorkerRelay(worker, {
 							stream,
@@ -5998,20 +6023,42 @@ class IrohDaemonService {
 				if (request.sessionId !== undefined && !this.workers.workerHosts(workerId, request.sessionId)) {
 					return refuse("not_hosted", "the worker does not host that conversation");
 				}
-				const created = await this.worktrees.create(workspace, {
-					...(repository.workingDirectory === undefined ? {} : { workingDirectory: repository.workingDirectory }),
-					...(request.worktreeName === undefined ? {} : { id: request.worktreeName }),
-					...(request.branch === undefined ? {} : { branch: request.branch }),
-					...(request.baseRef === undefined ? {} : { baseRef: request.baseRef }),
-					...(request.reuseBranch === true ? { reuseBranch: true } : {}),
-					...(request.sessionId === undefined
-						? {}
-						: {
-								createdBySessionId: request.sessionId,
-								createdBySessionRef: this.workers.sessionRefOf(workerId, request.sessionId),
-							}),
-				});
+				// Git can outlive the creator. Remember an actual close while this checkout is still
+				// unpublished, never a temporary claim or a subsequent host of the same session ID.
+				let creatorClose: { released: OpenedWorkerSession; at: number } | undefined;
+				const stopWatching =
+					request.sessionId === undefined
+						? undefined
+						: this.workers.onHostsChanged((name, id, hosted, released) => {
+								if (name !== workspace.name || id !== request.sessionId || hosted) return;
+								stopWatching?.();
+								const at = this.worktreeRetention.closeTime();
+								if (released && at !== undefined) creatorClose = { released, at };
+							});
+				const created = await this.worktrees
+					.create(workspace, {
+						...(repository.workingDirectory === undefined
+							? {}
+							: { workingDirectory: repository.workingDirectory }),
+						...(request.worktreeName === undefined ? {} : { id: request.worktreeName }),
+						...(request.branch === undefined ? {} : { branch: request.branch }),
+						...(request.baseRef === undefined ? {} : { baseRef: request.baseRef }),
+						...(request.reuseBranch === true ? { reuseBranch: true } : {}),
+						...(request.sessionId === undefined
+							? {}
+							: {
+									createdBySessionId: request.sessionId,
+									createdBySessionRef: this.workers.sessionRefOf(workerId, request.sessionId),
+								}),
+					})
+					.finally(stopWatching);
 				if (!created.ok) return refuse(created.error, created.detail ?? created.error);
+				if (creatorClose) {
+					this.releaseWorktrees(workspace.name, creatorClose.released, {
+						created: created.worktree,
+						at: creatorClose.at,
+					});
+				}
 				connection.send({
 					type: "worktree_result",
 					id: request.id,
@@ -6177,6 +6224,7 @@ class IrohDaemonService {
 		// ownership commits, relay offers, and turn-starting commands now fail
 		// closed against the same state.
 		this.admission.close();
+		this.worktreeRetention.stopTimers();
 		this.stopLanDiscovery();
 		const changeRetirements: Promise<void>[] = [];
 		for (const [key, claim] of this.tuiChangeAuthorities) {
@@ -6198,7 +6246,6 @@ class IrohDaemonService {
 		this.relayCredentialExchangeWake?.();
 		await this.relayCredentialExchangeTask?.catch(() => {});
 		await this.relayConfigurationTask.catch(() => {});
-		this.worktreeRetention.dispose();
 		// Freeze expiry callbacks at the same cut. Once admission is closed, no
 		// disconnect callback may mutate durable pairing state; quiesce becomes the
 		// sole owner of every ticket still published in this map.
@@ -6253,6 +6300,7 @@ class IrohDaemonService {
 		//    clients it serves the host is shutting down (`ended{shutdown}`,
 		//    `fatal{host_shutdown}`), closes its conversations, and exits.
 		await this.workers.stopAll();
+		await this.worktreeRetention.dispose();
 		// 3. Wait for stream-local projection/RPC modes and their outer subscriber
 		//    detach before disposing runtime-owned feeds.
 		await Promise.allSettled(streamClosures);
