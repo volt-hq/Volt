@@ -9,9 +9,9 @@
  * serves a phone's conversation, relaying the daemon's intents and queries.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import {
 	type ControlRelayFrame,
 	type ControlRelayOutcome,
@@ -23,12 +23,12 @@ import {
 	type RemoteGrant,
 } from "@hansjm10/volt-protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { AuthStorage, FileAuthStorageBackend } from "../src/core/auth-storage.ts";
 import type { HostedConversation } from "../src/core/host/hosted-conversation.ts";
 import { intentRegistry } from "../src/core/protocol/intents/index.ts";
 import {
 	type IntentContext,
 	type IntentKeepAwakeService,
-	type IntentWebSearchKeyService,
 	WorkspaceIntentError,
 } from "../src/core/protocol/intents/types.ts";
 import { queryRegistry } from "../src/core/protocol/queries/index.ts";
@@ -56,6 +56,7 @@ import { IrohRemoteHostStateManager } from "../src/core/remote/iroh/state-manage
 import type { IrohRemoteWorktreeRpcBackend, IrohRemoteWorktreeSummary } from "../src/core/remote/iroh/worktree-rpc.ts";
 import { getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
 import { SQLiteSessionStoreClient } from "../src/core/session-store/index.ts";
+import { BRAVE_SEARCH_AUTH_PROVIDER, createDefaultWebSearchOperations } from "../src/core/tools/web-search.ts";
 import type { KeepAwakeStatus } from "../src/daemon/keep-awake.ts";
 import {
 	admitRemoteIntent,
@@ -72,6 +73,7 @@ import {
 import { WorkspaceSessions } from "../src/daemon/workspace-sessions.ts";
 import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
 import { createSessionManagerTestOwner, type SessionManagerTestOwner } from "./session-manager-owner.ts";
+import { createDaemonHarness } from "./suite/daemon-harness.ts";
 import { createHostHarness, type HostHarness } from "./suite/host-harness.ts";
 import { createIrohStreamPair } from "./utilities/iroh-stream-pair.ts";
 import { connectRemotePhone, type RemotePhone } from "./utilities/remote-phone.ts";
@@ -204,7 +206,7 @@ function relayToDaemon(
 				{ kind: "relay", sessionId },
 				{ keep: { relayIds: new Set([RELAY_ID]) } },
 			),
-			profile: { name: "remote", grant: GRANT },
+			profile: { name: "remote", grant: authorization.client.rpcGrant },
 		};
 		if (frame.type === "query") {
 			try {
@@ -647,7 +649,7 @@ describe("remote intent services over protocol frames", () => {
 			host: harness.host,
 			conversation,
 			stream: pair.host,
-			grant: GRANT,
+			grant: authorization.client.rpcGrant,
 			redaction: { workspacePath: authorization.workspace.path, remoteWorkspacePath: "/workspace" },
 			redirect: {},
 			services: () => ({ workspace: { name: authorization.workspace.name } }),
@@ -797,7 +799,7 @@ describe("remote intent services over protocol frames", () => {
 		]);
 	});
 
-	it("sets keep-awake and the web search key through the daemon, never echoing the key or the host mechanism", async () => {
+	it("sets keep-awake through the daemon, never echoing the host mechanism", async () => {
 		const setup = await hostedConversation();
 		let keepAwake: KeepAwakeStatus = { enabled: false, state: "disabled" };
 		const keepAwakeService: IntentKeepAwakeService = {
@@ -809,20 +811,8 @@ describe("remote intent services over protocol frames", () => {
 				return toRemoteKeepAwakeStatus(keepAwake);
 			},
 		};
-		const keys: Array<string | null> = [];
-		let stored: string | null = null;
-		const webSearchKey: IntentWebSearchKeyService = {
-			get configured() {
-				return stored !== null;
-			},
-			set(apiKey) {
-				keys.push(apiKey);
-				stored = apiKey;
-			},
-		};
 		const host = fakeHost(setup.agentDir, {
 			keepAwake: keepAwakeService,
-			webSearchKey,
 			hostTheme: () => ({ themeName: "dark", tokens: { accent: "#123456" } }),
 			pushDelivery: () => "subscription_inactive",
 		});
@@ -845,29 +835,214 @@ describe("remote intent services over protocol frames", () => {
 			},
 		});
 
-		expect(await phone.intent("set_web_search_key", { apiKey: "  brave-key-123  " })).toMatchObject({
-			type: "accepted",
-			result: { configured: true },
-		});
-		expect(await phone.query("web_search_status")).toMatchObject({
-			type: "result",
-			data: { webSearch: { configured: true } },
-		});
-		for (const input of [{ apiKey: "   " }, { apiKey: null }, {}]) {
-			expect(await phone.intent("set_web_search_key", input)).toMatchObject({
-				type: "accepted",
-				result: { configured: false },
-			});
-		}
-		expect(await phone.intent("set_web_search_key", { apiKey: 42 })).toMatchObject({
-			type: "rejected",
-			reason: { code: "invalid_input" },
-		});
-		expect(keys).toEqual(["brave-key-123", null, null, null]);
+		expect(JSON.stringify(phone.frames)).not.toContain("systemd-inhibit");
+	});
 
-		const wire = JSON.stringify(phone.frames);
-		expect(wire).not.toContain("brave-key-123");
-		expect(wire).not.toContain("systemd-inhibit");
+	describe("phone web search key edits", () => {
+		const oldKey = "marker-old-brave";
+		const newKey = "marker-new-brave";
+
+		function credentials(key: string | undefined) {
+			return {
+				subscription: { type: "oauth", access: "marker-expired", refresh: "marker-refresh", expires: 0 },
+				...(key === undefined ? {} : { [BRAVE_SEARCH_AUTH_PROVIDER]: { type: "api_key", key } }),
+			};
+		}
+
+		async function webSearchPhone(grant: RemoteGrant = GRANT) {
+			const daemon = await createDaemonHarness();
+			cleanups.push(() => daemon.dispose());
+			const setup = await hostedConversation();
+			const host = fakeHost(daemon.agentDir, { webSearchKey: daemon.services.webSearchKey });
+			const phone = await conversationStream(setup, host, {
+				authorization: authorizationFor(setup.workspacePath, { grant }),
+			});
+			const authPath = join(daemon.agentDir, "auth.json");
+			const reader = AuthStorage.create(authPath);
+
+			async function edit(input: { apiKey?: string | null | number }) {
+				const from = phone.frames.length;
+				await phone.intent("set_web_search_key", input);
+				// Wait for the next reply so the interval includes any host notification following the intent.
+				const status = await phone.query("web_search_status");
+				const frames = phone.frames
+					.slice(from)
+					.filter(
+						(frame) =>
+							frame.type === "accepted" ||
+							frame.type === "rejected" ||
+							(frame.type === "changed" && frame.catalog === "host"),
+					);
+				const wire = JSON.stringify(phone.frames);
+				expect(wire).not.toMatch(/marker-|auth\.json/);
+				expect(wire).not.toContain(basename(dirname(daemon.agentDir)));
+				expect(wire).not.toContain(basename(setup.harness.tempDir));
+				return { frames, status };
+			}
+
+			async function expectKey(key: string | undefined) {
+				reader.reload();
+				expect(reader.get(BRAVE_SEARCH_AUTH_PROVIDER)).toEqual(
+					key === undefined ? undefined : { type: "api_key", key },
+				);
+				const tokens: (string | null)[] = [];
+				const operations = createDefaultWebSearchOperations({
+					env: {},
+					fallbackBraveApiKey: () => reader.getApiKey(BRAVE_SEARCH_AUTH_PROVIDER, { includeFallback: false }),
+					fetcher: async (_url, init) => {
+						tokens.push(new Headers(init.headers).get("X-Subscription-Token"));
+						return Response.json({ web: { results: [] } });
+					},
+				});
+				const search = operations.search({ query: "test", limit: 1 });
+				if (key === undefined) await expect(search).rejects.toThrow("web_search is not configured");
+				else await expect(search).resolves.toMatchObject({ provider: "brave" });
+				expect(tokens).toEqual(key === undefined ? [] : [key]);
+			}
+
+			async function expectSaved(input: { apiKey?: string | null }, key?: string) {
+				const { frames, status } = await edit(input);
+				const configured = key !== undefined;
+				expect(frames).toMatchObject([
+					{ type: "accepted", result: { configured } },
+					{ type: "changed", catalog: "host" },
+				]);
+				expect(status).toMatchObject({ type: "result", data: { webSearch: { configured } } });
+				await expectKey(key);
+				expect(JSON.parse(readFileSync(authPath, "utf8"))).toEqual(reader.getAll());
+			}
+
+			return { phone, authPath, edit, expectKey, expectSaved };
+		}
+
+		it("trims saves and replacements, rejects invalid input and accepts each form of removal", async () => {
+			const { edit, expectKey, expectSaved } = await webSearchPhone();
+			await expectSaved({ apiKey: `  ${oldKey}  ` }, oldKey);
+			await expectSaved({ apiKey: `  ${newKey}  ` }, newKey);
+			expect((await edit({ apiKey: 42 })).frames).toMatchObject([
+				{ type: "rejected", reason: { code: "invalid_input" } },
+			]);
+			await expectKey(newKey);
+			await expectSaved({ apiKey: null });
+			await expectSaved({ apiKey: oldKey }, oldKey);
+			await expectSaved({});
+			await expectSaved({ apiKey: oldKey }, oldKey);
+			await expectSaved({ apiKey: "   " });
+			await expectSaved({ apiKey: null }); // Already absent.
+		});
+
+		it("refuses a save without permission to manage integrations", async () => {
+			const requiredCapability = "integrations.manage.v1";
+			const { edit, authPath } = await webSearchPhone({
+				...GRANT,
+				capabilities: GRANT.capabilities.filter((capability) => capability !== requiredCapability),
+			});
+			const { frames, status } = await edit({ apiKey: newKey });
+			expect(frames).toMatchObject([{ type: "rejected", reason: { code: "not_allowed", requiredCapability } }]);
+			expect(status).toMatchObject({ type: "query_error", reason: { code: "not_allowed", requiredCapability } });
+			expect(existsSync(authPath)).toBe(false);
+		});
+
+		async function pauseRefresh(authPath: string) {
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const refresh = AuthStorage.create(authPath).getApiKey("subscription", {
+				oauthProvider: {
+					id: "subscription",
+					name: "Test subscription",
+					async login() {
+						throw new Error("Unexpected login");
+					},
+					async refreshToken(credentials) {
+						started.resolve();
+						await finish.promise;
+						return { ...credentials, access: "marker-fresh", expires: Number.MAX_SAFE_INTEGER };
+					},
+					getApiKey: (credentials) => credentials.access,
+				},
+			});
+			await started.promise;
+			return async () => {
+				finish.resolve();
+				expect(await refresh).toBe("marker-fresh");
+			};
+		}
+
+		function failNextWrite(authPath: string, when: "before replacement" | "after replacement") {
+			const { withLock } = FileAuthStorageBackend.prototype;
+			const write = vi.spyOn(FileAuthStorageBackend.prototype, "withLock").mockImplementationOnce(function (
+				this: FileAuthStorageBackend,
+				apply,
+			) {
+				withLock.call(this, (current) => {
+					const proposed = apply(current);
+					if (when === "before replacement") {
+						throw new Error(`marker-write ${authPath}: ${proposed.next}`);
+					}
+					return proposed;
+				});
+				// The atomic replacement succeeded, but the caller cannot confirm it.
+				throw new Error(`marker-sync ${authPath}`);
+			});
+			return () => write.mockRestore();
+		}
+
+		describe.each([
+			{ operation: "first save", previous: undefined, key: newKey },
+			{ operation: "replacement", previous: oldKey, key: newKey },
+			{ operation: "removal", previous: oldKey, key: undefined },
+		])("$operation", ({ previous, key }) => {
+			it.each(["refresh lock", "malformed JSON", "before replacement", "after replacement"] as const)(
+				"rejects a failure (%s) without notifying, then accepts a retry on the same daemon",
+				async (failure) => {
+					const { phone, authPath, edit, expectKey, expectSaved } = await webSearchPhone();
+					const initial = JSON.stringify(credentials(previous));
+					writeFileSync(authPath, initial, { mode: 0o600 });
+					await expectKey(previous);
+					expect(await phone.query("web_search_status")).toMatchObject({
+						type: "result",
+						data: { webSearch: { configured: previous !== undefined } },
+					});
+
+					const input = { apiKey: key ?? null };
+					const malformed = '{"key":marker-invalid}';
+					let recover: () => void | Promise<void>;
+					if (failure === "refresh lock") {
+						recover = await pauseRefresh(authPath);
+					} else if (failure === "malformed JSON") {
+						writeFileSync(authPath, malformed);
+						recover = () => writeFileSync(authPath, initial);
+					} else {
+						recover = failNextWrite(authPath, failure);
+					}
+					try {
+						const { frames, status } = await edit(input);
+						const uncertain = failure === "before replacement" || failure === "after replacement";
+						const message = uncertain ? /could not confirm/i : /could not change/i;
+						expect(frames).toMatchObject([
+							{ type: "rejected", reason: { code: "failed", message: expect.stringMatching(message) } },
+						]);
+						const visible = failure === "after replacement" ? key : previous;
+						await expectKey(visible);
+						const contents = readFileSync(authPath, "utf8");
+						if (failure === "after replacement") {
+							expect(JSON.parse(contents)).toEqual(credentials(key));
+						} else {
+							expect(contents).toBe(failure === "malformed JSON" ? malformed : initial);
+						}
+						if (failure !== "malformed JSON") {
+							expect(status).toMatchObject({
+								type: "result",
+								data: { webSearch: { configured: visible !== undefined } },
+							});
+						}
+					} finally {
+						await recover();
+					}
+					await expectSaved(input, key);
+				},
+			);
+		});
 	});
 
 	it("omits push delivery from host status where the daemon does not use the managed push relay", async () => {
