@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.10.1] - 2026-12-31
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Improvements
+
+- **tui:** Automatic LSP checks now show a compact summary after edits and writes, with the full report available by expanding tool output. ([#2157](https://github.com/volt-hq/Volt/issues/2157))
+- **tui:** Background job waits now show one job inline or a compact list with colored status dots and labels for subagents. ([#2153](https://github.com/volt-hq/Volt/issues/2153))
+- **tui:** Volt now offers theme and TUI mode setup with Fullscreen recommended, and asks only new or unanswered questions after updates. ([#2152](https://github.com/volt-hq/Volt/issues/2152))
+- **tui:** Volt now opens in fullscreen by default and keeps any saved preference for regular mode.
+- **tui:** Bash tool cards no longer show the 50 KB truncation warning or its temporary log path.
+
+### Fixes
+
+- **extensions:** Extensions receive `model_select` when the conversation switches models but saving settings fails.
+- **models:** Volt now defaults to Kimi K3.2 Flash for Moonshot AI outside China because Kimi K2.6 is no longer listed there.
+- **tui:** Fixed the Build prompt border turning gray instead of keeping the `xhigh` color at `max` thinking.
+- **tui:** New sessions remember the model you picked or cycled to even if you close the terminal while an extension handles the change.
+
 ## [0.10.0] - 2026-12-30
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
