@@ -1,5 +1,6 @@
 import type { ToolPresentation, UiNode } from "@hansjm10/volt-protocol";
 import { count, plainText } from "../../../core/tools/present-utils.ts";
+import { diagnosticSummary } from "../../../core/ui/diagnostic-summary.ts";
 import type { CompactToolSummary } from "../ui-node/tool-card.ts";
 
 /** Only fold recognized built-in nodes. Replacement tools can use the same name with their own presentation. */
@@ -41,7 +42,17 @@ export function compactToolSummary(
 	let folded = false;
 	for (const node of summary) {
 		if (node.type === "text" && node.token === "warning") {
-			preview.push(node);
+			const report =
+				(name === "edit" || name === "write") && node.key === "diagnostics"
+					? diagnosticSummary(plainText(node.text), title[1]?.text.trim())
+					: undefined;
+			if (report === undefined) {
+				preview.push(node);
+				continue;
+			}
+			if (typeof report === "string") metadata.push(`lsp ${report}`);
+			else preview.push({ type: "text", key: node.key, text: report });
+			folded = true;
 		} else if (node.type === "text" && node.token === "muted" && typeof node.text === "string") {
 			if (node.key === "more" && folded && body?.length) continue;
 			if ((name === "read" || name === "write") && node.key === "lines") metadata.push(node.text);

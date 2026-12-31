@@ -227,6 +227,19 @@ function boundWorkIds(presentation: ToolPresentation): Set<string> {
 	return ids;
 }
 
+/** Fit the expansion shortcut beside an activity row without shortening its title. */
+export function withInlineExpandHint(lines: string[], width: number, onToggleExpand?: () => void): RenderFrame {
+	const y = lines.length - 1;
+	const x = visibleWidth(lines[y]!) + 1;
+	const full = keyHint("app.tools.expand", "to expand");
+	const hint = x + visibleWidth(full) <= width ? full : theme.fg("dim", primaryKeyText("app.tools.expand"));
+	const cells = visibleWidth(hint);
+	if (!cells || x + cells > width) return createRenderFrame(lines);
+	lines[y] += ` ${hint}`;
+	const frame = createRenderFrame(lines);
+	return onToggleExpand ? withInlineButtons(frame, [{ x, y, width: cells, onPress: onToggleExpand }]) : frame;
+}
+
 /**
  * One tool call: its presentation in the client's chrome.
  *
@@ -325,16 +338,7 @@ export class ToolCard implements Component {
 		if (leadingGap) lines.unshift("");
 		if (!this.inlineHint || expanded || !expandHint || !this.expandable) return createRenderFrame(lines);
 
-		// Do not shorten the title to advertise a shortcut. Try the primary binding alone first on tight rows.
-		const y = lines.length - 1;
-		const x = visibleWidth(lines[y]!) + 1;
-		const full = keyHint("app.tools.expand", "to expand");
-		const hint = x + visibleWidth(full) <= width ? full : theme.fg("dim", primaryKeyText("app.tools.expand"));
-		const cells = visibleWidth(hint);
-		if (!cells || x + cells > width) return createRenderFrame(lines);
-		lines[y] += ` ${hint}`;
-		const frame = createRenderFrame(lines);
-		return onToggleExpand ? withInlineButtons(frame, [{ x, y, width: cells, onPress: onToggleExpand }]) : frame;
+		return withInlineExpandHint(lines, width, onToggleExpand);
 	}
 
 	/** The content, under the title. */

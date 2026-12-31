@@ -506,16 +506,20 @@ export class TranscriptView {
 		this.host.ui.requestRender();
 	}
 
-	/** Separate activity from prose, skipping invisible rows, and hint only the newest expandable call. */
+	/** Separate activity from prose, skipping invisible rows, and hint only the newest expandable row. */
 	private placeActivity(): void {
 		let gap = false;
-		let newest: ToolCallRow | undefined;
+		let newest: ToolCallRow | PresentedMessageComponent | undefined;
 		for (const row of this.container.children) {
 			if (row instanceof ToolCallRow) {
 				if (row.presentation?.hidden) continue;
 				row.setActivityGap(gap);
 				gap = false;
 				if (row.expandable) newest = row;
+			} else if (row instanceof PresentedMessageComponent && row.isDiagnostic) {
+				if (row.setActivityGap(gap)) this.container.markDirty(row);
+				gap = false;
+				newest = row;
 			} else if (row instanceof AssistantMessageComponent) {
 				if (row.setActivityGap(gap)) this.container.markDirty(row);
 				if (row.trailingBlock) gap = row.trailingBlock === "text";
@@ -524,6 +528,9 @@ export class TranscriptView {
 			}
 		}
 		for (const row of this.tools.values()) row.setExpandHint(row === newest);
+		for (const row of this.messages.values()) {
+			if (row.isDiagnostic && row.setExpandHint(row === newest)) this.container.markDirty(row);
+		}
 	}
 
 	/**

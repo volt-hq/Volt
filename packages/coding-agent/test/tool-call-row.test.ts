@@ -165,6 +165,40 @@ describe("host-presented tool rows", () => {
 		write.dispose();
 	});
 
+	it.each([
+		{ name: "edit", present: presentEdit },
+		{ name: "write", present: presentWrite },
+	])("folds automatic diagnostics with the $name but keeps the report on expansion", ({ name, present }) => {
+		const input = { args: { path: "src/a.ts", content: "abc" }, argsComplete: true, state: "done" } as const;
+		const { component } = row(name, present, input);
+		for (const [diagnostics, preview] of [
+			[
+				"src\\a.ts: 2 previously reported diagnostics no longer reported (fresh snapshot; not a build check).",
+				"2 cleared",
+			],
+			[
+				"src/a.ts: 3 pre-existing diagnostics not shown (present before this edit; use lsp diagnostics for the full list).",
+				"3 pre-existing",
+			],
+			["New diagnostics (fresh):\nsrc/a.ts(2,3): error: Missing type [ts 2304]", "Missing type"],
+		] as const) {
+			update(component, present, {
+				...input,
+				result: { content: [], details: { diff: "+1 abc", diagnostics }, isError: false, partial: false },
+			});
+			const collapsed = text(component, 120);
+			expect(collapsed).toContain(preview);
+			expect(collapsed).not.toMatch(/snapshot|build check|present before|use lsp|New diagnostics/);
+			expect(collapsed.match(/a\.ts/g)).toHaveLength(1);
+			expect(component.expandable).toBe(true);
+			component.setExpanded(true);
+			const expanded = text(component, 140);
+			for (const line of diagnostics.split("\n")) expect(expanded).toContain(line);
+			component.setExpanded(false);
+		}
+		component.dispose();
+	});
+
 	it("labels a growing write preview as generation until execution begins", () => {
 		const args = { path: "story.txt", content: "First line\nSecond line" };
 		const { component } = row("write", presentWrite, { args, argsComplete: false, state: "pending" });

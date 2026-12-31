@@ -11,7 +11,7 @@ import { workNoticeOwnText } from "../src/core/ui/message-presenters.ts";
 import { HOST_UI_POLICY } from "../src/core/ui/presentation.ts";
 import type { PresentedMessageComponent } from "../src/modes/interactive/components/presented-message.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
-import { createTuiHarness } from "./suite/tui-harness.ts";
+import { createTuiHarness, waitForScreen } from "./suite/tui-harness.ts";
 import { presentedMessage } from "./utilities/test-presenters.ts";
 
 const reviewSummary = [
@@ -72,6 +72,97 @@ describe("custom messages in the transcript", () => {
 		expect(lines).toHaveLength(3);
 		expect(lines[1]).toContain("session");
 		expect(lines[2]).toContain("Context compacted");
+	});
+
+	test.each(["edit", "write"])("shows a late %s recovery on one row without the model's attribution", (trigger) => {
+		const path = "packages/coding-agent/test/first-time-setup.test.ts";
+		const toolCallId = `call_${"a".repeat(80)}|fc_123`;
+		const report = `${path.replaceAll("/", "\\")}: 1 diagnostic present before this edit no longer reported (fresh snapshot; not a build check).`;
+		const content = `Late diagnostics for ${trigger} of ${path} (tool call ${toolCallId}):\n${report}`;
+		const message: CustomMessage = {
+			role: "custom",
+			customType: "lsp_diagnostics",
+			content,
+			display: true,
+			details: { path, trigger, toolCallId, operationId: "op-1" },
+			timestamp: 0,
+		};
+		const component = draw(message);
+		const collapsed = component.render(80).lines.map(stripAnsi);
+		expect(collapsed).toHaveLength(1);
+		expect(collapsed[0]).toContain("first-time-setup.test.ts");
+		expect(collapsed[0]).toContain("1 cleared");
+		expect(collapsed[0]).not.toMatch(/lsp_diagnostics|tool call|Late diagnostics|snapshot|build check|call_aaa/);
+		const narrow = component.render(32).lines;
+		expect(narrow).toHaveLength(1);
+		expect(visibleWidth(narrow[0]!)).toBeLessThanOrEqual(32);
+		expect(stripAnsi(narrow[0]!)).toContain("1 cleared");
+		component.setExpanded(true);
+		const expanded = component.render(160).lines.map(stripAnsi).join("\n");
+		expect(expanded).toContain(report);
+		expect(expanded).not.toMatch(/tool call|Late diagnostics|call_aaa/);
+		component.setExpanded(false);
+		expect(component.render(80).lines.map(stripAnsi)).toEqual(collapsed);
+		expect(message.content).toBe(content);
+		component.dispose();
+	});
+
+	test("leads with the actual finding even when a cross-file report starts with a recovery", () => {
+		const report = [
+			"src/a.ts: 2 previously reported diagnostics no longer reported (fresh snapshot; not a build check).",
+			"Newly failing in other open files:",
+			"Best-effort diagnostics (unversioned; freshness: unverified):",
+			"src/b.ts(7,2): error: Unknown **name** [ts 2304]",
+			"src/b.ts(9,1): warning: Unused variable",
+		];
+		const component = draw({
+			role: "custom",
+			customType: "lsp_diagnostics",
+			content: `Late diagnostics for edit of src/a.ts (tool call call_1):\n${report.join("\n")}`,
+			details: { trigger: "edit", path: "src/a.ts", toolCallId: "call_1" },
+			display: true,
+			timestamp: 0,
+		});
+		const collapsed = component.render(120).lines.map(stripAnsi);
+		expect(collapsed).toHaveLength(1);
+		expect(collapsed[0]).toContain("error +1 more");
+		expect(collapsed[0]).toContain("b.ts:7:2");
+		expect(collapsed[0]).toContain("Unknown **name**");
+		expect(collapsed[0]).toContain("unverified");
+		expect(collapsed[0]).not.toMatch(/call_1|Late diagnostics|no longer reported/);
+		component.setExpanded(true);
+		const expanded = component.render(120).lines.map(stripAnsi).join("\n");
+		for (const line of report) expect(expanded).toContain(line);
+		component.dispose();
+	});
+
+	test.each(["regular", "fullscreen"] as const)("groups late reports and expands them in %s mode", async (tuiMode) => {
+		const harness = await createTuiHarness({
+			globalSettings: { theme: "dark", quietStartup: true, lsp: { enabled: false } },
+		});
+		try {
+			for (const path of ["src/a.ts", "src/b.ts"]) {
+				const toolCallId = `call_${path}`;
+				await harness.startup.session.sessionWriter.appendCustomMessageEntry(
+					"lsp_diagnostics",
+					`Late diagnostics for edit of ${path} (tool call ${toolCallId}):\nNew diagnostics (fresh):\n${path}(1,2): error: Missing name`,
+					true,
+					{ path, toolCallId, trigger: "edit" },
+				);
+			}
+			const tui = await harness.startMode({ tuiMode, columns: 80, rows: 24 });
+			const collapsed = await waitForScreen(tui, "a.ts:1:2", "b.ts:1:2");
+			expect(collapsed).toMatch(
+				/a\.ts:1:2 · Missing name *\n +lsp error · b\.ts:1:2 · Missing name ctrl\+o to expand/,
+			);
+			expect(collapsed).not.toMatch(/lsp_diagnostics|tool call|Late diagnostics|New diagnostics/);
+			tui.terminal.sendInput("\x0f");
+			const expanded = await waitForScreen(tui, "src/a.ts(1,2)", "src/b.ts(1,2)");
+			expect(expanded).toContain("New diagnostics (fresh):");
+			expect(expanded).not.toContain("tool call");
+		} finally {
+			await harness.cleanup();
+		}
 	});
 
 	test.each([80, 40])("presents a compact review without overflowing %s columns", (width) => {

@@ -21,6 +21,7 @@ import {
 	prefixRenderFrame,
 	type RenderFrame,
 	Spacer,
+	STATE_GLYPH_WIDTH,
 	Text,
 	truncateStyledText,
 	truncateToWidth,
@@ -28,8 +29,10 @@ import {
 } from "@hansjm10/volt-tui";
 import type { CustomMessage } from "../../../core/messages.ts";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
+import { LSP_DIAGNOSTICS_CUSTOM_TYPE } from "../../../core/ui/message-presenters.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
-import { TUI_SEMANTIC_THEME } from "../ui-node/semantic-theme.ts";
+import { TOOL_TITLE_SEMANTIC_THEME, TUI_SEMANTIC_THEME } from "../ui-node/semantic-theme.ts";
+import { withInlineExpandHint } from "../ui-node/tool-card.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
 export class PresentedMessageComponent implements Component {
@@ -41,6 +44,8 @@ export class PresentedMessageComponent implements Component {
 	/** The label and Markdown text of a message without a presentation, built when first drawn. */
 	private fallback: { readonly label: Text; readonly text: Markdown } | undefined;
 	private expanded = false;
+	private leadingGap = false;
+	private expandHint = true;
 
 	constructor(
 		message: CustomMessage<JsonValue>,
@@ -52,6 +57,23 @@ export class PresentedMessageComponent implements Component {
 		this.markdownTheme = markdownTheme;
 		this.presentation = present();
 		this.sync();
+	}
+
+	/** Late diagnostics continue the tool activity, not the surrounding prose. */
+	get isDiagnostic(): boolean {
+		return this.message.customType === LSP_DIAGNOSTICS_CUSTOM_TYPE && this.presentation?.summary !== undefined;
+	}
+
+	setActivityGap(gap: boolean): boolean {
+		if (this.leadingGap === gap) return false;
+		this.leadingGap = gap;
+		return true;
+	}
+
+	setExpandHint(show: boolean): boolean {
+		if (this.expandHint === show) return false;
+		this.expandHint = show;
+		return true;
 	}
 
 	setExpanded(expanded: boolean): void {
@@ -77,6 +99,18 @@ export class PresentedMessageComponent implements Component {
 
 	render(width: number): RenderFrame {
 		if (this.presentation === undefined) return this.renderFallback(width);
+		const summary = this.presentation.summary?.[0];
+		if (this.isDiagnostic && summary?.type === "text") {
+			const indent = " ".repeat(Math.min(STATE_GLYPH_WIDTH + 1, Math.max(0, width - 1)));
+			const inner = Math.max(1, width - indent.length - 1);
+			const lines = this.leadingGap ? [""] : [];
+			const title = typeof this.presentation.title === "string" ? this.presentation.title : "lsp";
+			const spans = typeof summary.text === "string" ? [{ text: summary.text }] : summary.text;
+			const label = [{ text: title, bold: true }, ...(this.expanded ? [] : [{ text: " " }, ...spans])];
+			lines.push(indent + truncateStyledText(label, inner, TOOL_TITLE_SEMANTIC_THEME));
+			if (!this.expanded) return this.expandHint ? withInlineExpandHint(lines, width - 1) : createRenderFrame(lines);
+			return concatRenderFrames([createRenderFrame(lines), prefixRenderFrame(this.content.render(inner), indent)]);
+		}
 		const inner = Math.max(1, width - 2);
 		const label = this.presentation.title
 			? TUI_SEMANTIC_THEME.bold(truncateStyledText(this.presentation.title, inner, TUI_SEMANTIC_THEME))

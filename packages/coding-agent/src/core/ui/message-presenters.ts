@@ -1,8 +1,9 @@
 /**
  * The host's own custom message types and their presenters (RFC §8.3): a
  * finished work item's notice (`work_notice`), a review's result (`review`),
- * an approved plan's execution (`volt-plan-execution`, presented with the
- * planning tools' presenters), and a goal's start, resume, or end (`volt-goal`,
+ * late diagnostics (`lsp_diagnostics`), an approved plan's execution
+ * (`volt-plan-execution`, presented with the planning tools' presenters),
+ * and a goal's start, resume, or end (`volt-goal`,
  * with the presenter of `update_goal`) present as `UiNode` data on every client, as an extension's
  * message presenter would. The host's types are its own: an extension cannot
  * register a presenter for one, so no extension restyles what the host says.
@@ -16,6 +17,8 @@ import { PLAN_CHECKPOINT_CUSTOM_TYPE, PLAN_EXECUTION_CUSTOM_TYPE } from "../plan
 import { formatReviewUsage } from "../review-presentation.ts";
 import { presentGoalMessage } from "../tools/goal-presenters.ts";
 import { presentPlanExecution } from "../tools/planning-presenters.ts";
+import { oneLine, textNode } from "../tools/present-utils.ts";
+import { diagnosticSummary } from "./diagnostic-summary.ts";
 import type { MessagePresenter, MessagePresentInput } from "./presentation.ts";
 
 /** The custom type of the notice offering a conversation's subagent runs suspended since a restart. */
@@ -136,10 +139,28 @@ export const presentReview: MessagePresenter = (message) => {
 	};
 };
 
+/** The call attribution is for the model. Present only the report, as literal text even when expanded. */
+const presentLspDiagnostics: MessagePresenter = (message) => {
+	const text = messageText(message.content);
+	const heading = /^Late diagnostics for (?:edit|write) of (.+) \(tool call .+\):\r?\n/.exec(text);
+	const report = heading ? text.slice(heading[0].length) : text;
+	const path = heading?.[1];
+	const summary = diagnosticSummary(report) ?? [
+		{ text: oneLine(report), token: "warning" as const },
+		...(path ? [{ text: ` · ${oneLine(path)}`, token: "accent" as const }] : []),
+	];
+	return {
+		title: "lsp",
+		summary: [textNode("summary", summary)],
+		body: [textNode("diagnostics", report)],
+	};
+};
+
 /** The host's message presenters, by custom type. */
 export const BUILTIN_MESSAGE_PRESENTERS: ReadonlyMap<string, MessagePresenter> = new Map([
 	[WORK_NOTICE_CUSTOM_TYPE, presentWorkNotice],
 	[REVIEW_CUSTOM_TYPE, presentReview],
+	[LSP_DIAGNOSTICS_CUSTOM_TYPE, presentLspDiagnostics],
 	[PLAN_EXECUTION_CUSTOM_TYPE, presentPlanExecution],
 	[GOAL_CUSTOM_TYPE, presentGoalMessage],
 ]);

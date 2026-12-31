@@ -9,8 +9,9 @@
  * lines when a presentation must fit a bound.
  */
 
-import type { UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-protocol";
+import type { UiNode, UiNodeStyledText } from "@hansjm10/volt-protocol";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
+import { diagnosticLine, SEVERITY_TOKENS } from "../ui/diagnostic-summary.ts";
 import { outputLines, resultText, type ToolPresenter } from "../ui/presentation.ts";
 import type { LspToolDetails } from "./lsp.ts";
 import {
@@ -194,16 +195,6 @@ export const presentLs: ToolPresenter = (input) => {
 // lsp
 // ============================================================================
 
-const SEVERITY_TOKENS: Readonly<Record<string, UiNodeToken>> = {
-	error: "error",
-	warning: "warning",
-	info: "info",
-	hint: "muted",
-};
-
-/** One diagnostic line as the LSP manager writes it: `path(line,col): severity: message [source code]`. */
-const DIAGNOSTIC_LINE = /^(.*)\((\d+),(\d+)\): (error|warning|info|hint): (.*)$/;
-
 interface DiagnosticRow {
 	readonly location: string;
 	readonly severity: string;
@@ -216,16 +207,9 @@ function diagnosticRows(text: string): { before: string[]; rows: DiagnosticRow[]
 	const rows: DiagnosticRow[] = [];
 	const after: string[] = [];
 	for (const line of codeLines(stripTerminalControls(text))) {
-		const match = DIAGNOSTIC_LINE.exec(line);
+		const match = diagnosticLine(line);
 		if (match) {
-			const [, path, row, column, severity, message] = match as unknown as [
-				string,
-				string,
-				string,
-				string,
-				string,
-				string,
-			];
+			const { path, line: row, column, severity, message } = match;
 			rows.push({ location: `${path}:${row}:${column}`, severity, message });
 		} else if (line.trim()) {
 			(rows.length === 0 ? before : after).push(line);
