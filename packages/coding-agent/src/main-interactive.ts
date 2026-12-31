@@ -12,7 +12,7 @@ import {
 	type StartupContext,
 	unreadSettings,
 } from "./cli/startup.ts";
-import { StartupTerminal, shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
+import { pendingSetupSteps, StartupTerminal, showFirstTimeSetup, supportsFirstTimeSetup } from "./cli/startup-ui.ts";
 import { resolveTuiStartupTarget, startupLooksUpStore, type TuiStartupExit } from "./cli/tui-startup.ts";
 import { createWorkerSpawnOptions } from "./cli/worker-options.ts";
 import { answerHostPrompt } from "./client/host-prompt.ts";
@@ -66,8 +66,11 @@ export async function runInteractive(
 		reportDiagnostics([{ type: "error", message }]);
 		process.exitCode = 1;
 	};
-	if (shouldRunFirstTimeSetup()) {
-		await showFirstTimeSetup(startupSettingsManager);
+	const benchmark = !view && isTruthyEnvFlag(process.env.VOLT_STARTUP_BENCHMARK);
+	const setupSteps =
+		!benchmark && supportsFirstTimeSetup() ? pendingSetupSteps(startupSettingsManager, parsed.tuiMode) : [];
+	if (setupSteps.length > 0) {
+		await showFirstTimeSetup(startupSettingsManager, setupSteps);
 		time("firstTimeSetup");
 	}
 	view?.disconnected.throwIfAborted();
@@ -190,7 +193,7 @@ export async function runInteractive(
 			verbose: parsed.verbose,
 			...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
 		});
-		if (!view && isTruthyEnvFlag(process.env.VOLT_STARTUP_BENCHMARK)) {
+		if (benchmark) {
 			// Startup ends once the TUI shows its conversation: attached to its worker, caught up with its log.
 			await interactiveMode.init();
 			time("interactiveMode.init");

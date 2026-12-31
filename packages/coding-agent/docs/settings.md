@@ -123,6 +123,12 @@ The `"simplified-technical"` personality keeps source code, identifiers, command
 
 ### UI & Display
 
+On first launch or after an update, interactive Volt asks only about setup choices you haven't already made or skipped. A theme or TUI mode saved globally or in your active profile counts as an answer. For example, if you've picked a theme but never set a mode, Volt asks only about the mode. **Fullscreen (Recommended)** keeps the editor visible while you scroll. **Regular** uses your terminal's scrollback.
+
+Press Escape to skip the current setup without changing your preferences. Volt remembers completed or skipped questions in `setupQuestionsAsked` in `~/.volt/agent/settings.json`, across profiles. New questions can still appear after an update. You can change your choices in `/settings`.
+
+Passing `--tui-mode` defers the mode question without saving the override. Setup doesn't run with a custom `VOLT_CODING_AGENT_DIR`.
+
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `theme` | string | `"dark"` | Theme name (`"dark"`, `"light"`, or custom) |
@@ -130,7 +136,7 @@ The `"simplified-technical"` personality keeps source code, identifiers, command
 | `defaultProjectTrust` | string | `"ask"` | Fallback project trust behavior: `"ask"`, `"always"`, or `"never"`. Global setting only |
 | `collapseChangelog` | boolean | `false` | Show condensed changelog after updates |
 | `enableInstallTelemetry` | boolean | `true` | Send an anonymous install/update version ping after first install or changelog-detected updates. This does not control update checks |
-| `enableAnalytics` | boolean | `false` | Opt-in analytics data sharing. Currently only asked for during the experimental first-time setup (`VOLT_EXPERIMENTAL=1`) |
+| `enableAnalytics` | boolean | `false` | Opt-in analytics data sharing. First-time setup asks about analytics only with `VOLT_EXPERIMENTAL=1` |
 | `trackingId` | string | - | Analytics tracking identifier, generated when `enableAnalytics` is turned on |
 | `doubleEscapeAction` | string | `"tree"` | Action for double-escape: `"tree"`, `"fork"`, or `"none"` |
 | `treeFilterMode` | string | `"default"` | Default filter for `/tree`: `"default"`, `"no-tools"`, `"user-only"`, `"labeled-only"`, `"all"` |

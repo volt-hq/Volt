@@ -8,7 +8,7 @@ import { flushTuiProfiles } from "../../tui/src/tui-profile.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { selectConfig } from "../src/cli/config-selector.ts";
 import { selectSession } from "../src/cli/session-picker.ts";
-import { StartupTerminal, showFirstTimeSetup } from "../src/cli/startup-ui.ts";
+import { pendingSetupSteps, StartupTerminal, showFirstTimeSetup } from "../src/cli/startup-ui.ts";
 import { answerHostPrompt } from "../src/client/host-prompt.ts";
 import { ENV_AGENT_DIR, getAgentDir } from "../src/config.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
@@ -117,15 +117,79 @@ it("writes startup prompt, resume and config profiles to the same expanded agent
 });
 
 describe("showFirstTimeSetup", () => {
-	it.each(["theme", "analytics", "success", "cancel"])("stops before settling: %s", async (outcome) => {
+	function runSetup(storage: InMemorySettingsStorage, override?: VoltTui.TuiMode): Promise<void> {
+		const settings = SettingsManager.fromStorage(storage);
+		return showFirstTimeSetup(settings, pendingSetupSteps(settings, override));
+	}
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it.each(["fullscreen", "regular", "skip"])("offers fullscreen first on standard installs: %s", async (choice) => {
+		vi.stubEnv("VOLT_EXPERIMENTAL", undefined);
+		const storage = new InMemorySettingsStorage();
+		const setup = runSetup(storage);
+		const terminal = await shown(0);
+		await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Pick a theme."));
+		terminal.sendInput(ENTER);
+		await vi.waitFor(() =>
+			expect(terminal.getViewport().join("\n")).toMatch(/→ Fullscreen \(Recommended\)\s+Regular/),
+		);
+		if (choice === "regular") terminal.sendInput("\x1b[B");
+		terminal.sendInput(choice === "skip" ? ESCAPE : ENTER);
+		await setup;
+		expect(events).toEqual(["start 0", "stop 0"]);
+		const { setupQuestionsAsked, ...saved } = SettingsManager.fromStorage(storage).getGlobalSettings();
+		expect(setupQuestionsAsked).toEqual({ theme: true, tuiMode: true });
+		if (choice === "skip") expect(saved).toEqual({});
+		else expect(saved).toEqual({ theme: expect.any(String), tuiMode: choice });
+		await runSetup(storage);
+		expect(terminals).toHaveLength(1);
+		vi.stubEnv("VOLT_EXPERIMENTAL", "1");
+		expect(pendingSetupSteps(SettingsManager.fromStorage(storage))).toEqual(["enableAnalytics"]);
+	});
+
+	it("asks only about mode on upgrade and preserves the existing theme and unrelated settings", async () => {
+		vi.stubEnv("VOLT_EXPERIMENTAL", undefined);
+		const storage = new InMemorySettingsStorage();
+		const existing = { theme: "light", lastChangelogVersion: "0.9.0", quietStartup: true };
+		storage.withLock("global", () => JSON.stringify(existing));
+		const setup = runSetup(storage);
+		const terminal = await shown(0);
+		await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Fullscreen (Recommended)"));
+		terminal.sendInput(ENTER);
+		await setup;
+		expect(SettingsManager.fromStorage(storage).getGlobalSettings()).toEqual({
+			...existing,
+			tuiMode: "fullscreen",
+			setupQuestionsAsked: { tuiMode: true },
+		});
+	});
+
+	it("defers the mode question without saving a command-line override", async () => {
+		vi.stubEnv("VOLT_EXPERIMENTAL", undefined);
+		const storage = new InMemorySettingsStorage();
+		const setup = runSetup(storage, "fullscreen");
+		const terminal = await shown(0);
+		await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("finish"));
+		terminal.sendInput(ENTER);
+		await setup;
+		const saved = SettingsManager.fromStorage(storage);
+		expect(saved.getGlobalSettings()).toEqual({ theme: expect.any(String), setupQuestionsAsked: { theme: true } });
+		expect(pendingSetupSteps(saved)).toEqual(["tuiMode"]);
+	});
+
+	it.each(["theme", "tuiMode", "analytics", "success", "cancel"])("stops before settling: %s", async (outcome) => {
+		vi.stubEnv("VOLT_EXPERIMENTAL", "1");
 		const storage = new InMemorySettingsStorage();
 		const withLock = storage.withLock.bind(storage);
 		const writes = vi.spyOn(storage, "withLock").mockImplementation((scope, update) => {
-			const field = writes.mock.calls.length === 1 ? "theme" : "analytics";
+			const field = ["theme", "tuiMode", "analytics"][writes.mock.calls.length - 1];
 			if (outcome === field) throw new Error(`${field} save failed`);
 			withLock(scope, update);
 		});
-		const setup = showFirstTimeSetup(SettingsManager.fromStorage(storage));
+		const setup = runSetup(storage);
 		const terminal = await shown(0);
 		await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Pick a theme."));
 		if (outcome === "cancel") {
@@ -133,16 +197,21 @@ describe("showFirstTimeSetup", () => {
 		} else {
 			terminal.sendInput("\x1b[B"); // Light
 			terminal.sendInput(ENTER);
+			await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Fullscreen (Recommended)"));
+			terminal.sendInput(ENTER);
 			await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Share anonymous usage data"));
 			terminal.sendInput(ENTER);
 		}
 		if (outcome === "success" || outcome === "cancel") await setup;
 		else await expect(setup).rejects.toThrow(`${outcome} save failed`);
 		expect(events).toEqual(["start 0", "stop 0"]);
-		expect(writes).toHaveBeenCalledTimes(outcome === "cancel" ? 0 : 2);
 		const saved = SettingsManager.fromStorage(storage);
-		expect(saved.getTheme()).toBe(outcome === "success" || outcome === "analytics" ? "light" : undefined);
-		expect(saved.getEnableAnalytics()).toBe(outcome === "success" || outcome === "theme");
+		const pending = pendingSetupSteps(saved);
+		if (outcome === "success" || outcome === "cancel") expect(pending).toEqual([]);
+		else expect(pending).toEqual([outcome === "analytics" ? "enableAnalytics" : outcome]);
+		expect(saved.getTheme()).toBe(outcome === "cancel" || outcome === "theme" ? undefined : "light");
+		expect(saved.getTuiMode()).toBe(outcome === "cancel" || outcome === "tuiMode" ? "regular" : "fullscreen");
+		expect(saved.getEnableAnalytics()).toBe(outcome !== "cancel" && outcome !== "analytics");
 	});
 });
 

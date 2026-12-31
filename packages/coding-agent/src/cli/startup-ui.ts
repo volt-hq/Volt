@@ -1,22 +1,27 @@
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { ProcessTerminal, setKeybindings, type TUI, TuiMainScreen } from "@hansjm10/volt-tui";
-import { existsSync } from "fs";
 import {
 	answerHostPrompt,
 	type HostPromptDialogOptions,
 	type HostPromptDialogs,
 	type HostPromptOutcome,
 } from "../client/host-prompt.ts";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
-import { type SettingsManager, settleSettingsWrites } from "../core/settings-manager.ts";
+import {
+	rememberSetupQuestions,
+	type SettingsManager,
+	settleSettingsWrites,
+	type TuiMode,
+} from "../core/settings-manager.ts";
 import { detectTerminalBackgroundTheme, initTheme, setTheme } from "../core/theme/runtime.ts";
 import { ExtensionInputComponent } from "../modes/interactive/components/extension-input.ts";
 import { ExtensionSelectorComponent } from "../modes/interactive/components/extension-selector.ts";
 import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
+	type SetupStep,
 } from "../modes/interactive/components/first-time-setup.ts";
 import { terminalView } from "../modes/interactive/terminal-view.ts";
 
@@ -56,30 +61,26 @@ async function clearStartupTui(ui: TUI): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
-/**
- * First-time setup runs when all of these hold:
- * - this is the official Volt distribution (not a fork/rebrand)
- * - experimental features are enabled (VOLT_EXPERIMENTAL=1)
- * - the default agent directory is used (no custom agent dir override)
- * - setup was not completed before (settings.json does not exist)
- */
-export function shouldRunFirstTimeSetup(settingsPath: string = getSettingsPath()): boolean {
-	if (
-		!isOfficialDistribution({
+/** Only offer setup in the official distribution using the default agent directory. */
+export function supportsFirstTimeSetup(): boolean {
+	return (
+		!process.env[ENV_AGENT_DIR] &&
+		isOfficialDistribution({
 			packageName: PACKAGE_NAME,
 			appName: APP_NAME,
 			configDirName: CONFIG_DIR_NAME,
 		})
-	) {
-		return false;
-	}
-	if (!areExperimentalFeaturesEnabled()) {
-		return false;
-	}
-	if (process.env[ENV_AGENT_DIR]) {
-		return false;
-	}
-	return !existsSync(settingsPath);
+	);
+}
+
+/** Use stable setting names, not a version or position. A saved preference also counts on upgrades. */
+export function pendingSetupSteps(settingsManager: SettingsManager, tuiModeOverride?: TuiMode): SetupStep[] {
+	if (settingsManager.getLoadError("global")) return [];
+	const settings = settingsManager.getGlobalEffectiveSettings();
+	const steps: SetupStep[] = ["theme"];
+	if (tuiModeOverride === undefined) steps.push("tuiMode");
+	if (areExperimentalFeaturesEnabled()) steps.push("enableAnalytics");
+	return steps.filter((step) => settings.setupQuestionsAsked?.[step] !== true && settings[step] === undefined);
 }
 
 /**
@@ -236,8 +237,9 @@ export async function showStartupHostPrompt(
 	}
 }
 
-/** Show the first-time setup dialog and persist the result */
-export async function showFirstTimeSetup(settingsManager: SettingsManager): Promise<void> {
+/** Only an explicit skip or a successful save retires the questions offered in this run. */
+export async function showFirstTimeSetup(settingsManager: SettingsManager, steps: readonly SetupStep[]): Promise<void> {
+	if (steps.length === 0) return;
 	return new Promise((resolve) => {
 		const ui = createStartupTui(settingsManager);
 
@@ -248,17 +250,24 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 			if (settled) return;
 			settled = true;
 			disconnected?.removeEventListener("abort", cancel);
-			const saved = result
-				? settleSettingsWrites(settingsManager, [
-						() => settingsManager.setTheme(result.theme),
-						() => settingsManager.setEnableAnalytics(result.shareAnalytics),
-					])
-				: Promise.resolve();
+			const writes: Array<() => void> = [];
+			if (result) {
+				const { theme, tuiMode, enableAnalytics } = result;
+				if (theme !== undefined) writes.push(() => settingsManager.setTheme(theme));
+				if (tuiMode !== undefined) writes.push(() => settingsManager.setTuiMode(tuiMode));
+				if (enableAnalytics !== undefined) writes.push(() => settingsManager.setEnableAnalytics(enableAnalytics));
+			}
 			resolve(
-				saved.finally(async () => {
-					await clearStartupTui(ui);
-					ui.stop();
-				}),
+				settleSettingsWrites(settingsManager, writes)
+					.then(async () => {
+						if (!result) return;
+						rememberSetupQuestions(settingsManager, steps);
+						await settingsManager.flush();
+					})
+					.finally(async () => {
+						await clearStartupTui(ui);
+						ui.stop();
+					}),
 			);
 		};
 
@@ -266,17 +275,20 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 			if (disconnected?.aborted) return resolve();
 			disconnected?.addEventListener("abort", cancel, { once: true });
 			ui.start();
-			const detection = await detectTerminalBackgroundTheme({ ui, timeoutMs: 100 });
+			const detection = steps.includes("theme")
+				? await detectTerminalBackgroundTheme({ ui, timeoutMs: 100 })
+				: undefined;
 			if (settled) return;
-			setTheme(detection.theme);
+			if (detection) setTheme(detection.theme);
 			const component = new FirstTimeSetupComponent({
-				detectedTheme: detection.theme,
+				detectedTheme: detection?.theme,
+				steps,
 				onThemePreview: (themeName) => {
 					setTheme(themeName);
 					ui.requestRender();
 				},
 				onSubmit: finish,
-				onCancel: cancel,
+				onCancel: () => finish({}),
 			});
 			ui.addChild(component);
 			ui.setFocus(component);

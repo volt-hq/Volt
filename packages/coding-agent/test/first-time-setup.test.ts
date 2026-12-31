@@ -1,58 +1,51 @@
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { shouldRunFirstTimeSetup } from "../src/cli/startup-ui.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pendingSetupSteps, supportsFirstTimeSetup } from "../src/cli/startup-ui.ts";
 import { ENV_AGENT_DIR } from "../src/config.ts";
-import { SettingsManager } from "../src/core/settings-manager.ts";
+import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 
-describe("shouldRunFirstTimeSetup", () => {
-	const originalVoltExperimental = process.env.VOLT_EXPERIMENTAL;
-	const originalAgentDir = process.env[ENV_AGENT_DIR];
-	let tempDir: string;
-	let settingsPath: string;
-
+describe("first-time setup eligibility", () => {
 	beforeEach(() => {
-		tempDir = mkdtempSync(join(tmpdir(), "volt-first-time-setup-"));
-		settingsPath = join(tempDir, "settings.json");
-		process.env.VOLT_EXPERIMENTAL = "1";
-		delete process.env[ENV_AGENT_DIR];
+		vi.stubEnv("VOLT_EXPERIMENTAL", undefined);
+		vi.stubEnv(ENV_AGENT_DIR, undefined);
 	});
 
 	afterEach(() => {
-		rmSync(tempDir, { recursive: true, force: true });
-		if (originalVoltExperimental === undefined) {
-			delete process.env.VOLT_EXPERIMENTAL;
-		} else {
-			process.env.VOLT_EXPERIMENTAL = originalVoltExperimental;
-		}
-		if (originalAgentDir === undefined) {
-			delete process.env[ENV_AGENT_DIR];
-		} else {
-			process.env[ENV_AGENT_DIR] = originalAgentDir;
-		}
+		vi.unstubAllEnvs();
 	});
 
-	it("returns true when experimental, default agent dir, and no settings.json", () => {
-		expect(shouldRunFirstTimeSetup(settingsPath)).toBe(true);
+	it("supports the default agent directory but not a custom one", () => {
+		expect(supportsFirstTimeSetup()).toBe(true);
+		vi.stubEnv(ENV_AGENT_DIR, "custom");
+		expect(supportsFirstTimeSetup()).toBe(false);
 	});
 
-	it("returns false when experimental features are disabled", () => {
-		delete process.env.VOLT_EXPERIMENTAL;
-
-		expect(shouldRunFirstTimeSetup(settingsPath)).toBe(false);
+	it("offers the same unanswered questions to new and upgrading users", () => {
+		expect(pendingSetupSteps(SettingsManager.inMemory())).toEqual(["theme", "tuiMode"]);
+		const upgraded = SettingsManager.inMemory({ lastChangelogVersion: "0.9.0", quietStartup: true });
+		expect(pendingSetupSteps(upgraded)).toEqual(["theme", "tuiMode"]);
 	});
 
-	it("returns false when a custom agent dir is set", () => {
-		process.env[ENV_AGENT_DIR] = tempDir;
-
-		expect(shouldRunFirstTimeSetup(settingsPath)).toBe(false);
+	it("respects explicit preferences, including regular mode and an analytics opt-out", () => {
+		vi.stubEnv("VOLT_EXPERIMENTAL", "1");
+		const settings = SettingsManager.inMemory({ tuiMode: "regular", enableAnalytics: false });
+		expect(pendingSetupSteps(settings)).toEqual(["theme"]);
 	});
 
-	it("returns false when settings.json already exists", () => {
-		writeFileSync(settingsPath, "{}", "utf-8");
+	it("respects the active global profile and keeps question history global", () => {
+		const settings = SettingsManager.inMemory({
+			defaultProfile: "work",
+			profiles: { work: { theme: "light" }, personal: {} },
+			setupQuestionsAsked: { tuiMode: true },
+		});
+		expect(pendingSetupSteps(settings)).toEqual([]);
+		settings.setActiveProfile("personal");
+		expect(pendingSetupSteps(settings)).toEqual(["theme"]);
+	});
 
-		expect(shouldRunFirstTimeSetup(settingsPath)).toBe(false);
+	it("does not mistake unreadable global settings for an unanswered setup", () => {
+		const storage = new InMemorySettingsStorage();
+		storage.withLock("global", () => "{");
+		expect(pendingSetupSteps(SettingsManager.fromStorage(storage))).toEqual([]);
 	});
 });
 
