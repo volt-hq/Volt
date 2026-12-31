@@ -1556,22 +1556,22 @@ describe("SettingsManager", () => {
 	});
 
 	describe("TUI mode", () => {
-		it("defaults to regular and persists fullscreen mode", async () => {
+		it("defaults to fullscreen and persists regular mode", async () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 
-			expect(manager.getTuiMode()).toBe("regular");
+			expect(manager.getTuiMode()).toBe("fullscreen");
 
-			manager.setTuiMode("fullscreen");
+			manager.setTuiMode("regular");
 			await manager.flush();
 
-			expect(manager.getTuiMode()).toBe("fullscreen");
+			expect(manager.getTuiMode()).toBe("regular");
 			const savedSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
-			expect(savedSettings.tuiMode).toBe("fullscreen");
+			expect(savedSettings.tuiMode).toBe("regular");
 		});
 
-		it("falls back to regular for unsupported values", () => {
+		it("falls back to fullscreen for unsupported values", () => {
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ tuiMode: "other" }));
-			expect(SettingsManager.create(projectDir, agentDir).getTuiMode()).toBe("regular");
+			expect(SettingsManager.create(projectDir, agentDir).getTuiMode()).toBe("fullscreen");
 		});
 	});
 

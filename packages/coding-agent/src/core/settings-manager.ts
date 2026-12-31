@@ -207,7 +207,7 @@ export interface Settings {
 	codeMode?: CodeModeSettings;
 	scratch?: ScratchSettings; // per-session scratch directories; global setting only
 	remote?: RemoteSettings; // voltd daemon / remote access (see docs/daemon.md)
-	tuiMode?: TuiMode; // default: "regular"
+	tuiMode?: TuiMode; // default: "fullscreen"
 	fullscreenExitOutput?: FullscreenExitOutput; // default: "transcript"; no effect in regular mode
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular mode
 	collapseFinishedTurns?: boolean; // default: true; fullscreen and /transcript only
@@ -2377,7 +2377,7 @@ export class SettingsManager {
 	}
 
 	getTuiMode(): TuiMode {
-		return this.settings.tuiMode === "fullscreen" ? "fullscreen" : "regular";
+		return this.settings.tuiMode === "regular" ? "regular" : "fullscreen";
 	}
 
 	setTuiMode(mode: TuiMode): void {

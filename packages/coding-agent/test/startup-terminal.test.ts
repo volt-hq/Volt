@@ -198,6 +198,7 @@ describe("showFirstTimeSetup", () => {
 			terminal.sendInput("\x1b[B"); // Light
 			terminal.sendInput(ENTER);
 			await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Fullscreen (Recommended)"));
+			terminal.sendInput("\x1b[B"); // Regular
 			terminal.sendInput(ENTER);
 			await vi.waitFor(() => expect(terminal.getViewport().join("\n")).toContain("Share anonymous usage data"));
 			terminal.sendInput(ENTER);
@@ -210,7 +211,7 @@ describe("showFirstTimeSetup", () => {
 		if (outcome === "success" || outcome === "cancel") expect(pending).toEqual([]);
 		else expect(pending).toEqual([outcome === "analytics" ? "enableAnalytics" : outcome]);
 		expect(saved.getTheme()).toBe(outcome === "cancel" || outcome === "theme" ? undefined : "light");
-		expect(saved.getTuiMode()).toBe(outcome === "cancel" || outcome === "tuiMode" ? "regular" : "fullscreen");
+		expect(saved.getTuiMode()).toBe(outcome === "cancel" || outcome === "tuiMode" ? "fullscreen" : "regular");
 		expect(saved.getEnableAnalytics()).toBe(outcome !== "cancel" && outcome !== "analytics");
 	});
 });

@@ -313,7 +313,7 @@ ${chalk.bold("Options:")}
   --lsp                          Force-enable LSP diagnostics for this run (see docs/lsp.md)
   --export <snapshot>            Export a JSONL session snapshot to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
-  --tui-mode <mode>              TUI mode: regular (default) or fullscreen
+  --tui-mode <mode>              TUI mode: fullscreen (default) or regular
   --verbose                      Force verbose startup (overrides quietStartup setting)
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run
