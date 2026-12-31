@@ -275,7 +275,7 @@ describe("AgentSession model and extension characterization", () => {
 		expect(harness.settingsManager.getDefaultModel()).toBe("faux-2");
 	});
 
-	it("rejects setModel when only the thinking level was saved", async () => {
+	it("emits model_select, then rejects setModel when only the thinking level was saved", async () => {
 		const selected = vi.fn();
 		const harness = await createHarness({
 			models: [
@@ -296,12 +296,68 @@ describe("AgentSession model and extension characterization", () => {
 		});
 
 		await expect(harness.session.setModel(harness.getModel("faux-2")!)).rejects.toThrow("model write failed");
-		expect(selected).not.toHaveBeenCalled();
+		expect(selected.mock.calls.map(([event]) => event)).toEqual([
+			expect.objectContaining({
+				model: expect.objectContaining({ id: "faux-2" }),
+				previousModel: expect.objectContaining({ id: "faux-1" }),
+				source: "set",
+			}),
+		]);
 		expect(harness.session.model?.id).toBe("faux-2");
 		await harness.settingsManager.reload();
 		expect(harness.settingsManager.getDefaultProvider()).toBe("previous");
 		expect(harness.settingsManager.getDefaultModel()).toBe("faux-1");
 		expect(harness.settingsManager.getDefaultThinkingLevel()).toBe("high");
+	});
+
+	it("emits model_select for a session-only switch after an earlier settings write failed", async () => {
+		const selected = vi.fn();
+		const harness = await createHarness({
+			models: [{ id: "faux-1" }, { id: "faux-2" }],
+			extensionFactories: [
+				(volt) => {
+					volt.on("model_select", (event) => selected(event.model.id));
+				},
+			],
+		});
+		harnesses.push(harness);
+		vi.spyOn(InMemorySettingsStorage.prototype, "withLock").mockImplementationOnce(() => {
+			throw new Error("theme write failed");
+		});
+		harness.settingsManager.setTheme("light");
+
+		await expect(harness.session.setModel(harness.getModel("faux-2")!, { persistDefault: false })).rejects.toThrow(
+			"theme write failed",
+		);
+		expect(harness.session.model?.id).toBe("faux-2");
+		expect(selected.mock.calls).toEqual([["faux-2"]]);
+
+		harness.settingsManager.setTheme("light");
+		await harness.session.setModel(harness.getModel("faux-1")!, { persistDefault: false });
+		expect(selected.mock.calls).toEqual([["faux-2"], ["faux-1"]]);
+	});
+
+	it("reports the failed save when the session is disposed before model_select", async () => {
+		const selected = vi.fn();
+		const harness = await createHarness({
+			models: [
+				{ id: "faux-1", reasoning: true },
+				{ id: "faux-2", reasoning: true },
+			],
+			extensionFactories: [
+				(volt) => {
+					volt.on("model_select", selected);
+				},
+			],
+		});
+		harnesses.push(harness);
+		vi.spyOn(InMemorySettingsStorage.prototype, "withLock").mockImplementationOnce(() => {
+			harness.session.dispose();
+			throw new Error("model write failed");
+		});
+
+		await expect(harness.session.setModel(harness.getModel("faux-2")!)).rejects.toThrow("model write failed");
+		expect(selected).not.toHaveBeenCalled();
 	});
 
 	it("keeps Fast mode enabled across explicit model, thinking, and scoped-model changes", async () => {

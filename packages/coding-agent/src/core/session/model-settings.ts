@@ -172,7 +172,7 @@ export class ModelSettings {
 	/**
 	 * Set model directly.
 	 * Validates that auth is configured, saves to session, and persists as the default unless disabled.
-	 * @throws Error if no auth is configured for the model
+	 * @throws Error if no auth is configured for the model, or if a settings write failed; the switch then stands
 	 */
 	async setModel(model: Model<Api>, options?: HostModelSelectOptions): Promise<void> {
 		this.host.assertActive();
@@ -196,10 +196,14 @@ export class ModelSettings {
 		}
 		const saved = persistDefault ? settleSettingsWrites(settings, writes) : settings.flush();
 		this.publishThinkingLevelChange(thinkingLevel, previousThinkingLevel);
-		await saved;
-		this.host.assertActive();
-
-		await this.emitModelSelect(model, previousModel, options?.source ?? "set");
+		// The switch is committed, so extensions hear of it even when a settings write failed.
+		const [save] = await Promise.allSettled([saved]);
+		const [notified] = await Promise.allSettled([
+			this.emitModelSelect(model, previousModel, options?.source ?? "set"),
+		]);
+		// A failed save is the error to report, also when the session was disposed before the event.
+		if (save.status === "rejected") throw save.reason;
+		if (notified.status === "rejected") throw notified.reason;
 	}
 
 	/**

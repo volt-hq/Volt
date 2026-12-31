@@ -114,8 +114,15 @@ describe("terminal model defaults", () => {
 		expect(saved().defaultModel).toBe("faux-1");
 	});
 
-	it("reports a failed default write instead of confirming the pick", async () => {
-		const { tui, saved } = await start();
+	it("reports a failed default write after model_select, and a retry saves without repeating the event", async () => {
+		const selected = vi.fn();
+		const { tui, saved } = await start({
+			extension: (volt) => {
+				volt.on("model_select", (event) => {
+					if (event.source !== "restore") selected(event.previousModel?.id, event.model.id);
+				});
+			},
+		});
 		vi.spyOn(FileSettingsStorage.prototype, "withLock").mockImplementationOnce(() => {
 			throw new Error("model write failed");
 		});
@@ -123,6 +130,12 @@ describe("terminal model defaults", () => {
 		const screen = await waitForScreen(tui, "model write failed");
 		expect(screen).not.toContain("Model: faux-2");
 		expect(saved().defaultModel).toBe("faux-1");
+		expect(selected.mock.calls).toEqual([["faux-1", "faux-2"]]);
+
+		await tui.submit("/model faux-2");
+		await waitForScreen(tui, "Model: faux-2");
+		expect(saved().defaultModel).toBe("faux-2");
+		expect(selected).toHaveBeenCalledOnce();
 	});
 
 	it("keeps a non-interactive local cycle session-only", async () => {

@@ -2508,7 +2508,7 @@ export class AgentSession {
 	/**
 	 * Set model directly.
 	 * Validates that auth is configured, saves to session, and persists as the default unless disabled.
-	 * @throws Error if no auth is configured for the model
+	 * @throws Error if no auth is configured for the model, or if a settings write failed; the switch then stands
 	 */
 	setModel(model: Model<any>, options?: ModelSelectOptions): Promise<void> {
 		return this._trackAdmittedAncillaryWork(this._modelSettings.setModel(model, options));
