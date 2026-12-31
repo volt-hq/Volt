@@ -549,7 +549,37 @@ describe("host-presented tool rows", () => {
 		component.dispose();
 	});
 
-	it("does not report a background handoff as passed and keeps truncation warnings", () => {
+	it.each([false, true])("hides the Bash byte-limit notice in both views (isError: %s)", (isError) => {
+		const output = "first\nlast\n\n[Showing lines 9-10 of 10 (50.0KB limit). Full output: build.log]";
+		const { component } = row("bash", presentBash, {
+			args: { command: "make", description: "Check build" },
+			argsComplete: true,
+			state: "done",
+			result: {
+				isError,
+				partial: false,
+				details: {
+					fullOutputPath: "build.log",
+					truncation: { truncated: true, truncatedBy: "bytes", outputLines: 2, totalLines: 10 },
+				},
+				content: [{ type: "text", text: isError ? `${output}\n\nCommand exited with code 2` : output }],
+			},
+		});
+		const collapsed = text(component);
+		expect(collapsed).toContain(isError ? "exit 2" : "passed");
+		if (isError) expect(collapsed).toContain("last");
+		else expect(collapsed).not.toContain("\n");
+		component.setExpanded(true);
+		const expanded = text(component);
+		expect(expanded).toContain("$ make");
+		expect(expanded).toContain("last");
+		for (const rendered of [collapsed, expanded]) {
+			expect(rendered).not.toMatch(/Full output:|build\.log|Truncated:|50\.0KB/);
+		}
+		component.dispose();
+	});
+
+	it("does not report a background handoff as passed and keeps standalone log paths", () => {
 		const args = { command: "make", description: "Check build" };
 		const { component } = row("bash", presentBash, {
 			args,

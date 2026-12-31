@@ -48,6 +48,7 @@ import {
 	TITLE_TEXT_MAX_CHARS,
 	textNode,
 	titleOf,
+	truncationOf,
 } from "./present-utils.ts";
 import {
 	presentFind,
@@ -117,8 +118,8 @@ function bashWarnings(details: unknown): UiNode[] {
 	if (!isRecord(details)) return [];
 	const warnings: string[] = [];
 	if (typeof details.fullOutputPath === "string") warnings.push(`Full output: ${details.fullOutputPath}`);
-	const truncation = details.truncation;
-	if (isRecord(truncation) && truncation.truncated === true) {
+	const truncation = truncationOf(details);
+	if (truncation) {
 		if (truncation.truncatedBy === "lines") {
 			warnings.push(`Truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines`);
 		} else {
@@ -126,7 +127,8 @@ function bashWarnings(details: unknown): UiNode[] {
 			warnings.push(`Truncated: ${truncation.outputLines} lines shown (${formatSize(max)} limit)`);
 		}
 	}
-	return warnings.length === 0 ? [] : [textNode("warning", `[${warnings.join(". ")}]`, "warning")];
+	const key = truncation?.truncatedBy === "bytes" ? "bash:byte-limit" : "warning";
+	return warnings.length === 0 ? [] : [textNode(key, `[${warnings.join(". ")}]`, "warning")];
 }
 
 /** Lines the tool dropped before its output: what the output's first line follows. */

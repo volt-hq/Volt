@@ -275,7 +275,12 @@ export class ToolCallRow implements Component {
 
 	private props() {
 		const { state, isError } = this.current;
-		const presentation = this.current.presentation ?? { title: this.toolName };
+		let presentation = this.current.presentation ?? { title: this.toolName };
+		// Omit the byte-limit notice and its log path from both views, not from the host presentation.
+		if (this.toolName === "bash" && state === "done" && presentation.body) {
+			const body = presentation.body.filter((node) => node.type !== "text" || node.key !== "bash:byte-limit");
+			presentation = { ...presentation, body };
+		}
 		const elapsedMs = this.elapsedMs();
 		const work = this.options.work?.() ?? [];
 		return {
