@@ -5,6 +5,7 @@ import { resetCapabilitiesCache, setCapabilities, setCellDimensions, type TUI, v
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CustomMessage } from "../src/core/messages.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
+import { type JobSummary, jobResult, jobWaitResult } from "../src/core/tools/jobs.ts";
 import {
 	presentBackground,
 	presentBash,
@@ -17,6 +18,7 @@ import {
 import { presentFind, presentGrep, presentLs } from "../src/core/tools/query-presenters.ts";
 import type { RunCodeDetails, RunCodeProgress } from "../src/core/tools/run-code.ts";
 import { presentRunCode } from "../src/core/tools/run-code-presenter.ts";
+import { presentJobs } from "../src/core/tools/work-presenters.ts";
 import {
 	HOST_UI_POLICY,
 	presentToolCall,
@@ -710,6 +712,137 @@ describe("host-presented tool rows", () => {
 		component.dispose();
 		expect(requestRender).not.toHaveBeenCalled();
 		expect(component.render(80).lines).toEqual([]);
+	});
+});
+
+describe("compact job cards", () => {
+	const command: JobSummary = { id: "job_1", tool: "bash", label: "Run repository checks", status: "running" };
+	const agent: JobSummary = { id: "job_2", tool: "subagent", label: "Review docs", status: "running" };
+
+	it("keeps a timed wait on one line plus one width-bounded line per job", () => {
+		const other = { ...command, id: "job_2", label: "Check revised documentation and release file sets" };
+		const { component } = row("jobs", presentJobs, {
+			args: { action: "wait", ids: [command.id, other.id], mode: "all" },
+			argsComplete: true,
+			state: "running",
+			result: { content: [], details: { jobs: [command, other] }, partial: true, isError: false },
+		});
+		component.update({ presentation: component.presentation, state: "running", durationMs: 66_000 });
+		expect(text(component).split("\n")).toEqual([
+			"⠊⠱ wait for 2 jobs (1m 6s)",
+			`   ● ${command.label}`,
+			`   ● ${other.label}`,
+		]);
+		expect(component.render(80).lines[1]).toContain(`${theme.getFgAnsi("warning")}●`);
+		const narrow = text(component, 32).split("\n");
+		expect(narrow).toHaveLength(3);
+		expect(narrow[2]).toMatch(/Check revised.*…$/);
+		component.setExpanded(true);
+		expect(text(component, 100)).toMatch(/Running\s+Command\s+Run repository checks/);
+		component.dispose();
+	});
+
+	it("marks only subagents, keeps the wait reason and warnings, and expands the original result", () => {
+		const ids = [command.id, agent.id];
+		const args = { action: "wait", ids };
+		const { component } = row("jobs", presentJobs, {
+			args,
+			argsComplete: true,
+			state: "running",
+			result: { content: [], details: { jobs: [command, agent] }, partial: true, isError: false },
+		});
+		expect(text(component).split("\n")).toEqual([
+			"⠊⠱ wait for first of 2 jobs",
+			"   ● Run repository checks",
+			"   ● subagent: Review docs",
+		]);
+		const result = jobWaitResult({
+			id: "wait_1",
+			ids,
+			mode: "all",
+			reason: "timeout",
+			startedAt: 1,
+			endedAt: 2,
+			results: [{ ...command, status: "failed", output: "worker diagnostics", outputTruncated: true }],
+			pending: [agent],
+		});
+		update(component, presentJobs, {
+			args: { ...args, mode: "all" },
+			argsComplete: true,
+			state: "done",
+			result: { ...result, partial: false, isError: true },
+		});
+		const collapsed = text(component);
+		expect(collapsed).toContain("timeout · 1 failed · 1 pending");
+		expect(collapsed).toContain("Output truncated");
+		expect(collapsed).not.toMatch(/worker diagnostics|job_1/);
+		expect(component.render(80).lines[1]).toContain(`${theme.getFgAnsi("error")}●`);
+		component.setExpanded(true);
+		const expanded = text(component, 120);
+		expect(expanded).toContain("job_1");
+		expect(expanded).toContain("Cancel Review docs");
+		expect(expanded).toContain("worker diagnostics");
+		component.dispose();
+	});
+
+	it("distinguishes a steered wait from the cancellation still in progress", () => {
+		const ids = [command.id];
+		const result = jobWaitResult({
+			id: "wait_1",
+			ids,
+			mode: "any",
+			reason: "steered",
+			startedAt: 1,
+			endedAt: 2,
+			results: [],
+			pending: [{ ...command, status: "cancelling" }],
+		});
+		const { component } = row("jobs", presentJobs, {
+			args: { action: "wait", ids },
+			argsComplete: true,
+			state: "done",
+			result: { ...result, partial: false, isError: false },
+		});
+		expect(text(component, 120)).toContain("wait for job · Run repository checks · steered · 1 pending · Cancelling");
+		component.dispose();
+	});
+
+	it("keeps list counts and distinguishes stopped jobs without a type column", () => {
+		const jobs = [
+			{ ...command, status: "completed" },
+			{ ...agent, status: "cancelled" },
+		];
+		const output = jobs
+			.map((job) => `${job.id}: ${job.status} (${job.tool}) ${JSON.stringify(job.label)}`)
+			.join("\n");
+		const { component } = row("jobs", presentJobs, {
+			args: { action: "list" },
+			argsComplete: true,
+			state: "done",
+			result: { content: [{ type: "text", text: output }], details: { jobs }, partial: false, isError: false },
+		});
+		expect(text(component).split("\n")).toEqual([
+			expect.stringContaining("list background jobs · 1 completed · 1 cancelled"),
+			"   ● Run repository checks",
+			"   ● Cancelled · subagent: Review docs",
+		]);
+		expect(component.render(80).lines[1]).toContain(`${theme.getFgAnsi("success")}●`);
+		component.dispose();
+	});
+
+	it.each(["read", "cancel"])("shows a %s result once and never folds replacement text", (action) => {
+		const input = { args: { action, id: agent.id }, argsComplete: true, state: "done" } as const;
+		const result = { ...jobResult(agent), partial: false, isError: false };
+		const { component } = row("jobs", presentJobs, { ...input, result });
+		expect(text(component)).toMatch(/subagent: Review docs · Running.*to expand$/);
+		expect(text(component)).not.toContain("\n");
+		update(component, presentJobs, {
+			...input,
+			result: { ...result, content: [{ type: "text", text: "Extension replacement" }] },
+		});
+		expect(text(component)).toContain("Extension replacement");
+		expect(text(component)).not.toContain("Review docs");
+		component.dispose();
 	});
 });
 

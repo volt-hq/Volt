@@ -885,13 +885,12 @@ describe("interactive background jobs", () => {
 			fixture.commit(toolCallId);
 			await terminal.waitForRender();
 			const collapsed = stripAnsi(access.chatContainer.render(80).lines.join("\n"));
-			// The launch's title and its job's line, the notice, and the wait's title and table row.
-			expect(collapsed.match(/Run focused integration checks/g)).toHaveLength(5);
+			// The launch's title and its job's line, the notice, and the wait's single line.
+			expect(collapsed.match(/Run focused integration checks/g)).toHaveLength(4);
 			expect(collapsed.match(/final output/g)).toHaveLength(1);
 			expect(collapsed).toContain("$ Run focused integration checks");
 			expect(collapsed).toContain("Failed · Run focused integration checks");
-			expect(collapsed).toContain("wait for Run focused integration checks");
-			expect(collapsed).toContain("1 failed");
+			expect(collapsed).toContain("wait for job · Run focused integration checks · 1 failed");
 			expect(collapsed).not.toContain("terminal (any)");
 			const saved = harness.sessionManager.getConversationState().context;
 			terminal.sendInput("\x0f");
@@ -1007,8 +1006,8 @@ describe("interactive background jobs", () => {
 				const card = toolRows(access).at(-1);
 				if (!card) throw new Error("Expected pending wait card");
 				const output = stripAnsi(card.render(80).lines.join("\n"));
-				expect(output).toContain("Waiting for background job");
-				expect(output).toContain("wait for");
+				expect(output).toContain(`wait for job · ${job.id}`);
+				expect(output).not.toContain("Waiting for background job");
 				// The job's own launch card above shows it live, as the job reports it.
 				const transcript = stripAnsi(access.chatContainer.render(80).lines.join("\n"));
 				expect(transcript).toContain(`Running · ${job.label}`);
@@ -1233,7 +1232,7 @@ describe("interactive background jobs", () => {
 		expect(launchInvalidation).toHaveBeenCalled();
 		// The launch card shows the job's live output; a pending wait shows what it waits for.
 		expect(stripAnsi(launch.render(80).lines.join("\n"))).toContain("latest live output 9");
-		expect(stripAnsi(pending.render(80).lines.join("\n"))).toContain("Waiting for background job");
+		expect(stripAnsi(pending.render(80).lines.join("\n"))).toContain(`wait for job · ${job.id}`);
 		expect(stripAnsi(inspections[0].render(80).lines.join("\n"))).not.toContain("first live output");
 		inspections[0].setExpanded(true);
 		expect(stripAnsi(inspections[0].render(80).lines.join("\n"))).toContain("first live output");

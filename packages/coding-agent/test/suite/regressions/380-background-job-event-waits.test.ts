@@ -275,7 +275,7 @@ describe("multi-job presentation and delivery", () => {
 				state: "running",
 			});
 			const frame = card.render(width);
-			expect(frame.lines.map(stripAnsi).join(" ").replace(/\s+/g, " ")).toContain("⠊⠱ wait for 2 jobs Waiting for");
+			expect(frame.lines.map(stripAnsi)).toEqual(["⠊⠱ wait for 2 jobs"]);
 			for (const line of frame.lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 			first.finish.resolve();
 			second.finish.resolve();
@@ -295,9 +295,10 @@ describe("multi-job presentation and delivery", () => {
 				isError: false,
 				content: result.content,
 			});
-			const done = card.render(100).lines.map(stripAnsi).join(" ");
-			expect(done).toContain("wait for 2 jobs");
-			expect(done).toContain("2 completed");
+			const done = card.render(width).lines.map((line) => stripAnsi(line).trim());
+			expect(done.join(" ")).toContain("2 completed");
+			expect(done.slice(-2)).toEqual(["● worker", "● worker"]);
+			expect(done[0]).toContain("wait for 2 jobs");
 		} finally {
 			card.dispose();
 		}

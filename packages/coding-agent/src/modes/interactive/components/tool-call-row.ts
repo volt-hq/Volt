@@ -280,8 +280,7 @@ export class ToolCallRow implements Component {
 		const work = this.options.work?.() ?? [];
 		return {
 			presentation: this.revealTimer === undefined ? presentation : withoutRunDetails(presentation),
-			compact:
-				state === "done" && !work.length ? compactToolSummary(this.toolName, presentation, isError) : undefined,
+			compact: work.length ? undefined : compactToolSummary(this.toolName, presentation, state, isError),
 			state,
 			isError: state === "done" && isError === true,
 			expanded: this.expanded,
