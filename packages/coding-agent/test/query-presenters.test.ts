@@ -416,13 +416,13 @@ describe("built-in query tool presenters", () => {
 	});
 
 	describe("inspect", () => {
-		it("titles the resolved command, or the operation while it does not resolve", () => {
+		it("titles the command as asked for, or the operation while it does not resolve", () => {
 			expect(
 				plain(
 					presented("inspect", presentInspect, pending({ operation: "git.log", args: ["--oneline", "-5"] }, true))
 						.title,
 				),
-			).toMatch(/^inspect git log .*--oneline -5$/);
+			).toBe("inspect git log --oneline -5");
 			expect(plain(presented("inspect", presentInspect, pending({ operation: "git.log", args: [1] })).title)).toBe(
 				"inspect git.log",
 			);

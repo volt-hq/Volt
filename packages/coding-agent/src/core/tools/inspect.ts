@@ -450,6 +450,9 @@ const GIT_INSPECTION_PREFIX_ARGS = [
 	"log.showSignature=false",
 ] as const;
 
+/** Flags every matching call gets so Git runs no configured program. They say nothing about what was asked for. */
+const GIT_GUARD_ARGS: ReadonlySet<string> = new Set(["--no-ext-diff", "--no-textconv"]);
+
 const GIT_OPERATION_ARGS: Record<GitInspectionOperation, readonly string[]> = {
 	"git.status": ["status"],
 	"git.log": ["log", "--no-ext-diff", "--no-textconv"],
@@ -787,8 +790,8 @@ function createInspectionEnvironment(): NodeJS.ProcessEnv {
 const INSPECT_SUMMARY_LINES = 10;
 
 /**
- * inspect: the command the call resolves to (its operation while the
- * arguments do not resolve), its output as terminal lines (collapsed, the
+ * inspect: the command the call resolves to, without the guard flags the host
+ * adds (its operation while the arguments do not resolve), its output as terminal lines (collapsed, the
  * first ten), and how it was truncated.
  */
 export const presentInspect: ToolPresenter = (input) => {
@@ -800,7 +803,8 @@ export const presentInspect: ToolPresenter = (input) => {
 	) {
 		try {
 			const display = resolveInspectionCommand({ operation, args } as InspectionToolInput).display;
-			target = { text: oneLine(display), token: "accent" };
+			const asked = display.split(" ").filter((arg) => !GIT_GUARD_ARGS.has(arg));
+			target = { text: oneLine(asked.join(" ")), token: "accent" };
 		} catch {
 			// Arguments that do not resolve (yet) show the operation.
 		}
