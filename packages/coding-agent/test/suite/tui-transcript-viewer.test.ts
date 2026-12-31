@@ -195,7 +195,7 @@ describe("the transcript's rows", () => {
 					}),
 				},
 			]);
-			const screen = await waitForScreen(tui, "wait for Verify both revoke paths", "141 lines");
+			const screen = await waitForScreen(tui, "wait for job · Verify both revoke paths", "141 lines");
 			const lines = screen.split("\n").map((line) => line.trimEnd());
 			const first = lines.findIndex((line) => line.includes("141 lines"));
 			expect(lines[first - 1]).toBe("");
@@ -205,7 +205,7 @@ describe("the transcript's rows", () => {
 				"⠰⠆ read packages/daemon/src/push.rs:223-344 · 122 lines",
 				"⠔⠔ thinking Checking purpose length",
 				"⠰⠆ Check edited Rust linting · passed · (15.7s) ctrl+o to expand",
-				expect.stringMatching(/wait for Verify both revoke paths .*\(\d+s\)$/),
+				expect.stringMatching(/wait for job · Verify both revoke paths \(\d+s\)$/),
 			]);
 			expect(screen).not.toMatch(/cargo clippy|Finished dev profile|rust source/);
 			tui.terminal.resize(80, 24);

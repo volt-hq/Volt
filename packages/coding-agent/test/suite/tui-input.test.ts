@@ -16,6 +16,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionFactory } from "../../src/core/extensions/index.ts";
+import { theme } from "../../src/core/theme/runtime.ts";
 import { queuedInput, type TuiInput } from "../../src/modes/interactive/client/input.ts";
 import type { CustomEditor } from "../../src/modes/interactive/components/custom-editor.ts";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
@@ -473,6 +474,18 @@ describe("the TUI's input as intents", () => {
 		// Back to the first model: the cycle wraps.
 		tui.terminal.sendInput(CTRL_P);
 		await vi.waitFor(() => expect(tui.store.state.model?.modelId).toBe("faux-1"));
+	});
+
+	it("uses the extra-high Build border color for both xhigh and max thinking", async () => {
+		vi.stubEnv("REDUCE_MOTION", "1");
+		const { harness, tui, access, session } = await start({ models: [{ id: "faux-1", reasoning: true }] });
+		await session.setModel({ ...harness.faux.getModel(), thinkingLevelMap: { xhigh: "xhigh", max: "max" } });
+
+		for (const level of ["xhigh", "max"] as const) {
+			await tui.store.client.intent("set_thinking_level", { level });
+			await vi.waitFor(() => expect(tui.store.state.thinkingLevel).toBe(level));
+			expect(access.editor.render(80).lines[0], level).toContain(theme.getFgAnsi("thinkingXhigh"));
+		}
 	});
 
 	it("says when the model does not think or nothing else is in the cycle", async () => {

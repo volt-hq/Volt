@@ -1,16 +1,19 @@
-import type { ToolPresentation, UiNode } from "@hansjm10/volt-protocol";
+import type { ToolPresentation, UiNode, UiNodeStyledText } from "@hansjm10/volt-protocol";
 import { count, plainText } from "../../../core/tools/present-utils.ts";
 import { diagnosticSummary } from "../../../core/ui/diagnostic-summary.ts";
-import type { CompactToolSummary } from "../ui-node/tool-card.ts";
+import type { CompactToolSummary, ToolCardState } from "../ui-node/tool-card.ts";
 
 /** Only fold recognized built-in nodes. Replacement tools can use the same name with their own presentation. */
 export function compactToolSummary(
 	name: string,
 	presentation: ToolPresentation,
+	state: ToolCardState,
 	isError: boolean | undefined,
 ): CompactToolSummary | undefined {
 	const { title, summary, body } = presentation;
-	if (presentation.hidden || presentation.actions?.length || presentation.activity) return;
+	if (presentation.hidden || presentation.actions?.length) return;
+	if (name === "jobs") return compactJobs(presentation, state);
+	if (state !== "done" || presentation.activity) return;
 	if (name === "bash") return compactBash(presentation, isError);
 	if (typeof title === "string" || title[0]?.text !== name || !title[0].bold) return;
 	if (isError) {
@@ -78,6 +81,70 @@ export function compactToolSummary(
 		} else return;
 	}
 	return folded || metadata.length ? { metadata: metadata.join(" · "), preview, folded } : undefined;
+}
+
+/** Use the jobs presenter's captured labels and status colors, never the current state of the work. */
+function compactJobs(presentation: ToolPresentation, state: ToolCardState): CompactToolSummary | undefined {
+	const { title, activity, summary = [] } = presentation;
+	if (!presentation.showsDuration || typeof title === "string" || !title[0]?.bold) return;
+	const action = title[0].text;
+	const wait = action === "wait for";
+	const list = action === "list background jobs";
+	if (!wait && !list && action !== "check on" && action !== "cancel") return;
+	if (title.length !== (list ? 1 : 2)) return;
+	if (state !== "done") {
+		// The wait's title already says how many jobs it targets, even before the first update names them.
+		if (
+			!wait ||
+			typeof activity !== "string" ||
+			!/^Waiting for (?:background job|\d+ background jobs)$/.test(activity)
+		)
+			return;
+	} else if (activity !== undefined) return;
+
+	const table = summary.find((node) => node.key === "jobs");
+	if (table) {
+		if (table.type !== "table" || table.columns.length !== 3) return;
+		const [status, type, job] = table.columns;
+		if (status?.header !== "Status" || type?.header !== "Type" || job?.header !== "Job") return;
+	} else if (state === "done" || summary.length) return;
+
+	let metadata: UiNodeStyledText | undefined;
+	const preview: UiNode[] = [];
+	for (const node of summary) {
+		if (node === table) continue;
+		if (node.type !== "text") return;
+		if (node.key === "status" || node.key === "counts") metadata = node.text;
+		else if (node.key === "truncated" || node.key === "more") preview.push(node);
+		else return;
+	}
+
+	const single = !list && (state === "done" ? table?.rows.length === 1 : activity === "Waiting for background job");
+	const heading: UiNodeStyledText = [title[0]];
+	if (single && wait) heading.push({ text: " job", bold: true }, { text: " ·", token: "muted" });
+	const rows: UiNodeStyledText[] = [];
+	for (const { cells } of table?.rows ?? []) {
+		const [status, type, label] = cells;
+		if (cells.length !== 3 || !Array.isArray(status) || status.length !== 1 || !status[0]?.token) return;
+		if ((type !== "Command" && type !== "Agent") || typeof label !== "string") return;
+		const mark = status[0];
+		if (single) {
+			if (type === "Agent") heading.push({ text: " subagent:", token: "muted" });
+			// A timed-out or steered wait counts a cancelling job as pending.
+			if (Array.isArray(metadata) && mark.text === "Cancelling") metadata = [...metadata, { text: " · " }, mark];
+			metadata ??= status;
+			continue;
+		}
+		// Cancellation and interruption share colors with other states, so keep their names.
+		const dot = ["Running", "Completed", "Failed"].includes(mark.text) ? "● " : `● ${mark.text} · `;
+		rows.push([
+			{ text: dot, token: mark.token },
+			...(type === "Agent" ? [{ text: "subagent: ", token: "muted" as const }] : []),
+			{ text: label },
+		]);
+	}
+	if (title[1]) heading.push(title[1]);
+	return { title: heading, metadata, rows, preview, folded: state === "done" };
 }
 
 /** A foreground command has a timed presentation. Neither launching work nor moving it to the background is success. */

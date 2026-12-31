@@ -1,39 +1,17 @@
-import { mkdtempSync, rmSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
+import { supportsFirstTimeSetup } from "../src/cli/startup-ui.ts";
+import { ENV_AGENT_DIR } from "../src/config.ts";
 
-vi.mock("../src/config.ts", async (importOriginal) => {
-	const actual = await importOriginal();
-	return {
-		...(actual as Record<string, unknown>),
-		PACKAGE_NAME: "@example/volt-coding-agent",
-	};
-});
+vi.mock("../src/config.ts", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	PACKAGE_NAME: "@example/volt-coding-agent",
+}));
 
-import { shouldRunFirstTimeSetup } from "../src/cli/startup-ui.ts";
-
-describe("shouldRunFirstTimeSetup in forked distributions", () => {
-	const originalVoltExperimental = process.env.VOLT_EXPERIMENTAL;
-	let tempDir: string;
-	let settingsPath: string;
-
-	beforeEach(() => {
-		tempDir = mkdtempSync(join(tmpdir(), "volt-first-time-setup-fork-"));
-		settingsPath = join(tempDir, "settings.json");
-		process.env.VOLT_EXPERIMENTAL = "1";
-	});
-
-	afterEach(() => {
-		rmSync(tempDir, { recursive: true, force: true });
-		if (originalVoltExperimental === undefined) {
-			delete process.env.VOLT_EXPERIMENTAL;
-		} else {
-			process.env.VOLT_EXPERIMENTAL = originalVoltExperimental;
-		}
-	});
-
-	it("returns false for a forked package", () => {
-		expect(shouldRunFirstTimeSetup(settingsPath)).toBe(false);
-	});
+it("does not offer setup in a forked distribution even with the default agent directory", () => {
+	vi.stubEnv(ENV_AGENT_DIR, undefined);
+	try {
+		expect(supportsFirstTimeSetup()).toBe(false);
+	} finally {
+		vi.unstubAllEnvs();
+	}
 });

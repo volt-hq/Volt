@@ -80,7 +80,11 @@ export interface ToolCardWork {
 
 /** A terminal-only alternative to the host summary. Expansion always uses the original nodes. */
 export interface CompactToolSummary {
+	/** A heading that replaces the title and activity together. */
+	readonly title?: UiNodeStyledText;
 	readonly metadata?: UiNodeStyledText;
+	/** One physical line per item, before any notices in the preview. */
+	readonly rows?: readonly UiNodeStyledText[];
 	readonly preview?: UiNode[];
 	/** Shell failures show the tail; file and search errors show the start. */
 	readonly diagnostic?: { lines: readonly UiNodeStyledText[]; tail: boolean };
@@ -346,7 +350,14 @@ export class ToolCard implements Component {
 		if (this.contentCache?.width === width) return this.contentCache.frame;
 		const { expanded, expandHint = true } = this.props;
 		const contentWidth = Math.max(1, width - 1 - CONTENT_INDENT.length);
-		const content = [(expanded ? this.expandedContent : this.collapsedContent).render(contentWidth)];
+		const content: RenderFrame[] = [];
+		const rows = expanded ? undefined : this.props.compact?.rows;
+		if (rows?.length) {
+			content.push(
+				createRenderFrame(rows.map((row) => truncateStyledText(row, contentWidth, TOOL_OUTPUT_SEMANTIC_THEME))),
+			);
+		}
+		content.push((expanded ? this.expandedContent : this.collapsedContent).render(contentWidth));
 		const diagnostic = !expanded && this.props.compact?.diagnostic;
 		if (diagnostic) {
 			const { lines, tail } = diagnostic;
@@ -405,11 +416,12 @@ export class ToolCard implements Component {
 		const { presentation, state, isError = false, elapsedMs } = this.props;
 		const glyph = `${stateGlyph(state, isError)} `;
 		const titleWidth = Math.max(1, width - visibleWidth(glyph));
+		const compact = !this.props.expanded ? this.props.compact : undefined;
+		const title = compact?.title ?? presentation.title;
 		const meta: string[] = [];
-		if (presentation.activity !== undefined) {
+		if (compact?.title === undefined && presentation.activity !== undefined) {
 			meta.push(renderStyledText(presentation.activity, TUI_SEMANTIC_THEME, "muted").replace(/\n/g, " "));
 		}
-		const compact = !this.props.expanded ? this.props.compact : undefined;
 		if (compact?.metadata) meta.push(renderStyledText(compact.metadata, TUI_SEMANTIC_THEME, "muted"));
 		const showsElapsed =
 			presentation.showsDuration === true &&
@@ -419,27 +431,26 @@ export class ToolCard implements Component {
 		if (showsElapsed) {
 			meta.push(theme.fg("dim", `(${formatDuration(elapsedMs, { wholeSeconds: state === "running" })})`));
 		}
-		if (meta.length === 0) return [truncateToWidth(glyph + this.title(titleWidth), width, "…")];
+		if (meta.length === 0) return [truncateToWidth(glyph + this.title(title, titleWidth), width, "…")];
 		const suffix = meta.join(compact ? " · " : " ");
-		const fullWidth = styledTextWidth(presentation.title);
-		const separator = compact ? theme.fg("dim", " · ") : " ";
+		const fullWidth = styledTextWidth(title);
+		const separator = compact && state === "done" ? theme.fg("dim", " · ") : " ";
 		const room = titleWidth - visibleWidth(suffix) - visibleWidth(separator);
 		// Where the title would shrink to almost nothing, the rest goes on its own line, so it never hides the title.
 		if (room < Math.min(fullWidth, HEADER_TITLE_MIN_WIDTH)) {
 			return [
-				truncateToWidth(glyph + this.title(titleWidth), width, "…"),
+				truncateToWidth(glyph + this.title(title, titleWidth), width, "…"),
 				...(compact
 					? wrapTextWithAnsi(suffix, titleWidth).map((part) => truncateToWidth(CONTENT_INDENT + part, width, "…"))
 					: [truncateToWidth(CONTENT_INDENT + suffix, width, "…")]),
 			];
 		}
-		const title = this.title(Math.min(fullWidth, Math.max(1, room)));
-		return [truncateToWidth(`${glyph}${title}${separator}${suffix}`, width, "…")];
+		const heading = this.title(title, Math.min(fullWidth, Math.max(1, room)));
+		return [truncateToWidth(`${glyph}${heading}${separator}${suffix}`, width, "…")];
 	}
 
 	/** The title within `width`: styled as its spans say, or bold when it is plain text. */
-	private title(width: number): string {
-		const { title } = this.props.presentation;
+	private title(title: UiNodeStyledText, width: number): string {
 		const titleTheme = this.props.shellTitle ? SHELL_TOOL_TITLE_SEMANTIC_THEME : TOOL_TITLE_SEMANTIC_THEME;
 		const text = truncateStyledText(title, width, titleTheme);
 		return typeof title === "string" ? titleTheme.bold(text) : text;

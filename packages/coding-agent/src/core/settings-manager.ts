@@ -113,6 +113,7 @@ export interface ProfileStorageSettings {
 export type ProfileSettings = Omit<
 	Settings,
 	| "lastChangelogVersion"
+	| "setupQuestionsAsked"
 	| "defaultProfile"
 	| "profiles"
 	| "defaultProjectTrust"
@@ -143,6 +144,8 @@ export type PackageSource =
 
 export interface Settings {
 	lastChangelogVersion?: string;
+	/** Setup questions answered or explicitly skipped, shared across profiles. */
+	setupQuestionsAsked?: Record<string, boolean>;
 	defaultProfile?: string;
 	profiles?: Record<string, ProfileSettings>;
 	defaultProvider?: string;
@@ -446,6 +449,7 @@ function sanitizeProfileSettings(profile: ProfileSettings | undefined): Settings
 
 	const sanitized = structuredClone(profile) as Record<string, unknown>;
 	delete sanitized.lastChangelogVersion;
+	delete sanitized.setupQuestionsAsked;
 	delete sanitized.defaultProfile;
 	delete sanitized.profiles;
 	delete sanitized.defaultProjectTrust;
@@ -676,6 +680,9 @@ function settingFingerprint(settings: Settings, path: ObservedPath): string | un
 export let readGlobalSettingsSnapshot: (
 	manager: SettingsManager,
 ) => Promise<Pick<SettingsManager, "getGlobalSettings" | "getLoadError">>;
+
+/** @internal Remember just these questions, merging with other terminals' answers under the settings lock. */
+export let rememberSetupQuestions: (manager: SettingsManager, questions: readonly string[]) => void;
 
 export class SettingsManager {
 	private storage: SettingsStorage;
@@ -923,6 +930,16 @@ export class SettingsManager {
 	}
 
 	static {
+		rememberSetupQuestions = (manager, questions) => {
+			const previous = manager.globalSettings.setupQuestionsAsked;
+			const asked = isSettingsRecord(previous) ? { ...previous } : {};
+			for (const question of questions) {
+				asked[question] = true;
+				manager.markModified("setupQuestionsAsked", question);
+			}
+			manager.globalSettings.setupQuestionsAsked = asked;
+			manager.save();
+		};
 		readGlobalSettingsSnapshot = async (manager) => {
 			await manager.writeQueue;
 			return SettingsManager.fromStorage(manager.storage, { projectTrusted: false });

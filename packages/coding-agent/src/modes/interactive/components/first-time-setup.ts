@@ -1,4 +1,4 @@
-import { Container, getKeybindings, Spacer, Text } from "@hansjm10/volt-tui";
+import { Container, getKeybindings, Spacer, Text, type TuiMode } from "@hansjm10/volt-tui";
 import { APP_NAME } from "../../../config.ts";
 import { type TerminalTheme, theme } from "../../../core/theme/runtime.ts";
 import { renderCompactVoltMark } from "./art/volt-bolt.ts";
@@ -6,12 +6,14 @@ import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
 
 export interface FirstTimeSetupResult {
-	theme: TerminalTheme;
-	shareAnalytics: boolean;
+	theme?: TerminalTheme;
+	tuiMode?: TuiMode;
+	enableAnalytics?: boolean;
 }
 
 export interface FirstTimeSetupOptions {
-	detectedTheme: TerminalTheme;
+	detectedTheme: TerminalTheme | undefined;
+	steps: readonly SetupStep[];
 	onThemePreview: (themeName: TerminalTheme) => void;
 	onSubmit: (result: FirstTimeSetupResult) => void;
 	onCancel: () => void;
@@ -22,22 +24,28 @@ const THEME_OPTIONS: Array<{ value: TerminalTheme; label: string }> = [
 	{ value: "light", label: "Light" },
 ];
 
+const TUI_MODE_OPTIONS: Array<{ value: TuiMode; label: string }> = [
+	{ value: "fullscreen", label: "Fullscreen (Recommended)" },
+	{ value: "regular", label: "Regular" },
+];
+
 const ANALYTICS_OPTIONS: Array<{ value: boolean; label: string }> = [
 	{ value: true, label: "Share anonymous usage data" },
 	{ value: false, label: "Don't share" },
 ];
 
-/** First-time setup dialog: theme choice and analytics opt-in. */
+const choices = { theme: THEME_OPTIONS, tuiMode: TUI_MODE_OPTIONS, enableAnalytics: ANALYTICS_OPTIONS };
+export type SetupStep = keyof typeof choices;
+
 export class FirstTimeSetupComponent extends Container {
-	private step: "theme" | "analytics" = "theme";
-	private themeIndex: number;
-	private analyticsIndex = 0;
+	private readonly selected = { theme: 0, tuiMode: 0, enableAnalytics: 0 };
+	private stepIndex = 0;
 	private readonly options: FirstTimeSetupOptions;
 
 	constructor(options: FirstTimeSetupOptions) {
 		super();
 		this.options = options;
-		this.themeIndex = Math.max(
+		this.selected.theme = Math.max(
 			0,
 			THEME_OPTIONS.findIndex((option) => option.value === options.detectedTheme),
 		);
@@ -56,13 +64,21 @@ export class FirstTimeSetupComponent extends Container {
 		);
 		this.addChild(new Spacer(1));
 
-		if (this.step === "theme") {
+		const step = this.options.steps[this.stepIndex];
+		if (step === "theme") {
 			this.addChild(new Text(theme.fg("text", "Pick a theme."), 1, 0));
 			this.addChild(new Text(theme.fg("muted", `Detected system appearance: ${this.options.detectedTheme}`), 1, 0));
-			this.addChild(new Spacer(1));
-			this.addOptionList(
-				THEME_OPTIONS.map((option) => option.label),
-				this.themeIndex,
+		} else if (step === "tuiMode") {
+			this.addChild(new Text(theme.fg("text", "Choose your TUI mode."), 1, 0));
+			this.addChild(
+				new Text(
+					theme.fg(
+						"muted",
+						"Fullscreen keeps the editor visible while you scroll.\nRegular uses your terminal's scrollback. Switch anytime in /settings.",
+					),
+					1,
+					0,
+				),
 			);
 		} else {
 			this.addChild(new Text(theme.fg("text", "Opt-in to anonymous usage data sharing?"), 1, 0));
@@ -76,19 +92,19 @@ export class FirstTimeSetupComponent extends Container {
 					0,
 				),
 			);
-			this.addChild(new Spacer(1));
-			this.addOptionList(
-				ANALYTICS_OPTIONS.map((option) => option.label),
-				this.analyticsIndex,
-			);
 		}
 
+		this.addChild(new Spacer(1));
+		this.addOptionList(
+			choices[step].map((option) => option.label),
+			this.selected[step],
+		);
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
 				rawKeyHint("↑↓", "navigate") +
 					"  " +
-					keyHint("tui.select.confirm", this.step === "theme" ? "continue" : "finish") +
+					keyHint("tui.select.confirm", this.stepIndex + 1 < this.options.steps.length ? "continue" : "finish") +
 					"  " +
 					keyHint("tui.select.cancel", "skip setup"),
 				1,
@@ -109,15 +125,11 @@ export class FirstTimeSetupComponent extends Container {
 	}
 
 	private moveSelection(delta: number): void {
-		if (this.step === "theme") {
-			const next = Math.max(0, Math.min(THEME_OPTIONS.length - 1, this.themeIndex + delta));
-			if (next !== this.themeIndex) {
-				this.themeIndex = next;
-				this.options.onThemePreview(THEME_OPTIONS[this.themeIndex].value);
-			}
-		} else {
-			this.analyticsIndex = Math.max(0, Math.min(ANALYTICS_OPTIONS.length - 1, this.analyticsIndex + delta));
-		}
+		const step = this.options.steps[this.stepIndex];
+		const next = Math.max(0, Math.min(choices[step].length - 1, this.selected[step] + delta));
+		if (next === this.selected[step]) return;
+		this.selected[step] = next;
+		if (step === "theme") this.options.onThemePreview(THEME_OPTIONS[next].value);
 		this.update();
 	}
 
@@ -128,14 +140,17 @@ export class FirstTimeSetupComponent extends Container {
 		} else if (kb.matches(keyData, "tui.select.down") || keyData === "j") {
 			this.moveSelection(1);
 		} else if (kb.matches(keyData, "tui.select.confirm") || keyData === "\n") {
-			if (this.step === "theme") {
-				this.step = "analytics";
+			if (this.stepIndex + 1 < this.options.steps.length) {
+				this.stepIndex++;
 				this.update();
 			} else {
-				this.options.onSubmit({
-					theme: THEME_OPTIONS[this.themeIndex].value,
-					shareAnalytics: ANALYTICS_OPTIONS[this.analyticsIndex].value,
-				});
+				const result: FirstTimeSetupResult = {};
+				const { steps } = this.options;
+				if (steps.includes("theme")) result.theme = THEME_OPTIONS[this.selected.theme].value;
+				if (steps.includes("tuiMode")) result.tuiMode = TUI_MODE_OPTIONS[this.selected.tuiMode].value;
+				if (steps.includes("enableAnalytics"))
+					result.enableAnalytics = ANALYTICS_OPTIONS[this.selected.enableAnalytics].value;
+				this.options.onSubmit(result);
 			}
 		} else if (kb.matches(keyData, "tui.select.cancel")) {
 			this.options.onCancel();
