@@ -34,7 +34,7 @@ import type {
 	ControlResponse,
 } from "../src/daemon/control-protocol.ts";
 import { startControlServer } from "../src/daemon/control-server.ts";
-import { createDaemonControlSocketPath, getDaemonPaths } from "../src/daemon/paths.ts";
+import { createDaemonControlSocketPath, ensureDaemonDirs, getDaemonPaths } from "../src/daemon/paths.ts";
 import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "../src/daemon/remote-tool-status.ts";
 import { ensureDaemonRunning, probeDaemon, waitForDaemonExit } from "../src/daemon/spawn.ts";
 import {
@@ -2881,6 +2881,7 @@ describe("RemoteControlCenterComponent", () => {
 		const tempAgentDir = mkdtempSync(join(tmpdir(), "volt-remote-backend-test-"));
 		const socketPath = createDaemonControlSocketPath(tempAgentDir);
 		const daemonPaths = getDaemonPaths(tempAgentDir);
+		ensureDaemonDirs(daemonPaths);
 		writeFileSync(daemonPaths.statePath, "{corrupt json\n");
 
 		let cancelMode: "not_found" | "cancel_failed" = "not_found";
