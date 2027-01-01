@@ -1,16 +1,23 @@
 import { basename, join, relative, resolve } from "node:path";
+import { getRuntimeDir } from "../config.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import { isPathInside } from "./workspace-directory.ts";
 
 /** The recorded root. Checkout allocation and removal keep the `worktrees` component as spelled. */
 export function getWorktreesRoot(agentDir: string): string {
-	return join(canonicalizePath(resolve(agentDir)), "worktrees");
+	return join(getRuntimeDir(canonicalizePath(resolve(agentDir))), "worktrees");
 }
 
 /** Resolve the folder itself, not the checkout: a terminal's physical cwd can outlive its checkout. */
+function rootSpellings(agentDir: string, development: boolean): string[] {
+	const base = resolve(agentDir);
+	const root = join(getRuntimeDir(canonicalizePath(base), development), "worktrees");
+	return [...new Set([join(getRuntimeDir(base, development), "worktrees"), root, canonicalizePath(root)])];
+}
+
+/** Both runtimes must recognize a managed path for admission, project trust and lock lookup. */
 export function getWorktreesRootSpellings(agentDir: string): string[] {
-	const root = getWorktreesRoot(agentDir);
-	return [...new Set([join(resolve(agentDir), "worktrees"), root, canonicalizePath(root)])];
+	return [...rootSpellings(agentDir, false), ...rootSpellings(agentDir, true)];
 }
 
 /** Admission and lock lookup only. A physical path is not authority to delete a directory. */
@@ -24,11 +31,13 @@ export function isPathUnderWorktreesRoot(agentDir: string, path: string): boolea
 
 /** Compare paths across root spellings without following links inside a checkout or changing its record. */
 export function worktreePathSpellings(agentDir: string, path: string): string[] {
-	const roots = getWorktreesRootSpellings(agentDir);
-	const root = worktreesRootForPath(roots, path);
-	if (!root || roots.length === 1) return [path];
-	const suffix = relative(root, path);
-	return roots.map((spelling) => join(spelling, suffix));
+	// Equal suffixes in the two runtimes are different checkouts, never aliases.
+	for (const development of [false, true]) {
+		const roots = rootSpellings(agentDir, development);
+		const root = worktreesRootForPath(roots, path);
+		if (root) return roots.map((spelling) => join(spelling, relative(root, path)));
+	}
+	return [path];
 }
 
 export const CHECKOUT_NONCE = /^[0-9a-f]{16}$/;

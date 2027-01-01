@@ -128,6 +128,7 @@ import {
 	APP_TITLE,
 	getAgentDir,
 	getAuthPath,
+	getCliCommand,
 	getDocsPath,
 	getShareViewerUrl,
 	VERSION,
@@ -397,8 +398,8 @@ interface ConversationDisplayOptions {
 
 const SAVED_TRUST_GUIDANCE =
 	"This conversation keeps its current trust while its worker holds it open, even if you quit and reattach.\n" +
-	"For a fresh conversation, run volt in this project without resuming.\n" +
-	"For a saved conversation, detach all clients and wait for the worker to release it (normally after 30 idle minutes with no work running). Then run volt -r from your shell to reopen it.\n" +
+	`For a fresh conversation, run ${getCliCommand()} in this project without resuming.\n` +
+	`For a saved conversation, detach all clients and wait for the worker to release it (normally after 30 idle minutes with no work running). Then run ${getCliCommand()} -r from your shell to reopen it.\n` +
 	"If trust selects a different sessionDir, add --session-dir <original-directory> to use the original store.\n" +
 	"In either case, Volt checks trust again. It uses the saved decision when trust is needed and no override or extension decides first.";
 
@@ -3798,7 +3799,7 @@ export class InteractiveMode {
 		if (sessionCwd !== undefined && isPathUnderWorktreesRoot(getAgentDir(), sessionCwd)) {
 			this.showError(
 				`This session ran in a daemon-managed worktree whose checkout is missing: ${sessionCwd}. ` +
-					"Recreate the worktree (volt remote worktree add) or remove the session; refusing to open it in another directory.",
+					`Recreate the worktree (${getCliCommand()} remote worktree add) or remove the session; refusing to open it in another directory.`,
 			);
 			return undefined;
 		}
@@ -4701,7 +4702,7 @@ export class InteractiveMode {
 		const cause = this.lostCause?.message ?? "Its log could not be confirmed";
 		await this.handleFatalRuntimeError(
 			"Volt stopped this session because its saved state could not be confirmed",
-			new Error(`${cause}. Run volt again and /resume the session to continue from what was saved.`),
+			new Error(`${cause}. Run ${getCliCommand()} again and /resume the session to continue from what was saved.`),
 			{ unsentDraft },
 		);
 	}

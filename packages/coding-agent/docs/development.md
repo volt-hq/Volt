@@ -6,19 +6,29 @@ See [AGENTS.md](../../../AGENTS.md) for additional guidelines.
 
 ```bash
 cd <volt-repo>
-npm install
-npm run build
+npm run setup
 ```
 
-A Git worktree or other fresh checkout that only needs to pass `npm run check` and run tests does not need the full build: `npm run setup` installs dependencies with `npm ci --ignore-scripts`, builds the two packages the type check reads through their `dist` (`packages/ai`, `packages/protocol`), and installs the Git hooks. Run it again after pulling; it reinstalls only when `package-lock.json` changed.
+`npm run setup` installs dependencies with `npm ci --ignore-scripts`, builds the two packages the type check reads through their `dist` (`packages/ai`, `packages/protocol`), and installs the Git hooks. Run it again after pulling; it reinstalls only when `package-lock.json` changed.
 
-Run from source:
+## Run from source alongside installed Volt
 
-```bash
-/path/to/volt/volt-test.sh
+Run `./volt-test.ps1` in PowerShell or `./volt-test.sh` in Bash. Both keep the caller's working directory, so you can also use an absolute path from another project. Node runs TypeScript directly in strip-only mode with the `volt-source` export condition. No CLI build is needed after edits.
+
+```powershell
+volt daemon status              # installed
+./volt-test.ps1 daemon status   # development
+./volt-test.ps1 daemon restart  # reload from this checkout
 ```
 
-The script can be run from any directory. Volt keeps the caller's current working directory. Reviews keep private diagnostics by default (`VOLT_REVIEW_PRIVATE_DIAGNOSTICS=0` turns them off); `volt-test.sh` and `volt-test.ps1` also enable them when the variable is unset. Each pass's bounded transcript (`pass_message` records: prompt, reasoning, replies, tool calls and results) and its end (`pass_end`: outcome, model, the report it submitted last, and any repair errors), model-reported limitations, verifier assessments and bounded completeness challenges, and bounded failed-tool output are written as one owner-only JSONL file per review with diagnostics under `~/.volt/agent/review-diagnostics/` (or the configured agent directory). The `verification_assessment` record retains the verifier's `assessment` and optional `challenge` even when no limitations or findings were reported; the public PR result never copies the private challenge. An unresolved concern can instead receive a code-grounded explanation from a separate context-blind pass that sees only host-validated changed-code locations. A completeness challenge triggers at most one follow-up discovery/verification cycle; diagnostics retain each cycle's verifier assessment. These records are untrusted and may contain sensitive GitHub context. They are not added to sessions, RPC responses, exports, or model context, and only the 20 newest files are retained.
+Both scripts and all checkouts using the same agent directory share **one development daemon**. Interactive launches start it on demand. A new terminal loads its own checkout's source; the running daemon and its workers don't reload when you switch branches or checkouts. To switch or refresh them, run `./volt-test.sh daemon restart` (or the PowerShell command above) from the checkout you want. This stops development workers, not installed Volt. Use the script for `daemon stop`, `daemon logs`, `remote` and `-r` too.
+
+- **Shared:** settings, profiles, models and provider logins in `<agentDir>` (`~/.volt/agent` or `VOLT_CODING_AGENT_DIR`). Changing settings, signing in or signing out in either copy affects both. `--no-env` clears provider environment variables, not saved logins.
+- **Separate:** development history in `dev/sessions/`, pairing, workspaces and logs in `dev/daemon/`, and managed checkouts in `dev/worktrees/`, all under `<agentDir>`. Existing data stays where it is. Only `--session-dir <path>` selects another development store; `VOLT_CODING_AGENT_SESSION_DIR` and global or project `sessionDir` settings do not. `--no-session` still runs without saving.
+
+## Private review diagnostics
+
+Reviews keep private diagnostics by default (`VOLT_REVIEW_PRIVATE_DIAGNOSTICS=0` turns them off); `volt-test.sh` and `volt-test.ps1` also enable them when the variable is unset. Each pass's bounded transcript (`pass_message` records: prompt, reasoning, replies, tool calls and results) and its end (`pass_end`: outcome, model, the report it submitted last, and any repair errors), model-reported limitations, verifier assessments and bounded completeness challenges, and bounded failed-tool output are written as one owner-only JSONL file per review with diagnostics under `~/.volt/agent/review-diagnostics/` (or the configured agent directory). The `verification_assessment` record retains the verifier's `assessment` and optional `challenge` even when no limitations or findings were reported; the public PR result never copies the private challenge. An unresolved concern can instead receive a code-grounded explanation from a separate context-blind pass that sees only host-validated changed-code locations. A completeness challenge triggers at most one follow-up discovery/verification cycle; diagnostics retain each cycle's verifier assessment. These records are untrusted and may contain sensitive GitHub context. They are not added to sessions, RPC responses, exports, or model context, and only the 20 newest files are retained.
 
 On Windows, Volt uses the system Windows PowerShell and [.NET ACL-aware creation](https://learn.microsoft.com/en-us/dotnet/api/system.security.accesscontrol.directorysecurity?view=netframework-4.8.1) to restrict the diagnostic directory and newly created files to the current account. New files have a protected DACL installed at creation, before any diagnostic text is written. An existing diagnostic directory must belong to the current account and must not be a junction or symbolic link. The existing agent-directory ACL is not changed. Administrators with ownership/backup privileges remain outside this privacy boundary.
 
@@ -60,7 +70,7 @@ Change `name`, `configDir`, and `bin` field for your fork. Affects CLI banner, c
 
 ## Path Resolution
 
-Three execution modes: npm install, standalone binary, tsx from source.
+Three execution modes: npm install, standalone binary, Node.js from source.
 
 **Always use `src/config.ts`** for package assets:
 
@@ -97,13 +107,16 @@ TUI tests use [`test/suite/tui-harness.ts`](../test/suite/tui-harness.ts): an `I
 
 [`test/suite/daemon-harness.ts`](../test/suite/daemon-harness.ts) runs a daemon in the test's process on a temporary agent directory, with its real control socket and one registered workspace. Its conversation workers run in the test's process by default ([`test/suite/in-process-worker-launcher.ts`](../test/suite/in-process-worker-launcher.ts), `InProcessWorkerLauncher`), connected over that socket with role `worker`, or as `volt daemon worker` processes (`ProcessWorkerLauncher`). Workers load [`test/fixtures/faux-provider-extension.ts`](../test/fixtures/faux-provider-extension.ts), which registers the test's faux provider (served over a local socket to worker processes), so no real provider is involved. Tests drive the TUI's side through the harness daemon with a protocol client (`test/daemon-tui-workers.test.ts`) or the CLI's `DaemonConnector` (`test/daemon-connector.test.ts`); `test/daemon-worker-process.test.ts` covers workers as processes.
 
-Run interactive Volt from source with an agent directory of its own, so the source daemon it starts never meets an installed daemon (another Volt version: the TUI refuses to attach or restarts it, see [version skew](daemon.md#version-skew)) or your real sessions and paired devices:
+To test without sharing your settings or saved logins, give the launcher a temporary agent directory as well. For example, from the repository root:
 
 ```bash
-VOLT_CODING_AGENT_DIR=$(mktemp -d) ./volt-test.sh --no-env -e packages/coding-agent/test/fixtures/faux-provider-extension.ts
+test_agent=$(mktemp -d)
+VOLT_CODING_AGENT_DIR="$test_agent" ./volt-test.sh --no-env -e packages/coding-agent/test/fixtures/faux-provider-extension.ts
+VOLT_CODING_AGENT_DIR="$test_agent" ./volt-test.sh daemon status
+VOLT_CODING_AGENT_DIR="$test_agent" ./volt-test.sh daemon stop
 ```
 
-Run on its own, the fixture registers a `faux` provider that answers every request with a canned reply. `./volt-test.sh daemon status`, with the same `VOLT_CODING_AGENT_DIR`, lists the daemon's workers and their logs under `<agentDir>/daemon/workers/`. After the TUI quits, its idle conversations stay open in their worker for 30 minutes by default ([retention](daemon.md#retention-and-background)), and the daemon exits five minutes after nothing needs it ([idle exit](daemon.md#idle-exit)); stop both sooner with `./volt-test.sh daemon stop`.
+The fixture registers a `faux` provider that answers every request with a canned reply. Status lists workers and their logs under `<agentDir>/dev/daemon/workers/`. Without an explicit stop, detached idle conversations stay open for 30 minutes by default ([retention](daemon.md#retention-and-background)). The development daemon follows the same [idle exit](daemon.md#idle-exit) rule as installed Volt: five minutes without workers, connected local clients or paired devices.
 
 The worker registry's model of record is [`docs/tla/WorkerRegistry.tla`](tla/WorkerRegistry.tla) (see the [TLA+ README](tla/README.md)). No CI job runs TLC: run `docs/tla/check.sh WorkerRegistry` (JDK 17+; it downloads `tla2tools.jar` on first run) by hand, and change the model first in every change to registry semantics.
 

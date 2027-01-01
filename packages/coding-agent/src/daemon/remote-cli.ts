@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { getAgentDir, VERSION } from "../config.ts";
+import { getAgentDir, getCliCommand, isDevelopmentRuntime, VERSION } from "../config.ts";
 import { type IrohRemoteAccessPresetName, isIrohRemoteAccessPresetName } from "../core/remote/iroh/access-grant.ts";
 import { formatIrohRemoteTicketQrCode } from "../core/remote/iroh/qr.ts";
 import { getIrohRemotePairingVerificationDetails } from "../core/remote/iroh/ticket.ts";
@@ -18,7 +18,7 @@ import { ensureDaemonRunning, probeDaemon } from "./spawn.ts";
 import { registerWorkspace } from "./workspace-registration.ts";
 
 function printRemoteUsage(): void {
-	console.error(`Usage: volt remote <command>
+	console.error(`Usage: ${getCliCommand()} remote <command>
 
 Commands:
   pair [--workspace <name>] [--access coding|review|chat|full]
@@ -47,7 +47,7 @@ Commands:
                                 Show the worktree branch's diff against its base ref.
 
 "volt remote host" has been replaced by the background daemon, which interactive volt
-starts. Run "volt daemon start" to start it without a terminal. See docs/daemon.md.
+starts. Run "${getCliCommand()} daemon start" to start it without a terminal. See docs/daemon.md.
 `);
 }
 
@@ -73,7 +73,7 @@ async function connectToDaemon(options: { autoStart: boolean }): Promise<RemoteC
 		probe = result;
 	}
 	if (!probe.healthy) {
-		console.error("voltd is not running. Start it with: volt daemon start");
+		console.error(`voltd is not running. Start it with: ${getCliCommand()} daemon start`);
 		process.exitCode = 1;
 		return undefined;
 	}
@@ -329,6 +329,7 @@ async function handleStatusCommand(args: string[]): Promise<void> {
 			if (!isRemoteAccessReady(response)) process.exitCode = 1;
 			return;
 		}
+		if (isDevelopmentRuntime) console.error("Development daemon");
 		console.error(`voltd ${response.version} (pid ${response.pid})`);
 		console.error(`remote transport: ${formatRemoteTransport(response.remoteTransport)}`);
 		if (response.remoteTransport?.message) console.error(`  ${response.remoteTransport.message}`);
@@ -379,7 +380,7 @@ async function handleClientsCommand(): Promise<void> {
 
 async function handleCredentialCommand(args: string[]): Promise<void> {
 	if (args.length !== 1 || args[0] !== "revoke") {
-		console.error("Error: usage: volt remote credential revoke");
+		console.error(`Error: usage: ${getCliCommand()} remote credential revoke`);
 		process.exitCode = 1;
 		return;
 	}
@@ -399,7 +400,7 @@ async function handleCredentialCommand(args: string[]): Promise<void> {
 async function handleAccessCommand(args: string[]): Promise<void> {
 	const [nodeId, action, presetValue] = args;
 	if (!nodeId || action !== "set" || !isIrohRemoteAccessPresetName(presetValue)) {
-		console.error("Error: usage: volt remote access <node-id> set coding|review|chat|full");
+		console.error(`Error: usage: ${getCliCommand()} remote access <node-id> set coding|review|chat|full`);
 		process.exitCode = 1;
 		return;
 	}
@@ -771,7 +772,7 @@ async function handleWorktreeCommand(args: string[]): Promise<void> {
 			}
 			if (skipShown) {
 				console.error(
-					'cleanup keeps these until you act; "volt remote worktree remove <id> --workspace <name>" ' +
+					`cleanup keeps these until you act; "${getCliCommand()} remote worktree remove <id> --workspace <name>" ` +
 						"removes one you no longer need, once its changes are committed or discarded, " +
 						"unless a review prepared there has not opened",
 				);
@@ -887,7 +888,7 @@ export async function handleRemoteControlCommand(args: string[]): Promise<boolea
 	}
 	if (command === "host") {
 		console.error(
-			'"volt remote host" has been replaced by the background daemon, which interactive volt starts. Run "volt daemon start" to start it without a terminal. See docs/daemon.md.',
+			`"volt remote host" has been replaced by the background daemon, which interactive volt starts. Run "${getCliCommand()} daemon start" to start it without a terminal. See docs/daemon.md.`,
 		);
 		process.exitCode = 1;
 		return true;

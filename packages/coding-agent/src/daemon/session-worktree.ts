@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { VERSION } from "../config.ts";
+import { getCliCommand, VERSION } from "../config.ts";
 import { resumedSessionLocation, type SessionManager, type SessionReference } from "../core/session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
@@ -39,7 +39,7 @@ export async function unavailableWorktreeMessage(ref: SessionReference): Promise
 		return message;
 	}
 	const quoted = sessionDirectory.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
-	return `${message} To copy its history, run \`volt --fork ${sessionId} --session-dir '${quoted}'\` from the checkout you want as the fork's home. A recorded move can make another worktree active. Check the footer before editing. If needed, ask the agent to use \`worktree exit\` to return home.`;
+	return `${message} To copy its history, run \`${getCliCommand()} --fork ${sessionId} --session-dir '${quoted}'\` from the checkout you want as the fork's home. A recorded move can make another worktree active. Check the footer before editing. If needed, ask the agent to use \`worktree exit\` to return home.`;
 }
 
 export class LocalSessionWorktreeRestoreError extends Error {
@@ -225,7 +225,7 @@ export async function restoreLocalSessionWorktree(
 		const ensured = await ensureDaemonRunning(agentDir);
 		if (!ensured.healthy) {
 			throw new Error(
-				`voltd is unavailable (${ensured.state}). Run \`volt daemon start\` and retry; refusing to resume in another directory.`,
+				`voltd is unavailable (${ensured.state}). Run \`${getCliCommand()} daemon start\` and retry; refusing to resume in another directory.`,
 			);
 		}
 		const client = createDaemonClient({

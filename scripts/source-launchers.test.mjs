@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -174,7 +174,10 @@ exec bash ./volt-test.sh "$@"`, "source-launcher", "--name", "two words"], { cwd
 		assert.equal(result.status, 17, result.stderr);
 		assert.ok(result.stdout.includes(`diagnostics:${setting ?? "1"}`), result.stdout);
 		assert.match(result.stdout, /review:0/);
-		assert.deepEqual(result.stdout.split(/\r?\n/).filter((line) => line.startsWith("arg:")).slice(1), ["arg:--name", "arg:two words"]);
+		const args = result.stdout.split(/\r?\n/).filter((line) => line.startsWith("arg:"));
+		assert.deepEqual(args.slice(0, 2), ["arg:--experimental-strip-types", "arg:--conditions=volt-source"]);
+		assert.match(args[2], /\/packages\/coding-agent\/src\/cli\.ts$/);
+		assert.deepEqual(args.slice(3), ["arg:--volt-test", "arg:--name", "arg:two words"]);
 	});
 }
 
@@ -214,6 +217,47 @@ Write-Output 'Background diagnostics scoping verified'
 	} finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+for (const launcher of ["volt-test.sh", "volt-test.ps1"]) {
+	test(`${launcher} runs edited sources outside the checkout without stale dist or inherited keys`, {
+		skip: launcher.endsWith(".ps1") && !powerShell,
+	}, () => {
+		const dir = mkdtempSync(join(tmpdir(), "volt source checkout "));
+		try {
+			const script = join(dir, launcher);
+			copyFileSync(join(repoRoot, launcher), script);
+			const src = join(dir, "packages", "coding-agent", "src");
+			mkdirSync(src, { recursive: true });
+			mkdirSync(join(dir, "dist"));
+			writeFileSync(join(dir, "package.json"), JSON.stringify({
+				name: "fixture", type: "module",
+				exports: { "volt-source": "./source.ts", default: "./dist/index.js" },
+			}));
+			writeFileSync(join(dir, "dist", "index.js"), 'export const value = "stale";');
+			writeFileSync(join(src, "cli.ts"), `import { value } from "fixture";
+console.log(JSON.stringify([value, process.argv.slice(2), process.env.OPENAI_API_KEY, process.env.VOLT_BACKGROUND_JOB_DIAGNOSTICS]));
+process.exitCode = 17;`);
+			const bash = launcher.endsWith(".sh");
+			const prefix = bash ? [script.replaceAll("\\", "/")] : ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script];
+			for (const value of ["before-edit", "after-edit"]) {
+				writeFileSync(join(dir, "source.ts"), `export const value: string = "${value}";`);
+				const result = spawnSync(bash ? "bash" : powerShell, [...prefix, "--no-env", "--name", "two words"], {
+					cwd: dirname(dir), encoding: "utf8", windowsHide: true,
+					env: {
+						PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, PATHEXT: process.env.PATHEXT,
+						HOME: dir, USERPROFILE: dir, OPENAI_API_KEY: "fixture", NODE_COMPILE_CACHE: join(dir, "cache"),
+					},
+				});
+				assert.equal(result.status, 17, result.error?.message || result.stderr || result.stdout);
+				assert.deepEqual(JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1)), [
+					value, ["--volt-test", "--name", "two words"], null, "1",
+				]);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+}
+
 test("batch source launcher forwards arguments, defaults diagnostics, and preserves failure exit", { skip: process.platform !== "win32" }, () => {
 	const directory = mkdtempSync(join(tmpdir(), "volt-source-batch-"));
 	try {
@@ -225,6 +269,6 @@ test("batch source launcher forwards arguments, defaults diagnostics, and preser
 		const result = spawnSync("cmd.exe", ["/d", "/s", "/c", `""${join(repoRoot, "volt-test.bat")}" --name "two words""`], { cwd: repoRoot, encoding: "utf8", env, windowsHide: true, windowsVerbatimArguments: true });
 		assert.equal(result.status, 17, result.stderr || result.stdout);
 		assert.match(result.stdout, /diagnostics:1/);
-		assert.match(result.stdout, /--name "two words"/);
+		assert.match(result.stdout, /--conditions=volt-source .*cli\.ts"? --volt-test --name "two words"/);
 	} finally { rmSync(directory, { recursive: true, force: true }); }
 });

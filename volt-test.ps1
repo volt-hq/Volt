@@ -71,8 +71,8 @@ if (-not $backgroundDiagnosticsWasSet) {
 }
 
 try {
-	$runnerPath = Join-Path $scriptDir "scripts/run-coding-agent-source.mjs"
-	& node $runnerPath @forwardArgs
+	$cliPath = Join-Path $scriptDir "packages/coding-agent/src/cli.ts"
+	& node --experimental-strip-types --conditions=volt-source $cliPath --volt-test @forwardArgs
 	$exitCode = $LASTEXITCODE
 } finally {
 	if (-not $backgroundDiagnosticsWasSet) {

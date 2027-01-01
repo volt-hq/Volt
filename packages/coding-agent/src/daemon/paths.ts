@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { getAgentDir } from "../config.ts";
+import { getAgentDir, getRuntimeDir } from "../config.ts";
 
 /** Unix domain socket paths are capped around 104 (macOS) / 108 (Linux) bytes. */
 const MAX_SOCKET_PATH_BYTES = 100;
@@ -25,7 +25,7 @@ interface WindowsControlSecret {
 function getWindowsNamedPipePath(agentDir: string): string {
 	const secret = getOrCreateWindowsControlSecret(agentDir);
 	const digest = createHash("sha256")
-		.update(agentDir.toLowerCase())
+		.update(getRuntimeDir(agentDir).toLowerCase())
 		.update("\0")
 		.update(secret.pipeSecret)
 		.digest("hex")
@@ -134,7 +134,7 @@ export interface DaemonPaths {
 }
 
 export function getDaemonDir(agentDir: string = getAgentDir()): string {
-	return join(agentDir, "daemon");
+	return join(getRuntimeDir(agentDir), "daemon");
 }
 
 export function getDaemonControlSecretPath(agentDir: string = getAgentDir()): string {
@@ -164,7 +164,7 @@ export function createDaemonControlSocketPath(agentDir: string = getAgentDir()):
 	if (process.platform !== "win32") {
 		return getDaemonSocketPath(agentDir);
 	}
-	const scope = createHash("sha256").update(agentDir.toLowerCase()).digest("hex").slice(0, 16);
+	const scope = createHash("sha256").update(getRuntimeDir(agentDir).toLowerCase()).digest("hex").slice(0, 16);
 	return `\\\\.\\pipe\\voltd-${scope}-${randomBytes(WINDOWS_PIPE_RANDOM_BYTES).toString("hex")}`;
 }
 
@@ -182,7 +182,7 @@ export function getDaemonSocketPath(agentDir: string = getAgentDir()): string {
 	if (Buffer.byteLength(defaultPath, "utf8") <= MAX_SOCKET_PATH_BYTES) {
 		return defaultPath;
 	}
-	return getFallbackSocketPath(agentDir);
+	return getFallbackSocketPath(getRuntimeDir(agentDir));
 }
 
 export function getDaemonPaths(agentDir: string = getAgentDir()): DaemonPaths {

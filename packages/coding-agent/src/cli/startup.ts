@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import type { ImageContent } from "@hansjm10/volt-ai";
 import chalk from "chalk";
-import { ENV_SESSION_DIR, expandTildePath } from "../config.ts";
+import { ENV_SESSION_DIR, expandTildePath, isDevelopmentRuntime } from "../config.ts";
 import type { AgentSessionDiagnostic } from "../core/agent-session-services.ts";
 import type { ExtensionDefinition } from "../core/extensions/types.ts";
 import { settingsJsonErrorText } from "../core/host/host-notices.ts";
@@ -58,17 +58,16 @@ export function resolveSessionDir(
 	parsed: Args,
 	settingsManager: Pick<SettingsManager, "getSessionDir">,
 ): string | undefined {
+	if (parsed.sessionDir) return normalizePath(parsed.sessionDir);
+	// A shared setting or inherited variable must not silently select installed history.
+	if (isDevelopmentRuntime) return undefined;
 	const envSessionDir = process.env[ENV_SESSION_DIR];
-	return (
-		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
-		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
-		settingsManager.getSessionDir()
-	);
+	return envSessionDir ? expandTildePath(envSessionDir) : settingsManager.getSessionDir();
 }
 
 /** Whether the user named the session store, in which case project trust cannot move it. */
 export function hasExplicitSessionDir(parsed: Args): boolean {
-	return Boolean(parsed.sessionDir) || Boolean(process.env[ENV_SESSION_DIR]);
+	return Boolean(parsed.sessionDir) || (!isDevelopmentRuntime && Boolean(process.env[ENV_SESSION_DIR]));
 }
 
 export async function prepareInitialMessage(
