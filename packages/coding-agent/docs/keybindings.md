@@ -256,6 +256,20 @@ Used inside the review tools selector (opened via `/review tools`).
 |--------|---------|-------------|
 | `app.reviewTools.toggle` | `space` | Toggle whether reviews may use the selected auxiliary tool |
 
+### Remote Access
+
+Used inside the remote control center (opened via `/remote`). Navigation between the entity rail and detail pane uses `tui.select.*` and `tui.focus.*`.
+
+| Keybinding id | Default | Description |
+|--------|---------|-------------|
+| `app.remote.pair` | `p` | Start phone pairing |
+| `app.remote.refresh` | `r` | Refresh daemon status |
+| `app.remote.keepAwake` | `k` | Toggle host keep-awake |
+| `app.remote.checkRelay` | `a` | Check relay access now when paused or expired |
+| `app.remote.revoke` | `x` | Revoke a paired device, allow a revoked device to re-pair, or unregister a workspace |
+| `app.remote.copy` | `c` | Copy the pairing ticket during pairing |
+| `app.remote.toggleQr` | `q` | Toggle between the pairing QR code and full verification details |
+
 ## Custom Configuration
 
 Create `~/.volt/agent/keybindings.json`:

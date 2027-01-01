@@ -61,6 +61,13 @@ export interface AppKeybindings {
 	"app.models.reorderUp": true;
 	"app.models.reorderDown": true;
 	"app.reviewTools.toggle": true;
+	"app.remote.pair": true;
+	"app.remote.refresh": true;
+	"app.remote.keepAwake": true;
+	"app.remote.checkRelay": true;
+	"app.remote.revoke": true;
+	"app.remote.copy": true;
+	"app.remote.toggleQr": true;
 	"app.questions.back": true;
 	"app.questions.skip": true;
 	"app.questions.notes": true;
@@ -221,6 +228,34 @@ export const KEYBINDINGS = {
 	"app.reviewTools.toggle": {
 		defaultKeys: "space",
 		description: "Toggle review tool selection",
+	},
+	"app.remote.pair": {
+		defaultKeys: "p",
+		description: "Start phone pairing in /remote",
+	},
+	"app.remote.refresh": {
+		defaultKeys: "r",
+		description: "Refresh daemon status in /remote",
+	},
+	"app.remote.keepAwake": {
+		defaultKeys: "k",
+		description: "Toggle host keep-awake in /remote",
+	},
+	"app.remote.checkRelay": {
+		defaultKeys: "a",
+		description: "Check relay access now in /remote",
+	},
+	"app.remote.revoke": {
+		defaultKeys: "x",
+		description: "Revoke device, allow re-pair, or unregister workspace in /remote",
+	},
+	"app.remote.copy": {
+		defaultKeys: "c",
+		description: "Copy pairing ticket in /remote",
+	},
+	"app.remote.toggleQr": {
+		defaultKeys: "q",
+		description: "Toggle pairing QR and verification details in /remote",
 	},
 	"app.questions.back": {
 		defaultKeys: "shift+tab",
