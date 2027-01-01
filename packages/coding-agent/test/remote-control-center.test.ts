@@ -1,4 +1,7 @@
 import { Buffer } from "node:buffer";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	type CellDimensions,
 	getCapabilities,
@@ -30,6 +33,8 @@ import type {
 	ControlRelayCredentialStatus,
 	ControlResponse,
 } from "../src/daemon/control-protocol.ts";
+import { startControlServer } from "../src/daemon/control-server.ts";
+import { createDaemonControlSocketPath, getDaemonPaths } from "../src/daemon/paths.ts";
 import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "../src/daemon/remote-tool-status.ts";
 import { ensureDaemonRunning, probeDaemon, waitForDaemonExit } from "../src/daemon/spawn.ts";
 import {
@@ -2790,6 +2795,184 @@ describe("RemoteControlCenterComponent", () => {
 		const regenResult = renderedText(regenComp, 120);
 		expect(regenResult).toContain("State regeneration failed: voltd must be fully stopped");
 		expect(toneOf(regenComp, "State regeneration failed", 120)).toBe("error");
+	});
+
+	it("sanitizes escape-only workspace names in workspace picker, keeps Revoke Y-position invariant on hover, avoids mid-row SGR resets, and keeps Confirm visible at 36x3", async () => {
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [
+					{ name: "\x1b]2;pwned\x07\u202e", path: "/tmp/evil" },
+					{ name: "volt", path: "/tmp/volt" },
+				],
+				clients: [
+					{
+						clientNodeId: "long-device-node",
+						label: "Jordan's Work iPhone 16 Pro Max Titanium",
+						pairedAtMs: Date.now() - 60_000,
+						lastSeenAtMs: Date.now(),
+						allowedTools: ["read"],
+						usesDefaultTools: false,
+						rpcGrant: RPC_GRANT,
+					},
+				],
+			}),
+		});
+		let rows = 36;
+		const component = new RemoteControlCenterComponent(backend, {
+			getTerminalRows: () => rows,
+			getCurrentWorkspaceName: () => "volt",
+			getCurrentWorkspacePath: () => "/tmp/volt",
+			getCurrentSessionId: () => "session-current",
+			requestRender: () => {},
+			copyText: async () => {},
+			onClose: () => {},
+		});
+		activeComponents.push(component);
+		await component.start();
+
+		// Escape-only workspace name normalizes to Unnamed workspace in workspace picker with zero OSC/BiDi leakage
+		component.handleInput("p");
+		selectAction(component, "Coding", 100);
+		const pickerRaw = component.render(100).lines.join("\n");
+		expect(pickerRaw).not.toContain("\x1b]2;");
+		expect(pickerRaw).not.toContain("\u202e");
+		expect(stripAnsi(pickerRaw)).toContain("Unnamed workspace");
+		component.handleInput("\x1b");
+		component.handleInput("\x1b");
+
+		// Selected rail row with truncated long device label has no embedded \x1b[0m before closing \x1b[49m
+		selectRailEntity(component, "Jordan's Work", 120);
+		const selectedRailLine = component
+			.render(120)
+			.lines.find((line) => stripAnsi(line).includes("› ") && stripAnsi(line).includes("Jordan's Work"));
+		expect(selectedRailLine).toBeDefined();
+		const [bgOpen] = theme.bg("selectedBg", "\0").split("\0") as [string, string];
+		const bgStart = selectedRailLine!.indexOf(bgOpen);
+		const firstReset = selectedRailLine!.indexOf("\x1b[0m", bgStart + bgOpen.length);
+		expect(bgStart).toBeGreaterThanOrEqual(0);
+		expect(firstReset).toBeGreaterThan(bgStart);
+		// The full 34-column rail cell precedes the first SGR reset (no mid-row reset at the ellipsis)
+		expect(visibleWidth(selectedRailLine!.slice(bgStart, firstReset))).toBe(34);
+
+		// Hovering `Revoke device…` in focused detail pane keeps its Y coordinate completely invariant
+		component.handleInput("\n"); // enter detail pane
+		const detailFrameBefore = component.render(120);
+		const revokeButtonBefore = getInlineButtons(detailFrameBefore).find((btn) =>
+			stripAnsi(detailFrameBefore.lines[btn.y] ?? "").includes("Revoke device…"),
+		);
+		expect(revokeButtonBefore).toBeDefined();
+		revokeButtonBefore!.onHover?.();
+		const detailFrameAfter = component.render(120);
+		const revokeButtonAfter = getInlineButtons(detailFrameAfter).find((btn) =>
+			stripAnsi(detailFrameAfter.lines[btn.y] ?? "").includes("Revoke device…"),
+		);
+		expect(revokeButtonAfter?.y).toBe(revokeButtonBefore!.y);
+
+		// At ultra-short 36x3 on confirm-revoke, moving Right to Confirm slices ActionBar around the focused row
+		component.handleInput("x");
+		rows = 3;
+		expect(renderedText(component, 36)).toContain("[ Cancel ]");
+		component.handleInput("\x1b[C");
+		expect(renderedText(component, 36)).toContain("[ Confirm revoke ]");
+	});
+
+	it("preserves event socket on benign pair_cancel not_found, closes on cancel_failed, and gates state regeneration on not-running", async () => {
+		const tempAgentDir = mkdtempSync(join(tmpdir(), "volt-remote-backend-test-"));
+		const socketPath = createDaemonControlSocketPath(tempAgentDir);
+		const daemonPaths = getDaemonPaths(tempAgentDir);
+		writeFileSync(daemonPaths.statePath, "{corrupt json\n");
+
+		let cancelMode: "not_found" | "cancel_failed" = "not_found";
+		const cancelRequests: string[] = [];
+		const server = await startControlServer({
+			socketPath,
+			version: "0.80.0-test",
+			handlers: {
+				onRequest(connection, request) {
+					if (request.type === "status") {
+						connection.send({ ...status(), id: request.id });
+						return;
+					}
+					if (request.type === "pair_request") {
+						connection.send({
+							type: "pair_started",
+							id: request.id,
+							requestId: `req-${cancelRequests.length + 1}`,
+						});
+						return;
+					}
+					if (request.type === "pair_cancel") {
+						cancelRequests.push(request.requestId);
+						connection.send({
+							type: "error",
+							id: request.id,
+							code: cancelMode,
+							message: cancelMode,
+						});
+					}
+				},
+			},
+		});
+
+		let probeState: "healthy" | "protocol-mismatch" | "not-running" = "protocol-mismatch";
+		const backend = createRemoteControlBackend(
+			{
+				ensure: async () => ({ healthy: true, state: "healthy", socketPath, spawned: false }),
+				probe: async () =>
+					probeState === "healthy"
+						? { healthy: true, state: "healthy", socketPath }
+						: { healthy: false, state: probeState, socketPath },
+				waitForExit: async () => "exited",
+			},
+			tempAgentDir,
+		);
+		const receivedEvents: ControlEvent[] = [];
+		const unsubscribe = backend.subscribeEvents((event) => receivedEvents.push(event));
+
+		try {
+			// Live daemon with protocol-mismatch does NOT inspect state.json or offer destructive regeneration
+			const mismatchSnap = await backend.load();
+			expect(mismatchSnap).toEqual({ kind: "offline", state: "protocol-mismatch" });
+
+			// Stopped daemon DOES inspect state.json and surface invalidState
+			probeState = "not-running";
+			const stoppedSnap = await backend.load();
+			expect(stoppedSnap.kind).toBe("offline");
+			if (stoppedSnap.kind === "offline") {
+				expect(stoppedSnap.invalidState?.path).toBe(daemonPaths.statePath);
+			}
+
+			// Benign pair_cancel `not_found` keeps the control socket alive for keep_awake_changed events
+			probeState = "healthy";
+			const handle1 = await backend.beginPairing("volt", "coding", () => {});
+			handle1.dispose();
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			expect(cancelRequests).toEqual(["req-1"]);
+			server.broadcast({
+				type: "keep_awake_changed",
+				keepAwake: { enabled: true, state: "active", method: "test" },
+			});
+			await new Promise((resolve) => setTimeout(resolve, 60));
+			expect(receivedEvents).toContainEqual({
+				type: "keep_awake_changed",
+				keepAwake: { enabled: true, state: "active", method: "test" },
+			});
+
+			// Unexpected `cancel_failed` closes the control socket cleanly and reconnects on next load()
+			cancelMode = "cancel_failed";
+			const handle2 = await backend.beginPairing("volt", "coding", () => {});
+			handle2.dispose();
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			expect(cancelRequests).toEqual(["req-1", "req-2"]);
+			const reloaded = await backend.load();
+			expect(reloaded.kind).toBe("online");
+		} finally {
+			unsubscribe();
+			await backend.close();
+			await server.close();
+			rmSync(tempAgentDir, { recursive: true, force: true });
+		}
 	});
 });
 

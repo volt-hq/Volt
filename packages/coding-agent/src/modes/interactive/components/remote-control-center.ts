@@ -52,6 +52,7 @@ import {
 	currentSpinnerFrame,
 	deriveRemoteCapabilities,
 	displayClientLabel,
+	displayWorkspaceName,
 	makeFooterButton,
 	type NoticeTone,
 	sanitizeTerminalText,
@@ -81,7 +82,7 @@ export interface RemoteControlCenterOptions {
 type OnlineModal =
 	| { kind: "access-picker"; controller: PickerModalController }
 	| { kind: "workspace-picker"; access: IrohRemoteAccessPresetName; controller: PickerModalController }
-	| { kind: "confirm-credential-reset"; controller: ConfirmDialogController }
+	| { kind: "confirm-credential-reset"; dirty: boolean; controller: ConfirmDialogController }
 	| {
 			kind: "confirm-recover";
 			workspaceName: string;
@@ -125,6 +126,8 @@ export class RemoteControlCenterComponent implements Component {
 	private keepAwakeOp = 0;
 	private keepAwakeInFlight = false;
 	private keepAwakePendingNotice: string | undefined;
+	private keepAwakeEventSeq = 0;
+	private latestKeepAwake: ControlKeepAwakeStatus | undefined;
 	private accessUpdateOp = 0;
 	private accessUpdateInFlight = false;
 	private accessUpdatePendingNotice: string | undefined;
@@ -219,9 +222,11 @@ export class RemoteControlCenterComponent implements Component {
 
 	private syncTimers(): void {
 		if (this.disposed) return;
+		const visibleInlinePending =
+			this.screen.kind === "online" && this.screen.modal === undefined && this.currentPendingNotice() !== undefined;
 		const animating =
 			this.screen.kind === "loading" ||
-			this.currentPendingNotice() !== undefined ||
+			visibleInlinePending ||
 			(this.screen.kind === "online" &&
 				this.screen.modal?.kind === "pairing" &&
 				(this.screen.modal.phase === "starting" ||
@@ -268,15 +273,21 @@ export class RemoteControlCenterComponent implements Component {
 
 	private onDaemonEvent(event: ControlEvent): void {
 		if (this.disposed) return;
-		if (event.type === "keep_awake_changed" && this.screen.kind === "online") {
-			this.screen = {
-				...this.screen,
-				status: { ...this.screen.status, keepAwake: event.keepAwake },
-			};
-			this.options.requestRender();
+		if (event.type === "keep_awake_changed") {
+			this.keepAwakeEventSeq += 1;
+			this.latestKeepAwake = event.keepAwake;
+			if (this.screen.kind === "online") {
+				this.screen = {
+					...this.screen,
+					status: { ...this.screen.status, keepAwake: event.keepAwake },
+				};
+				this.options.requestRender();
+			}
 			return;
 		}
 		if (event.type === "daemon_shutdown") {
+			this.keepAwakeEventSeq += 1;
+			this.latestKeepAwake = undefined;
 			this.beginScreenEpoch();
 			this.disposePairing();
 			this.screen = {
@@ -412,7 +423,7 @@ export class RemoteControlCenterComponent implements Component {
 
 		if (this.screen.kind === "online" && this.screen.modal !== undefined) {
 			const modal = this.screen.modal;
-			if (modal.kind === "confirm-credential-reset") {
+			if (modal.kind === "confirm-credential-reset" && modal.dirty) {
 				void this.refresh();
 				return;
 			}
@@ -576,6 +587,7 @@ export class RemoteControlCenterComponent implements Component {
 			...this.screen,
 			modal: {
 				kind: "confirm-credential-reset",
+				dirty: error !== undefined,
 				controller: new ConfirmDialogController(
 					spec,
 					() => this.handleCancel(),
@@ -713,7 +725,7 @@ export class RemoteControlCenterComponent implements Component {
 			const suffixes: string[] = [];
 			if (ws.name === currentWorkspace?.name) suffixes.push("current");
 			if (ws.toolsBlocked) suffixes.push("tools blocked");
-			const safeName = sanitizeTerminalText(ws.name);
+			const safeName = displayWorkspaceName(ws.name);
 			return {
 				value: ws.name,
 				label: suffixes.length > 0 ? `${safeName} (${suffixes.join(", ")})` : safeName,
@@ -787,6 +799,19 @@ export class RemoteControlCenterComponent implements Component {
 	// Backend Actions
 	// ============================================================================
 
+	/** Load daemon snapshot and overlay any `keep_awake_changed` event received while `load()` was in flight. */
+	private async loadSnapshot(): Promise<RemoteControlSnapshot> {
+		const seqBefore = this.keepAwakeEventSeq;
+		const snapshot = await this.backend.load(this.options.getCurrentSessionId());
+		if (snapshot.kind === "online" && this.keepAwakeEventSeq !== seqBefore && this.latestKeepAwake !== undefined) {
+			return {
+				kind: "online",
+				status: { ...snapshot.status, keepAwake: this.latestKeepAwake },
+			};
+		}
+		return snapshot;
+	}
+
 	private applySnapshot(
 		snapshot: RemoteControlSnapshot,
 		notice?: { text: string; tone?: NoticeTone },
@@ -820,7 +845,7 @@ export class RemoteControlCenterComponent implements Component {
 		this.screen = { kind: "loading", label: "Refreshing remote access…" };
 		this.syncTimers();
 		this.options.requestRender();
-		const snapshot = await this.backend.load(this.options.getCurrentSessionId());
+		const snapshot = await this.loadSnapshot();
 		if (this.disposed || epoch !== this.screenEpoch) return;
 		this.applySnapshot(snapshot, notice === undefined ? undefined : { text: notice, tone: noticeTone });
 	}
@@ -841,7 +866,7 @@ export class RemoteControlCenterComponent implements Component {
 		try {
 			const result = await options.action();
 			if (this.disposed || epoch !== this.screenEpoch) return;
-			const snapshot = await this.backend.load(this.options.getCurrentSessionId());
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || epoch !== this.screenEpoch) return;
 			if (result.resetEntityToStatus && snapshot.kind === "online") {
 				this.masterDetail.setSelectedEntityToStatus(snapshot.status);
@@ -853,7 +878,7 @@ export class RemoteControlCenterComponent implements Component {
 		} catch (error) {
 			if (this.disposed || epoch !== this.screenEpoch) return;
 			const message = error instanceof Error ? error.message : String(error);
-			const snapshot = await this.backend.load(this.options.getCurrentSessionId());
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || epoch !== this.screenEpoch) return;
 			const formattedError = options.errorPrefix ? `${options.errorPrefix}: ${message}` : message;
 			const fallbackNotice = options.onlineFallbackNotice?.();
@@ -962,14 +987,17 @@ export class RemoteControlCenterComponent implements Component {
 		if (this.disposed || this.screen.kind !== "online" || this.keepAwakeInFlight) return;
 		const nextEnabled = !this.screen.status.keepAwake.enabled;
 		const op = ++this.keepAwakeOp;
+		const seqBefore = this.keepAwakeEventSeq;
 		this.keepAwakeInFlight = true;
 		this.keepAwakePendingNotice = nextEnabled ? "Enabling keep-awake…" : "Disabling keep-awake…";
 		this.masterDetail.revealTopNotice();
 		this.syncTimers();
 		this.options.requestRender();
 		try {
-			const keepAwake: ControlKeepAwakeStatus = await this.backend.setKeepAwake(nextEnabled);
+			const rpcResult: ControlKeepAwakeStatus = await this.backend.setKeepAwake(nextEnabled);
 			if (this.disposed || op !== this.keepAwakeOp) return;
+			const keepAwake =
+				this.keepAwakeEventSeq > seqBefore && this.latestKeepAwake !== undefined ? this.latestKeepAwake : rpcResult;
 			this.keepAwakeInFlight = false;
 			this.keepAwakePendingNotice = undefined;
 			if (this.screen.kind === "online") {
@@ -988,15 +1016,26 @@ export class RemoteControlCenterComponent implements Component {
 			}
 		} catch (error) {
 			if (this.disposed || op !== this.keepAwakeOp) return;
+			const message = `Keep-awake update failed: ${error instanceof Error ? error.message : String(error)}`;
+			const snapshot = await this.loadSnapshot();
+			if (this.disposed || op !== this.keepAwakeOp) return;
 			this.keepAwakeInFlight = false;
 			this.keepAwakePendingNotice = undefined;
+			if (snapshot.kind === "offline") {
+				this.beginScreenEpoch();
+				this.disposePairing();
+				this.applySnapshot(snapshot, undefined, { offlineError: message });
+				return;
+			}
 			if (this.screen.kind === "online") {
+				this.masterDetail.reconcile(snapshot.status);
+				this.masterDetail.revealTopNotice();
 				this.screen = {
 					...this.screen,
-					notice: `Keep-awake update failed: ${error instanceof Error ? error.message : String(error)}`,
+					status: snapshot.status,
+					notice: message,
 					noticeTone: "error",
 				};
-				this.masterDetail.revealTopNotice();
 			}
 		}
 		this.syncTimers();
@@ -1037,17 +1076,23 @@ export class RemoteControlCenterComponent implements Component {
 					notice: `Updated ${displayClientLabel(updated.label)} to ${label} (rev ${updated.rpcGrant.revision}).`,
 					noticeTone: "success",
 				};
-				this.masterDetail.setDetailSelectedKey(`preset:${preset}`);
+				if (this.masterDetail.isViewingDevice(clientNodeId)) {
+					this.masterDetail.setDetailSelectedKey(`preset:${preset}`);
+				}
 				this.masterDetail.revealTopNotice();
 			}
 		} catch (error) {
 			if (this.disposed || op !== this.accessUpdateOp) return;
+			this.accessUpdatePendingNotice = "Refreshing device permissions…";
+			this.options.requestRender();
+			const isConflict = error instanceof RemoteControlRequestError && error.code === "revision_conflict";
+			const snapshot = await this.loadSnapshot();
+			if (this.disposed || op !== this.accessUpdateOp) return;
 			this.accessUpdateInFlight = false;
 			this.accessUpdatePendingNotice = undefined;
-			const isConflict = error instanceof RemoteControlRequestError && error.code === "revision_conflict";
-			const snapshot = await this.backend.load(this.options.getCurrentSessionId());
-			if (this.disposed || op !== this.accessUpdateOp) return;
 			if (snapshot.kind === "offline") {
+				this.beginScreenEpoch();
+				this.disposePairing();
 				this.applySnapshot(snapshot);
 				return;
 			}
@@ -1282,7 +1327,7 @@ export class RemoteControlCenterComponent implements Component {
 		try {
 			await this.backend.resetRelayCredential();
 			if (this.disposed || epoch !== this.screenEpoch) return;
-			const snapshot = await this.backend.load(this.options.getCurrentSessionId());
+			const snapshot = await this.loadSnapshot();
 			if (this.disposed || epoch !== this.screenEpoch) return;
 			if (snapshot.kind === "offline") {
 				this.applySnapshot(snapshot, undefined, { offlineKey: "refresh" });
@@ -1333,7 +1378,7 @@ export class RemoteControlCenterComponent implements Component {
 			checkError = error;
 		}
 		if (this.disposed || epoch !== this.screenEpoch) return;
-		const snapshot = await this.backend.load(this.options.getCurrentSessionId());
+		const snapshot = await this.loadSnapshot();
 		if (this.disposed || epoch !== this.screenEpoch) return;
 		if (snapshot.kind === "offline") {
 			this.applySnapshot(snapshot);

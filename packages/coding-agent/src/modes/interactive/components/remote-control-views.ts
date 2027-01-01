@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import {
 	type ActionItem,
+	buildInlineRow,
 	concatRenderFrames,
 	createRenderFrame,
 	type InlineButton,
@@ -9,6 +10,7 @@ import {
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
 	mapRenderFrameLines,
+	padRenderFrameRows,
 	prefixRenderFrame,
 	type RenderFrame,
 	STATE_GLYPHS,
@@ -17,6 +19,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	withInlineButtons,
+	wrapInlineRows,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import {
@@ -179,20 +182,17 @@ export function displayClientLabel(label: string | undefined): string {
 	return sanitizeTerminalText(label ?? "").trim() || "Unnamed phone";
 }
 
+/** Sanitize a workspace name first so escape-only names fall back to `"Unnamed workspace"`. */
+export function displayWorkspaceName(name: string | undefined): string {
+	return sanitizeTerminalText(name ?? "").trim() || "Unnamed workspace";
+}
+
 export function abbreviatedId(value: string, width = 12): string {
 	return value.length <= width ? value : `${value.slice(0, Math.max(4, width - 1))}…`;
 }
 
 export function formatWorkerClients(clients: { readonly local: number; readonly remote: number }): string {
 	return `${clients.local} terminal${clients.local === 1 ? "" : "s"}, ${clients.remote} phone${clients.remote === 1 ? "" : "s"} attached`;
-}
-
-export function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
-	return status.relayCredential?.state === "expired" || status.relayCredential?.state === "subscription_inactive";
-}
-
-export function supportsSafePairing(status: RemoteStatus): boolean {
-	return isRemoteTransportPairingAvailable(status.remoteTransport) && status.relayEnvironment?.move !== "restart";
 }
 
 export function workspaceForPath(status: RemoteStatus, path: string): ControlWorkspaceStatus | undefined {
@@ -203,7 +203,7 @@ export function workspaceForPath(status: RemoteStatus, path: string): ControlWor
 			const pathFromWorkspace = relative(workspacePath, currentPath);
 			return pathFromWorkspace === "" || (!pathFromWorkspace.startsWith("..") && !isAbsolute(pathFromWorkspace));
 		})
-		.sort((left, right) => right.path.length - left.path.length)[0];
+		.sort((left, right) => resolve(right.path).length - resolve(left.path).length)[0];
 }
 
 export function resolveCurrentWorkspace(
@@ -224,7 +224,8 @@ export function deriveRemoteCapabilities(
 ): RemoteCapabilities {
 	const sharedWorkspaces = status.workspaces.filter((workspace) => !workspace.localOnly);
 	const currentWorkspace = resolveCurrentWorkspace(status, currentWorkspaceName, currentWorkspacePath);
-	const transportPairingReady = supportsSafePairing(status);
+	const transportPairingReady =
+		isRemoteTransportPairingAvailable(status.remoteTransport) && status.relayEnvironment?.move !== "restart";
 	const canPair = transportPairingReady && sharedWorkspaces.length > 0;
 	let pairingDisabledReason: string | undefined;
 	if (!transportPairingReady) {
@@ -235,13 +236,15 @@ export function deriveRemoteCapabilities(
 				? "Pairing needs a shared workspace (existing workspaces are local-only; register a directory to share it)."
 				: "Pairing needs a registered workspace.";
 	}
+	const needsRelayRecovery =
+		status.relayCredential?.state === "expired" || status.relayCredential?.state === "subscription_inactive";
 	return {
 		sharedWorkspaces,
 		currentWorkspace,
 		transportPairingReady,
 		canPair,
 		pairingDisabledReason,
-		needsRelayRecovery: relayAccessNeedsRecovery(status),
+		needsRelayRecovery,
 	};
 }
 
@@ -334,6 +337,10 @@ export function entityKey(entity: SelectedEntity): string {
 }
 
 export function padToWidth(styled: string, width: number): string {
+	const currentWidth = visibleWidth(styled);
+	if (currentWidth <= width) {
+		return currentWidth === width ? styled : `${styled}${" ".repeat(width - currentWidth)}`;
+	}
 	const fitted = truncateToWidth(styled, width, "");
 	const gap = Math.max(0, width - visibleWidth(fitted));
 	return gap === 0 ? fitted : `${fitted}${" ".repeat(gap)}`;
@@ -348,6 +355,33 @@ export function makeFooterButton(key: string, label: string, onPress: () => void
 	};
 }
 
+/**
+ * Render a multi-button footer row (1 row when `singleRow` is true, up to 2 wrapped
+ * rows otherwise) while guaranteeing `closeItem` (`Close` / `Back` / `Cancel` / `Overview`)
+ * is promoted first whenever `normalOrder` would clip or drop it.
+ */
+export function renderFooterFrame(
+	actionItems: readonly InlineRowItem[],
+	closeItem: InlineRowItem,
+	width: number,
+	singleRow: boolean,
+	prefix?: string,
+): RenderFrame {
+	const normalOrder = [...actionItems, closeItem];
+	const rowOptions = prefix === undefined ? undefined : { prefix };
+	if (singleRow) {
+		const prefixCols = prefix ? visibleWidth(prefix) : 0;
+		const totalCols =
+			prefixCols + normalOrder.reduce((sum, item, idx) => sum + (idx > 0 ? 2 : 0) + visibleWidth(item.text), 0);
+		return totalCols <= width
+			? buildInlineRow(normalOrder, width, rowOptions)
+			: buildInlineRow([closeItem, ...actionItems], width, rowOptions);
+	}
+	const wrapped = wrapInlineRows(normalOrder, width, rowOptions);
+	if (wrapped.lines.length <= 2) return wrapped;
+	return sliceRenderFrame(wrapInlineRows([closeItem, ...actionItems], width, rowOptions), 0, 2);
+}
+
 export function statusSummaryBadge(status: RemoteStatus, compact = false): { text: string; tone: RowTone } {
 	const relay = status.relayCredential;
 	const stateLabel =
@@ -358,10 +392,15 @@ export function statusSummaryBadge(status: RemoteStatus, compact = false): { tex
 					? RELAY_CREDENTIAL_DETAILS[relay.state].shortLabel
 					: RELAY_CREDENTIAL_DETAILS[relay.state].label
 				: "Ready";
-	const unavailable = status.remoteTransport?.state !== "ready" || (relay !== undefined && relay.state !== "active");
+	const tone: RowTone =
+		status.remoteTransport?.state !== "ready"
+			? "warning"
+			: relay && relay.state !== "active"
+				? RELAY_CREDENTIAL_DETAILS[relay.state].tone
+				: "muted";
 	return {
 		text: `${stateLabel} · ${status.phoneConnections} phone${status.phoneConnections === 1 ? "" : "s"}`,
-		tone: unavailable ? "warning" : "muted",
+		tone,
 	};
 }
 
@@ -376,7 +415,7 @@ export function detailPaneTitle(status: RemoteStatus, entity: SelectedEntity): s
 		const client = status.revokedClients.find((c) => c.clientNodeId === entity.clientNodeId);
 		return `Revoked Device · ${displayClientLabel(client?.label)}`;
 	}
-	return `Workspace · ${sanitizeTerminalText(entity.name)}`;
+	return `Workspace · ${displayWorkspaceName(entity.name)}`;
 }
 
 export function expandWrappedRows(rows: readonly DisplayRow[], width: number): DisplayRow[] {
@@ -416,20 +455,23 @@ export function renderDisplayRow(
 	if (row.badge && width >= 18) {
 		const span = maxBadgeSpan !== undefined ? Math.min(width, maxBadgeSpan) : width;
 		const safeBadge = sanitizeTerminalText(row.badge);
-		const badgeWidth = visibleWidth(safeBadge);
+		const maxBadgeCols = Math.max(4, Math.floor(span * 0.42));
+		const fittedBadge = sanitizeText(truncateToWidth(safeBadge, maxBadgeCols, "…"));
+		const badgeWidth = visibleWidth(fittedBadge);
 		const maxLeft = Math.max(1, span - badgeWidth - 1);
-		const leftFitted = truncateToWidth(`${marker}${safeText}`, maxLeft, "…");
+		const leftFitted = sanitizeText(truncateToWidth(`${marker}${safeText}`, maxLeft, "…"));
 		const gap = Math.max(1, span - visibleWidth(leftFitted) - badgeWidth);
 		const leftStyled = theme.fg(color, leftFitted);
-		const badgeStyled = theme.fg(row.badgeTone ?? "muted", safeBadge);
+		const badgeStyled = theme.fg(row.badgeTone ?? "muted", fittedBadge);
 		content = `${leftStyled}${" ".repeat(gap)}${badgeStyled}`;
 	} else {
-		content = theme.fg(color, truncateToWidth(`${marker}${safeText}`, width, width > 1 ? "…" : ""));
+		const fitted = sanitizeText(truncateToWidth(`${marker}${safeText}`, width, width > 1 ? "…" : ""));
+		content = theme.fg(color, fitted);
 	}
 	if (selected && activePane) {
 		return theme.bg("selectedBg", padToWidth(content, width));
 	}
-	return truncateToWidth(content, width, "");
+	return visibleWidth(content) <= width ? content : truncateToWidth(content, width, "");
 }
 
 /** Render a non-interactive static list of `DisplayRow`s without allocating a `ListWindow`. */
@@ -511,9 +553,9 @@ export function wrapBorderedFrame(options: {
 
 	if (tiny || safeWidth < 12 || safeHeight < 5) {
 		const maxRight = safeWidth >= 16 ? Math.max(0, Math.floor(safeWidth * 0.45)) : 0;
-		const fittedRight = safeRight && maxRight > 0 ? truncateToWidth(safeRight, maxRight, "…") : "";
+		const fittedRight = safeRight && maxRight > 0 ? sanitizeText(truncateToWidth(safeRight, maxRight, "…")) : "";
 		const maxTitle = Math.max(1, safeWidth - (fittedRight ? visibleWidth(fittedRight) + 1 : 0));
-		const fittedTitle = truncateToWidth(safeTitle, maxTitle, safeWidth > 1 ? "…" : "");
+		const fittedTitle = sanitizeText(truncateToWidth(safeTitle, maxTitle, safeWidth > 1 ? "…" : ""));
 		const rawHeader = fittedRight
 			? `${theme.bold(theme.fg("accent", fittedTitle))} ${theme.fg(rightTone, fittedRight)}`
 			: theme.bold(theme.fg("accent", fittedTitle));
@@ -539,11 +581,11 @@ export function wrapBorderedFrame(options: {
 
 	// Top border: fit rightBadge first, then title, so the closing `─╮` corner is never clipped.
 	const maxBadge = Math.max(0, Math.floor((safeWidth - 10) * 0.5));
-	const fittedBadge = safeRight ? truncateToWidth(safeRight, maxBadge, "…") : "";
+	const fittedBadge = safeRight ? sanitizeText(truncateToWidth(safeRight, maxBadge, "…")) : "";
 	const badgePart = fittedBadge ? ` ${fittedBadge} ` : "";
 	const badgeTailWidth = visibleWidth(badgePart) + (badgePart ? 1 : 0);
 	const maxTitle = Math.max(4, safeWidth - 6 - badgeTailWidth);
-	const leftTitle = `─ ${truncateToWidth(safeTitle, maxTitle, "…")} `;
+	const leftTitle = `─ ${sanitizeText(truncateToWidth(safeTitle, maxTitle, "…"))} `;
 	const leftTitleWidth = visibleWidth(leftTitle);
 	const hasTopJunction =
 		dividerColumn !== undefined &&
@@ -594,8 +636,7 @@ export function frameHorizontal(
 export function padFrameToHeight(frame: RenderFrame, targetHeight: number): RenderFrame {
 	if (targetHeight <= 0) return createRenderFrame([]);
 	if (frame.lines.length >= targetHeight) return sliceRenderFrame(frame, 0, targetHeight);
-	const missing = targetHeight - frame.lines.length;
-	return concatRenderFrames([frame, createRenderFrame(Array.from({ length: missing }, () => ""))]);
+	return padRenderFrameRows(frame, 0, targetHeight - frame.lines.length);
 }
 
 // ============================================================================
@@ -669,11 +710,19 @@ export function buildRailRows(
 	if (status.revokedClients.length > 0) {
 		rows.push({ text: "" });
 		rows.push({ text: `REVOKED (${status.revokedClients.length})`, tone: "accent" });
+		const revokedLabelCounts = new Map<string, number>();
+		for (const client of status.revokedClients) {
+			const base = displayClientLabel(client.label);
+			revokedLabelCounts.set(base, (revokedLabelCounts.get(base) ?? 0) + 1);
+		}
 		for (const client of status.revokedClients) {
 			const approved = client.rePairApprovedAtMs !== undefined;
+			const base = displayClientLabel(client.label);
+			const displayLabel =
+				(revokedLabelCounts.get(base) ?? 0) > 1 ? `${base} · ${client.clientNodeId.slice(0, 4)}` : base;
 			rows.push({
 				key: entityKey({ kind: "revoked", clientNodeId: client.clientNodeId }),
-				text: `${approved ? STATE_GLYPHS.done : STATE_GLYPHS.failed} ${displayClientLabel(client.label)}`,
+				text: `${approved ? STATE_GLYPHS.done : STATE_GLYPHS.failed} ${displayLabel}`,
 				badge: approved ? "re-pair" : "revoked",
 				badgeTone: approved ? "success" : "warning",
 				tone: approved ? "success" : "warning",
@@ -704,7 +753,7 @@ export function buildRailRows(
 					: STATE_GLYPHS.skipped;
 			rows.push({
 				key: entityKey({ kind: "workspace", name: workspace.name }),
-				text: `${glyph} ${workspace.name}`,
+				text: `${glyph} ${displayWorkspaceName(workspace.name)}`,
 				...(badge ? { badge: badge.text, badgeTone: badge.tone } : {}),
 				tone: workspace.toolsBlocked ? "warning" : isCurrent ? "accent" : "text",
 				onPress: () => onSelectEntity({ kind: "workspace", name: workspace.name }),
@@ -718,7 +767,7 @@ export function buildRailRows(
 		status.remotePolicy.toolsBlockedBy.length > 0 || status.workspaces.some((w) => w.toolsBlocked);
 	rows.push({
 		key: entityKey({ kind: "diagnostics" }),
-		text: `${hasPolicyWarning ? `${STATE_GLYPHS.pending} ` : ""}Policy & Workers (${status.workers.length})`,
+		text: `${hasPolicyWarning ? STATE_GLYPHS.pending : STATE_GLYPHS.done} Policy & Workers (${status.workers.length})`,
 		badge: width >= 30 ? (hasPolicyWarning ? "warning" : `${status.workers.length}`) : undefined,
 		badgeTone: hasPolicyWarning ? "warning" : "muted",
 		tone: hasPolicyWarning ? "warning" : "text",
@@ -733,7 +782,7 @@ export function describeCurrentDirRegistration(
 	currentPath: string,
 ): { actionLabel?: string; hint?: string } {
 	const resolvedCurrent = resolve(currentPath);
-	const exact = status.workspaces.find((workspace) => resolve(workspace.path) === resolvedCurrent);
+	const exact = status.workspaces.find((workspace) => relative(resolve(workspace.path), resolvedCurrent) === "");
 	if (exact) {
 		if (exact.localOnly) {
 			return {
@@ -1016,15 +1065,8 @@ export function buildDeviceDetailRows(
 		rows.push({ text: `    ${details.description}`, tone: "dim", wrap: true });
 	}
 
-	if (detailSelectedKey.startsWith("preset:")) {
-		const target = detailSelectedKey.slice("preset:".length);
-		if (isIrohRemoteAccessPresetName(target)) {
-			rows.push({ text: "" });
-			rows.push({ text: `PREVIEW (${ACCESS_PRESET_DETAILS[target].label})`, tone: "accent" });
-			rows.push({ text: formatPresetDiff(client, target), tone: "muted", wrap: true });
-		}
-	}
-
+	// Render ACTIONS above PREVIEW so hovering across presets or onto `Revoke device…`
+	// never changes the Y position of any interactive row.
 	rows.push({ text: "" });
 	rows.push({ text: "ACTIONS", tone: "accent" });
 	const revokeKey = width >= 48 ? primaryKeyText("app.remote.revoke") || undefined : undefined;
@@ -1036,6 +1078,15 @@ export function buildDeviceDetailRows(
 		tone: "error",
 		onPress: () => callbacks.onOpenRevoke(client.clientNodeId),
 	});
+
+	if (detailSelectedKey.startsWith("preset:")) {
+		const target = detailSelectedKey.slice("preset:".length);
+		if (isIrohRemoteAccessPresetName(target)) {
+			rows.push({ text: "" });
+			rows.push({ text: `PREVIEW (${ACCESS_PRESET_DETAILS[target].label})`, tone: "accent" });
+			rows.push({ text: formatPresetDiff(client, target), tone: "muted", wrap: true });
+		}
+	}
 
 	return rows;
 }
@@ -1114,7 +1165,7 @@ export function buildWorkspaceDetailRows(
 	const workspaceWorkers = status.workers.filter((worker) => worker.workspaceName === workspace.name);
 	const rows: DisplayRow[] = [
 		{
-			text: `Workspace · ${workspace.name}`,
+			text: `Workspace · ${displayWorkspaceName(workspace.name)}`,
 			badge: workspace.toolsBlocked
 				? "tools blocked"
 				: workspace.localOnly
@@ -1237,7 +1288,7 @@ export function buildDiagnosticsDetailRows(
 			const isCurrent = worker === currentWorker;
 			const sessions = worker.sessionIds.map((id) => abbreviatedId(id, width < 60 ? 10 : 18)).join(", ");
 			rows.push({
-				text: `${isCurrent ? "Current · " : ""}${worker.workspaceName}/${sessions} · pid ${worker.pid} · ${worker.state} · opened by ${worker.origin} · ${formatWorkerClients(worker.clients)}`,
+				text: `${isCurrent ? "Current · " : ""}${displayWorkspaceName(worker.workspaceName)}/${sessions} · pid ${worker.pid} · ${worker.state} · opened by ${worker.origin} · ${formatWorkerClients(worker.clients)}`,
 				tone: isCurrent ? "accent" : "text",
 				wrap: true,
 			});
@@ -1402,7 +1453,7 @@ export function buildConfirmUnregisterSpec(
 		tone: "warning",
 		bodyRows: [
 			{ text: "UNREGISTER WORKSPACE", tone: "warning" },
-			{ text: workspaceName, tone: "text" },
+			{ text: displayWorkspaceName(workspaceName), tone: "text" },
 			...(workspace ? [{ text: workspace.path, tone: "dim" as RowTone, wrap: true }] : []),
 			{ text: "" },
 			{

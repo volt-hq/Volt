@@ -101,6 +101,8 @@ export class ActionBar implements Component, Focusable {
 		const enabled = this.props.actions.filter((action) => !action.disabled);
 		if (enabled.length === 0) return;
 		const index = enabled.findIndex((action) => action.id === this.selectedId);
-		this.selectedId = enabled[(index + direction + enabled.length) % enabled.length]!.id;
+		const nextIndex =
+			index < 0 ? (direction > 0 ? 0 : enabled.length - 1) : (index + direction + enabled.length) % enabled.length;
+		this.selectedId = enabled[nextIndex]!.id;
 	}
 }

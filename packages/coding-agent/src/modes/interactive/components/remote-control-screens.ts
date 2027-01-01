@@ -3,6 +3,7 @@ import {
 	buildInlineRow,
 	concatRenderFrames,
 	createRenderFrame,
+	getInlineButtons,
 	getKeybindings,
 	HStack,
 	type InlineRowItem,
@@ -11,7 +12,6 @@ import {
 	type RenderFrame,
 	type SelectList,
 	sliceRenderFrame,
-	wrapInlineRows,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { TUI_SEMANTIC_THEME } from "../ui-node/semantic-theme.ts";
@@ -38,6 +38,7 @@ import {
 	makeFooterButton,
 	type NoticeTone,
 	RELAY_CREDENTIAL_DETAILS,
+	renderFooterFrame,
 	renderRowListFrame,
 	renderStaticRowsFrame,
 	type SelectedEntity,
@@ -61,7 +62,7 @@ export interface OfflineScreenCallbacks {
 }
 
 export class OfflineScreenController {
-	private snapshot: Extract<RemoteControlSnapshot, { kind: "offline" }>;
+	private readonly snapshot: Extract<RemoteControlSnapshot, { kind: "offline" }>;
 	private readonly callbacks: OfflineScreenCallbacks;
 	private readonly listWindow = new ListWindow();
 	private selectedKey: string;
@@ -81,13 +82,6 @@ export class OfflineScreenController {
 
 	getSnapshot(): Extract<RemoteControlSnapshot, { kind: "offline" }> {
 		return this.snapshot;
-	}
-
-	setSnapshot(snapshot: Extract<RemoteControlSnapshot, { kind: "offline" }>, preferredKey?: string): void {
-		this.snapshot = snapshot;
-		this.selectedKey = snapshot.invalidState !== undefined ? "regenerate-state" : (preferredKey ?? "start");
-		this.manualScroll = false;
-		this.listWindow.reset();
 	}
 
 	private selectableRows(): DisplayRow[] {
@@ -128,6 +122,10 @@ export class OfflineScreenController {
 		const selectable = this.selectableRows();
 		if (selectable.length === 0) return;
 		const index = selectable.findIndex((row) => row.key === this.selectedKey);
+		if (index <= 0 && delta < 0 && this.listWindow.scrollTop > 0) {
+			this.scroll(delta * 3);
+			return;
+		}
 		const next = Math.max(0, Math.min(selectable.length - 1, (index < 0 ? 0 : index) + delta));
 		this.selectedKey = selectable[next]!.key!;
 		this.manualScroll = false;
@@ -135,6 +133,7 @@ export class OfflineScreenController {
 
 	private scroll(delta: number): void {
 		const maxStart = Math.max(0, this.lastTotalRows - this.lastPageSize);
+		if (maxStart <= 0) return;
 		this.listWindow.scrollTop = Math.max(0, Math.min(maxStart, this.listWindow.scrollTop + delta));
 		this.manualScroll = true;
 	}
@@ -142,13 +141,11 @@ export class OfflineScreenController {
 	render(width: number, height: number, tiny: boolean): RenderFrame {
 		const isTiny = tiny || width < 12 || height < 5;
 		const contentWidth = isTiny ? width : Math.max(1, width - 4);
-		const footerItems: InlineRowItem[] = [
-			makeFooterButton(primaryKeyText("app.remote.refresh"), "Refresh", () => this.callbacks.onRefresh()),
-			makeFooterButton(primaryKeyText("tui.select.cancel"), "Close", () => this.callbacks.onClose()),
-		];
-		const footerFrame = isTiny
-			? buildInlineRow(footerItems, contentWidth)
-			: sliceRenderFrame(wrapInlineRows(footerItems, contentWidth), 0, 2);
+		const refreshItem = makeFooterButton(primaryKeyText("app.remote.refresh"), "Refresh", () =>
+			this.callbacks.onRefresh(),
+		);
+		const closeItem = makeFooterButton(primaryKeyText("tui.select.cancel"), "Close", () => this.callbacks.onClose());
+		const footerFrame = renderFooterFrame([refreshItem], closeItem, contentWidth, isTiny);
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
 		const rows = expandWrappedRows(buildOfflineRows(this.snapshot, this.callbacks), contentWidth);
 		this.lastTotalRows = rows.length;
@@ -258,6 +255,7 @@ export class ConfirmDialogController {
 
 	private scrollBody(delta: number): void {
 		const maxStart = Math.max(0, this.lastTotalRows - this.lastPageSize);
+		if (maxStart <= 0) return;
 		this.bodyWindow.scrollTop = Math.max(0, Math.min(maxStart, this.bodyWindow.scrollTop + delta));
 	}
 
@@ -271,10 +269,20 @@ export class ConfirmDialogController {
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
 		const actionFrame = this.actionBar.render(contentWidth);
 
-		// On ultra-short viewports, prioritize keeping the Cancel/Confirm buttons visible.
+		// On ultra-short viewports where wrapped ActionBar fills or exceeds bodyHeight,
+		// slice around the currently selected button row so the focused button is always visible.
 		if (bodyHeight <= actionFrame.lines.length) {
 			this.lastTotalRows = 0;
 			this.lastPageSize = 1;
+			const enabledActions = this.spec.actions.filter((action) => !action.disabled);
+			const selectedActionIndex = Math.max(
+				0,
+				enabledActions.findIndex((action) => action.id === this.actionBar.getSelectedId()),
+			);
+			const actionButtons = getInlineButtons(actionFrame);
+			const selectedButtonRow = actionButtons[selectedActionIndex]?.y ?? 0;
+			const maxStart = Math.max(0, actionFrame.lines.length - bodyHeight);
+			const startRow = Math.max(0, Math.min(maxStart, selectedButtonRow - bodyHeight + 1));
 			return wrapBorderedFrame({
 				width,
 				height,
@@ -282,7 +290,7 @@ export class ConfirmDialogController {
 				title: this.spec.title,
 				rightLabel: "Confirm",
 				rightTone: this.spec.tone,
-				bodyFrame: sliceRenderFrame(actionFrame, 0, bodyHeight),
+				bodyFrame: sliceRenderFrame(actionFrame, startRow, startRow + bodyHeight),
 				footerFrame,
 			});
 		}
@@ -373,24 +381,24 @@ export class PickerModalController {
 
 		const fullIntro = expandWrappedRows(this.options.introRows, contentWidth);
 		const fullCaption = expandWrappedRows(this.options.captionRows, contentWidth);
+		const minListBudget = this.options.itemCount > 1 && bodyHeight >= 2 ? 2 : 1;
 
 		// Fit SelectList + intro + caption dynamically on every render so resizes and small
-		// viewports never clip the selected row off-screen.
+		// viewports never clip the selected row or scroll indicator off-screen.
 		let intro = fullIntro;
-		let includeBlankAfterIntro = bodyHeight >= fullIntro.length + 1 + 2 + fullCaption.length;
+		let includeBlankAfterIntro = bodyHeight >= fullIntro.length + 1 + minListBudget + fullCaption.length;
 		let caption = fullCaption;
 
 		let listBudget = bodyHeight - intro.length - (includeBlankAfterIntro ? 1 : 0) - caption.length;
-		if (listBudget < 2 && caption.length > 0) {
-			// Drop leading blank row inside caption first, then truncate caption if still too tight.
+		if (listBudget < minListBudget && caption.length > 0) {
 			const trimmedCaption = caption[0]?.text === "" ? caption.slice(1) : caption;
-			const maxCap = Math.max(0, bodyHeight - intro.length - 2);
+			const maxCap = Math.max(0, bodyHeight - intro.length - minListBudget);
 			caption = trimmedCaption.slice(0, maxCap);
 			includeBlankAfterIntro = false;
 			listBudget = bodyHeight - intro.length - caption.length;
 		}
-		if (listBudget < 1 && intro.length > 0) {
-			const maxIntro = Math.max(0, bodyHeight - 1);
+		if (listBudget < minListBudget && intro.length > 0) {
+			const maxIntro = Math.max(0, bodyHeight - minListBudget);
 			intro = intro.slice(0, maxIntro);
 			caption = [];
 			includeBlankAfterIntro = false;
@@ -468,8 +476,8 @@ export class MasterDetailScreenController {
 		this.env = env;
 	}
 
-	getSelectedEntity(): SelectedEntity {
-		return this.selectedEntity;
+	isViewingDevice(clientNodeId: string): boolean {
+		return this.selectedEntity.kind === "device" && this.selectedEntity.clientNodeId === clientNodeId;
 	}
 
 	setSelectedEntityToStatus(status: RemoteStatus): void {
@@ -519,8 +527,22 @@ export class MasterDetailScreenController {
 				this.detailSelectedKey = "";
 			}
 		}
-		this.detailSelectedKey =
+
+		const candidate =
 			preferredDetailKey ?? (this.detailSelectedKey || this.defaultDetailKeyFor(status, this.selectedEntity));
+		const selectableKeys = new Set(
+			this.currentSelectableDetailRows(status)
+				.map((row) => row.key)
+				.filter((key): key is string => key !== undefined),
+		);
+		if (selectableKeys.size === 0) {
+			this.detailSelectedKey = "";
+		} else if (selectableKeys.has(candidate)) {
+			this.detailSelectedKey = candidate;
+		} else {
+			const fallback = this.defaultDetailKeyFor(status, this.selectedEntity);
+			this.detailSelectedKey = selectableKeys.has(fallback) ? fallback : ([...selectableKeys][0] ?? "");
+		}
 	}
 
 	setDetailSelectedKey(key: string): void {
@@ -777,6 +799,7 @@ export class MasterDetailScreenController {
 
 	private scrollDetail(delta: number): void {
 		const maxStart = Math.max(0, this.lastDetailTotalRows - this.lastDetailPageSize);
+		if (maxStart <= 0) return;
 		this.detailWindow.scrollTop = Math.max(0, Math.min(maxStart, this.detailWindow.scrollTop + delta));
 		this.manualDetailScroll = true;
 	}
@@ -954,6 +977,19 @@ export class MasterDetailScreenController {
 		inlineNotice: { pending?: string; notice?: string; noticeTone?: NoticeTone },
 	): RenderFrame {
 		this.lastDetailWidth = width;
+		// Reconcile `detailSelectedKey` before building rows so device `PREVIEW (...)` renders on the first frame.
+		let detailRows = this.buildSelectedDetailRows(status, width);
+		const selectableKeys = new Set(
+			detailRows.map((row) => row.key).filter((key): key is string => key !== undefined),
+		);
+		if (selectableKeys.size > 0 && !selectableKeys.has(this.detailSelectedKey)) {
+			const fallback = this.defaultDetailKeyFor(status, this.selectedEntity);
+			this.detailSelectedKey = selectableKeys.has(fallback) ? fallback : ([...selectableKeys][0] ?? "");
+			if (this.selectedEntity.kind === "device") {
+				detailRows = this.buildSelectedDetailRows(status, width);
+			}
+		}
+
 		const rawRows: DisplayRow[] = [];
 		if (inlineNotice.pending) {
 			rawRows.push({ text: `${currentSpinnerFrame()} ${inlineNotice.pending}`, tone: "accent", wrap: true });
@@ -962,19 +998,11 @@ export class MasterDetailScreenController {
 			rawRows.push({ text: inlineNotice.notice, tone: inlineNotice.noticeTone ?? "success", wrap: true });
 			rawRows.push({ text: "" });
 		}
-		for (const row of this.buildSelectedDetailRows(status, width)) rawRows.push(row);
+		for (const row of detailRows) rawRows.push(row);
 
 		const wrapped = expandWrappedRows(rawRows, width);
 		this.lastDetailTotalRows = wrapped.length;
 		this.lastDetailPageSize = height;
-
-		const selectableKeys = new Set(wrapped.filter((row) => row.key !== undefined).map((row) => row.key!));
-		if (selectableKeys.size > 0 && !selectableKeys.has(this.detailSelectedKey)) {
-			const fallback = this.defaultDetailKeyFor(status, this.selectedEntity);
-			this.detailSelectedKey = selectableKeys.has(fallback)
-				? fallback
-				: (wrapped.find((row) => row.key !== undefined)?.key ?? "");
-		}
 
 		return renderRowListFrame({
 			rows: wrapped,
@@ -1115,17 +1143,6 @@ export class MasterDetailScreenController {
 			},
 		);
 
-		const normalOrder = [...actionItems, closeItem];
-		if (tiny) {
-			const single = buildInlineRow(normalOrder, width);
-			// Ensure Back/Close is never dropped first when single-row tiny footer overflows.
-			return single.lines[0]?.includes("Close") || single.lines[0]?.includes("Back")
-				? single
-				: buildInlineRow([closeItem, ...actionItems], width);
-		}
-		const wrapped = wrapInlineRows(normalOrder, width);
-		if (wrapped.lines.length <= 2) return wrapped;
-		// If 6 buttons wrap to 3 lines at ~40 cols, keep Back/Close in the visible 2-line slice.
-		return sliceRenderFrame(wrapInlineRows([closeItem, ...actionItems], width), 0, 2);
+		return renderFooterFrame(actionItems, closeItem, width, tiny);
 	}
 }

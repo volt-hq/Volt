@@ -8,7 +8,7 @@ import type {
 	ControlKeepAwakeStatus,
 	ControlResponse,
 } from "../../../daemon/control-protocol.ts";
-import type { DaemonProbeState } from "../../../daemon/spawn.ts";
+import { type DaemonProbeState, describeDaemonAccessDenied } from "../../../daemon/spawn.ts";
 import {
 	findRecoverableVoltdStateBackup,
 	inspectVoltdStateFiles,
@@ -106,6 +106,7 @@ export function createRemoteControlBackend(
 			} catch {
 				// Current daemons also invalidate tickets when the owning control connection closes.
 				if (client === active) {
+					clientEpoch += 1;
 					client = undefined;
 					connectPromise = undefined;
 				}
@@ -119,6 +120,18 @@ export function createRemoteControlBackend(
 		return cancellation;
 	};
 
+	const teardownSocket = async (active: DaemonClient | undefined): Promise<void> => {
+		if (!active) return;
+		const cancellations: Promise<void>[] = [];
+		for (const [requestId, owner] of pendingPairingRequests) {
+			if (owner === active) {
+				cancellations.push(cancelPairing(owner, requestId));
+			}
+		}
+		if (cancellations.length > 0) await Promise.all(cancellations);
+		await active.close().catch(() => {});
+	};
+
 	const closeClient = async (): Promise<void> => {
 		clientEpoch += 1;
 		const active = client;
@@ -126,9 +139,7 @@ export function createRemoteControlBackend(
 		connectPromise = undefined;
 		const cancellations: Promise<void>[] = [];
 		for (const [requestId, owner] of pendingPairingRequests) {
-			if (!active || owner === active) {
-				cancellations.push(cancelPairing(owner, requestId));
-			}
+			cancellations.push(cancelPairing(owner, requestId));
 		}
 		if (cancellations.length > 0) await Promise.all(cancellations);
 		pendingPairingRequests.clear();
@@ -140,12 +151,20 @@ export function createRemoteControlBackend(
 		if (closed) throw new Error("Remote control backend is closed");
 		if (client?.connectionState === "connected") return client;
 		if (connectPromise) return connectPromise;
+
+		// Capture and advance `clientEpoch` synchronously BEFORE any await so overlapping
+		// `closeClient()` + `connect()` calls can never share an epoch or overwrite `client`.
+		const epoch = ++clientEpoch;
+		const stale = client;
+		client = undefined;
+
 		let attempt: Promise<DaemonClient> | undefined;
 		attempt = (async () => {
 			try {
-				await closeClient();
-				if (closed) throw new Error("Remote control backend is closed");
-				const epoch = clientEpoch;
+				await teardownSocket(stale);
+				if (closed || epoch !== clientEpoch) {
+					throw new Error("Remote control connection superseded");
+				}
 				const probe = await daemon.probe(agentDir);
 				if (closed || epoch !== clientEpoch) {
 					throw new Error("Remote control connection superseded");
@@ -187,19 +206,30 @@ export function createRemoteControlBackend(
 	return {
 		async load(sessionId) {
 			if (closed) return { kind: "offline", state: "not-running" };
+			const startEpoch = clientEpoch;
+			let activeClient: DaemonClient | undefined;
 			try {
 				const probe = await daemon.probe(agentDir);
 				if (closed) return { kind: "offline", state: "not-running" };
 				if (!probe.healthy) {
-					await closeClient();
-					const invalidState = inspectVoltdStateFiles(agentDir);
+					if (clientEpoch === startEpoch && client !== undefined) {
+						await closeClient();
+					}
+					// Only offer state regeneration when no daemon process is running; a live daemon with
+					// protocol-mismatch / access-denied / shutting-down owns its state.json.
+					const invalidState = probe.state === "not-running" ? inspectVoltdStateFiles(agentDir) : undefined;
+					const accessDeniedError =
+						probe.state === "access-denied" ? describeDaemonAccessDenied(probe.pid, probe.socketPath) : undefined;
+					const error = invalidState?.error ?? accessDeniedError;
 					return {
 						kind: "offline",
 						state: probe.state,
-						...(invalidState === undefined ? {} : { error: invalidState.error, invalidState }),
+						...(error === undefined ? {} : { error }),
+						...(invalidState === undefined ? {} : { invalidState }),
 					};
 				}
-				const response = await (await connect()).request({
+				activeClient = await connect();
+				const response = await activeClient.request({
 					type: "status",
 					...(sessionId === undefined ? {} : { sessionId }),
 				});
@@ -207,7 +237,9 @@ export function createRemoteControlBackend(
 				if (response.type !== "status_result") throw new Error(`unexpected ${response.type} response`);
 				return { kind: "online", status: response };
 			} catch (error) {
-				await closeClient();
+				if (activeClient !== undefined && client === activeClient) {
+					await closeClient();
+				}
 				return {
 					kind: "offline",
 					state: "unresponsive",
@@ -287,6 +319,13 @@ export function createRemoteControlBackend(
 				if (response.type === "error") throw new RemoteControlRequestError(response.code, response.message);
 				if (response.type !== "pair_started") throw new Error(`unexpected ${response.type} response`);
 				const startedRequestId = response.requestId;
+				if (closed || client !== activeClient) {
+					eventHandlers.delete(handler);
+					if (activeClient.connectionState === "connected") {
+						await activeClient.request({ type: "pair_cancel", requestId: startedRequestId }).catch(() => {});
+					}
+					throw new Error("Remote control connection superseded");
+				}
 				requestId = startedRequestId;
 				for (const event of queued) {
 					if (event.requestId !== startedRequestId) continue;

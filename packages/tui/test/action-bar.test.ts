@@ -49,6 +49,16 @@ describe("ActionBar", () => {
 		assert.strictEqual(bar.getSelectedId(), "reject");
 		bar.moveSelection(-1);
 		assert.strictEqual(bar.getSelectedId(), "approve");
+
+		// Safely recovers when currently selected action becomes disabled externally before moveSelection(-1)
+		const mutableActions = [
+			{ id: "only", label: "Only", disabled: false },
+			{ id: "gone", label: "Gone", disabled: false },
+		];
+		const singleBar = new ActionBar(PLAIN_SEMANTIC_THEME, { actions: mutableActions, selectedId: "gone" });
+		mutableActions[1]!.disabled = true;
+		singleBar.moveSelection(-1);
+		assert.strictEqual(singleBar.getSelectedId(), "only");
 	});
 
 	it("styles labels by token and highlights the selection only while focused", () => {

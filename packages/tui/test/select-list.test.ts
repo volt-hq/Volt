@@ -89,6 +89,25 @@ describe("SelectList", () => {
 		assert.ok(shrunk.some((line) => line.includes("→ Item 4")));
 	});
 
+	it("sanitizes fallback item.value and avoids embedded SGR resets inside selectedRow", () => {
+		const items = [
+			{
+				value: "\x1b]2;pwned\x07safe-val",
+				label: "",
+				description: "A very long description that will definitely be truncated at narrow width",
+			},
+		];
+		const list = new SelectList(items, 5, {
+			...testTheme,
+			selectedRow: (text) => `<bg>${text}</bg>`,
+		});
+		const line = lineAt(list.render(50).lines, 0);
+		assert.ok(!line.includes("\x1b]2;"));
+		assert.ok(!line.includes("\x1b[0m"));
+		assert.ok(line.startsWith("<bg>→ safe-val"));
+		assert.ok(line.endsWith("</bg>"));
+	});
+
 	it("uses the configured maximum primary column width", () => {
 		const items = [
 			{

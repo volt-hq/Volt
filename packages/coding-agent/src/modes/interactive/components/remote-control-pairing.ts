@@ -10,14 +10,13 @@ import {
 	type InlineRowItem,
 	isNativeImageAvailable,
 	ListWindow,
-	mapRenderFrameLines,
 	type RenderFrame,
+	sanitizeText,
 	sliceRenderFrame,
 	TERMINAL_IMAGE_LIMITS,
 	translateRenderFrame,
 	truncateToWidth,
 	visibleWidth,
-	wrapInlineRows,
 } from "@hansjm10/volt-tui";
 import type { IrohRemoteAccessPresetName } from "../../../core/remote/iroh/access-grant.ts";
 import {
@@ -34,6 +33,7 @@ import {
 	ACCESS_PRESET_DETAILS,
 	currentSpinnerFrame,
 	type DisplayRow,
+	displayWorkspaceName,
 	expandWrappedRows,
 	formatCountdown,
 	frameHorizontal,
@@ -41,6 +41,7 @@ import {
 	type NoticeTone,
 	padFrameToHeight,
 	padToWidth,
+	renderFooterFrame,
 	renderRowListFrame,
 	sanitizeTerminalText,
 	wrapBorderedFrame,
@@ -75,6 +76,15 @@ interface PairingQrImageLayout {
 	heightPx: number;
 }
 
+interface CachedTicketMetadata {
+	ticket: string;
+	details?: ReturnType<typeof getIrohRemotePairingVerificationDetails>;
+	detailsError?: string;
+	qrLines?: string[];
+	qrError?: string;
+	textQrWidth: number;
+}
+
 export interface PairingViewCallbacks {
 	onCopyTicket(): void;
 	onToggleQrMode(): void;
@@ -88,16 +98,17 @@ export function isPairingTicketActive(modal: PairingModalState): modal is Pairin
 }
 
 /**
- * Self-contained pairing view & QR image cache.
+ * Self-contained pairing view & QR image/metadata cache.
  *
  * Derives its interactive action list directly from the current `PairingModalState`
- * (keyed against the last rendered QR-fit check only when ticket & mode match) so
- * input arriving before a render tick can never execute stale phase closures.
- * Validates inline QR capacity purely against cell dimensions and `TERMINAL_IMAGE_LIMITS`
- * without encoding PNGs while in details/fallback mode.
+ * so input arriving before a render tick can never execute stale phase closures.
+ * Caches ticket verification details and formatted text QR lines once per ticket
+ * and validates inline QR capacity purely against cell dimensions and
+ * `TERMINAL_IMAGE_LIMITS` without encoding PNGs on spinner ticks.
  */
 export class RemotePairingView {
 	private readonly listWindow = new ListWindow();
+	private readonly narrowActionsWindow = new ListWindow();
 	private selectedKey = "pairing-back";
 	private manualScroll = false;
 	private lastTotalRows = 0;
@@ -105,11 +116,11 @@ export class RemotePairingView {
 	private renderedQrState:
 		| {
 				ticket: string;
-				qrMode: "auto" | "details";
 				qrFits: boolean;
 				qrVisible: boolean;
 		  }
 		| undefined;
+	private cachedTicketMeta: CachedTicketMetadata | undefined;
 	private pairingQrCode: { ticket: string; qrCode: IrohRemoteTicketQrCode } | undefined;
 	private pairingQrImage: { key: string; image: Image } | undefined;
 
@@ -117,6 +128,7 @@ export class RemotePairingView {
 		this.selectedKey = defaultSelectedKey;
 		this.manualScroll = false;
 		this.listWindow.reset();
+		this.narrowActionsWindow.reset();
 		this.lastTotalRows = 0;
 		this.renderedQrState = undefined;
 	}
@@ -140,7 +152,10 @@ export class RemotePairingView {
 	clearPairingQrImage(clearQrCode = false): void {
 		this.pairingQrImage?.image.dispose();
 		this.pairingQrImage = undefined;
-		if (clearQrCode) this.pairingQrCode = undefined;
+		if (clearQrCode) {
+			this.pairingQrCode = undefined;
+			this.cachedTicketMeta = undefined;
+		}
 	}
 
 	moveSelection(delta: number, modal: PairingModalState, callbacks: PairingViewCallbacks): void {
@@ -150,6 +165,10 @@ export class RemotePairingView {
 			return;
 		}
 		const index = actions.findIndex((row) => row.key === this.selectedKey);
+		if (index <= 0 && delta < 0 && this.listWindow.scrollTop > 0) {
+			this.scroll(delta * 3);
+			return;
+		}
 		const next = Math.max(0, Math.min(actions.length - 1, (index < 0 ? 0 : index) + delta));
 		this.selectedKey = actions[next]!.key!;
 		this.manualScroll = false;
@@ -157,6 +176,7 @@ export class RemotePairingView {
 
 	scroll(delta: number): void {
 		const maxStart = Math.max(0, this.lastTotalRows - this.lastPageSize);
+		if (maxStart <= 0) return;
 		this.listWindow.scrollTop = Math.max(0, Math.min(maxStart, this.listWindow.scrollTop + delta));
 		this.manualScroll = true;
 	}
@@ -173,10 +193,11 @@ export class RemotePairingView {
 
 	private resolveActions(modal: PairingModalState, callbacks: PairingViewCallbacks): DisplayRow[] {
 		const fitState =
-			isPairingTicketActive(modal) &&
-			this.renderedQrState?.ticket === modal.ticket &&
-			this.renderedQrState.qrMode === modal.qrMode
-				? { qrFits: this.renderedQrState.qrFits, qrVisible: this.renderedQrState.qrVisible }
+			isPairingTicketActive(modal) && this.renderedQrState?.ticket === modal.ticket
+				? {
+						qrFits: this.renderedQrState.qrFits,
+						qrVisible: modal.qrMode === "auto" ? this.renderedQrState.qrVisible : false,
+					}
 				: { qrFits: false, qrVisible: false };
 		return this.buildActionRows(modal, fitState, callbacks);
 	}
@@ -197,13 +218,11 @@ export class RemotePairingView {
 					onPress: callbacks.onToggleQrMode,
 				});
 			}
+			const copied = modal.message === "Pairing ticket copied";
 			rows.push({
 				key: "pairing-copy",
-				text:
-					options.qrVisible && modal.message === "Pairing ticket copied"
-						? "Copy pairing ticket (copied)"
-						: "Copy pairing ticket",
-				tone: options.qrVisible && modal.message === "Pairing ticket copied" ? "success" : "text",
+				text: copied ? "Copy pairing ticket (copied)" : "Copy pairing ticket",
+				tone: copied ? "success" : "text",
 				onPress: callbacks.onCopyTicket,
 			});
 			if (options.qrVisible) {
@@ -238,6 +257,38 @@ export class RemotePairingView {
 		return rows;
 	}
 
+	private getTicketMetadata(ticket: string): CachedTicketMetadata {
+		if (this.cachedTicketMeta?.ticket === ticket) return this.cachedTicketMeta;
+		let details: ReturnType<typeof getIrohRemotePairingVerificationDetails> | undefined;
+		let detailsError: string | undefined;
+		try {
+			details = getIrohRemotePairingVerificationDetails(ticket);
+		} catch (error) {
+			detailsError = error instanceof Error ? error.message : String(error);
+		}
+
+		let qrLines: string[] | undefined;
+		let qrError: string | undefined;
+		try {
+			qrLines = formatIrohRemoteTicketQrCode(ticket)
+				.split("\n")
+				.filter((line, index, lines) => line.length > 0 || (index > 0 && index < lines.length - 1));
+		} catch (error) {
+			qrError = error instanceof Error ? error.message : String(error);
+		}
+		const textQrWidth = (qrLines ?? []).reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
+		const meta: CachedTicketMetadata = {
+			ticket,
+			...(details === undefined ? {} : { details }),
+			...(detailsError === undefined ? {} : { detailsError }),
+			...(qrLines === undefined ? {} : { qrLines }),
+			...(qrError === undefined ? {} : { qrError }),
+			textQrWidth,
+		};
+		this.cachedTicketMeta = meta;
+		return meta;
+	}
+
 	render(
 		width: number,
 		height: number,
@@ -248,32 +299,16 @@ export class RemotePairingView {
 		const safeWidth = Math.max(1, Math.floor(width));
 		const safeHeight = Math.max(1, Math.floor(height));
 		const accessLabel = ACCESS_PRESET_DETAILS[modal.access].label;
-		const safeWorkspace = sanitizeTerminalText(modal.workspaceName);
+		const safeWorkspace = displayWorkspaceName(modal.workspaceName);
 		const title = `Pair a Phone · ${safeWorkspace} · ${accessLabel}`;
 		const activeTicket = isPairingTicketActive(modal) ? modal.ticket : undefined;
 
-		let details: ReturnType<typeof getIrohRemotePairingVerificationDetails> | undefined;
-		let detailsError: string | undefined;
-		if (activeTicket) {
-			try {
-				details = getIrohRemotePairingVerificationDetails(activeTicket);
-			} catch (error) {
-				detailsError = error instanceof Error ? error.message : String(error);
-			}
-		}
-
-		let qrLines: string[] | undefined;
-		let qrError: string | undefined;
-		if (activeTicket) {
-			try {
-				qrLines = formatIrohRemoteTicketQrCode(activeTicket)
-					.split("\n")
-					.filter((line, index, lines) => line.length > 0 || (index > 0 && index < lines.length - 1));
-			} catch (error) {
-				qrError = error instanceof Error ? error.message : String(error);
-			}
-		}
-		const textQrWidth = (qrLines ?? []).reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
+		const meta = activeTicket ? this.getTicketMetadata(activeTicket) : undefined;
+		const details = meta?.details;
+		const detailsError = meta?.detailsError;
+		const qrLines = meta?.qrLines;
+		const qrError = meta?.qrError;
+		const textQrWidth = meta?.textQrWidth ?? 0;
 		const textQrHeight = (qrLines?.length ?? 0) + PAIRING_QR_RESERVED_ROWS;
 		const textQrFitsNarrow = qrLines !== undefined && textQrHeight <= safeHeight && textQrWidth <= safeWidth;
 
@@ -325,9 +360,7 @@ export class RemotePairingView {
 		const inlineQrFits =
 			activeTicket !== undefined && this.pairingQrImageLayout(activeTicket, safeWidth, safeHeight) !== undefined;
 		const qrFits = inlineQrFits || textQrFitsNarrow;
-		this.renderedQrState = activeTicket
-			? { ticket: activeTicket, qrMode: modal.qrMode, qrFits, qrVisible: false }
-			: undefined;
+		this.renderedQrState = activeTicket ? { ticket: activeTicket, qrFits, qrVisible: false } : undefined;
 		const actionRows = this.buildActionRows(modal, { qrFits, qrVisible: false }, callbacks);
 		this.ensureSelection(actionRows);
 
@@ -389,25 +422,21 @@ export class RemotePairingView {
 
 		const isTiny = tiny || safeWidth < 12 || safeHeight < 5;
 		const contentWidth = isTiny ? safeWidth : Math.max(1, safeWidth - 4);
-		const footerItems: InlineRowItem[] = [];
+		const footerActions: InlineRowItem[] = [];
 		if (activeTicket) {
-			footerItems.push(makeFooterButton(primaryKeyText("app.remote.copy"), "Copy ticket", callbacks.onCopyTicket));
+			footerActions.push(makeFooterButton(primaryKeyText("app.remote.copy"), "Copy ticket", callbacks.onCopyTicket));
 			if (qrFits) {
-				footerItems.push(
+				footerActions.push(
 					makeFooterButton(primaryKeyText("app.remote.toggleQr"), "Show QR", callbacks.onToggleQrMode),
 				);
 			}
 		}
-		footerItems.push(
-			makeFooterButton(
-				primaryKeyText("tui.select.cancel"),
-				modal.phase === "completed" ? "Overview" : "Cancel",
-				callbacks.onCancel,
-			),
+		const closeFooterItem = makeFooterButton(
+			primaryKeyText("tui.select.cancel"),
+			modal.phase === "completed" ? "Overview" : "Cancel",
+			callbacks.onCancel,
 		);
-		const footerFrame = isTiny
-			? buildInlineRow(footerItems, contentWidth)
-			: sliceRenderFrame(wrapInlineRows(footerItems, contentWidth), 0, 2);
+		const footerFrame = renderFooterFrame(footerActions, closeFooterItem, contentWidth, isTiny);
 		const bodyHeight = Math.max(
 			1,
 			safeHeight - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length),
@@ -496,7 +525,7 @@ export class RemotePairingView {
 			}
 		}
 
-		this.renderedQrState = { ticket, qrMode: modal.qrMode, qrFits: true, qrVisible: true };
+		this.renderedQrState = { ticket, qrFits: true, qrVisible: true };
 		const actionRows = this.buildActionRows(modal, { qrFits: true, qrVisible: true }, callbacks);
 		this.ensureSelection(actionRows);
 
@@ -552,7 +581,7 @@ export class RemotePairingView {
 		const topRightText = sanitizeTerminalText(expiryLabel ?? "One-time ticket");
 		const topRight = ` ${topRightText} ─`;
 		const maxTopTitle = Math.max(8, width - 2 - visibleWidth(topRight) - 4);
-		const topTitle = `─ ${truncateToWidth(sanitizeTerminalText(`Pair a Phone · ${modal.workspaceName} · ${ACCESS_PRESET_DETAILS[modal.access].label}`), maxTopTitle, "…")} `;
+		const topTitle = `─ ${sanitizeText(truncateToWidth(`Pair a Phone · ${displayWorkspaceName(modal.workspaceName)} · ${ACCESS_PRESET_DETAILS[modal.access].label}`, maxTopTitle, "…"))} `;
 		const topGap = Math.max(1, width - 2 - visibleWidth(topTitle) - visibleWidth(topRight));
 		const row0 = truncateToWidth(
 			`${border("╭")}${border(topTitle)}${border("─".repeat(topGap))}${theme.fg("muted", ` ${topRightText} `)}${border("─╮")}`,
@@ -654,8 +683,8 @@ export class RemotePairingView {
 			if (!textQrFitsNarrow) return undefined;
 		}
 
-		this.renderedQrState = { ticket, qrMode: modal.qrMode, qrFits: true, qrVisible: true };
-		const safeWorkspace = sanitizeTerminalText(modal.workspaceName);
+		this.renderedQrState = { ticket, qrFits: true, qrVisible: true };
+		const safeWorkspace = displayWorkspaceName(modal.workspaceName);
 		const titleRow = theme.bold(
 			theme.fg("accent", `PAIR QR · ${safeWorkspace} · ${ACCESS_PRESET_DETAILS[modal.access].label}`),
 		);
@@ -674,14 +703,12 @@ export class RemotePairingView {
 		this.lastPageSize = actionRows.length;
 		this.ensureSelection(actionRows);
 
-		const footerItems: InlineRowItem[] = [
+		const footerActions: InlineRowItem[] = [
 			makeFooterButton(primaryKeyText("app.remote.toggleQr"), "Details", callbacks.onToggleQrMode),
 			makeFooterButton(primaryKeyText("app.remote.copy"), "Copy", callbacks.onCopyTicket),
-			makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", callbacks.onCancel),
 		];
-		const footerFrame = mapRenderFrameLines(buildInlineRow(footerItems, width, { prefix: " " }), (line) =>
-			truncateToWidth(line, width, ""),
-		);
+		const closeFooterItem = makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", callbacks.onCancel);
+		const footerFrame = renderFooterFrame(footerActions, closeFooterItem, width, true, " ");
 
 		const bodyHeight = Math.max(0, height - 1 - actionRows.length - 1);
 		let qrBlock: RenderFrame;
@@ -702,7 +729,7 @@ export class RemotePairingView {
 			rows: actionRows,
 			width,
 			height: actionRows.length,
-			window: new ListWindow(),
+			window: this.narrowActionsWindow,
 			selectedKey: this.selectedKey,
 			activePane: true,
 			manualScroll: false,
