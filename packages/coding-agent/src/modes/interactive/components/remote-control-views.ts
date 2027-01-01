@@ -26,6 +26,7 @@ import {
 	isIrohRemoteAccessPresetName,
 } from "../../../core/remote/iroh/access-grant.ts";
 import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS } from "../../../core/remote/iroh/protocol.ts";
+import { formatBracketButton } from "../../../core/theme/buttons.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import {
@@ -45,7 +46,7 @@ import {
 import { keyBracketButton, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 import type { RemoteControlSnapshot, RemoteStatus } from "./remote-control-backend.ts";
 
-const BIDI_OVERRIDE_CHARACTERS = /[\u202a-\u202e\u2066-\u2069]/g;
+const BIDI_OVERRIDE_CHARACTERS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 export type NoticeTone = "success" | "warning" | "error";
 export type RowTone = "text" | "muted" | "dim" | "accent" | "success" | "warning" | "error";
@@ -73,6 +74,20 @@ export interface ConfirmDialogSpec {
 	bodyRows: DisplayRow[];
 	actions: ActionItem[];
 	onConfirm: () => void;
+}
+
+/**
+ * Single derived capabilities/availability snapshot from `RemoteStatus`.
+ * Both input handlers and view builders read from this model so pairing
+ * eligibility, `localOnly` filtering, and relay recovery never diverge.
+ */
+export interface RemoteCapabilities {
+	readonly sharedWorkspaces: readonly ControlWorkspaceStatus[];
+	readonly currentWorkspace: ControlWorkspaceStatus | undefined;
+	readonly transportPairingReady: boolean;
+	readonly canPair: boolean;
+	readonly pairingDisabledReason: string | undefined;
+	readonly needsRelayRecovery: boolean;
 }
 
 export const RELAY_CREDENTIAL_DETAILS: Readonly<
@@ -154,9 +169,14 @@ export function currentSpinnerFrame(): string {
 	return LOADER_FRAMES[Math.floor(performance.now() / LOADER_INTERVAL_MS) % LOADER_FRAMES.length]!;
 }
 
-/** Strip terminal escape sequences (CSI/OSC/DCS/APC), control chars, and BiDi overrides. */
+/** Strip terminal escape sequences (CSI/OSC/DCS/APC), control chars, and BiDi overrides/marks. */
 export function sanitizeTerminalText(text: string): string {
 	return sanitizeText(text).replace(BIDI_OVERRIDE_CHARACTERS, "").replace(/\r?\n/g, " ");
+}
+
+/** Sanitize a client label first so escape-only labels fall back to `"Unnamed phone"`. */
+export function displayClientLabel(label: string | undefined): string {
+	return sanitizeTerminalText(label ?? "").trim() || "Unnamed phone";
 }
 
 export function abbreviatedId(value: string, width = 12): string {
@@ -195,6 +215,34 @@ export function resolveCurrentWorkspace(
 		status.workspaces.find((workspace) => workspace.name === currentWorkspaceName) ??
 		workspaceForPath(status, currentWorkspacePath)
 	);
+}
+
+export function deriveRemoteCapabilities(
+	status: RemoteStatus,
+	currentWorkspaceName: string | undefined,
+	currentWorkspacePath: string,
+): RemoteCapabilities {
+	const sharedWorkspaces = status.workspaces.filter((workspace) => !workspace.localOnly);
+	const currentWorkspace = resolveCurrentWorkspace(status, currentWorkspaceName, currentWorkspacePath);
+	const transportPairingReady = supportsSafePairing(status);
+	const canPair = transportPairingReady && sharedWorkspaces.length > 0;
+	let pairingDisabledReason: string | undefined;
+	if (!transportPairingReady) {
+		pairingDisabledReason = `Pairing is disabled until ${status.relayEnvironment?.move === "restart" ? "the daemon restarts" : "phone transport is ready"}.`;
+	} else if (sharedWorkspaces.length === 0) {
+		pairingDisabledReason =
+			status.workspaces.length > 0
+				? "Pairing needs a shared workspace (existing workspaces are local-only; register a directory to share it)."
+				: "Pairing needs a registered workspace.";
+	}
+	return {
+		sharedWorkspaces,
+		currentWorkspace,
+		transportPairingReady,
+		canPair,
+		pairingDisabledReason,
+		needsRelayRecovery: relayAccessNeedsRecovery(status),
+	};
 }
 
 function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
@@ -292,9 +340,7 @@ export function padToWidth(styled: string, width: number): string {
 }
 
 export function makeFooterButton(key: string, label: string, onPress: () => void): InlineRowItem {
-	const text = key
-		? keyBracketButton(key, label)
-		: theme.fg("borderMuted", "[ ") + theme.fg("text", label) + theme.fg("borderMuted", " ]");
+	const text = key ? keyBracketButton(key, label) : formatBracketButton(theme, label);
 	return {
 		text,
 		hoverStyle: pillHoverStyle,
@@ -324,13 +370,13 @@ export function detailPaneTitle(status: RemoteStatus, entity: SelectedEntity): s
 	if (entity.kind === "diagnostics") return "Diagnostics · Policy & Workers";
 	if (entity.kind === "device") {
 		const client = status.clients.find((c) => c.clientNodeId === entity.clientNodeId);
-		return `Paired Device · ${client?.label || "Unnamed phone"}`;
+		return `Paired Device · ${displayClientLabel(client?.label)}`;
 	}
 	if (entity.kind === "revoked") {
 		const client = status.revokedClients.find((c) => c.clientNodeId === entity.clientNodeId);
-		return `Revoked Device · ${client?.label || "Unnamed phone"}`;
+		return `Revoked Device · ${displayClientLabel(client?.label)}`;
 	}
-	return `Workspace · ${entity.name}`;
+	return `Workspace · ${sanitizeTerminalText(entity.name)}`;
 }
 
 export function expandWrappedRows(rows: readonly DisplayRow[], width: number): DisplayRow[] {
@@ -361,8 +407,9 @@ export function renderDisplayRow(
 	activePane: boolean,
 	maxBadgeSpan?: number,
 ): string {
+	if (width <= 0) return "";
 	if (row.text === "" && !row.badge) return "";
-	const marker = row.key ? (selected ? (activePane ? "› " : "▸ ") : "  ") : "  ";
+	const marker = width < 4 ? "" : row.key ? (selected ? (activePane ? "› " : "▸ ") : "  ") : "  ";
 	const safeText = sanitizeTerminalText(row.text);
 	const color: RowTone = selected && !activePane ? "accent" : (row.tone ?? "text");
 	let content: string;
@@ -377,7 +424,7 @@ export function renderDisplayRow(
 		const badgeStyled = theme.fg(row.badgeTone ?? "muted", safeBadge);
 		content = `${leftStyled}${" ".repeat(gap)}${badgeStyled}`;
 	} else {
-		content = theme.fg(color, truncateToWidth(`${marker}${safeText}`, width, "…"));
+		content = theme.fg(color, truncateToWidth(`${marker}${safeText}`, width, width > 1 ? "…" : ""));
 	}
 	if (selected && activePane) {
 		return theme.bg("selectedBg", padToWidth(content, width));
@@ -385,9 +432,16 @@ export function renderDisplayRow(
 	return truncateToWidth(content, width, "");
 }
 
+/** Render a non-interactive static list of `DisplayRow`s without allocating a `ListWindow`. */
+export function renderStaticRowsFrame(rows: readonly DisplayRow[], width: number): RenderFrame {
+	return createRenderFrame(rows.map((row) => renderDisplayRow(row, width, false, false)));
+}
+
 /**
  * Render a scrollable list of `DisplayRow`s using `ListWindow`, attaching full-width
- * clickable + hoverable `InlineButton`s for every interactive row.
+ * clickable `InlineButton`s for interactive rows. `onHover` is only attached when
+ * `activePane` is true so inactive panes display declarative `hoverStyle` highlights
+ * via `alt-screen-pointer` without stealing focus on passive hover.
  */
 export function renderRowListFrame(options: {
 	rows: readonly DisplayRow[];
@@ -403,13 +457,13 @@ export function renderRowListFrame(options: {
 }): RenderFrame {
 	const { rows, width, height, window, selectedKey, activePane, manualScroll, maxBadgeSpan, onRowPress, onRowHover } =
 		options;
-	const visible = Math.max(1, height);
+	if (height <= 0 || width <= 0) return createRenderFrame([]);
 	const selectedIdx = rows.findIndex((row) => row.key !== undefined && row.key === selectedKey);
-	const range = window.fit(rows.length, visible, manualScroll ? -1 : selectedIdx);
+	const range = window.fit(rows.length, height, manualScroll ? -1 : selectedIdx);
 
 	const lines: string[] = [];
 	const buttons: InlineButton[] = [];
-	for (let i = 0; i < visible; i++) {
+	for (let i = 0; i < height; i++) {
 		const row = rows[range.start + i];
 		if (!row) {
 			lines.push("");
@@ -422,9 +476,9 @@ export function renderRowListFrame(options: {
 				x: 0,
 				y: i,
 				width,
-				hoverStyle: isSelected && activePane ? undefined : (text) => theme.bg("selectedBg", text),
+				hoverStyle: isSelected && activePane ? (text) => text : (text) => theme.bg("selectedBg", text),
 				onPress: () => onRowPress(row),
-				...(onRowHover ? { onHover: () => onRowHover(row) } : {}),
+				...(activePane && onRowHover ? { onHover: () => onRowHover(row) } : {}),
 			});
 		}
 	}
@@ -436,7 +490,7 @@ export function renderRowListFrame(options: {
  * Frame a body `RenderFrame` and footer `RenderFrame` inside a rounded border (or
  * borderless compact chrome in tiny mode) using `prefixRenderFrame`, `concatRenderFrames`,
  * and `sliceRenderFrame` so every `InlineButton` and `ImagePlacement` translates and clips
- * automatically without manual coordinate math.
+ * automatically without manual coordinate math, and no line ever exceeds `width` or `height`.
  */
 export function wrapBorderedFrame(options: {
 	width: number;
@@ -449,82 +503,96 @@ export function wrapBorderedFrame(options: {
 	bodyFrame: RenderFrame;
 	footerFrame: RenderFrame;
 }): RenderFrame {
-	const { width, height, tiny, title, rightLabel, rightTone, dividerColumn, bodyFrame, footerFrame } = options;
+	const safeWidth = Math.max(1, Math.floor(options.width));
+	const safeHeight = Math.max(1, Math.floor(options.height));
+	const { tiny, title, rightLabel, rightTone, dividerColumn, bodyFrame, footerFrame } = options;
 	const safeTitle = sanitizeTerminalText(title);
 	const safeRight = sanitizeTerminalText(rightLabel);
 
-	if (tiny) {
-		const maxRight = Math.max(0, Math.floor(width * 0.45));
-		const fittedRight = safeRight ? truncateToWidth(safeRight, maxRight, "…") : "";
-		const maxTitle = Math.max(1, width - (fittedRight ? visibleWidth(fittedRight) + 1 : 0));
-		const fittedTitle = truncateToWidth(safeTitle, maxTitle, "…");
-		const headerLine = fittedRight
+	if (tiny || safeWidth < 12 || safeHeight < 5) {
+		const maxRight = safeWidth >= 16 ? Math.max(0, Math.floor(safeWidth * 0.45)) : 0;
+		const fittedRight = safeRight && maxRight > 0 ? truncateToWidth(safeRight, maxRight, "…") : "";
+		const maxTitle = Math.max(1, safeWidth - (fittedRight ? visibleWidth(fittedRight) + 1 : 0));
+		const fittedTitle = truncateToWidth(safeTitle, maxTitle, safeWidth > 1 ? "…" : "");
+		const rawHeader = fittedRight
 			? `${theme.bold(theme.fg("accent", fittedTitle))} ${theme.fg(rightTone, fittedRight)}`
 			: theme.bold(theme.fg("accent", fittedTitle));
-		const bodyHeight = Math.max(1, height - 1 - footerFrame.lines.length);
-		const clippedBody = padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight);
-		return sliceRenderFrame(
-			concatRenderFrames([createRenderFrame([truncateToWidth(headerLine, width, "")]), clippedBody, footerFrame]),
-			0,
-			height,
+		const headerFrame = createRenderFrame([truncateToWidth(rawHeader, safeWidth, "")]);
+		if (safeHeight === 1) return headerFrame;
+
+		const clampedFooter = mapRenderFrameLines(
+			sliceRenderFrame(footerFrame, 0, Math.min(footerFrame.lines.length, safeHeight - 1)),
+			(line) => truncateToWidth(line, safeWidth, ""),
 		);
+		const bodyHeight = Math.max(0, safeHeight - 1 - clampedFooter.lines.length);
+		const clampedBody =
+			bodyHeight > 0
+				? mapRenderFrameLines(padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight), (line) =>
+						truncateToWidth(line, safeWidth, ""),
+					)
+				: createRenderFrame([]);
+		return sliceRenderFrame(concatRenderFrames([headerFrame, clampedBody, clampedFooter]), 0, safeHeight);
 	}
 
-	const contentWidth = Math.max(1, width - 4);
+	const contentWidth = Math.max(1, safeWidth - 4);
 	const border = (text: string) => theme.fg("borderAccent", text);
 
 	// Top border: fit rightBadge first, then title, so the closing `─╮` corner is never clipped.
-	const maxBadge = Math.max(0, Math.floor((width - 10) * 0.5));
+	const maxBadge = Math.max(0, Math.floor((safeWidth - 10) * 0.5));
 	const fittedBadge = safeRight ? truncateToWidth(safeRight, maxBadge, "…") : "";
 	const badgePart = fittedBadge ? ` ${fittedBadge} ` : "";
 	const badgeTailWidth = visibleWidth(badgePart) + (badgePart ? 1 : 0);
-	const maxTitle = Math.max(4, width - 6 - badgeTailWidth);
+	const maxTitle = Math.max(4, safeWidth - 6 - badgeTailWidth);
 	const leftTitle = `─ ${truncateToWidth(safeTitle, maxTitle, "…")} `;
 	const leftTitleWidth = visibleWidth(leftTitle);
 	const hasTopJunction =
-		dividerColumn !== undefined && dividerColumn > 1 + leftTitleWidth && dividerColumn < width - 1 - badgeTailWidth;
+		dividerColumn !== undefined &&
+		dividerColumn > 1 + leftTitleWidth &&
+		dividerColumn < safeWidth - 1 - badgeTailWidth;
 	const topMiddle = hasTopJunction
-		? `${border("─".repeat(dividerColumn - 1 - leftTitleWidth))}${border("┬")}${border("─".repeat(Math.max(0, width - dividerColumn - 2 - badgeTailWidth)))}`
-		: border("─".repeat(Math.max(1, width - 2 - leftTitleWidth - badgeTailWidth)));
+		? `${border("─".repeat(dividerColumn - 1 - leftTitleWidth))}${border("┬")}${border("─".repeat(Math.max(0, safeWidth - dividerColumn - 2 - badgeTailWidth)))}`
+		: border("─".repeat(Math.max(1, safeWidth - 2 - leftTitleWidth - badgeTailWidth)));
 	const topLine = truncateToWidth(
 		`${border("╭")}${border(leftTitle)}${topMiddle}${badgePart ? `${theme.fg(rightTone, badgePart)}${border("─")}` : ""}${border("╮")}`,
-		width,
+		safeWidth,
 		"",
 	);
 
-	const bodyHeight = Math.max(1, height - 3 - footerFrame.lines.length);
+	const bodyHeight = Math.max(1, safeHeight - 3 - footerFrame.lines.length);
 	const paddedBody = padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight);
-	const framedBody = frameHorizontal(paddedBody, contentWidth, width, border);
-	const hasBottomJunction = dividerColumn !== undefined && dividerColumn >= 1 && dividerColumn <= width - 2;
+	const framedBody = frameHorizontal(paddedBody, contentWidth, safeWidth, border);
+	const hasBottomJunction = dividerColumn !== undefined && dividerColumn >= 1 && dividerColumn <= safeWidth - 2;
 	const dividerLine = hasBottomJunction
-		? `${border("├")}${border("─".repeat(dividerColumn - 1))}${border("┴")}${border("─".repeat(width - 2 - dividerColumn))}${border("┤")}`
-		: `${border("├")}${border("─".repeat(width - 2))}${border("┤")}`;
-	const divider = createRenderFrame([truncateToWidth(dividerLine, width, "")]);
-	const framedFooter = frameHorizontal(footerFrame, contentWidth, width, border);
+		? `${border("├")}${border("─".repeat(dividerColumn - 1))}${border("┴")}${border("─".repeat(safeWidth - 2 - dividerColumn))}${border("┤")}`
+		: `${border("├")}${border("─".repeat(safeWidth - 2))}${border("┤")}`;
+	const divider = createRenderFrame([truncateToWidth(dividerLine, safeWidth, "")]);
+	const framedFooter = frameHorizontal(footerFrame, contentWidth, safeWidth, border);
 	const bottom = createRenderFrame([
-		truncateToWidth(`${border("╰")}${border("─".repeat(width - 2))}${border("╯")}`, width, ""),
+		truncateToWidth(`${border("╰")}${border("─".repeat(safeWidth - 2))}${border("╯")}`, safeWidth, ""),
 	]);
 
 	return sliceRenderFrame(
 		concatRenderFrames([createRenderFrame([topLine]), framedBody, divider, framedFooter, bottom]),
 		0,
-		height,
+		safeHeight,
 	);
 }
 
-function frameHorizontal(
+export function frameHorizontal(
 	frame: RenderFrame,
 	contentWidth: number,
 	outerWidth: number,
 	border: (text: string) => string,
+	leftPadding = " ",
 ): RenderFrame {
-	const prefixed = prefixRenderFrame(frame, `${border("│")} `);
+	const prefixed = prefixRenderFrame(frame, `${border("│")}${leftPadding}`);
 	return mapRenderFrameLines(prefixed, (line) =>
-		truncateToWidth(`${padToWidth(line, contentWidth + 2)} ${border("│")}`, outerWidth, ""),
+		truncateToWidth(`${padToWidth(line, 1 + leftPadding.length + contentWidth)} ${border("│")}`, outerWidth, ""),
 	);
 }
 
 export function padFrameToHeight(frame: RenderFrame, targetHeight: number): RenderFrame {
+	if (targetHeight <= 0) return createRenderFrame([]);
 	if (frame.lines.length >= targetHeight) return sliceRenderFrame(frame, 0, targetHeight);
 	const missing = targetHeight - frame.lines.length;
 	return concatRenderFrames([frame, createRenderFrame(Array.from({ length: missing }, () => ""))]);
@@ -579,13 +647,13 @@ export function buildRailRows(
 	} else {
 		const labelCounts = new Map<string, number>();
 		for (const client of status.clients) {
-			const base = client.label || "Unnamed phone";
+			const base = displayClientLabel(client.label);
 			labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
 		}
 		for (const client of status.clients) {
 			const preset = detectClientAccessPreset(client);
 			const presetLabel = preset === "custom" ? "Custom" : ACCESS_PRESET_DETAILS[preset].label;
-			const base = client.label || "Unnamed phone";
+			const base = displayClientLabel(client.label);
 			const displayLabel = (labelCounts.get(base) ?? 0) > 1 ? `${base} · ${client.clientNodeId.slice(0, 4)}` : base;
 			rows.push({
 				key: entityKey({ kind: "device", clientNodeId: client.clientNodeId }),
@@ -605,7 +673,7 @@ export function buildRailRows(
 			const approved = client.rePairApprovedAtMs !== undefined;
 			rows.push({
 				key: entityKey({ kind: "revoked", clientNodeId: client.clientNodeId }),
-				text: `${approved ? STATE_GLYPHS.done : STATE_GLYPHS.failed} ${client.label || "Unnamed phone"}`,
+				text: `${approved ? STATE_GLYPHS.done : STATE_GLYPHS.failed} ${displayClientLabel(client.label)}`,
 				badge: approved ? "re-pair" : "revoked",
 				badgeTone: approved ? "success" : "warning",
 				tone: approved ? "success" : "warning",
@@ -703,10 +771,12 @@ export function buildStatusDetailRows(
 	status: RemoteStatus,
 	width: number,
 	currentSessionId: string | undefined,
+	currentWorkspaceName: string | undefined,
 	currentWorkspacePath: string,
 	callbacks: DetailActionCallbacks,
 ): DisplayRow[] {
 	const rows: DisplayRow[] = [];
+	const capabilities = deriveRemoteCapabilities(status, currentWorkspaceName, currentWorkspacePath);
 	const relayCredential = status.relayCredential;
 	const relayEnvironment = status.relayEnvironment;
 	const relayEnvironmentGuidance = relayEnvironment && formatRelayEnvironmentGuidance(relayEnvironment);
@@ -714,13 +784,13 @@ export function buildStatusDetailRows(
 
 	if (
 		relayDetails &&
-		(relayAccessNeedsRecovery(status) ||
+		(capabilities.needsRelayRecovery ||
 			relayCredential?.state === "revoked" ||
 			relayCredential?.state === "revocation_pending")
 	) {
 		rows.push({ text: `! RELAY ACCESS · ${relayDetails.label}`, tone: relayDetails.tone, wrap: true });
 		rows.push({ text: relayDetails.guidance, tone: "muted", wrap: true });
-		if (relayAccessNeedsRecovery(status)) {
+		if (capabilities.needsRelayRecovery) {
 			rows.push({
 				text:
 					relayCredential?.nextRefreshAt === undefined
@@ -757,7 +827,7 @@ export function buildStatusDetailRows(
 	}
 	if (
 		relayDetails &&
-		!relayAccessNeedsRecovery(status) &&
+		!capabilities.needsRelayRecovery &&
 		relayCredential?.state !== "revoked" &&
 		relayCredential?.state !== "revocation_pending"
 	) {
@@ -798,7 +868,7 @@ export function buildStatusDetailRows(
 		const key = primaryKeyText(id);
 		return key || undefined;
 	};
-	if (relayAccessNeedsRecovery(status)) {
+	if (capabilities.needsRelayRecovery) {
 		rows.push({
 			key: "check-relay-access",
 			text: "Check relay access now",
@@ -808,14 +878,12 @@ export function buildStatusDetailRows(
 			onPress: callbacks.onCheckRelay,
 		});
 	}
-	if (!supportsSafePairing(status)) {
+	if (!capabilities.canPair) {
 		rows.push({
-			text: `Pairing is disabled until ${relayEnvironment?.move === "restart" ? "the daemon restarts" : "phone transport is ready"}.`,
+			text: capabilities.pairingDisabledReason ?? "Pairing is currently unavailable.",
 			tone: "warning",
 			wrap: true,
 		});
-	} else if (status.workspaces.length === 0) {
-		rows.push({ text: "Pairing needs a registered workspace.", tone: "warning", wrap: true });
 	} else {
 		rows.push({
 			key: "pair",
@@ -882,7 +950,7 @@ export function buildDeviceDetailRows(
 ): DisplayRow[] {
 	const rows: DisplayRow[] = [];
 	const currentPreset = detectClientAccessPreset(client);
-	const label = client.label || "Unnamed phone";
+	const label = displayClientLabel(client.label);
 
 	rows.push({
 		text: `Paired Device · ${label}`,
@@ -975,12 +1043,15 @@ export function buildDeviceDetailRows(
 export function buildRevokedDetailRows(
 	status: RemoteStatus,
 	client: ControlRevokedClientStatus,
+	currentWorkspaceName: string | undefined,
+	currentWorkspacePath: string,
 	callbacks: DetailActionCallbacks,
 ): DisplayRow[] {
 	const approved = client.rePairApprovedAtMs !== undefined;
+	const capabilities = deriveRemoteCapabilities(status, currentWorkspaceName, currentWorkspacePath);
 	const rows: DisplayRow[] = [
 		{
-			text: client.label || "Unnamed phone",
+			text: displayClientLabel(client.label),
 			badge: approved ? "Re-pair approved" : "Revoked",
 			badgeTone: approved ? "success" : "warning",
 			tone: approved ? "success" : "warning",
@@ -1000,14 +1071,12 @@ export function buildRevokedDetailRows(
 			wrap: true,
 		});
 		rows.push({ text: "" });
-		if (!supportsSafePairing(status)) {
+		if (!capabilities.canPair) {
 			rows.push({
-				text: `Pairing is disabled until ${status.relayEnvironment?.move === "restart" ? "the daemon restarts" : "phone transport is ready"}.`,
+				text: capabilities.pairingDisabledReason ?? "Pairing is currently unavailable.",
 				tone: "warning",
 				wrap: true,
 			});
-		} else if (status.workspaces.length === 0) {
-			rows.push({ text: "Pairing needs a registered workspace.", tone: "warning", wrap: true });
 		} else {
 			rows.push({
 				key: "pair",
@@ -1254,7 +1323,7 @@ export function buildConfirmRevokeSpec(
 		tone: "error",
 		bodyRows: [
 			{ text: "REVOKE DEVICE", tone: "error" },
-			{ text: client?.label || "Unnamed phone", tone: "text" },
+			{ text: displayClientLabel(client?.label), tone: "text" },
 			{ text: clientNodeId, tone: "dim", wrap: true },
 			{ text: "" },
 			{ text: "This immediately closes the device's active remote connections.", tone: "warning", wrap: true },
@@ -1278,7 +1347,7 @@ export function buildConfirmRepairSpec(
 		tone: "warning",
 		bodyRows: [
 			{ text: "ALLOW DEVICE TO RE-PAIR", tone: "warning" },
-			{ text: client?.label || "Unnamed phone", tone: "text" },
+			{ text: displayClientLabel(client?.label), tone: "text" },
 			{ text: clientNodeId, tone: "dim", wrap: true },
 			{ text: "" },
 			{ text: "This identity may use one fresh pairing ticket after approval.", tone: "warning", wrap: true },
@@ -1303,7 +1372,7 @@ export function buildConfirmFullAccessSpec(
 		tone: "warning",
 		bodyRows: [
 			{ text: "GRANT FULL ACCESS", tone: "warning" },
-			{ text: client?.label || "Unnamed phone", tone: "text" },
+			{ text: displayClientLabel(client?.label), tone: "text" },
 			{ text: clientNodeId, tone: "dim", wrap: true },
 			{ text: "" },
 			{

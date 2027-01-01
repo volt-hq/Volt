@@ -4,21 +4,19 @@ import {
 	createRenderFrame,
 	getCapabilities,
 	getCellDimensions,
-	getInlineButtons,
+	HStack,
 	Image,
 	type ImagePlacement,
 	type InlineRowItem,
 	isNativeImageAvailable,
 	ListWindow,
 	mapRenderFrameLines,
-	prefixRenderFrame,
 	type RenderFrame,
 	sliceRenderFrame,
 	TERMINAL_IMAGE_LIMITS,
 	translateRenderFrame,
 	truncateToWidth,
 	visibleWidth,
-	withInlineButtons,
 	wrapInlineRows,
 } from "@hansjm10/volt-tui";
 import type { IrohRemoteAccessPresetName } from "../../../core/remote/iroh/access-grant.ts";
@@ -38,6 +36,7 @@ import {
 	type DisplayRow,
 	expandWrappedRows,
 	formatCountdown,
+	frameHorizontal,
 	makeFooterButton,
 	type NoticeTone,
 	padFrameToHeight,
@@ -49,6 +48,7 @@ import {
 
 const WIDE_SPLIT_MIN_WIDTH = 100;
 const PAIRING_QR_RESERVED_ROWS = 5;
+const PAIRING_WIDE_RESERVED_ROWS = 6;
 const PAIRING_QR_MIN_MODULE_PIXELS = 2;
 const PAIRING_QR_MAX_MODULE_PIXELS = 4;
 const PAIRING_SIDE_DETAIL_MIN_WIDTH = 38;
@@ -90,18 +90,26 @@ export function isPairingTicketActive(modal: PairingModalState): modal is Pairin
 /**
  * Self-contained pairing view & QR image cache.
  *
- * Uses one canonical action list across wide split, narrow QR-first, and fallback
- * details modes so keyboard navigation and rendered rows can never diverge, and
- * validates inline QR capacity purely against cell dimensions and
- * `TERMINAL_IMAGE_LIMITS` without encoding PNGs while in details/fallback mode.
+ * Derives its interactive action list directly from the current `PairingModalState`
+ * (keyed against the last rendered QR-fit check only when ticket & mode match) so
+ * input arriving before a render tick can never execute stale phase closures.
+ * Validates inline QR capacity purely against cell dimensions and `TERMINAL_IMAGE_LIMITS`
+ * without encoding PNGs while in details/fallback mode.
  */
 export class RemotePairingView {
 	private readonly listWindow = new ListWindow();
 	private selectedKey = "pairing-back";
 	private manualScroll = false;
+	private lastTotalRows = 0;
 	private lastPageSize = 1;
-	private lastRows: DisplayRow[] = [];
-	private lastActionRows: DisplayRow[] = [];
+	private renderedQrState:
+		| {
+				ticket: string;
+				qrMode: "auto" | "details";
+				qrFits: boolean;
+				qrVisible: boolean;
+		  }
+		| undefined;
 	private pairingQrCode: { ticket: string; qrCode: IrohRemoteTicketQrCode } | undefined;
 	private pairingQrImage: { key: string; image: Image } | undefined;
 
@@ -109,8 +117,8 @@ export class RemotePairingView {
 		this.selectedKey = defaultSelectedKey;
 		this.manualScroll = false;
 		this.listWindow.reset();
-		this.lastRows = [];
-		this.lastActionRows = [];
+		this.lastTotalRows = 0;
+		this.renderedQrState = undefined;
 	}
 
 	setSelectedKey(key: string): void {
@@ -125,8 +133,8 @@ export class RemotePairingView {
 
 	dispose(): void {
 		this.clearPairingQrImage(true);
-		this.lastRows = [];
-		this.lastActionRows = [];
+		this.lastTotalRows = 0;
+		this.renderedQrState = undefined;
 	}
 
 	clearPairingQrImage(clearQrCode = false): void {
@@ -148,7 +156,7 @@ export class RemotePairingView {
 	}
 
 	scroll(delta: number): void {
-		const maxStart = Math.max(0, this.lastRows.length - this.lastPageSize);
+		const maxStart = Math.max(0, this.lastTotalRows - this.lastPageSize);
 		this.listWindow.scrollTop = Math.max(0, Math.min(maxStart, this.listWindow.scrollTop + delta));
 		this.manualScroll = true;
 	}
@@ -164,8 +172,13 @@ export class RemotePairingView {
 	}
 
 	private resolveActions(modal: PairingModalState, callbacks: PairingViewCallbacks): DisplayRow[] {
-		if (this.lastActionRows.length > 0) return this.lastActionRows;
-		return this.buildActionRows(modal, { qrFits: false, qrVisible: false }, callbacks);
+		const fitState =
+			isPairingTicketActive(modal) &&
+			this.renderedQrState?.ticket === modal.ticket &&
+			this.renderedQrState.qrMode === modal.qrMode
+				? { qrFits: this.renderedQrState.qrFits, qrVisible: this.renderedQrState.qrVisible }
+				: { qrFits: false, qrVisible: false };
+		return this.buildActionRows(modal, fitState, callbacks);
 	}
 
 	private buildActionRows(
@@ -232,8 +245,11 @@ export class RemotePairingView {
 		modal: PairingModalState,
 		callbacks: PairingViewCallbacks,
 	): RenderFrame {
+		const safeWidth = Math.max(1, Math.floor(width));
+		const safeHeight = Math.max(1, Math.floor(height));
 		const accessLabel = ACCESS_PRESET_DETAILS[modal.access].label;
-		const title = `Pair a Phone · ${modal.workspaceName} · ${accessLabel}`;
+		const safeWorkspace = sanitizeTerminalText(modal.workspaceName);
+		const title = `Pair a Phone · ${safeWorkspace} · ${accessLabel}`;
 		const activeTicket = isPairingTicketActive(modal) ? modal.ticket : undefined;
 
 		let details: ReturnType<typeof getIrohRemotePairingVerificationDetails> | undefined;
@@ -259,7 +275,7 @@ export class RemotePairingView {
 		}
 		const textQrWidth = (qrLines ?? []).reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
 		const textQrHeight = (qrLines?.length ?? 0) + PAIRING_QR_RESERVED_ROWS;
-		const textQrFitsNarrow = qrLines !== undefined && textQrHeight <= height && textQrWidth <= width;
+		const textQrFitsNarrow = qrLines !== undefined && textQrHeight <= safeHeight && textQrWidth <= safeWidth;
 
 		const expiryLabel =
 			details?.expiresAt !== undefined ? `Expires in ${formatCountdown(details.expiresAt)}` : undefined;
@@ -274,8 +290,8 @@ export class RemotePairingView {
 
 		if (activeTicket && modal.qrMode === "auto") {
 			const wideSplit = this.tryRenderWideSplit(
-				width,
-				height,
+				safeWidth,
+				safeHeight,
 				modal,
 				activeTicket,
 				details,
@@ -289,8 +305,8 @@ export class RemotePairingView {
 			if (wideSplit) return wideSplit;
 
 			const narrowQr = this.tryRenderNarrowQr(
-				width,
-				height,
+				safeWidth,
+				safeHeight,
 				modal,
 				activeTicket,
 				details,
@@ -307,14 +323,16 @@ export class RemotePairingView {
 		this.clearPairingQrImage();
 
 		const inlineQrFits =
-			activeTicket !== undefined && this.pairingQrImageLayout(activeTicket, width, height) !== undefined;
+			activeTicket !== undefined && this.pairingQrImageLayout(activeTicket, safeWidth, safeHeight) !== undefined;
 		const qrFits = inlineQrFits || textQrFitsNarrow;
+		this.renderedQrState = activeTicket
+			? { ticket: activeTicket, qrMode: modal.qrMode, qrFits, qrVisible: false }
+			: undefined;
 		const actionRows = this.buildActionRows(modal, { qrFits, qrVisible: false }, callbacks);
-		this.lastActionRows = actionRows;
 		this.ensureSelection(actionRows);
 
 		const rows: DisplayRow[] = [
-			{ text: `PAIR PHONE · ${modal.workspaceName} · ${accessLabel}`, tone: "accent" },
+			{ text: `PAIR PHONE · ${safeWorkspace} · ${accessLabel}`, tone: "accent" },
 			{
 				text: phaseText,
 				tone: modal.phase === "failed" ? "error" : modal.phase === "completed" ? "success" : "text",
@@ -348,7 +366,7 @@ export class RemotePairingView {
 					rows.push({ text: `QR unavailable: ${qrError}`, tone: "warning", wrap: true });
 				} else {
 					rows.push({
-						text: `QR needs ${textQrWidth} columns × ${textQrHeight} rows; available: ${width} × ${height}.`,
+						text: `QR needs ${textQrWidth} columns × ${textQrHeight} rows; available: ${safeWidth} × ${safeHeight}.`,
 						tone: "warning",
 						wrap: true,
 					});
@@ -369,7 +387,8 @@ export class RemotePairingView {
 		}
 		for (const action of actionRows) rows.push(action);
 
-		const contentWidth = tiny ? width : Math.max(1, width - 4);
+		const isTiny = tiny || safeWidth < 12 || safeHeight < 5;
+		const contentWidth = isTiny ? safeWidth : Math.max(1, safeWidth - 4);
 		const footerItems: InlineRowItem[] = [];
 		if (activeTicket) {
 			footerItems.push(makeFooterButton(primaryKeyText("app.remote.copy"), "Copy ticket", callbacks.onCopyTicket));
@@ -386,12 +405,15 @@ export class RemotePairingView {
 				callbacks.onCancel,
 			),
 		);
-		const footerFrame = tiny
+		const footerFrame = isTiny
 			? buildInlineRow(footerItems, contentWidth)
 			: sliceRenderFrame(wrapInlineRows(footerItems, contentWidth), 0, 2);
-		const bodyHeight = Math.max(1, height - (tiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
+		const bodyHeight = Math.max(
+			1,
+			safeHeight - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length),
+		);
 		const wrappedRows = expandWrappedRows(rows, contentWidth);
-		this.lastRows = wrappedRows;
+		this.lastTotalRows = wrappedRows.length;
 		this.lastPageSize = bodyHeight;
 
 		const bodyFrame = renderRowListFrame({
@@ -416,9 +438,9 @@ export class RemotePairingView {
 		});
 
 		return wrapBorderedFrame({
-			width,
-			height,
-			tiny,
+			width: safeWidth,
+			height: safeHeight,
+			tiny: isTiny,
 			title,
 			rightLabel: expiryLabel ?? modal.phase,
 			rightTone: modal.phase === "failed" ? "error" : modal.phase === "completed" ? "success" : "muted",
@@ -441,7 +463,7 @@ export class RemotePairingView {
 		callbacks: PairingViewCallbacks,
 	): RenderFrame | undefined {
 		if (width < WIDE_SPLIT_MIN_WIDTH || height < 20) return undefined;
-		const bodyHeight = height - PAIRING_QR_RESERVED_ROWS;
+		const bodyHeight = height - PAIRING_WIDE_RESERVED_ROWS;
 		if (bodyHeight < 12) return undefined;
 		const maxQrPaneWidth = width - 4 - 1 - PAIRING_SIDE_DETAIL_MIN_WIDTH;
 		if (maxQrPaneWidth < 18) return undefined;
@@ -465,6 +487,7 @@ export class RemotePairingView {
 		}
 
 		if (!inlineQrFrame) {
+			this.clearPairingQrImage();
 			if (qrLines !== undefined && qrLines.length <= bodyHeight && textQrWidth + 2 <= maxQrPaneWidth) {
 				useTextQr = true;
 				qrPaneWidth = Math.min(maxQrPaneWidth, textQrWidth + 2);
@@ -473,8 +496,8 @@ export class RemotePairingView {
 			}
 		}
 
+		this.renderedQrState = { ticket, qrMode: modal.qrMode, qrFits: true, qrVisible: true };
 		const actionRows = this.buildActionRows(modal, { qrFits: true, qrVisible: true }, callbacks);
-		this.lastActionRows = actionRows;
 		this.ensureSelection(actionRows);
 
 		const detailWidth = width - 2 - qrPaneWidth - 1 - 2;
@@ -498,7 +521,7 @@ export class RemotePairingView {
 		for (const action of actionRows) detailRows.push(action);
 
 		const wrappedDetail = expandWrappedRows(detailRows, detailWidth);
-		this.lastRows = wrappedDetail;
+		this.lastTotalRows = wrappedDetail.length;
 		this.lastPageSize = bodyHeight;
 
 		const rightFrame = renderRowListFrame({
@@ -558,7 +581,7 @@ export class RemotePairingView {
 				? Math.max(0, Math.floor((qrPaneWidth - textQrWidth) / 2))
 				: 0;
 
-		const leftLines: string[] = [];
+		const leftPaneLines: string[] = [];
 		for (let i = 0; i < bodyHeight; i++) {
 			let leftText = " ".repeat(qrPaneWidth);
 			if (useTextQr && qrLines) {
@@ -569,38 +592,47 @@ export class RemotePairingView {
 					leftText = `${" ".repeat(qrPadLeft)}${rawQr}${" ".repeat(padR)}`;
 				}
 			}
-			leftLines.push(`${border("│")}${leftText}${mutedBorder("│")} `);
+			leftPaneLines.push(leftText);
 		}
-		const images: ImagePlacement[] = [];
+		const leftImages: ImagePlacement[] = [];
 		if (inlineQrFrame) {
-			const translated = translateRenderFrame(inlineQrFrame, qrPadTop, 1 + qrPadLeft);
-			for (const img of translated.images) images.push(img);
+			const translated = translateRenderFrame(inlineQrFrame, qrPadTop, qrPadLeft);
+			for (const img of translated.images) leftImages.push(img);
 		}
-		const prefixedRight = prefixRenderFrame(rightFrame, " ".repeat(1 + qrPaneWidth + 2));
-		const bodyLines = leftLines.map((leftPrefix, rowIdx) =>
+		const leftFrame = createRenderFrame(leftPaneLines, leftImages);
+		const dividerFrame = createRenderFrame(Array.from({ length: bodyHeight }, () => `${mutedBorder("│")} `));
+
+		const splitStack = new HStack([
+			{ component: { invalidate() {}, render: () => leftFrame }, basis: qrPaneWidth, shrink: 0 },
+			{ component: { invalidate() {}, render: () => dividerFrame }, basis: 2, shrink: 0 },
+			{ component: { invalidate() {}, render: () => rightFrame }, basis: detailWidth, grow: 1 },
+		]);
+		const innerWidth = qrPaneWidth + 2 + detailWidth;
+		const framedBody = frameHorizontal(splitStack.render(innerWidth), innerWidth, width, border, "");
+
+		const footerDivider = createRenderFrame([
 			truncateToWidth(
-				`${leftPrefix}${padToWidth(rightFrame.lines[rowIdx] ?? "", detailWidth)} ${border("│")}`,
+				`${border("├")}${mutedBorder("─".repeat(qrPaneWidth))}${mutedBorder("┴")}${mutedBorder("─".repeat(width - 3 - qrPaneWidth))}${border("┤")}`,
 				width,
 				"",
 			),
-		);
-		const combinedBody = withInlineButtons(createRenderFrame(bodyLines, images), getInlineButtons(prefixedRight));
-		const finalBody = concatRenderFrames([createRenderFrame([row0, row1, row2]), combinedBody]);
-
+		]);
 		const footerItems: InlineRowItem[] = [
 			makeFooterButton(primaryKeyText("app.remote.copy"), "Copy ticket", callbacks.onCopyTicket),
 			makeFooterButton(primaryKeyText("app.remote.toggleQr"), "Full details", callbacks.onToggleQrMode),
 			makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel pairing", callbacks.onCancel),
 		];
 		const footerRow = buildInlineRow(footerItems, width - 4);
-		const framedFooter = mapRenderFrameLines(prefixRenderFrame(footerRow, `${border("│")} `), (line) =>
-			truncateToWidth(`${padToWidth(line, width - 2)} ${border("│")}`, width, ""),
-		);
+		const framedFooter = frameHorizontal(footerRow, width - 4, width, border);
 		const bottom = createRenderFrame([
 			truncateToWidth(`${border("╰")}${border("─".repeat(width - 2))}${border("╯")}`, width, ""),
 		]);
 
-		return sliceRenderFrame(concatRenderFrames([finalBody, framedFooter, bottom]), 0, height);
+		return sliceRenderFrame(
+			concatRenderFrames([createRenderFrame([row0, row1, row2]), framedBody, footerDivider, framedFooter, bottom]),
+			0,
+			height,
+		);
 	}
 
 	private tryRenderNarrowQr(
@@ -617,8 +649,12 @@ export class RemotePairingView {
 	): RenderFrame | undefined {
 		const inlineLayout = this.pairingQrImageLayout(ticket, width, height);
 		const inlineRendered = inlineLayout ? this.renderPairingQrImageForLayout(ticket, inlineLayout, width) : undefined;
-		if (!inlineRendered && !textQrFitsNarrow) return undefined;
+		if (!inlineRendered) {
+			this.clearPairingQrImage();
+			if (!textQrFitsNarrow) return undefined;
+		}
 
+		this.renderedQrState = { ticket, qrMode: modal.qrMode, qrFits: true, qrVisible: true };
 		const safeWorkspace = sanitizeTerminalText(modal.workspaceName);
 		const titleRow = theme.bold(
 			theme.fg("accent", `PAIR QR · ${safeWorkspace} · ${ACCESS_PRESET_DETAILS[modal.access].label}`),
@@ -630,12 +666,11 @@ export class RemotePairingView {
 		const headerLine = truncateToWidth(
 			` ${titleRow}  ${theme.fg(modal.messageTone === "error" ? "error" : "muted", sanitizeTerminalText(statusMeta))}`,
 			width,
-			"…",
+			width > 1 ? "…" : "",
 		);
 
 		const actionRows = this.buildActionRows(modal, { qrFits: true, qrVisible: true }, callbacks);
-		this.lastActionRows = actionRows;
-		this.lastRows = actionRows;
+		this.lastTotalRows = actionRows.length;
 		this.lastPageSize = actionRows.length;
 		this.ensureSelection(actionRows);
 
@@ -644,7 +679,9 @@ export class RemotePairingView {
 			makeFooterButton(primaryKeyText("app.remote.copy"), "Copy", callbacks.onCopyTicket),
 			makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", callbacks.onCancel),
 		];
-		const footerFrame = buildInlineRow(footerItems, width, { prefix: " " });
+		const footerFrame = mapRenderFrameLines(buildInlineRow(footerItems, width, { prefix: " " }), (line) =>
+			truncateToWidth(line, width, ""),
+		);
 
 		const bodyHeight = Math.max(0, height - 1 - actionRows.length - 1);
 		let qrBlock: RenderFrame;
@@ -655,7 +692,9 @@ export class RemotePairingView {
 		} else {
 			const rawLines = qrLines ?? [];
 			const padLeft = textQrWidth < width ? Math.floor((width - textQrWidth) / 2) : 0;
-			const centered = rawLines.map((line) => (padLeft > 0 ? `${" ".repeat(padLeft)}${line}` : line));
+			const centered = rawLines.map((line) =>
+				truncateToWidth(padLeft > 0 ? `${" ".repeat(padLeft)}${line}` : line, width, ""),
+			);
 			qrBlock = padFrameToHeight(createRenderFrame(centered), bodyHeight);
 		}
 
@@ -785,7 +824,10 @@ export class RemotePairingView {
 		}
 		const imageFrame = this.pairingQrImage.image.render(Math.max(renderWidth, columns + 2));
 		const placement = imageFrame.images[0];
-		if (!placement) return undefined;
+		if (!placement) {
+			this.clearPairingQrImage();
+			return undefined;
+		}
 		return { frame: imageFrame, columns: placement.columns, rows: placement.rows };
 	}
 }

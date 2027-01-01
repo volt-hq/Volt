@@ -41,6 +41,14 @@ describe("ActionBar", () => {
 
 		assert.deepStrictEqual(activated, ["reject"]);
 		assert.strictEqual(cancelled, 1);
+
+		// Programmatic moveSelection cycles cleanly even after Left/Right changed internal selectedId
+		bar.handleInput(KEYS.left);
+		assert.strictEqual(bar.getSelectedId(), "approve");
+		bar.moveSelection(1);
+		assert.strictEqual(bar.getSelectedId(), "reject");
+		bar.moveSelection(-1);
+		assert.strictEqual(bar.getSelectedId(), "approve");
 	});
 
 	it("styles labels by token and highlights the selection only while focused", () => {

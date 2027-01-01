@@ -282,6 +282,12 @@ class FakeBackend implements RemoteControlBackend {
 		access: IrohRemoteAccessPresetName,
 		onProgress: (event: PairingProgress) => void,
 	): Promise<RemotePairingHandle> {
+		if (this.snapshot.kind === "online") {
+			const ws = this.snapshot.status.workspaces.find((candidate) => candidate.name === workspaceName);
+			if (ws?.localOnly) {
+				throw new RemoteControlRequestError("workspace_local_only", `Workspace ${workspaceName} is local-only`);
+			}
+		}
 		this.pairWorkspace = workspaceName;
 		this.pairAccess = access;
 		this.pairingProgress = onProgress;
@@ -319,11 +325,25 @@ class FakeBackend implements RemoteControlBackend {
 	async revokeClient(clientNodeId: string): Promise<void> {
 		this.revokeCalls.push(clientNodeId);
 		if (this.snapshot.kind === "online") {
+			const target = this.snapshot.status.clients.find((c) => c.clientNodeId === clientNodeId);
 			this.snapshot = {
 				kind: "online",
 				status: {
 					...this.snapshot.status,
 					clients: this.snapshot.status.clients.filter((c) => c.clientNodeId !== clientNodeId),
+					revokedClients: target
+						? [
+								...this.snapshot.status.revokedClients,
+								{
+									clientNodeId: target.clientNodeId,
+									...(target.label === undefined ? {} : { label: target.label }),
+									pairedAtMs: target.pairedAtMs,
+									...(target.lastSeenAtMs === undefined ? {} : { lastSeenAtMs: target.lastSeenAtMs }),
+									revokedAtMs: Date.now(),
+									rpcGrant: target.rpcGrant,
+								},
+							]
+						: this.snapshot.status.revokedClients,
 				},
 			};
 		}
@@ -2340,7 +2360,7 @@ describe("RemoteControlCenterComponent", () => {
 		expect(renderedText(component, 120)).not.toContain("Enabling keep-awake");
 	});
 
-	it("round-trips client_access_update, revision_conflict, workspace_unregister, keep_awake_set, and daemon_shutdown against a real daemon", async () => {
+	it("round-trips client_access_update, revision_conflict, workspace_unregister, client_revoke, keep_awake_set, and daemon_shutdown against a real daemon", async () => {
 		const harness = await createDaemonHarness();
 		const backend = createRemoteControlBackend(
 			{ ensure: ensureDaemonRunning, probe: (agentDir) => probeDaemon(agentDir), waitForExit: waitForDaemonExit },
@@ -2383,7 +2403,40 @@ describe("RemoteControlCenterComponent", () => {
 				code: "revision_conflict",
 			});
 
-			// Unregister workspace over the real control socket, then verify not_found on repeat
+			// Revoke and approve re-pair over the real control socket
+			await backend.revokeClient(clientNodeId);
+			await backend.approveClientRepair(clientNodeId);
+			const afterRepair = await harness.status();
+			expect(afterRepair.revokedClients.find((c) => c.clientNodeId === clientNodeId)?.rePairApprovedAtMs).toBeTypeOf(
+				"number",
+			);
+
+			// Unregister refuses with workspace_has_worktrees while a daemon-managed worktree exists
+			const withWorktreeState = harness.services.state.getHostState();
+			await harness.services.state.persistHostState({
+				...withWorktreeState,
+				worktrees: [
+					{
+						id: "wt-1",
+						workspaceName: harness.workspaceName,
+						path: `${harness.workspacePath}/wt-1`,
+						branch: "volt/wt-1",
+						baseRef: "main",
+						createdAt: Date.now(),
+						sessionIds: [],
+					},
+				],
+			});
+			await expect(backend.unregisterWorkspace(harness.workspaceName)).rejects.toMatchObject({
+				name: "RemoteControlRequestError",
+				code: "workspace_has_worktrees",
+			});
+
+			// Remove worktree -> unregister succeeds, then repeat returns not_found
+			await harness.services.state.persistHostState({
+				...harness.services.state.getHostState(),
+				worktrees: [],
+			});
 			await backend.unregisterWorkspace(harness.workspaceName);
 			expect((await harness.status()).workspaces.some((w) => w.name === harness.workspaceName)).toBe(false);
 			await expect(backend.unregisterWorkspace(harness.workspaceName)).rejects.toMatchObject({
@@ -2392,9 +2445,12 @@ describe("RemoteControlCenterComponent", () => {
 			});
 
 			// Toggle keep-awake from another control connection and verify live keep_awake_changed broadcast
-			const setRes = await harness.control.request({ type: "keep_awake_set", enabled: false });
-			expect(setRes.type).toBe("keep_awake_result");
-			await backend.setKeepAwake(false);
+			const enableRes = await harness.control.request({ type: "keep_awake_set", enabled: true });
+			expect(enableRes.type).toBe("keep_awake_result");
+			const disableStatus = await backend.setKeepAwake(false);
+			expect(disableStatus.enabled).toBe(false);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(events.some((event) => event.type === "keep_awake_changed")).toBe(true);
 
 			// Shutting down the daemon emits daemon_shutdown to subscribers
 			await harness.shutdown();
@@ -2405,6 +2461,335 @@ describe("RemoteControlCenterComponent", () => {
 			await backend.close();
 			await harness.dispose();
 		}
+	});
+
+	it("excludes local-only workspaces from pairing eligibility, auto-skip, and workspace picker", async () => {
+		// Only local-only workspaces -> pairing is disabled
+		const localOnlyBackend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [{ name: "scratch", path: "/tmp/scratch", localOnly: true }],
+			}),
+		});
+		const { component: c1 } = track(createComponent(localOnlyBackend, 36));
+		await c1.start();
+		expect(detailProse(c1, 120)).toContain("Pairing needs a shared workspace");
+		c1.handleInput("p");
+		expect(renderedText(c1, 120)).not.toContain("PAIR A PHONE · ACCESS");
+
+		// 1 local-only + 1 shared workspace -> pairs the shared workspace directly (no workspace picker)
+		const mixedSingleBackend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [
+					{ name: "scratch", path: "/tmp/scratch", localOnly: true },
+					{ name: "volt", path: "/tmp/volt" },
+				],
+			}),
+		});
+		const { component: c2 } = track(createComponent(mixedSingleBackend, 36));
+		await c2.start();
+		c2.handleInput("p");
+		const accessScreen = renderedText(c2, 100);
+		expect(accessScreen).toContain("PAIR A PHONE · ACCESS");
+		expect(accessScreen).not.toContain("Step 1 of 2");
+		selectAction(c2, "Review", 100);
+		await settle();
+		expect(mixedSingleBackend.pairWorkspace).toBe("volt");
+		expect(mixedSingleBackend.pairAccess).toBe("review");
+
+		// 1 local-only + 2 shared workspaces -> workspace picker lists only the 2 shared workspaces
+		const mixedMultiBackend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [
+					{ name: "scratch", path: "/tmp/scratch", localOnly: true },
+					{ name: "volt", path: "/tmp/volt" },
+					{ name: "docs", path: "/tmp/docs" },
+				],
+			}),
+		});
+		const { component: c3 } = track(createComponent(mixedMultiBackend, 36));
+		await c3.start();
+		c3.handleInput("p");
+		expect(renderedText(c3, 100)).toContain("Step 1 of 2");
+		selectAction(c3, "Coding", 100);
+		const pickerText = renderedText(c3, 100);
+		expect(pickerText).toContain("volt");
+		expect(pickerText).toContain("docs");
+		expect(pickerText).not.toContain("scratch");
+	});
+
+	it("cycles confirmation ActionBar cleanly with Up/Down/Tab after Left/Right movement", async () => {
+		const backend = new FakeBackend({ kind: "online", status: status() });
+		const { component } = track(createComponent(backend, 36));
+		await component.start();
+		renderedText(component, 120);
+
+		selectRailEntity(component, "Jordan's iPhone", 120);
+		component.handleInput("x");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
+
+		// Move Right to Confirm revoke, then press Up / Tab -> must return to Cancel instead of sticking
+		component.handleInput("\x1b[C");
+		expect(isActionBarButtonSelected(component, "Confirm revoke", 120)).toBe(true);
+		component.handleInput("\x1b[A");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
+		component.handleInput("\t");
+		expect(isActionBarButtonSelected(component, "Confirm revoke", 120)).toBe(true);
+		component.handleInput("\x1b[B");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
+
+		// Pressing Enter on Cancel leaves device untouched
+		component.handleInput("\n");
+		expect(backend.revokeCalls).toEqual([]);
+	});
+
+	it("isolates concurrent keep-awake and preset updates without dropping revisions, locking Full access, or yanking open modals", async () => {
+		let resolveAccess: ((client: ControlClientStatus) => void) | undefined;
+		let rejectAccess: ((err: Error) => void) | undefined;
+		let resolveKeepAwake: ((ka: ControlKeepAwakeStatus) => void) | undefined;
+
+		const backend = new FakeBackend({ kind: "online", status: status() });
+		backend.updateClientAccess = (clientNodeId, expectedRevision, access) => {
+			backend.accessUpdateCalls.push({ clientNodeId, expectedRevision, access });
+			return new Promise<ControlClientStatus>((resolve, reject) => {
+				resolveAccess = resolve;
+				rejectAccess = reject;
+			});
+		};
+		backend.setKeepAwake = (enabled) => {
+			backend.keepAwakeCalls.push(enabled);
+			return new Promise<ControlKeepAwakeStatus>((resolve) => {
+				resolveKeepAwake = resolve;
+			});
+		};
+
+		const { component } = track(createComponent(backend, 36));
+		await component.start();
+		selectRailEntity(component, "Jordan's iPhone", 120, true);
+
+		// Start Review preset update (in flight)
+		selectAction(component, "( ) Review", 120);
+		expect(renderedText(component, 120)).toContain("Applying Review preset");
+
+		// Attempting to open Full access while update is in flight is ignored (never opens stuck confirm modal)
+		selectAction(component, "( ) Full access", 120);
+		expect(renderedText(component, 120)).not.toContain("GRANT FULL ACCESS");
+
+		// Pressing 'k' twice in parallel sends only 1 keep-awake RPC and does NOT cancel the preset update
+		component.handleInput("\t"); // back to rail so 'k' hotkey runs on master-detail
+		component.handleInput("k");
+		component.handleInput("k");
+		expect(backend.keepAwakeCalls).toEqual([true]);
+
+		const reviewPreset = createIrohRemotePresetAccess("review", 2);
+		resolveAccess?.({
+			clientNodeId: "phone-node-1234567890",
+			label: "Jordan's iPhone",
+			pairedAtMs: Date.now() - 60_000,
+			lastSeenAtMs: Date.now(),
+			allowedTools: reviewPreset.allowedTools.split(","),
+			usesDefaultTools: false,
+			rpcGrant: reviewPreset.rpcGrant,
+		});
+		resolveKeepAwake?.({ enabled: true, state: "degraded", reason: "systemd-inhibit unavailable" });
+		await settle();
+
+		const mergedText = renderedText(component, 120);
+		expect(mergedText).toContain("(●) Review");
+		expect(mergedText).toContain("Awake: Degraded");
+
+		// Now trigger a failing preset update, open Revoke modal before it rejects -> modal stays open!
+		selectRailEntity(component, "Jordan's iPhone", 120, true);
+		selectAction(component, "( ) Chat", 120);
+		component.handleInput("\t");
+		component.handleInput("x");
+		expect(renderedText(component, 120)).toContain("REVOKE DEVICE");
+		rejectAccess?.(new Error("socket timeout"));
+		await settle();
+		expect(renderedText(component, 120)).toContain("REVOKE DEVICE");
+	});
+
+	it("dispatches detail actions against the newly selected entity even before an intermediate render", async () => {
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				clients: [
+					{
+						clientNodeId: "device-alpha-1111",
+						label: "Alpha",
+						pairedAtMs: Date.now() - 60_000,
+						lastSeenAtMs: Date.now(),
+						allowedTools: ["read"],
+						usesDefaultTools: false,
+						rpcGrant: RPC_GRANT,
+					},
+					{
+						clientNodeId: "device-beta-2222",
+						label: "Beta",
+						pairedAtMs: Date.now() - 60_000,
+						lastSeenAtMs: Date.now(),
+						allowedTools: ["read"],
+						usesDefaultTools: false,
+						rpcGrant: RPC_GRANT,
+					},
+				],
+			}),
+		});
+		const { component } = track(createComponent(backend, 36));
+		await component.start();
+
+		// Render on Alpha's detail pane first
+		selectRailEntity(component, "Alpha", 80, true);
+		renderedText(component, 80);
+
+		// Without calling render() in between: Escape to rail -> Down to Beta -> Enter into detail -> Enter on Coding preset
+		component.handleInput("\x1b");
+		component.handleInput("\x1b[B");
+		component.handleInput("\n");
+		component.handleInput("\n");
+		await settle();
+
+		expect(backend.accessUpdateCalls).toEqual([
+			{ clientNodeId: "device-beta-2222", expectedRevision: 1, access: "coding" },
+		]);
+	});
+
+	it("clamps width and height strictly on extreme micro viewports (< 20 cols, < 8 rows) and adapts SelectList on resize", async () => {
+		const workspaces = Array.from({ length: 10 }, (_, idx) => ({
+			name: `ws-${idx}`,
+			path: `/tmp/ws-${idx}`,
+		}));
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({ workspaces }),
+		});
+		let rows = 24;
+		const component = new RemoteControlCenterComponent(backend, {
+			getTerminalRows: () => rows,
+			getCurrentWorkspaceName: () => "ws-0",
+			getCurrentWorkspacePath: () => "/tmp/ws-0",
+			getCurrentSessionId: () => "session-current",
+			requestRender: () => {},
+			copyText: async () => {},
+			onClose: () => {},
+		});
+		activeComponents.push(component);
+
+		// Check loading view at 16x4 and 32x12 before start resolves
+		for (const [cols, termRows] of [
+			[16, 4],
+			[10, 2],
+			[32, 12],
+		] as const) {
+			rows = termRows;
+			const frame = component.render(cols);
+			expect(frame.lines.length).toBeLessThanOrEqual(termRows);
+			for (const line of frame.lines) {
+				expect(visibleWidth(line)).toBeLessThanOrEqual(cols);
+			}
+		}
+
+		rows = 24;
+		await component.start();
+
+		// Open workspace picker at 100x24, then shrink terminal to 40x12 and arrow down to ws-8
+		component.handleInput("p");
+		selectAction(component, "Coding", 100);
+		rows = 12;
+		for (let i = 0; i < 8; i++) component.handleInput("\x1b[B");
+		const shrunkFrame = component.render(40);
+		expect(shrunkFrame.lines.length).toBeLessThanOrEqual(12);
+		for (const line of shrunkFrame.lines) {
+			expect(visibleWidth(line)).toBeLessThanOrEqual(40);
+		}
+		expect(shrunkFrame.lines.map(stripAnsi).join("\n")).toContain("→ ws-8");
+
+		// Micro viewports across online, confirm, and offline views never exceed cols or rows
+		component.handleInput("\x1b");
+		component.handleInput("\x1b");
+		for (const [cols, termRows] of [
+			[16, 6],
+			[8, 3],
+		] as const) {
+			rows = termRows;
+			const frame = component.render(cols);
+			expect(frame.lines.length).toBeLessThanOrEqual(termRows);
+			for (const line of frame.lines) {
+				expect(visibleWidth(line)).toBeLessThanOrEqual(cols);
+			}
+		}
+	});
+
+	it("normalizes escape-only device labels, handles unbound keybindings, and reports refused state regeneration as an error", async () => {
+		setKeybindings(
+			new KeybindingsManager({
+				"app.remote.pair": [],
+				"app.remote.keepAwake": [],
+			}),
+		);
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				clients: [
+					{
+						clientNodeId: "1111aaaa",
+						label: "\x1b]2;hidden\x07",
+						pairedAtMs: Date.now(),
+						lastSeenAtMs: Date.now(),
+						allowedTools: ["read"],
+						usesDefaultTools: false,
+						rpcGrant: RPC_GRANT,
+					},
+					{
+						clientNodeId: "2222bbbb",
+						label: "\u202e   ",
+						pairedAtMs: Date.now(),
+						lastSeenAtMs: Date.now(),
+						allowedTools: ["read"],
+						usesDefaultTools: false,
+						rpcGrant: RPC_GRANT,
+					},
+				],
+			}),
+		});
+		const { component } = track(createComponent(backend, 36));
+		await component.start();
+
+		// Both escape-only labels normalize to Unnamed phone and disambiguate cleanly
+		const text = renderedText(component, 120);
+		expect(text).toContain("Unnamed phone · 1111");
+		expect(text).toContain("Unnamed phone · 2222");
+		// Unbound footer buttons render clean [ Pair ] / [ Awake: Off ] brackets and ignore 'p' / 'k'
+		expect(text).toContain("[ Pair ]");
+		expect(text).toContain("[ Awake: Off ]");
+		component.handleInput("p");
+		component.handleInput("k");
+		expect(backend.keepAwakeCalls).toEqual([]);
+		expect(renderedText(component, 120)).not.toContain("PAIR A PHONE · ACCESS");
+
+		// Refused regenerateState while daemon came back online shows error (never false green success)
+		const offlineRegenBackend = new FakeBackend({
+			kind: "offline",
+			state: "not-running",
+			error: "invalid JSON",
+			invalidState: { path: "/tmp/state.json", error: "invalid JSON" },
+		});
+		offlineRegenBackend.regenerateState = async () => {
+			throw new Error("voltd must be fully stopped");
+		};
+		const { component: regenComp } = track(createComponent(offlineRegenBackend, 30));
+		await regenComp.start();
+		// Scroll offline screen and verify manualOfflineScroll does not snap back
+		regenComp.handleWheel({ x: 10, y: 5, screenX: 10, screenY: 5, direction: -1 });
+		selectAction(regenComp, "Regenerate daemon state…", 100);
+		offlineRegenBackend.nextSnapshot = { kind: "online", status: status() };
+		selectAction(regenComp, "Confirm regenerate state", 100);
+		await settle();
+		const regenResult = renderedText(regenComp, 120);
+		expect(regenResult).toContain("State regeneration failed: voltd must be fully stopped");
+		expect(toneOf(regenComp, "State regeneration failed", 120)).toBe("error");
 	});
 });
 

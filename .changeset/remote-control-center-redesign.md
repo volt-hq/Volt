@@ -1,4 +1,5 @@
 ---
+"@hansjm10/volt-tui": patch
 "@hansjm10/volt-coding-agent": patch
 ---
 

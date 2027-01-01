@@ -77,6 +77,18 @@ describe("SelectList", () => {
 		assert.equal(lineAt(rendered, 1).indexOf("second"), 14);
 	});
 
+	it("adapts visible rows dynamically via setMaxVisible across resizes", () => {
+		const items = Array.from({ length: 6 }, (_, i) => ({ value: `item-${i}`, label: `Item ${i}` }));
+		const list = new SelectList(items, 5, testTheme);
+		list.setSelectedIndex(4);
+		assert.equal(list.render(60).lines.length, 6); // 5 items + scroll info
+
+		list.setMaxVisible(2);
+		const shrunk = list.render(60).lines;
+		assert.equal(shrunk.length, 3); // 2 items + scroll info
+		assert.ok(shrunk.some((line) => line.includes("→ Item 4")));
+	});
+
 	it("uses the configured maximum primary column width", () => {
 		const items = [
 			{
