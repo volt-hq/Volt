@@ -184,6 +184,7 @@ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import { checkForNewVoltVersion, type LatestVoltRelease } from "../../utils/version-check.ts";
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
+import { AlertController } from "./alert-controller.ts";
 import { footerViewModel, shownWorkDirectory } from "./client/footer-model.ts";
 import { type Delivery, type InputDiagnostic, type Interruptible, TuiInput } from "./client/input.ts";
 import {
@@ -282,7 +283,6 @@ import {
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
-import { playFinishedSound } from "./finished-sound.ts";
 import { type LiveViewHost, TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
 import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
@@ -414,7 +414,6 @@ function isDeadTerminalError(error: unknown): boolean {
 }
 
 const PLAN_COMPLETE_STATUS = "Plan complete · /plan-details to view";
-const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 /** Idle time after settlement before the transcript records when work finished. */
 const WORK_SUMMARY_IDLE_MS = 60_000;
 const OUTPUT_FLUSH_TIMEOUT_MS = 1000;
@@ -759,8 +758,18 @@ export class InteractiveMode {
 	/** Current operation, summarized in the transcript once the session stays idle. */
 	private workSummary: { startedAt: number; aborted: boolean } | undefined = undefined;
 	private workSummaryTimer: ReturnType<typeof setTimeout> | undefined = undefined;
-	private promptCacheAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
-	private promptCacheAlertAt: number | undefined = undefined;
+	private readonly alerts = new AlertController({
+		mode: () => this.settingsManager.getTurnDoneAlert(),
+		shuttingDown: () => this.shutdownRequested || this.isShuttingDown,
+		phase: () => this.store.phase,
+		promptCache: () => {
+			const value = this.store.value("prompt_cache");
+			return value?.kind === "prompt_cache" ? value.promptCache : null;
+		},
+		planReady: () => planReady(this.planning()),
+		cwd: () => this.catalogs.conversationInfo?.cwd,
+		terminal: () => this.ui.terminal,
+	});
 
 	private lastSigintTime = 0;
 	private lastEscapeTime = 0;
@@ -885,7 +894,6 @@ export class InteractiveMode {
 
 	// Shutdown state
 	private shutdownRequested = false;
-	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 	/** The goal last active in the shown conversation, until its end was taken account of ({@link followGoal}). */
 	private followedGoal: string | undefined;
 
@@ -2822,7 +2830,7 @@ export class InteractiveMode {
 		this.quitConfirmation = undefined;
 		this.lastSigintTime = 0;
 		this.clearWorkSummaryTimer();
-		this.clearPromptCacheAlertTimer();
+		this.alerts.clearPromptCache();
 		this.workSummary = undefined;
 		this.closeWorkTabs();
 		this.applyRuntimeSettings();
@@ -3229,76 +3237,6 @@ export class InteractiveMode {
 		);
 	}
 
-	private clearTurnDoneAlertTimer(): void {
-		if (!this.turnDoneAlertTimer) return;
-		clearTimeout(this.turnDoneAlertTimer);
-		this.turnDoneAlertTimer = undefined;
-	}
-
-	/**
-	 * A run ended or, as `goal` says, the goal it belonged to: alert once the conversation is idle, unless `silent`,
-	 * when the user stopped it or the goal goes on.
-	 */
-	private scheduleTurnDoneAlert(silent: boolean, goal?: GoalEnd): void {
-		this.clearTurnDoneAlertTimer();
-		if (this.settingsManager.getTurnDoneAlert() === "off" || silent || this.shutdownRequested) {
-			return;
-		}
-		this.scheduleTurnDoneAlertTimer(0, goal);
-	}
-
-	private clearPromptCacheAlertTimer(): void {
-		if (this.promptCacheAlertTimer) clearTimeout(this.promptCacheAlertTimer);
-		this.promptCacheAlertTimer = undefined;
-		this.promptCacheAlertAt = undefined;
-	}
-
-	/** The prompt-cache retention of the conversation the TUI shows, as its live state holds it. */
-	private promptCacheStatus(): Extract<LiveValue, { kind: "prompt_cache" }>["promptCache"] {
-		const value = this.store.value("prompt_cache");
-		return value?.kind === "prompt_cache" ? value.promptCache : null;
-	}
-
-	/** When idle keepalive ends, alert through the turn-done channel that the cache will now lapse. */
-	private schedulePromptCacheAlert(): void {
-		const status = this.promptCacheStatus();
-		const until = status?.kind === "retained" ? status.keepAliveUntil : undefined;
-		if (until === this.promptCacheAlertAt) return;
-		this.clearPromptCacheAlertTimer();
-		const alert = this.settingsManager.getTurnDoneAlert();
-		if (until === undefined || alert === "off" || alert === "sound") return;
-		this.promptCacheAlertAt = until;
-		this.promptCacheAlertTimer = setTimeout(
-			() => {
-				this.promptCacheAlertTimer = undefined;
-				this.promptCacheAlertAt = undefined;
-				const mode = this.settingsManager.getTurnDoneAlert();
-				if (
-					mode === "off" ||
-					mode === "sound" ||
-					this.shutdownRequested ||
-					this.isShuttingDown ||
-					this.runActive()
-				) {
-					return;
-				}
-				if (this.ui.terminal.focusState === "focused") return;
-				const current = this.promptCacheStatus();
-				if (current?.kind !== "retained" || current.expiresAt === undefined) return;
-				const remaining = current.expiresAt - Date.now();
-				if (remaining <= 0) return;
-				if (mode === "notify") {
-					const dir = path.basename(this.catalogs.conversationInfo?.cwd ?? "");
-					this.ui.terminal.notify("Volt", `Prompt cache expires in ${Math.ceil(remaining / 60_000)}m · ${dir}`);
-				} else {
-					this.ui.terminal.alert();
-				}
-			},
-			Math.max(0, until - Date.now()),
-		);
-		this.promptCacheAlertTimer.unref?.();
-	}
-
 	private clearWorkSummaryTimer(): void {
 		if (!this.workSummaryTimer) return;
 		clearTimeout(this.workSummaryTimer);
@@ -3322,47 +3260,6 @@ export class InteractiveMode {
 		}, WORK_SUMMARY_IDLE_MS);
 	}
 
-	private scheduleTurnDoneAlertTimer(delayMs: number, goal: GoalEnd | undefined): void {
-		this.turnDoneAlertTimer = setTimeout(() => {
-			this.turnDoneAlertTimer = undefined;
-			const mode = this.settingsManager.getTurnDoneAlert();
-			if (mode === "off" || this.shutdownRequested || this.isShuttingDown) {
-				return;
-			}
-			const phase = this.store.phase;
-			if (phase?.run !== undefined || phase?.compaction !== undefined || phase?.retry !== undefined) {
-				this.scheduleTurnDoneAlertTimer(TURN_DONE_ALERT_BUSY_RETRY_MS, goal);
-				return;
-			}
-
-			// Skip the alert when the terminal reports that it is focused - the user
-			// is already looking at it. Terminals without focus reporting stay
-			// "unknown" and keep alerting as before.
-			if (this.ui.terminal.focusState === "focused") {
-				return;
-			}
-
-			if (mode === "sound") {
-				playFinishedSound(() => {
-					if (!this.shutdownRequested && !this.isShuttingDown && this.ui.terminal.focusState !== "focused") {
-						this.ui.terminal.alert();
-					}
-				});
-			} else if (mode === "notify") {
-				const dir = path.basename(this.catalogs.conversationInfo?.cwd ?? "");
-				const status =
-					goal !== undefined
-						? `Goal ${goal}`
-						: planReady(this.planning())
-							? "Plan ready for approval"
-							: "Finished responding";
-				this.ui.terminal.notify("Volt", `${status} · ${dir}`);
-			} else {
-				this.ui.terminal.alert();
-			}
-		}, delayMs);
-	}
-
 	/**
 	 * Reset the TUI's UI for the extensions of a conversation it leaves:
 	 * pending dialogs, completions, and shortcuts. Status, panels, title, and
@@ -3372,8 +3269,7 @@ export class InteractiveMode {
 	private resetExtensionUI(): void {
 		this.leaveWorkViews();
 		this.dismissPendingExtensionDialogs();
-		this.clearTurnDoneAlertTimer();
-		this.clearPromptCacheAlertTimer();
+		this.alerts.reset();
 		this.leavePanels();
 		this.setupAutocompleteProvider();
 		this.defaultEditor.onExtensionShortcut = undefined;
@@ -4734,7 +4630,7 @@ export class InteractiveMode {
 	private syncStatus(): void {
 		this.syncPhase();
 		this.syncFold();
-		this.schedulePromptCacheAlert();
+		this.alerts.syncPromptCache();
 		this.ui.requestRender();
 	}
 
@@ -4913,7 +4809,7 @@ export class InteractiveMode {
 			return;
 		}
 		this.runOutcome ??= "done";
-		this.scheduleTurnDoneAlert(false, goal);
+		this.alerts.turnDone(false, goal);
 	}
 
 	/**
@@ -4931,7 +4827,7 @@ export class InteractiveMode {
 			const interrupted = aborted || goal === "stopped";
 			this.runOutcome = interrupted ? undefined : programStatusOutcome(stopReason);
 			// An active goal goes on with another turn: its end alerts.
-			this.scheduleTurnDoneAlert(interrupted || this.input.goalActive(), goal);
+			this.alerts.turnDone(interrupted || this.input.goalActive(), goal);
 		}
 		this.updateEditorBorderColor(false);
 	}
@@ -9795,8 +9691,7 @@ export class InteractiveMode {
 		this.unsubscribeWorkSource = undefined;
 		this.work.dispose();
 		this.catalogs.dispose();
-		this.clearTurnDoneAlertTimer();
-		this.clearPromptCacheAlertTimer();
+		this.alerts.reset();
 		this.clearWorkSummaryTimer();
 		this.stopWorkingElapsedTicker();
 		if (this.loadingAnimation) {

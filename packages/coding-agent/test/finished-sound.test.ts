@@ -1,7 +1,8 @@
+import type { TerminalFocusState } from "@hansjm10/volt-tui";
 import { afterEach, expect, test, vi } from "vitest";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { AlertController } from "../src/modes/interactive/alert-controller.ts";
 import * as sound from "../src/modes/interactive/finished-sound.ts";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
 afterEach(() => {
 	vi.useRealTimers();
@@ -11,24 +12,22 @@ afterEach(() => {
 test("the sound setting plays one chime when unfocused and only rings the bell on playback failure", () => {
 	vi.useFakeTimers();
 	const play = vi.spyOn(sound, "playFinishedSound").mockImplementation(() => {});
-	const prototype = InteractiveMode.prototype as unknown as {
-		scheduleTurnDoneAlert(silent: boolean): void;
-		clearTurnDoneAlertTimer(): void;
-		scheduleTurnDoneAlertTimer(delayMs: number): void;
-	};
-	const terminal = { alert: vi.fn(), notify: vi.fn(), focusState: "focused" };
-	const mode = {
-		settingsManager: SettingsManager.inMemory({ terminal: { turnDoneAlert: "sound" } }),
-		ui: { terminal },
-		store: {},
-		clearTurnDoneAlertTimer: prototype.clearTurnDoneAlertTimer,
-		scheduleTurnDoneAlertTimer: prototype.scheduleTurnDoneAlertTimer,
-	};
-	prototype.scheduleTurnDoneAlert.call(mode, false);
+	const settings = SettingsManager.inMemory({ terminal: { turnDoneAlert: "sound" } });
+	const terminal = { alert: vi.fn(), notify: vi.fn(), focusState: "focused" as TerminalFocusState };
+	const alerts = new AlertController({
+		mode: () => settings.getTurnDoneAlert(),
+		shuttingDown: () => false,
+		phase: () => undefined,
+		promptCache: () => null,
+		planReady: () => false,
+		cwd: () => undefined,
+		terminal: () => terminal,
+	});
+	alerts.turnDone(false);
 	vi.runOnlyPendingTimers();
 	expect(play).not.toHaveBeenCalled();
 	terminal.focusState = "unfocused";
-	prototype.scheduleTurnDoneAlert.call(mode, false);
+	alerts.turnDone(false);
 	vi.runOnlyPendingTimers();
 	expect(play).toHaveBeenCalledOnce();
 	expect(terminal.notify).not.toHaveBeenCalled();
