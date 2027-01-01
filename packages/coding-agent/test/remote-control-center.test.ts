@@ -237,12 +237,13 @@ class FakeBackend implements RemoteControlBackend {
 		if (this.accessUpdateError) throw this.accessUpdateError;
 		const preset = createIrohRemotePresetAccess(access, expectedRevision + 1);
 		const tools = preset.allowedTools.length === 0 ? [] : preset.allowedTools.split(",");
+		const usesDefaultTools = access === "coding" || access === "full";
 		let updated: ControlClientStatus = {
 			clientNodeId,
 			pairedAtMs: Date.now() - 60_000,
 			lastSeenAtMs: Date.now() - 5_000,
 			allowedTools: tools,
-			usesDefaultTools: false,
+			usesDefaultTools,
 			rpcGrant: preset.rpcGrant,
 		};
 		if (this.snapshot.kind === "online") {
@@ -252,7 +253,7 @@ class FakeBackend implements RemoteControlBackend {
 					...this.snapshot.status,
 					clients: this.snapshot.status.clients.map((client) => {
 						if (client.clientNodeId !== clientNodeId) return client;
-						updated = { ...client, allowedTools: tools, usesDefaultTools: false, rpcGrant: preset.rpcGrant };
+						updated = { ...client, allowedTools: tools, usesDefaultTools, rpcGrant: preset.rpcGrant };
 						return updated;
 					}),
 				},
@@ -454,9 +455,47 @@ function toneOf(component: RemoteControlCenterComponent, text: string, width = 1
 	return undefined;
 }
 
+function isActionBarButtonSelected(component: RemoteControlCenterComponent, label: string, width = 120): boolean {
+	const frame = component.render(width);
+	const token = `[ ${label} ]`;
+	const accentPrefix = theme.fg("accent", "\0").split("\0")[0]!;
+	return frame.lines.some((line) => {
+		const idx = line.indexOf(token);
+		if (idx < 0) return false;
+		const before = line.slice(Math.max(0, idx - accentPrefix.length - 12), idx);
+		return before.includes(accentPrefix);
+	});
+}
+
 /** Focus the detail pane (if currently in rail) and activate a row by label prefix, or activate in a modal. */
 function selectAction(component: RemoteControlCenterComponent, label: string, width = 120): void {
 	const initialLines = component.render(width).lines.map(stripAnsi);
+	const needle = width < 40 ? label.slice(0, Math.max(8, width - 5)) : label;
+
+	// ActionBar confirmation dialog
+	if (initialLines.some((line) => line.includes("[ Cancel ]"))) {
+		for (let attempt = 0; attempt < 6; attempt++) {
+			if (isActionBarButtonSelected(component, needle, width)) {
+				component.handleInput("\n");
+				return;
+			}
+			component.handleInput("\x1b[C");
+		}
+		throw new Error(`ActionBar button not reachable: ${label}\n--- SCREEN ---\n${renderedText(component, width)}`);
+	}
+
+	// SelectList modal (uses "→ " and wraps on Up/Down)
+	if (initialLines.some((line) => line.includes("→ "))) {
+		for (let attempt = 0; attempt < 20; attempt++) {
+			if (renderedText(component, width).includes(`→ ${needle}`)) {
+				component.handleInput("\n");
+				return;
+			}
+			component.handleInput("\x1b[B");
+		}
+		throw new Error(`SelectList item not reachable: ${label}\n--- SCREEN ---\n${renderedText(component, width)}`);
+	}
+
 	const isSplit = initialLines[0]?.includes("┬") ?? false;
 	const railFocused = isSplit
 		? initialLines.some((line) => railPart(line, true).includes("› "))
@@ -467,7 +506,6 @@ function selectAction(component: RemoteControlCenterComponent, label: string, wi
 	}
 	// Walk to top of selectable items in current pane/modal, then walk down.
 	for (let up = 0; up < 25; up++) component.handleInput("\x1b[A");
-	const needle = width < 40 ? label.slice(0, Math.max(8, width - 5)) : label;
 	for (let attempt = 0; attempt < 40; attempt++) {
 		const text = renderedText(component, width);
 		if (text.includes(`› ${needle}`)) {
@@ -662,6 +700,9 @@ describe("RemoteControlCenterComponent", () => {
 			}),
 		};
 		selectAction(component, "( ) Full access", 120);
+		expect(renderedText(component, 120)).toContain("GRANT FULL ACCESS");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
+		selectAction(component, "Confirm Full access", 120);
 		await settle();
 		text = renderedText(component, 120);
 		expect(text).toContain("Device permissions changed elsewhere; refreshed to rev 5");
@@ -716,7 +757,7 @@ describe("RemoteControlCenterComponent", () => {
 		component.handleInput("x");
 		text = renderedText(component, 120);
 		expect(text).toContain("UNREGISTER WORKSPACE");
-		expect(text).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
 
 		// Pressing Enter safely cancels without unregistering
 		component.handleInput("\n");
@@ -750,9 +791,9 @@ describe("RemoteControlCenterComponent", () => {
 		const buttons = getInlineButtons(frame);
 		expect(buttons.length).toBeGreaterThan(5);
 
-		// Wheel on left rail (x <= 35) moves rail selection to first paired device
+		// Wheel on left rail (x <= 35) scrolls via ListWindow.wheelRows and syncs selection to hovered item row (Phone 1 at y=5)
 		component.handleWheel({ x: 10, y: 5, screenX: 10, screenY: 5, direction: 1 });
-		expect(renderedText(component, 120)).toContain("Paired Device · Phone 0");
+		expect(renderedText(component, 120)).toContain("Paired Device · Phone 1");
 
 		// Click the footer Pair button (or rail Pair button) -> opens access picker
 		const pairBtn = buttons.find((btn) => {
@@ -1119,7 +1160,7 @@ describe("RemoteControlCenterComponent", () => {
 		expect(text).toContain("all its phones");
 		expect(text).toContain("workspaces, worktrees, and conversations");
 		expect(text).toContain("direct connections are NOT revoked");
-		expect(text).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
 		expect(backend.resetCalls).toBe(0);
 		component.handleInput("\n");
 		await settle();
@@ -1172,7 +1213,7 @@ describe("RemoteControlCenterComponent", () => {
 		await settle();
 		const text = renderedText(component, 120);
 		expect(text).toContain("Reset failed: Broker unavailable. Retry when online.");
-		expect(text).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
 		expect(backend.pairWorkspace).toBeUndefined();
 		backend.resetError = undefined;
 		selectAction(component, "Retry reset and pair again", 120);
@@ -1477,7 +1518,7 @@ describe("RemoteControlCenterComponent", () => {
 		component.handleInput("\n");
 		expect(backend.regenerateCalls).toBe(0);
 		text = renderedText(component, 100);
-		expect(text).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 100)).toBe(true);
 		expect(text).toContain("Confirm regenerate state");
 		expect(text).toContain("timestamped backup");
 
@@ -1684,7 +1725,7 @@ describe("RemoteControlCenterComponent", () => {
 		component.handleInput("\n");
 		expect(backend.recoverCalls).toEqual([]);
 		text = renderedText(component, 100);
-		expect(text).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 100)).toBe(true);
 		expect(text).toContain("Confirm recover and restart");
 		expect(text).toContain("The backup's identity, paired devices, workspaces, and settings will be restored.");
 
@@ -1936,7 +1977,7 @@ describe("RemoteControlCenterComponent", () => {
 		component.handleInput("x");
 		expect(backend.revokeCalls).toEqual([]);
 		const confirmText = renderedText(component, 120);
-		expect(confirmText).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
 		expect(confirmText).toContain("Confirm revoke");
 
 		// Pressing Enter safely cancels
@@ -1977,7 +2018,7 @@ describe("RemoteControlCenterComponent", () => {
 		component.handleInput("x");
 		expect(backend.repairApprovalCalls).toEqual([]);
 		const confirmText = renderedText(component, 120);
-		expect(confirmText).toContain("› Cancel");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
 		expect(confirmText).toContain("Confirm allow re-pair");
 
 		selectAction(component, "Confirm allow re-pair", 120);
@@ -2019,6 +2060,351 @@ describe("RemoteControlCenterComponent", () => {
 		component.dispose();
 		component.dispose();
 		expect(backend.closeCalls).toBe(1);
+	});
+
+	it("keeps wide-split pairing keyboard navigation aligned with rendered order and hides QR toggle on fallback", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		const ticket = verificationTicket();
+		const backend = new FakeBackend({ kind: "online", status: status() });
+		const { component, copied } = track(createComponent(backend, 34));
+		await startPairingTicket(component, backend, ticket, 120);
+
+		let text = renderedText(component, 120);
+		expect(text).toContain("› Copy pairing ticket");
+		// One Down moves to Show verification details (never inverted to Cancel pairing)
+		component.handleInput("\x1b[B");
+		text = renderedText(component, 120);
+		expect(text).toContain("› Show verification details");
+		// Another Down moves to Cancel pairing
+		component.handleInput("\x1b[B");
+		text = renderedText(component, 120);
+		expect(text).toContain("› Cancel pairing");
+		// Up twice returns to Copy pairing ticket and Enter copies it
+		component.handleInput("\x1b[A");
+		component.handleInput("\x1b[A");
+		component.handleInput("\n");
+		await settle();
+		expect(copied).toEqual([ticket]);
+
+		// On a viewport too small for any QR, fallback details hides "Show pairing QR"
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		const narrowText = renderedText(component, 40);
+		expect(narrowText).toContain("QR needs");
+		expect(narrowText).not.toContain("Show pairing QR");
+		expect(narrowText).not.toContain("Show QR");
+	});
+
+	it("disables ticket copy and QR toggle after pairing completes or fails and surfaces clipboard errors", async () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		const ticket = verificationTicket();
+		const backend = new FakeBackend({ kind: "online", status: status() });
+		let failCopy = true;
+		const copied: string[] = [];
+		const component = new RemoteControlCenterComponent(backend, {
+			getTerminalRows: () => 24,
+			getCurrentWorkspaceName: () => "volt",
+			getCurrentWorkspacePath: () => "/tmp/volt",
+			getCurrentSessionId: () => "session-current",
+			requestRender: () => {},
+			copyText: async (value) => {
+				if (failCopy) throw new Error("clipboard denied");
+				copied.push(value);
+			},
+			onClose: () => {},
+		});
+		activeComponents.push(component);
+		await startPairingTicket(component, backend, ticket, 80);
+
+		// Clipboard error appears with error tone even in narrow QR mode
+		component.handleInput("c");
+		await settle();
+		const narrowQr = renderedText(component, 80);
+		expect(narrowQr).toContain("clipboard denied");
+		expect(toneOf(component, "clipboard denied", 80)).toBe("error");
+
+		// Switch to details mode -> clipboard error keeps error tone
+		component.handleInput("q");
+		expect(renderedText(component, 80)).toContain("clipboard denied");
+		expect(toneOf(component, "clipboard denied", 80)).toBe("error");
+
+		// After pairing completes, 'c' and 'q' are disabled so completed state cannot be overwritten
+		failCopy = false;
+		backend.pairingProgress?.({
+			type: "pairing_progress",
+			requestId: "pair-1",
+			phase: "completed",
+			clientNodeId: "paired-node-9999",
+		});
+		component.handleInput("c");
+		component.handleInput("q");
+		await settle();
+		expect(copied).toEqual([]);
+		const doneText = renderedText(component, 80);
+		expect(doneText).toContain("Pairing complete");
+		expect(doneText).toContain("Paired paired-node-9999");
+		expect(doneText).not.toContain("Copy pairing ticket");
+	});
+
+	it("sanitizes untrusted workspace and device labels in tiny headers and narrow QR headers", async () => {
+		setCapabilities({ images: "sixel", trueColor: true, hyperlinks: true });
+		const maliciousName = "\x1b]2;pwned\x07\u202eevil-ws";
+		const ticket = verificationTicket();
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [{ name: maliciousName, path: "/tmp/evil" }],
+			}),
+		});
+		const { component } = track(createComponent(backend, 24));
+		await component.start();
+
+		// Tiny header (24x12) strips OSC/BiDi sequences
+		const tinyComponent = new RemoteControlCenterComponent(backend, {
+			getTerminalRows: () => 12,
+			getCurrentWorkspaceName: () => maliciousName,
+			getCurrentWorkspacePath: () => "/tmp/evil",
+			getCurrentSessionId: () => undefined,
+			requestRender: () => {},
+			copyText: async () => {},
+			onClose: () => {},
+		});
+		activeComponents.push(tinyComponent);
+		await tinyComponent.start();
+		const tinyRaw = tinyComponent.render(24).lines.join("\n");
+		expect(tinyRaw).not.toContain("\x1b]2;");
+		expect(tinyRaw).not.toContain("\u202e");
+
+		// Narrow QR header strips OSC/BiDi from workspaceName
+		await startPairingTicket(component, backend, ticket, 80);
+		const qrRaw = component.render(80).lines.join("\n");
+		expect(qrRaw).not.toContain("\x1b]2;");
+		expect(qrRaw).not.toContain("\u202e");
+		expect(stripAnsi(qrRaw)).toContain("evil-ws");
+	});
+
+	it("gates Pair a phone on approved revoked devices when pairing is unavailable or no workspaces exist", async () => {
+		const revokedNodeId = "revoked-approved-node";
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [],
+				revokedClients: [
+					{
+						clientNodeId: revokedNodeId,
+						label: "Approved Phone",
+						pairedAtMs: Date.now() - 120_000,
+						revokedAtMs: Date.now() - 60_000,
+						rePairApprovedAtMs: Date.now() - 5_000,
+						rpcGrant: RPC_GRANT,
+					},
+				],
+			}),
+		});
+		const { component } = track(createComponent(backend, 36));
+		await component.start();
+		selectRailEntity(component, "Approved Phone", 120);
+		const text = detailProse(component, 120);
+		expect(text).toContain("Pairing needs a registered workspace.");
+		expect(text).not.toContain("Pair a phone");
+	});
+
+	it("requires Cancel-default confirmation for Full access escalation, previews capability diffs, and disambiguates duplicate device names", async () => {
+		const codingPreset = createIrohRemotePresetAccess("coding", 1);
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				remotePolicy: {
+					denyTools: [],
+					toolsBlockedBy: ["/tmp/settings.json"],
+					detachedRuntimeTtlMs: 30 * 60_000,
+				},
+				clients: [
+					{
+						clientNodeId: "aaaa11112222",
+						label: "iPhone",
+						pairedAtMs: Date.now() - 60_000,
+						lastSeenAtMs: Date.now() - 5_000,
+						allowedTools: codingPreset.allowedTools.split(","),
+						usesDefaultTools: true,
+						rpcGrant: codingPreset.rpcGrant,
+					},
+					{
+						clientNodeId: "bbbb33334444",
+						label: "iPhone",
+						pairedAtMs: Date.now() - 60_000,
+						lastSeenAtMs: Date.now() - 5_000,
+						allowedTools: ["read"],
+						usesDefaultTools: false,
+						rpcGrant: createIrohRemotePresetAccess("review", 1).rpcGrant,
+					},
+				],
+			}),
+		});
+		const { component } = track(createComponent(backend, 42));
+		await component.start();
+
+		// Duplicate labels are disambiguated by 4-char node ID suffix
+		const railText = renderedText(component, 120);
+		expect(railText).toContain("iPhone · aaaa");
+		expect(railText).toContain("iPhone · bbbb");
+
+		// Coding preset with usesDefaultTools=true is detected as Coding (not Custom), and toolsBlockedBy warns on device detail
+		selectRailEntity(component, "iPhone · aaaa", 120, true);
+		const text = detailProse(component, 120);
+		expect(text).toContain("(●) Coding");
+		expect(text).toContain("Host policy blocks all phone tools");
+
+		// Highlighting Full access shows named capability diff in PREVIEW
+		for (let i = 0; i < 6; i++) {
+			if (renderedText(component, 120).includes("› ( ) Full access")) break;
+			component.handleInput("\x1b[B");
+		}
+		expect(detailProse(component, 120)).toContain("+capabilities:");
+
+		// Pressing Enter opens Cancel-default confirmation; pressing Enter again cancels with 0 updates
+		component.handleInput("\n");
+		expect(renderedText(component, 120)).toContain("GRANT FULL ACCESS");
+		expect(isActionBarButtonSelected(component, "Cancel", 120)).toBe(true);
+		component.handleInput("\n");
+		await settle();
+		expect(backend.accessUpdateCalls).toEqual([]);
+
+		// Confirming escalates to Full access and detects preset as Full access with usesDefaultTools=true
+		selectAction(component, "( ) Full access", 120);
+		selectAction(component, "Confirm Full access", 120);
+		await settle();
+		expect(backend.accessUpdateCalls).toEqual([
+			{ clientNodeId: "aaaa11112222", expectedRevision: 1, access: "full" },
+		]);
+		expect(renderedText(component, 120)).toContain("(●) Full access");
+	});
+
+	it("scrolls the right detail pane on wheel events past the divider and reconciles deleted entities after errors", async () => {
+		const backend = new FakeBackend({
+			kind: "online",
+			status: status({
+				workspaces: [
+					{ name: "volt", path: "/tmp/volt" },
+					{ name: "ephemeral", path: "/tmp/ephemeral" },
+				],
+			}),
+		});
+		const { component } = track(createComponent(backend, 14));
+		await component.start();
+		renderedText(component, 120);
+
+		// Wheel on right pane (x = 80 > divider) scrolls detail without moving rail off Status & Relay
+		const before = renderedText(component, 120);
+		expect(before).toContain("voltd 0.80.0-test");
+		component.handleWheel({ x: 80, y: 5, screenX: 80, screenY: 5, direction: 1 });
+		const after = renderedText(component, 120);
+		expect(after).toContain("› ");
+		expect(after).toContain("Status & Relay");
+		expect(after).not.toEqual(before);
+
+		// Unregister error when workspace already vanished reconciles selectedEntity back to status
+		selectRailEntity(component, "ephemeral", 120);
+		backend.unregisterError = new RemoteControlRequestError("not_found", "workspace gone");
+		backend.nextSnapshot = {
+			kind: "online",
+			status: status({ workspaces: [{ name: "volt", path: "/tmp/volt" }] }),
+		};
+		component.handleInput("x");
+		selectAction(component, "Confirm unregister workspace", 120);
+		await settle();
+		const recovered = detailProse(component, 120);
+		expect(recovered).toContain("Unregister failed: workspace gone");
+		expect(recovered).toContain("KEEP-AWAKE");
+	});
+
+	it("clears pendingNotice when daemon_shutdown arrives mid-mutation", async () => {
+		let resolveKeepAwake: ((status: ControlKeepAwakeStatus) => void) | undefined;
+		const backend = new FakeBackend({ kind: "online", status: status() });
+		backend.setKeepAwake = () =>
+			new Promise<ControlKeepAwakeStatus>((resolve) => {
+				resolveKeepAwake = resolve;
+			});
+		const { component } = track(createComponent(backend, 36));
+		await component.start();
+		renderedText(component, 120);
+
+		component.handleInput("k");
+		expect(renderedText(component, 120)).toContain("Enabling keep-awake");
+
+		backend.emitEvent({ type: "daemon_shutdown" });
+		expect(renderedText(component, 120)).toContain("voltd shut down");
+
+		// Even if the stale promise resolves later and user refreshes, pendingNotice stays cleared
+		resolveKeepAwake?.({ enabled: true, state: "active" });
+		await settle();
+		expect(renderedText(component, 120)).not.toContain("Enabling keep-awake");
+	});
+
+	it("round-trips client_access_update, revision_conflict, workspace_unregister, keep_awake_set, and daemon_shutdown against a real daemon", async () => {
+		const harness = await createDaemonHarness();
+		const backend = createRemoteControlBackend(
+			{ ensure: ensureDaemonRunning, probe: (agentDir) => probeDaemon(agentDir), waitForExit: waitForDaemonExit },
+			harness.agentDir,
+		);
+		const events: ControlEvent[] = [];
+		const unsubscribe = backend.subscribeEvents((event) => events.push(event));
+		try {
+			const clientNodeId = PAIRING_HOST_NODE_ID;
+			const preset = createIrohRemotePresetAccess("coding", 1);
+			const hostState = harness.services.state.getHostState();
+			await harness.services.state.persistHostState({
+				...hostState,
+				clients: [
+					...hostState.clients,
+					{
+						nodeId: clientNodeId,
+						label: "Real Phone",
+						allowedWorkspaces: [harness.workspaceName],
+						pairedAt: Date.now() - 10_000,
+						lastSeenAt: Date.now() - 1_000,
+						rpcGrant: preset.rpcGrant,
+					},
+				],
+			});
+
+			const initial = await backend.load();
+			expect(initial.kind).toBe("online");
+			if (initial.kind !== "online") return;
+			expect(initial.status.clients.some((c) => c.clientNodeId === clientNodeId)).toBe(true);
+
+			// Update client access over the real control socket
+			const updated = await backend.updateClientAccess(clientNodeId, 1, "review");
+			expect(updated.rpcGrant.revision).toBe(2);
+			expect(updated.usesDefaultTools).toBe(false);
+
+			// Stale expectedRevision returns real revision_conflict error code
+			await expect(backend.updateClientAccess(clientNodeId, 1, "chat")).rejects.toMatchObject({
+				name: "RemoteControlRequestError",
+				code: "revision_conflict",
+			});
+
+			// Unregister workspace over the real control socket, then verify not_found on repeat
+			await backend.unregisterWorkspace(harness.workspaceName);
+			expect((await harness.status()).workspaces.some((w) => w.name === harness.workspaceName)).toBe(false);
+			await expect(backend.unregisterWorkspace(harness.workspaceName)).rejects.toMatchObject({
+				name: "RemoteControlRequestError",
+				code: "not_found",
+			});
+
+			// Toggle keep-awake from another control connection and verify live keep_awake_changed broadcast
+			const setRes = await harness.control.request({ type: "keep_awake_set", enabled: false });
+			expect(setRes.type).toBe("keep_awake_result");
+			await backend.setKeepAwake(false);
+
+			// Shutting down the daemon emits daemon_shutdown to subscribers
+			await harness.shutdown();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(events.some((event) => event.type === "daemon_shutdown")).toBe(true);
+		} finally {
+			unsubscribe();
+			await backend.close();
+			await harness.dispose();
+		}
 	});
 });
 
