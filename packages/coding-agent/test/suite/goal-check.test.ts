@@ -3905,8 +3905,8 @@ describe.each(["regular", "fullscreen"] as const)("the %s final check card", (tu
 		return { tui, session, updates, advance };
 	}
 
-	async function running(tui: TuiModeFixture, activity: string) {
-		const row = `update goal · final check ${activity}`;
+	async function running(tui: TuiModeFixture, seconds: number, activity: string) {
+		const row = `update goal · final check (${seconds}s) ${activity}`;
 		const screen = await waitForScreen(tui, row);
 		expect(screen).not.toContain("PRIVATE");
 		expect(screen.split("\n").find((line) => line.includes(row))).not.toMatch(/%|remaining|\d+\/\d+/);
@@ -3977,15 +3977,15 @@ describe.each(["regular", "fullscreen"] as const)("the %s final check card", (tu
 				};
 			});
 			again.release();
-			await running(tui, "Verifying · 0 tools done (0s)");
+			await running(tui, 0, "Verifying · 0 tools done");
 			expect(reads).toBe(1);
 			advance(1000);
-			await running(tui, "Verifying · 0 tools done (1s)");
+			await running(tui, 1, "Verifying · 0 tools done");
 			before.resolve();
 			await verdict.reached;
-			await running(tui, "Waiting for model · 0 tools done (1s)");
+			await running(tui, 1, "Waiting for model · 0 tools done");
 			verdict.release();
-			await running(tui, "Verifying · 0 tools done · $8.0000 (1s)");
+			await running(tui, 1, "Verifying · 0 tools done · $8.0000");
 			expect(reads).toBe(2);
 			expect(updates.at(-1)).toEqual({
 				content: [],
@@ -4055,31 +4055,31 @@ describe.each(["regular", "fullscreen"] as const)("the %s final check card", (tu
 		try {
 			await tui.submit("/goal Check the export");
 			await reads.reached;
-			await running(tui, "Waiting for model · 0 tools done (0s)");
+			await running(tui, 0, "Waiting for model · 0 tools done");
 			expect(tui.screen()).toContain("1/1");
 			advance(1000);
-			await running(tui, "Waiting for model · 0 tools done (1s)");
+			await running(tui, 1, "Waiting for model · 0 tools done");
 			expect(harness.faux.state).toMatchObject({ callCount: 2, simpleCallCount: 0 });
 			expect(updates).toEqual([{ content: [], details: { activity: "waiting", completedTools: 0 } }]);
 			reads.release();
-			await running(tui, "Inspecting · 0 tools done · $4.0000 (1s)");
+			await running(tui, 1, "Inspecting · 0 tools done · $4.0000");
 			files[0]!.resolve(Buffer.from("PRIVATE-HEADER"));
-			await running(tui, "Inspecting · 1 tool done · $4.0000 (1s)");
+			await running(tui, 1, "Inspecting · 1 tool done · $4.0000");
 			files[1]!.resolve(Buffer.from("PRIVATE-COLUMN"));
 			await note.reached;
-			await running(tui, "Waiting for model · 2 tools done · $4.0000 (1s)");
+			await running(tui, 1, "Waiting for model · 2 tools done · $4.0000");
 			tui.terminal.sendInput("\x0f");
 			expect(await renderedScreen(tui)).not.toContain("PRIVATE");
-			await running(tui, "Waiting for model · 2 tools done · $4.0000 (1s)");
+			await running(tui, 1, "Waiting for model · 2 tools done · $4.0000");
 			note.release();
 			await summary.reached;
-			await running(tui, "Compacting · 2 tools done · $4.0000 (1s)");
+			await running(tui, 1, "Compacting · 2 tools done · $4.0000");
 			summary.release();
 			await retry.reached;
-			await running(tui, "Retrying · 2 tools done · $28.0000 (1s)");
+			await running(tui, 1, "Retrying · 2 tools done · $28.0000");
 			retry.release();
 			await verdict.reached;
-			await running(tui, "Waiting for model · 2 tools done · $60.0000 (1s)");
+			await running(tui, 1, "Waiting for model · 2 tools done · $60.0000");
 			advance(400);
 			verdict.release();
 			await session.waitForIdle();
@@ -4111,7 +4111,7 @@ describe.each(["regular", "fullscreen"] as const)("the %s final check card", (tu
 		try {
 			await tui.submit("/goal Check the export");
 			await checker.reached;
-			await running(tui, "Waiting for model · 1 tool done · $4.0000 (0s)");
+			await running(tui, 0, "Waiting for model · 1 tool done · $4.0000");
 			advance(1400);
 			if (ending === "Escape") {
 				tui.terminal.sendInput("\x1b");
@@ -4124,7 +4124,7 @@ describe.each(["regular", "fullscreen"] as const)("the %s final check card", (tu
 				harness.faux.setResponses([finishing(), next.step]);
 				await tui.submit("/goal");
 				await next.reached;
-				await running(tui, "Waiting for model · 0 tools done (0s)");
+				await running(tui, 0, "Waiting for model · 0 tools done");
 			} else {
 				checker.release();
 				await closing.reached;

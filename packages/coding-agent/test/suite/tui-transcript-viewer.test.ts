@@ -204,7 +204,7 @@ describe("the transcript's rows", () => {
 				"⠔⠔ thinking Checking for clippy warnings",
 				"⠰⠆ read packages/daemon/src/push.rs:223-344 · 122 lines",
 				"⠔⠔ thinking Checking purpose length",
-				"⠰⠆ Check edited Rust linting · passed · (15.7s) ctrl+o to expand",
+				"⠰⠆ Check edited Rust linting (15.7s) · passed ctrl+o to expand",
 				expect.stringMatching(/wait for job · Verify both revoke paths \(\d+s\)$/),
 			]);
 			expect(screen).not.toMatch(/cargo clippy|Finished dev profile|rust source/);
