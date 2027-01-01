@@ -83,7 +83,7 @@ describe.each(["regular", "fullscreen"] as const)("live image resizing in %s mod
 			await tui.submit("/settings");
 			await waitForScreen(tui, "Type to search");
 			tui.terminal.sendInput("resize");
-			await waitForScreen(tui, "→ Auto-resize images");
+			await waitForScreen(tui, "› Auto-resize images");
 			tui.terminal.sendInput("\r");
 			tui.terminal.sendInput("\x1b");
 			await expectImages(harness, tui, enabled);

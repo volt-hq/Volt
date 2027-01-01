@@ -290,7 +290,10 @@ describe("regression #1836: the /transcript viewer, scrolled up and closed", () 
 		send(tui, "/settings");
 		await waitForScreen(tui, "Type to search");
 		tui.terminal.sendInput("TUImode");
-		await waitForScreen(tui, "→ TUI mode");
+		await waitForScreen(tui, "› TUI mode");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Settings › TUI Mode");
+		tui.terminal.sendInput("\x1b[B");
 		tui.terminal.sendInput(ENTER);
 		await vi.waitFor(() => expect(access(tui).renderer.mode).toBe("fullscreen"));
 		tui.terminal.sendInput(ESC);

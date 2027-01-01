@@ -1,27 +1,5 @@
 import { isAbsolute, relative, resolve } from "node:path";
-import {
-	type ActionItem,
-	buildInlineRow,
-	concatRenderFrames,
-	createRenderFrame,
-	type InlineButton,
-	type InlineRowItem,
-	type ListWindow,
-	LOADER_FRAMES,
-	LOADER_INTERVAL_MS,
-	mapRenderFrameLines,
-	padRenderFrameRows,
-	prefixRenderFrame,
-	type RenderFrame,
-	STATE_GLYPHS,
-	sanitizeText,
-	sliceRenderFrame,
-	truncateToWidth,
-	visibleWidth,
-	withInlineButtons,
-	wrapInlineRows,
-	wrapTextWithAnsi,
-} from "@hansjm10/volt-tui";
+import { STATE_GLYPHS } from "@hansjm10/volt-tui";
 import { getCliCommand } from "../../../config.ts";
 import {
 	IROH_REMOTE_ACCESS_PRESET_NAMES,
@@ -30,8 +8,6 @@ import {
 	isIrohRemoteAccessPresetName,
 } from "../../../core/remote/iroh/access-grant.ts";
 import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS } from "../../../core/remote/iroh/protocol.ts";
-import { formatBracketButton } from "../../../core/theme/buttons.ts";
-import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import {
 	type ControlClientStatus,
@@ -47,13 +23,9 @@ import {
 	describeLeftoverRemoteAllowTools,
 	formatDeniedPhoneTools,
 } from "../../../daemon/remote-tool-status.ts";
-import { keyBracketButton, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
+import { type ConfirmDialogSpec, type DisplayRow, type RowTone, sanitizeTerminalText } from "./dialog-chrome.ts";
+import { primaryKeyText } from "./keybinding-hints.ts";
 import type { RemoteControlSnapshot, RemoteStatus } from "./remote-control-backend.ts";
-
-const BIDI_OVERRIDE_CHARACTERS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-
-export type NoticeTone = "success" | "warning" | "error";
-export type RowTone = "text" | "muted" | "dim" | "accent" | "success" | "warning" | "error";
 
 export type SelectedEntity =
 	| { kind: "status" }
@@ -61,24 +33,6 @@ export type SelectedEntity =
 	| { kind: "revoked"; clientNodeId: string }
 	| { kind: "workspace"; name: string }
 	| { kind: "diagnostics" };
-
-export interface DisplayRow {
-	key?: string;
-	text: string;
-	badge?: string;
-	badgeTone?: RowTone;
-	wrap?: boolean;
-	tone?: RowTone;
-	onPress?: () => void;
-}
-
-export interface ConfirmDialogSpec {
-	title: string;
-	tone: RowTone;
-	bodyRows: DisplayRow[];
-	actions: ActionItem[];
-	onConfirm: () => void;
-}
 
 /**
  * Single derived capabilities/availability snapshot from `RemoteStatus`.
@@ -167,16 +121,6 @@ export const ACCESS_PRESET_DETAILS: Readonly<
 		description: "Everything: API keys, log upload, host control, worktrees, and workspaces.",
 	},
 });
-
-/** Wall-clock spinner frame per `animation-clock.ts` (never counts ticks). */
-export function currentSpinnerFrame(): string {
-	return LOADER_FRAMES[Math.floor(performance.now() / LOADER_INTERVAL_MS) % LOADER_FRAMES.length]!;
-}
-
-/** Strip terminal escape sequences (CSI/OSC/DCS/APC), control chars, and BiDi overrides/marks. */
-export function sanitizeTerminalText(text: string): string {
-	return sanitizeText(text).replace(BIDI_OVERRIDE_CHARACTERS, "").replace(/\r?\n/g, " ");
-}
 
 /** Sanitize a client label first so escape-only labels fall back to `"Unnamed phone"`. */
 export function displayClientLabel(label: string | undefined): string {
@@ -337,52 +281,6 @@ export function entityKey(entity: SelectedEntity): string {
 	return `entity:${entity.kind}`;
 }
 
-export function padToWidth(styled: string, width: number): string {
-	const currentWidth = visibleWidth(styled);
-	if (currentWidth <= width) {
-		return currentWidth === width ? styled : `${styled}${" ".repeat(width - currentWidth)}`;
-	}
-	const fitted = truncateToWidth(styled, width, "");
-	const gap = Math.max(0, width - visibleWidth(fitted));
-	return gap === 0 ? fitted : `${fitted}${" ".repeat(gap)}`;
-}
-
-export function makeFooterButton(key: string, label: string, onPress: () => void): InlineRowItem {
-	const text = key ? keyBracketButton(key, label) : formatBracketButton(theme, label);
-	return {
-		text,
-		hoverStyle: pillHoverStyle,
-		onPress,
-	};
-}
-
-/**
- * Render a multi-button footer row (1 row when `singleRow` is true, up to 2 wrapped
- * rows otherwise) while guaranteeing `closeItem` (`Close` / `Back` / `Cancel` / `Overview`)
- * is promoted first whenever `normalOrder` would clip or drop it.
- */
-export function renderFooterFrame(
-	actionItems: readonly InlineRowItem[],
-	closeItem: InlineRowItem,
-	width: number,
-	singleRow: boolean,
-	prefix?: string,
-): RenderFrame {
-	const normalOrder = [...actionItems, closeItem];
-	const rowOptions = prefix === undefined ? undefined : { prefix };
-	if (singleRow) {
-		const prefixCols = prefix ? visibleWidth(prefix) : 0;
-		const totalCols =
-			prefixCols + normalOrder.reduce((sum, item, idx) => sum + (idx > 0 ? 2 : 0) + visibleWidth(item.text), 0);
-		return totalCols <= width
-			? buildInlineRow(normalOrder, width, rowOptions)
-			: buildInlineRow([closeItem, ...actionItems], width, rowOptions);
-	}
-	const wrapped = wrapInlineRows(normalOrder, width, rowOptions);
-	if (wrapped.lines.length <= 2) return wrapped;
-	return sliceRenderFrame(wrapInlineRows([closeItem, ...actionItems], width, rowOptions), 0, 2);
-}
-
 export function statusSummaryBadge(status: RemoteStatus, compact = false): { text: string; tone: RowTone } {
 	const relay = status.relayCredential;
 	const stateLabel =
@@ -417,227 +315,6 @@ export function detailPaneTitle(status: RemoteStatus, entity: SelectedEntity): s
 		return `Revoked Device · ${displayClientLabel(client?.label)}`;
 	}
 	return `Workspace · ${displayWorkspaceName(entity.name)}`;
-}
-
-export function expandWrappedRows(rows: readonly DisplayRow[], width: number): DisplayRow[] {
-	const wrapWidth = Math.max(1, width - 2);
-	const expanded: DisplayRow[] = [];
-	for (const row of rows) {
-		if (!row.wrap) {
-			expanded.push(row);
-			continue;
-		}
-		const safeText = sanitizeTerminalText(row.text);
-		const wrapped = wrapTextWithAnsi(safeText, wrapWidth);
-		for (let index = 0; index < wrapped.length; index++) {
-			expanded.push({
-				...row,
-				...(index === 0 ? {} : { key: undefined, onPress: undefined, badge: undefined }),
-				text: wrapped[index]!,
-			});
-		}
-	}
-	return expanded;
-}
-
-export function renderDisplayRow(
-	row: DisplayRow,
-	width: number,
-	selected: boolean,
-	activePane: boolean,
-	maxBadgeSpan?: number,
-): string {
-	if (width <= 0) return "";
-	if (row.text === "" && !row.badge) return "";
-	const marker = width < 4 ? "" : row.key ? (selected ? (activePane ? "› " : "▸ ") : "  ") : "  ";
-	const safeText = sanitizeTerminalText(row.text);
-	const color: RowTone = selected && !activePane ? "accent" : (row.tone ?? "text");
-	let content: string;
-	if (row.badge && width >= 18) {
-		const span = maxBadgeSpan !== undefined ? Math.min(width, maxBadgeSpan) : width;
-		const safeBadge = sanitizeTerminalText(row.badge);
-		const maxBadgeCols = Math.max(4, Math.floor(span * 0.42));
-		const fittedBadge = sanitizeText(truncateToWidth(safeBadge, maxBadgeCols, "…"));
-		const badgeWidth = visibleWidth(fittedBadge);
-		const maxLeft = Math.max(1, span - badgeWidth - 1);
-		const leftFitted = sanitizeText(truncateToWidth(`${marker}${safeText}`, maxLeft, "…"));
-		const gap = Math.max(1, span - visibleWidth(leftFitted) - badgeWidth);
-		const leftStyled = theme.fg(color, leftFitted);
-		const badgeStyled = theme.fg(row.badgeTone ?? "muted", fittedBadge);
-		content = `${leftStyled}${" ".repeat(gap)}${badgeStyled}`;
-	} else {
-		const fitted = sanitizeText(truncateToWidth(`${marker}${safeText}`, width, width > 1 ? "…" : ""));
-		content = theme.fg(color, fitted);
-	}
-	if (selected && activePane) {
-		return theme.bg("selectedBg", padToWidth(content, width));
-	}
-	return visibleWidth(content) <= width ? content : truncateToWidth(content, width, "");
-}
-
-/** Render a non-interactive static list of `DisplayRow`s without allocating a `ListWindow`. */
-export function renderStaticRowsFrame(rows: readonly DisplayRow[], width: number): RenderFrame {
-	return createRenderFrame(rows.map((row) => renderDisplayRow(row, width, false, false)));
-}
-
-/**
- * Render a scrollable list of `DisplayRow`s using `ListWindow`, attaching full-width
- * clickable `InlineButton`s for interactive rows. `onHover` is only attached when
- * `activePane` is true so inactive panes display declarative `hoverStyle` highlights
- * via `alt-screen-pointer` without stealing focus on passive hover.
- */
-export function renderRowListFrame(options: {
-	rows: readonly DisplayRow[];
-	width: number;
-	height: number;
-	window: ListWindow;
-	selectedKey: string;
-	activePane: boolean;
-	manualScroll: boolean;
-	maxBadgeSpan?: number;
-	onRowPress: (row: DisplayRow) => void;
-	onRowHover?: (row: DisplayRow) => void;
-}): RenderFrame {
-	const { rows, width, height, window, selectedKey, activePane, manualScroll, maxBadgeSpan, onRowPress, onRowHover } =
-		options;
-	if (height <= 0 || width <= 0) return createRenderFrame([]);
-	const selectedIdx = rows.findIndex((row) => row.key !== undefined && row.key === selectedKey);
-	const range = window.fit(rows.length, height, manualScroll ? -1 : selectedIdx);
-
-	const lines: string[] = [];
-	const buttons: InlineButton[] = [];
-	for (let i = 0; i < height; i++) {
-		const row = rows[range.start + i];
-		if (!row) {
-			lines.push("");
-			continue;
-		}
-		const isSelected = row.key !== undefined && row.key === selectedKey;
-		lines.push(renderDisplayRow(row, width, isSelected, activePane, maxBadgeSpan));
-		if (row.onPress) {
-			buttons.push({
-				x: 0,
-				y: i,
-				width,
-				hoverStyle: isSelected && activePane ? (text) => text : (text) => theme.bg("selectedBg", text),
-				onPress: () => onRowPress(row),
-				...(activePane && onRowHover ? { onHover: () => onRowHover(row) } : {}),
-			});
-		}
-	}
-	const frame = createRenderFrame(lines);
-	return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
-}
-
-/**
- * Frame a body `RenderFrame` and footer `RenderFrame` inside a rounded border (or
- * borderless compact chrome in tiny mode) using `prefixRenderFrame`, `concatRenderFrames`,
- * and `sliceRenderFrame` so every `InlineButton` and `ImagePlacement` translates and clips
- * automatically without manual coordinate math, and no line ever exceeds `width` or `height`.
- */
-export function wrapBorderedFrame(options: {
-	width: number;
-	height: number;
-	tiny: boolean;
-	title: string;
-	rightLabel: string;
-	rightTone: RowTone;
-	dividerColumn?: number;
-	bodyFrame: RenderFrame;
-	footerFrame: RenderFrame;
-}): RenderFrame {
-	const safeWidth = Math.max(1, Math.floor(options.width));
-	const safeHeight = Math.max(1, Math.floor(options.height));
-	const { tiny, title, rightLabel, rightTone, dividerColumn, bodyFrame, footerFrame } = options;
-	const safeTitle = sanitizeTerminalText(title);
-	const safeRight = sanitizeTerminalText(rightLabel);
-
-	if (tiny || safeWidth < 12 || safeHeight < 5) {
-		const maxRight = safeWidth >= 16 ? Math.max(0, Math.floor(safeWidth * 0.45)) : 0;
-		const fittedRight = safeRight && maxRight > 0 ? sanitizeText(truncateToWidth(safeRight, maxRight, "…")) : "";
-		const maxTitle = Math.max(1, safeWidth - (fittedRight ? visibleWidth(fittedRight) + 1 : 0));
-		const fittedTitle = sanitizeText(truncateToWidth(safeTitle, maxTitle, safeWidth > 1 ? "…" : ""));
-		const rawHeader = fittedRight
-			? `${theme.bold(theme.fg("accent", fittedTitle))} ${theme.fg(rightTone, fittedRight)}`
-			: theme.bold(theme.fg("accent", fittedTitle));
-		const headerFrame = createRenderFrame([truncateToWidth(rawHeader, safeWidth, "")]);
-		if (safeHeight === 1) return headerFrame;
-
-		const clampedFooter = mapRenderFrameLines(
-			sliceRenderFrame(footerFrame, 0, Math.min(footerFrame.lines.length, safeHeight - 1)),
-			(line) => truncateToWidth(line, safeWidth, ""),
-		);
-		const bodyHeight = Math.max(0, safeHeight - 1 - clampedFooter.lines.length);
-		const clampedBody =
-			bodyHeight > 0
-				? mapRenderFrameLines(padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight), (line) =>
-						truncateToWidth(line, safeWidth, ""),
-					)
-				: createRenderFrame([]);
-		return sliceRenderFrame(concatRenderFrames([headerFrame, clampedBody, clampedFooter]), 0, safeHeight);
-	}
-
-	const contentWidth = Math.max(1, safeWidth - 4);
-	const border = (text: string) => theme.fg("borderAccent", text);
-
-	// Top border: fit rightBadge first, then title, so the closing `─╮` corner is never clipped.
-	const maxBadge = Math.max(0, Math.floor((safeWidth - 10) * 0.5));
-	const fittedBadge = safeRight ? sanitizeText(truncateToWidth(safeRight, maxBadge, "…")) : "";
-	const badgePart = fittedBadge ? ` ${fittedBadge} ` : "";
-	const badgeTailWidth = visibleWidth(badgePart) + (badgePart ? 1 : 0);
-	const maxTitle = Math.max(4, safeWidth - 6 - badgeTailWidth);
-	const leftTitle = `─ ${sanitizeText(truncateToWidth(safeTitle, maxTitle, "…"))} `;
-	const leftTitleWidth = visibleWidth(leftTitle);
-	const hasTopJunction =
-		dividerColumn !== undefined &&
-		dividerColumn > 1 + leftTitleWidth &&
-		dividerColumn < safeWidth - 1 - badgeTailWidth;
-	const topMiddle = hasTopJunction
-		? `${border("─".repeat(dividerColumn - 1 - leftTitleWidth))}${border("┬")}${border("─".repeat(Math.max(0, safeWidth - dividerColumn - 2 - badgeTailWidth)))}`
-		: border("─".repeat(Math.max(1, safeWidth - 2 - leftTitleWidth - badgeTailWidth)));
-	const topLine = truncateToWidth(
-		`${border("╭")}${border(leftTitle)}${topMiddle}${badgePart ? `${theme.fg(rightTone, badgePart)}${border("─")}` : ""}${border("╮")}`,
-		safeWidth,
-		"",
-	);
-
-	const bodyHeight = Math.max(1, safeHeight - 3 - footerFrame.lines.length);
-	const paddedBody = padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight);
-	const framedBody = frameHorizontal(paddedBody, contentWidth, safeWidth, border);
-	const hasBottomJunction = dividerColumn !== undefined && dividerColumn >= 1 && dividerColumn <= safeWidth - 2;
-	const dividerLine = hasBottomJunction
-		? `${border("├")}${border("─".repeat(dividerColumn - 1))}${border("┴")}${border("─".repeat(safeWidth - 2 - dividerColumn))}${border("┤")}`
-		: `${border("├")}${border("─".repeat(safeWidth - 2))}${border("┤")}`;
-	const divider = createRenderFrame([truncateToWidth(dividerLine, safeWidth, "")]);
-	const framedFooter = frameHorizontal(footerFrame, contentWidth, safeWidth, border);
-	const bottom = createRenderFrame([
-		truncateToWidth(`${border("╰")}${border("─".repeat(safeWidth - 2))}${border("╯")}`, safeWidth, ""),
-	]);
-
-	return sliceRenderFrame(
-		concatRenderFrames([createRenderFrame([topLine]), framedBody, divider, framedFooter, bottom]),
-		0,
-		safeHeight,
-	);
-}
-
-export function frameHorizontal(
-	frame: RenderFrame,
-	contentWidth: number,
-	outerWidth: number,
-	border: (text: string) => string,
-	leftPadding = " ",
-): RenderFrame {
-	const prefixed = prefixRenderFrame(frame, `${border("│")}${leftPadding}`);
-	return mapRenderFrameLines(prefixed, (line) =>
-		truncateToWidth(`${padToWidth(line, 1 + leftPadding.length + contentWidth)} ${border("│")}`, outerWidth, ""),
-	);
-}
-
-export function padFrameToHeight(frame: RenderFrame, targetHeight: number): RenderFrame {
-	if (targetHeight <= 0) return createRenderFrame([]);
-	if (frame.lines.length >= targetHeight) return sliceRenderFrame(frame, 0, targetHeight);
-	return padRenderFrameRows(frame, 0, targetHeight - frame.lines.length);
 }
 
 // ============================================================================

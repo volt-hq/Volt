@@ -212,6 +212,7 @@ import { CompactionSummaryMessageComponent } from "./components/compaction-summa
 import { CountdownTimer } from "./components/countdown-timer.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { DaxnutsComponent } from "./components/daxnuts.ts";
+import { sanitizeTerminalText } from "./components/dialog-chrome.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
@@ -2505,6 +2506,7 @@ export class InteractiveMode {
 		if (themeName === undefined) return;
 		this.settingsView?.selector.releaseThemePreview();
 		if (getCurrentThemeName() !== themeName) setTheme(themeName, true);
+		this.settingsView?.selector.syncExternalTheme(getCurrentThemeName() ?? themeName);
 	}
 
 	/** An extension asked the TUI to show a theme (`set_theme`): shown unless the user picked one here. */
@@ -2524,6 +2526,7 @@ export class InteractiveMode {
 		if (this.localThemeOverride) return;
 		this.settingsView?.selector.releaseThemePreview();
 		if (getCurrentThemeName() !== themeName) setTheme(themeName, true);
+		this.settingsView?.selector.syncExternalTheme(getCurrentThemeName() ?? themeName);
 	}
 
 	/**
@@ -2649,6 +2652,7 @@ export class InteractiveMode {
 		view.retired = true;
 		const restore = view.selector.releaseThemePreview();
 		if (restore !== undefined) setTheme(restore, true);
+		view.selector.dispose();
 		if (this.activeView.regularComponents.includes(view.selector)) view.dismiss();
 	}
 
@@ -2708,6 +2712,7 @@ export class InteractiveMode {
 		if (themeName !== undefined) {
 			this.settingsView?.selector.releaseThemePreview();
 			const result = setTheme(themeName, true);
+			this.settingsView?.selector.syncExternalTheme(getCurrentThemeName() ?? "dark");
 			if (!result.success) {
 				this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to dark theme.`);
 			}
@@ -6898,6 +6903,7 @@ export class InteractiveMode {
 		const project = (hostSettings: QueryResult<"settings">): SettingsConfig => {
 			const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
 			return {
+				...(hostSettings.profile ? { activeProfile: hostSettings.profile } : {}),
 				autoCompact: hostSettings.autoCompaction,
 				currentModel,
 				compactionThresholdTokens: hostSettings.compactionThresholdTokens ?? 0,
@@ -6913,7 +6919,7 @@ export class InteractiveMode {
 				httpIdleTimeoutMs: hostSettings.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS,
 				thinkingLevel: this.store.state.thinkingLevel,
 				availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
-				reviewModel: hostSettings.reviewModel ?? undefined,
+				reviewModel: hostSettings.reviewModel?.trim() || undefined,
 				availableModels,
 				// The one that shows, not the saved one: leaving the list with Escape restores it.
 				currentTheme: getCurrentThemeName() ?? "dark",
@@ -6935,7 +6941,7 @@ export class InteractiveMode {
 				turnDoneAlert: settingsManager.getTurnDoneAlert(),
 				promptCacheKeepAlive: {
 					enabled: keepAlive !== "off",
-					idleWindowMs: keepAlive === "off" ? 0 : keepAlive * 60_000,
+					idleWindowMs: keepAlive === "off" ? 0 : Math.round(keepAlive * 60_000),
 				},
 				tuiMode: this.ui.mode,
 				fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
@@ -6955,6 +6961,12 @@ export class InteractiveMode {
 				const generation = Symbol(id);
 				this.latestSettingsEdits.set(id, generation);
 				const isLatest = () => inScope() && this.latestSettingsEdits.get(id) === generation;
+				const settleAbandonedCheck = () => {
+					if (!closed && live() && this.latestSettingsEdits.get(id) === generation) {
+						edit.cancelCheck?.();
+						this.ui.requestRender();
+					}
+				};
 				let intent: Promise<void> | undefined;
 				let failure: string | undefined;
 				try {
@@ -6976,31 +6988,43 @@ export class InteractiveMode {
 				if (inScope() && !ready()) await this.waitForSettings();
 				// Even a superseded write can be the last accepted choice if the next write fails.
 				if (!closed && current()) edit.settleWrite(failure === undefined);
-				if (!isLatest()) return;
+				if (!isLatest()) {
+					settleAbandonedCheck();
+					return;
+				}
 
 				// After a failed check the opening value may be stale; a rejected intent can also change the live value.
 				let snapshot: SettingsConfig | undefined;
 				let effective: string | undefined;
 				try {
 					const settings = intent || failure ? await client.query("settings") : initialSettings;
-					if (!isLatest() || !matchesProfile(settings.profile)) return;
+					if (!isLatest() || !matchesProfile(settings.profile)) {
+						settleAbandonedCheck();
+						return;
+					}
 					if (!ready()) await this.waitForSettings();
-					if (!isLatest()) return;
+					if (!isLatest()) {
+						settleAbandonedCheck();
+						return;
+					}
 					snapshot = project(settings);
 					effective = edit.read(snapshot);
 				} catch (error) {
 					if (isLatest() && !ready()) await this.waitForSettings();
 					failure = `${failure ? `${failure}. ` : ""}Could not verify ${label}: ${errorText(error)}`;
 				}
-				if (!isLatest()) return;
+				if (!isLatest()) {
+					settleAbandonedCheck();
+					return;
+				}
 
 				// Escape closes the list, not the user's request for feedback in this conversation.
 				let feedback: string | undefined;
 				if (failure) {
-					feedback = theme.fg("error", failure);
+					feedback = theme.fg("error", sanitizeTerminalText(failure));
 					this.showError(failure);
 				} else if (effective !== requested) {
-					let warning = `${label}: saved ${requested}, but it does not apply here. Effective value when checked: ${effective}.`;
+					let warning = `${label}: saved ${sanitizeTerminalText(requested)}, but it does not apply here. Effective value when checked: ${sanitizeTerminalText(effective ?? "unverified")}.`;
 					if (id === "block-images" && effective === "false") warning += "\nImages can still reach the model.";
 					feedback = theme.fg("warning", warning);
 					this.showWarning(warning);
@@ -7012,18 +7036,22 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				}
 			};
+			let pendingWarning: Promise<void> | undefined;
+			const canCancelSettings = () => !closed && live();
+			const canMutateSettings = () =>
+				!closed &&
+				current() &&
+				connected() &&
+				client.sessionGeneration !== undefined &&
+				(!this.settingsCheck || this.settingsCheck.reason === "settings");
 			const selector = new SettingsSelectorComponent(
 				project(initialSettings),
 				{
 					requestRender: () => this.ui.requestRender(),
+					allowCancel: canCancelSettings,
+					allowAction: canMutateSettings,
 					allowInput: (data) =>
-						!closed &&
-						(this.keybindings.matches(data, "tui.select.cancel")
-							? live()
-							: current() &&
-								connected() &&
-								client.sessionGeneration !== undefined &&
-								(!this.settingsCheck || this.settingsCheck.reason === "settings")),
+						this.keybindings.matches(data, "tui.select.cancel") ? canCancelSettings() : canMutateSettings(),
 					onEdit,
 					onAutoCompactChange: async (enabled) => {
 						await client.intent("set_auto_compaction", {
@@ -7156,35 +7184,45 @@ export class InteractiveMode {
 						this.finishedTurnsExpanded = false;
 						this.transcript.refold();
 					},
-					onWarningsChange: (patch) =>
-						writeIfCurrent(async () => {
-							// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
-							const fresh = this.connector[readInProcessSettings]
-								? await this.connector[readInProcessSettings](conversation)
-								: this.createDisplaySettings(settingsScope);
-							assertReady();
-							const error = fresh.getLoadError("global");
-							if (error) throw error;
-							const { profile } = initialSettings;
-							if (this.connector[readInProcessSettings] && !matchesProfile(fresh.getActiveProfile() ?? "")) {
-								throw new Error("The active profile changed. Reopen /settings and try again.");
-							}
-							const raw = fresh.getGlobalSettings();
-							const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
-							return setHostSettings({ warnings: { ...saved, ...patch } });
-						}),
+					onWarningsChange: (patch) => {
+						const warningId = "anthropicExtraUsage" in patch ? "anthropic-extra-usage" : "context-tokens";
+						const generation = this.latestSettingsEdits.get(warningId);
+						const isLatestWarning = () => inScope() && this.latestSettingsEdits.get(warningId) === generation;
+						const run = () =>
+							writeIfCurrent(async () => {
+								// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
+								const fresh = this.connector[readInProcessSettings]
+									? await this.connector[readInProcessSettings](conversation)
+									: this.createDisplaySettings(settingsScope);
+								assertReady();
+								const error = fresh.getLoadError("global");
+								if (error) throw error;
+								const { profile } = initialSettings;
+								if (this.connector[readInProcessSettings] && !matchesProfile(fresh.getActiveProfile() ?? "")) {
+									throw new Error("The active profile changed. Reopen /settings and try again.");
+								}
+								const raw = fresh.getGlobalSettings();
+								const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
+								return setHostSettings({ warnings: { ...saved, ...patch } });
+							}, isLatestWarning);
+						const result = pendingWarning ? pendingWarning.then(run) : run();
+						// Report a refusal to its row, but let the next write proceed.
+						pendingWarning = result.catch(() => {});
+						return result;
+					},
 					onCancel: () => {
 						done();
 						this.ui.requestRender();
 					},
 				},
-				this.ui.terminal.rows,
+				() => this.ui.terminal.rows,
 			);
 			this.settingsView = { selector, themes: availableThemes, dismiss: done, retired: false };
 			return {
 				component: selector,
 				focus: selector,
 				dispose: () => {
+					selector.dispose();
 					this.settingsView = undefined;
 					closed = true;
 				},
@@ -9682,6 +9720,30 @@ export class InteractiveMode {
 		if (!this.programStatusFinal) {
 			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
+		}
+		if (this.settingsView) {
+			this.settingsGeneration++;
+			const check = this.settingsCheck;
+			this.settingsCheck = undefined;
+			check?.done.resolve();
+			const view = this.settingsView;
+			const restore = view.selector.releaseThemePreview();
+			if (restore !== undefined) {
+				setTheme(restore, false);
+				stopThemeWatcher();
+			}
+			view.selector.dispose();
+			view.retired = true;
+			if (this.activeView.regularComponents.includes(view.selector)) view.dismiss();
+			this.settingsView = undefined;
+			if (
+				restore !== undefined &&
+				this.isInitialized &&
+				this.renderer instanceof TuiMainScreen &&
+				!this.sessionRenderSuspension
+			) {
+				this.renderer.renderNow();
+			}
 		}
 		this.leaveWorkViews();
 		this.closeWorkTabs();

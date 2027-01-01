@@ -240,7 +240,7 @@ async function openThemes(tui: TuiModeFixture): Promise<void> {
 	void tui.submit("/settings");
 	await waitForScreen(tui, "Type to search");
 	tui.terminal.sendInput("Theme");
-	await waitForScreen(tui, "→ Theme");
+	await waitForScreen(tui, "› Theme");
 	tui.terminal.sendInput(ENTER);
 	await waitForScreen(tui, "Select color theme", `→ ${getCurrentThemeName()}`);
 }
@@ -444,7 +444,7 @@ describe("regression #1775: a theme change draws the whole conversation in the n
 			await waitForScreen(tui, "→ dark");
 			expect(getCurrentThemeName()).toBe("dark");
 			tui.terminal.sendInput(ESCAPE);
-			expect(await waitForScreen(tui, "Type to search")).toMatch(/→ Theme +light/);
+			expect(await waitForScreen(tui, "Type to search")).toMatch(/› Theme +light ▾/);
 			tui.terminal.sendInput(ESCAPE);
 			await waitForScreen(tui, "ASK VOLT");
 

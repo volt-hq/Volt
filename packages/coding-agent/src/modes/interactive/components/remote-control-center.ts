@@ -17,6 +17,15 @@ import {
 } from "../../../core/remote/iroh/access-grant.ts";
 import { getSelectListTheme, theme } from "../../../core/theme/runtime.ts";
 import type { ControlEvent, ControlKeepAwakeStatus } from "../../../daemon/control-protocol.ts";
+import {
+	ConfirmDialogController,
+	currentSpinnerFrame,
+	makeFooterButton,
+	type NoticeTone,
+	PickerModalController,
+	sanitizeTerminalText,
+	wrapBorderedFrame,
+} from "./dialog-chrome.ts";
 import { primaryKeyText } from "./keybinding-hints.ts";
 import {
 	createRemoteControlBackend,
@@ -33,12 +42,7 @@ import {
 	type PairingViewCallbacks,
 	RemotePairingView,
 } from "./remote-control-pairing.ts";
-import {
-	ConfirmDialogController,
-	MasterDetailScreenController,
-	OfflineScreenController,
-	PickerModalController,
-} from "./remote-control-screens.ts";
+import { MasterDetailScreenController, OfflineScreenController } from "./remote-control-screens.ts";
 import {
 	ACCESS_PRESET_DETAILS,
 	abbreviatedId,
@@ -49,14 +53,9 @@ import {
 	buildConfirmRepairSpec,
 	buildConfirmRevokeSpec,
 	buildConfirmUnregisterSpec,
-	currentSpinnerFrame,
 	deriveRemoteCapabilities,
 	displayClientLabel,
 	displayWorkspaceName,
-	makeFooterButton,
-	type NoticeTone,
-	sanitizeTerminalText,
-	wrapBorderedFrame,
 } from "./remote-control-views.ts";
 
 export {

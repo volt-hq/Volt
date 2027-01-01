@@ -442,8 +442,14 @@ describe.each(MODES)("regression #1817: settings read again reach the messages d
 		void tui.submit("/settings");
 		await waitForScreen(tui, "Type to search");
 		tui.terminal.sendInput(entry.replace(" ", ""));
-		await waitForScreen(tui, `→ ${entry}`);
+		await waitForScreen(tui, `› ${entry}`);
 		tui.terminal.sendInput(ENTER);
+		if (entry === "Image width") {
+			await waitForScreen(tui, "Settings › Image Width");
+			tui.terminal.sendInput("\x1b[B");
+			tui.terminal.sendInput(ENTER);
+			await waitForScreen(tui, "Type to search");
+		}
 		tui.terminal.sendInput(ESC);
 		await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain(entry));
 		const drawn = history(tui, "start").images;

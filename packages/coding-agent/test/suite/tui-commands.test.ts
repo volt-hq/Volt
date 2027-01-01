@@ -764,7 +764,9 @@ describe("TUI model, mode, and settings commands", () => {
 		void tui.submit("/settings");
 		await waitForScreen(tui, "Personality");
 		tui.terminal.sendInput("Personality");
+		await waitForScreen(tui, "› Personality");
 		tui.terminal.sendInput("\r");
+		await choose(tui, "pragmatic");
 		await vi.waitFor(() => expect(hostSettings.getPersonality()).toBe("pragmatic"));
 		expect((await tui.store.client.query("settings")).personality).toBe("pragmatic");
 

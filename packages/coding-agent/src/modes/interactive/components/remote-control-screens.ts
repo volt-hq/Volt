@@ -1,20 +1,24 @@
 import {
-	ActionBar,
-	buildInlineRow,
 	concatRenderFrames,
-	createRenderFrame,
-	getInlineButtons,
 	getKeybindings,
-	HStack,
 	type InlineRowItem,
 	ListWindow,
 	type MouseWheelEvent,
 	type RenderFrame,
-	type SelectList,
-	sliceRenderFrame,
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
-import { TUI_SEMANTIC_THEME } from "../ui-node/semantic-theme.ts";
+import {
+	currentSpinnerFrame,
+	type DisplayRow,
+	expandWrappedRows,
+	joinSideBySideFrames,
+	makeFooterButton,
+	type NoticeTone,
+	renderFooterFrame,
+	renderRowListFrame,
+	renderStaticRowsFrame,
+	wrapBorderedFrame,
+} from "./dialog-chrome.ts";
 import { primaryKeyText } from "./keybinding-hints.ts";
 import type { RemoteControlSnapshot, RemoteStatus } from "./remote-control-backend.ts";
 import {
@@ -25,25 +29,15 @@ import {
 	buildRevokedDetailRows,
 	buildStatusDetailRows,
 	buildWorkspaceDetailRows,
-	type ConfirmDialogSpec,
-	currentSpinnerFrame,
 	type DetailActionCallbacks,
-	type DisplayRow,
 	deriveRemoteCapabilities,
 	detailPaneTitle,
 	detectClientAccessPreset,
 	entityKey,
-	expandWrappedRows,
 	formatKeepAwakeSummary,
-	makeFooterButton,
-	type NoticeTone,
 	RELAY_CREDENTIAL_DETAILS,
-	renderFooterFrame,
-	renderRowListFrame,
-	renderStaticRowsFrame,
 	type SelectedEntity,
 	statusSummaryBadge,
-	wrapBorderedFrame,
 } from "./remote-control-views.ts";
 
 const WIDE_SPLIT_MIN_WIDTH = 100;
@@ -183,253 +177,6 @@ export class OfflineScreenController {
 			rightLabel: `Offline · ${this.snapshot.state}`,
 			rightTone: "warning",
 			bodyFrame,
-			footerFrame,
-		});
-	}
-}
-
-// ============================================================================
-// Confirm Dialog Controller (backed by ActionBar)
-// ============================================================================
-
-export class ConfirmDialogController {
-	private readonly spec: ConfirmDialogSpec;
-	private readonly actionBar: ActionBar;
-	private readonly bodyWindow = new ListWindow();
-	private readonly onCancel: () => void;
-	private readonly requestRender: () => void;
-	private lastTotalRows = 0;
-	private lastPageSize = 1;
-
-	constructor(spec: ConfirmDialogSpec, onCancel: () => void, requestRender: () => void) {
-		this.spec = spec;
-		this.onCancel = onCancel;
-		this.requestRender = requestRender;
-		this.actionBar = new ActionBar(TUI_SEMANTIC_THEME, {
-			actions: spec.actions,
-			selectedId: "cancel",
-		});
-		this.actionBar.focused = true;
-		this.actionBar.onCancel = onCancel;
-		this.actionBar.onAction = (id) => {
-			if (id === "cancel") onCancel();
-			else spec.onConfirm();
-		};
-	}
-
-	invalidate(): void {
-		this.actionBar.invalidate();
-	}
-
-	handleInput(data: string): void {
-		const kb = getKeybindings();
-		if (kb.matches(data, "tui.select.pageUp")) {
-			this.scrollBody(-this.lastPageSize);
-			this.requestRender();
-			return;
-		}
-		if (kb.matches(data, "tui.select.pageDown")) {
-			this.scrollBody(this.lastPageSize);
-			this.requestRender();
-			return;
-		}
-		if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.focus.previous")) {
-			this.actionBar.moveSelection(-1);
-			this.requestRender();
-			return;
-		}
-		if (kb.matches(data, "tui.select.down") || kb.matches(data, "tui.focus.next")) {
-			this.actionBar.moveSelection(1);
-			this.requestRender();
-			return;
-		}
-		this.actionBar.handleInput(data);
-		this.requestRender();
-	}
-
-	handleWheel(event: MouseWheelEvent): boolean {
-		this.scrollBody(event.direction * 3);
-		this.requestRender();
-		return true;
-	}
-
-	private scrollBody(delta: number): void {
-		const maxStart = Math.max(0, this.lastTotalRows - this.lastPageSize);
-		if (maxStart <= 0) return;
-		this.bodyWindow.scrollTop = Math.max(0, Math.min(maxStart, this.bodyWindow.scrollTop + delta));
-	}
-
-	render(width: number, height: number, tiny: boolean): RenderFrame {
-		const isTiny = tiny || width < 12 || height < 5;
-		const contentWidth = isTiny ? width : Math.max(1, width - 4);
-		const footerFrame = buildInlineRow(
-			[makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", () => this.onCancel())],
-			contentWidth,
-		);
-		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
-		const actionFrame = this.actionBar.render(contentWidth);
-
-		// On ultra-short viewports where wrapped ActionBar fills or exceeds bodyHeight,
-		// slice around the currently selected button row so the focused button is always visible.
-		if (bodyHeight <= actionFrame.lines.length) {
-			this.lastTotalRows = 0;
-			this.lastPageSize = 1;
-			const enabledActions = this.spec.actions.filter((action) => !action.disabled);
-			const selectedActionIndex = Math.max(
-				0,
-				enabledActions.findIndex((action) => action.id === this.actionBar.getSelectedId()),
-			);
-			const actionButtons = getInlineButtons(actionFrame);
-			const selectedButtonRow = actionButtons[selectedActionIndex]?.y ?? 0;
-			const maxStart = Math.max(0, actionFrame.lines.length - bodyHeight);
-			const startRow = Math.max(0, Math.min(maxStart, selectedButtonRow - bodyHeight + 1));
-			return wrapBorderedFrame({
-				width,
-				height,
-				tiny: isTiny,
-				title: this.spec.title,
-				rightLabel: "Confirm",
-				rightTone: this.spec.tone,
-				bodyFrame: sliceRenderFrame(actionFrame, startRow, startRow + bodyHeight),
-				footerFrame,
-			});
-		}
-
-		const hasGapRow = bodyHeight > actionFrame.lines.length + 1;
-		const textHeight = Math.max(1, bodyHeight - actionFrame.lines.length - (hasGapRow ? 1 : 0));
-		const wrappedBody = expandWrappedRows(this.spec.bodyRows, contentWidth);
-		this.lastTotalRows = wrappedBody.length;
-		this.lastPageSize = textHeight;
-
-		const textFrame = renderRowListFrame({
-			rows: wrappedBody,
-			width: contentWidth,
-			height: textHeight,
-			window: this.bodyWindow,
-			selectedKey: "",
-			activePane: false,
-			manualScroll: true,
-			onRowPress: () => {},
-		});
-
-		const bodyFrame = hasGapRow
-			? concatRenderFrames([textFrame, createRenderFrame([""]), actionFrame])
-			: concatRenderFrames([textFrame, actionFrame]);
-
-		return wrapBorderedFrame({
-			width,
-			height,
-			tiny: isTiny,
-			title: this.spec.title,
-			rightLabel: "Confirm",
-			rightTone: this.spec.tone,
-			bodyFrame,
-			footerFrame,
-		});
-	}
-}
-
-// ============================================================================
-// Picker Modal Controller (backed by SelectList with dynamic setMaxVisible)
-// ============================================================================
-
-export interface PickerModalOptions {
-	readonly selectList: SelectList;
-	readonly itemCount: number;
-	readonly title: string;
-	readonly rightLabel: string;
-	readonly cancelLabel: string;
-	readonly introRows: readonly DisplayRow[];
-	readonly captionRows: readonly DisplayRow[];
-	/** Hide `captionRows` when `contentWidth` already fits the full single-line `SelectList` descriptions. */
-	readonly showCaptionBelowWidth?: number;
-	readonly onCancel: () => void;
-	readonly requestRender: () => void;
-}
-
-export class PickerModalController {
-	private readonly options: PickerModalOptions;
-
-	constructor(options: PickerModalOptions) {
-		this.options = options;
-	}
-
-	invalidate(): void {
-		this.options.selectList.invalidate();
-	}
-
-	handleInput(data: string): void {
-		this.options.selectList.handleInput(data);
-		this.options.requestRender();
-	}
-
-	handleWheel(event: MouseWheelEvent): boolean {
-		this.options.selectList.handleWheel(event);
-		return true;
-	}
-
-	render(width: number, height: number, tiny: boolean): RenderFrame {
-		const isTiny = tiny || width < 12 || height < 5;
-		const contentWidth = isTiny ? width : Math.max(1, width - 4);
-		const footerFrame = buildInlineRow(
-			[
-				makeFooterButton(primaryKeyText("tui.select.cancel"), this.options.cancelLabel, () =>
-					this.options.onCancel(),
-				),
-			],
-			contentWidth,
-		);
-		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
-
-		const fullIntro = expandWrappedRows(this.options.introRows, contentWidth);
-		const activeCaptions =
-			this.options.showCaptionBelowWidth !== undefined && contentWidth >= this.options.showCaptionBelowWidth
-				? []
-				: this.options.captionRows;
-		const fullCaption = expandWrappedRows(activeCaptions, contentWidth);
-		const minListBudget = this.options.itemCount > 1 && bodyHeight >= 2 ? 2 : 1;
-
-		// Fit SelectList + intro + caption dynamically on every render so resizes and small
-		// viewports never clip the selected row or scroll indicator off-screen.
-		let intro = fullIntro;
-		let includeBlankAfterIntro = bodyHeight >= fullIntro.length + 1 + minListBudget + fullCaption.length;
-		let caption = fullCaption;
-
-		let listBudget = bodyHeight - intro.length - (includeBlankAfterIntro ? 1 : 0) - caption.length;
-		if (listBudget < minListBudget && caption.length > 0) {
-			const trimmedCaption = caption[0]?.text === "" ? caption.slice(1) : caption;
-			const maxCap = Math.max(0, bodyHeight - intro.length - minListBudget);
-			caption = trimmedCaption.slice(0, maxCap);
-			includeBlankAfterIntro = false;
-			listBudget = bodyHeight - intro.length - caption.length;
-		}
-		if (listBudget < minListBudget && intro.length > 0) {
-			const maxIntro = Math.max(0, bodyHeight - minListBudget);
-			intro = intro.slice(0, maxIntro);
-			caption = [];
-			includeBlankAfterIntro = false;
-			listBudget = Math.max(1, bodyHeight - intro.length);
-		}
-
-		// When SelectList overflows (`itemCount > maxVisible`), it appends 1 `(i/n)` scroll info line.
-		const maxVisible = listBudget >= this.options.itemCount ? this.options.itemCount : Math.max(1, listBudget - 1);
-		this.options.selectList.setMaxVisible(maxVisible);
-		const listFrame = this.options.selectList.render(contentWidth);
-
-		const parts: RenderFrame[] = [];
-		if (intro.length > 0) parts.push(renderStaticRowsFrame(intro, contentWidth));
-		if (includeBlankAfterIntro) parts.push(createRenderFrame([""]));
-		parts.push(listFrame);
-		if (caption.length > 0) parts.push(renderStaticRowsFrame(caption, contentWidth));
-
-		return wrapBorderedFrame({
-			width,
-			height,
-			tiny: isTiny,
-			title: this.options.title,
-			rightLabel: this.options.rightLabel,
-			rightTone: "muted",
-			bodyFrame: concatRenderFrames(parts),
 			footerFrame,
 		});
 	}
@@ -877,16 +624,13 @@ export class MasterDetailScreenController {
 		});
 
 		const detailFrame = this.renderDetailPaneFrame(status, detailWidth, bodyHeight, inlineNotice);
-		const dividerLines = Array.from({ length: bodyHeight }, () => ` ${theme.fg("borderMuted", "│")} `);
-		const splitStack = new HStack([
-			{ component: { invalidate() {}, render: () => railFrame }, basis: railWidth, shrink: 0 },
-			{
-				component: { invalidate() {}, render: () => createRenderFrame(dividerLines) },
-				basis: dividerWidth,
-				shrink: 0,
-			},
-			{ component: { invalidate() {}, render: () => detailFrame }, basis: detailWidth, grow: 1 },
-		]);
+		const splitBody = joinSideBySideFrames(
+			railFrame,
+			railWidth,
+			` ${theme.fg("borderMuted", "│")} `,
+			detailFrame,
+			detailWidth,
+		);
 
 		const summary = statusSummaryBadge(status, false);
 		return wrapBorderedFrame({
@@ -897,7 +641,7 @@ export class MasterDetailScreenController {
 			rightLabel: summary.text,
 			rightTone: summary.tone,
 			dividerColumn: this.lastDividerX,
-			bodyFrame: splitStack.render(contentWidth),
+			bodyFrame: splitBody,
 			footerFrame,
 		});
 	}
@@ -1006,7 +750,7 @@ export class MasterDetailScreenController {
 		}
 		for (const row of detailRows) rawRows.push(row);
 
-		const wrapped = expandWrappedRows(rawRows, width);
+		const wrapped = expandWrappedRows(rawRows, width, 56);
 		this.lastDetailTotalRows = wrapped.length;
 		this.lastDetailPageSize = height;
 
