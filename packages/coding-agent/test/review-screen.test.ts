@@ -887,6 +887,8 @@ describe("a running review", () => {
 			"A cancelled review keeps no findings.",
 			"[ Keep reviewing ] [ Cancel review ]",
 		]);
+		// The footer's key is the safe choice too, and is not worded as the cancelling the dialog asks about.
+		expect(footer(lines)).toEqual(["Escape Keep reviewing"]);
 
 		// Confirm by habit keeps the review.
 		await h.keys(ENTER);

@@ -14,6 +14,8 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { getSelectListTheme, initTheme } from "../src/core/theme/runtime.ts";
 import {
+	ConfirmDialogController,
+	type ConfirmDialogSpec,
 	checklistPickerList,
 	makeFooterButton,
 	PickerModalController,
@@ -307,5 +309,52 @@ describe("PickerModalController with a checklist", () => {
 		expect(boxes(short)).toEqual(["[x] lsp"]);
 		expect(short.join("\n")).toContain("(1/3)");
 		expect(boxes(lines(60, 12))).toEqual(["[x] lsp", "[x] web_search", "[ ] mcp"]);
+	});
+});
+
+describe("ConfirmDialogController", () => {
+	function createConfirm(spec: Partial<ConfirmDialogSpec> = {}) {
+		const log: string[] = [];
+		const confirm = new ConfirmDialogController(
+			{
+				title: "Revoke device",
+				tone: "warning",
+				bodyRows: [{ text: "The phone must pair again." }],
+				actions: [
+					{ id: "cancel", label: "Keep" },
+					{ id: "confirm", label: "Revoke", token: "error" },
+				],
+				onConfirm: () => log.push("confirm"),
+				...spec,
+			},
+			() => log.push("cancel"),
+			() => {},
+		);
+		return { confirm, log, lines: () => plain(confirm.render(60, 10, false)) };
+	}
+
+	test("says its cancel key cancels, in the key's own case", () => {
+		const { confirm, lines, log } = createConfirm();
+		const frame = lines();
+		expect(frame).toHaveLength(10);
+		expect(frame[0]).toMatch(/^╭─ Revoke device ─+ Confirm ─╮$/);
+		expect(frame.at(-2)).toMatch(/^│ \[ escape Cancel \] +│$/);
+		expect(frame.map((line) => visibleWidth(line))).toEqual(Array(10).fill(60));
+
+		press(confirm.render(60, 10, false), "escape Cancel");
+		confirm.handleInput(ESC);
+		expect(log).toEqual(["cancel", "cancel"]);
+	});
+
+	test("names what its cancel key keeps when the dialog asks about cancelling", () => {
+		const { confirm, lines, log } = createConfirm({ cancelLabel: "Keep reviewing", capitalizeKeys: true });
+		expect(lines().at(-2)).toMatch(/^│ \[ Escape Keep reviewing \] +│$/);
+		expect(lines().join("\n")).not.toContain("Cancel ]");
+
+		press(confirm.render(60, 10, false), "Escape Keep reviewing");
+		expect(log).toEqual(["cancel"]);
+		// The dialog still opens on its first action, which Enter takes.
+		confirm.handleInput(ENTER);
+		expect(log).toEqual(["cancel", "cancel"]);
 	});
 });

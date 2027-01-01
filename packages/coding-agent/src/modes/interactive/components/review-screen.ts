@@ -959,6 +959,8 @@ export class ReviewScreenComponent implements Component {
 					{ id: "cancel", label: "Keep reviewing" },
 					{ id: "confirm", label: "Cancel review", token: "error" },
 				],
+				cancelLabel: "Keep reviewing",
+				capitalizeKeys: true,
 				onConfirm: () => {
 					this.closeOverlay();
 					void this.operate("Cancelling the review…", () => this.backend.cancel(entry.id));

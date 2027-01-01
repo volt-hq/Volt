@@ -57,6 +57,13 @@ export interface ConfirmDialogSpec {
 	bodyRows: DisplayRow[];
 	actions: ActionItem[];
 	onConfirm: () => void;
+	/**
+	 * What the footer says its cancel key does, "Cancel" when not given. A dialog that asks about cancelling
+	 * something names what the key keeps, so the footer cannot be read as the cancelling it asks about.
+	 */
+	cancelLabel?: string;
+	/** Write the footer's key with a capital, as the screens that capitalize their footer keys do. */
+	capitalizeKeys?: boolean;
 }
 
 /** Wall-clock spinner frame per `animation-clock.ts` (never counts ticks). */
@@ -569,7 +576,13 @@ export class ConfirmDialogController {
 	render(width: number, height: number, tiny: boolean): RenderFrame {
 		const footerContentWidth = tiny || width < 12 || height < 5 ? width : Math.max(1, width - 4);
 		const footerFrame = buildInlineRow(
-			[makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", () => this.onCancel())],
+			[
+				makeFooterButton(
+					primaryKeyText("tui.select.cancel", { capitalize: this.spec.capitalizeKeys === true }),
+					this.spec.cancelLabel ?? "Cancel",
+					() => this.onCancel(),
+				),
+			],
 			footerContentWidth,
 		);
 		const isTiny = tiny || width < 12 || height < 4 + footerFrame.lines.length;
