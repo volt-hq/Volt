@@ -30,8 +30,6 @@ import {
 	type HostRequest,
 	type HostResponse,
 	type HostSettingsValues,
-	type IntentInput,
-	type IntentOption,
 	type LiveValue,
 	type ProjectedEntry,
 	type QueryResult,
@@ -108,7 +106,6 @@ import {
 	intentCommandForm,
 	intentCommandFormInput,
 	parseIntentCommand,
-	readCommandHints,
 } from "../../client/intent-command.ts";
 import {
 	findReviewEngine,
@@ -246,6 +243,7 @@ import {
 } from "./components/plan-status.ts";
 import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
+import { HostReviewBackend, omittedReviewToolsWarning } from "./components/review-screen-backend.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import {
@@ -777,10 +775,8 @@ export class InteractiveMode {
 	private lastEscapeTime = 0;
 	private changelogMarkdown: string | undefined = undefined;
 	private startupNoticesShown = false;
-	/** The review engines the host offered the last time they were read, by the client that read them. */
-	private reviewEnginesRead:
-		| { readonly client: object; readonly at: number; readonly engines: Promise<RpcReviewEngine[]> }
-		| undefined;
+	/** What `/review` reads from the host and does there, for the command line and the Review screen alike. */
+	private readonly reviewBackend: HostReviewBackend;
 
 	// Status line tracking (for mutating immediately-sequential status updates)
 	private lastStatusSpacer: Spacer | undefined = undefined;
@@ -1037,6 +1033,13 @@ export class InteractiveMode {
 		this.pendingMessagesContainer.addChild(this.queueContainer);
 		this.statusContainer = new Container();
 		this.work = new ConversationWork({ client: () => this.store.client, holder: this.store });
+		this.reviewBackend = new HostReviewBackend({
+			client: () => this.store.client,
+			intents: () => this.input.catalog.intents,
+			reloadIntents: () => this.input.load(),
+			work: this.work,
+			settings: () => this.settingsManager,
+		});
 		this.workStatus = new WorkStatus(() => this.work, { terminalRows: () => this.ui.terminal.rows });
 		this.planStatusContainer = new Container();
 		this.planDetailsContainer = new Container();
@@ -1302,19 +1305,19 @@ export class InteractiveMode {
 			reviewSlashCommand.getArgumentCompletions = async (prefix: string): Promise<AutocompleteItem[] | null> => {
 				let command: IntentCommand | undefined;
 				try {
-					command = this.readReviewCommand();
+					command = this.reviewBackend.readCommand();
 				} catch {
 					return null;
 				}
 				if (!command) return null;
 				const named = this.reviewEngineCommand(
 					command,
-					await this.loadReviewEngines(),
+					await this.reviewBackend.engines(),
 					prefix,
 					this.settingsManager.getReviewEngine(),
 				);
 				const completions = await completeIntentCommand(named.command, prefix, (field, text) =>
-					this.reviewCompletions(field, text),
+					this.reviewBackend.completions(field, text),
 				);
 				if (completions.length === 0) return null;
 				return completions.map((completion) => ({
@@ -9098,35 +9101,6 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The completions the conversation's review intent offers for `field` that start with `prefix`: the workspace's
-	 * base branches (`base`), recent commits (`ref`), and its current branch's pull request (`number`, `url`), as the
-	 * host reads them.
-	 */
-	private async reviewCompletions(field: string, prefix = ""): Promise<readonly IntentOption[]> {
-		try {
-			return (await this.store.client.query("intent_completions", { intent: "review", field, prefix })).completions;
-		} catch {
-			return [];
-		}
-	}
-
-	/**
-	 * The review engines the host offers. Completing as the user types asks often, so a read is kept a few seconds;
-	 * a host that cannot say offers none.
-	 */
-	private loadReviewEngines(fresh = false): Promise<RpcReviewEngine[]> {
-		const client = this.store.client;
-		const kept = this.reviewEnginesRead;
-		if (!fresh && kept !== undefined && kept.client === client && Date.now() - kept.at < 5_000) return kept.engines;
-		const engines = client
-			.query("review.engines", {})
-			.then((result) => result.engines)
-			.catch((): RpcReviewEngine[] => []);
-		this.reviewEnginesRead = { client, at: Date.now(), engines };
-		return engines;
-	}
-
-	/**
 	 * `command` for the line `text`: the engines offered after `--engine`, and, when the line names an engine (or
 	 * the `reviewEngine` setting does, for a line that does not), that engine's own flags. An engine named on the line
 	 * that the host does not offer is an error naming the ones it does; one the setting names is a warning, and the
@@ -9166,35 +9140,6 @@ export class InteractiveMode {
 		};
 	}
 
-	/**
-	 * `/review`'s command, read from the grammar the conversation's review intent declares in its input schema;
-	 * undefined when the host declares none. Throws when the declaration does not fit its schema.
-	 */
-	private readReviewCommand(): IntentCommand | undefined {
-		const descriptor = this.input.catalog.intents.find((intent) => intent.name === "review");
-		if (!descriptor) return undefined;
-		return readCommandHints(descriptor.input, {
-			name: "review",
-			localKeywords: [{ word: "tools", description: "Choose the auxiliary tools reviews may use" }],
-		});
-	}
-
-	/** {@link readReviewCommand}, showing why when `/review` cannot read its arguments here. */
-	private async loadReviewCommand(): Promise<IntentCommand | undefined> {
-		try {
-			let command = this.readReviewCommand();
-			// The catalog is empty for a moment after the client moved to another conversation.
-			if (command === undefined && (await this.input.load().catch(() => false))) command = this.readReviewCommand();
-			if (command === undefined) {
-				this.showError("This host does not describe how /review reads its arguments, so /review cannot run here.");
-			}
-			return command;
-		} catch (error) {
-			this.showError(`This host describes /review wrongly: ${errorText(error)}`);
-			return undefined;
-		}
-	}
-
 	/** Show `message` in the status area while `wait` runs, leaving the transcript's last status line in place. */
 	private async showingReviewWait<T>(message: string, wait: () => Promise<T>): Promise<T> {
 		const loader = new Loader(
@@ -9223,7 +9168,7 @@ export class InteractiveMode {
 		const commitLabel = "Specific commit";
 		// The current branch's pull request, pinned by its URL as the picker shows it.
 		const [currentPullRequest] = await this.showingReviewWait("Looking for this branch's pull request...", () =>
-			this.reviewCompletions("url"),
+			this.reviewBackend.completions("url"),
 		);
 		const currentPullRequestLabel = currentPullRequest
 			? `Current PR ${sanitizeText(currentPullRequest.label ?? currentPullRequest.value)}`
@@ -9382,7 +9327,7 @@ export class InteractiveMode {
 
 	/** Show logical local/upstream base branches and return the selected target. */
 	private async promptForReviewBaseBranch(): Promise<string | undefined> {
-		const branches = await this.reviewCompletions("base");
+		const branches = await this.reviewBackend.completions("base");
 		if (branches.length === 0) {
 			this.showError("No branches to review against.");
 			return undefined;
@@ -9394,7 +9339,7 @@ export class InteractiveMode {
 
 	/** Show a recent-commit picker and return the selected SHA. */
 	private async promptForReviewCommit(): Promise<string | undefined> {
-		const commits = await this.reviewCompletions("ref");
+		const commits = await this.reviewBackend.completions("ref");
 		if (commits.length === 0) {
 			this.showError("No commits to review.");
 			return undefined;
@@ -9411,25 +9356,6 @@ export class InteractiveMode {
 			return undefined;
 		}
 		return commits[labels.indexOf(choice)]?.value;
-	}
-
-	/**
-	 * The auxiliary tools the TUI's reviews may use besides their snapshot
-	 * tools (the `reviewTools` setting), of those the host marks as reviewable;
-	 * a warning names the others.
-	 */
-	private async getReviewToolsForRun(): Promise<string[]> {
-		const configuredTools = this.settingsManager.getReviewTools() ?? [];
-		if (configuredTools.length === 0) return [];
-		const { tools } = await this.store.client.query("tools");
-		const reviewable = new Set(tools.filter((tool) => tool.reviewable).map((tool) => tool.name));
-		const omitted = configuredTools.filter((name) => !reviewable.has(name));
-		if (omitted.length > 0) {
-			this.showWarning(
-				`Not available to reviews, left out: ${omitted.map((name) => sanitizeText(name)).join(", ")}`,
-			);
-		}
-		return configuredTools.filter((name) => reviewable.has(name));
 	}
 
 	private async showReviewToolsSelector(options: ReviewToolSelectorOption[]): Promise<string[] | undefined> {
@@ -9497,9 +9423,14 @@ export class InteractiveMode {
 			return;
 		}
 
-		const baseCommand = await this.loadReviewCommand();
-		if (!baseCommand) return;
-		const engines = await this.loadReviewEngines(true);
+		let baseCommand: IntentCommand;
+		try {
+			baseCommand = await this.reviewBackend.loadCommand();
+		} catch (error) {
+			this.showError(errorText(error));
+			return;
+		}
+		const engines = await this.reviewBackend.engines(true);
 		const named = this.reviewEngineCommand(baseCommand, engines, argsText, this.settingsManager.getReviewEngine());
 		if (named.error !== undefined) {
 			this.showError(named.error);
@@ -9624,26 +9555,6 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Start a review through the conversation's review intent, with the configured auxiliary tools and the setup of
-	 * the checkouts they run in; resolves its work id.
-	 */
-	private async startReview(start: ReviewEngineStart): Promise<string> {
-		// Every engine gets the configured auxiliary tools, as the built-in review does.
-		const tools = await this.getReviewToolsForRun();
-		// A setup prepares the checkout the tools run in: without tools, there is none.
-		const setup = tools.length === 0 ? undefined : this.settingsManager.getReviewSetup();
-		const accepted = await this.store.client.intent("review", {
-			...start.input,
-			...(start.engineParams === undefined ? {} : { engineParams: start.engineParams }),
-			...(tools.length === 0 ? {} : { tools }),
-			...(setup === undefined ? {} : { setup }),
-		} as IntentInput<"review">);
-		const workId = accepted.result?.workId;
-		if (workId === undefined) throw new Error("The review did not start");
-		return workId;
-	}
-
-	/**
 	 * Start a review as the conversation's detached `review` work (every engine runs the same way) and show the
 	 * job list on it: its progress, steps, and detail, and its cancel key. The command returns once the review has
 	 * started, before it captures what it reviews, so the conversation stays usable, and the footer's work line
@@ -9654,7 +9565,10 @@ export class InteractiveMode {
 	private async runReview(start: ReviewEngineStart): Promise<void> {
 		let workId: string;
 		try {
-			workId = await this.startReview(start);
+			const started = await this.reviewBackend.start(start);
+			const warning = omittedReviewToolsWarning(started.omittedTools);
+			if (warning !== undefined) this.showWarning(warning);
+			workId = started.workId;
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 			return;

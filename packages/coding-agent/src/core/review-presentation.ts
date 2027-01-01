@@ -297,8 +297,11 @@ export interface ReviewUsageBrief {
 	readonly estimate: string;
 }
 
-export function reviewUsageBrief(summary: ReviewUsageAccounting["summary"]): ReviewUsageBrief {
-	const { requests, pendingRequests, tokens, estimatedCost } = summary;
+/** The totals of a whole review, or of one of its passes. */
+export function reviewUsageBrief(
+	totals: Pick<ReviewUsageAccounting["summary"], "requests" | "pendingRequests" | "tokens" | "estimatedCost">,
+): ReviewUsageBrief {
+	const { requests, pendingRequests, tokens, estimatedCost } = totals;
 	const cost = estimatedCost?.total;
 	return {
 		requests: pendingRequests > 0 ? `${requests} (${pendingRequests} pending)` : String(requests),

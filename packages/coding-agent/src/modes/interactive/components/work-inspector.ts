@@ -299,7 +299,7 @@ export function workToCancel(items: readonly WorkItemView[], workId: string): Wo
 }
 
 /** The progress an item reports: its live value's while it runs here, else its latest checkpoint's. */
-function progressOf(view: WorkItemView): { progress?: ClientWorkItem["progress"]; detail?: UiNode } {
+export function workProgress(view: WorkItemView): { progress?: ClientWorkItem["progress"]; detail?: UiNode } {
 	if (view.live) {
 		return {
 			...(view.live.progress === undefined ? {} : { progress: view.live.progress }),
@@ -314,7 +314,7 @@ function progressOf(view: WorkItemView): { progress?: ClientWorkItem["progress"]
 
 /** An item's progress and kind detail as `UiNode` data. */
 export function workProgressNodes(view: WorkItemView): UiNode[] {
-	const { progress, detail } = progressOf(view);
+	const { progress, detail } = workProgress(view);
 	const nodes: UiNode[] = [];
 	if (progress?.text) nodes.push({ type: "text", key: "work:progress-text", text: progress.text, token: "muted" });
 	if (progress?.value !== undefined) {
@@ -969,7 +969,7 @@ export class WorkInspector implements Component {
 	private summaryLines(view: WorkItemView, width: number): string[] {
 		const { item } = view;
 		const lines: string[] = [];
-		const progress = progressOf(view).progress;
+		const progress = workProgress(view).progress;
 		if (item.outcome === undefined && progress?.text) {
 			for (const line of wrapTextWithAnsi(theme.fg("muted", workDisplayText(progress.text)), width))
 				lines.push(line);
