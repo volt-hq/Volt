@@ -164,6 +164,22 @@ describe("the TUI's status from its store", () => {
 		},
 	);
 
+	it("notifies an unfocused terminal when idle prompt-cache keepalive ends", async () => {
+		const { harness, tui } = await start({ globalSettings: { terminal: { turnDoneAlert: "notify" } } });
+		tui.terminal.setFocus(false);
+		const notify = vi.spyOn(tui.terminal, "notify");
+		const alert = vi.spyOn(tui.terminal, "alert");
+		const now = Date.now();
+		harness.startup.liveState.set("prompt_cache", {
+			kind: "prompt_cache",
+			promptCache: { kind: "retained", lastRequestAt: now, keepAliveUntil: now, expiresAt: now + 90_000 },
+		});
+
+		const message = `Prompt cache expires in 2m · ${basename(harness.startup.cwd)}`;
+		await vi.waitFor(() => expect(notify).toHaveBeenCalledExactlyOnceWith("Volt", message));
+		expect(alert).not.toHaveBeenCalled();
+	});
+
 	it("moves the working color on through a change of the thinking level, which leaves the color as it is", async () => {
 		vi.stubEnv("NO_COLOR", "");
 		vi.stubEnv("REDUCE_MOTION", "");
