@@ -73,7 +73,7 @@ export async function deleteStoredSession(
 			throw error;
 		}
 		const trashed = await moveToTrash(snapshotPath);
-		await removeSessionScratch(ref.sessionId, scratchRoot);
+		await removeSessionScratch(ref, scratchRoot);
 		return { deleted: true, trashed };
 	});
 }

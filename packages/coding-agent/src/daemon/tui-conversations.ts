@@ -121,7 +121,7 @@ import {
 } from "./worker-spawn-options.ts";
 import { findStoredSessionLocation, type SessionPlacement, type WorkspaceSessions } from "./workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
-import { isPathUnderWorktreesRoot } from "./worktree-path.ts";
+import { isOtherRuntimeWorktree, isPathUnderWorktreesRoot } from "./worktree-path.ts";
 
 type ConversationOpenRequest = Extract<ControlRequest, { type: "conversation_open" }>;
 type ProjectTrustPreflightRequest = Extract<ControlRequest, { type: "project_trust_preflight" }>;
@@ -975,6 +975,10 @@ export class TuiConversations {
 	 * containing it, else a workspace registered for it (D17).
 	 */
 	private async placement(cwd: string, request: TuiSpawnRequest): Promise<Placement> {
+		// Even an ephemeral session must not auto-register a checkout this daemon cannot protect.
+		if (isOtherRuntimeWorktree(this.options.agentDir, cwd)) {
+			throw new TuiOpenError("session_unavailable", "This checkout is managed by the other Volt runtime.");
+		}
 		const placement = await this.registeredPlacement(cwd);
 		// A stored conversation under the managed root can only reopen in a recorded checkout.
 		if (request.spawn.persist && !placement?.worktree && isPathUnderWorktreesRoot(this.options.agentDir, cwd)) {

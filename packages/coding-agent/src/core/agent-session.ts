@@ -1058,7 +1058,8 @@ export class AgentSession {
 				const parent = config.subagentToolManager?.scratchParent?.();
 				const root = this.settingsManager.getScratchRoot();
 				this._scratch = SessionScratch.open({
-					sessionId: this.sessionManager.getSessionId(),
+					sessionId: this.sessionId,
+					storeId: this.sessionRef?.storeId,
 					...(root === undefined ? {} : { root }),
 					...(parent === undefined ? {} : { parent }),
 					ephemeral: !this.sessionManager.isPersisted(),

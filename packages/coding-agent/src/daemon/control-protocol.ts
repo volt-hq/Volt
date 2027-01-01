@@ -27,6 +27,7 @@ import {
 	MAX_IROH_REMOTE_NOTIFICATION_WORKSPACE_UTF8_BYTES,
 } from "@hansjm10/volt-protocol/push";
 import { Compile } from "typebox/compile";
+import { getCliCommand } from "../config.ts";
 import { parseIrohRemoteRpcGrant } from "../core/remote/iroh/access-grant.ts";
 import { IROH_REMOTE_HOST_STORAGE_FULL_MESSAGE, parseIrohRemoteAllowTools } from "../core/remote/iroh/protocol.ts";
 import type { IrohRemoteClient } from "../core/remote/iroh/state.ts";
@@ -104,7 +105,9 @@ export const REMOTE_TRANSPORT_REASON_MESSAGES: Readonly<Record<RemoteTransportRe
 	extension_missing: "Phone transport is not enabled in this daemon.",
 	native_binding_missing:
 		"Phone transport is unavailable on this platform. Reinstall Volt without `--omit=optional` on a supported platform.",
-	endpoint_start_failed: "Phone transport failed to start. Check `volt daemon logs`.",
+	get endpoint_start_failed() {
+		return `Phone transport failed to start. Check \`${getCliCommand()} daemon logs\`.`;
+	},
 	host_storage_full: IROH_REMOTE_HOST_STORAGE_FULL_MESSAGE,
 };
 

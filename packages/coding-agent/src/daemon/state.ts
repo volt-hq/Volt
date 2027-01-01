@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
+import { getCliCommand } from "../config.ts";
 import {
 	createEmptyIrohRemoteHostState,
 	type IrohRemoteClient,
@@ -15,6 +16,7 @@ import {
 	parseIrohRemoteWorkspaceWorktree,
 } from "../core/remote/iroh/state.ts";
 import { writeDurableAtomicFile } from "../utils/durable-atomic-write.ts";
+import { getDaemonDir } from "./paths.ts";
 import {
 	type IrohManagedRelayAppEndpoint,
 	type IrohManagedRelayCredential,
@@ -381,13 +383,13 @@ function stateFileErrorMessage(path: string, error: unknown): string {
 function invalidStateFileError(path: string, error: unknown): Error {
 	return new Error(
 		`${stateFileErrorMessage(path, error)}. Confirm regeneration from /remote or run ` +
-			"`volt daemon regenerate-state`; existing phones will need to pair again.",
+			`\`${getCliCommand()} daemon regenerate-state\`; existing phones will need to pair again.`,
 	);
 }
 
 /** Inspect persisted daemon state without modifying it. */
 export function inspectVoltdStateFiles(agentDir: string): InvalidVoltdStateFile | undefined {
-	const statePath = join(agentDir, "daemon", "state.json");
+	const statePath = join(getDaemonDir(agentDir), "state.json");
 	if (!existsSync(statePath)) {
 		return undefined;
 	}
@@ -414,7 +416,7 @@ export interface RecoverableVoltdStateBackup {
 
 /** Find the newest daemon-state backup that parses as current state. */
 export function findRecoverableVoltdStateBackup(agentDir: string): RecoverableVoltdStateBackup | undefined {
-	const daemonDir = join(agentDir, "daemon");
+	const daemonDir = getDaemonDir(agentDir);
 	if (!existsSync(daemonDir)) {
 		return undefined;
 	}
@@ -445,7 +447,7 @@ export async function recoverVoltdStateFromBackup(
 	if (!recovered) {
 		throw new Error("The selected daemon-state backup is no longer recoverable.");
 	}
-	const statePath = join(agentDir, "daemon", "state.json");
+	const statePath = join(getDaemonDir(agentDir), "state.json");
 	let previousStateBackupPath: string | undefined;
 	if (existsSync(statePath)) {
 		previousStateBackupPath = `${statePath}.invalid-${Date.now()}`;

@@ -11,7 +11,7 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
 	type ControlRelayFrame,
 	type ControlRelayOutcome,
@@ -2033,8 +2033,9 @@ describe("remote intent services over protocol frames", () => {
 });
 
 describe("workspaceStreamRedaction", () => {
-	it("redacts the managed worktrees root only on streams whose answers can come from a worktree checkout", () => {
+	it("redacts both managed roots only on streams whose answers can come from a worktree checkout", () => {
 		const agentDir = "/home/user/.volt/agent";
+		const additionalRedactedPaths = [getWorktreesRoot(agentDir), resolve(agentDir, "dev", "worktrees")];
 		const purposes: Array<{ purpose: WorkspaceScope["purpose"]; worktrees: boolean }> = [
 			{ purpose: "list_sessions", worktrees: false },
 			{ purpose: "agent_options", worktrees: false },
@@ -2049,7 +2050,7 @@ describe("workspaceStreamRedaction", () => {
 			expect(workspaceStreamRedaction(purpose, "/srv/volt", agentDir), purpose).toEqual({
 				workspacePath: "/srv/volt",
 				remoteWorkspacePath: "/workspace",
-				...(worktrees ? { additionalRedactedPaths: [getWorktreesRoot(agentDir)] } : {}),
+				...(worktrees ? { additionalRedactedPaths } : {}),
 			});
 		}
 	});

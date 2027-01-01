@@ -609,6 +609,47 @@ export function getAgentDir(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 
+/** Selected only by the source CLI, never inherited by a plain `volt` run from a worker. */
+export let isDevelopmentRuntime = false;
+
+export function enableDevelopmentRuntime(): void {
+	// The daemon and its workers start in different directories. Pin a relative override here.
+	if (process.env[ENV_AGENT_DIR]) process.env[ENV_AGENT_DIR] = resolve(getAgentDir());
+	isDevelopmentRuntime = true;
+}
+
+/** Daemon-owned files and conversation history, not shared settings or authentication. */
+export function getRuntimeDir(agentDir: string = getAgentDir(), development = isDevelopmentRuntime): string {
+	return development ? join(agentDir, "dev") : agentDir;
+}
+
+/** The command to use in operator guidance, from the desired checkout for development. */
+export function getCliCommand(): string {
+	if (!isDevelopmentRuntime) return APP_NAME;
+	return process.platform === "win32" ? "./volt-test.ps1" : "./volt-test.sh";
+}
+
+/** Terminal restore can run in any workspace and executes argv without a shell. */
+export function getResumeLauncher(): string[] {
+	if (!isDevelopmentRuntime) return [APP_NAME];
+	const script = resolve(__dirname, "../../..", getCliCommand());
+	return process.platform === "win32"
+		? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
+		: ["bash", script];
+}
+
+/** Quote one path for PowerShell on Windows or a POSIX shell elsewhere. */
+export function quoteCliPath(path: string): string {
+	return `'${path.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
+}
+
+/** Recovery commands that must run in the user's project, not in the Volt checkout. */
+export function getProjectCliCommand(): string {
+	if (!isDevelopmentRuntime) return APP_NAME;
+	const launcher = getResumeLauncher();
+	return `${launcher.slice(0, -1).join(" ")} ${quoteCliPath(launcher.at(-1)!)}`;
+}
+
 /** Get path to user's custom themes directory */
 export function getCustomThemesDir(): string {
 	return join(getAgentDir(), "themes");

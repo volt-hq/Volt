@@ -6,7 +6,7 @@
 
 import { resolve } from "node:path";
 import type { ConnectorDaemon } from "../../client/conversation-connector.ts";
-import { VERSION } from "../../config.ts";
+import { getCliCommand, VERSION } from "../../config.ts";
 import { createDaemonClient, type DaemonClient } from "../../daemon/control-client.ts";
 import type { ControlWorktreeStatus } from "../../daemon/control-protocol.ts";
 import { getDaemonSocketPath } from "../../daemon/paths.ts";
@@ -92,7 +92,7 @@ export async function openDaemonWorktreeControl(
 		return { ok: false, error: error instanceof Error ? error.message : String(error) };
 	}
 	if (!ensured.healthy) {
-		return { ok: false, error: `voltd is not available (${ensured.state}); try \`volt daemon start\`` };
+		return { ok: false, error: `voltd is not available (${ensured.state}); try \`${getCliCommand()} daemon start\`` };
 	}
 	const client = createDaemonClient({
 		socketPath: ensured.socketPath ?? getDaemonSocketPath(options.agentDir),
@@ -108,7 +108,7 @@ export async function openDaemonWorktreeControl(
 			await client.close();
 			return {
 				ok: false,
-				error: "no registered workspace contains the current directory (register it with `volt remote workspace add`)",
+				error: `no registered workspace contains the current directory (register it with \`${getCliCommand()} remote workspace add\`)`,
 			};
 		}
 		const control: DaemonWorktreeControl = {

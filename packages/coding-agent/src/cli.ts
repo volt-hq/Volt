@@ -6,7 +6,7 @@
  */
 import * as nodeModule from "node:module";
 import { npmTerminalEnabled } from "./cli/npm-terminal-env.ts";
-import { APP_NAME, isStandaloneBinary, VERSION } from "./config.ts";
+import { APP_NAME, enableDevelopmentRuntime, isStandaloneBinary, VERSION } from "./config.ts";
 import { runDaemonPrintEnv } from "./daemon/print-env.ts";
 
 // Cache compiled code for the modules loaded from here on. A standalone binary is one script, compiled before
@@ -18,6 +18,11 @@ process.env.VOLT_CODING_AGENT = "true";
 process.emitWarning = (() => {}) as typeof process.emitWarning;
 
 declare const __VOLT_BUNDLED_CLI__: boolean | undefined;
+// Only the repository launchers and their re-executions select the development runtime.
+if (process.argv[2] === "--volt-test" && import.meta.url?.endsWith(".ts")) {
+	process.argv.splice(2, 1);
+	enableDevelopmentRuntime();
+}
 const args = process.argv.slice(2);
 const direct = args[0] === "--terminal-direct";
 if (direct) args.shift();

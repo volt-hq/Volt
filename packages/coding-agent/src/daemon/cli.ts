@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { getAgentDir, VERSION } from "../config.ts";
+import { getAgentDir, getCliCommand, isDevelopmentRuntime, VERSION } from "../config.ts";
 import { createDaemonClient } from "./control-client.ts";
 import type { ControlKeepAwakeStatus, ControlResponse, RemoteTransportHealth } from "./control-protocol.ts";
 import type { DaemonEnvironmentBase, DaemonEnvironmentStatus } from "./login-environment.ts";
@@ -45,7 +45,7 @@ const COMMANDS_WITHOUT_ARGUMENTS: ReadonlySet<string> = new Set([
 type StatusResult = ControlResponse & { type: "status_result" };
 
 function printDaemonUsage(): void {
-	console.error(`Usage: volt daemon <command>
+	console.error(`Usage: ${getCliCommand()} daemon <command>
 
 Commands:
   start                 Start the background daemon (no-op if already running).
@@ -100,7 +100,7 @@ async function daemonStart(agentDir: string): Promise<void> {
 		} else {
 			console.error(`Error: ${result.error ?? "failed to start voltd."}`);
 			if (result.invalidState) {
-				console.error("Run `volt daemon regenerate-state` to review and confirm regeneration.");
+				console.error(`Run \`${getCliCommand()} daemon regenerate-state\` to review and confirm regeneration.`);
 			}
 		}
 		console.error(`Check the log: ${getDaemonPaths(agentDir).logPath}`);
@@ -352,6 +352,9 @@ function isDaemonStatusHealthy(status: StatusResult): boolean {
 
 async function daemonStatus(agentDir: string, json: boolean): Promise<void> {
 	const { status, probe } = await requestStatus(agentDir);
+	if (!json && isDevelopmentRuntime) {
+		console.error(`Development daemon: run \`${getCliCommand()} daemon restart\` from the checkout you want to use.`);
+	}
 	if (!status && probe.state === "access-denied") {
 		const error = describeDaemonAccessDenied(probe.pid, probe.socketPath);
 		if (json) {
@@ -417,7 +420,7 @@ async function daemonStatus(agentDir: string, json: boolean): Promise<void> {
 async function daemonKeepAwake(agentDir: string, args: string[]): Promise<void> {
 	const mode = args[0];
 	if (mode !== undefined && mode !== "on" && mode !== "off" && mode !== "status") {
-		console.error("Error: volt daemon keep-awake takes on, off, or no argument");
+		console.error(`Error: ${getCliCommand()} daemon keep-awake takes on, off, or no argument`);
 		process.exitCode = 1;
 		return;
 	}
@@ -516,7 +519,7 @@ async function daemonRegenerateState(agentDir: string): Promise<void> {
 	}
 	const { backupPath } = await regenerateInvalidVoltdState(agentDir);
 	console.error(`Backed up invalid daemon state to ${backupPath}`);
-	console.error("Run `volt daemon start` to create fresh state.");
+	console.error(`Run \`${getCliCommand()} daemon start\` to create fresh state.`);
 }
 
 async function daemonLogs(agentDir: string, args: string[]): Promise<void> {
@@ -594,7 +597,7 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 	// `main.ts` applies `--offline` to every command and leaves it in the arguments.
 	const unknown = COMMANDS_WITHOUT_ARGUMENTS.has(command) ? rest.find((arg) => arg !== "--offline") : undefined;
 	if (unknown !== undefined) {
-		console.error(`Error: Unknown argument for volt daemon ${command}: ${unknown}`);
+		console.error(`Error: Unknown argument for ${getCliCommand()} daemon ${command}: ${unknown}`);
 		process.exitCode = 1;
 		return true;
 	}
@@ -657,7 +660,7 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 		}
 		case "run": {
 			if (!rest.includes("--foreground")) {
-				console.error("Error: volt daemon run requires --foreground");
+				console.error(`Error: ${getCliCommand()} daemon run requires --foreground`);
 				process.exitCode = 1;
 				return true;
 			}
@@ -675,7 +678,9 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 			// Internal and unlisted: on Windows a terminal has WMI run it, outside the terminal's job.
 			const [pipePath, program, ...programArgs] = rest;
 			if (pipePath === undefined || program === undefined) {
-				console.error("Error: volt daemon launch is internal to how the daemon is started on Windows");
+				console.error(
+					`Error: ${getCliCommand()} daemon launch is internal to how the daemon is started on Windows`,
+				);
 				process.exitCode = 1;
 				return true;
 			}

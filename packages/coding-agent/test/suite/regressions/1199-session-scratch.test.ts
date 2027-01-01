@@ -256,12 +256,13 @@ describe("regression #1199: each session has a scratch directory for its tempora
 
 			const parentDirectory = join(
 				getScratchSessionsDirectory(root),
-				getScratchDirectoryName(parent.session.sessionId),
+				getScratchDirectoryName(parent.session.sessionId, parent.session.sessionRef?.storeId),
 			);
-			const childScratch = join(parentDirectory, getScratchDirectoryName(child.session.sessionId), "scratch");
+			const childName = getScratchDirectoryName(child.session.sessionId, child.session.sessionRef?.storeId);
+			const childScratch = join(parentDirectory, childName, "scratch");
 			expect(existsSync(childScratch)).toBe(true);
 			expect(child.session.systemPrompt).toContain("$VOLT_SCRATCH_DIR/");
-			expect(child.session.systemPrompt).not.toContain(getScratchDirectoryName(child.session.sessionId));
+			expect(child.session.systemPrompt).not.toContain(childName);
 
 			await parent.work.cancel(started.workId);
 			await vi.waitFor(() => expect(manager?.childConversation?.(started.conversation)).toBeUndefined());

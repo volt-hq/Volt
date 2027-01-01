@@ -74,13 +74,13 @@ if ! command -v "$NODE_BIN" >/dev/null 2>&1; then
   fi
 fi
 
-RUNNER_PATH="$SCRIPT_DIR/scripts/run-coding-agent-source.mjs"
+CLI_PATH="$SCRIPT_DIR/packages/coding-agent/src/cli.ts"
 if [[ "$NODE_BIN" == "node.exe" ]]; then
   if command -v wslpath >/dev/null 2>&1; then
-    RUNNER_PATH="$(wslpath -w "$RUNNER_PATH")"
+    CLI_PATH="$(wslpath -w "$CLI_PATH")"
   elif command -v cygpath >/dev/null 2>&1; then
-    RUNNER_PATH="$(cygpath -w "$RUNNER_PATH")"
+    CLI_PATH="$(cygpath -w "$CLI_PATH")"
   fi
 fi
 
-"$NODE_BIN" "$RUNNER_PATH" ${ARGS[@]+"${ARGS[@]}"}
+"$NODE_BIN" --experimental-strip-types --conditions=volt-source "$CLI_PATH" --volt-test ${ARGS[@]+"${ARGS[@]}"}

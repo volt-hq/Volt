@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -252,6 +252,30 @@ describe("#1669 workspace add", () => {
 			expect(exitCode).toBe(1);
 			expect(printed).toContain("managed worktree feature");
 			expect(printed).toContain("Use parent workspace api");
+		}
+		expect(harness.services.state.getHostState()).toEqual(state);
+	}, 60_000);
+
+	it("refuses to register or adopt a development checkout even through a directory alias", async () => {
+		const { harness, first } = await daemonWithApi();
+		const checkout = join(harness.agentDir, "dev", "worktrees", "repo", "group", "topic");
+		git(first, "worktree", "add", "-q", checkout, "-b", "topic");
+		const alias = join(dirname(first), "alias");
+		symlinkSync(checkout, alias, "junction");
+		mkdirSync(join(checkout, "src"));
+		const state = harness.services.state.getHostState();
+		const tui = await harness.connect("tui");
+		for (const path of [checkout, alias]) {
+			expect(await workspaceAdd(harness, join(path, "src"))).toMatchObject({ exitCode: 1 });
+			expect(await register(harness, "other", path)).toMatchObject({ type: "error", code: "invalid_workspace" });
+			expect(await harness.control.request({ type: "worktree_adopt", workspaceName: "api", path })).toMatchObject({
+				type: "error",
+				code: "invalid_working_directory",
+			});
+			const spawn = { cwd: join(path, "src"), persist: false, config: {}, env: {}, session: {} };
+			expect(
+				await tui.request({ type: "conversation_open", target: { kind: "new" }, spawn, clientKey: "test" }),
+			).toMatchObject({ type: "error", code: "session_unavailable" });
 		}
 		expect(harness.services.state.getHostState()).toEqual(state);
 	}, 60_000);

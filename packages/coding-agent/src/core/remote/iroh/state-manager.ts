@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import lockfile from "proper-lockfile";
+import { getCliCommand } from "../../../config.ts";
 import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant } from "./access-grant.ts";
 import {
@@ -141,7 +142,7 @@ export class IrohRemoteWorkspaceHasWorktreesError extends Error {
 		const noun = worktreeIds.length === 1 ? "worktree" : "worktrees";
 		super(
 			`Workspace ${workspaceName} has ${worktreeIds.length} daemon-managed ${noun} (${worktreeIds.join(", ")}). ` +
-				`Remove each with "volt remote worktree remove <id> --workspace ${workspaceName}" before unregistering; ` +
+				`Remove each with "${getCliCommand()} remote worktree remove <id> --workspace ${workspaceName}" before unregistering; ` +
 				"use --force only to explicitly discard dirty or busy worktrees.",
 		);
 		this.name = "IrohRemoteWorkspaceHasWorktreesError";
@@ -163,8 +164,8 @@ export class IrohRemoteWorkspaceNameTakenError extends Error {
 		const nameArgument = /^[\w.-]+$/.test(workspace.name) ? workspace.name : `"${workspace.name}"`;
 		super(
 			`Workspace name ${workspace.name} belongs to ${workspace.path}. ` +
-				'Choose another name with "volt remote workspace add <path> --name <name>", ' +
-				`or first run: volt remote workspace remove ${nameArgument}`,
+				`Choose another name with "${getCliCommand()} remote workspace add <path> --name <name>", ` +
+				`or first run: ${getCliCommand()} remote workspace remove ${nameArgument}`,
 		);
 		this.name = "IrohRemoteWorkspaceNameTakenError";
 	}

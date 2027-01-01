@@ -44,7 +44,7 @@ export interface RetrySettings {
 	provider?: ProviderRetrySettings;
 }
 
-export type TurnDoneAlert = "off" | "bell" | "notify";
+export type TurnDoneAlert = "off" | "bell" | "notify" | "sound";
 export type TuiMode = RendererTuiMode;
 export type FullscreenExitOutput = "transcript" | "resume-hint";
 
@@ -56,7 +56,7 @@ export interface TerminalSettings {
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
 	programStatus?: boolean; // default: true (OSC 7501 program status reports: idle, working, blocked, done, error)
 	reportWorkingDirectory?: boolean; // default: true (OSC 7 report of the conversation's directory, for new tabs and splits)
-	turnDoneAlert?: TurnDoneAlert; // default: "off" (bell or desktop notification when a turn finishes while the terminal is unfocused)
+	turnDoneAlert?: TurnDoneAlert; // default: "off" (alert when a turn finishes while the terminal is unfocused)
 }
 
 export interface ImageSettings {
@@ -2352,7 +2352,7 @@ export class SettingsManager {
 
 	getTurnDoneAlert(): TurnDoneAlert {
 		const mode = this.settings.terminal?.turnDoneAlert;
-		return mode === "bell" || mode === "notify" ? mode : "off";
+		return mode === "bell" || mode === "notify" || mode === "sound" ? mode : "off";
 	}
 
 	getContextWarningTokens(): number {

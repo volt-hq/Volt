@@ -49,6 +49,7 @@ const HOST_FIXTURE_ROOT = join(tmpdir(), "volt-worktree-tui");
 const HOST_PARENT_PATH = join(HOST_FIXTURE_ROOT, "parent-repo");
 const HOST_AGENT_DIR = join(HOST_FIXTURE_ROOT, ".volt", "agent");
 const HOST_WORKTREE_PATH = join(getWorktreesRoot(HOST_AGENT_DIR), "--repo--", "fix-login");
+const DEV_WORKTREES_ROOT = join(HOST_AGENT_DIR, "dev", "worktrees");
 
 beforeEach(() => managerOwner.start());
 
@@ -444,7 +445,7 @@ describe("relay sanitization root switching (§5.2.3)", () => {
 		});
 	});
 
-	it("switches the root to the worktree and redacts the parent + worktrees root", () => {
+	it("switches the root to the worktree and redacts the parent and both daemons' worktree roots", () => {
 		const options = getRelaySanitizerOptions(
 			{
 				...authorizationBase,
@@ -455,7 +456,7 @@ describe("relay sanitization root switching (§5.2.3)", () => {
 		);
 		expect(options).toEqual({
 			workspacePath: HOST_WORKTREE_PATH,
-			additionalRedactedPaths: [HOST_PARENT_PATH, getWorktreesRoot(HOST_AGENT_DIR)],
+			additionalRedactedPaths: [HOST_PARENT_PATH, getWorktreesRoot(HOST_AGENT_DIR), DEV_WORKTREES_ROOT],
 		});
 	});
 
@@ -472,7 +473,7 @@ describe("relay sanitization root switching (§5.2.3)", () => {
 		expect(options).toEqual({
 			remoteWorkspacePath: "/workspace/Volt",
 			workspacePath: HOST_WORKTREE_PATH,
-			additionalRedactedPaths: [HOST_PARENT_PATH, getWorktreesRoot(HOST_AGENT_DIR)],
+			additionalRedactedPaths: [HOST_PARENT_PATH, getWorktreesRoot(HOST_AGENT_DIR), DEV_WORKTREES_ROOT],
 		});
 	});
 
@@ -480,7 +481,8 @@ describe("relay sanitization root switching (§5.2.3)", () => {
 		const parentPath = HOST_PARENT_PATH;
 		const agentDir = HOST_AGENT_DIR;
 		const worktreePath = HOST_WORKTREE_PATH;
-		const text = `wt=${worktreePath}/file.ts parent=${parentPath}/file.ts root=${agentDir}/worktrees`;
+		const devRoot = DEV_WORKTREES_ROOT.replaceAll("\\", "/");
+		const text = `wt=${worktreePath}/file.ts parent=${parentPath}/file.ts root=${agentDir}/worktrees dev=${devRoot}`;
 		const harness = await createHostHarness({ whenUnattached: "keep", responses: [text] });
 		cleanups.push(() => harness.cleanup());
 		const conversation = await harness.openStartup();
@@ -509,6 +511,7 @@ describe("relay sanitization root switching (§5.2.3)", () => {
 		expect(serialized).not.toContain(parentPath);
 		expect(serialized).not.toContain(worktreePath);
 		expect(serialized).not.toContain(`${agentDir}/worktrees`);
+		expect(serialized).not.toContain(devRoot);
 		expect(serialized).toContain("/workspace/file.ts");
 	});
 });

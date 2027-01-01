@@ -1,3 +1,4 @@
+import { getCliCommand } from "../config.ts";
 import type {
 	ControlRelayCredentialStatus,
 	ControlRelayEnvironmentStatus,
@@ -26,10 +27,8 @@ const RELAY_ACCESS_GUIDANCE: Readonly<Partial<Record<RelayAccessState, string>>>
 	subscription_inactive:
 		"Phones still connect directly. To resume relay connections, open Volt on a phone with an active Volt Pro subscription to renew or relink it; Volt reconnects automatically. To check sooner, use /remote → Check relay access now.",
 	expired: "Phones still connect directly. Volt retries automatically. Check this computer's network connection.",
-	revoked:
-		"Phones still connect directly. Volt stopped retrying. Run `volt remote credential revoke`, then pair a phone again.",
-	revocation_pending:
-		"Phones still pair and connect directly. Retry `volt remote credential revoke` when online to set up relay access again.",
+	revoked: `Phones still connect directly. Volt stopped retrying. Run \`${getCliCommand()} remote credential revoke\`, then pair a phone again.`,
+	revocation_pending: `Phones still pair and connect directly. Retry \`${getCliCommand()} remote credential revoke\` when online to set up relay access again.`,
 };
 
 /** Relay access faults: what Volt cannot recover by itself. An inactive subscription is a billing state. */
@@ -86,9 +85,9 @@ export function formatRelayEnvironmentGuidance({
 		case undefined:
 			return undefined;
 		case "restart":
-			return `\`remote.relay\` is \`${setting}\`, but the running daemon still uses ${inUse}. Run \`volt daemon restart\`, then pair a phone.`;
+			return `\`remote.relay\` is \`${setting}\`, but the running daemon still uses ${inUse}. Run \`${getCliCommand()} daemon restart\`, then pair a phone.`;
 		case "reset":
-			return `\`remote.relay\` is \`${setting}\`, but this computer has relay credentials for ${inUse} and stays there. To move it, keep \`remote.relay\` at \`${setting}\`, run \`volt remote credential revoke\`, run \`volt daemon restart\`, and pair again. Phones that use relay access must scan a new code.`;
+			return `\`remote.relay\` is \`${setting}\`, but this computer has relay credentials for ${inUse} and stays there. To move it, keep \`remote.relay\` at \`${setting}\`, run \`${getCliCommand()} remote credential revoke\`, run \`${getCliCommand()} daemon restart\`, and pair again. Phones that use relay access must scan a new code.`;
 	}
 }
 

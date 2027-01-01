@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomInt } from "node:crypto";
 import { type BigIntStats, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { getCliCommand } from "../config.ts";
 import { discoverGitWorktree, hasRelinquishedGitDirectory } from "../core/git-repository.ts";
 import type { PrReviewLaunch } from "../core/pr-review-placement.ts";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
@@ -53,6 +54,7 @@ import {
 	CHECKOUT_NONCE,
 	getWorktreesRoot,
 	getWorktreesRootSpellings,
+	isOtherRuntimeWorktree,
 	worktreePathSpellings,
 	worktreesRootForPath,
 } from "./worktree-path.ts";
@@ -230,7 +232,7 @@ export class WorktreeCapacityError extends Error {
 
 	constructor() {
 		super(
-			"Worktree capacity exhausted. Finish active sessions or inspect protected checkouts with volt remote worktree list before resuming.",
+			`Worktree capacity exhausted. Finish active sessions or inspect protected checkouts with ${getCliCommand()} remote worktree list before resuming.`,
 		);
 	}
 }
@@ -845,6 +847,15 @@ export class WorktreeManager {
 					};
 				}
 				const targetRootPath = await realpathOrResolve(topLevel.stdout.trim());
+				if (isOtherRuntimeWorktree(this.agentDir, targetRootPath)) {
+					return {
+						result: {
+							ok: false,
+							error: "invalid_working_directory",
+							detail: "Cannot adopt a checkout managed by the other Volt runtime.",
+						},
+					};
+				}
 				if (existing.some((entry) => entry.id === options.id || isSamePath(entry.path, targetRootPath))) {
 					return { result: { ok: false, error: "worktree_exists" } };
 				}

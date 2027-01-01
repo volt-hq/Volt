@@ -38,7 +38,7 @@
 
 import { join } from "node:path";
 import { buildSessionOptions } from "../../cli/agent-options.ts";
-import { getAgentDir } from "../../config.ts";
+import { getAgentDir, isDevelopmentRuntime } from "../../config.ts";
 import {
 	type AgentSessionDiagnostic,
 	createAgentSessionFromServices,
@@ -634,10 +634,13 @@ export async function decideTuiSessionStore(options: {
 		trusted = decided ?? false;
 		decisions.set(trustPath, trusted);
 	}
-	const settingsDir = createConversationSettings(project.projectCwd, agentDir, {
-		profile: options.profile,
-		projectTrusted: trusted,
-	}).getSessionDir();
+	// Trust still applies to the project's resources, even when it cannot choose the development store.
+	const settingsDir = isDevelopmentRuntime
+		? undefined
+		: createConversationSettings(project.projectCwd, agentDir, {
+				profile: options.profile,
+				projectTrusted: trusted,
+			}).getSessionDir();
 	// Only what the opener's session holds is a decision: a prompt closed without an answer asks again next time.
 	const decided = project.trustPath === undefined ? undefined : cli.trust.session.get(project.trustPath);
 	return {

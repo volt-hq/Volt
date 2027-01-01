@@ -22,6 +22,7 @@ import {
 	wrapInlineRows,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
+import { getCliCommand } from "../../../config.ts";
 import {
 	IROH_REMOTE_ACCESS_PRESET_NAMES,
 	IROH_REMOTE_ACCESS_PRESETS,
@@ -1531,7 +1532,7 @@ export function buildConfirmCredentialResetSpec(
 		},
 		{
 			text: moves
-				? `After reset, a daemon restart is needed to move to ${relayEnvironment.setting}: run \`volt daemon restart\`, then pair using a phone with an active Volt Pro subscription.`
+				? `After reset, a daemon restart is needed to move to ${relayEnvironment.setting}: run \`${getCliCommand()} daemon restart\`, then pair using a phone with an active Volt Pro subscription.`
 				: "After reset, pair using a phone with an active Volt Pro subscription. No daemon restart is needed.",
 			tone: "text",
 			wrap: true,
