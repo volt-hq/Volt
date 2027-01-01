@@ -4,7 +4,6 @@ import {
 	createRenderFrame,
 	getCapabilities,
 	getCellDimensions,
-	HStack,
 	Image,
 	type ImagePlacement,
 	type InlineRowItem,
@@ -33,10 +32,10 @@ import {
 	type DisplayRow,
 	expandWrappedRows,
 	frameHorizontal,
+	joinSideBySideFrames,
 	makeFooterButton,
 	type NoticeTone,
 	padFrameToHeight,
-	padToWidth,
 	renderFooterFrame,
 	renderRowListFrame,
 	sanitizeTerminalText,
@@ -589,7 +588,7 @@ export class RemotePairingView {
 
 		// Row 1: live spinner & status (strictly above image.top so Kitty/Sixel never redraws on tick)
 		const row1 = truncateToWidth(
-			`${border("│")} ${padToWidth(theme.fg("text", sanitizeTerminalText(phaseText)), width - 4)} ${border("│")}`,
+			`${border("│")} ${truncateToWidth(theme.fg("text", sanitizeTerminalText(phaseText)), width - 4, "", true)} ${border("│")}`,
 			width,
 			"",
 		);
@@ -627,15 +626,9 @@ export class RemotePairingView {
 			for (const img of translated.images) leftImages.push(img);
 		}
 		const leftFrame = createRenderFrame(leftPaneLines, leftImages);
-		const dividerFrame = createRenderFrame(Array.from({ length: bodyHeight }, () => `${mutedBorder("│")} `));
-
-		const splitStack = new HStack([
-			{ component: { invalidate() {}, render: () => leftFrame }, basis: qrPaneWidth, shrink: 0 },
-			{ component: { invalidate() {}, render: () => dividerFrame }, basis: 2, shrink: 0 },
-			{ component: { invalidate() {}, render: () => rightFrame }, basis: detailWidth, grow: 1 },
-		]);
 		const innerWidth = qrPaneWidth + 2 + detailWidth;
-		const framedBody = frameHorizontal(splitStack.render(innerWidth), innerWidth, width, border, "");
+		const splitBody = joinSideBySideFrames(leftFrame, qrPaneWidth, `${mutedBorder("│")} `, rightFrame, detailWidth);
+		const framedBody = frameHorizontal(splitBody, innerWidth, width, border, "");
 
 		const footerDivider = createRenderFrame([
 			truncateToWidth(

@@ -86,14 +86,11 @@ const TURN_DONE_ALERT_DESCRIPTIONS: Record<TurnDoneAlert, string> = {
 
 const SESSION_MODEL_LABEL = "session model";
 const CONTEXT_WARNING_TOKEN_PRESETS = [0, 250_000, 350_000, 500_000, 750_000] as const;
-const PROMPT_CACHE_KEEPALIVE_CHOICES = [
-	"off",
-	"while working",
-	"5 min idle",
-	"15 min idle",
-	"30 min idle",
-	"60 min idle",
-] as const;
+const PROMPT_CACHE_KEEPALIVE_MINUTE_PRESETS = [0, 5, 15, 30, 60] as const;
+
+export function normalizeContextWarningTokens(raw: number | undefined): number {
+	return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 350_000;
+}
 
 export function formatContextWarningTokens(tokens: number): string {
 	if (tokens === 0) return "off";
@@ -101,39 +98,90 @@ export function formatContextWarningTokens(tokens: number): string {
 	return String(tokens);
 }
 
-export function contextWarningChoices(warnings: WarningSettings): string[] {
-	return [...new Set([...CONTEXT_WARNING_TOKEN_PRESETS, warnings.contextTokens ?? 350_000])]
-		.sort((a, b) => a - b)
-		.map(formatContextWarningTokens);
-}
-
-function parseContextWarningTokens(value: string): number {
+export function parseContextWarningTokens(value: string): number {
 	if (value === "off") return 0;
 	if (value.endsWith("k")) return Math.floor(Number(value.slice(0, -1)) * 1000);
 	return Math.floor(Number(value));
+}
+
+export function contextWarningChoices(warnings: WarningSettings, extraFormattedChoice?: string): string[] {
+	const tokenSet = new Set<number>([
+		...CONTEXT_WARNING_TOKEN_PRESETS,
+		normalizeContextWarningTokens(warnings.contextTokens),
+	]);
+	if (extraFormattedChoice && extraFormattedChoice !== "unverified") {
+		const parsed = parseContextWarningTokens(extraFormattedChoice);
+		if (Number.isFinite(parsed) && parsed >= 0) tokenSet.add(parsed);
+	}
+	return [...tokenSet].sort((a, b) => a - b).map(formatContextWarningTokens);
 }
 
 function formatCompactionThreshold(tokens: number): string {
 	return tokens === 0 ? "default" : formatContextWarningTokens(tokens);
 }
 
-function formatPromptCacheKeepAlive(config: PromptCacheKeepAliveConfig): string {
-	if (!config.enabled) return "off";
-	const minutes = config.idleWindowMs / 60_000;
+function formatKeepAliveMinutesLabel(minutes: number): string {
 	return minutes === 0 ? "while working" : `${minutes} min idle`;
 }
 
-function parsePromptCacheKeepAlive(value: string): "off" | number | undefined {
-	if (value === "off") return "off";
-	if (value === "while working") return 0;
-	const match = /^(\d+(?:\.\d+)?) min idle$/.exec(value);
-	return match ? Number(match[1]) : undefined;
+function formatPromptCacheKeepAlive(config: PromptCacheKeepAliveConfig): string {
+	if (!config.enabled) return "off";
+	return formatKeepAliveMinutesLabel(config.idleWindowMs / 60_000);
 }
 
-function describePromptCacheKeepAliveChoice(choice: string): string {
-	if (choice === "off") return "Do not refresh prompt caches in the background";
-	if (choice === "while working") return "Refresh prompt caches only while a turn is active";
-	return `Keep refreshing prompt caches for ${choice.replace(" idle", "")} after work finishes`;
+function describePromptCacheKeepAliveChoice(mode: "off" | number, label: string): string {
+	if (mode === "off") return "Do not refresh prompt caches in the background";
+	if (mode === 0) return "Refresh prompt caches only while a turn is active";
+	return `Keep refreshing prompt caches for ${label.replace(" idle", "")} after work finishes`;
+}
+
+function buildHttpIdleTimeoutChoices(configuredMs: number): { label: string; timeoutMs: number }[] {
+	const byTimeout = new Map<number, string>();
+	for (const choice of HTTP_IDLE_TIMEOUT_CHOICES) {
+		byTimeout.set(choice.timeoutMs, choice.label);
+	}
+	if (Number.isFinite(configuredMs) && configuredMs >= 0) {
+		const normalized = Math.floor(configuredMs);
+		if (!byTimeout.has(normalized)) {
+			byTimeout.set(normalized, formatHttpIdleTimeoutMs(normalized));
+		}
+	}
+	return [...byTimeout.entries()]
+		.map(([timeoutMs, label]) => ({ label, timeoutMs }))
+		.sort((left, right) => {
+			const leftOrder = left.timeoutMs === 0 ? Number.POSITIVE_INFINITY : left.timeoutMs;
+			const rightOrder = right.timeoutMs === 0 ? Number.POSITIVE_INFINITY : right.timeoutMs;
+			return leftOrder - rightOrder;
+		});
+}
+
+function buildPromptCacheKeepAliveChoices(
+	config: PromptCacheKeepAliveConfig,
+): { label: string; mode: "off" | number; description: string }[] {
+	const minuteSet = new Set<number>(PROMPT_CACHE_KEEPALIVE_MINUTE_PRESETS);
+	if (config.enabled) {
+		const configuredMinutes = config.idleWindowMs / 60_000;
+		if (Number.isFinite(configuredMinutes) && configuredMinutes >= 0) {
+			minuteSet.add(configuredMinutes);
+		}
+	}
+	const sortedMinutes = [...minuteSet].sort((a, b) => a - b);
+	const choices: { label: string; mode: "off" | number; description: string }[] = [
+		{
+			label: "off",
+			mode: "off",
+			description: describePromptCacheKeepAliveChoice("off", "off"),
+		},
+	];
+	for (const minutes of sortedMinutes) {
+		const label = formatKeepAliveMinutesLabel(minutes);
+		choices.push({
+			label,
+			mode: minutes,
+			description: describePromptCacheKeepAliveChoice(minutes, label),
+		});
+	}
+	return choices;
 }
 
 export interface SettingsConfig {
@@ -194,12 +242,18 @@ export interface SettingsEdit {
 	write(): void | Promise<void>;
 	read(config: SettingsConfig): string;
 	settleWrite(saved: boolean): void;
+	/** Clear in-flight spinner state when an edit is abandoned across a conversation move without marking unverified. */
+	cancelCheck?(): void;
 	finish(effective: string | undefined, feedback: string | undefined, snapshot?: SettingsConfig): void;
 }
 
 export interface SettingsCallbacks {
 	/** Check before the list advances a choice, including in an open picker modal. */
 	allowInput?: (data: string) => boolean;
+	/** Direct predicate for non-cancel pointer/action gating (avoids keybinding-dependent key probes). */
+	allowAction?: () => boolean;
+	/** Direct predicate for cancel/back gating (avoids hardcoded Escape probes when cancel is rebound). */
+	allowCancel?: () => boolean;
 	requestRender?: () => void;
 	onEdit: (edit: SettingsEdit) => void;
 	onAutoCompactChange: SettingChange<boolean>;
@@ -251,6 +305,7 @@ export type SettingControl =
 			readonly pickerDescription: string;
 			getOptions(record: SettingRecord): SelectItem[];
 			getInitialSelection?(record: SettingRecord): string;
+			getRightLabel?(record: SettingRecord): string;
 			onHighlight?(value: string): void;
 			onCancelPicker?(): void;
 	  };
@@ -283,6 +338,7 @@ export interface ThemePreviewHooks {
 	readTheme(settings: SettingsConfig): string;
 	commitTheme(value: string): void;
 	getActiveThemeName(): string | undefined;
+	getPickerCurrentThemeLabel(record: SettingRecord): string;
 	previewTheme(value: string): void;
 	cancelThemePreview(): void;
 }
@@ -294,6 +350,10 @@ export function buildSettingRecords(
 ): SettingRecord[] {
 	const supportsImages = getCapabilities().images;
 	const followUpKey = keyDisplayText("app.message.followUp");
+	const followUpSubject = followUpKey || "Follow-up shortcut";
+	const followUpPickerDescription = followUpKey
+		? `How queued ${followUpKey} follow-up messages are delivered`
+		: "How queued follow-up messages are delivered";
 
 	let pendingWarning: Promise<void> | undefined;
 	const changeWarning = (patch: WarningSettings) => {
@@ -303,6 +363,9 @@ export function buildSettingRecords(
 		pendingWarning = result.catch(() => {});
 		return result;
 	};
+
+	const httpTimeoutChoices = buildHttpIdleTimeoutChoices(config.httpIdleTimeoutMs);
+	const httpTimeoutByLabel = new Map(httpTimeoutChoices.map((choice) => [choice.label, choice.timeoutMs] as const));
 
 	const defs: SettingDefinition[] = [
 		// ── Agent ──────────────────────────────────────────────────────────
@@ -321,18 +384,12 @@ export function buildSettingRecords(
 
 	if (config.currentModel) {
 		const modelName = config.currentModel;
+		const customThreshold =
+			Number.isFinite(config.compactionThresholdTokens) && config.compactionThresholdTokens >= 0
+				? Math.floor(config.compactionThresholdTokens)
+				: 0;
 		const thresholds = [
-			...new Set([
-				0,
-				100_000,
-				150_000,
-				200_000,
-				250_000,
-				350_000,
-				500_000,
-				750_000,
-				config.compactionThresholdTokens,
-			]),
+			...new Set([0, 100_000, 150_000, 200_000, 250_000, 350_000, 500_000, 750_000, customThreshold]),
 		]
 			.sort((a, b) => a - b)
 			.map(formatCompactionThreshold);
@@ -417,17 +474,38 @@ export function buildSettingRecords(
 				kind: "picker",
 				pickerTitle: "Review Model",
 				pickerDescription: "Select the model used by /review",
-				getOptions: () => [
-					{
-						value: SESSION_MODEL_LABEL,
-						label: SESSION_MODEL_LABEL,
-						description: "Use whatever model the session is on",
-					},
-					...config.availableModels.map((reference) => ({
-						value: reference,
-						label: reference,
-					})),
-				],
+				getOptions: (record) => {
+					const items: SelectItem[] = [
+						{
+							value: SESSION_MODEL_LABEL,
+							label: SESSION_MODEL_LABEL,
+							description: "Use whatever model the session is on",
+						},
+					];
+					const availableSet = new Set(config.availableModels);
+					const configuredCandidates = [config.reviewModel, record.accepted.value, record.effective];
+					const seenExtra = new Set<string>();
+					for (const candidate of configuredCandidates) {
+						if (
+							candidate &&
+							candidate !== SESSION_MODEL_LABEL &&
+							candidate !== "unverified" &&
+							!availableSet.has(candidate) &&
+							!seenExtra.has(candidate)
+						) {
+							seenExtra.add(candidate);
+							items.push({
+								value: candidate,
+								label: candidate,
+								description: "Currently configured (not in active catalog)",
+							});
+						}
+					}
+					for (const reference of config.availableModels) {
+						items.push({ value: reference, label: reference });
+					}
+					return items;
+				},
 			},
 			read: (settings) => settings.reviewModel ?? SESSION_MODEL_LABEL,
 			write: (value) => callbacks.onReviewModelChange(value === SESSION_MODEL_LABEL ? undefined : value),
@@ -476,14 +554,14 @@ export function buildSettingRecords(
 		{
 			id: "follow-up-mode",
 			label: "Follow-up mode",
-			description: `${followUpKey} queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.`,
+			description: `${followUpSubject} queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.`,
 			section: "Messages",
 			keywords: ["queue", "followup"],
 			list: "main",
 			control: {
 				kind: "picker",
 				pickerTitle: "Follow-up Mode",
-				pickerDescription: `How queued ${followUpKey} follow-up messages are delivered`,
+				pickerDescription: followUpPickerDescription,
 				getOptions: () => [
 					{
 						value: "one-at-a-time",
@@ -534,7 +612,7 @@ export function buildSettingRecords(
 				pickerTitle: "HTTP Idle Timeout",
 				pickerDescription: "Maximum idle gap while waiting for HTTP headers or chunks",
 				getOptions: () =>
-					HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => ({
+					httpTimeoutChoices.map((choice) => ({
 						value: choice.label,
 						label: choice.label,
 						description:
@@ -545,17 +623,20 @@ export function buildSettingRecords(
 			},
 			read: (settings) => formatHttpIdleTimeoutMs(settings.httpIdleTimeoutMs),
 			write: (value) => {
-				const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === value);
-				if (choice) return callbacks.onHttpIdleTimeoutMsChange(choice.timeoutMs);
+				const known = httpTimeoutByLabel.get(value);
+				if (known !== undefined) return callbacks.onHttpIdleTimeoutMsChange(known);
+				const secMatch = /^(\d+(?:\.\d+)?) sec$/.exec(value);
+				if (secMatch) {
+					const ms = Math.round(Number(secMatch[1]) * 1000);
+					if (Number.isFinite(ms) && ms >= 0) return callbacks.onHttpIdleTimeoutMsChange(ms);
+				}
 			},
 		},
 	);
 
 	if (callbacks.onPromptCacheKeepAliveChange && config.promptCacheKeepAlive) {
-		const initialChoice = formatPromptCacheKeepAlive(config.promptCacheKeepAlive);
-		const keepAliveChoices = PROMPT_CACHE_KEEPALIVE_CHOICES.some((choice) => choice === initialChoice)
-			? [...PROMPT_CACHE_KEEPALIVE_CHOICES]
-			: [...PROMPT_CACHE_KEEPALIVE_CHOICES, initialChoice];
+		const keepAliveChoices = buildPromptCacheKeepAliveChoices(config.promptCacheKeepAlive);
+		const keepAliveByLabel = new Map(keepAliveChoices.map((choice) => [choice.label, choice.mode] as const));
 		defs.push({
 			id: "prompt-cache-keepalive",
 			label: "Prompt cache keepalive",
@@ -570,21 +651,39 @@ export function buildSettingRecords(
 				pickerDescription: "How long supported prompt caches stay warm after work finishes",
 				getOptions: () =>
 					keepAliveChoices.map((choice) => ({
-						value: choice,
-						label: choice,
-						description: describePromptCacheKeepAliveChoice(choice),
+						value: choice.label,
+						label: choice.label,
+						description: choice.description,
 					})),
 			},
 			read: (settings) =>
 				settings.promptCacheKeepAlive ? formatPromptCacheKeepAlive(settings.promptCacheKeepAlive) : "off",
 			write: (value) => {
-				const mode = parsePromptCacheKeepAlive(value);
+				const mode = keepAliveByLabel.get(value);
 				if (mode !== undefined) return callbacks.onPromptCacheKeepAliveChange?.(mode);
 			},
 		});
 	}
 
 	// ── Interface ──────────────────────────────────────────────────────────
+	const autocompleteChoices = [
+		...new Set([
+			3,
+			5,
+			7,
+			10,
+			15,
+			20,
+			...(Number.isInteger(config.autocompleteMaxVisible) &&
+			config.autocompleteMaxVisible >= 3 &&
+			config.autocompleteMaxVisible <= 20
+				? [config.autocompleteMaxVisible]
+				: []),
+		]),
+	]
+		.sort((a, b) => a - b)
+		.map(String);
+
 	defs.push(
 		{
 			id: "theme",
@@ -603,6 +702,7 @@ export function buildSettingRecords(
 						label: themeName,
 					})),
 				getInitialSelection: (record) => themeHooks.getActiveThemeName() ?? record.effective,
+				getRightLabel: (record) => `Current: ${themeHooks.getPickerCurrentThemeLabel(record)}`,
 				onHighlight: (value) => themeHooks.previewTheme(value),
 				onCancelPicker: () => themeHooks.cancelThemePreview(),
 			},
@@ -799,7 +899,7 @@ export function buildSettingRecords(
 				pickerTitle: "Autocomplete Max Items",
 				pickerDescription: "Maximum visible suggestions in the editor autocomplete menu",
 				getOptions: () =>
-					(["3", "5", "7", "10", "15", "20"] as const).map((count) => ({
+					autocompleteChoices.map((count) => ({
 						value: count,
 						label: count,
 						description: `Show up to ${count} suggestions at once`,
@@ -812,6 +912,19 @@ export function buildSettingRecords(
 
 	// ── Images ─────────────────────────────────────────────────────────────
 	if (supportsImages) {
+		const imageWidthChoices = [
+			...new Set([
+				60,
+				80,
+				120,
+				...(Number.isInteger(config.imageWidthCells) && config.imageWidthCells >= 1
+					? [config.imageWidthCells]
+					: []),
+			]),
+		]
+			.sort((a, b) => a - b)
+			.map(String);
+
 		defs.push(
 			{
 				id: "show-images",
@@ -836,7 +949,7 @@ export function buildSettingRecords(
 					pickerTitle: "Image Width",
 					pickerDescription: "Preferred inline image width in terminal columns",
 					getOptions: () =>
-						(["60", "80", "120"] as const).map((cells) => ({
+						imageWidthChoices.map((cells) => ({
 							value: cells,
 							label: cells,
 							description: `${cells} terminal columns wide`,
@@ -1007,16 +1120,18 @@ export function buildSettingRecords(
 				pickerTitle: "Context Usage Warning",
 				pickerDescription: "Footer token threshold for context usage warnings",
 				getOptions: (record) =>
-					(record.dynamicChoices ?? contextWarningChoices(config.warnings)).map((choice) => ({
-						value: choice,
-						label: choice,
-						description:
-							choice === "off"
-								? "Disable context usage warning in the footer"
-								: `Warn in the footer at ${choice} context tokens`,
-					})),
+					(record.dynamicChoices ?? contextWarningChoices(config.warnings, record.accepted.value)).map(
+						(choice) => ({
+							value: choice,
+							label: choice,
+							description:
+								choice === "off"
+									? "Disable context usage warning in the footer"
+									: `Warn in the footer at ${choice} context tokens`,
+						}),
+					),
 			},
-			read: ({ warnings }) => formatContextWarningTokens(warnings.contextTokens ?? 350_000),
+			read: ({ warnings }) => formatContextWarningTokens(normalizeContextWarningTokens(warnings.contextTokens)),
 			write: (value) => changeWarning({ contextTokens: parseContextWarningTokens(value) }),
 		},
 	);
@@ -1032,7 +1147,7 @@ export function buildSettingRecords(
 			refused: false,
 			checking: false,
 			feedback: undefined,
-			...(def.id === "context-tokens" ? { dynamicChoices: contextWarningChoices(config.warnings) } : {}),
+			...(def.id === "context-tokens" ? { dynamicChoices: contextWarningChoices(config.warnings, initial) } : {}),
 		};
 	});
 }

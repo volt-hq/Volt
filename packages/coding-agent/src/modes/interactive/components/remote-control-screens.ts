@@ -1,8 +1,6 @@
 import {
 	concatRenderFrames,
-	createRenderFrame,
 	getKeybindings,
-	HStack,
 	type InlineRowItem,
 	ListWindow,
 	type MouseWheelEvent,
@@ -13,6 +11,7 @@ import {
 	currentSpinnerFrame,
 	type DisplayRow,
 	expandWrappedRows,
+	joinSideBySideFrames,
 	makeFooterButton,
 	type NoticeTone,
 	renderFooterFrame,
@@ -625,16 +624,13 @@ export class MasterDetailScreenController {
 		});
 
 		const detailFrame = this.renderDetailPaneFrame(status, detailWidth, bodyHeight, inlineNotice);
-		const dividerLines = Array.from({ length: bodyHeight }, () => ` ${theme.fg("borderMuted", "│")} `);
-		const splitStack = new HStack([
-			{ component: { invalidate() {}, render: () => railFrame }, basis: railWidth, shrink: 0 },
-			{
-				component: { invalidate() {}, render: () => createRenderFrame(dividerLines) },
-				basis: dividerWidth,
-				shrink: 0,
-			},
-			{ component: { invalidate() {}, render: () => detailFrame }, basis: detailWidth, grow: 1 },
-		]);
+		const splitBody = joinSideBySideFrames(
+			railFrame,
+			railWidth,
+			` ${theme.fg("borderMuted", "│")} `,
+			detailFrame,
+			detailWidth,
+		);
 
 		const summary = statusSummaryBadge(status, false);
 		return wrapBorderedFrame({
@@ -645,7 +641,7 @@ export class MasterDetailScreenController {
 			rightLabel: summary.text,
 			rightTone: summary.tone,
 			dividerColumn: this.lastDividerX,
-			bodyFrame: splitStack.render(contentWidth),
+			bodyFrame: splitBody,
 			footerFrame,
 		});
 	}

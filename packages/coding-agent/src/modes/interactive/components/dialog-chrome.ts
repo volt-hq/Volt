@@ -6,6 +6,7 @@ import {
 	createRenderFrame,
 	getInlineButtons,
 	getKeybindings,
+	type ImagePlacement,
 	type InlineButton,
 	type InlineRowItem,
 	ListWindow,
@@ -31,6 +32,7 @@ import { TUI_SEMANTIC_THEME } from "../ui-node/semantic-theme.ts";
 import { keyBracketButton, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
 
 const BIDI_OVERRIDE_CHARACTERS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const SGR_SEQUENCE_SPLIT = /(\x1b\[[0-9;:]*m)/g;
 
 export type NoticeTone = "success" | "warning" | "error";
 export type RowTone = "text" | "muted" | "dim" | "accent" | "success" | "warning" | "error";
@@ -63,14 +65,24 @@ export function sanitizeTerminalText(text: string): string {
 	return sanitizeText(text).replace(BIDI_OVERRIDE_CHARACTERS, "").replace(/\r?\n/g, " ");
 }
 
-export function padToWidth(styled: string, width: number): string {
-	const currentWidth = visibleWidth(styled);
-	if (currentWidth <= width) {
-		return currentWidth === width ? styled : `${styled}${" ".repeat(width - currentWidth)}`;
+/**
+ * Sanitize pre-styled feedback text while preserving valid SGR color sequences (`\x1b[...m`) and `\n`.
+ * Strips non-SGR escape sequences (OSC/CSI/DCS/APC), C0/C1 control characters, and BiDi overrides.
+ */
+export function sanitizeStyledTerminalText(text: string): string {
+	const parts = text.replace(/\r\n?/g, "\n").split(SGR_SEQUENCE_SPLIT);
+	let hasSgr = false;
+	let out = "";
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i]!;
+		if (i % 2 === 1) {
+			hasSgr = true;
+			out += part;
+		} else if (part.length > 0) {
+			out += sanitizeText(part).replace(BIDI_OVERRIDE_CHARACTERS, "");
+		}
 	}
-	const fitted = truncateToWidth(styled, width, "");
-	const gap = Math.max(0, width - visibleWidth(fitted));
-	return gap === 0 ? fitted : `${fitted}${" ".repeat(gap)}`;
+	return hasSgr ? `${out}\x1b[0m` : out;
 }
 
 export function makeFooterButton(key: string, label: string, onPress: () => void): InlineRowItem {
@@ -110,7 +122,7 @@ export function renderFooterFrame(
 }
 
 export function expandWrappedRows(rows: readonly DisplayRow[], width: number): DisplayRow[] {
-	const wrapWidth = Math.max(1, width - 2);
+	const baseWrapWidth = Math.max(1, width - 2);
 	const expanded: DisplayRow[] = [];
 	for (const row of rows) {
 		if (!row.wrap) {
@@ -118,7 +130,33 @@ export function expandWrappedRows(rows: readonly DisplayRow[], width: number): D
 			continue;
 		}
 		const safeText = sanitizeTerminalText(row.text);
-		const wrapped = wrapTextWithAnsi(safeText, wrapWidth);
+		if (row.badge && width >= 18) {
+			const safeBadge = sanitizeTerminalText(row.badge);
+			const maxBadgeCols = Math.max(4, Math.floor(width * 0.42));
+			const badgeWidth = Math.min(visibleWidth(safeBadge), maxBadgeCols);
+			const firstLineWidth = Math.max(1, width - badgeWidth - 3);
+			const firstPass = wrapTextWithAnsi(safeText, firstLineWidth);
+			if (firstPass.length <= 1) {
+				expanded.push({ ...row, text: firstPass[0] ?? "" });
+				continue;
+			}
+			const firstLine = firstPass[0]!;
+			expanded.push({ ...row, text: firstLine });
+			const rest = safeText.slice(firstLine.length).trimStart();
+			if (rest.length > 0) {
+				for (const line of wrapTextWithAnsi(rest, baseWrapWidth)) {
+					expanded.push({
+						...row,
+						key: undefined,
+						onPress: undefined,
+						badge: undefined,
+						text: line,
+					});
+				}
+			}
+			continue;
+		}
+		const wrapped = wrapTextWithAnsi(safeText, baseWrapWidth);
 		for (let index = 0; index < wrapped.length; index++) {
 			expanded.push({
 				...row,
@@ -160,7 +198,10 @@ export function renderDisplayRow(
 		content = theme.fg(color, fitted);
 	}
 	if (selected && activePane) {
-		return theme.bg("selectedBg", padToWidth(content, width));
+		return theme.bg("selectedBg", truncateToWidth(content, width, "", true));
+	}
+	if (row.onPress) {
+		return truncateToWidth(content, width, "", true);
 	}
 	return visibleWidth(content) <= width ? content : truncateToWidth(content, width, "");
 }
@@ -209,13 +250,47 @@ export function renderRowListFrame(options: {
 				x: 0,
 				y: i,
 				width,
-				hoverStyle: isSelected && activePane ? (text) => text : (text) => theme.bg("selectedBg", text),
+				hoverStyle: isSelected && activePane ? (text) => text : (text) => theme.bg("buttonHoverBg", text),
 				onPress: () => onRowPress(row),
 				...(activePane && onRowHover ? { onHover: () => onRowHover(row) } : {}),
 			});
 		}
 	}
 	const frame = createRenderFrame(lines);
+	return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
+}
+
+/**
+ * Join two pre-rendered column frames side-by-side with a fixed divider string, translating
+ * right-column `InlineButton`s and `ImagePlacement`s directly without ephemeral `HStack` re-parsing.
+ */
+export function joinSideBySideFrames(
+	leftFrame: RenderFrame,
+	leftWidth: number,
+	dividerText: string,
+	rightFrame: RenderFrame,
+	rightWidth: number,
+): RenderFrame {
+	const dividerCols = visibleWidth(dividerText);
+	const rightOffset = leftWidth + dividerCols;
+	const rowCount = Math.max(leftFrame.lines.length, rightFrame.lines.length);
+	const lines: string[] = [];
+	for (let row = 0; row < rowCount; row++) {
+		const leftLine = truncateToWidth(leftFrame.lines[row] ?? "", leftWidth, "", true);
+		const rightLine = truncateToWidth(rightFrame.lines[row] ?? "", rightWidth, "");
+		lines.push(`${leftLine}\x1b[0m${dividerText}${rightLine}\x1b[0m`);
+	}
+	const images: ImagePlacement[] = [];
+	for (const image of leftFrame.images) images.push({ ...image });
+	for (const image of rightFrame.images) images.push({ ...image, left: image.left + rightOffset });
+	const buttons: InlineButton[] = [];
+	for (const button of getInlineButtons(leftFrame)) {
+		if (button.y < rowCount) buttons.push(button);
+	}
+	for (const button of getInlineButtons(rightFrame)) {
+		if (button.y < rowCount) buttons.push({ ...button, x: button.x + rightOffset });
+	}
+	const frame = createRenderFrame(lines, images);
 	return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 }
 
@@ -241,8 +316,9 @@ export function wrapBorderedFrame(options: {
 	const { tiny, title, rightLabel, rightTone, dividerColumn, bodyFrame, footerFrame } = options;
 	const safeTitle = sanitizeTerminalText(title);
 	const safeRight = sanitizeTerminalText(rightLabel);
+	const minBorderedHeight = 4 + Math.max(1, footerFrame.lines.length);
 
-	if (tiny || safeWidth < 12 || safeHeight < 5) {
+	if (tiny || safeWidth < 12 || safeHeight < minBorderedHeight) {
 		const maxRight = safeWidth >= 16 ? Math.max(0, Math.floor(safeWidth * 0.45)) : 0;
 		const fittedRight = safeRight && maxRight > 0 ? sanitizeText(truncateToWidth(safeRight, maxRight, "…")) : "";
 		const maxTitle = Math.max(1, safeWidth - (fittedRight ? visibleWidth(fittedRight) + 1 : 0));
@@ -271,11 +347,11 @@ export function wrapBorderedFrame(options: {
 	const border = (text: string) => theme.fg("borderAccent", text);
 
 	// Top border: fit rightBadge first, then title, so the closing `─╮` corner is never clipped.
-	const maxBadge = Math.max(0, Math.floor((safeWidth - 10) * 0.5));
-	const fittedBadge = safeRight ? sanitizeText(truncateToWidth(safeRight, maxBadge, "…")) : "";
+	const maxBadge = safeWidth >= 16 ? Math.max(0, Math.floor((safeWidth - 10) * 0.5)) : 0;
+	const fittedBadge = safeRight && maxBadge > 0 ? sanitizeText(truncateToWidth(safeRight, maxBadge, "…")) : "";
 	const badgePart = fittedBadge ? ` ${fittedBadge} ` : "";
 	const badgeTailWidth = visibleWidth(badgePart) + (badgePart ? 1 : 0);
-	const maxTitle = Math.max(4, safeWidth - 6 - badgeTailWidth);
+	const maxTitle = Math.max(1, safeWidth - 6 - badgeTailWidth);
 	const leftTitle = `─ ${sanitizeText(truncateToWidth(safeTitle, maxTitle, "…"))} `;
 	const leftTitleWidth = visibleWidth(leftTitle);
 	const hasTopJunction =
@@ -320,7 +396,11 @@ export function frameHorizontal(
 ): RenderFrame {
 	const prefixed = prefixRenderFrame(frame, `${border("│")}${leftPadding}`);
 	return mapRenderFrameLines(prefixed, (line) =>
-		truncateToWidth(`${padToWidth(line, 1 + leftPadding.length + contentWidth)} ${border("│")}`, outerWidth, ""),
+		truncateToWidth(
+			`${truncateToWidth(line, 1 + leftPadding.length + contentWidth, "", true)} ${border("│")}`,
+			outerWidth,
+			"",
+		),
 	);
 }
 
@@ -402,12 +482,13 @@ export class ConfirmDialogController {
 	}
 
 	render(width: number, height: number, tiny: boolean): RenderFrame {
-		const isTiny = tiny || width < 12 || height < 5;
-		const contentWidth = isTiny ? width : Math.max(1, width - 4);
+		const footerContentWidth = tiny || width < 12 || height < 5 ? width : Math.max(1, width - 4);
 		const footerFrame = buildInlineRow(
 			[makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", () => this.onCancel())],
-			contentWidth,
+			footerContentWidth,
 		);
+		const isTiny = tiny || width < 12 || height < 4 + footerFrame.lines.length;
+		const contentWidth = isTiny ? width : Math.max(1, width - 4);
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
 		const actionFrame = this.actionBar.render(contentWidth);
 
@@ -483,8 +564,12 @@ export interface PickerModalOptions {
 	readonly cancelLabel: string;
 	readonly confirmLabel?: string;
 	readonly onConfirm?: () => void;
+	/** Guard pointer `onHover`/`onPress` on `SelectList` rows and `[ Select ]` during disconnects/moves. */
+	readonly allowAction?: () => boolean;
 	readonly introRows: readonly DisplayRow[];
 	readonly captionRows: readonly DisplayRow[] | (() => readonly DisplayRow[]);
+	/** Reserve a constant caption height below `SelectList` so hovering items never resizes `SelectList`. */
+	readonly captionSlotRows?: number;
 	/** Hide `captionRows` when `contentWidth` already fits the full single-line `SelectList` descriptions. */
 	readonly showCaptionBelowWidth?: number;
 	readonly onCancel: () => void;
@@ -503,49 +588,83 @@ export class PickerModalController {
 	}
 
 	handleInput(data: string): void {
-		this.options.selectList.handleInput(data === "\n" ? "\r" : data);
+		this.options.selectList.handleInput(data);
 		this.options.requestRender();
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.options.allowAction?.() === false) return false;
 		this.options.selectList.handleWheel(event);
 		return true;
 	}
 
 	render(width: number, height: number, tiny: boolean): RenderFrame {
-		const isTiny = tiny || width < 12 || height < 5;
-		const contentWidth = isTiny ? width : Math.max(1, width - 4);
+		const prelimTiny = tiny || width < 12 || height < 5;
+		const prelimWidth = prelimTiny ? width : Math.max(1, width - 4);
 		const capitalizeKeys = Boolean(this.options.confirmLabel && this.options.onConfirm);
 		const cancelItem = makeFooterButton(
 			primaryKeyText("tui.select.cancel", { capitalize: capitalizeKeys }),
 			this.options.cancelLabel,
 			() => this.options.onCancel(),
 		);
+		const actionAllowed = this.options.allowAction?.() !== false;
+		const showConfirmButton = Boolean(actionAllowed && this.options.confirmLabel && this.options.onConfirm);
+		const prelimFooter = showConfirmButton
+			? renderFooterFrame(
+					[
+						makeFooterButton(
+							primaryKeyText("tui.select.confirm", { capitalize: true }),
+							this.options.confirmLabel!,
+							() => {
+								if (this.options.allowAction?.() === false) return;
+								this.options.onConfirm?.();
+							},
+						),
+					],
+					cancelItem,
+					prelimWidth,
+					prelimTiny,
+				)
+			: buildInlineRow([cancelItem], prelimWidth);
+
+		const isTiny = tiny || width < 12 || height < 4 + prelimFooter.lines.length;
+		const contentWidth = isTiny ? width : Math.max(1, width - 4);
 		const footerFrame =
-			this.options.confirmLabel && this.options.onConfirm
-				? renderFooterFrame(
-						[
-							makeFooterButton(
-								primaryKeyText("tui.select.confirm", { capitalize: true }),
-								this.options.confirmLabel,
-								() => this.options.onConfirm?.(),
-							),
-						],
-						cancelItem,
-						contentWidth,
-						isTiny,
-					)
-				: buildInlineRow([cancelItem], contentWidth);
+			contentWidth === prelimWidth && isTiny === prelimTiny
+				? prelimFooter
+				: showConfirmButton
+					? renderFooterFrame(
+							[
+								makeFooterButton(
+									primaryKeyText("tui.select.confirm", { capitalize: true }),
+									this.options.confirmLabel!,
+									() => {
+										if (this.options.allowAction?.() === false) return;
+										this.options.onConfirm?.();
+									},
+								),
+							],
+							cancelItem,
+							contentWidth,
+							isTiny,
+						)
+					: buildInlineRow([cancelItem], contentWidth);
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
 
 		const fullIntro = expandWrappedRows(this.options.introRows, contentWidth);
-		const rawCaptions =
-			typeof this.options.captionRows === "function" ? this.options.captionRows() : this.options.captionRows;
-		const activeCaptions =
-			this.options.showCaptionBelowWidth !== undefined && contentWidth >= this.options.showCaptionBelowWidth
-				? []
-				: rawCaptions;
-		const fullCaption = expandWrappedRows(activeCaptions, contentWidth);
+		const hideCaption =
+			this.options.showCaptionBelowWidth !== undefined && contentWidth >= this.options.showCaptionBelowWidth;
+		const rawCaptions = hideCaption
+			? []
+			: typeof this.options.captionRows === "function"
+				? this.options.captionRows()
+				: this.options.captionRows;
+		const expandedCaption = expandWrappedRows(rawCaptions, contentWidth);
+		const fixedSlot = !hideCaption && this.options.captionSlotRows ? this.options.captionSlotRows : 0;
+		const fullCaption: DisplayRow[] =
+			fixedSlot > 0
+				? Array.from({ length: fixedSlot }, (_, idx) => expandedCaption[idx] ?? { text: "" })
+				: expandedCaption;
 		const minListBudget = this.options.itemCount > 1 && bodyHeight >= 2 ? 2 : 1;
 
 		// Fit SelectList + intro + caption dynamically on every render so resizes and small
@@ -573,7 +692,8 @@ export class PickerModalController {
 		// When SelectList overflows (`itemCount > maxVisible`), it appends 1 `(i/n)` scroll info line.
 		const maxVisible = listBudget >= this.options.itemCount ? this.options.itemCount : Math.max(1, listBudget - 1);
 		this.options.selectList.setMaxVisible(maxVisible);
-		const listFrame = this.options.selectList.render(contentWidth);
+		const rawListFrame = this.options.selectList.render(contentWidth);
+		const listFrame = actionAllowed ? rawListFrame : createRenderFrame(rawListFrame.lines, rawListFrame.images);
 
 		const parts: RenderFrame[] = [];
 		if (intro.length > 0) parts.push(renderStaticRowsFrame(intro, contentWidth));

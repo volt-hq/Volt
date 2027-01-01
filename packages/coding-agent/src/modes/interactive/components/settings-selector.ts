@@ -6,31 +6,36 @@ import {
 	type Focusable,
 	fuzzyFilter,
 	fuzzyMatch,
+	getInlineButtons,
 	getKeybindings,
-	HStack,
+	type InlineButton,
 	type InlineRowItem,
 	Input,
 	ListWindow,
 	type MouseWheelEvent,
 	onAnimationTick,
 	type RenderFrame,
+	type SelectItem,
 	SelectList,
 	type SelectListLayoutOptions,
 	sanitizeText,
 	truncateToWidth,
 	visibleWidth,
+	withInlineButtons,
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { getCurrentThemeName, getSelectListTheme, theme } from "../../../core/theme/runtime.ts";
 import {
 	currentSpinnerFrame,
 	type DisplayRow,
+	joinSideBySideFrames,
 	makeFooterButton,
 	PickerModalController,
 	padFrameToHeight,
 	type RowTone,
 	renderFooterFrame,
 	renderRowListFrame,
+	sanitizeStyledTerminalText,
 	sanitizeTerminalText,
 	wrapBorderedFrame,
 } from "./dialog-chrome.ts";
@@ -51,6 +56,7 @@ export type { SettingsCallbacks, SettingsConfig, SettingsEdit };
 const WIDE_SPLIT_MIN_WIDTH = 96;
 const CATEGORY_RAIL_WIDTH = 26;
 const MAX_DIALOG_HEIGHT = 26;
+const PICKER_SHOW_CAPTION_BELOW_WIDTH = 112;
 
 const PICKER_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 14,
@@ -61,10 +67,6 @@ const ALL_CATEGORIES: readonly SettingsCategoryFilter[] = ["all", ...SETTINGS_SE
 
 function categoryKey(category: SettingsCategoryFilter): string {
 	return `category:${category}`;
-}
-
-function categoryLabel(category: SettingsCategoryFilter): string {
-	return category === "all" ? "All settings" : category;
 }
 
 function settingRowKey(id: string): string {
@@ -115,7 +117,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private focusedPane: "rail" | "detail" = "detail";
 	private drilledFromRail = false;
 	private selectedSettingId: string;
-	private activePicker: { record: SettingRecord; controller: PickerModalController; onCancel: () => void } | undefined;
+	private activePicker: PickerModalController | undefined;
 
 	private hasFocus = false;
 	private unsubscribeAnimation: (() => void) | undefined;
@@ -141,9 +143,15 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				callbacks.onThemeChange(value);
 			},
 			getActiveThemeName: () => getCurrentThemeName(),
+			getPickerCurrentThemeLabel: (record) => this.themeBeforePreview ?? getCurrentThemeName() ?? record.effective,
 			previewTheme: (value) => {
-				const themeRecord = this.records.find((candidate) => candidate.def.id === "theme");
-				this.themeBeforePreview ??= getCurrentThemeName() ?? themeRecord?.effective ?? config.currentTheme;
+				if (this.themeBeforePreview === undefined) {
+					const currentLoaded = getCurrentThemeName();
+					const themeRecord = this.records.find((candidate) => candidate.def.id === "theme");
+					const fallback = themeRecord?.effective ?? config.currentTheme;
+					this.themeBeforePreview =
+						currentLoaded ?? (config.availableThemes.includes(fallback) ? fallback : undefined);
+				}
 				callbacks.onThemePreview?.(value);
 			},
 			cancelThemePreview: () => {
@@ -172,15 +180,29 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		return restore;
 	}
 
+	/** Keep the Theme row badge synchronized when an extension, daemon broadcast, or reload changes the theme. */
+	syncExternalTheme(themeName: string): void {
+		const themeRecord = this.records.find((candidate) => candidate.def.id === "theme");
+		if (!themeRecord) return;
+		themeRecord.effective = themeName;
+		if (themeRecord.issued === 0) {
+			themeRecord.choiceBase = themeName;
+			themeRecord.accepted.value = themeName;
+		}
+	}
+
 	dispose(): void {
+		if (this.disposed) return;
 		this.disposed = true;
+		const restore = this.releaseThemePreview();
+		if (restore !== undefined) this.callbacks.onThemePreview?.(restore);
 		this.unsubscribeAnimation?.();
 		this.unsubscribeAnimation = undefined;
 	}
 
 	invalidate(): void {
 		this.searchInput.invalidate();
-		this.activePicker?.controller.invalidate();
+		this.activePicker?.invalidate();
 	}
 
 	private syncSearchFocus(): void {
@@ -201,12 +223,18 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		this.callbacks.requestRender?.();
 	}
 
-	private allowActionInput(probe = "\r"): boolean {
-		return this.callbacks.allowInput?.(probe) !== false;
+	private allowActionInput(): boolean {
+		if (this.callbacks.allowAction) return this.callbacks.allowAction();
+		if (!this.callbacks.allowInput) return true;
+		const confirmKey = getKeybindings().getKeys("tui.select.confirm")[0];
+		return confirmKey === undefined ? true : this.callbacks.allowInput(confirmKey) !== false;
 	}
 
 	private allowCancelInput(): boolean {
-		return this.callbacks.allowInput?.("\x1b") !== false;
+		if (this.callbacks.allowCancel) return this.callbacks.allowCancel();
+		if (!this.callbacks.allowInput) return true;
+		const cancelKey = getKeybindings().getKeys("tui.select.cancel")[0];
+		return cancelKey === undefined ? true : this.callbacks.allowInput(cancelKey) !== false;
 	}
 
 	private get searchQuery(): string {
@@ -274,7 +302,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		if (this.callbacks.allowInput?.(data) === false) return;
 
 		if (this.activePicker) {
-			this.activePicker.controller.handleInput(data);
+			this.activePicker.handleInput(data);
 			return;
 		}
 
@@ -304,24 +332,49 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				return;
 			}
 			if (kb.matches(data, "tui.select.pageUp")) {
-				this.moveCategorySelection(-Math.max(1, this.lastRailPageSize - 1));
+				this.moveCategorySelection(-Math.max(2, this.lastRailPageSize - 1));
 				this.requestRender();
 				return;
 			}
 			if (kb.matches(data, "tui.select.pageDown")) {
-				this.moveCategorySelection(Math.max(1, this.lastRailPageSize - 1));
+				this.moveCategorySelection(Math.max(2, this.lastRailPageSize - 1));
 				this.requestRender();
 				return;
 			}
-			if (kb.matches(data, "tui.select.right") || kb.matches(data, "tui.select.confirm") || data === "\n") {
+			if (
+				kb.matches(data, "tui.select.right") ||
+				kb.matches(data, "tui.select.confirm") ||
+				kb.matches(data, "tui.select.toggle")
+			) {
 				this.focusedPane = "detail";
 				this.drilledFromRail = this.lastLayoutMode !== "wide";
 				this.syncSearchFocus();
 				this.requestRender();
 				return;
 			}
-			// Always-ready type-to-search: typing from the category rail focuses the search/detail pane.
+			if (
+				kb.matches(data, "tui.select.left") ||
+				kb.matches(data, "tui.editor.cursorLeft") ||
+				kb.matches(data, "tui.editor.cursorRight") ||
+				kb.matches(data, "tui.editor.cursorLineStart") ||
+				kb.matches(data, "tui.editor.cursorLineEnd") ||
+				kb.matches(data, "tui.editor.cursorWordLeft") ||
+				kb.matches(data, "tui.editor.cursorWordRight")
+			) {
+				return;
+			}
 			const prevValue = this.searchInput.getValue();
+			if (prevValue.length === 0 && data.trim().length === 0) {
+				return;
+			}
+			if (prevValue.length > 0 && kb.matches(data, "tui.editor.deleteToLineStart")) {
+				this.focusedPane = "detail";
+				this.drilledFromRail = false;
+				this.syncSearchFocus();
+				this.clearSearch();
+				return;
+			}
+			// Always-ready type-to-search: typing from the category rail focuses the search/detail pane.
 			this.searchInput.handleInput(data);
 			if (this.searchInput.getValue() !== prevValue) {
 				this.focusedPane = "detail";
@@ -335,7 +388,6 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 		// Detail (Settings + Search) pane focused
 		const rawSearch = this.searchInput.getValue();
-		const query = this.searchQuery;
 
 		if (kb.matches(data, "tui.select.up")) {
 			this.moveSettingSelection(-1);
@@ -348,30 +400,34 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			return;
 		}
 		if (kb.matches(data, "tui.select.pageUp")) {
-			this.moveSettingSelection(-Math.max(1, this.lastDetailPageSize - 1));
+			this.moveSettingSelection(-Math.max(2, this.lastDetailPageSize - 1));
 			this.requestRender();
 			return;
 		}
 		if (kb.matches(data, "tui.select.pageDown")) {
-			this.moveSettingSelection(Math.max(1, this.lastDetailPageSize - 1));
+			this.moveSettingSelection(Math.max(2, this.lastDetailPageSize - 1));
 			this.requestRender();
 			return;
 		}
-		if (rawSearch.length === 0 && kb.matches(data, "tui.select.left")) {
+		if (
+			rawSearch.length === 0 &&
+			(this.lastLayoutMode === "wide" || this.drilledFromRail) &&
+			kb.matches(data, "tui.select.left")
+		) {
 			this.focusedPane = "rail";
 			this.drilledFromRail = false;
 			this.syncSearchFocus();
 			this.requestRender();
 			return;
 		}
-		if (
-			kb.matches(data, "tui.select.confirm") ||
-			data === "\n" ||
-			(!query && kb.matches(data, "tui.select.toggle"))
-		) {
+		if (kb.matches(data, "tui.select.confirm") || (rawSearch.length === 0 && kb.matches(data, "tui.select.toggle"))) {
 			const selected = this.ensureValidSelection();
 			if (selected) this.activateRecord(selected);
 			this.requestRender();
+			return;
+		}
+		if (rawSearch.length > 0 && kb.matches(data, "tui.editor.deleteToLineStart")) {
+			this.clearSearch();
 			return;
 		}
 
@@ -385,7 +441,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	handleWheel(event: MouseWheelEvent): boolean {
 		if (!this.allowActionInput()) return false;
 		if (this.activePicker) {
-			return this.activePicker.controller.handleWheel(event);
+			return this.activePicker.handleWheel(event);
 		}
 		const { direction } = event;
 		if (this.lastLayoutMode === "wide") {
@@ -407,13 +463,21 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const previousTrimmed = previousRaw.trim();
 		const nextTrimmed = this.searchQuery;
 		if (nextTrimmed === previousTrimmed) return;
-		// Always-ready global search: starting or editing a query widens across all categories
-		// whenever the active category would hide matching settings.
 		if (nextTrimmed.length > 0 && this.selectedCategory !== "all") {
-			this.selectedCategory = "all";
+			const matchesInCategory = this.searchMatchingRecords().some(
+				(record) => record.def.section === this.selectedCategory,
+			);
+			if (!matchesInCategory) {
+				this.selectedCategory = "all";
+				this.drilledFromRail = false;
+			}
 		}
 		const visible = this.visibleRecords();
-		if (visible[0]) {
+		if (nextTrimmed.length === 0) {
+			if (!visible.some((record) => record.def.id === this.selectedSettingId) && visible[0]) {
+				this.selectedSettingId = visible[0].def.id;
+			}
+		} else if (visible[0]) {
 			this.selectedSettingId = visible[0].def.id;
 		}
 		this.detailWindow.reset();
@@ -444,12 +508,6 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private selectCategory(category: SettingsCategoryFilter, drillDetail: boolean): void {
 		const changed = this.selectedCategory !== category;
 		this.selectedCategory = category;
-		if (category !== "all" && this.searchQuery.length > 0) {
-			const categoryMatches = this.searchMatchingRecords().filter((record) => record.def.section === category);
-			if (categoryMatches.length === 0) {
-				this.searchInput.setValue("");
-			}
-		}
 		if (changed) {
 			const visible = this.visibleRecords();
 			if (!visible.some((record) => record.def.id === this.selectedSettingId) && visible[0]) {
@@ -466,7 +524,11 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private moveCategorySelection(delta: number): void {
 		const index = ALL_CATEGORIES.indexOf(this.selectedCategory);
-		const next = (index + delta + ALL_CATEGORIES.length) % ALL_CATEGORIES.length;
+		const current = index < 0 ? 0 : index;
+		const next =
+			Math.abs(delta) === 1
+				? (current + delta + ALL_CATEGORIES.length) % ALL_CATEGORIES.length
+				: Math.max(0, Math.min(ALL_CATEGORIES.length - 1, current + delta));
 		this.selectCategory(ALL_CATEGORIES[next] ?? "all", false);
 	}
 
@@ -475,19 +537,31 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		if (visible.length === 0) return;
 		const index = visible.findIndex((record) => record.def.id === this.selectedSettingId);
 		const current = index < 0 ? 0 : index;
-		let next: number;
-		if (Math.abs(delta) === 1) {
-			next = (current + delta + visible.length) % visible.length;
-		} else {
-			next = Math.max(0, Math.min(visible.length - 1, current + delta));
-		}
+		const next =
+			Math.abs(delta) === 1
+				? (current + delta + visible.length) % visible.length
+				: Math.max(0, Math.min(visible.length - 1, current + delta));
 		this.selectedSettingId = visible[next]!.def.id;
-		if (next === 0) this.detailWindow.reset();
+		if (next === 0) {
+			this.detailWindow.reset();
+			return;
+		}
+		if (delta < 0) {
+			const targetKey = settingRowKey(this.selectedSettingId);
+			const selectedRowIdx = this.lastDetailRows.findIndex((row) => row.key === targetKey);
+			if (
+				selectedRowIdx > 0 &&
+				selectedRowIdx < this.detailWindow.scrollTop &&
+				this.lastDetailRows[selectedRowIdx - 1]?.key === undefined
+			) {
+				this.detailWindow.scrollTop = selectedRowIdx - 1;
+			}
+		}
 	}
 
 	private wheelCategories(direction: -1 | 1, hoveredLocalRow: number): void {
 		const keyToIndex = new Map(ALL_CATEGORIES.map((category, idx) => [categoryKey(category), idx] as const));
-		const currentIndex = ALL_CATEGORIES.indexOf(this.selectedCategory);
+		const currentIndex = Math.max(0, ALL_CATEGORIES.indexOf(this.selectedCategory));
 		const result = this.railWindow.wheelRows(
 			this.lastRailRows,
 			this.lastRailPageSize,
@@ -502,7 +576,10 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			}
 			return;
 		}
-		this.moveCategorySelection(direction);
+		const clamped = Math.max(0, Math.min(ALL_CATEGORIES.length - 1, currentIndex + direction));
+		if (clamped !== currentIndex) {
+			this.selectCategory(ALL_CATEGORIES[clamped]!, false);
+		}
 	}
 
 	private wheelSettings(direction: -1 | 1, hoveredLocalRow: number): void {
@@ -527,7 +604,10 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			}
 			return;
 		}
-		this.moveSettingSelection(direction);
+		const clamped = Math.max(0, Math.min(visible.length - 1, currentIndex + direction));
+		if (clamped !== currentIndex) {
+			this.selectedSettingId = visible[clamped]!.def.id;
+		}
 	}
 
 	// ============================================================================
@@ -547,8 +627,16 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private openPickerModal(record: SettingRecord): void {
 		if (record.def.control.kind !== "picker") return;
 		const control = record.def.control;
-		const options = control.getOptions(record);
-		if (options.length === 0) return;
+		const rawOptions = control.getOptions(record);
+		if (rawOptions.length === 0) return;
+
+		// Sanitize display labels & descriptions against BiDi overrides while keeping `value` exact for writes.
+		const options: SelectItem[] = rawOptions.map((option) => ({
+			value: option.value,
+			label: sanitizeTerminalText(option.label),
+			...(option.description ? { description: sanitizeTerminalText(option.description) } : {}),
+		}));
+		const hasAnyDescription = options.some((option) => Boolean(option.description));
 
 		const selectList = new SelectList(options, Math.min(options.length, 10), getSelectListTheme(), {
 			...PICKER_SELECT_LIST_LAYOUT,
@@ -558,7 +646,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const initialValue = control.getInitialSelection
 			? control.getInitialSelection(record)
 			: record.checking
-				? record.effective
+				? record.accepted.value
 				: record.choiceBase;
 		const initialIndex = options.findIndex((option) => option.value === initialValue);
 		if (initialIndex !== -1) {
@@ -595,13 +683,14 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			};
 		}
 
-		const controller = new PickerModalController({
+		this.activePicker = new PickerModalController({
 			selectList,
 			itemCount: options.length,
 			title: `Settings › ${control.pickerTitle}`,
-			rightLabel: `Current: ${record.effective}`,
+			rightLabel: control.getRightLabel ? control.getRightLabel(record) : `Current: ${record.effective}`,
 			cancelLabel: "Back",
 			confirmLabel: "Select",
+			allowAction: () => this.allowActionInput(),
 			onConfirm: () => {
 				const item = selectList.getSelectedItem();
 				if (item) confirmSelection(item.value);
@@ -615,12 +704,11 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					{ text: `${highlighted.label} — ${highlighted.description}`, tone: "muted", wrap: true },
 				];
 			},
-			showCaptionBelowWidth: 88,
+			...(hasAnyDescription ? { captionSlotRows: 3 } : {}),
+			showCaptionBelowWidth: PICKER_SHOW_CAPTION_BELOW_WIDTH,
 			onCancel: cancelPicker,
 			requestRender: () => this.requestRender(),
 		});
-
-		this.activePicker = { record, controller, onCancel: cancelPicker };
 		this.syncSearchFocus();
 	}
 
@@ -652,9 +740,20 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					record.choiceBase = record.accepted.value;
 				}
 			},
+			cancelCheck: () => {
+				if (order === record.issued) {
+					record.checking = false;
+				}
+				this.syncAnimationSubscription();
+			},
 			finish: (effective, feedback, snapshot) => {
-				record.checking = false;
-				record.feedback = feedback;
+				if (order === record.issued) {
+					record.checking = false;
+					record.feedback = feedback;
+				} else if (record.def.list === "main") {
+					this.syncAnimationSubscription();
+					return;
+				}
 				if (record.def.list === "warnings") {
 					if (order < this.lastWarningsReadback) {
 						this.syncAnimationSubscription();
@@ -672,11 +771,11 @@ export class SettingsSelectorComponent implements Component, Focusable {
 								: snapshot
 									? row.def.read(snapshot)
 									: row.effective;
+					if (snapshot && value !== undefined && row.def.id === "context-tokens") {
+						row.dynamicChoices = contextWarningChoices(snapshot.warnings, row.accepted.value);
+					}
 					// Until a sibling warning row has its own edits, update its base from the latest verified snapshot.
 					if (row.issued === 0 && snapshot && value !== undefined) {
-						if (row.def.id === "context-tokens") {
-							row.dynamicChoices = contextWarningChoices(snapshot.warnings);
-						}
 						row.choiceBase = value;
 						row.accepted.value = value;
 					}
@@ -697,7 +796,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const tiny = safeWidth < 40 || safeHeight < 14;
 
 		if (this.activePicker) {
-			return this.activePicker.controller.render(safeWidth, safeHeight, tiny);
+			return this.activePicker.render(safeWidth, safeHeight, tiny);
 		}
 
 		const isTiny = tiny || safeWidth < 12 || safeHeight < 5;
@@ -713,12 +812,16 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		return this.renderNarrow(safeWidth, safeHeight, isTiny, matches, visible, selected);
 	}
 
-	private headerRightLabel(matchesCount: number): { text: string; tone: RowTone } {
+	private headerRightLabel(visibleCount: number): { text: string; tone: RowTone } {
 		const profilePrefix = this.config.activeProfile ? `profile: ${this.config.activeProfile} · ` : "";
+		const scopeTotal =
+			this.selectedCategory === "all"
+				? this.records.length
+				: this.records.filter((record) => record.def.section === this.selectedCategory).length;
 		if (this.searchQuery.length > 0) {
 			return {
-				text: `${profilePrefix}${matchesCount}/${this.records.length} matching`,
-				tone: matchesCount === 0 ? "warning" : "accent",
+				text: `${profilePrefix}${visibleCount}/${scopeTotal} matching`,
+				tone: visibleCount === 0 ? "warning" : "accent",
 			};
 		}
 		return {
@@ -763,18 +866,15 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		});
 
 		const detailFrame = this.renderDetailPaneFrame(detailWidth, bodyHeight, 1, visible, selected);
-		const dividerLines = Array.from({ length: bodyHeight }, () => ` ${theme.fg("borderMuted", "│")} `);
-		const splitStack = new HStack([
-			{ component: { invalidate() {}, render: () => railFrame }, basis: railWidth, shrink: 0 },
-			{
-				component: { invalidate() {}, render: () => createRenderFrame(dividerLines) },
-				basis: dividerWidth,
-				shrink: 0,
-			},
-			{ component: { invalidate() {}, render: () => detailFrame }, basis: detailWidth, grow: 1 },
-		]);
+		const splitBody = joinSideBySideFrames(
+			railFrame,
+			railWidth,
+			` ${theme.fg("borderMuted", "│")} `,
+			detailFrame,
+			detailWidth,
+		);
 
-		const right = this.headerRightLabel(matches.length);
+		const right = this.headerRightLabel(visible.length);
 		return wrapBorderedFrame({
 			width,
 			height,
@@ -783,7 +883,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			rightLabel: right.text,
 			rightTone: right.tone,
 			dividerColumn: this.lastDividerX,
-			bodyFrame: splitStack.render(contentWidth),
+			bodyFrame: splitBody,
 			footerFrame,
 		});
 	}
@@ -838,7 +938,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const detailFrame = this.renderDetailPaneFrame(contentWidth, bodyHeight, 1, visible, selected);
 		const right = this.drilledFromRail
 			? { text: "← Back", tone: "muted" as RowTone }
-			: this.headerRightLabel(matches.length);
+			: this.headerRightLabel(visible.length);
 		const title = this.selectedCategory === "all" ? "Settings" : `Settings › ${this.selectedCategory}`;
 		return wrapBorderedFrame({
 			width,
@@ -870,7 +970,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			const badgeTone: RowTone = isSelected ? "accent" : hasQuery && count === 0 ? "dim" : "muted";
 			rows.push({
 				key: categoryKey(category),
-				text: `${glyph} ${categoryLabel(category)}`,
+				text: `${glyph} ${category === "all" ? "All settings" : category}`,
 				badge: String(count),
 				badgeTone,
 				tone,
@@ -882,10 +982,38 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private renderSearchBarFrame(width: number, showInlineHint: boolean): RenderFrame {
 		const rawValue = this.searchInput.getValue();
+		const activeInput = this.searchInput.focused;
+		const attachFocusClick = (frame: RenderFrame, spanWidth: number): RenderFrame => {
+			if (this.focusedPane === "detail" || spanWidth <= 0) return frame;
+			const buttons: InlineButton[] = [
+				{
+					x: 0,
+					y: 0,
+					width: spanWidth,
+					hoverStyle: (text) => text,
+					onPress: () => {
+						if (!this.allowActionInput()) return;
+						this.focusedPane = "detail";
+						this.syncSearchFocus();
+						this.requestRender();
+					},
+				},
+				...getInlineButtons(frame),
+			];
+			return withInlineButtons(frame, buttons);
+		};
+
 		if (rawValue.length === 0) {
+			if (!activeInput) {
+				const inactive =
+					showInlineHint && width >= 20
+						? truncateToWidth(`> ${theme.fg("dim", "Type to search")}`, width, "", true)
+						: truncateToWidth("> ", width, "", true);
+				return attachFocusClick(createRenderFrame([inactive]), width);
+			}
 			if (showInlineHint && width >= 20) {
-				const inputLine = (this.searchInput.render(4).lines[0] ?? "> ").trimEnd();
-				return createRenderFrame([truncateToWidth(`${inputLine} ${theme.fg("dim", "Type to search")}`, width, "")]);
+				const inputLine = (this.searchInput.render(3).lines[0] ?? "> ").trimEnd();
+				return createRenderFrame([truncateToWidth(`${inputLine}${theme.fg("dim", "Type to search")}`, width, "")]);
 			}
 			return createRenderFrame([truncateToWidth(this.searchInput.render(width).lines[0] ?? "", width, "")]);
 		}
@@ -894,11 +1022,17 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			const clearButton = makeFooterButton("", "Clear", () => this.clearSearch());
 			const clearWidth = visibleWidth(clearButton.text);
 			const inputWidth = Math.max(6, width - clearWidth - 2);
-			const inputLine = truncateToWidth(this.searchInput.render(inputWidth).lines[0] ?? "", inputWidth, "");
-			return buildSplitInlineRow(inputLine, clearButton, width);
+			const inputLine = activeInput
+				? truncateToWidth(this.searchInput.render(inputWidth).lines[0] ?? "", inputWidth, "")
+				: truncateToWidth(`> ${sanitizeTerminalText(rawValue)}`, inputWidth, "…", true);
+			const split = buildSplitInlineRow(inputLine, clearButton, width);
+			return attachFocusClick(split, inputWidth);
 		}
 
-		return createRenderFrame([truncateToWidth(this.searchInput.render(width).lines[0] ?? "", width, "")]);
+		const narrowLine = activeInput
+			? truncateToWidth(this.searchInput.render(width).lines[0] ?? "", width, "")
+			: truncateToWidth(`> ${sanitizeTerminalText(rawValue)}`, width, "…", true);
+		return attachFocusClick(createRenderFrame([narrowLine]), width);
 	}
 
 	private renderSearchDividerLine(width: number): string {
@@ -979,21 +1113,31 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				),
 			);
 		} else {
+			const choiceCount =
+				selected.def.control.kind === "picker" ? selected.def.control.getOptions(selected).length : 0;
 			const controlHint =
-				selected.def.control.kind === "toggle"
-					? "toggle"
-					: `${selected.def.control.getOptions(selected).length} choices`;
+				selected.def.control.kind === "toggle" ? "toggle" : `${choiceCount} choice${choiceCount === 1 ? "" : "s"}`;
 			const titleLeft = `  ${theme.bold(theme.fg("text", sanitizeTerminalText(selected.def.label)))} ${theme.fg("muted", `· ${selected.def.section} · ${controlHint}`)}`;
 			lines.push(truncateToWidth(titleLeft, width, "…"));
 		}
 
 		const wrapCols = Math.max(1, width - 4);
-		if (selected.feedback) {
-			for (const line of wrapTextWithAnsi(selected.feedback, wrapCols)) {
-				lines.push(truncateToWidth(`  ${line}`, width, ""));
+		const safeFeedback = selected.feedback ? sanitizeStyledTerminalText(selected.feedback) : undefined;
+		if (safeFeedback) {
+			const wrappedFeedback = wrapTextWithAnsi(safeFeedback, wrapCols);
+			for (let i = 0; i < wrappedFeedback.length; i++) {
+				if (lines.length >= inspectorRows) {
+					const hasMore = i < wrappedFeedback.length;
+					if (hasMore && lines.length > 0) {
+						lines[lines.length - 1] =
+							`${truncateToWidth(lines[lines.length - 1]!, Math.max(1, width - 2), "…")}\x1b[0m`;
+					}
+					break;
+				}
+				lines.push(`${truncateToWidth(`  ${wrappedFeedback[i]!}`, width, "")}\x1b[0m`);
 			}
 		}
-		if (!selected.feedback || lines.length < inspectorRows) {
+		if (!safeFeedback || lines.length < inspectorRows) {
 			for (const line of wrapTextWithAnsi(sanitizeTerminalText(selected.def.description), wrapCols)) {
 				if (lines.length >= inspectorRows) break;
 				lines.push(truncateToWidth(`  ${theme.fg("muted", sanitizeText(line))}`, width, ""));
@@ -1013,30 +1157,32 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	): RenderFrame {
 		const hasSearchDivider = height >= 6;
 		const searchFrame = this.renderSearchBarFrame(width, !hasSearchDivider);
-		if (height <= 1) return searchFrame;
-		const baseInspectorRows = height >= 16 ? 4 : height >= 12 ? 3 : height >= 8 ? 2 : 0;
-		let inspectorContentRows = baseInspectorRows;
-		if (baseInspectorRows > 0 && selected?.feedback) {
-			const feedbackLines = wrapTextWithAnsi(selected.feedback, Math.max(1, width - 4)).length;
-			inspectorContentRows = Math.min(Math.max(baseInspectorRows, 1 + feedbackLines), Math.max(2, height - 4));
+		if (height <= 1) {
+			this.lastDetailRows = [];
+			this.lastDetailPageSize = 0;
+			return searchFrame;
 		}
+
+		// Keep inspector height strictly invariant on a given viewport height so passive mouse
+		// hover never changes `listHeight` or shifts rows under the pointer.
+		const inspectorContentRows = height >= 16 ? 4 : height >= 12 ? 3 : height >= 8 ? 2 : 0;
 		const inspectorTotalHeight = inspectorContentRows > 0 ? 1 + inspectorContentRows : 0;
 
 		// On ultra-short viewports without an inspector, still surface in-flight check or feedback in 1 banner row.
 		const checkingRecord = selected?.checking ? selected : this.records.find((record) => record.checking);
+		const singleLineFeedback =
+			inspectorTotalHeight === 0 && selected?.feedback
+				? sanitizeStyledTerminalText(selected.feedback).replace(/\n+/g, " ")
+				: undefined;
 		const compactBannerLine =
-			inspectorTotalHeight === 0 && (checkingRecord || selected?.feedback)
+			inspectorTotalHeight === 0 && (checkingRecord || singleLineFeedback)
 				? checkingRecord
 					? truncateToWidth(
 							`  ${theme.fg("accent", `${currentSpinnerFrame()} Checking ${sanitizeTerminalText(checkingRecord.def.label)}…`)}`,
 							width,
-							"…",
+							width > 1 ? "…" : "",
 						)
-					: truncateToWidth(
-							`  ${wrapTextWithAnsi(selected!.feedback!, Math.max(1, width - 2))[0] ?? ""}`,
-							width,
-							"",
-						)
+					: `${truncateToWidth(`  ${singleLineFeedback!}`, width, width > 1 ? "…" : "")}\x1b[0m`
 				: undefined;
 		const bannerRows = compactBannerLine !== undefined && height >= 3 ? 1 : 0;
 
@@ -1057,22 +1203,12 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			this.lastDetailRows = rows;
 			this.lastDetailPageSize = listHeight;
 
-			const selectedKey = selected ? settingRowKey(selected.def.id) : "";
-			const selectedRowIdx = rows.findIndex((row) => row.key === selectedKey);
-			if (
-				selectedRowIdx > 0 &&
-				selectedRowIdx <= this.detailWindow.scrollTop &&
-				rows[selectedRowIdx - 1]?.key === undefined
-			) {
-				this.detailWindow.scrollTop = selectedRowIdx - 1;
-			}
-
 			listFrame = renderRowListFrame({
 				rows,
 				width,
 				height: listHeight,
 				window: this.detailWindow,
-				selectedKey,
+				selectedKey: selected ? settingRowKey(selected.def.id) : "",
 				activePane: this.focusedPane === "detail",
 				manualScroll: false,
 				maxBadgeSpan: 72,
@@ -1111,6 +1247,10 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private renderFooter(width: number, tiny: boolean, selected: SettingRecord | undefined): RenderFrame {
 		const actionItems: InlineRowItem[] = [];
+		const paneSwitchKey =
+			primaryKeyText("tui.focus.next", { capitalize: true }) ||
+			primaryKeyText("tui.focus.previous", { capitalize: true });
+
 		if (this.focusedPane === "rail") {
 			actionItems.push(
 				makeFooterButton(primaryKeyText("tui.select.confirm", { capitalize: true }), "Open category", () => {
@@ -1122,7 +1262,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				}),
 			);
 			actionItems.push(
-				makeFooterButton(primaryKeyText("tui.focus.next", { capitalize: true }), "Settings", () => {
+				makeFooterButton(paneSwitchKey, "Settings", () => {
 					if (!this.allowActionInput()) return;
 					this.focusedPane = "detail";
 					this.drilledFromRail = false;
@@ -1133,8 +1273,12 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		} else {
 			if (selected) {
 				if (selected.def.control.kind === "toggle") {
+					const toggleKey =
+						(this.searchInput.getValue().length === 0 &&
+							primaryKeyText("tui.select.toggle", { capitalize: true })) ||
+						primaryKeyText("tui.select.confirm", { capitalize: true });
 					actionItems.push(
-						makeFooterButton(primaryKeyText("tui.select.toggle", { capitalize: true }), "Toggle", () => {
+						makeFooterButton(toggleKey, "Toggle", () => {
 							if (!this.allowActionInput()) return;
 							this.activateRecord(selected);
 							this.requestRender();
@@ -1151,7 +1295,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				}
 			}
 			actionItems.push(
-				makeFooterButton(primaryKeyText("tui.focus.next", { capitalize: true }), "Categories", () => {
+				makeFooterButton(paneSwitchKey, "Categories", () => {
 					if (!this.allowActionInput()) return;
 					this.focusedPane = "rail";
 					this.drilledFromRail = false;
