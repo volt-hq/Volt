@@ -341,6 +341,8 @@ export interface PickerModalOptions {
 	readonly cancelLabel: string;
 	readonly introRows: readonly DisplayRow[];
 	readonly captionRows: readonly DisplayRow[];
+	/** Hide `captionRows` when `contentWidth` already fits the full single-line `SelectList` descriptions. */
+	readonly showCaptionBelowWidth?: number;
 	readonly onCancel: () => void;
 	readonly requestRender: () => void;
 }
@@ -380,7 +382,11 @@ export class PickerModalController {
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
 
 		const fullIntro = expandWrappedRows(this.options.introRows, contentWidth);
-		const fullCaption = expandWrappedRows(this.options.captionRows, contentWidth);
+		const activeCaptions =
+			this.options.showCaptionBelowWidth !== undefined && contentWidth >= this.options.showCaptionBelowWidth
+				? []
+				: this.options.captionRows;
+		const fullCaption = expandWrappedRows(activeCaptions, contentWidth);
 		const minListBudget = this.options.itemCount > 1 && bodyHeight >= 2 ? 2 : 1;
 
 		// Fit SelectList + intro + caption dynamically on every render so resizes and small

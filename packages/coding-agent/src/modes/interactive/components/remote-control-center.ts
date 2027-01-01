@@ -699,6 +699,7 @@ export class RemoteControlCenterComponent implements Component {
 					wrap: true,
 				},
 			],
+			showCaptionBelowWidth: 92,
 			onCancel: () => this.handleCancel(),
 			requestRender: () => this.options.requestRender(),
 		});
