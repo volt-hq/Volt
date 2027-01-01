@@ -518,12 +518,6 @@ describe("a review's inspector", () => {
 			"2 commands run",
 			"Static review only. This review did not run tests or runtime checks.",
 			"",
-			"PROGRESS",
-			"⠰⠆ Snapshot",
-			"⠰⠆ Discovery",
-			"⠰⠆ Verification",
-			"⠰⠆ Report",
-			"",
 			"USAGE",
 			"Requests: 22",
 			"Tokens: 321k in · 16k out · 1.3M cached",
@@ -585,7 +579,7 @@ describe("a review's inspector", () => {
 		expect(incomplete[0]).toBe("⠰⠆ Branch feat/review-screen against main");
 	});
 
-	test("shows why a review failed and the stage it stopped in", () => {
+	test("shows why a review failed", () => {
 		const entry = ended("run-2", "failed", "The provider refused the request: overloaded.");
 		expect(drawn(reviewDetailNodes({ entry, now: NOW, width: 70 }))).toEqual([
 			"⡱⢎ Branch feat/review-screen against main",
@@ -593,34 +587,20 @@ describe("a review's inspector", () => {
 			"",
 			"ERROR",
 			"The provider refused the request: overloaded.",
-			"",
-			"PROGRESS",
-			"⠰⠆ Snapshot",
-			"⡱⢎ Discovery",
-			"⢎⡱ Verification",
-			"⢎⡱ Report",
 		]);
 	});
 
-	test("marks the stage a failed review was in when its last checkpoint still calls it active", () => {
-		const entry: ReviewEntry = {
-			id: "a",
-			work: reviewView(
-				reviewItem("a", {
-					outcome: "failed",
-					error: "Out of credit.",
-					progress: { steps: reviewProgressSteps("verification") },
-				}),
-			),
-		};
-		const lines = drawn(reviewDetailNodes({ entry, now: NOW, width: 70 }));
-		expect(lines.slice(lines.indexOf("PROGRESS"))).toEqual([
-			"PROGRESS",
-			"⠰⠆ Snapshot",
-			"⠰⠆ Discovery",
-			"⡱⢎ Verification",
-			"⢎⡱ Report",
-		]);
+	test("shows no stages of a review that ended, whose last recorded one may be older than where it stopped", () => {
+		const steps = reviewProgressSteps("discovery");
+		for (const outcome of ["completed", "failed", "cancelled", "interrupted"] as const) {
+			const entry: ReviewEntry = { id: "a", work: reviewView(reviewItem("a", { outcome, progress: { steps } })) };
+			const nodes = reviewDetailNodes({ entry, now: NOW, width: 70 });
+			expect(nodes.some((node) => node.type === "progress")).toBe(false);
+			expect(drawn(nodes)).not.toContain("PROGRESS");
+		}
+		// While it runs they show.
+		const running: ReviewEntry = { id: "a", work: reviewView(reviewItem("a", { progress: { steps } })) };
+		expect(drawn(reviewDetailNodes({ entry: running, now: NOW, width: 70 }))).toContain("PROGRESS");
 	});
 
 	test("prefers the run's error to the work's, and says how a cancelled or interrupted review ended", () => {

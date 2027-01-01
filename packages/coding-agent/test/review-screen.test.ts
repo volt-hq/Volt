@@ -977,12 +977,7 @@ describe("a running review", () => {
 		const lines = h.lines();
 		expect(badge(lines)).toBe("failed");
 		expect(inspector(lines)).toEqual(
-			expect.arrayContaining([
-				"ended 30s ago · took 1m",
-				"ERROR",
-				"The provider refused the request: overloaded.",
-				"PROGRESS",
-			]),
+			expect.arrayContaining(["ended 30s ago · took 1m", "ERROR", "The provider refused the request: overloaded."]),
 		);
 		expect(footer(lines)).toEqual(["o Output", "s Review settings", "Escape Close"]);
 		await h.keys(ENTER);

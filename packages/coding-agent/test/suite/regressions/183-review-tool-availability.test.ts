@@ -386,8 +386,8 @@ describe("the terminal's review tools", () => {
 		const intent = vi.spyOn(tui.store.client, "intent");
 
 		await tui.submit("/review uncommitted");
-		// The command opens the job list on the review it started: the warning is in the conversation behind it.
-		(tui.mode as unknown as { dismissWorkInspector?: () => void }).dismissWorkInspector?.();
+		// The command opens the Review screen on the review it started: the warning is in the conversation behind it.
+		(tui.mode as unknown as { reviewScreen?: { dismiss(): void } }).reviewScreen?.dismiss();
 		await waitForScreen(tui, `Not available to reviews, left out: ${SDK_TOOL}`);
 		expect(intent).toHaveBeenCalledWith(
 			"review",

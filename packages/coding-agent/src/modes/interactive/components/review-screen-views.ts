@@ -449,27 +449,6 @@ function headerNodes(entry: ReviewEntry, now: number): UiNode[] {
 	];
 }
 
-/** The steps a finished review left, with the one it stopped in marked when it failed there. */
-function endedProgressNodes(entry: ReviewEntry): UiNode[] {
-	const steps = entry.work?.item.progress?.steps;
-	if (!steps || steps.length === 0) return [];
-	const failed = reviewState(entry) === "failed";
-	return [
-		...section("progress", "PROGRESS"),
-		{
-			type: "progress",
-			key: "progress:steps",
-			kind: "steps",
-			steps: steps.map((step) => ({
-				key: step.key,
-				label: sanitizeTerminalText(step.label),
-				// A checkpoint cut short by the end of the work still names its stage as active.
-				status: failed && step.status === "active" ? "failed" : step.status,
-			})),
-		},
-	];
-}
-
 export interface ReviewDetailOptions {
 	readonly entry: ReviewEntry;
 	readonly now: number;
@@ -485,7 +464,8 @@ export interface ReviewDetailOptions {
 
 /**
  * The inspector of a review. Running: its stages, accounting and files. Ended with a result: what it found, what
- * it covered and what it used. Otherwise how it ended, and where it had got to.
+ * it covered and what it used. Otherwise how it ended. An ended review shows no stages: the host drops the
+ * checkpoint an end cuts short, so its last recorded stage may be older than the one it stopped in.
  */
 export function reviewDetailNodes(options: ReviewDetailOptions): UiNode[] {
 	const { entry, now, width, result } = options;
@@ -526,7 +506,6 @@ export function reviewDetailNodes(options: ReviewDetailOptions): UiNode[] {
 			: []),
 		...(result?.findings === undefined ? [] : resultNodes(result)),
 		...coverageSummaryNodes(result),
-		...endedProgressNodes(entry),
 		...(accounted ? [...section("usage", "USAGE"), usageValues(accounted, reviewElapsedMs(entry, now))] : []),
 		...tail,
 	];
