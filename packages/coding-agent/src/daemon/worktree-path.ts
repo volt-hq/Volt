@@ -1,5 +1,5 @@
 import { basename, join, relative, resolve } from "node:path";
-import { getRuntimeDir } from "../config.ts";
+import { getRuntimeDir, isDevelopmentRuntime } from "../config.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import { isPathInside } from "./workspace-directory.ts";
 
@@ -23,6 +23,11 @@ export function getWorktreesRootSpellings(agentDir: string): string[] {
 /** Admission and lock lookup only. A physical path is not authority to delete a directory. */
 export function worktreesRootForPath(roots: readonly string[], path: string): string | undefined {
 	return roots.find((root) => isPathInside(root, path) && relative(root, path) !== "");
+}
+
+/** The other runtime's records are private. A local lookup miss cannot authorize using its checkouts. */
+export function isOtherRuntimeWorktree(agentDir: string, path: string): boolean {
+	return worktreesRootForPath(rootSpellings(agentDir, !isDevelopmentRuntime), path) !== undefined;
 }
 
 export function isPathUnderWorktreesRoot(agentDir: string, path: string): boolean {

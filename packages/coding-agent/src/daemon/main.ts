@@ -80,6 +80,7 @@ import type { WorkerLauncher } from "./worker-launcher.ts";
 import { WorkerRegistry } from "./worker-registry.ts";
 import { WorkspaceSessions } from "./workspace-sessions.ts";
 import { handleWorktreeControlRequest, isWorktreeControlRequest, WorktreeManager } from "./worktree-manager.ts";
+import { isPathUnderWorktreesRoot } from "./worktree-path.ts";
 
 export interface Clock {
 	now(): number;
@@ -841,6 +842,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						throw new Error(`Workspace path is not a directory: ${request.path}`);
 					}
 					workspacePath = await realpath(request.path);
+					if (isPathUnderWorktreesRoot(agentDir, workspacePath)) {
+						throw new Error("Managed worktrees cannot be registered separately. Use the parent workspace.");
+					}
 				} catch (error) {
 					connection.send({
 						type: "error",

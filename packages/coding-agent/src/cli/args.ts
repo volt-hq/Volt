@@ -4,7 +4,7 @@
 
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR, isDevelopmentRuntime } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
 import type { TuiMode } from "../core/settings-manager.ts";
 
@@ -417,7 +417,7 @@ ${chalk.bold("Environment Variables:")}
   AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)
   BRAVE_SEARCH_API_KEY             - Brave Search API key for the built-in web_search tool
   ${ENV_AGENT_DIR.padEnd(32)} - Config directory (default: ~/${CONFIG_DIR_NAME}/agent)
-  ${ENV_SESSION_DIR.padEnd(32)} - Session storage directory (overridden by --session-dir)
+  ${ENV_SESSION_DIR.padEnd(32)} - ${isDevelopmentRuntime ? "Ignored in development; use --session-dir to override dev/sessions" : "Session storage directory (overridden by --session-dir)"}
   VOLT_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   VOLT_PROFILE                       - Apply a named settings profile
   VOLT_OFFLINE                       - Disable startup network operations when set to 1/true/yes

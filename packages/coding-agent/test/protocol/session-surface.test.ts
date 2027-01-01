@@ -269,7 +269,10 @@ describe("the session surface on the local profile", () => {
 		const { client } = await connect(harness, conversation);
 		await client.promptAndWait("to be deleted");
 		const deletedId = conversation.id;
-		const scratchDirectory = join(getScratchSessionsDirectory(scratchRoot), getScratchDirectoryName(deletedId));
+		const scratchDirectory = join(
+			getScratchSessionsDirectory(scratchRoot),
+			getScratchDirectoryName(deletedId, conversation.session.sessionRef!.storeId),
+		);
 		expect(existsSync(scratchDirectory)).toBe(true);
 
 		const moved = await client.intent("new_session", {}, { expectedOrdinal: client.state.ordinal });

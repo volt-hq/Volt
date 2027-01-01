@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { getCliCommand } from "../../config.ts";
+import { getProjectCliCommand } from "../../config.ts";
 import { type FileLock, fileLockPath, tryAcquireFileLock } from "../file-lock.ts";
 
 /** Who holds a conversation lock that could not be taken. */
@@ -32,7 +32,7 @@ export class ConversationLockedError extends Error {
 		message = holder === "this_process"
 			? `Session ${sessionId} is already open for writing in this Volt process.`
 			: `Session ${sessionId} is open in another Volt process. Retry once that process closes the session. ` +
-				`If this is an interactive conversation, run ${getCliCommand()} ${sessionId.endsWith(".jsonl") ? "--session-id" : "--session"} ${sessionId} to continue now, or select it in ${getCliCommand()} -r if listed. ` +
+				`If this is an interactive conversation, run ${getProjectCliCommand()} ${sessionId.endsWith(".jsonl") ? "--session-id" : "--session"} ${sessionId} to continue now, or select it in ${getProjectCliCommand()} -r if listed. ` +
 				"Use the session's original working directory and the same --session-dir if you set one. " +
 				"Quitting or switching sessions only detaches your terminal. " +
 				"By default, the worker keeps the session open for 30 minutes after everyone leaves and all work ends. " +

@@ -68,7 +68,7 @@ import {
 	openNotices,
 	WorkspaceConfirmationRequiredError,
 } from "../../client/daemon-conversation.ts";
-import { getCliCommand, VERSION } from "../../config.ts";
+import { getCliCommand, getProjectCliCommand, VERSION } from "../../config.ts";
 import { settingsJsonErrorText } from "../../core/host/host-notices.ts";
 import { sameFilesystemLocation } from "../../core/host/session-summaries.ts";
 import { projectTrustPath } from "../../core/project-trust.ts";
@@ -386,7 +386,7 @@ export class DaemonConnector implements ConversationConnector {
 							// The user did not confirm it, or the folder Volt was started in is gone too.
 							throw new ConversationUnavailableError(
 								`The conversation's folder ${located.storedCwd} no longer exists. ` +
-									`The conversation is kept: run \`${getCliCommand()} -r\` in another folder to go on with it there.`,
+									`The conversation is kept: run \`${getProjectCliCommand()} -r\` in another folder to go on with it there.`,
 								{ cause: error },
 							);
 						}
@@ -637,7 +637,7 @@ export class DaemonConnector implements ConversationConnector {
 		const status = await control.request({ type: "status" });
 		if (status.type !== "status_result" || status.workspaces.some((workspace) => workspace.name === name)) return;
 		throw new ConversationUnavailableError(
-			`The workspace ${name} was unregistered, so Volt does not reopen its conversation here. Start volt again to open it anew.`,
+			`The workspace ${name} was unregistered, so Volt does not reopen its conversation here. Start ${getProjectCliCommand()} again to open it anew.`,
 		);
 	}
 

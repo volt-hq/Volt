@@ -1,15 +1,28 @@
 import "./fixtures/development-runtime.ts";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { printHelp } from "../src/cli/args.ts";
+import { ConversationLockedError } from "../src/core/conversation-log/conversation-lock.ts";
 import { resolveConversationProject } from "../src/core/project-trust.ts";
+import {
+	IrohRemoteWorkspaceHasWorktreesError,
+	IrohRemoteWorkspaceNameTakenError,
+} from "../src/core/remote/iroh/state-manager.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { REMOTE_TRANSPORT_REASON_MESSAGES } from "../src/daemon/control-protocol.ts";
 import { getDaemonPaths, getWorkerLogDirectory } from "../src/daemon/paths.ts";
 import {
 	getDaemonServiceInvocation,
 	installDaemonService,
 	uninstallDaemonService,
 } from "../src/daemon/service-install.ts";
+import {
+	closeLocalSessionManager,
+	restoreLocalSessionWorktree,
+	unavailableWorktreeMessage,
+} from "../src/daemon/session-worktree.ts";
 import { resolveDaemonCliInvocation } from "../src/daemon/spawn.ts";
 import {
 	createEmptyVoltdState,
@@ -23,6 +36,7 @@ import { worktreePathSpellings } from "../src/daemon/worktree-path.ts";
 import { DaemonConnector } from "../src/modes/interactive/daemon-connector.ts";
 import { programResumeOf } from "../src/modes/interactive/program-resume.ts";
 import { createCliDirs } from "./cli-process.ts";
+import { createDaemonHarness } from "./suite/daemon-harness.ts";
 
 it("only inspects, recovers and regenerates development state", async () => {
 	const { agentDir } = createCliDirs();
@@ -69,6 +83,34 @@ it("allocates separate checkouts without treating either runtime's unrecorded ch
 	}
 });
 
+it("refuses ephemeral sessions in a nested installed checkout instead of locking its parent", async () => {
+	const { agentDir } = createCliDirs();
+	const cwd = join(agentDir, "worktrees", "repo", "group", "topic", "src");
+	mkdirSync(cwd, { recursive: true });
+	const manager = SessionManager.inMemory(cwd);
+	try {
+		await expect(restoreLocalSessionWorktree(manager, agentDir)).rejects.toThrow(/other Volt runtime/);
+	} finally {
+		await closeLocalSessionManager(manager);
+	}
+});
+
+it("explains the development session directory and points workspace recovery at development", () => {
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		printHelp();
+		expect(output.mock.calls[0]?.[0]).toMatch(/VOLT_CODING_AGENT_SESSION_DIR .*ignored.*--session-dir/i);
+	} finally {
+		output.mockRestore();
+	}
+	const launcher = process.platform === "win32" ? "./volt-test.ps1" : "./volt-test.sh";
+	expect(REMOTE_TRANSPORT_REASON_MESSAGES.endpoint_start_failed).toContain(`${launcher} daemon logs`);
+	const conflict = new IrohRemoteWorkspaceNameTakenError({ name: "test", path: "elsewhere" });
+	expect(conflict.message).toContain(`${launcher} remote workspace add`);
+	expect(conflict.message).toContain(`${launcher} remote workspace remove test`);
+	expect(new IrohRemoteWorkspaceHasWorktreesError("test", []).message).toContain(`${launcher} remote worktree remove`);
+});
+
 it("keeps the checkout and marker in worker and service launches, not in daemon-only arguments", () => {
 	const { agentDir } = createCliDirs();
 	const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -103,9 +145,21 @@ it("directs a protocol mismatch to the development launcher and restores from th
 	const script = windows ? "volt-test.ps1" : "volt-test.sh";
 	await expect(connector.open({ kind: "startup" })).rejects.toThrow(`./${script} daemon restart`);
 	await connector.dispose();
-	const prefix = windows ? ["powershell.exe", "-NoProfile", "-File"] : ["bash"];
+	const prefix = windows ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] : ["bash"];
 	const wrapper = fileURLToPath(new URL(`../../../${script}`, import.meta.url));
-	const info = { id: "dev-session", cwd, sessionDir, defaultSessionDir: false, projectTrusted: true, persisted: true };
+	const command = `${prefix.join(" ")} '${wrapper.replaceAll("'", windows ? "''" : "'\\''")}'`;
+	const manager = await SessionManager.create(cwd, sessionDir, { id: "dev-session" });
+	const ref = manager.getSessionRef()!;
+	try {
+		await manager.logWriter.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
+	} finally {
+		await manager.closePersistence();
+	}
+	expect(await unavailableWorktreeMessage(ref)).toContain(`${command} --fork dev-session`);
+	expect(new ConversationLockedError(ref.sessionId, "another_process").message).toContain(
+		`${command} --session dev-session`,
+	);
+	const info = { id: ref.sessionId, cwd, sessionDir, defaultSessionDir: false, projectTrusted: true, persisted: true };
 	expect(programResumeOf({ info, settings: { profile: "work" }, token: "test" })).toEqual({
 		type: "report",
 		resume: {
@@ -114,6 +168,40 @@ it("directs a protocol mismatch to the development launcher and restores from th
 			argv: [...prefix, wrapper, "--profile", "work", "--session-dir", sessionDir, "--session", info.id],
 		},
 	});
+});
+
+it("offers a launcher usable in another folder after declining reconnect in the current folder", async () => {
+	const harness = await createDaemonHarness();
+	const { agentDir, workspacePath: cwd } = harness;
+	const sessionDir = join(agentDir, "dev", "sessions");
+	const connector = new DaemonConnector({
+		agentDir,
+		sessionDir,
+		spawn: { cwd, persist: true, config: {}, env: {}, session: {} },
+	});
+	try {
+		const folder = join(cwd, "original");
+		mkdirSync(folder);
+		const manager = await SessionManager.create(folder, sessionDir);
+		const sessionId = manager.getSessionId();
+		try {
+			await manager.logWriter.appendMessage({ role: "user", content: "saved", timestamp: Date.now() });
+		} finally {
+			await manager.closePersistence();
+		}
+		renameSync(folder, `${folder}-moved`);
+		const launcher = process.platform === "win32" ? "volt-test.ps1" : "volt-test.sh";
+		const path = fileURLToPath(new URL(`../../../${launcher}`, import.meta.url));
+		await expect(
+			connector.open(
+				{ kind: "session", sessionId, resume: true },
+				{ askHostRequest: async () => ({ confirmed: false }) },
+			),
+		).rejects.toThrow(`${path.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}' -r`);
+	} finally {
+		await connector.dispose();
+		await harness.dispose();
+	}
 });
 
 it.each(["darwin", "linux"] as const)("isolates %s service definitions and service commands", async (platform) => {

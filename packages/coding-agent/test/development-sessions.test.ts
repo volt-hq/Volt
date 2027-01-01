@@ -12,6 +12,7 @@ import { getDefaultSessionDirPath, SessionManager } from "../src/core/session-ma
 import { auditLsp } from "../src/core/session-store/lsp-audit.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { decideTuiSessionStore } from "../src/daemon/worker/conversation-factory.ts";
+import { programResumeOf } from "../src/modes/interactive/program-resume.ts";
 import { createCliDirs } from "./cli-process.ts";
 import { developmentCliEnv } from "./fixtures/development-cli.ts";
 
@@ -119,7 +120,39 @@ it("uses only the requested store or dev history in print mode, and respects --n
 	run(["--no-session"]);
 	expect(existsSync(store)).toBe(false);
 	run(["--session-id", "development"]);
-	expect(await SessionManager.findForResume(store, "development")).toBeDefined();
+	const ref = await SessionManager.findForResume(store, "development");
+	if (!ref) throw new Error("Missing development session");
+	const update = programResumeOf({
+		info: {
+			id: ref.sessionId,
+			cwd,
+			sessionDir: store,
+			defaultSessionDir: true,
+			projectTrusted: true,
+			persisted: true,
+		},
+		settings: { profile: "" },
+		token: "test",
+	});
+	if (update.type !== "report") throw new Error("Missing resume command");
+	// Run the terminal's argv from the project without a shell. Print mode avoids needing a terminal.
+	const [program, ...args] = update.resume.argv;
+	const resumed = spawnSync(program, [...args, "--approve", "-p", "again"], {
+		env,
+		cwd: update.resume.cwd,
+		encoding: "utf8",
+		timeout: 25_000,
+	});
+	expect(resumed.status, resumed.error?.message ?? resumed.stderr).toBe(0);
+	expect(resumed.stdout).toContain("Faux reply to: again");
+	const log = await SessionManager.openReadOnly(ref);
+	try {
+		expect(log.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user")).toHaveLength(
+			2,
+		);
+	} finally {
+		await log.closePersistence();
+	}
 	for (const path of ignored) expect(existsSync(path)).toBe(false);
 	run(["--session-dir", join(agentDir, "sessions"), "--session-id", "explicit"]);
 	expect(await SessionManager.findForResume(join(agentDir, "sessions"), "explicit")).toBeDefined();

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, vi } from "vitest";
@@ -17,7 +17,13 @@ import { developmentCliEnv } from "./fixtures/development-cli.ts";
 const checkout = fileURLToPath(new URL("../../../", import.meta.url));
 const bash = ["bash", join(checkout, "volt-test.sh").replaceAll("\\", "/")];
 const windows = process.platform === "win32";
-const powershell = [windows ? "powershell.exe" : "pwsh", "-NoProfile", "-File", join(checkout, "volt-test.ps1")];
+const powershell = [
+	windows ? "powershell.exe" : "pwsh",
+	"-NoProfile",
+	...(windows ? ["-ExecutionPolicy", "Bypass"] : []),
+	"-File",
+	join(checkout, "volt-test.ps1"),
+];
 
 function runtime(dir: string, cwd: string, env: NodeJS.ProcessEnv, launcher: string[]) {
 	const daemon = join(dir, "daemon");
@@ -106,6 +112,19 @@ it("serves installed and development conversations independently with live share
 	for (const file of ["dark.json", "light.json"]) {
 		copyFileSync(join(sourceDir, "src", "core", "theme", file), join(themes, file));
 	}
+	// A second source tree with the same version. Record the processes that actually load its CLI.
+	const alternate = join(testPackageDir(), "checkout B");
+	const alternatePackage = join(alternate, "packages", "coding-agent");
+	cpSync(join(sourceDir, "src"), join(alternatePackage, "src"), { recursive: true });
+	cpSync(join(sourceDir, native), join(alternatePackage, native), { recursive: true });
+	copyFileSync(join(sourceDir, "package.json"), join(alternatePackage, "package.json"));
+	copyFileSync(join(checkout, "volt-test.sh"), join(alternate, "volt-test.sh"));
+	const marker = join(root, "checkout-b-pids");
+	appendFileSync(
+		join(alternatePackage, "src", "cli.ts"),
+		`\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(marker)}, process.pid + "\\n");\n`,
+	);
+	const alternateLauncher = ["bash", join(alternate, "volt-test.sh").replaceAll("\\", "/")];
 	const installed = runtime(agentDir, projectDir, env, [process.execPath, join(bundle, "cli.js")]);
 	const hasPowerShell = windows || spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { env }).status === 0;
 	const dev = runtime(join(agentDir, "dev"), projectDir, env, hasPowerShell ? powershell : bash);
@@ -116,7 +135,7 @@ it("serves installed and development conversations independently with live share
 		const second = dev.instance();
 		expect(second.pid).not.toBe(first.pid);
 		expect(second.socketPath).not.toBe(first.socketPath);
-		const status = dev.command("status", bash);
+		const status = dev.command("status", alternateLauncher);
 		expect(status).toContain(`pid: ${second.pid}`);
 		expect(status).toContain("Development daemon");
 		expect(status).toContain(`${windows ? "./volt-test.ps1" : "./volt-test.sh"} daemon restart`);
@@ -153,8 +172,14 @@ it("serves installed and development conversations independently with live share
 		}
 
 		await dev.detach();
-		dev.command("restart", bash);
-		expect(dev.instance().pid).not.toBe(second.pid);
+		dev.command("restart", alternateLauncher);
+		const replacement = dev.instance();
+		expect(replacement.pid).not.toBe(second.pid);
+		const switched = await dev.open(source.id);
+		await switched.reply("after checkout switch");
+		const loaded = readFileSync(marker, "utf8").trim().split(/\r?\n/).map(Number);
+		expect(loaded).toContain(replacement.pid);
+		expect(loaded).toContain(switched.workerPid);
 		await normal.reply("after dev restart");
 		await dev.stop();
 		await normal.reply("after dev stop");

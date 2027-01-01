@@ -633,7 +633,21 @@ export function getCliCommand(): string {
 export function getResumeLauncher(): string[] {
 	if (!isDevelopmentRuntime) return [APP_NAME];
 	const script = resolve(__dirname, "../../..", getCliCommand());
-	return process.platform === "win32" ? ["powershell.exe", "-NoProfile", "-File", script] : ["bash", script];
+	return process.platform === "win32"
+		? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
+		: ["bash", script];
+}
+
+/** Quote one path for PowerShell on Windows or a POSIX shell elsewhere. */
+export function quoteCliPath(path: string): string {
+	return `'${path.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'`;
+}
+
+/** Recovery commands that must run in the user's project, not in the Volt checkout. */
+export function getProjectCliCommand(): string {
+	if (!isDevelopmentRuntime) return APP_NAME;
+	const launcher = getResumeLauncher();
+	return `${launcher.slice(0, -1).join(" ")} ${quoteCliPath(launcher.at(-1)!)}`;
 }
 
 /** Get path to user's custom themes directory */
