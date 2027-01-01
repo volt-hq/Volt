@@ -1,16 +1,30 @@
 /**
  * The reviews the Review screen's tests show: work items as a client folds them, durable runs, their results and
- * findings. Each builder gives a valid value and takes what a test changes.
+ * findings. Each builder gives a valid value and takes what a test changes. `FakeReviewBackend` is a host the
+ * screen can be driven against, which the offline fixture script also mounts.
  */
 
-import type { ClientWorkItem, ReviewUsageSummary } from "@hansjm10/volt-protocol";
+import {
+	type ClientWorkItem,
+	INTENT_SCHEMAS,
+	type IntentOption,
+	type ReviewUsageSummary,
+	type RpcCatalogModel,
+	type RpcReviewEngine,
+} from "@hansjm10/volt-protocol";
+import { type IntentCommand, type IntentCommandValue, readCommandHints } from "../src/client/intent-command.ts";
+import type { ReviewEngineStart } from "../src/client/review-engine-command.ts";
 import type {
 	ReviewFiles,
 	ReviewFinding,
+	ReviewFindingOutcome,
 	ReviewResult,
 	ReviewRunDescriptor,
+	ReviewScreenBackend,
+	ReviewSettingsSummary,
+	ReviewStarted,
 } from "../src/modes/interactive/components/review-screen-backend.ts";
-import type { WorkItemView } from "../src/modes/interactive/components/work-inspector.ts";
+import type { WorkItemView, WorkOutputTail } from "../src/modes/interactive/components/work-inspector.ts";
 
 /** The time the tests read the clock at. */
 export const NOW = 1_800_000_000_000;
@@ -173,4 +187,163 @@ export function reviewResult(runId: string, overrides: Partial<ReviewResult> = {
 		},
 		...overrides,
 	};
+}
+
+/** `/review`'s grammar as the host's catalog declares it. */
+export function reviewCommand(): IntentCommand {
+	const command = readCommandHints(
+		JSON.parse(JSON.stringify(INTENT_SCHEMAS.review.input)) as Record<string, unknown>,
+		{
+			name: "review",
+			localKeywords: [{ word: "tools", description: "Choose the auxiliary tools reviews may use" }],
+		},
+	);
+	if (!command) throw new Error("The review intent declares no command");
+	return command;
+}
+
+/**
+ * A host for the Review screen that answers from what a test sets and keeps what it was asked. A started or rerun
+ * review joins `views` as running work; a test moves it on by changing `views`, `runList` and `results`, then
+ * calling `changed()`.
+ */
+export class FakeReviewBackend implements ReviewScreenBackend {
+	/** The grammar, or why the host has none. */
+	command: IntentCommand | Error = reviewCommand();
+	engineList: RpcReviewEngine[] = [];
+	modelList: RpcCatalogModel[] = [];
+	summary: ReviewSettingsSummary = { models: { review: null, verifier: null }, tools: [] };
+	/** What the host offers for a field, by the typed prefix. */
+	offered: Record<string, (prefix: string) => readonly IntentOption[] | Promise<readonly IntentOption[]>> = {};
+	remembered: Record<string, Record<string, IntentCommandValue>> = {};
+	views: WorkItemView[] = [];
+	runList: ReviewRunDescriptor[] = [];
+	readonly results = new Map<string, ReviewResult>();
+	readonly fileLists = new Map<string, ReviewFiles>();
+	readonly tails = new Map<string, WorkOutputTail>();
+	/** Configured tools the next start runs without. */
+	omittedTools: string[] = [];
+	/** Why the host refuses the next start, rerun, cancel or outcome. */
+	refusal: string | undefined;
+	/** The rerun's confirmation was declined: nothing starts. */
+	rerunDeclined = false;
+
+	readonly started: ReviewEngineStart[] = [];
+	readonly cancelled: string[] = [];
+	readonly reruns: Array<{ runId: string; mode: "incremental" | "full" }> = [];
+	readonly outcomes: Array<{ runId: string; findingId: string; outcome: ReviewFindingOutcome }> = [];
+	readonly completionsAsked: Array<{ field: string; prefix: string }> = [];
+	readonly resultsRead: string[] = [];
+	private readonly listeners = new Set<() => void>();
+	private nextRun = 1;
+
+	/** Tell the screen the conversation's work changed. */
+	changed(): void {
+		for (const listener of [...this.listeners]) listener();
+	}
+
+	get subscribers(): number {
+		return this.listeners.size;
+	}
+
+	async loadCommand(): Promise<IntentCommand> {
+		if (this.command instanceof Error) throw this.command;
+		return this.command;
+	}
+
+	async engines(): Promise<readonly RpcReviewEngine[]> {
+		return this.engineList;
+	}
+
+	async completions(field: string, prefix = ""): Promise<readonly IntentOption[]> {
+		this.completionsAsked.push({ field, prefix });
+		return (await this.offered[field]?.(prefix)) ?? [];
+	}
+
+	async models(): Promise<readonly RpcCatalogModel[]> {
+		return this.modelList;
+	}
+
+	async settings(): Promise<ReviewSettingsSummary> {
+		return this.summary;
+	}
+
+	lastOptions(engine: string): Record<string, IntentCommandValue> {
+		return { ...this.remembered[engine] };
+	}
+
+	rememberOptions(engine: string, values: Readonly<Record<string, IntentCommandValue>>): void {
+		this.remembered[engine] = { ...values };
+	}
+
+	work(): readonly WorkItemView[] {
+		return this.views.filter((view) => view.item.kind === "review");
+	}
+
+	subscribe(listener: () => void): () => void {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+
+	outputTail(workId: string): WorkOutputTail | undefined {
+		return this.tails.get(workId);
+	}
+
+	async runs(): Promise<readonly ReviewRunDescriptor[]> {
+		return this.runList;
+	}
+
+	async result(runId: string): Promise<ReviewResult> {
+		this.resultsRead.push(runId);
+		const result = this.results.get(runId);
+		if (!result) throw new Error(`Unknown durable review run: ${runId}`);
+		return result;
+	}
+
+	async files(runId: string): Promise<ReviewFiles | undefined> {
+		return this.fileLists.get(runId);
+	}
+
+	async start(start: ReviewEngineStart): Promise<ReviewStarted> {
+		this.started.push(start);
+		return { workId: this.begin(), omittedTools: this.omittedTools };
+	}
+
+	async cancel(workId: string): Promise<void> {
+		this.refuse();
+		this.cancelled.push(workId);
+	}
+
+	async rerun(runId: string, mode: "incremental" | "full"): Promise<string | undefined> {
+		this.reruns.push({ runId, mode });
+		return this.rerunDeclined ? undefined : this.begin();
+	}
+
+	async recordOutcome(runId: string, findingId: string, outcome: ReviewFindingOutcome): Promise<void> {
+		this.refuse();
+		this.outcomes.push({ runId, findingId, outcome });
+		const result = this.results.get(runId);
+		if (!result?.findings) return;
+		this.results.set(runId, {
+			...result,
+			findings: result.findings.map((finding) =>
+				finding.id === findingId ? { ...finding, status: outcome.status } : finding,
+			),
+		});
+	}
+
+	private refuse(): void {
+		if (this.refusal !== undefined) throw new Error(this.refusal);
+	}
+
+	/** A review the host took: running work the conversation lists at once. */
+	private begin(): string {
+		this.refuse();
+		const workId = `started-${this.nextRun++}`;
+		this.views = [reviewView(reviewItem(workId, { startedOrdinal: 100 + this.nextRun })), ...this.views];
+		this.changed();
+		return workId;
+	}
 }

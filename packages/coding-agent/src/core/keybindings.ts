@@ -61,6 +61,10 @@ export interface AppKeybindings {
 	"app.models.reorderUp": true;
 	"app.models.reorderDown": true;
 	"app.reviewTools.toggle": true;
+	"app.review.settings": true;
+	"app.review.output": true;
+	"app.review.rerun": true;
+	"app.review.dismiss": true;
 	"app.remote.pair": true;
 	"app.remote.refresh": true;
 	"app.remote.keepAwake": true;
@@ -228,6 +232,22 @@ export const KEYBINDINGS = {
 	"app.reviewTools.toggle": {
 		defaultKeys: "space",
 		description: "Toggle review tool selection",
+	},
+	"app.review.settings": {
+		defaultKeys: "s",
+		description: "Open the review settings from /review",
+	},
+	"app.review.output": {
+		defaultKeys: "o",
+		description: "Show a review's output or its files in /review",
+	},
+	"app.review.rerun": {
+		defaultKeys: "r",
+		description: "Review the selected review's target again in /review",
+	},
+	"app.review.dismiss": {
+		defaultKeys: "d",
+		description: "Dismiss or restore the selected finding in /review",
 	},
 	"app.remote.pair": {
 		defaultKeys: "p",

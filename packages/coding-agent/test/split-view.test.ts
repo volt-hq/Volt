@@ -214,6 +214,29 @@ describe("SplitViewController layout", () => {
 		expect(fixture.view.getState().layout).toBe("narrow");
 	});
 
+	test("keeps a badge near its label on a rail shown alone, as far out as the view asks", () => {
+		const badgeColumn = (narrowBadgeSpan?: number): number => {
+			const view = new SplitViewController({
+				requestRender: () => {},
+				...(narrowBadgeSpan === undefined ? {} : { narrowBadgeSpan }),
+				model: {
+					title: () => "Things",
+					badge: () => ({ text: "", tone: "muted" }),
+					railRows: () => [{ key: "e0", text: "Entity", badge: "ready" }],
+					detailPane: () => new RowListPane({ rows: () => [{ text: "About it" }], requestRender: () => {} }),
+					actions: () => [],
+					onClose: () => {},
+				},
+			});
+			const row = plain(view.render(90, 12, false)).find((line) => line.includes("Entity"))!;
+			return row.indexOf("ready") + "ready".length;
+		};
+		// The row starts after the border and a space; its badge ends at the span, or at the row's end.
+		expect(badgeColumn()).toBe(2 + 48);
+		expect(badgeColumn(60)).toBe(2 + 60);
+		expect(badgeColumn(Number.POSITIVE_INFINITY)).toBe(2 + 86);
+	});
+
 	test("keeps every frame inside the terminal, with and without a border", () => {
 		const fixture = createFixture();
 		fixture.model.notice = { pending: "Working on something that takes a while" };

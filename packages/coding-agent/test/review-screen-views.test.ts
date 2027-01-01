@@ -824,6 +824,8 @@ describe("the settings a new review runs with", () => {
 		]);
 		expect(drawn(reviewSettingsNodes({ tools: [] }, "uncommitted"))).toContain("Models: unavailable");
 		expect(drawn(reviewSettingsNodes(undefined, ""))).toEqual(["", "COMMAND", "/review"]);
+		expect(drawn(reviewSettingsNodes(undefined, undefined))).toEqual([]);
+		expect(drawn(reviewSettingsNodes({ tools: [] }, undefined))).not.toContain("COMMAND");
 	});
 });
 

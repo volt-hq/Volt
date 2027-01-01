@@ -210,6 +210,28 @@ export function reviewBadge(entry: ReviewEntry, now: number): { text: string; to
 	return count === 0 ? { text: "no findings", tone: "success" } : { text: plural(count, "finding"), tone: "warning" };
 }
 
+/** A review for the corner of its inspector: `running · 2m 14s`, `complete · 3 findings`, or how it ended. */
+export function reviewStatusBadge(entry: ReviewEntry, now: number): { text: string; tone: RowTone } {
+	const state = reviewState(entry);
+	const badge = reviewBadge(entry, now);
+	if (state === "running") return { text: badge.text === state ? state : `running · ${badge.text}`, tone: badge.tone };
+	// A run whose findings were not counted is only `complete`.
+	if (state === "completed" && badge.text !== "complete")
+		return { text: `complete · ${badge.text}`, tone: badge.tone };
+	return badge;
+}
+
+/**
+ * The estimate in a running review's accounting, as the built-in review sends it (`reviewUsageDetail`). Undefined
+ * for an engine's own detail, and before the review made a request.
+ */
+export function liveReviewEstimate(entry: ReviewEntry): string | undefined {
+	const detail = entry.work ? workProgress(entry.work).detail : undefined;
+	if (detail?.type !== "keyValue" || detail.key !== "review-usage") return undefined;
+	const value = detail.items.find((item) => item.key === "estimate")?.value;
+	return typeof value === "string" && value !== "unavailable" ? sanitizeTerminalText(value) : undefined;
+}
+
 /**
  * The rail of the review list: the targets a new review can be of, each with the parameter chosen for it, then
  * the conversation's reviews.
@@ -761,7 +783,11 @@ export function usageDetailNodes(result: ReviewResult): UiNode[] {
 }
 
 /** The settings a new review runs with that its form does not ask for, and where the command line names them. */
-export function reviewSettingsNodes(settings: ReviewSettingsSummary | undefined, command: string): UiNode[] {
+export function reviewSettingsNodes(
+	settings: ReviewSettingsSummary | undefined,
+	/** What follows `/review` for the same review; undefined while the host's grammar is not read. */
+	command: string | undefined,
+): UiNode[] {
 	const models = settings?.models;
 	const items =
 		settings === undefined
@@ -794,7 +820,11 @@ export function reviewSettingsNodes(settings: ReviewSettingsSummary | undefined,
 					...section("settings", "FROM REVIEW SETTINGS"),
 					{ type: "keyValue" as const, key: "settings:values", items },
 				]),
-		...section("command", "COMMAND"),
-		text("command:text", `/review ${sanitizeTerminalText(command)}`.trimEnd(), "info"),
+		...(command === undefined
+			? []
+			: [
+					...section("command", "COMMAND"),
+					text("command:text", `/review ${sanitizeTerminalText(command)}`.trimEnd(), "info"),
+				]),
 	];
 }

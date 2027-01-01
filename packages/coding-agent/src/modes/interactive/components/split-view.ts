@@ -35,6 +35,7 @@ import { primaryKeyText } from "./keybinding-hints.ts";
 
 const DEFAULT_WIDE_MIN_WIDTH = 100;
 const DEFAULT_RAIL_WIDTH = 34;
+const DEFAULT_NARROW_BADGE_SPAN = 48;
 const WHEEL_ROWS = 3;
 /** Rows kept in view below a focused row, for the description a form draws under its focused field. */
 const FOCUS_LOOKAHEAD = 2;
@@ -111,6 +112,11 @@ export interface SplitViewOptions {
 	readonly wideMinWidth?: number;
 	/** The rail's columns in the wide layout. The default is 34. */
 	readonly railWidth?: number;
+	/**
+	 * How far from a rail row's start its badge may sit while the rail shows alone, so that a short label and its
+	 * badge stay together on a long row. The default is 48; a rail of long labels asks for more.
+	 */
+	readonly narrowBadgeSpan?: number;
 	/** The entity selected first. The default is the first the rail lists. */
 	readonly initialKey?: string;
 }
@@ -125,6 +131,7 @@ export class SplitViewController {
 	private readonly requestRender: () => void;
 	private readonly wideMinWidth: number;
 	private readonly railWidth: number;
+	private readonly narrowBadgeSpan: number;
 	private readonly railWindow = new ListWindow();
 
 	private selectedKey = "";
@@ -145,6 +152,7 @@ export class SplitViewController {
 		this.requestRender = options.requestRender;
 		this.wideMinWidth = options.wideMinWidth ?? DEFAULT_WIDE_MIN_WIDTH;
 		this.railWidth = options.railWidth ?? DEFAULT_RAIL_WIDTH;
+		this.narrowBadgeSpan = options.narrowBadgeSpan ?? DEFAULT_NARROW_BADGE_SPAN;
 		this.awaitedKey = options.initialKey;
 		this.lastRailWidth = this.railWidth;
 	}
@@ -264,7 +272,13 @@ export class SplitViewController {
 			// Keep at least three rail rows under a notice, however short the terminal.
 			const notice = this.noticeRows(contentWidth).slice(0, Math.max(0, bodyHeight - 3));
 			this.lastRailTopRow = 1 + notice.length;
-			const railFrame = this.renderRail(railRows, contentWidth, Math.max(1, bodyHeight - notice.length), true, 48);
+			const railFrame = this.renderRail(
+				railRows,
+				contentWidth,
+				Math.max(1, bodyHeight - notice.length),
+				true,
+				this.narrowBadgeSpan,
+			);
 			return wrapBorderedFrame({
 				width,
 				height,
