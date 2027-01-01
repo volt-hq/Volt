@@ -470,6 +470,7 @@ export default function mobileBuildMcpExtension(
 	const client = new MobileBuildMcpClient(volt.settings.workflows);
 	const registered = new Set<string>();
 
+	// Runs each time a conversation is opened again, so only a failure is worth a notice.
 	volt.on("session_start", async (_event, ctx) => {
 		try {
 			const tools = await client.listTools(ctx.cwd);
@@ -478,10 +479,6 @@ export default function mobileBuildMcpExtension(
 				registered.add(tool.name);
 				volt.registerTool(createToolDefinition(client, tool));
 			}
-			ctx.ui.notify(
-				`MobileBuildMCP registered ${tools.length} native Volt tools.`,
-				"info",
-			);
 		} catch (error) {
 			ctx.ui.notify(
 				`MobileBuildMCP tools unavailable: ${error instanceof Error ? error.message : String(error)}`,
