@@ -7,7 +7,7 @@
  * other review ends with.
  */
 
-import type { ExtensionSettingsValues } from "@hansjm10/volt-protocol";
+import type { ExtensionSettingsValues, WorkProgress } from "@hansjm10/volt-protocol";
 import type { AgentSession } from "./agent-session.ts";
 import {
 	checkReviewPreparation,
@@ -26,6 +26,7 @@ import {
 } from "./review.ts";
 import { type ReviewEngineDeclaration, ReviewStartError, resolveReviewEngineParameters } from "./review-engine.ts";
 import { runEngineReview } from "./review-engine-run.ts";
+import { reviewProgressSteps } from "./review-presentation.ts";
 import { publishReviewFiles, reviewWorkInput } from "./review-work.ts";
 import type { WorkExecutor } from "./work/registry.ts";
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
@@ -274,16 +275,24 @@ async function startReviewAt(
 			const stopCapture = (): void => capture.abort(ctx.signal.reason);
 			ctx.signal.addEventListener("abort", stopCapture, { once: true });
 			if (ctx.signal.aborted) stopCapture();
+			// The built-in pipeline lists its stages beside each step of the capture. An engine reports its own progress.
+			let capturing: WorkProgress = engine === undefined ? { steps: reviewProgressSteps("snapshot") } : {};
 			let prepared: PreparedReviewWorkflow;
 			try {
 				prepared = await pipeline.prepare({
 					...preparation,
 					check,
 					signal: capture.signal,
-					onProgress: (text) => ctx.progress({ text }),
+					onProgress: (text) => {
+						capturing = { ...capturing, text };
+						ctx.progress(capturing);
+					},
 				});
 			} catch (error) {
 				if (ctx.signal.aborted) return { outcome: "cancelled" };
+				if (engine === undefined) {
+					ctx.checkpoint({ ...capturing, steps: reviewProgressSteps("snapshot", { failed: true }) });
+				}
 				// Unlike what `execute` throws, this is already fit for a remote device to read.
 				return { outcome: "failed", error: error instanceof Error ? error.message : String(error) };
 			} finally {

@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
-import type { ReviewUsageAccounting, UiNode } from "@hansjm10/volt-protocol";
+import type { ReviewUsageAccounting, UiNode, WorkProgressStep } from "@hansjm10/volt-protocol";
 import type { ParsedReview, ReviewFinding, ReviewLocation } from "./review-report.ts";
 import type { ReviewRunRecord } from "./review-state.ts";
 import { parseReviewUsage } from "./review-usage.ts";
@@ -242,28 +242,83 @@ export function formatReviewUsage(value: unknown, expanded: boolean): string {
 	return lines.join("  \n");
 }
 
+/** The built-in pipeline's stages, in the order a review goes through them. */
+export type ReviewStage = "snapshot" | "discovery" | "verification" | "report";
+
+const REVIEW_STAGES: readonly { readonly key: ReviewStage; readonly label: string }[] = [
+	{ key: "snapshot", label: "Snapshot" },
+	{ key: "discovery", label: "Discovery" },
+	{ key: "verification", label: "Verification" },
+	{ key: "report", label: "Report" },
+];
+
+/**
+ * A review's stages as the steps of its work progress: those before `stage` done, those after it pending, and
+ * `stage` itself active, or failed when the review stopped in it. A follow-up round returns to an earlier stage,
+ * so the ones after it are pending again. `finished` is past the last stage: the report counts as skipped unless
+ * a presentation pass wrote it.
+ */
+export function reviewProgressSteps(
+	stage: ReviewStage | "finished",
+	state: { readonly failed?: boolean; readonly presented?: boolean } = {},
+): WorkProgressStep[] {
+	const at = stage === "finished" ? REVIEW_STAGES.length : REVIEW_STAGES.findIndex(({ key }) => key === stage);
+	return REVIEW_STAGES.map(({ key, label }, index) => ({
+		key,
+		label,
+		status:
+			index > at
+				? "pending"
+				: index === at
+					? state.failed
+						? "failed"
+						: "active"
+					: key === "report" && !state.presented
+						? "skipped"
+						: "done",
+	}));
+}
+
+/** A token count in at most four characters, as the footer writes its own: 950, 9.2k, 184k, 1.1M. */
+function compactCount(count: number): string {
+	if (count < 1_000) return String(count);
+	const unit = count < 999_500 ? "k" : "M";
+	const value = count / (unit === "k" ? 1_000 : 1_000_000);
+	return `${value < 9.95 ? value.toFixed(1) : Math.round(value)}${unit}`;
+}
+
+/** A review's accounting in short, as its live detail and a finished review's summary show it. */
+export interface ReviewUsageBrief {
+	/** Request attempts, and those still pending: `12 (1 pending)`. */
+	readonly requests: string;
+	/** `184k in · 9.2k out · 1.1M cached`, or `unavailable`. Cache writes stay in the full accounting. */
+	readonly tokens: string;
+	/** The model-priced estimate in USD: `≈ $0.41`, or `unavailable`. */
+	readonly estimate: string;
+}
+
+export function reviewUsageBrief(summary: ReviewUsageAccounting["summary"]): ReviewUsageBrief {
+	const { requests, pendingRequests, tokens, estimatedCost } = summary;
+	const cost = estimatedCost?.total;
+	return {
+		requests: pendingRequests > 0 ? `${requests} (${pendingRequests} pending)` : String(requests),
+		tokens: tokens
+			? `${compactCount(tokens.input)} in · ${compactCount(tokens.output)} out · ${compactCount(tokens.cacheRead)} cached`
+			: "unavailable",
+		estimate: cost === undefined ? "unavailable" : cost > 0 && cost < 0.005 ? "≈ <$0.01" : `≈ $${cost.toFixed(2)}`,
+	};
+}
+
 /** A running review's accounting so far, as its work detail: request, token, and estimate totals. */
 export function reviewUsageDetail(usage: ReviewUsageAccounting): UiNode {
-	const { summary } = usage;
-	const tokens = summary.tokens;
-	const estimate = summary.estimatedCost;
+	const brief = reviewUsageBrief(usage.summary);
 	return {
 		type: "keyValue",
 		key: "review-usage",
 		items: [
-			{ key: "requests", label: "Requests", value: `${summary.requests} (${summary.pendingRequests} pending)` },
-			{
-				key: "tokens",
-				label: "Tokens",
-				value: tokens
-					? `${tokens.input} input, ${tokens.output} output, ${tokens.cacheRead} cache read, ${tokens.cacheWrite} cache write`
-					: "unavailable",
-			},
-			{
-				key: "estimate",
-				label: "Model-priced estimate",
-				value: estimate ? `$${estimate.total.toFixed(6)} USD` : "unavailable",
-			},
+			{ key: "requests", label: "Requests", value: brief.requests },
+			{ key: "tokens", label: "Tokens", value: brief.tokens },
+			{ key: "estimate", label: "Model-priced estimate", value: brief.estimate },
 		],
 	};
 }

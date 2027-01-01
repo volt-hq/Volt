@@ -318,10 +318,7 @@ describe("#409 initial review accounting", () => {
 			"Verification pass",
 		]);
 		expect(recorded.checkpoints.every((checkpoint) => checkpoint.detail?.key === "review-usage")).toBe(true);
-		expect(recorded.checkpoints.map((checkpoint) => requestsOf(checkpoint.detail))).toEqual([
-			"0 (0 pending)",
-			"1 (0 pending)",
-		]);
+		expect(recorded.checkpoints.map((checkpoint) => requestsOf(checkpoint.detail))).toEqual(["0", "1"]);
 		// Live progress carries the accounting as it changes, and tool names without their arguments.
 		expect(recorded.progress.some((entry) => requestsOf(entry.detail) === "1 (1 pending)")).toBe(true);
 		expect(recorded.progress.at(-1)?.progress.text).toBe("Finalizing verified findings");
