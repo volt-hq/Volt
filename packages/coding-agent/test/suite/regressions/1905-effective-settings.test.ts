@@ -139,11 +139,18 @@ async function row(tui: TuiModeFixture, label: string, value: string, ...feedbac
 	let screen = "";
 	await vi.waitFor(async () => {
 		screen = await renderedScreen(tui);
-		const selectedLine = screen.split("\n").find((line) => line.includes("› "));
-		const detailCell = selectedLine
-			?.split("│")
-			.map((cell) => cell.trim())
-			.find((cell) => cell.startsWith("› "));
+		let detailCell: string | undefined;
+		for (const line of screen.split("\n")) {
+			if (!line.includes("› ")) continue;
+			const candidate = line
+				.split("│")
+				.map((cell) => cell.trim())
+				.find((cell) => cell.startsWith("› "));
+			if (candidate) {
+				detailCell = candidate;
+				break;
+			}
+		}
 		expect(detailCell?.replace(/ +/g, " ")).toBe(`› ${label} ${formatExpectedBadge(label, value)}`);
 		expect(screen).not.toContain(`Checking ${label}`);
 		for (const text of feedback) expect(screen).toContain(text);

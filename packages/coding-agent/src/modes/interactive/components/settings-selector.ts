@@ -112,12 +112,14 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private issuedOrder = 0;
 	private lastWarningsReadback = 0;
 	private themeBeforePreview: string | undefined;
+	private activePreviewTheme: string | undefined;
 
 	private selectedCategory: SettingsCategoryFilter = "all";
 	private focusedPane: "rail" | "detail" = "detail";
 	private drilledFromRail = false;
 	private selectedSettingId: string;
 	private activePicker: PickerModalController | undefined;
+	private activePickerSettingId: string | undefined;
 
 	private hasFocus = false;
 	private unsubscribeAnimation: (() => void) | undefined;
@@ -139,8 +141,22 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		this.records = buildSettingRecords(config, callbacks, {
 			readTheme: (settings) => this.themeBeforePreview ?? settings.currentTheme,
 			commitTheme: (value) => {
-				this.releaseThemePreview();
-				callbacks.onThemeChange(value);
+				if (this.activePickerSettingId === "theme" && this.activePreviewTheme !== undefined) {
+					const previewing = this.activePreviewTheme;
+					this.releaseThemePreview();
+					callbacks.onThemeChange(value);
+					this.themeBeforePreview = getCurrentThemeName() ?? value;
+					this.activePreviewTheme = previewing;
+					callbacks.onThemePreview?.(previewing);
+					return;
+				}
+				const restore = this.releaseThemePreview();
+				try {
+					callbacks.onThemeChange(value);
+				} catch (error) {
+					if (restore !== undefined) callbacks.onThemePreview?.(restore);
+					throw error;
+				}
 			},
 			getActiveThemeName: () => getCurrentThemeName(),
 			getPickerCurrentThemeLabel: (record) => this.themeBeforePreview ?? getCurrentThemeName() ?? record.effective,
@@ -152,6 +168,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					this.themeBeforePreview =
 						currentLoaded ?? (config.availableThemes.includes(fallback) ? fallback : undefined);
 				}
+				this.activePreviewTheme = value;
 				callbacks.onThemePreview?.(value);
 			},
 			cancelThemePreview: () => {
@@ -177,6 +194,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	releaseThemePreview(): string | undefined {
 		const restore = this.themeBeforePreview;
 		this.themeBeforePreview = undefined;
+		this.activePreviewTheme = undefined;
 		return restore;
 	}
 
@@ -185,9 +203,9 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const themeRecord = this.records.find((candidate) => candidate.def.id === "theme");
 		if (!themeRecord) return;
 		themeRecord.effective = themeName;
-		if (themeRecord.issued === 0) {
+		themeRecord.accepted = { order: themeRecord.accepted.order, value: themeName };
+		if (!themeRecord.checking) {
 			themeRecord.choiceBase = themeName;
-			themeRecord.accepted.value = themeName;
 		}
 	}
 
@@ -224,6 +242,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	}
 
 	private allowActionInput(): boolean {
+		if (this.disposed) return false;
 		if (this.callbacks.allowAction) return this.callbacks.allowAction();
 		if (!this.callbacks.allowInput) return true;
 		const confirmKey = getKeybindings().getKeys("tui.select.confirm")[0];
@@ -231,10 +250,20 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	}
 
 	private allowCancelInput(): boolean {
+		if (this.disposed) return false;
 		if (this.callbacks.allowCancel) return this.callbacks.allowCancel();
 		if (!this.callbacks.allowInput) return true;
 		const cancelKey = getKeybindings().getKeys("tui.select.cancel")[0];
 		return cancelKey === undefined ? true : this.callbacks.allowInput(cancelKey) !== false;
+	}
+
+	private feedSearchInput(data: string): void {
+		this.searchInput.handleInput(data);
+		const raw = this.searchInput.getValue();
+		const clean = sanitizeTerminalText(raw);
+		if (clean !== raw) {
+			this.searchInput.setValue(clean);
+		}
 	}
 
 	private get searchQuery(): string {
@@ -299,15 +328,19 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	// ============================================================================
 
 	handleInput(data: string): void {
+		if (this.disposed) return;
 		if (this.callbacks.allowInput?.(data) === false) return;
+
+		const kb = getKeybindings();
+		const isCancel = kb.matches(data, "tui.select.cancel");
+		if (isCancel ? !this.allowCancelInput() : !this.allowActionInput()) return;
 
 		if (this.activePicker) {
 			this.activePicker.handleInput(data);
 			return;
 		}
 
-		const kb = getKeybindings();
-		if (kb.matches(data, "tui.select.cancel")) {
+		if (isCancel) {
 			this.handleBackOrClose();
 			return;
 		}
@@ -375,7 +408,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				return;
 			}
 			// Always-ready type-to-search: typing from the category rail focuses the search/detail pane.
-			this.searchInput.handleInput(data);
+			this.feedSearchInput(data);
 			if (this.searchInput.getValue() !== prevValue) {
 				this.focusedPane = "detail";
 				this.drilledFromRail = false;
@@ -431,7 +464,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			return;
 		}
 
-		this.searchInput.handleInput(data);
+		this.feedSearchInput(data);
 		if (this.searchInput.getValue() !== rawSearch) {
 			this.onSearchValueChanged(rawSearch);
 			this.requestRender();
@@ -655,6 +688,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 		const closePicker = () => {
 			this.activePicker = undefined;
+			this.activePickerSettingId = undefined;
 			this.syncSearchFocus();
 		};
 
@@ -669,8 +703,6 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			if (!this.allowActionInput()) return;
 			closePicker();
 			this.submitEdit(record, value);
-			// Release any unconsumed theme preview if `submitEdit` did not run synchronously.
-			control.onCancelPicker?.();
 			this.requestRender();
 		};
 
@@ -683,14 +715,17 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			};
 		}
 
+		this.activePickerSettingId = record.def.id;
 		this.activePicker = new PickerModalController({
 			selectList,
+			items: options,
 			itemCount: options.length,
 			title: `Settings › ${control.pickerTitle}`,
-			rightLabel: control.getRightLabel ? control.getRightLabel(record) : `Current: ${record.effective}`,
+			rightLabel: () => (control.getRightLabel ? control.getRightLabel(record) : `Current: ${record.effective}`),
 			cancelLabel: "Back",
 			confirmLabel: "Select",
 			allowAction: () => this.allowActionInput(),
+			allowCancel: () => this.allowCancelInput(),
 			onConfirm: () => {
 				const item = selectList.getSelectedItem();
 				if (item) confirmSelection(item.value);
@@ -735,6 +770,10 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				}
 				if (order === record.issued) {
 					record.refused = !saved;
+					if (!saved && record.def.id === "theme" && this.activePickerSettingId !== "theme") {
+						const restore = this.releaseThemePreview();
+						if (restore !== undefined) this.callbacks.onThemePreview?.(restore);
+					}
 				}
 				if (record.refused) {
 					record.choiceBase = record.accepted.value;
@@ -743,6 +782,11 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			cancelCheck: () => {
 				if (order === record.issued) {
 					record.checking = false;
+					record.choiceBase = record.accepted.value;
+					if (record.def.id === "theme" && this.activePickerSettingId !== "theme") {
+						const restore = this.releaseThemePreview();
+						if (restore !== undefined) this.callbacks.onThemePreview?.(restore);
+					}
 				}
 				this.syncAnimationSubscription();
 			},
@@ -771,13 +815,13 @@ export class SettingsSelectorComponent implements Component, Focusable {
 								: snapshot
 									? row.def.read(snapshot)
 									: row.effective;
-					if (snapshot && value !== undefined && row.def.id === "context-tokens") {
-						row.dynamicChoices = contextWarningChoices(snapshot.warnings, row.accepted.value);
-					}
 					// Until a sibling warning row has its own edits, update its base from the latest verified snapshot.
 					if (row.issued === 0 && snapshot && value !== undefined) {
 						row.choiceBase = value;
 						row.accepted.value = value;
+					}
+					if (snapshot && value !== undefined && row.def.id === "context-tokens") {
+						row.dynamicChoices = contextWarningChoices(snapshot.warnings, row.accepted.value);
 					}
 					row.effective = value ?? "unverified";
 				}
@@ -794,13 +838,22 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const safeWidth = Math.max(1, Math.floor(width));
 		const safeHeight = Math.max(1, Math.min(MAX_DIALOG_HEIGHT, Math.floor(this.getTerminalRows())));
 		const tiny = safeWidth < 40 || safeHeight < 14;
+		const isTiny = tiny || safeWidth < 12 || safeHeight < 5;
+		const nextLayoutMode: "wide" | "narrow" | "tiny" = isTiny
+			? "tiny"
+			: safeWidth >= WIDE_SPLIT_MIN_WIDTH
+				? "wide"
+				: "narrow";
+		if (nextLayoutMode === "wide") {
+			this.drilledFromRail = false;
+		} else if (this.lastLayoutMode === "wide" && this.focusedPane === "detail" && this.selectedCategory !== "all") {
+			this.drilledFromRail = true;
+		}
+		this.lastLayoutMode = nextLayoutMode;
 
 		if (this.activePicker) {
 			return this.activePicker.render(safeWidth, safeHeight, tiny);
 		}
-
-		const isTiny = tiny || safeWidth < 12 || safeHeight < 5;
-		this.lastLayoutMode = isTiny ? "tiny" : safeWidth >= WIDE_SPLIT_MIN_WIDTH ? "wide" : "narrow";
 
 		const matches = this.searchMatchingRecords();
 		const visible = this.visibleRecords(matches);
@@ -850,7 +903,8 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		this.lastRailRows = railRows;
 		this.lastRailPageSize = bodyHeight;
 
-		const railFrame = renderRowListFrame({
+		const actionAllowed = this.allowActionInput();
+		const rawRailFrame = renderRowListFrame({
 			rows: railRows,
 			width: railWidth,
 			height: bodyHeight,
@@ -864,6 +918,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				this.requestRender();
 			},
 		});
+		const railFrame = actionAllowed ? rawRailFrame : createRenderFrame(rawRailFrame.lines, rawRailFrame.images);
 
 		const detailFrame = this.renderDetailPaneFrame(detailWidth, bodyHeight, 1, visible, selected);
 		const splitBody = joinSideBySideFrames(
@@ -906,7 +961,8 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			this.lastRailRows = railRows;
 			this.lastRailPageSize = bodyHeight;
 
-			const railFrame = renderRowListFrame({
+			const actionAllowed = this.allowActionInput();
+			const rawRailFrame = renderRowListFrame({
 				rows: railRows,
 				width: contentWidth,
 				height: bodyHeight,
@@ -921,6 +977,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					this.requestRender();
 				},
 			});
+			const railFrame = actionAllowed ? rawRailFrame : createRenderFrame(rawRailFrame.lines, rawRailFrame.images);
 
 			const right = this.headerRightLabel(matches.length);
 			return wrapBorderedFrame({
@@ -936,9 +993,13 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		}
 
 		const detailFrame = this.renderDetailPaneFrame(contentWidth, bodyHeight, 1, visible, selected);
-		const right = this.drilledFromRail
-			? { text: "← Back", tone: "muted" as RowTone }
-			: this.headerRightLabel(visible.length);
+		const right =
+			this.drilledFromRail && this.searchQuery.length === 0
+				? {
+						text: this.config.activeProfile ? `profile: ${this.config.activeProfile} · ← Back` : "← Back",
+						tone: "muted" as RowTone,
+					}
+				: this.headerRightLabel(visible.length);
 		const title = this.selectedCategory === "all" ? "Settings" : `Settings › ${this.selectedCategory}`;
 		return wrapBorderedFrame({
 			width,
@@ -983,8 +1044,9 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private renderSearchBarFrame(width: number, showInlineHint: boolean): RenderFrame {
 		const rawValue = this.searchInput.getValue();
 		const activeInput = this.searchInput.focused;
+		const actionAllowed = this.allowActionInput();
 		const attachFocusClick = (frame: RenderFrame, spanWidth: number): RenderFrame => {
-			if (this.focusedPane === "detail" || spanWidth <= 0) return frame;
+			if (!actionAllowed || this.focusedPane === "detail" || spanWidth <= 0) return frame;
 			const buttons: InlineButton[] = [
 				{
 					x: 0,
@@ -994,6 +1056,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					onPress: () => {
 						if (!this.allowActionInput()) return;
 						this.focusedPane = "detail";
+						this.drilledFromRail = false;
 						this.syncSearchFocus();
 						this.requestRender();
 					},
@@ -1019,7 +1082,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		}
 
 		if (width >= 28) {
-			const clearButton = makeFooterButton("", "Clear", () => this.clearSearch());
+			const clearButton = makeFooterButton("", "Clear", actionAllowed ? () => this.clearSearch() : undefined);
 			const clearWidth = visibleWidth(clearButton.text);
 			const inputWidth = Math.max(6, width - clearWidth - 2);
 			const inputLine = activeInput
@@ -1125,22 +1188,24 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const safeFeedback = selected.feedback ? sanitizeStyledTerminalText(selected.feedback) : undefined;
 		if (safeFeedback) {
 			const wrappedFeedback = wrapTextWithAnsi(safeFeedback, wrapCols);
-			for (let i = 0; i < wrappedFeedback.length; i++) {
-				if (lines.length >= inspectorRows) {
-					const hasMore = i < wrappedFeedback.length;
-					if (hasMore && lines.length > 0) {
-						lines[lines.length - 1] =
-							`${truncateToWidth(lines[lines.length - 1]!, Math.max(1, width - 2), "…")}\x1b[0m`;
-					}
-					break;
-				}
-				lines.push(`${truncateToWidth(`  ${wrappedFeedback[i]!}`, width, "")}\x1b[0m`);
+			const maxFeedbackRows = Math.max(0, inspectorRows - lines.length);
+			const shownCount = Math.min(wrappedFeedback.length, maxFeedbackRows);
+			for (let i = 0; i < shownCount; i++) {
+				const hasMore = i === shownCount - 1 && wrappedFeedback.length > shownCount;
+				const segment = hasMore ? truncateToWidth(`${wrappedFeedback[i]!}…`, wrapCols, "…") : wrappedFeedback[i]!;
+				lines.push(`${truncateToWidth(`  ${segment}`, width, "")}\x1b[0m`);
 			}
 		}
 		if (!safeFeedback || lines.length < inspectorRows) {
-			for (const line of wrapTextWithAnsi(sanitizeTerminalText(selected.def.description), wrapCols)) {
-				if (lines.length >= inspectorRows) break;
-				lines.push(truncateToWidth(`  ${theme.fg("muted", sanitizeText(line))}`, width, ""));
+			const descLines = wrapTextWithAnsi(sanitizeTerminalText(selected.def.description), wrapCols);
+			const maxDescRows = Math.max(0, inspectorRows - lines.length);
+			const shownDesc = Math.min(descLines.length, maxDescRows);
+			for (let i = 0; i < shownDesc; i++) {
+				const hasMore = i === shownDesc - 1 && descLines.length > shownDesc;
+				const segment = hasMore
+					? sanitizeText(truncateToWidth(`${descLines[i]!}…`, wrapCols, "…"))
+					: sanitizeText(descLines[i]!);
+				lines.push(truncateToWidth(`  ${theme.fg("muted", segment)}`, width, ""));
 			}
 		}
 
@@ -1203,7 +1268,8 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			this.lastDetailRows = rows;
 			this.lastDetailPageSize = listHeight;
 
-			listFrame = renderRowListFrame({
+			const actionAllowed = this.allowActionInput();
+			const rawListFrame = renderRowListFrame({
 				rows,
 				width,
 				height: listHeight,
@@ -1228,6 +1294,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					}
 				},
 			});
+			listFrame = actionAllowed ? rawListFrame : createRenderFrame(rawListFrame.lines, rawListFrame.images);
 		}
 
 		const frames: RenderFrame[] = [searchFrame];
@@ -1247,28 +1314,42 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private renderFooter(width: number, tiny: boolean, selected: SettingRecord | undefined): RenderFrame {
 		const actionItems: InlineRowItem[] = [];
+		const actionAllowed = this.allowActionInput();
+		const cancelAllowed = this.allowCancelInput();
 		const paneSwitchKey =
 			primaryKeyText("tui.focus.next", { capitalize: true }) ||
 			primaryKeyText("tui.focus.previous", { capitalize: true });
 
 		if (this.focusedPane === "rail") {
 			actionItems.push(
-				makeFooterButton(primaryKeyText("tui.select.confirm", { capitalize: true }), "Open category", () => {
-					if (!this.allowActionInput()) return;
-					this.focusedPane = "detail";
-					this.drilledFromRail = this.lastLayoutMode !== "wide";
-					this.syncSearchFocus();
-					this.requestRender();
-				}),
+				makeFooterButton(
+					primaryKeyText("tui.select.confirm", { capitalize: true }),
+					"Open category",
+					actionAllowed
+						? () => {
+								if (!this.allowActionInput()) return;
+								this.focusedPane = "detail";
+								this.drilledFromRail = this.lastLayoutMode !== "wide";
+								this.syncSearchFocus();
+								this.requestRender();
+							}
+						: undefined,
+				),
 			);
 			actionItems.push(
-				makeFooterButton(paneSwitchKey, "Settings", () => {
-					if (!this.allowActionInput()) return;
-					this.focusedPane = "detail";
-					this.drilledFromRail = false;
-					this.syncSearchFocus();
-					this.requestRender();
-				}),
+				makeFooterButton(
+					paneSwitchKey,
+					"Settings",
+					actionAllowed
+						? () => {
+								if (!this.allowActionInput()) return;
+								this.focusedPane = "detail";
+								this.drilledFromRail = false;
+								this.syncSearchFocus();
+								this.requestRender();
+							}
+						: undefined,
+				),
 			);
 		} else {
 			if (selected) {
@@ -1278,37 +1359,55 @@ export class SettingsSelectorComponent implements Component, Focusable {
 							primaryKeyText("tui.select.toggle", { capitalize: true })) ||
 						primaryKeyText("tui.select.confirm", { capitalize: true });
 					actionItems.push(
-						makeFooterButton(toggleKey, "Toggle", () => {
-							if (!this.allowActionInput()) return;
-							this.activateRecord(selected);
-							this.requestRender();
-						}),
+						makeFooterButton(
+							toggleKey,
+							"Toggle",
+							actionAllowed
+								? () => {
+										if (!this.allowActionInput()) return;
+										this.activateRecord(selected);
+										this.requestRender();
+									}
+								: undefined,
+						),
 					);
 				} else {
 					actionItems.push(
-						makeFooterButton(primaryKeyText("tui.select.confirm", { capitalize: true }), "Choose…", () => {
-							if (!this.allowActionInput()) return;
-							this.activateRecord(selected);
-							this.requestRender();
-						}),
+						makeFooterButton(
+							primaryKeyText("tui.select.confirm", { capitalize: true }),
+							"Choose…",
+							actionAllowed
+								? () => {
+										if (!this.allowActionInput()) return;
+										this.activateRecord(selected);
+										this.requestRender();
+									}
+								: undefined,
+						),
 					);
 				}
 			}
 			actionItems.push(
-				makeFooterButton(paneSwitchKey, "Categories", () => {
-					if (!this.allowActionInput()) return;
-					this.focusedPane = "rail";
-					this.drilledFromRail = false;
-					this.syncSearchFocus();
-					this.requestRender();
-				}),
+				makeFooterButton(
+					paneSwitchKey,
+					"Categories",
+					actionAllowed
+						? () => {
+								if (!this.allowActionInput()) return;
+								this.focusedPane = "rail";
+								this.drilledFromRail = false;
+								this.syncSearchFocus();
+								this.requestRender();
+							}
+						: undefined,
+				),
 			);
 			if (this.searchInput.getValue().length > 0) {
 				actionItems.push(
 					makeFooterButton(
 						primaryKeyText("tui.editor.deleteToLineStart", { capitalize: true }),
 						"Clear filter",
-						() => this.clearSearch(),
+						actionAllowed ? () => this.clearSearch() : undefined,
 					),
 				);
 			}
@@ -1318,10 +1417,12 @@ export class SettingsSelectorComponent implements Component, Focusable {
 		const closeItem = makeFooterButton(
 			primaryKeyText("tui.select.cancel", { capitalize: true }),
 			isBack ? "Back" : "Close",
-			() => {
-				if (!this.allowCancelInput()) return;
-				this.handleBackOrClose();
-			},
+			cancelAllowed
+				? () => {
+						if (!this.allowCancelInput()) return;
+						this.handleBackOrClose();
+					}
+				: undefined,
 		);
 
 		return renderFooterFrame(actionItems, closeItem, width, tiny);

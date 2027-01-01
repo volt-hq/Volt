@@ -584,15 +584,21 @@ describe("SettingsSelectorComponent", () => {
 		expect(getCurrentThemeName()).toBe("light");
 
 		actionsAllowed = false;
-		const lockedFrame = selector.render(110);
+		const lockedPickerFrame = selector.render(110);
 		// Only the cancel button ("[ Ctrl+g Back ]") remains clickable; SelectList row hover/press buttons are omitted
-		const lockedButtons = getInlineButtons(lockedFrame);
-		expect(lockedButtons).toHaveLength(1);
+		expect(getInlineButtons(lockedPickerFrame)).toHaveLength(1);
+		// Direct keyboard navigation/confirm in PickerModalController is also blocked while allowAction is false
+		selector.handleInput(UP);
+		expect(getCurrentThemeName()).toBe("light");
 
 		// Rebound cancel key (Ctrl+G) unwinds picker and restores "dark" theme even while allowAction is false
 		selector.handleInput(CTRL_G);
 		expect(getCurrentThemeName()).toBe("dark");
 		expect(renderText(selector, 110)).toContain("Type to search");
+
+		// On the main screen, while allowAction is false, only the close button ("[ Ctrl+g Close ]") is registered
+		const lockedMainFrame = selector.render(110);
+		expect(getInlineButtons(lockedMainFrame)).toHaveLength(1);
 	});
 
 	test("strips non-SGR terminal escapes and BiDi overrides from profile, models, themes, and multi-line feedback without hover height jitter", () => {
@@ -617,15 +623,38 @@ describe("SettingsSelectorComponent", () => {
 			"true",
 			theme.fg(
 				"error",
-				"Line1 \x1b]52;c;clip\x07\x1b[2J\u202ehostile\nLine2 detail\nLine3 detail\nLine4 detail\nLine5 overflow",
+				"Line1 \x1b]52;c;clip\x07\x1b[2J\x1b[8m\u202ehostile\nLine2 detail\nLine3 detail\nLine4 detail\nLine5 overflow",
 			),
 		);
 
-		const wideRaw = selector.render(110).lines.join("\n");
+		const wideFrame = selector.render(110);
+		const wideRaw = wideFrame.lines.join("\n");
 		expect(wideRaw).not.toContain("\x1b]52");
 		expect(wideRaw).not.toContain("\x1b[2J");
+		expect(wideRaw).not.toContain("\x1b[8m");
 		expect(wideRaw).not.toMatch(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
 		expect(stripAnsi(wideRaw)).toContain("Line1 hostile");
+		expect(stripAnsi(wideRaw)).toContain("Line3 detail…");
+		expect(stripAnsi(wideRaw)).not.toContain("Line4 detail");
+
+		// Hovering another row updates inspector without changing outer dialog height (zero hover height jitter)
+		const hoverTarget = getInlineButtons(wideFrame).find((btn) =>
+			stripAnsi(wideFrame.lines[btn.y] ?? "")
+				.slice(btn.x, btn.x + btn.width)
+				.includes("Compact at"),
+		);
+		expect(hoverTarget?.onHover).toBeDefined();
+		hoverTarget?.onHover?.();
+		expect(selector.render(110).lines).toHaveLength(wideFrame.lines.length);
+		expect(renderText(selector, 110)).toContain("Compact at · Agent");
+
+		// Pasting terminal escapes + BiDi overrides into searchInput while detail is focused strips them immediately
+		selector.focused = true;
+		selector.handleInput("\x1b[200~theme\u202e\x1b]52;c;evil\x07\x1b[201~");
+		const pastedRaw = selector.render(110).lines.join("\n");
+		expect(pastedRaw).not.toContain("\x1b]52");
+		expect(pastedRaw).not.toMatch(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+		expect(stripAnsi(pastedRaw)).toContain("> theme");
 
 		// Short viewport (compactBannerLine) also sanitizes and collapses multi-line feedback with ellipsis
 		const shortSelector = new SettingsSelectorComponent(config, callbacks, 8);
@@ -750,5 +779,80 @@ describe("SettingsSelectorComponent", () => {
 		selector.handleInput(" ");
 		expect(onWarningsChange.mock.calls).toEqual([[{ anthropicExtraUsage: false }]]);
 		expect(selectedDetailCell(selector)).toBe("› Anthropic extra usage ○ Off");
+	});
+
+	test("handles deferred async theme commits without flash, wide/narrow resize transitions, and PageDown in pickers", () => {
+		let pendingEdit: SettingsEdit | undefined;
+		const onThemeChange = vi.fn((name: string) => setTheme(name, true));
+		const onThemePreview = vi.fn((name: string) => setTheme(name, true));
+		const onCancel = vi.fn();
+		const config = createConfig("default");
+		config.activeProfile = "work";
+		config.reviewModel = "   ";
+		config.promptCacheKeepAlive = { enabled: true, idleWindowMs: Math.round(0.29 * 60_000) };
+		config.availableModels = Array.from({ length: 16 }, (_, idx) => `faux/model-${idx + 1}`);
+
+		const callbacks: SettingsCallbacks = {
+			...createCallbacks(),
+			onEdit(edit) {
+				pendingEdit = edit;
+			},
+			onThemeChange,
+			onThemePreview,
+			onPromptCacheKeepAliveChange: () => {},
+			onCancel,
+		};
+
+		const selector = new SettingsSelectorComponent(config, callbacks, 26);
+
+		// Empty/whitespace reviewModel normalizes to "session model", and fractional keepalive avoids float drift
+		for (const ch of "Reviewmodel") selector.handleInput(ch);
+		expect(selectedDetailCell(selector, 110)).toBe("› Review model session model ▾");
+		selector.handleInput(ENTER);
+		// PageDown inside overflowing picker advances selection smoothly without wrapping
+		expect(renderText(selector, 110)).toContain("→ session model");
+		selector.handleInput(PAGE_DOWN);
+		expect(renderText(selector, 110)).not.toContain("→ session model");
+		selector.handleInput(ESC);
+		selector.handleInput(CTRL_U);
+
+		for (const ch of "Promptcache") selector.handleInput(ch);
+		expect(selectedDetailCell(selector, 110)).toBe("› Prompt cache keepalive 0.29 min idle ▾");
+		selector.handleInput(CTRL_U);
+
+		// Deferred async theme confirmation keeps previewed theme ("light") without flashing back to "dark"
+		for (const ch of "Theme") selector.handleInput(ch);
+		selector.handleInput(ENTER);
+		selector.handleInput(DOWN);
+		expect(getCurrentThemeName()).toBe("light");
+		onThemePreview.mockClear();
+		selector.handleInput(ENTER);
+		expect(getCurrentThemeName()).toBe("light");
+		expect(onThemePreview).not.toHaveBeenCalledWith("dark");
+
+		// If the in-flight theme edit is abandoned across a conversation move (cancelCheck), it rolls back cleanly
+		pendingEdit?.cancelCheck?.();
+		expect(getCurrentThemeName()).toBe("dark");
+		selector.handleInput(CTRL_U);
+
+		// Select category "Agent" in wide mode (110 cols), then resize to narrow (80 cols):
+		// Esc backs out to Categories (preserving profile header) instead of closing /settings
+		selector.render(110);
+		selector.handleInput(TAB);
+		selector.handleInput(DOWN); // Agent
+		selector.handleInput(ENTER);
+		expect(renderText(selector, 110)).toContain("Auto-compact");
+
+		const narrowDrilled = renderText(selector, 80);
+		expect(narrowDrilled).toContain("Settings › Agent");
+		expect(narrowDrilled).toContain("profile: work · ← Back");
+		selector.handleInput(ESC);
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(renderText(selector, 80)).toContain("Settings › Categories");
+
+		// Dispose blocks subsequent inputs cleanly
+		selector.dispose();
+		selector.handleInput(ESC);
+		expect(onCancel).not.toHaveBeenCalled();
 	});
 });

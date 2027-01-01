@@ -126,7 +126,7 @@ function formatKeepAliveMinutesLabel(minutes: number): string {
 
 function formatPromptCacheKeepAlive(config: PromptCacheKeepAliveConfig): string {
 	if (!config.enabled) return "off";
-	return formatKeepAliveMinutesLabel(config.idleWindowMs / 60_000);
+	return formatKeepAliveMinutesLabel(Math.round(config.idleWindowMs) / 60_000);
 }
 
 function describePromptCacheKeepAliveChoice(mode: "off" | number, label: string): string {
@@ -135,16 +135,39 @@ function describePromptCacheKeepAliveChoice(mode: "off" | number, label: string)
 	return `Keep refreshing prompt caches for ${label.replace(" idle", "")} after work finishes`;
 }
 
-function buildHttpIdleTimeoutChoices(configuredMs: number): { label: string; timeoutMs: number }[] {
+function parseHttpIdleTimeoutChoiceLabel(label: string): number | undefined {
+	for (const choice of HTTP_IDLE_TIMEOUT_CHOICES) {
+		if (choice.label === label) return choice.timeoutMs;
+	}
+	const secMatch = /^(\d+(?:\.\d+)?) sec$/.exec(label);
+	if (secMatch) {
+		const ms = Math.round(Number(secMatch[1]) * 1000);
+		if (Number.isFinite(ms) && ms >= 0) return ms;
+	}
+	return undefined;
+}
+
+function buildHttpIdleTimeoutChoices(
+	configuredMs: number,
+	extraLabels: readonly (string | undefined)[] = [],
+): { label: string; timeoutMs: number }[] {
 	const byTimeout = new Map<number, string>();
 	for (const choice of HTTP_IDLE_TIMEOUT_CHOICES) {
 		byTimeout.set(choice.timeoutMs, choice.label);
 	}
-	if (Number.isFinite(configuredMs) && configuredMs >= 0) {
-		const normalized = Math.floor(configuredMs);
-		if (!byTimeout.has(normalized)) {
-			byTimeout.set(normalized, formatHttpIdleTimeoutMs(normalized));
+	const addTimeoutMs = (rawMs: number) => {
+		if (Number.isFinite(rawMs) && rawMs >= 0) {
+			const normalized = Math.floor(rawMs);
+			if (!byTimeout.has(normalized)) {
+				byTimeout.set(normalized, formatHttpIdleTimeoutMs(normalized));
+			}
 		}
+	};
+	addTimeoutMs(configuredMs);
+	for (const extra of extraLabels) {
+		if (!extra || extra === "unverified") continue;
+		const parsed = parseHttpIdleTimeoutChoiceLabel(extra);
+		if (parsed !== undefined) addTimeoutMs(parsed);
 	}
 	return [...byTimeout.entries()]
 		.map(([timeoutMs, label]) => ({ label, timeoutMs }))
@@ -155,15 +178,32 @@ function buildHttpIdleTimeoutChoices(configuredMs: number): { label: string; tim
 		});
 }
 
+function parsePromptCacheKeepAliveLabel(label: string): "off" | number | undefined {
+	if (label === "off") return "off";
+	if (label === "while working") return 0;
+	const minMatch = /^(\d+(?:\.\d+)?) min idle$/.exec(label);
+	if (minMatch) {
+		const minutes = Number(minMatch[1]);
+		if (Number.isFinite(minutes) && minutes >= 0) return minutes;
+	}
+	return undefined;
+}
+
 function buildPromptCacheKeepAliveChoices(
 	config: PromptCacheKeepAliveConfig,
+	extraLabels: readonly (string | undefined)[] = [],
 ): { label: string; mode: "off" | number; description: string }[] {
 	const minuteSet = new Set<number>(PROMPT_CACHE_KEEPALIVE_MINUTE_PRESETS);
 	if (config.enabled) {
-		const configuredMinutes = config.idleWindowMs / 60_000;
+		const configuredMinutes = Math.round(config.idleWindowMs) / 60_000;
 		if (Number.isFinite(configuredMinutes) && configuredMinutes >= 0) {
 			minuteSet.add(configuredMinutes);
 		}
+	}
+	for (const extra of extraLabels) {
+		if (!extra || extra === "unverified") continue;
+		const parsed = parsePromptCacheKeepAliveLabel(extra);
+		if (typeof parsed === "number") minuteSet.add(parsed);
 	}
 	const sortedMinutes = [...minuteSet].sort((a, b) => a - b);
 	const choices: { label: string; mode: "off" | number; description: string }[] = [
@@ -355,18 +395,6 @@ export function buildSettingRecords(
 		? `How queued ${followUpKey} follow-up messages are delivered`
 		: "How queued follow-up messages are delivered";
 
-	let pendingWarning: Promise<void> | undefined;
-	const changeWarning = (patch: WarningSettings) => {
-		const write = async () => callbacks.onWarningsChange(patch);
-		const result = pendingWarning ? pendingWarning.then(write) : write();
-		// Report a refusal to its row, but let the next write proceed.
-		pendingWarning = result.catch(() => {});
-		return result;
-	};
-
-	const httpTimeoutChoices = buildHttpIdleTimeoutChoices(config.httpIdleTimeoutMs);
-	const httpTimeoutByLabel = new Map(httpTimeoutChoices.map((choice) => [choice.label, choice.timeoutMs] as const));
-
 	const defs: SettingDefinition[] = [
 		// ── Agent ──────────────────────────────────────────────────────────
 		{
@@ -384,15 +412,7 @@ export function buildSettingRecords(
 
 	if (config.currentModel) {
 		const modelName = config.currentModel;
-		const customThreshold =
-			Number.isFinite(config.compactionThresholdTokens) && config.compactionThresholdTokens >= 0
-				? Math.floor(config.compactionThresholdTokens)
-				: 0;
-		const thresholds = [
-			...new Set([0, 100_000, 150_000, 200_000, 250_000, 350_000, 500_000, 750_000, customThreshold]),
-		]
-			.sort((a, b) => a - b)
-			.map(formatCompactionThreshold);
+		const normalizeCompactionTokens = (raw: number) => (Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0);
 		defs.push({
 			id: "compact-at",
 			label: "Compact at",
@@ -404,17 +424,37 @@ export function buildSettingRecords(
 				kind: "picker",
 				pickerTitle: "Compact At",
 				pickerDescription: `Select auto-compaction token threshold for ${modelName}`,
-				getOptions: () =>
-					thresholds.map((choice) => ({
-						value: choice,
-						label: choice,
-						description:
-							choice === "default"
-								? `Use ${modelName}'s context window limit`
-								: `Compact at ${choice} context tokens`,
-					})),
+				getOptions: (record) => {
+					const tokenSet = new Set<number>([
+						0,
+						100_000,
+						150_000,
+						200_000,
+						250_000,
+						350_000,
+						500_000,
+						750_000,
+						normalizeCompactionTokens(config.compactionThresholdTokens),
+					]);
+					for (const extra of [record.accepted.value, record.effective]) {
+						if (!extra || extra === "unverified") continue;
+						const parsed = extra === "default" ? 0 : parseContextWarningTokens(extra);
+						if (Number.isFinite(parsed) && parsed >= 0) tokenSet.add(parsed);
+					}
+					return [...tokenSet]
+						.sort((a, b) => a - b)
+						.map(formatCompactionThreshold)
+						.map((choice) => ({
+							value: choice,
+							label: choice,
+							description:
+								choice === "default"
+									? `Use ${modelName}'s context window limit`
+									: `Compact at ${choice} context tokens`,
+						}));
+				},
 			},
-			read: (settings) => formatCompactionThreshold(settings.compactionThresholdTokens),
+			read: (settings) => formatCompactionThreshold(normalizeCompactionTokens(settings.compactionThresholdTokens)),
 			write: (value) =>
 				callbacks.onCompactionThresholdChange(value === "default" ? 0 : parseContextWarningTokens(value)),
 		});
@@ -485,7 +525,8 @@ export function buildSettingRecords(
 					const availableSet = new Set(config.availableModels);
 					const configuredCandidates = [config.reviewModel, record.accepted.value, record.effective];
 					const seenExtra = new Set<string>();
-					for (const candidate of configuredCandidates) {
+					for (const rawCandidate of configuredCandidates) {
+						const candidate = rawCandidate?.trim();
 						if (
 							candidate &&
 							candidate !== SESSION_MODEL_LABEL &&
@@ -507,7 +548,7 @@ export function buildSettingRecords(
 					return items;
 				},
 			},
-			read: (settings) => settings.reviewModel ?? SESSION_MODEL_LABEL,
+			read: (settings) => settings.reviewModel?.trim() || SESSION_MODEL_LABEL,
 			write: (value) => callbacks.onReviewModelChange(value === SESSION_MODEL_LABEL ? undefined : value),
 		},
 		{
@@ -611,32 +652,33 @@ export function buildSettingRecords(
 				kind: "picker",
 				pickerTitle: "HTTP Idle Timeout",
 				pickerDescription: "Maximum idle gap while waiting for HTTP headers or chunks",
-				getOptions: () =>
-					httpTimeoutChoices.map((choice) => ({
-						value: choice.label,
-						label: choice.label,
-						description:
-							choice.timeoutMs === 0
-								? "No idle timeout (recommended for slow local models)"
-								: `Abort stalled HTTP streams after ${choice.label} of inactivity`,
-					})),
+				getOptions: (record) =>
+					buildHttpIdleTimeoutChoices(config.httpIdleTimeoutMs, [record.accepted.value, record.effective]).map(
+						(choice) => ({
+							value: choice.label,
+							label: choice.label,
+							description:
+								choice.timeoutMs === 0
+									? "No idle timeout (recommended for slow local models)"
+									: `Abort stalled HTTP streams after ${choice.label} of inactivity`,
+						}),
+					),
 			},
-			read: (settings) => formatHttpIdleTimeoutMs(settings.httpIdleTimeoutMs),
+			read: (settings) =>
+				formatHttpIdleTimeoutMs(
+					Number.isFinite(settings.httpIdleTimeoutMs) && settings.httpIdleTimeoutMs >= 0
+						? Math.floor(settings.httpIdleTimeoutMs)
+						: 0,
+				),
 			write: (value) => {
-				const known = httpTimeoutByLabel.get(value);
-				if (known !== undefined) return callbacks.onHttpIdleTimeoutMsChange(known);
-				const secMatch = /^(\d+(?:\.\d+)?) sec$/.exec(value);
-				if (secMatch) {
-					const ms = Math.round(Number(secMatch[1]) * 1000);
-					if (Number.isFinite(ms) && ms >= 0) return callbacks.onHttpIdleTimeoutMsChange(ms);
-				}
+				const parsed = parseHttpIdleTimeoutChoiceLabel(value);
+				if (parsed !== undefined) return callbacks.onHttpIdleTimeoutMsChange(parsed);
 			},
 		},
 	);
 
 	if (callbacks.onPromptCacheKeepAliveChange && config.promptCacheKeepAlive) {
-		const keepAliveChoices = buildPromptCacheKeepAliveChoices(config.promptCacheKeepAlive);
-		const keepAliveByLabel = new Map(keepAliveChoices.map((choice) => [choice.label, choice.mode] as const));
+		const initialKeepAlive = config.promptCacheKeepAlive;
 		defs.push({
 			id: "prompt-cache-keepalive",
 			label: "Prompt cache keepalive",
@@ -649,17 +691,19 @@ export function buildSettingRecords(
 				kind: "picker",
 				pickerTitle: "Prompt Cache Keepalive",
 				pickerDescription: "How long supported prompt caches stay warm after work finishes",
-				getOptions: () =>
-					keepAliveChoices.map((choice) => ({
-						value: choice.label,
-						label: choice.label,
-						description: choice.description,
-					})),
+				getOptions: (record) =>
+					buildPromptCacheKeepAliveChoices(initialKeepAlive, [record.accepted.value, record.effective]).map(
+						(choice) => ({
+							value: choice.label,
+							label: choice.label,
+							description: choice.description,
+						}),
+					),
 			},
 			read: (settings) =>
 				settings.promptCacheKeepAlive ? formatPromptCacheKeepAlive(settings.promptCacheKeepAlive) : "off",
 			write: (value) => {
-				const mode = keepAliveByLabel.get(value);
+				const mode = parsePromptCacheKeepAliveLabel(value);
 				if (mode !== undefined) return callbacks.onPromptCacheKeepAliveChange?.(mode);
 			},
 		});
@@ -1106,7 +1150,7 @@ export function buildSettingRecords(
 			list: "warnings",
 			control: { kind: "toggle" },
 			read: ({ warnings }) => String(warnings.anthropicExtraUsage ?? true),
-			write: (value) => changeWarning({ anthropicExtraUsage: value === "true" }),
+			write: (value) => callbacks.onWarningsChange({ anthropicExtraUsage: value === "true" }),
 		},
 		{
 			id: "context-tokens",
@@ -1132,7 +1176,7 @@ export function buildSettingRecords(
 					),
 			},
 			read: ({ warnings }) => formatContextWarningTokens(normalizeContextWarningTokens(warnings.contextTokens)),
-			write: (value) => changeWarning({ contextTokens: parseContextWarningTokens(value) }),
+			write: (value) => callbacks.onWarningsChange({ contextTokens: parseContextWarningTokens(value) }),
 		},
 	);
 

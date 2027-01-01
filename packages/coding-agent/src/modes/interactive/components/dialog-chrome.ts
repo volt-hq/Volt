@@ -17,6 +17,7 @@ import {
 	padRenderFrameRows,
 	prefixRenderFrame,
 	type RenderFrame,
+	type SelectItem,
 	type SelectList,
 	sanitizeText,
 	sliceRenderFrame,
@@ -60,24 +61,53 @@ export function currentSpinnerFrame(): string {
 	return LOADER_FRAMES[Math.floor(performance.now() / LOADER_INTERVAL_MS) % LOADER_FRAMES.length]!;
 }
 
-/** Strip terminal escape sequences (CSI/OSC/DCS/APC), control chars, and BiDi overrides/marks. */
+/** Strip terminal escape sequences (CSI/OSC/DCS/APC), control chars, lone surrogates, and BiDi overrides/marks. */
 export function sanitizeTerminalText(text: string): string {
-	return sanitizeText(text).replace(BIDI_OVERRIDE_CHARACTERS, "").replace(/\r?\n/g, " ");
+	return sanitizeText(text.toWellFormed().replace(/\r\n?/g, "\n"))
+		.replace(BIDI_OVERRIDE_CHARACTERS, "")
+		.replace(/[\n\u2028\u2029]+/g, " ");
+}
+
+function stripConcealSgr(sgr: string): string {
+	const inner = sgr.slice(2, -1);
+	if (!inner || !inner.includes("8")) return sgr;
+	const parts = inner.split(";");
+	const out: string[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const code = parts[i]!;
+		if ((code === "38" || code === "48" || code === "58") && parts[i + 1] === "5") {
+			out.push(code, parts[i + 1]!);
+			if (parts[i + 2] !== undefined) out.push(parts[i + 2]!);
+			i += 2;
+		} else if ((code === "38" || code === "48" || code === "58") && parts[i + 1] === "2") {
+			for (let k = 0; k < 5 && i + k < parts.length; k++) out.push(parts[i + k]!);
+			i += 4;
+		} else if (code !== "8" && !code.startsWith("8:")) {
+			out.push(code);
+		}
+	}
+	return out.length === 0 ? "" : `\x1b[${out.join(";")}m`;
 }
 
 /**
  * Sanitize pre-styled feedback text while preserving valid SGR color sequences (`\x1b[...m`) and `\n`.
- * Strips non-SGR escape sequences (OSC/CSI/DCS/APC), C0/C1 control characters, and BiDi overrides.
+ * Strips non-SGR escape sequences (OSC/CSI/DCS/APC), conceal SGR (`8`), C0/C1 control characters, lone surrogates, and BiDi overrides.
  */
 export function sanitizeStyledTerminalText(text: string): string {
-	const parts = text.replace(/\r\n?/g, "\n").split(SGR_SEQUENCE_SPLIT);
+	const parts = text
+		.toWellFormed()
+		.replace(/\r\n?|[\u2028\u2029]/g, "\n")
+		.split(SGR_SEQUENCE_SPLIT);
 	let hasSgr = false;
 	let out = "";
 	for (let i = 0; i < parts.length; i++) {
 		const part = parts[i]!;
 		if (i % 2 === 1) {
-			hasSgr = true;
-			out += part;
+			const safeSgr = stripConcealSgr(part);
+			if (safeSgr.length > 0) {
+				hasSgr = true;
+				out += safeSgr;
+			}
 		} else if (part.length > 0) {
 			out += sanitizeText(part).replace(BIDI_OVERRIDE_CHARACTERS, "");
 		}
@@ -85,8 +115,9 @@ export function sanitizeStyledTerminalText(text: string): string {
 	return hasSgr ? `${out}\x1b[0m` : out;
 }
 
-export function makeFooterButton(key: string, label: string, onPress: () => void): InlineRowItem {
+export function makeFooterButton(key: string, label: string, onPress?: () => void): InlineRowItem {
 	const text = key ? keyBracketButton(key, label) : formatBracketButton(theme, label);
+	if (!onPress) return { text };
 	return {
 		text,
 		hoverStyle: pillHoverStyle,
@@ -121,7 +152,7 @@ export function renderFooterFrame(
 	return sliceRenderFrame(wrapInlineRows([closeItem, ...actionItems], width, rowOptions), 0, 2);
 }
 
-export function expandWrappedRows(rows: readonly DisplayRow[], width: number): DisplayRow[] {
+export function expandWrappedRows(rows: readonly DisplayRow[], width: number, maxBadgeSpan?: number): DisplayRow[] {
 	const baseWrapWidth = Math.max(1, width - 2);
 	const expanded: DisplayRow[] = [];
 	for (const row of rows) {
@@ -131,10 +162,12 @@ export function expandWrappedRows(rows: readonly DisplayRow[], width: number): D
 		}
 		const safeText = sanitizeTerminalText(row.text);
 		if (row.badge && width >= 18) {
+			const span = maxBadgeSpan !== undefined ? Math.min(width, maxBadgeSpan) : width;
 			const safeBadge = sanitizeTerminalText(row.badge);
-			const maxBadgeCols = Math.max(4, Math.floor(width * 0.42));
-			const badgeWidth = Math.min(visibleWidth(safeBadge), maxBadgeCols);
-			const firstLineWidth = Math.max(1, width - badgeWidth - 3);
+			const maxBadgeCols = Math.max(4, Math.floor(span * 0.42));
+			const fittedBadge = sanitizeText(truncateToWidth(safeBadge, maxBadgeCols, "…"));
+			const badgeWidth = visibleWidth(fittedBadge);
+			const firstLineWidth = Math.max(1, span - badgeWidth - 3);
 			const firstPass = wrapTextWithAnsi(safeText, firstLineWidth);
 			if (firstPass.length <= 1) {
 				expanded.push({ ...row, text: firstPass[0] ?? "" });
@@ -260,6 +293,44 @@ export function renderRowListFrame(options: {
 	return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
 }
 
+function clipFrameToBox(frame: RenderFrame, maxWidth: number): RenderFrame {
+	const safeMaxWidth = Math.max(0, Math.floor(maxWidth));
+	const rowCount = frame.lines.length;
+	const images = frame.images.filter(
+		(image) =>
+			image.columns > 0 &&
+			image.left >= 0 &&
+			image.left + image.columns <= safeMaxWidth &&
+			image.top >= 0 &&
+			image.top < rowCount,
+	);
+	const rawButtons = getInlineButtons(frame);
+	const buttons: InlineButton[] = [];
+	for (const button of rawButtons) {
+		if (button.y < 0 || button.y >= rowCount) continue;
+		const start = Math.max(0, button.x);
+		const end = Math.min(safeMaxWidth, button.x + button.width);
+		if (end <= start) continue;
+		const leftTrim = start - button.x;
+		const rightTrim = button.x + button.width - end;
+		const inset = button.hoverInset;
+		const hoverInset = inset
+			? {
+					left: Math.max(0, inset.left - leftTrim),
+					right: Math.max(0, inset.right - rightTrim),
+				}
+			: undefined;
+		buttons.push({
+			...button,
+			x: start,
+			width: end - start,
+			...(hoverInset ? { hoverInset } : {}),
+		});
+	}
+	const clipped = images.length === frame.images.length ? frame : createRenderFrame(frame.lines, images);
+	return buttons.length > 0 || rawButtons.length > 0 ? withInlineButtons(clipped, buttons) : clipped;
+}
+
 /**
  * Join two pre-rendered column frames side-by-side with a fixed divider string, translating
  * right-column `InlineButton`s and `ImagePlacement`s directly without ephemeral `HStack` re-parsing.
@@ -271,24 +342,26 @@ export function joinSideBySideFrames(
 	rightFrame: RenderFrame,
 	rightWidth: number,
 ): RenderFrame {
+	const clippedLeft = clipFrameToBox(leftFrame, leftWidth);
+	const clippedRight = clipFrameToBox(rightFrame, rightWidth);
 	const dividerCols = visibleWidth(dividerText);
 	const rightOffset = leftWidth + dividerCols;
-	const rowCount = Math.max(leftFrame.lines.length, rightFrame.lines.length);
+	const rowCount = Math.max(clippedLeft.lines.length, clippedRight.lines.length);
 	const lines: string[] = [];
 	for (let row = 0; row < rowCount; row++) {
-		const leftLine = truncateToWidth(leftFrame.lines[row] ?? "", leftWidth, "", true);
-		const rightLine = truncateToWidth(rightFrame.lines[row] ?? "", rightWidth, "");
-		lines.push(`${leftLine}\x1b[0m${dividerText}${rightLine}\x1b[0m`);
+		const leftLine = truncateToWidth(clippedLeft.lines[row] ?? "", leftWidth, "", true);
+		const rightLine = truncateToWidth(clippedRight.lines[row] ?? "", rightWidth, "");
+		lines.push(`${leftLine}\x1b[0m${dividerText}\x1b[0m${rightLine}\x1b[0m`);
 	}
 	const images: ImagePlacement[] = [];
-	for (const image of leftFrame.images) images.push({ ...image });
-	for (const image of rightFrame.images) images.push({ ...image, left: image.left + rightOffset });
+	for (const image of clippedLeft.images) images.push({ ...image });
+	for (const image of clippedRight.images) images.push({ ...image, left: image.left + rightOffset });
 	const buttons: InlineButton[] = [];
-	for (const button of getInlineButtons(leftFrame)) {
-		if (button.y < rowCount) buttons.push(button);
+	for (const button of getInlineButtons(clippedLeft)) {
+		buttons.push(button);
 	}
-	for (const button of getInlineButtons(rightFrame)) {
-		if (button.y < rowCount) buttons.push({ ...button, x: button.x + rightOffset });
+	for (const button of getInlineButtons(clippedRight)) {
+		buttons.push({ ...button, x: button.x + rightOffset });
 	}
 	const frame = createRenderFrame(lines, images);
 	return buttons.length > 0 ? withInlineButtons(frame, buttons) : frame;
@@ -329,15 +402,22 @@ export function wrapBorderedFrame(options: {
 		const headerFrame = createRenderFrame([truncateToWidth(rawHeader, safeWidth, "")]);
 		if (safeHeight === 1) return headerFrame;
 
-		const clampedFooter = mapRenderFrameLines(
-			sliceRenderFrame(footerFrame, 0, Math.min(footerFrame.lines.length, safeHeight - 1)),
-			(line) => truncateToWidth(line, safeWidth, ""),
+		const clampedFooter = clipFrameToBox(
+			mapRenderFrameLines(
+				sliceRenderFrame(footerFrame, 0, Math.min(footerFrame.lines.length, safeHeight - 1)),
+				(line) => truncateToWidth(line, safeWidth, ""),
+			),
+			safeWidth,
 		);
 		const bodyHeight = Math.max(0, safeHeight - 1 - clampedFooter.lines.length);
 		const clampedBody =
 			bodyHeight > 0
-				? mapRenderFrameLines(padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight), (line) =>
-						truncateToWidth(line, safeWidth, ""),
+				? clipFrameToBox(
+						mapRenderFrameLines(
+							padFrameToHeight(sliceRenderFrame(bodyFrame, 0, bodyHeight), bodyHeight),
+							(line) => truncateToWidth(line, safeWidth, ""),
+						),
+						safeWidth,
 					)
 				: createRenderFrame([]);
 		return sliceRenderFrame(concatRenderFrames([headerFrame, clampedBody, clampedFooter]), 0, safeHeight);
@@ -394,10 +474,12 @@ export function frameHorizontal(
 	border: (text: string) => string,
 	leftPadding = " ",
 ): RenderFrame {
-	const prefixed = prefixRenderFrame(frame, `${border("│")}${leftPadding}`);
+	const clipped = clipFrameToBox(frame, contentWidth);
+	const padCols = visibleWidth(leftPadding);
+	const prefixed = prefixRenderFrame(clipped, `${border("│")}${leftPadding}`);
 	return mapRenderFrameLines(prefixed, (line) =>
 		truncateToWidth(
-			`${truncateToWidth(line, 1 + leftPadding.length + contentWidth, "", true)} ${border("│")}`,
+			`${truncateToWidth(line, 1 + padCols + contentWidth, "", true)}\x1b[0m ${border("│")}`,
 			outerWidth,
 			"",
 		),
@@ -556,16 +638,36 @@ export class ConfirmDialogController {
 // Picker Modal Controller (backed by SelectList with dynamic setMaxVisible)
 // ============================================================================
 
+function sliceRowsWithEllipsis(rows: readonly DisplayRow[], maxRows: number, contentWidth: number): DisplayRow[] {
+	if (maxRows <= 0) return [];
+	if (rows.length <= maxRows) return [...rows];
+	const sliced = rows.slice(0, maxRows);
+	for (let i = sliced.length - 1; i >= 0; i--) {
+		const candidate = sliced[i]!;
+		if (candidate.text.length > 0) {
+			sliced[i] = {
+				...candidate,
+				text: sanitizeText(truncateToWidth(`${candidate.text}…`, Math.max(1, contentWidth - 2), "…")),
+			};
+			break;
+		}
+	}
+	return sliced;
+}
+
 export interface PickerModalOptions {
 	readonly selectList: SelectList;
+	readonly items?: readonly SelectItem[];
 	readonly itemCount: number;
 	readonly title: string;
-	readonly rightLabel: string;
+	readonly rightLabel: string | (() => string);
 	readonly cancelLabel: string;
 	readonly confirmLabel?: string;
 	readonly onConfirm?: () => void;
-	/** Guard pointer `onHover`/`onPress` on `SelectList` rows and `[ Select ]` during disconnects/moves. */
+	/** Guard non-cancel keyboard/wheel/pointer actions during disconnects/moves. */
 	readonly allowAction?: () => boolean;
+	/** Guard cancel/back keyboard/pointer actions when the dialog is already closed. */
+	readonly allowCancel?: () => boolean;
 	readonly introRows: readonly DisplayRow[];
 	readonly captionRows: readonly DisplayRow[] | (() => readonly DisplayRow[]);
 	/** Reserve a constant caption height below `SelectList` so hovering items never resizes `SelectList`. */
@@ -578,6 +680,7 @@ export interface PickerModalOptions {
 
 export class PickerModalController {
 	private readonly options: PickerModalOptions;
+	private lastMaxVisible = 1;
 
 	constructor(options: PickerModalOptions) {
 		this.options = options;
@@ -588,6 +691,31 @@ export class PickerModalController {
 	}
 
 	handleInput(data: string): void {
+		const kb = getKeybindings();
+		const isCancel = kb.matches(data, "tui.select.cancel");
+		if (isCancel ? this.options.allowCancel?.() === false : this.options.allowAction?.() === false) return;
+
+		const isPageUp = kb.matches(data, "tui.select.pageUp");
+		const isPageDown = kb.matches(data, "tui.select.pageDown");
+		if ((isPageUp || isPageDown) && this.options.items && this.options.items.length > 0) {
+			const current = this.options.selectList.getSelectedItem();
+			const currentIndex = current ? this.options.items.indexOf(current) : -1;
+			if (currentIndex !== -1) {
+				const step = Math.max(2, this.lastMaxVisible - 1);
+				const nextIndex = Math.max(
+					0,
+					Math.min(this.options.items.length - 1, currentIndex + (isPageDown ? step : -step)),
+				);
+				if (nextIndex !== currentIndex) {
+					this.options.selectList.setSelectedIndex(nextIndex);
+					const nextItem = this.options.selectList.getSelectedItem();
+					if (nextItem) this.options.selectList.onSelectionChange?.(nextItem);
+				}
+			}
+			this.options.requestRender();
+			return;
+		}
+
 		this.options.selectList.handleInput(data);
 		this.options.requestRender();
 	}
@@ -602,10 +730,11 @@ export class PickerModalController {
 		const prelimTiny = tiny || width < 12 || height < 5;
 		const prelimWidth = prelimTiny ? width : Math.max(1, width - 4);
 		const capitalizeKeys = Boolean(this.options.confirmLabel && this.options.onConfirm);
+		const cancelAllowed = this.options.allowCancel?.() !== false;
 		const cancelItem = makeFooterButton(
 			primaryKeyText("tui.select.cancel", { capitalize: capitalizeKeys }),
 			this.options.cancelLabel,
-			() => this.options.onCancel(),
+			cancelAllowed ? () => this.options.onCancel() : undefined,
 		);
 		const actionAllowed = this.options.allowAction?.() !== false;
 		const showConfirmButton = Boolean(actionAllowed && this.options.confirmLabel && this.options.onConfirm);
@@ -661,9 +790,11 @@ export class PickerModalController {
 				: this.options.captionRows;
 		const expandedCaption = expandWrappedRows(rawCaptions, contentWidth);
 		const fixedSlot = !hideCaption && this.options.captionSlotRows ? this.options.captionSlotRows : 0;
+		const clippedFixedCaption =
+			fixedSlot > 0 ? sliceRowsWithEllipsis(expandedCaption, fixedSlot, contentWidth) : expandedCaption;
 		const fullCaption: DisplayRow[] =
 			fixedSlot > 0
-				? Array.from({ length: fixedSlot }, (_, idx) => expandedCaption[idx] ?? { text: "" })
+				? Array.from({ length: fixedSlot }, (_, idx) => clippedFixedCaption[idx] ?? { text: "" })
 				: expandedCaption;
 		const minListBudget = this.options.itemCount > 1 && bodyHeight >= 2 ? 2 : 1;
 
@@ -675,15 +806,15 @@ export class PickerModalController {
 
 		let listBudget = bodyHeight - intro.length - (includeBlankAfterIntro ? 1 : 0) - caption.length;
 		if (listBudget < minListBudget && caption.length > 0) {
-			const trimmedCaption = caption[0]?.text === "" ? caption.slice(1) : caption;
+			const rawTrimmed = expandedCaption[0]?.text === "" ? expandedCaption.slice(1) : expandedCaption;
 			const maxCap = Math.max(0, bodyHeight - intro.length - minListBudget);
-			caption = trimmedCaption.slice(0, maxCap);
+			caption = sliceRowsWithEllipsis(rawTrimmed, maxCap, contentWidth);
 			includeBlankAfterIntro = false;
 			listBudget = bodyHeight - intro.length - caption.length;
 		}
 		if (listBudget < minListBudget && intro.length > 0) {
 			const maxIntro = Math.max(0, bodyHeight - minListBudget);
-			intro = intro.slice(0, maxIntro);
+			intro = sliceRowsWithEllipsis(intro, maxIntro, contentWidth);
 			caption = [];
 			includeBlankAfterIntro = false;
 			listBudget = Math.max(1, bodyHeight - intro.length);
@@ -691,6 +822,7 @@ export class PickerModalController {
 
 		// When SelectList overflows (`itemCount > maxVisible`), it appends 1 `(i/n)` scroll info line.
 		const maxVisible = listBudget >= this.options.itemCount ? this.options.itemCount : Math.max(1, listBudget - 1);
+		this.lastMaxVisible = maxVisible;
 		this.options.selectList.setMaxVisible(maxVisible);
 		const rawListFrame = this.options.selectList.render(contentWidth);
 		const listFrame = actionAllowed ? rawListFrame : createRenderFrame(rawListFrame.lines, rawListFrame.images);
@@ -701,12 +833,14 @@ export class PickerModalController {
 		parts.push(listFrame);
 		if (caption.length > 0) parts.push(renderStaticRowsFrame(caption, contentWidth));
 
+		const resolvedRightLabel =
+			typeof this.options.rightLabel === "function" ? this.options.rightLabel() : this.options.rightLabel;
 		return wrapBorderedFrame({
 			width,
 			height,
 			tiny: isTiny,
 			title: this.options.title,
-			rightLabel: this.options.rightLabel,
+			rightLabel: resolvedRightLabel,
 			rightTone: "muted",
 			bodyFrame: concatRenderFrames(parts),
 			footerFrame,

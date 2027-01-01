@@ -212,6 +212,7 @@ import { CompactionSummaryMessageComponent } from "./components/compaction-summa
 import { CountdownTimer } from "./components/countdown-timer.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { DaxnutsComponent } from "./components/daxnuts.ts";
+import { sanitizeTerminalText } from "./components/dialog-chrome.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
@@ -6918,7 +6919,7 @@ export class InteractiveMode {
 				httpIdleTimeoutMs: hostSettings.httpIdleTimeoutMs ?? DEFAULT_HTTP_IDLE_TIMEOUT_MS,
 				thinkingLevel: this.store.state.thinkingLevel,
 				availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
-				reviewModel: hostSettings.reviewModel ?? undefined,
+				reviewModel: hostSettings.reviewModel?.trim() || undefined,
 				availableModels,
 				// The one that shows, not the saved one: leaving the list with Escape restores it.
 				currentTheme: getCurrentThemeName() ?? "dark",
@@ -6940,7 +6941,7 @@ export class InteractiveMode {
 				turnDoneAlert: settingsManager.getTurnDoneAlert(),
 				promptCacheKeepAlive: {
 					enabled: keepAlive !== "off",
-					idleWindowMs: keepAlive === "off" ? 0 : keepAlive * 60_000,
+					idleWindowMs: keepAlive === "off" ? 0 : Math.round(keepAlive * 60_000),
 				},
 				tuiMode: this.ui.mode,
 				fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
@@ -7020,10 +7021,10 @@ export class InteractiveMode {
 				// Escape closes the list, not the user's request for feedback in this conversation.
 				let feedback: string | undefined;
 				if (failure) {
-					feedback = theme.fg("error", failure);
+					feedback = theme.fg("error", sanitizeTerminalText(failure));
 					this.showError(failure);
 				} else if (effective !== requested) {
-					let warning = `${label}: saved ${requested}, but it does not apply here. Effective value when checked: ${effective}.`;
+					let warning = `${label}: saved ${sanitizeTerminalText(requested)}, but it does not apply here. Effective value when checked: ${sanitizeTerminalText(effective ?? "unverified")}.`;
 					if (id === "block-images" && effective === "false") warning += "\nImages can still reach the model.";
 					feedback = theme.fg("warning", warning);
 					this.showWarning(warning);
@@ -7035,6 +7036,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				}
 			};
+			let pendingWarning: Promise<void> | undefined;
 			const canCancelSettings = () => !closed && live();
 			const canMutateSettings = () =>
 				!closed &&
@@ -7186,22 +7188,27 @@ export class InteractiveMode {
 						const warningId = "anthropicExtraUsage" in patch ? "anthropic-extra-usage" : "context-tokens";
 						const generation = this.latestSettingsEdits.get(warningId);
 						const isLatestWarning = () => inScope() && this.latestSettingsEdits.get(warningId) === generation;
-						return writeIfCurrent(async () => {
-							// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
-							const fresh = this.connector[readInProcessSettings]
-								? await this.connector[readInProcessSettings](conversation)
-								: this.createDisplaySettings(settingsScope);
-							assertReady();
-							const error = fresh.getLoadError("global");
-							if (error) throw error;
-							const { profile } = initialSettings;
-							if (this.connector[readInProcessSettings] && !matchesProfile(fresh.getActiveProfile() ?? "")) {
-								throw new Error("The active profile changed. Reopen /settings and try again.");
-							}
-							const raw = fresh.getGlobalSettings();
-							const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
-							return setHostSettings({ warnings: { ...saved, ...patch } });
-						}, isLatestWarning);
+						const run = () =>
+							writeIfCurrent(async () => {
+								// set_settings replaces warnings. Keep only the sibling saved at this destination, as of this write.
+								const fresh = this.connector[readInProcessSettings]
+									? await this.connector[readInProcessSettings](conversation)
+									: this.createDisplaySettings(settingsScope);
+								assertReady();
+								const error = fresh.getLoadError("global");
+								if (error) throw error;
+								const { profile } = initialSettings;
+								if (this.connector[readInProcessSettings] && !matchesProfile(fresh.getActiveProfile() ?? "")) {
+									throw new Error("The active profile changed. Reopen /settings and try again.");
+								}
+								const raw = fresh.getGlobalSettings();
+								const saved = profile ? raw.profiles?.[profile]?.warnings : raw.warnings;
+								return setHostSettings({ warnings: { ...saved, ...patch } });
+							}, isLatestWarning);
+						const result = pendingWarning ? pendingWarning.then(run) : run();
+						// Report a refusal to its row, but let the next write proceed.
+						pendingWarning = result.catch(() => {});
+						return result;
 					},
 					onCancel: () => {
 						done();
@@ -9715,11 +9722,28 @@ export class InteractiveMode {
 			this.programStatusFinal = true;
 		}
 		if (this.settingsView) {
-			const restore = this.settingsView.selector.releaseThemePreview();
-			if (restore !== undefined) setTheme(restore, true);
-			this.settingsView.selector.dispose();
-			this.settingsView.retired = true;
+			this.settingsGeneration++;
+			const check = this.settingsCheck;
+			this.settingsCheck = undefined;
+			check?.done.resolve();
+			const view = this.settingsView;
+			const restore = view.selector.releaseThemePreview();
+			if (restore !== undefined) {
+				setTheme(restore, false);
+				stopThemeWatcher();
+			}
+			view.selector.dispose();
+			view.retired = true;
+			if (this.activeView.regularComponents.includes(view.selector)) view.dismiss();
 			this.settingsView = undefined;
+			if (
+				restore !== undefined &&
+				this.isInitialized &&
+				this.renderer instanceof TuiMainScreen &&
+				!this.sessionRenderSuspension
+			) {
+				this.renderer.renderNow();
+			}
 		}
 		this.leaveWorkViews();
 		this.closeWorkTabs();

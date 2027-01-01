@@ -750,7 +750,7 @@ export class MasterDetailScreenController {
 		}
 		for (const row of detailRows) rawRows.push(row);
 
-		const wrapped = expandWrappedRows(rawRows, width);
+		const wrapped = expandWrappedRows(rawRows, width, 56);
 		this.lastDetailTotalRows = wrapped.length;
 		this.lastDetailPageSize = height;
 
