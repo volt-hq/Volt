@@ -4,7 +4,6 @@ import {
 	concatRenderFrames,
 	createRenderFrame,
 	type Focusable,
-	fuzzyFilter,
 	fuzzyMatch,
 	getInlineButtons,
 	getKeybindings,
@@ -271,41 +270,55 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	}
 
 	/**
-	 * Two-tier fuzzy search across all settings:
-	 * 1. Direct label matches ranked by `@hansjm10/volt-tui` `fuzzyFilter`.
-	 * 2. Per-term section/keyword matches for remaining items (e.g. `"warnings"`, `"osc"`),
-	 *    matching each keyword individually so unrelated words never match cross-word subsequences.
+	 * Unified relevance search across setting labels, section names, and per-word keywords:
+	 * - Exact/contiguous label matches rank highest via `fuzzyMatch`.
+	 * - Exact/prefix keyword or section matches (e.g. `"osc"`, `"warnings"`) outrank scattered
+	 *   cross-word label subsequences, and keywords never match non-contiguous letter soup.
 	 */
 	private searchMatchingRecords(): SettingRecord[] {
 		const query = this.searchQuery;
 		if (!query) return this.records;
-		const labelMatches = fuzzyFilter(this.records, query, (record) => record.def.label);
-		const seen = new Set(labelMatches);
 		const tokens = query.split(/[\s/]+/).filter((token) => token.length > 0);
-		if (tokens.length === 0) return labelMatches;
+		if (tokens.length === 0) return this.records;
 
-		const metaMatches: { record: SettingRecord; score: number }[] = [];
+		const scored: { record: SettingRecord; score: number }[] = [];
 		for (const record of this.records) {
-			if (seen.has(record)) continue;
-			const terms = [record.def.label, record.def.section, ...(record.def.keywords ?? [])];
-			let totalScore = 0;
-			let allMatched = true;
+			const fullLabel = fuzzyMatch(query, record.def.label);
+			let tokenScore = 0;
+			let allTokensMatched = true;
+			const metaTerms = [record.def.section, ...(record.def.keywords ?? [])];
 			for (const token of tokens) {
+				const tokenLower = token.toLowerCase();
 				let best = Number.POSITIVE_INFINITY;
-				for (const term of terms) {
-					const m = fuzzyMatch(token, term);
-					if (m.matches && m.score < best) best = m.score;
+				const labelMatch = fuzzyMatch(token, record.def.label);
+				if (labelMatch.matches) best = labelMatch.score;
+				for (const term of metaTerms) {
+					const termLower = term.toLowerCase();
+					if (termLower === tokenLower) {
+						best = Math.min(best, -90);
+					} else if (termLower.startsWith(tokenLower)) {
+						best = Math.min(best, -35 + (termLower.length - tokenLower.length) * 0.2);
+					} else if (tokenLower.length >= 3 && termLower.includes(tokenLower)) {
+						best = Math.min(best, -10 + termLower.indexOf(tokenLower) * 0.5);
+					}
 				}
 				if (!Number.isFinite(best)) {
-					allMatched = false;
+					allTokensMatched = false;
 					break;
 				}
-				totalScore += best;
+				tokenScore += best;
 			}
-			if (allMatched) metaMatches.push({ record, score: totalScore });
+			if (!fullLabel.matches && !allTokensMatched) continue;
+			const bestScore =
+				fullLabel.matches && allTokensMatched
+					? Math.min(fullLabel.score, tokenScore)
+					: fullLabel.matches
+						? fullLabel.score
+						: tokenScore;
+			scored.push({ record, score: bestScore });
 		}
-		metaMatches.sort((left, right) => left.score - right.score);
-		return [...labelMatches, ...metaMatches.map((entry) => entry.record)];
+		scored.sort((left, right) => left.score - right.score);
+		return scored.map((entry) => entry.record);
 	}
 
 	private visibleRecords(matches = this.searchMatchingRecords()): SettingRecord[] {
@@ -867,14 +880,21 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private headerRightLabel(visibleCount: number): { text: string; tone: RowTone } {
 		const profilePrefix = this.config.activeProfile ? `profile: ${this.config.activeProfile} · ` : "";
+		const onNarrowCategories = this.focusedPane === "rail" && this.lastLayoutMode !== "wide";
 		const scopeTotal =
-			this.selectedCategory === "all"
+			this.selectedCategory === "all" || onNarrowCategories
 				? this.records.length
 				: this.records.filter((record) => record.def.section === this.selectedCategory).length;
 		if (this.searchQuery.length > 0) {
 			return {
 				text: `${profilePrefix}${visibleCount}/${scopeTotal} matching`,
 				tone: visibleCount === 0 ? "warning" : "accent",
+			};
+		}
+		if (this.selectedCategory !== "all" && !onNarrowCategories) {
+			return {
+				text: `${profilePrefix}${scopeTotal}/${this.records.length} options`,
+				tone: "muted",
 			};
 		}
 		return {

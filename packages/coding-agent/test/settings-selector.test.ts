@@ -805,6 +805,11 @@ describe("SettingsSelectorComponent", () => {
 
 		const selector = new SettingsSelectorComponent(config, callbacks, 26);
 
+		// Exact keyword match ("osc") outranks scattered cross-word label subsequences ("Collapse changelog")
+		for (const ch of "osc") selector.handleInput(ch);
+		expect(selectedDetailCell(selector, 110)).toBe("› Terminal progress ● On");
+		selector.handleInput(CTRL_U);
+
 		// Empty/whitespace reviewModel normalizes to "session model", and fractional keepalive avoids float drift
 		for (const ch of "Reviewmodel") selector.handleInput(ch);
 		expect(selectedDetailCell(selector, 110)).toBe("› Review model session model ▾");
