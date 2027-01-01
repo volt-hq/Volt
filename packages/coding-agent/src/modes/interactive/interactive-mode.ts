@@ -104,6 +104,7 @@ import {
 	findReviewEngine,
 	type ReviewEngineStart,
 	reviewEngineInput,
+	reviewEngineWord,
 	reviewEngineWords,
 	STANDARD_ENGINE_WORD,
 	withReviewEngine,
@@ -234,14 +235,18 @@ import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { ReviewScreenComponent } from "./components/review-screen.ts";
 import { HostReviewBackend, omittedReviewToolsWarning } from "./components/review-screen-backend.ts";
-import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import {
 	OTHER_FOLDER_DELETE_REFUSAL,
 	SessionSelectorComponent,
 	type SessionSelectorItem,
 } from "./components/session-selector.ts";
-import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
+import {
+	type SettingsConfig,
+	type SettingsEdit,
+	SettingsSelectorComponent,
+	type SettingsStart,
+} from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { SubagentPicker, WorkEditorContainer } from "./components/subagent-picker.ts";
 import { ThinkingLevelPicker } from "./components/thinking-level-picker.ts";
@@ -6823,7 +6828,7 @@ export class InteractiveMode {
 
 	/** The review settings, over the Review screen. Resolves once they closed, or did not open. */
 	private async showReviewSettings(): Promise<void> {
-		await this.showSettingsSelector();
+		await this.showSettingsSelector({ category: "Review" });
 		await this.settingsView?.closed;
 	}
 
@@ -6874,9 +6879,10 @@ export class InteractiveMode {
 	 * `/settings`: the settings the host reads change through its intents
 	 * (`set_settings` and the conversation's setting intents) and show as its
 	 * `settings` catalog holds them; the TUI's display settings change in its
-	 * own settings manager.
+	 * own settings manager. `start` opens them on a category, or on one
+	 * setting's editor.
 	 */
-	private async showSettingsSelector(): Promise<void> {
+	private async showSettingsSelector(start?: SettingsStart): Promise<void> {
 		const view = this.activeView;
 		const focus = this.ui.getFocusedComponent();
 		await this.clientConnected.promise;
@@ -6935,11 +6941,24 @@ export class InteractiveMode {
 		}
 		let initialSettings: QueryResult<"settings">;
 		let models: readonly RpcCatalogModel[];
+		let reviewEngines: readonly RpcReviewEngine[] | undefined;
+		let reviewableTools: QueryResult<"tools">["tools"] | undefined;
 		try {
-			[initialSettings, { models }, inProcess] = await Promise.all([
+			[initialSettings, { models }, inProcess, reviewEngines, reviewableTools] = await Promise.all([
 				client.query("settings"),
 				client.query("models"),
 				this.connector[readInProcessSettings]?.(conversation),
+				// What the Review settings choose among. Without an answer they offer what is configured.
+				client
+					.query("review.engines", {})
+					.then(
+						({ engines }) => engines,
+						() => undefined,
+					),
+				client.query("tools").then(
+					({ tools }) => tools.filter((tool) => tool.reviewable),
+					() => undefined,
+				),
 			]);
 		} catch (error) {
 			if (ownsOpening() && inScope()) this.showError(`Could not read settings: ${errorText(error)}`);
@@ -6958,6 +6977,19 @@ export class InteractiveMode {
 		const currentModel = ref === null ? undefined : `${ref.provider}/${ref.modelId}`;
 		const availableModels = models.map((candidate) => `${candidate.provider}/${candidate.id}`);
 		const availableThemes = getAvailableThemes();
+		const listedEngines = reviewEngines ?? [];
+		const reviewEngineChoices = reviewEngines?.map((engine) => ({
+			word: reviewEngineWord(engine, listedEngines),
+			description: engine.description,
+			cost: engine.cost,
+		}));
+		// The `reviewEngine` setting by the word its engine is listed under; as written when the host lists no such engine.
+		const configuredReviewEngine = (): string | undefined => {
+			const configured = settingsManager.getReviewEngine();
+			const engine = configured === undefined ? undefined : findReviewEngine(configured, listedEngines);
+			if (engine === STANDARD_ENGINE_WORD) return undefined;
+			return engine === undefined ? configured : reviewEngineWord(engine, listedEngines);
+		};
 		const project = (hostSettings: QueryResult<"settings">): SettingsConfig => {
 			const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
 			return {
@@ -6978,7 +7010,13 @@ export class InteractiveMode {
 				thinkingLevel: this.store.state.thinkingLevel,
 				availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
 				reviewModel: hostSettings.reviewModel?.trim() || undefined,
+				reviewVerifierModel: hostSettings.reviewVerifierModel?.trim() || undefined,
 				availableModels,
+				reviewEngine: configuredReviewEngine(),
+				reviewEngines: reviewEngineChoices,
+				reviewTools: settingsManager.getReviewTools() ?? [],
+				reviewableTools,
+				reviewSetupCommand: settingsManager.getReviewSetup()?.command,
 				// The one that shows, not the saved one: leaving the list with Escape restores it.
 				currentTheme: getCurrentThemeName() ?? "dark",
 				availableThemes,
@@ -7086,7 +7124,9 @@ export class InteractiveMode {
 					if (id === "block-images" && effective === "false") warning += "\nImages can still reach the model.";
 					feedback = theme.fg("warning", warning);
 					this.showWarning(warning);
-				} else if (["personality", "review-model", "http-idle-timeout", "tui-mode"].includes(id)) {
+				} else if (
+					["personality", "review-model", "review-verifier-model", "http-idle-timeout", "tui-mode"].includes(id)
+				) {
 					this.showStatus(`${label}: ${effective}`);
 				}
 				if (!closed && current()) {
@@ -7158,6 +7198,17 @@ export class InteractiveMode {
 						this.updateEditorBorderColor();
 					},
 					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
+					onReviewVerifierModelChange: (modelReference) =>
+						setHostSettings({ reviewVerifierModel: modelReference ?? null }),
+					onReviewEngineChange: (engine) => {
+						settingsManager.setReviewEngine(engine);
+					},
+					onReviewToolsChange: (toolNames) => {
+						settingsManager.setReviewTools(toolNames);
+					},
+					onReviewSetupCommandChange: (command) => {
+						settingsManager.setReviewSetup(command);
+					},
 					onThemeChange: (themeName) => {
 						const result = setTheme(themeName, true);
 						settingsManager.setTheme(themeName);
@@ -7274,6 +7325,7 @@ export class InteractiveMode {
 					},
 				},
 				() => this.ui.terminal.rows,
+				start,
 			);
 			const closing = Promise.withResolvers<void>();
 			this.settingsView = {
@@ -9203,63 +9255,6 @@ export class InteractiveMode {
 		};
 	}
 
-	private async showReviewToolsSelector(options: ReviewToolSelectorOption[]): Promise<string[] | undefined> {
-		return new Promise((resolve) => {
-			const previousView = this.activeView;
-			const previousFocus = this.ui.getFocusedComponent();
-			const restoreView = () => this.activateView(previousView, previousFocus ?? this.editor);
-
-			const selector = new ReviewToolsSelectorComponent(
-				options,
-				(toolNames) => {
-					restoreView();
-					resolve(toolNames);
-				},
-				() => {
-					restoreView();
-					resolve(undefined);
-				},
-			);
-
-			this.activateView(this.createDedicatedView(selector), selector);
-		});
-	}
-
-	private async configureReviewTools(): Promise<void> {
-		let tools: QueryResult<"tools">["tools"];
-		try {
-			tools = (await this.store.client.query("tools")).tools.filter((tool) => tool.reviewable);
-		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			return;
-		}
-		if (tools.length === 0) {
-			this.showError("No auxiliary tools are available to configure for review. Snapshot tools remain enabled.");
-			return;
-		}
-
-		const selectedTools = new Set(this.settingsManager.getReviewTools() ?? []);
-		const options = tools.map((tool) => ({
-			name: tool.name,
-			description: tool.description,
-			source: tool.source,
-			active: tool.active,
-			selected: selectedTools.has(tool.name),
-		}));
-
-		const selected = await this.showReviewToolsSelector(options);
-		if (selected === undefined) {
-			this.showStatus("Review tool selection cancelled");
-			return;
-		}
-		this.settingsManager.setReviewTools(selected);
-		this.showStatus(
-			selected.length > 0
-				? `Auxiliary review tools saved: ${selected.join(", ")}`
-				: "Auxiliary review tools disabled; immutable snapshot tools remain active.",
-		);
-	}
-
 	private async handleReviewCommand(argsText: string): Promise<void> {
 		await this.clientConnected.promise;
 		// Without arguments the Review screen describes the review, and shows the conversation's reviews.
@@ -9294,7 +9289,7 @@ export class InteractiveMode {
 			return;
 		}
 		if (parsedArgs.local === "tools") {
-			await this.configureReviewTools();
+			await this.showSettingsSelector({ edit: "review-tools" });
 			return;
 		}
 		const input = parsedArgs.input;

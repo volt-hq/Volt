@@ -58,6 +58,11 @@ export class MultiSelectList implements Component, Focusable {
 		return this.props.items.filter((item) => this.checked.has(item.value)).map((item) => item.value);
 	}
 
+	/** The item the cursor is on, which toggle checks. */
+	getCurrentItem(): MultiSelectItem | undefined {
+		return this.props.items[this.cursor];
+	}
+
 	handleInput(data: string): void {
 		const keybindings = getKeybindings();
 		const count = this.props.items.length;

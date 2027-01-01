@@ -50,6 +50,19 @@ describe("MultiSelectList", () => {
 		assert.strictEqual(cancelled, 1);
 	});
 
+	it("reports the item the cursor is on", () => {
+		const list = new MultiSelectList(PLAIN_SEMANTIC_THEME, { items });
+		assert.strictEqual(list.getCurrentItem()?.value, "lint");
+		list.handleInput(KEYS.down);
+		assert.strictEqual(list.getCurrentItem()?.value, "types");
+		list.handleInput(KEYS.up);
+		list.handleInput(KEYS.up);
+		assert.strictEqual(list.getCurrentItem()?.value, "unit");
+		list.setProps({ items: items.slice(0, 2) });
+		assert.strictEqual(list.getCurrentItem()?.value, "types");
+		assert.strictEqual(new MultiSelectList(PLAIN_SEMANTIC_THEME, { items: [] }).getCurrentItem(), undefined);
+	});
+
 	it("scrolls long lists and reports the position", () => {
 		const many = Array.from({ length: 10 }, (_, index) => ({ value: `v${index}`, label: `Item ${index}` }));
 		const list = new MultiSelectList(tagTheme, { items: many, maxVisible: 3 });

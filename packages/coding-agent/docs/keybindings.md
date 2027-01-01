@@ -248,14 +248,6 @@ Used inside the scoped models selector (opened via `/scoped-models`).
 | `app.models.reorderUp` | `alt+up` | Move the selected model up in the cycle order |
 | `app.models.reorderDown` | `alt+down` | Move the selected model down in the cycle order |
 
-### Review Tools Selector
-
-Used inside the review tools selector (opened via `/review tools`).
-
-| Keybinding id | Default | Description |
-|--------|---------|-------------|
-| `app.reviewTools.toggle` | `space` | Toggle whether reviews may use the selected auxiliary tool |
-
 ### Review
 
 Used inside the review screen (opened via `/review`). Moving between the list and the inspector uses `tui.select.*` and `tui.focus.*`, selecting findings uses `tui.select.toggle`, and cancelling a running review uses `app.work.cancel`. The letter keys apply while the list has focus, not while the options form takes text.

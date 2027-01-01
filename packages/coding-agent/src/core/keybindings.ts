@@ -60,7 +60,6 @@ export interface AppKeybindings {
 	"app.models.toggleProvider": true;
 	"app.models.reorderUp": true;
 	"app.models.reorderDown": true;
-	"app.reviewTools.toggle": true;
 	"app.review.settings": true;
 	"app.review.output": true;
 	"app.review.rerun": true;
@@ -228,10 +227,6 @@ export const KEYBINDINGS = {
 	"app.models.reorderDown": {
 		defaultKeys: "alt+down",
 		description: "Move model down in order",
-	},
-	"app.reviewTools.toggle": {
-		defaultKeys: "space",
-		description: "Toggle review tool selection",
 	},
 	"app.review.settings": {
 		defaultKeys: "s",

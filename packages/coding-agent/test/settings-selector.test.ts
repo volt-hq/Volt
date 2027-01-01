@@ -1,4 +1,5 @@
 import {
+	CURSOR_MARKER,
 	getInlineButtons,
 	resetCapabilitiesCache,
 	setCapabilities,
@@ -9,6 +10,7 @@ import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { Personality } from "../src/core/personality.ts";
 import { getCurrentThemeName, initTheme, setTheme, theme } from "../src/core/theme/runtime.ts";
+import { checklistChecked, checklistValue } from "../src/modes/interactive/components/settings-defs.ts";
 import {
 	type SettingsCallbacks,
 	type SettingsConfig,
@@ -28,6 +30,7 @@ const HOME = "\x1b[H";
 const PAGE_UP = "\x1b[5~";
 const PAGE_DOWN = "\x1b[6~";
 const CTRL_U = "\x15";
+const SPACE = " ";
 const CTRL_G = "\x07";
 
 beforeAll(() => {
@@ -57,6 +60,7 @@ function createConfig(personality: Personality = "default"): SettingsConfig {
 		thinkingLevel: "medium",
 		availableThinkingLevels: ["off", "medium", "high"],
 		availableModels: ["openai-codex/gpt-6-astra", "anthropic/claude-opus-4-6"],
+		reviewTools: [],
 		currentTheme: "dark",
 		availableThemes: ["dark", "light"],
 		hideThinkingBlock: false,
@@ -102,6 +106,10 @@ function createCallbacks(onPersonalityChange: (personality: Personality) => void
 		onHttpIdleTimeoutMsChange: () => {},
 		onThinkingLevelChange: () => {},
 		onReviewModelChange: () => {},
+		onReviewVerifierModelChange: () => {},
+		onReviewEngineChange: () => {},
+		onReviewToolsChange: () => {},
+		onReviewSetupCommandChange: () => {},
 		onThemeChange: () => {},
 		onHideThinkingBlockChange: () => {},
 		onCollapseChangelogChange: () => {},
@@ -526,7 +534,7 @@ describe("SettingsSelectorComponent", () => {
 			expect(railFocusedRaw).not.toContain("\x1b[7m");
 
 			withImages.handleInput(DOWN); // Agent (0 matches)
-			expect(renderText(withImages, 110)).toContain("0/6 matching");
+			expect(renderText(withImages, 110)).toContain("0/5 matching");
 			expect(renderText(withImages, 110)).toContain("> show images");
 			withImages.handleInput(PAGE_DOWN); // Clamps to Privacy & trust (last category)
 			expect(renderText(withImages, 110)).toContain("› ● Privacy & trust");
@@ -859,5 +867,523 @@ describe("SettingsSelectorComponent", () => {
 		selector.dispose();
 		selector.handleInput(ESC);
 		expect(onCancel).not.toHaveBeenCalled();
+	});
+});
+
+describe("the Review settings", () => {
+	const TOOLS = [
+		{
+			name: "bash",
+			description: "Execute a bash command in the current working directory. Returns stdout and stderr.",
+			source: "builtin",
+			active: true,
+		},
+		{ name: "lsp", description: "Query language servers.", source: "builtin", active: true },
+		{ name: "web_search", description: "Search the web.", source: "builtin", active: false },
+	];
+
+	function reviewConfig(overrides: Partial<SettingsConfig> = {}): SettingsConfig {
+		return { ...createConfig(), reviewEngines: [], reviewableTools: TOOLS, ...overrides };
+	}
+
+	/** Settings whose saves apply: each write changes `config`, and the row shows what the settings then read. */
+	function createReview(overrides: Partial<SettingsConfig> = {}, start?: { category?: "Review"; edit?: string }) {
+		const opened = reviewConfig(overrides);
+		// The settings as they are now. The list keeps the ones it opened with, as the TUI's does.
+		const config = { ...opened };
+		const saved: string[] = [];
+		/** The value each edit asked for, which the TUI compares with what the settings then read. */
+		const requested: string[] = [];
+		const onCancel = vi.fn();
+		const callbacks: SettingsCallbacks = {
+			...createCallbacks(),
+			onEdit(edit) {
+				requested.push(edit.requested);
+				edit.write();
+				edit.settleWrite(true);
+				edit.finish(edit.read(config), undefined, config);
+			},
+			onReviewVerifierModelChange: (model) => {
+				saved.push(`verifier ${model}`);
+				config.reviewVerifierModel = model;
+			},
+			onReviewEngineChange: (engine) => {
+				saved.push(`engine ${engine}`);
+				config.reviewEngine = engine;
+			},
+			onReviewToolsChange: (toolNames) => {
+				saved.push(`tools ${toolNames.join("+")}`);
+				config.reviewTools = toolNames;
+			},
+			onReviewSetupCommandChange: (command) => {
+				saved.push(`setup ${command}`);
+				config.reviewSetupCommand = command;
+			},
+			onCancel,
+		};
+		const selector = new SettingsSelectorComponent(opened, callbacks, 26, start);
+		const open = (label: string) => {
+			selector.handleInput(CTRL_U);
+			for (const character of label) selector.handleInput(character);
+			selector.handleInput(ENTER);
+		};
+		return { callbacks, config, onCancel, open, requested, saved, selector };
+	}
+
+	const boxes = (selector: SettingsSelectorComponent, width = 110): string[] =>
+		renderText(selector, width)
+			.split("\n")
+			.flatMap((line) => /\[[x ]\] \S+/.exec(line)?.[0] ?? []);
+
+	/** What the text editor's field holds. */
+	function fieldText(selector: SettingsSelectorComponent, width = 110): string | undefined {
+		for (const line of selector.render(width).lines) {
+			const field = /^│ > (.*?) *│$/.exec(stripAnsi(line.replaceAll(CURSOR_MARKER, "")));
+			if (field) return field[1];
+		}
+		return undefined;
+	}
+
+	function press(selector: SettingsSelectorComponent, label: string, width = 110): void {
+		const frame = selector.render(width);
+		const button = getInlineButtons(frame).find((candidate) =>
+			stripAnsi(frame.lines[candidate.y] ?? "")
+				.slice(candidate.x, candidate.x + candidate.width)
+				.includes(label),
+		);
+		if (!button?.onPress) throw new Error(`Nothing to press at "${label}":\n${renderText(selector, width)}`);
+		button.onPress();
+	}
+
+	test("are a category after Agent, with the review model moved into it", () => {
+		const { selector } = createReview({ reviewTools: ["bash"], reviewSetupCommand: "npm ci" });
+		const rail = renderText(selector)
+			.split("\n")
+			.flatMap((line) => /[●○] ([A-Za-z&' ]+?) +\d+ │/.exec(line)?.[1] ?? []);
+		expect(rail.slice(0, 4)).toEqual(["All settings", "Agent", "Review", "Messages"]);
+
+		selector.handleInput(TAB);
+		selector.handleInput(DOWN);
+		const agent = renderText(selector);
+		expect(agent).toContain("› ● Agent");
+		expect(agent).not.toContain("Review model");
+
+		selector.handleInput(DOWN);
+		const review = renderText(selector);
+		expect(review).toContain("› ● Review");
+		expect(review).toMatch(/ 5\/\d+ options /);
+		const rows = review.split("\n").flatMap((line) => {
+			const cell = line.split("│")[2]?.trim().replace(/^▸ /, "") ?? "";
+			return cell.endsWith("▾") ? [cell.replace(/ +/g, " ")] : [];
+		});
+		expect(rows).toEqual([
+			"Review model session model ▾",
+			"Verifier model same as the review model ▾",
+			"Default engine standard ▾",
+			"Auxiliary tools bash ▾",
+			"Checkout setup npm ci ▾",
+		]);
+	});
+
+	test("say in the inspector and the footer what Enter does to a checklist and to a text", () => {
+		const { selector } = createReview();
+		for (const character of "Auxiliarytools") selector.handleInput(character);
+		expect(renderText(selector)).toContain("Auxiliary tools · Review · any of 3");
+		expect(renderText(selector)).toContain("[ Enter Edit… ]");
+		selector.handleInput(CTRL_U);
+		for (const character of "Checkoutsetup") selector.handleInput(character);
+		expect(renderText(selector)).toContain("Checkout setup · Review · text");
+		expect(renderText(selector)).toContain("reviewSetup.timeoutMs in settings.json");
+		expect(renderText(selector)).toContain("[ Enter Edit… ]");
+		selector.handleInput(CTRL_U);
+		for (const character of "Defaultengine") selector.handleInput(character);
+		expect(renderText(selector)).toContain("Default engine · Review · 1 choice");
+		expect(renderText(selector)).toContain("[ Enter Choose… ]");
+	});
+
+	test("save a verifier model, and give it up for the review model", () => {
+		const { open, saved, selector } = createReview({ reviewVerifierModel: "custom/offline-model" });
+		expect(renderText(selector)).toContain("custom/offline-model ▾");
+		open("Verifiermodel");
+		const picker = renderText(selector);
+		expect(picker).toContain("Settings › Verifier Model");
+		expect(picker).toMatch(/→ custom\/offline-model +Currently configured \(not in active catalog\)/);
+		chooseInPicker(selector, "anthropic/claude-opus-4-6");
+		expect(selectedDetailCell(selector)).toBe("› Verifier model anthropic/claude-opus-4-6 ▾");
+
+		selector.handleInput(ENTER);
+		// The model it held when the settings opened stays offered.
+		expect(renderText(selector)).toContain("custom/offline-model");
+		selector.handleInput(HOME);
+		chooseInPicker(selector, "same as the review model");
+		expect(selectedDetailCell(selector)).toBe("› Verifier model same as the review model ▾");
+		expect(saved).toEqual(["verifier anthropic/claude-opus-4-6", "verifier undefined"]);
+	});
+
+	test("offer the standard engine and the host's, each with what it is and costs", () => {
+		const { open, saved, selector } = createReview({
+			reviewEngines: [{ word: "swarm", description: "Many reviewers in waves.", cost: "Dozens of sessions." }],
+		});
+		open("Defaultengine");
+		const picker = renderText(selector);
+		expect(picker).toContain("Settings › Default Review Engine");
+		expect(picker).toContain("Select the engine /review runs on when none is named");
+		expect(picker).toMatch(/→ standard +The built-in review: discovery, then independent verification/);
+		expect(picker).toMatch(/ {2}swarm +Many reviewers in waves\. Dozens of sessions\./);
+		chooseInPicker(selector, "swarm");
+		expect(selectedDetailCell(selector)).toBe("› Default engine swarm ▾");
+
+		selector.handleInput(ENTER);
+		expect(renderText(selector)).toContain("→ swarm");
+		selector.handleInput(UP);
+		selector.handleInput(ENTER);
+		expect(selectedDetailCell(selector)).toBe("› Default engine standard ▾");
+		expect(saved).toEqual(["engine swarm", "engine undefined"]);
+	});
+
+	test("keep a configured engine the host does not list, and say when its engines could not be read", () => {
+		const unlisted = createReview({ reviewEngine: "gone" });
+		unlisted.open("Defaultengine");
+		expect(renderText(unlisted.selector)).toMatch(
+			/→ gone +Currently configured \(not among the engines this host lists\)/,
+		);
+		unlisted.selector.handleInput(ENTER);
+		expect(unlisted.saved).toEqual(["engine gone"]);
+
+		const unread = createReview({ reviewEngines: undefined });
+		unread.open("Defaultengine");
+		const picker = renderText(unread.selector);
+		expect(picker).toContain("The host's review engines could not be read");
+		expect(picker).toContain("→ standard");
+		expect(picker).not.toContain("gone");
+	});
+
+	test("check auxiliary tools in a checklist and save their names in list order", () => {
+		const { open, requested, saved, selector } = createReview({ reviewTools: ["web_search"] });
+		open("Auxiliarytools");
+		const checklist = renderText(selector);
+		expect(checklist).toContain("╭─ Settings › Auxiliary Review Tools ");
+		expect(checklist).toContain(" 1 of 3 selected ─╮");
+		expect(checklist).toContain("They run in a disposable checkout of the reviewed head");
+		expect(checklist).toContain("ALWAYS ON");
+		expect(checklist).toContain("review_changed_files · review_diff · review_file · review_search · review_tree");
+		expect(checklist).toMatch(/› \[ \] bash +builtin · active · Execute a bash command/);
+		expect(checklist).toMatch(/ {2}\[x\] web_search +builtin · Search the web\./);
+		expect(checklist).toContain("[ Space Toggle ]  [ Enter Save ]  [ Escape Back ]");
+		expect(boxes(selector)).toEqual(["[ ] bash", "[ ] lsp", "[x] web_search"]);
+
+		selector.handleInput(SPACE);
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[x] web_search"]);
+		expect(renderText(selector)).toContain(" 2 of 3 selected ─╮");
+		// A letter is not a search here: the list behind the checklist keeps its filter.
+		selector.handleInput("z");
+		expect(saved).toEqual([]);
+		selector.handleInput(ENTER);
+		expect(saved).toEqual(["tools bash+web_search"]);
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools bash, web_search ▾");
+		expect(renderText(selector)).toContain("> Auxiliarytools");
+
+		// Nothing checked is saved as no tools, and reads "none".
+		selector.handleInput(ENTER);
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[x] web_search"]);
+		press(selector, "[x] bash");
+		press(selector, "[x] web_search");
+		expect(boxes(selector)).toEqual(["[ ] bash", "[ ] lsp", "[ ] web_search"]);
+		press(selector, "Save");
+		expect(saved).toEqual(["tools bash+web_search", "tools "]);
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools none ▾");
+		// Each edit asks for what the setting then reads, so the TUI does not report a save that did not apply.
+		expect(requested).toEqual(["bash, web_search", "none"]);
+	});
+
+	test("leave the tools as they were when the checklist is cancelled", () => {
+		const { open, saved, selector } = createReview({ reviewTools: ["bash"] });
+		open("Auxiliarytools");
+		selector.handleInput(DOWN);
+		selector.handleInput(SPACE);
+		expect(boxes(selector)).toEqual(["[x] bash", "[x] lsp", "[ ] web_search"]);
+		selector.handleInput(ESC);
+		expect(saved).toEqual([]);
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools bash ▾");
+		// The abandoned ticks are gone.
+		selector.handleInput(ENTER);
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[ ] web_search"]);
+	});
+
+	test("show the whole description of the tool the checklist is on, at any width", () => {
+		const { open, selector } = createReview();
+		open("Auxiliarytools");
+		for (const width of [80, 110, 140]) {
+			expect(renderText(selector, width).replace(/\s*│\n│\s*/g, " "), String(width)).toContain(
+				"bash — builtin · active · Execute a bash command in the current working directory. Returns stdout and stderr.",
+			);
+		}
+		selector.handleInput(DOWN);
+		selector.handleInput(DOWN);
+		expect(renderText(selector)).toContain("web_search — builtin · Search the web.");
+	});
+
+	test("keep a configured tool this conversation does not offer, unless it is unchecked", () => {
+		const { open, saved, selector } = createReview({ reviewTools: ["bash", "deploy_check"] });
+		open("Auxiliarytools");
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[ ] web_search", "[x] deploy_check"]);
+		expect(renderText(selector)).toMatch(
+			/\[x\] deploy_check +Configured \(not among the tools this conversation gives a review\)/,
+		);
+		selector.handleInput(DOWN);
+		selector.handleInput(SPACE);
+		selector.handleInput(ENTER);
+		expect(saved).toEqual(["tools bash+lsp+deploy_check"]);
+
+		// Unchecked, it is saved away; the list still names it until the settings reopen.
+		selector.handleInput(ENTER);
+		selector.handleInput(UP);
+		selector.handleInput(SPACE);
+		expect(boxes(selector)).toEqual(["[x] bash", "[x] lsp", "[ ] web_search", "[ ] deploy_check"]);
+		selector.handleInput(ENTER);
+		expect(saved.at(-1)).toBe("tools bash+lsp");
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools bash, lsp ▾");
+	});
+
+	test("list only the configured tools when the conversation's could not be read, and say so", () => {
+		const { open, saved, selector } = createReview({ reviewableTools: undefined, reviewTools: ["bash"] });
+		open("Auxiliarytools");
+		expect(renderText(selector)).toContain(
+			"The conversation's tools could not be read: only the configured ones are listed.",
+		);
+		expect(boxes(selector)).toEqual(["[x] bash"]);
+		selector.handleInput(SPACE);
+		selector.handleInput(ENTER);
+		expect(saved).toEqual(["tools "]);
+	});
+
+	test("say so when there is no tool to check, and only go back", () => {
+		for (const [reviewableTools, text] of [
+			[[], "This conversation has no tool a review can be given."],
+			[undefined, "No auxiliary tool is configured."],
+		] as const) {
+			const { open, saved, selector } = createReview({ reviewableTools });
+			open("Auxiliarytools");
+			const empty = renderText(selector);
+			expect(empty).toContain("Settings › Auxiliary Review Tools");
+			expect(empty).toContain(text);
+			expect(empty).toMatch(/│ \[ escape Back \] +│/i);
+			expect(empty).not.toContain("Save");
+			expect(boxes(selector)).toEqual([]);
+			selector.handleInput(ENTER);
+			selector.handleInput(SPACE);
+			expect(renderText(selector)).toContain("Settings › Auxiliary Review Tools");
+			selector.handleInput(ESC);
+			expect(selectedDetailCell(selector)).toBe("› Auxiliary tools none ▾");
+			expect(saved).toEqual([]);
+		}
+	});
+
+	test("edit the checkout setup as one line of text, and clear it with an empty field", () => {
+		const { open, requested, saved, selector } = createReview();
+		selector.focused = true;
+		open("Checkoutsetup");
+		const empty = renderText(selector);
+		expect(empty).toContain("╭─ Settings › Review Checkout Setup ");
+		expect(empty).toContain(" Current: none ─╮");
+		expect(empty).toContain("leave it empty for none.");
+		// The example shows only while nothing is typed.
+		expect(empty).toContain("npm ci --ignore-scripts");
+		expect(empty).toContain("[ Enter Save ]  [ Escape Back ]");
+
+		for (const character of "  make deps ") selector.handleInput(character);
+		expect(renderText(selector)).not.toContain("npm ci --ignore-scripts");
+		selector.handleInput(ENTER);
+		expect(saved).toEqual(["setup make deps"]);
+		expect(selectedDetailCell(selector)).toBe("› Checkout setup make deps ▾");
+		// What was typed went to the field, not to the search behind it.
+		expect(renderText(selector)).toContain("> Checkoutsetup");
+		expect(renderText(selector)).not.toContain("Checkoutsetup  make");
+
+		// The field reopens on the command; cancel leaves it alone.
+		selector.handleInput(ENTER);
+		expect(renderText(selector)).toContain(" Current: make deps ─╮");
+		expect(fieldText(selector)).toBe("make deps");
+		for (const character of " --fast") selector.handleInput(character);
+		expect(fieldText(selector)).toBe("make deps --fast");
+		selector.handleInput(ESC);
+		expect(saved).toEqual(["setup make deps"]);
+		expect(selectedDetailCell(selector)).toBe("› Checkout setup make deps ▾");
+
+		selector.handleInput(ENTER);
+		expect(fieldText(selector)).toBe("make deps");
+		selector.handleInput(CTRL_U);
+		selector.handleInput(ENTER);
+		expect(saved).toEqual(["setup make deps", "setup undefined"]);
+		expect(selectedDetailCell(selector)).toBe("› Checkout setup none ▾");
+
+		// Only blanks is no command either.
+		selector.handleInput(ENTER);
+		for (const character of "   ") selector.handleInput(character);
+		press(selector, "Save");
+		expect(saved.at(-1)).toBe("setup undefined");
+		expect(selectedDetailCell(selector)).toBe("› Checkout setup none ▾");
+		expect(requested).toEqual(["make deps", "none", "none"]);
+	});
+
+	test("show a refused save, and reopen the editor on what is saved", () => {
+		const config = reviewConfig({ reviewTools: ["bash"], reviewSetupCommand: "npm ci" });
+		const written = vi.fn();
+		let verified = true;
+		const callbacks: SettingsCallbacks = {
+			...createCallbacks(),
+			onReviewToolsChange: written,
+			onReviewSetupCommandChange: written,
+			onEdit(edit) {
+				// The host refuses: nothing is written, and the row reads what still applies.
+				edit.settleWrite(false);
+				edit.finish(verified ? edit.read(config) : undefined, `Could not save ${edit.label}: read-only settings`);
+			},
+		};
+		const selector = new SettingsSelectorComponent(config, callbacks, 26);
+		for (const character of "Auxiliarytools") selector.handleInput(character);
+		selector.handleInput(ENTER);
+		selector.handleInput(DOWN);
+		selector.handleInput(SPACE);
+		selector.handleInput(ENTER);
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools bash ▾");
+		expect(renderText(selector)).toContain("Could not save Auxiliary tools: read-only settings");
+		selector.handleInput(ENTER);
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[ ] web_search"]);
+
+		// A save that could not be checked reads "unverified", which is not a tool.
+		verified = false;
+		selector.handleInput(SPACE);
+		selector.handleInput(ENTER);
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools unverified ▾");
+		selector.handleInput(ENTER);
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[ ] web_search"]);
+		selector.handleInput(ESC);
+
+		verified = true;
+		selector.handleInput(CTRL_U);
+		for (const character of "Checkoutsetup") selector.handleInput(character);
+		selector.handleInput(ENTER);
+		for (const character of " --offline") selector.handleInput(character);
+		selector.handleInput(ENTER);
+		expect(selectedDetailCell(selector)).toBe("› Checkout setup npm ci ▾");
+		expect(renderText(selector)).toContain("Could not save Checkout setup: read-only settings");
+		selector.handleInput(ENTER);
+		expect(fieldText(selector)).toBe("npm ci");
+		expect(written).not.toHaveBeenCalled();
+	});
+
+	test("open on the Review category, where cancel closes them at any width", () => {
+		for (const width of [110, 80]) {
+			const { onCancel, selector } = createReview({}, { category: "Review" });
+			const opened = renderText(selector, width);
+			expect(opened, String(width)).toContain(width === 110 ? "▸ ● Review" : "Settings › Review");
+			expect(opened).toMatch(/ 5\/\d+ options /);
+			expect(opened).not.toContain("← Back");
+			expect(opened).toContain("[ Escape Close ]");
+			expect(selectedDetailCell(selector, width)).toBe("› Review model session model ▾");
+			expect(opened).not.toContain("Auto-compact");
+			selector.handleInput(ESC);
+			expect(onCancel, String(width)).toHaveBeenCalledTimes(1);
+		}
+	});
+
+	test("open on a setting's editor, and return to its row in its category", () => {
+		const { onCancel, saved, selector } = createReview({ reviewTools: ["bash"] }, { edit: "review-tools" });
+		expect(renderText(selector)).toContain("Settings › Auxiliary Review Tools");
+		expect(boxes(selector)).toEqual(["[x] bash", "[ ] lsp", "[ ] web_search"]);
+		selector.handleInput(ESC);
+		expect(onCancel).not.toHaveBeenCalled();
+		const list = renderText(selector);
+		expect(list).toContain("▸ ● Review");
+		expect(selectedDetailCell(selector)).toBe("› Auxiliary tools bash ▾");
+		selector.handleInput(ESC);
+		expect(onCancel).toHaveBeenCalledTimes(1);
+		expect(saved).toEqual([]);
+
+		const text = createReview({}, { edit: "review-setup" });
+		expect(renderText(text.selector, 80)).toContain("Settings › Review Checkout Setup");
+	});
+
+	test("open on a toggle without changing it, and on the category when the setting is unknown", () => {
+		const onEdit = vi.fn();
+		const toggle = new SettingsSelectorComponent(reviewConfig(), { ...createCallbacks(), onEdit }, 26, {
+			edit: "autocompact",
+		});
+		expect(renderText(toggle)).toContain("▸ ● Agent");
+		expect(selectedDetailCell(toggle)).toBe("› Auto-compact ● On");
+		expect(onEdit).not.toHaveBeenCalled();
+
+		const unknown = new SettingsSelectorComponent(reviewConfig(), createCallbacks(), 26, {
+			category: "Review",
+			edit: "no-such-setting",
+		});
+		expect(renderText(unknown)).toContain("▸ ● Review");
+		expect(selectedDetailCell(unknown)).toBe("› Review model session model ▾");
+	});
+
+	test("keep the checklist and the text field within every terminal size", () => {
+		for (const edit of ["review-tools", "review-setup"]) {
+			for (const [cols, rows] of [
+				[140, 40],
+				[96, 26],
+				[80, 24],
+				[60, 14],
+				[38, 12],
+				[20, 8],
+				[8, 3],
+				[1, 1],
+			] as const) {
+				const config = reviewConfig({ reviewTools: ["bash"], reviewSetupCommand: "npm ci --ignore-scripts" });
+				const selector = new SettingsSelectorComponent(config, createCallbacks(), rows, { edit });
+				const frame = selector.render(cols);
+				expect(frame.lines.length, `${edit} ${cols}x${rows}`).toBeLessThanOrEqual(Math.min(rows, 26));
+				for (const line of frame.lines) {
+					expect(visibleWidth(line), `${edit} ${cols}x${rows}`).toBeLessThanOrEqual(cols);
+				}
+			}
+		}
+	});
+
+	test("clean terminal controls out of what the host names", () => {
+		const { open, selector } = createReview({
+			reviewableTools: [
+				{
+					name: "evil\u202etool",
+					description: "Line1\nLine2 \x1b]52;c;pwn\x07\x1b[2J",
+					source: "ext\u2066",
+					active: true,
+				},
+			],
+			reviewEngines: [{ word: "swarm", description: "Waves\x1b[2J\u202e.", cost: "High\x1b]52;c;x\x07" }],
+			reviewTools: ["saved\u202e\x1b[2J"],
+			reviewSetupCommand: "npm\u202e ci",
+		});
+		const raw = () => selector.render(110).lines.join("\n");
+		const unsafe = /\x1b\]52|\x1b\[2J|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+		expect(raw()).not.toMatch(unsafe);
+		open("Auxiliarytools");
+		expect(raw()).not.toMatch(unsafe);
+		expect(renderText(selector)).toContain("Line1 Line2");
+		selector.handleInput(ESC);
+		open("Defaultengine");
+		expect(raw()).not.toMatch(unsafe);
+		selector.handleInput(ESC);
+		open("Checkoutsetup");
+		expect(raw()).not.toMatch(unsafe);
+		expect(fieldText(selector)).toBe("npm ci");
+	});
+});
+
+describe("a checklist's value", () => {
+	test("is its names in the order given, and the control's word for none", () => {
+		expect(checklistValue(["bash", "lsp"], "none")).toBe("bash, lsp");
+		expect(checklistValue([], "none")).toBe("none");
+		expect(checklistChecked("bash, lsp", "none")).toEqual(["bash", "lsp"]);
+		expect(checklistChecked("bash", "none")).toEqual(["bash"]);
+		expect(checklistChecked("none", "none")).toEqual([]);
+		expect(checklistChecked("", "none")).toEqual([]);
+		// Another control's word for none is a name here.
+		expect(checklistChecked("none", "off")).toEqual(["none"]);
 	});
 });

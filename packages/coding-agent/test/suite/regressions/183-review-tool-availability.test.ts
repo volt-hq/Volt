@@ -360,14 +360,14 @@ describe("the terminal's review tools", () => {
 		// The conversation has them, so it is the host's mark that leaves them out.
 		expect(tools.map(({ name }) => name)).toEqual(expect.arrayContaining(refused));
 
-		const picker = tui.submit("/review tools");
-		const screen = await waitForScreen(tui, "Auxiliary review tools");
+		await tui.submit("/review tools");
+		const screen = await waitForScreen(tui, "Settings › Auxiliary Review Tools", "[ Space Toggle ]");
+		const reviewable = tools.filter((candidate) => candidate.reviewable).map(({ name }) => name);
+		expect(screen).toContain(` 0 of ${reviewable.length} selected `);
 		const listed = [...screen.matchAll(/\[[ x]\] (\S+)/g)].map(([, name]) => name);
 		expect(listed).toEqual(expect.arrayContaining(["bash", "review_note"]));
 		for (const name of refused) expect(listed).not.toContain(name);
-		expect(listed).toEqual(tools.filter(({ reviewable }) => reviewable).map(({ name }) => name));
-		tui.terminal.sendInput("\x1b");
-		await picker;
+		expect(listed).toEqual(reviewable);
 	});
 
 	it("leave out a saved name a review cannot use, and say which", async () => {

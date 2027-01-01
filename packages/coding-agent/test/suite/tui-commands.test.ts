@@ -1636,19 +1636,105 @@ describe("TUI reviews", () => {
 		await stopReviews(tui);
 	});
 
-	it("keeps /review tools local, and refuses arguments after it", async () => {
-		const { tui } = await start();
+	/** Move a checklist's cursor to the box of `name`. */
+	async function selectBox(tui: TuiModeFixture, name: string): Promise<void> {
+		for (let moves = 0; ; moves++) {
+			const screen = await renderedScreen(tui);
+			if (new RegExp(`› \\[[ x]\\] ${name} `).test(screen)) return;
+			if (moves > 30) throw new Error(`The checklist never reached ${name}:\n${screen}`);
+			tui.terminal.sendInput(DOWN);
+		}
+	}
+
+	it("opens the auxiliary tools of /settings for /review tools, and refuses arguments after it", async () => {
+		const { harness, tui } = await start();
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const tools = tui.submit("/review tools");
-		await waitForScreen(tui, "Auxiliary review tools");
+		await tui.submit("/review tools");
+		await waitForScreen(tui, "Settings › Auxiliary Review Tools", "ALWAYS ON", "review_diff", "[ ] bash");
+		// Back leaves the tools as they were, on their row of the Review settings.
 		tui.terminal.sendInput(ESC);
-		await tools;
-		await waitForScreen(tui, "Review tool selection cancelled");
+		await waitForScreen(tui, "▸ ● Review", "› Auxiliary tools", "Checkout setup");
+		expect(settingsFile(harness).reviewTools).toBeUndefined();
+
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "0 of ", "[ Space Toggle ]");
+		await selectBox(tui, "bash");
+		tui.terminal.sendInput(" ");
+		await waitForScreen(tui, "1 of ", "› [x] bash");
+		tui.terminal.sendInput(ENTER);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Auxiliary tools +bash ▾/));
+		expect(settingsFile(harness).reviewTools).toEqual(["bash"]);
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain("Auxiliary tools"));
 
 		await tui.submit("/review tools now");
 		await waitForScreen(tui, 'Unexpected arguments after "tools"', "Usage: /review");
 		expect(reviewInputs(intent)).toEqual([]);
+	});
+
+	it("opens the review settings from the screen, and shows what they became when they close", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		await waitForScreen(tui, "FROM REVIEW SETTINGS", "Tools: none", "s Review settings");
+		tui.terminal.sendInput("s");
+		const settings = await waitForScreen(tui, "▸ ● Review", "› Review model", "Verifier model", "Default engine");
+		expect(settings).not.toContain("NEW REVIEW");
+		expect(settings).not.toContain("Auto-compact");
+
+		tui.terminal.sendInput(UP);
+		await waitForScreen(tui, "› Checkout setup");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Settings › Review Checkout Setup", "Current: none");
+		tui.terminal.sendInput("npm ci");
+		tui.terminal.sendInput(ENTER);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Checkout setup +npm ci ▾/));
+		expect(settingsFile(harness).reviewSetup).toEqual({ command: "npm ci" });
+
+		// Escape closes the settings, not the screen they opened over.
+		tui.terminal.sendInput(ESC);
+		const screen = await waitForScreen(tui, "NEW REVIEW", "FROM REVIEW SETTINGS", "Setup: npm ci");
+		expect(screen).not.toContain("CATEGORIES");
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain("NEW REVIEW"));
+	});
+
+	it("opens /settings on what is configured when the host cannot list review engines or tools", async () => {
+		const { tui } = await start({ globalSettings: { reviewTools: ["bash"], reviewEngine: "swarm" } });
+		const { client } = tui.store;
+		const query = client.query.bind(client);
+		vi.spyOn(client, "query").mockImplementation(((...args: Parameters<typeof query>) =>
+			args[0] === "review.engines" || args[0] === "tools"
+				? Promise.reject(new Error("unavailable"))
+				: query(...args)) as typeof client.query);
+
+		await tui.submit("/settings");
+		await waitForScreen(tui, "CATEGORIES", "● All settings", "Review");
+		tui.terminal.sendInput("Defaultengine");
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Default engine +swarm ▾/));
+		tui.terminal.sendInput(ENTER);
+		const engines = await waitForScreen(
+			tui,
+			"Settings › Default Review Engine",
+			"The host's review engines could not be read",
+			"standard",
+		);
+		expect(engines).toMatch(/→ swarm +Currently configured/);
+		tui.terminal.sendInput(ESC);
+
+		tui.terminal.sendInput("\x15");
+		tui.terminal.sendInput("Auxiliarytools");
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Auxiliary tools +bash ▾/));
+		tui.terminal.sendInput(ENTER);
+		const tools = await waitForScreen(
+			tui,
+			"Settings › Auxiliary Review Tools",
+			"The conversation's tools could not be read: only the configured ones are listed.",
+		);
+		expect([...tools.matchAll(/\[[ x]\] (\S+)/g)].map(([box]) => box)).toEqual(["[x] bash"]);
 	});
 
 	it("shows a bad flag with the usage line, and starts nothing", async () => {

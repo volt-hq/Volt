@@ -12,6 +12,8 @@ import {
 	Input,
 	ListWindow,
 	type MouseWheelEvent,
+	MultiSelectList,
+	type MultiSelectListProps,
 	onAnimationTick,
 	type RenderFrame,
 	type SelectItem,
@@ -24,7 +26,9 @@ import {
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { getCurrentThemeName, getSelectListTheme, theme } from "../../../core/theme/runtime.ts";
+import { TUI_SEMANTIC_THEME } from "../ui-node/semantic-theme.ts";
 import {
+	checklistPickerList,
 	currentSpinnerFrame,
 	type DisplayRow,
 	joinSideBySideFrames,
@@ -41,16 +45,20 @@ import {
 import { primaryKeyText } from "./keybinding-hints.ts";
 import {
 	buildSettingRecords,
+	checklistChecked,
+	checklistValue,
 	contextWarningChoices,
 	SETTINGS_SECTIONS,
+	type SettingControl,
 	type SettingRecord,
 	type SettingsCallbacks,
 	type SettingsCategoryFilter,
 	type SettingsConfig,
 	type SettingsEdit,
+	type SettingsStart,
 } from "./settings-defs.ts";
 
-export type { SettingsCallbacks, SettingsConfig, SettingsEdit };
+export type { SettingsCallbacks, SettingsConfig, SettingsEdit, SettingsStart };
 
 const WIDE_SPLIT_MIN_WIDTH = 96;
 const CATEGORY_RAIL_WIDTH = 26;
@@ -75,7 +83,7 @@ function settingRowKey(id: string): string {
 function formatSettingBadge(record: SettingRecord): { badge: string; tone: RowTone } {
 	if (record.effective === "unverified") {
 		return {
-			badge: record.def.control.kind === "picker" ? "unverified ▾" : "unverified",
+			badge: record.def.control.kind === "toggle" ? "unverified" : "unverified ▾",
 			tone: "warning",
 		};
 	}
@@ -88,6 +96,30 @@ function formatSettingBadge(record: SettingRecord): { badge: string; tone: RowTo
 	};
 }
 
+/** What Enter does to a setting, beside its name in the inspector. */
+function settingControlHint(record: SettingRecord): string {
+	const { control } = record.def;
+	if (control.kind === "toggle") return "toggle";
+	if (control.kind === "text") return "text";
+	const count = control.getOptions(record).length;
+	return control.kind === "multi" ? `any of ${count}` : `${count} choice${count === 1 ? "" : "s"}`;
+}
+
+/** An option as a list draws it: the text cleaned of terminal controls and BiDi overrides, `value` exact for the write. */
+function displayOption(option: SelectItem): SelectItem {
+	return {
+		value: option.value,
+		label: sanitizeTerminalText(option.label),
+		...(option.description ? { description: sanitizeTerminalText(option.description) } : {}),
+	};
+}
+
+/** The description of the option a list is on, for where the list's own column has no room for it. */
+function optionCaption(option: SelectItem | null | undefined): DisplayRow[] {
+	if (!option?.description) return [];
+	return [{ text: "" }, { text: `${option.label} — ${option.description}`, tone: "muted", wrap: true }];
+}
+
 /**
  * Adaptive master-detail `/settings` component:
  * - Wide (`>= 96` cols): persistent left Category rail + right Settings pane with
@@ -96,7 +128,8 @@ function formatSettingBadge(record: SettingRecord): { badge: string; tone: RowTo
  * - Narrow (`< 96` cols): opens directly on the searchable Settings pane with one-key
  *   `Tab` category switching and `Esc` back-out when drilled into a category.
  * - Choice pickers open inside `PickerModalController` (`SelectList`) with option
- *   descriptions, live theme preview, and safe unwind on cancel.
+ *   descriptions, live theme preview, and safe unwind on cancel. Checklists
+ *   (`MultiSelectList`) and one-line text fields open in the same modal.
  */
 export class SettingsSelectorComponent implements Component, Focusable {
 	private readonly config: SettingsConfig;
@@ -125,6 +158,8 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private disposed = false;
 
 	private lastLayoutMode: "wide" | "narrow" | "tiny" = "wide";
+	/** Whether a frame was drawn, so that `lastLayoutMode` is a layout that showed. */
+	private drawn = false;
 	private lastDividerX = 0;
 	private lastRailTopRow = 1;
 	private lastRailRows: DisplayRow[] = [];
@@ -133,7 +168,12 @@ export class SettingsSelectorComponent implements Component, Focusable {
 	private lastDetailRows: DisplayRow[] = [];
 	private lastDetailPageSize = 1;
 
-	constructor(config: SettingsConfig, callbacks: SettingsCallbacks, terminalRows: number | (() => number) = 24) {
+	constructor(
+		config: SettingsConfig,
+		callbacks: SettingsCallbacks,
+		terminalRows: number | (() => number) = 24,
+		start: SettingsStart = {},
+	) {
 		this.config = config;
 		this.callbacks = callbacks;
 		this.getTerminalRows = typeof terminalRows === "function" ? terminalRows : () => terminalRows;
@@ -176,7 +216,12 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			},
 		});
 		this.warningRecords = this.records.filter((record) => record.def.list === "warnings");
-		this.selectedSettingId = this.records[0]?.def.id ?? "";
+		const opened = this.records.find((record) => record.def.id === start.edit);
+		const category = opened?.def.section ?? start.category;
+		if (category !== undefined) this.selectedCategory = category;
+		this.selectedSettingId = (opened ?? this.visibleRecords()[0] ?? this.records[0])?.def.id ?? "";
+		// A toggle has no editor, and opening the settings on it must not change it.
+		if (opened && opened.def.control.kind !== "toggle") this.activateRecord(opened);
 		this.syncSearchFocus();
 	}
 
@@ -662,26 +707,59 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private activateRecord(record: SettingRecord): void {
 		if (!this.allowActionInput()) return;
-		if (record.def.control.kind === "toggle") {
+		const { control } = record.def;
+		if (control.kind === "toggle") {
 			const nextValue = record.choiceBase === "true" ? "false" : "true";
 			this.submitEdit(record, nextValue);
-			return;
-		}
-		this.openPickerModal(record);
+		} else if (control.kind === "picker") this.openPickerModal(record, control);
+		else if (control.kind === "multi") this.openChecklistModal(record, control);
+		else this.openTextModal(record, control);
 	}
 
-	private openPickerModal(record: SettingRecord): void {
-		if (record.def.control.kind !== "picker") return;
-		const control = record.def.control;
-		const rawOptions = control.getOptions(record);
-		if (rawOptions.length === 0) return;
+	/** How a setting's editor closes, and the part of its modal that no control decides. */
+	private editorSession(record: SettingRecord, pickerTitle: string, onCancelEditor?: () => void) {
+		const close = () => {
+			this.activePicker = undefined;
+			this.activePickerSettingId = undefined;
+			this.syncSearchFocus();
+		};
+		const cancel = () => {
+			if (!this.allowCancelInput()) return;
+			close();
+			onCancelEditor?.();
+			this.requestRender();
+		};
+		const confirm = (value: string) => {
+			if (!this.allowActionInput()) return;
+			close();
+			this.submitEdit(record, value);
+			this.requestRender();
+		};
+		return {
+			cancel,
+			confirm,
+			// What the editor opens on: the last choice the host took while a later one is still checked.
+			value: record.checking ? record.accepted.value : record.choiceBase,
+			frame: {
+				title: `Settings › ${pickerTitle}`,
+				cancelLabel: "Back",
+				allowAction: () => this.allowActionInput(),
+				allowCancel: () => this.allowCancelInput(),
+				onCancel: cancel,
+				requestRender: () => this.requestRender(),
+			},
+		};
+	}
 
-		// Sanitize display labels & descriptions against BiDi overrides while keeping `value` exact for writes.
-		const options: SelectItem[] = rawOptions.map((option) => ({
-			value: option.value,
-			label: sanitizeTerminalText(option.label),
-			...(option.description ? { description: sanitizeTerminalText(option.description) } : {}),
-		}));
+	private showEditor(record: SettingRecord, editor: PickerModalController): void {
+		this.activePickerSettingId = record.def.id;
+		this.activePicker = editor;
+		this.syncSearchFocus();
+	}
+
+	private openPickerModal(record: SettingRecord, control: Extract<SettingControl, { kind: "picker" }>): void {
+		const options = control.getOptions(record).map(displayOption);
+		if (options.length === 0) return;
 		const hasAnyDescription = options.some((option) => Boolean(option.description));
 
 		const selectList = new SelectList(options, Math.min(options.length, 10), getSelectListTheme(), {
@@ -689,38 +767,17 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			requestRender: () => this.requestRender(),
 		});
 
-		const initialValue = control.getInitialSelection
-			? control.getInitialSelection(record)
-			: record.checking
-				? record.accepted.value
-				: record.choiceBase;
+		const { cancel, confirm, value, frame } = this.editorSession(record, control.pickerTitle, () =>
+			control.onCancelPicker?.(),
+		);
+		const initialValue = control.getInitialSelection ? control.getInitialSelection(record) : value;
 		const initialIndex = options.findIndex((option) => option.value === initialValue);
 		if (initialIndex !== -1) {
 			selectList.setSelectedIndex(initialIndex);
 		}
 
-		const closePicker = () => {
-			this.activePicker = undefined;
-			this.activePickerSettingId = undefined;
-			this.syncSearchFocus();
-		};
-
-		const cancelPicker = () => {
-			if (!this.allowCancelInput()) return;
-			closePicker();
-			control.onCancelPicker?.();
-			this.requestRender();
-		};
-
-		const confirmSelection = (value: string) => {
-			if (!this.allowActionInput()) return;
-			closePicker();
-			this.submitEdit(record, value);
-			this.requestRender();
-		};
-
-		selectList.onSelect = (item) => confirmSelection(item.value);
-		selectList.onCancel = cancelPicker;
+		selectList.onSelect = (item) => confirm(item.value);
+		selectList.onCancel = cancel;
 		if (control.onHighlight) {
 			selectList.onSelectionChange = (item) => {
 				if (!this.allowActionInput()) return;
@@ -728,36 +785,95 @@ export class SettingsSelectorComponent implements Component, Focusable {
 			};
 		}
 
-		this.activePickerSettingId = record.def.id;
-		this.activePicker = new PickerModalController({
-			selectList,
-			items: options,
-			itemCount: options.length,
-			title: `Settings › ${control.pickerTitle}`,
-			rightLabel: () => (control.getRightLabel ? control.getRightLabel(record) : `Current: ${record.effective}`),
-			cancelLabel: "Back",
-			confirmLabel: "Select",
-			allowAction: () => this.allowActionInput(),
-			allowCancel: () => this.allowCancelInput(),
-			onConfirm: () => {
-				const item = selectList.getSelectedItem();
-				if (item) confirmSelection(item.value);
-			},
-			introRows: [{ text: control.pickerDescription, tone: "muted", wrap: true }],
-			captionRows: () => {
-				const highlighted = selectList.getSelectedItem();
-				if (!highlighted?.description) return [];
-				return [
-					{ text: "" },
-					{ text: `${highlighted.label} — ${highlighted.description}`, tone: "muted", wrap: true },
-				];
-			},
-			...(hasAnyDescription ? { captionSlotRows: 3 } : {}),
-			showCaptionBelowWidth: PICKER_SHOW_CAPTION_BELOW_WIDTH,
-			onCancel: cancelPicker,
-			requestRender: () => this.requestRender(),
-		});
-		this.syncSearchFocus();
+		this.showEditor(
+			record,
+			new PickerModalController({
+				...frame,
+				selectList,
+				items: options,
+				itemCount: options.length,
+				rightLabel: () => (control.getRightLabel ? control.getRightLabel(record) : `Current: ${record.effective}`),
+				confirmLabel: "Select",
+				onConfirm: () => {
+					const item = selectList.getSelectedItem();
+					if (item) confirm(item.value);
+				},
+				introRows: [{ text: control.pickerDescription, tone: "muted", wrap: true }],
+				captionRows: () => optionCaption(selectList.getSelectedItem()),
+				...(hasAnyDescription ? { captionSlotRows: 3 } : {}),
+				showCaptionBelowWidth: PICKER_SHOW_CAPTION_BELOW_WIDTH,
+			}),
+		);
+	}
+
+	/** A checklist: toggle checks an option, confirm saves the checked ones as one value, cancel keeps the setting. */
+	private openChecklistModal(record: SettingRecord, control: Extract<SettingControl, { kind: "multi" }>): void {
+		const items = control.getOptions(record).map(displayOption);
+		const { cancel, confirm, value, frame } = this.editorSession(record, control.pickerTitle);
+		const introRows: DisplayRow[] = [
+			{ text: control.pickerDescription, tone: "muted", wrap: true },
+			...(control.introRows ?? []),
+		];
+		if (items.length === 0) {
+			// Nothing to check: the modal says why, and only goes back.
+			this.showEditor(
+				record,
+				new PickerModalController({
+					...frame,
+					itemCount: 0,
+					rightLabel: "",
+					introRows: [...introRows, { text: "" }, { text: control.emptyText, tone: "warning", wrap: true }],
+					captionRows: [],
+				}),
+			);
+			return;
+		}
+
+		const props: MultiSelectListProps = { items, selected: checklistChecked(value, control.emptyValue) };
+		const list = new MultiSelectList(TUI_SEMANTIC_THEME, props);
+		const save = () => confirm(checklistValue(list.getSelectedValues(), control.emptyValue));
+		list.onSubmit = save;
+		list.onCancel = cancel;
+		this.showEditor(
+			record,
+			new PickerModalController({
+				...frame,
+				selectList: checklistPickerList(list, props),
+				itemCount: items.length,
+				rightLabel: () => `${list.getSelectedValues().length} of ${items.length} selected`,
+				confirmLabel: "Save",
+				onConfirm: save,
+				footerItems: [makeFooterButton(primaryKeyText("tui.select.toggle", { capitalize: true }), "Toggle")],
+				introRows,
+				captionRows: () => {
+					const current = list.getCurrentItem()?.value;
+					return optionCaption(items.find((item) => item.value === current));
+				},
+				// At any width: an option's description can be longer than its row.
+				...(items.some((item) => Boolean(item.description)) ? { captionSlotRows: 3 } : {}),
+			}),
+		);
+	}
+
+	/** One line of text: confirm saves it, and an empty field saves the control's value of no text. */
+	private openTextModal(record: SettingRecord, control: Extract<SettingControl, { kind: "text" }>): void {
+		const { confirm, value, frame } = this.editorSession(record, control.pickerTitle);
+		const input = new Input();
+		// As typed text is cleaned: the field never draws, or saves again, a control hidden in the saved value.
+		if (value !== control.emptyValue) input.setValue(sanitizeTerminalText(value));
+		this.showEditor(
+			record,
+			new PickerModalController({
+				...frame,
+				itemCount: 0,
+				rightLabel: () => `Current: ${record.effective}`,
+				confirmLabel: "Save",
+				onConfirm: () => confirm(input.getValue().trim() || control.emptyValue),
+				introRows: [{ text: control.pickerDescription, tone: "muted", wrap: true }],
+				captionRows: [],
+				inputRow: { input, ...(control.placeholder ? { placeholder: control.placeholder } : {}) },
+			}),
+		);
 	}
 
 	private submitEdit(record: SettingRecord, requested: string): void {
@@ -859,10 +975,17 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				: "narrow";
 		if (nextLayoutMode === "wide") {
 			this.drilledFromRail = false;
-		} else if (this.lastLayoutMode === "wide" && this.focusedPane === "detail" && this.selectedCategory !== "all") {
+		} else if (
+			// The settings opened on a category did not come to it from the rail: cancel closes them.
+			this.drawn &&
+			this.lastLayoutMode === "wide" &&
+			this.focusedPane === "detail" &&
+			this.selectedCategory !== "all"
+		) {
 			this.drilledFromRail = true;
 		}
 		this.lastLayoutMode = nextLayoutMode;
+		this.drawn = true;
 
 		if (this.activePicker) {
 			return this.activePicker.render(safeWidth, safeHeight, tiny);
@@ -1196,11 +1319,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 				),
 			);
 		} else {
-			const choiceCount =
-				selected.def.control.kind === "picker" ? selected.def.control.getOptions(selected).length : 0;
-			const controlHint =
-				selected.def.control.kind === "toggle" ? "toggle" : `${choiceCount} choice${choiceCount === 1 ? "" : "s"}`;
-			const titleLeft = `  ${theme.bold(theme.fg("text", sanitizeTerminalText(selected.def.label)))} ${theme.fg("muted", `· ${selected.def.section} · ${controlHint}`)}`;
+			const titleLeft = `  ${theme.bold(theme.fg("text", sanitizeTerminalText(selected.def.label)))} ${theme.fg("muted", `· ${selected.def.section} · ${settingControlHint(selected)}`)}`;
 			lines.push(truncateToWidth(titleLeft, width, "…"));
 		}
 
@@ -1395,7 +1514,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 					actionItems.push(
 						makeFooterButton(
 							primaryKeyText("tui.select.confirm", { capitalize: true }),
-							"Choose…",
+							selected.def.control.kind === "picker" ? "Choose…" : "Edit…",
 							actionAllowed
 								? () => {
 										if (!this.allowActionInput()) return;
