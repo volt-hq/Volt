@@ -6,6 +6,7 @@ import { createTuiHarness, waitForScreen } from "../tui-harness.ts";
 
 const ENTER = "\r";
 const ESC = "\x1b";
+const DOWN = "\x1b[B";
 const locked = "Lock file is already being held";
 
 async function start(tuiMode: TuiMode) {
@@ -22,25 +23,31 @@ async function start(tuiMode: TuiMode) {
 	const tui = await harness.startMode({ tuiMode });
 	const file = join(harness.tempDir, "settings.json");
 	const lock = join(harness.tempDir, "settings.json.lock");
+	let currentLabel = "";
 	return {
 		display: (tui.mode as unknown as { settingsManager: SettingsManager }).settingsManager,
 		host: harness.startup.session.settingsManager,
 		fresh: () => SettingsManager.create(harness.tempDir, harness.tempDir),
 		async select(label: string) {
+			currentLabel = label;
 			void tui.submit("/settings");
 			await waitForScreen(tui, "Type to search");
 			tui.terminal.sendInput(label.replaceAll(" ", ""));
-			await waitForScreen(tui, `→ ${label}`);
-			if (label === "Warnings") {
-				tui.terminal.sendInput(ENTER);
-				await waitForScreen(tui, "→ Anthropic extra usage");
-			}
+			const expectedLabel = label === "Warnings" ? "Anthropic extra usage" : label;
+			await waitForScreen(tui, `› ${expectedLabel}`);
 		},
 		change() {
 			tui.terminal.sendInput(ENTER);
+			if (
+				currentLabel === "Default project trust" ||
+				currentLabel === "Editor padding" ||
+				currentLabel === "Transport"
+			) {
+				tui.terminal.sendInput(DOWN);
+				tui.terminal.sendInput(ENTER);
+			}
 		},
-		close(label: string) {
-			if (label === "Warnings") tui.terminal.sendInput(ESC);
+		close(_label: string) {
 			tui.terminal.sendInput(ESC);
 		},
 		async underLock(attempt: () => Promise<void>) {

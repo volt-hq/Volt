@@ -113,7 +113,7 @@ const changeSetting: Toggle = async (tui) => {
 	void tui.submit("/settings");
 	await waitForScreen(tui, "Type to search");
 	tui.terminal.sendInput("Hidethinking");
-	await waitForScreen(tui, "→ Hide thinking");
+	await waitForScreen(tui, "› Hide thinking");
 	tui.terminal.sendInput(ENTER);
 	tui.terminal.sendInput(ESC);
 	await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain("Hide thinking"), { timeout: 5_000 });

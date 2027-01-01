@@ -1,8 +1,14 @@
-import { resetCapabilitiesCache, setCapabilities, setKeybindings } from "@hansjm10/volt-tui";
+import {
+	getInlineButtons,
+	resetCapabilitiesCache,
+	setCapabilities,
+	setKeybindings,
+	visibleWidth,
+} from "@hansjm10/volt-tui";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { Personality } from "../src/core/personality.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { getCurrentThemeName, initTheme, setTheme } from "../src/core/theme/runtime.ts";
 import {
 	type SettingsCallbacks,
 	type SettingsConfig,
@@ -11,15 +17,22 @@ import {
 import { stripAnsi } from "../src/utils/ansi.ts";
 import { createTestSession } from "./utilities.ts";
 
+const ENTER = "\r";
+const ESC = "\x1b";
+const TAB = "\t";
+const DOWN = "\x1b[B";
+const UP = "\x1b[A";
+
 beforeAll(() => {
 	initTheme("dark");
 });
 
 beforeEach(() => {
+	initTheme("dark");
 	setKeybindings(new KeybindingsManager());
 });
 
-function createConfig(personality: Personality): SettingsConfig {
+function createConfig(personality: Personality = "default"): SettingsConfig {
 	return {
 		autoCompact: true,
 		currentModel: "openai-codex/gpt-6-astra",
@@ -35,10 +48,10 @@ function createConfig(personality: Personality): SettingsConfig {
 		transport: "auto",
 		httpIdleTimeoutMs: 300_000,
 		thinkingLevel: "medium",
-		availableThinkingLevels: ["off", "medium"],
-		availableModels: [],
+		availableThinkingLevels: ["off", "medium", "high"],
+		availableModels: ["openai-codex/gpt-6-astra", "anthropic/claude-opus-4-6"],
 		currentTheme: "dark",
-		availableThemes: ["dark"],
+		availableThemes: ["dark", "light"],
 		hideThinkingBlock: false,
 		collapseChangelog: false,
 		enableInstallTelemetry: true,
@@ -61,7 +74,7 @@ function createConfig(personality: Personality): SettingsConfig {
 	};
 }
 
-function createCallbacks(onPersonalityChange: (personality: Personality) => void): SettingsCallbacks {
+function createCallbacks(onPersonalityChange: (personality: Personality) => void = () => {}): SettingsCallbacks {
 	return {
 		onEdit(edit) {
 			edit.write();
@@ -106,14 +119,49 @@ function createCallbacks(onPersonalityChange: (personality: Personality) => void
 	};
 }
 
+function renderText(selector: SettingsSelectorComponent, width = 110): string {
+	return stripAnsi(selector.render(width).lines.join("\n"));
+}
+
+function rawSelectedDetailCell(selector: SettingsSelectorComponent, width = 110): string {
+	const lines = selector.render(width).lines.map((line) => stripAnsi(line));
+	for (const line of lines) {
+		if (!line.includes("› ")) continue;
+		const cells = line.split("│").map((part) => part.trim());
+		const match = cells.find((cell) => cell.startsWith("› "));
+		if (match) return match;
+	}
+	return "";
+}
+
+function selectedDetailCell(selector: SettingsSelectorComponent, width = 110): string {
+	return rawSelectedDetailCell(selector, width).replace(/ +/g, " ");
+}
+
+function chooseInPicker(selector: SettingsSelectorComponent, optionLabel: string, width = 110): void {
+	for (let step = 0; step < 25; step++) {
+		const screen = renderText(selector, width);
+		if (
+			screen
+				.split("\n")
+				.some((line) => line.includes(`→ ${optionLabel} `) || line.trim().endsWith(`→ ${optionLabel}`))
+		) {
+			selector.handleInput(ENTER);
+			return;
+		}
+		selector.handleInput(DOWN);
+	}
+	throw new Error(`Choice "${optionLabel}" not found in picker:\n${renderText(selector, width)}`);
+}
+
 describe("SettingsSelectorComponent", () => {
-	test("finds every setting by its name as shown and changes it only on Enter", () => {
+	test("finds every setting by its name as shown and toggles booleans inline or opens choice pickers on Enter", () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		try {
 			const createSelector = () => {
 				const onCallback = vi.fn();
 				const callbacks: SettingsCallbacks = {
-					...createCallbacks(() => {}),
+					...createCallbacks(),
 					onThemePreview: () => {},
 					onTurnDoneAlertChange: () => {},
 					onPromptCacheKeepAliveChange: () => {},
@@ -123,26 +171,25 @@ describe("SettingsSelectorComponent", () => {
 				}
 				const config = createConfig("default");
 				config.promptCacheKeepAlive = { enabled: true, idleWindowMs: 0 };
-				const selector = new SettingsSelectorComponent(config, callbacks);
-				const list = selector.getSettingsList();
-				const lines = () => list.render(100).lines.map((line) => stripAnsi(line).trimEnd());
+				const selector = new SettingsSelectorComponent(config, callbacks, 32);
 				return {
 					onCallback,
 					selector,
-					list,
-					selectedRow: () => lines().find((line) => line.startsWith("→ ")) ?? "",
-					showsMainList: () => lines().some((line) => line.includes("Type to search")),
+					selectedRow: () => selectedDetailCell(selector),
+					showsMainList: () => renderText(selector).includes("Type to search"),
 				};
 			};
 
-			const { selector, list, selectedRow } = createSelector();
-			const optionCount = Number(/(\d+) options/.exec(stripAnsi(selector.render(100).lines.join("\n")))?.[1]);
+			const { selector, selectedRow } = createSelector();
+			const optionCount = Number(/(\d+) options/.exec(renderText(selector))?.[1]);
 			const rowsByLabel = new Map<string, string>();
 			const firstRow = selectedRow();
 			for (let index = 0; index < optionCount; index++) {
-				const row = selectedRow();
-				rowsByLabel.set(/^→ (.+?) {2,}/.exec(row)?.[1] ?? "", row);
-				list.handleInput("\x1b[B");
+				const rawRow = rawSelectedDetailCell(selector);
+				const row = rawRow.replace(/ +/g, " ");
+				const label = /^› (.+?) {2,}/.exec(rawRow)?.[1] ?? "";
+				rowsByLabel.set(label, row);
+				selector.handleInput(DOWN);
 			}
 			expect(selectedRow()).toBe(firstRow);
 			expect(rowsByLabel.size).toBe(optionCount);
@@ -152,18 +199,20 @@ describe("SettingsSelectorComponent", () => {
 					"Turn done alert",
 					"Prompt cache keepalive",
 					"Default project trust",
+					"Anthropic extra usage",
+					"Context usage",
 				]),
 			);
 
 			for (const [label, row] of rowsByLabel) {
 				const search = createSelector();
-				for (const character of label) search.list.handleInput(character);
+				for (const character of label) search.selector.handleInput(character);
 				expect(search.onCallback, label).not.toHaveBeenCalled();
 				expect(search.showsMainList(), label).toBe(true);
 				expect(search.selectedRow(), label).toBe(row);
 
-				search.list.handleInput("\n");
-				// Enter changes the setting once, or opens its submenu, which replaces the list.
+				search.selector.handleInput("\n");
+				// Booleans toggle inline once; multi-option settings open a picker modal without mutating yet.
 				expect(search.onCallback, label).toHaveBeenCalledTimes(search.showsMainList() ? 1 : 0);
 			}
 		} finally {
@@ -171,21 +220,100 @@ describe("SettingsSelectorComponent", () => {
 		}
 	});
 
-	test("selects 350k for the current model independently of warnings and can restore the default", () => {
+	test("renders wide master-detail split with T-junctions, category rail filtering, and constant-height inspector", () => {
+		const config = createConfig("default");
+		config.activeProfile = "work";
+		const selector = new SettingsSelectorComponent(config, createCallbacks(), 28);
+
+		const initialFrame = selector.render(110);
+		expect(initialFrame.lines).toHaveLength(26);
+		const initialText = stripAnsi(initialFrame.lines.join("\n"));
+		expect(initialText).toContain("╭─ Settings ");
+		expect(initialText).toContain("┬");
+		expect(initialText).toContain("┴");
+		expect(initialText).toContain("profile: work ·");
+		expect(initialText).toContain("CATEGORIES");
+		expect(initialText).toContain("● All settings");
+		expect(initialText).toContain("○ Privacy & trust");
+
+		// Step through items with short and multi-line descriptions: outer frame height stays constant.
+		for (let i = 0; i < 12; i++) {
+			selector.handleInput(DOWN);
+			expect(selector.render(110).lines).toHaveLength(26);
+		}
+
+		// Tab focuses category rail; Down selects "Agent", filtering right pane to Agent settings only.
+		selector.handleInput(TAB);
+		selector.handleInput(DOWN);
+		const agentText = renderText(selector, 110);
+		expect(agentText).toContain("› ● Agent");
+		expect(agentText).toContain("Auto-compact");
+		expect(agentText).not.toContain("Install telemetry");
+
+		// Typing directly while focused on the category rail switches back to global search automatically.
+		for (const ch of "telemetry") selector.handleInput(ch);
+		const searchedText = renderText(selector, 110);
+		expect(searchedText).toContain("› Install telemetry");
+	});
+
+	test("supports narrow (< 96 cols) category drill-down with Esc back-out and micro-viewports down to 1x1", () => {
+		const onCancel = vi.fn();
+		const callbacks = createCallbacks();
+		callbacks.onCancel = onCancel;
+		const selector = new SettingsSelectorComponent(createConfig(), callbacks, 24);
+
+		// Narrow opens directly on searchable Settings; Tab opens Categories; Enter drills into a category.
+		expect(renderText(selector, 80)).toContain("Type to search");
+		selector.handleInput(TAB);
+		expect(renderText(selector, 80)).toContain("Settings › Categories");
+		selector.handleInput(DOWN); // Agent
+		selector.handleInput(ENTER);
+		expect(renderText(selector, 80)).toContain("Settings › Agent");
+		expect(renderText(selector, 80)).toContain("← Back");
+
+		// First Esc backs out to Categories; second Esc closes /settings.
+		selector.handleInput(ESC);
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(renderText(selector, 80)).toContain("Settings › Categories");
+		selector.handleInput(ESC);
+		expect(onCancel).toHaveBeenCalledTimes(1);
+
+		// Micro-viewport safety down to 1x1
+		for (const [cols, rows] of [
+			[38, 12],
+			[20, 8],
+			[8, 3],
+			[1, 1],
+		] as const) {
+			const micro = new SettingsSelectorComponent(createConfig(), createCallbacks(), rows);
+			const frame = micro.render(cols);
+			expect(frame.lines.length).toBeLessThanOrEqual(rows);
+			for (const line of frame.lines) {
+				expect(visibleWidth(line)).toBeLessThanOrEqual(cols);
+			}
+		}
+	});
+
+	test("selects 350k for the current model via the Compact at picker and can restore default", () => {
 		const onCompactionThresholdChange = vi.fn();
-		const callbacks = createCallbacks(() => {});
+		const callbacks = createCallbacks();
 		callbacks.onCompactionThresholdChange = onCompactionThresholdChange;
 		callbacks.onWarningsChange = vi.fn();
 		callbacks.onAutoCompactChange = vi.fn();
-		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
-		for (const character of "compactat") list.handleInput(character);
-		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("openai-codex/gpt-6-astra");
-		for (let index = 0; index < 5; index++) list.handleInput("\n");
+		const selector = new SettingsSelectorComponent(createConfig("default"), callbacks, 28);
+
+		for (const character of "compactat") selector.handleInput(character);
+		expect(renderText(selector)).toContain("openai-codex/gpt-6-astra");
+		selector.handleInput(ENTER);
+		expect(renderText(selector)).toContain("Settings › Compact At");
+		chooseInPicker(selector, "350k");
 		expect(onCompactionThresholdChange).toHaveBeenLastCalledWith(350_000);
-		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("350k");
-		for (let index = 0; index < 3; index++) list.handleInput("\n");
+		expect(selectedDetailCell(selector)).toBe("› Compact at 350k ▾");
+
+		selector.handleInput(ENTER);
+		chooseInPicker(selector, "default");
 		expect(onCompactionThresholdChange).toHaveBeenLastCalledWith(0);
-		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("default");
+		expect(selectedDetailCell(selector)).toBe("› Compact at default ▾");
 		expect(callbacks.onWarningsChange).not.toHaveBeenCalled();
 		expect(callbacks.onAutoCompactChange).not.toHaveBeenCalled();
 	});
@@ -193,66 +321,105 @@ describe("SettingsSelectorComponent", () => {
 	test("displays a custom configured count and hides Compact at without a model", () => {
 		const config = createConfig("default");
 		config.compactionThresholdTokens = 425_123;
-		const callbacks = createCallbacks(() => {});
-		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
-		for (const character of "compactat") list.handleInput(character);
-		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("425123");
+		const callbacks = createCallbacks();
+		const selector = new SettingsSelectorComponent(config, callbacks, 28);
+		for (const character of "compactat") selector.handleInput(character);
+		expect(selectedDetailCell(selector)).toBe("› Compact at 425123 ▾");
+
 		delete config.currentModel;
-		const noModel = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		const noModel = new SettingsSelectorComponent(config, callbacks, 28);
 		for (const character of "compactat") noModel.handleInput(character);
-		expect(stripAnsi(noModel.render(100).lines.join("\n"))).not.toContain("Compact at");
+		expect(renderText(noModel)).not.toContain("Compact at");
 	});
 
-	test("cycles through fullscreen settings", () => {
+	test("chooses fullscreen settings via their picker modals", () => {
 		const onTuiModeChange = vi.fn();
 		const onExitOutputChange = vi.fn();
 		const onScrollbarChange = vi.fn();
-		const callbacks = createCallbacks(() => undefined);
+		const callbacks = createCallbacks();
 		callbacks.onTuiModeChange = onTuiModeChange;
 		callbacks.onFullscreenExitOutputChange = onExitOutputChange;
 		callbacks.onFullscreenScrollbarChange = onScrollbarChange;
 
-		const cycle = (label: string, count: number) => {
-			const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
-			for (const character of label.replaceAll(" ", "")) list.handleInput(character);
-			for (let index = 0; index < count; index++) list.handleInput("\n");
+		const pick = (query: string, choices: string[]) => {
+			const selector = new SettingsSelectorComponent(createConfig("default"), callbacks, 28);
+			for (const character of query) selector.handleInput(character);
+			for (const choice of choices) {
+				selector.handleInput(ENTER);
+				chooseInPicker(selector, choice);
+			}
 		};
 
-		cycle("TUI mode", 1);
+		pick("TUImode", ["fullscreen"]);
 		expect(onTuiModeChange).toHaveBeenCalledWith("fullscreen");
-		onExitOutputChange.mockClear();
-		cycle("Fullscreen exit output", 2);
+
+		pick("Fullscreenexitoutput", ["resume-hint", "transcript"]);
 		expect(onExitOutputChange.mock.calls).toEqual([["resume-hint"], ["transcript"]]);
-		onScrollbarChange.mockClear();
-		cycle("Fullscreen scrollbar", 3);
+
+		pick("Fullscreenscrollbar", ["always", "hidden", "auto"]);
 		expect(onScrollbarChange.mock.calls.flat()).toEqual(["always", "hidden", "auto"]);
 	});
 
-	test("turns program status off and on", () => {
+	test("toggles program status and working directory reports inline with Enter, Space, or click", () => {
 		const onProgramStatusChange = vi.fn();
-		const callbacks = createCallbacks(() => undefined);
-		callbacks.onProgramStatusChange = onProgramStatusChange;
-		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
-		for (const character of "programstatus") list.handleInput(character);
-		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("Program status");
-		list.handleInput("\n");
-		list.handleInput("\n");
-		expect(onProgramStatusChange.mock.calls).toEqual([[false], [true]]);
-	});
-
-	test("turns working directory reports off and on", () => {
 		const onReportWorkingDirectoryChange = vi.fn();
-		const callbacks = createCallbacks(() => undefined);
+		const callbacks = createCallbacks();
+		callbacks.onProgramStatusChange = onProgramStatusChange;
 		callbacks.onReportWorkingDirectoryChange = onReportWorkingDirectoryChange;
-		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
-		for (const character of "reportworking") list.handleInput(character);
-		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("Report working directory");
-		list.handleInput("\n");
-		list.handleInput("\n");
+
+		const selector = new SettingsSelectorComponent(createConfig("default"), callbacks, 28);
+		for (const character of "programstatus") selector.handleInput(character);
+		expect(selectedDetailCell(selector)).toBe("› Program status ● On");
+		selector.handleInput(ENTER);
+		expect(selectedDetailCell(selector)).toBe("› Program status ○ Off");
+		selector.handleInput(ENTER);
+		expect(selectedDetailCell(selector)).toBe("› Program status ● On");
+		expect(onProgramStatusChange.mock.calls).toEqual([[false], [true]]);
+
+		// Click the Clear button to reset the search query, then toggle with Space when search is empty.
+		const frameWithClear = selector.render(110);
+		const clearButton = getInlineButtons(frameWithClear).find((btn) =>
+			stripAnsi(frameWithClear.lines[btn.y] ?? "")
+				.slice(btn.x, btn.x + btn.width)
+				.includes("Clear"),
+		);
+		expect(clearButton).toBeDefined();
+		clearButton?.onPress?.();
+
+		for (const character of "reportworking") selector.handleInput(character);
+		expect(selectedDetailCell(selector)).toBe("› Report working directory ● On");
+		selector.handleInput(ENTER);
+		selector.handleInput(ENTER);
 		expect(onReportWorkingDirectoryChange.mock.calls).toEqual([[false], [true]]);
 	});
 
-	test("changes the active session personality", async () => {
+	test("previews themes live inside the Theme picker and restores on Escape", () => {
+		const onThemeChange = vi.fn((name: string) => {
+			setTheme(name, true);
+		});
+		const onThemePreview = vi.fn((name: string) => {
+			setTheme(name, true);
+		});
+		const callbacks = createCallbacks();
+		callbacks.onThemeChange = onThemeChange;
+		callbacks.onThemePreview = onThemePreview;
+
+		const selector = new SettingsSelectorComponent(createConfig("default"), callbacks, 28);
+		for (const character of "Theme") selector.handleInput(character);
+		selector.handleInput(ENTER);
+		expect(renderText(selector)).toContain("Select color theme");
+
+		selector.handleInput(DOWN);
+		expect(onThemePreview).toHaveBeenCalledWith("light");
+		expect(getCurrentThemeName()).toBe("light");
+
+		selector.handleInput(ESC);
+		expect(onThemeChange).not.toHaveBeenCalled();
+		expect(getCurrentThemeName()).toBe("dark");
+		expect(selectedDetailCell(selector)).toBe("› Theme dark ▾");
+	});
+
+	test("changes the active session personality via the Personality picker", async () => {
 		const { session, cleanup } = await createTestSession({ inMemory: true });
 		try {
 			session.settingsManager.ensureGlobalProfile("delivery");
@@ -261,67 +428,75 @@ describe("SettingsSelectorComponent", () => {
 			const selector = new SettingsSelectorComponent(
 				createConfig(session.settingsManager.getPersonality()),
 				createCallbacks(onPersonalityChange),
+				28,
 			);
-			const settingsList = selector.getSettingsList();
 
-			for (const character of "personality") {
-				settingsList.handleInput(character);
-			}
-			const initialRender = stripAnsi(settingsList.render(100).lines.join("\n"));
-			expect(initialRender).toContain("Personality");
-			expect(initialRender).toContain("default");
+			for (const character of "personality") selector.handleInput(character);
+			expect(selectedDetailCell(selector)).toBe("› Personality default ▾");
 
-			settingsList.handleInput("\n");
-
+			selector.handleInput(ENTER);
+			chooseInPicker(selector, "pragmatic");
 			expect(onPersonalityChange).toHaveBeenCalledWith("pragmatic");
 			expect(session.settingsManager.getPersonality()).toBe("pragmatic");
 			expect(session.settingsManager.getGlobalSettings().profiles?.delivery?.personality).toBe("pragmatic");
-			expect(stripAnsi(settingsList.render(100).lines.join("\n"))).toContain("pragmatic");
+			expect(selectedDetailCell(selector)).toBe("› Personality pragmatic ▾");
 
-			settingsList.handleInput("\n");
-
+			selector.handleInput(ENTER);
+			chooseInPicker(selector, "simplified-technical");
 			expect(onPersonalityChange).toHaveBeenLastCalledWith("simplified-technical");
 			expect(session.settingsManager.getPersonality()).toBe("simplified-technical");
 			expect(session.settingsManager.getGlobalSettings().profiles?.delivery?.personality).toBe(
 				"simplified-technical",
 			);
-			expect(stripAnsi(settingsList.render(100).lines.join("\n"))).toContain("simplified-technical");
+			expect(selectedDetailCell(selector)).toBe("› Personality simplified-technical ▾");
 		} finally {
 			cleanup();
 		}
 	});
 
-	test("changes the context warning threshold from the warnings settings", () => {
+	test("flattens Anthropic extra usage and Context usage into Privacy & trust while matching 'warnings' search", async () => {
 		const config = createConfig("default");
 		config.warnings = { contextTokens: 350_000 };
 		const onWarningsChange = vi.fn();
-		const callbacks = createCallbacks(() => {});
+		const callbacks = createCallbacks();
 		callbacks.onWarningsChange = onWarningsChange;
-		const settingsList = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		const selector = new SettingsSelectorComponent(config, callbacks, 28);
 
-		for (const character of "warnings") {
-			settingsList.handleInput(character);
-		}
-		settingsList.handleInput("\n");
-		expect(stripAnsi(settingsList.render(100).lines.join("\n"))).toContain("Context usage");
-		expect(stripAnsi(settingsList.render(100).lines.join("\n"))).toContain("350k");
+		for (const character of "warnings") selector.handleInput(character);
+		expect(selectedDetailCell(selector)).toBe("› Anthropic extra usage ● On");
+		expect(renderText(selector)).toContain("Context usage");
+		expect(renderText(selector)).toContain("350k ▾");
 
-		settingsList.handleInput("\x1b[B");
-		settingsList.handleInput("\n");
+		// Toggle Anthropic extra usage inline
+		selector.handleInput(ENTER);
+		expect(onWarningsChange).toHaveBeenCalledWith({ anthropicExtraUsage: false });
+		expect(selectedDetailCell(selector)).toBe("› Anthropic extra usage ○ Off");
 
-		expect(onWarningsChange).toHaveBeenCalledWith({ contextTokens: 500_000 });
+		// Move down to Context usage and choose 500k in its picker
+		selector.handleInput(DOWN);
+		expect(selectedDetailCell(selector)).toBe("› Context usage 350k ▾");
+		selector.handleInput(ENTER);
+		chooseInPicker(selector, "500k");
+		await vi.waitFor(() => expect(onWarningsChange).toHaveBeenLastCalledWith({ contextTokens: 500_000 }));
+		expect(selectedDetailCell(selector)).toBe("› Context usage 500k ▾");
 	});
 
-	test("changes a warning on a space in the warnings settings", () => {
+	test("toggles a warning with Space when navigated via category rail without a search query", () => {
 		const onWarningsChange = vi.fn();
-		const callbacks = createCallbacks(() => {});
+		const callbacks = createCallbacks();
 		callbacks.onWarningsChange = onWarningsChange;
-		const settingsList = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
+		const selector = new SettingsSelectorComponent(createConfig("default"), callbacks, 28);
 
-		for (const character of "warnings") settingsList.handleInput(character);
-		settingsList.handleInput("\n");
-		settingsList.handleInput(" ");
+		// Focus rail -> select Privacy & trust (last category via UP) -> focus detail -> navigate to Anthropic extra usage
+		selector.handleInput(TAB);
+		selector.handleInput(UP);
+		selector.handleInput(ENTER);
+		selector.handleInput(DOWN);
+		selector.handleInput(DOWN);
+		expect(selectedDetailCell(selector)).toBe("› Anthropic extra usage ● On");
 
+		selector.handleInput(" ");
 		expect(onWarningsChange.mock.calls).toEqual([[{ anthropicExtraUsage: false }]]);
+		expect(selectedDetailCell(selector)).toBe("› Anthropic extra usage ○ Off");
 	});
 });

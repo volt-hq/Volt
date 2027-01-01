@@ -28,6 +28,23 @@ const PNG: ImageContent = {
 const override = { profiles: { blocked: { images: { blockImages: true } } } };
 const cleanups: Array<() => void | Promise<void>> = [];
 
+const TOGGLE_LABELS = new Set(["Block images", "Hide thinking", "Anthropic extra usage"]);
+
+function formatExpectedBadge(label: string, value: string): string {
+	if (TOGGLE_LABELS.has(label)) {
+		if (value === "true") return "● On";
+		if (value === "false") return "○ Off";
+		return value;
+	}
+	return `${value} ▾`;
+}
+
+function stepChoice(press: (key: string) => void): void {
+	press(ENTER);
+	press(DOWN);
+	press(ENTER);
+}
+
 afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -173,7 +190,7 @@ async function start(
 		let screen = "";
 		await vi.waitFor(async () => {
 			screen = await renderedScreen(tui);
-			expect(screen.replace(/ +/g, " ")).toContain(`→ ${label} ${value}`);
+			expect(screen.replace(/ +/g, " ")).toContain(`› ${label} ${formatExpectedBadge(label, value)}`);
 			expect(screen).not.toContain("Checking ");
 			for (const text of feedback) expect(screen).toContain(text);
 		});
@@ -182,7 +199,9 @@ async function start(
 	const open = async (label: string, value: string) => {
 		await tui.submit("/settings");
 		for (const letter of label) press(letter);
-		await row(label, value, `> ${label}`);
+		const shownLabel = label === "Warnings" ? "Anthropic extra usage" : label;
+		const shownValue = label === "Warnings" && value === "configure" ? "true" : value;
+		await row(shownLabel, shownValue, `> ${label}`);
 		return tui.ui.getFocusedComponent()!;
 	};
 	const highlightHigh = async () => {
@@ -276,7 +295,7 @@ async function start(
 async function dismissed(tui: TuiModeFixture) {
 	const screen = await renderedScreen(tui);
 	expect(screen).toContain("ASK VOLT");
-	expect(screen).not.toMatch(/Type to search|Checking |→ Block images +true|Thinking Level/);
+	expect(screen).not.toMatch(/Type to search|Checking |› Block images +● On|Thinking Level/);
 	return screen;
 }
 
@@ -293,7 +312,6 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		);
 		const control = await open(label, value);
 		if (label === "Warnings") {
-			press(ENTER);
 			await waitForScreen(tui, "Anthropic extra usage");
 		} else if (label === "Theme") {
 			press(ENTER);
@@ -388,7 +406,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		await dismissed(tui);
 		resources.release();
 		await opening;
-		expect(await renderedScreen(tui)).toMatch(/Hide thinking +true/);
+		expect(await renderedScreen(tui)).toMatch(/Hide thinking +● On/);
 		for (const letter of "Theme") press(letter);
 		await row("Theme", "light");
 		press(ENTER);
@@ -456,7 +474,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 			const profiles = saved().profiles;
 			const finish = await beforeReload();
 			const writes = vi.spyOn(client, "intent");
-			press(ENTER);
+			stepChoice(press);
 			await renderedScreen(tui);
 			await finish();
 			await access.settingsManager.flush();
@@ -469,13 +487,13 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 	it.each([PADDING, "Personality"])("does not save %s if the host profile check fails", async (label) => {
 		const { tui, client, open, press, access, saved, row } = await start(mode, "blocked", true);
 		await open(label, label === PADDING ? "0" : "default");
-		press(ENTER);
+		stepChoice(press);
 		const value = label === PADDING ? "1" : "pragmatic";
 		await row(label, value);
 		const profiles = saved().profiles;
 		const writes = vi.spyOn(client, "intent");
 		const check = holdQuery(tui, "settings", "fail");
-		press(ENTER);
+		stepChoice(press);
 		await check.ready;
 		check.release();
 		await row(label, value, "Could not save", "cannot check scope");
@@ -494,11 +512,19 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		else await open(label, initial);
 		const writes = vi.spyOn(client, "intent");
 		const check = holdQuery(tui, "settings");
-		press(ENTER);
+		if (label === THINKING) press(ENTER);
+		else stepChoice(press);
 		await check.ready;
 		expect(writes).not.toHaveBeenCalled();
-		if (label === THINKING) press(ENTER); // Reopen on the still-effective medium level.
-		press(ENTER);
+		if (label === THINKING) {
+			press(ENTER); // Reopen on the still-effective medium level.
+			press(ENTER);
+		} else {
+			press(ENTER);
+			press(DOWN);
+			press(DOWN);
+			press(ENTER);
+		}
 		await row(label, final);
 		const profiles = saved().profiles;
 		check.release();
@@ -538,7 +564,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		const { tui, client, open, press, row, beforeReload } = await start(mode);
 		const control = await open("Personality", "default");
 		const ack = holdAcknowledgement(tui);
-		press(ENTER);
+		stepChoice(press);
 		await ack.ready;
 		await waitForScreen(tui, "Checking Personality");
 		const finish = await beforeReload();
@@ -550,7 +576,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 			await finish();
 			await open("Transport", "auto");
 			ack.writes.mockRejectedValueOnce(new Error("new refusal"));
-			press(ENTER);
+			stepChoice(press);
 			await row("Transport", "auto", "new refusal");
 		}
 		readback.release();
@@ -575,7 +601,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 			expect((await client.query("settings")).profile).toBe("");
 			await open("Personality", "default");
 			const ack = holdAcknowledgement(tui);
-			press(ENTER);
+			stepChoice(press);
 			press(ESC);
 			await ack.ready;
 			ack.release();
@@ -659,12 +685,11 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 	it("drops queued and new Warnings edits while moving and retires the submenu on arrival", async () => {
 		const { tui, open, press, holdMove, saved } = await start(mode, "unnamed", true);
 		const picker = await open("Warnings", "configure");
-		press(ENTER);
 		const first = holdAcknowledgement(tui);
 		press(ENTER);
 		await first.ready;
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await waitForScreen(tui, "Checking Context usage");
 		const finish = await holdMove();
 		expect(tui.ui.getFocusedComponent()).toBe(picker);
@@ -675,7 +700,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		picker.handleInput?.(ENTER);
 		expect(first.writes.mock.calls.map(([name]) => name)).toEqual(["set_settings", "switch_session"]);
 		expect(saved().warnings).toEqual({ anthropicExtraUsage: false });
-		await open("Warnings", "configure");
+		await open("Anthropic extra usage", "false");
 	});
 
 	it("a queued /clear supersedes a reconnect scope check without releasing the next one", async () => {
@@ -714,19 +739,19 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		const reconnect = gate();
 		connector.reopen = reconnect.wait();
 		connector.lose();
-		press(ENTER);
+		stepChoice(press);
 		await row(PADDING, "0");
 		const scope = holdQuery(tui, "settings");
 		reconnect.release();
 		await scope.ready;
-		press(ENTER);
+		stepChoice(press);
 		await row(PADDING, "0");
 		await access.settingsManager.flush();
 		expect(access.defaultEditor.getPaddingX()).toBe(0);
 		expect(saved().profiles?.blocked.editorPaddingX).toBe(0);
 		scope.release();
 		await renderedScreen(tui);
-		press(ENTER);
+		stepChoice(press);
 		await row(PADDING, "1");
 		expect(saved().profiles?.blocked.editorPaddingX).toBe(1);
 	});
@@ -825,7 +850,6 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 			const { tui, client, press, open, highlightHigh, beforeReload, saved } = await start(mode, "blocked", true);
 			if (stage === "queued warning") {
 				await open("Warnings", "configure");
-				press(ENTER);
 			} else await highlightHigh();
 			const ack = stage === "lookup" ? undefined : holdAcknowledgement(tui);
 			const writes = ack?.writes ?? vi.spyOn(client, "intent");
@@ -834,7 +858,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 			await pending.ready;
 			if (stage === "queued warning") {
 				press(DOWN);
-				press(ENTER);
+				stepChoice(press);
 				await waitForScreen(tui, "Checking Context usage");
 			}
 			const finish = await beforeReload();
@@ -935,7 +959,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		const { tui, holdSnapshot, press, open, row } = await start(mode);
 		const control = await open("Personality", "default");
 		const ack = holdAcknowledgement(tui);
-		press(ENTER);
+		stepChoice(press);
 		await ack.ready;
 		const release = await holdSnapshot();
 		ack.release();
@@ -1004,7 +1028,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		await switchProfile();
 		await dismissed(tui);
 		await open(PADDING, "3");
-		press(ENTER);
+		stepChoice(press);
 		await row(PADDING, "0");
 		held.release();
 		await row(PADDING, "0");
@@ -1028,7 +1052,7 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 		await dismissed(tui);
 		await open("Personality", "default");
 		vi.spyOn(client, "intent").mockRejectedValueOnce(new Error("fresh feedback"));
-		press(ENTER);
+		stepChoice(press);
 		await row("Personality", "default", "fresh feedback");
 		held.release();
 		await opening;
@@ -1049,12 +1073,11 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 			const model = context === "no model" ? null : expect.objectContaining({ modelId: "think" });
 			expect(tui.store.state.model).toEqual(model);
 			await open("Warnings", "configure");
-			press(ENTER);
 			const first = holdAcknowledgement(tui);
 			press(ENTER);
 			await first.ready;
 			press(DOWN);
-			press(ENTER);
+			stepChoice(press);
 			await waitForScreen(tui, "Checking Context usage");
 			if (context === "profile change") {
 				// A separate host has no in-process settings reader. Its new snapshot alone cannot verify the profile.
@@ -1069,7 +1092,6 @@ describe.each(["regular", "fullscreen"] as const)("#1914 settings lifetime in %s
 				scope.release();
 				await waitForScreen(tui, "ASK VOLT");
 				await open("Warnings", "configure");
-				press(ENTER);
 				await row("Anthropic extra usage", "true", "350k");
 				expect(first.writes).toHaveBeenCalledTimes(1);
 				expect(saved().profiles?.blocked.warnings).toEqual({ anthropicExtraUsage: false });

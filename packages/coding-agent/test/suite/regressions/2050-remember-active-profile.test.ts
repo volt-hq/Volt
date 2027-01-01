@@ -33,7 +33,7 @@ it.each(["regular", "fullscreen"] as const)(
 		await tui.submit("/settings");
 		await waitForScreen(tui, "Type to search");
 		tui.terminal.sendInput("block");
-		expect(await waitForScreen(tui, "→ Block images")).toMatch(/→ Block images +false/);
+		expect(await waitForScreen(tui, "› Block images")).toMatch(/› Block images +○ Off/);
 		tui.terminal.sendInput("\r");
 		await vi.waitFor(() => expect(host.getBlockImages()).toBe(true));
 		await host.flush();

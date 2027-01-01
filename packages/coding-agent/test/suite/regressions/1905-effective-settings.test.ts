@@ -100,13 +100,51 @@ async function start(
 	return { harness, tui, access, client, saved, press, open };
 }
 
+const TOGGLE_LABELS = new Set([
+	"Auto-compact",
+	"Hide thinking",
+	"Collapse finished turns",
+	"Collapse changelog",
+	"Quiet startup",
+	"Skill commands",
+	"Show hardware cursor",
+	"Show images",
+	"Auto-resize images",
+	"Block images",
+	"Clear on shrink",
+	"Terminal progress",
+	"Program status",
+	"Report working directory",
+	"Install telemetry",
+	"Anthropic extra usage",
+]);
+
+function formatExpectedBadge(label: string, value: string): string {
+	if (TOGGLE_LABELS.has(label)) {
+		if (value === "true") return "● On";
+		if (value === "false") return "○ Off";
+		return value;
+	}
+	return `${value} ▾`;
+}
+
+function stepChoice(press: (key: string) => void): void {
+	press(ENTER);
+	press(DOWN);
+	press(ENTER);
+}
+
 /** Check the selected value, not the requested value mentioned in feedback or a previous chat message. */
 async function row(tui: TuiModeFixture, label: string, value: string, ...feedback: string[]): Promise<string> {
 	let screen = "";
 	await vi.waitFor(async () => {
 		screen = await renderedScreen(tui);
-		const selected = screen.split("\n").find((line) => line.includes("→ "));
-		expect(selected?.trim().replace(/ +/g, " ")).toBe(`→ ${label} ${value}`);
+		const selectedLine = screen.split("\n").find((line) => line.includes("› "));
+		const detailCell = selectedLine
+			?.split("│")
+			.map((cell) => cell.trim())
+			.find((cell) => cell.startsWith("› "));
+		expect(detailCell?.replace(/ +/g, " ")).toBe(`› ${label} ${formatExpectedBadge(label, value)}`);
 		expect(screen).not.toContain(`Checking ${label}`);
 		for (const text of feedback) expect(screen).toContain(text);
 	});
@@ -193,10 +231,8 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			const destination = () => (profile ? saved().profiles?.work : saved())?.warnings;
 			const show = async () => {
 				await open("Warnings");
-				press(ENTER);
 			};
 			const reopen = async (anthropic: string, context: string) => {
-				press(ESC);
 				press(ESC);
 				await show();
 				await row(tui, ANTHROPIC, anthropic);
@@ -210,8 +246,12 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 		it.each(singleEdits)("changes only $label with $initial saved", async ({ label, initial, sibling }) => {
 			const { tui, client, press, destination, reopen } = await warningsSelector(initial);
 			const context = label === CONTEXT;
-			if (context) press(DOWN);
-			press(ENTER);
+			if (context) {
+				press(DOWN);
+				stepChoice(press);
+			} else {
+				press(ENTER);
+			}
 			const screen = await row(tui, label, context ? "500k" : "false");
 			expect(screen).not.toContain("does not apply here");
 			expect(destination()).toStrictEqual(
@@ -243,8 +283,12 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 				expect(await subscriptionWarning(outsideSettings(harness, profile))).toBe(enabled);
 
 				const context = label === CONTEXT;
-				if (context) press(DOWN);
-				press(ENTER);
+				if (context) {
+					press(DOWN);
+					stepChoice(press);
+				} else {
+					press(ENTER);
+				}
 				await row(
 					tui,
 					label,
@@ -296,12 +340,12 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			const warnings = { contextTokens: next, anthropicExtraUsage: false };
 			if (retry) {
 				writes.mockRejectedValueOnce(new Error("refused threshold"));
-				press(ENTER);
+				stepChoice(press);
 				await row(tui, CONTEXT, shown, "refused threshold");
 				expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings });
 				expect(destination()).toEqual(first);
 			}
-			press(ENTER);
+			stepChoice(press);
 			const value = `${next / 1000}k`;
 			await row(tui, CONTEXT, value);
 			expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings });
@@ -316,7 +360,7 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			await other.intent("set_settings", { warnings: { anthropicExtraUsage: false } });
 			const writes = vi.spyOn(client, "intent");
 			press(DOWN);
-			press(ENTER);
+			stepChoice(press);
 			await row(tui, CONTEXT, "500k");
 			const warnings = { contextTokens: 500_000, anthropicExtraUsage: false };
 			expect(writes).toHaveBeenLastCalledWith("set_settings", { warnings });
@@ -346,7 +390,7 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 
 			const writes = vi.spyOn(client, "intent");
 			press(DOWN);
-			press(ENTER);
+			stepChoice(press);
 			await row(tui, CONTEXT, "500k");
 			const warnings = { anthropicExtraUsage: false, contextTokens: 500_000 };
 			expect(writes).toHaveBeenCalledWith("set_settings", { warnings });
@@ -363,7 +407,7 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			press(ENTER);
 			await first.accepted;
 			press(DOWN);
-			press(ENTER);
+			stepChoice(press);
 			await waitForScreen(tui, "Checking Context usage");
 			expect(first.writes).toHaveBeenCalledTimes(1);
 			await other.intent("set_settings", { warnings: { anthropicExtraUsage: true } });
@@ -386,7 +430,7 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			readback.mockRestore();
 			press(DOWN);
 			await row(tui, CONTEXT, "unverified");
-			press(ENTER);
+			stepChoice(press);
 			await row(tui, CONTEXT, "750k");
 			expect(destination()).toEqual({ anthropicExtraUsage: true, contextTokens: 750_000 });
 		});
@@ -420,21 +464,18 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			{ separateHost: true },
 		);
 		await open("Warnings");
-		press(ENTER);
 		const first = deferAcknowledgement(tui);
 		press(ENTER);
 		await first.accepted;
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await waitForScreen(tui, "Checking Context usage");
-		press(ESC);
 		press(ESC);
 		const other = await harness.connect();
 		await other.intent("set_profile", { name: "work" });
 		await vi.waitFor(() => expect(access.defaultEditor.getPaddingX()).toBe(work.editorPaddingX));
 		first.release();
 		await open("Warnings");
-		press(ENTER);
 		expect(first.writes).toHaveBeenCalledTimes(1);
 		expect(saved().warnings).toStrictEqual({ anthropicExtraUsage: false });
 		expect(saved().profiles?.work?.warnings).toStrictEqual(work.warnings);
@@ -444,7 +485,6 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 	it("keeps the global destination when another terminal remembers a profile before the edit", async () => {
 		const { harness, tui, client, saved, press, open } = await start(mode, undefined, { profiles: { work: {} } });
 		await open("Warnings");
-		press(ENTER);
 		await row(tui, ANTHROPIC, "true", "350k");
 		const other = outsideSettings(harness);
 		other.setWarnings({ anthropicExtraUsage: false });
@@ -454,7 +494,7 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 		expect(saved().defaultProfile).toBe("work");
 		expect((await client.query("settings")).profile).toBe("");
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, CONTEXT, "500k");
 		expect((await client.query("settings")).profile).toBe("");
 		expect(saved().warnings).toStrictEqual({ anthropicExtraUsage: false, contextTokens: 500_000 });
@@ -471,15 +511,17 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 			{ warnings: initial, profiles: { work: {} } },
 		);
 		await open("Warnings");
-		press(ENTER);
 		await row(tui, ANTHROPIC, context ? "false" : "true", context ? "350k" : "off");
-		if (context) press(DOWN);
-		press(ENTER);
+		if (context) {
+			press(DOWN);
+			stepChoice(press);
+		} else {
+			press(ENTER);
+		}
 		await row(tui, label, context ? "500k" : "false");
 		const edited = context ? { contextTokens: 500_000 } : { anthropicExtraUsage: false };
 		expect(saved().profiles?.work?.warnings).toStrictEqual(edited);
 		expect(saved().warnings).toEqual(initial);
-		press(ESC);
 		press(ESC);
 		const other = outsideSettings(harness);
 		const changed = context ? { anthropicExtraUsage: true } : { contextTokens: 425_123 };
@@ -487,7 +529,6 @@ describe.each(["regular", "fullscreen"] as const)("#1930 warning edits in %s mod
 		await other.flush();
 		await harness.startup.session.settingsManager.reload();
 		await open("Warnings");
-		press(ENTER);
 		await row(tui, ANTHROPIC, context ? "true" : "false");
 		press(DOWN);
 		await row(tui, CONTEXT, context ? "500k" : "425123");
@@ -612,7 +653,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		const first = deferReadback(tui);
 		press(ENTER);
 		await first.held();
-		expect(tui.screen()).toMatch(/→ Block images +false/);
+		expect(tui.screen()).toMatch(/› Block images +○ Off/);
 		expect(saved().images?.blockImages).toBe(true);
 		if (reopen) {
 			press(ESC);
@@ -675,14 +716,11 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		await pending.held();
 		for (const _ of BLOCK) press("\x7f");
 		press("Warnings");
-		press(ENTER);
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Context usage", "500k");
 		pending.release();
 		await row(tui, "Context usage", "500k");
-		press(ESC);
-		await row(tui, "Warnings", "configure", "> Warnings");
 		expect(saved().warnings?.contextTokens).toBe(500_000);
 		press(ESC);
 		await waitForScreen(tui, WARNING);
@@ -690,8 +728,8 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 
 	it("cycles and undoes overridden choices without resetting the filter or selected row", async () => {
 		const { tui, press, saved, open } = await start(mode, { ...projectBlock, transport: "auto" });
-		expect(await open("images")).not.toContain("→ Block images");
-		for (let moves = 0; moves < 3 && !tui.screen().includes("→ Block images"); moves++) {
+		expect(await open("images")).not.toContain("› Block images");
+		for (let moves = 0; moves < 3 && !tui.screen().includes("› Block images"); moves++) {
 			press(DOWN);
 			await renderedScreen(tui);
 		}
@@ -705,7 +743,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		press(ESC);
 		await open("Transport");
 		for (const transport of ["sse", "websocket", "websocket-cached", "auto"]) {
-			press(ENTER);
+			stepChoice(press);
 			const screen = await row(tui, "Transport", "auto", "> Transport");
 			expect(screen.includes("does not apply here")).toBe(transport !== "auto");
 			expect(saved().transport).toBe(transport);
@@ -776,7 +814,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 			await open(label);
 			await row(tui, label, effective);
 			press(ENTER);
-			if (label === "Review model") await choose(tui, requested);
+			if (!TOGGLE_LABELS.has(label)) await choose(tui, requested);
 			await row(tui, label, effective, `> ${label}`, `saved ${requested}`, "does not apply here");
 			expect(await client.query("settings")).toMatchObject(query);
 			expect(saved()).toMatchObject(written);
@@ -792,18 +830,13 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		const { tui, client, open, press, saved } = await start(mode, profiled({ warnings }));
 		await open("Warnings");
 		press(ENTER);
-		press(ENTER);
 		await row(tui, "Anthropic extra usage", "true", "saved false", "does not apply here");
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Context usage", "425123", "saved 500k", "does not apply here");
 		expect((await client.query("settings")).warnings).toEqual(warnings);
 		expect(saved().profiles?.work?.warnings).toEqual({ contextTokens: 500_000, anthropicExtraUsage: false });
-		press(ESC);
-		await row(tui, "Warnings", "configure", "> Warnings");
-		press(ENTER);
-		await row(tui, "Context usage", "425123");
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Context usage", "425123", "saved 750k");
 		expect(saved().profiles?.work?.warnings).toEqual({ contextTokens: 750_000, anthropicExtraUsage: false });
 		press(DOWN);
@@ -814,9 +847,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		press(DOWN);
 		await row(tui, "Context usage", "425123", "saved 750k");
 		press(ESC);
-		press(ESC);
 		await open("Warnings");
-		press(ENTER);
 		await row(tui, "Anthropic extra usage", "true");
 		press(DOWN);
 		await row(tui, "Context usage", "425123");
@@ -829,16 +860,17 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 			const contextFirst = first === "Context usage";
 			const sibling = contextFirst ? "Anthropic extra usage" : "Context usage";
 			await open("Warnings");
-			press(ENTER);
 			if (contextFirst) press(DOWN);
 			await row(tui, first, contextFirst ? "350k" : "true");
 			const readback = failSettingsReads(tui);
-			press(ENTER);
+			if (contextFirst) stepChoice(press);
+			else press(ENTER);
 			await row(tui, first, "unverified", "Could not verify", "cannot read");
 			readback.mockRestore();
 			press(DOWN);
 			await row(tui, sibling, "unverified");
-			press(ENTER);
+			if (contextFirst) press(ENTER);
+			else stepChoice(press);
 			await row(tui, sibling, contextFirst ? "false" : "500k");
 			expect(saved().warnings).toEqual({ anthropicExtraUsage: false, contextTokens: 500_000 });
 			expect((await client.query("settings")).warnings).toEqual(saved().warnings);
@@ -848,20 +880,17 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 	it("reopens Warnings from the last queued write before editing the other field", async () => {
 		const { tui, client, open, press, saved } = await start(mode);
 		await open("Warnings");
-		press(ENTER);
 		const first = deferAcknowledgement(tui);
 		press(ENTER);
 		await first.accepted;
 		press(DOWN);
-		press(ENTER);
-		press(ESC);
+		stepChoice(press);
 		press(ESC);
 		const reopened = open("Warnings");
 		await renderedScreen(tui);
 		expect(saved().warnings).toEqual({ anthropicExtraUsage: false });
 		first.release();
 		await reopened;
-		press(ENTER);
 		await row(tui, "Anthropic extra usage", "false", "Context usage");
 		press(DOWN);
 		await row(tui, "Context usage", "500k");
@@ -875,7 +904,6 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 	it.each([false, true])("refreshes both Warnings rows after a storage failure (late readback: %s)", async (late) => {
 		const { tui, client, open, press, saved } = await start(mode);
 		await open("Warnings");
-		press(ENTER);
 		vi.spyOn(FileSettingsStorage.prototype, "withLock").mockImplementationOnce(() => {
 			throw new Error("warning storage failed");
 		});
@@ -886,7 +914,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		expect((await client.query("settings")).warnings).toEqual({ anthropicExtraUsage: false });
 		expect(saved().warnings).toBeUndefined();
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Context usage", "500k");
 		expect((await client.query("settings")).warnings).toEqual({ contextTokens: 500_000 });
 		expect(saved().warnings).toEqual({ contextTokens: 500_000 });
@@ -901,12 +929,11 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 	it("does not resubmit a refused Warnings choice with the other field", async () => {
 		const { tui, client, open, press, saved } = await start(mode);
 		await open("Warnings");
-		press(ENTER);
 		const first = Promise.withResolvers<never>();
 		const writes = vi.spyOn(client, "intent").mockImplementationOnce(() => first.promise);
 		press(ENTER);
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await waitForScreen(tui, "Checking Context usage");
 		expect(writes).toHaveBeenCalledTimes(1);
 		first.reject(new Error("cannot change warning"));
@@ -915,7 +942,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		press(DOWN);
 		await row(tui, "Anthropic extra usage", "true", "cannot change warning");
 		press(DOWN);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Context usage", "750k");
 		expect(saved().warnings).toEqual({ contextTokens: 750_000 });
 		expect((await client.query("settings")).warnings).toEqual({ contextTokens: 750_000 });
@@ -934,7 +961,8 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		const value = () =>
 			String(show ? access.settingsManager.getShowImages() : access.settingsManager.getImageWidthCells());
 		await open(label);
-		press(ENTER);
+		if (show) press(ENTER);
+		else stepChoice(press);
 		await row(tui, label, show ? "true" : "60", "does not apply here");
 		expect(saved().terminal).toMatchObject(show ? { showImages: false } : { imageWidthCells: 80 });
 		expect(value()).toBe(show ? "true" : "60");
@@ -999,7 +1027,8 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 			const { label, requested, setting, live } = control;
 			const expected = override ? setting() : requested;
 			await open(label);
-			press(ENTER);
+			if (TOGGLE_LABELS.has(label)) press(ENTER);
+			else stepChoice(press);
 			expect(live(), label).toBe(expected);
 			const screen = await row(tui, label, String(expected));
 			expect(screen.includes("does not apply here")).toBe(override);
@@ -1026,8 +1055,9 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		expect(reason).toContain("project settings override");
 		const before = saved().compaction;
 		await open(label);
-		press(ENTER);
-		await row(tui, label, auto ? "false" : "425123", reason!);
+		if (auto) press(ENTER);
+		else stepChoice(press);
+		await row(tui, label, auto ? "false" : "425123", "project settings override");
 		expect(await client.query("settings")).toMatchObject({
 			autoCompaction: false,
 			compactionThresholdTokens: 425_123,
@@ -1045,7 +1075,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		opening.mockRestore();
 		await open("Personality");
 		const readback = failSettingsReads(tui);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Personality", "unverified", "Could not verify", "cannot read");
 		expect(saved().personality).toBe("pragmatic");
 		press(ESC);
@@ -1053,11 +1083,11 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		readback.mockRestore();
 		await open("Personality");
 		const rejection = vi.spyOn(client, "intent").mockRejectedValue(new Error("write refused"));
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Personality", "pragmatic", "Could not save", "write refused");
 		expect(saved().personality).toBe("pragmatic");
 		const both = failSettingsReads(tui);
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Personality", "unverified", "write refused", "cannot read");
 		press(ESC);
 		const chat = await waitForScreen(tui, "write refused", "cannot read");
@@ -1066,7 +1096,7 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		both.mockRestore();
 		rejection.mockRestore();
 		await open("Personality");
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Personality", "simplified-technical");
 		press(ESC);
 		await waitForScreen(tui, "Personality: simplified-technical");
@@ -1099,9 +1129,9 @@ describe.each(["regular", "fullscreen"] as const)("#1905 effective settings in %
 		const { access, tui, open, press, saved } = await start(mode);
 		await open("Editor padding");
 		vi.spyOn(access.settingsManager, "flush").mockRejectedValueOnce(new Error("disk full"));
-		press(ENTER);
+		stepChoice(press);
 		await row(tui, "Editor padding", String(access.defaultEditor.getPaddingX()), "Could not save", "disk full");
-		press(ENTER);
+		stepChoice(press);
 		expect(await row(tui, "Editor padding", "1")).not.toContain("disk full");
 		expect(saved().editorPaddingX).toBe(1);
 		press(ESC);

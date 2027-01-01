@@ -6898,6 +6898,7 @@ export class InteractiveMode {
 		const project = (hostSettings: QueryResult<"settings">): SettingsConfig => {
 			const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
 			return {
+				...(hostSettings.profile ? { activeProfile: hostSettings.profile } : {}),
 				autoCompact: hostSettings.autoCompaction,
 				currentModel,
 				compactionThresholdTokens: hostSettings.compactionThresholdTokens ?? 0,
@@ -7178,13 +7179,14 @@ export class InteractiveMode {
 						this.ui.requestRender();
 					},
 				},
-				this.ui.terminal.rows,
+				() => this.ui.terminal.rows,
 			);
 			this.settingsView = { selector, themes: availableThemes, dismiss: done, retired: false };
 			return {
 				component: selector,
 				focus: selector,
 				dispose: () => {
+					selector.dispose();
 					this.settingsView = undefined;
 					closed = true;
 				},

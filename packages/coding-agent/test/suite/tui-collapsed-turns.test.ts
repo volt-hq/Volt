@@ -843,7 +843,7 @@ describe("finished turns in fullscreen", () => {
 
 		const toggleSetting = async () => {
 			void tui.submit("/settings");
-			await waitForScreen(tui, "type to search");
+			await waitForScreen(tui, "Type to search");
 			// (A space would change the highlighted setting: the search is typed without one.)
 			tui.terminal.sendInput("Collapsefinished");
 			await waitForScreenWithout(tui, "Collapse changelog");

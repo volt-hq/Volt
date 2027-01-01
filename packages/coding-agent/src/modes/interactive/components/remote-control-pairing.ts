@@ -28,14 +28,10 @@ import {
 } from "../../../core/remote/iroh/qr.ts";
 import { getIrohRemotePairingVerificationDetails } from "../../../core/remote/iroh/ticket.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { primaryKeyText } from "./keybinding-hints.ts";
 import {
-	ACCESS_PRESET_DETAILS,
 	currentSpinnerFrame,
 	type DisplayRow,
-	displayWorkspaceName,
 	expandWrappedRows,
-	formatCountdown,
 	frameHorizontal,
 	makeFooterButton,
 	type NoticeTone,
@@ -45,7 +41,9 @@ import {
 	renderRowListFrame,
 	sanitizeTerminalText,
 	wrapBorderedFrame,
-} from "./remote-control-views.ts";
+} from "./dialog-chrome.ts";
+import { primaryKeyText } from "./keybinding-hints.ts";
+import { ACCESS_PRESET_DETAILS, displayWorkspaceName, formatCountdown } from "./remote-control-views.ts";
 
 const WIDE_SPLIT_MIN_WIDTH = 100;
 const PAIRING_QR_RESERVED_ROWS = 5;
