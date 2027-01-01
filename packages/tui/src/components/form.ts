@@ -254,6 +254,18 @@ export class Form implements Component, Focusable, FocusScope {
 		return true;
 	}
 
+	/** The row of the focused field, or of the actions, in the frame `render` returns, for a host that scrolls the form. */
+	getFocusedRow(): number {
+		const errors = this.shownErrors();
+		let row = 0;
+		for (const [index, state] of this.states.entries()) {
+			if (index === this.activeIndex) return row;
+			// Only the focused field draws its description, so a field above it is one row, or two with an error.
+			row += errors[state.field.id] === undefined ? 1 : 2;
+		}
+		return row + 1;
+	}
+
 	moveFocus(direction: FocusDirection): boolean {
 		const next = this.activeIndex + direction;
 		if (next < 0 || next > this.states.length) return false;
@@ -298,7 +310,7 @@ export class Form implements Component, Focusable, FocusScope {
 	}
 
 	render(width: number): RenderFrame {
-		const errors = { ...this.externalErrors, ...(this.showValidation ? this.validate() : {}) };
+		const errors = this.shownErrors();
 		const labelWidth = Math.min(
 			this.states.reduce((max, state) => Math.max(max, visibleWidth(this.labelText(state.field))), 0) + 2,
 			Math.max(2, Math.floor(width * 0.4)),
@@ -329,6 +341,10 @@ export class Form implements Component, Focusable, FocusScope {
 			}
 		}
 		return concatRenderFrames([createRenderFrame(lines), createRenderFrame([""]), this.actionBar.render(width)]);
+	}
+
+	private shownErrors(): FormErrors {
+		return { ...this.externalErrors, ...(this.showValidation ? this.validate() : {}) };
 	}
 
 	private actions(): ActionItem[] {

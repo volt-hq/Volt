@@ -1,0 +1,311 @@
+import {
+	CURSOR_MARKER,
+	Input,
+	inlineButtonAt,
+	MultiSelectList,
+	type MultiSelectListProps,
+	type RenderFrame,
+	type SelectItem,
+	SelectList,
+	setKeybindings,
+	visibleWidth,
+} from "@hansjm10/volt-tui";
+import { beforeEach, describe, expect, test } from "vitest";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { getSelectListTheme, initTheme } from "../src/core/theme/runtime.ts";
+import {
+	checklistPickerList,
+	makeFooterButton,
+	PickerModalController,
+	type PickerModalOptions,
+} from "../src/modes/interactive/components/dialog-chrome.ts";
+import { TUI_SEMANTIC_THEME } from "../src/modes/interactive/ui-node/semantic-theme.ts";
+import { stripAnsi } from "../src/utils/ansi.ts";
+
+const ENTER = "\r";
+const ESC = "\x1b";
+const DOWN = "\x1b[B";
+const BACKSPACE = "\x7f";
+const SPACE = " ";
+
+beforeEach(() => {
+	initTheme("dark");
+	setKeybindings(new KeybindingsManager());
+});
+
+function plain(frame: RenderFrame): string[] {
+	return frame.lines.map((line) => stripAnsi(line.replaceAll(CURSOR_MARKER, "")).trimEnd());
+}
+
+/** The text field's row and the row under it. */
+function fieldRows(lines: readonly string[]): [string, string] {
+	const index = lines.findIndex((line) => line.startsWith("│ >"));
+	if (index === -1) throw new Error(`No text field in the frame:\n${lines.join("\n")}`);
+	return [lines[index]!, lines[index + 1] ?? ""];
+}
+
+function press(frame: RenderFrame, label: string): void {
+	const lines = plain(frame);
+	const y = lines.findIndex((line) => line.includes(label));
+	if (y === -1) throw new Error(`"${label}" is not in the frame:\n${lines.join("\n")}`);
+	const button = inlineButtonAt(frame, visibleWidth(lines[y]!.slice(0, lines[y]!.indexOf(label))), y);
+	if (!button) throw new Error(`Nothing to press at "${label}":\n${lines.join("\n")}`);
+	button.onPress();
+}
+
+const BRANCHES: SelectItem[] = [
+	{ value: "main", label: "main", description: "default branch" },
+	{ value: "dev", label: "dev" },
+	{ value: "release", label: "release" },
+];
+
+function branchList(items: SelectItem[], log: string[]): SelectList {
+	const list = new SelectList(items, 10, getSelectListTheme());
+	list.onSelect = (item) => log.push(`select ${item.value}`);
+	list.onCancel = () => log.push("list cancel");
+	return list;
+}
+
+/** A picker of branches, 50 columns by 10 rows. */
+function createPicker(build: (log: string[]) => Partial<PickerModalOptions> = () => ({})) {
+	const log: string[] = [];
+	const picker = new PickerModalController({
+		selectList: branchList(BRANCHES, log),
+		items: BRANCHES,
+		itemCount: BRANCHES.length,
+		title: "Base",
+		rightLabel: "Current: main",
+		cancelLabel: "Back",
+		introRows: [],
+		captionRows: [],
+		onCancel: () => log.push("cancel"),
+		requestRender: () => {},
+		...build(log),
+	});
+	const frame = (width = 50, height = 10): RenderFrame => picker.render(width, height, false);
+	return {
+		picker,
+		log,
+		frame,
+		lines: (width?: number, height?: number): string[] => plain(frame(width, height)),
+		keys(...data: string[]): void {
+			for (const key of data) picker.handleInput(key);
+		},
+	};
+}
+
+describe("PickerModalController with a list alone", () => {
+	test("draws the list picker as it always has", () => {
+		const { lines } = createPicker();
+		expect(lines()).toEqual([
+			"╭─ Base ───────────────────────── Current: main ─╮",
+			"│                                                │",
+			"│ → main                                         │",
+			"│   dev                                          │",
+			"│   release                                      │",
+			"│                                                │",
+			"│                                                │",
+			"├────────────────────────────────────────────────┤",
+			"│ [ escape Back ]                                │",
+			"╰────────────────────────────────────────────────╯",
+		]);
+	});
+
+	test("gives every key to the list, which reports its own choice and cancel", () => {
+		const { keys, log, lines } = createPicker();
+		keys("x", DOWN);
+		expect(lines().join("\n")).toContain("→ dev");
+		keys(ENTER, ESC);
+		expect(log).toEqual(["select dev", "list cancel"]);
+	});
+});
+
+describe("PickerModalController with a text field", () => {
+	function createFilterPicker() {
+		const input = new Input();
+		const typed: string[] = [];
+		const fixture = createPicker((log) => ({
+			inputRow: {
+				input,
+				placeholder: "Filter branches",
+				emptyText: "No branch matches",
+				onChange: (text) => typed.push(text),
+			},
+			confirmLabel: "Select",
+			onConfirm: () => log.push(`confirm ${input.getValue()}`),
+		}));
+		return { ...fixture, input, typed };
+	}
+
+	test("draws the field above the list, with a hint while it is empty", () => {
+		const { lines, input } = createFilterPicker();
+		expect(input.focused).toBe(true);
+		const frame = lines();
+		const [field, below] = fieldRows(frame);
+		expect(field).toMatch(/^│ > +Filter branches +│$/);
+		expect(below).toContain("→ main");
+		expect(frame.at(-2)).toContain("[ Enter Select ]  [ Escape Back ]");
+	});
+
+	test("reports the text after each change", () => {
+		const { keys, lines, typed, input } = createFilterPicker();
+		keys("r", "e", BACKSPACE);
+		expect(typed).toEqual(["r", "re", "r"]);
+		expect(input.getValue()).toBe("r");
+		const frame = lines();
+		expect(fieldRows(frame)[0]).toMatch(/^│ > r +│$/);
+		expect(frame.join("\n")).not.toContain("Filter branches");
+	});
+
+	test("reports pasted text without its control sequences", () => {
+		const { keys, typed, input } = createFilterPicker();
+		keys("\x1b[200~ma\x1b[31min\x1b[201~");
+		expect(input.getValue()).not.toContain("\x1b");
+		expect(typed.at(-1)).toBe(input.getValue());
+		expect(input.getValue()).toMatch(/^ma.*in$/);
+	});
+
+	test("leaves the selection keys to the list", () => {
+		const { keys, lines, typed, log } = createFilterPicker();
+		keys("r", DOWN);
+		expect(typed).toEqual(["r"]);
+		expect(lines().join("\n")).toContain("→ dev");
+		keys(ENTER);
+		expect(log).toEqual(["select dev"]);
+	});
+
+	test("shows the items that replace the list, and chooses among them", () => {
+		const { picker, keys, lines, log } = createFilterPicker();
+		const found: SelectItem[] = [{ value: "release", label: "release" }];
+		picker.setList({ selectList: branchList(found, log), items: found, itemCount: found.length });
+		const frame = lines().join("\n");
+		expect(frame).toContain("→ release");
+		expect(frame).not.toContain("dev");
+		keys(ENTER);
+		expect(log).toEqual(["select release"]);
+	});
+
+	test("says so when nothing matches, and confirm then offers the typed text", () => {
+		const { picker, keys, lines, log } = createFilterPicker();
+		keys("z", "z");
+		picker.setList({ selectList: branchList([], log), items: [], itemCount: 0 });
+		const [field, below] = fieldRows(lines());
+		expect(field).toMatch(/^│ > zz +│$/);
+		expect(below).toContain("No branch matches");
+		// The field keeps its row in a terminal with room for little else.
+		expect(fieldRows(lines(50, 6))).toEqual([field, below]);
+		keys(DOWN, ENTER);
+		expect(log).toEqual(["confirm zz"]);
+	});
+
+	test("cancels by itself, since a text field cannot", () => {
+		const { keys, log } = createFilterPicker();
+		keys(ESC);
+		expect(log).toEqual(["cancel"]);
+	});
+
+	test("takes no text and no cancel while the caller holds them", () => {
+		const input = new Input();
+		const typed: string[] = [];
+		const { keys, log } = createPicker(() => ({
+			inputRow: { input, onChange: (text) => typed.push(text) },
+			allowAction: () => false,
+			allowCancel: () => false,
+		}));
+		keys("a", ENTER, ESC);
+		expect(typed).toEqual([]);
+		expect(input.getValue()).toBe("");
+		expect(log).toEqual([]);
+	});
+
+	test("asks for text alone when it has no list", () => {
+		const input = new Input();
+		const { keys, lines, log, picker } = createPicker((into) => ({
+			selectList: undefined,
+			items: undefined,
+			itemCount: 0,
+			title: "Pull request",
+			rightLabel: "",
+			inputRow: { input, placeholder: "Number" },
+			confirmLabel: "Review",
+			onConfirm: () => into.push(`confirm ${input.getValue()}`),
+		}));
+		const empty = lines();
+		expect(fieldRows(empty)[0]).toMatch(/^│ > +Number +│$/);
+		expect(empty.at(-2)).toContain("[ Enter Review ]  [ Escape Back ]");
+
+		keys("1", "2", DOWN, "3", ENTER);
+		expect(log).toEqual(["confirm 123"]);
+		press(picker.render(50, 10, false), "Review");
+		keys(ESC);
+		expect(log).toEqual(["confirm 123", "confirm 123", "cancel"]);
+	});
+});
+
+describe("PickerModalController with a checklist", () => {
+	function createChecklistPicker() {
+		const props: MultiSelectListProps = {
+			items: [
+				{ value: "lsp", label: "lsp", description: "Language servers" },
+				{ value: "web_search", label: "web_search" },
+				{ value: "mcp", label: "mcp" },
+			],
+			selected: ["web_search"],
+		};
+		const list = new MultiSelectList(TUI_SEMANTIC_THEME, props);
+		const fixture = createPicker((log) => {
+			list.onSubmit = (values) => log.push(`submit ${values.join(",")}`);
+			list.onCancel = () => log.push("list cancel");
+			return {
+				selectList: checklistPickerList(list, props),
+				items: undefined,
+				itemCount: props.items.length,
+				title: "Auxiliary tools",
+				rightLabel: "",
+				introRows: [{ text: "Snapshot tools are always on.", tone: "muted", wrap: true }],
+				footerItems: [makeFooterButton("Space", "Toggle")],
+				confirmLabel: "Save",
+				onConfirm: () => log.push(`save ${list.getSelectedValues().join(",")}`),
+			};
+		});
+		return { ...fixture, list };
+	}
+
+	const boxes = (lines: readonly string[]): string[] =>
+		lines.flatMap((line) => {
+			const match = /\[[x ]\] \w+/.exec(line);
+			return match ? [match[0]] : [];
+		});
+
+	test("draws the boxes under the intro, with the toggle hint before confirm", () => {
+		const { lines } = createChecklistPicker();
+		const frame = lines(60, 12);
+		expect(frame[1]).toContain("Snapshot tools are always on.");
+		expect(boxes(frame)).toEqual(["[ ] lsp", "[x] web_search", "[ ] mcp"]);
+		expect(frame.at(-2)).toContain("[ Space Toggle ]  [ Enter Save ]  [ Escape Back ]");
+	});
+
+	test("toggles by key and by a press, and submits the ticked values in list order", () => {
+		const { keys, lines, log, picker } = createChecklistPicker();
+		keys(DOWN, DOWN, SPACE);
+		expect(boxes(lines(60, 12))).toEqual(["[ ] lsp", "[x] web_search", "[x] mcp"]);
+		press(picker.render(60, 12, false), "lsp");
+		press(picker.render(60, 12, false), "web_search");
+		expect(boxes(lines(60, 12))).toEqual(["[x] lsp", "[ ] web_search", "[x] mcp"]);
+
+		keys(ENTER);
+		press(picker.render(60, 12, false), "Save");
+		keys(ESC);
+		expect(log).toEqual(["submit lsp,mcp", "save lsp,mcp", "list cancel"]);
+	});
+
+	test("keeps the ticks when the terminal leaves room for fewer rows", () => {
+		const { keys, lines } = createChecklistPicker();
+		keys(SPACE);
+		const short = lines(60, 8);
+		expect(short).toHaveLength(8);
+		expect(boxes(short)).toEqual(["[x] lsp"]);
+		expect(short.join("\n")).toContain("(1/3)");
+		expect(boxes(lines(60, 12))).toEqual(["[x] lsp", "[x] web_search", "[ ] mcp"]);
+	});
+});

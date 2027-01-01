@@ -261,4 +261,32 @@ describe("Form", () => {
 		type(form, "x");
 		assert.deepStrictEqual(form.getValues(), { name: "x", notify: true });
 	});
+
+	it("reports the rendered row of the focused field or of the actions", () => {
+		const form = new Form(tagTheme, { fields });
+		form.focused = true;
+		const focusedLine = () => showTags(form.render(40).lines[form.getFocusedRow()] ?? "");
+
+		assert.strictEqual(form.getFocusedRow(), 0);
+		for (const [id, label] of [
+			["notify", "Notify"],
+			["level", "Level"],
+			["retries", "Retries"],
+		] as const) {
+			form.focusField(id);
+			assert.ok(focusedLine().startsWith(`<accent>› </accent><b><accent>${label}`), `${id}: ${focusedLine()}`);
+		}
+
+		// The focused field's description takes rows below it, and the actions follow a blank row.
+		form.handleInput(KEYS.tab);
+		assert.strictEqual(form.getFocusedRow(), 5);
+		assert.ok(focusedLine().includes("Submit"), focusedLine());
+
+		// A failed submit shows Required under Name, which moves every later field down a row.
+		assert.strictEqual(form.submit(), false);
+		assert.strictEqual(form.getFocusedRow(), 0);
+		form.focusField("retries");
+		assert.strictEqual(form.getFocusedRow(), 4);
+		assert.ok(focusedLine().startsWith("<accent>› </accent><b><accent>Retries"), focusedLine());
+	});
 });
