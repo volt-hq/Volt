@@ -810,10 +810,10 @@ export class SettingsSelectorComponent extends Container {
 				id: "turn-done-alert",
 				label: "Turn done alert",
 				description:
-					"Alert when Volt finishes a response while the terminal is unfocused: bell or desktop notification",
+					"Alert when Volt finishes a response while unfocused: terminal bell, desktop notification, or kalimba sound",
 				read: (settings) => settings.turnDoneAlert ?? "off",
 				write: (value) => callbacks.onTurnDoneAlertChange?.(value as TurnDoneAlert),
-				values: ["off", "bell", "notify"],
+				values: ["off", "bell", "notify", "sound"],
 			});
 		}
 

@@ -282,6 +282,7 @@ import {
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
+import { playFinishedSound } from "./finished-sound.ts";
 import { type LiveViewHost, TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
 import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
@@ -3264,14 +3265,23 @@ export class InteractiveMode {
 		const until = status?.kind === "retained" ? status.keepAliveUntil : undefined;
 		if (until === this.promptCacheAlertAt) return;
 		this.clearPromptCacheAlertTimer();
-		if (until === undefined || this.settingsManager.getTurnDoneAlert() === "off") return;
+		const alert = this.settingsManager.getTurnDoneAlert();
+		if (until === undefined || alert === "off" || alert === "sound") return;
 		this.promptCacheAlertAt = until;
 		this.promptCacheAlertTimer = setTimeout(
 			() => {
 				this.promptCacheAlertTimer = undefined;
 				this.promptCacheAlertAt = undefined;
 				const mode = this.settingsManager.getTurnDoneAlert();
-				if (mode === "off" || this.shutdownRequested || this.isShuttingDown || this.runActive()) return;
+				if (
+					mode === "off" ||
+					mode === "sound" ||
+					this.shutdownRequested ||
+					this.isShuttingDown ||
+					this.runActive()
+				) {
+					return;
+				}
 				if (this.ui.terminal.focusState === "focused") return;
 				const current = this.promptCacheStatus();
 				if (current?.kind !== "retained" || current.expiresAt === undefined) return;
@@ -3315,7 +3325,8 @@ export class InteractiveMode {
 	private scheduleTurnDoneAlertTimer(delayMs: number, goal: GoalEnd | undefined): void {
 		this.turnDoneAlertTimer = setTimeout(() => {
 			this.turnDoneAlertTimer = undefined;
-			if (this.settingsManager.getTurnDoneAlert() === "off" || this.shutdownRequested || this.isShuttingDown) {
+			const mode = this.settingsManager.getTurnDoneAlert();
+			if (mode === "off" || this.shutdownRequested || this.isShuttingDown) {
 				return;
 			}
 			const phase = this.store.phase;
@@ -3331,7 +3342,13 @@ export class InteractiveMode {
 				return;
 			}
 
-			if (this.settingsManager.getTurnDoneAlert() === "notify") {
+			if (mode === "sound") {
+				playFinishedSound(() => {
+					if (!this.shutdownRequested && !this.isShuttingDown && this.ui.terminal.focusState !== "focused") {
+						this.ui.terminal.alert();
+					}
+				});
+			} else if (mode === "notify") {
 				const dir = path.basename(this.catalogs.conversationInfo?.cwd ?? "");
 				const status =
 					goal !== undefined
