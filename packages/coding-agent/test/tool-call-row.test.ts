@@ -452,10 +452,10 @@ describe("host-presented tool rows", () => {
 		const { component } = row("steps", present, { args: {}, argsComplete: true, state: "running" });
 		let rendered = text(component);
 		expect(rendered).toContain("first  2.5s");
-		expect(rendered).toContain("second  busy · 2s");
+		expect(rendered).toContain("second  2s · busy");
 		vi.setSystemTime(13_000);
 		rendered = text(component);
-		expect(rendered).toContain("second  busy · 5s");
+		expect(rendered).toContain("second  5s · busy");
 		component.dispose();
 	});
 
@@ -527,7 +527,7 @@ describe("host-presented tool rows", () => {
 			} as const;
 			component.update(final);
 			const collapsed = text(component);
-			expect(collapsed).toMatch(/^⠰⠆ Check greeting · passed · \(15\.7s\).*to expand$/);
+			expect(collapsed).toMatch(/^⠰⠆ Check greeting \(15\.7s\) · passed.*to expand$/);
 			expect(collapsed).not.toContain("echo hello");
 			expect(collapsed).not.toContain("one");
 			expect(component.expandable).toBe(true);
@@ -1059,7 +1059,12 @@ describe("a running script's first second", () => {
 				startedAt: NOW,
 				endedAt: NOW + 400,
 			});
-			for (const card of shown(component)) expect(card).toContain(expanded ? "Return value: 7" : "0 tool calls");
+			expect(text(component, 80).split("\n")[0]).toContain("Measure a file (0.4s)");
+			expect(text(component, 20)).toContain("Measure a file\n   (0.4s)");
+			for (const card of shown(component)) {
+				expect(card).toContain(expanded ? "Return value: 7" : "0 tool calls");
+				expect(card.match(/0\.4s/g)).toHaveLength(1);
+			}
 			expect(vi.getTimerCount()).toBe(0);
 			vi.advanceTimersByTime(5_000);
 			for (const card of shown(component)) expect(card).not.toContain("Running");
@@ -1082,7 +1087,7 @@ describe("a running script's first second", () => {
 				expect(card).toContain("Running");
 				expect(card).toContain("wait");
 				if (WIDTHS[index]! < 80) continue;
-				expect(card).toContain("Running script: 2 calls, 1 running (1s)");
+				expect(card).toContain("Measure a file (1s) Running script: 2 calls, 1 running");
 				expect(card).toContain('read path="a.ts"');
 				if (expanded) expect(card).toContain("first line");
 			}
@@ -1136,7 +1141,7 @@ describe("a running script's first second", () => {
 			state: "running",
 			startedAt: NOW,
 		});
-		expect(text(component)).toContain("write a.ts Writing file (0s)");
+		expect(text(component)).toContain("write a.ts (0s) Writing file");
 		component.dispose();
 	});
 });

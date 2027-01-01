@@ -411,7 +411,7 @@ export class ToolCard implements Component {
 		this.volatile = isRenderVolatile([...shown, ...extras]);
 	}
 
-	/** The state glyph and title, then the activity and elapsed time; the title gives way first. */
+	/** Keep the time beside the full title before fitting activity and counts. */
 	private header(width: number): string[] {
 		const { presentation, state, isError = false, elapsedMs } = this.props;
 		const glyph = `${stateGlyph(state, isError)} `;
@@ -428,25 +428,28 @@ export class ToolCard implements Component {
 			elapsedMs !== undefined &&
 			(state === "running" || elapsedMs >= DURATION_DISPLAY_THRESHOLD_MS);
 		// A running call's time ticks once a second, so it shows whole seconds; a finished one shows tenths.
-		if (showsElapsed) {
-			meta.push(theme.fg("dim", `(${formatDuration(elapsedMs, { wholeSeconds: state === "running" })})`));
-		}
-		if (meta.length === 0) return [truncateToWidth(glyph + this.title(title, titleWidth), width, "…")];
-		const suffix = meta.join(compact ? " · " : " ");
 		const fullWidth = styledTextWidth(title);
+		let timer = "";
+		if (showsElapsed) {
+			const time = theme.fg("dim", `(${formatDuration(elapsedMs, { wholeSeconds: state === "running" })})`);
+			if (fullWidth + 1 + visibleWidth(time) <= titleWidth) timer = ` ${time}`;
+			else meta.unshift(time);
+		}
+		if (meta.length === 0) return [truncateToWidth(glyph + this.title(title, titleWidth) + timer, width, "…")];
+		const suffix = meta.join(compact ? " · " : " ");
 		const separator = compact && state === "done" ? theme.fg("dim", " · ") : " ";
-		const room = titleWidth - visibleWidth(suffix) - visibleWidth(separator);
-		// Where the title would shrink to almost nothing, the rest goes on its own line, so it never hides the title.
-		if (room < Math.min(fullWidth, HEADER_TITLE_MIN_WIDTH)) {
+		const room = titleWidth - visibleWidth(timer) - visibleWidth(suffix) - visibleWidth(separator);
+		const keepTitle = showsElapsed || (state === "done" && !compact);
+		if (room < (keepTitle ? fullWidth : Math.min(fullWidth, HEADER_TITLE_MIN_WIDTH))) {
 			return [
-				truncateToWidth(glyph + this.title(title, titleWidth), width, "…"),
+				truncateToWidth(glyph + this.title(title, titleWidth) + timer, width, "…"),
 				...(compact
 					? wrapTextWithAnsi(suffix, titleWidth).map((part) => truncateToWidth(CONTENT_INDENT + part, width, "…"))
 					: [truncateToWidth(CONTENT_INDENT + suffix, width, "…")]),
 			];
 		}
 		const heading = this.title(title, Math.min(fullWidth, Math.max(1, room)));
-		return [truncateToWidth(`${glyph}${heading}${separator}${suffix}`, width, "…")];
+		return [truncateToWidth(`${glyph}${heading}${timer}${separator}${suffix}`, width, "…")];
 	}
 
 	/** The title within `width`: styled as its spans say, or bold when it is plain text. */

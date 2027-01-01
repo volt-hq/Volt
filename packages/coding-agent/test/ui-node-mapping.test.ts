@@ -462,19 +462,21 @@ describe("tool card", () => {
 
 	it("shows the summary collapsed and the body expanded, under the state glyph and title", () => {
 		const toolCard = card(base);
-		expect(lines(toolCard, 60)).toEqual(["⠊⠱ $ npm test Executing (2s)", "   last line", "   ctrl+o to expand"]);
+		expect(lines(toolCard, 60)).toEqual(["⠊⠱ $ npm test (2s) Executing", "   last line", "   ctrl+o to expand"]);
 		toolCard.setProps({ ...base, expanded: true });
 		expect(text(toolCard)).toContain("   first line\n   last line");
 		expect(text(toolCard)).not.toContain("to expand");
 		// A card the transcript does not ask to say how to expand stays quiet about it.
 		toolCard.setProps({ ...base, expandHint: false });
-		expect(lines(toolCard, 60)).toEqual(["⠊⠱ $ npm test Executing (2s)", "   last line"]);
+		expect(lines(toolCard, 60)).toEqual(["⠊⠱ $ npm test (2s) Executing", "   last line"]);
+		expect(lines(toolCard, 19)).toEqual(["⠊⠱ $ npm test (2s)", "   Executing", "   last line"]);
+		expect(lines(toolCard, 18)).toEqual(["⠊⠱ $ npm test", "   (2s) Executing", "   last line"]);
 
 		// A finished call shows its duration from a second on, and only when the presentation asks.
 		toolCard.setProps({ ...base, state: "done", elapsedMs: 400 });
 		expect(lines(toolCard, 60)[0]).toBe("⠰⠆ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "done", isError: true });
-		expect(lines(toolCard, 60)[0]).toBe("⡱⢎ $ npm test Executing (2.5s)");
+		expect(lines(toolCard, 60)[0]).toBe("⡱⢎ $ npm test (2.5s) Executing");
 		toolCard.setProps({ ...base, presentation: { ...base.presentation, showsDuration: false } });
 		expect(lines(toolCard, 60)[0]).toBe("⠊⠱ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "pending", elapsedMs: undefined });

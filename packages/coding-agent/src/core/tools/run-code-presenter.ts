@@ -217,7 +217,7 @@ function callsNode(card: Card, key: string, max: number, maxBytes: number, title
 }
 
 /**
- * How a run that ended went: its failure, its calls, and how long it took. A failed run does not undo its calls, unlike
+ * How a run that ended went: its failure and its calls. A failed run does not undo its calls, unlike
  * a call that never ran, so it says when they could change something.
  */
 function statusText(card: Card): string {
@@ -225,7 +225,6 @@ function statusText(card: Card): string {
 	if (card.totals.failed > 0) parts.push(`${card.totals.failed} failed`);
 	if (card.totals.cancelled > 0) parts.push(`${card.totals.cancelled} cancelled`);
 	if (card.totals.unsettled > 0) parts.push(`${card.totals.unsettled} still running at the end`);
-	if (card.wallMs !== undefined) parts.push(formatDuration(card.wallMs));
 	const counts = parts.join(", ");
 	if (!card.failed) return counts;
 	const failure = (card.failureKind && FAILURE_LABELS[card.failureKind]) ?? "Failed";
@@ -319,6 +318,7 @@ export const presentRunCode: ToolPresenter = (input) => {
 	else if (live !== undefined)
 		activity = `Running script: ${plural(live.total, "call")}, ${live.totals.running} running`;
 	else if (input.state === "running") activity = "Running script";
+	else if (ended?.wallMs !== undefined) activity = `(${formatDuration(ended.wallMs)})`;
 
 	let summary: UiNode[] = [];
 	if (live !== undefined) summary = callsNode(live, "recent", RECENT_CALLS, RECENT_CALLS_BYTES, false);
@@ -345,6 +345,7 @@ export const presentRunCode: ToolPresenter = (input) => {
 		...(activity === undefined ? {} : { activity }),
 		...(summary.length === 0 ? {} : { summary }),
 		...(body.length === 0 ? {} : { body }),
-		showsDuration: true,
+		// The script's own wall time replaces the host timer, even for subsecond runs.
+		showsDuration: ended?.wallMs === undefined,
 	};
 };

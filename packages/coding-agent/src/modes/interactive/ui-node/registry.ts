@@ -304,8 +304,8 @@ function stepsProps(node: Extract<UiProgressNode, { kind: "steps" }>, now: numbe
 					: step.detail === undefined
 						? duration
 						: [
+								{ text: `${duration} · ` },
 								...(typeof step.detail === "string" ? [{ text: step.detail }] : step.detail),
-								{ text: ` · ${duration}` },
 							];
 			return { label: step.label, status: step.status, detail, description: step.description };
 		}),
