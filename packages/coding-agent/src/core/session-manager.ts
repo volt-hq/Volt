@@ -46,7 +46,7 @@ import { join } from "path";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import { TextDecoder } from "util";
-import { getAgentDir as getDefaultAgentDir } from "../config.ts";
+import { getAgentDir as getDefaultAgentDir, getRuntimeDir } from "../config.ts";
 import { writeDurableAtomicFileSync } from "../utils/durable-atomic-write.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import {
@@ -831,13 +831,13 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 }
 
 /**
- * The default session store's directory, `<agentDir>/sessions`: one store
+ * The default session store's directory, `<runtimeDir>/sessions`: one store
  * holds the sessions of every working directory. Pure path computation;
  * `getDefaultSessionDir` also creates and hardens the directory. Exported for
  * read-only daemon lookups that must not mutate it.
  */
 export function getDefaultSessionDirPath(agentDir: string = getDefaultAgentDir()): string {
-	return join(resolvePath(agentDir), "sessions");
+	return join(getRuntimeDir(resolvePath(agentDir)), "sessions");
 }
 
 export function getDefaultSessionDir(agentDir: string = getDefaultAgentDir()): string {

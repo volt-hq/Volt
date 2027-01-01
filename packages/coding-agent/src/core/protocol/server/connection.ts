@@ -90,7 +90,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import { type Static, type TObject, type TSchema, Type } from "typebox";
 import { Compile } from "typebox/compile";
-import { VERSION } from "../../../config.ts";
+import { getCliCommand, VERSION } from "../../../config.ts";
 import { isPathUnderWorktreesRoot } from "../../../daemon/worktree-manager.ts";
 import type { ExtensionError, InputSource } from "../../extensions/index.ts";
 import { ClientScope } from "../../host/client-scope.ts";
@@ -958,7 +958,7 @@ export function serveHostConnection(
 		if (isPathUnderWorktreesRoot(conversation.services.agentDir, error.issue.sessionCwd)) {
 			throw new Error(
 				`This session ran in a daemon-managed worktree whose checkout is missing: ${error.issue.sessionCwd}. ` +
-					"Recreate the worktree (volt remote worktree add) or remove the session; refusing to open it in another directory.",
+					`Recreate the worktree (${getCliCommand()} remote worktree add) or remove the session; refusing to open it in another directory.`,
 			);
 		}
 		if (profile.name !== "local" || !accepts.has("confirm")) throw error;

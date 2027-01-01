@@ -194,18 +194,20 @@ describe("session scratch directories", () => {
 	describe("session deletion", () => {
 		it("removes a closed session's directory", async () => {
 			const root = createRoot();
-			const scratch = openScratch({ root, sessionId: "deleted" });
+			const ref = { sessionId: "deleted", storeId: "one" };
+			const scratch = openScratch({ root, ...ref });
 			scratch.release();
 
-			expect(await removeSessionScratch("deleted", root)).toBe(true);
+			expect(await removeSessionScratch(ref, root)).toBe(true);
 			expect(existsSync(scratch.directory)).toBe(false);
 		});
 
 		it("keeps the directory while a session holds its lease", async () => {
 			const root = createRoot();
-			const scratch = openScratch({ root, sessionId: "open" });
+			const ref = { sessionId: "open", storeId: "one" };
+			const scratch = openScratch({ root, ...ref });
 
-			expect(await removeSessionScratch("open", root)).toBe(false);
+			expect(await removeSessionScratch(ref, root)).toBe(false);
 			expect(existsSync(scratch.scratchDirectory)).toBe(true);
 		});
 
@@ -215,7 +217,7 @@ describe("session scratch directories", () => {
 		): Promise<{ ref: SessionReference; scratch: SessionScratch }> {
 			const cwd = createRoot();
 			const sessionDir = join(cwd, "sessions");
-			const manager = await SessionManager.create(cwd, sessionDir);
+			const manager = await SessionManager.create(cwd, sessionDir, { id: "same-id" });
 			const sessionId = manager.getSessionId();
 			try {
 				await manager.logWriter.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
@@ -224,17 +226,22 @@ describe("session scratch directories", () => {
 			}
 			const ref = await SessionManager.findForResume(sessionDir, sessionId);
 			if (!ref) throw new Error("Expected the stored session");
-			const scratch = openScratch({ root, sessionId });
+			const scratch = openScratch({ root, sessionId, storeId: ref.storeId });
 			scratch.release();
 			return { ref, scratch };
 		}
 
-		it("removes a deleted stored session's directory under the scratch root it is given", async () => {
+		it("only removes the deleted store's files when two stores use the same session id", async () => {
 			const root = createRoot();
 			const { ref, scratch } = await storedSessionWithScratch(root);
+			const other = await storedSessionWithScratch(root);
+			expect(other.scratch.directory).not.toBe(scratch.directory);
+			writeFileSync(join(other.scratch.outputDirectory, "saved"), "other");
 
 			expect(await deleteStoredSession(ref, root)).toMatchObject({ deleted: true });
 			expect(existsSync(scratch.directory)).toBe(false);
+			const resumed = openScratch({ root, ...other.ref });
+			expect(existsSync(join(resumed.outputDirectory, "saved"))).toBe(true);
 		});
 
 		/** Put a `trash` command that runs `script` first on PATH. */

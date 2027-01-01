@@ -68,7 +68,7 @@ import {
 	openNotices,
 	WorkspaceConfirmationRequiredError,
 } from "../../client/daemon-conversation.ts";
-import { VERSION } from "../../config.ts";
+import { getCliCommand, getProjectCliCommand, VERSION } from "../../config.ts";
 import { settingsJsonErrorText } from "../../core/host/host-notices.ts";
 import { sameFilesystemLocation } from "../../core/host/session-summaries.ts";
 import { projectTrustPath } from "../../core/project-trust.ts";
@@ -172,7 +172,7 @@ function versionSkewMessage(daemonVersion: string, workers: number): string {
 	const busy = workers > 0 ? ` with ${workers} running conversation${workers === 1 ? "" : "s"}` : "";
 	return (
 		`The Volt daemon runs ${daemonVersion}${busy}; this terminal runs ${VERSION}. ` +
-		`Run \`volt daemon restart\` to restart it from this installation${workers > 0 ? " (it stops those conversations)" : ""}, then start volt again.`
+		`Run \`${getCliCommand()} daemon restart\` to restart it from this installation${workers > 0 ? " (it stops those conversations)" : ""}, then start ${getCliCommand()} again.`
 	);
 }
 
@@ -386,7 +386,7 @@ export class DaemonConnector implements ConversationConnector {
 							// The user did not confirm it, or the folder Volt was started in is gone too.
 							throw new ConversationUnavailableError(
 								`The conversation's folder ${located.storedCwd} no longer exists. ` +
-									"The conversation is kept: run `volt -r` in another folder to go on with it there.",
+									`The conversation is kept: run \`${getProjectCliCommand()} -r\` in another folder to go on with it there.`,
 								{ cause: error },
 							);
 						}
@@ -637,7 +637,7 @@ export class DaemonConnector implements ConversationConnector {
 		const status = await control.request({ type: "status" });
 		if (status.type !== "status_result" || status.workspaces.some((workspace) => workspace.name === name)) return;
 		throw new ConversationUnavailableError(
-			`The workspace ${name} was unregistered, so Volt does not reopen its conversation here. Start volt again to open it anew.`,
+			`The workspace ${name} was unregistered, so Volt does not reopen its conversation here. Start ${getProjectCliCommand()} again to open it anew.`,
 		);
 	}
 
@@ -721,7 +721,7 @@ export class DaemonConnector implements ConversationConnector {
 		if (ensured.state === "protocol-mismatch") {
 			throw new ConversationUnavailableError(
 				`The Volt daemon${ensured.version === undefined ? "" : ` (${ensured.version})`} speaks another control protocol (${ensured.protocolVersion ?? "unknown"}; this terminal speaks ${PROTOCOL_VERSION}). ` +
-					"Run `volt daemon restart` to restart it from this installation, then start volt again.",
+					`Run \`${getCliCommand()} daemon restart\` to restart it from this installation, then start ${getCliCommand()} again.`,
 			);
 		}
 		if (ensured.state === "access-denied") {
@@ -736,7 +736,7 @@ export class DaemonConnector implements ConversationConnector {
 		}
 		if (ensured.invalidState !== undefined) {
 			throw new ConversationUnavailableError(
-				`${ensured.error ?? "The Volt daemon's state is invalid"}. Run \`volt daemon regenerate-state\`, then start volt again.`,
+				`${ensured.error ?? "The Volt daemon's state is invalid"}. Run \`${getCliCommand()} daemon regenerate-state\`, then start ${getCliCommand()} again.`,
 			);
 		}
 		if (ensured.state === "not-running") {
@@ -806,7 +806,7 @@ export class DaemonConnector implements ConversationConnector {
 		if (await this.daemon.isServiceProcess(status.pid)) {
 			return refuse(
 				`The Volt daemon runs ${daemonVersion} under the login service; this terminal runs ${VERSION}. ` +
-					"Run `volt daemon install-service` from this installation to point the service here, then start volt again.",
+					`Run \`${getCliCommand()} daemon install-service\` from this installation to point the service here, then start ${getCliCommand()} again.`,
 			);
 		}
 		this.restartedForVersion = true;
@@ -820,7 +820,7 @@ export class DaemonConnector implements ConversationConnector {
 		});
 		if (exited !== "exited") {
 			throw new ConversationUnavailableError(
-				`The Volt daemon ${daemonVersion} did not stop for the restart. Run \`volt daemon restart\`, then start volt again.`,
+				`The Volt daemon ${daemonVersion} did not stop for the restart. Run \`${getCliCommand()} daemon restart\`, then start ${getCliCommand()} again.`,
 			);
 		}
 		const restarted = await this.reachDaemon(options);

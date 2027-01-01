@@ -29,6 +29,27 @@ daemon that `volt` or `volt daemon start` started exits once nothing has
 needed it for five minutes (see [Idle exit](#idle-exit)). To keep one running
 from login, run `volt daemon install-service`.
 
+## Running a development checkout alongside Volt
+
+Installed `volt` and the repository launchers can run at the same time. Use
+`volt daemon status` for the installed daemon and `./volt-test.ps1 daemon status`
+(PowerShell) or `./volt-test.sh daemon status` (Bash) for development. The
+scripts share one development daemon across checkouts. To switch checkouts or
+reload resident code after edits, run `./volt-test.ps1 daemon restart` or
+`./volt-test.sh daemon restart` from the checkout you want. This restarts the
+shared development daemon without stopping installed Volt's conversations.
+Both daemons follow the same [idle exit](#idle-exit)
+rules independently.
+
+Both copies use the same settings, models and provider logins in the agent
+directory (`~/.volt/agent` or `VOLT_CODING_AGENT_DIR`). Settings changes,
+logins and logouts affect both. The scripts keep their own phone pairings,
+workspace registrations and logs in `dev/daemon/`, managed checkouts in
+`dev/worktrees/`, and conversation history in `dev/sessions/` under that
+directory. No existing data moves. To select a different session store with
+a launcher, pass `--session-dir <path>` explicitly. The launchers ignore
+`VOLT_CODING_AGENT_SESSION_DIR` and global or project `sessionDir` settings.
+
 ## CLI
 
 ```
@@ -97,10 +118,9 @@ each time it starts. If that fails, the pipe keeps the access Windows gave it,
 which can refuse your normal terminals when an Administrator terminal started
 the daemon, and `voltd.log` says why.
 
-On Windows, too, all your terminals share one daemon, whichever of them started
-it. A daemon started from an Administrator terminal runs the commands of all
-your terminals and phones as Administrator, also those you ask for in a normal
-terminal, and Volt does not show it. Any program that runs as you can read the
+On Windows, a daemon started from an Administrator terminal runs commands as
+Administrator for every terminal and phone connected to it, even when you ask
+from a normal terminal, and Volt does not show it. Any program that runs as you can read the
 daemon's token and connect, so it can get Administrator rights without Windows
 asking. To end that, close Volt in your Administrator terminals, run `volt
 daemon stop`, and start Volt from a normal terminal.
@@ -474,10 +494,10 @@ version:
 - A daemon that speaks another control protocol is never restarted
   automatically: the TUI asks you to run `volt daemon restart`.
 
-`volt update` restarts the daemon from the updated installation, so in
-practice skew comes from source checkouts and multiple installations. To run
-Volt from a source checkout next to an installed daemon, give it its own
-agent directory, for example `VOLT_CODING_AGENT_DIR=$(mktemp -d)`.
+`volt update` restarts the daemon from the updated installation. Version checks
+apply separately to installed Volt and the [development daemon](#running-a-development-checkout-alongside-volt).
+Two checkouts can have the same version but different code; Volt does not
+automatically restart the development daemon when you change checkouts.
 
 ### Worker logs
 
@@ -685,7 +705,8 @@ confirmation.
 
 ## File layout
 
-Everything lives under `~/.volt/agent/daemon/` (mode `0700`):
+Daemon files live under `~/.volt/agent/daemon/` by default, or
+`~/.volt/agent/dev/daemon/` for the development launchers (mode `0700`):
 
 | File | Purpose |
 |------|---------|
@@ -1145,8 +1166,8 @@ supported.
   start` and check `volt daemon logs`.
 - Stale socket after a crash: `volt daemon start` probes the socket, unlinks
   it when dead, and rebinds.
-- A second daemon on the same agent dir exits immediately (single-instance is
-  guaranteed by the socket bind).
+- A second daemon for the same runtime and agent directory exits immediately.
+  The installed and development daemons use separate endpoints.
 - Phone shows an "in use" error (`conversation_in_use`): another phone opened
   the conversation, and its worker runs with tools outside this phone's
   persisted grant, so this phone cannot safely attach. Re-pair with a

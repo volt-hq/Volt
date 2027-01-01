@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ConversationInfo } from "@hansjm10/volt-protocol";
 import { isInsideTerminalMultiplexer, type ProgramResume } from "@hansjm10/volt-tui";
-import { APP_NAME, CONFIG_DIR_NAME } from "../../config.ts";
+import { CONFIG_DIR_NAME, getResumeLauncher } from "../../config.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 
 function samePath(left: string, right: string): boolean {
@@ -44,7 +44,7 @@ export function programResumeToken(
 export function resumeCommandArgs(info: ConversationInfo, profile: string | undefined): string[] | undefined {
 	if (!info.persisted) return undefined;
 	return [
-		APP_NAME,
+		...getResumeLauncher(),
 		...(profile ? ["--profile", profile] : []),
 		...(info.defaultSessionDir ? [] : ["--session-dir", info.sessionDir]),
 		"--session",

@@ -118,8 +118,8 @@
 			"id": "build-ios-apps",
 			"name": "Build iOS Apps",
 			"description": "Build, profile, debug, and refine iOS apps with SwiftUI and Xcode workflows.",
-			"version": "0.4.0",
-			"source": "git:https://github.com/volt-hq/Volt@bce8a1cb0aaf968bcd51ffd83cddabd582ec07e2",
+			"version": "0.4.1",
+			"source": "git:https://github.com/volt-hq/Volt@9174d19b472e70c9cc98c9fdca304d29e48a861a",
 			"repo": "https://github.com/volt-hq/Volt/tree/store/build-ios-apps",
 			"permissions": [
 				"exec",
@@ -127,10 +127,10 @@
 				"fs-write"
 			],
 			"review": {
-				"commit": "bce8a1cb0aaf968bcd51ffd83cddabd582ec07e2",
+				"commit": "9174d19b472e70c9cc98c9fdca304d29e48a861a",
 				"reviewer": "volt-agent[bot]",
-				"date": "2026-11-29",
-				"notes": "bce8a1cb on top of 2b67624ff (volt-hq/Volt#1104): the extension becomes mobilebuildmcp.ts and xcodebuildmcp@2.6.2 becomes mobilebuildmcp@2.7.1, upstream's renamed release; renames only, still spawned with node and no shell, workflows pattern unchanged. mobilebuildmcp@2.7.1 has SLSA provenance from getsentry/MobileBuildMCP release.yml at v2.7.1 and matches the lock's sha512; the locked tree is otherwise identical (no packages added or removed, no install scripts) and npm audit reports the same transitive advisories as 0.3.0. Permissions unchanged: exec, network, fs-write; the child inherits the full environment; Sentry telemetry unless MOBILEBUILDMCP_SENTRY_DISABLED or SENTRY_DISABLED is set. Vendored payload unchanged; version 0.4.0. Automated review (partial AI security-reviewer pass plus registry, provenance, lockfile, and audit checks) in the catalog PR; awaiting maintainer review."
+				"date": "2026-12-31",
+				"notes": "9174d19b on top of bce8a1cb (volt-hq/Volt#2171): the extension no longer posts a notice when its tools load, which it did on every session_start; a failure still warns. The whole diff is that removed ctx.ui.notify call, a comment, and the version in package.json and package-lock.json. The locked tree is otherwise identical (mobilebuildmcp@2.7.1, no install scripts), so the reviews of bce8a1cb still hold. Permissions unchanged: exec, network, fs-write; the child inherits the full environment; Sentry telemetry unless MOBILEBUILDMCP_SENTRY_DISABLED or SENTRY_DISABLED is set. Vendored payload unchanged; version 0.4.1. Automated review by the agent that wrote the change (diff read, both pins started in Volt 0.10.1); awaiting maintainer review."
 			},
 			"author": "OpenAI",
 			"license": "MIT",

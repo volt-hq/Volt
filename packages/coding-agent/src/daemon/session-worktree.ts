@@ -1,9 +1,10 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { VERSION } from "../config.ts";
+import { getCliCommand, getProjectCliCommand, quoteCliPath, VERSION } from "../config.ts";
 import { resumedSessionLocation, type SessionManager, type SessionReference } from "../core/session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
+import { canonicalizePath } from "../utils/paths.ts";
 import { createDaemonClient } from "./control-client.ts";
 import type { ControlWorktreeStatus } from "./control-protocol.ts";
 import { getDaemonPaths } from "./paths.ts";
@@ -11,7 +12,7 @@ import { ensureDaemonRunning } from "./spawn.ts";
 import { readVoltdWorktreeRecords } from "./state.ts";
 import { WorkspacePlacementIndex } from "./workspace-sessions.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
-import { getWorktreesRootSpellings, worktreesRootForPath } from "./worktree-path.ts";
+import { getWorktreesRootSpellings, isOtherRuntimeWorktree, worktreesRootForPath } from "./worktree-path.ts";
 
 /** A local client can tell whether an existing directory still needs daemon restoration. */
 export function localWorktreePlacements(agentDir: string): Promise<WorkspacePlacementIndex> {
@@ -38,8 +39,7 @@ export async function unavailableWorktreeMessage(ref: SessionReference): Promise
 	} catch {
 		return message;
 	}
-	const quoted = sessionDirectory.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
-	return `${message} To copy its history, run \`volt --fork ${sessionId} --session-dir '${quoted}'\` from the checkout you want as the fork's home. A recorded move can make another worktree active. Check the footer before editing. If needed, ask the agent to use \`worktree exit\` to return home.`;
+	return `${message} To copy its history, run \`${getProjectCliCommand()} --fork ${sessionId} --session-dir ${quoteCliPath(sessionDirectory)}\` from the checkout you want as the fork's home. A recorded move can make another worktree active. Check the footer before editing. If needed, ask the agent to use \`worktree exit\` to return home.`;
 }
 
 export class LocalSessionWorktreeRestoreError extends Error {
@@ -158,10 +158,18 @@ export async function restoreLocalSessionWorktree(
 	const roots = getWorktreesRootSpellings(agentDir);
 	const storedRoot = stored && worktreesRootForPath(roots, stored.cwdKey);
 	const managedHome = storedRoot ? stored : undefined;
-	const root = storedRoot ?? worktreesRootForPath(roots, cwd);
+	const physical = canonicalizePath(cwd);
+	const directory = managedHome?.cwdKey ?? (worktreesRootForPath(roots, cwd) ? cwd : physical);
+	const root = storedRoot ?? worktreesRootForPath(roots, directory);
 	if (!root) return;
 
 	try {
+		if (
+			isOtherRuntimeWorktree(agentDir, directory) ||
+			(physical !== directory && isOtherRuntimeWorktree(agentDir, physical))
+		) {
+			throw new Error("This checkout is managed by the other Volt runtime.");
+		}
 		if (
 			managedHome &&
 			cwd !== managedHome.cwdKey &&
@@ -170,12 +178,12 @@ export async function restoreLocalSessionWorktree(
 			throw new Error("A managed conversation cannot be redirected to another directory");
 		}
 		const placements = await localWorktreePlacements(agentDir);
-		const selected = (managedHome ? placements.placeSession(managedHome) : placements.place(cwd))?.worktree;
+		const selected = (managedHome ? placements.placeSession(managedHome) : placements.place(directory))?.worktree;
 		if (daemon && managedHome && !selected && existsSync(cwd))
 			throw new Error("Stored session does not belong to this checkout");
 		// Use the registered checkout itself, including nested adoptions. An ephemeral or
 		// daemon-pinned checkout without a local state snapshot uses the managed layout.
-		const segments = relative(root, managedHome?.cwdKey ?? cwd).split(sep);
+		const segments = relative(root, directory).split(sep);
 		if (!selected && segments.length < 2) throw new Error("The session cwd is not inside a managed checkout");
 		const checkoutPath = selected?.path ?? join(root, segments[0], segments[1]);
 		const retain = async (release?: () => Promise<void>) => {
@@ -225,7 +233,7 @@ export async function restoreLocalSessionWorktree(
 		const ensured = await ensureDaemonRunning(agentDir);
 		if (!ensured.healthy) {
 			throw new Error(
-				`voltd is unavailable (${ensured.state}). Run \`volt daemon start\` and retry; refusing to resume in another directory.`,
+				`voltd is unavailable (${ensured.state}). Run \`${getCliCommand()} daemon start\` and retry; refusing to resume in another directory.`,
 			);
 		}
 		const client = createDaemonClient({

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { ENV_AGENT_DIR, getAgentDir } from "../config.ts";
+import { ENV_AGENT_DIR, getAgentDir, getCliCommand, isDevelopmentRuntime } from "../config.ts";
 import { getDaemonPaths } from "./paths.ts";
 import { resolveDaemonCliInvocation } from "./spawn.ts";
 
@@ -19,8 +19,11 @@ import { resolveDaemonCliInvocation } from "./spawn.ts";
  * single-instance exit when something else already started one.
  */
 
-export const LAUNCHD_SERVICE_LABEL = "com.github.hansjm10.voltd";
-export const SYSTEMD_SERVICE_NAME = "voltd.service";
+// The CLI selects the runtime before loading daemon commands.
+export const LAUNCHD_SERVICE_LABEL = isDevelopmentRuntime
+	? "com.github.hansjm10.voltd.dev"
+	: "com.github.hansjm10.voltd";
+export const SYSTEMD_SERVICE_NAME = isDevelopmentRuntime ? "voltd-dev.service" : "voltd.service";
 
 export interface DaemonServiceInvocation {
 	/** Full program argv: node executable and entry (or the standalone binary), "daemon", "run", "--foreground", "--service". */
@@ -205,7 +208,7 @@ export interface ServiceRefreshResult {
  * Point an installed login service at this installation without starting the daemon.
  * `volt update` runs this from the updated installation, because a package rename or a
  * pnpm global update moves the entrypoint the definition records. There is one service
- * per user, so the definition keeps the agent dir it already pins.
+ * per user and runtime, so the definition keeps the agent dir it already pins.
  */
 export async function refreshDaemonService(
 	options: Omit<ServiceInstallOptions, "agentDir"> = {},
@@ -261,7 +264,7 @@ export async function refreshDaemonService(
 		return { status: "failed", definitionPath, messages };
 	}
 	messages.push(
-		"Unloaded the launchd service until the next login. To start it now, run: volt daemon install-service",
+		`Unloaded the launchd service until the next login. To start it now, run: ${getCliCommand()} daemon install-service`,
 	);
 	return { status: "updated", definitionPath, messages };
 }

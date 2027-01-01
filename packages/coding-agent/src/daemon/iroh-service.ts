@@ -9,7 +9,7 @@ import type {
 	ReviewRefsRequest,
 	RpcRelayAccessClaim,
 } from "@hansjm10/volt-protocol";
-import { isStandaloneBinary } from "../config.ts";
+import { getCliCommand, isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
 import { isGitWorktreeRoot } from "../core/git-repository.ts";
@@ -253,8 +253,11 @@ class ManagedRelayClaimPendingError extends Error {
 		this.name = "ManagedRelayClaimPendingError";
 	}
 }
-const RELAY_CREDENTIAL_REVOKED_MESSAGE =
-	"The credential service revoked this computer's relay access. Run `volt remote credential revoke`, then pair a phone again.";
+
+function relayCredentialRevokedMessage(): string {
+	return `The credential service revoked this computer's relay access. Run \`${getCliCommand()} remote credential revoke\`, then pair a phone again.`;
+}
+
 /** The same state for a phone that asks for relay access: what to do is at the computer. */
 const RELAY_CREDENTIAL_REVOKED_PHONE_MESSAGE =
 	"This computer's relay access was reset. On your computer, enter /remote and pair this phone again.";
@@ -262,7 +265,7 @@ const RELAY_CREDENTIAL_REVOKED_PHONE_MESSAGE =
 /** The broker no longer accepts this computer's relay credential; only a credential reset recovers. */
 class ManagedRelayCredentialRevokedError extends Error {
 	constructor() {
-		super(RELAY_CREDENTIAL_REVOKED_MESSAGE);
+		super(relayCredentialRevokedMessage());
 		this.name = "ManagedRelayCredentialRevokedError";
 	}
 }
@@ -2717,10 +2720,10 @@ class IrohDaemonService {
 			);
 		}
 		if (!this.admission.isOpen || this.endpoint === undefined) {
-			return unavailable("Phone transport is not running. Run `volt daemon status`.");
+			return unavailable(`Phone transport is not running. Run \`${getCliCommand()} daemon status\`.`);
 		}
 		if (this.relayCredentialState.revoked) {
-			return unavailable(RELAY_CREDENTIAL_REVOKED_MESSAGE);
+			return unavailable(relayCredentialRevokedMessage());
 		}
 		const { state } = this.relayCredentialState.status(this.managedRelayCredentialClaim, false);
 		if (state !== "expired" && state !== "subscription_inactive") {
@@ -2749,7 +2752,7 @@ class IrohDaemonService {
 			return unavailable("Relay credentials changed during the check. Refresh status.");
 		}
 		if (outcome.status === "revoked") {
-			return { ok: false, code: "relay_credential_check_failed", message: RELAY_CREDENTIAL_REVOKED_MESSAGE };
+			return { ok: false, code: "relay_credential_check_failed", message: relayCredentialRevokedMessage() };
 		}
 		return { ok: true };
 	}
@@ -5109,7 +5112,7 @@ class IrohDaemonService {
 				code: "iroh_unavailable",
 				message:
 					this.remoteTransport.message ??
-					"Phone transport is still starting. Run `volt daemon status`, then retry.",
+					`Phone transport is still starting. Run \`${getCliCommand()} daemon status\`, then retry.`,
 			});
 			return;
 		}
@@ -5121,7 +5124,9 @@ class IrohDaemonService {
 				type: "error",
 				id: request.id,
 				code: "iroh_unavailable",
-				message: this.remoteTransport.message ?? "Phone transport is not ready. Run `volt daemon status`.",
+				message:
+					this.remoteTransport.message ??
+					`Phone transport is not ready. Run \`${getCliCommand()} daemon status\`.`,
 			});
 			return;
 		}

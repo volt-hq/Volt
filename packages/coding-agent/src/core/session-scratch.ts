@@ -10,7 +10,7 @@
  *   volt[-<uid>]/<name>/<child-name>/...  a subagent's, nested under its parent's
  *   volt[-<uid>]/.locks/                  the lease locks
  *
- * A session's directory name is a short hash of its id (`getScratchDirectoryName`), not the id itself: programs
+ * A session's directory name is a short hash of its identity (`getScratchDirectoryName`), not the id itself: programs
  * the bash tool runs get `scratch/` as TMPDIR, and a Unix socket path under it must stay within the socket path
  * limit, nested subagents included.
  *
@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { type FileLock, tryAcquireFileLock } from "./file-lock.ts";
 import { isValidSessionId } from "./session-entry-codec.ts";
+import type { SessionReference } from "./session-manager.ts";
 
 const LOCKS_DIRECTORY_NAME = ".locks";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -67,9 +68,10 @@ export function withoutSessionScratchEnv(env: NodeJS.ProcessEnv): NodeJS.Process
 	return result;
 }
 
-/** The name of session `sessionId`'s scratch directory: the first 16 hex digits of the SHA-256 of its id. */
-export function getScratchDirectoryName(sessionId: string): string {
-	return createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+/** Session ids are unique only within a store. In-memory sessions have no store. */
+export function getScratchDirectoryName(sessionId: string, storeId?: string): string {
+	const key = storeId === undefined ? sessionId : `${storeId}\0${sessionId}`;
+	return createHash("sha256").update(key).digest("hex").slice(0, 16);
 }
 
 /** Where a session's scratch directory is, which its subagents nest theirs under. */
@@ -147,6 +149,7 @@ export interface OpenSessionScratchOptions {
 	/** The scratch root (the `scratch.root` setting); the system temp directory when undefined. */
 	readonly root?: string;
 	readonly sessionId: string;
+	readonly storeId?: string;
 	/** The parent session's scratch, for a subagent: its directory nests under the parent's. */
 	readonly parent?: SessionScratchLocation;
 	/** The session cannot be resumed (an in-memory session): its directory is removed when it closes. */
@@ -187,7 +190,7 @@ export class SessionScratch implements SessionScratchLocation {
 	static open(options: OpenSessionScratchOptions): SessionScratch {
 		if (!isValidSessionId(options.sessionId)) throw new Error(`Invalid session id: ${options.sessionId}`);
 		const sessionsDirectory = options.parent?.sessionsDirectory ?? getScratchSessionsDirectory(options.root);
-		const name = getScratchDirectoryName(options.sessionId);
+		const name = getScratchDirectoryName(options.sessionId, options.storeId);
 		const location: SessionScratchLocation = {
 			sessionsDirectory,
 			rootDirectoryName: options.parent?.rootDirectoryName ?? name,
@@ -254,10 +257,13 @@ async function removeUnleased(
  * under the scratch root `root`. Kept while a live session holds its lease.
  * Never rejects: whatever is left, the sweep removes later.
  */
-export async function removeSessionScratch(sessionId: string, root?: string): Promise<boolean> {
+export async function removeSessionScratch(
+	{ sessionId, storeId }: Pick<SessionReference, "sessionId" | "storeId">,
+	root?: string,
+): Promise<boolean> {
 	if (!isValidSessionId(sessionId)) return false;
 	const sessionsDirectory = getScratchSessionsDirectory(root);
-	const name = getScratchDirectoryName(sessionId);
+	const name = getScratchDirectoryName(sessionId, storeId);
 	const directory = join(sessionsDirectory, name);
 	try {
 		await stat(directory);

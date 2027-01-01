@@ -1,7 +1,16 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isStandaloneBinary, VERSION } from "../config.ts";
+import { fileURLToPath } from "node:url";
+import {
+	ENV_AGENT_DIR,
+	getAgentDir,
+	getCliCommand,
+	getPackageDir,
+	isDevelopmentRuntime,
+	isStandaloneBinary,
+	VERSION,
+} from "../config.ts";
 import { withoutSessionScratchEnv } from "../core/session-scratch.ts";
 import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts";
 import { readDaemonLockOwner } from "./daemon-lock.ts";
@@ -59,9 +68,9 @@ export function describeDaemonAccessDenied(pid: number | undefined, socketPath: 
 	const daemon = `The Volt daemon${pid === undefined ? "" : ` (pid ${pid})`} is running`;
 	return process.platform === "win32"
 		? `${daemon}, but this terminal is not allowed to connect to it; it was probably started from an Administrator terminal. ` +
-				"Stop it with `volt daemon stop` from an Administrator terminal, then start volt again from this one."
+				`Stop it with \`${getCliCommand()} daemon stop\` from an Administrator terminal, then start ${getCliCommand()} again from this one.`
 		: `${daemon}, but this user is not allowed to connect to its control socket (${socketPath}). ` +
-				"Stop it with `volt daemon stop` as the user that started it, then start volt again.";
+				`Stop it with \`${getCliCommand()} daemon stop\` as the user that started it, then start ${getCliCommand()} again.`;
 }
 
 function daemonProbeFromSocketProbe(
@@ -174,7 +183,7 @@ export interface DaemonCliInvocation {
 	readonly command: string;
 	/** Node options a daemon runs with; a standalone binary takes none. */
 	readonly nodeArgs: readonly string[];
-	/** The CLI entry script; none for a standalone binary, which is its own entry. */
+	/** The CLI entry script and any required source-loader arguments; none for a standalone binary. */
 	readonly entryArgs: readonly string[];
 }
 
@@ -196,12 +205,20 @@ export function resolveDaemonCliInvocation(options: ResolveDaemonCliInvocationOp
 	if (!isAbsolute(command))
 		throw new Error(`Cannot re-execute Volt: its executable path is not absolute (${command})`);
 	if (options.standalone ?? isStandaloneBinary) return { command, nodeArgs: [], entryArgs: [] };
+	if (isDevelopmentRuntime && options.packageDir === undefined) {
+		// Pin children to this checkout, independent of their cwd or package asset overrides.
+		const cli = fileURLToPath(new URL("../cli.ts", import.meta.url));
+		return {
+			command,
+			nodeArgs: [...DAEMON_NODE_ARGS],
+			entryArgs: ["--experimental-strip-types", "--conditions=volt-source", cli, "--volt-test"],
+		};
+	}
 	const packageDir = options.packageDir ?? getPackageDir();
 	const sourceEntry = join(packageDir, "src", "cli.ts");
 	const sourceRunner = join(packageDir, "..", "..", "scripts", "run-coding-agent-source.mjs");
 	if (existsSync(sourceEntry) && existsSync(sourceRunner)) {
-		// Use the same tsconfig path resolution as volt-test, even from the agent directory.
-		// Native Node execution otherwise resolves workspace dependencies to stale dist files.
+		// Unmarked source harnesses use the tsconfig resolver, not the development runtime.
 		return { command, nodeArgs: [...DAEMON_NODE_ARGS], entryArgs: [sourceRunner] };
 	}
 	const bundledEntry = join(packageDir, "dist", "core", "npm", "cli.js");
