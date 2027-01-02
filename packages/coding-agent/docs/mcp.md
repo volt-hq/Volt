@@ -272,7 +272,7 @@ Volt reads up to 1000 pages of a server's tools. A server that lists more fails 
 
 ### Mistakes in a file
 
-A file that cannot be read, for example because of a comma too many, loses all its servers. An enabled server without a `command` or a `url` is left out alone. Both show as an error with the reason and the file's path at the start and after `/reload`, and `/mcp` shows them too, below the servers that remain. After you correct the file, `/reload` loads its servers.
+A file that cannot be read, for example because of a comma too many, loses all its servers. A file whose `servers` is not an object keeps its settings, and a server entry that is not an object (`null` still removes an inherited server) is left out alone, as is an enabled server without a `command` or a `url`. What could not be used shows as an error with the reason and the file's path at the start and after `/reload`, and `/mcp` shows it too, below the servers that remain. After you correct the file, `/reload` loads its servers.
 
 ### Trust rules
 
