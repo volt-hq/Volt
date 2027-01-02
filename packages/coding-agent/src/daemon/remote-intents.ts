@@ -85,7 +85,7 @@ import {
 	PullRequestMergeError,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import { isIrohRemoteWorkingDirectory } from "../core/remote/iroh/protocol.ts";
-import { createIrohRemoteProjectionSanitizer } from "../core/remote/iroh/sanitizer.ts";
+import { createStreamSanitizer } from "../core/remote/iroh/sanitizer.ts";
 import {
 	type IrohRemoteSessionContextsRpcBackend,
 	isIrohRemoteSessionContextsAnswer,
@@ -400,7 +400,7 @@ export async function listRemoteWorkspaceSessions(
 ): Promise<SessionPage<SessionListItem>> {
 	const workspace = authorization.workspace;
 	// Titles are redacted before they are cut, so a cut never leaves part of a root.
-	const titles = createIrohRemoteProjectionSanitizer({
+	const titles = createStreamSanitizer({
 		workspacePath: workspace.path,
 		additionalRedactedPaths: getWorktreesRootSpellings(host.agentDir),
 	});

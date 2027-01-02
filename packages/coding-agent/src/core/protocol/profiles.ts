@@ -48,7 +48,7 @@ import {
 	type RemoteGrant,
 } from "@hansjm10/volt-protocol";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol/work";
-import { createIrohRemoteProjectionSanitizer, type IrohRemoteProjectionSanitizer } from "../remote/iroh/sanitizer.ts";
+import { createStreamSanitizer, type IrohRemoteProjectionSanitizer } from "../remote/iroh/sanitizer.ts";
 import type { CommittedSessionEntry } from "../session-manager.ts";
 import { type IntentProfile, LOCAL_INTENT_PROFILE } from "./intents/types.ts";
 import {
@@ -113,7 +113,7 @@ export interface Projection extends ProjectionBounds {
 	/**
 	 * The log value a view or `content` part is made from. The remote
 	 * projection redacts its paths first, so cutting the text to a bound never
-	 * leaves part of a root behind; the frame redactor then finds nothing more.
+	 * leaves part of a root behind. The frame redactor finishes any marked paths.
 	 */
 	source<T>(value: T): T;
 	/**
@@ -385,7 +385,7 @@ export function remoteProfile(options: RemoteProfileOptions): Profile {
 	const limits: ProfileLimits = Object.freeze({ ...REMOTE_PROFILE_LIMITS, ...overrides });
 	const granted = new Set(options.grant.capabilities);
 	const bound = options.bound;
-	const projection = remoteProjection(createIrohRemoteProjectionSanitizer(options.redaction), {
+	const projection = remoteProjection(createStreamSanitizer(options.redaction), {
 		textScalars,
 		presentationBytes,
 	});

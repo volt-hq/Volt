@@ -73,8 +73,10 @@ import {
 } from "@hansjm10/volt-protocol";
 import {
 	createIrohRemoteProjectionSanitizer,
+	createStreamSanitizer,
 	IROH_REMOTE_CUT_MARK,
 	type IrohRemoteSanitizerOptions,
+	remoteWireText,
 } from "../remote/iroh/sanitizer.ts";
 import { createReviewFileMetadata } from "../review-target-metadata.ts";
 import { fitPresentation } from "../ui/presentation.ts";
@@ -374,30 +376,32 @@ function clearStreaming(view: StreamingView): void {
 
 /** The redactor of one remote connection. */
 export function createRemoteRedactor(options: RemoteRedactionOptions): FrameRedactor {
-	const sanitizer = createIrohRemoteProjectionSanitizer(options);
+	// Streaming deltas are always made from raw text and sent immediately. Only values that may have
+	// been projected or undergo another (cut-aware) pass need marked paths. Resolve the roots once.
+	const raw = createIrohRemoteProjectionSanitizer(options);
+	const sanitizer = createStreamSanitizer(raw.redaction);
 	const views = new Map<string, StreamingView>();
 	/** Select and form-enum options as sent, mapped to the host's own, by request id. */
 	const optionMaps = new Map<string, { select?: Map<string, string>; fields?: Map<string, Map<string, string>> }>();
 
 	const acceptsLiveValue = options.acceptsLiveValue ?? (() => false);
-	const sanitizeText = (text: string): string => sanitizer.sanitizeText(text);
-	const sanitize = <T>(value: T): T => {
+	const sanitizeText = (text: string): string => remoteWireText(raw.sanitizeText(text));
+	const sanitize = <T>(value: T, finish: (text: string, key?: string) => string = remoteWireText): T => {
 		const frame = stripSignatures(value);
 		return sanitizer.sanitizeValue(
 			frame,
-			(record, key, entry) =>
-				typeof entry === "string" &&
-				((CLIENT_KEYS.has(key) && record === frame) || (HOST_KEYS.has(key) && !sanitizer.containsRoot(entry))),
+			(record, key, entry) => record === frame && CLIENT_KEYS.has(key) && typeof entry === "string",
+			finish,
 		) as T;
 	};
 
 	/** A live key as the client sees it: rewritten the same way each time, so a set and its clear still match. */
-	const redactKey = (key: string): string => (sanitizer.containsRoot(key) ? sanitizeText(key) : key);
+	const redactKey = (key: string): string => sanitizeText(key);
 
 	/** What streaming `text` may send: no trailing token that may still become a path, nor the start of a root. */
 	const settled = (text: string): string => {
 		const prefix = settledPrefix(text);
-		return prefix.slice(0, prefix.length - sanitizer.rootPrefixSuffix(prefix));
+		return prefix.slice(0, prefix.length - raw.rootPrefixSuffix(prefix));
 	};
 
 	/**
@@ -466,7 +470,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			if (block?.type !== "toolCall") continue;
 			items.push({
 				type: "assistant_delta",
-				event: { type: "toolcall_start", contentIndex, id: block.id, name: block.name },
+				event: { type: "toolcall_start", contentIndex, id: sanitizeText(block.id), name: sanitizeText(block.name) },
 			});
 			const redacted = sanitizeText(settled(argsText));
 			view.args.set(contentIndex, streamedText(argsText, redacted));
@@ -598,8 +602,8 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 							type: "toolcall_delta",
 							contentIndex: index,
 							argsTextDelta: delta,
-							...(event.id === undefined ? {} : { id: event.id }),
-							...(event.name === undefined ? {} : { name: event.name }),
+							...(event.id === undefined ? {} : { id: sanitizeText(event.id) }),
+							...(event.name === undefined ? {} : { name: sanitizeText(event.name) }),
 						},
 					},
 				];
@@ -730,23 +734,6 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 		IROH_REMOTE_CUT_MARK.test(text) ? sanitizer.sanitizeCutText(text) : text;
 
 	/**
-	 * `value` with each string the host cut losing the start of a root the cut
-	 * left, as UI data marks a cut with "…" (`withoutCutRoots`). Identifiers
-	 * are never cut.
-	 */
-	const cutAware = <T>(value: T): T => {
-		const visit = (entry: unknown, key: string | undefined): unknown => {
-			if (typeof entry === "string") {
-				return key === undefined || !PRESERVED_KEYS.has(key) ? withoutCutRoots(entry) : entry;
-			}
-			if (Array.isArray(entry)) return entry.map((item) => visit(item, key));
-			if (!isRecord(entry)) return entry;
-			return Object.fromEntries(Object.entries(entry).map(([name, item]) => [name, visit(item, name)]));
-		};
-		return visit(value, undefined) as T;
-	};
-
-	/**
 	 * `value` with each run of styled spans whose joined text spells a root, or
 	 * cuts one short anywhere in it, as one string: styling may split a path
 	 * into spans (a dimmed directory, a highlighted match), which redaction must
@@ -769,7 +756,10 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	};
 
 	/** Redaction of UI data and other values: roots replaced, also across styled spans, and roots a cut split dropped. */
-	const sanitizeUi = <T>(value: T): T => cutAware(sanitize(joinRootedSpans(value)));
+	const sanitizeUi = <T>(value: T): T =>
+		sanitize(joinRootedSpans(value), (text, key) =>
+			remoteWireText(key !== undefined && PRESERVED_KEYS.has(key) ? text : withoutCutRoots(text)),
+		);
 
 	const redactValue = (value: LiveValue): LiveValue | undefined => {
 		if (isLocalOnlyValue(value, acceptsLiveValue)) return undefined;
@@ -780,7 +770,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			return redactedWorkPhase(
 				value,
 				sanitizeUi,
-				(text) => sanitizer.sanitizeCutText(text),
+				(text) => remoteWireText(sanitizer.sanitizeCutText(text)),
 				WORK_CHECKPOINT_MAX_SERIALIZED_BYTES,
 			);
 		}
