@@ -191,7 +191,11 @@ describe("regression #935: snapshots project only the entries they carry", () =>
 			const after = phone({ workspacePath: link });
 			expect(after.projection).not.toBe(before.projection);
 			const moved = join(dir, "b", "file.ts");
-			expect(after.projection.source(moved)).toBe(`/workspace${sep}file.ts`);
+			const projected = after.projection.source(moved);
+			expect(projected).not.toContain(dir);
+			expect(after.redactor().redact({ type: "result", queryId: "q", data: projected })).toMatchObject({
+				data: `/workspace${sep}file.ts`,
+			});
 			expect(before.projection.source(moved)).toBe(moved);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

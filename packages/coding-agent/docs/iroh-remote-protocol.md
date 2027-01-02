@@ -870,7 +870,8 @@ Pairing snapshots either an explicit agent-tool/capability selection or one immu
 
 Every frame a remote stream writes passes through that stream's redactor once, at the send; nothing reaches the stream around it. The redactor normalizes remote-meaningful workspace paths and keeps generic host paths intact:
 
-- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root.
+- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root, and can use a prefix such as `/workspace/app`.
+- Volt maps paths before shortening entries, session titles and previews. The send redactor keeps those mappings intact. In a checkout at `/workspace/foo`, the phone shows `/workspace/foo/foo/a.py` as `/workspace/foo/a.py`, including after reconnecting. Text limits and page offsets count the Unicode scalars the phone sees.
 - In text, a root is found in these spellings, plain or in JSON nested to any depth:
   - with any run of slashes between its names, each escaped or not (`\/`), and on Windows any run of slashes and backslashes;
   - with composed or decomposed letters, and on Windows in upper or lower case;
@@ -878,6 +879,7 @@ Every frame a remote stream writes passes through that stream's redactor once, a
   - through `.` and `..`, before and between its names;
   - on Windows also as Git Bash, WSL and Cygwin name its drive (`/c/`, `/mnt/c/`, `/cygdrive/c/`), and without its drive or share when the host process runs there; these forms are found only where a path can start, such as after a space, a quote, `=`, or `:`.
 - In text, these spellings of a root are not found, or not always, and then stay as written:
+  - on macOS and Linux, a root with one folder name (`/app`) inside another path, URL or option (`src/app/page.tsx`, `/srv/app/x`, `https://x.dev/app/x`, `-I/app/include`); it is found at a path start, including in `file:///app/a.ts`;
   - on Windows, one of those forms directly after an option's letter (`gcc -I/c/Users/bob/repo/include`); with a space before the path, or with its drive (`cl /IC:\Users\bob\repo\include`), it is found;
   - on Windows, another mount of the shell (`/work/repo`), a short name (`C:\Users\BOB~1\repo`), the drive's network share (`\\localhost\c$\Users\bob\repo`), or no drive while the host process runs on another one (`\Users\bob\repo`);
   - on macOS, other letter case (`/USERS/BOB/REPO`);

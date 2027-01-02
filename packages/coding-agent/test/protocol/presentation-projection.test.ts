@@ -175,8 +175,12 @@ describe("presentations of projected entries", () => {
 		const remote = view(session, id, presenters({}), REMOTE);
 		const json = JSON.stringify(remote?.presentation);
 		expect(json).not.toContain(PROJECT);
-		expect(json).toContain("/workspace/secret.txt");
 		expect(Buffer.byteLength(json)).toBeLessThanOrEqual(16 * 1024);
+		const sent = REMOTE.redactor().redact({ type: "result", queryId: "q", data: remote?.presentation });
+		if (sent?.type !== "result") throw new Error("Expected a presentation");
+		const shown = JSON.stringify(sent.data);
+		expect(shown).toContain("/workspace/secret.txt");
+		expect(Buffer.byteLength(shown)).toBeLessThanOrEqual(16 * 1024);
 	});
 
 	test("shows a generic call only with the arguments the view itself carries", async () => {

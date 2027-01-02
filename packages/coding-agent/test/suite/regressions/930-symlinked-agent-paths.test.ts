@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { remoteProfile } from "../../../src/core/protocol/profiles.ts";
 import { createIrohRemotePresetAccess } from "../../../src/core/remote/iroh/access-grant.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../../../src/core/remote/iroh/authorization.ts";
 import { createIrohRemoteProjectionSanitizer } from "../../../src/core/remote/iroh/sanitizer.ts";
@@ -131,7 +132,14 @@ describe("#930 symlinked agent directory", () => {
 
 		const [session] = await listSessions(new IrohRemoteHostStateManager());
 		const shown = ["/workspace", "--ws--", "fix-login"].join(sep);
-		expect(session?.sessionName).toBe(`see ${shown}/a.ts and ${shown}/b.ts`);
+		expect(session?.sessionName).not.toContain(base);
+		const profile = remoteProfile({
+			grant: RPC_GRANT,
+			redaction: workspaceStreamRedaction("list_sessions", workspacePath, agentDir),
+		});
+		expect(profile.redactor().redact({ type: "result", queryId: "q", data: session })).toMatchObject({
+			data: { sessionName: `see ${shown}/a.ts and ${shown}/b.ts` },
+		});
 	});
 
 	it("redacts both spellings on worktree streams and on a phone's worktree conversation", () => {

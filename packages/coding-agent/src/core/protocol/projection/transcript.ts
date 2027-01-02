@@ -28,6 +28,7 @@ import { workText } from "../../work/registry.ts";
 import { getRemoteVisibleCustomMessageRole, type Projection } from "../profiles.ts";
 import type { ProjectionCache } from "./cache.ts";
 import { type PresentationSource, projectMessagePresentation, projectToolPresentation } from "./presentation.ts";
+import { boundScalars } from "./text.ts";
 
 /**
  * The log before a projected entry (lookups by id, host-only records
@@ -46,14 +47,6 @@ const TOOL_CALL_SEARCH_DEPTH = 1_024;
 
 /** What separates an assistant item's text blocks in its `text`: a blank line, as each block is its own Markdown. */
 const ASSISTANT_TEXT_BLOCK_SEPARATOR = "\n\n";
-
-/** The first `limit` Unicode scalars of `text`, and whether more remain. */
-export function boundScalars(text: string, limit: number): { text: string; truncated: boolean } {
-	if (text.length <= limit) return { text, truncated: false };
-	const scalars = Array.from(text);
-	if (scalars.length <= limit) return { text, truncated: false };
-	return { text: scalars.slice(0, limit).join(""), truncated: true };
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -99,7 +92,11 @@ function textItem(
 	content: unknown,
 	projection: Projection,
 ): Pick<TranscriptItem, "role" | "text" | "truncated" | "imageCount"> {
-	const text = boundScalars(extractVisibleTextContent(content), projection.textScalars);
+	const text = boundScalars(
+		extractVisibleTextContent(content),
+		projection.textScalars,
+		projection.fidelity === "transcript",
+	);
 	const imageCount = messageImages(content).length;
 	return { role, text: text.text, truncated: text.truncated, ...(imageCount > 0 ? { imageCount } : {}) };
 }
@@ -188,13 +185,13 @@ function assistantItem(
 	const parts: AssistantPart[] = [];
 	for (const block of content) {
 		if (block.type === "text") {
-			const bounded = boundScalars(block.text, budget);
-			budget -= Array.from(bounded.text).length;
+			const bounded = boundScalars(block.text, budget, projection.fidelity === "transcript");
+			budget -= bounded.count;
 			truncated ||= bounded.truncated;
 			parts.push({ type: "text", text: bounded.text, truncated: bounded.truncated });
 		} else if (block.type === "thinking") {
-			const bounded = boundScalars(block.thinking, budget);
-			budget -= Array.from(bounded.text).length;
+			const bounded = boundScalars(block.thinking, budget, projection.fidelity === "transcript");
+			budget -= bounded.count;
 			truncated ||= bounded.truncated;
 			parts.push({
 				type: "thinking",
@@ -210,6 +207,7 @@ function assistantItem(
 			.flatMap((part) => (part.type === "text" && part.text.length > 0 ? [part.text] : []))
 			.join(ASSISTANT_TEXT_BLOCK_SEPARATOR),
 		projection.textScalars,
+		projection.fidelity === "transcript",
 	);
 	return {
 		role: "assistant",
@@ -227,12 +225,17 @@ const TOOL_TEXT_MAX_SCALARS = 1_000;
 function toolText(
 	presentation: ToolPresentation,
 	status: "completed" | "failed",
+	projection: Projection,
 ): { text: string; truncated: boolean } {
 	const title =
 		typeof presentation.title === "string"
 			? presentation.title
 			: presentation.title.map((span) => span.text).join("");
-	return boundScalars(`${title.replace(/\s+/g, " ").trim()} (${status})`, TOOL_TEXT_MAX_SCALARS);
+	return boundScalars(
+		`${title.replace(/\s+/g, " ").trim()} (${status})`,
+		TOOL_TEXT_MAX_SCALARS,
+		projection.fidelity === "transcript",
+	);
 }
 
 function toolResultItem(
@@ -284,9 +287,17 @@ function toolResultItem(
 			? selectedFinalImages(entry.message, imageCount)
 			: undefined;
 	const finalImages = selected?.map(({ caption }) =>
-		caption === undefined ? {} : { caption: boundScalars(projection.source(caption), FINAL_IMAGE_CAPTION_MAX).text },
+		caption === undefined
+			? {}
+			: {
+					caption: boundScalars(
+						projection.source(caption),
+						FINAL_IMAGE_CAPTION_MAX,
+						projection.fidelity === "transcript",
+					).text,
+				},
 	);
-	const text = toolText(presentation, status);
+	const text = toolText(presentation, status, projection);
 	return {
 		role: "tool",
 		text: text.text,
@@ -337,7 +348,7 @@ function bashItem(
 		projection,
 	);
 	const status = failed ? "failed" : "completed";
-	const text = toolText(presentation, status);
+	const text = toolText(presentation, status, projection);
 	return {
 		role: "tool",
 		text: text.text,
@@ -376,10 +387,20 @@ export function transcriptSource(entry: CommittedSessionEntry, projection: Proje
 	) {
 		return projection.source(entry);
 	}
-	const content = entry.message.content.map((block) =>
-		block.type === "text" ? { ...block, text: projection.sourceCut(block.text) } : block,
-	);
-	return projection.source({ ...entry, message: { ...entry.message, content } });
+	// Project each field once. The cut pass needs the original spelling, not a previously mapped root.
+	const { content, ...message } = entry.message;
+	const projected = projection.source({ ...entry, message });
+	return {
+		...projected,
+		message: {
+			...projected.message,
+			content: content.map((block) =>
+				block.type === "text"
+					? { ...projection.source({ ...block, text: "" }), text: projection.sourceCut(block.text) }
+					: projection.source(block),
+			),
+		},
+	};
 }
 
 /**
@@ -395,7 +416,7 @@ export function projectTranscriptItem(
 ): TranscriptItem | undefined {
 	const notice = transcriptWorkNoticeText(entry, projection);
 	if (notice === undefined) return viewOf(entry, transcriptSource(entry, projection), source, projection);
-	const text = boundScalars(notice, projection.textScalars);
+	const text = boundScalars(notice, projection.textScalars, projection.fidelity === "transcript");
 	return { role: customRole(WORK_NOTICE_CUSTOM_TYPE), text: text.text, truncated: text.truncated };
 }
 
@@ -408,11 +429,11 @@ function viewOf(
 ): TranscriptItem | undefined {
 	switch (entry.type) {
 		case "compaction": {
-			const summary = boundScalars(entry.summary, projection.textScalars);
+			const summary = boundScalars(entry.summary, projection.textScalars, projection.fidelity === "transcript");
 			return { role: "system", text: summary.text, truncated: summary.truncated };
 		}
 		case "branch_summary": {
-			const summary = boundScalars(entry.summary, projection.textScalars);
+			const summary = boundScalars(entry.summary, projection.textScalars, projection.fidelity === "transcript");
 			return { role: "system", text: summary.text, truncated: summary.truncated };
 		}
 		case "custom_message":

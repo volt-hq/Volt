@@ -200,7 +200,9 @@ it("redacts a workspace root inside a caption before bounding the remote text", 
 		profile.projection,
 	);
 	if (entry?.type !== "message") throw new Error("Expected a tool result");
-	expect(entry.view?.finalImages).toEqual([{ caption: `/workspace/${"x".repeat(245)}` }]);
+	expect(entry.view?.finalImages?.[0]?.caption).not.toContain("/src");
+	const sent = profile.redactor().redact({ type: "entry", subscriptionId: "s", entry });
+	expect(sent).toMatchObject({ entry: { view: { finalImages: [{ caption: `/workspace/${"x".repeat(245)}` }] } } });
 });
 
 it("never promotes a failed, hidden, mismatched, malformed or unrelated image result", async () => {

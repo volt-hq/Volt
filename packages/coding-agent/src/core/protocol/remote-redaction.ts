@@ -73,8 +73,11 @@ import {
 } from "@hansjm10/volt-protocol";
 import {
 	createIrohRemoteProjectionSanitizer,
+	getUniqueObjectKey,
 	IROH_REMOTE_CUT_MARK,
 	type IrohRemoteSanitizerOptions,
+	remotePathOptions,
+	visibleRemoteText,
 } from "../remote/iroh/sanitizer.ts";
 import { createReviewFileMetadata } from "../review-target-metadata.ts";
 import { fitPresentation } from "../ui/presentation.ts";
@@ -199,13 +202,18 @@ function isSignatureKey(key: string): boolean {
 	return key.endsWith("Signature") || key === "signatureDelta";
 }
 
-/** `value` without signature fields, at any depth. */
-export function stripSignatures(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(stripSignatures);
+/** Drop signatures at any depth. In raw data, even a literal marked prefix is ordinary user text. */
+export function stripSignatures(value: unknown, raw = false, field?: string): unknown {
+	if (typeof value === "string" && raw && field !== "id" && !PRESERVED_KEYS.has(field ?? "")) {
+		return visibleRemoteText(value);
+	}
+	if (Array.isArray(value)) return value.map((item) => stripSignatures(item, raw, field));
 	if (!isRecord(value)) return value;
-	const stripped: Record<string, unknown> = {};
+	const stripped: Record<string, unknown> = Object.create(null);
 	for (const [key, entry] of Object.entries(value)) {
-		if (!isSignatureKey(key)) stripped[key] = stripSignatures(entry);
+		const name = raw ? visibleRemoteText(key) : key;
+		if (!isSignatureKey(name))
+			stripped[raw ? getUniqueObjectKey(stripped, name) : name] = stripSignatures(entry, raw, name);
 	}
 	return stripped;
 }
@@ -374,15 +382,16 @@ function clearStreaming(view: StreamingView): void {
 
 /** The redactor of one remote connection. */
 export function createRemoteRedactor(options: RemoteRedactionOptions): FrameRedactor {
-	const sanitizer = createIrohRemoteProjectionSanitizer(options);
+	const sanitizer = createIrohRemoteProjectionSanitizer(remotePathOptions(options, "send"));
 	const views = new Map<string, StreamingView>();
 	/** Select and form-enum options as sent, mapped to the host's own, by request id. */
 	const optionMaps = new Map<string, { select?: Map<string, string>; fields?: Map<string, Map<string, string>> }>();
 
 	const acceptsLiveValue = options.acceptsLiveValue ?? (() => false);
-	const sanitizeText = (text: string): string => sanitizer.sanitizeText(text);
-	const sanitize = <T>(value: T): T => {
-		const frame = stripSignatures(value);
+	const sanitizeText = (text: string): string => visibleRemoteText(sanitizer.sanitizeText(visibleRemoteText(text)));
+	const sanitize = <T>(value: T, source: "projected" | "raw" | "ui" = "projected"): T => {
+		const stripped = stripSignatures(value, source !== "projected");
+		const frame = source === "ui" ? cutAware(joinRootedSpans(stripped)) : stripped;
 		return sanitizer.sanitizeValue(
 			frame,
 			(record, key, entry) =>
@@ -411,7 +420,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 		view: StreamingView,
 		streaming: ReadonlySet<number>,
 	): DeepReadonly<AssistantMessage> => {
-		const redacted = sanitize(message);
+		const redacted = sanitize(message, "raw");
 		view.text.clear();
 		view.frozen.clear();
 		view.bytes = 0;
@@ -574,7 +583,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			case "toolcall_start":
 				view.args.set(index, streamedText("", ""));
 				view.frozen.delete(index);
-				return [{ type: "assistant_delta", event: sanitize(event) }];
+				return [{ type: "assistant_delta", event: sanitize(event, "raw") }];
 			case "toolcall_delta": {
 				if (view.frozen.has(index)) return [];
 				const raw = view.raw.assistant?.argsText.get(index);
@@ -607,7 +616,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			case "toolcall_end": {
 				view.args.delete(index);
 				view.frozen.delete(index);
-				const toolCall = sanitize(event.toolCall) as ToolCall;
+				const toolCall = sanitize(event.toolCall, "raw") as ToolCall;
 				return [
 					{
 						type: "assistant_delta",
@@ -630,7 +639,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 
 	const redactTool = (item: ToolItem): ToolItem => {
 		const { presentation: _presentation, patch: _patch, ...rest } = item;
-		const redacted = sanitize(rest);
+		const redacted = sanitize(rest, "raw");
 		const partial = redacted.partial;
 		return {
 			...redacted,
@@ -768,8 +777,8 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 		return visit(value) as T;
 	};
 
-	/** Redaction of UI data and other values: roots replaced, also across styled spans, and roots a cut split dropped. */
-	const sanitizeUi = <T>(value: T): T => cutAware(sanitize(joinRootedSpans(value)));
+	/** Keep mapped roots marked through the cut pass; finalize before fitting and remembering the UI. */
+	const sanitizeUi = <T>(value: T): T => sanitize(value, "ui");
 
 	const redactValue = (value: LiveValue): LiveValue | undefined => {
 		if (isLocalOnlyValue(value, acceptsLiveValue)) return undefined;
@@ -780,7 +789,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			return redactedWorkPhase(
 				value,
 				sanitizeUi,
-				(text) => sanitizer.sanitizeCutText(text),
+				(text) => visibleRemoteText(sanitizer.sanitizeCutText(visibleRemoteText(text))),
 				WORK_CHECKPOINT_MAX_SERIALIZED_BYTES,
 			);
 		}
@@ -886,7 +895,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			case "directive":
 				// A theme is a terminal's to show.
 				if (item.directive === "set_theme") return [];
-				return sent([sanitize(item)]);
+				return sent([sanitize(item, "raw")]);
 		}
 	};
 
@@ -1045,9 +1054,16 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 				}
 				case "ended":
 					views.delete(frame.subscriptionId);
-					return sanitize(frame);
+					return sanitize(frame, "raw");
 				case "result": {
-					const redacted = sanitize(frame);
+					// Only log reads, work output and the remote session list receive projected text.
+					const projected =
+						query === undefined ||
+						query === "history" ||
+						query === "content" ||
+						query === "work_output" ||
+						query === "sessions";
+					const redacted = sanitize(frame, projected ? "projected" : "raw");
 					if (query === "history") {
 						for (const entry of (redacted.data as QueryResult<"history">).entries) boundFinalCaptions(entry);
 					}
@@ -1072,13 +1088,13 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 							};
 				}
 				case "accepted": {
-					const redacted = sanitize(frame);
+					const redacted = sanitize(frame, "raw");
 					if (fits(redacted)) return redacted;
 					const { result: _result, ...rest } = redacted;
 					return rest;
 				}
 				default:
-					return sanitize(frame);
+					return sanitize(frame, "raw");
 			}
 		},
 		response(requestId, response) {

@@ -29,6 +29,7 @@ import { intentRegistry } from "../intents/index.ts";
 import { listReviewRefs, runReviewDiscussion } from "../intents/review.ts";
 import { intentStateOf } from "../intents/state.ts";
 import { type IntentContext, missingCapability, WorkspaceIntentError } from "../intents/types.ts";
+import { textPage } from "../projection/text.ts";
 import { conversationInfoQuery, resourcesQuery, toolsQuery } from "./conversation.ts";
 import {
 	editorCompletionsQuery,
@@ -383,15 +384,15 @@ export const workOutputQuery = defineQuery({
 			const lineEnd = plain.indexOf("\n");
 			plain = lineEnd === -1 ? "" : plain.slice(lineEnd + 1);
 		}
-		const scalars = Array.from(ctx.subscriber ? ctx.subscriber.projection.source(plain) : plain);
-		const offset = Math.min(params.offset ?? 0, scalars.length);
-		const end = Math.min(scalars.length, offset + CONTENT_TEXT_MAX_SCALARS);
+		const projection = ctx.subscriber?.projection;
 		return {
 			workId: params.workId,
-			text: scalars.slice(offset, end).join(""),
-			offset,
-			nextOffset: end < scalars.length ? end : null,
-			totalScalars: scalars.length,
+			...textPage(
+				projection?.source(plain) ?? plain,
+				params.offset ?? 0,
+				CONTENT_TEXT_MAX_SCALARS,
+				projection?.fidelity === "transcript",
+			),
 			truncated: output.truncated,
 			final: output.final,
 		};

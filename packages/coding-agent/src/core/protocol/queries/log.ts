@@ -17,6 +17,7 @@ import {
 	projectEntry,
 	sessionProjectionSource,
 } from "../projection/entries.ts";
+import { textPage } from "../projection/text.ts";
 import { toolResultContent, transcriptSource, transcriptWorkNoticeText } from "../projection/transcript.ts";
 import { defineQuery, QueryRejectedError } from "./types.ts";
 
@@ -150,19 +151,18 @@ export const contentQuery = defineQuery({
 		if (part.type === "image") {
 			return { entryId: entry.id, part: index, parts: parts.length, content: part } satisfies QueryResult<"content">;
 		}
-		const scalars = Array.from(part.text);
-		const offset = Math.min(params.offset ?? 0, scalars.length);
-		const end = Math.min(scalars.length, offset + CONTENT_TEXT_MAX_SCALARS);
 		return {
 			entryId: entry.id,
 			part: index,
 			parts: parts.length,
 			content: {
 				type: "text",
-				text: scalars.slice(offset, end).join(""),
-				offset,
-				nextOffset: end < scalars.length ? end : null,
-				totalScalars: scalars.length,
+				...textPage(
+					part.text,
+					params.offset ?? 0,
+					CONTENT_TEXT_MAX_SCALARS,
+					profile.projection.fidelity === "transcript",
+				),
 			},
 		} satisfies QueryResult<"content">;
 	},

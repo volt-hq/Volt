@@ -72,6 +72,7 @@ import {
 	type IntentWorkspaceServices,
 	WorkspaceIntentError,
 } from "../core/protocol/intents/types.ts";
+import { boundScalars } from "../core/protocol/projection/text.ts";
 import { hasIrohRemoteRpcCapability } from "../core/remote/iroh/access-grant.ts";
 import type { IrohRemoteAgentOptionsRpcBackend } from "../core/remote/iroh/agent-options.ts";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
@@ -85,7 +86,7 @@ import {
 	PullRequestMergeError,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import { isIrohRemoteWorkingDirectory } from "../core/remote/iroh/protocol.ts";
-import { createIrohRemoteProjectionSanitizer } from "../core/remote/iroh/sanitizer.ts";
+import { createIrohRemoteProjectionSanitizer, remotePathOptions } from "../core/remote/iroh/sanitizer.ts";
 import {
 	type IrohRemoteSessionContextsRpcBackend,
 	isIrohRemoteSessionContextsAnswer,
@@ -220,12 +221,6 @@ export function remoteStreamAllows(
 	if (scope.kind === "relay") return undefined;
 	const frames = PURPOSE_FRAMES[scope.purpose];
 	return (kind, name) => (kind === "intent" ? frames?.intents : frames?.queries)?.includes(name) === true;
-}
-
-function truncateScalars(value: string, limit: number): string {
-	if (value.length <= limit) return value;
-	const scalars = Array.from(value);
-	return scalars.length <= limit ? value : scalars.slice(0, limit).join("");
 }
 
 /** A session's work context with only the fields a device may see. */
@@ -399,12 +394,36 @@ export async function listRemoteWorkspaceSessions(
 	currentId?: string,
 ): Promise<SessionPage<SessionListItem>> {
 	const workspace = authorization.workspace;
-	// Titles are redacted before they are cut, so a cut never leaves part of a root.
-	const titles = createIrohRemoteProjectionSanitizer({
-		workspacePath: workspace.path,
-		additionalRedactedPaths: getWorktreesRootSpellings(host.agentDir),
-	});
-	const title = (text: string): string => truncateScalars(titles.sanitizeText(text), SESSION_TITLE_MAX_SCALARS);
+	// A date that cannot be read counts as the epoch, as `timestamp` shows it.
+	const modified = (info: WorkspaceSession): number => info.modified.getTime() || 0;
+	const stored = (await host.workspaceSessions.list(workspace.name)).sort(
+		(left, right) => modified(right) - modified(left) || left.id.localeCompare(right.id),
+	);
+	// Match the serving relay even when its own session is on a different page. Redact before the cut.
+	const worktrees = await host.stateManager.listWorktrees(workspace.name).catch(() => []);
+	const checkout =
+		currentId === undefined
+			? undefined
+			: (worktrees.find((tree) => tree.sessionIds.includes(currentId)) ??
+				stored.find((info) => info.id === currentId)?.placement.worktree);
+	const titles = createIrohRemoteProjectionSanitizer(
+		remotePathOptions(
+			{
+				workspacePath: checkout?.path ?? workspace.path,
+				remoteWorkspacePath:
+					checkout?.sourceRootRelativePath === undefined
+						? "/workspace"
+						: `/workspace/${checkout.sourceRootRelativePath}`,
+				additionalRedactedPaths: [
+					...(checkout ? [workspace.path] : []),
+					...getWorktreesRootSpellings(host.agentDir),
+				],
+			},
+			"project",
+		),
+	);
+	const title = (text: string): string =>
+		boundScalars(titles.sanitizeText(text), SESSION_TITLE_MAX_SCALARS, true).text;
 	const sessions = new Map<string, { item: SessionListItem; cwd: string }>();
 	const add = (
 		item: Omit<SessionListItem, "workingDirectory" | "firstMessage" | "sessionName"> & {
@@ -424,11 +443,6 @@ export async function listRemoteWorkspaceSessions(
 			cwd,
 		});
 	};
-	// A date that cannot be read counts as the epoch, as `timestamp` shows it.
-	const modified = (info: WorkspaceSession): number => info.modified.getTime() || 0;
-	const stored = (await host.workspaceSessions.list(workspace.name)).sort(
-		(left, right) => modified(right) - modified(left) || left.id.localeCompare(right.id),
-	);
 	const page = cutSessionPage(stored, range);
 	for (const info of page.sessions) {
 		const reviewDiscussion = await getReviewDiscussionLink(info.ref);
@@ -454,7 +468,7 @@ export async function listRemoteWorkspaceSessions(
 		);
 	}
 	try {
-		for (const worktree of await host.stateManager.listWorktrees(workspace.name)) {
+		for (const worktree of worktrees) {
 			for (const sessionId of worktree.sessionIds) {
 				const session = sessions.get(sessionId);
 				if (!session) continue;

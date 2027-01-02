@@ -46,6 +46,20 @@ export interface IrohRemoteSanitizerOptions {
 	additionalRedactedPaths?: string[];
 }
 
+/** Only the remote protocol uses marked paths between projection and send. The SDK has a single, plain pass. */
+export const REMOTE_PATH_MARK = "\ufdd0";
+const STAGE = Symbol("remote path stage");
+type RemoteStage = "project" | "send";
+
+export function remotePathOptions(options: IrohRemoteSanitizerOptions, stage: RemoteStage): IrohRemoteSanitizerOptions {
+	const marked = { ...options, [STAGE]: stage };
+	return marked;
+}
+
+export function visibleRemoteText(text: string): string {
+	return text.replaceAll(REMOTE_PATH_MARK, "");
+}
+
 export type IrohRemoteSanitizerValuePreserver = (
 	record: Readonly<Record<string, unknown>>,
 	key: string,
@@ -101,6 +115,7 @@ interface RootForm {
 }
 
 interface IrohRemoteOutboundSanitizerContext {
+	stage?: RemoteStage;
 	remoteWorkspacePath: string;
 	workspacePath: string;
 	/** Every redacted root in NFC, the longest first. */
@@ -125,14 +140,14 @@ export function createIrohRemoteProjectionSanitizer(
 	options: IrohRemoteSanitizerOptions,
 ): IrohRemoteProjectionSanitizer {
 	const redaction = resolveRedaction(options);
-	const context = createSanitizerContext(redaction);
+	const context = createSanitizerContext(redaction, options);
 	return {
 		redaction,
-		sanitizeText: (value) => sanitizeRemoteText(value, context),
+		sanitizeText: (value) => sanitizeRemoteText(inputText(value, context), context),
 		sanitizeValue: (value, preserveEntry) => sanitizeValue(value, context, undefined, preserveEntry),
 		containsRoot: (value) => containsRoot(value, context),
 		rootPrefixSuffix: (value) => rootPrefixSuffix(value, context),
-		sanitizeCutText: (value) => sanitizeCutText(value, context),
+		sanitizeCutText: (value) => sanitizeCutText(inputText(value, context), context),
 	};
 }
 
@@ -146,13 +161,20 @@ function resolveRedaction(options: IrohRemoteSanitizerOptions): IrohRemoteRedact
 	return { workspacePath, roots, remoteWorkspacePath: options.remoteWorkspacePath ?? "/workspace" };
 }
 
-function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutboundSanitizerContext {
+function createSanitizerContext(
+	redaction: IrohRemoteRedaction,
+	options: IrohRemoteSanitizerOptions & { [STAGE]?: RemoteStage },
+): IrohRemoteOutboundSanitizerContext {
+	const stage = options[STAGE];
 	// Compare in a Unicode-normalization-insensitive way: macOS surfaces on-disk paths in NFD while a configured root may
 	// be NFC (or vice versa), and a byte-exact compare would let a differently-composed form of an in-workspace path
 	// bypass redaction and leak the real host path.
 	const roots = [...new Set(redaction.roots.map((root) => root.normalize("NFC")))];
 	return {
-		remoteWorkspacePath: redaction.remoteWorkspacePath,
+		stage,
+		remoteWorkspacePath: stage
+			? redaction.remoteWorkspacePath.replace(/^\//, `/${REMOTE_PATH_MARK}`)
+			: redaction.remoteWorkspacePath,
 		workspacePath: redaction.workspacePath.normalize("NFC"),
 		// The longest first in NFC: decomposed letters may make a root longer than another below it.
 		roots: roots.sort((left, right) => right.length - left.length),
@@ -163,7 +185,10 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 
 /** Every way text may name `root`; none for a root without folder names. */
 function formsOf(root: string): RootForm[] {
-	if (sep === "/") return [{ text: read(root).text, start: "slash" } as const].filter(({ text }) => text !== "/");
+	if (sep === "/") {
+		const text = read(root).text;
+		return text === "/" ? [] : [{ text, start: text.includes("/", 1) ? "slash" : "path" }];
+	}
 	const on = root.match(/^(?:[a-z]:|\\\\[^\\]+\\[^\\]+)/i)?.[0] ?? "";
 	const names = root.slice(on.length).replace(/\\$/, "");
 	const forms: RootForm[] = [];
@@ -191,8 +216,32 @@ function realRoot(root: string): string {
 	}
 }
 
+/** Literal marks aren't instructions. Only a send can receive an already projected prefix. */
+function inputText(value: string, context: IrohRemoteOutboundSanitizerContext): string {
+	if (!context.stage || !value.includes(REMOTE_PATH_MARK)) return value;
+	if (context.stage === "project") return visibleRemoteText(value);
+	const prefix = context.remoteWorkspacePath;
+	return value.replaceAll(REMOTE_PATH_MARK, (_, index: number) => {
+		// A bound or page may end partway through the mapped prefix, or start inside a path.
+		if (index === 0 && value[1] === "/") return REMOTE_PATH_MARK;
+		if (index === 0 || value[index - 1] !== "/") return "";
+		const start = index - 1;
+		// A repeated hierarchy immediately below the mapped prefix also has a marked slash.
+		return value.startsWith(prefix, start) ||
+			value.endsWith(prefix, start) ||
+			(value.length - start < prefix.length && prefix.startsWith(value.slice(start)))
+			? REMOTE_PATH_MARK
+			: "";
+	});
+}
+
 function containsRoot(value: string, context: IrohRemoteOutboundSanitizerContext): boolean {
-	return sanitizeRemoteText(value, context) !== value;
+	const text = inputText(value, context);
+	// A projected identifier that named a root still needs its mark removed at the send.
+	return (
+		(context.stage === "send" && text.includes(context.remoteWorkspacePath)) ||
+		sanitizeRemoteText(text, context) !== text
+	);
 }
 
 function rootPrefixSuffix(value: string, context: IrohRemoteOutboundSanitizerContext): number {
@@ -241,9 +290,15 @@ function sanitizeValue(
 	preserveEntry?: IrohRemoteSanitizerValuePreserver,
 ): unknown {
 	if (typeof value === "string") {
+		const raw = inputText(value, context);
 		// A label or description the host cut: where it was cut may have left the start of a root.
-		if (fieldName === "label" || fieldName === "description") return sanitizeCutText(value, context);
-		return shouldTreatAsPathField(fieldName) ? sanitizePathField(value, context) : sanitizeRemoteText(value, context);
+		const text =
+			fieldName === "label" || fieldName === "description"
+				? sanitizeCutText(raw, context)
+				: shouldTreatAsPathField(fieldName)
+					? sanitizePathField(raw, context)
+					: sanitizeRemoteText(raw, context);
+		return context.stage === "send" ? visibleRemoteText(text) : text;
 	}
 	if (Array.isArray(value)) {
 		return value.map((entry) => sanitizeValue(entry, context, fieldName, preserveEntry));
@@ -262,7 +317,9 @@ function sanitizeValue(
 				? entry
 				: sanitizeValue(entry, context, key, preserveEntry);
 		if (sanitizedEntry !== undefined) {
-			sanitized[getUniqueObjectKey(sanitized, sanitizeRemoteText(key, context))] = sanitizedEntry;
+			const name = sanitizeRemoteText(inputText(key, context), context);
+			sanitized[getUniqueObjectKey(sanitized, context.stage === "send" ? visibleRemoteText(name) : name)] =
+				sanitizedEntry;
 		}
 	}
 	return sanitized;
@@ -311,11 +368,20 @@ const FURTHER_PATH =
 
 function sanitizePathField(value: string, context: IrohRemoteOutboundSanitizerContext): string {
 	if (FURTHER_PATH.test(value)) return sanitizeRemoteText(value, context);
+	// A mapped path may itself resolve below `/` or the current drive. Check containment before host resolution.
+	if (context.stage && isRemoteWorkspacePath(value, context)) {
+		if (normalizeWorkspacePath(value, [context.remoteWorkspacePath], context)) return value;
+		value = visibleRemoteText(value);
+	}
 	const path = hostPath(value, context);
 	const belowWorkspace = normalizeWorkspacePath(path, [context.workspacePath], context);
 	if (belowWorkspace) return belowWorkspace;
 	// `/workspace/../srv/repo` is no remote path: it climbs out of the remote workspace, and may reach a root.
-	if (isRemoteWorkspacePath(value, context) && normalizeWorkspacePath(value, [context.remoteWorkspacePath], context)) {
+	if (
+		!context.stage &&
+		isRemoteWorkspacePath(value, context) &&
+		normalizeWorkspacePath(value, [context.remoteWorkspacePath], context)
+	) {
 		return value;
 	}
 	const otherRoots = context.roots.filter((root) => root !== context.workspacePath);
@@ -341,19 +407,33 @@ function hostPath(value: string, context: IrohRemoteOutboundSanitizerContext): s
 function sanitizeRemoteText(value: string, context: IrohRemoteOutboundSanitizerContext): string {
 	if (!MAY_HOLD_PATH.test(value)) return value;
 	const roots = rootSpans(value, context.forms).map((span) => ({ ...span, text: context.remoteWorkspacePath }));
+	// Keep the whole mapped prefix, including a worktree's subdirectory, out of the next pass.
+	const prefix = context.remoteWorkspacePath;
+	if (context.stage === "send" && value.includes(REMOTE_PATH_MARK)) {
+		for (let start = value.indexOf(prefix); start !== -1; start = value.indexOf(prefix, start + prefix.length)) {
+			roots.push({ start, end: start + prefix.length, text: prefix });
+		}
+	}
 	const replaced = [...hostFiles(value, context), ...roots].sort((left, right) => left.start - right.start);
 	let sanitized = "";
 	let copied = 0;
+	let previousRoot: string | undefined;
 	for (const { start, end, text } of replaced) {
 		// A host file's path holds the roots in it. A root that quotes split may reach into one: both go.
-		if (end <= copied) continue;
-		sanitized += value.slice(copied, start) + text;
+		if (end <= copied || (start < copied && previousRoot === prefix && context.stage === "send")) continue;
+		const root = text === prefix ? value.slice(start, end) : undefined;
+		// Only a direct copy of the very same hierarchy is a suffix. Mark its slash too: a mapped prefix
+		// alone must never exempt a second root, even when two paths run together without a delimiter.
+		const repeated = context.stage && start === copied && root?.startsWith("/") && root === previousRoot;
+		sanitized +=
+			value.slice(copied, start) + (repeated ? `/${REMOTE_PATH_MARK}${value.slice(start + 1, end)}` : text);
+		previousRoot = root;
 		copied = end;
 	}
 	return sanitized + value.slice(copied);
 }
 
-function getUniqueObjectKey(target: Record<string, unknown>, key: string): string {
+export function getUniqueObjectKey(target: Record<string, unknown>, key: string): string {
 	if (!Object.hasOwn(target, key)) {
 		return key;
 	}
@@ -508,7 +588,9 @@ function startOf(form: RootForm, reading: Reading, index: number): number | unde
 	if (form.start === "share") return run.length > 1 || index === text.length - 1 ? start : undefined;
 	// `https://repo` names a host. In `r"/c/repo"` a quote opens after a letter.
 	const isHost = /^:(?:\\*\/){2}$/.test(value.slice(start - 1, ends[index]));
-	return !isHost && (startsPath(reading, index) || /["']/.test(value.charAt(start - 1))) ? start : undefined;
+	if (isHost || !(startsPath(reading, index) || /["']/.test(value.charAt(start - 1)))) return undefined;
+	// POSIX starts at the last separator, preserving the scheme's two slashes in `file:///app`.
+	return sep === "/" ? starts[index] : start;
 }
 
 /** The separators that the one at `index` stands for, as they are written. Those before a quote are not part of it. */
@@ -520,12 +602,12 @@ function separatorsAt({ value, ends }: Reading, index: number): string {
 /** What a path may start after, beside a quote, which a reading leaves out. */
 const BEFORE_PATH = /[\s([{<>=,:;|`]/;
 
-/** Whether a path that names no drive can start at the separator at `index` on Windows. */
+/** Whether a path that names no drive can start at the separator at `index`. */
 function startsPath(reading: Reading, index: number): boolean {
 	const { text } = reading;
 	const before = text.charAt(index - 1);
 	// `D:/repo` is on that drive, `error:/repo` on none.
-	if (before === ":" && /[a-z]/.test(text.charAt(index - 2))) {
+	if (sep === "\\" && before === ":" && /[a-z]/.test(text.charAt(index - 2))) {
 		return /[a-z]/.test(text.charAt(index - 3)) && !endsEscape(reading, index - 3);
 	}
 	return index === 0 || BEFORE_PATH.test(before) || endsEscape(reading, index - 1);

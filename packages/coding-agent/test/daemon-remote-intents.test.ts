@@ -31,6 +31,7 @@ import {
 	type IntentWebSearchKeyService,
 	WorkspaceIntentError,
 } from "../src/core/protocol/intents/types.ts";
+import { remoteProfile } from "../src/core/protocol/profiles.ts";
 import { queryRegistry } from "../src/core/protocol/queries/index.ts";
 import { queryErrorReason, rejectionReason } from "../src/core/protocol/server/connection.ts";
 import { type IrohRemoteAuditEvent, IrohRemoteAuditLogger } from "../src/core/remote/iroh/audit.ts";
@@ -69,6 +70,7 @@ import {
 	toRemoteKeepAwakeStatus,
 	workspaceStreamRedaction,
 } from "../src/daemon/remote-intents.ts";
+import { getRelaySanitizerOptions } from "../src/daemon/worker/serve-phone.ts";
 import { WorkspaceSessions } from "../src/daemon/workspace-sessions.ts";
 import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
 import { createSessionManagerTestOwner, type SessionManagerTestOwner } from "./session-manager-owner.ts";
@@ -503,8 +505,17 @@ describe("listRemoteWorkspaceSessions", () => {
 			},
 			authorizationFor(cutWorkspace),
 		);
-		expect(cut?.firstMessage).toContain(" /workspace/");
-		expect(cut?.sessionName).toContain(` /workspace${sep}`);
+		const profile = remoteProfile({
+			grant: GRANT,
+			redaction: workspaceStreamRedaction("list_sessions", cutWorkspace, cutAgentDir),
+		});
+		const sent = profile.redactor().redact({ type: "result", queryId: "q", data: cut });
+		expect(sent).toMatchObject({
+			data: {
+				firstMessage: expect.stringContaining(" /workspace/"),
+				sessionName: expect.stringContaining(` /workspace${sep}`),
+			},
+		});
 		// Without redaction first, the cut would have left the first half of each root.
 		expect(JSON.stringify(cut)).not.toContain(cutWorkspace.slice(0, Math.floor(cutWorkspace.length / 2)));
 		expect(JSON.stringify(cut)).not.toContain(checkout.slice(0, Math.floor(checkout.length / 2)));
@@ -531,9 +542,18 @@ describe("listRemoteWorkspaceSessions", () => {
 		};
 		for (const [start, id] of ["s-first", "s-second"].entries()) {
 			const page = await listRemoteWorkspaceSessions(host, authorizationFor(pagedWorkspace), { start, limit: 1 });
-			expect(page).toMatchObject({
-				sessions: [{ sessionId: id, firstMessage: `read /workspace/${id}.ts`, sessionName: `${id} in /workspace` }],
-				hasMore: start === 0,
+			expect(JSON.stringify(page)).not.toContain(pagedWorkspace);
+			const profile = remoteProfile({
+				grant: GRANT,
+				redaction: workspaceStreamRedaction("list_sessions", pagedWorkspace, pagedAgentDir),
+			});
+			expect(profile.redactor().redact({ type: "result", queryId: "q", data: page })).toMatchObject({
+				data: {
+					sessions: [
+						{ sessionId: id, firstMessage: `read /workspace/${id}.ts`, sessionName: `${id} in /workspace` },
+					],
+					hasMore: start === 0,
+				},
 			});
 		}
 	});
@@ -637,7 +657,11 @@ describe("remote intent services over protocol frames", () => {
 	async function conversationStream(
 		setup: ConversationSetup,
 		host: RemoteIntentHost,
-		options: { admission?: Admission; authorization?: IrohRemoteClientAuthorizationSuccess } = {},
+		options: {
+			admission?: Admission;
+			authorization?: IrohRemoteClientAuthorizationSuccess;
+			redaction?: ReturnType<typeof getRelaySanitizerOptions>;
+		} = {},
 	): Promise<RemotePhone> {
 		const { harness, conversation } = setup;
 		const authorization = options.authorization ?? authorizationFor(setup.workspacePath);
@@ -648,7 +672,10 @@ describe("remote intent services over protocol frames", () => {
 			conversation,
 			stream: pair.host,
 			grant: GRANT,
-			redaction: { workspacePath: authorization.workspace.path, remoteWorkspacePath: "/workspace" },
+			redaction: options.redaction ?? {
+				workspacePath: authorization.workspace.path,
+				remoteWorkspacePath: "/workspace",
+			},
 			redirect: {},
 			services: () => ({ workspace: { name: authorization.workspace.name } }),
 			relay: relayToDaemon(host, authorization, conversation.id),
@@ -662,6 +689,100 @@ describe("remote intent services over protocol frames", () => {
 		expect(await phone.hello()).toMatchObject({ conversation: conversation.id, profile: "remote" });
 		return phone;
 	}
+
+	it("keeps repeated folder names in titles and previews on direct and relayed sessions queries (#1581)", async () => {
+		const setup = await hostedConversation();
+		const owner = createSessionManagerTestOwner();
+		owner.start();
+		cleanups.push(() => owner.drain());
+		const cwd = "/workspace/foo";
+		const file = `${cwd}/foo/a.py`;
+		const firstMessage = `read ${file} ${"\u{1F9EA}".repeat(160)}`;
+		await storeSession(getDefaultSessionDir(setup.agentDir), {
+			id: "s-repeat",
+			cwd,
+			at: T0,
+			name: `fix ${file}`,
+			firstMessage,
+		});
+		const host = fakeHost(setup.agentDir, { workspaceSessions: workspaceSessionsFor(setup.agentDir, cwd) });
+		const authorization = authorizationFor(cwd);
+		for (const phone of [
+			await workspaceStream(host, authorization, { kind: "discovery", purpose: "list_sessions" }),
+			await conversationStream(setup, host, { authorization }),
+		]) {
+			expect.soft(await phone.query("sessions")).toMatchObject({
+				type: "result",
+				data: {
+					sessions: [
+						{
+							sessionName: "fix /workspace/foo/a.py",
+							firstMessage: Array.from(firstMessage.replace(cwd, "/workspace")).slice(0, 160).join(""),
+						},
+					],
+				},
+			});
+		}
+	});
+
+	it("uses the relay's nested worktree prefix before shortening titles and previews (#1581)", async () => {
+		const setup = await hostedConversation();
+		const owner = createSessionManagerTestOwner();
+		owner.start();
+		cleanups.push(() => owner.drain());
+		const stateManager = new IrohRemoteHostStateManager();
+		const authorization = authorizationFor("/workspace");
+		await stateManager.upsertWorkspace(authorization.workspace);
+		const worktree = await stateManager.upsertWorktree({
+			id: "topic",
+			workspaceName: "ws",
+			path: join(setup.agentDir, "worktrees", "--ws--", "topic"),
+			sourceRootRelativePath: "app",
+			branch: "volt/topic",
+			createdAt: 1,
+			sessionIds: [setup.conversation.id],
+		});
+		const padding = "x".repeat(160);
+		await storeSession(getDefaultSessionDir(setup.agentDir), {
+			id: "s-topic",
+			cwd: worktree.path,
+			at: T0,
+			name: `fix ${worktree.path}/app/a.py`,
+			firstMessage: `read ${worktree.path}/app/${padding}`,
+		});
+		const host = fakeHost(setup.agentDir, {
+			stateManager,
+			workspaceSessions: workspaceSessionsFor(setup.agentDir, authorization.workspace.path, () =>
+				stateManager.listWorktrees(),
+			),
+		});
+		const redaction = getRelaySanitizerOptions(
+			{
+				clientNodeId: authorization.client.nodeId,
+				allowedTools: "read",
+				rpcGrant: GRANT,
+				workspaceName: "ws",
+				workspacePath: authorization.workspace.path,
+				workspaceNames: ["ws"],
+				workspaces: [{ name: "ws", status: "available" }],
+				worktreePath: worktree.path,
+				worktreeSourceRootRelativePath: worktree.sourceRootRelativePath,
+			},
+			setup.agentDir,
+		);
+		const phone = await conversationStream(setup, host, { authorization, redaction });
+		expect(await phone.query("sessions")).toMatchObject({
+			type: "result",
+			data: {
+				sessions: [
+					{
+						sessionName: "fix /workspace/app/app/a.py",
+						firstMessage: `read /workspace/app/app/${padding}`.slice(0, 160),
+					},
+				],
+			},
+		});
+	});
 
 	it("answers the relayed sessions query with the workspace's stored sessions, the conversation's current", async () => {
 		const setup = await hostedConversation();

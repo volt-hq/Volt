@@ -48,7 +48,11 @@ import {
 	type RemoteGrant,
 } from "@hansjm10/volt-protocol";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol/work";
-import { createIrohRemoteProjectionSanitizer, type IrohRemoteProjectionSanitizer } from "../remote/iroh/sanitizer.ts";
+import {
+	createIrohRemoteProjectionSanitizer,
+	type IrohRemoteProjectionSanitizer,
+	remotePathOptions,
+} from "../remote/iroh/sanitizer.ts";
 import type { CommittedSessionEntry } from "../session-manager.ts";
 import { type IntentProfile, LOCAL_INTENT_PROFILE } from "./intents/types.ts";
 import {
@@ -385,10 +389,13 @@ export function remoteProfile(options: RemoteProfileOptions): Profile {
 	const limits: ProfileLimits = Object.freeze({ ...REMOTE_PROFILE_LIMITS, ...overrides });
 	const granted = new Set(options.grant.capabilities);
 	const bound = options.bound;
-	const projection = remoteProjection(createIrohRemoteProjectionSanitizer(options.redaction), {
-		textScalars,
-		presentationBytes,
-	});
+	const projection = remoteProjection(
+		createIrohRemoteProjectionSanitizer(remotePathOptions(options.redaction, "project")),
+		{
+			textScalars,
+			presentationBytes,
+		},
+	);
 	return Object.freeze({
 		name: "remote",
 		projection,
