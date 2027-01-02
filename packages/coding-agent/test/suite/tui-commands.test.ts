@@ -414,7 +414,13 @@ describe("TUI model, mode, and settings commands", () => {
 		if (how !== "Shift+Tab") return await tui.submit(how);
 		const intent = vi.spyOn(tui.store.client, "intent");
 		tui.terminal.sendInput("\x1b[Z");
-		await vi.waitFor(() => expect(intent).toHaveBeenCalledExactlyOnceWith("set_agent_mode", { mode: "plan" }));
+		await vi.waitFor(() =>
+			expect(intent).toHaveBeenCalledExactlyOnceWith(
+				"set_agent_mode",
+				{ mode: "plan" },
+				{ conversation: tui.store.conversation },
+			),
+		);
 		await intent.mock.results[0]!.value;
 	}
 

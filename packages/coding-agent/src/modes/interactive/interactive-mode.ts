@@ -187,7 +187,7 @@ import { checkForNewVoltVersion, type LatestVoltRelease } from "../../utils/vers
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
 import { AlertController } from "./alert-controller.ts";
 import { footerViewModel, shownWorkDirectory } from "./client/footer-model.ts";
-import { type Delivery, type InputDiagnostic, type Interruptible, TuiInput } from "./client/input.ts";
+import { type Delivery, goalToDrop, type InputDiagnostic, type Interruptible, TuiInput } from "./client/input.ts";
 import {
 	entryTree,
 	forkableMessages,
@@ -2581,8 +2581,7 @@ export class InteractiveMode {
 
 	/** Whether selecting a mode, which drops any goal, drops one that is not complete. A goal is only ever in Build mode. */
 	private hasGoalToDrop(): boolean {
-		const { goal } = this.planning();
-		return goal !== undefined && goal.status !== "complete";
+		return goalToDrop(this.store.state.planning);
 	}
 
 	private applyFullscreenScrollbarSetting(mode = this.settingsManager.getFullscreenScrollbar()): void {
@@ -5586,11 +5585,9 @@ export class InteractiveMode {
 
 	private async toggleAgentMode(): Promise<void> {
 		await this.clientConnected.promise;
-		await this.store.settled();
-		const dropsGoal = this.hasGoalToDrop();
 		// The transcript marks the switch once the client fold applies it.
-		await this.input.toggleAgentMode();
-		if (dropsGoal) this.showStatus("Goal dropped");
+		const toggle = await this.input.toggleAgentMode();
+		if (toggle?.droppedGoal) this.showStatus("Goal dropped");
 	}
 
 	/** `/goal <objective>` starts a goal, and `/goal` alone resumes the last one. The transcript shows its host message. */
@@ -5973,13 +5970,14 @@ export class InteractiveMode {
 
 	private async cycleThinkingLevel(): Promise<void> {
 		await this.clientConnected.promise;
-		const newLevel = await this.input.cycleThinkingLevel();
-		if (newLevel === undefined) {
+		const cycle = await this.input.cycleThinkingLevel();
+		if (cycle.kind === "stale") return;
+		if (cycle.kind === "unsupported") {
 			this.showStatus("Current model does not support thinking");
-		} else {
-			this.updateEditorBorderColor();
-			this.showStatus(`Thinking level: ${newLevel}`);
+			return;
 		}
+		this.updateEditorBorderColor();
+		this.showStatus(`Thinking level: ${cycle.level}`);
 	}
 
 	private activeModelThinkingLevels(): readonly ClientState["thinkingLevel"][] {
@@ -6041,12 +6039,14 @@ export class InteractiveMode {
 		const stale = Symbol("stale-thinking-pick");
 		let effective: ClientState["thinkingLevel"];
 		try {
-			effective = await this.input.selectThinkingLevel(level, async (write) => {
+			const selected = await this.input.selectThinkingLevel(level, async (write) => {
 				if (this.store.conversation !== conversation) throw stale;
 				return write();
 			});
+			if (selected === undefined) return;
+			effective = selected;
 		} catch (error) {
-			if (error === stale) return;
+			if (error === stale || this.store.conversation !== conversation) return;
 			throw error;
 		}
 		if (this.store.conversation !== conversation) return;
@@ -6057,6 +6057,7 @@ export class InteractiveMode {
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
 		await this.clientConnected.promise;
 		const cycle = await this.input.cycleModel(direction);
+		if (cycle.kind === "stale") return;
 		if (cycle.kind === "single") {
 			this.showStatus(cycle.scoped ? "Only one model in scope" : "Only one model available");
 			return;
@@ -7126,9 +7127,10 @@ export class InteractiveMode {
 					onHttpIdleTimeoutMsChange: (httpIdleTimeoutMs) => setHostSettings({ httpIdleTimeoutMs }),
 					onThinkingLevelChange: async (level) => {
 						const generation = this.latestSettingsEdits.get("thinking");
-						await this.input.selectThinkingLevel(level, (write) =>
+						const effective = await this.input.selectThinkingLevel(level, (write) =>
 							writeIfCurrent(write, () => inScope() && this.latestSettingsEdits.get("thinking") === generation),
 						);
+						if (effective === undefined) return;
 						this.updateEditorBorderColor();
 					},
 					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
@@ -7404,7 +7406,8 @@ export class InteractiveMode {
 	/** Switch the conversation to `model`, the default for new conversations too. */
 	private async selectModel(model: RpcCatalogModel): Promise<void> {
 		try {
-			await this.input.selectModel(model);
+			const selected = await this.input.selectModel(model);
+			if (selected === undefined) return;
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 			return;
