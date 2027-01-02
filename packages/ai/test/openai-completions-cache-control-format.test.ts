@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel } from "../src/models.ts";
 import { streamOpenAICompletions } from "../src/providers/openai-completions.ts";
 import type { Model } from "../src/types.ts";
+import { createFakeOpenAICompletionsClient, createFakeOpenAIState } from "./fake-openai.ts";
 
 interface CacheControl {
 	type: "ephemeral";
@@ -28,48 +29,15 @@ interface CapturedParams {
 	tools?: ToolWithCacheControl[];
 }
 
-const mockState = vi.hoisted(() => ({
-	lastParams: undefined as CapturedParams | undefined,
+const mockState = createFakeOpenAIState<CapturedParams>();
+
+vi.mock("openai", () => ({
+	default: class {
+		constructor() {
+			Object.assign(this, createFakeOpenAICompletionsClient(mockState));
+		}
+	},
 }));
-
-vi.mock("openai", () => {
-	class FakeOpenAI {
-		chat = {
-			completions: {
-				create: (params: CapturedParams) => {
-					mockState.lastParams = params;
-					const stream = {
-						async *[Symbol.asyncIterator]() {
-							yield {
-								id: "chatcmpl-test",
-								choices: [{ delta: {}, finish_reason: "stop" }],
-								usage: {
-									prompt_tokens: 1,
-									completion_tokens: 1,
-									prompt_tokens_details: { cached_tokens: 0 },
-									completion_tokens_details: { reasoning_tokens: 0 },
-								},
-							};
-						},
-					};
-					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
-						withResponse: () => Promise<{
-							data: typeof stream;
-							response: { status: number; headers: Headers };
-						}>;
-					};
-					promise.withResponse = async () => ({
-						data: stream,
-						response: { status: 200, headers: new Headers() },
-					});
-					return promise;
-				},
-			},
-		};
-	}
-
-	return { default: FakeOpenAI };
-});
 
 async function capturePayload(
 	model: Model<"openai-completions">,

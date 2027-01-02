@@ -3,71 +3,33 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel, getModels } from "../src/models.ts";
 import { convertMessages } from "../src/providers/openai-completions.ts";
 import type { AssistantMessage, Model, Tool, ToolResultMessage } from "../src/types.ts";
+import { createFakeOpenAICompletionsClient, createFakeOpenAIState } from "./fake-openai.ts";
 import { stream, streamSimple } from "./test-client.ts";
 
-const mockState = vi.hoisted(() => ({
-	lastParams: undefined as unknown,
-	chunks: undefined as
-		| Array<null | {
-				id?: string;
-				choices?: Array<{ delta: Record<string, unknown>; finish_reason: string | null; usage?: unknown }>;
-				usage?: {
-					prompt_tokens: number;
-					completion_tokens: number;
-					prompt_tokens_details: { cached_tokens: number; cache_write_tokens?: number };
-					completion_tokens_details: { reasoning_tokens: number };
-				};
-		  }>
-		| undefined,
+type ToolChoiceChunk = null | {
+	id?: string;
+	choices?: Array<{ delta: Record<string, unknown>; finish_reason: string | null; usage?: unknown }>;
+	usage?: {
+		prompt_tokens: number;
+		completion_tokens: number;
+		prompt_tokens_details: { cached_tokens: number; cache_write_tokens?: number };
+		completion_tokens_details: { reasoning_tokens: number };
+	};
+};
+
+const mockState = createFakeOpenAIState<unknown, unknown, ToolChoiceChunk>();
+
+vi.mock("openai", () => ({
+	default: class {
+		constructor() {
+			Object.assign(this, createFakeOpenAICompletionsClient(mockState));
+		}
+	},
 }));
-
-vi.mock("openai", () => {
-	class FakeOpenAI {
-		chat = {
-			completions: {
-				create: (params: unknown) => {
-					mockState.lastParams = params;
-					const stream = {
-						async *[Symbol.asyncIterator]() {
-							const chunks = mockState.chunks ?? [
-								{
-									choices: [{ delta: {}, finish_reason: "stop" }],
-									usage: {
-										prompt_tokens: 1,
-										completion_tokens: 1,
-										prompt_tokens_details: { cached_tokens: 0 },
-										completion_tokens_details: { reasoning_tokens: 0 },
-									},
-								},
-							];
-							for (const chunk of chunks) {
-								yield chunk;
-							}
-						},
-					};
-					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
-						withResponse: () => Promise<{
-							data: typeof stream;
-							response: { status: number; headers: Headers };
-						}>;
-					};
-					promise.withResponse = async () => ({
-						data: stream,
-						response: { status: 200, headers: new Headers() },
-					});
-					return promise;
-				},
-			},
-		};
-	}
-
-	return { default: FakeOpenAI };
-});
 
 describe("openai-completions tool_choice", () => {
 	beforeEach(() => {
-		mockState.lastParams = undefined;
-		mockState.chunks = undefined;
+		mockState.reset();
 	});
 
 	it("forwards toolChoice from simple options to payload", async () => {

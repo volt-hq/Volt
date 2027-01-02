@@ -3,9 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type AssistantMessage,
-	type AssistantMessageEvent,
+	createAssistantMessageEventStream,
 	type DeepReadonly,
-	EventStream,
 	getModel,
 	type Message,
 	type ProviderError,
@@ -95,19 +94,6 @@ vi.mock("../src/core/compaction/context-compaction.ts", () => ({
 		details: {},
 	}),
 }));
-
-class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
-	constructor() {
-		super(
-			(event) => event.type === "done" || event.type === "error",
-			(event) => {
-				if (event.type === "done") return event.message;
-				if (event.type === "error") return event.error;
-				throw new Error("Unexpected event type");
-			},
-		);
-	}
-}
 
 function createDeferred(): { promise: Promise<void>; resolve(): void } {
 	let resolve: () => void = () => undefined;
@@ -213,7 +199,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		control.setStreamFn((_model, context) => {
 			const step = steps[Math.min(requests.length, steps.length - 1)]!;
 			requests.push(context.messages.map(requestText));
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			void (async () => {
 				const message = typeof step === "function" ? await step() : step;
 				stream.push({ type: "start", seq: 0, snapshot: message, toolState: [] });
@@ -294,7 +280,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		control.setStreamFn(() => {
 			const callNumber = ++streamCallCount;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				if (callNumber === 1) {
 					const message: AssistantMessage = {
@@ -367,7 +353,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		control.setStreamFn(() => {
 			const callNumber = ++streamCallCount;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				if (callNumber === 1) {
 					// Tool-call turn whose usage already exceeds the compaction threshold.
@@ -440,7 +426,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		control.setStreamFn(() => {
 			const callNumber = ++streamCallCount;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				const message: AssistantMessage = {
 					role: "assistant",
@@ -486,7 +472,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		control.onToolResult(async () => ({ disposition: "stop" }));
 		control.setStreamFn(() => {
 			streamCallCount += 1;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				const message: AssistantMessage = {
 					role: "assistant",
@@ -527,7 +513,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	it("keeps session busy and waitForIdle pending during manual compaction", async () => {
 		await openSession();
 		control.setStreamFn(() => {
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				const message: AssistantMessage = {
 					role: "assistant",

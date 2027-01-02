@@ -1,0 +1,24 @@
+language js
+
+// Reuse Volt's real assistant stream and shared test doubles instead of
+// copy-pasting custom EventStream/WebSocket fakes across test files.
+or {
+	`class $name extends EventStream<$typeArgs> { $body }` where {
+		register_diagnostic(
+			span=$name,
+			message="Do not subclass EventStream in tests; use createAssistantMessageEventStream() from @hansjm10/volt-ai."
+		)
+	},
+	`class $name extends EventStream { $body }` where {
+		register_diagnostic(
+			span=$name,
+			message="Do not subclass EventStream in tests; use createAssistantMessageEventStream() from @hansjm10/volt-ai."
+		)
+	},
+	`class MockWebSocket { $body }` as $decl where {
+		register_diagnostic(
+			span=$decl,
+			message="Do not hand-roll MockWebSocket in tests; reuse stubScriptedWebSockets() from packages/ai/test/scripted-websocket.ts."
+		)
+	}
+}

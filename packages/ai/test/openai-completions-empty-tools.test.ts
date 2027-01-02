@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel } from "../src/models.ts";
 import { getCloudflareAiGatewayWorkersModel } from "./cloudflare-utils.ts";
+import { createFakeOpenAICompletionsClient, createFakeOpenAIState } from "./fake-openai.ts";
 import { streamSimple } from "./test-client.ts";
 
 // Empty tools arrays must NOT be serialized as `tools: []` — some OpenAI-compatible
@@ -8,57 +9,19 @@ import { streamSimple } from "./test-client.ts";
 // `"[] is too short - 'tools'"` (HTTP 400) when `--no-tools` produces an empty array.
 // Regression for https://github.com/earendil-works/pi-mono/issues/<issue-number>
 
-const mockState = vi.hoisted(() => ({
-	lastParams: undefined as unknown,
-	lastClientOptions: undefined as unknown,
-}));
+const mockState = createFakeOpenAIState();
 
-vi.mock("openai", () => {
-	class FakeOpenAI {
+vi.mock("openai", () => ({
+	default: class {
 		constructor(options: unknown) {
-			mockState.lastClientOptions = options;
+			Object.assign(this, createFakeOpenAICompletionsClient(mockState, options));
 		}
-
-		chat = {
-			completions: {
-				create: (params: unknown) => {
-					mockState.lastParams = params;
-					const stream = {
-						async *[Symbol.asyncIterator]() {
-							yield {
-								choices: [{ delta: {}, finish_reason: "stop" }],
-								usage: {
-									prompt_tokens: 1,
-									completion_tokens: 1,
-									prompt_tokens_details: { cached_tokens: 0 },
-									completion_tokens_details: { reasoning_tokens: 0 },
-								},
-							};
-						},
-					};
-					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
-						withResponse: () => Promise<{
-							data: typeof stream;
-							response: { status: number; headers: Headers };
-						}>;
-					};
-					promise.withResponse = async () => ({
-						data: stream,
-						response: { status: 200, headers: new Headers() },
-					});
-					return promise;
-				},
-			},
-		};
-	}
-
-	return { default: FakeOpenAI };
-});
+	},
+}));
 
 describe("openai-completions empty tools handling", () => {
 	beforeEach(() => {
-		mockState.lastParams = undefined;
-		mockState.lastClientOptions = undefined;
+		mockState.reset();
 	});
 
 	it("omits tools field when context.tools is an empty array", async () => {

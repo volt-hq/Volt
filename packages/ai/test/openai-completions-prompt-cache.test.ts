@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel } from "../src/models.ts";
 import { streamOpenAICompletions } from "../src/providers/openai-completions.ts";
 import type { Model } from "../src/types.ts";
+import { createFakeOpenAICompletionsClient, createFakeOpenAIState } from "./fake-openai.ts";
 
 interface FakeOpenAIClientOptions {
 	apiKey: string;
@@ -15,59 +16,21 @@ interface CapturedCompletionsPayload {
 	prompt_cache_retention?: "24h" | "in-memory" | null;
 }
 
-const mockState = vi.hoisted(() => ({
-	lastParams: undefined as CapturedCompletionsPayload | undefined,
-	lastClientOptions: undefined as FakeOpenAIClientOptions | undefined,
-}));
+const mockState = createFakeOpenAIState<CapturedCompletionsPayload, FakeOpenAIClientOptions>();
 
-vi.mock("openai", () => {
-	class FakeOpenAI {
-		chat = {
-			completions: {
-				create: (params: CapturedCompletionsPayload) => {
-					mockState.lastParams = params;
-					const stream = {
-						async *[Symbol.asyncIterator]() {
-							yield {
-								choices: [{ delta: {}, finish_reason: "stop" }],
-								usage: {
-									prompt_tokens: 1,
-									completion_tokens: 1,
-									prompt_tokens_details: { cached_tokens: 0 },
-									completion_tokens_details: { reasoning_tokens: 0 },
-								},
-							};
-						},
-					};
-					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
-						withResponse: () => Promise<{
-							data: typeof stream;
-							response: { status: number; headers: Headers };
-						}>;
-					};
-					promise.withResponse = async () => ({
-						data: stream,
-						response: { status: 200, headers: new Headers() },
-					});
-					return promise;
-				},
-			},
-		};
-
+vi.mock("openai", () => ({
+	default: class {
 		constructor(options: FakeOpenAIClientOptions) {
-			mockState.lastClientOptions = options;
+			Object.assign(this, createFakeOpenAICompletionsClient(mockState, options));
 		}
-	}
-
-	return { default: FakeOpenAI };
-});
+	},
+}));
 
 describe("openai-completions prompt caching", () => {
 	const originalEnv = process.env.VOLT_CACHE_RETENTION;
 
 	beforeEach(() => {
-		mockState.lastParams = undefined;
-		mockState.lastClientOptions = undefined;
+		mockState.reset();
 		delete process.env.VOLT_CACHE_RETENTION;
 	});
 

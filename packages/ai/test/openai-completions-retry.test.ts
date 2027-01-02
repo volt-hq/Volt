@@ -1,53 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAICompletions } from "../src/providers/openai-completions.ts";
 import type { Context, Model } from "../src/types.ts";
+import { createFakeOpenAICompletionsClient, createFakeOpenAIState } from "./fake-openai.ts";
 
-const mockState = vi.hoisted(() => ({
-	requestOptions: [] as unknown[],
-	failures: [] as unknown[],
-}));
-
-vi.mock("openai", () => {
-	class FakeOpenAI {
-		chat = {
-			completions: {
-				create: (_params: unknown, options: unknown) => {
-					mockState.requestOptions.push(options);
-					const failure = mockState.failures.shift();
-					if (failure !== undefined) {
-						const rejected = Promise.reject(failure);
-						rejected.catch(() => {});
-						return Object.assign(rejected, { withResponse: () => rejected });
-					}
-					const stream = {
-						async *[Symbol.asyncIterator]() {
-							yield {
-								id: "chatcmpl-test",
-								choices: [{ index: 0, delta: { content: "ok" } }],
-							};
-							yield {
-								id: "chatcmpl-test",
-								choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-							};
-						},
-					};
-					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
-						withResponse: () => Promise<{
-							data: typeof stream;
-							response: { status: number; headers: Headers };
-						}>;
-					};
-					promise.withResponse = async () => ({
-						data: stream,
-						response: { status: 200, headers: new Headers() },
-					});
-					return promise;
-				},
-			},
-		};
-	}
-	return { default: FakeOpenAI };
+const mockState = createFakeOpenAIState({
+	defaultChunks: [
+		{ id: "chatcmpl-test", choices: [{ index: 0, delta: { content: "ok" } }] },
+		{ id: "chatcmpl-test", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+	],
 });
+
+vi.mock("openai", () => ({
+	default: class {
+		constructor() {
+			Object.assign(this, createFakeOpenAICompletionsClient(mockState));
+		}
+	},
+}));
 
 const model: Model<"openai-completions"> = {
 	id: "test-model",

@@ -29,8 +29,10 @@ Reuse these harnesses and helpers before hand-rolling fakes:
 | Host / print / JSON mode | `createHostHarness` (`packages/coding-agent/test/suite/host-harness.ts`) | Ad-hoc `ConversationHost` stubs |
 | Interactive TUI (`InteractiveMode` + `VirtualTerminal`) | `createTuiHarness` (`packages/coding-agent/test/suite/tui-harness.ts`) | Prototype-hacked `InteractiveMode` fakes |
 | Daemon and conversation workers | `createDaemonHarness` (`packages/coding-agent/test/suite/daemon-harness.ts`) | Custom daemon socket/worker harnesses |
-| Scripted assistant streams | `createAssistantMessageEventStream()` (`@hansjm10/volt-ai`) | Custom `MockAssistantStream` classes |
+| Scripted assistant streams | `createAssistantMessageEventStream()` (`@hansjm10/volt-ai`) | Custom `MockAssistantStream` / `EventStream` subclasses |
 | Inline test extensions | `createTestExtensionsResult()` (`packages/coding-agent/test/utilities.ts`) | Temp-file codegen + `globalThis` mutation |
+| OpenAI completions mock | `createFakeOpenAIState()` / `createFakeOpenAICompletionsClient()` (`packages/ai/test/fake-openai.ts`) | Inline `FakeOpenAI` classes |
+| Codex WebSocket mock | `stubScriptedWebSockets()` (`packages/ai/test/scripted-websocket.ts`) | Inline `MockWebSocket` classes |
 
 ## Choose the mechanism
 
