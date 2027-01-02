@@ -14,9 +14,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AgentSession } from "../src/core/agent-session.ts";
 import { exportSessionToHtml } from "../src/core/export-html/index.ts";
 import { LspTracer } from "../src/core/lsp/trace.ts";
+import { exportSessionToJsonl } from "../src/core/session/session-info.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME } from "../src/core/session-store/index.ts";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../src/utils/private-files.ts";
@@ -137,10 +137,7 @@ describe.skipIf(process.platform === "win32")("sensitive artifact permissions", 
 		writeFileSync(victimPath, "do not replace", { mode: 0o644 });
 		const jsonlPath = join(root, "session.jsonl");
 		symlinkSync(victimPath, jsonlPath);
-		const exporter = Object.assign(Object.create(AgentSession.prototype) as AgentSession, {
-			sessionManager: manager,
-		});
-		exporter.exportToJsonl(jsonlPath);
+		exportSessionToJsonl(manager, jsonlPath);
 
 		expect(lstatSync(jsonlPath).isSymbolicLink()).toBe(false);
 		expect(mode(jsonlPath)).toBe(0o600);
