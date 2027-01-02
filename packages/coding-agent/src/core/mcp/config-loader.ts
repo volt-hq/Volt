@@ -58,7 +58,7 @@ function parseMcpConfigFile(path: string): { config?: McpRawConfigFile; diagnost
 		config.settings = parsed.settings;
 	}
 	const diagnostics: McpConfigDiagnostic[] = [];
-	if (parsed.servers !== undefined) {
+	if (Object.hasOwn(parsed, "servers")) {
 		if (isRecord(parsed.servers)) {
 			config.servers = parsed.servers;
 		} else {
