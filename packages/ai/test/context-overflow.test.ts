@@ -355,28 +355,19 @@ describe("Context overflow error handling", () => {
 	// =============================================================================
 
 	describe.skipIf(!process.env.ZAI_API_KEY)("z.ai", () => {
-		it("glm-5.3 - should detect overflow via isContextOverflow when z.ai reports it", async () => {
+		it("glm-5.3 - should detect overflow via isContextOverflow when z.ai reports it", async (ctx) => {
 			const model = getModel("zai", "glm-5.3");
 			const result = await testContextOverflow(model, process.env.ZAI_API_KEY!);
 			logResult(result);
 
-			// z.ai behavior is inconsistent:
-			// - Sometimes returns explicit overflow error text via non-standard finish_reason handling
-			// - Sometimes accepts overflow and returns successfully with usage.input > contextWindow
-			// - Sometimes returns rate limit error
-			if (result.stopReason === "error") {
-				if (result.errorMessage?.match(/model_context_window_exceeded/i)) {
-					expect(isContextOverflow(result.response, model.contextWindow)).toBe(true);
-				} else {
-					console.log("  z.ai returned non-overflow error (possibly rate limited), skipping overflow detection");
-				}
-			} else if (result.stopReason === "stop") {
-				if (result.hasUsageData && result.usage.input > model.contextWindow) {
-					expect(isContextOverflow(result.response, model.contextWindow)).toBe(true);
-				} else {
-					console.log("  z.ai returned stop without overflow usage data, skipping overflow detection");
-				}
+			// z.ai may return an explicit overflow error, accept overflow with usage.input > contextWindow,
+			// or reject with a transient rate limit (which cannot verify overflow).
+			if (result.stopReason === "error" && result.response.error?.kind === "rate_limit") {
+				ctx.skip();
+				return;
 			}
+			expect(["error", "stop"]).toContain(result.stopReason);
+			expect(isContextOverflow(result.response, model.contextWindow)).toBe(true);
 		}, 120000);
 	});
 
@@ -636,19 +627,16 @@ describe("Context overflow error handling", () => {
 			}
 		});
 
-		it("gpt-oss:20b - should detect overflow via isContextOverflow (ollama silently truncates)", async () => {
+		it("gpt-oss:20b - should detect overflow or confirm silent truncation on Ollama", async () => {
 			const result = await testContextOverflow(model, "ollama");
 			logResult(result);
 
-			// Ollama silently truncates input instead of erroring
-			// It returns stopReason "stop" with truncated usage
-			// We cannot detect overflow via error message, only via usage comparison
-			if (result.stopReason === "stop" && result.hasUsageData) {
-				// Ollama truncated - check if reported usage is less than what we sent
-				// This is a "silent overflow" - we can detect it if we know expected input size
-				console.log("  Ollama silently truncated input to", result.usage.input, "tokens");
-				// For now, we accept this behavior - Ollama doesn't give us a way to detect overflow
-			} else if (result.stopReason === "error") {
+			expect(["stop", "error"]).toContain(result.stopReason);
+			if (result.stopReason === "stop") {
+				// Ollama silently truncates oversized prompts instead of erroring; verify reported input was truncated.
+				expect(result.hasUsageData).toBe(true);
+				expect(result.usage.input).toBeLessThan(model.contextWindow + 10000);
+			} else {
 				expect(isContextOverflow(result.response, model.contextWindow)).toBe(true);
 			}
 		}, 300000); // 5 min timeout for local model

@@ -24,26 +24,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseMcpConfigFile(path: string): { config?: McpRawConfigFile; diagnostic?: McpConfigDiagnostic } {
+function parseMcpConfigFile(path: string): { config?: McpRawConfigFile; diagnostics: McpConfigDiagnostic[] } {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(readFileSync(path, "utf-8"));
 	} catch (error) {
 		return {
-			diagnostic: {
-				severity: "error",
-				message: `Failed to read MCP config: ${jsonFileErrorReason(error)}`,
-				path,
-			},
+			diagnostics: [
+				{
+					severity: "error",
+					message: `Failed to read MCP config: ${jsonFileErrorReason(error)}`,
+					path,
+				},
+			],
 		};
 	}
 	if (!isRecord(parsed)) {
 		return {
-			diagnostic: {
-				severity: "error",
-				message: "Invalid MCP config: expected a JSON object",
-				path,
-			},
+			diagnostics: [
+				{
+					severity: "error",
+					message: "Invalid MCP config: expected a JSON object",
+					path,
+				},
+			],
 		};
 	}
 	const config: McpRawConfigFile = {};
@@ -53,10 +57,19 @@ function parseMcpConfigFile(path: string): { config?: McpRawConfigFile; diagnost
 	if (isRecord(parsed.settings)) {
 		config.settings = parsed.settings;
 	}
-	if (isRecord(parsed.servers)) {
-		config.servers = parsed.servers;
+	const diagnostics: McpConfigDiagnostic[] = [];
+	if (Object.hasOwn(parsed, "servers")) {
+		if (isRecord(parsed.servers)) {
+			config.servers = parsed.servers;
+		} else {
+			diagnostics.push({
+				severity: "error",
+				message: 'Invalid MCP config: expected "servers" to be an object',
+				path,
+			});
+		}
 	}
-	return { config };
+	return { config, diagnostics };
 }
 
 function mcpConfigSources(cwd: string, agentDir: string): McpConfigSource[] {
@@ -106,10 +119,7 @@ export function loadMcpConfig(options: LoadMcpConfigOptions): McpResolvedConfig 
 			continue;
 		}
 		const parsed = parseMcpConfigFile(source.path);
-		if (parsed.diagnostic) {
-			merged.diagnostics.push(parsed.diagnostic);
-			continue;
-		}
+		merged.diagnostics.push(...parsed.diagnostics);
 		if (parsed.config) {
 			mergeMcpConfigFile(merged, parsed.config, source);
 		}

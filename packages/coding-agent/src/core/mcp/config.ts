@@ -271,7 +271,7 @@ export function mergeMcpConfigFile(
 		}
 		if (!isRecord(rawServer)) {
 			merged.diagnostics.push({
-				severity: "warning",
+				severity: "error",
 				message: `MCP server ${JSON.stringify(rawId)} ignored because it is not an object`,
 				path: source.path,
 				serverId: normalizedId,

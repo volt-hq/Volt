@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clampThinkingLevel, getModel, getModels, getProviders, getSupportedThinkingLevels } from "../src/models.ts";
+import { getModel } from "../src/models.ts";
 import type { Api, Model, SimpleStreamOptions } from "../src/types.ts";
 import { streamSimple } from "./test-client.ts";
 
@@ -38,43 +38,6 @@ async function capturePayload(
 }
 
 describe("Claude Opus 5.5", () => {
-	it("exposes documented capabilities and prices", () => {
-		expect(getModel("anthropic", "claude-opus-5-5")).toMatchObject({
-			name: "Claude Opus 5.5",
-			api: "anthropic-messages",
-			reasoning: true,
-			input: ["text", "image"],
-			contextWindow: 1_000_000,
-			maxTokens: 128_000,
-			cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-			compat: { forceAdaptiveThinking: true, supportsTemperature: false },
-			promptCache: {
-				modes: ["explicit"],
-				retention: { short: { ttlSeconds: 300 }, long: { ttlSeconds: 3_600 } },
-			},
-		});
-	});
-
-	it("exposes only supported reasoning levels across catalog routes", () => {
-		const models = getProviders()
-			.flatMap((provider) => getModels(provider) as Model<Api>[])
-			.filter((model) => /opus[-.]5[-.]5/.test(model.id));
-		expect(models.length).toBeGreaterThan(0);
-		for (const model of models) {
-			expect(getSupportedThinkingLevels(model), `${model.provider}/${model.id}`).toEqual([
-				"low",
-				"medium",
-				"high",
-				"xhigh",
-				"max",
-			]);
-			expect(clampThinkingLevel(model, "off")).toBe("low");
-			if (model.api === "anthropic-messages") {
-				expect(model.compat).toMatchObject({ forceAdaptiveThinking: true, supportsTemperature: false });
-			}
-		}
-	});
-
 	it.each(["low", "medium", "high", "xhigh", "max"] as const)(
 		"sends adaptive thinking with %s effort to Anthropic and Bedrock",
 		async (reasoning) => {

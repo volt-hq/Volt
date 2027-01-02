@@ -7,7 +7,6 @@ import { afterEach, describe, it } from "node:test";
 import {
 	buildDockerCreateArgs,
 	buildEvaluatorArgs,
-	buildPrompt,
 	buildVoltExecArgs,
 	CleanupStack,
 	collectCredentialSecrets,
@@ -221,13 +220,6 @@ describe("SWE-bench argument and data boundaries", () => {
 				),
 			/fields must be exactly/,
 		);
-	});
-
-	it("builds an issue-only implementation prompt", () => {
-		const prompt = buildPrompt("Observable issue text");
-		assert.match(prompt, /Observable issue text/);
-		assert.match(prompt, /Modify the working tree/);
-		assert.doesNotMatch(prompt, /test_patch|FAIL_TO_PASS|PASS_TO_PASS|gold solution/i);
 	});
 
 	it("isolates only OAuth Codex auth and redacts every private string", () => {

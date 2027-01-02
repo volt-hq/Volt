@@ -1,23 +1,17 @@
 import type { Component, RenderSuspensionLease, Terminal, TUI, TuiMode } from "@hansjm10/volt-tui";
-import {
-	Container,
-	createRenderFrame,
-	Image,
-	isViewportTUI,
-	resetCapabilitiesCache,
-	setCapabilities,
-	VStack,
-} from "@hansjm10/volt-tui";
-import { describe, expect, it, vi } from "vitest";
+import { createRenderFrame, Image, isViewportTUI, resetCapabilitiesCache, setCapabilities } from "@hansjm10/volt-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { solidPngBase64 } from "../../tui/test/test-png.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
-import {
-	createInteractiveTui,
-	createInteractiveTuiReference,
-	InteractiveMode,
-} from "../src/modes/interactive/interactive-mode.ts";
+import type { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
+import { createInteractiveTui, createInteractiveTuiReference } from "../src/modes/interactive/interactive-mode.ts";
+import { readClipboardText } from "../src/utils/clipboard.ts";
+import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./suite/tui-harness.ts";
+
+vi.mock("../src/utils/clipboard.ts", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	readClipboardText: vi.fn(),
+}));
 
 class RecordingTerminal extends VirtualTerminal implements Terminal {
 	readonly writes: string[] = [];
@@ -39,6 +33,38 @@ class RecordingTerminal extends VirtualTerminal implements Terminal {
 		super.stop();
 	}
 }
+
+type ModeAccess = {
+	renderer: ReturnType<typeof createInteractiveTui>;
+	chatContainer: TranscriptRows;
+	editor: Component & { getText(): string };
+	sessionRenderSuspension: RenderSuspensionLease | undefined;
+	switchTuiMode(mode: TuiMode, startRenderer?: boolean): boolean;
+	handleRightClickPaste(): Promise<void>;
+	handleClipboardImagePaste(): Promise<void>;
+};
+
+const harnesses: TuiHarness[] = [];
+
+async function startRecordedMode(
+	options: { tuiMode?: TuiMode; columns?: number; rows?: number } = {},
+): Promise<{ harness: TuiHarness; tui: TuiModeFixture; terminal: RecordingTerminal; access: ModeAccess }> {
+	const harness = await createTuiHarness();
+	harnesses.push(harness);
+	const terminal = new RecordingTerminal(options.columns ?? 80, options.rows ?? 24);
+	const tui = await harness.startMode({
+		tuiMode: options.tuiMode ?? "regular",
+		terminal,
+	});
+	return { harness, tui, terminal, access: tui.mode as unknown as ModeAccess };
+}
+
+afterEach(async () => {
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	resetCapabilitiesCache();
+	vi.restoreAllMocks();
+	vi.mocked(readClipboardText).mockReset();
+});
 
 describe("createInteractiveTui", () => {
 	it("selects the alternate-screen renderer only when requested", async () => {
@@ -72,152 +98,77 @@ describe("createInteractiveTui", () => {
 	});
 
 	it("keeps a stable reference and active view while replacing renderers", async () => {
-		const terminal = new RecordingTerminal(40, 8);
-		const renderer = createInteractiveTui({
-			tuiMode: "regular",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
-		let stableUi: TUI;
+		const { tui, terminal, access } = await startRecordedMode({ tuiMode: "regular", columns: 60, rows: 16 });
+		const stableUi = tui.ui;
 		const invalidatedModes: TuiMode[] = [];
-		const inputs: string[] = [];
-		const component: Component & { focused: boolean } = {
-			focused: false,
-			handleInput: (data) => inputs.push(data),
-			render: () => createRenderFrame(["content"]),
-			invalidate: () => invalidatedModes.push(stableUi.mode),
-		};
-		const view = { regularComponents: [component], fullscreenRoot: component };
-		renderer.addChild(component);
-		renderer.setFocus(component);
-
-		const context = Object.assign(Object.create(InteractiveMode.prototype), {
-			renderer,
-			ui: undefined as unknown as TUI,
-			activeView: view,
-			conversationView: view,
-			keybindings: new KeybindingsManager(),
-			planDetails: undefined,
-			mainScreenRenderState: undefined,
-			sessionRenderSuspension: undefined as RenderSuspensionLease | undefined,
-			options: { tuiMode: "regular" as TuiMode },
-			onRightClickPaste: () => undefined,
+		const originalInvalidate = access.editor.invalidate.bind(access.editor);
+		vi.spyOn(access.editor, "invalidate").mockImplementation(() => {
+			invalidatedModes.push(stableUi.mode);
+			originalInvalidate();
 		});
-		stableUi = createInteractiveTuiReference(() => context.renderer);
-		context.ui = stableUi;
-		const prototype = InteractiveMode.prototype as unknown as {
-			switchTuiMode(this: typeof context, mode: TuiMode, startRenderer?: boolean): boolean;
-			stopInteractiveTui(this: typeof context, output: "transcript" | "resume-hint"): void;
-		};
 
-		renderer.start();
-		await terminal.waitForRender();
-		invalidatedModes.length = 0;
-		context.sessionRenderSuspension = stableUi.suspendRendering();
-		expect(prototype.switchTuiMode.call(context, "fullscreen")).toBe(true);
+		const writesBeforeSwitch = terminal.writes.length;
+		access.sessionRenderSuspension = stableUi.suspendRendering();
+		expect(access.switchTuiMode("fullscreen")).toBe(true);
 		terminal.sendInput("x");
 		await terminal.waitForRender();
 
 		expect(stableUi.mode).toBe("fullscreen");
-		expect(context.renderer.children).toEqual([component]);
-		expect(context.renderer.getFocusedComponent()).toBe(component);
-		expect(component.focused).toBe(true);
+		expect(access.renderer.getFocusedComponent()).toBe(access.editor);
 		expect(invalidatedModes.length).toBeGreaterThan(0);
 		expect(new Set(invalidatedModes)).toEqual(new Set(["fullscreen"]));
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
-		expect(context.renderer.getRenderMetrics().frames).toBe(0);
-		expect(inputs).toEqual(["x"]);
-		expect(terminal.writes.join("")).not.toMatch(/\x1b\[\?(?:1049|1000|1002|1003|1006)h/);
-		context.sessionRenderSuspension?.release();
-		context.sessionRenderSuspension = undefined;
-		await terminal.waitForRender();
-		expect(context.renderer.getRenderMetrics().frames).toBeGreaterThan(0);
-		expect(terminal.writes.filter((data) => data.includes("\x1b[?1049h"))).toHaveLength(1);
-		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
-		expect(inputs).toEqual(["x"]);
+		expect(access.renderer.getRenderMetrics().frames).toBe(0);
+		expect(access.editor.getText()).toBe("x");
+		expect(terminal.writes.slice(writesBeforeSwitch).join("")).not.toMatch(/\x1b\[\?(?:1049|1000|1002|1003|1006)h/);
 
-		prototype.stopInteractiveTui.call(context, "resume-hint");
+		access.sessionRenderSuspension?.release();
+		access.sessionRenderSuspension = undefined;
+		await terminal.waitForRender();
+		expect(access.renderer.getRenderMetrics().frames).toBeGreaterThan(0);
+		expect(terminal.writes.slice(writesBeforeSwitch).filter((data) => data.includes("\x1b[?1049h"))).toHaveLength(1);
+		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 1]);
+
+		tui.mode.stop("resume-hint");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
 	});
 
 	it("re-renders a hidden conversation image for each renderer protocol", async () => {
 		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
-		const terminal = new RecordingTerminal(40, 8);
-		const renderer = createInteractiveTui({
-			tuiMode: "regular",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
+		const { tui, terminal, access } = await startRecordedMode({ tuiMode: "regular", columns: 60, rows: 16 });
 		const image = new Image(
 			solidPngBase64(20, 20),
 			"image/png",
 			{ fallbackColor: (value) => value },
 			{ maxWidthCells: 2 },
 		);
-		const temporary = { render: () => createRenderFrame(["settings"]), invalidate: () => {} } satisfies Component;
-		const conversationView: { regularComponents: Component[]; fullscreenRoot: Component } = {
-			regularComponents: [image],
-			fullscreenRoot: image,
-		};
-		const temporaryView: { regularComponents: Component[]; fullscreenRoot: Component } = {
-			regularComponents: [temporary],
-			fullscreenRoot: temporary,
-		};
-		const context = Object.assign(Object.create(InteractiveMode.prototype), {
-			renderer,
-			ui: undefined as unknown as TUI,
-			activeView: conversationView,
-			conversationView,
-			planDetails: undefined,
-			mainScreenRenderState: undefined,
-			sessionRenderSuspension: undefined as RenderSuspensionLease | undefined,
-			options: { tuiMode: "regular" as TuiMode },
-			onRightClickPaste: () => undefined,
-			extensionTerminalInputSubscriptions: new Set(),
+		access.chatContainer.addChild(image);
+		tui.ui.requestRender(true);
+		await terminal.waitForRender();
+
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		expect(access.switchTuiMode("fullscreen")).toBe(true);
+		await terminal.waitForRender();
+
+		let writeStart = terminal.writes.length;
+		terminal.sendInput("\x1b");
+		await waitForScreen(tui, "[Image:");
+		const fullscreenWrites = terminal.writes.slice(writeStart).join("");
+		expect(fullscreenWrites).toContain("[Image:");
+		expect(fullscreenWrites).not.toContain("\x1b]1337;File=");
+
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		expect(access.switchTuiMode("regular")).toBe(true);
+		await terminal.waitForRender();
+
+		writeStart = terminal.writes.length;
+		terminal.sendInput("\x1b");
+		await vi.waitFor(async () => {
+			await terminal.flush();
+			expect(terminal.writes.slice(writeStart).join("")).toContain("\x1b]1337;File=");
 		});
-		context.ui = createInteractiveTuiReference(() => context.renderer);
-		const prototype = InteractiveMode.prototype as unknown as {
-			activateView(
-				this: typeof context,
-				view: typeof conversationView,
-				focus: Component | null,
-				forceRender?: boolean,
-			): void;
-			switchTuiMode(this: typeof context, mode: TuiMode, startRenderer?: boolean): boolean;
-		};
-
-		renderer.addChild(image);
-		renderer.start();
-		try {
-			await terminal.waitForRender();
-			prototype.activateView.call(context, temporaryView, null);
-			await terminal.waitForRender();
-			expect(prototype.switchTuiMode.call(context, "fullscreen")).toBe(true);
-			await terminal.waitForRender();
-
-			let writeStart = terminal.writes.length;
-			prototype.activateView.call(context, conversationView, null);
-			await terminal.waitForRender();
-			const fullscreenWrites = terminal.writes.slice(writeStart).join("");
-			expect(fullscreenWrites).toContain("[Image:");
-			expect(fullscreenWrites).not.toContain("\x1b]1337;File=");
-
-			prototype.activateView.call(context, temporaryView, null);
-			await terminal.waitForRender();
-			expect(prototype.switchTuiMode.call(context, "regular")).toBe(true);
-			await terminal.waitForRender();
-
-			writeStart = terminal.writes.length;
-			prototype.activateView.call(context, conversationView, null);
-			await terminal.waitForRender();
-			const regularWrites = terminal.writes.slice(writeStart).join("");
-			expect(regularWrites).toContain("\x1b]1337;File=");
-		} finally {
-			context.renderer.stop({ preserveScreen: true });
-			resetCapabilitiesCache();
-		}
 	});
 
 	it.each([
@@ -254,119 +205,51 @@ describe("createInteractiveTui", () => {
 		initiallyVisible: boolean;
 		prepare: (ui: TUI, overlay: Component) => () => void;
 	}>)("blocks renderer replacement while it owns a $name overlay entry", async ({ initiallyVisible, prepare }) => {
-		const terminal = new RecordingTerminal(40, 8);
-		const previousRenderer = createInteractiveTui({
-			tuiMode: "regular",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
-		const component = { render: () => createRenderFrame(["content"]), invalidate: () => {} } satisfies Component;
+		const { tui, terminal, access } = await startRecordedMode({ tuiMode: "regular", columns: 40, rows: 8 });
+		const previousRenderer = access.renderer;
 		const overlay = { render: () => createRenderFrame(["overlay"]), invalidate: () => {} } satisfies Component;
-		const view = { regularComponents: [component], fullscreenRoot: component };
-		previousRenderer.addChild(component);
 
-		const context = Object.assign(Object.create(InteractiveMode.prototype), {
-			renderer: previousRenderer,
-			ui: undefined as unknown as TUI,
-			activeView: view,
-			conversationView: view,
-			planDetails: undefined,
-			mainScreenRenderState: undefined,
-			sessionRenderSuspension: undefined as RenderSuspensionLease | undefined,
-			options: { tuiMode: "regular" as TuiMode },
-			onRightClickPaste: () => undefined,
-			extensionTerminalInputSubscriptions: new Set(),
-		});
-		context.ui = createInteractiveTuiReference(() => context.renderer);
-		const prototype = InteractiveMode.prototype as unknown as {
-			switchTuiMode(this: typeof context, mode: TuiMode, startRenderer?: boolean): boolean;
-		};
+		const makeVisible = prepare(tui.ui, overlay);
+		expect(previousRenderer.hasOverlay()).toBe(initiallyVisible);
+		expect(previousRenderer.hasOverlayEntries).toBe(true);
 
-		previousRenderer.start();
-		try {
-			await terminal.waitForRender();
-			const makeVisible = prepare(context.ui, overlay);
-			expect(previousRenderer.hasOverlay()).toBe(initiallyVisible);
-			expect(previousRenderer.hasOverlayEntries).toBe(true);
+		const switched = access.switchTuiMode("fullscreen");
+		await terminal.waitForRender();
+		makeVisible();
 
-			const switched = prototype.switchTuiMode.call(context, "fullscreen");
-			await terminal.waitForRender();
-			makeVisible();
-
-			expect.soft(switched).toBe(false);
-			expect.soft(context.renderer === previousRenderer).toBe(true);
-			expect.soft(previousRenderer.hasOverlayEntries).toBe(true);
-			expect.soft(previousRenderer.hasOverlay()).toBe(true);
-			expect.soft(context.renderer.hasOverlayEntries).toBe(true);
-			expect.soft(context.renderer.hasOverlay()).toBe(true);
-		} finally {
-			context.renderer.stop({ preserveScreen: true });
-			previousRenderer.stop({ preserveScreen: true });
-		}
+		expect.soft(switched).toBe(false);
+		expect.soft(access.renderer === previousRenderer).toBe(true);
+		expect.soft(previousRenderer.hasOverlayEntries).toBe(true);
+		expect.soft(previousRenderer.hasOverlay()).toBe(true);
+		expect.soft(access.renderer.hasOverlayEntries).toBe(true);
+		expect.soft(access.renderer.hasOverlay()).toBe(true);
 	});
 
 	it("prints the transcript's rows one at a time instead of a temporary active view on fullscreen exit", async () => {
-		const terminal = new RecordingTerminal(40, 8);
-		const renderer = createInteractiveTui({
-			tuiMode: "fullscreen",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
-		const header = {
-			render: () => createRenderFrame(["HEADER"]),
-			invalidate: () => {},
-		} satisfies Component;
-		const chatContainer = new TranscriptRows(header);
+		const { tui, terminal, access } = await startRecordedMode({ tuiMode: "fullscreen", columns: 60, rows: 16 });
 		for (const text of ["FIRST ROW", "FINAL TRANSCRIPT"]) {
-			chatContainer.addChild({ render: () => createRenderFrame([text]), invalidate: () => {} });
+			access.chatContainer.addChild({ render: () => createRenderFrame([text]), invalidate: () => {} });
 		}
-		const temporary = {
-			render: () => createRenderFrame(["TEMP SETTINGS"]),
-			invalidate: () => {},
-		} satisfies Component;
-		const context = Object.assign(Object.create(InteractiveMode.prototype), {
-			renderer,
-			ui: undefined as unknown as TUI,
-			chatContainer,
-			conversationView: { regularComponents: [chatContainer], fullscreenRoot: chatContainer.list },
-			sessionRenderSuspension: undefined,
-		});
-		context.ui = createInteractiveTuiReference(() => context.renderer);
-		renderer.addChild(temporary);
-		if (!isViewportTUI(renderer)) throw new Error("expected fullscreen renderer");
-		renderer.setLayoutRoot(temporary);
-		renderer.start();
-		await terminal.waitForRender();
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
 		const writesBefore = terminal.writes.length;
 
-		const prototype = InteractiveMode.prototype as unknown as {
-			stopInteractiveTui(this: typeof context, output: "transcript" | "resume-hint"): void;
-		};
-		prototype.stopInteractiveTui.call(context, "transcript");
+		tui.mode.stop("transcript");
 		await terminal.flush();
 
 		const exitOutput = terminal.getScrollBuffer().join("\n");
-		expect(exitOutput).toContain("HEADER");
+		expect(exitOutput).toContain("FIRST ROW");
 		expect(exitOutput.indexOf("FIRST ROW")).toBeLessThan(exitOutput.indexOf("FINAL TRANSCRIPT"));
 		expect(
-			terminal.writes.slice(writesBefore).filter((data) => /HEADER|FIRST ROW|FINAL TRANSCRIPT/.test(data)),
-		).toHaveLength(3);
-		expect(exitOutput).not.toContain("TEMP SETTINGS");
+			terminal.writes.slice(writesBefore).filter((data) => /FIRST ROW|FINAL TRANSCRIPT/.test(data)),
+		).toHaveLength(2);
+		expect(exitOutput).not.toContain("Auto-compact");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([1, 1]);
 	});
 
 	it("draws iTerm2 transcript images on fullscreen exit while a temporary view is active", async () => {
 		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
-		const terminal = new RecordingTerminal(40, 8);
-		const renderer = createInteractiveTui({
-			tuiMode: "fullscreen",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
-		const chatContainer = new TranscriptRows({ render: () => createRenderFrame(["HEADER"]), invalidate: () => {} });
+		const { tui, terminal, access } = await startRecordedMode({ tuiMode: "fullscreen", columns: 60, rows: 16 });
 		const image = new Image(
 			solidPngBase64(20, 20),
 			"image/png",
@@ -375,7 +258,7 @@ describe("createInteractiveTui", () => {
 		);
 		// Transcript rows such as tool cards cache their frame: fullscreen caches the image fallback.
 		let cached: { width: number; frame: ReturnType<Component["render"]> } | undefined;
-		chatContainer.addChild({
+		access.chatContainer.addChild({
 			render: (width) => {
 				if (cached?.width !== width) cached = { width, frame: image.render(width) };
 				return cached.frame;
@@ -385,118 +268,40 @@ describe("createInteractiveTui", () => {
 				image.invalidate();
 			},
 		});
-		const temporary = {
-			render: () => createRenderFrame(["TEMP SETTINGS"]),
-			invalidate: () => {},
-		} satisfies Component;
-		const conversationView = { regularComponents: [chatContainer], fullscreenRoot: chatContainer.list };
-		const temporaryView = { regularComponents: [temporary], fullscreenRoot: temporary };
-		const context = Object.assign(Object.create(InteractiveMode.prototype), {
-			renderer,
-			ui: undefined as unknown as TUI,
-			chatContainer,
-			activeView: conversationView,
-			conversationView,
-			fullscreenTranscript: chatContainer.list,
-			sessionRenderSuspension: undefined,
-		});
-		context.ui = createInteractiveTuiReference(() => context.renderer);
-		const prototype = InteractiveMode.prototype as unknown as {
-			activateView(
-				this: typeof context,
-				view: typeof conversationView | typeof temporaryView,
-				focus: Component | null,
-			): void;
-			stopInteractiveTui(this: typeof context, output: "transcript" | "resume-hint"): void;
-		};
-		try {
-			prototype.activateView.call(context, conversationView, null);
-			renderer.start();
-			await terminal.waitForRender();
-			expect(terminal.writes.join("")).toContain("[Image:");
-			prototype.activateView.call(context, temporaryView, null);
-			await terminal.waitForRender();
-			const writesBefore = terminal.writes.length;
+		tui.ui.requestRender(true);
+		await waitForScreen(tui, "[Image:");
 
-			prototype.stopInteractiveTui.call(context, "transcript");
-			await terminal.flush();
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		const writesBefore = terminal.writes.length;
 
-			const writes = terminal.writes.slice(writesBefore);
-			const exitIndex = writes.findIndex((data) => data.includes("\x1b[?1049l"));
-			expect(exitIndex).toBeGreaterThanOrEqual(0);
-			const mainScreen = writes.slice(exitIndex).join("");
-			expect(mainScreen).toContain("\x1b]1337;File=");
-			expect(mainScreen).not.toContain("[Image:");
-			expect(mainScreen).not.toContain("TEMP SETTINGS");
-		} finally {
-			resetCapabilitiesCache();
-		}
+		tui.mode.stop("transcript");
+		await terminal.flush();
+
+		const writes = terminal.writes.slice(writesBefore);
+		const exitIndex = writes.findIndex((data) => data.includes("\x1b[?1049l"));
+		expect(exitIndex).toBeGreaterThanOrEqual(0);
+		const mainScreen = writes.slice(exitIndex).join("");
+		expect(mainScreen).toContain("\x1b]1337;File=");
+		expect(mainScreen).not.toContain("[Image:");
+		expect(mainScreen).not.toContain("Auto-compact");
 	});
 });
 
 describe("InteractiveMode active views", () => {
 	it("mounts a bounded fullscreen selector and restores the conversation descriptor", async () => {
-		const terminal = new RecordingTerminal(40, 8);
-		const ui = createInteractiveTui({
-			tuiMode: "fullscreen",
-			showHardwareCursor: false,
-			logDirectory: "/tmp",
-			terminal,
-		});
-		const main = { render: () => createRenderFrame(["MAIN"]), invalidate: () => {} } satisfies Component;
-		const editor = {
-			focused: false,
-			render: () => createRenderFrame(["EDITOR"]),
-			invalidate: () => {},
-		} satisfies Component & { focused: boolean };
-		const editorContainer = new Container();
-		editorContainer.addChild(editor);
-		const conversationView = {
-			regularComponents: [main, editorContainer],
-			fullscreenRoot: new VStack([{ component: main, basis: 0, grow: 1, minSize: 0 }, editorContainer]),
-		};
-		const context = Object.assign(Object.create(InteractiveMode.prototype), {
-			ui,
-			activeView: conversationView,
-			conversationView,
-			planDetails: undefined,
-			editor,
-			editorContainer,
-			dismissWorkInspector: undefined,
-		});
-		const prototype = InteractiveMode.prototype as unknown as {
-			activateView(this: typeof context, view: typeof conversationView, focus: Component | null): void;
-			showSelector(
-				this: typeof context,
-				create: (done: () => void) => { component: Component; focus: Component },
-			): void;
-		};
-		prototype.activateView.call(context, conversationView, editor);
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			let close: () => void = () => undefined;
-			const selector = {
-				focused: false,
-				render: () => createRenderFrame(["SELECTOR"]),
-				invalidate: () => {},
-			} satisfies Component & { focused: boolean };
-			prototype.showSelector.call(context, (done) => {
-				close = done;
-				return { component: selector, focus: selector };
-			});
-			await terminal.waitForRender();
-			expect(terminal.getViewport().join("\n")).toContain("SELECTOR");
-			expect(terminal.getViewport().join("\n")).not.toContain("MAIN");
-			expect(selector.focused).toBe(true);
+		const { tui, terminal, access } = await startRecordedMode({ tuiMode: "fullscreen", columns: 80, rows: 20 });
+		expect(access.renderer.getFocusedComponent()).toBe(access.editor);
 
-			close();
-			await terminal.waitForRender();
-			expect(terminal.getViewport().join("\n")).toContain("MAIN");
-			expect(editor.focused).toBe(true);
-		} finally {
-			ui.stop({ preserveScreen: true });
-		}
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		expect(tui.screen()).not.toContain("Type a request or / for commands");
+		expect(access.renderer.getFocusedComponent()).not.toBe(access.editor);
+
+		terminal.sendInput("\x1b");
+		await waitForScreen(tui, "Type a request or / for commands");
+		expect(tui.screen()).not.toContain("Auto-compact");
+		expect(access.renderer.getFocusedComponent()).toBe(access.editor);
 	});
 });
 
@@ -519,51 +324,26 @@ describe("createInteractiveTuiReference", () => {
 
 describe("InteractiveMode right-click paste", () => {
 	it("feeds clipboard text to the focused component as a bracketed paste", async () => {
-		const clipboard = await import("../src/utils/clipboard.ts");
-		const readClipboardText = vi.spyOn(clipboard, "readClipboardText").mockResolvedValue("clipboard text");
-		const handleInput = vi.fn<(data: string) => void>();
-		const target = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
-		const requestRender = vi.fn();
-		const context = {
-			renderer: { getFocusedComponent: () => target },
-			ui: { requestRender },
-		};
-		const prototype = InteractiveMode.prototype as unknown as {
-			handleRightClickPaste(this: typeof context): Promise<void>;
-		};
+		const { tui, access } = await startRecordedMode({ tuiMode: "regular", columns: 80, rows: 20 });
+		vi.mocked(readClipboardText).mockResolvedValue("clipboard text");
 
-		await prototype.handleRightClickPaste.call(context);
+		await access.handleRightClickPaste();
 
-		expect(handleInput).toHaveBeenCalledWith("\x1b[200~clipboard text\x1b[201~");
-		expect(requestRender).toHaveBeenCalledOnce();
-		readClipboardText.mockRestore();
+		await waitForScreen(tui, "clipboard text");
+		expect(access.editor.getText()).toBe("clipboard text");
 	});
 
 	it("falls back to clipboard image paste when clipboard has no text and the editor is focused", async () => {
-		const clipboard = await import("../src/utils/clipboard.ts");
-		const readClipboardText = vi.spyOn(clipboard, "readClipboardText").mockResolvedValue(null);
-		const handleInput = vi.fn<(data: string) => void>();
-		const editor = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
-		const other = { render: () => createRenderFrame([]), invalidate: () => {}, handleInput } satisfies Component;
-		const handleClipboardImagePaste = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
-		let focused: Component = editor;
-		const context = {
-			editor,
-			renderer: { getFocusedComponent: () => focused },
-			ui: { requestRender: vi.fn() },
-			handleClipboardImagePaste,
-		};
-		const prototype = InteractiveMode.prototype as unknown as {
-			handleRightClickPaste(this: typeof context): Promise<void>;
-		};
+		const { tui, access } = await startRecordedMode({ tuiMode: "regular", columns: 80, rows: 20 });
+		vi.mocked(readClipboardText).mockResolvedValue(null);
+		const handleClipboardImagePaste = vi.spyOn(access, "handleClipboardImagePaste").mockResolvedValue(undefined);
 
-		await prototype.handleRightClickPaste.call(context);
+		await access.handleRightClickPaste();
 		expect(handleClipboardImagePaste).toHaveBeenCalledOnce();
-		expect(handleInput).not.toHaveBeenCalled();
 
-		focused = other;
-		await prototype.handleRightClickPaste.call(context);
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		await access.handleRightClickPaste();
 		expect(handleClipboardImagePaste).toHaveBeenCalledOnce();
-		readClipboardText.mockRestore();
 	});
 });

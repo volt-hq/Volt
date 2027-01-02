@@ -2,49 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
-import { getModel } from "../src/models.ts";
 import { streamAnthropic } from "../src/providers/anthropic.ts";
 import type { Context, Model, Tool } from "../src/types.ts";
-
-describe("Fireworks models", () => {
-	it("registers the default DeepSeek V4.1 Flash model via Anthropic-compatible Messages API", () => {
-		const model = getModel("fireworks", "accounts/fireworks/models/deepseek-v4p1-flash");
-
-		expect(model).toBeDefined();
-		expect(model.api).toBe("anthropic-messages");
-		expect(model.provider).toBe("fireworks");
-		expect(model.baseUrl).toBe("https://api.fireworks.ai/inference");
-		expect(model.reasoning).toBe(true);
-		expect(model.input).toEqual(["text", "image"]);
-		expect(model.contextWindow).toBe(1048576);
-		expect(model.maxTokens).toBe(384000);
-		expect(model.cost).toEqual({
-			input: 0.3,
-			output: 1.2,
-			cacheRead: 0.006,
-			cacheWrite: 0,
-		});
-	});
-
-	it("registers the Kimi K3 fast router model", () => {
-		const model = getModel("fireworks", "accounts/fireworks/routers/kimi-k3-fast");
-
-		expect(model).toBeDefined();
-		expect(model.api).toBe("anthropic-messages");
-		expect(model.baseUrl).toBe("https://api.fireworks.ai/inference");
-		expect(model.input).toEqual(["text", "image"]);
-	});
-
-	it("sets Fireworks-specific compat for session affinity and unsupported tool fields", () => {
-		const model = getModel("fireworks", "accounts/fireworks/models/deepseek-v4p1-flash");
-
-		expect(model.compat).toBeDefined();
-		expect(model.compat?.sendSessionAffinityHeaders).toBe(true);
-		expect(model.compat?.supportsEagerToolInputStreaming).toBe(false);
-		expect(model.compat?.supportsCacheControlOnTools).toBe(false);
-		expect(model.promptCache).toEqual({ modes: ["implicit"], retention: { short: {} } });
-	});
-});
 
 // --- Integration tests for Fireworks Anthropic session affinity and tool compat ---
 

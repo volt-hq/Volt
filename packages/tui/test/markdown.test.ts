@@ -374,7 +374,7 @@ describe("Markdown component", () => {
 			);
 		});
 
-		it("should render table with alignment", () => {
+		it("should render GFM tables with alignment markers cleanly", () => {
 			const markdown = new Markdown(
 				`| Left | Center | Right |
 | :--- | :---: | ---: |
@@ -386,14 +386,24 @@ describe("Markdown component", () => {
 			);
 
 			const lines = markdown.render(80).lines;
-			const plainLines = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
-
-			// Check headers
-			assert.ok(plainLines.some((line) => line.includes("Left")));
-			assert.ok(plainLines.some((line) => line.includes("Center")));
-			assert.ok(plainLines.some((line) => line.includes("Right")));
-			// Check content
-			assert.ok(plainLines.some((line) => line.includes("Long text")));
+			const plainLines = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+			const tableRows = plainLines.filter((line) => line.startsWith("│"));
+			assert.strictEqual(tableRows.length, 3, `Expected 3 bordered rows, got:\n${plainLines.join("\n")}`);
+			assert.deepStrictEqual(
+				tableRows.map((row) =>
+					row
+						.split("│")
+						.slice(1, -1)
+						.map((cell) => cell.trim()),
+				),
+				[
+					["Left", "Center", "Right"],
+					["A", "B", "C"],
+					["Long text", "Middle", "End"],
+				],
+			);
+			const rowWidths = new Set(tableRows.map((row) => row.length));
+			assert.strictEqual(rowWidths.size, 1, "All table rows should have identical rendered width");
 		});
 
 		it("should handle tables with varying column widths", () => {
@@ -679,13 +689,16 @@ describe("Markdown component", () => {
 			// Should contain the inline code block
 			assert.ok(joinedOutput.includes("inline code"));
 
-			// The output should have ANSI codes for gray (90) and italic (3)
-			assert.ok(joinedOutput.includes("\x1b[90m"), "Should have gray color code");
-			assert.ok(joinedOutput.includes("\x1b[3m"), "Should have italic code");
-
 			// Verify that inline code is styled (theme uses yellow)
-			const hasCodeColor = joinedOutput.includes("\x1b[33m");
-			assert.ok(hasCodeColor, "Should style inline code");
+			assert.ok(joinedOutput.includes("\x1b[33m"), "Should style inline code");
+
+			// Verify gray + italic are re-applied between inline code and the trailing text
+			const afterCodeIndex = joinedOutput.indexOf("and more text after");
+			assert.ok(afterCodeIndex > 0, "Should contain trailing text after inline code");
+			const codeEndIndex = joinedOutput.indexOf("inline code") + "inline code".length;
+			const between = joinedOutput.slice(codeEndIndex, afterCodeIndex);
+			assert.ok(between.includes("\x1b[90m"), `Should re-apply gray after inline code: ${JSON.stringify(between)}`);
+			assert.ok(between.includes("\x1b[3m"), `Should re-apply italic after inline code: ${JSON.stringify(between)}`);
 		});
 
 		it("should preserve gray italic styling after bold text", () => {
@@ -705,13 +718,21 @@ describe("Markdown component", () => {
 
 			// Should contain bold text
 			assert.ok(joinedOutput.includes("bold text"));
-
-			// The output should have ANSI codes for gray (90) and italic (3)
-			assert.ok(joinedOutput.includes("\x1b[90m"), "Should have gray color code");
-			assert.ok(joinedOutput.includes("\x1b[3m"), "Should have italic code");
-
-			// Should have bold codes (1 or 22 for bold on/off)
 			assert.ok(joinedOutput.includes("\x1b[1m"), "Should have bold code");
+
+			// Verify gray + italic are re-applied (or not reset) for text after bold
+			const afterBoldIndex = joinedOutput.indexOf("and more after");
+			assert.ok(afterBoldIndex > 0, "Should contain trailing text after bold");
+			const boldEndIndex = joinedOutput.indexOf("bold text") + "bold text".length;
+			const between = joinedOutput.slice(boldEndIndex, afterBoldIndex);
+			assert.ok(
+				!between.includes("\x1b[0m") || (between.includes("\x1b[90m") && between.includes("\x1b[3m")),
+				`Should preserve gray italic after bold: ${JSON.stringify(between)}`,
+			);
+			assert.ok(
+				between.includes("\x1b[22m") || between.includes("\x1b[0m"),
+				`Should turn off bold before trailing text: ${JSON.stringify(between)}`,
+			);
 		});
 
 		it("should not leak styles into following lines when rendered in TUI", async () => {
@@ -1102,7 +1123,7 @@ bar`,
 		});
 
 		it("should render inline formatting inside blockquotes and reapply quote styling after", () => {
-			const markdown = new Markdown("> Quote with **bold** and `code`", 0, 0, defaultMarkdownTheme);
+			const markdown = new Markdown("> Quote with **bold** and `code` trailing", 0, 0, defaultMarkdownTheme);
 
 			const lines = markdown.render(80).lines;
 			const plainLines = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
@@ -1113,22 +1134,22 @@ bar`,
 				"Should have quote border",
 			);
 
-			// Content should be preserved
 			const allPlain = plainLines.join(" ");
-			assert.ok(allPlain.includes("Quote with"), "Should preserve 'Quote with'");
-			assert.ok(allPlain.includes("bold"), "Should preserve 'bold'");
-			assert.ok(allPlain.includes("code"), "Should preserve 'code'");
+			assert.ok(allPlain.includes("Quote with bold and code trailing"), `Unexpected plain output: ${allPlain}`);
 
 			const allOutput = lines.join("\n");
-
-			// Should have bold styling (\x1b[1m)
 			assert.ok(allOutput.includes("\x1b[1m"), "Should have bold styling");
-
-			// Should have code styling (yellow = \x1b[33m from defaultMarkdownTheme)
 			assert.ok(allOutput.includes("\x1b[33m"), "Should have code styling (yellow)");
 
-			// Should have italic from quote styling (\x1b[3m)
-			assert.ok(allOutput.includes("\x1b[3m"), "Should have italic from quote styling");
+			// Verify quote italic styling is re-applied after `code` before "trailing"
+			const codeEnd = allOutput.indexOf("code") + "code".length;
+			const trailingIndex = allOutput.indexOf("trailing", codeEnd);
+			assert.ok(trailingIndex > codeEnd, "Should contain trailing text after inline code");
+			const between = allOutput.slice(codeEnd, trailingIndex);
+			assert.ok(
+				between.includes("\x1b[3m"),
+				`Should re-apply quote italic before trailing text: ${JSON.stringify(between)}`,
+			);
 		});
 	});
 

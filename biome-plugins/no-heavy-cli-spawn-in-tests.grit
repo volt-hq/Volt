@@ -1,0 +1,20 @@
+language js
+
+// Spawning the unbundled source CLI (`--conditions=volt-source`) inside Vitest
+// shards cold-boots Node strip-types + Jiti under CI worker contention.
+//
+// Prefer in-process `main()`, `createHostHarness`, `createTuiHarness`, or the
+// pre-built CLI bundle (`runCli` in `test/cli-process.ts`).
+or {
+	`spawnSync($args)`,
+	`execFileSync($args)`,
+	`spawn($args)`,
+	`execFile($args)`
+} where {
+	$args <: some `[$items]`,
+	$items <: some `"--conditions=volt-source"` as $flag,
+	register_diagnostic(
+		span=$flag,
+		message="Avoid spawning the unbundled source CLI (--conditions=volt-source) inside Vitest tests; run in-process via main()/harnesses or use runCli (test/cli-process.ts) for process-boundary checks."
+	)
+}

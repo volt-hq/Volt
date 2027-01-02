@@ -232,7 +232,16 @@ describe("MCP support", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 		tempDirs = [];
+		vi.unstubAllEnvs();
 	});
+
+	/** Point the user shared config at an empty home so the machine's ~/.config/mcp/mcp.json cannot reach these tests. */
+	function isolateMcpHome(): void {
+		const home = makeTempDir();
+		tempDirs.push(home);
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("USERPROFILE", home);
+	}
 
 	it("loads user MCP config while gating project MCP config on project trust", () => {
 		const cwd = makeTempDir();
@@ -286,6 +295,118 @@ describe("MCP support", () => {
 		expect(server.command).toBeUndefined();
 		expect(server.env).toEqual({});
 		expect(server.auth).toBeUndefined();
+	});
+
+	it.each([
+		["an array", []],
+		["a string", "docs"],
+		["null", null],
+		["a number", 1],
+	])("reports a servers value that is %s as an error, keeping settings and other files' servers", (_kind, servers) => {
+		isolateMcpHome();
+		const cwd = makeTempDir();
+		const agentDir = makeTempDir();
+		tempDirs.push(cwd, agentDir);
+		mkdirSync(join(cwd, ".volt"), { recursive: true });
+		const path = join(agentDir, "mcp.json");
+		writeFileSync(path, JSON.stringify({ settings: { maxOutputLines: 25 }, servers }));
+		writeFileSync(join(cwd, ".volt", "mcp.json"), JSON.stringify({ servers: { notes: { command: "notes-mcp" } } }));
+
+		const config = loadMcpConfig({ cwd, agentDir, projectTrusted: true });
+
+		expect(config.settings.maxOutputLines).toBe(25);
+		expect(Object.keys(config.servers)).toEqual(["notes"]);
+		expect(config.diagnostics).toEqual([
+			{
+				severity: "error",
+				message: 'Invalid MCP config: expected "servers" to be an object',
+				path,
+			},
+		]);
+	});
+
+	it("reports non-object server entries as errors and leaves valid, null, and disabled entries and settings alone", () => {
+		isolateMcpHome();
+		const cwd = makeTempDir();
+		const agentDir = makeTempDir();
+		tempDirs.push(cwd, agentDir);
+		mkdirSync(join(cwd, ".volt"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "mcp.json"),
+			JSON.stringify({ servers: { docs: { command: "docs-mcp" }, legacy: { command: "legacy-mcp" } } }),
+		);
+		const projectPath = join(cwd, ".volt", "mcp.json");
+		writeFileSync(
+			projectPath,
+			JSON.stringify({
+				settings: { maxOutputLines: 25 },
+				servers: {
+					docs: { command: "docs-mcp" },
+					legacy: null,
+					broken: "not-a-server",
+					nested: [1],
+					paused: { enabled: false },
+				},
+			}),
+		);
+
+		const config = loadMcpConfig({ cwd, agentDir, projectTrusted: true });
+
+		expect(config.settings.maxOutputLines).toBe(25);
+		expect(Object.keys(config.servers)).toEqual(["docs", "paused"]);
+		expect(config.servers.docs.command).toBe("docs-mcp");
+		expect(config.servers.paused.enabled).toBe(false);
+		expect(config.diagnostics).toEqual([
+			{
+				severity: "error",
+				message: 'MCP server "broken" ignored because it is not an object',
+				path: projectPath,
+				serverId: "broken",
+			},
+			{
+				severity: "error",
+				message: 'MCP server "nested" ignored because it is not an object',
+				path: projectPath,
+				serverId: "nested",
+			},
+		]);
+	});
+
+	it("keeps missing servers, null entries, collisions, and other warnings unchanged", () => {
+		isolateMcpHome();
+		const cwd = makeTempDir();
+		const agentDir = makeTempDir();
+		tempDirs.push(cwd, agentDir);
+		mkdirSync(join(cwd, ".volt"), { recursive: true });
+		writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ settings: { maxOutputLines: 25 } }));
+		const projectPath = join(cwd, ".volt", "mcp.json");
+		writeFileSync(
+			projectPath,
+			JSON.stringify({
+				servers: {
+					gone: null,
+					"a b": { command: "first-mcp" },
+					"a-b": { command: "second-mcp", maxConcurrentCalls: 0 },
+				},
+			}),
+		);
+
+		const config = loadMcpConfig({ cwd, agentDir, projectTrusted: true });
+
+		expect(config.diagnostics.map(({ severity, message }) => ({ severity, message }))).toEqual([
+			{ severity: "warning", message: 'MCP server id "a-b" collides with "a b" after normalization' },
+			{ severity: "warning", message: "MCP server a-b maxConcurrentCalls must be a positive integer; using 4" },
+		]);
+		expect(Object.keys(config.servers)).toEqual(["a-b"]);
+
+		const untrusted = loadMcpConfig({ cwd, agentDir, projectTrusted: false });
+		expect(untrusted.diagnostics).toEqual([
+			{
+				severity: "warning",
+				message: `Ignored project MCP config because project trust is not granted: ${projectPath}`,
+				path: projectPath,
+			},
+		]);
 	});
 
 	it("discovers tools, records calls, and caches oversized outputs", async () => {

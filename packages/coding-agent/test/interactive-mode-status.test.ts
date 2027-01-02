@@ -1,83 +1,51 @@
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
+import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { Resources } from "@hansjm10/volt-protocol";
-import { createRenderFrame, type RenderFrame, setKeybindings } from "@hansjm10/volt-tui";
-import { beforeAll, describe, expect, test, vi } from "vitest";
-import {
-	type Component,
-	Container,
-	type Focusable,
-	type TUI,
-	TuiAltScreen,
-	TuiMainScreen,
-	VStack,
-} from "../../tui/src/index.ts";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
-import type { SourceInfo } from "../src/core/source-info.ts";
+import { type Component, createRenderFrame, type RenderFrame, type TuiMode } from "@hansjm10/volt-tui";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import type { PlanningState } from "../src/core/planning.ts";
 import { getCurrentThemeName, initTheme } from "../src/core/theme/runtime.ts";
-import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import type { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
+import type { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
+import type { PlanDetailsComponent } from "../src/modes/interactive/components/plan-status.ts";
+import { formatLoadedResources } from "../src/modes/interactive/interactive-mode.ts";
+import {
+	choose,
+	createTuiHarness,
+	renderedScreen,
+	type TuiHarness,
+	type TuiModeFixture,
+	waitForScreen,
+} from "./suite/tui-harness.ts";
 
-function renderLastLine(container: { readonly children: readonly Component[] }, width = 120): string {
-	const last = container.children[container.children.length - 1];
-	if (!last) return "";
-	return last.render(width).lines.join("\n");
+interface ModeControl {
+	renderer: { getFocusedComponent(): Component | null };
+	defaultEditor: CustomEditor;
+	planDetails: PlanDetailsComponent | undefined;
+	planInspector: PlanInspectorComponent;
+	handlePlanDetailsAction(action: "close" | "discard"): Promise<void>;
 }
 
-function renderAll(container: { readonly children: readonly Component[] }, width = 120): string {
-	return container.children.flatMap((child) => child.render(width).lines).join("\n");
-}
+const ALT_P = "\x1bp";
+const ESCAPE = "\x1b";
+const CTRL_O = "\x0f";
+const CTRL_T = "\x14";
+const KITTY_ALT_P_PRESS = "\x1b[112;3u";
+const KITTY_ALT_P_RELEASE = "\x1b[112;3:3u";
+const KITTY_CTRL_SHIFT_F = "\x1b[102;6u";
 
-class TestFocusableComponent implements Component, Focusable {
-	focused = false;
-	fullscreenActive = false;
-	selected = false;
-	inputs: string[] = [];
-	private readonly label: string;
-	private text = "";
+const harnesses: TuiHarness[] = [];
 
-	constructor(label: string) {
-		this.label = label;
-	}
+afterEach(async () => {
+	vi.useRealTimers();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	vi.restoreAllMocks();
+});
 
-	handleInput(data: string): void {
-		this.inputs.push(data);
-	}
-
-	getText(): string {
-		return this.text;
-	}
-
-	setText(text: string): void {
-		this.text = text;
-	}
-
-	setFullscreenActive(active: boolean): void {
-		this.fullscreenActive = active;
-	}
-
-	setSelected(selected: boolean): void {
-		this.selected = selected;
-	}
-
-	setPlanning(): void {}
-
-	render(): RenderFrame {
-		return createRenderFrame([this.label]);
-	}
-
-	invalidate(): void {}
-}
-
-async function flushTui(tui: TUI, terminal: VirtualTerminal): Promise<void> {
-	tui.requestRender(true);
-	await Promise.resolve();
-	await terminal.waitForRender();
-}
-
-function normalizeRenderedOutput(container: { readonly children: readonly Component[] }, width = 220): string {
-	return renderAll(container, width)
+function normalizeAnsi(text: string): string {
+	return text
 		.replace(/\u001b\[[0-9;]*m/g, "")
 		.replace(/\\/g, "/")
 		.split("\n")
@@ -86,1364 +54,730 @@ function normalizeRenderedOutput(container: { readonly children: readonly Compon
 		.trim();
 }
 
-type ExtensionFixture = {
-	path: string;
-	sourceInfo?: SourceInfo;
-};
+function controlOf(tui: TuiModeFixture): ModeControl {
+	return tui.mode as unknown as ModeControl;
+}
 
-describe("InteractiveMode.showStatus", () => {
-	beforeAll(() => {
-		// showStatus uses the global theme instance
-		initTheme("dark");
+async function seedPlan(
+	harness: TuiHarness,
+	phase: "draft" | "ready" | "active" | "completed" | "handed_off",
+	id = "plan-1",
+): Promise<void> {
+	const session = harness.startup.session;
+	const state: PlanningState = {
+		mode: phase === "draft" || phase === "ready" ? "plan" : "build",
+		plan: {
+			id,
+			revision: 7,
+			phase,
+			title: "Test plan",
+			summary: "Summary",
+			steps: [
+				{
+					id: "step-1",
+					text: "First step",
+					status: phase === "completed" ? "completed" : phase === "active" ? "in_progress" : "pending",
+				},
+			],
+			...(phase === "active" || phase === "completed" || phase === "handed_off"
+				? {
+						execution: {
+							id: "exec-1",
+							approvedRevision: 7,
+							strategy: "retain_context",
+							sourceSessionId: session.sessionId,
+							targetSessionId: session.sessionId,
+						},
+					}
+				: {}),
+		},
+	};
+	await session.sessionWriter.appendPlanningState(state);
+}
+
+async function startPlanMode(
+	options: {
+		phase?: "draft" | "ready" | "active" | "completed" | "handed_off";
+		tuiMode?: TuiMode;
+		columns?: number;
+		rows?: number;
+		keybindings?: Record<string, string>;
+	} = {},
+): Promise<{ harness: TuiHarness; tui: TuiModeFixture; control: ModeControl }> {
+	const harness = await createTuiHarness({ globalSettings: { theme: "dark", quietStartup: true } });
+	harnesses.push(harness);
+	if (options.keybindings) {
+		writeFileSync(path.join(harness.tempDir, "keybindings.json"), JSON.stringify(options.keybindings));
+	}
+	if (options.phase) {
+		await seedPlan(harness, options.phase);
+	}
+	const tui = await harness.startMode({
+		tuiMode: options.tuiMode ?? "regular",
+		columns: options.columns ?? 160,
+		rows: options.rows ?? 36,
 	});
+	if (options.phase) {
+		await vi.waitFor(() => expect(tui.store.state.planning?.plan?.phase).toBe(options.phase), { timeout: 5_000 });
+		await renderedScreen(tui);
+	}
+	return { harness, tui, control: controlOf(tui) };
+}
 
-	test("coalesces immediately-sequential status messages", () => {
-		const fakeThis: any = {
-			chatContainer: new TranscriptRows(new Container()),
-			ui: { requestRender: vi.fn() },
-			lastStatusSpacer: undefined,
-			lastStatusText: undefined,
-		};
+describe("InteractiveMode status messages", () => {
+	test("coalesces back-to-back status lines and appends a new one after chat output", async () => {
+		const harness = await createTuiHarness({
+			globalSettings: { theme: "dark", quietStartup: true },
+			responses: ["first reply"],
+		});
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
 
-		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_ONE");
-		expect(fakeThis.chatContainer.children).toHaveLength(2);
-		expect(renderLastLine(fakeThis.chatContainer)).toContain("STATUS_ONE");
+		await tui.submit("/plan-close");
+		await waitForScreen(tui, "No plan to close");
 
-		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_TWO");
-		// second status updates the previous line instead of appending
-		expect(fakeThis.chatContainer.children).toHaveLength(2);
-		expect(renderLastLine(fakeThis.chatContainer)).toContain("STATUS_TWO");
-		expect(renderLastLine(fakeThis.chatContainer)).not.toContain("STATUS_ONE");
-	});
+		tui.terminal.sendInput(CTRL_T);
+		const afterCoalesce = await waitForScreen(tui, "Thinking blocks: hidden");
+		expect(afterCoalesce).not.toContain("No plan to close");
 
-	test("appends a new status line if something else was added in between", () => {
-		const fakeThis: any = {
-			chatContainer: new TranscriptRows(new Container()),
-			ui: { requestRender: vi.fn() },
-			lastStatusSpacer: undefined,
-			lastStatusText: undefined,
-		};
+		await tui.submit("hello");
+		await waitForScreen(tui, "first reply");
 
-		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_ONE");
-		expect(fakeThis.chatContainer.children).toHaveLength(2);
-
-		// Something else gets added to the chat in between status updates
-		fakeThis.chatContainer.addChild({ render: () => createRenderFrame(["OTHER"]), invalidate: () => {} });
-		expect(fakeThis.chatContainer.children).toHaveLength(3);
-
-		(InteractiveMode as any).prototype.showStatus.call(fakeThis, "STATUS_TWO");
-		// adds spacer + text
-		expect(fakeThis.chatContainer.children).toHaveLength(5);
-		expect(renderLastLine(fakeThis.chatContainer)).toContain("STATUS_TWO");
+		await tui.submit("/plan-close");
+		const afterMessage = await waitForScreen(tui, "first reply", "No plan to close");
+		expect(afterMessage).toContain("Thinking blocks: hidden");
 	});
 });
 
-describe("InteractiveMode.scheduleWorkSummary", () => {
-	const now = Date.UTC(2026, 8, 23, 20, 30, 0);
+describe("InteractiveMode work summary", () => {
+	const startTime = Date.UTC(2026, 8, 23, 20, 26, 48);
 
-	beforeAll(() => {
-		initTheme("dark");
+	test("records work duration and finish time after a minute idle", async () => {
+		const harness = await createTuiHarness({ globalSettings: { theme: "dark", quietStartup: true } });
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
+
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: startTime });
+		harness.faux.setResponses([
+			() => {
+				vi.setSystemTime(startTime + 192_000);
+				return fauxAssistantMessage("done work");
+			},
+		]);
+
+		await tui.submit("run task");
+		await harness.startup.session.waitForIdle();
+		await tui.store.client.caughtUp();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(tui.screen()).toContain("done work");
+
+		await vi.advanceTimersByTimeAsync(59_899);
+		expect(tui.screen()).not.toContain("Worked for");
+
+		await vi.advanceTimersByTimeAsync(1);
+		tui.ui.requestRender();
+		await vi.advanceTimersByTimeAsync(50);
+		const doneAt = new Date(startTime + 192_000).toLocaleTimeString(undefined, {
+			hour: "numeric",
+			minute: "2-digit",
+		});
+		expect(tui.screen()).toContain(`Worked for 3m 12s · done ${doneAt}`);
 	});
 
-	function createFakeThis(summary: { startedAt: number; aborted: boolean } | undefined) {
-		return {
-			workSummary: summary,
-			workSummaryTimer: undefined,
-			shutdownRequested: false,
-			isShuttingDown: false,
-			// The store's run phase: a run or compaction keeps the summary from showing.
-			store: { phase: undefined as Record<string, unknown> | undefined },
-			chatContainer: new TranscriptRows(new Container()),
-			ui: { requestRender: vi.fn() },
-			clearWorkSummaryTimer: (InteractiveMode as any).prototype.clearWorkSummaryTimer,
-			runActive: (InteractiveMode as any).prototype.runActive,
-		};
-	}
+	test("skips aborted runs and runs superseded by new work", async () => {
+		const harness = await createTuiHarness({ globalSettings: { theme: "dark", quietStartup: true } });
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
 
-	function schedule(fakeThis: ReturnType<typeof createFakeThis>): void {
-		(InteractiveMode as any).prototype.scheduleWorkSummary.call(fakeThis);
-	}
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: startTime });
+		const secondGate = Promise.withResolvers<void>();
+		const secondStarted = Promise.withResolvers<void>();
+		harness.faux.setResponses([
+			() => {
+				vi.setSystemTime(startTime + 5_000);
+				return fauxAssistantMessage("first reply");
+			},
+			async () => {
+				secondStarted.resolve();
+				await secondGate.promise;
+				return fauxAssistantMessage("second reply");
+			},
+		]);
 
-	test("records work duration and finish time after a minute idle", () => {
-		vi.useFakeTimers({ now });
-		try {
-			const fakeThis = createFakeThis({ startedAt: now - 192_000, aborted: false });
-			schedule(fakeThis);
-			expect(fakeThis.workSummary).toBeUndefined();
+		await tui.submit("first");
+		await harness.startup.session.waitForIdle();
+		await tui.store.client.caughtUp();
 
-			vi.advanceTimersByTime(59_999);
-			expect(fakeThis.chatContainer.children).toHaveLength(0);
-			vi.advanceTimersByTime(1);
+		// Start a second run after 30s (superseding the first summary) and abort it with Escape.
+		await vi.advanceTimersByTimeAsync(30_000);
+		const secondRun = tui.submit("second");
+		await secondStarted.promise;
+		await tui.store.client.caughtUp();
+		tui.terminal.sendInput(ESCAPE);
+		secondGate.resolve();
+		await secondRun;
+		await harness.startup.session.waitForIdle();
+		await tui.store.client.caughtUp();
 
-			const doneAt = new Date(now).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-			expect(normalizeRenderedOutput(fakeThis.chatContainer)).toBe(`Worked for 3m 12s · done ${doneAt}`);
-			expect(fakeThis.ui.requestRender).toHaveBeenCalledTimes(1);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	test("skips aborted operations and operations superseded by new work", () => {
-		vi.useFakeTimers({ now });
-		try {
-			const aborted = createFakeThis({ startedAt: now - 5_000, aborted: true });
-			schedule(aborted);
-
-			const superseded = createFakeThis({ startedAt: now - 5_000, aborted: false });
-			schedule(superseded);
-			vi.advanceTimersByTime(30_000);
-			superseded.clearWorkSummaryTimer();
-
-			const busy = createFakeThis({ startedAt: now - 5_000, aborted: false });
-			schedule(busy);
-			busy.store.phase = { busy: true, operation: "compaction", compaction: { reason: "manual", startedAt: 0 } };
-
-			const empty = createFakeThis(undefined);
-			schedule(empty);
-
-			vi.advanceTimersByTime(120_000);
-			for (const fakeThis of [aborted, superseded, busy, empty]) {
-				expect(fakeThis.chatContainer.children).toHaveLength(0);
-			}
-		} finally {
-			vi.useRealTimers();
-		}
+		await vi.advanceTimersByTimeAsync(120_000);
+		tui.ui.requestRender();
+		await vi.advanceTimersByTimeAsync(50);
+		expect(tui.screen()).not.toContain("Worked for");
 	});
 });
 
-describe("InteractiveMode.setToolsExpanded", () => {
-	test("applies expansion state to the active header and chat entries", () => {
-		const header = { setExpanded: vi.fn() };
-		const chatChild = { setExpanded: vi.fn() };
-		const fakeThis: any = {
-			toolOutputExpanded: false,
-			builtInHeader: header,
-			chatContainer: { children: [chatChild], recutCommitPoint: vi.fn(), markAllDirty: vi.fn() },
-			ui: { requestRender: vi.fn() },
-		};
+describe("InteractiveMode tool and resource expansion", () => {
+	test("toggles resource listing expansion with Ctrl+O", async () => {
+		const harness = await createTuiHarness({ globalSettings: { theme: "dark", quietStartup: false } });
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 120, rows: 30 });
 
-		(InteractiveMode as any).prototype.setToolsExpanded.call(fakeThis, true);
+		const collapsed = await waitForScreen(tui, "RESOURCES  1 extension");
+		expect(collapsed).not.toContain("EXTENSIONS");
 
-		expect(fakeThis.toolOutputExpanded).toBe(true);
-		expect(header.setExpanded).toHaveBeenCalledWith(true);
-		expect(chatChild.setExpanded).toHaveBeenCalledWith(true);
-		// Regular mode cuts a partly committed row afresh at the new expansion.
-		expect(fakeThis.chatContainer.recutCommitPoint).toHaveBeenCalledTimes(1);
-		// Fullscreen measures every row again at the new expansion.
-		expect(fakeThis.chatContainer.markAllDirty).toHaveBeenCalledTimes(1);
-		expect(fakeThis.ui.requestRender).toHaveBeenCalledTimes(1);
+		tui.terminal.sendInput(CTRL_O);
+		await waitForScreen(tui, "EXTENSIONS");
+
+		tui.terminal.sendInput(CTRL_O);
+		const recollapsed = await waitForScreen(tui, "RESOURCES  1 extension");
+		expect(recollapsed).not.toContain("EXTENSIONS");
 	});
 });
 
 describe("InteractiveMode themes extensions ask for", () => {
-	/** The TUI's theme state as `applyExtensionTheme` and `applyConfiguredTheme` read it. */
-	function themeState(localThemeOverride = false) {
-		const settingsManager = { getTheme: vi.fn(() => "dark"), setTheme: vi.fn() };
-		const mode = InteractiveMode.prototype as any;
-		const fakeThis: any = {
-			settingsManager,
-			localThemeOverride,
-			extensionTheme: undefined,
-			ui: { invalidate: vi.fn(), requestRender: vi.fn() },
-			updateEditorBorderColor: vi.fn(),
-			applyConfiguredTheme: mode.applyConfiguredTheme,
-		};
-		return { fakeThis, settingsManager, apply: (name: string) => mode.applyExtensionTheme.call(fakeThis, name) };
-	}
+	test("shows the theme without saving it, and keeps it across a new session", async () => {
+		const harness = await createTuiHarness({
+			globalSettings: { theme: "dark", quietStartup: true },
+			extension: (volt) => {
+				volt.registerCommand("set-ext-theme", {
+					handler: async (args, ctx) => {
+						ctx.ui.setTheme(args.trim());
+					},
+				});
+			},
+		});
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
+		expect(getCurrentThemeName()).toBe("dark");
 
-	test("shows the theme without saving it, and keeps it when the configured theme applies again", () => {
-		initTheme("dark");
-		const { fakeThis, settingsManager, apply } = themeState();
-		apply("light");
-		expect(getCurrentThemeName()).toBe("light");
-		expect(settingsManager.setTheme).not.toHaveBeenCalled();
-		expect(fakeThis.ui.requestRender).toHaveBeenCalled();
-		// A conversation shown afresh applies the TUI's theme again: the extension's still wins over the settings'.
-		(InteractiveMode.prototype as any).applyConfiguredTheme.call(fakeThis);
+		await tui.submit("/set-ext-theme light");
+		await vi.waitFor(() => expect(getCurrentThemeName()).toBe("light"), { timeout: 5_000 });
+		const saved = JSON.parse(readFileSync(path.join(harness.tempDir, "settings.json"), "utf8")) as {
+			theme?: string;
+		};
+		expect(saved.theme).toBe("dark");
+
+		const other = await harness.storeSession("other");
+		expect(await tui.resume(other)).toMatchObject({ cancelled: false });
 		expect(getCurrentThemeName()).toBe("light");
 	});
 
-	test("keeps a theme the user picked in this TUI", () => {
-		initTheme("dark");
-		const { apply } = themeState(true);
-		apply("light");
+	test("keeps a theme the user picked in this TUI", async () => {
+		const harness = await createTuiHarness({
+			globalSettings: { theme: "dark", quietStartup: true },
+			extension: (volt) => {
+				volt.registerCommand("set-ext-theme", {
+					handler: async (args, ctx) => {
+						ctx.ui.setTheme(args.trim());
+					},
+				});
+			},
+		});
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
+
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		tui.terminal.sendInput("Theme");
+		await waitForScreen(tui, "Theme");
+		tui.terminal.sendInput("\r");
+		await choose(tui, "dark");
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, "ASK VOLT");
+
+		await tui.submit("/set-ext-theme light");
+		await renderedScreen(tui);
 		expect(getCurrentThemeName()).toBe("dark");
 	});
 
-	test("keeps the current theme for a theme the TUI does not have", () => {
-		initTheme("light");
-		const { fakeThis, apply } = themeState();
-		fakeThis.settingsManager.getTheme = vi.fn(() => "light");
-		apply("__missing_theme__");
+	test("keeps the current theme for a theme the TUI does not have", async () => {
+		const harness = await createTuiHarness({
+			globalSettings: { theme: "light", quietStartup: true },
+			extension: (volt) => {
+				volt.registerCommand("set-ext-theme", {
+					handler: async (args, ctx) => {
+						ctx.ui.setTheme(args.trim());
+					},
+				});
+			},
+		});
+		harnesses.push(harness);
+		const tui = await harness.startMode({ columns: 100, rows: 30 });
+		expect(getCurrentThemeName()).toBe("light");
+
+		await tui.submit("/set-ext-theme __missing_theme__");
+		await renderedScreen(tui);
 		expect(getCurrentThemeName()).toBe("light");
 	});
 });
 
 describe("InteractiveMode plan pane integration", () => {
-	beforeAll(() => {
-		setKeybindings(new KeybindingsManager());
-	});
+	test("routes a customized pane key before editor input", async () => {
+		const { tui, control } = await startPlanMode({
+			phase: "active",
+			keybindings: { "app.plan.togglePane": "alt+x" },
+		});
 
-	test("routes a customized pane key before default and extension-derived editor input", () => {
-		let listener: ((data: string) => { consume?: boolean } | undefined) | undefined;
-		const togglePlanPaneFocus = vi.fn();
-		const editor = new TestFocusableComponent("EDITOR");
-		const editorContainer = new Container();
-		editorContainer.addChild(editor);
-		const conversationView = {};
-		const fakeThis = {
-			activeView: conversationView,
-			conversationView,
-			keybindings: new KeybindingsManager({ "app.plan.togglePane": "alt+x" }),
-			ui: {
-				addInputListener: vi.fn((next: typeof listener) => {
-					listener = next;
-					return () => undefined;
-				}),
-				getFocusedComponent: () => editor,
-			},
-			editorContainer,
-			planDetails: undefined,
-			planInspector: new TestFocusableComponent("PLAN_INSPECTOR"),
-			planPaneInputUnsubscribe: undefined,
-			togglePlanPaneFocus,
-		};
-
-		(InteractiveMode as any).prototype.setupPlanPaneInputRouting.call(fakeThis);
-
-		expect(listener?.("\x1bx")).toEqual({ consume: true });
-		expect(togglePlanPaneFocus).toHaveBeenCalledTimes(1);
+		tui.terminal.sendInput("\x1bx");
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
+		expect(control.defaultEditor.getText()).toBe("");
 	});
 
 	test("handles a Kitty pane shortcut without retriggering on release", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const extensionEditor = new TestFocusableComponent("EXTENSION_EDITOR");
-		const root = new Container();
-		root.addChild(extensionEditor);
-		const togglePlanPaneFocus = vi.fn();
-		const conversationView = {};
-		const fakeThis = {
-			activeView: conversationView,
-			conversationView,
-			keybindings: new KeybindingsManager(),
-			ui,
-			editorContainer: root,
-			planDetails: undefined,
-			planInspector: new TestFocusableComponent("PLAN_INSPECTOR"),
-			planPaneInputUnsubscribe: undefined,
-			togglePlanPaneFocus,
-		};
-		(InteractiveMode as any).prototype.setupPlanPaneInputRouting.call(fakeThis);
-		ui.addChild(root);
-		ui.setFocus(extensionEditor);
-		ui.start();
-		try {
-			terminal.sendInput("\x1b[112;3u");
-			await flushTui(ui, terminal);
-			expect(togglePlanPaneFocus).toHaveBeenCalledTimes(1);
-			expect(extensionEditor.inputs).toEqual([]);
+		const { tui, control } = await startPlanMode({ phase: "active" });
 
-			terminal.sendInput("\x1b[112;3:3u");
-			await flushTui(ui, terminal);
-			expect(togglePlanPaneFocus).toHaveBeenCalledTimes(1);
-			expect(extensionEditor.inputs).toEqual([]);
-		} finally {
-			ui.stop();
-		}
+		tui.terminal.sendInput(KITTY_ALT_P_PRESS);
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
+
+		tui.terminal.sendInput(KITTY_ALT_P_RELEASE);
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
+		expect(control.defaultEditor.getText()).toBe("");
 	});
 
 	test("leaves the pane shortcut and ready autofocus with a focused overlay", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const editor = new TestFocusableComponent("EDITOR");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const overlay = new TestFocusableComponent("CAPTURING_OVERLAY");
-		const editorContainer = new Container();
-		editorContainer.addChild(editor);
-		const root = new Container();
-		root.addChild(editorContainer);
-		root.addChild(inspector);
-		ui.addChild(root);
-		ui.setFocus(editor);
-		const togglePlanPaneFocus = vi.fn();
-		const conversationView = {};
-		const fakeThis = {
-			activeView: conversationView,
-			conversationView,
-			keybindings: new KeybindingsManager({ "app.plan.togglePane": "alt+x" }),
-			ui,
-			editorContainer,
-			fullscreenTranscript: { setPrimary: vi.fn() },
-			planDetails: undefined,
-			planPaneInputUnsubscribe: undefined,
-			togglePlanPaneFocus,
-			mainView: { isTerminalSplit: () => true },
-			planInspector: inspector,
-			planPaneReturnFocus: undefined,
-			getConversationFocusTarget: () => editor,
-			showMainTab: vi.fn(),
-			updateEditorBorderColor: vi.fn(),
+		const { harness, tui, control } = await startPlanMode({ phase: "draft" });
+		const overlayInputs: string[] = [];
+		const overlay: Component & { focused: boolean } = {
+			focused: false,
+			handleInput: (data) => overlayInputs.push(data),
+			render: (): RenderFrame => createRenderFrame(["CAPTURING_OVERLAY"]),
+			invalidate: () => {},
 		};
-		(
-			InteractiveMode as unknown as {
-				prototype: {
-					setupPlanPaneInputRouting: (this: typeof fakeThis) => void;
-					focusPlanInspector: (this: typeof fakeThis) => void;
-				};
-			}
-		).prototype.setupPlanPaneInputRouting.call(fakeThis);
-		ui.showOverlay(overlay);
-		ui.start();
-		try {
-			terminal.sendInput("\x1bx");
-			await flushTui(ui, terminal);
-			expect(togglePlanPaneFocus).not.toHaveBeenCalled();
-			expect(overlay.inputs).toEqual(["\x1bx"]);
+		const handle = tui.ui.showOverlay(overlay);
+		await renderedScreen(tui);
 
-			(
-				InteractiveMode as unknown as {
-					prototype: { focusPlanInspector: (this: typeof fakeThis) => void };
-				}
-			).prototype.focusPlanInspector.call(fakeThis);
-			expect(overlay.focused).toBe(true);
-			expect(inspector.focused).toBe(false);
-			terminal.sendInput("\r");
-			await flushTui(ui, terminal);
-			expect(overlay.inputs).toEqual(["\x1bx", "\r"]);
-			expect(inspector.inputs).toEqual([]);
-		} finally {
-			ui.stop();
-		}
+		tui.terminal.sendInput(ALT_P);
+		await renderedScreen(tui);
+		expect(overlayInputs).toEqual([ALT_P]);
+		expect(control.renderer.getFocusedComponent()).toBe(overlay);
+
+		await seedPlan(harness, "ready");
+		await vi.waitFor(() => expect(tui.store.state.planning?.plan?.phase).toBe("ready"), { timeout: 5_000 });
+		await renderedScreen(tui);
+		expect(overlay.focused).toBe(true);
+		expect(control.renderer.getFocusedComponent()).toBe(overlay);
+
+		tui.terminal.sendInput("\r");
+		await renderedScreen(tui);
+		expect(overlayInputs).toEqual([ALT_P, "\r"]);
+		handle.hide();
 	});
 
-	test("does not steal focus from a dedicated custom UI", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const editor = new TestFocusableComponent("EDITOR");
-		const custom = new TestFocusableComponent("CUSTOM");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const editorContainer = new Container();
-		editorContainer.addChild(editor);
-		ui.addChild(custom);
-		ui.setFocus(custom);
-		const conversationView = {};
-		const fakeThis = {
-			activeView: {},
-			conversationView,
-			editor,
-			editorContainer,
-			fullscreenTranscript: { setPrimary: vi.fn() },
-			mainView: { isTerminalSplit: () => true },
-			planDetails: undefined,
-			planInspector: inspector,
-			planPaneReturnFocus: undefined,
-			planning: () => ({ plan: { phase: "active" } }),
-			ui,
-		};
-		ui.start();
-		try {
-			await flushTui(ui, terminal);
-			(InteractiveMode as any).prototype.focusPlanInspector.call(fakeThis);
-			expect(custom.focused).toBe(true);
-			expect(inspector.focused).toBe(false);
-		} finally {
-			ui.stop();
-		}
-	});
+	test("does not steal focus from a dedicated view when a ready plan arrives", async () => {
+		const { harness, tui, control } = await startPlanMode({ phase: "draft" });
+		await tui.submit("/settings");
+		await waitForScreen(tui, "Auto-compact");
+		const settingsFocus = control.renderer.getFocusedComponent();
 
-	test("moves focus from compact Plan Details to the inspector when the split appears", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const planDetails = new TestFocusableComponent("PLAN_DETAILS");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const detailsContainer = new Container();
-		detailsContainer.addChild(planDetails);
-		const root = new Container();
-		root.addChild(detailsContainer);
-		root.addChild(inspector);
-		ui.addChild(root);
-		ui.setFocus(planDetails);
-		const fakeThis = {
-			ui,
-			planDetails,
-			planInspector: inspector,
-			closePlanDetails: vi.fn(() => detailsContainer.clear()),
-			focusPlanInspector: vi.fn(() => ui.setFocus(inspector)),
-			focusConversation: vi.fn(),
-			showPlanDetails: vi.fn(),
-			planning: () => ({ mode: "build", plan: { phase: "active" } }),
-		};
-		ui.start();
-		try {
-			(
-				InteractiveMode as unknown as {
-					prototype: {
-						handlePlanSplitChange: (this: typeof fakeThis, split: boolean) => void;
-					};
-				}
-			).prototype.handlePlanSplitChange.call(fakeThis, true);
-			terminal.sendInput("x");
-			await flushTui(ui, terminal);
-			expect(detailsContainer.children).toEqual([]);
-			expect(planDetails.focused).toBe(false);
-			expect(inspector.focused).toBe(true);
-			expect(planDetails.inputs).toEqual([]);
-			expect(inspector.inputs).toEqual(["x"]);
-		} finally {
-			ui.stop();
-		}
-	});
-
-	test("restores conversation focus before replacing compact details with the split", () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const editor = new TestFocusableComponent("EDITOR");
-		const details = new TestFocusableComponent("PLAN_DETAILS");
-		const transcript = Object.assign(new TestFocusableComponent("TRANSCRIPT"), { setPrimary: vi.fn() });
-		const detailsContainer = new Container();
-		detailsContainer.addChild(details);
-		const flexibleSlot = new VStack([details]);
-		const conversationView = {};
-		const fakeThis = {
-			activeView: conversationView,
-			conversationView,
-			editor,
-			fullscreenFlexibleSlot: flexibleSlot,
-			fullscreenTranscript: transcript,
-			getConversationFocusTarget: () => editor,
-			planDetails: details,
-			planDetailsContainer: detailsContainer,
-			planStatus: new TestFocusableComponent("PLAN_STATUS"),
-			planStatusContainer: new Container(),
-			ui,
-			showMainTab: vi.fn(),
-			updateEditorBorderColor: vi.fn(),
-		};
-		ui.addChild(detailsContainer);
-		ui.setFocus(details);
-
-		(InteractiveMode as any).prototype.closePlanDetails.call(fakeThis, { focusConversation: false });
-
-		expect(ui.getFocusedComponent()).toBe(editor);
-		expect(fakeThis.planDetails).toBeUndefined();
-		expect(flexibleSlot.children).toEqual([transcript]);
-	});
-
-	test("recovers conversation focus when a resize removes the split", () => {
-		const focusConversation = vi.fn();
-		const fakeThis = {
-			ui: { mode: "regular" },
-			fullscreenTranscript: { setPrimary: vi.fn() },
-			planInspector: { focused: true, setFullscreenActive: vi.fn() },
-			planDetails: undefined,
-			planning: () => ({ mode: "build", plan: null }),
-			focusConversation,
-			showPlanDetails: vi.fn(),
-		};
-
-		(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
-
-		expect(focusConversation).toHaveBeenCalledTimes(1);
-	});
-
-	test("repaints the main screen alone for every split change", () => {
-		const mainScreen = new TuiMainScreen(new VirtualTerminal(160, 30));
-		const resetViewport = vi.spyOn(mainScreen, "resetViewportOnNextRender");
-		const fullscreen = new TuiAltScreen(new VirtualTerminal(160, 30), false, "/tmp", { mouse: false });
-		for (const [renderer, repaints] of [
-			[mainScreen, 1],
-			[fullscreen, 0],
-		] as const) {
-			for (const split of [true, false]) {
-				resetViewport.mockClear();
-				(InteractiveMode as any).prototype.handlePlanSplitChange.call(
-					{
-						ui: renderer,
-						renderer,
-						fullscreenTranscript: { setPrimary: vi.fn() },
-						planInspector: { setFullscreenActive: vi.fn() },
-						planDetails: undefined,
-						planning: () => ({ mode: "build", plan: { phase: "active" } }),
-						focusConversation: vi.fn(),
-					},
-					split,
-				);
-				expect(resetViewport).toHaveBeenCalledTimes(repaints);
-			}
-		}
+		await seedPlan(harness, "ready");
+		await vi.waitFor(() => expect(tui.store.state.planning?.plan?.phase).toBe("ready"), { timeout: 5_000 });
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(settingsFocus);
+		expect(control.renderer.getFocusedComponent()).not.toBe(control.planInspector);
 	});
 
 	test("restores search focus to the inspector when a resize replaces compact Plan Details", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
-		const editor = new TestFocusableComponent("EDITOR");
-		const planDetails = new TestFocusableComponent("PLAN_DETAILS");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const transcript = Object.assign(new TestFocusableComponent("TRANSCRIPT"), { setPrimary: vi.fn() });
-		const editorContainer = new Container();
-		const detailsContainer = new Container();
-		const root = new Container();
-		editorContainer.addChild(editor);
-		detailsContainer.addChild(planDetails);
-		root.addChild(transcript);
-		root.addChild(detailsContainer);
-		root.addChild(inspector);
-		root.addChild(editorContainer);
-		ui.addChild(root);
-		ui.setLayoutRoot(root);
-		ui.setFocus(planDetails);
-		const conversationView = {};
-		const fakeThis: any = {
-			activeView: conversationView,
-			conversationView,
-			editor,
-			editorContainer,
-			fullscreenFlexibleSlot: new VStack([planDetails]),
-			fullscreenTranscript: transcript,
-			mainView: { isTerminalSplit: () => true },
-			planDetails,
-			planDetailsContainer: detailsContainer,
-			planInspector: inspector,
-			planPaneReturnFocus: undefined,
-			planStatus: new TestFocusableComponent("PLAN_STATUS"),
-			planStatusContainer: new Container(),
-			renderer: ui,
-			planning: () => ({ mode: "build", plan: { phase: "active" } }),
-			ui,
-			showMainTab: vi.fn(),
-			updateEditorBorderColor: vi.fn(),
-		};
-		fakeThis.getConversationFocusTarget = () =>
-			(InteractiveMode as any).prototype.getConversationFocusTarget.call(fakeThis);
-		fakeThis.focusPlanInspector = () => (InteractiveMode as any).prototype.focusPlanInspector.call(fakeThis);
-		fakeThis.focusConversation = (onlyFromPlanInspector?: boolean) =>
-			(InteractiveMode as any).prototype.focusConversation.call(fakeThis, onlyFromPlanInspector);
-		fakeThis.closePlanDetails = (options?: { focusConversation?: boolean }) =>
-			(InteractiveMode as any).prototype.closePlanDetails.call(fakeThis, options);
+		const { tui, control } = await startPlanMode({ phase: "active", tuiMode: "fullscreen", columns: 100, rows: 30 });
+		tui.terminal.sendInput(ALT_P);
+		await waitForScreen(tui, "── ⠭⠭ PLAN · EXECUTING ─");
+		expect(control.renderer.getFocusedComponent()).toBe(control.planDetails);
 
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			terminal.sendInput("\x1b[102;6u");
-			await terminal.waitForRender();
-			expect(planDetails.focused).toBe(false);
+		tui.terminal.sendInput(KITTY_CTRL_SHIFT_F);
+		await waitForScreen(tui, "Find transcript");
+		expect(control.renderer.getFocusedComponent()).not.toBe(control.planDetails);
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, true);
-			await flushTui(ui, terminal);
-			expect(detailsContainer.children).toEqual([]);
-			expect(inspector.focused).toBe(false);
-			expect(inspector.selected).toBe(true);
+		tui.terminal.resize(160, 30);
+		await vi.waitFor(() => expect(control.planDetails).toBeUndefined(), { timeout: 5_000 });
+		expect(control.renderer.getFocusedComponent()).not.toBe(control.planInspector);
 
-			terminal.sendInput("\x1b");
-			await terminal.waitForRender();
-			terminal.sendInput("x");
-			await terminal.waitForRender();
-			expect(inspector.focused).toBe(true);
-			expect(inspector.inputs).toEqual(["x"]);
-			expect(planDetails.inputs).toEqual([]);
-			expect(editor.inputs).toEqual([]);
-		} finally {
-			ui.stop({ preserveScreen: true });
-		}
+		tui.terminal.sendInput(ESCAPE);
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 	});
 
-	test("retargets overlay restoration when planning state replaces compact Plan Details", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const editor = new TestFocusableComponent("EDITOR");
-		const planDetails = new TestFocusableComponent("PLAN_DETAILS");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const overlay = new TestFocusableComponent("OVERLAY");
-		const transcript = Object.assign(new TestFocusableComponent("TRANSCRIPT"), { setPrimary: vi.fn() });
-		const editorContainer = new Container();
-		const detailsContainer = new Container();
-		const root = new Container();
-		editorContainer.addChild(editor);
-		detailsContainer.addChild(planDetails);
-		root.addChild(transcript);
-		root.addChild(detailsContainer);
-		root.addChild(inspector);
-		root.addChild(editorContainer);
-		ui.addChild(root);
-		ui.setFocus(planDetails);
-		const overlayHandle = ui.showOverlay(overlay);
-		const conversationView = {};
-		const planning = { mode: "build", plan: { phase: "active" } };
-		const fakeThis: any = {
-			activeView: conversationView,
-			conversationView,
-			editor,
-			editorContainer,
-			fullscreenFlexibleSlot: new VStack([planDetails]),
-			fullscreenTranscript: transcript,
-			mainView: { isTerminalSplit: () => true, setPlanning: vi.fn() },
-			planDetails,
-			planDetailsContainer: detailsContainer,
-			planInspector: inspector,
-			planPaneReturnFocus: undefined,
-			planStatus: { setPlanning: vi.fn() },
-			planStatusContainer: new Container(),
-			readyPlanFocusKey: undefined,
-			renderer: ui,
-			planning: () => planning,
-			ui,
-			showMainTab: vi.fn(),
-			updateEditorBorderColor: vi.fn(),
+	test("retargets overlay restoration when wide resize replaces compact Plan Details", async () => {
+		const { tui, control } = await startPlanMode({ phase: "active", tuiMode: "regular", columns: 100, rows: 30 });
+		tui.terminal.sendInput(ALT_P);
+		await waitForScreen(tui, "── ⠭⠭ PLAN · EXECUTING ─");
+		expect(control.renderer.getFocusedComponent()).toBe(control.planDetails);
+
+		const overlay: Component & { focused: boolean } = {
+			focused: false,
+			render: () => createRenderFrame(["OVERLAY"]),
+			invalidate: () => {},
 		};
-		fakeThis.getConversationFocusTarget = () =>
-			(InteractiveMode as any).prototype.getConversationFocusTarget.call(fakeThis);
-		fakeThis.focusPlanInspector = () => (InteractiveMode as any).prototype.focusPlanInspector.call(fakeThis);
-		fakeThis.focusConversation = (onlyFromPlanInspector?: boolean) =>
-			(InteractiveMode as any).prototype.focusConversation.call(fakeThis, onlyFromPlanInspector);
-		fakeThis.closePlanDetails = (options?: { focusConversation?: boolean }) =>
-			(InteractiveMode as any).prototype.closePlanDetails.call(fakeThis, options);
+		const overlayHandle = tui.ui.showOverlay(overlay);
+		await renderedScreen(tui);
+		expect(overlay.focused).toBe(true);
 
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			(InteractiveMode as any).prototype.refreshPlanningUi.call(fakeThis, planning);
-			await flushTui(ui, terminal);
-			expect(detailsContainer.children).toEqual([]);
-			expect(overlay.focused).toBe(true);
-			expect(inspector.selected).toBe(true);
+		tui.terminal.resize(160, 30);
+		await vi.waitFor(() => expect(control.planDetails).toBeUndefined(), { timeout: 5_000 });
+		expect(overlay.focused).toBe(true);
 
-			overlayHandle.hide();
-			terminal.sendInput("x");
-			await flushTui(ui, terminal);
-			expect(inspector.focused).toBe(true);
-			expect(inspector.inputs).toEqual(["x"]);
-			expect(planDetails.inputs).toEqual([]);
-		} finally {
-			ui.stop();
-		}
+		overlayHandle.hide();
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 	});
 
 	test("restores search focus to the editor when a resize hides the selected inspector", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
-		const editor = new TestFocusableComponent("EDITOR");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const transcript = Object.assign(new TestFocusableComponent("TRANSCRIPT"), { setPrimary: vi.fn() });
-		const editorContainer = new Container();
-		const root = new Container();
-		editorContainer.addChild(editor);
-		root.addChild(transcript);
-		root.addChild(inspector);
-		root.addChild(editorContainer);
-		ui.addChild(root);
-		ui.setLayoutRoot(root);
-		inspector.setSelected(true);
-		ui.setFocus(inspector);
-		const conversationView = {};
-		const showPlanDetails = vi.fn();
-		const fakeThis: any = {
-			activeView: conversationView,
-			conversationView,
-			editor,
-			editorContainer,
-			fullscreenTranscript: transcript,
-			mainView: { isTerminalSplit: () => false },
-			planDetails: undefined,
-			planInspector: inspector,
-			planPaneReturnFocus: editor,
-			renderer: ui,
-			planning: () => ({ mode: "build", plan: { phase: "active" } }),
-			showPlanDetails,
-			ui,
-			updateEditorBorderColor: vi.fn(),
-		};
-		fakeThis.getConversationFocusTarget = () =>
-			(InteractiveMode as any).prototype.getConversationFocusTarget.call(fakeThis);
-		fakeThis.focusConversation = (onlyFromPlanInspector?: boolean) =>
-			(InteractiveMode as any).prototype.focusConversation.call(fakeThis, onlyFromPlanInspector);
+		const { tui, control } = await startPlanMode({ phase: "active", tuiMode: "fullscreen", columns: 160, rows: 30 });
+		tui.terminal.sendInput(ALT_P);
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			terminal.sendInput("\x1b[102;6u");
-			await terminal.waitForRender();
-			expect(inspector.focused).toBe(false);
+		tui.terminal.sendInput(KITTY_CTRL_SHIFT_F);
+		await waitForScreen(tui, "Find transcript");
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
-			await flushTui(ui, terminal);
-			expect(inspector.selected).toBe(false);
-			expect(showPlanDetails).not.toHaveBeenCalled();
+		tui.terminal.resize(100, 30);
+		await renderedScreen(tui);
+		expect(control.planDetails).toBeUndefined();
 
-			terminal.sendInput("\x1b");
-			await terminal.waitForRender();
-			terminal.sendInput("x");
-			await terminal.waitForRender();
-			expect(editor.focused).toBe(true);
-			expect(editor.inputs).toEqual(["x"]);
-			expect(inspector.inputs).toEqual([]);
-		} finally {
-			ui.stop({ preserveScreen: true });
-		}
+		tui.terminal.sendInput(ESCAPE);
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
+		tui.terminal.sendInput("x");
+		expect(control.defaultEditor.getText()).toBe("x");
 	});
 
 	test("keeps search active while a compact ready plan replaces the inspector", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
-		const editor = new TestFocusableComponent("EDITOR");
-		const inspector = new TestFocusableComponent("PLAN_INSPECTOR");
-		const transcript = Object.assign(new TestFocusableComponent("TRANSCRIPT"), { setPrimary: vi.fn() });
-		const editorContainer = new Container();
-		const detailsContainer = new Container();
-		const root = new Container();
-		editorContainer.addChild(editor);
-		root.addChild(transcript);
-		root.addChild(inspector);
-		root.addChild(detailsContainer);
-		root.addChild(editorContainer);
-		ui.addChild(root);
-		ui.setLayoutRoot(root);
-		inspector.setSelected(true);
-		ui.setFocus(inspector);
-		const conversationView = {};
-		const fakeThis: any = {
-			activeView: conversationView,
-			conversationView,
-			editor,
-			editorContainer,
-			fullscreenFlexibleSlot: new VStack([transcript]),
-			fullscreenTranscript: transcript,
-			handlePlanDetailsAction: vi.fn(),
-			mainView: { isTerminalSplit: () => false },
-			planDetails: undefined,
-			planDetailsContainer: detailsContainer,
-			planInspector: inspector,
-			planPaneReturnFocus: editor,
-			renderer: ui,
-			planning: () => ({
-				mode: "plan",
-				plan: {
-					id: "plan-1",
-					revision: 1,
-					phase: "ready",
-					title: "Ready plan",
-					summary: "Ready for execution",
-					steps: [],
-				},
-			}),
-			planStatus: new TestFocusableComponent("PLAN_STATUS"),
-			planStatusContainer: new Container(),
-			settingsManager: { getFullscreenScrollbar: () => "auto" },
-			ui,
-			showMainTab: vi.fn(),
-			updateEditorBorderColor: vi.fn(),
-		};
-		fakeThis.getConversationFocusTarget = () =>
-			(InteractiveMode as any).prototype.getConversationFocusTarget.call(fakeThis);
-		fakeThis.focusConversation = (onlyFromPlanInspector?: boolean) =>
-			(InteractiveMode as any).prototype.focusConversation.call(fakeThis, onlyFromPlanInspector);
-		fakeThis.closePlanDetails = (options?: { focusConversation?: boolean }) =>
-			(InteractiveMode as any).prototype.closePlanDetails.call(fakeThis, options);
-		fakeThis.showPlanDetails = () => (InteractiveMode as any).prototype.showPlanDetails.call(fakeThis);
+		const { tui, control } = await startPlanMode({ phase: "ready", tuiMode: "fullscreen", columns: 160, rows: 30 });
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 
-		ui.start();
-		try {
-			await terminal.waitForRender();
-			terminal.sendInput("\x1b[102;6u");
-			await terminal.waitForRender();
+		tui.terminal.sendInput(KITTY_CTRL_SHIFT_F);
+		await waitForScreen(tui, "Find transcript");
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
-			await flushTui(ui, terminal);
-			expect(fakeThis.planDetails).toBeDefined();
-			expect(ui.getFocusedComponent()).not.toBe(fakeThis.planDetails);
+		tui.terminal.resize(100, 30);
+		await vi.waitFor(() => expect(control.planDetails).toBeDefined(), { timeout: 5_000 });
+		expect(control.renderer.getFocusedComponent()).not.toBe(control.planDetails);
 
-			terminal.sendInput("find");
-			await terminal.waitForRender();
-			expect(terminal.getViewport().some((line) => line.includes("Find transcript"))).toBe(true);
-			terminal.sendInput("\x1b");
-			await terminal.waitForRender();
-			expect(ui.getFocusedComponent()).toBe(fakeThis.planDetails);
-			expect(editor.focused).toBe(false);
-			expect(inspector.focused).toBe(false);
-		} finally {
-			ui.stop({ preserveScreen: true });
-		}
-	});
+		tui.terminal.sendInput("find");
+		await waitForScreen(tui, "Find transcript", "find");
 
-	test("focuses the persistent inspector for /plan-details in wide layout", () => {
-		const focusPlanInspector = vi.fn();
-		const fakeThis = {
-			mainView: { isTerminalSplit: () => true },
-			planning: () => ({ mode: "build", plan: { phase: "active" } }),
-			focusPlanInspector,
-		};
-
-		(InteractiveMode as any).prototype.showPlanDetails.call(fakeThis);
-
-		expect(focusPlanInspector).toHaveBeenCalledTimes(1);
-	});
-
-	test("keeps the responsive main view atomic for full-screen selector replacement", async () => {
-		const terminal = new VirtualTerminal(160, 30);
-		const ui = new TuiMainScreen(terminal);
-		const mainView = new TestFocusableComponent("MAIN_VIEW");
-		const editor = new TestFocusableComponent("EDITOR");
-		const editorContainer = new Container();
-		editorContainer.addChild(editor);
-		const conversationView = { regularComponents: [mainView], fullscreenRoot: mainView };
-		let closeSelector: () => void = () => undefined;
-		const fakeThis: any = {
-			activeView: conversationView,
-			conversationView,
-			createDedicatedView: (component: Component) =>
-				(InteractiveMode as any).prototype.createDedicatedView.call(fakeThis, component),
-			activateView: (view: unknown, focus: Component | null, forceRender?: boolean) =>
-				(InteractiveMode as any).prototype.activateView.call(fakeThis, view, focus, forceRender),
-			leaveWorkViews: vi.fn(),
-			editor,
-			editorContainer,
-			fullscreenTranscript: { setPrimary: vi.fn() },
-			mainView: { isTerminalSplit: () => false },
-			planDetails: undefined,
-			planInspector: new TestFocusableComponent("PLAN_INSPECTOR"),
-			ui,
-		};
-		fakeThis.activateView(conversationView, editor);
-		ui.start();
-		try {
-			(InteractiveMode as any).prototype.showSelector.call(fakeThis, (done: () => void) => {
-				closeSelector = done;
-				const selector = new TestFocusableComponent("FULL_SCREEN_SELECTOR");
-				return { component: selector, focus: selector };
-			});
-			await flushTui(ui, terminal);
-			expect(fakeThis.activeView).not.toBe(conversationView);
-			expect(ui.children).not.toContain(mainView);
-			closeSelector();
-			await flushTui(ui, terminal);
-			expect(fakeThis.activeView).toBe(conversationView);
-			expect(ui.children).toContain(mainView);
-			expect(editor.focused).toBe(true);
-		} finally {
-			ui.stop();
-		}
+		tui.terminal.sendInput(ESCAPE);
+		await renderedScreen(tui);
+		expect(control.renderer.getFocusedComponent()).toBe(control.planDetails);
 	});
 });
 
 describe("InteractiveMode plan closing", () => {
-	beforeAll(() => {
-		setKeybindings(new KeybindingsManager());
+	test.each(["completed", "handed_off"] as const)("discards %s plans cleanly via /plan-close", async (phase) => {
+		const { harness, tui } = await startPlanMode({ phase });
+
+		await tui.submit("/plan-close");
+		await waitForScreen(tui, "Plan closed");
+		await vi.waitFor(() => expect(harness.startup.session.planningState.plan).toBeNull(), { timeout: 5_000 });
 	});
 
-	const prototype = (
-		InteractiveMode as unknown as {
-			prototype: {
-				closePlan: (this: unknown) => Promise<void>;
-				discardDraft: (this: unknown, plan: ReturnType<typeof planState>) => Promise<void>;
-				handlePlanDetailsAction: (this: unknown, action: string) => Promise<void>;
-				handlePlanningStateChanged: (this: unknown, planning: unknown) => void;
-				refreshPlanningUi: (this: unknown, planning?: unknown) => void;
-			};
-		}
-	).prototype;
-
-	function planState(phase: string, id = "plan-1") {
-		return { id, revision: 7, phase, title: "Plan", summary: "Summary", steps: [] };
-	}
-
-	function closeFixture(plan: ReturnType<typeof planState> | null, isStreaming = false) {
-		const intent = vi.fn(async (_name: string, _input: unknown): Promise<unknown> => ({ type: "accepted" }));
-		return {
-			planning: () => ({ mode: "build", plan }),
-			runActive: () => isStreaming,
-			// The TUI's client: plan actions go out as intents.
-			store: {
-				conversation: "original",
-				state: { ordinal: 12 },
-				client: { intent, sessionGeneration: "log", caughtUp: async () => {} },
+	test("refuses discarding a draft when the draft or conversation changed while confirming", async () => {
+		// Case 1: draft revision changes while confirmation is open.
+		const changed = await startPlanMode({ phase: "draft" });
+		const closingChanged = changed.tui.submit("/plan-close");
+		await waitForScreen(changed.tui, "Discard Draft");
+		await changed.harness.startup.session.sessionWriter.appendPlanningState({
+			mode: "plan",
+			plan: {
+				id: "plan-1",
+				revision: 8,
+				phase: "draft",
+				title: "Updated plan",
+				summary: "Summary",
+				steps: [{ id: "step-1", text: "First step", status: "pending" }],
 			},
-			discardDraft: prototype.discardDraft,
-			showExtensionSelector: vi.fn(async () => "Discard Draft"),
-			closePlanDetails: vi.fn(),
-			showStatus: vi.fn(),
-			showWarning: vi.fn(),
-			showError: vi.fn(),
-		};
-	}
+		});
+		await vi.waitFor(() => expect(changed.tui.store.state.planning?.plan?.revision).toBe(8), { timeout: 5_000 });
+		await choose(changed.tui, "Discard Draft");
+		await closingChanged;
+		await waitForScreen(changed.tui, "The conversation or draft changed");
+		expect(changed.harness.startup.session.planningState.plan?.revision).toBe(8);
 
-	test("discards completed and handed-off plans at their exact revision", async () => {
-		for (const phase of ["completed", "handed_off"]) {
-			const fakeThis = closeFixture(planState(phase));
-			await prototype.closePlan.call(fakeThis);
-			expect(fakeThis.showExtensionSelector).not.toHaveBeenCalled();
-			expect(fakeThis.closePlanDetails).toHaveBeenCalledTimes(1);
-			expect(fakeThis.store.client.intent).toHaveBeenCalledExactlyOnceWith("plan_discard", {
-				planId: "plan-1",
-				expectedRevision: 7,
-			});
-			expect(fakeThis.showStatus).toHaveBeenCalledWith("Plan closed");
-			expect(fakeThis.showWarning).not.toHaveBeenCalled();
-		}
+		// Case 2: switching conversations while confirmation is open cancels without discarding.
+		const switched = await startPlanMode({ phase: "draft" });
+		const other = await switched.harness.storeSession("other");
+		const closingSwitched = switched.tui.submit("/plan-close");
+		await waitForScreen(switched.tui, "Discard Draft");
+		await switched.tui.resume(other);
+		await closingSwitched;
+		expect(switched.harness.startup.session.planningState.plan?.phase).toBe("draft");
 	});
 
-	test("refuses a missing or changed conversation even with the same draft", async () => {
-		for (const conversation of [undefined, "another"]) {
-			const fixture = closeFixture(planState("draft"));
-			const closing = prototype.closePlan.call(fixture);
-			expect(fixture.showExtensionSelector).toHaveBeenCalledOnce();
-			Object.assign(fixture.store, { conversation });
-			await closing;
-			expect(fixture.store.client.intent).not.toHaveBeenCalled();
-			expect(fixture.showStatus).not.toHaveBeenCalled();
-			expect(fixture.showWarning).toHaveBeenCalledWith(expect.stringContaining("changed"));
-		}
-	});
+	test("refuses ready, active, streaming, and missing plans without discarding", async () => {
+		const empty = await startPlanMode();
+		await empty.tui.submit("/plan-close");
+		await waitForScreen(empty.tui, "No plan to close");
 
-	test("refuses ready and active plans and streaming runs without discarding", async () => {
-		const cases = [
-			{ plan: planState("ready"), streaming: false, warning: "Execute Plan or Change Plan" },
-			{ plan: planState("active"), streaming: false, warning: "returns it to draft" },
-			{ plan: planState("completed"), streaming: true, warning: "Wait for the current run to finish" },
-		];
-		for (const { plan, streaming, warning } of cases) {
-			const fakeThis = closeFixture(plan, streaming);
-			await prototype.closePlan.call(fakeThis);
-			expect(fakeThis.store.client.intent).not.toHaveBeenCalled();
-			expect(fakeThis.closePlanDetails).not.toHaveBeenCalled();
-			expect(fakeThis.showWarning).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(warning));
-		}
+		const ready = await startPlanMode({ phase: "ready" });
+		await ready.tui.submit("/plan-close");
+		await waitForScreen(ready.tui, "Execute Plan or Change Plan");
+		expect(ready.harness.startup.session.planningState.plan?.phase).toBe("ready");
 
-		const empty = closeFixture(null);
-		await prototype.closePlan.call(empty);
-		expect(empty.store.client.intent).not.toHaveBeenCalled();
-		expect(empty.showStatus).toHaveBeenCalledWith("No plan to close");
+		const active = await startPlanMode({ phase: "active" });
+		await active.tui.submit("/plan-close");
+		await waitForScreen(active.tui, "returns it to draft");
+		expect(active.harness.startup.session.planningState.plan?.phase).toBe("active");
+
+		const streaming = await startPlanMode({ phase: "completed" });
+		const gate = Promise.withResolvers<void>();
+		streaming.harness.faux.setResponses([
+			async () => {
+				await gate.promise;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		void streaming.tui.submit("hold turn");
+		await vi.waitFor(() => expect(streaming.tui.store.phase?.busy).toBe(true), { timeout: 5_000 });
+		await streaming.tui.submit("/plan-close");
+		await waitForScreen(streaming.tui, "Wait for the current run to finish");
+		expect(streaming.harness.startup.session.planningState.plan?.phase).toBe("completed");
+		gate.resolve();
+		await vi.waitFor(() => expect(streaming.tui.store.phase?.busy).toBe(false), { timeout: 5_000 });
 	});
 
 	test("names configured keys in unfinished-plan warnings", async () => {
-		setKeybindings(new KeybindingsManager({ "app.mode.toggle": "alt+m", "app.plan.togglePane": "alt+x" }));
-		try {
-			const active = closeFixture(planState("active"));
-			await prototype.closePlan.call(active);
-			expect(active.showWarning.mock.calls[0]?.[0]).toMatch(/(alt|option)\+m/);
-			const ready = closeFixture(planState("ready"));
-			await prototype.closePlan.call(ready);
-			expect(ready.showWarning.mock.calls[0]?.[0]).toMatch(/(alt|option)\+x/);
-		} finally {
-			setKeybindings(new KeybindingsManager());
-		}
+		const keybindings = { "app.mode.toggle": "alt+m", "app.plan.togglePane": "alt+x" };
+
+		const active = await startPlanMode({ phase: "active", keybindings });
+		await active.tui.submit("/plan-close");
+		await vi.waitFor(async () => expect(await renderedScreen(active.tui)).toMatch(/(alt|option)\+m/), {
+			timeout: 5_000,
+		});
+
+		const ready = await startPlanMode({ phase: "ready", keybindings });
+		await ready.tui.submit("/plan-close");
+		await vi.waitFor(async () => expect(await renderedScreen(ready.tui)).toMatch(/(alt|option)\+x/), {
+			timeout: 5_000,
+		});
 	});
 
 	test("reports discard failures as errors", async () => {
-		const fakeThis = closeFixture(planState("completed"));
-		fakeThis.store.client.intent.mockRejectedValue(new Error("Plan revision is stale"));
-		await prototype.closePlan.call(fakeThis);
-		expect(fakeThis.showError).toHaveBeenCalledWith("Plan revision is stale");
-		expect(fakeThis.showStatus).not.toHaveBeenCalledWith("Plan closed");
+		const { tui } = await startPlanMode({ phase: "completed" });
+		vi.spyOn(tui.store.client, "intent").mockRejectedValueOnce(new Error("Plan revision is stale"));
+
+		await tui.submit("/plan-close");
+		const screen = await waitForScreen(tui, "Plan revision is stale");
+		expect(screen).not.toContain("Plan closed");
 	});
 
-	test.each([
-		["close", "completed"],
-		["discard", "draft"],
-	])("routes %s to the command's close path", async (action, phase) => {
-		const fakeThis = { ...closeFixture(planState(phase)), closePlan: vi.fn() };
-		await prototype.handlePlanDetailsAction.call(fakeThis, action);
-		expect(fakeThis.closePlan).toHaveBeenCalledTimes(1);
-		expect(fakeThis.showWarning).not.toHaveBeenCalled();
-		expect(fakeThis.closePlanDetails).not.toHaveBeenCalled();
+	test("routes Plan Details close and discard actions to /plan-close", async () => {
+		const completed = await startPlanMode({ phase: "completed" });
+		await completed.control.handlePlanDetailsAction("close");
+		await waitForScreen(completed.tui, "Plan closed");
+
+		const draft = await startPlanMode({ phase: "draft" });
+		const action = draft.control.handlePlanDetailsAction("discard");
+		await waitForScreen(draft.tui, "Discard Draft");
+		await choose(draft.tui, "Discard Draft");
+		await action;
+		await waitForScreen(draft.tui, "Draft discarded");
 	});
 
-	test("announces completion once for a live active-to-completed transition", () => {
-		const fakeThis: any = {
-			lastObservedPlan: undefined,
-			planStatus: { setPlanning: vi.fn() },
-			planInspector: { setPlanning: vi.fn() },
-			mainView: { setPlanning: vi.fn(), isTerminalSplit: () => false },
-			planDetails: undefined,
-			readyPlanFocusKey: undefined,
-			focusConversation: vi.fn(),
-			updateEditorBorderColor: vi.fn(),
-			showStatus: vi.fn(),
-			ui: { requestRender: vi.fn() },
-		};
-		fakeThis.refreshPlanningUi = (planning: unknown) => prototype.refreshPlanningUi.call(fakeThis, planning);
-		const changed = (phase: string, id?: string) =>
-			prototype.handlePlanningStateChanged.call(fakeThis, { mode: "build", plan: planState(phase, id) });
-		const announcements = () =>
-			fakeThis.showStatus.mock.calls.filter(([message]: [string]) => message.startsWith("Plan complete"));
+	test("announces completion once for a live active-to-completed transition", async () => {
+		// Startup on an already-completed plan must not announce.
+		const alreadyCompleted = await startPlanMode({ phase: "completed" });
+		expect(await renderedScreen(alreadyCompleted.tui)).not.toContain("Plan complete");
 
-		// Startup/resume render a completed plan without a live transition.
-		fakeThis.refreshPlanningUi({ mode: "build", plan: planState("completed") });
-		changed("completed");
-		expect(announcements()).toHaveLength(0);
+		// A mismatched id transition must not announce; a live same-id active->completed transition announces once.
+		const { harness, tui } = await startPlanMode({ phase: "active", columns: 160, rows: 36 });
+		await seedPlan(harness, "completed", "different-plan");
+		await vi.waitFor(() => expect(tui.store.state.planning?.plan?.id).toBe("different-plan"), { timeout: 5_000 });
+		expect(await renderedScreen(tui)).not.toContain("Plan complete");
 
-		changed("active", "plan-2");
-		changed("completed", "plan-3");
-		expect(announcements()).toHaveLength(0);
-
-		changed("active", "plan-4");
-		changed("completed", "plan-4");
-		changed("completed", "plan-4");
-		expect(announcements()).toHaveLength(1);
-		expect(announcements()[0]?.[0]).toContain("/plan-details");
-		expect(fakeThis.planStatus.setPlanning).toHaveBeenCalledTimes(7);
+		await seedPlan(harness, "active", "plan-live");
+		await vi.waitFor(() => expect(tui.store.state.planning?.plan?.id).toBe("plan-live"), { timeout: 5_000 });
+		await seedPlan(harness, "completed", "plan-live");
+		const shown = await waitForScreen(tui, "Plan complete", "/plan-details");
+		expect(shown.match(/Plan complete/g)).toHaveLength(1);
 	});
 });
 
-describe("InteractiveMode.showLoadedResources", () => {
+describe("formatLoadedResources and startup quiet/diagnostics", () => {
 	beforeAll(() => {
 		initTheme("dark");
 	});
 
-	function createShowLoadedResourcesThis(options: {
-		quietStartup: boolean;
-		verbose?: boolean;
-		toolOutputExpanded?: boolean;
-		cwd?: string;
-		contextFiles?: Array<{ path: string; content?: string }>;
-		extensions?: ExtensionFixture[];
-		skills?: Array<{ filePath: string; name: string }>;
-		skillDiagnostics?: Array<{ type: "warning" | "error" | "collision"; message: string }>;
-		useRealScopeGroups?: boolean;
-	}) {
-		const fakeThis: any = {
-			options: { verbose: options.verbose ?? false },
-			toolOutputExpanded: options.toolOutputExpanded ?? false,
-			chatContainer: new TranscriptRows(new Container()),
-			settingsManager: {
-				getQuietStartup: () => options.quietStartup,
-			},
-			// The conversation's resources, as the `resources` query answers.
-			resources: {
-				skills: (options.skills ?? []).map((skill) => ({ name: skill.name, path: skill.filePath })),
-				promptTemplates: [],
-				themes: [],
-				extensions: (options.extensions ?? []).map((extension, index) => ({
-					id: `extension-${index}`,
-					path: extension.path,
-					...(extension.sourceInfo === undefined
-						? {}
-						: {
-								source: {
-									source: extension.sourceInfo.source,
-									scope: extension.sourceInfo.scope,
-									origin: extension.sourceInfo.origin,
-									...(extension.sourceInfo.baseDir === undefined
-										? {}
-										: { baseDir: extension.sourceInfo.baseDir }),
-								},
-							}),
-				})),
-				contextFiles: (options.contextFiles ?? []).map((file) => ({ path: file.path })),
-				diagnostics: (options.skillDiagnostics ?? []).map((diagnostic) => ({ resource: "skill", ...diagnostic })),
-				notices: [],
-			} satisfies Resources,
-			formatDisplayPath: (p: string) => (InteractiveMode as any).prototype.formatDisplayPath.call(fakeThis, p),
-			formatExtensionDisplayPath: (p: string) =>
-				(InteractiveMode as any).prototype.formatExtensionDisplayPath.call(fakeThis, p),
-			formatContextPath: (p: string) => (InteractiveMode as any).prototype.formatContextPath.call(fakeThis, p),
-			getStartupExpansionState: () => (InteractiveMode as any).prototype.getStartupExpansionState.call(fakeThis),
-			buildScopeGroups: () => [],
-			formatScopeGroups: () => "resource-list",
-			isPackageSource: (sourceInfo?: SourceInfo) =>
-				(InteractiveMode as any).prototype.isPackageSource.call(fakeThis, sourceInfo),
-			getShortPath: (p: string, sourceInfo?: SourceInfo) =>
-				(InteractiveMode as any).prototype.getShortPath.call(fakeThis, p, sourceInfo),
-			formatDiagnostics: () => "diagnostics",
-			inputDiagnostics: [],
-		};
-
-		if (options.useRealScopeGroups) {
-			fakeThis.getScopeGroup = (sourceInfo?: SourceInfo) =>
-				(InteractiveMode as any).prototype.getScopeGroup.call(fakeThis, sourceInfo);
-			fakeThis.buildScopeGroups = (items: Array<{ path: string; sourceInfo?: SourceInfo }>) =>
-				(InteractiveMode as any).prototype.buildScopeGroups.call(fakeThis, items);
-			fakeThis.formatScopeGroups = (groups: unknown, formatOptions: unknown) =>
-				(InteractiveMode as any).prototype.formatScopeGroups.call(fakeThis, groups, formatOptions);
-		}
-
-		return fakeThis;
-	}
-
-	function createSourceInfo(
-		filePath: string,
-		options: {
-			source: string;
-			scope: "user" | "project" | "temporary";
-			origin: "package" | "top-level";
-			baseDir?: string;
-		},
-	): SourceInfo {
+	function resourcesFixture(partial: Partial<Resources>): Resources {
 		return {
-			path: filePath,
-			source: options.source,
-			scope: options.scope,
-			origin: options.origin,
-			baseDir: options.baseDir,
+			skills: [],
+			promptTemplates: [],
+			themes: [],
+			extensions: [],
+			contextFiles: [],
+			diagnostics: [],
+			notices: [],
+			...partial,
 		};
 	}
 
-	function createExtensionFixtures(): ExtensionFixture[] {
+	function extensionFixtures(): Resources["extensions"] {
 		return [
 			{
+				id: "ext-0",
 				path: "/tmp/project/.volt/extensions/answer.ts",
-				sourceInfo: createSourceInfo("/tmp/project/.volt/extensions/answer.ts", {
+				source: {
 					source: "local",
 					scope: "project",
 					origin: "top-level",
 					baseDir: "/tmp/project/.volt/extensions",
-				}),
+				},
 			},
 			{
+				id: "ext-1",
 				path: "/tmp/project/.volt/extensions/local-index/index.ts",
-				sourceInfo: createSourceInfo("/tmp/project/.volt/extensions/local-index/index.ts", {
+				source: {
 					source: "local",
 					scope: "project",
 					origin: "top-level",
 					baseDir: "/tmp/project/.volt/extensions",
-				}),
+				},
 			},
 			{
+				id: "ext-2",
 				path: "/tmp/agent/extensions/user-index/index.ts",
-				sourceInfo: createSourceInfo("/tmp/agent/extensions/user-index/index.ts", {
+				source: {
 					source: "local",
 					scope: "user",
 					origin: "top-level",
 					baseDir: "/tmp/agent/extensions",
-				}),
+				},
 			},
 			{
+				id: "ext-3",
 				path: "/tmp/project/.volt/npm/node_modules/volt-markdown-preview/extensions/index.ts",
-				sourceInfo: createSourceInfo(
-					"/tmp/project/.volt/npm/node_modules/volt-markdown-preview/extensions/index.ts",
-					{
-						source: "npm:volt-markdown-preview",
-						scope: "project",
-						origin: "package",
-						baseDir: "/tmp/project/.volt/npm/node_modules/volt-markdown-preview",
-					},
-				),
+				source: {
+					source: "npm:volt-markdown-preview",
+					scope: "project",
+					origin: "package",
+					baseDir: "/tmp/project/.volt/npm/node_modules/volt-markdown-preview",
+				},
 			},
 			{
+				id: "ext-4",
 				path: "/tmp/project/.volt/npm/node_modules/@scope/volt-scoped/extensions/index.ts",
-				sourceInfo: createSourceInfo("/tmp/project/.volt/npm/node_modules/@scope/volt-scoped/extensions/index.ts", {
+				source: {
 					source: "npm:@scope/volt-scoped",
 					scope: "project",
 					origin: "package",
 					baseDir: "/tmp/project/.volt/npm/node_modules/@scope/volt-scoped",
-				}),
+				},
 			},
 			{
+				id: "ext-5",
 				path: "/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents/extensions/index.ts",
-				sourceInfo: createSourceInfo(
-					"/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents/extensions/index.ts",
-					{
-						source: "git:github.com/HazAT/volt-interactive-subagents",
-						scope: "project",
-						origin: "package",
-						baseDir: "/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents",
-					},
-				),
+				source: {
+					source: "git:github.com/HazAT/volt-interactive-subagents",
+					scope: "project",
+					origin: "package",
+					baseDir: "/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents",
+				},
 			},
 			{
+				id: "ext-6",
 				path: "/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents/extensions/subagents/index.ts",
-				sourceInfo: createSourceInfo(
-					"/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents/extensions/subagents/index.ts",
-					{
-						source: "git:github.com/HazAT/volt-interactive-subagents",
-						scope: "project",
-						origin: "package",
-						baseDir: "/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents",
-					},
-				),
+				source: {
+					source: "git:github.com/HazAT/volt-interactive-subagents",
+					scope: "project",
+					origin: "package",
+					baseDir: "/tmp/project/.volt/git/github.com/HazAT/volt-interactive-subagents",
+				},
 			},
 			{
+				id: "ext-7",
 				path: "/tmp/temp/cli-extension.ts",
-				sourceInfo: createSourceInfo("/tmp/temp/cli-extension.ts", {
+				source: {
 					source: "cli",
 					scope: "temporary",
 					origin: "top-level",
 					baseDir: "/tmp/temp",
-				}),
+				},
 			},
 		];
 	}
 
-	test("shows a compact resource count by default", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			skills: [{ filePath: "/tmp/skill/SKILL.md", name: "commit" }],
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		const output = normalizeRenderedOutput(fakeThis.chatContainer);
-		expect(output).toBe("RESOURCES  1 skill");
-		expect(output).not.toContain("commit");
-		expect(output).not.toContain("resource-list");
+	test("formats compact counts and expanded details for skills", () => {
+		const formatted = formatLoadedResources(
+			resourcesFixture({ skills: [{ name: "commit", path: "/tmp/skill/SKILL.md" }] }),
+		);
+		expect(formatted).toBeDefined();
+		expect(normalizeAnsi(formatted!.summary)).toBe("RESOURCES  1 skill");
+		expect(normalizeAnsi(formatted!.details)).toContain("SKILLS");
+		expect(normalizeAnsi(formatted!.details)).toContain("/tmp/skill/SKILL.md");
 	});
 
-	test("shows full resource listing when expanded", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			toolOutputExpanded: true,
-			skills: [{ filePath: "/tmp/skill/SKILL.md", name: "commit" }],
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		const output = renderAll(fakeThis.chatContainer);
-		expect(output).toContain("SKILLS");
-		expect(output).toContain("resource-list");
-		expect(output).not.toContain("commit");
-	});
-
-	test("shows full resource listing on verbose startup even when tool output is collapsed", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: true,
-			verbose: true,
-			toolOutputExpanded: false,
-			skills: [{ filePath: "/tmp/skill/SKILL.md", name: "commit" }],
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		const output = renderAll(fakeThis.chatContainer);
-		expect(output).toContain("SKILLS");
-		expect(output).toContain("resource-list");
-		expect(output).not.toContain("commit");
-	});
-
-	test("uses a plural extension count in compact mode", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			extensions: [{ path: "/tmp/extensions/answer.ts" }, { path: "/tmp/extensions/btw.ts" }],
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		const output = normalizeRenderedOutput(fakeThis.chatContainer);
-		expect(output).toBe("RESOURCES  2 extensions");
-		expect(output).not.toContain("answer.ts");
-		expect(output).not.toContain("btw.ts");
-	});
-
-	test("counts mixed extension layouts in compact output", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			extensions: createExtensionFixtures(),
-			useRealScopeGroups: true,
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		expect(normalizeRenderedOutput(fakeThis.chatContainer)).toBe("RESOURCES  8 extensions");
-	});
-	test("captures mixed extension layouts in expanded output", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			toolOutputExpanded: true,
-			extensions: createExtensionFixtures(),
-			useRealScopeGroups: true,
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		expect(normalizeRenderedOutput(fakeThis.chatContainer)).toMatchInlineSnapshot(`
+	test("formats mixed extension layouts in compact and expanded views", () => {
+		const formatted = formatLoadedResources(resourcesFixture({ extensions: extensionFixtures() }));
+		expect(formatted).toBeDefined();
+		expect(normalizeAnsi(formatted!.summary)).toBe("RESOURCES  8 extensions");
+		expect(normalizeAnsi(formatted!.details)).toMatchInlineSnapshot(`
 "EXTENSIONS
-   project
-     /tmp/project/.volt/extensions/answer.ts
-     /tmp/project/.volt/extensions/local-index
-     git:github.com/HazAT/volt-interactive-subagents
-       extensions
-       extensions/subagents
-     npm:@scope/volt-scoped
-       extensions
-     npm:volt-markdown-preview
-       extensions
-   user
-     /tmp/agent/extensions/user-index
-   path
-     /tmp/temp/cli-extension.ts"`);
+  project
+    /tmp/project/.volt/extensions/answer.ts
+    /tmp/project/.volt/extensions/local-index
+    git:github.com/HazAT/volt-interactive-subagents
+      extensions
+      extensions/subagents
+    npm:@scope/volt-scoped
+      extensions
+    npm:volt-markdown-preview
+      extensions
+  user
+    /tmp/agent/extensions/user-index
+  path
+    /tmp/temp/cli-extension.ts"`);
 	});
 
-	test("summarizes context files by count in compact mode", () => {
+	test("formats context files by count and shortens home paths in details", () => {
 		const home = homedir();
 		const cwd = path.join(home, "Development", "volt");
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			cwd,
-			contextFiles: [
-				{ path: path.join(home, ".volt", "agent", "AGENTS.md") },
-				{ path: path.join(cwd, "AGENTS.md") },
-			],
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
-
-		const output = normalizeRenderedOutput(fakeThis.chatContainer);
-		expect(output).toBe("RESOURCES  2 context");
-		expect(output).not.toContain("AGENTS.md");
+		const formatted = formatLoadedResources(
+			resourcesFixture({
+				contextFiles: [
+					{ path: path.join(home, ".volt", "agent", "AGENTS.md") },
+					{ path: path.join(cwd, "AGENTS.md") },
+				],
+			}),
+		);
+		expect(formatted).toBeDefined();
+		expect(normalizeAnsi(formatted!.summary)).toBe("RESOURCES  2 context");
+		const details = normalizeAnsi(formatted!.details);
+		expect(details).toContain("CONTEXT");
+		expect(details).toContain("~/.volt/agent/AGENTS.md");
+		expect(details).toContain("~/Development/volt/AGENTS.md");
 	});
 
-	test("shows full context paths when expanded", () => {
-		const home = homedir();
-		const cwd = path.join(home, "Development", "volt");
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: false,
-			toolOutputExpanded: true,
-			cwd,
-			contextFiles: [
-				{ path: path.join(home, ".volt", "agent", "AGENTS.md") },
-				{ path: path.join(cwd, "AGENTS.md") },
-			],
-		});
+	test("suppresses resource listing on quiet startup while still showing skill conflict diagnostics", async () => {
+		const skillRoot = mkdtempSync(path.join(tmpdir(), "volt-dup-skills-"));
+		try {
+			const dirA = path.join(skillRoot, "a", "dup");
+			const dirB = path.join(skillRoot, "b", "dup");
+			mkdirSync(dirA, { recursive: true });
+			mkdirSync(dirB, { recursive: true });
+			const skillMd = "---\nname: dup\ndescription: Duplicate skill\n---\nBody\n";
+			writeFileSync(path.join(dirA, "SKILL.md"), skillMd);
+			writeFileSync(path.join(dirB, "SKILL.md"), skillMd);
 
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-		});
+			const colliding = await createTuiHarness({
+				globalSettings: { theme: "dark", quietStartup: true },
+				skillPaths: [path.join(dirA, "SKILL.md"), path.join(dirB, "SKILL.md")],
+			});
+			harnesses.push(colliding);
+			const tui = await colliding.startMode({ columns: 120, rows: 30 });
 
-		const output = renderAll(fakeThis.chatContainer).replace(/\\/g, "/");
-		expect(output).toContain("CONTEXT");
-		expect(output).toContain("~/.volt/agent/AGENTS.md");
-		expect(output).toContain("~/Development/volt/AGENTS.md");
-		expect(output).not.toContain("~/.volt/agent/AGENTS.md, AGENTS.md");
-	});
-
-	test("does not show verbose listing on quiet startup during reload", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: true,
-			skills: [{ filePath: "/tmp/skill/SKILL.md", name: "commit" }],
-		});
-
-		(InteractiveMode as any).prototype.showLoadedResources.call(fakeThis, {
-			force: false,
-			showDiagnosticsWhenQuiet: true,
-		});
-
-		expect(fakeThis.chatContainer.children).toHaveLength(0);
-	});
-
-	test("still shows diagnostics on quiet startup when requested", () => {
-		const fakeThis = createShowLoadedResourcesThis({
-			quietStartup: true,
-			skills: [{ filePath: "/tmp/skill/SKILL.md", name: "commit" }],
-			skillDiagnostics: [{ type: "warning", message: "duplicate skill name" }],
-		});
-		fakeThis.reported = new Set();
-
-		(InteractiveMode as any).prototype.showLoadReports.call(fakeThis, "start");
-
-		const output = renderAll(fakeThis.chatContainer);
-		expect(output).toContain("[Skill conflicts]");
-		expect(output).not.toContain("[Skills]");
+			const screen = await waitForScreen(tui, "[Skill conflicts]", '"dup" collision');
+			expect(screen).not.toContain("RESOURCES");
+		} finally {
+			rmSync(skillRoot, { recursive: true, force: true });
+		}
 	});
 });

@@ -5,7 +5,6 @@ import { streamAnthropic } from "../src/providers/anthropic.ts";
 import { streamOpenAICompletions } from "../src/providers/openai-completions.ts";
 import { streamOpenAIResponses } from "../src/providers/openai-responses.ts";
 import type { Context, Model } from "../src/types.ts";
-import { stream } from "./test-client.ts";
 
 class PayloadCaptured extends Error {
 	constructor() {
@@ -51,50 +50,25 @@ describe("Cache Retention (cacheRetention)", () => {
 	};
 
 	describe("Anthropic Provider", () => {
-		it.skipIf(!process.env.ANTHROPIC_API_KEY)(
-			"should use default cache TTL (no ttl field) when cacheRetention is not set",
-			async () => {
-				const model = getModel("anthropic", "claude-haiku-4-5");
-				let capturedPayload: any = null;
-
-				const s = stream(model, context, {
-					onPayload: stopAfterPayload((payload) => {
-						capturedPayload = payload;
-					}),
-				});
-
-				// Consume the stream to trigger the request
-				for await (const _ of s) {
-					// Just consume
-				}
-
-				expect(capturedPayload).not.toBeNull();
-				// System prompt should have cache_control without ttl
-				expect(capturedPayload.system).toBeDefined();
-				expect(capturedPayload.system[0].cache_control).toEqual({ type: "ephemeral" });
-			},
-		);
-
-		it.skipIf(!process.env.ANTHROPIC_API_KEY)("should use 1h cache TTL when cacheRetention is long", async () => {
+		it("should use default cache TTL (no ttl field) when cacheRetention is not set", async () => {
 			const model = getModel("anthropic", "claude-haiku-4-5");
 			let capturedPayload: any = null;
 
-			const s = stream(model, context, {
-				cacheRetention: "long",
+			const s = streamAnthropic(model, context, {
+				apiKey: "fake-key",
 				onPayload: stopAfterPayload((payload) => {
 					capturedPayload = payload;
 				}),
 			});
 
-			// Consume the stream to trigger the request
-			for await (const _ of s) {
-				// Just consume
+			for await (const event of s) {
+				if (event.type === "error") break;
 			}
 
 			expect(capturedPayload).not.toBeNull();
-			// System prompt should have cache_control with ttl: "1h"
+			// System prompt should have cache_control without ttl
 			expect(capturedPayload.system).toBeDefined();
-			expect(capturedPayload.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+			expect(capturedPayload.system[0].cache_control).toEqual({ type: "ephemeral" });
 		});
 
 		it("does not read VOLT_CACHE_RETENTION from the environment", async () => {

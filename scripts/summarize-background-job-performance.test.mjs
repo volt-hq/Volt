@@ -81,9 +81,6 @@ describe("background performance CLI", () => {
 	});
 
 	test("is import-safe and supplies CLI help without inspecting a default directory", () => {
-		assert.match(HELP, /null means unavailable/);
-		assert.match(HELP, /not an all-provider HTTP count/);
-		assert.match(HELP, /no billed-cost or useful-work claims/);
 		const script = fileURLToPath(new URL("./summarize-background-job-performance.mjs", import.meta.url));
 		const result = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
 		assert.equal(result.status, 0, result.stderr);

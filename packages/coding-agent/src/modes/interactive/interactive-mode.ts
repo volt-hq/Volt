@@ -187,7 +187,7 @@ import { checkForNewVoltVersion, type LatestVoltRelease } from "../../utils/vers
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
 import { AlertController } from "./alert-controller.ts";
 import { footerViewModel, shownWorkDirectory } from "./client/footer-model.ts";
-import { type Delivery, type InputDiagnostic, type Interruptible, TuiInput } from "./client/input.ts";
+import { type Delivery, goalToDrop, type InputDiagnostic, type Interruptible, TuiInput } from "./client/input.ts";
 import {
 	entryTree,
 	forkableMessages,
@@ -502,6 +502,276 @@ function scopedModels(models: readonly RpcCatalogModel[], cycleScope: readonly S
 	return unscoped ? [] : cycleScope;
 }
 
+function formatDisplayPath(p: string): string {
+	const home = os.homedir();
+	let result = p;
+
+	// Replace home directory with ~
+	if (result.startsWith(home)) {
+		result = `~${result.slice(home.length)}`;
+	}
+
+	return result;
+}
+
+function formatExtensionDisplayPath(filePath: string): string {
+	let result = formatDisplayPath(filePath);
+	result = result.replace(/\/index\.ts$/, "").replace(/\/index\.js$/, "");
+	return result;
+}
+
+function isPackageSource(sourceInfo?: ResourceSource): boolean {
+	const source = sourceInfo?.source ?? "";
+	return source.startsWith("npm:") || source.startsWith("git:");
+}
+
+function getShortPath(fullPath: string, sourceInfo?: ResourceSource): string {
+	const baseDir = sourceInfo?.baseDir;
+	if (baseDir && isPackageSource(sourceInfo)) {
+		const relativePath = path.relative(path.resolve(baseDir), path.resolve(fullPath));
+		if (
+			relativePath &&
+			relativePath !== "." &&
+			!relativePath.startsWith("..") &&
+			!relativePath.startsWith(`..${path.sep}`) &&
+			!path.isAbsolute(relativePath)
+		) {
+			return relativePath.replace(/\\/g, "/");
+		}
+	}
+
+	const source = sourceInfo?.source ?? "";
+	const npmMatch = fullPath.match(/node_modules\/(@?[^/]+(?:\/[^/]+)?)\/(.*)/);
+	if (npmMatch && source.startsWith("npm:")) {
+		return npmMatch[2];
+	}
+
+	const gitMatch = fullPath.match(/git\/[^/]+\/[^/]+\/(.*)/);
+	if (gitMatch && source.startsWith("git:")) {
+		return gitMatch[1];
+	}
+
+	return formatDisplayPath(fullPath);
+}
+
+function getDisplaySourceInfo(sourceInfo?: ResourceSource): {
+	label: string;
+	scopeLabel?: string;
+	color: "accent" | "muted";
+} {
+	const source = sourceInfo?.source ?? "local";
+	const scope = sourceInfo?.scope ?? "project";
+	if (source === "local") {
+		if (scope === "user") {
+			return { label: "user", color: "muted" };
+		}
+		if (scope === "project") {
+			return { label: "project", color: "muted" };
+		}
+		if (scope === "temporary") {
+			return { label: "path", scopeLabel: "temp", color: "muted" };
+		}
+		return { label: "path", color: "muted" };
+	}
+
+	if (source === "cli") {
+		return { label: "path", scopeLabel: scope === "temporary" ? "temp" : undefined, color: "muted" };
+	}
+
+	const scopeLabel =
+		scope === "user" ? "user" : scope === "project" ? "project" : scope === "temporary" ? "temp" : undefined;
+	return { label: source, scopeLabel, color: "accent" };
+}
+
+function getScopeGroup(sourceInfo?: ResourceSource): "user" | "project" | "path" {
+	const source = sourceInfo?.source ?? "local";
+	const scope = sourceInfo?.scope ?? "project";
+	if (source === "cli" || scope === "temporary") return "path";
+	if (scope === "user") return "user";
+	if (scope === "project") return "project";
+	return "path";
+}
+
+function buildScopeGroups(items: Array<{ path: string; sourceInfo?: ResourceSource }>): Array<{
+	scope: "user" | "project" | "path";
+	paths: Array<{ path: string; sourceInfo?: ResourceSource }>;
+	packages: Map<string, Array<{ path: string; sourceInfo?: ResourceSource }>>;
+}> {
+	const groups: Record<
+		"user" | "project" | "path",
+		{
+			scope: "user" | "project" | "path";
+			paths: Array<{ path: string; sourceInfo?: ResourceSource }>;
+			packages: Map<string, Array<{ path: string; sourceInfo?: ResourceSource }>>;
+		}
+	> = {
+		user: { scope: "user", paths: [], packages: new Map() },
+		project: { scope: "project", paths: [], packages: new Map() },
+		path: { scope: "path", paths: [], packages: new Map() },
+	};
+
+	for (const item of items) {
+		const groupKey = getScopeGroup(item.sourceInfo);
+		const group = groups[groupKey];
+		const source = item.sourceInfo?.source ?? "local";
+
+		if (isPackageSource(item.sourceInfo)) {
+			const list = group.packages.get(source) ?? [];
+			list.push(item);
+			group.packages.set(source, list);
+		} else {
+			group.paths.push(item);
+		}
+	}
+
+	return [groups.project, groups.user, groups.path].filter(
+		(group) => group.paths.length > 0 || group.packages.size > 0,
+	);
+}
+
+function formatScopeGroups(
+	groups: Array<{
+		scope: "user" | "project" | "path";
+		paths: Array<{ path: string; sourceInfo?: ResourceSource }>;
+		packages: Map<string, Array<{ path: string; sourceInfo?: ResourceSource }>>;
+	}>,
+	options: {
+		formatPath: (item: { path: string; sourceInfo?: ResourceSource }) => string;
+		formatPackagePath: (item: { path: string; sourceInfo?: ResourceSource }, source: string) => string;
+	},
+): string {
+	const lines: string[] = [];
+
+	for (const group of groups) {
+		lines.push(`  ${theme.fg("accent", group.scope)}`);
+
+		const sortedPaths = [...group.paths].sort((a, b) => a.path.localeCompare(b.path));
+		for (const item of sortedPaths) {
+			lines.push(theme.fg("dim", `    ${options.formatPath(item)}`));
+		}
+
+		const sortedPackages = Array.from(group.packages.entries()).sort(([a], [b]) => a.localeCompare(b));
+		for (const [source, items] of sortedPackages) {
+			lines.push(`    ${theme.fg("mdLink", source)}`);
+			const sortedPackagePaths = [...items].sort((a, b) => a.path.localeCompare(b.path));
+			for (const item of sortedPackagePaths) {
+				lines.push(theme.fg("dim", `      ${options.formatPackagePath(item, source)}`));
+			}
+		}
+	}
+
+	return lines.join("\n");
+}
+
+/** Format compact summary and expanded details for a conversation's loaded resources. */
+export function formatLoadedResources(resources: Resources): { summary: string; details: string } | undefined {
+	const sectionHeader = (name: string) => theme.bold(theme.fg("accent", name.toUpperCase()));
+
+	const extensions = resources.extensions.map((extension) => ({
+		path: extension.path,
+		...(extension.source === undefined ? {} : { sourceInfo: extension.source }),
+	}));
+
+	const sections: Array<{ name: string; count: number; noun: string; body: string }> = [];
+	const contextFiles = resources.contextFiles;
+	if (contextFiles.length > 0) {
+		sections.push({
+			name: "Context",
+			count: contextFiles.length,
+			noun: "context",
+			body: contextFiles.map((file) => theme.fg("dim", `  ${formatDisplayPath(file.path)}`)).join("\n"),
+		});
+	}
+
+	const skills = resources.skills;
+	if (skills.length > 0) {
+		const groups = buildScopeGroups(
+			skills.map((skill) => ({
+				path: skill.path,
+				...(skill.source === undefined ? {} : { sourceInfo: skill.source }),
+			})),
+		);
+		sections.push({
+			name: "Skills",
+			count: skills.length,
+			noun: skills.length === 1 ? "skill" : "skills",
+			body: formatScopeGroups(groups, {
+				formatPath: (item) => formatDisplayPath(item.path),
+				formatPackagePath: (item) => getShortPath(item.path, item.sourceInfo),
+			}),
+		});
+	}
+
+	const templates = resources.promptTemplates;
+	if (templates.length > 0) {
+		const groups = buildScopeGroups(
+			templates.map((template) => ({
+				path: template.path,
+				...(template.source === undefined ? {} : { sourceInfo: template.source }),
+			})),
+		);
+		const templateByPath = new Map(templates.map((template) => [template.path, template]));
+		sections.push({
+			name: "Prompts",
+			count: templates.length,
+			noun: templates.length === 1 ? "prompt" : "prompts",
+			body: formatScopeGroups(groups, {
+				formatPath: (item) => {
+					const template = templateByPath.get(item.path);
+					return template ? `/${template.name}` : formatDisplayPath(item.path);
+				},
+				formatPackagePath: (item) => {
+					const template = templateByPath.get(item.path);
+					return template ? `/${template.name}` : formatDisplayPath(item.path);
+				},
+			}),
+		});
+	}
+
+	if (extensions.length > 0) {
+		const groups = buildScopeGroups(extensions);
+		sections.push({
+			name: "Extensions",
+			count: extensions.length,
+			noun: extensions.length === 1 ? "extension" : "extensions",
+			body: formatScopeGroups(groups, {
+				formatPath: (item) => formatExtensionDisplayPath(item.path),
+				formatPackagePath: (item) => formatExtensionDisplayPath(getShortPath(item.path, item.sourceInfo)),
+			}),
+		});
+	}
+
+	const customThemes = resources.themes.flatMap((loadedTheme) =>
+		loadedTheme.path === undefined
+			? []
+			: [
+					{
+						path: loadedTheme.path,
+						...(loadedTheme.source === undefined ? {} : { sourceInfo: loadedTheme.source }),
+					},
+				],
+	);
+	if (customThemes.length > 0) {
+		const groups = buildScopeGroups(customThemes);
+		sections.push({
+			name: "Themes",
+			count: customThemes.length,
+			noun: customThemes.length === 1 ? "theme" : "themes",
+			body: formatScopeGroups(groups, {
+				formatPath: (item) => formatDisplayPath(item.path),
+				formatPackagePath: (item) => getShortPath(item.path, item.sourceInfo),
+			}),
+		});
+	}
+
+	if (sections.length === 0) return undefined;
+	const resourceSummary = sections.map((section) => `${section.count} ${section.noun}`).join(" · ");
+	return {
+		summary: `${theme.bold(theme.fg("accent", "RESOURCES"))}${theme.fg("muted", `  ${resourceSummary}`)}`,
+		details: sections.map((section) => `${sectionHeader(section.name)}\n${section.body}`).join("\n\n"),
+	};
+}
+
 /**
  * Options for InteractiveMode initialization.
  */
@@ -608,6 +878,35 @@ export function createInteractiveTuiReference(getTui: () => TUI): TUI {
 function fillSlot(slot: VStack, component: Component): void {
 	slot.clear();
 	slot.addChild(component, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
+}
+
+export function getPathCommandArgument(text: string, command: "/export" | "/import"): string | undefined {
+	if (text === command) {
+		return undefined;
+	}
+	if (!text.startsWith(`${command} `)) {
+		return undefined;
+	}
+
+	const argsString = text.slice(command.length + 1).trimStart();
+	if (!argsString) {
+		return undefined;
+	}
+
+	const firstChar = argsString[0];
+	if (firstChar === '"' || firstChar === "'") {
+		const closingQuoteIndex = argsString.indexOf(firstChar, 1);
+		if (closingQuoteIndex < 0) {
+			return undefined;
+		}
+		return argsString.slice(1, closingQuoteIndex);
+	}
+
+	const firstWhitespaceIndex = argsString.search(/\s/);
+	if (firstWhitespaceIndex < 0) {
+		return argsString;
+	}
+	return argsString.slice(0, firstWhitespaceIndex);
 }
 
 export class InteractiveMode {
@@ -1916,172 +2215,8 @@ export class InteractiveMode {
 	// Extension System
 	// =========================================================================
 
-	private formatDisplayPath(p: string): string {
-		const home = os.homedir();
-		let result = p;
-
-		// Replace home directory with ~
-		if (result.startsWith(home)) {
-			result = `~${result.slice(home.length)}`;
-		}
-
-		return result;
-	}
-
-	private formatExtensionDisplayPath(path: string): string {
-		let result = this.formatDisplayPath(path);
-		result = result.replace(/\/index\.ts$/, "").replace(/\/index\.js$/, "");
-		return result;
-	}
-
 	private getStartupExpansionState(): boolean {
 		return this.options.verbose || this.toolOutputExpanded;
-	}
-
-	/**
-	 * Get a short path relative to the package root for display.
-	 */
-	private getShortPath(fullPath: string, sourceInfo?: ResourceSource): string {
-		const baseDir = sourceInfo?.baseDir;
-		if (baseDir && this.isPackageSource(sourceInfo)) {
-			const relativePath = path.relative(path.resolve(baseDir), path.resolve(fullPath));
-			if (
-				relativePath &&
-				relativePath !== "." &&
-				!relativePath.startsWith("..") &&
-				!relativePath.startsWith(`..${path.sep}`) &&
-				!path.isAbsolute(relativePath)
-			) {
-				return relativePath.replace(/\\/g, "/");
-			}
-		}
-
-		const source = sourceInfo?.source ?? "";
-		const npmMatch = fullPath.match(/node_modules\/(@?[^/]+(?:\/[^/]+)?)\/(.*)/);
-		if (npmMatch && source.startsWith("npm:")) {
-			return npmMatch[2];
-		}
-
-		const gitMatch = fullPath.match(/git\/[^/]+\/[^/]+\/(.*)/);
-		if (gitMatch && source.startsWith("git:")) {
-			return gitMatch[1];
-		}
-
-		return this.formatDisplayPath(fullPath);
-	}
-
-	private getDisplaySourceInfo(sourceInfo?: ResourceSource): {
-		label: string;
-		scopeLabel?: string;
-		color: "accent" | "muted";
-	} {
-		const source = sourceInfo?.source ?? "local";
-		const scope = sourceInfo?.scope ?? "project";
-		if (source === "local") {
-			if (scope === "user") {
-				return { label: "user", color: "muted" };
-			}
-			if (scope === "project") {
-				return { label: "project", color: "muted" };
-			}
-			if (scope === "temporary") {
-				return { label: "path", scopeLabel: "temp", color: "muted" };
-			}
-			return { label: "path", color: "muted" };
-		}
-
-		if (source === "cli") {
-			return { label: "path", scopeLabel: scope === "temporary" ? "temp" : undefined, color: "muted" };
-		}
-
-		const scopeLabel =
-			scope === "user" ? "user" : scope === "project" ? "project" : scope === "temporary" ? "temp" : undefined;
-		return { label: source, scopeLabel, color: "accent" };
-	}
-
-	private getScopeGroup(sourceInfo?: ResourceSource): "user" | "project" | "path" {
-		const source = sourceInfo?.source ?? "local";
-		const scope = sourceInfo?.scope ?? "project";
-		if (source === "cli" || scope === "temporary") return "path";
-		if (scope === "user") return "user";
-		if (scope === "project") return "project";
-		return "path";
-	}
-
-	private isPackageSource(sourceInfo?: ResourceSource): boolean {
-		const source = sourceInfo?.source ?? "";
-		return source.startsWith("npm:") || source.startsWith("git:");
-	}
-
-	private buildScopeGroups(items: Array<{ path: string; sourceInfo?: ResourceSource }>): Array<{
-		scope: "user" | "project" | "path";
-		paths: Array<{ path: string; sourceInfo?: ResourceSource }>;
-		packages: Map<string, Array<{ path: string; sourceInfo?: ResourceSource }>>;
-	}> {
-		const groups: Record<
-			"user" | "project" | "path",
-			{
-				scope: "user" | "project" | "path";
-				paths: Array<{ path: string; sourceInfo?: ResourceSource }>;
-				packages: Map<string, Array<{ path: string; sourceInfo?: ResourceSource }>>;
-			}
-		> = {
-			user: { scope: "user", paths: [], packages: new Map() },
-			project: { scope: "project", paths: [], packages: new Map() },
-			path: { scope: "path", paths: [], packages: new Map() },
-		};
-
-		for (const item of items) {
-			const groupKey = this.getScopeGroup(item.sourceInfo);
-			const group = groups[groupKey];
-			const source = item.sourceInfo?.source ?? "local";
-
-			if (this.isPackageSource(item.sourceInfo)) {
-				const list = group.packages.get(source) ?? [];
-				list.push(item);
-				group.packages.set(source, list);
-			} else {
-				group.paths.push(item);
-			}
-		}
-
-		return [groups.project, groups.user, groups.path].filter(
-			(group) => group.paths.length > 0 || group.packages.size > 0,
-		);
-	}
-
-	private formatScopeGroups(
-		groups: Array<{
-			scope: "user" | "project" | "path";
-			paths: Array<{ path: string; sourceInfo?: ResourceSource }>;
-			packages: Map<string, Array<{ path: string; sourceInfo?: ResourceSource }>>;
-		}>,
-		options: {
-			formatPath: (item: { path: string; sourceInfo?: ResourceSource }) => string;
-			formatPackagePath: (item: { path: string; sourceInfo?: ResourceSource }, source: string) => string;
-		},
-	): string {
-		const lines: string[] = [];
-
-		for (const group of groups) {
-			lines.push(`  ${theme.fg("accent", group.scope)}`);
-
-			const sortedPaths = [...group.paths].sort((a, b) => a.path.localeCompare(b.path));
-			for (const item of sortedPaths) {
-				lines.push(theme.fg("dim", `    ${options.formatPath(item)}`));
-			}
-
-			const sortedPackages = Array.from(group.packages.entries()).sort(([a], [b]) => a.localeCompare(b));
-			for (const [source, items] of sortedPackages) {
-				lines.push(`    ${theme.fg("mdLink", source)}`);
-				const sortedPackagePaths = [...items].sort((a, b) => a.path.localeCompare(b.path));
-				for (const item of sortedPackagePaths) {
-					lines.push(theme.fg("dim", `      ${options.formatPackagePath(item, source)}`));
-				}
-			}
-		}
-
-		return lines.join("\n");
 	}
 
 	private findSourceInfoForPath(p: string, sourceInfos: Map<string, ResourceSource>): ResourceSource | undefined {
@@ -2100,12 +2235,12 @@ export class InteractiveMode {
 
 	private formatPathWithSource(p: string, sourceInfo?: ResourceSource): string {
 		if (sourceInfo) {
-			const shortPath = this.getShortPath(p, sourceInfo);
-			const { label, scopeLabel } = this.getDisplaySourceInfo(sourceInfo);
+			const shortPath = getShortPath(p, sourceInfo);
+			const { label, scopeLabel } = getDisplaySourceInfo(sourceInfo);
 			const labelText = scopeLabel ? `${label} (${scopeLabel})` : label;
 			return `${labelText} ${shortPath}`;
 		}
-		return this.formatDisplayPath(p);
+		return formatDisplayPath(p);
 	}
 
 	private formatDiagnostics(diagnostics: readonly LoadDiagnostic[], sourceInfos: Map<string, ResourceSource>): string {
@@ -2170,122 +2305,19 @@ export class InteractiveMode {
 		if (!resources) return;
 		if (!options?.force && !this.options.verbose && this.settingsManager.getQuietStartup()) return;
 
-		const sectionHeader = (name: string) => theme.bold(theme.fg("accent", name.toUpperCase()));
+		const formatted = formatLoadedResources(resources);
+		if (!formatted) return;
 
-		const extensions = resources.extensions.map((extension) => ({
-			path: extension.path,
-			...(extension.source === undefined ? {} : { sourceInfo: extension.source }),
-		}));
-
-		const sections: Array<{ name: string; count: number; noun: string; body: string }> = [];
-		const contextFiles = resources.contextFiles;
-		if (contextFiles.length > 0) {
-			sections.push({
-				name: "Context",
-				count: contextFiles.length,
-				noun: "context",
-				body: contextFiles.map((file) => theme.fg("dim", `  ${this.formatDisplayPath(file.path)}`)).join("\n"),
-			});
-		}
-
-		const skills = resources.skills;
-		if (skills.length > 0) {
-			const groups = this.buildScopeGroups(
-				skills.map((skill) => ({
-					path: skill.path,
-					...(skill.source === undefined ? {} : { sourceInfo: skill.source }),
-				})),
-			);
-			sections.push({
-				name: "Skills",
-				count: skills.length,
-				noun: skills.length === 1 ? "skill" : "skills",
-				body: this.formatScopeGroups(groups, {
-					formatPath: (item) => this.formatDisplayPath(item.path),
-					formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
-				}),
-			});
-		}
-
-		const templates = resources.promptTemplates;
-		if (templates.length > 0) {
-			const groups = this.buildScopeGroups(
-				templates.map((template) => ({
-					path: template.path,
-					...(template.source === undefined ? {} : { sourceInfo: template.source }),
-				})),
-			);
-			const templateByPath = new Map(templates.map((template) => [template.path, template]));
-			sections.push({
-				name: "Prompts",
-				count: templates.length,
-				noun: templates.length === 1 ? "prompt" : "prompts",
-				body: this.formatScopeGroups(groups, {
-					formatPath: (item) => {
-						const template = templateByPath.get(item.path);
-						return template ? `/${template.name}` : this.formatDisplayPath(item.path);
-					},
-					formatPackagePath: (item) => {
-						const template = templateByPath.get(item.path);
-						return template ? `/${template.name}` : this.formatDisplayPath(item.path);
-					},
-				}),
-			});
-		}
-
-		if (extensions.length > 0) {
-			const groups = this.buildScopeGroups(extensions);
-			sections.push({
-				name: "Extensions",
-				count: extensions.length,
-				noun: extensions.length === 1 ? "extension" : "extensions",
-				body: this.formatScopeGroups(groups, {
-					formatPath: (item) => this.formatExtensionDisplayPath(item.path),
-					formatPackagePath: (item) =>
-						this.formatExtensionDisplayPath(this.getShortPath(item.path, item.sourceInfo)),
-				}),
-			});
-		}
-
-		const customThemes = resources.themes.flatMap((loadedTheme) =>
-			loadedTheme.path === undefined
-				? []
-				: [
-						{
-							path: loadedTheme.path,
-							...(loadedTheme.source === undefined ? {} : { sourceInfo: loadedTheme.source }),
-						},
-					],
+		this.chatContainer.addChild(
+			new ExpandableText(
+				() => formatted.summary,
+				() => formatted.details,
+				this.getStartupExpansionState(),
+				1,
+				0,
+			),
 		);
-		if (customThemes.length > 0) {
-			const groups = this.buildScopeGroups(customThemes);
-			sections.push({
-				name: "Themes",
-				count: customThemes.length,
-				noun: customThemes.length === 1 ? "theme" : "themes",
-				body: this.formatScopeGroups(groups, {
-					formatPath: (item) => this.formatDisplayPath(item.path),
-					formatPackagePath: (item) => this.getShortPath(item.path, item.sourceInfo),
-				}),
-			});
-		}
-
-		if (sections.length > 0) {
-			const resourceSummary = sections.map((section) => `${section.count} ${section.noun}`).join(" · ");
-			const resourceDetails = sections
-				.map((section) => `${sectionHeader(section.name)}\n${section.body}`)
-				.join("\n\n");
-			this.chatContainer.addChild(
-				new ExpandableText(
-					() => `${theme.bold(theme.fg("accent", "RESOURCES"))}${theme.fg("muted", `  ${resourceSummary}`)}`,
-					() => resourceDetails,
-					this.getStartupExpansionState(),
-					1,
-					0,
-				),
-			);
-			this.chatContainer.addChild(new Spacer(1));
-		}
+		this.chatContainer.addChild(new Spacer(1));
 	}
 
 	/**
@@ -2549,8 +2581,7 @@ export class InteractiveMode {
 
 	/** Whether selecting a mode, which drops any goal, drops one that is not complete. A goal is only ever in Build mode. */
 	private hasGoalToDrop(): boolean {
-		const { goal } = this.planning();
-		return goal !== undefined && goal.status !== "complete";
+		return goalToDrop(this.store.state.planning);
 	}
 
 	private applyFullscreenScrollbarSetting(mode = this.settingsManager.getFullscreenScrollbar()): void {
@@ -5554,11 +5585,9 @@ export class InteractiveMode {
 
 	private async toggleAgentMode(): Promise<void> {
 		await this.clientConnected.promise;
-		await this.store.settled();
-		const dropsGoal = this.hasGoalToDrop();
 		// The transcript marks the switch once the client fold applies it.
-		await this.input.toggleAgentMode();
-		if (dropsGoal) this.showStatus("Goal dropped");
+		const toggle = await this.input.toggleAgentMode();
+		if (toggle?.droppedGoal) this.showStatus("Goal dropped");
 	}
 
 	/** `/goal <objective>` starts a goal, and `/goal` alone resumes the last one. The transcript shows its host message. */
@@ -5941,13 +5970,14 @@ export class InteractiveMode {
 
 	private async cycleThinkingLevel(): Promise<void> {
 		await this.clientConnected.promise;
-		const newLevel = await this.input.cycleThinkingLevel();
-		if (newLevel === undefined) {
+		const cycle = await this.input.cycleThinkingLevel();
+		if (cycle.kind === "stale") return;
+		if (cycle.kind === "unsupported") {
 			this.showStatus("Current model does not support thinking");
-		} else {
-			this.updateEditorBorderColor();
-			this.showStatus(`Thinking level: ${newLevel}`);
+			return;
 		}
+		this.updateEditorBorderColor();
+		this.showStatus(`Thinking level: ${cycle.level}`);
 	}
 
 	private activeModelThinkingLevels(): readonly ClientState["thinkingLevel"][] {
@@ -6009,12 +6039,14 @@ export class InteractiveMode {
 		const stale = Symbol("stale-thinking-pick");
 		let effective: ClientState["thinkingLevel"];
 		try {
-			effective = await this.input.selectThinkingLevel(level, async (write) => {
+			const selected = await this.input.selectThinkingLevel(level, async (write) => {
 				if (this.store.conversation !== conversation) throw stale;
 				return write();
 			});
+			if (selected === undefined) return;
+			effective = selected;
 		} catch (error) {
-			if (error === stale) return;
+			if (error === stale || this.store.conversation !== conversation) return;
 			throw error;
 		}
 		if (this.store.conversation !== conversation) return;
@@ -6025,6 +6057,7 @@ export class InteractiveMode {
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
 		await this.clientConnected.promise;
 		const cycle = await this.input.cycleModel(direction);
+		if (cycle.kind === "stale") return;
 		if (cycle.kind === "single") {
 			this.showStatus(cycle.scoped ? "Only one model in scope" : "Only one model available");
 			return;
@@ -7094,9 +7127,10 @@ export class InteractiveMode {
 					onHttpIdleTimeoutMsChange: (httpIdleTimeoutMs) => setHostSettings({ httpIdleTimeoutMs }),
 					onThinkingLevelChange: async (level) => {
 						const generation = this.latestSettingsEdits.get("thinking");
-						await this.input.selectThinkingLevel(level, (write) =>
+						const effective = await this.input.selectThinkingLevel(level, (write) =>
 							writeIfCurrent(write, () => inScope() && this.latestSettingsEdits.get("thinking") === generation),
 						);
+						if (effective === undefined) return;
 						this.updateEditorBorderColor();
 					},
 					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
@@ -7372,7 +7406,8 @@ export class InteractiveMode {
 	/** Switch the conversation to `model`, the default for new conversations too. */
 	private async selectModel(model: RpcCatalogModel): Promise<void> {
 		try {
-			await this.input.selectModel(model);
+			const selected = await this.input.selectModel(model);
+			if (selected === undefined) return;
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 			return;
@@ -8259,7 +8294,7 @@ export class InteractiveMode {
 
 	/** `/export [path]`: the host writes the session as HTML, or with a `.jsonl` path its active branch as JSONL. */
 	private async handleExportCommand(text: string): Promise<void> {
-		const outputPath = this.getPathCommandArgument(text, "/export");
+		const outputPath = getPathCommandArgument(text, "/export");
 		await this.clientConnected.promise;
 		try {
 			const filePath = await this.sessions.exportTo(outputPath);
@@ -8269,42 +8304,13 @@ export class InteractiveMode {
 		}
 	}
 
-	private getPathCommandArgument(text: string, command: "/export" | "/import"): string | undefined {
-		if (text === command) {
-			return undefined;
-		}
-		if (!text.startsWith(`${command} `)) {
-			return undefined;
-		}
-
-		const argsString = text.slice(command.length + 1).trimStart();
-		if (!argsString) {
-			return undefined;
-		}
-
-		const firstChar = argsString[0];
-		if (firstChar === '"' || firstChar === "'") {
-			const closingQuoteIndex = argsString.indexOf(firstChar, 1);
-			if (closingQuoteIndex < 0) {
-				return undefined;
-			}
-			return argsString.slice(1, closingQuoteIndex);
-		}
-
-		const firstWhitespaceIndex = argsString.search(/\s/);
-		if (firstWhitespaceIndex < 0) {
-			return argsString;
-		}
-		return argsString.slice(0, firstWhitespaceIndex);
-	}
-
 	/**
 	 * `/import <path>`: the host imports the JSONL session file as a new
 	 * session and moves the client there; one whose working directory is gone
 	 * runs in the current one when the user agrees.
 	 */
 	private async handleImportCommand(text: string): Promise<void> {
-		const inputPath = this.getPathCommandArgument(text, "/import");
+		const inputPath = getPathCommandArgument(text, "/import");
 		if (!inputPath) {
 			this.showError("Usage: /import <path.jsonl>");
 			return;

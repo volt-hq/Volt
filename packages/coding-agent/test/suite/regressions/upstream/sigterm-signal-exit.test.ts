@@ -1,110 +1,77 @@
 // Upstream Pi regression: https://github.com/earendil-works/pi/issues/5724
 
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { InteractiveMode } from "../../../../src/modes/interactive/interactive-mode.ts";
+import { createTuiHarness, type TuiHarness } from "../../tui-harness.ts";
 
 // `proper-lockfile` installs `signal-exit`, whose signal listener re-sends
 // SIGTERM/SIGHUP when it observes no other process listeners during the same
 // signal dispatch. InteractiveMode must therefore keep its signal handlers
 // registered until async terminal cleanup has completed.
 
-type ShutdownThis = {
-	isShuttingDown: boolean;
-	disposeRuntimeHost: () => Promise<void>;
-	leaveWorkViews: () => void;
-	unregisterSignalHandlers: () => void;
-	connector: { stopServing: () => void; dispose: () => Promise<void> };
-	ui: { terminal: { drainInput: (ms: number) => Promise<void> } };
-	stop: () => void;
-	flushOutput: (stream: NodeJS.WritableStream) => Promise<void>;
-	settingsManager: { rememberActiveProfile: () => void; flush: () => Promise<void> };
-	closeLspTrace: () => Promise<void>;
-	cleanupAllScratchDirectories: () => void;
+type ModeAccess = {
+	registerSignalHandlers(): void;
+	unregisterSignalHandlers(): void;
+	shutdown(options?: { fromSignal?: boolean }): Promise<void>;
 };
-
-type InteractiveModePrototypeWithShutdown = {
-	disposeRuntimeHost(this: ShutdownThis): Promise<void>;
-	shutdown(this: ShutdownThis, options?: { fromSignal?: boolean }): Promise<void>;
-};
-
-const interactiveModePrototype = InteractiveMode.prototype as unknown;
 
 class ProcessExitError extends Error {}
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-	let resolve: (() => void) | undefined;
-	const promise = new Promise<void>((res) => {
-		resolve = res;
-	});
-	return {
-		promise,
-		resolve: () => resolve?.(),
-	};
-}
+const harnesses: TuiHarness[] = [];
 
-async function callShutdown(context: ShutdownThis, options?: { fromSignal?: boolean }): Promise<void> {
-	try {
-		await (interactiveModePrototype as InteractiveModePrototypeWithShutdown).shutdown.call(context, options);
-	} catch (error) {
-		if (!(error instanceof ProcessExitError)) throw error;
-	}
-}
+afterEach(async () => {
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	vi.restoreAllMocks();
+});
 
 describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	test("keeps signal handlers registered while signal-triggered cleanup is pending", async () => {
+		const harness = await createTuiHarness();
+		harnesses.push(harness);
+		const tui = await harness.startMode();
+		const access = tui.mode as unknown as ModeAccess;
+
+		const baselineSigterm = process.listenerCount("SIGTERM");
+		access.registerSignalHandlers();
+		expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm + 1);
+
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
 
 		const order: string[] = [];
-		const dispose = deferred();
-		const context: ShutdownThis = {
-			isShuttingDown: false,
-			disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
-			leaveWorkViews: vi.fn(),
-			unregisterSignalHandlers: vi.fn(() => {
-				order.push("unregister");
-			}),
-			connector: {
-				stopServing: vi.fn(),
-				dispose: vi.fn(() => {
-					order.push("dispose");
-					return dispose.promise;
-				}),
-			},
-			ui: {
-				terminal: {
-					drainInput: vi.fn(async () => {
-						order.push("drainInput");
-					}),
-				},
-			},
-			stop: vi.fn(() => {
-				order.push("stop");
-			}),
-			flushOutput: vi.fn(async () => {}),
-			settingsManager: {
-				rememberActiveProfile: vi.fn(),
-				flush: vi.fn(async () => {}),
-			},
-			closeLspTrace: vi.fn(async () => {}),
-			cleanupAllScratchDirectories: vi.fn(),
-		};
-
-		const shutdownPromise = callShutdown(context, { fromSignal: true });
-		await vi.waitFor(() => {
-			expect(order).toEqual(["dispose"]);
+		const gate = Promise.withResolvers<void>();
+		const realDispose = harness.connector.dispose.bind(harness.connector);
+		vi.spyOn(harness.connector, "dispose").mockImplementation(async (options) => {
+			order.push("dispose");
+			await gate.promise;
+			await realDispose(options);
+		});
+		vi.spyOn(tui.terminal, "drainInput").mockImplementation(async () => {
+			order.push("drainInput");
+		});
+		const realStop = tui.terminal.stop.bind(tui.terminal);
+		vi.spyOn(tui.terminal, "stop").mockImplementation(() => {
+			realStop();
+			order.push("stop");
 		});
 
-		expect(context.unregisterSignalHandlers).not.toHaveBeenCalled();
+		try {
+			const shutdownPromise = access.shutdown({ fromSignal: true }).catch((error) => {
+				if (!(error instanceof ProcessExitError)) throw error;
+			});
+			await vi.waitFor(() => {
+				expect(order).toEqual(["dispose"]);
+			});
 
-		dispose.resolve();
-		await shutdownPromise;
+			expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm + 1);
 
-		expect(order).toEqual(["dispose", "drainInput", "stop"]);
+			gate.resolve();
+			await shutdownPromise;
+
+			expect(order).toEqual(["dispose", "drainInput", "stop"]);
+			expect(process.listenerCount("SIGTERM")).toBe(baselineSigterm);
+		} finally {
+			access.unregisterSignalHandlers();
+		}
 	});
 });
