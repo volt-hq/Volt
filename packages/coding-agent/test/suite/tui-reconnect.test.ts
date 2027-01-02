@@ -97,7 +97,7 @@ describe("the TUI while its client moves", () => {
 			{ how: "/plan", when, ask: (tui: TuiModeFixture) => tui.submit("/plan") },
 			{ how: "Shift+Tab", when, ask: (tui: TuiModeFixture) => tui.terminal.sendInput("\x1b[Z") },
 		]),
-	)("applies $how, asked $when, to a conversation whose branch had switched before", async ({ when, ask }) => {
+	)("applies $how, asked $when, to a conversation whose branch had switched before", async ({ how, when, ask }) => {
 		const harness = await createTuiHarness({ globalSettings: SETTINGS });
 		harnesses.push(harness);
 		const { session } = harness.startup;
@@ -130,14 +130,26 @@ describe("the TUI while its client moves", () => {
 		if (when === "while it opens") asking.push(ask(tui));
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(tui.store.moving).toBe(ref.sessionId);
+		// /plan is absolute. Shift+Tab must read the destination's mode before sending a change.
 		expect(sent).toEqual([
 			["switch_session", undefined],
-			...(when === "right after choosing it" ? [["set_agent_mode", undefined]] : []),
+			...(how === "/plan" && when === "right after choosing it" ? [["set_agent_mode", undefined]] : []),
 		]);
 		moves.release();
 		await Promise.all([resuming, ...asking]);
 
 		const screen = await waitForScreen(tui, "PLAN · READ-ONLY");
+		expect(sent).toEqual([
+			["switch_session", undefined],
+			["set_agent_mode", undefined],
+		]);
+		if (how === "Shift+Tab") {
+			expect(client.intent).toHaveBeenCalledWith(
+				"set_agent_mode",
+				{ mode: "plan" },
+				{ conversation: ref.sessionId },
+			);
+		}
 		expect(screen).not.toContain("moved to another branch");
 		expect(harness.connector.conversation.id).toBe(ref.sessionId);
 		expect(harness.connector.conversation.session.planningState).toEqual({ mode: "plan", plan: null });

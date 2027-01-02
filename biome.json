@@ -36,6 +36,10 @@
 				"!packages/coding-agent/test/suite/regressions/1757-windows-folder-programs.test.ts"
 			],
 			"plugins": ["./biome-plugins/no-powershell-or-wrapper-spawn-in-tests.grit"]
+		},
+		{
+			"includes": ["packages/*/test/**/*.ts"],
+			"plugins": ["./biome-plugins/no-prototype-hacks-in-tests.grit"]
 		}
 	],
 	"formatter": {

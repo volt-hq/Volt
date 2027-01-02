@@ -1,0 +1,27 @@
+language js
+
+// Never bypass class constructors with `Object.create(Foo.prototype)` or cast
+// a class prototype to spy on private methods in tests. Use real constructors,
+// existing Volt harnesses (`createHarness`, `createHostHarness`,
+// `createTuiHarness`, `createDaemonHarness`), public APIs, or an exported pure
+// helper instead.
+or {
+	`Object.create($cls.prototype)` as $call where {
+		register_diagnostic(
+			span=$call,
+			message="Do not bypass constructors with Object.create(*.prototype) in tests; use real constructors, existing Volt harnesses, or an exported pure helper."
+		)
+	},
+	`$cls.prototype as $type` as $cast where {
+		register_diagnostic(
+			span=$cast,
+			message="Do not cast *.prototype to access or spy on private methods in tests; test through public APIs or mock an external boundary."
+		)
+	},
+	`($cls as $type).prototype` as $cast where {
+		register_diagnostic(
+			span=$cast,
+			message="Do not cast a class to access its prototype in tests; test through public APIs or mock an external boundary."
+		)
+	}
+}
