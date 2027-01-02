@@ -22,7 +22,7 @@ jobs:
   build-check-test:
     needs: [changes, build-check, test-linux]
     if: always()
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require change detection, build, checks, and every selected Linux test shard
@@ -47,7 +47,7 @@ jobs:
   # skip work that no completed run covered.
   changes:
     name: Select jobs
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -58,7 +58,7 @@ jobs:
       relay-credential-broker: ${{ steps.areas.outputs.relay-credential-broker }}
     steps:
       - name: Checkout
-        uses: useblacksmith/checkout@v1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -79,13 +79,13 @@ jobs:
           fi
 
   build-check:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - name: Checkout
-        uses: useblacksmith/checkout@v1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -141,7 +141,7 @@ jobs:
     name: Linux tests (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.tests == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -153,7 +153,7 @@ jobs:
       VOLT_TEST_REQUIRE_NATIVE_IROH: '1'
     steps:
       - name: Checkout
-        uses: useblacksmith/checkout@v1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
@@ -209,7 +209,7 @@ jobs:
       VOLT_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/volt_relay_credential_broker_test?sslmode=disable
     steps:
       - name: Checkout
-        uses: useblacksmith/checkout@v1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
@@ -303,7 +303,7 @@ jobs:
     name: Iroh native load (Darwin arm64)
     needs: changes
     if: needs.changes.outputs.iroh-native == 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: macos-15
     timeout-minutes: 15
     permissions:
       contents: read
@@ -342,7 +342,7 @@ jobs:
             runner: blacksmith-6vcpu-macos-15
           - target: darwin-x64
             rust-target: x86_64-apple-darwin
-            runner: blacksmith-6vcpu-macos-15
+            runner: macos-15-intel
           - target: linux-arm64-gnu
             rust-target: aarch64-unknown-linux-gnu
             runner: blacksmith-4vcpu-ubuntu-2404-arm
@@ -351,7 +351,7 @@ jobs:
             runner: blacksmith-4vcpu-ubuntu-2404
           - target: win32-arm64-msvc
             rust-target: aarch64-pc-windows-msvc
-            runner: blacksmith-4vcpu-windows-2025
+            runner: windows-11-arm
           - target: win32-x64-msvc
             rust-target: x86_64-pc-windows-msvc
             runner: blacksmith-4vcpu-windows-2025
@@ -438,7 +438,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: useblacksmith/checkout@v1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 

@@ -19,14 +19,14 @@ permissions: {}
 jobs:
   ios-app-compat:
     name: iOS app compatibility
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: write
     steps:
       - name: Checkout
-        uses: useblacksmith/checkout@v1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           # Full history: the gate reads the protocol contract each baseline build pinned.
           fetch-depth: 0
