@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -14,7 +15,7 @@ import {
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import * as github from "../src/core/code-host/github-cli.ts";
 import * as githubDiscovery from "../src/core/code-host/github-cli-discovery.ts";
 import { probeBatch } from "../src/core/review-probe/blobs.ts";
@@ -43,6 +44,17 @@ const supportsProbeGit = probeGit.status === 0 && probeGit.stdout.startsWith("gi
 const subject = "Sources/Record+Decode.swift";
 const directories: string[] = [];
 const snapshots: ReviewSnapshot[] = [];
+const seedRepositories = new Map<"sha1" | "sha256", string>();
+let defaultLayoutSeed: string | undefined;
+
+afterAll(() => {
+	for (const seed of seedRepositories.values()) rmSync(seed, { recursive: true, force: true, maxRetries: 5 });
+	seedRepositories.clear();
+	if (defaultLayoutSeed) {
+		rmSync(defaultLayoutSeed, { recursive: true, force: true, maxRetries: 5 });
+		defaultLayoutSeed = undefined;
+	}
+});
 
 afterEach(async () => {
 	vi.unstubAllEnvs();
@@ -61,14 +73,25 @@ function write(repo: string, path: string, content: string | Buffer) {
 	writeFileSync(join(repo, path), content);
 }
 
+function initSeedRepository(format: "sha1" | "sha256"): string {
+	let seed = seedRepositories.get(format);
+	if (!seed) {
+		seed = mkdtempSync(join(tmpdir(), `volt-probe-seed-${format}-`));
+		git(seed, "init", "-q", "--initial-branch=main", `--object-format=${format}`);
+		git(seed, "config", "user.name", "Review Test");
+		git(seed, "config", "user.email", "review@example.com");
+		git(seed, "config", "commit.gpgsign", "false");
+		git(seed, "config", "core.autocrlf", "false");
+		seedRepositories.set(format, seed);
+	}
+	return seed;
+}
+
 function repository(format: "sha1" | "sha256" = "sha1") {
+	const seed = initSeedRepository(format);
 	const repo = mkdtempSync(join(tmpdir(), "volt-probe-"));
 	directories.push(repo);
-	git(repo, "init", "-q", "--initial-branch=main", `--object-format=${format}`);
-	git(repo, "config", "user.name", "Review Test");
-	git(repo, "config", "user.email", "review@example.com");
-	git(repo, "config", "commit.gpgsign", "false");
-	git(repo, "config", "core.autocrlf", "false");
+	cpSync(join(seed, ".git"), join(repo, ".git"), { recursive: true, force: false, errorOnExist: true });
 	return repo;
 }
 
@@ -142,12 +165,32 @@ function pin(content: string) {
 }
 
 async function layoutFixture(before: string | Buffer = "old resource\n", after: string | Buffer = "new resource\n") {
-	const repo = repository();
-	write(repo, "Package.swift", "manifest");
-	write(repo, "Package.resolved", "lock");
-	write(repo, "Sources/data.txt", before);
-	write(repo, "Support.swift", "helper\n");
-	commit(repo, "old\n");
+	let repo: string;
+	if (before === "old resource\n") {
+		if (!defaultLayoutSeed) {
+			defaultLayoutSeed = mkdtempSync(join(tmpdir(), "volt-probe-layout-seed-"));
+			cpSync(join(initSeedRepository("sha1"), ".git"), join(defaultLayoutSeed, ".git"), {
+				recursive: true,
+				force: false,
+				errorOnExist: true,
+			});
+			write(defaultLayoutSeed, "Package.swift", "manifest");
+			write(defaultLayoutSeed, "Package.resolved", "lock");
+			write(defaultLayoutSeed, "Sources/data.txt", before);
+			write(defaultLayoutSeed, "Support.swift", "helper\n");
+			commit(defaultLayoutSeed, "old\n");
+		}
+		repo = mkdtempSync(join(tmpdir(), "volt-probe-"));
+		directories.push(repo);
+		cpSync(defaultLayoutSeed, repo, { recursive: true, force: false, errorOnExist: true });
+	} else {
+		repo = repository();
+		write(repo, "Package.swift", "manifest");
+		write(repo, "Package.resolved", "lock");
+		write(repo, "Sources/data.txt", before);
+		write(repo, "Support.swift", "helper\n");
+		commit(repo, "old\n");
+	}
 	write(repo, subject, "new\n");
 	write(repo, "Sources/data.txt", after);
 	const snapshot = await capture(repo);

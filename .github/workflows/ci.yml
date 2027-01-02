@@ -96,16 +96,6 @@ jobs:
           node-version: '22.23.1'
           package-manager-cache: false
 
-      - name: Install npm 11.17.0
-        working-directory: ${{ runner.temp }}
-        run: npm install -g npm@11.17.0 --ignore-scripts
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
-          sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
-
       - name: Cache npm downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -114,9 +104,27 @@ jobs:
           restore-keys: |
             npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Install npm 11.17.0
+        working-directory: ${{ runner.temp }}
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
+        run: npm install -g npm@11.17.0 --ignore-scripts
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
+          sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
+
       - name: Install dependencies
         env:
           npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
         run: npm ci --ignore-scripts
 
       - name: Load Linux x64 Iroh binding
@@ -173,16 +181,6 @@ jobs:
           node-version: '22.23.1'
           package-manager-cache: false
 
-      - name: Install npm 11.17.0
-        working-directory: ${{ runner.temp }}
-        run: npm install -g npm@11.17.0 --ignore-scripts
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
-          sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
-
       - name: Cache npm downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -191,9 +189,27 @@ jobs:
           restore-keys: |
             npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Install npm 11.17.0
+        working-directory: ${{ runner.temp }}
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
+        run: npm install -g npm@11.17.0 --ignore-scripts
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
+          sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
+
       - name: Install dependencies
         env:
           npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
         run: npm ci --ignore-scripts
 
       - name: Load Linux x64 Iroh binding
@@ -252,7 +268,7 @@ jobs:
         run: go vet ./...
 
   test-windows:
-    name: Windows tests (${{ matrix.shard }}/6)
+    name: Windows tests (${{ matrix.shard }}/10)
     needs: changes
     if: needs.changes.outputs.tests == 'true'
     runs-on: windows-latest
@@ -260,11 +276,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     permissions:
       contents: read
     env:
-      VITEST_MAX_WORKERS: '2'
+      VITEST_MAX_WORKERS: '4'
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -277,13 +293,6 @@ jobs:
           node-version: '22.23.1'
           package-manager-cache: false
 
-      - name: Install npm 11.17.0
-        working-directory: ${{ runner.temp }}
-        run: npm install -g npm@11.17.0 --ignore-scripts
-
-      - name: Install system dependencies
-        run: choco install fd ripgrep --no-progress -y
-
       - name: Cache npm downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -292,17 +301,59 @@ jobs:
           restore-keys: |
             npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Install npm 11.17.0
+        working-directory: ${{ runner.temp }}
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
+        run: npm install -g npm@11.17.0 --ignore-scripts
+
+      - name: Cache Windows system dependencies
+        id: windows-tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/volt-windows-tools
+          key: windows-tools-fd-rg-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install system dependencies
+        env:
+          TOOLS_DIR: ${{ runner.temp }}\volt-windows-tools
+          TOOLS_CACHE_HIT: ${{ steps.windows-tools.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fdCached = Join-Path $env:TOOLS_DIR 'fd.exe'
+          $rgCached = Join-Path $env:TOOLS_DIR 'rg.exe'
+          if ($env:TOOLS_CACHE_HIT -ne 'true' -or -not (Test-Path $fdCached) -or -not (Test-Path $rgCached)) {
+            choco install fd ripgrep --no-progress -y
+            New-Item -ItemType Directory -Force -Path $env:TOOLS_DIR | Out-Null
+            $chocoLib = Join-Path $env:ChocolateyInstall 'lib'
+            $fdReal = Get-ChildItem -Path (Join-Path $chocoLib 'fd') -Recurse -Filter 'fd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            $rgReal = Get-ChildItem -Path (Join-Path $chocoLib 'ripgrep') -Recurse -Filter 'rg.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $fdReal) { $fdReal = (Get-Command fd.exe).Source }
+            if (-not $rgReal) { $rgReal = (Get-Command rg.exe).Source }
+            Copy-Item -LiteralPath $fdReal -Destination $fdCached -Force
+            Copy-Item -LiteralPath $rgReal -Destination $rgCached -Force
+          }
+          & $fdCached --version | Out-Null
+          & $rgCached --version | Out-Null
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $env:TOOLS_DIR
+
       - name: Install dependencies
         env:
           npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
         run: npm ci --ignore-scripts
 
       - name: Load Windows x64 Iroh binding
         run: node scripts/check-iroh-native-load.mjs
 
-      # Run each extra suite once, off the Git-heavy worktree and PR checkout shards (1 and 3).
+      # Run each extra suite once on the lightest 10-way coding-agent shards (6 and 10), off the Git-heavy worktree and snapshot shards.
       - name: Test AI
-        if: matrix.shard == 5
+        if: matrix.shard == 6
         shell: bash
         env:
           TEMP: ${{ runner.temp }}
@@ -310,7 +361,7 @@ jobs:
         run: ./test.sh test --workspace packages/ai --if-present
 
       - name: Test other suites
-        if: matrix.shard == 6
+        if: matrix.shard == 10
         shell: bash
         env:
           TEMP: ${{ runner.temp }}
@@ -327,7 +378,7 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
           SHARD: ${{ matrix.shard }}
-        run: ./test.sh test --workspace packages/coding-agent -- --shard="${SHARD}/6"
+        run: ./test.sh test --workspace packages/coding-agent -- --shard="${SHARD}/10"
 
   iroh-native-darwin-arm64:
     name: Iroh native load (Darwin arm64)
@@ -349,10 +400,6 @@ jobs:
           node-version: '22.23.1'
           package-manager-cache: false
 
-      - name: Install npm 11.17.0
-        working-directory: ${{ runner.temp }}
-        run: npm install -g npm@11.17.0 --ignore-scripts
-
       - name: Cache npm downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -361,9 +408,21 @@ jobs:
           restore-keys: |
             npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Install npm 11.17.0
+        working-directory: ${{ runner.temp }}
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
+        run: npm install -g npm@11.17.0 --ignore-scripts
+
       - name: Install dependencies
         env:
           npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_prefer_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_fund: 'false'
         run: npm ci --ignore-scripts
 
       - name: Load Darwin arm64 Iroh binding
