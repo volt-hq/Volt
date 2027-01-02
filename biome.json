@@ -30,6 +30,10 @@
 				"!packages/coding-agent/test/suite/regressions/1757-windows-folder-programs.test.ts"
 			],
 			"plugins": ["./biome-plugins/no-heavy-cli-spawn-in-tests.grit"]
+		},
+		{
+			"includes": ["packages/*/test/**/*.ts"],
+			"plugins": ["./biome-plugins/no-prototype-hacks-in-tests.grit"]
 		}
 	],
 	"formatter": {

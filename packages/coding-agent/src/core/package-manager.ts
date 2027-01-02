@@ -167,7 +167,7 @@ interface PackageManagerOptions {
 
 type SourceScope = "user" | "project" | "temporary";
 
-type NpmSource = {
+export type NpmSource = {
 	type: "npm";
 	spec: string;
 	name: string;
@@ -176,12 +176,40 @@ type NpmSource = {
 	pinned: boolean;
 };
 
-type LocalSource = {
+export type LocalSource = {
 	type: "local";
 	path: string;
 };
 
-type ParsedSource = NpmSource | GitSource | LocalSource;
+export type ParsedSource = NpmSource | GitSource | LocalSource;
+
+/** Parse a configured package source string into its npm, git, or local form. */
+export function parsePackageSource(source: string): ParsedSource {
+	if (source.startsWith("npm:")) {
+		const spec = source.slice("npm:".length).trim();
+		const npmSpec = parseNpmSpec(spec);
+		return {
+			type: "npm",
+			spec,
+			name: npmSpec.name,
+			...(npmSpec.version !== undefined ? { version: npmSpec.version } : {}),
+			range: getNpmVersionRange(npmSpec.version),
+			pinned: npmSpec.exactVersion,
+		};
+	}
+
+	if (isLocalPath(source)) {
+		return { type: "local", path: source };
+	}
+
+	// Try parsing as git URL
+	const gitParsed = parseGitUrl(source);
+	if (gitParsed) {
+		return gitParsed;
+	}
+
+	return { type: "local", path: source };
+}
 
 type InstalledSourceScope = Exclude<SourceScope, "temporary">;
 
@@ -1236,30 +1264,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private parseSource(source: string): ParsedSource {
-		if (source.startsWith("npm:")) {
-			const spec = source.slice("npm:".length).trim();
-			const npmSpec = parseNpmSpec(spec);
-			return {
-				type: "npm",
-				spec,
-				name: npmSpec.name,
-				...(npmSpec.version !== undefined ? { version: npmSpec.version } : {}),
-				range: getNpmVersionRange(npmSpec.version),
-				pinned: npmSpec.exactVersion,
-			};
-		}
-
-		if (isLocalPath(source)) {
-			return { type: "local", path: source };
-		}
-
-		// Try parsing as git URL
-		const gitParsed = parseGitUrl(source);
-		if (gitParsed) {
-			return gitParsed;
-		}
-
-		return { type: "local", path: source };
+		return parsePackageSource(source);
 	}
 
 	private async installedNpmMatchesConfiguredVersion(source: NpmSource, installedPath: string): Promise<boolean> {
