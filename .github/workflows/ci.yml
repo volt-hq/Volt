@@ -79,7 +79,7 @@ jobs:
           fi
 
   build-check:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -106,7 +106,17 @@ jobs:
           sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
           sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
 
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/npm-cache
+          key: npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install dependencies
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
         run: npm ci --ignore-scripts
 
       - name: Load Linux x64 Iroh binding
@@ -141,7 +151,7 @@ jobs:
     name: Linux tests (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.tests == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -173,7 +183,17 @@ jobs:
           sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
           sudo ln -sf "$(which fdfind)" /usr/local/bin/fd
 
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/npm-cache
+          key: npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install dependencies
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
         run: npm ci --ignore-scripts
 
       - name: Load Linux x64 Iroh binding
@@ -187,7 +207,7 @@ jobs:
   relay-credential-broker:
     needs: changes
     if: needs.changes.outputs.relay-credential-broker == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -235,7 +255,7 @@ jobs:
     name: Windows tests (${{ matrix.shard }}/6)
     needs: changes
     if: needs.changes.outputs.tests == 'true'
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -264,7 +284,17 @@ jobs:
       - name: Install system dependencies
         run: choco install fd ripgrep --no-progress -y
 
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/npm-cache
+          key: npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install dependencies
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
         run: npm ci --ignore-scripts
 
       - name: Load Windows x64 Iroh binding
@@ -323,7 +353,17 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: npm install -g npm@11.17.0 --ignore-scripts
 
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/npm-cache
+          key: npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            npm-11.17.0-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install dependencies
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
         run: npm ci --ignore-scripts
 
       - name: Load Darwin arm64 Iroh binding
@@ -339,22 +379,22 @@ jobs:
         include:
           - target: darwin-arm64
             rust-target: aarch64-apple-darwin
-            runner: blacksmith-6vcpu-macos-15
+            runner: macos-15
           - target: darwin-x64
             rust-target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: linux-arm64-gnu
             rust-target: aarch64-unknown-linux-gnu
-            runner: blacksmith-4vcpu-ubuntu-2404-arm
+            runner: ubuntu-24.04-arm
           - target: linux-x64-gnu
             rust-target: x86_64-unknown-linux-gnu
-            runner: blacksmith-4vcpu-ubuntu-2404
+            runner: ubuntu-24.04
           - target: win32-arm64-msvc
             rust-target: aarch64-pc-windows-msvc
             runner: windows-11-arm
           - target: win32-x64-msvc
             rust-target: x86_64-pc-windows-msvc
-            runner: blacksmith-4vcpu-windows-2025
+            runner: windows-2025
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -378,6 +418,17 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal --component clippy --component rustfmt
           rustup target add --toolchain 1.97.1 "${RUST_TARGET}"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-workspace-fs-1.97.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/coding-agent/native/workspace-fs/Cargo.lock') }}
+          restore-keys: |
+            cargo-workspace-fs-1.97.1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Format, lint, and test Rust crate
         shell: bash
@@ -429,9 +480,9 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: blacksmith-4vcpu-ubuntu-2404-arm
+            runner: ubuntu-24.04-arm
           - arch: x64
-            runner: blacksmith-4vcpu-ubuntu-2404
+            runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
