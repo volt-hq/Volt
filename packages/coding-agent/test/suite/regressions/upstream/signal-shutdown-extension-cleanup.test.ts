@@ -1,10 +1,10 @@
 // Upstream Pi regression: https://github.com/earendil-works/pi/issues/5080
 
-import type { ConversationInfo } from "@hansjm10/volt-protocol";
 import chalk from "chalk";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { APP_NAME } from "../../../../src/config.ts";
-import { InteractiveMode } from "../../../../src/modes/interactive/interactive-mode.ts";
+import type { SettingsManager } from "../../../../src/core/settings-manager.ts";
+import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "../../tui-harness.ts";
 
 // On SIGTERM/SIGHUP the graceful shutdown must emit `session_shutdown`
 // (the conversation's close) BEFORE touching the terminal. Extension teardown such
@@ -13,55 +13,16 @@ import { InteractiveMode } from "../../../../src/modes/interactive/interactive-m
 // interactive quit path (Ctrl+D, /quit) keeps the opposite order to preserve
 // the final TUI frame.
 
-type ShutdownThis = {
-	isShuttingDown: boolean;
-	disposeRuntimeHost: () => Promise<void>;
-	leaveWorkViews: () => void;
-	flushOutput: (stream: NodeJS.WritableStream) => Promise<void>;
-	writeExitError: (text: string) => void;
-	unregisterSignalHandlers: () => void;
-	/** Closes the conversation, then hands the session back to the daemon. */
-	connector: { stopServing: () => void; dispose: () => Promise<void> };
-	ui: {
-		terminal: { drainInput: (ms: number) => Promise<void> };
-		/** Clears the resume command the TUI reported to the terminal (OSC 7577). */
-		setProgramResume: (resume: undefined) => void;
-	};
-	programResumeFinal: boolean;
-	/** The settings catalog: the resume hint names its profile. */
-	catalogs: { settings: { profile: string } | undefined };
-	stop: () => void;
-	settingsManager: { rememberActiveProfile: () => void; flush: () => Promise<void> };
-	/** The TUI's client connected; where the conversation's log lives comes through it. */
-	connected: boolean;
-	sessions: { info: () => Promise<ConversationInfo> };
-	closeLspTrace: () => Promise<void>;
-	cleanupAllScratchDirectories: () => void;
+type ModeAccess = {
+	settingsManager: SettingsManager;
+	shutdown(options?: { fromSignal?: boolean }): Promise<void>;
 };
 
-type InteractiveModePrototypeWithShutdown = {
-	disposeRuntimeHost(this: ShutdownThis): Promise<void>;
-	flushOutput(this: ShutdownThis, stream: NodeJS.WritableStream): Promise<void>;
-	writeExitError(this: ShutdownThis, text: string): void;
-	shutdown(this: ShutdownThis, options?: { fromSignal?: boolean }): Promise<void>;
-};
-
-const interactiveModePrototype = InteractiveMode.prototype as unknown;
 const originalStdoutIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 
 class ProcessExitError extends Error {}
 
-/** Where the conversation's log lives, as the `conversation_info` query answers: stored, or in memory. */
-function conversationInfo(options: { persisted?: boolean } = {}): ConversationInfo {
-	return {
-		id: "test-session",
-		cwd: "/tmp/project",
-		projectTrusted: true,
-		sessionDir: "/tmp/volt-sessions",
-		persisted: options.persisted ?? false,
-		defaultSessionDir: true,
-	};
-}
+const harnesses: TuiHarness[] = [];
 
 function setStdoutIsTTY(value: boolean): void {
 	Object.defineProperty(process.stdout, "isTTY", { configurable: true, value });
@@ -75,55 +36,7 @@ function restoreStdoutIsTTY(): void {
 	}
 }
 
-function createContext(order: string[], info = conversationInfo()): ShutdownThis {
-	return {
-		isShuttingDown: false,
-		disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
-		leaveWorkViews: vi.fn(),
-		flushOutput: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).flushOutput,
-		writeExitError: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).writeExitError,
-		unregisterSignalHandlers: vi.fn(),
-		connector: {
-			stopServing: vi.fn(),
-			dispose: vi.fn(async () => {
-				order.push("dispose");
-			}),
-		},
-		ui: {
-			terminal: {
-				drainInput: vi.fn(async () => {
-					order.push("drainInput");
-				}),
-			},
-			setProgramResume: vi.fn(() => {
-				order.push("clearResume");
-			}),
-		},
-		programResumeFinal: false,
-		catalogs: { settings: undefined },
-		stop: vi.fn(() => {
-			order.push("stop");
-		}),
-		settingsManager: {
-			rememberActiveProfile: vi.fn(),
-			flush: vi.fn(async () => {}),
-		},
-		connected: true,
-		sessions: { info: async () => info },
-		closeLspTrace: vi.fn(async () => {}),
-		cleanupAllScratchDirectories: vi.fn(),
-	};
-}
-
-async function callShutdown(context: ShutdownThis, options?: { fromSignal?: boolean }): Promise<void> {
-	try {
-		await (interactiveModePrototype as InteractiveModePrototypeWithShutdown).shutdown.call(context, options);
-	} catch (error) {
-		if (!(error instanceof ProcessExitError)) throw error;
-	}
-}
-
-function getStdoutWriteCallback(args: readonly unknown[]): ((error?: Error | null) => void) | undefined {
+function getWriteCallback(args: readonly unknown[]): ((error?: Error | null) => void) | undefined {
 	for (let index = args.length - 1; index >= 0; index--) {
 		const value = args[index];
 		if (typeof value === "function") return value as (error?: Error | null) => void;
@@ -131,39 +44,81 @@ function getStdoutWriteCallback(args: readonly unknown[]): ((error?: Error | nul
 	return undefined;
 }
 
-function completeStdoutWrite(...args: unknown[]): boolean {
-	getStdoutWriteCallback(args)?.();
+function completeWrite(...args: unknown[]): boolean {
+	getWriteCallback(args)?.();
 	return true;
 }
 
+async function runShutdown(tui: TuiModeFixture, options?: { fromSignal?: boolean }): Promise<void> {
+	try {
+		await (tui.mode as unknown as ModeAccess).shutdown(options);
+	} catch (error) {
+		if (!(error instanceof ProcessExitError)) throw error;
+	}
+}
+
+async function startFixture(options?: {
+	order?: string[];
+	programResumeToken?: string;
+	profiles?: Record<string, Record<string, never>>;
+}): Promise<{ harness: TuiHarness; tui: TuiModeFixture; access: ModeAccess }> {
+	const harness = await createTuiHarness({
+		...(options?.profiles === undefined ? {} : { globalSettings: { profiles: options.profiles } }),
+		extension: (volt) => {
+			volt.on("session_shutdown", () => {
+				options?.order?.push("session_shutdown");
+			});
+		},
+	});
+	harnesses.push(harness);
+	const tui = await harness.startMode({
+		...(options?.programResumeToken === undefined ? {} : { programResumeToken: options.programResumeToken }),
+	});
+	if (options?.order) {
+		const order = options.order;
+		vi.spyOn(tui.terminal, "drainInput").mockImplementation(async () => {
+			order.push("drainInput");
+		});
+		const realStop = tui.terminal.stop.bind(tui.terminal);
+		vi.spyOn(tui.terminal, "stop").mockImplementation(() => {
+			realStop();
+			order.push("stop");
+		});
+	} else {
+		vi.spyOn(tui.terminal, "drainInput").mockImplementation(async () => {});
+	}
+	return { harness, tui, access: tui.mode as unknown as ModeAccess };
+}
+
 describe("InteractiveMode.shutdown ordering (#5080)", () => {
-	afterEach(() => {
+	afterEach(async () => {
 		vi.useRealTimers();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 		vi.restoreAllMocks();
 		restoreStdoutIsTTY();
 	});
 
 	test("signal-triggered shutdown emits session_shutdown before terminal writes", async () => {
+		const order: string[] = [];
+		const { tui } = await startFixture({ order });
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const order: string[] = [];
-		const context = createContext(order);
 
-		await callShutdown(context, { fromSignal: true });
+		await runShutdown(tui, { fromSignal: true });
 
-		expect(order).toEqual(["dispose", "drainInput", "stop"]);
-		expect(context.isShuttingDown).toBe(true);
+		expect(order).toEqual(["session_shutdown", "drainInput", "stop"]);
 	});
 
 	test("signal-triggered shutdown waits for stdout to flush before force-exiting", async () => {
+		const baselineErrorListeners = process.stdout.listenerCount("error");
+		const { tui } = await startFixture();
 		const exit = vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const initialErrorListenerCount = process.stdout.listenerCount("error");
 		let completeFlush: (() => void) | undefined;
 		vi.spyOn(process.stdout, "write").mockImplementation(((...args: unknown[]) => {
-			const callback = getStdoutWriteCallback(args);
+			const callback = getWriteCallback(args);
 			if (args[0] === "") {
 				completeFlush = () => callback?.();
 				return false;
@@ -171,31 +126,28 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 			callback?.();
 			return true;
 		}) as typeof process.stdout.write);
-		const context = createContext([]);
 
-		const shutdown = callShutdown(context, { fromSignal: true });
+		const shutdown = runShutdown(tui, { fromSignal: true });
 		await vi.waitFor(() => expect(completeFlush).toBeTypeOf("function"));
 		expect(exit).not.toHaveBeenCalled();
 
 		completeFlush?.();
 		await shutdown;
 		expect(exit).toHaveBeenCalledWith(0);
-		expect(process.stdout.listenerCount("error")).toBe(initialErrorListenerCount);
+		expect(process.stdout.listenerCount("error")).toBe(baselineErrorListeners);
 	});
 
 	test.each(["stdout", "stderr"] as const)("signal-triggered shutdown bounds a stalled %s flush", async (channel) => {
-		vi.useFakeTimers();
 		const stream = process[channel];
-		const context = createContext([]);
+		const baselineErrorListeners = stream.listenerCount("error");
+		const { tui, access } = await startFixture();
 		if (channel === "stderr") {
-			context.settingsManager.flush = vi.fn().mockRejectedValue(new Error("Disk full"));
-			vi.spyOn(process.stdout, "write").mockImplementation(completeStdoutWrite);
+			vi.spyOn(access.settingsManager, "flush").mockRejectedValue(new Error("Disk full"));
+			vi.spyOn(process.stdout, "write").mockImplementation(completeWrite);
 		}
 		const exit = vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const initialErrorListenerCount = stream.listenerCount("error");
-		const initialTimerCount = vi.getTimerCount();
 		let flushStarted: (() => void) | undefined;
 		const started = new Promise<void>((resolve) => {
 			flushStarted = resolve;
@@ -205,14 +157,17 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 				flushStarted?.();
 				return false;
 			}
-			getStdoutWriteCallback(args)?.();
+			getWriteCallback(args)?.();
 			return true;
 		}) as typeof stream.write);
 
-		const shutdown = callShutdown(context, { fromSignal: true });
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const initialTimerCount = vi.getTimerCount();
+
+		const shutdown = runShutdown(tui, { fromSignal: true });
 		await started;
 		expect(exit).not.toHaveBeenCalled();
-		expect(stream.listenerCount("error")).toBe(initialErrorListenerCount + 1);
+		expect(stream.listenerCount("error")).toBe(baselineErrorListeners + 1);
 
 		await vi.advanceTimersByTimeAsync(999);
 		expect(exit).not.toHaveBeenCalled();
@@ -220,53 +175,53 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		await shutdown;
 
 		expect(exit).toHaveBeenCalledExactlyOnceWith(channel === "stderr" ? 1 : 0);
-		expect(stream.listenerCount("error")).toBe(initialErrorListenerCount);
+		expect(stream.listenerCount("error")).toBe(baselineErrorListeners);
 		expect(vi.getTimerCount()).toBe(initialTimerCount);
 	});
 
 	test("interactive quit stops the TUI before emitting session_shutdown", async () => {
+		const order: string[] = [];
+		const { tui } = await startFixture({ order });
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const order: string[] = [];
-		const context = createContext(order);
 
-		await callShutdown(context);
+		await runShutdown(tui);
 
-		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
+		expect(order).toEqual(["drainInput", "stop", "session_shutdown"]);
 	});
 
 	test("interactive quit prints a resume hint for persisted sessions", async () => {
+		const order: string[] = [];
+		const { tui } = await startFixture({ order });
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
 		const stdoutWrite = vi
 			.spyOn(process.stdout, "write")
-			.mockImplementation(completeStdoutWrite as typeof process.stdout.write);
+			.mockImplementation(completeWrite as typeof process.stdout.write);
 		setStdoutIsTTY(true);
-		const order: string[] = [];
-		const context = createContext(order, conversationInfo({ persisted: true }));
+		const sessionId = tui.store.conversation;
 
-		await callShutdown(context);
+		await runShutdown(tui);
 
-		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
+		expect(order).toEqual(["drainInput", "stop", "session_shutdown"]);
 		expect(stdoutWrite).toHaveBeenCalledWith(
-			`${chalk.dim("To resume this session:")} ${APP_NAME} --session test-session\n`,
+			`${chalk.dim("To resume this session:")} ${APP_NAME} --session ${sessionId}\n`,
 		);
 	});
 
 	test("signal-triggered shutdown does not print a resume hint", async () => {
+		const { tui } = await startFixture();
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
 		const stdoutWrite = vi
 			.spyOn(process.stdout, "write")
-			.mockImplementation(completeStdoutWrite as typeof process.stdout.write);
+			.mockImplementation(completeWrite as typeof process.stdout.write);
 		setStdoutIsTTY(true);
-		const order: string[] = [];
-		const context = createContext(order, conversationInfo({ persisted: true }));
 
-		await callShutdown(context, { fromSignal: true });
+		await runShutdown(tui, { fromSignal: true });
 
 		for (const call of stdoutWrite.mock.calls) {
 			expect(call[0]).not.toContain("To resume this session:");
@@ -274,50 +229,61 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 	});
 
 	test("interactive quit clears the terminal's resume command and names the profile in the hint", async () => {
+		const token = "resume-token-5080";
+		const { tui } = await startFixture({ programResumeToken: token, profiles: { work: {} } });
+		await tui.submit("/profile work");
+		await waitForScreen(tui, "Profile: work.");
+		await vi.waitFor(() => {
+			expect(tui.terminal.programResumeReports.length).toBeGreaterThan(0);
+		});
+
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
 		const stdoutWrite = vi
 			.spyOn(process.stdout, "write")
-			.mockImplementation(completeStdoutWrite as typeof process.stdout.write);
+			.mockImplementation(completeWrite as typeof process.stdout.write);
 		setStdoutIsTTY(true);
-		const order: string[] = [];
-		const context = createContext(order, conversationInfo({ persisted: true }));
-		context.catalogs = { settings: { profile: "work" } };
+		const sessionId = tui.store.conversation;
 
-		await callShutdown(context);
+		await runShutdown(tui);
+		await tui.terminal.flush();
 
-		expect(context.ui.setProgramResume).toHaveBeenCalledWith(undefined);
-		expect(context.programResumeFinal).toBe(true);
+		expect(tui.terminal.programResumeReports.at(-1)).toMatch(/:clear=1:mac=/);
 		expect(stdoutWrite).toHaveBeenCalledWith(
-			`${chalk.dim("To resume this session:")} ${APP_NAME} --profile work --session test-session\n`,
+			`${chalk.dim("To resume this session:")} ${APP_NAME} --profile work --session ${sessionId}\n`,
 		);
 	});
 
 	test("signal-triggered shutdown leaves the terminal's resume command", async () => {
+		const token = "resume-token-5080";
+		const { tui } = await startFixture({ programResumeToken: token });
+		await vi.waitFor(() => {
+			expect(tui.terminal.programResumeReports.length).toBeGreaterThan(0);
+		});
+		const reportsBefore = tui.terminal.programResumeReports.length;
+
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const order: string[] = [];
-		const context = createContext(order, conversationInfo({ persisted: true }));
 
-		await callShutdown(context, { fromSignal: true });
+		await runShutdown(tui, { fromSignal: true });
+		await tui.terminal.flush();
 
-		expect(order).not.toContain("clearResume");
-		expect(context.ui.setProgramResume).not.toHaveBeenCalled();
+		expect(tui.terminal.programResumeReports.length).toBe(reportsBefore);
 	});
 
 	test("re-entrant shutdown is a no-op", async () => {
+		const { harness, tui } = await startFixture();
+		const disposeSpy = vi.spyOn(harness.connector, "dispose");
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
-		const order: string[] = [];
-		const context = createContext(order);
-		context.isShuttingDown = true;
 
-		await callShutdown(context, { fromSignal: true });
+		await Promise.all([runShutdown(tui, { fromSignal: true }), runShutdown(tui, { fromSignal: true })]);
+		await runShutdown(tui, { fromSignal: true });
 
-		expect(order).toEqual([]);
-		expect(context.connector.dispose).not.toHaveBeenCalled();
+		expect(disposeSpy).toHaveBeenCalledTimes(1);
+		expect(harness.events.filter((event) => event.type === "session_shutdown")).toHaveLength(1);
 	});
 });

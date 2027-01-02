@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { type TUI, TuiMainScreen } from "../src/index.ts";
+import { type TUI, TuiMainScreen, visibleWidth } from "../src/index.ts";
 import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
 import type { Component } from "../src/tui.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -49,12 +49,13 @@ describe("TUI overlay options", () => {
 			tui.start();
 			await renderAndFlush(tui, terminal);
 
-			// Should not crash, and no line should exceed terminal width
 			const viewport = terminal.getViewport();
+			const overlayRow = viewport.find((line) => line.includes("X"));
+			assert.ok(overlayRow, "Expected overlay row to render");
+			const xCount = (overlayRow.match(/X/g) ?? []).length;
+			assert.strictEqual(xCount, 20, `Expected overlay truncated to 20 columns, got ${xCount}`);
 			for (const line of viewport) {
-				// visibleWidth not available here, but line length is a rough check
-				// The important thing is it didn't crash
-				assert.ok(line !== undefined);
+				assert.ok(visibleWidth(line) <= 80, `Viewport line exceeded terminal width: ${visibleWidth(line)}`);
 			}
 			tui.stop();
 		});
@@ -74,9 +75,16 @@ describe("TUI overlay options", () => {
 			tui.start();
 			await renderAndFlush(tui, terminal);
 
-			// Should not crash
 			const viewport = terminal.getViewport();
-			assert.ok(viewport.length > 0);
+			const matchingRows = viewport.filter((line) => line.includes("Some styled content"));
+			assert.strictEqual(matchingRows.length, 3, "Expected all 3 styled overlay rows to render");
+			for (const row of matchingRows) {
+				assert.ok(row.includes("link"), `Expected hyperlink text in row: ${row}`);
+				assert.ok(
+					visibleWidth(row.trimEnd()) <= 70,
+					`Row exceeded expected bounds: ${visibleWidth(row.trimEnd())}`,
+				);
+			}
 			tui.stop();
 		});
 
@@ -115,13 +123,20 @@ describe("TUI overlay options", () => {
 			const overlay = new StaticOverlay([wideCharLine]);
 
 			tui.addChild(new EmptyContent());
-			tui.showOverlay(overlay, { width: 15 }); // Odd width to potentially hit boundary
+			tui.showOverlay(overlay, { width: 15 }); // Odd width to hit a 2-col grapheme boundary
 			tui.start();
 			await renderAndFlush(tui, terminal);
 
-			// Should not crash
 			const viewport = terminal.getViewport();
-			assert.ok(viewport.length > 0);
+			const overlayRow = viewport.find((line) => line.includes("中文"));
+			assert.ok(overlayRow, "Expected wide-char overlay row to render");
+			const rendered = overlayRow.trim();
+			assert.strictEqual(
+				rendered,
+				"中文日本語한글",
+				`Expected 7 wide chars (14 cols) inside 15-col width, got: ${rendered}`,
+			);
+			assert.strictEqual(visibleWidth(rendered), 14);
 			tui.stop();
 		});
 
@@ -137,9 +152,19 @@ describe("TUI overlay options", () => {
 			tui.start();
 			await renderAndFlush(tui, terminal);
 
-			// Should not crash
 			const viewport = terminal.getViewport();
-			assert.ok(viewport.length > 0);
+			const overlayRow = viewport.find((line) => line.includes("X"));
+			assert.ok(overlayRow, "Expected right-edge overlay row to render");
+			assert.strictEqual(
+				overlayRow.indexOf("X"),
+				60,
+				`Expected overlay to start at col 60, got ${overlayRow.indexOf("X")}`,
+			);
+			assert.strictEqual(
+				(overlayRow.match(/X/g) ?? []).length,
+				20,
+				"Expected overlay clipped to 20 columns at right edge",
+			);
 			tui.stop();
 		});
 
@@ -164,9 +189,15 @@ describe("TUI overlay options", () => {
 			tui.start();
 			await renderAndFlush(tui, terminal);
 
-			// Should not crash - this was the original bug scenario
 			const viewport = terminal.getViewport();
-			assert.ok(viewport.length > 0);
+			assert.ok(
+				viewport[0]?.includes("See file.ts for details"),
+				`Expected base hyperlink text on row 0, got: ${viewport[0]}`,
+			);
+			assert.ok(
+				viewport.some((line) => line.includes("OVERLAY-TEXT")),
+				"Expected OVERLAY-TEXT to render",
+			);
 			tui.stop();
 		});
 	});

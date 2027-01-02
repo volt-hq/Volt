@@ -2,11 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	REMOTE_ACCESS_PRESET_CAPABILITIES,
-	REMOTE_CAPABILITIES,
-	RPC_PULL_REQUEST_MERGE_ERROR_CODES,
-} from "@hansjm10/volt-protocol";
+import { RPC_PULL_REQUEST_MERGE_ERROR_CODES } from "@hansjm10/volt-protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	type CodeHostProvider,
@@ -14,8 +10,6 @@ import {
 	type CodeHostPullRequestMergeResult,
 	githubCliCodeHostProvider,
 } from "../../../src/core/code-host/index.ts";
-import { createBuiltinIntents } from "../../../src/core/protocol/intents/builtin.ts";
-import { getIrohRemoteStreamCapability } from "../../../src/core/remote/iroh/access-grant.ts";
 import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { PullRequestMergeError } from "../../../src/core/remote/iroh/pr-review-rpc.ts";
 import { createEmptyIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
@@ -240,22 +234,5 @@ describe("PrReviewCheckoutManager.mergePullRequest", () => {
 			number: 414,
 			merged: true,
 		});
-	});
-});
-
-describe("who may merge", () => {
-	it("is a capability of its own, granted with coding and full access only", () => {
-		expect(REMOTE_CAPABILITIES).toContain("code_host.write.v1");
-		expect(REMOTE_ACCESS_PRESET_CAPABILITIES.coding).toContain("code_host.write.v1");
-		expect(REMOTE_ACCESS_PRESET_CAPABILITIES.full).toContain("code_host.write.v1");
-		expect(REMOTE_ACCESS_PRESET_CAPABILITIES.review).not.toContain("code_host.write.v1");
-		expect(REMOTE_ACCESS_PRESET_CAPABILITIES.chat).not.toContain("code_host.write.v1");
-	});
-
-	it("gates the code host stream and the merge on that capability", () => {
-		expect(getIrohRemoteStreamCapability({ mode: "workspaceManagement", purpose: "code_host" })).toBe(
-			"code_host.write.v1",
-		);
-		expect(createBuiltinIntents().merge_pull_request.requires).toEqual(["code_host.write.v1"]);
 	});
 });

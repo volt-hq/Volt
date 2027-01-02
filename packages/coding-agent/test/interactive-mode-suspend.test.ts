@@ -1,27 +1,19 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
-
-type FakeUi = {
-	start: () => void;
-	stop: () => void;
-	requestRender: (force?: boolean) => void;
-};
-
-type HandleCtrlZThis = {
-	ui: FakeUi;
-};
+import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./suite/tui-harness.ts";
 
 type ProcessSignalHandler = () => void;
 
-type InteractiveModePrototypeWithHandleCtrlZ = {
-	handleCtrlZ(this: HandleCtrlZThis): void;
-};
+const harnesses: TuiHarness[] = [];
 
-function callHandleCtrlZ(context: HandleCtrlZThis): void {
-	(interactiveModePrototype as InteractiveModePrototypeWithHandleCtrlZ).handleCtrlZ.call(context);
+async function startWithSuspendKey(): Promise<TuiModeFixture> {
+	const harness = await createTuiHarness();
+	harnesses.push(harness);
+	// Bind app.suspend explicitly so Ctrl+Z routes to handleCtrlZ on Windows hosts too.
+	writeFileSync(join(harness.tempDir, "keybindings.json"), JSON.stringify({ "app.suspend": "ctrl+z" }));
+	return harness.startMode();
 }
-
-const interactiveModePrototype = InteractiveMode.prototype as unknown;
 
 function replaceProcessPlatform(value: NodeJS.Platform): () => void {
 	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
@@ -36,46 +28,39 @@ function replaceProcessPlatform(value: NodeJS.Platform): () => void {
 	};
 }
 
-describe("InteractiveMode.handleCtrlZ", () => {
-	afterEach(() => {
+describe("InteractiveMode Ctrl+Z suspend", () => {
+	afterEach(async () => {
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 		vi.restoreAllMocks();
 	});
 
-	test("shows a status message and skips suspend on Windows", () => {
-		const ui: FakeUi = {
-			start: vi.fn(),
-			stop: vi.fn(),
-			requestRender: vi.fn(),
-		};
-		const showStatus = vi.fn();
-		const context: HandleCtrlZThis & { showStatus: (message: string) => void } = { ui, showStatus };
-		const restorePlatform = replaceProcessPlatform("win32");
-		const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+	test("shows a status message and skips suspend on Windows", async () => {
+		const tui = await startWithSuspendKey();
+
+		const stopSpy = vi.spyOn(tui.terminal, "stop");
 		const processOnSpy = vi.spyOn(process, "on");
 		const processOnceSpy = vi.spyOn(process, "once");
 		const processKillSpy = vi.spyOn(process, "kill");
+		const restorePlatform = replaceProcessPlatform("win32");
 
 		try {
-			callHandleCtrlZ(context);
+			tui.terminal.sendInput("\x1a");
 		} finally {
 			restorePlatform();
 		}
 
-		expect(showStatus).toHaveBeenCalledWith("Suspend to background is not supported on Windows");
-		expect(ui.stop).not.toHaveBeenCalled();
-		expect(setIntervalSpy).not.toHaveBeenCalled();
+		await waitForScreen(tui, "Suspend to background is not supported on Windows");
+		expect(stopSpy).not.toHaveBeenCalled();
 		expect(processOnSpy).not.toHaveBeenCalledWith("SIGINT", expect.any(Function));
 		expect(processOnceSpy).not.toHaveBeenCalledWith("SIGCONT", expect.any(Function));
 		expect(processKillSpy).not.toHaveBeenCalled();
 	});
 
-	test("keeps the process alive while suspended and restores the TUI on SIGCONT", () => {
-		const ui: FakeUi = {
-			start: vi.fn(),
-			stop: vi.fn(),
-			requestRender: vi.fn(),
-		};
-		const context: HandleCtrlZThis = { ui };
+	test("keeps the process alive while suspended and restores the TUI on SIGCONT", async () => {
+		const tui = await startWithSuspendKey();
+
+		const stopSpy = vi.spyOn(tui.terminal, "stop");
+		const startSpy = vi.spyOn(tui.terminal, "start");
 		const keepAliveHandle = setTimeout(() => undefined, 0);
 		clearTimeout(keepAliveHandle);
 
@@ -85,15 +70,11 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockReturnValue(keepAliveHandle);
 		const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval").mockImplementation(() => undefined);
 		const processOnSpy = vi.spyOn(process, "on").mockImplementation(((event: string, listener: () => void) => {
-			if (event === "SIGINT") {
-				sigintHandler = listener;
-			}
+			if (event === "SIGINT") sigintHandler = listener;
 			return process;
 		}) as typeof process.on);
 		const processOnceSpy = vi.spyOn(process, "once").mockImplementation(((event: string, listener: () => void) => {
-			if (event === "SIGCONT") {
-				sigcontHandler = listener;
-			}
+			if (event === "SIGCONT") sigcontHandler = listener;
 			return process;
 		}) as typeof process.once);
 		const removeListenerSpy = vi
@@ -103,15 +84,15 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		const restorePlatform = replaceProcessPlatform("linux");
 
 		try {
-			callHandleCtrlZ(context);
+			tui.terminal.sendInput("\x1a");
 		} finally {
 			restorePlatform();
 		}
 
-		expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 2 ** 30);
+		expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 		expect(processOnSpy).toHaveBeenCalledWith("SIGINT", expect.any(Function));
 		expect(processOnceSpy).toHaveBeenCalledWith("SIGCONT", expect.any(Function));
-		expect(ui.stop).toHaveBeenCalledTimes(1);
+		expect(stopSpy).toHaveBeenCalledTimes(1);
 		expect(processKillSpy).toHaveBeenCalledWith(0, "SIGTSTP");
 		expect(sigintHandler).toBeDefined();
 		expect(sigcontHandler).toBeDefined();
@@ -120,17 +101,15 @@ describe("InteractiveMode.handleCtrlZ", () => {
 
 		expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);
 		expect(removeListenerSpy).toHaveBeenCalledWith("SIGINT", sigintHandler);
-		expect(ui.start).toHaveBeenCalledTimes(1);
-		expect(ui.requestRender).toHaveBeenCalledWith(true);
+		expect(startSpy).toHaveBeenCalledTimes(1);
+		await tui.terminal.waitForRender();
 	});
 
-	test("cleans up the temporary handlers if suspension fails", () => {
-		const ui: FakeUi = {
-			start: vi.fn(),
-			stop: vi.fn(),
-			requestRender: vi.fn(),
-		};
-		const context: HandleCtrlZThis = { ui };
+	test("cleans up the temporary handlers if suspension fails", async () => {
+		const tui = await startWithSuspendKey();
+
+		const stopSpy = vi.spyOn(tui.terminal, "stop");
+		const startSpy = vi.spyOn(tui.terminal, "start");
 		const keepAliveHandle = setTimeout(() => undefined, 0);
 		clearTimeout(keepAliveHandle);
 		const suspendError = new Error("suspend failed");
@@ -152,15 +131,15 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		const restorePlatform = replaceProcessPlatform("linux");
 
 		try {
-			expect(() => callHandleCtrlZ(context)).toThrow(suspendError);
+			expect(() => tui.terminal.sendInput("\x1a")).toThrow(suspendError);
 		} finally {
 			restorePlatform();
 		}
-		expect(ui.stop).toHaveBeenCalledTimes(1);
+
+		expect(stopSpy).toHaveBeenCalledTimes(1);
 		expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 		expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);
 		expect(removeListenerSpy).toHaveBeenCalledWith("SIGINT", expect.any(Function));
-		expect(ui.start).not.toHaveBeenCalled();
-		expect(ui.requestRender).not.toHaveBeenCalled();
+		expect(startSpy).not.toHaveBeenCalled();
 	});
 });

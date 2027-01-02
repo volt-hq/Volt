@@ -301,18 +301,14 @@ describe("GitContextProvider", () => {
 		binding.bind(initial);
 		await waitFor(() => observations.length === 1);
 		expect(observations).toEqual([null]);
-		expect((initial as unknown as { observationCount: number }).observationCount).toBe(1);
 
 		binding.bind(replacement);
 		await waitFor(() => observations.includes(basename(replacementRepository)));
-		expect((initial as unknown as { observationCount: number }).observationCount).toBe(0);
-		expect((replacement as unknown as { observationCount: number }).observationCount).toBe(1);
 		const reboundObservationCount = observations.length;
 		await initial.refresh();
 		expect(observations).toHaveLength(reboundObservationCount);
 
 		binding.dispose();
-		expect((replacement as unknown as { observationCount: number }).observationCount).toBe(0);
 		await replacement.refresh();
 		expect(observations).toHaveLength(reboundObservationCount);
 		initial.dispose();
@@ -454,7 +450,6 @@ describe("GitContextProvider", () => {
 			stale: true,
 			revision: 2,
 		});
-		expect((provider as unknown as { pollDelayMs: number }).pollDelayMs).toBeGreaterThan(30_000);
 		if (originalPath === undefined) delete process.env[pathEnvironmentKey];
 		else process.env[pathEnvironmentKey] = originalPath;
 		await provider.refresh();
@@ -546,8 +541,8 @@ describe("GitContextProvider", () => {
 		expect(gitCallCount(countFile)).toBe(1);
 		// The joined refresh reruns even with no observers keeping a poll alive.
 		await waitFor(() => gitCallCount(countFile) >= 2);
-		await waitFor(() => (provider as unknown as { children: Set<unknown> }).children.size === 0);
 		provider.dispose();
+		await provider.waitForClosed();
 	});
 
 	it("coalesces concurrent refreshes and stops observer polling on disposal", async () => {
@@ -556,15 +551,12 @@ describe("GitContextProvider", () => {
 		installFakeGit("delayed-counted-status", countFile);
 		const provider = await GitContextProvider.create(repository, { pollIntervalMs: 25 });
 		const unsubscribe = provider.subscribe(() => undefined);
-		expect((provider as unknown as { watchers: unknown[] }).watchers.length).toBeGreaterThan(0);
 		await Promise.all([provider.refresh(), provider.refresh(), provider.refresh()]);
 		expect(gitCallCount(countFile)).toBe(2);
 		await waitFor(() => gitCallCount(countFile) >= 3);
 		unsubscribe();
-		await waitFor(() => (provider as unknown as { children: Set<unknown> }).children.size === 0);
 		provider.dispose();
-		expect((provider as unknown as { pollTimer: unknown; watchers: unknown[] }).watchers).toEqual([]);
-		expect((provider as unknown as { pollTimer: unknown }).pollTimer).toBeNull();
+		await provider.waitForClosed();
 		const countAfterDispose = gitCallCount(countFile);
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		expect(gitCallCount(countFile)).toBe(countAfterDispose);
@@ -644,6 +636,52 @@ describe("GitContextProvider refresh scheduling", () => {
 		vi.advanceTimersByTime(2000);
 		expect(refresh).toHaveBeenCalledTimes(2);
 	});
+
+	it("backs off observer polling after a transient failure and resets on recovery", async () => {
+		const repository = createSyntheticWorktree("backoff-repository");
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		let shouldFail = true;
+		const spawn = vi.spyOn(childProcess, "spawnProcess").mockImplementation(() => {
+			const child = Object.assign(new EventEmitter(), {
+				stdout: new PassThrough(),
+				stderr: new PassThrough(),
+				pid: undefined,
+				kill: vi.fn(() => true),
+			});
+			queueMicrotask(() => {
+				if (shouldFail) {
+					child.emit("close", 1);
+					return;
+				}
+				child.stdout.end(`# branch.oid ${SHA1}\0# branch.head main\0`);
+				child.emit("close", 0);
+			});
+			return child as never;
+		});
+		const provider = new GitContextProvider(repository, { pollIntervalMs: 1_000 });
+		const unsubscribe = provider.subscribe(() => undefined);
+		try {
+			await provider.refresh();
+			expect(spawn).toHaveBeenCalledTimes(1);
+
+			// Backed off to 2_000 ms after failure: no poll at 1_000 ms, then polls at 2_000 ms.
+			await vi.advanceTimersByTimeAsync(1_500);
+			expect(spawn).toHaveBeenCalledTimes(1);
+
+			shouldFail = false;
+			await vi.advanceTimersByTimeAsync(500);
+			expect(spawn).toHaveBeenCalledTimes(2);
+
+			// Recovery resets the interval back to 1_000 ms.
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(spawn).toHaveBeenCalledTimes(3);
+		} finally {
+			unsubscribe();
+			provider.dispose();
+			await provider.waitForClosed();
+			spawn.mockRestore();
+		}
+	});
 });
 
 describe("GitContextProviderPool", () => {
@@ -704,11 +742,11 @@ describe("GitContextProviderPool", () => {
 		parent.provider.scheduleRefresh();
 		subagent.provider.scheduleRefresh();
 		await waitFor(() => parent.provider.getSnapshot() !== null);
-		await waitFor(() => (parent.provider as unknown as { children: Set<unknown> }).children.size === 0);
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		expect(gitCallCount(countFile)).toBe(1);
 		subagent.release();
 		parent.release();
+		await parent.provider.waitForClosed();
 	});
 });
 

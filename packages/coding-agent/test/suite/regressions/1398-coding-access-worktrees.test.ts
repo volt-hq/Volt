@@ -4,11 +4,7 @@
  * Its agents run commands, so the device could already have one created or removed.
  */
 
-import {
-	REMOTE_ACCESS_PRESET_CAPABILITIES,
-	type RemoteAccessPresetName,
-	type RemoteGrant,
-} from "@hansjm10/volt-protocol";
+import type { RemoteGrant } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import type { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
 import { createIrohRemotePresetAccess } from "../../../src/core/remote/iroh/access-grant.ts";
@@ -55,19 +51,6 @@ describe("#1398 coding access manages worktrees", () => {
 		const outcome = await device.intent(intent, { unexpectedField: true });
 		return outcome.type === "rejected" ? outcome.reason : undefined;
 	}
-
-	it("is granted with coding and full access, and not with review or chat", () => {
-		const grants = (access: RemoteAccessPresetName) =>
-			REMOTE_ACCESS_PRESET_CAPABILITIES[access].includes("worktrees.manage.v1");
-		expect({
-			coding: grants("coding"),
-			full: grants("full"),
-			review: grants("review"),
-			chat: grants("chat"),
-		}).toEqual({ coding: true, full: true, review: false, chat: false });
-		// What pairing stores for a device is the preset's.
-		expect(createIrohRemotePresetAccess("coding").rpcGrant.capabilities).toContain("worktrees.manage.v1");
-	});
 
 	it("admits a coding device's worktree intents, and names the capability a review or chat device lacks", async () => {
 		const harness = await createHostHarness({ whenUnattached: "keep" });

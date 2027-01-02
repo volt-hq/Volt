@@ -64,6 +64,23 @@
 - For ad-hoc scripts, `write` them to a temp file (e.g. `/tmp`), run, edit if needed, remove when done. Don't embed multi-line scripts in `bash` commands.
 - You may commit your own completed work without asking when a commit is a useful checkpoint or natural outcome of the task. Do not commit unrelated work or unfinished changes unless the user asks.
 
+## Testing
+
+- Never read raw source, CSS, or doc files with `readFileSync` to assert regex or substring matches; execute the behavior under test instead.
+- Never bypass constructors with `Object.create(*.prototype)` or call private methods/fields via `as any` casts; test through public APIs or extract a pure helper.
+- Reuse existing harnesses and helpers before hand-rolling fakes (no real provider APIs, keys, or paid tokens):
+  - `packages/coding-agent/test/suite/harness.ts` (`createHarness`, session-level tests with the faux provider)
+  - `packages/coding-agent/test/suite/host-harness.ts` (`createHostHarness`, host / print / JSON mode)
+  - `packages/coding-agent/test/suite/tui-harness.ts` (`createTuiHarness`, `InteractiveMode` + `VirtualTerminal`)
+  - `packages/coding-agent/test/suite/daemon-harness.ts` (`createDaemonHarness`, daemon and conversation workers)
+  - `createAssistantMessageEventStream()` from `@hansjm10/volt-ai` instead of custom `MockAssistantStream` classes
+  - `createTestExtensionsResult()` from `packages/coding-agent/test/utilities.ts` instead of temp-file codegen + `globalThis` mutation
+- Mock only external boundaries (network, subprocesses, OS signals, clock); never assert side effects hardcoded inside your own mock.
+- Do not add static spot-check tests mirroring `models.generated.ts` constants.
+- Do not wrap assertions in conditional `if (...) { expect(...) }` guards that silently pass when unmet; use `describe.skipIf(...)` or unconditional assertions.
+- Keep tests CI-efficient: prefer in-process harnesses (`createHarness`, `createHostHarness`, `createTuiHarness`, `main()`) over spawning cold CLI subprocesses (`--conditions=volt-source`, `volt-test.ps1`/`.sh`, or `powershell.exe`). Reserve subprocess spawns for process-boundary contracts (via `runCli` in `packages/coding-agent/test/cli-process.ts` using the pre-built bundle, or `scripts/source-launchers.test.mjs` for wrapper scripts), allow for slower Windows CI runners, and include both `stdout` and `stderr` alongside `error.message` on failure.
+- When a test compares temp paths against canonicalized paths, normalize with `realpathSync.native` so Windows 8.3 short paths do not cause false mismatches.
+
 ## Dependency and Install Security
 
 - Treat npm dep and lockfile changes as reviewed code. Direct external deps stay pinned to exact versions.

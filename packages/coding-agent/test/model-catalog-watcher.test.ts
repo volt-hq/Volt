@@ -249,12 +249,19 @@ describe("model catalog watcher", () => {
 	});
 
 	test("is a no-op without an agent dir", () => {
+		const getModelRegistry = vi.fn(() => createRegistry());
+		const onCatalogChanged = vi.fn();
+		const watchDirectory = vi.fn();
 		const stop = startModelCatalogWatcher({
 			agentDir: undefined,
-			getModelRegistry: () => createRegistry(),
-			onCatalogChanged: vi.fn(),
+			getModelRegistry,
+			onCatalogChanged,
+			watchDirectory,
 		});
 		stop();
+		expect(watchDirectory).not.toHaveBeenCalled();
+		expect(getModelRegistry).not.toHaveBeenCalled();
+		expect(onCatalogChanged).not.toHaveBeenCalled();
 	});
 
 	test("rpc mode tells connected clients the models changed when logins change on disk", async () => {

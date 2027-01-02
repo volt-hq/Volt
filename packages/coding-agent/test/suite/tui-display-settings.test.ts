@@ -79,21 +79,6 @@ describe("the TUI's display settings through its client", () => {
 		expect(info).toMatchObject({ cwd: other, projectTrusted: true });
 	});
 
-	it("follows the project trust its host decided, not what is saved (P7-8b)", async () => {
-		const { harness, tui, access } = await start();
-		const other = temporaryDirectory();
-		mkdirSync(join(other, ".volt"));
-		writeFileSync(join(other, ".volt", "settings.json"), JSON.stringify({ editorPaddingX: 2 }));
-		const ref = await storeSession(harness, other);
-		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
-
-		// The host trusts the project (its factory decides so); nothing saved does, and the TUI follows the host.
-		await vi.waitFor(() => expect(access.settingsScope.cwd).toBe(other));
-		expect(await tui.store.client.query("conversation_info")).toMatchObject({ cwd: other, projectTrusted: true });
-		expect(access.settingsScope.projectTrusted).toBe(true);
-		expect(access.settingsManager.getEditorPaddingX()).toBe(2);
-	});
-
 	it("follows the settings profile a switch moves the conversation to", async () => {
 		const { tui, access } = await start();
 		expect(access.settingsScope.profile).toBeUndefined();

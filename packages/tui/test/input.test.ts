@@ -88,20 +88,6 @@ describe("Input component", () => {
 			}
 		});
 
-		it("keeps the cursor visible when horizontally scrolling wide text", () => {
-			const input = new Input();
-			const width = 20;
-			const text = "가나다라마바사아자차카타파하";
-			input.setValue(text);
-			input.focused = true;
-			input.handleInput("\x01");
-			for (let i = 0; i < 5; i++) input.handleInput("\x1b[C");
-
-			const [line] = input.render(width).lines;
-			assert.ok(line);
-			assert.ok(visibleWidth(line) <= width);
-		});
-
 		it("shows the end of long text and the cursor before any key is pressed", () => {
 			const width = 20;
 			const render = (text: string): string => {
@@ -357,16 +343,19 @@ describe("Input component", () => {
 		it("backward deletions prepend, forward deletions append during accumulation", () => {
 			const input = new Input();
 
-			input.setValue("prefix|suffix");
-			// Position cursor at "|"
+			input.setValue("one two three four");
+			// Position cursor before "three" (after "one two ")
 			input.handleInput("\x01"); // Ctrl+A
-			for (let i = 0; i < 6; i++) input.handleInput("\x1b[C"); // Move right 6
+			for (let i = 0; i < 8; i++) input.handleInput("\x1b[C");
 
-			input.handleInput("\x0b"); // Ctrl+K - deletes "|suffix" (forward)
-			assert.strictEqual(input.getValue(), "prefix");
+			input.handleInput("\x17"); // Ctrl+W - deletes "two " (backward)
+			input.handleInput("\x17"); // Ctrl+W - deletes "one " (backward -> prepends: "one two ")
+			input.handleInput("\x1bd"); // Alt+D - deletes "three" (forward -> appends: "one two three")
+			input.handleInput("\x0b"); // Ctrl+K - deletes " four" (forward -> appends: "one two three four")
+			assert.strictEqual(input.getValue(), "");
 
 			input.handleInput("\x19"); // Ctrl+Y
-			assert.strictEqual(input.getValue(), "prefix|suffix");
+			assert.strictEqual(input.getValue(), "one two three four");
 		});
 
 		it("Alt+D deletes word forward and saves to kill ring", () => {

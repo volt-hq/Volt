@@ -87,6 +87,7 @@ export interface TuiHarness extends HostHarness {
 		tuiMode?: TuiMode;
 		columns?: number;
 		rows?: number;
+		terminal?: VirtualTerminal;
 		connect?: boolean;
 		connector?: ConversationConnector;
 		/** The terminal's OSC 7577 token, which lets the TUI report its resume command. */
@@ -104,6 +105,7 @@ interface ModeAccess {
 	conversationView: unknown;
 	isInitialized: boolean;
 	store: TuiStore;
+	onRightClickPaste: () => void;
 	renderWidgets(): void;
 	setupKeyHandlers(): void;
 	setupPlanPaneInputRouting(): void;
@@ -161,12 +163,14 @@ export async function createTuiHarness(options: TuiHarnessOptions = {}): Promise
 					},
 				});
 				const access = mode as unknown as ModeAccess;
-				const terminal = new VirtualTerminal(modeOptions.columns ?? 100, modeOptions.rows ?? 30);
+				const terminal =
+					modeOptions.terminal ?? new VirtualTerminal(modeOptions.columns ?? 100, modeOptions.rows ?? 30);
 				access.renderer = createInteractiveTui({
 					tuiMode,
 					showHardwareCursor: false,
 					logDirectory: harness.tempDir,
 					terminal,
+					onRightClickPaste: access.onRightClickPaste,
 				});
 				cleanups.push(() => {
 					mode.stop("resume-hint");

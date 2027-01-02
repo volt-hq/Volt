@@ -22,6 +22,20 @@ const oauthTokens = await Promise.all([
 ]);
 const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = oauthTokens;
 
+function assertEmptyMessageResponse(response: AssistantMessage, requireContent = false) {
+	expect(response.role).toBe("assistant");
+	if (response.stopReason === "error") {
+		expect(response.error?.kind).toBe("invalid_request");
+		expect(response.error?.message.trim().length).toBeGreaterThan(0);
+	} else {
+		expect(["stop", "length"]).toContain(response.stopReason);
+		expect(Array.isArray(response.content)).toBe(true);
+		if (requireContent) {
+			expect(response.content.length).toBeGreaterThan(0);
+		}
+	}
+}
+
 async function testEmptyMessage<TApi extends Api>(llm: Model<TApi>, options: StreamOptionsWithExtras = {}) {
 	// Test with completely empty content array
 	const emptyMessage: UserMessage = {
@@ -35,16 +49,7 @@ async function testEmptyMessage<TApi extends Api>(llm: Model<TApi>, options: Str
 	};
 
 	const response = await complete(llm, context, options);
-
-	// Should either handle gracefully or return an error
-	expect(response).toBeDefined();
-	expect(response.role).toBe("assistant");
-	// Should handle empty string gracefully
-	if (response.stopReason === "error") {
-		expect(response.error?.message).toBeDefined();
-	} else {
-		expect(response.content).toBeDefined();
-	}
+	assertEmptyMessageResponse(response);
 }
 
 async function testEmptyStringMessage<TApi extends Api>(llm: Model<TApi>, options: StreamOptionsWithExtras = {}) {
@@ -60,16 +65,7 @@ async function testEmptyStringMessage<TApi extends Api>(llm: Model<TApi>, option
 	};
 
 	const response = await complete(llm, context, options);
-
-	expect(response).toBeDefined();
-	expect(response.role).toBe("assistant");
-
-	// Should handle empty string gracefully
-	if (response.stopReason === "error") {
-		expect(response.error?.message).toBeDefined();
-	} else {
-		expect(response.content).toBeDefined();
-	}
+	assertEmptyMessageResponse(response);
 }
 
 async function testWhitespaceOnlyMessage<TApi extends Api>(llm: Model<TApi>, options: StreamOptionsWithExtras = {}) {
@@ -85,16 +81,7 @@ async function testWhitespaceOnlyMessage<TApi extends Api>(llm: Model<TApi>, opt
 	};
 
 	const response = await complete(llm, context, options);
-
-	expect(response).toBeDefined();
-	expect(response.role).toBe("assistant");
-
-	// Should handle whitespace-only gracefully
-	if (response.stopReason === "error") {
-		expect(response.error?.message).toBeDefined();
-	} else {
-		expect(response.content).toBeDefined();
-	}
+	assertEmptyMessageResponse(response);
 }
 
 async function testEmptyAssistantMessage<TApi extends Api>(llm: Model<TApi>, options: StreamOptionsWithExtras = {}) {
@@ -135,17 +122,7 @@ async function testEmptyAssistantMessage<TApi extends Api>(llm: Model<TApi>, opt
 	};
 
 	const response = await complete(llm, context, options);
-
-	expect(response).toBeDefined();
-	expect(response.role).toBe("assistant");
-
-	// Should handle empty assistant message in context gracefully
-	if (response.stopReason === "error") {
-		expect(response.error?.message).toBeDefined();
-	} else {
-		expect(response.content).toBeDefined();
-		expect(response.content.length).toBeGreaterThan(0);
-	}
+	assertEmptyMessageResponse(response, true);
 }
 
 describe("AI Providers Empty Message Tests", () => {

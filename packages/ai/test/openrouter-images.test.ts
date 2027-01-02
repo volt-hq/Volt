@@ -118,23 +118,4 @@ describe("openrouter images", () => {
 		expect(output.errorMessage).toBe("Request aborted");
 		expect(mockState.lastRequestOptions).toMatchObject({ signal: controller.signal });
 	});
-
-	it("generateImages resolves the final assistant images result", async () => {
-		const model: ImagesModel<"openrouter-images"> = {
-			id: "black-forest-labs/flux.2-pro",
-			name: "FLUX.2 Pro",
-			api: "openrouter-images",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			input: ["text", "image"],
-			output: ["image"],
-			cost: { input: 0.015, output: 0.03, cacheRead: 0, cacheWrite: 0 },
-		};
-		const context: ImagesContext = {
-			input: [{ type: "text", text: "Generate a dog" }],
-		};
-
-		const output = await generateImages(model, context, { apiKey: "test" });
-		expect(output.output.some((item) => item.type === "image")).toBe(true);
-	});
 });

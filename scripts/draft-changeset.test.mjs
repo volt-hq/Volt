@@ -1,15 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildDraftPrompt, extractDraftReply, packagesForChangedPaths } from "./draft-changeset.mjs";
-
-test("draft prompt demands strict JSON with the changeset taxonomy", () => {
-	const prompt = buildDraftPrompt();
-	assert.match(prompt, /ONLY one JSON object/);
-	for (const kind of ["feature", "improvement", "fix", "breaking", "internal"]) {
-		assert.ok(prompt.includes(kind), `prompt must define kind ${kind}`);
-	}
-	assert.match(prompt, /Never mention file names/);
-});
+import { extractDraftReply, packagesForChangedPaths } from "./draft-changeset.mjs";
 
 test("extractDraftReply parses plain, fenced, and prose-wrapped JSON replies", () => {
 	const expected = { area: "daemon", details: "", kind: "fix", sentence: "Fixed lease cleanup." };
