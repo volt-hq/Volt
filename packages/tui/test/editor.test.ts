@@ -816,14 +816,19 @@ describe("Editor component", () => {
 			const width = 20;
 
 			editor.setText("A✅B");
-			// Cursor should be at end (after B)
+			// Move cursor left twice from end (after B) to land on ✅
+			editor.handleInput("\x1b[D");
+			editor.handleInput("\x1b[D");
 			const lines = editor.render(width).lines;
 
-			// The cursor (reverse video space) should be visible
+			// The cursor should highlight the wide character itself in reverse video
 			const contentLine = lines[1]!;
-			assert.ok(contentLine.includes("\x1b[7m"), "Should have reverse video cursor");
+			assert.ok(
+				contentLine.includes("\x1b[7m✅\x1b[0m"),
+				`Expected reverse video on ✅, got: ${JSON.stringify(contentLine)}`,
+			);
 
-			// Line should still be correct width
+			// Line should still be exact width
 			assert.strictEqual(visibleWidth(contentLine), width);
 		});
 
@@ -872,22 +877,19 @@ describe("Editor component", () => {
 		it("wraps at word boundaries instead of mid-word", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 			const width = 40;
+			const text = "Hello world this is a test of word wrapping functionality";
 
-			editor.setText("Hello world this is a test of word wrapping functionality");
+			editor.setText(text);
 			const lines = editor.render(width).lines;
 
 			// Get content lines (between borders)
 			const contentLines = lines.slice(1, -1).map((l) => stripSideBorders(l).trim());
 
-			// Should NOT break mid-word
-			// Line 1 should end with a complete word
-			assert.ok(!contentLines[0]!.endsWith("-"), "Line should not end with hyphen (mid-word break)");
-
-			// Each content line should be complete words
+			assert.ok(contentLines.length > 1, "Expected text to wrap across multiple lines");
+			// Joining wrapped lines with spaces reproduces the exact original words (no mid-word splits)
+			assert.strictEqual(contentLines.join(" "), text);
 			for (const line of contentLines) {
-				// Words at end of line should be complete (no partial words)
-				const lastChar = line.trimEnd().slice(-1);
-				assert.ok(lastChar === "" || /[\w.,!?;:]/.test(lastChar), `Line ends unexpectedly with: "${lastChar}"`);
+				assert.ok(visibleWidth(line) <= width, `Wrapped line exceeds width ${width}: ${line}`);
 			}
 		});
 
@@ -1352,17 +1354,19 @@ describe("Editor component", () => {
 		it("backward deletions prepend, forward deletions append during accumulation", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 
-			editor.setText("prefix|suffix");
-			// Position cursor at |
+			editor.setText("one two three four");
+			// Position cursor before "three" (after "one two ")
 			editor.handleInput("\x01"); // Ctrl+A
-			for (let i = 0; i < 6; i++) editor.handleInput("\x1b[C"); // Move right 6 times
+			for (let i = 0; i < 8; i++) editor.handleInput("\x1b[C");
 
-			editor.handleInput("\x0b"); // Ctrl+K - deletes "suffix" (forward)
-			editor.handleInput("\x0b"); // Ctrl+K - deletes "|" (forward, appended)
-			assert.strictEqual(editor.getText(), "prefix");
+			editor.handleInput("\x17"); // Ctrl+W - deletes "two " (backward)
+			editor.handleInput("\x17"); // Ctrl+W - deletes "one " (backward -> prepends: "one two ")
+			editor.handleInput("\x1bd"); // Alt+D - deletes "three" (forward -> appends: "one two three")
+			editor.handleInput("\x0b"); // Ctrl+K - deletes " four" (forward -> appends: "one two three four")
+			assert.strictEqual(editor.getText(), "");
 
 			editor.handleInput("\x19"); // Ctrl+Y
-			assert.strictEqual(editor.getText(), "prefix|suffix");
+			assert.strictEqual(editor.getText(), "one two three four");
 		});
 
 		it("non-delete actions break kill accumulation", () => {
@@ -2853,10 +2857,11 @@ describe("Editor component", () => {
 						const argumentText = argtestMatch[1]!;
 						const allArguments = [
 							{ value: "one", label: "one" },
+							{ value: "two-extra", label: "two-extra" },
 							{ value: "two", label: "two" },
 							{ value: "three", label: "three" },
 						];
-						// Return all arguments that start with the typed prefix
+						// Return all arguments that start with the typed prefix ("two-extra" precedes "two")
 						const filtered = allArguments.filter((arg) => arg.value.startsWith(argumentText));
 						if (filtered.length > 0) {
 							return { items: filtered, prefix: argumentText };
@@ -3056,10 +3061,11 @@ describe("Editor component", () => {
 						const modelText = modelMatch[1]!;
 						const allModels = [
 							{ value: "gpt-4o", label: "gpt-4o" },
+							{ value: "gpt-4o-mini-2024", label: "gpt-4o-mini-2024" },
 							{ value: "gpt-4o-mini", label: "gpt-4o-mini" },
 							{ value: "claude-sonnet", label: "claude-sonnet" },
 						];
-						// Return all models that start with the typed prefix
+						// Return all models that start with the typed prefix ("gpt-4o-mini-2024" precedes "gpt-4o-mini")
 						const filtered = allModels.filter((m) => m.value.startsWith(modelText));
 						if (filtered.length > 0) {
 							return { items: filtered, prefix: modelText };

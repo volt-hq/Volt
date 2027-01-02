@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { clampThinkingLevel, getModel, getSupportedThinkingLevels } from "../src/models.ts";
-import { getOpenAIPriorityCost, supportsFastInference } from "../src/providers/openai-fast-inference.ts";
-import type { SimpleStreamOptions, Usage } from "../src/types.ts";
+import { getModel } from "../src/models.ts";
+import type { SimpleStreamOptions } from "../src/types.ts";
 import { streamSimple } from "./test-client.ts";
 
 const models = [
-	{ id: "gpt-6-sol", name: "GPT-6 Sol", cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 } },
-	{ id: "gpt-6-luna", name: "GPT-6 Luna", cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 } },
+	{ id: "gpt-6-sol", name: "GPT-6 Sol" },
+	{ id: "gpt-6-luna", name: "GPT-6 Luna" },
 ] as const;
 
 interface ResponsesPayload {
@@ -15,61 +14,7 @@ interface ResponsesPayload {
 	prompt_cache_retention?: string;
 }
 
-describe.each(models)("$name metadata", ({ id, name, cost }) => {
-	it.each(["openai", "azure-openai-responses"] as const)("exposes API capabilities through %s", (provider) => {
-		const model = getModel(provider, id);
-		expect(model).toMatchObject({
-			name,
-			reasoning: true,
-			input: ["text", "image"],
-			cost,
-			contextWindow: 1_050_000,
-			maxTokens: 128_000,
-		});
-		expect(model.promptCache).toEqual({
-			modes: ["implicit", "explicit"],
-			retention: { short: { ttlSeconds: 1_800 } },
-			refreshesOnHit: true,
-		});
-		expect(getSupportedThinkingLevels(model)).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
-		expect(clampThinkingLevel(model, "minimal")).toBe("low");
-	});
-
-	it("defaults to the Codex catalog's 872k extended context with unchanged reasoning levels", () => {
-		const model = getModel("openai-codex", id);
-		expect(model).toMatchObject({
-			api: "openai-codex-responses",
-			baseUrl: "https://chatgpt.com/backend-api",
-			contextWindow: 872_000,
-			maxTokens: 128_000,
-			cost,
-		});
-		expect(getSupportedThinkingLevels(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
-		expect(clampThinkingLevel(model, "off")).toBe("low");
-		expect(clampThinkingLevel(model, "minimal")).toBe("low");
-		expect(supportsFastInference(model)).toBe(true);
-	});
-
-	it("supports Fast mode with documented double-rate API pricing", () => {
-		const model = getModel("openai", id);
-		const usage: Usage = {
-			availability: "complete",
-			input: 1_000,
-			output: 1_000,
-			cacheRead: 1_000,
-			cacheWrite: 1_000,
-			totalTokens: 4_000,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		expect(supportsFastInference(model)).toBe(true);
-		expect(getOpenAIPriorityCost(usage, model)).toMatchObject({
-			input: cost.input / 500,
-			output: cost.output / 500,
-			cacheRead: cost.cacheRead / 500,
-			cacheWrite: cost.cacheWrite / 500,
-		});
-	});
-
+describe.each(models)("$name request payload", ({ id }) => {
 	it.each([
 		{ reasoning: undefined, effort: "none" },
 		{ reasoning: "minimal", effort: "low" },

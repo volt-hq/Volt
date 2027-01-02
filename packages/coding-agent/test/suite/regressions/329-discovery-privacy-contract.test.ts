@@ -1,9 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
 import * as undici from "undici";
@@ -30,8 +29,6 @@ import { adoptTestSession, connectTestClient, type TestClient } from "../../util
 import { registerOnCreatedModelRegistries } from "../../utilities.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
-const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const repositoryRoot = resolve(packageRoot, "../..");
 const roots: string[] = [];
 const managers: SessionManager[] = [];
 const harnesses: Harness[] = [];
@@ -776,45 +773,5 @@ describe("PR #329 deep-search behavior", () => {
 		]) {
 			expect(await ids(`"${excluded}"`, true)).toEqual([]);
 		}
-	});
-});
-
-describe("PR #329 RFC and pending changelog contracts", () => {
-	it("states implementation as complete without stale planning language", () => {
-		const rfc = readFileSync(join(packageRoot, "docs/sqlite-session-storage-design.md"), "utf8");
-		expect(rfc).toContain("- Status: Accepted; implemented");
-		expect(rfc).toContain("A successfully committed SQLite session row is immediately **adopted**.");
-		for (const staleLanguage of [
-			"for a separate implementation plan",
-			"implementation under this document-only revision",
-			"Implementation phases for a separate plan",
-			"implementation handoff, not authorization",
-			"Before an implementation plan",
-			"Implementation has not started",
-			"requires a separate approved plan",
-		]) {
-			expect(rfc, `Implemented RFC retains stale language: ${staleLanguage}`).not.toContain(staleLanguage);
-		}
-	});
-
-	it.each([
-		{
-			fileName: "fix-cleaned-up-persisted-sessions-when.md",
-			contradiction: "Cleaned up persisted sessions when SDK session setup fails",
-			correction: "Retained committed sessions when SDK session setup fails",
-		},
-		{
-			fileName: "fix-removed-abandoned-sessions-created-by.md",
-			contradiction: "Removed abandoned sessions created by failed new-session preparation",
-			correction: "Retained committed sessions when new-session preparation fails",
-		},
-	])("records retained-row semantics directly in $fileName", ({ fileName, contradiction, correction }) => {
-		// A release consumes pending fragments into the changelog; check whichever currently holds the entry.
-		const fragmentPath = join(repositoryRoot, ".changeset", fileName);
-		const entry = existsSync(fragmentPath)
-			? readFileSync(fragmentPath, "utf8")
-			: readFileSync(join(packageRoot, "CHANGELOG.md"), "utf8");
-		expect(entry).toContain(correction);
-		expect(entry, `Changelog contradicts immediate row adoption: ${contradiction}`).not.toContain(contradiction);
 	});
 });

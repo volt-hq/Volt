@@ -92,18 +92,25 @@ describe("wrapTextWithAnsi", () => {
 				assert.ok(hasBgColor);
 			}
 
-			// Lines with underlined content should use underline-off at end, not full reset
+			// Lines with underlined content should end with underline-off, not full reset
+			let checkedUnderlineWrap = false;
 			for (let i = 0; i < wrapped.length - 1; i++) {
 				const line = lineAt(wrapped, i);
-				// If this line has underline on, it should end with underline off (not full reset)
-				if (
-					(line.includes("[4m") || line.includes("[4;") || line.includes(";4m")) &&
-					!line.includes(underlineOff)
-				) {
-					assert.strictEqual(line.endsWith(underlineOff), true);
-					assert.strictEqual(line.endsWith("\x1b[0m"), false);
+				if (line.includes("[4m") || line.includes("[4;") || line.includes(";4m")) {
+					checkedUnderlineWrap = true;
+					assert.strictEqual(
+						line.endsWith(underlineOff),
+						true,
+						`Expected underline-off at end of ${JSON.stringify(line)}`,
+					);
+					assert.strictEqual(
+						line.endsWith("\x1b[0m"),
+						false,
+						`Expected no full reset at end of ${JSON.stringify(line)}`,
+					);
 				}
 			}
+			assert.strictEqual(checkedUnderlineWrap, true, "Expected at least one wrapped underlined line");
 		});
 	});
 

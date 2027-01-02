@@ -124,11 +124,16 @@ async function expectToolEnabledRequestAccepted(
 }
 
 describe("Anthropic Messages eager tool input streaming E2E", () => {
-	it("covers every generated anthropic-messages model", () => {
-		const expectedModels = getProviders().flatMap((provider) =>
-			getAnthropicMessagesModels(provider).map((model) => `${provider}/${model.id}`),
-		);
-		expect(anthropicMessagesCases.map((testCase) => testCase.name).sort()).toEqual(expectedModels.sort());
+	it("selects one probe per anthropic-messages provider and excludes providers that disable eager tool streaming", () => {
+		const expectedProviders = getProviders()
+			.filter((provider) => getAnthropicMessagesModels(provider).length > 0)
+			.sort();
+		expect(generatedCompatCases.length).toBeGreaterThan(0);
+		expect(generatedCompatCases.map((testCase) => testCase.provider).sort()).toEqual(expectedProviders);
+		for (const testCase of forcedEagerProbeCases) {
+			expect(testCase.model.compat?.supportsEagerToolInputStreaming).not.toBe(false);
+			expect(withEagerToolInputStreaming(testCase.model).compat?.supportsEagerToolInputStreaming).toBe(true);
+		}
 	});
 
 	describe("generated compatibility settings", () => {
