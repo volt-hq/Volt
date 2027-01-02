@@ -880,6 +880,35 @@ function fillSlot(slot: VStack, component: Component): void {
 	slot.addChild(component, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
 }
 
+export function getPathCommandArgument(text: string, command: "/export" | "/import"): string | undefined {
+	if (text === command) {
+		return undefined;
+	}
+	if (!text.startsWith(`${command} `)) {
+		return undefined;
+	}
+
+	const argsString = text.slice(command.length + 1).trimStart();
+	if (!argsString) {
+		return undefined;
+	}
+
+	const firstChar = argsString[0];
+	if (firstChar === '"' || firstChar === "'") {
+		const closingQuoteIndex = argsString.indexOf(firstChar, 1);
+		if (closingQuoteIndex < 0) {
+			return undefined;
+		}
+		return argsString.slice(1, closingQuoteIndex);
+	}
+
+	const firstWhitespaceIndex = argsString.search(/\s/);
+	if (firstWhitespaceIndex < 0) {
+		return argsString;
+	}
+	return argsString.slice(0, firstWhitespaceIndex);
+}
+
 export class InteractiveMode {
 	/** What the TUI connects its client through: how it reaches the conversations of its host. */
 	private readonly connector: ConversationConnector;
@@ -8262,7 +8291,7 @@ export class InteractiveMode {
 
 	/** `/export [path]`: the host writes the session as HTML, or with a `.jsonl` path its active branch as JSONL. */
 	private async handleExportCommand(text: string): Promise<void> {
-		const outputPath = this.getPathCommandArgument(text, "/export");
+		const outputPath = getPathCommandArgument(text, "/export");
 		await this.clientConnected.promise;
 		try {
 			const filePath = await this.sessions.exportTo(outputPath);
@@ -8272,42 +8301,13 @@ export class InteractiveMode {
 		}
 	}
 
-	private getPathCommandArgument(text: string, command: "/export" | "/import"): string | undefined {
-		if (text === command) {
-			return undefined;
-		}
-		if (!text.startsWith(`${command} `)) {
-			return undefined;
-		}
-
-		const argsString = text.slice(command.length + 1).trimStart();
-		if (!argsString) {
-			return undefined;
-		}
-
-		const firstChar = argsString[0];
-		if (firstChar === '"' || firstChar === "'") {
-			const closingQuoteIndex = argsString.indexOf(firstChar, 1);
-			if (closingQuoteIndex < 0) {
-				return undefined;
-			}
-			return argsString.slice(1, closingQuoteIndex);
-		}
-
-		const firstWhitespaceIndex = argsString.search(/\s/);
-		if (firstWhitespaceIndex < 0) {
-			return argsString;
-		}
-		return argsString.slice(0, firstWhitespaceIndex);
-	}
-
 	/**
 	 * `/import <path>`: the host imports the JSONL session file as a new
 	 * session and moves the client there; one whose working directory is gone
 	 * runs in the current one when the user agrees.
 	 */
 	private async handleImportCommand(text: string): Promise<void> {
-		const inputPath = this.getPathCommandArgument(text, "/import");
+		const inputPath = getPathCommandArgument(text, "/import");
 		if (!inputPath) {
 			this.showError("Usage: /import <path.jsonl>");
 			return;
