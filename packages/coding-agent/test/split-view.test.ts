@@ -1,6 +1,7 @@
 import {
 	CURSOR_MARKER,
 	Form,
+	getInlineButtons,
 	inlineButtonAt,
 	type MouseWheelEvent,
 	type RenderFrame,
@@ -825,8 +826,9 @@ describe("FramePane", () => {
 		expect(lines[1]).toContain("› Field 0");
 	});
 
-	test("aligns SplitViewController tiny threshold with 2-row wrapped footers and gates allowAction", () => {
+	test("aligns SplitViewController tiny threshold with 2-row wrapped footers and gates allowAction/allowCancel", () => {
 		let allowed = false;
+		let cancelAllowed = true;
 		const log: string[] = [];
 		const pane = new RowListPane({
 			rows: () => [{ key: "item", text: "Item", onPress: () => log.push("item") }],
@@ -845,6 +847,7 @@ describe("FramePane", () => {
 					{ keybinding: "app.review.rerun", label: "Rerun", run: () => log.push("rerun") },
 				],
 				allowAction: () => allowed,
+				allowCancel: () => cancelAllowed,
 				onClose: () => log.push("close"),
 			},
 		});
@@ -853,14 +856,62 @@ describe("FramePane", () => {
 		expect(compact.lines).toHaveLength(5);
 		expect(plain(compact).join("\n")).not.toContain("╭");
 		expect(view.getState().layout).toBe("tiny");
+		// Only the Escape Close button remains interactive when allowAction is false
+		expect(getInlineButtons(compact)).toHaveLength(1);
+		expect(view.handleWheel({ x: 5, y: 2, screenX: 5, screenY: 2, direction: 1 })).toBe(false);
 
-		// allowAction=false blocks non-cancel input and strips non-close buttons while keeping Escape Close working
+		// allowAction=false blocks non-cancel input while keeping Escape Close working
 		view.handleInput(ENTER);
 		expect(log).toEqual([]);
+		cancelAllowed = false;
+		view.handleInput(ESC);
+		press(compact, "Escape Close");
+		expect(log).toEqual([]);
+		cancelAllowed = true;
 		view.handleInput(ESC);
 		expect(log).toEqual(["close"]);
+
+		// Detail pane buttons rendered while focus === "detail" still enforce runtime allowAction
 		allowed = true;
-		view.handleInput(ENTER);
-		expect(log).toEqual(["close", "start"]);
+		view.select("a", "detail");
+		const detailFrame = view.render(110, 12, false);
+		allowed = false;
+		press(detailFrame, "Item");
+		expect(log).toEqual(["close"]);
+		allowed = true;
+		press(detailFrame, "Item");
+		expect(log).toEqual(["close", "item"]);
+	});
+
+	test("syncs detail pane before computing footer actions so capturesText changes show in the same frame", () => {
+		const form = createForm(1);
+		const pane = new FramePane({ requestRender: () => {} });
+		let loaded = false;
+		const view = new SplitViewController({
+			requestRender: () => {},
+			model: {
+				title: () => "Review",
+				badge: () => ({ text: "Standard", tone: "muted" }),
+				railRows: () => [{ key: "target", text: "Target" }],
+				detailPane: () => {
+					pane.setSections(
+						loaded
+							? [{ component: form, takesText: true, focusRow: () => form.getFocusedRow() }]
+							: [{ component: new StaticRows([{ text: "Loading…" }]) }],
+					);
+					return pane;
+				},
+				actions: (state) =>
+					state.focus === "detail" && pane.capturesText()
+						? []
+						: [{ keybinding: "app.review.settings", label: "Review settings", run: () => {} }],
+				onClose: () => {},
+			},
+		});
+		view.select("target", "detail");
+		expect(plain(view.render(110, 12, false)).join("\n")).toContain("Review settings");
+		loaded = true;
+		// First render after options load updates pane sections & capturesText before rendering the footer
+		expect(plain(view.render(110, 12, false)).join("\n")).not.toContain("Review settings");
 	});
 });

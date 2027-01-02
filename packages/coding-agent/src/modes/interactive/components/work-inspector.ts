@@ -29,6 +29,7 @@ import {
 	type RenderFrame,
 	SelectList,
 	STATE_GLYPHS,
+	sanitizeText,
 	sliceRenderFrame,
 	truncateToWidth,
 	visibleWidth,
@@ -39,7 +40,6 @@ import {
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
 import { isCorrectableRejection } from "../../../core/tool-rejection.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
-import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { assistantFailureText } from "./assistant-message.ts";
 import { keyBracketButton, keyDisplayText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
@@ -122,15 +122,11 @@ export interface WorkInspectorOptions {
 	title?: string;
 }
 
-const CONTROL_CHARACTERS =
-	/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const BIDI_CHARACTERS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 /** Work text stays literal: no terminal controls, lone surrogates, or bidi overrides; tabs become spaces. */
 export function workDisplayText(text: string): string {
-	return stripAnsi(text.toWellFormed())
-		.replace(/\r\n?|[\u2028\u2029]/g, "\n")
-		.replace(CONTROL_CHARACTERS, "")
-		.replace(/\t/g, "   ");
+	return sanitizeText(text.toWellFormed().replace(/\r\n?|[\u2028\u2029]/g, "\n")).replace(BIDI_CHARACTERS, "");
 }
 
 /** Why the displayed tail lacks earlier output, if it does. */

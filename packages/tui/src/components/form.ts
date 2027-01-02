@@ -106,7 +106,7 @@ function matchingOptions(field: EnumFormField, query: string): EnumFormOption[] 
 
 function createFieldState(field: FormField): FieldState {
 	const input = new Input();
-	if (field.kind === "string") input.setValue(field.value ?? "");
+	if (field.kind === "string") input.setValue(sanitizeFormInput(field.value ?? ""));
 	if (field.kind === "integer") input.setValue(field.value === undefined ? "" : String(field.value));
 	return {
 		field,
@@ -350,7 +350,7 @@ export class Form implements Component, Focusable, FocusScope {
 			);
 			const error = errors[state.field.id];
 			if (error !== undefined) {
-				lines.push(truncateToWidth(indent + this.theme.error(sanitizeText(error)), width, "…"));
+				lines.push(truncateToWidth(indent + this.theme.error(sanitizeFormInput(error)), width, "…"));
 			}
 			if (active && state.field.description !== undefined) {
 				for (const line of wrapStyledText(state.field.description, valueWidth, this.theme, "muted")) {
@@ -374,7 +374,7 @@ export class Form implements Component, Focusable, FocusScope {
 
 	private labelText(field: FormField): string {
 		const required = field.kind !== "boolean" && field.required === true;
-		return sanitizeText(field.label).replace(/\n/g, " ") + (required ? "*" : "");
+		return sanitizeFormInput(field.label.replace(/\r\n?|[\u2028\u2029]/g, " ")) + (required ? "*" : "");
 	}
 
 	private renderValue(state: FieldState, active: boolean, width: number): string {
@@ -385,7 +385,7 @@ export class Form implements Component, Focusable, FocusScope {
 		}
 		if (field.kind === "enum") {
 			const option = field.options.find((candidate) => candidate.value === state.selected);
-			const text = option ? sanitizeText(option.label ?? option.value) : "—";
+			const text = option ? sanitizeFormInput(option.label ?? option.value) : "—";
 			const display = active ? `‹ ${text} ›` : text;
 			const truncated = truncateToWidth(display, width, "…");
 			const styled = option ? (active ? this.theme.accent(truncated) : truncated) : this.theme.muted(truncated);
@@ -399,9 +399,9 @@ export class Form implements Component, Focusable, FocusScope {
 			return sliceByColumn(line, 2, width, true);
 		}
 		const value = state.input.getValue();
-		if (value.length > 0) return truncateToWidth(sanitizeText(value), width, "…");
+		if (value.length > 0) return truncateToWidth(sanitizeFormInput(value), width, "…");
 		const placeholder = field.kind === "string" ? (field.placeholder ?? "") : "";
-		return this.theme.muted(truncateToWidth(sanitizeText(placeholder), width, "…"));
+		return this.theme.muted(truncateToWidth(sanitizeFormInput(placeholder), width, "…"));
 	}
 
 	private editField(state: FieldState, data: string): void {
@@ -430,7 +430,10 @@ export class Form implements Component, Focusable, FocusScope {
 				if (state.query !== "") this.search(state, field, [...state.query].slice(0, -1).join(""));
 			} else {
 				const typed = typedText(data);
-				if (typed !== undefined) this.search(state, field, state.query + typed);
+				if (typed !== undefined) {
+					const clean = sanitizeFormInput(typed);
+					if (clean !== "") this.search(state, field, state.query + clean);
+				}
 			}
 			// With a search, left/right step through its matches.
 			const pool = state.query === "" ? field.options : matchingOptions(field, state.query);
@@ -460,7 +463,7 @@ export class Form implements Component, Focusable, FocusScope {
 		if (query === "") return field.options.length > SEARCH_HINT_OPTIONS ? "  type to search" : "";
 		const count = matchingOptions(field, query).length;
 		const matches = count === 0 ? "no match" : `${count} ${count === 1 ? "match" : "matches"}`;
-		return `  ${sanitizeText(query)} · ${matches}`;
+		return `  ${sanitizeFormInput(query)} · ${matches}`;
 	}
 
 	private valueKey(state: FieldState): string {

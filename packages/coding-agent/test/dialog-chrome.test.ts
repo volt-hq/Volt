@@ -1,5 +1,6 @@
 import {
 	CURSOR_MARKER,
+	getInlineButtons,
 	Input,
 	inlineButtonAt,
 	MultiSelectList,
@@ -359,11 +360,40 @@ describe("ConfirmDialogController", () => {
 		expect(log).toEqual(["cancel", "cancel"]);
 	});
 
-	test("gates PickerModalController footerItems on allowAction, propagates Focusable, and strips leading-zero conceal SGR", () => {
+	test("anchors action buttons directly below body text on tall viewports and gates wheel/cancel at runtime", () => {
+		let actionAllowed = true;
+		let cancelAllowed = true;
+		const { confirm, log } = createConfirm({
+			allowAction: () => actionAllowed,
+			allowCancel: () => cancelAllowed,
+		});
+		const tall = plain(confirm.render(60, 40, false));
+		const bodyRow = tall.findIndex((line) => line.includes("The phone must pair again."));
+		const buttonRow = tall.findIndex((line) => line.includes("[ Keep ]"));
+		expect(bodyRow).toBeGreaterThan(0);
+		expect(buttonRow).toBe(bodyRow + 2);
+
+		// Runtime allowCancel blocks stale footer cancel clicks; allowAction blocks wheel
+		const frame = confirm.render(60, 10, false);
+		cancelAllowed = false;
+		press(frame, "escape Cancel");
+		expect(log).toEqual([]);
+		actionAllowed = false;
+		expect(confirm.handleWheel({ x: 5, y: 2, screenX: 5, screenY: 2, direction: 1 })).toBe(false);
+
+		// Ultra-short viewport still resolves the selected button row when allowAction is false
+		const ultraShort = plain(confirm.render(60, 5, false)).join("\n");
+		expect(ultraShort).toContain("Keep");
+	});
+});
+
+describe("PickerModalController guards and layout", () => {
+	test("gates footerItems and list row clicks on allowAction, propagates Focusable, and strips leading-zero conceal SGR", () => {
 		expect(sanitizeStyledTerminalText("\x1b[08mhidden\x1b[38;5;8mvisible")).not.toContain("\x1b[08m");
 		expect(sanitizeStyledTerminalText("\x1b[08mhidden\x1b[38;5;8mvisible")).toContain("\x1b[38;5;8m");
 
 		let allowed = false;
+		let cancelAllowed = true;
 		const clicked: string[] = [];
 		const input = new Input();
 		input.setValue("init\u202e\x1b]52;c;x\x07");
@@ -374,6 +404,7 @@ describe("ConfirmDialogController", () => {
 			cancelLabel: "Back",
 			confirmLabel: "Select",
 			allowAction: () => allowed,
+			allowCancel: () => cancelAllowed,
 			onConfirm: () => clicked.push("confirm"),
 			footerItems: [makeFooterButton("Space", "Toggle", () => clicked.push("toggle"))],
 			introRows: [{ text: "Enter a PR number.", tone: "muted", wrap: true }],
@@ -404,6 +435,38 @@ describe("ConfirmDialogController", () => {
 
 		allowed = true;
 		press(picker.render(60, 10, false), "Space Toggle");
+		expect(clicked).toEqual(["toggle"]);
+
+		// Empty introRows does not prepend a blank line, and list clicks honor runtime allowAction/allowCancel
+		const items: SelectItem[] = [
+			{ value: "alpha", label: "Alpha" },
+			{ value: "beta", label: "Beta" },
+		];
+		const selectList = new SelectList(items, 5, getSelectListTheme());
+		selectList.onSelect = (item) => clicked.push(`pick:${item.value}`);
+		const listPicker = new PickerModalController({
+			selectList,
+			items,
+			itemCount: items.length,
+			title: "Pick",
+			rightLabel: "",
+			cancelLabel: "Back",
+			allowAction: () => allowed,
+			allowCancel: () => cancelAllowed,
+			introRows: [],
+			captionRows: [],
+			onCancel: () => clicked.push("list-cancel"),
+			requestRender: () => {},
+		});
+		const listFrame = listPicker.render(50, 8, false);
+		expect(plain(listFrame).join("\n")).toContain("Alpha");
+		expect(getInlineButtons(listFrame).length).toBeGreaterThan(0);
+
+		// Stale frame clicks are blocked if allowAction / allowCancel flip false after render
+		allowed = false;
+		cancelAllowed = false;
+		press(listFrame, "Alpha");
+		press(listFrame, "Back");
 		expect(clicked).toEqual(["toggle"]);
 	});
 });

@@ -587,6 +587,7 @@ export class ConfirmDialogController implements Focusable {
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.spec.allowAction?.() === false) return false;
 		this.scrollBody(event.direction * 3);
 		this.requestRender();
 		return true;
@@ -607,7 +608,12 @@ export class ConfirmDialogController implements Focusable {
 				makeFooterButton(
 					primaryKeyText("tui.select.cancel", { capitalize: this.spec.capitalizeKeys === true }),
 					this.spec.cancelLabel ?? "Cancel",
-					cancelAllowed ? () => this.onCancel() : undefined,
+					cancelAllowed
+						? () => {
+								if (this.spec.allowCancel?.() === false) return;
+								this.onCancel();
+							}
+						: undefined,
 				),
 			],
 			footerContentWidth,
@@ -630,7 +636,7 @@ export class ConfirmDialogController implements Focusable {
 				0,
 				enabledActions.findIndex((action) => action.id === this.actionBar.getSelectedId()),
 			);
-			const actionButtons = getInlineButtons(actionFrame);
+			const actionButtons = getInlineButtons(rawActionFrame);
 			const selectedButtonRow = actionButtons[selectedActionIndex]?.y ?? 0;
 			const maxStart = Math.max(0, actionFrame.lines.length - bodyHeight);
 			const startRow = Math.max(0, Math.min(maxStart, selectedButtonRow - bodyHeight + 1));
@@ -899,7 +905,12 @@ export class PickerModalController implements Focusable {
 		const cancelItem = makeFooterButton(
 			primaryKeyText("tui.select.cancel", { capitalize: capitalizeKeys }),
 			this.options.cancelLabel,
-			cancelAllowed ? () => this.options.onCancel() : undefined,
+			cancelAllowed
+				? () => {
+						if (this.options.allowCancel?.() === false) return;
+						this.options.onCancel();
+					}
+				: undefined,
 		);
 		const actionAllowed = this.options.allowAction?.() !== false;
 		const footerActions: InlineRowItem[] = actionAllowed
@@ -992,7 +1003,33 @@ export class PickerModalController implements Focusable {
 			this.lastMaxVisible = maxVisible;
 			selectList.setMaxVisible(maxVisible);
 			const rawListFrame = selectList.render(contentWidth);
-			parts.push(actionAllowed ? rawListFrame : createRenderFrame(rawListFrame.lines, rawListFrame.images));
+			if (!actionAllowed) {
+				parts.push(createRenderFrame(rawListFrame.lines, rawListFrame.images));
+			} else {
+				const listButtons = getInlineButtons(rawListFrame);
+				parts.push(
+					listButtons.length === 0
+						? rawListFrame
+						: withInlineButtons(
+								rawListFrame,
+								listButtons.map((button) => ({
+									...button,
+									onPress: () => {
+										if (this.options.allowAction?.() === false) return;
+										button.onPress();
+									},
+									...(button.onHover
+										? {
+												onHover: () => {
+													if (this.options.allowAction?.() === false) return;
+													button.onHover?.();
+												},
+											}
+										: {}),
+								})),
+							),
+				);
+			}
 		} else if (emptyText) {
 			const wrappedEmpty = sliceRowsWithEllipsis(
 				expandWrappedRows([{ text: emptyText, tone: "muted", wrap: true }], contentWidth),

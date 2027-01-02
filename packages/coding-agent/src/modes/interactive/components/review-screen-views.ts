@@ -4,7 +4,14 @@
  * from the host, a repository or a model is cleaned of terminal controls before it is placed.
  */
 
-import type { UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-protocol";
+import type {
+	UiNode,
+	UiNodeAction,
+	UiNodeFormField,
+	UiNodeStyledText,
+	UiNodeToken,
+	UiTreeItem,
+} from "@hansjm10/volt-protocol";
 import { STATE_GLYPHS, truncateToWidth, visibleWidth } from "@hansjm10/volt-tui";
 import { reviewUsageBrief } from "../../../core/review-presentation.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
@@ -517,6 +524,47 @@ function sanitizeStyledNodeText(value: UiNodeStyledText): UiNodeStyledText {
 	return value.map((span) => ({ ...span, text: workDisplayText(span.text) }));
 }
 
+function sanitizeNodeAction(action: UiNodeAction): UiNodeAction {
+	return { ...action, label: sanitizeTerminalText(action.label) };
+}
+
+function sanitizeTreeItem(item: UiTreeItem): UiTreeItem {
+	return {
+		...item,
+		label: sanitizeStyledNodeText(item.label),
+		...(item.description === undefined ? {} : { description: sanitizeStyledNodeText(item.description) }),
+		...(item.children === undefined ? {} : { children: item.children.map(sanitizeTreeItem) }),
+	};
+}
+
+function sanitizeUiNodeFormField(field: UiNodeFormField): UiNodeFormField {
+	const base = {
+		...field,
+		label: sanitizeTerminalText(field.label),
+		...(field.description === undefined ? {} : { description: sanitizeStyledNodeText(field.description) }),
+	};
+	if (base.kind === "string") {
+		return {
+			...base,
+			...(base.placeholder === undefined ? {} : { placeholder: sanitizeTerminalText(base.placeholder) }),
+			...(base.value === undefined
+				? {}
+				: { value: base.multiline ? workDisplayText(base.value) : sanitizeTerminalText(base.value) }),
+		};
+	}
+	if (base.kind === "enum") {
+		return {
+			...base,
+			options: base.options.map((option) => ({
+				...option,
+				...(option.label === undefined ? {} : { label: sanitizeTerminalText(option.label) }),
+				...(option.description === undefined ? {} : { description: sanitizeTerminalText(option.description) }),
+			})),
+		};
+	}
+	return base;
+}
+
 function sanitizeDetailNode(node: UiNode): UiNode {
 	switch (node.type) {
 		case "text":
@@ -598,9 +646,26 @@ function sanitizeDetailNode(node: UiNode): UiNode {
 								children: sec.children.map(sanitizeDetailNode),
 							})),
 						}),
+				...(node.actions === undefined ? {} : { actions: node.actions.map(sanitizeNodeAction) }),
 			};
-		default:
-			return node;
+		case "actions":
+			return { ...node, actions: node.actions.map(sanitizeNodeAction) };
+		case "image":
+			return { ...node, ...(node.alt === undefined ? {} : { alt: sanitizeTerminalText(node.alt) }) };
+		case "tree":
+			return { ...node, items: node.items.map(sanitizeTreeItem) };
+		case "form":
+			return {
+				...node,
+				...(node.title === undefined ? {} : { title: sanitizeStyledNodeText(node.title) }),
+				...(node.submitLabel === undefined ? {} : { submitLabel: sanitizeTerminalText(node.submitLabel) }),
+				...(node.cancelLabel === undefined ? {} : { cancelLabel: sanitizeTerminalText(node.cancelLabel) }),
+				fields: node.fields.map(sanitizeUiNodeFormField),
+			};
+		default: {
+			const _exhaustive: never = node;
+			return _exhaustive;
+		}
 	}
 }
 

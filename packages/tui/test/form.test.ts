@@ -312,4 +312,40 @@ describe("Form", () => {
 		form.setProps({ fields: [requiredName] });
 		assert.ok(!form.render(40).lines.join("\n").includes("Required"));
 	});
+
+	it("sanitizes initial string values, enum search input, and BiDi overrides in rendered display paths", () => {
+		const form = new Form(PLAIN_SEMANTIC_THEME, {
+			fields: [
+				{
+					kind: "string",
+					id: "name",
+					label: "Name\u202e",
+					value: "init\u202e\x1b]52;c;evil\x07\nline2",
+					placeholder: "hint\u202e",
+				},
+				{
+					kind: "enum",
+					id: "level",
+					label: "Level",
+					options: [
+						{ value: "low", label: "Low\u202e" },
+						{ value: "high", label: "High" },
+					],
+					value: "low",
+				},
+			],
+		});
+		form.focused = true;
+		assert.deepStrictEqual(form.getValues(), { name: "initline2", level: "low" });
+		const focusedOut = form.render(60).lines.join("\n");
+		assert.ok(!focusedOut.includes("\x1b]52"));
+		assert.ok(!focusedOut.includes("\u202e"));
+
+		// Move to enum field and feed BiDi override into search query
+		form.handleInput(KEYS.tab);
+		form.handleInput("\u202ehi");
+		const enumOut = form.render(60).lines.join("\n");
+		assert.ok(!enumOut.includes("\u202e"));
+		assert.deepStrictEqual(form.getValues(), { name: "initline2", level: "high" });
+	});
 });

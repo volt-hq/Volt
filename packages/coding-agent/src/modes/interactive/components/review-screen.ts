@@ -263,6 +263,8 @@ export class ReviewScreenComponent implements Component, Focusable {
 	private pending: string | undefined;
 	private notice: Notice | undefined;
 	private pickerReads = 0;
+	private optionsLoadOrder = 0;
+	private currentPullRequestLoadOrder = 0;
 	private runsLoadOrder = 0;
 	private settingsLoadOrder = 0;
 
@@ -279,7 +281,9 @@ export class ReviewScreenComponent implements Component, Focusable {
 
 		this.form = new Form(TUI_SEMANTIC_THEME, { fields: [], ...FORM_ACTIONS });
 		this.form.onSubmit = (values) => void this.startReview(values);
-		this.form.onCancel = () => options.onClose();
+		this.form.onCancel = () => {
+			if (this.allowCancel()) options.onClose();
+		};
 		this.parameterRows = new RowListPane({
 			rows: () => this.parameterRowsOf(this.selectedTarget()),
 			requestRender,
@@ -369,6 +373,9 @@ export class ReviewScreenComponent implements Component, Focusable {
 	/** Reload host-backed state after the client reconnects to the conversation. */
 	onReconnected(): void {
 		if (this.disposed) return;
+		for (const id of [...this.resultsSettled]) {
+			if (!this.results.has(id)) this.resultsSettled.delete(id);
+		}
 		this.refreshReviews();
 		this.syncTimers();
 		void Promise.all([this.loadOptions(), this.loadSettings(), this.loadRuns(), this.loadCurrentPullRequest()]);
@@ -422,6 +429,7 @@ export class ReviewScreenComponent implements Component, Focusable {
 	// ============================================================================
 
 	private async loadOptions(): Promise<void> {
+		const order = ++this.optionsLoadOrder;
 		try {
 			const command = await this.backend.loadCommand();
 			const engines = await this.backend.engines(true);
@@ -432,11 +440,11 @@ export class ReviewScreenComponent implements Component, Focusable {
 				),
 			);
 			const models = namesModel ? await this.backend.models() : [];
-			if (this.disposed) return;
+			if (this.disposed || order !== this.optionsLoadOrder) return;
 			this.source = { command, engines, models };
 			this.sourceError = undefined;
 		} catch (error) {
-			if (this.disposed) return;
+			if (this.disposed || order !== this.optionsLoadOrder) return;
 			this.sourceError = errorText(error);
 		}
 		this.formShape = "";
@@ -464,8 +472,9 @@ export class ReviewScreenComponent implements Component, Focusable {
 	}
 
 	private async loadCurrentPullRequest(): Promise<void> {
+		const order = ++this.currentPullRequestLoadOrder;
 		const [pullRequest] = await this.backend.completions("url").catch(() => []);
-		if (this.disposed || pullRequest === undefined) return;
+		if (this.disposed || pullRequest === undefined || order !== this.currentPullRequestLoadOrder) return;
 		this.currentPullRequest = pullRequest;
 		this.options.requestRender();
 	}
@@ -520,7 +529,14 @@ export class ReviewScreenComponent implements Component, Focusable {
 		} else if ((state === "completed" || state === "incomplete") && !this.resultsSettled.has(entry.id)) {
 			const expectedRead = (this.resultReads.get(entry.id) ?? 0) + 1;
 			void this.readResult(entry.id).catch((error: unknown) => {
-				if (this.disposed || this.resultReads.get(entry.id) !== expectedRead) return;
+				if (
+					this.disposed ||
+					this.resultReads.get(entry.id) !== expectedRead ||
+					this.findings !== undefined ||
+					this.list.getState().selectedKey !== reviewKey(entry.id)
+				) {
+					return;
+				}
 				this.notice = { key: reviewKey(entry.id), text: errorText(error), tone: "error" };
 				this.options.requestRender();
 			});
@@ -544,6 +560,7 @@ export class ReviewScreenComponent implements Component, Focusable {
 		const result = await this.backend.result(id);
 		if (this.disposed || this.resultReads.get(id) !== read) return this.results.get(id);
 		this.results.set(id, result);
+		if (this.notice?.key === reviewKey(id) && this.notice.tone === "error") this.notice = undefined;
 		// Findings that are gone cannot stay selected.
 		const selected = this.findings?.runId === id ? this.findings.selected : undefined;
 		const listed = new Set((result.findings ?? []).map((finding) => finding.id));
@@ -602,7 +619,7 @@ export class ReviewScreenComponent implements Component, Focusable {
 	 * failed, which shows as a notice, or when another operation is still under way.
 	 */
 	private async operate<T>(label: string, operation: () => Promise<T>): Promise<{ readonly value: T } | undefined> {
-		if (this.disposed || this.pending !== undefined) return undefined;
+		if (this.disposed || this.pending !== undefined || !this.allowAction()) return undefined;
 		const key = this.activeView().getState().selectedKey;
 		this.pending = label;
 		this.notice = undefined;
@@ -622,6 +639,7 @@ export class ReviewScreenComponent implements Component, Focusable {
 	}
 
 	private closeOverlay(): void {
+		if (this.disposed) return;
 		this.overlay = undefined;
 		this.syncChildFocus();
 		this.syncTimers();
@@ -1250,6 +1268,7 @@ export class ReviewScreenComponent implements Component, Focusable {
 			requestRender: () => this.options.requestRender(),
 		});
 		const choose = (value: string): void => {
+			if (!this.allowAction()) return;
 			const reason = DISMISS_REASONS.find((candidate) => candidate.value === value)?.value;
 			this.closeOverlay();
 			if (reason !== undefined) void this.record(runId, finding, { status: "dismissed", reason });

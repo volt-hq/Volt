@@ -924,9 +924,83 @@ describe("text from the host, a repository or a model", () => {
 					title: unsafe("Review a branch"),
 					progress: { text: unsafe("Verifying"), steps: [{ key: "a", label: unsafe("Stage"), status: "active" }] },
 				}),
+				{
+					live: {
+						kind: "work",
+						workId: "run-2",
+						detail: {
+							type: "card",
+							title: unsafe("Engine card"),
+							actions: [
+								{
+									id: "act",
+									label: `${unsafe("Run")}\u202e\x1b_Gi=1;AAAA\x1b\\`,
+									intent: { type: "review" },
+								},
+							],
+							sections: [
+								{
+									title: unsafe("Section"),
+									children: [
+										{
+											type: "image",
+											mimeType: "image/png",
+											data: "AAAA",
+											alt: `${unsafe("Diagram")}\u202e`,
+										},
+										{
+											type: "tree",
+											items: [
+												{
+													id: "root",
+													label: unsafe("Root"),
+													description: unsafe("Desc"),
+													children: [{ id: "leaf", label: `${unsafe("Leaf")}\u202e` }],
+												},
+											],
+										},
+										{
+											type: "form",
+											title: unsafe("Form title"),
+											submitLabel: unsafe("Go"),
+											cancelLabel: unsafe("Stop"),
+											submit: { type: "review" },
+											fields: [
+												{
+													kind: "string",
+													id: "s",
+													label: unsafe("Field"),
+													value: `${unsafe("Default")}\u202e`,
+													placeholder: unsafe("Hint"),
+												},
+												{
+													kind: "enum",
+													id: "e",
+													label: unsafe("Choice"),
+													options: [
+														{ value: "a", label: unsafe("Opt A"), description: unsafe("Opt desc") },
+													],
+												},
+											],
+										},
+										{
+											type: "actions",
+											actions: [{ id: "a2", label: unsafe("Retry"), intent: { type: "review" } }],
+										},
+									],
+								},
+							],
+						},
+					},
+				},
 			),
 		};
-		const tail = { text: unsafe("output"), truncated: false, partial: false, final: false };
+		const tail = {
+			text: `${unsafe("output")}\x1b_Gi=1;SECRET\x1b\\`,
+			truncated: false,
+			partial: false,
+			final: false,
+		};
 		const nodes = [
 			...reviewDetailNodes({ entry: failed, now: NOW, width: 70, result }),
 			// Without a run, the error is the work's.
@@ -947,7 +1021,12 @@ describe("text from the host, a repository or a model", () => {
 		];
 		const all = strings(nodes);
 		expect(all.length).toBeGreaterThan(60);
-		for (const value of all) expect(value).not.toMatch(CONTROLS);
+		for (const value of all) {
+			expect(value).not.toMatch(CONTROLS);
+			expect(value).not.toContain("\u202e");
+			expect(value).not.toContain("SECRET");
+			expect(value).not.toContain("Gi=1");
+		}
 		// The text itself stays.
 		for (const kept of [
 			"A title",
@@ -959,6 +1038,9 @@ describe("text from the host, a repository or a model", () => {
 			"A challenge",
 			"An error",
 			"A work error",
+			"Diagram",
+			"Leaf",
+			"Default",
 		]) {
 			expect(all.some((value) => value.includes(kept))).toBe(true);
 		}

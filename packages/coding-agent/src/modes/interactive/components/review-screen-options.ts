@@ -91,8 +91,12 @@ function sanitizeFormField(field: FormField): FormField {
 			})),
 		};
 	}
-	if (base.kind === "string" && base.placeholder !== undefined) {
-		return { ...base, placeholder: sanitizeTerminalText(base.placeholder) };
+	if (base.kind === "string") {
+		return {
+			...base,
+			...(base.placeholder === undefined ? {} : { placeholder: sanitizeTerminalText(base.placeholder) }),
+			...(base.value === undefined ? {} : { value: sanitizeTerminalText(base.value) }),
+		};
 	}
 	return base;
 }

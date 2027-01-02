@@ -13,15 +13,21 @@ import {
 	visibleWidth,
 } from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { IntentCommand } from "../src/client/intent-command.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { reviewProgressSteps, reviewUsageDetail } from "../src/core/review-presentation.ts";
 import { initTheme } from "../src/core/theme/runtime.ts";
 import { ReviewScreenComponent } from "../src/modes/interactive/components/review-screen.ts";
-import type { ReviewResult, ReviewRunDescriptor } from "../src/modes/interactive/components/review-screen-backend.ts";
+import type {
+	ReviewResult,
+	ReviewRunDescriptor,
+	ReviewSettingsSummary,
+} from "../src/modes/interactive/components/review-screen-backend.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import {
 	FakeReviewBackend,
 	NOW,
+	reviewCommand,
 	reviewFiles,
 	reviewFinding,
 	reviewItem,
@@ -153,6 +159,7 @@ class Harness {
 	readonly settingsOpen: Array<() => void> = [];
 	closed = 0;
 	renders = 0;
+	onRenderRequest?: () => void;
 	width: number;
 	height: number;
 	readonly screen: ReviewScreenComponent;
@@ -171,6 +178,7 @@ class Harness {
 			getTerminalRows: () => this.height,
 			requestRender: () => {
 				this.renders++;
+				this.onRenderRequest?.();
 			},
 			showStatus: (message) => {
 				this.statuses.push(message);
@@ -1622,39 +1630,116 @@ describe("audit regression fixes", () => {
 		expect(rail(h.lines())).toContain("▸ Branch vs base  rel");
 	});
 
-	test("rerun returning undefined triggers a render for the warning notice", async () => {
+	test("rerun returning undefined triggers a render showing the warning notice", async () => {
+		const rerunResult = deferred<string | undefined>();
 		const h = await mount({
 			setup: (backend) => {
 				finished(backend);
-				backend.rerun = async () => undefined;
+				backend.rerun = () => rerunResult.promise;
 			},
 			reviewId: "run-1",
 		});
-		const rendersBefore = h.renders;
+		let lastRendered: string[] = [];
+		h.onRenderRequest = () => {
+			lastRendered = h.lines();
+		};
+
 		await h.keys("r");
+		rerunResult.resolve(undefined);
 		await settle();
-		expect(h.renders).toBeGreaterThan(rendersBefore);
-		expect(inspector(h.lines())[0]).toContain("The review was not started again.");
+		expect(inspector(lastRendered)[0]).toContain("The review was not started again.");
 	});
 
-	test("out-of-order loadRuns and loadSettings responses cannot overwrite newer reads", async () => {
+	test("out-of-order loadRuns, loadSettings, and loadOptions responses cannot overwrite newer reads", async () => {
 		const firstRuns = deferred<ReviewRunDescriptor[]>();
 		const secondRuns = deferred<ReviewRunDescriptor[]>();
+		const firstSettings = deferred<ReviewSettingsSummary>();
+		const secondSettings = deferred<ReviewSettingsSummary>();
+		const firstCommand = deferred<IntentCommand>();
+		const secondCommand = deferred<IntentCommand>();
 		let runCalls = 0;
+		let settingsCalls = 0;
+		let commandCalls = 0;
 		const h = unstarted({
 			setup: (backend) => {
 				backend.runs = () => (++runCalls === 1 ? firstRuns.promise : secondRuns.promise);
+				backend.settings = () => (++settingsCalls === 1 ? firstSettings.promise : secondSettings.promise);
+				backend.loadCommand = () => (++commandCalls === 1 ? firstCommand.promise : secondCommand.promise);
 			},
 		});
 		const starting = h.screen.start();
 		await settle();
 		h.screen.onReconnected();
 		secondRuns.resolve([reviewRun("run-new", { findingsCount: 7 })]);
+		secondSettings.resolve({ models: { review: "openai/gpt-5", verifier: null }, tools: ["bash"] });
+		secondCommand.resolve(reviewCommand());
 		await settle();
 		firstRuns.resolve([reviewRun("run-stale", { findingsCount: 2 })]);
+		firstSettings.resolve({ models: { review: "anthropic/stale-model", verifier: null }, tools: [] });
+		firstCommand.reject(new Error("stale disconnect error"));
 		await starting;
 		await settle();
 		expect(rail(h.lines()).join("\n")).toContain("7 findings");
 		expect(rail(h.lines()).join("\n")).not.toContain("2 findings");
+		expect(h.lines()[0]).toContain("gpt-5");
+		expect(h.lines()[0]).not.toContain("stale-model");
+		expect(inspector(h.lines()).join("\n")).not.toContain("stale disconnect error");
+	});
+
+	test("onReconnected retries failed result reads, clears stale error notices on success, and ignores unselected read errors", async () => {
+		const readA = deferred<ReviewResult>();
+		let failRun1 = true;
+		const h = await mount({
+			setup: (backend) => {
+				backend.runList = [reviewRun("run-1", { findingsCount: 1 }), reviewRun("run-2", { findingsCount: 1 })];
+				backend.results.set("run-1", reviewResult("run-1"));
+				backend.results.set("run-2", reviewResult("run-2"));
+				backend.result = async (runId) => {
+					if (runId === "run-1") {
+						if (failRun1) throw new Error("disconnected");
+						return backend.results.get("run-1")!;
+					}
+					return readA.promise;
+				};
+			},
+			reviewId: "run-1",
+		});
+		expect(inspector(h.lines())[0]).toContain("disconnected");
+
+		// Reconnect retries failed run-1 and clears its stale error notice
+		failRun1 = false;
+		h.screen.onReconnected();
+		await settle();
+		expect(inspector(h.lines()).join("\n")).not.toContain("disconnected");
+		expect(inspector(h.lines()).join("\n")).toContain("RESULT");
+
+		// Move to run-2 (starts readA), then move back to run-1 before readA rejects: run-1 must not show run-2's error
+		await h.keys(DOWN);
+		await h.keys(UP);
+		readA.reject(new Error("background failure"));
+		await settle();
+		expect(inspector(h.lines()).join("\n")).not.toContain("background failure");
+	});
+
+	test("onWorkChanged requests loadRuns once for a terminal review without a durable run", async () => {
+		let runsCalls = 0;
+		const h = await mount({
+			setup: (backend) => {
+				backend.runs = async () => {
+					runsCalls++;
+					return backend.runList;
+				};
+			},
+		});
+		const baseline = runsCalls;
+		h.backend.views = [reviewView(reviewItem("run-ext", { outcome: "completed" }))];
+		h.backend.changed();
+		await settle();
+		expect(runsCalls).toBe(baseline + 1);
+		// Subsequent work notifications do not loop loadRuns when the run is still absent
+		h.backend.views = [reviewView(reviewItem("run-ext", { outcome: "completed", title: "Review branch again" }))];
+		h.backend.changed();
+		await settle();
+		expect(runsCalls).toBe(baseline + 1);
 	});
 });

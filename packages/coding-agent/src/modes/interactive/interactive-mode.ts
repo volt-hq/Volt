@@ -2693,7 +2693,11 @@ export class InteractiveMode {
 		if (!scope && check.reason !== "settings") this.retireSettings();
 		const changed = scope !== undefined && (await this.followSettings(scope, check));
 		const { reason } = check;
-		if (this.settingsCheck !== check || reason === "settings") return;
+		if (this.settingsCheck !== check) return;
+		if (reason === "settings") {
+			this.reviewScreen?.screen.reloadSettings();
+			return;
+		}
 		if (changed) this.applyRuntimeSettings();
 		// A settings-only change (e.g. a remembered default profile) may have no subsequent reload.
 		const resources = await (readingResources ?? readResources());
@@ -2704,11 +2708,15 @@ export class InteractiveMode {
 			this.registerThemes();
 			this.applyConfiguredTheme();
 			if (resources !== undefined) this.showLoadReports("move");
+			this.reviewScreen?.screen.reloadSettings();
 			this.ui.requestRender();
 			return;
 		}
 		if (!changed && reason === "resources") await this.settingsManager.reload();
 		if (this.settingsCheck !== check) return;
+		if (changed || reason === "resources" || reason === "reconnect") {
+			this.reviewScreen?.screen.reloadSettings();
+		}
 		this.keybindings.reload();
 		this.registerThemes();
 		// The registry can announce the profile before the reload discovers its actual themes.
@@ -2747,8 +2755,8 @@ export class InteractiveMode {
 			) {
 				// Also reject a command still waiting for the display settings, before it has read the model.
 				this.settingsOpening++;
-				this.retireSettings();
 				if (change.type === "reset" && !change.sameLog) this.retireReviewScreen();
+				this.retireSettings();
 			}
 		}
 		switch (change.type) {
@@ -2800,12 +2808,11 @@ export class InteractiveMode {
 					void this.refreshInput();
 				} else if (change.catalog === "settings" && this.connected) {
 					this.refreshSettings("settings");
-					this.reviewScreen?.screen.reloadSettings();
 				}
 				return;
 			case "ended":
-				this.retireSettings();
 				this.retireReviewScreen();
+				this.retireSettings();
 				this.settingsCheck?.done.resolve();
 				this.settingsCheck = undefined;
 				this.liveView.apply({ reset: true, items: [] });
@@ -2883,11 +2890,11 @@ export class InteractiveMode {
 	 */
 	private leaveConversation(reason: "move" | "dispose"): void {
 		this.holdRendering();
+		this.retireReviewScreen();
 		// While moving, settings stay in front but have no conversation to edit. The next snapshot retires them.
 		if (reason === "dispose") this.retireSettings();
 		this.settingsCheck?.done.resolve();
 		this.settingsCheck = undefined;
-		this.retireReviewScreen();
 		this.leaveWorkViews();
 		this.closeWorkTabs();
 		this.unsubscribeWorkSource?.();

@@ -713,7 +713,10 @@ export function buildSettingRecords(
 							(word) => ({
 								value: word,
 								label: word,
-								description: "Currently configured (not among the engines this host lists)",
+								description:
+									config.reviewEngines === undefined
+										? "Configured (available engines could not be read)"
+										: "Currently configured (not among the engines this host lists)",
 							}),
 						),
 						...engines.map((engine) => ({

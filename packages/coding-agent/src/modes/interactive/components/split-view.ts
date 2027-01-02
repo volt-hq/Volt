@@ -269,6 +269,7 @@ export class SplitViewController implements Focusable {
 
 		const prelimRailRows = this.model.railRows(prelimRailWidth);
 		this.reconcileSelection(prelimRailRows);
+		let pane = this.syncPane();
 		const prelimFooter = this.renderFooter(prelimContentWidth, prelimTiny);
 
 		const isTiny = tiny || safeWidth < 12 || safeHeight < 4 + prelimFooter.lines.length;
@@ -279,8 +280,10 @@ export class SplitViewController implements Focusable {
 		this.lastRailWidth = railWidth;
 
 		const railRows = railWidth === prelimRailWidth ? prelimRailRows : this.model.railRows(railWidth);
-		if (railRows !== prelimRailRows) this.reconcileSelection(railRows);
-		const pane = this.syncPane();
+		if (railRows !== prelimRailRows) {
+			this.reconcileSelection(railRows);
+			pane = this.syncPane();
+		}
 		const footerFrame =
 			contentWidth === prelimContentWidth && isTiny === prelimTiny && this.layout === prelimLayout
 				? prelimFooter
@@ -508,10 +511,10 @@ export class SplitViewController implements Focusable {
 		return frames.length === 1 ? frames[0]! : concatRenderFrames(frames);
 	}
 
-	/** A press in the pane gives it focus, as a press on the rail gives the rail focus. */
+	/** A press in the pane gives it focus, as a press on the rail gives the rail focus, and enforces allowAction. */
 	private focusDetailOnPress(frame: RenderFrame): RenderFrame {
 		const buttons = getInlineButtons(frame);
-		if (buttons.length === 0 || this.focus === "detail") return frame;
+		if (buttons.length === 0) return frame;
 		return withInlineButtons(
 			frame,
 			buttons.map((button) => ({
@@ -522,6 +525,14 @@ export class SplitViewController implements Focusable {
 					if (this.pane) this.pane.focused = this.hasFocus;
 					button.onPress();
 				},
+				...(button.onHover
+					? {
+							onHover: () => {
+								if (this.model.allowAction?.() === false) return;
+								button.onHover?.();
+							},
+						}
+					: {}),
 			})),
 		);
 	}

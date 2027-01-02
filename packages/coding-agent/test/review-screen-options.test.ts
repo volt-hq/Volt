@@ -263,4 +263,34 @@ describe("what a start sends", () => {
 		expect(plan.start).toEqual({ input: { target: "pr", url: "https://host/pr/7" } });
 		expect(plan.command).toBe("pr");
 	});
+
+	test("sanitizes extension engine metadata and string field defaults/remembered values", () => {
+		const hostileEngine = {
+			...swarm,
+			label: "Swarm\x1b]52;c;evil\x07\u202e",
+			description: "Multi-agent\x1b[2J\u202e",
+			cost: "High\x1b[31m\u202e",
+			parameters: {
+				type: "object" as const,
+				properties: {
+					prompt: {
+						type: "string" as const,
+						description: "Focus\u202e\x1b[2J",
+						default: "default\x1b]52;c;x\x07\u202e",
+					},
+				},
+			},
+		};
+		const fields = reviewOptionFields({
+			source: { ...source(), engines: [hostileEngine] },
+			target: "branch",
+			engine: hostileEngine,
+			remembered: { focus: "saved\x1b]52;c;y\x07\u202e" },
+		});
+		const serialized = JSON.stringify(fields);
+		expect(serialized).not.toContain("\x1b");
+		expect(serialized).not.toContain("\u202e");
+		expect(fields.find((field) => field.id === "focus")?.value).toBe("saved");
+		expect(fields.find((field) => field.id === "prompt")?.value).toBe("default");
+	});
 });

@@ -224,13 +224,13 @@ export class HostReviewBackend implements ReviewScreenBackend {
 	}
 
 	async settings(): Promise<ReviewSettingsSummary> {
-		const settings = this.options.settings();
-		const engine = settings.getReviewEngine();
-		const setup = settings.getReviewSetup()?.command;
 		const host = await this.options
 			.client()
 			.query("settings")
 			.catch(() => undefined);
+		const settings = this.options.settings();
+		const engine = settings.getReviewEngine();
+		const setup = settings.getReviewSetup()?.command;
 		return {
 			...(host === undefined
 				? {}
