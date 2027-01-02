@@ -627,9 +627,15 @@ describe("subagent presenter", () => {
 	it("reads streamed arguments and malformed details defensively", () => {
 		for (const args of [{}, { tasks: "not a list" }, { chain: [null, 42] }, { agent: 7, task: ["x"] }]) {
 			for (const state of ["pending", "running", "done"] as const) {
-				subagent(input(args, state));
-				subagent(input(args, state, { details: { mode: "parallel", status: "running", tasks: [null, 1, "x"] } }));
-				subagent(input(args, state, { details: { mode: "single", status: "bogus", subagentId: 4, agent: 7 } }));
+				for (const presented of [
+					subagent(input(args, state)),
+					subagent(
+						input(args, state, { details: { mode: "parallel", status: "running", tasks: [null, 1, "x"] } }),
+					),
+					subagent(input(args, state, { details: { mode: "single", status: "bogus", subagentId: 4, agent: 7 } })),
+				]) {
+					expect(styled(presented.title).length).toBeGreaterThan(0);
+				}
 			}
 		}
 	});

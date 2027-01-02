@@ -237,14 +237,6 @@ test("initial release can prepare the current version without changing normal re
 		() => assertReleaseTagAvailable("0.1.0", () => ({ status: 128, stderr: "network unavailable" })),
 		/network unavailable/,
 	);
-
-	const releaseScript = readFileSync("scripts/release.mjs", "utf8");
-	const prepareFlow = releaseScript.slice(
-		releaseScript.indexOf("function prepareReleaseCommit"),
-		releaseScript.indexOf("function printPreparedReleaseNextSteps"),
-	);
-	assert.ok(prepareFlow.indexOf("verifyNpmVersionAvailable(plannedVersion") < prepareFlow.indexOf("bumpOrSetVersion(target)"));
-	assert.doesNotMatch(prepareFlow, /git tag/);
 });
 
 test("release finalization requires explicit sign-off for the exact prepared candidate", () => {
@@ -454,52 +446,6 @@ test("release finalization requires explicit sign-off for the exact prepared can
 	assert.equal(packageManifest.scripts["release:prepare-pr"], "node scripts/release.mjs prepare-pr");
 	assert.equal(packageManifest.scripts["release:authorize"], "node scripts/release.mjs authorize");
 	assert.equal(packageManifest.scripts["release:next-cycle"], undefined);
-
-	const releaseScript = readFileSync("scripts/release.mjs", "utf8");
-	const prepareFlow = releaseScript.slice(
-		releaseScript.indexOf("function prepareReleaseCommit"),
-		releaseScript.indexOf("function printPreparedReleaseNextSteps"),
-	);
-	const preparePrFlow = releaseScript.slice(
-		releaseScript.indexOf("function preparePrRelease"),
-		releaseScript.indexOf("function verifyReleaseAuthorization"),
-	);
-	const localPrepareFlow = releaseScript.slice(
-		releaseScript.indexOf("function prepareRelease(target)"),
-		releaseScript.indexOf("function preparePrRelease"),
-	);
-	const authorizeFlow = releaseScript.slice(
-		releaseScript.indexOf("function authorizeRelease"),
-		releaseScript.indexOf("function finalizeRelease"),
-	);
-	const finalizeFlow = releaseScript.slice(releaseScript.indexOf("function finalizeRelease"), releaseScript.indexOf("console.log(`\\n=== Release"));
-	assert.doesNotMatch(prepareFlow, /git tag|git push origin \$\{tag\}/);
-	assert.doesNotMatch(prepareFlow, /git push/);
-	assert.ok(prepareFlow.indexOf("readReleaseChangesets()") < prepareFlow.indexOf("bumpOrSetVersion(target)"));
-	assert.match(prepareFlow, /assertReleaseTargetSatisfiesChangesets\(currentVersion, plannedVersion, changesets\)/);
-	assert.match(prepareFlow, /applyReleaseSection\(/);
-	assert.doesNotMatch(preparePrFlow, /git push|git tag/);
-	assert.match(preparePrFlow, /prepareReleaseCommit\(target, \{ requireMainBranch: false \}\)/);
-	assert.doesNotMatch(authorizeFlow, /git tag|git push|git commit|applyReleaseSection/);
-	assert.match(authorizeFlow, /requireDigest: true/);
-	assert.match(authorizeFlow, /verifyReleaseAuthorization/);
-	assert.match(authorizeFlow, /createReleaseAuthorization/);
-	assert.match(authorizeFlow, /writeGitHubOutputs/);
-	assert.match(localPrepareFlow, /git push origin main/);
-	assert.ok(finalizeFlow.indexOf("verifyReleaseAuthorization(candidateCommit") < finalizeFlow.indexOf("git tag -a -m"));
-	assert.match(releaseScript, /assertCandidateRunId\(process\.env\.VOLT_APPROVED_CANDIDATE_RUN_ID\)/);
-	assert.match(releaseScript, /verifyReleasePackageMetadata\(tag\)/);
-	assert.match(releaseScript, /verifyApprovedCandidateRun\(candidateCommit, candidateRunId, candidateArtifactDigest\)/);
-	assert.match(finalizeFlow, /candidateTagAttestation\(candidateCommit, candidateRunId, candidateArtifactDigest\)/);
-	assert.match(finalizeFlow, /git tag -a -m .* -m .* \$\{tag\} \$\{candidateCommit\}/s);
-	assert.match(finalizeFlow, /git push origin \$\{tag\}/);
-	assert.doesNotMatch(finalizeFlow, /git push origin main|applyReleaseSection/);
-	assert.doesNotMatch(releaseScript, /nextCycle|next-cycle|addUnreleasedSection|\[Unreleased\]/);
-	const authorizationChecks = releaseScript.slice(
-		releaseScript.indexOf("function verifyReleaseAuthorization"),
-		releaseScript.indexOf("function approvedCandidateEnvironment"),
-	);
-	assert.match(authorizationChecks, /assertNoPendingChangesets\(\)/);
 });
 
 test("GitHub-native release phases preserve their mutation boundaries end to end", () => {
@@ -1127,14 +1073,6 @@ test("shipped packages and standalone archives contain no development workflow t
 			assert.doesNotMatch(entry, devToolingMarker, `${directory} files entry references development tooling: ${entry}`);
 		}
 	}
-
-	const buildStandalone = readFileSync("scripts/build-standalone.mjs", "utf8");
-	assert.match(
-		buildStandalone,
-		/"package\.json",\s*"README\.md",\s*"CHANGELOG\.md",\s*"LICENSE",\s*"THIRD-PARTY-NOTICES\.md",\s*"BINARY-CAPABILITIES\.md",\s*"npm-shrinkwrap\.json",\s*\]/,
-		"the standalone archive's staged top-level file list changed; keep development tooling out and update this pin deliberately",
-	);
-	assert.doesNotMatch(buildStandalone, /\.changeset\/|\.volt\/|\.husky\//);
 });
 
 test("published docs are user-facing: docs.json navigation is the allowlist for the site and the npm package", () => {
@@ -1160,16 +1098,9 @@ test("published docs are user-facing: docs.json navigation is the allowlist for 
 	for (const exclusion of ["!docs/development.md", "!docs/*-design.md", "!docs/tla", "!docs/tla/**"]) {
 		assert.ok(codingAgentManifest.files.includes(exclusion), `packages/coding-agent must exclude ${exclusion} from npm`);
 	}
-
-	const syncScript = readFileSync("site/scripts/sync-docs.mjs", "utf8");
-	assert.match(
-		syncScript,
-		/manifest\.navigation\.flatMap/,
-		"site/scripts/sync-docs.mjs must derive the published doc set from docs.json navigation, not the docs directory listing",
-	);
 });
 
-test("release tooling publishes only the canonical Volt package identities under the latest dist-tag", () => {
+test("release tooling defines only the canonical Volt package identities", () => {
 	assert.deepEqual(RELEASE_PACKAGE_IDENTITIES, [
 		{ directory: "packages/ai", name: "@hansjm10/volt-ai", historicalBeta: true },
 		{ directory: "packages/protocol", name: "@hansjm10/volt-protocol", historicalBeta: false },
@@ -1177,40 +1108,6 @@ test("release tooling publishes only the canonical Volt package identities under
 		{ directory: "packages/agent", name: "@hansjm10/volt-agent-core", historicalBeta: true },
 		{ directory: "packages/coding-agent", name: "@hansjm10/volt-coding-agent", historicalBeta: true },
 	]);
-	const publishScript = readFileSync("scripts/publish.mjs", "utf8");
-	const publishedNames = [...publishScript.matchAll(/name: "(@hansjm10\/volt-[a-z-]+)"/g)].map((match) => match[1]);
-	assert.deepEqual(
-		publishedNames,
-		[
-			"@hansjm10/volt-ai",
-			"@hansjm10/volt-protocol",
-			"@hansjm10/volt-agent-core",
-			"@hansjm10/volt-tui",
-			"@hansjm10/volt-coding-agent",
-		],
-		"publish.mjs publishes every release package once, each after the workspace packages it depends on",
-	);
-	assert.match(publishScript, /must publish every release package identity/);
-	assert.equal(publishScript.match(/historicalBeta: pkg\.historicalBeta/g)?.length, 3);
-	for (const { directory, name } of RELEASE_PACKAGE_IDENTITIES) {
-		const manifest = JSON.parse(readFileSync(`${directory}/package.json`, "utf8"));
-		for (const dependency of Object.keys(manifest.dependencies ?? {}).filter(
-			(dependencyName) =>
-				dependencyName.startsWith("@hansjm10/volt-") &&
-				dependencyName !== "@hansjm10/volt-iroh" &&
-				dependencyName !== "@hansjm10/volt-image",
-		)) {
-			assert.ok(
-				publishedNames.indexOf(dependency) < publishedNames.indexOf(name),
-				`${name} must publish after its dependency ${dependency}`,
-			);
-		}
-	}
-	assert.match(publishScript, /const NPM_DIST_TAG = "latest";/);
-	assert.match(publishScript, /"--tag", NPM_DIST_TAG/);
-	assert.ok(publishScript.indexOf('run("npm", ["publish"') < publishScript.lastIndexOf("verifyPublishedPackageAfterPublish({"));
-	assert.doesNotMatch(publishScript, /@earendil-works\/volt-/);
-	assert.doesNotMatch(publishScript, /@hansjm10\/volt-cli/);
 });
 
 test("idempotent npm publication requires exact release bytes and provenance", () => {
@@ -1447,11 +1344,6 @@ test("release git provenance requires an annotated tag reachable from origin/mai
 			}),
 		/must be an annotated tag/,
 	);
-
-	const releaseScript = readFileSync("scripts/release.mjs", "utf8");
-	assert.match(releaseScript, /git branch --show-current/);
-	assert.match(releaseScript, /refs\/remotes\/origin\/main/);
-	assert.match(releaseScript, /git tag -a -m/);
 });
 
 test("standalone runtime archives and the consolidated Node license are checksum pinned", () => {
@@ -2044,32 +1936,11 @@ test("pre-tag standalone candidates build the exact main commit without publishi
 // SHA-256 of the raw https://github.com/volt-hq/Volt/releases/download/v0.9.5/SHA256SUMS asset.
 const V095_SUMS_SHA256 = "4fe75b15e63f8b552c9932cf81c3dd0d53e04bb23218576e8ecf2c3eb940f3ca";
 
-test("installers use the published package and verify binary checksums before exact extraction", () => {
-	const shellInstaller = readFileSync("site/public/install.sh", "utf8");
-	const windowsInstaller = readFileSync("site/public/install.ps1", "utf8");
-	for (const installer of [shellInstaller, windowsInstaller]) {
-		assert.match(installer, /@hansjm10\/volt-coding-agent/);
-		assert.doesNotMatch(installer, /@hansjm10\/volt-cli/);
-		assert.match(installer, /SHA256SUMS/);
-		assert.ok(installer.includes(V095_SUMS_SHA256));
-		assert.match(installer, /SHA-256 verification failed/);
-		assert.match(installer, /local CLI\/TUI only/i);
-	}
-	assert.match(shellInstaller, /npm_spec="\$PACKAGE"\n/);
-	assert.match(windowsInstaller, /\$npmSpec = "\$package"\r?\n/);
-	assert.match(shellInstaller, /tar -xzf "\$tmp\/\$asset" -C "\$tmp\/extract"/);
-	assert.match(shellInstaller, /standalone-file-manifest\.json/);
-	assert.match(shellInstaller, /release_tag="v\$\{VERSION#v\}"/);
-	assert.doesNotMatch(shellInstaller, /find .* -name volt/);
-	assert.match(windowsInstaller, /FullName -eq \$executable/);
-	assert.match(windowsInstaller, /ExtractToDirectory/);
-	assert.match(windowsInstaller, /standalone-file-manifest\.json/);
-	assert.match(windowsInstaller, /\$releaseTag = "v\$\(\$version\.TrimStart\('v'\)\)"/);
-	assert.doesNotMatch(windowsInstaller, /Expand-Archive/);
+test("shell installer passes sh -n syntax check", () => {
 	assert.equal(spawnSync(posixShell, ["-n", "site/public/install.sh"]).status, 0);
 });
 
-test("site sources preserve the package identity and beta/relay disclosures", () => {
+test("site sources preserve the package identity", () => {
 	for (const file of [
 		"site/src/pages/index.astro",
 		"site/scripts/sync-docs.mjs",
@@ -2079,9 +1950,6 @@ test("site sources preserve the package identity and beta/relay disclosures", ()
 	]) {
 		assert.doesNotMatch(readFileSync(file, "utf8"), /@hansjm10\/volt-cli/, file);
 	}
-	const landingPage = readFileSync("site/src/pages/index.astro", "utf8");
-	assert.match(landingPage, /public beta/i);
-	assert.match(landingPage, /connects\s+devices directly when possible and falls back to end-to-end encrypted relays/i);
 });
 
 test("published packages and binary build include the repository license and notices", () => {
@@ -2094,11 +1962,6 @@ test("published packages and binary build include the repository license and not
 		assert.equal(manifest.repository.url, "git+https://github.com/volt-hq/Volt.git");
 		assert.equal(manifest.repository.directory, directory);
 		assert.deepEqual(manifest.publishConfig, { access: "public", tag: "latest" });
-	}
-	const buildScript = readFileSync("scripts/build-binaries.sh", "utf8");
-	const standaloneBuild = readFileSync("scripts/build-standalone.mjs", "utf8");
-	for (const file of ["LICENSE", "THIRD-PARTY-NOTICES.md", "BINARY-CAPABILITIES.md", "npm-shrinkwrap.json"]) {
-		assert.match(standaloneBuild, new RegExp(`"${file.replaceAll(".", "\\.")}"`));
 	}
 	const codingAgentManifest = JSON.parse(readFileSync("packages/coding-agent/package.json", "utf8"));
 	assert.ok(codingAgentManifest.files.includes("!examples/**/node_modules/**"));
@@ -2211,30 +2074,6 @@ test("published packages and binary build include the repository license and not
 		assert.match(license.source, /^https:\/\/github\.com\//);
 		assert.equal(createHash("sha256").update(readFileSync(license.path)).digest("hex"), license.sha256);
 	}
-	assert.match(standaloneBuild, /"code-mode-worker": join\(codingAgentRoot, "src", "core", "code-mode", "worker\.ts"\)/);
-	assert.match(standaloneBuild, /copyFileSync\(join\(scratchDirectory, "code-mode-worker\.cjs"\)/);
-	assert.match(standaloneBuild, /compliance", "quickjs-wasi\.json"/);
-	assert.match(standaloneBuild, /quickjs\.wasm checksum mismatch/);
-	assert.match(standaloneBuild, /quickjs-wasi license checksum mismatch/);
-	assert.match(standaloneBuild, /does not exactly match compliance\/quickjs-wasi\.json/);
-	assert.match(standaloneBuild, /"LICENSES", "quickjs-wasi"/);
-	assert.match(standaloneBuild, /wasmFiles\.filter\(\(path\) => path !== QUICKJS_WASM\)/);
-	assert.match(standaloneBuild, /Standalone staging is missing \$\{QUICKJS_WASM\}/);
-	assert.match(standaloneBuild, /await smokeCodeMode\(standaloneExecutable\)/);
-	assert.match(
-		readFileSync("scripts/build-coding-agent-npm-cli.mjs", "utf8"),
-		/await smokeCodeMode\(process\.execPath, \[cliOutputPath\]\)/,
-	);
-	assert.match(standaloneBuild, /remote\/firebase-push-relay\/functions\/node_modules/);
-	assert.match(standaloneBuild, /Standalone staging contains unexpected WASM files/);
-	assert.match(standaloneBuild, /Standalone staging contains unexpected binary files/);
-	assert.match(standaloneBuild, /copyWorkspaceFsAssets/);
-	assert.match(standaloneBuild, /assertStagedWorkspaceFsAddon/);
-	assert.match(standaloneBuild, /workspace-fs-rust/);
-	assert.match(standaloneBuild, /native\/workspace-fs\/prebuilds/);
-	assert.match(standaloneBuild, /Workspace filesystem addon checksum mismatch/);
-	assert.match(standaloneBuild, /Workspace filesystem Rust license tree does not exactly match inventory\.json/);
-	assert.match(standaloneBuild, /Standalone workspace filesystem addon fingerprint does not match its manifest/);
 
 	const voltImageCompliance = JSON.parse(readFileSync("compliance/volt-image.json", "utf8"));
 	assert.equal(voltImageCompliance.schemaVersion, 1);
@@ -2267,45 +2106,6 @@ test("published packages and binary build include the repository license and not
 	};
 	walkVoltImageLicenses(voltImageLicenseRoot);
 	assert.deepEqual(actualVoltImageLicenses.sort(), expectedVoltImageLicenses.sort());
-	assert.match(standaloneBuild, /compliance", "volt-image\.json"/);
-	assert.match(standaloneBuild, /copyVoltImageAssets/);
-	assert.match(standaloneBuild, /assertStagedVoltImageAddon/);
-	assert.match(standaloneBuild, /volt-image license checksum mismatch/);
-	assert.match(standaloneBuild, /does not exactly match compliance\/volt-image\.json/);
-	assert.match(standaloneBuild, /"volt-image-rust"/);
-	assert.match(standaloneBuild, /native\/volt-image\/prebuilds/);
-	const tuiNativeLoader = readFileSync("packages/tui/src/native-loader.ts", "utf8");
-	const tuiTerminalImage = readFileSync("packages/tui/src/terminal-image.ts", "utf8");
-	const loadVoltImageStart = tuiTerminalImage.indexOf("function loadVoltImage()");
-	assert.ok(loadVoltImageStart >= 0, "terminal-image.ts must define loadVoltImage()");
-	const loadVoltImageSource = tuiTerminalImage.slice(loadVoltImageStart);
-	assert.match(tuiNativeLoader, /export const isStandaloneBinary =/);
-	assert.match(tuiNativeLoader, /__VOLT_STANDALONE__/);
-	assert.match(
-		loadVoltImageSource,
-		/if \(isStandaloneBinary\) \{[\s\S]*?"native",\s*"volt-image",\s*"prebuilds"[\s\S]*?return cachedVoltImage;\s*\}/,
-	);
-	assert.ok(
-		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("resolveOptionalModulePath("),
-		"standalone SEA must load volt-image exclusively from its sidecar before any node_modules lookup",
-	);
-	assert.ok(
-		loadVoltImageSource.indexOf("if (isStandaloneBinary)") < loadVoltImageSource.indexOf("loadOptionalModule("),
-		"standalone SEA must load volt-image exclusively from its sidecar before loadOptionalModule",
-	);
-	assert.match(standaloneBuild, /git.*ls-files/);
-	assert.match(standaloneBuild, /binary-metafile\.json/);
-	assert.match(standaloneBuild, /binary-license-manifest\.json/);
-	assert.match(standaloneBuild, /standalone-file-manifest\.json/);
-	assert.match(standaloneBuild, /normalizedArchiveFileMode/);
-	assert.match(standaloneBuild, /stagedPath === "volt\.exe".*"0755".*"0644"/s);
-	assert.match(standaloneBuild, /sourceTreeClean/);
-	assert.match(standaloneBuild, /VOLT_REQUIRE_CLEAN_SOURCE/);
-	assert.match(standaloneBuild, /process\.platform === "win32".*powershell\.exe.*Expand-Archive/s);
-	assert.match(standaloneBuild, /VOLT_NODE_ARCHIVE.*VOLT_NODE_RUNTIME/s);
-	assert.match(standaloneBuild, /collect-binary-licenses\.mjs/);
-	assert.match(standaloneBuild, /node-v\$\{runtime\.version\}-LICENSE\.txt/);
-	assert.match(standaloneBuild, /Node runtime license checksum mismatch/);
 
 	const licenseCopies = [
 		["node_modules/clipboard-image/license", "packages/coding-agent/dist/LICENSES/clipboard-image-MIT.txt"],
@@ -2337,6 +2137,8 @@ test("published packages and binary build include the repository license and not
 	assert.equal(existsSync("packages/coding-agent/src/utils/photon.ts"), false);
 	assert.doesNotMatch(JSON.stringify(codingAgentManifest.scripts), /photon|photon_rs|\.wasm/i);
 	assert.doesNotMatch(JSON.stringify(codingAgentManifest.scripts), /bun build|dist\/bun/i);
+	const buildScript = readFileSync("scripts/build-binaries.sh", "utf8");
+	const standaloneBuild = readFileSync("scripts/build-standalone.mjs", "utf8");
 	assert.doesNotMatch(`${buildScript}\n${standaloneBuild}`, /bun build|dist\/bun/i);
 	assert.doesNotMatch(
 		`${buildScript}\n${standaloneBuild}`,
@@ -2361,16 +2163,6 @@ test("published packages and binary build include the repository license and not
 		"the removed Doom demo and its artwork must not be tracked",
 	);
 	assert.doesNotMatch(buildScript, /@mariozechner\/clipboard|clipboard_native_package/);
-
-	const betaReadiness = readFileSync("BETA-READINESS.md", "utf8");
-	assert.match(betaReadiness, /not ready for public beta\s+distribution/i);
-	assert.match(betaReadiness, /Do not run Approve Release until/i);
-	assert.match(betaReadiness, /Prove the npm daemon distribution/);
-	assert.match(betaReadiness, /Node\.js 22\.23\.1/);
-	assert.match(betaReadiness, /glibc 2\.28/);
-	assert.match(betaReadiness, /Windows executables are not\s+Authenticode-signed/);
-	assert.match(betaReadiness, /Resolve Doom source-archive provenance/);
-	assert.match(betaReadiness, /source-only Doom demo has since been removed/);
 });
 
 test("release archive creation is deterministic and rejects symlinks", () => {

@@ -109,11 +109,16 @@ async function expectLongCacheRetentionAccepted(
 }
 
 describe("Anthropic Messages long cache retention E2E", () => {
-	it("covers every generated anthropic-messages model", () => {
-		const expectedModels = getProviders().flatMap((provider) =>
-			getAnthropicMessagesModels(provider).map((model) => `${provider}/${model.id}`),
-		);
-		expect(anthropicMessagesCases.map((testCase) => testCase.name).sort()).toEqual(expectedModels.sort());
+	it("selects exactly one probe per anthropic-messages provider and enables 1h cache retention metadata", () => {
+		const expectedProviders = getProviders()
+			.filter((provider) => getAnthropicMessagesModels(provider).length > 0)
+			.sort();
+		expect(probeCases.length).toBeGreaterThan(0);
+		expect(probeCases.map((testCase) => testCase.provider).sort()).toEqual(expectedProviders);
+		for (const testCase of probeCases) {
+			expect(testCase.model.api).toBe("anthropic-messages");
+			expect(withLongCacheRetention(testCase.model).promptCache?.retention.long).toEqual({ ttlSeconds: 3_600 });
+		}
 	});
 
 	describe("forced long cache retention probe", () => {

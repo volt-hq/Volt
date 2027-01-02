@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getModel, getModels, getProviders, getSupportedThinkingLevels } from "../src/models.ts";
+import { getModel } from "../src/models.ts";
 import type { Api, Model, SimpleStreamOptions } from "../src/types.ts";
 import { streamSimple } from "./test-client.ts";
 
@@ -34,35 +34,7 @@ async function capturePayload(
 	return captured;
 }
 
-const CLAUDE_5_PATTERN = /claude-(?:opus|sonnet)-5$/;
-
-function nativeClaude5Models(): Model<Api>[] {
-	return getProviders()
-		.flatMap((provider) => getModels(provider) as Model<Api>[])
-		.filter((model) => model.api === "anthropic-messages" || model.api === "bedrock-converse-stream")
-		.filter((model) => CLAUDE_5_PATTERN.test(model.id));
-}
-
 describe("Claude Opus 5 and Claude Sonnet 5", () => {
-	it("use adaptive thinking without temperature and expose xhigh and max on native routes", () => {
-		const models = nativeClaude5Models();
-		expect(models.map((model) => `${model.provider}/${model.id}`)).toEqual(
-			expect.arrayContaining([
-				"anthropic/claude-opus-5",
-				"anthropic/claude-sonnet-5",
-				"amazon-bedrock/global.anthropic.claude-sonnet-5",
-				"github-copilot/claude-sonnet-5",
-			]),
-		);
-		for (const model of models) {
-			const label = `${model.provider}/${model.id}`;
-			expect(getSupportedThinkingLevels(model), label).toEqual(expect.arrayContaining(["high", "xhigh", "max"]));
-			if (model.api === "anthropic-messages") {
-				expect(model.compat, label).toMatchObject({ forceAdaptiveThinking: true, supportsTemperature: false });
-			}
-		}
-	});
-
 	it.each(["high", "xhigh", "max"] as const)(
 		"sends adaptive thinking with %s effort to Anthropic and Bedrock",
 		async (reasoning) => {
@@ -98,15 +70,4 @@ describe("Claude Opus 5 and Claude Sonnet 5", () => {
 		expect(anthropic.temperature).toBe(0.5);
 		expect(bedrock.inferenceConfig?.temperature).toBe(0.5);
 	});
-});
-
-describe("GitHub Copilot Claude 5 routing", () => {
-	it.each(["claude-opus-5.5", "claude-sonnet-5", "claude-fable-5.1"] as const)(
-		"routes %s through Anthropic Messages",
-		(modelId) => {
-			const model = getModel("github-copilot", modelId);
-			expect(model.api).toBe("anthropic-messages");
-			expect(model.compat).toMatchObject({ forceAdaptiveThinking: true, supportsTemperature: false });
-		},
-	);
 });

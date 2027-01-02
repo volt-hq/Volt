@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it, test } from "node:test";
@@ -89,20 +89,21 @@ describe("CombinedAutocompleteProvider", () => {
 			}
 		});
 
-		it("extracts /A from '/A' when forced", async () => {
+		it("extracts /<char> from '/<char>' when forced", async () => {
+			const rootEntry = readdirSync("/").find((name) => name.length > 0 && !name.includes(" "));
+			assert.ok(rootEntry, "Expected at least one entry in root directory");
+			const prefix = `/${rootEntry[0]}`;
 			const provider = new CombinedAutocompleteProvider([], "/tmp");
-			const lines = ["/A"];
-			const cursorLine = 0;
-			const cursorCol = 2; // After the "A"
+			const lines = [prefix];
 
-			const result = await getSuggestions(provider, lines, cursorLine, cursorCol, true);
+			const result = await getSuggestions(provider, lines, 0, prefix.length, true);
 
-			console.log("Result:", result);
-			// This might return null if /A doesn't match anything, which is fine
-			// We're mainly testing that the prefix extraction works
-			if (result) {
-				assert.strictEqual(result.prefix, "/A", "Prefix should be '/A'");
-			}
+			assert.notEqual(result, null, `Should return suggestions for root prefix ${prefix}`);
+			assert.strictEqual(result!.prefix, prefix, `Prefix should be '${prefix}'`);
+			assert.ok(
+				result!.items.some((item) => item.label.toLowerCase().startsWith(rootEntry[0]!.toLowerCase())),
+				`Expected entry starting with '${rootEntry[0]}' in ${JSON.stringify(result!.items)}`,
+			);
 		});
 
 		it("does not trigger for slash commands", async () => {
@@ -113,7 +114,6 @@ describe("CombinedAutocompleteProvider", () => {
 
 			const result = await getSuggestions(provider, lines, cursorLine, cursorCol, true);
 
-			console.log("Result:", result);
 			assert.strictEqual(result, null, "Should not trigger for slash commands");
 		});
 
@@ -125,11 +125,8 @@ describe("CombinedAutocompleteProvider", () => {
 
 			const result = await getSuggestions(provider, lines, cursorLine, cursorCol, true);
 
-			console.log("Result:", result);
 			assert.notEqual(result, null, "Should trigger for absolute paths in command arguments");
-			if (result) {
-				assert.strictEqual(result.prefix, "/", "Prefix should be '/'");
-			}
+			assert.strictEqual(result!.prefix, "/", "Prefix should be '/'");
 		});
 	});
 

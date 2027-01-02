@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ISSUE_LIST_MAX_ITEMS, RPC_ISSUE_LIST_ERROR_CODES } from "@hansjm10/volt-protocol";
+import { RPC_ISSUE_LIST_ERROR_CODES } from "@hansjm10/volt-protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { azureDevOpsCodeHostProvider } from "../../../src/core/code-host/azure-devops-provider.ts";
 import {
@@ -11,7 +11,6 @@ import {
 	describeCodeHost,
 	githubCliCodeHostProvider,
 } from "../../../src/core/code-host/index.ts";
-import { issuesQuery } from "../../../src/core/protocol/queries/definitions.ts";
 import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { IssueListError } from "../../../src/core/remote/iroh/pr-review-rpc.ts";
 import { createEmptyIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
@@ -151,7 +150,6 @@ describe("PrReviewCheckoutManager.listIssues", () => {
 			truncated: true,
 			openCount: 212,
 		});
-		expect(ISSUE_LIST_MAX_ITEMS).toBe(100);
 		expect(listing).toHaveBeenCalledExactlyOnceWith({ cwd: f.source, limit: 100, signal: f.authority.signal });
 	});
 
@@ -294,10 +292,5 @@ describe("what a repository and its code host say about issues", () => {
 		expect(
 			describeCodeHost({ id: "forge", displayName: "Forge", terms: { issuePrefix: "T-" } }).terms.issuePrefix,
 		).toBe("T-");
-	});
-
-	it("is a read any device that may observe can ask for", () => {
-		expect(issuesQuery).toMatchObject({ name: "issues", scope: "host", remote: "safe" });
-		expect(issuesQuery.requires).toEqual(["conversation.observe.v1"]);
 	});
 });

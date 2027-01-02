@@ -1076,10 +1076,11 @@ describe("runAgentLoop with AgentMessage", () => {
 			parameters: toolSchema,
 			executionMode: "sequential",
 			async execute(_toolCallId, params) {
-				executionOrder.push(`slow:${params.value}`);
+				executionOrder.push(`slow:${params.value}:start`);
 				if (params.value === "a") {
 					await slowDone;
 				}
+				executionOrder.push(`slow:${params.value}:end`);
 				return {
 					content: [{ type: "text", text: `slow: ${params.value}` }],
 					details: { value: params.value },
@@ -1145,9 +1146,8 @@ describe("runAgentLoop with AgentMessage", () => {
 			},
 		);
 
-		// Fast tool should NOT run before slow tool finishes
-		expect(executionOrder[0]).toBe("slow:a");
-		expect(executionOrder).toContain("fast:b");
+		// Fast tool must not start until slow tool finishes
+		expect(executionOrder).toEqual(["slow:a:start", "slow:a:end", "fast:b"]);
 	});
 
 	it("should allow parallel execution when all tools have executionMode=parallel", async () => {

@@ -30,7 +30,7 @@ async function testAbortSignal<TApi extends Api>(llm: Model<TApi>, options: Stre
 	const controller = new AbortController();
 	const response = await stream(llm, context, { ...options, signal: controller.signal });
 	for await (const event of response) {
-		if (abortFired) return;
+		if (abortFired) break;
 		if (event.type === "text_delta" || event.type === "thinking_delta") {
 			text += event.delta;
 		}
@@ -39,6 +39,7 @@ async function testAbortSignal<TApi extends Api>(llm: Model<TApi>, options: Stre
 			abortFired = true;
 		}
 	}
+	expect(abortFired).toBe(true);
 	const msg = await response.result();
 
 	// If we get here without throwing, the abort didn't work
