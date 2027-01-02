@@ -15,15 +15,16 @@ import { createCliDirs, testPackageDir } from "./cli-process.ts";
 import { developmentCliEnv } from "./fixtures/development-cli.ts";
 
 const checkout = fileURLToPath(new URL("../../../", import.meta.url));
-const bash = ["bash", join(checkout, "volt-test.sh").replaceAll("\\", "/")];
 const windows = process.platform === "win32";
-const powershell = [
-	windows ? "powershell.exe" : "pwsh",
-	"-NoProfile",
-	...(windows ? ["-ExecutionPolicy", "Bypass"] : []),
-	"-File",
-	join(checkout, "volt-test.ps1"),
-];
+
+function sourceLauncher(rootDir: string): string[] {
+	return [
+		process.execPath,
+		"--conditions=volt-source",
+		join(rootDir, "packages", "coding-agent", "src", "cli.ts"),
+		"--volt-test",
+	];
+}
 
 function runtime(dir: string, cwd: string, env: NodeJS.ProcessEnv, launcher: string[]) {
 	const daemon = join(dir, "daemon");
@@ -40,10 +41,15 @@ function runtime(dir: string, cwd: string, env: NodeJS.ProcessEnv, launcher: str
 			env,
 			encoding: "utf8",
 			windowsHide: true,
-			timeout: 60_000,
+			// Windows daemon start allows 30s for WMI launcher + 60s for source-mode health.
+			timeout: 120_000,
 		});
 		// Phone transport is optional on the test host. Status reports local workers even when it exits 1.
-		if (result.error) throw result.error;
+		if (result.error) {
+			throw new Error(
+				`daemon ${action} failed: ${result.error.message}\nstdout:\n${result.stdout ?? ""}\nstderr:\n${result.stderr ?? ""}`,
+			);
+		}
 		expect(action === "status" ? [0, 1] : [0], result.stderr).toContain(result.status);
 		return result.stderr;
 	}
@@ -118,16 +124,14 @@ it("serves installed and development conversations independently with live share
 	cpSync(join(sourceDir, "src"), join(alternatePackage, "src"), { recursive: true });
 	cpSync(join(sourceDir, native), join(alternatePackage, native), { recursive: true });
 	copyFileSync(join(sourceDir, "package.json"), join(alternatePackage, "package.json"));
-	copyFileSync(join(checkout, "volt-test.sh"), join(alternate, "volt-test.sh"));
 	const marker = join(root, "checkout-b-pids");
 	appendFileSync(
 		join(alternatePackage, "src", "cli.ts"),
 		`\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(marker)}, process.pid + "\\n");\n`,
 	);
-	const alternateLauncher = ["bash", join(alternate, "volt-test.sh").replaceAll("\\", "/")];
+	const alternateLauncher = sourceLauncher(alternate);
 	const installed = runtime(agentDir, projectDir, env, [process.execPath, join(bundle, "cli.js")]);
-	const hasPowerShell = windows || spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { env }).status === 0;
-	const dev = runtime(join(agentDir, "dev"), projectDir, env, hasPowerShell ? powershell : bash);
+	const dev = runtime(join(agentDir, "dev"), projectDir, env, sourceLauncher(checkout));
 	try {
 		installed.command("start");
 		dev.command("start");
