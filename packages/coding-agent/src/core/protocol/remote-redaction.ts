@@ -76,6 +76,7 @@ import {
 	createStreamSanitizer,
 	IROH_REMOTE_CUT_MARK,
 	type IrohRemoteSanitizerOptions,
+	remoteInputText,
 	remoteWireText,
 } from "../remote/iroh/sanitizer.ts";
 import { createReviewFileMetadata } from "../review-target-metadata.ts";
@@ -380,18 +381,19 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	// been projected or undergo another (cut-aware) pass need marked paths. Resolve the roots once.
 	const raw = createIrohRemoteProjectionSanitizer(options);
 	const sanitizer = createStreamSanitizer(raw.redaction);
+	const projected = createStreamSanitizer(raw.redaction, "projected");
 	const views = new Map<string, StreamingView>();
 	/** Select and form-enum options as sent, mapped to the host's own, by request id. */
 	const optionMaps = new Map<string, { select?: Map<string, string>; fields?: Map<string, Map<string, string>> }>();
 
 	const acceptsLiveValue = options.acceptsLiveValue ?? (() => false);
-	const sanitizeText = (text: string): string => remoteWireText(raw.sanitizeText(text));
-	const sanitize = <T>(value: T, finish: (text: string, key?: string) => string = remoteWireText): T => {
+	const sanitizeText = (text: string): string => remoteWireText(raw.sanitizeText(remoteInputText(text)));
+	const sanitize = <T>(value: T, source: "raw" | "projected" | "ui" = "raw"): T => {
 		const frame = stripSignatures(value);
-		return sanitizer.sanitizeValue(
+		return (source === "projected" ? projected : sanitizer).sanitizeValue(
 			frame,
 			(record, key, entry) => record === frame && CLIENT_KEYS.has(key) && typeof entry === "string",
-			finish,
+			source === "ui" ? finishUi : remoteWireText,
 		) as T;
 	};
 
@@ -400,7 +402,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 
 	/** What streaming `text` may send: no trailing token that may still become a path, nor the start of a root. */
 	const settled = (text: string): string => {
-		const prefix = settledPrefix(text);
+		const prefix = settledPrefix(remoteInputText(text));
 		return prefix.slice(0, prefix.length - raw.rootPrefixSuffix(prefix));
 	};
 
@@ -522,11 +524,11 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	 */
 	const holdTail = (block: StreamedText, tail: string): void => {
 		block.tail = tail;
-		const ready = settled(block.raw);
-		const end = ready.lastIndexOf("\n") + 1;
+		// Checkpoint in raw units: settling can remove literal marks before the newline.
+		const end = block.raw.lastIndexOf("\n") + 1;
 		if (end === 0) return;
-		const head = sanitizeText(ready.slice(0, end));
-		const rest = sanitizeText(ready.slice(end));
+		const head = sanitizeText(block.raw.slice(0, end));
+		const rest = sanitizeText(settled(block.raw.slice(end)));
 		if (head + rest !== tail) return;
 		block.cut += end;
 		block.head += head;
@@ -730,8 +732,8 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	 * value, at its end or before more text) losing the start of a root the
 	 * cut left.
 	 */
-	const withoutCutRoots = (text: string): string =>
-		IROH_REMOTE_CUT_MARK.test(text) ? sanitizer.sanitizeCutText(text) : text;
+	const withoutCutRoots = (text: string, source: typeof sanitizer): string =>
+		IROH_REMOTE_CUT_MARK.test(text) ? source.sanitizeCutText(text) : text;
 
 	/**
 	 * `value` with each run of styled spans whose joined text spells a root, or
@@ -744,7 +746,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			if (Array.isArray(entry)) {
 				if (isStyledSpans(entry)) {
 					const joined = entry.map((span) => span.text).join("");
-					const cut = withoutCutRoots(joined) !== joined;
+					const cut = withoutCutRoots(joined, sanitizer) !== joined;
 					if (cut || sanitizer.containsRoot(joined)) return joined;
 				}
 				return entry.map(visit);
@@ -756,10 +758,9 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	};
 
 	/** Redaction of UI data and other values: roots replaced, also across styled spans, and roots a cut split dropped. */
-	const sanitizeUi = <T>(value: T): T =>
-		sanitize(joinRootedSpans(value), (text, key) =>
-			remoteWireText(key !== undefined && PRESERVED_KEYS.has(key) ? text : withoutCutRoots(text)),
-		);
+	const finishUi = (text: string, key?: string): string =>
+		remoteWireText(key !== undefined && PRESERVED_KEYS.has(key) ? text : withoutCutRoots(text, projected));
+	const sanitizeUi = <T>(value: T): T => sanitize(joinRootedSpans(value), "ui");
 
 	const redactValue = (value: LiveValue): LiveValue | undefined => {
 		if (isLocalOnlyValue(value, acceptsLiveValue)) return undefined;
@@ -1014,7 +1015,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 							else view.presentations.delete(commit.toolCallId);
 						}
 					}
-					const redacted = sanitize(frame);
+					const redacted = sanitize(frame, "projected");
 					boundFinalCaptions(redacted.entry);
 					// An entry that cannot fit is skipped: the client's position covers it.
 					return fits(redacted)
@@ -1025,7 +1026,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 					views.delete(frame.subscriptionId);
 					// The envelope's host-minted log identity is public resume data.
 					// Nested session locators remain stripped by the sanitizer.
-					let redacted = { ...sanitize(frame), sessionGeneration: frame.sessionGeneration };
+					let redacted = { ...sanitize(frame, "projected"), sessionGeneration: frame.sessionGeneration };
 					for (const entry of redacted.state.entries) boundFinalCaptions(entry);
 					while (!fits(redacted) && redacted.state.entries.length > 0) {
 						const entries = redacted.state.entries.slice(Math.ceil(redacted.state.entries.length / 4));
@@ -1037,7 +1038,14 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 					views.delete(frame.subscriptionId);
 					return sanitize(frame);
 				case "result": {
-					const redacted = sanitize(frame);
+					// Only reads projected before truncation can already hold marked paths.
+					const mapped =
+						query === undefined ||
+						query === "history" ||
+						query === "content" ||
+						query === "work_output" ||
+						query === "sessions";
+					const redacted = sanitize(frame, mapped ? "projected" : "raw");
 					if (query === "history") {
 						for (const entry of (redacted.data as QueryResult<"history">).entries) boundFinalCaptions(entry);
 					}

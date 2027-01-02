@@ -399,10 +399,21 @@ export async function listRemoteWorkspaceSessions(
 	currentId?: string,
 ): Promise<SessionPage<SessionListItem>> {
 	const workspace = authorization.workspace;
-	// Titles are redacted before they are cut, so a cut never leaves part of a root.
+	const stored = await host.workspaceSessions.list(workspace.name);
+	// Match the serving relay's checkout before cutting titles, even if its session is on another page.
+	const worktrees = await host.stateManager.listWorktrees(workspace.name).catch(() => []);
+	const checkout =
+		currentId === undefined
+			? undefined
+			: (worktrees.find((tree) => tree.sessionIds.includes(currentId)) ??
+				stored.find((info) => info.id === currentId)?.placement.worktree);
 	const titles = createStreamSanitizer({
-		workspacePath: workspace.path,
-		additionalRedactedPaths: getWorktreesRootSpellings(host.agentDir),
+		workspacePath: checkout?.path ?? workspace.path,
+		remoteWorkspacePath:
+			checkout?.sourceRootRelativePath === undefined
+				? "/workspace"
+				: `/workspace/${checkout.sourceRootRelativePath}`,
+		additionalRedactedPaths: [...(checkout ? [workspace.path] : []), ...getWorktreesRootSpellings(host.agentDir)],
 	});
 	const title = (text: string): string => truncateScalars(titles.sanitizeText(text), SESSION_TITLE_MAX_SCALARS);
 	const sessions = new Map<string, { item: SessionListItem; cwd: string }>();
@@ -426,9 +437,7 @@ export async function listRemoteWorkspaceSessions(
 	};
 	// A date that cannot be read counts as the epoch, as `timestamp` shows it.
 	const modified = (info: WorkspaceSession): number => info.modified.getTime() || 0;
-	const stored = (await host.workspaceSessions.list(workspace.name)).sort(
-		(left, right) => modified(right) - modified(left) || left.id.localeCompare(right.id),
-	);
+	stored.sort((left, right) => modified(right) - modified(left) || left.id.localeCompare(right.id));
 	const page = cutSessionPage(stored, range);
 	for (const info of page.sessions) {
 		const reviewDiscussion = await getReviewDiscussionLink(info.ref);
@@ -454,7 +463,7 @@ export async function listRemoteWorkspaceSessions(
 		);
 	}
 	try {
-		for (const worktree of await host.stateManager.listWorktrees(workspace.name)) {
+		for (const worktree of worktrees) {
 			for (const sessionId of worktree.sessionIds) {
 				const session = sessions.get(sessionId);
 				if (!session) continue;
