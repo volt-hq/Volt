@@ -22,6 +22,10 @@
 			"plugins": ["./biome-plugins/no-spread-call-arguments.grit"]
 		},
 		{
+			"includes": ["packages/*/test/**/*.ts"],
+			"plugins": ["./biome-plugins/no-duplicate-test-fakes.grit"]
+		},
+		{
 			"includes": [
 				"packages/*/test/**/*.ts",
 				"!packages/coding-agent/test/cli-print-env.test.ts",

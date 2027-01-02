@@ -1,7 +1,6 @@
 import {
 	type AssistantMessage,
-	type AssistantMessageEvent,
-	EventStream,
+	createAssistantMessageEventStream,
 	type Message,
 	type Model,
 	type UserMessage,
@@ -10,18 +9,10 @@ import { describe, expect, it } from "vitest";
 import { AgentDeliverySettlementError, runAgentLoop } from "../src/agent-loop.ts";
 import type { AgentEvent, AgentLoopConfig, AgentMessage } from "../src/types.ts";
 
-class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
-	constructor(message: AssistantMessage) {
-		super(
-			(event) => event.type === "done" || event.type === "error",
-			(event) => {
-				if (event.type === "done") return event.message;
-				if (event.type === "error") return event.error;
-				throw new Error("Unexpected event type");
-			},
-		);
-		queueMicrotask(() => this.push({ type: "done", seq: 1, reason: "stop", message }));
-	}
+function createDoneStream(message: AssistantMessage) {
+	const stream = createAssistantMessageEventStream();
+	queueMicrotask(() => stream.push({ type: "done", seq: 1, reason: "stop", message }));
+	return stream;
 }
 
 function createModel(): Model<"openai-responses"> {
@@ -103,7 +94,7 @@ describe("agent loop next-action protocol", () => {
 			undefined,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("done"));
+				return createDoneStream(createAssistantMessage("done"));
 			},
 		);
 
@@ -140,7 +131,7 @@ describe("agent loop next-action protocol", () => {
 				events.push(event);
 			},
 			undefined,
-			() => new MockAssistantStream(createAssistantMessage("done")),
+			() => createDoneStream(createAssistantMessage("done")),
 		);
 
 		expect(events.filter((event) => event.type === "delivery_start")).toEqual([
@@ -174,7 +165,7 @@ describe("agent loop next-action protocol", () => {
 			(_model, context) => {
 				providerCalls++;
 				providerRoles = context.messages.map((message) => message.role);
-				return new MockAssistantStream(createAssistantMessage("resumed"));
+				return createDoneStream(createAssistantMessage("resumed"));
 			},
 		);
 
@@ -193,7 +184,7 @@ describe("agent loop next-action protocol", () => {
 		};
 		const streamFn = () => {
 			providerCalls++;
-			return new MockAssistantStream(createAssistantMessage("unexpected"));
+			return createDoneStream(createAssistantMessage("unexpected"));
 		};
 		await expect(
 			runAgentLoop(
@@ -230,7 +221,7 @@ describe("agent loop next-action protocol", () => {
 			undefined,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -273,7 +264,7 @@ describe("agent loop next-action protocol", () => {
 			undefined,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("done"));
+				return createDoneStream(createAssistantMessage("done"));
 			},
 		);
 
@@ -317,7 +308,7 @@ describe("agent loop next-action protocol", () => {
 				undefined,
 				() => {
 					providerCalls++;
-					return new MockAssistantStream(createAssistantMessage("unexpected"));
+					return createDoneStream(createAssistantMessage("unexpected"));
 				},
 			);
 
@@ -360,7 +351,7 @@ describe("agent loop next-action protocol", () => {
 			undefined,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -408,7 +399,7 @@ describe("agent loop next-action protocol", () => {
 			abortController.signal,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -439,7 +430,7 @@ describe("agent loop next-action protocol", () => {
 			undefined,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -477,7 +468,7 @@ describe("agent loop next-action protocol", () => {
 			abortController.signal,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -520,7 +511,7 @@ describe("agent loop next-action protocol", () => {
 			abortController.signal,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -608,7 +599,7 @@ describe("agent loop next-action protocol", () => {
 			abortController.signal,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -702,7 +693,7 @@ describe("agent loop next-action protocol", () => {
 			abortController.signal,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("unexpected"));
+				return createDoneStream(createAssistantMessage("unexpected"));
 			},
 		);
 
@@ -798,7 +789,7 @@ describe("agent loop next-action protocol", () => {
 			abortController.signal,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("done"));
+				return createDoneStream(createAssistantMessage("done"));
 			},
 		);
 
@@ -842,7 +833,7 @@ describe("agent loop next-action protocol", () => {
 				providerUserTexts = context.messages.flatMap((message) =>
 					message.role === "user" && typeof message.content === "string" ? [message.content] : [],
 				);
-				return new MockAssistantStream(createAssistantMessage("done"));
+				return createDoneStream(createAssistantMessage("done"));
 			},
 		);
 
@@ -880,7 +871,7 @@ describe("agent loop next-action protocol", () => {
 			undefined,
 			() => {
 				providerCalls++;
-				return new MockAssistantStream(createAssistantMessage("continued"));
+				return createDoneStream(createAssistantMessage("continued"));
 			},
 		);
 
@@ -929,7 +920,7 @@ describe("agent loop next-action protocol", () => {
 					reasoning: options?.reasoning,
 					roles: context.messages.map((message) => message.role),
 				};
-				return new MockAssistantStream(createAssistantMessage("done"));
+				return createDoneStream(createAssistantMessage("done"));
 			},
 		);
 

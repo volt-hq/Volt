@@ -1,42 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Model } from "../src/types.ts";
+import { createFakeOpenAICompletionsClient, createFakeOpenAIState } from "./fake-openai.ts";
 import { complete } from "./test-client.ts";
 
 // Router/virtual ids (e.g. OpenRouter `auto`) keep `model` pinned to the
 // requested id and surface the routed concrete id on `responseModel`.
 
-const mockState = vi.hoisted(() => ({
-	chunks: [] as unknown[],
-}));
+const mockState = createFakeOpenAIState({ defaultChunks: [] });
 
-vi.mock("openai", () => {
-	class FakeOpenAI {
-		chat = {
-			completions: {
-				create: () => {
-					const chunks = mockState.chunks;
-					const stream = {
-						async *[Symbol.asyncIterator]() {
-							for (const chunk of chunks) yield chunk;
-						},
-					};
-					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
-						withResponse: () => Promise<{
-							data: typeof stream;
-							response: { status: number; headers: Headers };
-						}>;
-					};
-					promise.withResponse = async () => ({
-						data: stream,
-						response: { status: 200, headers: new Headers() },
-					});
-					return promise;
-				},
-			},
-		};
-	}
-	return { default: FakeOpenAI };
-});
+vi.mock("openai", () => ({
+	default: class {
+		constructor() {
+			Object.assign(this, createFakeOpenAICompletionsClient(mockState));
+		}
+	},
+}));
 
 function openRouterAuto(): Model<"openai-completions"> {
 	return {

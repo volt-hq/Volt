@@ -75,6 +75,7 @@
   - `packages/coding-agent/test/suite/daemon-harness.ts` (`createDaemonHarness`, daemon and conversation workers)
   - `createAssistantMessageEventStream()` from `@hansjm10/volt-ai` instead of custom `MockAssistantStream` classes
   - `createTestExtensionsResult()` from `packages/coding-agent/test/utilities.ts` instead of temp-file codegen + `globalThis` mutation
+  - `createFakeOpenAIState()` / `createFakeOpenAICompletionsClient()` (`packages/ai/test/fake-openai.ts`) and `stubScriptedWebSockets()` (`packages/ai/test/scripted-websocket.ts`) instead of inline `FakeOpenAI` / `MockWebSocket` classes
 - Mock only external boundaries (network, subprocesses, OS signals, clock); never assert side effects hardcoded inside your own mock.
 - Do not add static spot-check tests mirroring `models.generated.ts` constants.
 - Do not wrap assertions in conditional `if (...) { expect(...) }` guards that silently pass when unmet; use `describe.skipIf(...)` or unconditional assertions.

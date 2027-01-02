@@ -11,6 +11,7 @@ import {
 	streamSimpleOpenAICodexResponses,
 } from "../src/providers/openai-codex-responses.ts";
 import type { Context, Model } from "../src/types.ts";
+import { stubScriptedWebSockets } from "./scripted-websocket.ts";
 
 const originalAgentDir = process.env.VOLT_CODING_AGENT_DIR;
 
@@ -1074,84 +1075,11 @@ describe("openai-codex streaming", () => {
 	});
 	it("forwards auto transport from streamSimple options and uses cached websocket context", async () => {
 		const token = mockToken();
-		const sentBodies: unknown[] = [];
-		let capturedWebSocketHeaders: Record<string, string> | undefined;
 
 		const fetchMock = vi.fn(async () => new Response("unexpected fetch", { status: 500 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		class MockWebSocket {
-			private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-			constructor(_url: string, protocols?: string | string[] | { headers?: Record<string, string> }) {
-				if (protocols && typeof protocols === "object" && !Array.isArray(protocols)) {
-					capturedWebSocketHeaders = protocols.headers;
-				}
-				queueMicrotask(() => this.dispatch("open", {}));
-			}
-
-			addEventListener(type: string, listener: (event: unknown) => void): void {
-				let listeners = this.listeners.get(type);
-				if (!listeners) {
-					listeners = new Set();
-					this.listeners.set(type, listeners);
-				}
-				listeners.add(listener);
-			}
-
-			removeEventListener(type: string, listener: (event: unknown) => void): void {
-				this.listeners.get(type)?.delete(listener);
-			}
-
-			send(data: string): void {
-				sentBodies.push(JSON.parse(data));
-				const events = [
-					{
-						type: "response.output_item.added",
-						item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-					},
-					{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-					{ type: "response.output_text.delta", delta: "Hello" },
-					{
-						type: "response.output_item.done",
-						item: {
-							type: "message",
-							id: "msg_1",
-							role: "assistant",
-							status: "completed",
-							content: [{ type: "output_text", text: "Hello" }],
-						},
-					},
-					{
-						type: "response.completed",
-						response: {
-							status: "completed",
-							usage: {
-								input_tokens: 5,
-								output_tokens: 3,
-								total_tokens: 8,
-								input_tokens_details: { cached_tokens: 0 },
-							},
-						},
-					},
-				];
-				queueMicrotask(() => {
-					for (const event of events) {
-						this.dispatch("message", { data: JSON.stringify(event) });
-					}
-				});
-			}
-
-			close(): void {}
-
-			private dispatch(type: string, event: unknown): void {
-				for (const listener of this.listeners.get(type) ?? []) {
-					listener(event);
-				}
-			}
-		}
-
-		vi.stubGlobal("WebSocket", MockWebSocket);
+		const sockets = stubScriptedWebSockets({ respond: () => websocketResponse(1) });
 
 		const model: Model<"openai-codex-responses"> = {
 			id: "gpt-5.1-codex",
@@ -1177,10 +1105,11 @@ describe("openai-codex streaming", () => {
 			transport: "auto",
 		}).result();
 
-		expect(sentBodies).toHaveLength(1);
-		expect(capturedWebSocketHeaders?.["session-id"]).toBe("session-auto");
-		expect(capturedWebSocketHeaders?.session_id).toBeUndefined();
-		expect(capturedWebSocketHeaders?.["x-client-request-id"]).toBe("session-auto");
+		expect(sockets).toHaveLength(1);
+		expect(sockets[0]!.sent).toHaveLength(1);
+		expect(sockets[0]!.headers?.["session-id"]).toBe("session-auto");
+		expect(sockets[0]!.headers?.session_id).toBeUndefined();
+		expect(sockets[0]!.headers?.["x-client-request-id"]).toBe("session-auto");
 		expect(global.fetch).not.toHaveBeenCalled();
 		expect(getOpenAICodexWebSocketDebugStats("session-auto")).toMatchObject({
 			cachedContextRequests: 1,
@@ -1190,100 +1119,17 @@ describe("openai-codex streaming", () => {
 
 	it("does not reuse websocket affinity or continuation state when cache retention is none", async () => {
 		const token = mockToken();
-		const sentBodies: Record<string, unknown>[] = [];
-		const websocketSessionIds: string[] = [];
-		let websocketConnections = 0;
 		let websocketCloses = 0;
 
 		const fetchMock = vi.fn(async () => new Response("unexpected fetch", { status: 500 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		class MockWebSocket {
-			static OPEN = 1;
-			readyState = MockWebSocket.OPEN;
-			private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-			constructor(_url: string, protocols?: string | string[] | { headers?: Record<string, string> }) {
-				websocketConnections++;
-				if (protocols && typeof protocols === "object" && !Array.isArray(protocols)) {
-					const sessionId = protocols.headers?.["session-id"];
-					if (sessionId) websocketSessionIds.push(sessionId);
-				}
-				queueMicrotask(() => this.dispatch("open", {}));
-			}
-
-			addEventListener(type: string, listener: (event: unknown) => void): void {
-				let listeners = this.listeners.get(type);
-				if (!listeners) {
-					listeners = new Set();
-					this.listeners.set(type, listeners);
-				}
-				listeners.add(listener);
-			}
-
-			removeEventListener(type: string, listener: (event: unknown) => void): void {
-				this.listeners.get(type)?.delete(listener);
-			}
-
-			send(data: string): void {
-				const body = JSON.parse(data) as Record<string, unknown>;
-				sentBodies.push(body);
-				const requestNumber = sentBodies.length;
-				const responseId = `resp_${requestNumber}`;
-				const messageId = `msg_${requestNumber}`;
-				const text = requestNumber === 1 ? "Hello" : "Done";
-				const events = [
-					{ type: "response.created", response: { id: responseId } },
-					{
-						type: "response.output_item.added",
-						item: { type: "message", id: messageId, role: "assistant", status: "in_progress", content: [] },
-					},
-					{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-					{ type: "response.output_text.delta", delta: text },
-					{
-						type: "response.output_item.done",
-						item: {
-							type: "message",
-							id: messageId,
-							role: "assistant",
-							status: "completed",
-							content: [{ type: "output_text", text }],
-						},
-					},
-					{
-						type: "response.completed",
-						response: {
-							id: responseId,
-							status: "completed",
-							usage: {
-								input_tokens: 5,
-								output_tokens: 3,
-								total_tokens: 8,
-								input_tokens_details: { cached_tokens: 0 },
-							},
-						},
-					},
-				];
-				queueMicrotask(() => {
-					for (const event of events) {
-						this.dispatch("message", { data: JSON.stringify(event) });
-					}
-				});
-			}
-
-			close(): void {
-				this.readyState = 3;
+		const sockets = stubScriptedWebSockets({
+			respond: websocketResponse,
+			onClose: () => {
 				websocketCloses++;
-			}
-
-			private dispatch(type: string, event: unknown): void {
-				for (const listener of this.listeners.get(type) ?? []) {
-					listener(event);
-				}
-			}
-		}
-
-		vi.stubGlobal("WebSocket", MockWebSocket);
+			},
+		});
 
 		const model: Model<"openai-codex-responses"> = {
 			id: "gpt-5.1-codex",
@@ -1316,8 +1162,12 @@ describe("openai-codex streaming", () => {
 		};
 		await streamOpenAICodexResponses(model, secondContext, options).result();
 
+		const websocketSessionIds = sockets.flatMap((socket) =>
+			socket.headers?.["session-id"] ? [socket.headers["session-id"]] : [],
+		);
+		const sentBodies = sockets.flatMap((socket) => socket.sent);
 		expect(fetchMock).not.toHaveBeenCalled();
-		expect(websocketConnections).toBe(2);
+		expect(sockets).toHaveLength(2);
 		expect(websocketCloses).toBe(2);
 		expect(websocketSessionIds).toHaveLength(2);
 		expect(websocketSessionIds[0]).not.toBe(options.sessionId);
@@ -1364,35 +1214,12 @@ describe("openai-codex streaming", () => {
 		});
 		vi.stubGlobal("fetch", fetchMock);
 
-		let websocketConnections = 0;
-		class MockWebSocket {
-			private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-			constructor() {
-				websocketConnections++;
-			}
-
-			addEventListener(type: string, listener: (event: unknown) => void): void {
-				let listeners = this.listeners.get(type);
-				if (!listeners) {
-					listeners = new Set();
-					this.listeners.set(type, listeners);
-				}
-				listeners.add(listener);
-			}
-
-			removeEventListener(type: string, listener: (event: unknown) => void): void {
-				this.listeners.get(type)?.delete(listener);
-			}
-
-			send(): void {
+		const sockets = stubScriptedWebSockets({
+			autoOpen: false,
+			onSend: () => {
 				throw new Error("send should not be called before websocket open");
-			}
-
-			close(): void {}
-		}
-
-		vi.stubGlobal("WebSocket", MockWebSocket);
+			},
+		});
 
 		const model: Model<"openai-codex-responses"> = {
 			id: "gpt-5.1-codex",
@@ -1444,7 +1271,7 @@ describe("openai-codex streaming", () => {
 
 		expect(secondResult.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(websocketConnections).toBe(1);
+		expect(sockets).toHaveLength(1);
 		expect(getOpenAICodexWebSocketDebugStats("ws-connect-timeout")).toMatchObject({
 			websocketFailures: 1,
 			sseFallbacks: 2,
@@ -1455,7 +1282,6 @@ describe("openai-codex streaming", () => {
 	it("falls back to SSE when a websocket is idle before the first event", async () => {
 		vi.useFakeTimers();
 		const token = mockToken();
-		const sentBodies: unknown[] = [];
 		const encoder = new TextEncoder();
 		const sse = buildSSEPayload({ status: "completed" });
 
@@ -1477,44 +1303,7 @@ describe("openai-codex streaming", () => {
 		});
 		vi.stubGlobal("fetch", fetchMock);
 
-		class MockWebSocket {
-			static OPEN = 1;
-			readyState = MockWebSocket.OPEN;
-			private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-			constructor(_url: string, _protocols?: string | string[] | { headers?: Record<string, string> }) {
-				queueMicrotask(() => this.dispatch("open", {}));
-			}
-
-			addEventListener(type: string, listener: (event: unknown) => void): void {
-				let listeners = this.listeners.get(type);
-				if (!listeners) {
-					listeners = new Set();
-					this.listeners.set(type, listeners);
-				}
-				listeners.add(listener);
-			}
-
-			removeEventListener(type: string, listener: (event: unknown) => void): void {
-				this.listeners.get(type)?.delete(listener);
-			}
-
-			send(data: string): void {
-				sentBodies.push(JSON.parse(data));
-			}
-
-			close(): void {
-				this.readyState = 3;
-			}
-
-			private dispatch(type: string, event: unknown): void {
-				for (const listener of this.listeners.get(type) ?? []) {
-					listener(event);
-				}
-			}
-		}
-
-		vi.stubGlobal("WebSocket", MockWebSocket);
+		const sockets = stubScriptedWebSockets();
 
 		const model: Model<"openai-codex-responses"> = {
 			id: "gpt-5.1-codex",
@@ -1542,7 +1331,7 @@ describe("openai-codex streaming", () => {
 		}).result();
 
 		await vi.advanceTimersByTimeAsync(0);
-		expect(sentBodies).toHaveLength(1);
+		expect(sockets.flatMap((socket) => socket.sent)).toHaveLength(1);
 		await vi.advanceTimersByTimeAsync(50);
 
 		const result = await resultPromise;
@@ -1562,51 +1351,14 @@ describe("openai-codex streaming", () => {
 		const fetchMock = vi.fn(async () => new Response("unexpected fetch", { status: 500 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		class MockWebSocket {
-			static OPEN = 1;
-			readyState = MockWebSocket.OPEN;
-			private listeners = new Map<string, Set<(event: unknown) => void>>();
-
-			constructor(_url: string, _protocols?: string | string[] | { headers?: Record<string, string> }) {
-				queueMicrotask(() => this.dispatch("open", {}));
-			}
-
-			addEventListener(type: string, listener: (event: unknown) => void): void {
-				let listeners = this.listeners.get(type);
-				if (!listeners) {
-					listeners = new Set();
-					this.listeners.set(type, listeners);
-				}
-				listeners.add(listener);
-			}
-
-			removeEventListener(type: string, listener: (event: unknown) => void): void {
-				this.listeners.get(type)?.delete(listener);
-			}
-
-			send(): void {
-				queueMicrotask(() => {
-					this.dispatch("message", {
-						data: JSON.stringify({
-							type: "response.output_item.added",
-							item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-						}),
-					});
-				});
-			}
-
-			close(): void {
-				this.readyState = 3;
-			}
-
-			private dispatch(type: string, event: unknown): void {
-				for (const listener of this.listeners.get(type) ?? []) {
-					listener(event);
-				}
-			}
-		}
-
-		vi.stubGlobal("WebSocket", MockWebSocket);
+		stubScriptedWebSockets({
+			respond: () => [
+				{
+					type: "response.output_item.added",
+					item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+				},
+			],
+		});
 
 		const model: Model<"openai-codex-responses"> = {
 			id: "gpt-5.1-codex",
@@ -1673,41 +1425,11 @@ describe("openai-codex streaming", () => {
 		respond = websocketResponse,
 		options: { pauseReconnect?: boolean; onClose?: () => void } = {},
 	) {
-		const sockets: ScriptedWebSocket[] = [];
-		let requests = 0;
-		class ScriptedWebSocket extends EventTarget {
-			readyState = 0;
-			readonly sent: Record<string, unknown>[] = [];
-
-			constructor() {
-				super();
-				sockets.push(this);
-				if (!options.pauseReconnect || sockets.length === 1) queueMicrotask(() => this.open());
-			}
-
-			open(): void {
-				this.readyState = 1;
-				this.dispatchEvent(new Event("open"));
-			}
-
-			send(data: string): void {
-				this.sent.push(JSON.parse(data));
-				const events = respond(++requests);
-				queueMicrotask(() => this.emit(events));
-			}
-
-			emit(events: Record<string, unknown>[]): void {
-				for (const event of events)
-					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
-			}
-
-			close(): void {
-				this.readyState = 3;
-				options.onClose?.();
-			}
-		}
-		vi.stubGlobal("WebSocket", ScriptedWebSocket);
-		return sockets;
+		return stubScriptedWebSockets({
+			respond,
+			autoOpen: (index) => !options.pauseReconnect || index === 1,
+			onClose: options.onClose,
+		});
 	}
 
 	it("keeps the request body stable and sends only response input deltas in websocket-cached mode", async () => {

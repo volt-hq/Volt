@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AssistantMessage, type AssistantMessageEvent, EventStream, getModel } from "@hansjm10/volt-ai";
+import { type AssistantMessage, createAssistantMessageEventStream, getModel } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -29,19 +29,6 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { canonicalizePlanSteps } from "../src/core/tools/planning.ts";
 import { createAgentSessionTestControl } from "./agent-session-test-control.ts";
-
-class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
-	constructor() {
-		super(
-			(event) => event.type === "done" || event.type === "error",
-			(event) => {
-				if (event.type === "done") return event.message;
-				if (event.type === "error") return event.error;
-				throw new Error("Unexpected event type");
-			},
-		);
-	}
-}
 
 interface Deferred<T> {
 	promise: Promise<T>;
@@ -288,7 +275,7 @@ describe("native planning state", () => {
 			let request = 0;
 			createAgentSessionTestControl(session).setStreamFn(() => {
 				const current = request++;
-				const stream = new MockAssistantStream();
+				const stream = createAssistantMessageEventStream();
 				const respond = (): void => {
 					if (current === 0) {
 						stream.push({
@@ -447,7 +434,7 @@ describe("native planning state", () => {
 					systemPrompt: context.systemPrompt ?? "",
 					tools: context.tools?.map((tool) => tool.name) ?? [],
 				});
-				const stream = new MockAssistantStream();
+				const stream = createAssistantMessageEventStream();
 				const respond = (): void => {
 					if (current === 0) {
 						stream.push({
@@ -708,7 +695,7 @@ describe("native planning state", () => {
 		createAgentSessionTestControl(session).setStreamFn(() => {
 			const current = request;
 			request += 1;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				if (current === 0) {
 					const message = createAssistantMessage(

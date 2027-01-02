@@ -10,6 +10,7 @@ import {
 import { cleanupSessionResources } from "../src/session-resources.ts";
 import type { AssistantMessage, Context, Model } from "../src/types.ts";
 import type { AssistantMessageDiagnostic } from "../src/utils/diagnostics.ts";
+import { stubScriptedWebSockets } from "./scripted-websocket.ts";
 
 const accountId = "private-diagnostics-account";
 const token = `fake.${Buffer.from(
@@ -194,49 +195,20 @@ function mockTransports(
 	const websocketConnections: { url: string; headers?: Record<string, string> }[] = [];
 	const sseRequests: { url: string; headers: Headers; method?: string }[] = [];
 
-	class MockWebSocket {
-		readyState = 1;
-		private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
-
-		constructor(url: string, protocols?: string | string[] | { headers?: Record<string, string> }) {
-			const headers =
-				protocols && typeof protocols === "object" && !Array.isArray(protocols) ? protocols.headers : undefined;
-			websocketConnections.push({ url, headers });
-			queueMicrotask(() => this.dispatch("open", {}));
-		}
-
-		addEventListener(type: string, listener: (event: unknown) => void): void {
-			let listeners = this.listeners.get(type);
-			if (!listeners) {
-				listeners = new Set();
-				this.listeners.set(type, listeners);
-			}
-			listeners.add(listener);
-		}
-
-		removeEventListener(type: string, listener: (event: unknown) => void): void {
-			this.listeners.get(type)?.delete(listener);
-		}
-
-		send(data: string): void {
-			websocketBodies.push(JSON.parse(data) as SentBody);
+	stubScriptedWebSockets({
+		onConnect: (socket) => {
+			websocketConnections.push({ url: socket.url, headers: socket.headers });
+		},
+		onSend: (body) => {
+			websocketBodies.push(body as SentBody);
 			if (settings.failWebSocketSend) throw new Error("fixture websocket dispatch failed");
+		},
+		respond: () => {
 			const events = responseEvents(websocketBodies.length);
 			if (settings.rejectAt !== undefined) events.splice(settings.rejectAt, events.length, unsupported);
-			queueMicrotask(() => {
-				for (const event of events) this.dispatch("message", { data: JSON.stringify(event) });
-			});
-		}
-
-		close(): void {
-			this.readyState = 3;
-			this.listeners.clear();
-		}
-
-		private dispatch(type: string, event: unknown): void {
-			for (const listener of this.listeners.get(type) ?? []) listener(event);
-		}
-	}
+			return events;
+		},
+	});
 
 	const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
 		const url = input.toString();
@@ -257,7 +229,6 @@ function mockTransports(
 			.join("\n\n")}\n\n`;
 		return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
 	});
-	vi.stubGlobal("WebSocket", MockWebSocket);
 	vi.stubGlobal("fetch", fetchMock);
 	return { websocketBodies, sseBodies, sseBodyJson, websocketConnections, sseRequests, fetchMock };
 }
