@@ -20,6 +20,16 @@
 		{
 			"includes": ["packages/tui/src/**/*.ts", "packages/coding-agent/src/modes/interactive/**/*.ts"],
 			"plugins": ["./biome-plugins/no-spread-call-arguments.grit"]
+		},
+		{
+			"includes": [
+				"packages/*/test/**/*.ts",
+				"!packages/coding-agent/test/cli-print-env.test.ts",
+				"!packages/coding-agent/test/development-runtime.test.ts",
+				"!packages/coding-agent/test/development-coexistence.test.ts",
+				"!packages/coding-agent/test/suite/regressions/1757-windows-folder-programs.test.ts"
+			],
+			"plugins": ["./biome-plugins/no-heavy-cli-spawn-in-tests.grit"]
 		}
 	],
 	"formatter": {

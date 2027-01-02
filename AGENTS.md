@@ -78,6 +78,8 @@
 - Mock only external boundaries (network, subprocesses, OS signals, clock); never assert side effects hardcoded inside your own mock.
 - Do not add static spot-check tests mirroring `models.generated.ts` constants.
 - Do not wrap assertions in conditional `if (...) { expect(...) }` guards that silently pass when unmet; use `describe.skipIf(...)` or unconditional assertions.
+- Keep tests CI-efficient: prefer in-process harnesses (`createHarness`, `createHostHarness`, `createTuiHarness`, `main()`) over spawning cold CLI subprocesses (`--conditions=volt-source`, `volt-test.ps1`/`.sh`, or `powershell.exe`). Reserve subprocess spawns for process-boundary contracts (via `runCli` in `packages/coding-agent/test/cli-process.ts` using the pre-built bundle, or `scripts/source-launchers.test.mjs` for wrapper scripts), allow for slower Windows CI runners, and include both `stdout` and `stderr` alongside `error.message` on failure.
+- When a test compares temp paths against canonicalized paths, normalize with `realpathSync.native` so Windows 8.3 short paths do not cause false mismatches.
 
 ## Dependency and Install Security
 

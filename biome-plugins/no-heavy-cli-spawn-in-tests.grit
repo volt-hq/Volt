@@ -1,0 +1,41 @@
+language js
+
+// Spawning the unbundled source CLI (`--conditions=volt-source`) or shell
+// wrapper scripts (`volt-test.ps1`, `volt-test.sh`, `powershell.exe`) inside
+// Vitest shards cold-boots PowerShell/Node strip-types + Jiti under CI worker
+// contention and causes Windows ETIMEDOUT flakes.
+//
+// Prefer in-process `main()`, `createHostHarness`, `createTuiHarness`, or the
+// pre-built CLI bundle (`runCli` in `test/cli-process.ts`). Wrapper scripts are
+// tested once in `scripts/source-launchers.test.mjs`.
+or {
+	`spawnSync($args)`,
+	`execFileSync($args)`,
+	`spawn($args)`,
+	`execFile($args)`
+} where {
+	or {
+		{
+			$args <: some `[$items]`,
+			$items <: some $item where {
+				$item <: or {
+					`"--conditions=volt-source"`,
+					`"volt-test.ps1"`,
+					`"volt-test.sh"`,
+					`"volt-test.bat"`
+				}
+			},
+			register_diagnostic(
+				span=$item,
+				message="Avoid spawning the unbundled source CLI or volt-test wrapper scripts inside Vitest tests; run in-process via main()/harnesses or use runCli (test/cli-process.ts) for process-boundary checks."
+			)
+		},
+		{
+			$args <: some or { `"powershell.exe"`, `"powershell"`, `"pwsh"` } as $cmd,
+			register_diagnostic(
+				span=$cmd,
+				message="Avoid spawning PowerShell inside Vitest tests (slow CLR cold start flakes on Windows CI); test logic in-process or put launcher checks in scripts/source-launchers.test.mjs."
+			)
+		}
+	}
+}
