@@ -774,7 +774,10 @@ export function buildSettingRecords(
 						...unlistedValues(new Set(tools.map((tool) => tool.name)), configured).map((name) => ({
 							value: name,
 							label: name,
-							description: "Configured (not among the tools this conversation gives a review)",
+							description:
+								config.reviewableTools === undefined
+									? "Configured (available tools could not be read)"
+									: "Configured (not among the tools this conversation gives a review)",
 						})),
 					];
 				},

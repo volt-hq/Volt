@@ -25,6 +25,7 @@ import {
 	withReviewEngines,
 } from "../../../client/review-engine-command.ts";
 import { formField } from "../ui-node/registry.ts";
+import { sanitizeTerminalText } from "./dialog-chrome.ts";
 import type { ReviewTargetChoice } from "./review-screen-views.ts";
 
 export type ReviewEngineChoice = RpcReviewEngine | typeof STANDARD_ENGINE_WORD;
@@ -74,6 +75,28 @@ function optionsCommand(source: ReviewOptionsSource, engine: ReviewEngineChoice)
 	return engine === STANDARD_ENGINE_WORD ? offered : withReviewEngine(offered, engine, { inForm: true });
 }
 
+function sanitizeFormField(field: FormField): FormField {
+	const label = sanitizeTerminalText(field.label);
+	const description =
+		typeof field.description === "string"
+			? sanitizeTerminalText(field.description)
+			: field.description?.map((span) => ({ ...span, text: sanitizeTerminalText(span.text) }));
+	const base = { ...field, label, ...(description === undefined ? {} : { description }) };
+	if (base.kind === "enum") {
+		return {
+			...base,
+			options: base.options.map((option) => ({
+				...option,
+				label: sanitizeTerminalText(option.label ?? option.value),
+			})),
+		};
+	}
+	if (base.kind === "string" && base.placeholder !== undefined) {
+		return { ...base, placeholder: sanitizeTerminalText(base.placeholder) };
+	}
+	return base;
+}
+
 /**
  * The fields of the options form for a review of `target` on `engine`: the engine, when the host offers one for
  * the target; the review's own options; then the engine's. Each starts at its value in `remembered` when that
@@ -100,15 +123,20 @@ export function reviewOptionFields(options: {
 						description:
 							engine === STANDARD_ENGINE_WORD
 								? "The built-in review."
-								: `${engine.description}${engine.cost === undefined ? "" : ` ${engine.cost}`}`,
+								: sanitizeTerminalText(
+										`${engine.description}${engine.cost === undefined ? "" : ` ${engine.cost}`}`,
+									),
 						options: [
 							{ value: STANDARD_ENGINE_WORD, label: "Standard" },
-							...offered.map((candidate) => ({ value: candidate.id, label: candidate.label })),
+							...offered.map((candidate) => ({
+								value: candidate.id,
+								label: sanitizeTerminalText(candidate.label),
+							})),
 						],
 						value: reviewEngineKey(engine),
 					} satisfies FormField,
 				]),
-		...fields.map(formField),
+		...fields.map((field) => sanitizeFormField(formField(field))),
 	];
 }
 

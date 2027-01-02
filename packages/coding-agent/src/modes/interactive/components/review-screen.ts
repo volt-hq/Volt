@@ -14,8 +14,10 @@ import type { IntentOption, UiNode } from "@hansjm10/volt-protocol";
 import {
 	Box,
 	type Component,
+	type Focusable,
 	Form,
 	type FormValues,
+	getKeybindings,
 	Input,
 	type MouseWheelEvent,
 	onAnimationTick,
@@ -106,6 +108,10 @@ export interface ReviewScreenOptions {
 	/** Open the review settings. Resolves once they close, and the screen reads again what it shows of them. */
 	readonly onOpenSettings: () => Promise<void>;
 	readonly onClose: () => void;
+	/** Guard non-cancel actions during disconnects or conversation moves. */
+	readonly allowAction?: () => boolean;
+	/** Guard cancel/close actions when the screen is already closing. */
+	readonly allowCancel?: () => boolean;
 	/** The review to select first, such as one a command line just started. The default is the first target. */
 	readonly reviewId?: string;
 	/** The clock, which a test holds still. */
@@ -192,11 +198,13 @@ class NodesSection implements Component {
 
 	invalidate(): void {
 		this.box.invalidate();
+		this.view.invalidate();
 	}
 
 	render(width: number): RenderFrame {
-		this.view.update(this.nodes(Math.max(1, width - 4)));
-		return this.box.render(width);
+		const inset = width > 6 ? 4 : 0;
+		this.view.update(this.nodes(Math.max(1, width - inset)));
+		return inset > 0 ? this.box.render(width) : this.view.render(width);
 	}
 
 	dispose(): void {
@@ -204,7 +212,7 @@ class NodesSection implements Component {
 	}
 }
 
-export class ReviewScreenComponent implements Component {
+export class ReviewScreenComponent implements Component, Focusable {
 	private readonly options: ReviewScreenOptions;
 	private readonly backend: ReviewScreenBackend;
 	private readonly now: () => number;
@@ -223,6 +231,7 @@ export class ReviewScreenComponent implements Component {
 	private overlay: PickerModalController | ConfirmDialogController | undefined;
 	/** The findings of one review, shown in place of the list. */
 	private findings: FindingsView | undefined;
+	private hasFocus = true;
 
 	// What the host said.
 	private source: ReviewOptionsSource | undefined;
@@ -232,6 +241,7 @@ export class ReviewScreenComponent implements Component {
 	private runs: readonly ReviewRunDescriptor[] = [];
 	private reviews: ReviewEntry[] = [];
 	private openReviews = new Set<string>();
+	private readonly terminalRunsRequested = new Set<string>();
 	private readonly results = new Map<string, ReviewResult>();
 	/** The newest read of each run's result: an older one that lands later changes nothing. */
 	private readonly resultReads = new Map<string, number>();
@@ -249,9 +259,12 @@ export class ReviewScreenComponent implements Component {
 	private newReviewShape = "";
 
 	private showOutput = false;
+	private retryOutput = false;
 	private pending: string | undefined;
 	private notice: Notice | undefined;
 	private pickerReads = 0;
+	private runsLoadOrder = 0;
+	private settingsLoadOrder = 0;
 
 	private unsubscribeWork: (() => void) | undefined;
 	private unsubscribeAnimation: (() => void) | undefined;
@@ -301,9 +314,36 @@ export class ReviewScreenComponent implements Component {
 				actions: (state) => this.listActions(state),
 				notice: () => this.noticeOf(this.list),
 				onSelect: (key) => this.onListSelect(key),
+				allowAction: () => this.allowAction(),
+				allowCancel: () => this.allowCancel(),
 				onClose: () => options.onClose(),
 			},
 		});
+	}
+
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		this.syncChildFocus();
+	}
+
+	private syncChildFocus(): void {
+		if (this.overlay) this.overlay.focused = this.hasFocus;
+		this.list.focused = this.hasFocus && this.overlay === undefined && this.findings === undefined;
+		if (this.findings) this.findings.view.focused = this.hasFocus && this.overlay === undefined;
+	}
+
+	private allowAction(): boolean {
+		if (this.disposed) return false;
+		return this.options.allowAction?.() !== false;
+	}
+
+	private allowCancel(): boolean {
+		if (this.disposed) return false;
+		return this.options.allowCancel?.() !== false;
 	}
 
 	/** Read what the screen shows and follow the conversation's reviews. Resolves once the first reads ended. */
@@ -313,6 +353,25 @@ export class ReviewScreenComponent implements Component {
 		this.refreshReviews();
 		this.syncTimers();
 		await Promise.all([this.loadOptions(), this.loadSettings(), this.loadRuns(), this.loadCurrentPullRequest()]);
+	}
+
+	/** Whether a picker or confirmation dialog is currently open over the screen. */
+	hasOverlay(): boolean {
+		return this.overlay !== undefined;
+	}
+
+	/** Refresh the review settings summary (e.g. when the host announces a settings change). */
+	reloadSettings(): void {
+		if (this.disposed) return;
+		void this.loadSettings();
+	}
+
+	/** Reload host-backed state after the client reconnects to the conversation. */
+	onReconnected(): void {
+		if (this.disposed) return;
+		this.refreshReviews();
+		this.syncTimers();
+		void Promise.all([this.loadOptions(), this.loadSettings(), this.loadRuns(), this.loadCurrentPullRequest()]);
 	}
 
 	dispose(): void {
@@ -332,17 +391,22 @@ export class ReviewScreenComponent implements Component {
 		this.overlay?.invalidate();
 		this.list.invalidate();
 		this.findings?.view.invalidate();
+		this.newReviewPane.invalidate();
+		this.reviewPane.invalidate();
+		this.findingPane.invalidate();
 	}
 
 	handleInput(data: string): void {
 		if (this.disposed) return;
+		const isCancel = getKeybindings().matches(data, "tui.select.cancel");
+		if (isCancel ? !this.allowCancel() : !this.allowAction()) return;
 		if (this.overlay) this.overlay.handleInput(data);
 		else this.activeView().handleInput(data);
 		this.syncTimers();
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
-		if (this.disposed) return false;
+		if (!this.allowAction()) return false;
 		return this.overlay ? this.overlay.handleWheel(event) : this.activeView().handleWheel(event);
 	}
 
@@ -380,8 +444,9 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private async loadSettings(): Promise<void> {
+		const order = ++this.settingsLoadOrder;
 		const settings = await this.backend.settings().catch(() => undefined);
-		if (this.disposed || settings === undefined) return;
+		if (this.disposed || settings === undefined || order !== this.settingsLoadOrder) return;
 		this.settings = settings;
 		// The default engine may have changed, and with it the form.
 		this.formShape = "";
@@ -389,8 +454,9 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private async loadRuns(): Promise<void> {
+		const order = ++this.runsLoadOrder;
 		const runs = await this.backend.runs().catch(() => undefined);
-		if (this.disposed || runs === undefined) return;
+		if (this.disposed || runs === undefined || order !== this.runsLoadOrder) return;
 		this.runs = runs;
 		this.refreshReviews();
 		this.loadSelectedDetail();
@@ -398,7 +464,7 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private async loadCurrentPullRequest(): Promise<void> {
-		const [pullRequest] = await this.backend.completions("url");
+		const [pullRequest] = await this.backend.completions("url").catch(() => []);
 		if (this.disposed || pullRequest === undefined) return;
 		this.currentPullRequest = pullRequest;
 		this.options.requestRender();
@@ -426,8 +492,19 @@ export class ReviewScreenComponent implements Component {
 		if (this.disposed) return;
 		const wasOpen = this.openReviews;
 		this.refreshReviews();
-		// A review that ended has a durable run now, and its result can be read.
-		if ([...wasOpen].some((id) => !this.openReviews.has(id))) void this.loadRuns();
+		// A review that ended (or arrived already terminal from another client) needs its durable run record.
+		let needsRuns = [...wasOpen].some((id) => !this.openReviews.has(id));
+		for (const entry of this.reviews) {
+			if (
+				entry.run === undefined &&
+				!isOpenReview(reviewState(entry)) &&
+				!this.terminalRunsRequested.has(entry.id)
+			) {
+				this.terminalRunsRequested.add(entry.id);
+				needsRuns = true;
+			}
+		}
+		if (needsRuns) void this.loadRuns();
 		this.loadSelectedDetail();
 		this.syncTimers();
 		this.options.requestRender();
@@ -441,8 +518,9 @@ export class ReviewScreenComponent implements Component {
 		if (isOpenReview(state)) {
 			if (!this.files.has(entry.id) && !this.filesReading.has(entry.id)) void this.readFiles(entry.id);
 		} else if ((state === "completed" || state === "incomplete") && !this.resultsSettled.has(entry.id)) {
+			const expectedRead = (this.resultReads.get(entry.id) ?? 0) + 1;
 			void this.readResult(entry.id).catch((error: unknown) => {
-				if (this.disposed) return;
+				if (this.disposed || this.resultReads.get(entry.id) !== expectedRead) return;
 				this.notice = { key: reviewKey(entry.id), text: errorText(error), tone: "error" };
 				this.options.requestRender();
 			});
@@ -545,13 +623,17 @@ export class ReviewScreenComponent implements Component {
 
 	private closeOverlay(): void {
 		this.overlay = undefined;
+		this.syncChildFocus();
 		this.syncTimers();
 		this.options.requestRender();
 	}
 
 	private openSettings(): void {
+		if (this.pending !== undefined || this.overlay !== undefined || !this.allowAction()) return;
 		void this.options.onOpenSettings().then(
-			() => this.loadSettings(),
+			() => {
+				if (!this.disposed) void this.loadSettings();
+			},
 			() => {},
 		);
 	}
@@ -612,6 +694,7 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private listActions(state: SplitViewState): SplitViewAction[] {
+		const busy = this.pending !== undefined;
 		const settings: SplitViewAction = {
 			keybinding: "app.review.settings",
 			label: "Review settings",
@@ -626,10 +709,10 @@ export class ReviewScreenComponent implements Component {
 			const inForm = !onRail && this.newReviewPane.capturesText();
 			return [
 				// Below the wide layout confirm opens the inspector, where the form starts the review.
-				...(this.source && wide && onRail
+				...(!busy && this.source && wide && onRail
 					? [{ keybinding: "tui.select.confirm", label: "Start review", run: () => this.submit() } as const]
 					: []),
-				...(parameter && !onRail && !inForm
+				...(!busy && parameter && !onRail && !inForm
 					? [
 							{
 								keybinding: "tui.select.confirm",
@@ -647,13 +730,13 @@ export class ReviewScreenComponent implements Component {
 							} as const,
 						]
 					: []),
-				...(inForm ? [] : [settings]),
+				...(inForm || busy ? [] : [settings]),
 			];
 		}
 		const entry = this.reviewAt(state.selectedKey);
-		if (!entry) return [settings];
+		if (!entry) return busy ? [] : [settings];
 		return [
-			...(this.hasFindings(entry) && (wide || !onRail)
+			...(!busy && this.hasFindings(entry) && (wide || !onRail)
 				? [
 						{
 							keybinding: "tui.select.confirm",
@@ -662,7 +745,7 @@ export class ReviewScreenComponent implements Component {
 						} as const,
 					]
 				: []),
-			...(entry.work?.actions.cancel
+			...(!busy && entry.work?.actions.cancel
 				? [
 						{
 							keybinding: "app.work.cancel",
@@ -671,7 +754,7 @@ export class ReviewScreenComponent implements Component {
 						} as const,
 					]
 				: []),
-			...(this.canRerun(entry)
+			...(!busy && this.canRerun(entry)
 				? [{ keybinding: "app.review.rerun", label: "Rerun", run: () => void this.rerun(entry.id) } as const]
 				: []),
 			...(entry.work
@@ -681,12 +764,13 @@ export class ReviewScreenComponent implements Component {
 							label: this.showOutput ? "Files" : "Output",
 							run: () => {
 								this.showOutput = !this.showOutput;
+								if (this.showOutput) this.retryOutput = true;
 								this.reviewPane.resetScroll();
 							},
 						} as const,
 					]
 				: []),
-			settings,
+			...(busy ? [] : [settings]),
 		];
 	}
 
@@ -723,7 +807,11 @@ export class ReviewScreenComponent implements Component {
 			...(choice.parameter || choice.id === "current_pr"
 				? [
 						heading("TARGET"),
-						{ component: this.parameterRows, focusRow: () => this.parameterRows.getFocusRow() },
+						{
+							component: this.parameterRows,
+							focusable: Boolean(choice.parameter),
+							focusRow: () => this.parameterRows.getFocusRow(),
+						},
 						{ component: new StaticRows([{ text: "" }]) },
 					]
 				: []),
@@ -786,10 +874,11 @@ export class ReviewScreenComponent implements Component {
 
 	/** Start the review from the rail: as the form's own submit does, after showing what the form refuses. */
 	private submit(): void {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const choice = this.selectedTarget();
 		if (!choice || !this.source || this.missingParameter(choice)) return;
 		if (this.form.submit()) return;
-		this.list.select(targetKey(choice.id), "detail");
+		this.list.focusDetail(targetKey(choice.id));
 		this.newReviewPane.focusSection(this.form);
 	}
 
@@ -802,22 +891,30 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private async startReview(values: FormValues): Promise<void> {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const choice = this.selectedTarget();
 		const plan = this.plan(values);
 		if (!choice || !plan || this.missingParameter(choice)) return;
-		// The next form opens with these options, whether or not the host takes this review.
-		this.backend.rememberOptions(reviewEngineKey(this.engine), plan.remembered);
-		const started = await this.operate("Starting the review…", () => this.backend.start(plan.start));
+		const engineKey = reviewEngineKey(this.engine);
+		const started = await this.operate("Starting the review…", () => {
+			// The next form opens with these options, whether or not the host takes this review.
+			this.backend.rememberOptions(engineKey, plan.remembered);
+			return this.backend.start(plan.start);
+		});
 		if (!started) return;
 		// The focus and the scope were of that review: the next form opens with the options just remembered.
 		this.form.setProps({ fields: [], ...FORM_ACTIONS });
 		this.formShape = "";
-		this.options.showStatus(`Equivalent command: /review ${plan.command}`);
+		this.options.showStatus(`Equivalent command: /review ${sanitizeTerminalText(plan.command)}`);
 		const key = reviewKey(started.value.workId);
 		const warning = omittedReviewToolsWarning(started.value.omittedTools);
 		if (warning !== undefined) this.notice = { key, text: warning, tone: "warning" };
+		this.findings = undefined;
 		this.refreshReviews();
 		this.list.select(key, "rail");
+		this.syncChildFocus();
+		this.syncTimers();
+		this.options.requestRender();
 	}
 
 	/**
@@ -827,6 +924,7 @@ export class ReviewScreenComponent implements Component {
 	 * pull request's number is typed.
 	 */
 	private openParameterPicker(choice: ReviewTargetChoice): void {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const parameter = choice.parameter;
 		if (!parameter) return;
 		const field = parameter.field;
@@ -834,6 +932,7 @@ export class ReviewScreenComponent implements Component {
 		const listed = field !== "number";
 		const requestRender = (): void => this.options.requestRender();
 		const input = new Input();
+		if (!listed && this.targetValues[field]) input.setValue(sanitizeTerminalText(this.targetValues[field]!));
 		const unsetItem: SelectItem | undefined =
 			listed && !parameter.required ? { value: "", label: parameter.unset, description: texts.unset } : undefined;
 		let reading = listed;
@@ -850,12 +949,18 @@ export class ReviewScreenComponent implements Component {
 		const picker = new PickerModalController({
 			itemCount: 0,
 			title: `Review › ${texts.title}`,
-			rightLabel: () => (listed && !reading ? String(offeredCount) : ""),
+			rightLabel: () => {
+				if (listed) return reading ? "" : String(offeredCount);
+				return this.targetValues[field] ? `Current: #${sanitizeTerminalText(this.targetValues[field]!)}` : "";
+			},
 			cancelLabel: "Back",
 			confirmLabel: "Select",
-			// Reached only while the list offers nothing: the typed text is the choice.
+			allowAction: () => this.allowAction(),
+			allowCancel: () => this.allowCancel(),
 			onConfirm: () => {
-				if (!reading) choose(input.getValue());
+				const selected = items.length > 0 ? selectList?.getSelectedItem() : undefined;
+				if (selected) choose(selected.value);
+				else if (!reading) choose(input.getValue());
 			},
 			introRows: [{ text: texts.intro, tone: "muted", wrap: true }],
 			captionRows: [],
@@ -873,7 +978,12 @@ export class ReviewScreenComponent implements Component {
 		const read = async (prefix: string): Promise<void> => {
 			if (!listed) return;
 			const id = ++this.pickerReads;
-			const offered = await this.backend.completions(field, prefix.trim());
+			reading = true;
+			items = [];
+			selectList = undefined;
+			picker.setList({ itemCount: 0 });
+			requestRender();
+			const offered = await this.backend.completions(field, prefix.trim()).catch(() => []);
 			// The picker closed, or the text changed again, while the host answered.
 			if (this.disposed || this.overlay !== picker || id !== this.pickerReads) return;
 			reading = false;
@@ -901,6 +1011,7 @@ export class ReviewScreenComponent implements Component {
 			requestRender();
 		};
 		this.overlay = picker;
+		this.syncChildFocus();
 		this.syncTimers();
 		void read("");
 	}
@@ -914,13 +1025,17 @@ export class ReviewScreenComponent implements Component {
 		if (!entry) return [];
 		const files = this.files.get(entry.id);
 		const result = this.results.get(entry.id);
+		const retryFailed = this.showOutput && this.retryOutput;
+		if (retryFailed) this.retryOutput = false;
 		return reviewDetailNodes({
 			entry,
 			now: this.now(),
 			width,
 			...(files === undefined ? {} : { files }),
 			...(result === undefined ? {} : { result }),
-			...(this.showOutput && entry.work ? { output: { tail: this.backend.outputTail(entry.id) } } : {}),
+			...(this.showOutput && entry.work
+				? { output: { tail: this.backend.outputTail(entry.id, retryFailed ? { retryFailed: true } : undefined) } }
+				: {}),
 		});
 	}
 
@@ -936,6 +1051,7 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private confirmCancel(entry: ReviewEntry): void {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const elapsed = reviewElapsedMs(entry, this.now());
 		const estimate = liveReviewEstimate(entry);
 		const spent = [
@@ -961,6 +1077,8 @@ export class ReviewScreenComponent implements Component {
 				],
 				cancelLabel: "Keep reviewing",
 				capitalizeKeys: true,
+				allowAction: () => this.allowAction() && this.pending === undefined,
+				allowCancel: () => this.allowCancel(),
 				onConfirm: () => {
 					this.closeOverlay();
 					void this.operate("Cancelling the review…", () => this.backend.cancel(entry.id));
@@ -969,20 +1087,26 @@ export class ReviewScreenComponent implements Component {
 			() => this.closeOverlay(),
 			() => this.options.requestRender(),
 		);
+		this.syncChildFocus();
 		this.syncTimers();
 	}
 
 	private async rerun(runId: string): Promise<void> {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const key = this.activeView().getState().selectedKey;
 		const started = await this.operate("Starting the review again…", () => this.backend.rerun(runId, "incremental"));
 		if (!started) return;
 		if (started.value === undefined) {
 			this.notice = { key, text: "The review was not started again.", tone: "warning" };
+			this.options.requestRender();
 			return;
 		}
 		this.findings = undefined;
 		this.refreshReviews();
 		this.list.select(reviewKey(started.value), "rail");
+		this.syncChildFocus();
+		this.syncTimers();
+		this.options.requestRender();
 	}
 
 	// ============================================================================
@@ -990,6 +1114,7 @@ export class ReviewScreenComponent implements Component {
 	// ============================================================================
 
 	private async openFindings(id: string): Promise<void> {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		if (!this.results.has(id)) await this.operate("Reading the findings…", () => this.readResult(id));
 		// The result could not be read, or the selection moved on while it was.
 		if (this.disposed || this.findings || this.overlay || !this.results.has(id)) return;
@@ -1020,9 +1145,12 @@ export class ReviewScreenComponent implements Component {
 					this.dropNoticeUnlessAbout(key);
 					this.findingPane.resetScroll();
 				},
+				allowAction: () => this.allowAction(),
+				allowCancel: () => this.allowCancel(),
 				onClose: () => {
 					this.findings = undefined;
 					this.notice = undefined;
+					this.syncChildFocus();
 					requestRender();
 				},
 				closeLabel: "Back",
@@ -1031,6 +1159,7 @@ export class ReviewScreenComponent implements Component {
 		this.notice = undefined;
 		this.findingPane.resetScroll();
 		this.findings = { runId: id, view, selected };
+		this.syncChildFocus();
 		requestRender();
 	}
 
@@ -1050,12 +1179,13 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private findingActions(open: FindingsView, state: SplitViewState): SplitViewAction[] {
+		const busy = this.pending !== undefined;
 		const finding = this.findingAt(open.runId, state.selectedKey);
 		const entry = this.reviewAt(reviewKey(open.runId));
 		const chosen = open.selected.size;
 		return [
 			// Below the wide layout confirm on the rail opens the finding first.
-			...((finding || chosen > 0) && (state.layout === "wide" || state.focus === "detail")
+			...(!busy && (finding || chosen > 0) && (state.layout === "wide" || state.focus === "detail")
 				? [
 						{
 							keybinding: "tui.select.confirm",
@@ -1073,20 +1203,24 @@ export class ReviewScreenComponent implements Component {
 								if (!open.selected.delete(finding.id)) open.selected.add(finding.id);
 							},
 						} as const,
-						finding.status === "dismissed"
-							? ({
-									keybinding: "app.review.dismiss",
-									label: "Restore",
-									run: () => void this.record(open.runId, finding, { status: "accepted" }),
-								} as const)
-							: ({
-									keybinding: "app.review.dismiss",
-									label: "Dismiss",
-									run: () => this.openDismissPicker(open.runId, finding),
-								} as const),
+						...(!busy
+							? [
+									finding.status === "dismissed"
+										? ({
+												keybinding: "app.review.dismiss",
+												label: "Restore",
+												run: () => void this.record(open.runId, finding, { status: "accepted" }),
+											} as const)
+										: ({
+												keybinding: "app.review.dismiss",
+												label: "Dismiss",
+												run: () => this.openDismissPicker(open.runId, finding),
+											} as const),
+								]
+							: []),
 					]
 				: []),
-			...(entry && this.canRerun(entry)
+			...(!busy && entry && this.canRerun(entry)
 				? [{ keybinding: "app.review.rerun", label: "Rerun", run: () => void this.rerun(open.runId) } as const]
 				: []),
 		];
@@ -1094,6 +1228,7 @@ export class ReviewScreenComponent implements Component {
 
 	/** Open the conversation that fixes the selected findings, or the one shown when none is selected. */
 	private fix(open: FindingsView, shown: ReviewFinding | undefined): void {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const listed = (this.results.get(open.runId)?.findings ?? []).map((finding) => finding.id);
 		const selected = listed.filter((id) => open.selected.has(id));
 		const ids = selected.length > 0 ? selected : shown ? [shown.id] : [];
@@ -1109,6 +1244,7 @@ export class ReviewScreenComponent implements Component {
 	}
 
 	private openDismissPicker(runId: string, finding: ReviewFinding): void {
+		if (this.pending !== undefined || !this.allowAction()) return;
 		const items: SelectItem[] = DISMISS_REASONS.map((reason) => ({ ...reason }));
 		const selectList = new SelectList(items, items.length, getSelectListTheme(), {
 			requestRender: () => this.options.requestRender(),
@@ -1128,6 +1264,8 @@ export class ReviewScreenComponent implements Component {
 			rightLabel: `P${finding.priority}`,
 			cancelLabel: "Back",
 			confirmLabel: "Dismiss",
+			allowAction: () => this.allowAction() && this.pending === undefined,
+			allowCancel: () => this.allowCancel(),
 			onConfirm: () => {
 				const item = selectList.getSelectedItem();
 				if (item) choose(item.value);
@@ -1140,6 +1278,7 @@ export class ReviewScreenComponent implements Component {
 			onCancel: () => this.closeOverlay(),
 			requestRender: () => this.options.requestRender(),
 		});
+		this.syncChildFocus();
 		this.syncTimers();
 	}
 

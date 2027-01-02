@@ -512,9 +512,102 @@ export function reviewDetailNodes(options: ReviewDetailOptions): UiNode[] {
 }
 
 /** What a running review reports: the stage it is in, its stages, and its accounting so far. */
+function sanitizeStyledNodeText(value: UiNodeStyledText): UiNodeStyledText {
+	if (typeof value === "string") return workDisplayText(value);
+	return value.map((span) => ({ ...span, text: workDisplayText(span.text) }));
+}
+
+function sanitizeDetailNode(node: UiNode): UiNode {
+	switch (node.type) {
+		case "text":
+			return { ...node, text: sanitizeStyledNodeText(node.text) };
+		case "markdown":
+			return { ...node, markdown: workDisplayText(node.markdown) };
+		case "keyValue":
+			return {
+				...node,
+				items: node.items.map((item) => ({
+					...item,
+					label: sanitizeStyledNodeText(item.label),
+					value: sanitizeStyledNodeText(item.value),
+				})),
+			};
+		case "table":
+			return {
+				...node,
+				columns: node.columns.map((col) => ({ ...col, header: sanitizeStyledNodeText(col.header) })),
+				rows: node.rows.map((row) => ({ ...row, cells: row.cells.map(sanitizeStyledNodeText) })),
+				...(node.emptyText === undefined ? {} : { emptyText: sanitizeStyledNodeText(node.emptyText) }),
+			};
+		case "list":
+			return { ...node, items: node.items.map(sanitizeDetailNode) };
+		case "terminal":
+			return {
+				...node,
+				...(node.title === undefined ? {} : { title: sanitizeStyledNodeText(node.title) }),
+				lines: node.lines.map((line) =>
+					typeof line === "string"
+						? sanitizeTerminalText(line)
+						: line.map((span) => ({ ...span, text: sanitizeTerminalText(span.text) })),
+				),
+			};
+		case "code":
+			return {
+				...node,
+				...(node.title === undefined ? {} : { title: sanitizeStyledNodeText(node.title) }),
+				code: workDisplayText(node.code),
+			};
+		case "diff":
+			return {
+				...node,
+				...(node.path === undefined ? {} : { path: sanitizeTerminalText(node.path) }),
+				lines: node.lines.map((line) => ({ ...line, text: sanitizeTerminalText(line.text) })),
+			};
+		case "progress":
+			return node.kind === "steps"
+				? {
+						...node,
+						...(node.title === undefined ? {} : { title: sanitizeStyledNodeText(node.title) }),
+						...(node.description === undefined ? {} : { description: sanitizeStyledNodeText(node.description) }),
+						steps: node.steps.map((step) => ({
+							...step,
+							label: sanitizeStyledNodeText(step.label),
+							...(step.detail === undefined ? {} : { detail: sanitizeStyledNodeText(step.detail) }),
+							...(step.description === undefined
+								? {}
+								: { description: sanitizeStyledNodeText(step.description) }),
+						})),
+					}
+				: {
+						...node,
+						...(node.label === undefined ? {} : { label: sanitizeStyledNodeText(node.label) }),
+					};
+		case "card":
+			return {
+				...node,
+				title: sanitizeStyledNodeText(node.title),
+				...(node.badges === undefined
+					? {}
+					: { badges: node.badges.map((badge) => ({ ...badge, label: sanitizeTerminalText(badge.label) })) }),
+				...(node.sections === undefined
+					? {}
+					: {
+							sections: node.sections.map((sec) => ({
+								...sec,
+								...(sec.title === undefined ? {} : { title: sanitizeStyledNodeText(sec.title) }),
+								children: sec.children.map(sanitizeDetailNode),
+							})),
+						}),
+			};
+		default:
+			return node;
+	}
+}
+
 function runningNodes(view: WorkItemView): UiNode[] {
 	const { progress, detail } = workProgress(view);
 	const steps = progress?.steps ?? [];
+	const safeDetail = detail ? sanitizeDetailNode(detail) : undefined;
 	return [
 		...(progress?.text || steps.length > 0 ? section("progress", "PROGRESS") : []),
 		...(progress?.text ? [text("progress:text", sanitizeTerminalText(progress.text), "muted")] : []),
@@ -529,7 +622,9 @@ function runningNodes(view: WorkItemView): UiNode[] {
 					} satisfies UiNode,
 				]),
 		// The built-in review's accounting gets its name; an engine's own detail shows as it sent it.
-		...(detail ? [...(detail.key === "review-usage" ? section("usage", "USAGE") : [blank("detail")]), detail] : []),
+		...(safeDetail
+			? [...(safeDetail.key === "review-usage" ? section("usage", "USAGE") : [blank("detail")]), safeDetail]
+			: []),
 	];
 }
 

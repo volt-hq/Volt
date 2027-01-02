@@ -824,4 +824,43 @@ describe("FramePane", () => {
 		expect(lines[0]).toContain("Loaded");
 		expect(lines[1]).toContain("› Field 0");
 	});
+
+	test("aligns SplitViewController tiny threshold with 2-row wrapped footers and gates allowAction", () => {
+		let allowed = false;
+		const log: string[] = [];
+		const pane = new RowListPane({
+			rows: () => [{ key: "item", text: "Item", onPress: () => log.push("item") }],
+			requestRender: () => {},
+		});
+		const view = new SplitViewController({
+			requestRender: () => {},
+			model: {
+				title: () => "Review",
+				badge: () => ({ text: "Standard", tone: "muted" }),
+				railRows: () => [{ key: "a", text: "Alpha", onPress: () => log.push("rail") }],
+				detailPane: () => pane,
+				actions: () => [
+					{ keybinding: "tui.select.confirm", label: "Start review", run: () => log.push("start") },
+					{ keybinding: "app.review.settings", label: "Review settings", run: () => log.push("settings") },
+					{ keybinding: "app.review.rerun", label: "Rerun", run: () => log.push("rerun") },
+				],
+				allowAction: () => allowed,
+				onClose: () => log.push("close"),
+			},
+		});
+		// Height 5 with wrapped 2-row footer triggers borderless tiny mode cleanly with exact 5-row height
+		const compact = view.render(42, 5, false);
+		expect(compact.lines).toHaveLength(5);
+		expect(plain(compact).join("\n")).not.toContain("╭");
+		expect(view.getState().layout).toBe("tiny");
+
+		// allowAction=false blocks non-cancel input and strips non-close buttons while keeping Escape Close working
+		view.handleInput(ENTER);
+		expect(log).toEqual([]);
+		view.handleInput(ESC);
+		expect(log).toEqual(["close"]);
+		allowed = true;
+		view.handleInput(ENTER);
+		expect(log).toEqual(["close", "start"]);
+	});
 });

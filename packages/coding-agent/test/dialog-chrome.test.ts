@@ -20,6 +20,7 @@ import {
 	makeFooterButton,
 	PickerModalController,
 	type PickerModalOptions,
+	sanitizeStyledTerminalText,
 } from "../src/modes/interactive/components/dialog-chrome.ts";
 import { TUI_SEMANTIC_THEME } from "../src/modes/interactive/ui-node/semantic-theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -356,5 +357,53 @@ describe("ConfirmDialogController", () => {
 		// The dialog still opens on its first action, which Enter takes.
 		confirm.handleInput(ENTER);
 		expect(log).toEqual(["cancel", "cancel"]);
+	});
+
+	test("gates PickerModalController footerItems on allowAction, propagates Focusable, and strips leading-zero conceal SGR", () => {
+		expect(sanitizeStyledTerminalText("\x1b[08mhidden\x1b[38;5;8mvisible")).not.toContain("\x1b[08m");
+		expect(sanitizeStyledTerminalText("\x1b[08mhidden\x1b[38;5;8mvisible")).toContain("\x1b[38;5;8m");
+
+		let allowed = false;
+		const clicked: string[] = [];
+		const input = new Input();
+		input.setValue("init\u202e\x1b]52;c;x\x07");
+		const picker = new PickerModalController({
+			itemCount: 0,
+			title: "Review › Pull request",
+			rightLabel: "",
+			cancelLabel: "Back",
+			confirmLabel: "Select",
+			allowAction: () => allowed,
+			onConfirm: () => clicked.push("confirm"),
+			footerItems: [makeFooterButton("Space", "Toggle", () => clicked.push("toggle"))],
+			introRows: [{ text: "Enter a PR number.", tone: "muted", wrap: true }],
+			captionRows: [],
+			inputRow: { input },
+			onCancel: () => clicked.push("cancel"),
+			requestRender: () => {},
+		});
+		// Constructor sanitizes initial input value
+		expect(input.getValue()).toBe("init");
+
+		// Locked: footerItems and Select button are omitted; only Back remains
+		const lockedText = plain(picker.render(60, 10, false)).join("\n");
+		expect(lockedText).not.toContain("Toggle");
+		expect(lockedText).not.toContain("Select");
+		expect(lockedText).toContain("Back");
+
+		// Text-only modal does not waste a row for a nonexistent list at tight height (height=6 -> bodyHeight=2)
+		const tightText = plain(picker.render(60, 6, false)).join("\n");
+		expect(tightText).toContain("Enter a PR number.");
+		expect(tightText).toContain("> init");
+
+		// Focusable suppresses CURSOR_MARKER when unfocused
+		picker.focused = false;
+		expect(picker.render(60, 10, false).lines.join("\n")).not.toContain(CURSOR_MARKER);
+		picker.focused = true;
+		expect(picker.render(60, 10, false).lines.join("\n")).toContain(CURSOR_MARKER);
+
+		allowed = true;
+		press(picker.render(60, 10, false), "Space Toggle");
+		expect(clicked).toEqual(["toggle"]);
 	});
 });

@@ -1566,6 +1566,7 @@ export class InteractiveMode {
 					this.showHostWait({ reconnect: undefined });
 					// The resumed log need not include a snapshot or replay missed catalog notifications.
 					this.refreshSettings("reconnect");
+					this.reviewScreen?.screen.onReconnected();
 					void this.followReopenedFolder();
 				},
 				onMoveFailed: (error) => {
@@ -2747,6 +2748,7 @@ export class InteractiveMode {
 				// Also reject a command still waiting for the display settings, before it has read the model.
 				this.settingsOpening++;
 				this.retireSettings();
+				if (change.type === "reset" && !change.sameLog) this.retireReviewScreen();
 			}
 		}
 		switch (change.type) {
@@ -2798,6 +2800,7 @@ export class InteractiveMode {
 					void this.refreshInput();
 				} else if (change.catalog === "settings" && this.connected) {
 					this.refreshSettings("settings");
+					this.reviewScreen?.screen.reloadSettings();
 				}
 				return;
 			case "ended":
@@ -6787,8 +6790,15 @@ export class InteractiveMode {
 	 * conversation's, and opens their findings; the footer's work line and `/work` follow a review while it is closed.
 	 */
 	private showReviewScreen(reviewId?: string): void {
-		// Not over a conversation the TUI is leaving, whose reviews it could not read.
-		if (this.isShuttingDown || this.store.moving !== undefined) return;
+		// Not over a conversation the TUI is leaving or disconnected from, whose reviews it could not read.
+		if (
+			this.isShuttingDown ||
+			this.store.moving !== undefined ||
+			this.store.conversation === undefined ||
+			this.store.client.disconnected
+		) {
+			return;
+		}
 		const open = this.reviewScreen;
 		if (open) {
 			// It shows, or the view over it returns to it.
@@ -6799,11 +6809,19 @@ export class InteractiveMode {
 			this.reviewScreen = undefined;
 		}
 		this.showSelector((done) => {
+			const canAct = () =>
+				!this.isShuttingDown &&
+				this.store.moving === undefined &&
+				this.store.conversation !== undefined &&
+				!this.store.client.disconnected &&
+				this.hostWait.reconnect === undefined;
 			const screen = new ReviewScreenComponent({
 				backend: this.reviewBackend,
 				getTerminalRows: () => this.ui.terminal.rows,
 				requestRender: () => this.ui.requestRender(),
 				showStatus: (message) => this.showStatus(message),
+				allowAction: canAct,
+				allowCancel: () => !this.isShuttingDown,
 				onOpenFindings: (runId, findingIds) => {
 					done();
 					void this.openReviewFindings(runId, findingIds);
@@ -6893,7 +6911,8 @@ export class InteractiveMode {
 			this.settingsOpening === opening &&
 			view === this.activeView &&
 			focus === this.ui.getFocusedComponent() &&
-			this.store.conversation === conversation;
+			this.store.conversation === conversation &&
+			!(this.reviewScreen && focus === this.reviewScreen.screen && this.reviewScreen.screen.hasOverlay());
 		if (this.settingsUnverified && !this.settingsCheck) this.refreshSettings("reconnect");
 		// An ordinary edit also announces settings. The opening's own read can verify the profile independently.
 		if (this.settingsCheck?.reason !== "settings") await this.waitForSettings();
@@ -9303,8 +9322,10 @@ export class InteractiveMode {
 		}
 		if (engine !== undefined && engine !== STANDARD_ENGINE_WORD) {
 			// What the engine costs, before it starts: the screen's form shows it, a command line does not.
+			const safeLabel = sanitizeTerminalText(engine.label);
+			const safeCost = engine.cost === undefined ? "" : ` ${sanitizeTerminalText(engine.cost)}`;
 			this.showStatus(
-				`Reviewing with the ${engine.label} engine${named.viaSetting ? " (the reviewEngine setting)" : ""}.${engine.cost === undefined ? "" : ` ${engine.cost}`}`,
+				`Reviewing with the ${safeLabel} engine${named.viaSetting ? " (the reviewEngine setting)" : ""}.${safeCost}`,
 			);
 		}
 
@@ -9383,6 +9404,7 @@ export class InteractiveMode {
 			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
 		}
+		this.retireReviewScreen();
 		if (this.settingsView) {
 			this.settingsGeneration++;
 			const check = this.settingsCheck;
@@ -9407,7 +9429,6 @@ export class InteractiveMode {
 				this.renderer.renderNow();
 			}
 		}
-		this.retireReviewScreen();
 		this.leaveWorkViews();
 		this.closeWorkTabs();
 		this.workTabStrip.dispose();

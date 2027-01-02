@@ -1574,3 +1574,87 @@ describe("Shift+Tab", () => {
 		expect(footer(h.lines())[0]).toBe("Enter Start review");
 	});
 });
+
+describe("audit regression fixes", () => {
+	test("clicking Enter Select in Base branch picker chooses the highlighted item instead of clearing it", async () => {
+		const h = await mount();
+		await h.keys(TAB, ENTER);
+		expect(title(h.lines())).toBe("Review › Base branch");
+		await h.keys(DOWN); // Highlight "main"
+		await h.press("Enter Select");
+		expect(title(h.lines())).toBe("Review");
+		expect(rail(h.lines())).toContain("▸ Branch vs base  main");
+	});
+
+	test("reopening the Pull request picker pre-fills the existing number and does not clear it on Enter", async () => {
+		const h = await mount();
+		await h.press("Pull request…");
+		await h.keys(TAB, ENTER);
+		await h.keys("4", "2", ENTER);
+		expect(rail(h.lines())).toContain("▸ Pull request…  #42");
+
+		// Reopen picker: existing #42 is pre-filled and preserved on Enter
+		await h.keys(ENTER);
+		expect(h.lines().join("\n")).toContain("Current: #42");
+		await h.keys(ENTER);
+		expect(rail(h.lines())).toContain("▸ Pull request…  #42");
+	});
+
+	test("typing in Base branch picker while completions are in flight does not select from the stale list", async () => {
+		const nextLookup = deferred<Array<{ value: string }>>();
+		const h = await mount({
+			setup: (backend) => {
+				const orig = backend.completions.bind(backend);
+				backend.completions = async (field, prefix) => {
+					if (field === "base" && prefix === "rel") return nextLookup.promise;
+					return orig(field, prefix);
+				};
+			},
+		});
+		await h.keys(TAB, ENTER);
+		await h.keys("r", "e", "l", ENTER);
+		// Picker stays open while the lookup for "rel" is still in flight
+		expect(title(h.lines())).toBe("Review › Base branch");
+		nextLookup.resolve([]);
+		await settle();
+		await h.keys(ENTER);
+		expect(title(h.lines())).toBe("Review");
+		expect(rail(h.lines())).toContain("▸ Branch vs base  rel");
+	});
+
+	test("rerun returning undefined triggers a render for the warning notice", async () => {
+		const h = await mount({
+			setup: (backend) => {
+				finished(backend);
+				backend.rerun = async () => undefined;
+			},
+			reviewId: "run-1",
+		});
+		const rendersBefore = h.renders;
+		await h.keys("r");
+		await settle();
+		expect(h.renders).toBeGreaterThan(rendersBefore);
+		expect(inspector(h.lines())[0]).toContain("The review was not started again.");
+	});
+
+	test("out-of-order loadRuns and loadSettings responses cannot overwrite newer reads", async () => {
+		const firstRuns = deferred<ReviewRunDescriptor[]>();
+		const secondRuns = deferred<ReviewRunDescriptor[]>();
+		let runCalls = 0;
+		const h = unstarted({
+			setup: (backend) => {
+				backend.runs = () => (++runCalls === 1 ? firstRuns.promise : secondRuns.promise);
+			},
+		});
+		const starting = h.screen.start();
+		await settle();
+		h.screen.onReconnected();
+		secondRuns.resolve([reviewRun("run-new", { findingsCount: 7 })]);
+		await settle();
+		firstRuns.resolve([reviewRun("run-stale", { findingsCount: 2 })]);
+		await starting;
+		await settle();
+		expect(rail(h.lines()).join("\n")).toContain("7 findings");
+		expect(rail(h.lines()).join("\n")).not.toContain("2 findings");
+	});
+});

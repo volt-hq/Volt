@@ -269,6 +269,7 @@ export class SettingsSelectorComponent implements Component, Focusable {
 
 	private syncSearchFocus(): void {
 		this.searchInput.focused = this.hasFocus && this.activePicker === undefined && this.focusedPane === "detail";
+		if (this.activePicker) this.activePicker.focused = this.hasFocus;
 	}
 
 	private syncAnimationSubscription(): void {

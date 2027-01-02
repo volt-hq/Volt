@@ -2,6 +2,7 @@ import {
 	type Component,
 	CURSOR_MARKER,
 	concatRenderFrames,
+	createRenderFrame,
 	type Focusable,
 	type FocusDirection,
 	FocusGroup,
@@ -101,6 +102,10 @@ export interface SplitViewModel {
 	onSelect?(key: string): void;
 	/** Cancel with nothing left to back out of. */
 	onClose(): void;
+	/** Guard non-cancel keyboard/wheel/pointer actions during disconnects or moves. */
+	allowAction?(): boolean;
+	/** Guard cancel/back actions when the view is already closed. */
+	allowCancel?(): boolean;
 	/** `Back` for a view opened from another. The default is `Close`. */
 	readonly closeLabel?: string;
 }
@@ -126,7 +131,7 @@ export interface SplitViewOptions {
  * columns both show, divided; below it the rail shows alone and confirm opens the pane, which
  * cancel leaves; a tiny terminal gets the same two steps without a border.
  */
-export class SplitViewController {
+export class SplitViewController implements Focusable {
 	private readonly model: SplitViewModel;
 	private readonly requestRender: () => void;
 	private readonly wideMinWidth: number;
@@ -138,6 +143,7 @@ export class SplitViewController {
 	/** The entity asked for, until the rail lists it. */
 	private awaitedKey: string | undefined;
 	private focus: SplitFocus = "rail";
+	private hasFocus = true;
 	private layout: SplitLayoutMode = "wide";
 	private pane: SplitPane | undefined;
 
@@ -157,6 +163,15 @@ export class SplitViewController {
 		this.lastRailWidth = this.railWidth;
 	}
 
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		if (this.pane) this.pane.focused = this.hasFocus && this.focus === "detail";
+	}
+
 	getState(): SplitViewState {
 		return { layout: this.layout, focus: this.focus, selectedKey: this.selectedKey };
 	}
@@ -172,6 +187,16 @@ export class SplitViewController {
 		else if (focus === "detail") this.enterDetail(1);
 	}
 
+	/** Select `key` and move focus to the detail pane without resetting its inner focus position. */
+	focusDetail(key: string): void {
+		this.awaitedKey = key;
+		this.reconcileSelection(this.model.railRows(this.lastRailWidth));
+		const pane = this.syncPane();
+		if (!pane) return;
+		this.focus = "detail";
+		pane.focused = this.hasFocus;
+	}
+
 	invalidate(): void {
 		this.pane?.invalidate();
 	}
@@ -179,9 +204,11 @@ export class SplitViewController {
 	handleInput(data: string): void {
 		const kb = getKeybindings();
 		if (kb.matches(data, "tui.select.cancel")) {
+			if (this.model.allowCancel?.() === false) return;
 			this.backOrClose();
 			return;
 		}
+		if (this.model.allowAction?.() === false) return;
 		const keys = this.reconcileSelection(this.model.railRows(this.lastRailWidth));
 		const pane = this.syncPane();
 		const typing = this.focus === "detail" && pane?.capturesText?.() === true;
@@ -221,6 +248,7 @@ export class SplitViewController {
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.model.allowAction?.() === false) return false;
 		const overRail = this.layout === "wide" ? event.x <= this.lastDividerX : this.focus === "rail";
 		if (overRail) this.wheelRail(event.direction, event.y - this.lastRailTopRow);
 		else this.syncPane()?.handleWheel(event);
@@ -229,18 +257,35 @@ export class SplitViewController {
 	}
 
 	render(width: number, height: number, tiny: boolean): RenderFrame {
-		const isTiny = tiny || width < 12 || height < 5;
-		this.layout = isTiny ? "tiny" : width >= this.wideMinWidth ? "wide" : "narrow";
+		const safeWidth = Math.max(1, Math.floor(width));
+		const safeHeight = Math.max(1, Math.floor(height));
+		const prelimTiny = tiny || safeWidth < 12 || safeHeight < 5;
+		const prelimLayout: SplitLayoutMode = prelimTiny ? "tiny" : safeWidth >= this.wideMinWidth ? "wide" : "narrow";
+		const prelimContentWidth = prelimTiny ? safeWidth : Math.max(1, safeWidth - 4);
+		const prelimRailWidth =
+			prelimLayout === "wide" ? Math.min(this.railWidth, Math.max(1, prelimContentWidth - 4)) : prelimContentWidth;
+		this.layout = prelimLayout;
+		this.lastRailWidth = prelimRailWidth;
+
+		const prelimRailRows = this.model.railRows(prelimRailWidth);
+		this.reconcileSelection(prelimRailRows);
+		const prelimFooter = this.renderFooter(prelimContentWidth, prelimTiny);
+
+		const isTiny = tiny || safeWidth < 12 || safeHeight < 4 + prelimFooter.lines.length;
+		this.layout = isTiny ? "tiny" : safeWidth >= this.wideMinWidth ? "wide" : "narrow";
 		const wide = this.layout === "wide";
-		const contentWidth = isTiny ? width : Math.max(1, width - 4);
+		const contentWidth = isTiny ? safeWidth : Math.max(1, safeWidth - 4);
 		const railWidth = wide ? Math.min(this.railWidth, Math.max(1, contentWidth - 4)) : contentWidth;
 		this.lastRailWidth = railWidth;
 
-		const railRows = this.model.railRows(railWidth);
-		this.reconcileSelection(railRows);
+		const railRows = railWidth === prelimRailWidth ? prelimRailRows : this.model.railRows(railWidth);
+		if (railRows !== prelimRailRows) this.reconcileSelection(railRows);
 		const pane = this.syncPane();
-		const footerFrame = this.renderFooter(contentWidth, isTiny);
-		const bodyHeight = Math.max(1, height - (isTiny ? 1 : 3) - footerFrame.lines.length);
+		const footerFrame =
+			contentWidth === prelimContentWidth && isTiny === prelimTiny && this.layout === prelimLayout
+				? prelimFooter
+				: this.renderFooter(contentWidth, isTiny);
+		const bodyHeight = Math.max(1, safeHeight - (isTiny ? 1 : 3) - footerFrame.lines.length);
 		const badge = this.model.badge();
 
 		if (wide) {
@@ -250,8 +295,8 @@ export class SplitViewController {
 			const railFrame = this.renderRail(railRows, railWidth, bodyHeight, this.focus === "rail");
 			const detailFrame = this.renderDetail(pane, detailWidth, bodyHeight);
 			return wrapBorderedFrame({
-				width,
-				height,
+				width: safeWidth,
+				height: safeHeight,
 				tiny: false,
 				title: this.model.title(),
 				rightLabel: badge.text,
@@ -280,8 +325,8 @@ export class SplitViewController {
 				this.narrowBadgeSpan,
 			);
 			return wrapBorderedFrame({
-				width,
-				height,
+				width: safeWidth,
+				height: safeHeight,
 				tiny: isTiny,
 				title: this.model.title(),
 				rightLabel: badge.text,
@@ -296,8 +341,8 @@ export class SplitViewController {
 
 		const detailTitle = this.selectedKey ? this.model.detailTitle?.(this.selectedKey) : undefined;
 		return wrapBorderedFrame({
-			width,
-			height,
+			width: safeWidth,
+			height: safeHeight,
 			tiny: isTiny,
 			title: detailTitle ? `${this.model.title()} › ${detailTitle}` : this.model.title(),
 			rightLabel: "← Back",
@@ -333,7 +378,7 @@ export class SplitViewController {
 		const pane = this.selectedKey ? this.model.detailPane(this.selectedKey) : undefined;
 		if (this.pane && this.pane !== pane) this.pane.focused = false;
 		this.pane = pane;
-		if (pane) pane.focused = this.focus === "detail";
+		if (pane) pane.focused = this.hasFocus && this.focus === "detail";
 		return pane;
 	}
 
@@ -346,7 +391,7 @@ export class SplitViewController {
 		const pane = this.syncPane();
 		if (!pane) return;
 		this.focus = "detail";
-		pane.focused = true;
+		pane.focused = this.hasFocus;
 		pane.enterFocus(direction);
 	}
 
@@ -365,9 +410,11 @@ export class SplitViewController {
 		const next = Math.max(0, Math.min(keys.length - 1, (index < 0 ? 0 : index) + delta));
 		this.select(keys[next]!);
 		if (delta >= 0) return;
-		// Moving up, show the heading over the entity reached, which the selection alone never reveals.
+		// Moving up, show the heading over the entity reached without pulling a leading blank spacer to row 0.
 		let top = this.lastRailRows.findIndex((row) => row.key === this.selectedKey);
-		while (top > 0 && this.lastRailRows[top - 1]!.key === undefined) top--;
+		while (top > 0 && this.lastRailRows[top - 1]!.key === undefined && this.lastRailRows[top - 1]!.text !== "") {
+			top--;
+		}
 		if (top >= 0 && top < this.railWindow.scrollTop) this.railWindow.scrollTop = top;
 	}
 
@@ -393,6 +440,7 @@ export class SplitViewController {
 		active: boolean,
 		maxBadgeSpan?: number,
 	): RenderFrame {
+		const actionAllowed = this.model.allowAction?.() !== false;
 		// A press selects, and below the wide width it opens the pane as confirm does.
 		const pressable = rows.map((row): DisplayRow => {
 			const key = row.key;
@@ -400,6 +448,7 @@ export class SplitViewController {
 			return {
 				...row,
 				onPress: () => {
+					if (this.model.allowAction?.() === false) return;
 					this.select(key);
 					if (this.layout === "wide") this.focusRail();
 					else this.enterDetail(1);
@@ -409,7 +458,7 @@ export class SplitViewController {
 		});
 		this.lastRailRows = pressable;
 		this.lastRailPageSize = height;
-		return renderRowListFrame({
+		const frame = renderRowListFrame({
 			rows: pressable,
 			width,
 			height,
@@ -419,10 +468,12 @@ export class SplitViewController {
 			manualScroll: false,
 			...(maxBadgeSpan === undefined ? {} : { maxBadgeSpan }),
 			onRowPress: (row) => {
+				if (this.model.allowAction?.() === false) return;
 				row.onPress?.();
 				this.requestRender();
 			},
 		});
+		return actionAllowed ? frame : createRenderFrame(frame.lines, frame.images);
 	}
 
 	private noticeRows(width: number): DisplayRow[] {
@@ -443,9 +494,13 @@ export class SplitViewController {
 	}
 
 	private renderDetail(pane: SplitPane | undefined, width: number, height: number): RenderFrame {
+		const actionAllowed = this.model.allowAction?.() !== false;
 		const notice = this.noticeRows(width).slice(0, Math.max(0, height - 3));
-		const paneFrame = pane
-			? this.focusDetailOnPress(pane.render(width, Math.max(1, height - notice.length)))
+		const rawPaneFrame = pane ? pane.render(width, Math.max(1, height - notice.length)) : undefined;
+		const paneFrame = rawPaneFrame
+			? actionAllowed
+				? this.focusDetailOnPress(rawPaneFrame)
+				: createRenderFrame(rawPaneFrame.lines, rawPaneFrame.images)
 			: undefined;
 		const frames: RenderFrame[] = [];
 		if (notice.length > 0) frames.push(renderStaticRowsFrame(notice, width));
@@ -462,8 +517,9 @@ export class SplitViewController {
 			buttons.map((button) => ({
 				...button,
 				onPress: () => {
+					if (this.model.allowAction?.() === false) return;
 					this.focus = "detail";
-					if (this.pane) this.pane.focused = true;
+					if (this.pane) this.pane.focused = this.hasFocus;
 					button.onPress();
 				},
 			})),
@@ -471,31 +527,52 @@ export class SplitViewController {
 	}
 
 	private renderFooter(width: number, tiny: boolean): RenderFrame {
+		const actionAllowed = this.model.allowAction?.() !== false;
+		const cancelAllowed = this.model.allowCancel?.() !== false;
 		const actions = this.model.actions(this.getState());
 		const items: InlineRowItem[] = [];
 		for (const action of actions) {
 			if (action.hidden) continue;
 			items.push(
-				makeFooterButton(primaryKeyText(action.keybinding, { capitalize: true }), action.label, () => {
-					action.run();
-					this.requestRender();
-				}),
+				makeFooterButton(
+					primaryKeyText(action.keybinding, { capitalize: true }),
+					action.label,
+					actionAllowed
+						? () => {
+								if (this.model.allowAction?.() === false) return;
+								action.run();
+								this.requestRender();
+							}
+						: undefined,
+				),
 			);
 		}
 		const alone = this.layout !== "wide";
 		// Below the wide width confirm opens the pane unless the screen gave the key another use.
 		if (alone && this.focus === "rail" && !actions.some((action) => action.keybinding === "tui.select.confirm")) {
 			items.unshift(
-				makeFooterButton(primaryKeyText("tui.select.confirm", { capitalize: true }), "Open", () => {
-					this.enterDetail(1);
-					this.requestRender();
-				}),
+				makeFooterButton(
+					primaryKeyText("tui.select.confirm", { capitalize: true }),
+					"Open",
+					actionAllowed
+						? () => {
+								if (this.model.allowAction?.() === false) return;
+								this.enterDetail(1);
+								this.requestRender();
+							}
+						: undefined,
+				),
 			);
 		}
 		const closeItem = makeFooterButton(
 			primaryKeyText("tui.select.cancel", { capitalize: true }),
 			alone && this.focus === "detail" ? "Back" : (this.model.closeLabel ?? "Close"),
-			() => this.backOrClose(),
+			cancelAllowed
+				? () => {
+						if (this.model.allowCancel?.() === false) return;
+						this.backOrClose();
+					}
+				: undefined,
 		);
 		return renderFooterFrame(items, closeItem, width, tiny);
 	}

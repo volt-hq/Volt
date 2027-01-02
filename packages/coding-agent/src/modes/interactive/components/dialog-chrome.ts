@@ -4,6 +4,7 @@ import {
 	buildInlineRow,
 	concatRenderFrames,
 	createRenderFrame,
+	type Focusable,
 	getInlineButtons,
 	getKeybindings,
 	type ImagePlacement,
@@ -64,6 +65,10 @@ export interface ConfirmDialogSpec {
 	cancelLabel?: string;
 	/** Write the footer's key with a capital, as the screens that capitalize their footer keys do. */
 	capitalizeKeys?: boolean;
+	/** Guard non-cancel confirmation actions during disconnects or moves. */
+	allowAction?: () => boolean;
+	/** Guard cancel/back actions when the dialog is already closed. */
+	allowCancel?: () => boolean;
 }
 
 /** Wall-clock spinner frame per `animation-clock.ts` (never counts ticks). */
@@ -92,7 +97,7 @@ function stripConcealSgr(sgr: string): string {
 		} else if ((code === "38" || code === "48" || code === "58") && parts[i + 1] === "2") {
 			for (let k = 0; k < 5 && i + k < parts.length; k++) out.push(parts[i + k]!);
 			i += 4;
-		} else if (code !== "8" && !code.startsWith("8:")) {
+		} else if (!/^0*8(?::|$)/.test(code)) {
 			out.push(code);
 		}
 	}
@@ -506,12 +511,13 @@ export function padFrameToHeight(frame: RenderFrame, targetHeight: number): Rend
 // Confirm Dialog Controller (backed by ActionBar)
 // ============================================================================
 
-export class ConfirmDialogController {
+export class ConfirmDialogController implements Focusable {
 	private readonly spec: ConfirmDialogSpec;
 	private readonly actionBar: ActionBar;
 	private readonly bodyWindow = new ListWindow();
 	private readonly onCancel: () => void;
 	private readonly requestRender: () => void;
+	private hasFocus = true;
 	private lastTotalRows = 0;
 	private lastPageSize = 1;
 
@@ -524,11 +530,28 @@ export class ConfirmDialogController {
 			selectedId: "cancel",
 		});
 		this.actionBar.focused = true;
-		this.actionBar.onCancel = onCancel;
-		this.actionBar.onAction = (id) => {
-			if (id === "cancel") onCancel();
-			else spec.onConfirm();
+		this.actionBar.onCancel = () => {
+			if (this.spec.allowCancel?.() === false) return;
+			onCancel();
 		};
+		this.actionBar.onAction = (id) => {
+			if (id === "cancel") {
+				if (this.spec.allowCancel?.() === false) return;
+				onCancel();
+			} else {
+				if (this.spec.allowAction?.() === false) return;
+				spec.onConfirm();
+			}
+		};
+	}
+
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		this.actionBar.focused = value;
 	}
 
 	invalidate(): void {
@@ -537,6 +560,8 @@ export class ConfirmDialogController {
 
 	handleInput(data: string): void {
 		const kb = getKeybindings();
+		const isCancel = kb.matches(data, "tui.select.cancel");
+		if (isCancel ? this.spec.allowCancel?.() === false : this.spec.allowAction?.() === false) return;
 		if (kb.matches(data, "tui.select.pageUp")) {
 			this.scrollBody(-this.lastPageSize);
 			this.requestRender();
@@ -575,12 +600,14 @@ export class ConfirmDialogController {
 
 	render(width: number, height: number, tiny: boolean): RenderFrame {
 		const footerContentWidth = tiny || width < 12 || height < 5 ? width : Math.max(1, width - 4);
+		const cancelAllowed = this.spec.allowCancel?.() !== false;
+		const actionAllowed = this.spec.allowAction?.() !== false;
 		const footerFrame = buildInlineRow(
 			[
 				makeFooterButton(
 					primaryKeyText("tui.select.cancel", { capitalize: this.spec.capitalizeKeys === true }),
 					this.spec.cancelLabel ?? "Cancel",
-					() => this.onCancel(),
+					cancelAllowed ? () => this.onCancel() : undefined,
 				),
 			],
 			footerContentWidth,
@@ -588,7 +615,10 @@ export class ConfirmDialogController {
 		const isTiny = tiny || width < 12 || height < 4 + footerFrame.lines.length;
 		const contentWidth = isTiny ? width : Math.max(1, width - 4);
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
-		const actionFrame = this.actionBar.render(contentWidth);
+		const rawActionFrame = this.actionBar.render(contentWidth);
+		const actionFrame = actionAllowed
+			? rawActionFrame
+			: createRenderFrame(rawActionFrame.lines, rawActionFrame.images);
 
 		// On ultra-short viewports where wrapped ActionBar fills or exceeds bodyHeight,
 		// slice around the currently selected button row so the focused button is always visible.
@@ -625,7 +655,7 @@ export class ConfirmDialogController {
 		const textFrame = renderRowListFrame({
 			rows: wrappedBody,
 			width: contentWidth,
-			height: textHeight,
+			height: Math.min(textHeight, Math.max(1, wrappedBody.length)),
 			window: this.bodyWindow,
 			selectedKey: "",
 			activePane: false,
@@ -754,15 +784,31 @@ function renderPickerInputRow(inputRow: PickerInputRow, width: number): RenderFr
 	return createRenderFrame([truncateToWidth(input.render(width).lines[0] ?? "", width, "")]);
 }
 
-export class PickerModalController {
+export class PickerModalController implements Focusable {
 	private readonly options: PickerModalOptions;
 	private list: PickerListState;
+	private hasFocus = true;
 	private lastMaxVisible = 1;
 
 	constructor(options: PickerModalOptions) {
 		this.options = options;
 		this.list = options;
-		if (options.inputRow) options.inputRow.input.focused = true;
+		if (options.inputRow) {
+			const { input } = options.inputRow;
+			const initial = input.getValue();
+			const clean = sanitizeTerminalText(initial);
+			if (clean !== initial) input.setValue(clean);
+			input.focused = true;
+		}
+	}
+
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		if (this.options.inputRow) this.options.inputRow.input.focused = value;
 	}
 
 	/** Replace the list, for results that arrive after the picker opened. */
@@ -840,6 +886,7 @@ export class PickerModalController {
 	handleWheel(event: MouseWheelEvent): boolean {
 		if (this.options.allowAction?.() === false) return false;
 		this.list.selectList?.handleWheel(event);
+		this.options.requestRender();
 		return true;
 	}
 
@@ -855,7 +902,19 @@ export class PickerModalController {
 			cancelAllowed ? () => this.options.onCancel() : undefined,
 		);
 		const actionAllowed = this.options.allowAction?.() !== false;
-		const footerActions: InlineRowItem[] = [...(this.options.footerItems ?? [])];
+		const footerActions: InlineRowItem[] = actionAllowed
+			? (this.options.footerItems ?? []).map((item) =>
+					item.onPress
+						? {
+								...item,
+								onPress: () => {
+									if (this.options.allowAction?.() === false) return;
+									item.onPress?.();
+								},
+							}
+						: item,
+				)
+			: [];
 		if (actionAllowed && confirmLabel && onConfirm) {
 			footerActions.push(
 				makeFooterButton(primaryKeyText("tui.select.confirm", { capitalize: true }), confirmLabel, () => {
@@ -879,7 +938,9 @@ export class PickerModalController {
 		const inputRow = this.options.inputRow;
 		const { selectList, itemCount } = this.list;
 		// A text field keeps its row whatever the list holds; the rest is laid out in what remains.
-		const listAreaHeight = inputRow ? Math.max(1, bodyHeight - 1) : bodyHeight;
+		const listAreaHeight = inputRow ? Math.max(0, bodyHeight - 1) : bodyHeight;
+		const emptyText = !selectList || (itemCount === 0 && inputRow) ? inputRow?.emptyText : undefined;
+		const hasListSlot = Boolean((selectList && (itemCount > 0 || !inputRow)) || emptyText);
 
 		const fullIntro = expandWrappedRows(this.options.introRows, contentWidth);
 		const hideCaption =
@@ -897,7 +958,7 @@ export class PickerModalController {
 			fixedSlot > 0
 				? Array.from({ length: fixedSlot }, (_, idx) => clippedFixedCaption[idx] ?? { text: "" })
 				: expandedCaption;
-		const minListBudget = itemCount > 1 && listAreaHeight >= 2 ? 2 : 1;
+		const minListBudget = !hasListSlot ? 0 : itemCount > 1 && listAreaHeight >= 2 ? 2 : 1;
 
 		// Fit the list + intro + caption dynamically on every render so resizes and small
 		// viewports never clip the selected row or scroll indicator off-screen.
@@ -918,7 +979,7 @@ export class PickerModalController {
 			intro = sliceRowsWithEllipsis(intro, maxIntro, contentWidth);
 			caption = [];
 			includeBlankAfterIntro = false;
-			listBudget = Math.max(1, listAreaHeight - intro.length);
+			listBudget = Math.max(minListBudget, listAreaHeight - intro.length);
 		}
 
 		const parts: RenderFrame[] = [];
@@ -932,8 +993,13 @@ export class PickerModalController {
 			selectList.setMaxVisible(maxVisible);
 			const rawListFrame = selectList.render(contentWidth);
 			parts.push(actionAllowed ? rawListFrame : createRenderFrame(rawListFrame.lines, rawListFrame.images));
-		} else if (inputRow?.emptyText) {
-			parts.push(renderStaticRowsFrame([{ text: inputRow.emptyText, tone: "muted" }], contentWidth));
+		} else if (emptyText) {
+			const wrappedEmpty = sliceRowsWithEllipsis(
+				expandWrappedRows([{ text: emptyText, tone: "muted", wrap: true }], contentWidth),
+				Math.max(1, listBudget),
+				contentWidth,
+			);
+			parts.push(renderStaticRowsFrame(wrappedEmpty, contentWidth));
 		}
 		if (caption.length > 0) parts.push(renderStaticRowsFrame(caption, contentWidth));
 

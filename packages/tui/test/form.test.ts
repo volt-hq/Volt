@@ -289,4 +289,27 @@ describe("Form", () => {
 		assert.strictEqual(form.getFocusedRow(), 4);
 		assert.ok(focusedLine().startsWith("<accent>› </accent><b><accent>Retries"), focusedLine());
 	});
+
+	it("sanitizes pasted terminal escapes and BiDi overrides, resets validation on empty fields, and focuses field 0 when populated from empty", () => {
+		const form = new Form(PLAIN_SEMANTIC_THEME, { fields: [] });
+		form.focused = true;
+		form.setProps({ fields });
+		assert.strictEqual(form.getFocusedRow(), 0);
+
+		form.handleInput("\x1b[200~safe\u202e\x1b]52;c;evil\x07\x1b[2Jtext\x1b[201~");
+		assert.deepStrictEqual(form.getValues(), { name: "safetext", notify: false, level: "low", retries: undefined });
+		const rendered = form.render(40).lines.join("\n");
+		assert.ok(!rendered.includes("\x1b]52"));
+		assert.ok(!rendered.includes("\x1b[2J"));
+		assert.ok(!rendered.includes("\u202e"));
+
+		// Failed submit sets validation; clearing fields resets it so next populated form does not show errors upfront.
+		const requiredName: FormField = { kind: "string", id: "name", label: "Name", required: true, value: "" };
+		form.setProps({ fields: [requiredName] });
+		assert.strictEqual(form.submit(), false);
+		assert.ok(form.render(40).lines.join("\n").includes("Required"));
+		form.setProps({ fields: [] });
+		form.setProps({ fields: [requiredName] });
+		assert.ok(!form.render(40).lines.join("\n").includes("Required"));
+	});
 });

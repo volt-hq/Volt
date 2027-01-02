@@ -10,6 +10,12 @@ import { ActionBar, type ActionItem } from "./action-bar.ts";
 import { Input } from "./input.ts";
 import { selectionMarker } from "./view-utils.ts";
 
+const FORM_STRIP_CHARS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\r\n\u2028\u2029]/g;
+
+function sanitizeFormInput(value: string): string {
+	return sanitizeText(value.toWellFormed()).replace(FORM_STRIP_CHARS, "");
+}
+
 interface FormFieldBase {
 	id: string;
 	label: string;
@@ -187,9 +193,20 @@ export class Form implements Component, Focusable, FocusScope {
 		const activeId = this.states[previousIndex]?.field.id;
 		const previous = new Map(this.states.map((state) => [state.field.id, state]));
 		this.props = props;
+		if (props.fields.length === 0) {
+			this.showValidation = false;
+			this.externalErrors = {};
+		}
 		this.states = props.fields.map((field) => {
 			const state = previous.get(field.id);
-			if (!state || state.field.kind !== field.kind || state.field.value !== field.value) {
+			if (
+				!state ||
+				state.field.kind !== field.kind ||
+				state.field.value !== field.value ||
+				(field.kind === "enum" &&
+					state.selected !== undefined &&
+					!field.options.some((option) => option.value === state.selected))
+			) {
 				return createFieldState(field);
 			}
 			state.field = field;
@@ -197,7 +214,8 @@ export class Form implements Component, Focusable, FocusScope {
 		});
 		this.actionBar.setProps({ actions: this.actions() });
 		const nextIndex = this.states.findIndex((state) => state.field.id === activeId);
-		if (activeId === undefined) this.activeIndex = this.states.length;
+		if (previous.size === 0 && this.states.length > 0) this.activeIndex = 0;
+		else if (activeId === undefined) this.activeIndex = this.states.length;
 		else this.activeIndex = nextIndex === -1 ? Math.min(previousIndex, this.states.length) : nextIndex;
 		this.syncFocus();
 	}
@@ -392,6 +410,9 @@ export class Form implements Component, Focusable, FocusScope {
 		const before = this.valueKey(state);
 		if (field.kind === "string" || field.kind === "integer") {
 			state.input.handleInput(data);
+			const raw = state.input.getValue();
+			const clean = sanitizeFormInput(raw);
+			if (clean !== raw) state.input.setValue(clean);
 		} else if (field.kind === "boolean") {
 			if (
 				keybindings.matches(data, "tui.select.toggle") ||
