@@ -79,7 +79,7 @@ jobs:
           fi
 
   build-check:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     permissions:
       contents: read
@@ -141,7 +141,7 @@ jobs:
     name: Linux tests (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.tests == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -187,7 +187,7 @@ jobs:
   relay-credential-broker:
     needs: changes
     if: needs.changes.outputs.relay-credential-broker == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: read
@@ -235,7 +235,7 @@ jobs:
     name: Windows tests (${{ matrix.shard }}/6)
     needs: changes
     if: needs.changes.outputs.tests == 'true'
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -339,22 +339,22 @@ jobs:
         include:
           - target: darwin-arm64
             rust-target: aarch64-apple-darwin
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
           - target: darwin-x64
             rust-target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: linux-arm64-gnu
             rust-target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
           - target: linux-x64-gnu
             rust-target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
           - target: win32-arm64-msvc
             rust-target: aarch64-pc-windows-msvc
             runner: windows-11-arm
           - target: win32-x64-msvc
             rust-target: x86_64-pc-windows-msvc
-            runner: windows-2025
+            runner: blacksmith-4vcpu-windows-2025
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -429,9 +429,9 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
           - arch: x64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
