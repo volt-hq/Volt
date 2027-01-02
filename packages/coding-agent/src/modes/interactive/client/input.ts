@@ -167,11 +167,26 @@ export function queuedInput(state: ClientState): QueueView {
 	return { steering, followUp, notices };
 }
 
+/** A selection action's conversation, and whether the store still shows it. */
+interface SelectionScope {
+	readonly conversation: string | undefined;
+	current(): boolean;
+	check(): void;
+}
+
+const SELECTION_CANCELLED = Symbol("selection-cancelled");
+
 export class TuiInput {
 	private readonly store: TuiStore;
 	private loaded: InputCatalog = EMPTY_INPUT_CATALOG;
 	/** Bumped by every load and clear: a load a later one superseded leaves the catalog as it is. */
 	private generation = 0;
+	/** Bumped when the client leaves its conversation: selections queued for it are dropped. */
+	private selectionEpoch = 0;
+	/** Selections of one conversation, queued in key order. */
+	private selections:
+		| { readonly conversation: string | undefined; readonly epoch: number; readonly tail: Promise<void> }
+		| undefined;
 
 	constructor(store: TuiStore) {
 		this.store = store;
@@ -201,9 +216,11 @@ export class TuiInput {
 		return true;
 	}
 
-	/** Forget the catalog: the client leaves its conversation. */
+	/** Forget the catalog and pending selections: the client leaves its conversation. */
 	clear(): void {
 		this.generation++;
+		this.selectionEpoch++;
+		this.selections = undefined;
 		this.loaded = EMPTY_INPUT_CATALOG;
 	}
 
@@ -364,25 +381,71 @@ export class TuiInput {
 	}
 
 	/**
+	 * Run a selection after earlier selections of the same conversation settled,
+	 * so it calculates its next value from the applied state. A selection whose
+	 * conversation the client left resolves undefined, and a rejected one does
+	 * not hold the selections after it.
+	 */
+	private orderSelection<T>(action: (scope: SelectionScope) => Promise<T>): Promise<T | undefined> {
+		const conversation = this.store.conversation;
+		const epoch = this.selectionEpoch;
+		const previous =
+			this.selections !== undefined &&
+			this.selections.conversation === conversation &&
+			this.selections.epoch === epoch
+				? this.selections.tail
+				: Promise.resolve();
+		const scope: SelectionScope = {
+			conversation,
+			current: () => this.selectionEpoch === epoch && this.store.conversation === conversation,
+			check: () => {
+				if (this.selectionEpoch !== epoch || this.store.conversation !== conversation) throw SELECTION_CANCELLED;
+			},
+		};
+		const run = previous.then(async (): Promise<T | undefined> => {
+			if (!scope.current()) return undefined;
+			try {
+				return await action(scope);
+			} catch (error) {
+				if (error === SELECTION_CANCELLED) return undefined;
+				throw error;
+			}
+		});
+		const tail = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.selections = { conversation, epoch, tail };
+		return run;
+	}
+
+	/**
 	 * Step the conversation's model through its cycle scope, with the scope's
 	 * thinking level for the model when it names one, and keep the choice as
 	 * the default for new conversations, as picking a model does.
 	 */
-	async cycleModel(direction: "forward" | "backward"): Promise<ModelCycle> {
-		const client = this.store.client;
-		const { models, cycleScope } = await client.query("models");
-		if (cycleScope.length <= 1) return { kind: "single", scoped: cycleScope.length < models.length };
-		const current = this.store.state.model;
-		const index = Math.max(
-			0,
-			cycleScope.findIndex((scoped) => scoped.provider === current?.provider && scoped.modelId === current.modelId),
-		);
-		const count = cycleScope.length;
-		const next = cycleScope[direction === "forward" ? (index + 1) % count : (index - 1 + count) % count];
-		const model = models.find((candidate) => candidate.provider === next?.provider && candidate.id === next.modelId);
-		if (next === undefined || model === undefined) throw new Error("The model to cycle to is not available");
-		const thinkingLevel = await this.selectModel(model, "cycle");
-		return { kind: "switched", model, thinkingLevel };
+	async cycleModel(direction: "forward" | "backward"): Promise<ModelCycle | undefined> {
+		return this.orderSelection(async (scope) => {
+			const client = this.store.client;
+			const { models, cycleScope } = await client.query("models");
+			scope.check();
+			if (cycleScope.length <= 1) return { kind: "single", scoped: cycleScope.length < models.length };
+			const current = this.store.state.model;
+			const index = Math.max(
+				0,
+				cycleScope.findIndex(
+					(scoped) => scoped.provider === current?.provider && scoped.modelId === current.modelId,
+				),
+			);
+			const count = cycleScope.length;
+			const next = cycleScope[direction === "forward" ? (index + 1) % count : (index - 1 + count) % count];
+			const model = models.find(
+				(candidate) => candidate.provider === next?.provider && candidate.id === next.modelId,
+			);
+			if (next === undefined || model === undefined) throw new Error("The model to cycle to is not available");
+			const thinkingLevel = await this.selectModelNow(scope, model, "cycle");
+			return { kind: "switched", model, thinkingLevel };
+		});
 	}
 
 	/**
@@ -390,15 +453,21 @@ export class TuiInput {
 	 * the default; undefined when the model does not think.
 	 */
 	async cycleThinkingLevel(): Promise<ThinkingLevel | undefined> {
-		const model = await this.model();
-		if (!model?.reasoning) return undefined;
-		const levels = model.availableThinkingLevels;
-		const next = levels[(levels.indexOf(this.store.state.thinkingLevel) + 1) % levels.length];
-		if (next === undefined) return undefined;
-		const client = this.store.client;
-		await client.intent("set_thinking_level", { level: next });
-		await client.intent("set_default_thinking_level", { level: next });
-		return next;
+		return this.orderSelection(async (scope) => {
+			const model = await this.model();
+			scope.check();
+			if (!model?.reasoning) return undefined;
+			const levels = model.availableThinkingLevels;
+			const next = levels[(levels.indexOf(this.store.state.thinkingLevel) + 1) % levels.length];
+			if (next === undefined) return undefined;
+			const client = this.store.client;
+			const selected = await client.intent("set_thinking_level", { level: next });
+			await this.applied(selected.ordinals, scope.conversation);
+			scope.check();
+			const effective = this.store.state.thinkingLevel;
+			await client.intent("set_default_thinking_level", { level: effective });
+			return effective;
+		});
 	}
 
 	/**
@@ -412,6 +481,23 @@ export class TuiInput {
 			source,
 		});
 		await this.applied(selected.ordinals);
+		return this.store.state.thinkingLevel;
+	}
+
+	/** Switch to `model` for `scope`'s conversation and wait for the applied state. */
+	private async selectModelNow(
+		scope: SelectionScope,
+		model: RpcCatalogModel,
+		source: "set" | "cycle",
+	): Promise<ThinkingLevel> {
+		scope.check();
+		const selected = await this.store.client.intent("set_model", {
+			provider: model.provider,
+			modelId: model.id,
+			source,
+		});
+		await this.applied(selected.ordinals, scope.conversation);
+		scope.check();
 		return this.store.state.thinkingLevel;
 	}
 
@@ -438,16 +524,21 @@ export class TuiInput {
 	}
 
 	/** Switch between Build and Plan mode; resolves the mode switched to. */
-	async toggleAgentMode(): Promise<"build" | "plan"> {
-		const mode = this.store.state.planning?.mode === "plan" ? "build" : "plan";
-		await this.store.client.intent("set_agent_mode", { mode });
-		return mode;
+	toggleAgentMode(before?: () => void): Promise<"build" | "plan" | undefined> {
+		return this.orderSelection(async (scope) => {
+			scope.check();
+			before?.();
+			const mode = this.store.state.planning?.mode === "plan" ? "build" : "plan";
+			const selected = await this.store.client.intent("set_agent_mode", { mode });
+			await this.applied(selected.ordinals, scope.conversation);
+			scope.check();
+			return mode;
+		});
 	}
 
 	/** Resolves once the store applied the entries at `ordinals`, or shows another conversation. */
-	private applied(ordinals: readonly number[]): Promise<void> {
+	private applied(ordinals: readonly number[], conversation = this.store.conversation): Promise<void> {
 		const target = ordinals.reduce((max, ordinal) => Math.max(max, ordinal), 0);
-		const conversation = this.store.conversation;
 		const done = (): boolean => this.store.state.ordinal >= target || this.store.conversation !== conversation;
 		if (done()) return Promise.resolve();
 		return new Promise((resolve) => {

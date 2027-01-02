@@ -5555,9 +5555,13 @@ export class InteractiveMode {
 	private async toggleAgentMode(): Promise<void> {
 		await this.clientConnected.promise;
 		await this.store.settled();
-		const dropsGoal = this.hasGoalToDrop();
+		const conversation = this.store.conversation;
+		let dropsGoal = false;
 		// The transcript marks the switch once the client fold applies it.
-		await this.input.toggleAgentMode();
+		const mode = await this.input.toggleAgentMode(() => {
+			dropsGoal = this.hasGoalToDrop();
+		});
+		if (mode === undefined || this.store.conversation !== conversation) return;
 		if (dropsGoal) this.showStatus("Goal dropped");
 	}
 
@@ -5941,7 +5945,9 @@ export class InteractiveMode {
 
 	private async cycleThinkingLevel(): Promise<void> {
 		await this.clientConnected.promise;
+		const conversation = this.store.conversation;
 		const newLevel = await this.input.cycleThinkingLevel();
+		if (this.store.conversation !== conversation) return;
 		if (newLevel === undefined) {
 			this.showStatus("Current model does not support thinking");
 		} else {
@@ -6024,7 +6030,9 @@ export class InteractiveMode {
 
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
 		await this.clientConnected.promise;
+		const conversation = this.store.conversation;
 		const cycle = await this.input.cycleModel(direction);
+		if (cycle === undefined || this.store.conversation !== conversation) return;
 		if (cycle.kind === "single") {
 			this.showStatus(cycle.scoped ? "Only one model in scope" : "Only one model available");
 			return;
