@@ -715,7 +715,7 @@ export function buildSettingRecords(
 								label: word,
 								description:
 									config.reviewEngines === undefined
-										? "Configured (available engines could not be read)"
+										? "Currently configured (available engines could not be read)"
 										: "Currently configured (not among the engines this host lists)",
 							}),
 						),
