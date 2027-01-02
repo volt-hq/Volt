@@ -1,15 +1,10 @@
-import type { AssistantMessage, ImageContent } from "@hansjm10/volt-ai";
+import { fauxAssistantMessage, type ImageContent } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConversationHost } from "../src/core/host/conversation-host.ts";
-import type { HostedConversation } from "../src/core/host/hosted-conversation.ts";
-import { LiveState } from "../src/core/host/live-state.ts";
 import { writeRawStdout } from "../src/core/output-guard.ts";
-import type { SessionPresenters } from "../src/core/session/presenters.ts";
-import { SessionManager } from "../src/core/session-manager.ts";
-import type { SessionShutdownEvent } from "../src/index.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
-import { builtinSessionPresenters } from "./utilities/test-presenters.ts";
+import { loseLog } from "./lost-conversation-lock.ts";
+import { createHostHarness, type HostHarness } from "./suite/host-harness.ts";
 
 vi.mock("../src/core/output-guard.ts", async (importOriginal) => ({
 	...(await importOriginal<Record<string, unknown>>()),
@@ -17,222 +12,173 @@ vi.mock("../src/core/output-guard.ts", async (importOriginal) => ({
 	flushRawStdout: vi.fn(async () => {}),
 }));
 
-type EmitEvent = SessionShutdownEvent;
+const harnesses: HostHarness[] = [];
 
-type FakeExtensionRunner = {
-	hasHandlers: (eventType: string) => boolean;
-	emit: ReturnType<typeof vi.fn<(event: EmitEvent) => Promise<void>>>;
-};
-
-type AttachExtensionOptions = {
-	commandContextActions: { waitForIdle(): Promise<void> };
-};
-
-type FakeSession = {
-	sessionId: string;
-	sessionManager: SessionManager;
-	liveState: LiveState;
-	presenters: SessionPresenters;
-	gitContext: { retainObservation(): () => void };
-	waitForIdle: ReturnType<typeof vi.fn<() => Promise<void>>>;
-	state: { messages: AssistantMessage[] };
-	extensionRunner: FakeExtensionRunner;
-	attachExtensionClient: ReturnType<
-		typeof vi.fn<(options: AttachExtensionOptions) => { ready: Promise<void>; detach(): void }>
-	>;
-	subscribe: ReturnType<typeof vi.fn>;
-	prompt: ReturnType<typeof vi.fn>;
-	reload: ReturnType<typeof vi.fn>;
-};
-
-type FakeHostClient = Parameters<ConversationHost["attach"]>[0];
-
-/** A host over one fake conversation: attaching binds the client's surface, leaving closes the conversation. */
-type FakeHost = {
-	host: ConversationHost;
-	conversation: HostedConversation;
-	session: FakeSession;
-	close: ReturnType<typeof vi.fn>;
-	loseLog(error: Error): void;
-};
-
-function createAssistantMessage(options?: {
-	text?: string;
-	stopReason?: AssistantMessage["stopReason"];
-	error?: AssistantMessage["error"];
-}): AssistantMessage {
-	return {
-		role: "assistant",
-		content: options?.text ? [{ type: "text", text: options.text }] : [],
-		api: "openai-responses",
-		provider: "openai",
-		model: "gpt-4o-mini",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: options?.stopReason ?? "stop",
-		...(options?.error === undefined ? {} : { error: options.error }),
-		timestamp: Date.now(),
-	};
-}
-
-function createHost(assistantMessage: AssistantMessage): FakeHost {
-	const extensionRunner: FakeExtensionRunner = {
-		hasHandlers: (eventType: string) => eventType === "session_shutdown",
-		emit: vi.fn(async () => {}),
-	};
-
-	const state = { messages: [assistantMessage] };
-	const lost = Promise.withResolvers<Error>();
-
-	const sessionManager = SessionManager.inMemory("/tmp/volt-print-mode");
-	const session: FakeSession = {
-		sessionId: "print-session",
-		sessionManager,
-		liveState: new LiveState({ head: () => sessionManager.getOrdinal() }),
-		presenters: builtinSessionPresenters(),
-		gitContext: { retainObservation: () => () => {} },
-		waitForIdle: vi.fn(async () => undefined),
-		state,
-		extensionRunner,
-		attachExtensionClient: vi.fn((_options: AttachExtensionOptions) => ({
-			ready: Promise.resolve(),
-			detach: () => {},
-		})),
-		subscribe: vi.fn(() => () => {}),
-		prompt: vi.fn(async () => {}),
-		reload: vi.fn(async () => {}),
-	};
-	const conversation = {
-		id: session.sessionId,
-		session,
-		lost: lost.promise,
-		liveState: session.liveState,
-	} as unknown as HostedConversation;
-	let attached: FakeHostClient | undefined;
-	const close = vi.fn(async () => {
-		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-	});
-	const host = {
-		attach: vi.fn(async (client: FakeHostClient) => {
-			attached = client;
-			await session.attachExtensionClient({ ...client.surface, id: client.id } as AttachExtensionOptions).ready;
-		}),
-		conversationOf: (client: FakeHostClient) => (attached?.id === client.id ? conversation : undefined),
-		detach: vi.fn(async () => {
-			attached = undefined;
-			await close();
-		}),
-		close,
-	} as unknown as ConversationHost;
-
-	return { host, conversation, session, close, loseLog: (error) => lost.resolve(error) };
-}
-
-afterEach(() => {
+afterEach(async () => {
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
 	vi.mocked(writeRawStdout).mockClear();
 });
 
+function stdout(): string {
+	return vi
+		.mocked(writeRawStdout)
+		.mock.calls.map(([line]) => String(line))
+		.join("");
+}
+
 /** The frames JSON mode wrote to stdout. */
 function writtenFrames(): HostFrame[] {
-	return vi.mocked(writeRawStdout).mock.calls.map(([line]) => JSON.parse(String(line)) as HostFrame);
+	return stdout()
+		.trimEnd()
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => JSON.parse(line) as HostFrame);
 }
 
 describe("runPrintMode", () => {
-	it("emits session_shutdown in text mode", async () => {
-		const fixture = createHost(createAssistantMessage({ text: "done" }));
-		const { session } = fixture;
+	it("writes the final assistant text, forwards images, and emits session_shutdown in text mode", async () => {
+		let commandWaitedForIdle = false;
+		let receivedInput: { text: string; images?: ImageContent[] } | undefined;
+		const harness = await createHostHarness({
+			models: [{ id: "faux-1", reasoning: false, input: ["text", "image"] }],
+			responses: ["done"],
+			extension: (volt) => {
+				volt.on("input", (event) => {
+					if (event.text === "Say done") {
+						receivedInput = { text: event.text, images: event.images };
+					}
+					return { action: "continue" };
+				});
+				volt.registerCommand("check-idle", {
+					handler: async (_args, ctx) => {
+						await ctx.waitForIdle();
+						commandWaitedForIdle = true;
+					},
+				});
+			},
+		});
+		harnesses.push(harness);
+		const conversation = await harness.openStartup();
 		const images: ImageContent[] = [{ type: "image", mimeType: "image/png", data: "abc" }];
 
-		const exitCode = await runPrintMode(fixture.host, fixture.conversation, {
+		const exitCode = await runPrintMode(harness.host, conversation, {
 			mode: "text",
 			initialMessage: "Say done",
 			initialImages: images,
+			messages: ["/check-idle"],
 		});
 
 		expect(exitCode).toBe(0);
-		expect(session.prompt).toHaveBeenCalledWith("Say done", { images });
-		const bindOptions = session.attachExtensionClient.mock.calls[0]?.[0];
-		await bindOptions.commandContextActions.waitForIdle();
-		expect(session.waitForIdle).toHaveBeenCalledOnce();
-		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
-		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+		expect(stdout()).toBe("done\n");
+		expect(commandWaitedForIdle).toBe(true);
+		expect(receivedInput).toEqual({ text: "Say done", images });
+		expect(harness.events.filter((event) => event.type === "session_shutdown")).toEqual([
+			{ type: "session_shutdown", reason: "quit", sessionId: conversation.id },
+		]);
 	});
 
-	it("emits session_shutdown in json mode", async () => {
-		const fixture = createHost(createAssistantMessage({ text: "done" }));
-		const { session } = fixture;
+	it("writes protocol frames and emits session_shutdown in json mode", async () => {
+		const harness = await createHostHarness({ extensionMode: "json", responses: ["done"] });
+		harnesses.push(harness);
+		const conversation = await harness.openStartup();
 
-		const exitCode = await runPrintMode(fixture.host, fixture.conversation, {
+		const exitCode = await runPrintMode(harness.host, conversation, {
 			mode: "json",
 			messages: ["hello"],
 		});
 
 		expect(exitCode).toBe(0);
-		expect(session.prompt).toHaveBeenCalledWith("hello");
-		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
-		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
-		// The conversation as one local-profile subscription: a snapshot, the live lane, and its end.
-		expect(writtenFrames()).toEqual([
-			{
-				type: "snapshot",
-				subscriptionId: "json-1",
-				conversation: "print-session",
-				sessionGeneration: session.sessionManager.getSessionGeneration(),
-				ordinal: 0,
-				state: expect.objectContaining({ entries: [], earlier: false }),
-			},
-			{ type: "live", subscriptionId: "json-1", basedOn: 0, seq: 1, reset: true, items: [] },
-			{ type: "ended", subscriptionId: "json-1", reason: "closed" },
+		expect(harness.events.filter((event) => event.type === "session_shutdown")).toEqual([
+			{ type: "session_shutdown", reason: "quit", sessionId: conversation.id },
 		]);
+		const frames = writtenFrames();
+		const snapshot = frames[0];
+		if (snapshot?.type !== "snapshot") throw new Error("Expected snapshot frame first");
+		expect(snapshot).toMatchObject({
+			type: "snapshot",
+			subscriptionId: "json-1",
+			conversation: conversation.id,
+			sessionGeneration: conversation.session.sessionManager.getSessionGeneration(),
+			state: expect.objectContaining({ earlier: false }),
+		});
+		expect(frames[1]).toMatchObject({
+			type: "live",
+			subscriptionId: "json-1",
+			basedOn: snapshot.ordinal,
+			seq: 1,
+			reset: true,
+		});
+		const texts = frames.flatMap((frame) =>
+			frame.type === "entry" && frame.entry.type === "message" && frame.entry.view && "text" in frame.entry.view
+				? [frame.entry.view.text]
+				: [],
+		);
+		expect(texts).toEqual(["hello", "done"]);
+		expect(frames.at(-1)).toEqual({ type: "ended", subscriptionId: "json-1", reason: "closed" });
 	});
 
 	it("emits session_shutdown and returns non-zero on assistant error", async () => {
-		const fixture = createHost(
-			createAssistantMessage({
+		const harness = await createHostHarness();
+		harnesses.push(harness);
+		harness.faux.setResponses([
+			fauxAssistantMessage("", {
 				stopReason: "error",
 				error: { kind: "unknown", retryable: false, message: "provider failure" },
 			}),
-		);
-		const { session } = fixture;
+		]);
+		const conversation = await harness.openStartup();
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-		const exitCode = await runPrintMode(fixture.host, fixture.conversation, {
+		const exitCode = await runPrintMode(harness.host, conversation, {
 			mode: "text",
+			initialMessage: "trigger error",
 		});
 
 		expect(exitCode).toBe(1);
 		expect(errorSpy).toHaveBeenCalledWith("provider failure");
-		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
-		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
+		expect(stdout()).toBe("");
+		expect(harness.events.filter((event) => event.type === "session_shutdown")).toEqual([
+			{ type: "session_shutdown", reason: "quit", sessionId: conversation.id },
+		]);
 	});
 
 	it("ends the run with an error when the runtime's session loses its log, skipping later prompts", async () => {
-		const fixture = createHost(createAssistantMessage({ text: "done" }));
-		const { session } = fixture;
-		session.prompt.mockImplementationOnce(async () => {
-			fixture.loseLog(new Error("Expected log ordinal 4, but the log head is 5"));
+		let lostDuringPrompt = false;
+		let conversationRef: Awaited<ReturnType<HostHarness["openStartup"]>> | undefined;
+		const harness = await createHostHarness({
+			responses: ["first reply", "second reply"],
+			extension: (volt) => {
+				volt.on("agent_start", async () => {
+					if (!lostDuringPrompt && conversationRef) {
+						lostDuringPrompt = true;
+						await loseLog(conversationRef.session.sessionWriter);
+					}
+				});
+			},
 		});
+		harnesses.push(harness);
+		const conversation = await harness.openStartup();
+		conversationRef = conversation;
+		const promptSpy = vi.spyOn(conversation.session, "prompt");
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-		const exitCode = await runPrintMode(fixture.host, fixture.conversation, {
+		const exitCode = await runPrintMode(harness.host, conversation, {
 			mode: "text",
 			initialMessage: "first",
 			messages: ["second"],
 		});
 
 		expect(exitCode).toBe(1);
-		expect(session.prompt).toHaveBeenCalledTimes(1);
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		expect(promptSpy).toHaveBeenCalledWith("first", { images: undefined });
 		expect(errorSpy).toHaveBeenCalledWith(
-			"Volt stopped session print-session because its saved state could not be confirmed: Expected log ordinal 4, but the log head is 5",
+			expect.stringMatching(
+				new RegExp(
+					`^Volt stopped session ${conversation.id} because its saved state could not be confirmed: Expected log ordinal \\d+, but the log head is \\d+$`,
+				),
+			),
 		);
-		// The conversation closes, which releases the session's lock.
-		expect(fixture.close).toHaveBeenCalledTimes(1);
+		expect(conversation.closed).toBe(true);
 	});
 });

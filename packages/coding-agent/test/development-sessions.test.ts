@@ -1,25 +1,37 @@
 import "./fixtures/development-runtime.ts";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
 import { hasExplicitSessionDir, resolveSessionDir } from "../src/cli/startup.ts";
 import { resolveTuiStartupTarget } from "../src/cli/tui-startup.ts";
-import { ENV_AGENT_DIR, ENV_SESSION_DIR } from "../src/config.ts";
+import { ENV_AGENT_DIR, ENV_SESSION_DIR, getResumeLauncher } from "../src/config.ts";
+import { restoreStdout, writeRawStdout } from "../src/core/output-guard.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../src/core/session-manager.ts";
 import { auditLsp } from "../src/core/session-store/lsp-audit.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { stopThemeWatcher } from "../src/core/theme/runtime.ts";
 import { decideTuiSessionStore } from "../src/daemon/worker/conversation-factory.ts";
+import { main } from "../src/main.ts";
 import { programResumeOf } from "../src/modes/interactive/program-resume.ts";
 import { createCliDirs } from "./cli-process.ts";
 import { developmentCliEnv } from "./fixtures/development-cli.ts";
 
-afterEach(() => vi.unstubAllEnvs());
+vi.mock("../src/core/output-guard.ts", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	writeRawStdout: vi.fn(),
+	flushRawStdout: vi.fn(async () => {}),
+}));
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+	vi.restoreAllMocks();
+	vi.mocked(writeRawStdout).mockClear();
+});
 
 function fixture() {
-	const { agentDir, projectDir: cwd, root } = createCliDirs();
+	const { agentDir, projectDir, root } = createCliDirs();
+	const cwd = realpathSync.native(projectDir);
 	const globalStore = join(root, "global");
 	const projectStore = join(root, "project-store");
 	const inherited = join(root, "inherited");
@@ -35,6 +47,13 @@ function fixture() {
 		store: join(agentDir, "dev", "sessions"),
 		ignored: [globalStore, projectStore, inherited, join(agentDir, "sessions")],
 	};
+}
+
+function capturedStdout(): string {
+	return vi
+		.mocked(writeRawStdout)
+		.mock.calls.map(([chunk]) => String(chunk))
+		.join("");
 }
 
 it("keeps trust decisions but selects the development store for new sessions, lookups, forks and audits", async () => {
@@ -102,26 +121,40 @@ it("keeps trust decisions but selects the development store for new sessions, lo
 
 it("uses only the requested store or dev history in print mode, and respects --no-session", async () => {
 	const { agentDir, env, cwd, store, ignored } = fixture();
-	const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-	const run = (args: string[]) => {
-		const result = spawnSync(
-			process.execPath,
-			["--conditions=volt-source", cli, "--volt-test", "--approve", ...args, "-p", "hello"],
-			{
-				env,
-				cwd,
-				encoding: "utf8",
-				timeout: 25_000,
-			},
-		);
-		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-		expect(result.stdout).toContain("Faux reply to: hello");
+	for (const [key, value] of Object.entries(env)) {
+		if (value !== undefined) vi.stubEnv(key, value);
+	}
+	vi.stubEnv("VOLT_PROFILE", "");
+
+	const run = async (args: string[], prompt = "hello", runCwd = cwd) => {
+		vi.mocked(writeRawStdout).mockClear();
+		const previousCwd = process.cwd();
+		const previousExitCode = process.exitCode;
+		const stdinDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		process.exitCode = undefined;
+		try {
+			process.chdir(runCwd);
+			Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+			await main(["--approve", ...args, "-p", prompt]);
+			expect(process.exitCode ?? 0).toBe(0);
+			expect(capturedStdout()).toContain(`Faux reply to: ${prompt}`);
+		} finally {
+			restoreStdout();
+			stopThemeWatcher();
+			process.chdir(previousCwd);
+			process.exitCode = previousExitCode;
+			if (stdinDescriptor) Object.defineProperty(process.stdin, "isTTY", stdinDescriptor);
+			else Reflect.deleteProperty(process.stdin, "isTTY");
+		}
 	};
-	run(["--no-session"]);
+
+	await run(["--no-session"]);
 	expect(existsSync(store)).toBe(false);
-	run(["--session-id", "development"]);
+
+	await run(["--session-id", "development"]);
 	const ref = await SessionManager.findForResume(store, "development");
 	if (!ref) throw new Error("Missing development session");
+
 	const update = programResumeOf({
 		info: {
 			id: ref.sessionId,
@@ -135,16 +168,16 @@ it("uses only the requested store or dev history in print mode, and respects --n
 		token: "test",
 	});
 	if (update.type !== "report") throw new Error("Missing resume command");
-	// Run the terminal's argv from the project without a shell. Print mode avoids needing a terminal.
-	const [program, ...args] = update.resume.argv;
-	const resumed = spawnSync(program, [...args, "--approve", "-p", "again"], {
-		env,
-		cwd: update.resume.cwd,
-		encoding: "utf8",
-		timeout: 25_000,
-	});
-	expect(resumed.status, resumed.error?.message ?? resumed.stderr).toBe(0);
-	expect(resumed.stdout).toContain("Faux reply to: again");
+
+	const launcher = getResumeLauncher();
+	expect(existsSync(launcher.at(-1)!)).toBe(true);
+	expect(update.resume.cwd).toBe(cwd);
+	expect(update.resume.argv.slice(0, launcher.length)).toEqual(launcher);
+
+	const resumeArgs = update.resume.argv.slice(launcher.length);
+	expect(resumeArgs).toEqual(["--session", ref.sessionId]);
+	await run(resumeArgs, "again", update.resume.cwd);
+
 	const log = await SessionManager.openReadOnly(ref);
 	try {
 		expect(log.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user")).toHaveLength(
@@ -153,8 +186,9 @@ it("uses only the requested store or dev history in print mode, and respects --n
 	} finally {
 		await log.closePersistence();
 	}
+
 	for (const path of ignored) expect(existsSync(path)).toBe(false);
-	run(["--session-dir", join(agentDir, "sessions"), "--session-id", "explicit"]);
+	await run(["--session-dir", join(agentDir, "sessions"), "--session-id", "explicit"]);
 	expect(await SessionManager.findForResume(join(agentDir, "sessions"), "explicit")).toBeDefined();
 	expect(await SessionManager.findForResume(store, "explicit")).toBeUndefined();
-}, 90_000);
+});
