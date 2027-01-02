@@ -12,7 +12,7 @@ permissions: {}
 
 jobs:
   validate:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -27,7 +27,7 @@ jobs:
             exit 1
           fi
       - name: Checkout exact source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           ref: ${{ inputs.commit }}
           persist-credentials: false
@@ -47,28 +47,28 @@ jobs:
         include:
           - target: darwin-arm64
             rust-target: aarch64-apple-darwin
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
           - target: darwin-x64
             rust-target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: blacksmith-6vcpu-macos-15
           - target: linux-arm64-gnu
             rust-target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
           - target: linux-arm64-musl
             rust-target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
           - target: linux-x64-gnu
             rust-target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
           - target: linux-x64-musl
             rust-target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
           - target: win32-arm64-msvc
             rust-target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
+            runner: blacksmith-4vcpu-windows-2025
           - target: win32-x64-msvc
             rust-target: x86_64-pc-windows-msvc
-            runner: windows-2025
+            runner: blacksmith-4vcpu-windows-2025
     env:
       SOURCE_COMMIT: ${{ inputs.commit }}
       WORKSPACE_FS_TARGET: ${{ matrix.target }}
@@ -162,7 +162,7 @@ jobs:
 
   assemble:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: read
@@ -170,7 +170,7 @@ jobs:
       SOURCE_COMMIT: ${{ inputs.commit }}
     steps:
       - name: Checkout exact source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           ref: ${{ inputs.commit }}
           persist-credentials: false

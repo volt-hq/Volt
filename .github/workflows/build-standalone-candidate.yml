@@ -15,7 +15,7 @@ env:
 
 jobs:
   validate:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
     env:
@@ -37,7 +37,7 @@ jobs:
           fi
 
       - name: Checkout exact candidate commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           ref: ${{ env.CANDIDATE_COMMIT }}
           fetch-depth: 0
@@ -76,17 +76,17 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
           - target: darwin-x64
-            runner: macos-15-intel
+            runner: blacksmith-6vcpu-macos-15
           - target: linux-arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
           - target: linux-x64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
           - target: windows-arm64
-            runner: windows-11-arm
+            runner: blacksmith-4vcpu-windows-2025
           - target: windows-x64
-            runner: windows-2025
+            runner: blacksmith-4vcpu-windows-2025
     runs-on: ${{ matrix.runner }}
     env:
       CANDIDATE_COMMIT: ${{ inputs.commit }}
@@ -161,7 +161,7 @@ jobs:
           compression-level: 0
 
   assemble:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     needs: build-standalone
     permissions:
       artifact-metadata: write

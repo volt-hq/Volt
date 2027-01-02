@@ -11,7 +11,7 @@ permissions:
 jobs:
   audit:
     name: npm audit (${{ matrix.graph }})
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -19,7 +19,7 @@ jobs:
         graph: [root, site, firebase, gondolin, sandbox, with-deps, custom-provider-anthropic, shrinkwrap]
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           persist-credentials: false
 
@@ -49,11 +49,11 @@ jobs:
 
   signatures:
     name: Root production registry signatures
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           persist-credentials: false
 
@@ -87,13 +87,13 @@ jobs:
 
   broker:
     name: Go broker module vulnerabilities
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     env:
       GOTOOLCHAIN: local
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           persist-credentials: false
 

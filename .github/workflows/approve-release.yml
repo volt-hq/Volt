@@ -51,7 +51,7 @@ concurrency:
 
 jobs:
   preflight:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       actions: read
       attestations: read
@@ -121,7 +121,7 @@ jobs:
           fi
 
       - name: Checkout the exact candidate on main
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: useblacksmith/checkout@v1 # v6.0.2
         with:
           ref: main
           fetch-depth: 0
@@ -292,7 +292,7 @@ jobs:
             --deny-self-hosted-runners
 
   tag-release:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     needs: preflight
     environment: release-authorization
     permissions:
@@ -470,7 +470,7 @@ jobs:
               .write();
 
   dispatch-publication:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     needs: [preflight, tag-release]
     permissions:
       actions: write
