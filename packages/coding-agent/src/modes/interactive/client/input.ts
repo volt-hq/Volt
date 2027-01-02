@@ -403,28 +403,32 @@ export class TuiInput {
 	 * applied. A selection asked while the client moves runs once the
 	 * conversation shows; one of a conversation the store left does nothing.
 	 */
-	private orderSelection<T>(
+	private async orderSelection<T>(
 		action: (current: () => boolean, conversation: string) => Promise<T | undefined>,
 	): Promise<T | undefined> {
-		const asked = this.store.conversation;
+		// Keys after a session command belong to its destination, not the outgoing queue that clear() drops.
+		// Wait on the same move in key order, then join the destination queue once its snapshot is available.
+		const move = this.store.requestedMove;
+		let target = this.store.conversation ?? this.store.moving;
+		if (move !== undefined) {
+			try {
+				target = await move;
+			} catch {
+				// The session command reports the failure. Never apply its shortcuts to the session we stayed in.
+				return undefined;
+			}
+		}
+		if (target === undefined) return undefined;
+		const conversation = target;
 		const generation = this.selectionGeneration;
-		let conversation = asked;
 		const current = (): boolean =>
-			conversation !== undefined &&
-			generation === this.selectionGeneration &&
-			this.store.conversation === conversation;
-		const previous = this.selectionQueue;
-		const run = previous.then(async (): Promise<T | undefined> => {
+			generation === this.selectionGeneration && this.store.conversation === conversation;
+		const run = this.selectionQueue.then(async (): Promise<T | undefined> => {
 			try {
 				if (generation !== this.selectionGeneration) return undefined;
-				if (asked !== undefined && this.store.conversation !== asked) return undefined;
 				await this.store.settled();
-				if (generation !== this.selectionGeneration) return undefined;
-				if (asked !== undefined && this.store.conversation !== asked) return undefined;
-				const bound = conversation ?? this.store.conversation;
-				if (bound === undefined || this.store.conversation !== bound) return undefined;
-				conversation = bound;
-				return await action(current, bound);
+				if (!current()) return undefined;
+				return await action(current, conversation);
 			} catch (error) {
 				if (!current()) return undefined;
 				throw error;

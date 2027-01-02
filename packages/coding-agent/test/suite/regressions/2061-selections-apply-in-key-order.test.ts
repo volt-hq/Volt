@@ -3,8 +3,11 @@
  * run in key order (#2061), each calculating from the applied state before it.
  */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { type AssistantMessage, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Settings } from "../../../src/core/settings-manager.ts";
 import {
 	createTuiHarness,
 	type TuiHarness,
@@ -51,6 +54,10 @@ async function start(
 	harnesses.push(harness);
 	const tui = await harness.startMode({ tuiMode, columns: 100, rows: 40 });
 	return { harness, tui };
+}
+
+function saved(harness: TuiHarness): Settings {
+	return JSON.parse(readFileSync(join(harness.tempDir, "settings.json"), "utf8")) as Settings;
 }
 
 /** Hold the client's `name` intents until released, recording the calls. */
@@ -125,25 +132,32 @@ describe.each(["regular", "fullscreen"] as const)("regression #2061: selections 
 		await waitForScreen(tui, `Switched to ${final}`);
 		expect(held.held.map((call) => inputOf(call).modelId)).toEqual(models);
 		await vi.waitFor(() => expect(tui.store.state.model?.modelId).toBe(final));
-		expect(harness.startup.session.settingsManager.getDefaultModel()).toBe(final);
+		expect(saved(harness)).toMatchObject({ defaultProvider: "faux", defaultModel: final });
 	});
 
-	it("advances twice through thinking levels with the first selection outstanding", async () => {
-		const { harness, tui } = await start(tuiMode, {
-			models: [{ id: "faux-1", reasoning: true }],
-		});
-		expect(tui.store.state.thinkingLevel).toBe("low");
-		const held = holdIntents(tui, "set_thinking_level");
-		tui.terminal.sendInput(CTRL_SHIFT_T);
-		tui.terminal.sendInput(CTRL_SHIFT_T);
-		await held.entered;
-		expect(held.held).toHaveLength(1);
-		held.release();
-		await vi.waitFor(() => expect(tui.store.state.thinkingLevel).toBe("high"));
-		expect(held.held.map((call) => inputOf(call).level)).toEqual(["medium", "high"]);
-		await waitForScreen(tui, "Thinking level: high");
-		expect(harness.startup.session.settingsManager.getDefaultThinkingLevel()).toBe("high");
-	});
+	it.each([
+		{ initial: "low", levels: ["medium", "high"] },
+		{ initial: "high", levels: ["off", "minimal"] },
+	] as const)(
+		"advances twice from $initial with the first thinking selection outstanding",
+		async ({ initial, levels }) => {
+			const { harness, tui } = await start(tuiMode, {
+				models: [{ id: "faux-1", reasoning: true }],
+				globalSettings: { defaultThinkingLevel: initial },
+			});
+			expect(tui.store.state.thinkingLevel).toBe(initial);
+			const held = holdIntents(tui, "set_thinking_level");
+			tui.terminal.sendInput(CTRL_SHIFT_T);
+			tui.terminal.sendInput(CTRL_SHIFT_T);
+			await held.entered;
+			expect(held.held).toHaveLength(1);
+			held.release();
+			await waitForScreen(tui, `Thinking level: ${levels[1]}`);
+			expect(held.held.map((call) => inputOf(call).level)).toEqual(levels);
+			expect(tui.store.state.thinkingLevel).toBe(levels[1]);
+			expect(saved(harness).defaultThinkingLevel).toBe(levels[1]);
+		},
+	);
 
 	it("returns to the starting mode with two mode toggles overlapping", async () => {
 		const { tui } = await start(tuiMode);
@@ -161,19 +175,106 @@ describe.each(["regular", "fullscreen"] as const)("regression #2061: selections 
 		expect(held.held.map((call) => inputOf(call).mode)).toEqual(["plan", "build"]);
 	});
 
+	it.each([
+		{ key: CTRL_P, change: "model_change" },
+		{ key: CTRL_SHIFT_T, change: "thinking_level_change" },
+	])("commits a mode toggle before the immediately following $change", async ({ key, change }) => {
+		const { tui } = await start(tuiMode, {
+			models: [
+				{ id: "faux-1", reasoning: true },
+				{ id: "faux-2", reasoning: true },
+			],
+		});
+		const startOrdinal = tui.store.state.ordinal;
+		tui.terminal.sendInput(SHIFT_TAB);
+		tui.terminal.sendInput(key);
+		await vi.waitFor(() => {
+			const changes = tui.store.state.entries
+				.filter(
+					(entry) =>
+						entry.ordinal > startOrdinal && (entry.type === "planning_state_change" || entry.type === change),
+				)
+				.map((entry) => entry.type);
+			expect(changes).toEqual(["planning_state_change", change]);
+		});
+	});
+
+	it.each(["before", "after"] as const)("binds a toggle immediately %s resume to the right session", async (when) => {
+		const { harness, tui } = await start(tuiMode);
+		const next = await harness.storeSession("next");
+		if (when === "before") tui.terminal.sendInput(SHIFT_TAB);
+		const moving = tui.resume(next);
+		if (when === "after") tui.terminal.sendInput(SHIFT_TAB);
+		expect(await moving).toEqual({ cancelled: false, sessionId: next.sessionId });
+		// A completed selection on the destination also drains earlier shortcuts for it.
+		tui.terminal.sendInput(CTRL_P);
+		await waitForScreen(tui, "Switched to faux-2");
+		expect(harness.connector.conversation.session.planningState.mode).toBe(when === "before" ? "build" : "plan");
+	});
+
+	it("uses the destination's mode and applies all shortcuts made while resuming in order", async () => {
+		const { harness, tui } = await start(tuiMode);
+		const next = await harness.storeSession("next");
+		await tui.submit("/plan");
+		await waitForScreen(tui, "PLAN · READ-ONLY");
+		const moving = tui.resume(next);
+		tui.terminal.sendInput(SHIFT_TAB);
+		tui.terminal.sendInput(CTRL_P);
+		tui.terminal.sendInput(CTRL_P);
+		expect(await moving).toEqual({ cancelled: false, sessionId: next.sessionId });
+		await waitForScreen(tui, "Switched to faux-3");
+		expect(harness.connector.conversation.session.planningState.mode).toBe("plan");
+	});
+
+	it.each(["cancelled", "rejected"])(
+		"discards shortcuts for a %s resume without blocking later keys",
+		async (outcome) => {
+			const { harness, tui } = await start(tuiMode, {
+				extension: (volt) => {
+					volt.on("session_before_switch", () => ({ cancel: true }));
+				},
+			});
+			const next = await harness.storeSession("next");
+			if (outcome === "rejected") {
+				vi.spyOn(tui.store.client, "intent").mockRejectedValueOnce(new Error("Resume refused"));
+			}
+			const moving = tui.resume(next);
+			tui.terminal.sendInput(SHIFT_TAB);
+			expect(await moving).toEqual({ cancelled: true });
+			if (outcome === "rejected") await waitForScreen(tui, "Resume refused");
+			tui.terminal.sendInput(CTRL_P);
+			await waitForScreen(tui, "Switched to faux-2");
+			expect(tui.store.conversation).toBe(harness.startup.id);
+			expect(harness.startup.session.planningState.mode).toBe("build");
+		},
+	);
+
 	it("leaves the selection and saved defaults as applying a model then thinking change in order", async () => {
 		const models = [
 			{ id: "faux-1", reasoning: true },
 			{ id: "faux-2", reasoning: true },
 		];
-		const snapshot = (harness: TuiHarness, tui: TuiModeFixture) => ({
-			model: tui.store.state.model?.modelId,
-			thinking: tui.store.state.thinkingLevel,
-			defaultModel: harness.startup.session.settingsManager.getDefaultModel(),
-			defaultThinking: harness.startup.session.settingsManager.getDefaultThinkingLevel(),
-		});
+		const snapshot = (harness: TuiHarness, tui: TuiModeFixture) => {
+			const { defaultModel, defaultThinkingLevel } = saved(harness);
+			return {
+				model: tui.store.state.model?.modelId,
+				thinking: tui.store.state.thinkingLevel,
+				defaultModel,
+				defaultThinkingLevel,
+			};
+		};
 
-		const sequential = await start(tuiMode, { models });
+		const sequential = await start(tuiMode, { models, globalSettings: { defaultThinkingLevel: "off" } });
+		const overlapping = await start(tuiMode, { models, globalSettings: { defaultThinkingLevel: "off" } });
+		for (const { tui } of [sequential, overlapping]) {
+			await tui.store.client.intent("set_model_scope", {
+				models: [
+					{ provider: "faux", modelId: "faux-1" },
+					{ provider: "faux", modelId: "faux-2", thinkingLevel: "low" },
+				],
+			});
+			expect(tui.store.state.thinkingLevel).toBe("off");
+		}
 		sequential.tui.terminal.sendInput(CTRL_P);
 		await vi.waitFor(() => expect(sequential.tui.store.state.model?.modelId).toBe("faux-2"));
 		await waitForScreen(sequential.tui, "Switched to faux-2");
@@ -185,10 +286,9 @@ describe.each(["regular", "fullscreen"] as const)("regression #2061: selections 
 			model: "faux-2",
 			thinking: "medium",
 			defaultModel: "faux-2",
-			defaultThinking: "medium",
+			defaultThinkingLevel: "medium",
 		});
 
-		const overlapping = await start(tuiMode, { models });
 		const held = holdIntents(overlapping.tui, "set_model");
 		overlapping.tui.terminal.sendInput(CTRL_P);
 		overlapping.tui.terminal.sendInput(CTRL_SHIFT_T);
