@@ -1,12 +1,11 @@
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
-import {
-	CONTENT_TEXT_MAX_SCALARS,
-	type IntentShortcut,
-	type QueryName,
-	type QueryResult,
-	type RemoteCapability,
-	type RpcSessionListItem,
+import type {
+	IntentShortcut,
+	QueryName,
+	QueryResult,
+	RemoteCapability,
+	RpcSessionListItem,
 } from "@hansjm10/volt-protocol";
 import { remoteReviewEngineView, reviewEngineView, standardReviewOptions } from "../../extensions/inventory.ts";
 import type { ExtensionRunner } from "../../extensions/runner.ts";
@@ -36,7 +35,7 @@ import {
 	extensionSettingsQuery,
 	extensionsQuery,
 } from "./extensions.ts";
-import { contentQuery, historyQuery } from "./log.ts";
+import { contentPage, contentQuery, historyQuery } from "./log.ts";
 import { defineQuery, type QueryDefinition, QueryRejectedError } from "./types.ts";
 
 const observe = ["conversation.observe.v1"] as const;
@@ -383,15 +382,10 @@ export const workOutputQuery = defineQuery({
 			const lineEnd = plain.indexOf("\n");
 			plain = lineEnd === -1 ? "" : plain.slice(lineEnd + 1);
 		}
-		const scalars = Array.from(ctx.subscriber ? ctx.subscriber.projection.source(plain) : plain);
-		const offset = Math.min(params.offset ?? 0, scalars.length);
-		const end = Math.min(scalars.length, offset + CONTENT_TEXT_MAX_SCALARS);
+		const projection = ctx.subscriber?.projection;
 		return {
 			workId: params.workId,
-			text: scalars.slice(offset, end).join(""),
-			offset,
-			nextOffset: end < scalars.length ? end : null,
-			totalScalars: scalars.length,
+			...contentPage(projection?.source(plain) ?? plain, params.offset ?? 0, projection),
 			truncated: output.truncated,
 			final: output.final,
 		};

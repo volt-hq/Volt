@@ -376,10 +376,15 @@ export function transcriptSource(entry: CommittedSessionEntry, projection: Proje
 	) {
 		return projection.source(entry);
 	}
-	const content = entry.message.content.map((block) =>
-		block.type === "text" ? { ...block, text: projection.sourceCut(block.text) } : block,
-	);
-	return projection.source({ ...entry, message: { ...entry.message, content } });
+	// Project cut text just once: a second raw projection would discard its marked slashes as literals.
+	const { content, ...message } = entry.message;
+	const projected = projection.source({ ...entry, message });
+	const blocks = content.map((block) => {
+		if (block.type !== "text") return projection.source(block);
+		const { text, ...rest } = block;
+		return { ...projection.source(rest), text: projection.sourceCut(text) };
+	});
+	return { ...projected, message: { ...projected.message, content: blocks } };
 }
 
 /**

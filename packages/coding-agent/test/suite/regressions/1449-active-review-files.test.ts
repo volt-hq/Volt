@@ -257,11 +257,14 @@ it.skipIf(process.platform === "win32").each(["path", "previousPath", "items"])(
 		const harness = await createHostHarness({ whenUnattached: "keep" });
 		onTestFinished(() => harness.cleanup());
 		const source = await harness.openStartup();
-		const phone = await connect(harness, source, ["conversation.observe.v1"], "/repo");
+		// A one-folder root doesn't match inside a relative path. Use two so redaction grows each reference.
+		const root = "/p/ui";
+		const prefix = `src${root}/`;
+		const phone = await connect(harness, source, ["conversation.observe.v1"], root);
 		const runId = "review:redacted";
 		const rename = {
-			path: "src/repo/100%25.ts",
-			previousPath: "src/repo/old.ts",
+			path: `${prefix}100%25.ts`,
+			previousPath: `${prefix}old.ts`,
 			status: "renamed" as const,
 			additions: 2,
 			deletions: 1,
@@ -270,11 +273,11 @@ it.skipIf(process.platform === "win32").each(["path", "previousPath", "items"])(
 		if (bound === "items") {
 			// The local projection already omits one file. Redaction must account for further omissions.
 			for (let i = 0; i < 200; i++) {
-				changedFiles.push({ ...rename, path: `src${"/repo".repeat(40)}/${i}.ts`, previousPath: `old/${i}.ts` });
+				changedFiles.push({ ...rename, path: `src${root.repeat(40)}/${i}.ts`, previousPath: `old/${i}.ts` });
 			}
 		} else {
 			// Both fit locally; only the ASCII case exceeds the schema's character limit after redaction.
-			const long = bound === "path" ? "src/repo/".padEnd(4096, "x") : `src/repo/${"界".repeat(1362)}`;
+			const long = bound === "path" ? prefix.padEnd(4096, "x") : `${prefix}${"界".repeat(1362)}`;
 			changedFiles.push({ ...rename, path: "new.ts", previousPath: "old.ts", [bound]: long });
 		}
 		const release = Promise.withResolvers<void>();

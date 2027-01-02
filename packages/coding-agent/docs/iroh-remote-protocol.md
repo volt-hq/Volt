@@ -870,13 +870,14 @@ Pairing snapshots either an explicit agent-tool/capability selection or one immu
 
 Every frame a remote stream writes passes through that stream's redactor once, at the send; nothing reaches the stream around it. The redactor normalizes remote-meaningful workspace paths and keeps generic host paths intact:
 
-- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root.
+- Paths under the selected stream's hosted workspace are rewritten under `/workspace` once. For a workspace at `/workspace/foo`, the file `/workspace/foo/foo/main.py` appears as `/workspace/foo/main.py` in live tool cards, the transcript, and session titles. A worktree stream also rewrites its parent checkout and the daemon's worktrees root, using `/workspace/<nested-source-root>` for a nested repository.
 - In text, a root is found in these spellings, plain or in JSON nested to any depth:
   - with any run of slashes between its names, each escaped or not (`\/`), and on Windows any run of slashes and backslashes;
   - with composed or decomposed letters, and on Windows in upper or lower case;
   - with a shell's backslashes and quotes (`/Users/bob/My\ Project`, `/Users/bob/"My Project"`), as `\u` escapes, or percent-encoded, as in a `file:` link;
   - through `.` and `..`, before and between its names;
   - on Windows also as Git Bash, WSL and Cygwin name its drive (`/c/`, `/mnt/c/`, `/cygdrive/c/`), and without its drive or share when the host process runs there; these forms are found only where a path can start, such as after a space, a quote, `=`, or `:`.
+- On macOS and Linux, a root with a single folder name such as `/app` matches in text only where a path can start. `/app/app/main.py` becomes `/workspace/app/main.py` and `file:///app/a.ts` becomes `file:///workspace/a.ts`. Paths such as `src/app/page.tsx`, `/srv/app/x.ts`, `https://x.dev/app/x`, and `-I/app/include` stay as written.
 - In text, these spellings of a root are not found, or not always, and then stay as written:
   - on Windows, one of those forms directly after an option's letter (`gcc -I/c/Users/bob/repo/include`); with a space before the path, or with its drive (`cl /IC:\Users\bob\repo\include`), it is found;
   - on Windows, another mount of the shell (`/work/repo`), a short name (`C:\Users\BOB~1\repo`), the drive's network share (`\\localhost\c$\Users\bob\repo`), or no drive while the host process runs on another one (`\Users\bob\repo`);

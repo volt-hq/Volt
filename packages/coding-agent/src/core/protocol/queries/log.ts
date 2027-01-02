@@ -7,6 +7,7 @@
  */
 
 import { CONTENT_TEXT_MAX_SCALARS, type ProjectedEntry, type QueryResult } from "@hansjm10/volt-protocol";
+import { REMOTE_SLASH } from "../../remote/iroh/sanitizer.ts";
 import type { CommittedSessionEntry, SessionManager } from "../../session-manager.ts";
 import { targetOf } from "../intents/conversation.ts";
 import type { IntentContext } from "../intents/types.ts";
@@ -125,6 +126,28 @@ export const historyQuery = defineQuery({
 	},
 });
 
+/** A page of already projected content or work output, in the Unicode scalars the subscriber sees. */
+export function contentPage(text: string, start: number, projection: Projection | undefined) {
+	const scalars = Array.from(text);
+	const offset = Math.min(start, scalars.length);
+	const end = Math.min(scalars.length, offset + CONTENT_TEXT_MAX_SCALARS);
+	// A page break after "src" in "src/app" must not turn the slash into a path start at the send.
+	if (
+		projection?.fidelity === "transcript" &&
+		offset > 0 &&
+		scalars[offset] === "/" &&
+		/[\p{L}\p{N}_.-]/u.test(scalars[offset - 1])
+	) {
+		scalars[offset] = REMOTE_SLASH;
+	}
+	return {
+		text: scalars.slice(offset, end).join(""),
+		offset,
+		nextOffset: end < scalars.length ? end : null,
+		totalScalars: scalars.length,
+	};
+}
+
 export const contentQuery = defineQuery({
 	name: "content",
 	scope: "conversation",
@@ -150,20 +173,11 @@ export const contentQuery = defineQuery({
 		if (part.type === "image") {
 			return { entryId: entry.id, part: index, parts: parts.length, content: part } satisfies QueryResult<"content">;
 		}
-		const scalars = Array.from(part.text);
-		const offset = Math.min(params.offset ?? 0, scalars.length);
-		const end = Math.min(scalars.length, offset + CONTENT_TEXT_MAX_SCALARS);
 		return {
 			entryId: entry.id,
 			part: index,
 			parts: parts.length,
-			content: {
-				type: "text",
-				text: scalars.slice(offset, end).join(""),
-				offset,
-				nextOffset: end < scalars.length ? end : null,
-				totalScalars: scalars.length,
-			},
+			content: { type: "text", ...contentPage(part.text, params.offset ?? 0, profile.projection) },
 		} satisfies QueryResult<"content">;
 	},
 });
