@@ -826,6 +826,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				await serveLocalRelay({
 					host: target.host,
 					conversation,
+					hasCliApiKey: spec.origin === "tui" && spec.config.apiKey !== undefined,
 					relay: { preamble: relay.preamble, stream: relay.stream, finished },
 					// A TUI's structural intents redirect it; an extension's moves open here, and an in-memory
 					// conversation's every move does (D15): its targets exist nowhere else.

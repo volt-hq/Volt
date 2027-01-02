@@ -19,6 +19,7 @@ export type SessionOptionArgs = Pick<
 	Args,
 	| "provider"
 	| "model"
+	| "apiKey"
 	| "thinking"
 	| "plan"
 	| "tools"
@@ -50,6 +51,7 @@ export function buildSessionOptions(
 			cliProvider: args.provider,
 			cliModel: args.model,
 			cliThinking: args.thinking,
+			hasCliApiKey: args.apiKey !== undefined,
 			modelRegistry,
 		});
 		if (resolved.warning) {

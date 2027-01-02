@@ -341,6 +341,7 @@ export function resolveCliModel(options: {
 	cliProvider?: string;
 	cliModel?: string;
 	cliThinking?: ThinkingLevel;
+	hasCliApiKey?: boolean;
 	modelRegistry: ModelRegistry;
 }): ResolveCliModelResult {
 	const { cliProvider, cliModel, cliThinking, modelRegistry } = options;
@@ -400,11 +401,29 @@ export function resolveCliModel(options: {
 	// This handles models whose IDs naturally contain slashes (e.g. OpenRouter-style IDs).
 	if (!provider) {
 		const lower = cliModel.toLowerCase();
-		const exact = availableModels.find(
+		const exact = availableModels.filter(
 			(m) => m.id.toLowerCase() === lower || `${m.provider}/${m.id}`.toLowerCase() === lower,
 		);
-		if (exact) {
-			return { model: exact, warning: undefined, thinkingLevel: undefined, error: undefined };
+		// A CLI key is installed on the selected provider after resolution.
+		// Saved credentials must never change its destination.
+		if (!options.hasCliApiKey && !cliModel.includes("/")) {
+			const colon = cliModel.lastIndexOf(":");
+			const suffix = cliModel.slice(colon + 1);
+			const level = exact.length === 0 && colon > 0 && isValidThinkingLevel(suffix) ? suffix : undefined;
+			const id = level ? cliModel.slice(0, colon).toLowerCase() : lower;
+			const matches = level ? availableModels.filter((m) => m.id.toLowerCase() === id) : exact;
+			if (matches.length > 1) {
+				const configured = findExactModelReferenceMatch(
+					id,
+					matches.filter((m) => modelRegistry.hasConfiguredAuth(m)),
+				);
+				if (configured) {
+					return { model: configured, thinkingLevel: level, warning: undefined, error: undefined };
+				}
+			}
+		}
+		if (exact.length > 0) {
+			return { model: exact[0], warning: undefined, thinkingLevel: undefined, error: undefined };
 		}
 	}
 

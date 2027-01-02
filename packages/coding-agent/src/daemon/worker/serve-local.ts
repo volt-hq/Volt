@@ -44,6 +44,8 @@ export interface ServeLocalRelayOptions {
 	/** The conversation the relay was offered for. */
 	readonly conversation: HostedConversation;
 	readonly relay: OpenedLocalRelay;
+	/** The worker keeps its original CLI key when another terminal attaches. */
+	readonly hasCliApiKey?: boolean;
 	/** How the TUI follows its structural intents and the moves its commands start. */
 	readonly redirect: ServeConnectionOptions["redirect"];
 	/** The worker's own admission of the TUI's intents. */
@@ -62,9 +64,14 @@ export interface ServeLocalRelayOptions {
  * `set_thinking_level`, and `set_agent_mode` do. What cannot apply (a model
  * no provider offers, plan mode while a turn runs) is left, and logged.
  */
-async function applySessionOptions(conversation: HostedConversation, options: WorkerSessionOptions): Promise<void> {
+async function applySessionOptions(
+	conversation: HostedConversation,
+	options: WorkerSessionOptions,
+	hasCliApiKey = false,
+): Promise<void> {
 	const { session } = conversation;
 	const resolved = resolveCliModel({
+		hasCliApiKey,
 		cliProvider: options.provider,
 		cliModel: options.model,
 		cliThinking: options.thinking,
@@ -141,7 +148,7 @@ export async function serveLocalRelay(options: ServeLocalRelayOptions): Promise<
 			beforeServing: async (served) => {
 				if (!applied && preamble.apply !== undefined && served === conversation) {
 					applied = true;
-					await applySessionOptions(served, preamble.apply);
+					await applySessionOptions(served, preamble.apply, options.hasCliApiKey);
 				}
 				// Recovered turns belong to no client.
 				void ClientScope.exit(() => served.startRecoveredClientInputs()).catch(() => undefined);
