@@ -23,6 +23,7 @@ describe("AuthStorage", () => {
 			rmSync(tempDir, { recursive: true });
 		}
 		clearConfigValueCache();
+		vi.unstubAllEnvs();
 		vi.restoreAllMocks();
 	});
 
@@ -643,6 +644,41 @@ describe("AuthStorage", () => {
 	});
 
 	describe("oauth lock compromise handling", () => {
+		test.each(["rotation", "logout"])("refuses a concurrent in-memory %s until refresh finishes", async (edit) => {
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const oauthProvider: OAuthProviderInterface = {
+				id: "subscription",
+				name: "Test Subscription",
+				async login() {
+					throw new Error("Not used in this test");
+				},
+				async refreshToken(credentials) {
+					started.resolve();
+					await finish.promise;
+					return { ...credentials, access: "fresh", expires: Date.now() + 60_000 };
+				},
+				getApiKey: (credentials) => credentials.access,
+			};
+			authStorage = AuthStorage.inMemory({
+				subscription: { type: "oauth", access: "expired", refresh: "refresh", expires: 0 },
+				other: { type: "api_key", key: "old" },
+			});
+			const change = () =>
+				edit === "rotation" ? authStorage.setApiKey("other", "new") : authStorage.logout("other");
+			const refresh = authStorage.getApiKey(oauthProvider.id, { oauthProvider });
+			await started.promise;
+			const result = change();
+			finish.resolve();
+			expect(await refresh).toBe("fresh");
+			expect(result).toEqual({ ok: false, reason: "locked" });
+			expect(authStorage.get("other")).toEqual({ type: "api_key", key: "old" });
+			expect(change().ok).toBe(true);
+			authStorage.reload();
+			expect(authStorage.get("other")).toEqual(edit === "rotation" ? { type: "api_key", key: "new" } : undefined);
+			expect(authStorage.get("subscription")).toMatchObject({ access: "fresh" });
+		});
+
 		test("returns undefined on compromised lock and allows a later retry", async () => {
 			const providerId = `test-oauth-provider-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 			const oauthProvider: OAuthProviderInterface = {
@@ -691,7 +727,95 @@ describe("AuthStorage", () => {
 		});
 	});
 
+	describe("API key rotation", () => {
+		const env = { VOLT_TEST_SLOT: "old", API_KEY: "old", OTHER: "other", EMPTY: "" };
+		const rotated = { ...env, VOLT_TEST_SLOT: "new" };
+		const braced = "$" + "{VOLT_TEST_SLOT}";
+		test.each([
+			// Stored expression, replacement, saved expression, saved env, resolved key.
+			["$VOLT_TEST_SLOT", "new", "$VOLT_TEST_SLOT", rotated, "new"],
+			[braced, "new", braced, rotated, "new"],
+			["old", "new", "new", env, "new"],
+			["$VOLT_TEST_PROCESS_ONLY", "new", "new", env, "new"],
+			["$VOLT_TEST_MISSING", "new", "new", env, "new"],
+			["$EMPTY", "new", "new", env, "new"],
+			["prefix-$VOLT_TEST_SLOT", "new", "new", env, "new"],
+			["$VOLT_TEST_SLOT$VOLT_TEST_SLOT", "new", "new", env, "new"],
+			["$$VOLT_TEST_SLOT", "new", "new", env, "new"],
+			["!echo $VOLT_TEST_SLOT", "new", "new", env, "new"],
+			["$VOLT_TEST_SLOT", "!echo new", "!echo new", env, "new"],
+			["$VOLT_TEST_SLOT", "$OTHER", "$OTHER", env, "other"],
+			["$VOLT_TEST_SLOT", "prefix-$OTHER", "prefix-$OTHER", env, "prefix-other"],
+			["$VOLT_TEST_SLOT", "$$OTHER", "$$OTHER", env, "$OTHER"],
+			["$VOLT_TEST_SLOT", "$!literal", "$!literal", env, "!literal"],
+		] as const)(
+			"rotates %s to %s without guessing or editing process variables",
+			async (key, input, saved, expectedEnv, resolved) => {
+				vi.stubEnv("VOLT_TEST_SLOT", "process");
+				vi.stubEnv("VOLT_TEST_PROCESS_ONLY", "process-only");
+				vi.stubEnv("VOLT_TEST_MISSING", undefined);
+				writeAuthJson({ test: { type: "api_key", key, env } });
+				authStorage = AuthStorage.create(authJsonPath);
+				authStorage.setApiKey("test", input);
+
+				const expected = { type: "api_key", key: saved, env: expectedEnv };
+				expect(authStorage.get("test")).toStrictEqual(expected);
+				expect(AuthStorage.create(authJsonPath).get("test")).toStrictEqual(expected);
+				expect(await authStorage.getApiKey("test")).toBe(resolved);
+				expect(process.env.VOLT_TEST_SLOT).toBe("process");
+				expect(process.env.VOLT_TEST_PROCESS_ONLY).toBe("process-only");
+				expect(process.env.VOLT_TEST_MISSING).toBeUndefined();
+			},
+		);
+	});
+
 	describe("persistence semantics", () => {
+		test("explicit set replaces the whole credential, including in memory", () => {
+			for (const storage of [AuthStorage.create(authJsonPath), AuthStorage.inMemory()]) {
+				storage.set("test", { type: "api_key", key: "old", env: { A: "one" } });
+				storage.setApiKey("test", "rotated");
+				expect(storage.get("test")).toStrictEqual({ type: "api_key", key: "rotated", env: { A: "one" } });
+				storage.set("test", { type: "api_key", key: "second", env: { B: "two" } });
+				storage.reload();
+				expect(storage.getProviderEnv("test")).toEqual({ B: "two" });
+				storage.set("test", { type: "api_key", key: "third" });
+				storage.reload();
+				expect(storage.get("test")).toStrictEqual({ type: "api_key", key: "third" });
+				storage.remove("test");
+				storage.reload();
+				expect(storage.list()).toEqual([]);
+			}
+		});
+
+		test.each(["", "null", "[]", "42", '"text"', '{"test":secret-excerpt}'])(
+			"rejects edits to invalid auth.json (%j), retaining memory until a retry succeeds",
+			(raw) => {
+				const stored = { test: { type: "api_key", key: "$SLOT", env: { SLOT: "old" } } };
+				writeAuthJson(stored);
+				authStorage = AuthStorage.create(authJsonPath);
+				writeFileSync(authJsonPath, raw);
+				authStorage.reload();
+				expect(authStorage.set("other", { type: "api_key", key: "new" })).toMatchObject({ ok: false });
+				expect(authStorage.remove("test")).toMatchObject({ ok: false });
+				expect(authStorage.setApiKey("test", "rotated")).toMatchObject({ ok: false });
+				expect(authStorage.getAll()).toStrictEqual(stored);
+				expect(readFileSync(authJsonPath, "utf8")).toBe(raw);
+
+				writeAuthJson(stored);
+				expect(authStorage.setApiKey("test", "rotated")).toMatchObject({ ok: true });
+				expect(authStorage.getProviderEnv("test")).toEqual({ SLOT: "rotated" });
+				expect(AuthStorage.create(authJsonPath).getAll()).toEqual(authStorage.getAll());
+				const errors = authStorage.drainErrors();
+				expect(errors).toHaveLength(4);
+				for (const error of errors) {
+					expect(error.message).toContain("JSON");
+					expect(error.message).not.toContain("secret");
+					expect(error.cause).toBeUndefined();
+				}
+				expect(authStorage.drainErrors()).toEqual([]);
+			},
+		);
+
 		test("set preserves unrelated external edits", () => {
 			writeAuthJson({
 				anthropic: { type: "api_key", key: "old-anthropic" },

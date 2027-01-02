@@ -87,6 +87,12 @@ function parseConfigValueReference(config: string): ConfigValueReference {
 	return { type: "template", parts: parseConfigValueTemplate(config) };
 }
 
+/** A single literal or variable, without running a command or looking up any values. */
+export function getSingleConfigValuePart(config: string): TemplatePart | undefined {
+	const reference = parseConfigValueReference(config);
+	return reference.type === "template" && reference.parts.length === 1 ? reference.parts[0] : undefined;
+}
+
 function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
 	const ids: NodeJS.ProcessEnv | undefined = terminalEnvironment();
 	return (
