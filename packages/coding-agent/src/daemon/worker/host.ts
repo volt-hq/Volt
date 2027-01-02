@@ -102,7 +102,7 @@ import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
 import { TREE_SWEEP_TIMEOUT_MS } from "../process-tree.ts";
 import { admitRemoteIntent } from "../remote-intents.ts";
-import { type ResolvedSessionTargetWithManager, resolveIrohRemoteSessionTarget } from "../session-target.ts";
+import { openStoredWorkerSession, type ResolvedSessionTargetWithManager } from "../session-target.ts";
 import type { SessionWorktreeDaemon } from "../session-worktree.ts";
 import { holdWorkerGate } from "../worker-gate.ts";
 import type { WorkerExit, WorkerExitReason, WorkerLaunchRequest } from "../worker-launcher.ts";
@@ -416,14 +416,10 @@ async function openConversation(
 						workspacePath: workspace.path,
 						sessionManager: SessionManager.inMemory(spec.cwd, { id: primary.sessionId }),
 					}
-				: await resolveIrohRemoteSessionTarget({ kind: "session", sessionId: primary.sessionId }, workspace, {
-						list: async () => [{ id: primary.sessionId, ref: primary }],
-						find: async (sessionId) => (sessionId === primary.sessionId ? primary : undefined),
+				: await openStoredWorkerSession(spec.origin, primary, workspace, (opened) =>
 						// A TUI's stored conversation runs in the directory it opened it in.
-						open: (opened) =>
-							openRetryingLock(opened, lock.retryMs, lock.signal, spec.origin === "tui" ? spec.cwd : undefined),
-						create: () => Promise.reject(new Error("A worker opens a stored conversation")),
-					});
+						openRetryingLock(opened, lock.retryMs, lock.signal, spec.origin === "tui" ? spec.cwd : undefined),
+					);
 	const { runtime } = await createIrohRemoteAgentRuntimeWithSessionSelection({
 		agentDir,
 		cwd: spec.cwd,

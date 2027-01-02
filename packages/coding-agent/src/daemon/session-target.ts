@@ -5,6 +5,7 @@ import {
 	IrohRemoteOutcomeError,
 	isIrohRemoteHostStorageFullError,
 } from "../core/remote/iroh/protocol.ts";
+import { isValidSessionId } from "../core/session-entry-codec.ts";
 import { SessionManager, type SessionReference } from "../core/session-manager.ts";
 import { SessionStoreError } from "../core/session-store/types.ts";
 
@@ -110,6 +111,38 @@ export interface ResolvedSessionTargetWithManager<H extends SessionTargetSession
 	sessionManager: H;
 }
 
+function resolved<H extends SessionTargetSessionHandle>(
+	workspace: { name: string; path: string },
+	sessionManager: H,
+	selection: IrohRemoteSessionTargetSelection,
+	requestedSessionId?: string,
+): ResolvedSessionTargetWithManager<H> {
+	const sessionRef = sessionManager.getSessionRef();
+	return {
+		sessionId: sessionManager.getSessionId(),
+		...(sessionRef === undefined ? {} : { sessionRef }),
+		selection,
+		...(requestedSessionId === undefined ? {} : { requestedSessionId }),
+		workspaceName: workspace.name,
+		workspacePath: workspace.path,
+		sessionManager,
+	};
+}
+
+/** A worker already has the exact reference. Only terminal opens use the local storage ID grammar. */
+export async function openStoredWorkerSession<H extends SessionTargetSessionHandle>(
+	origin: "tui" | "phone",
+	ref: SessionReference,
+	workspace: { name: string; path: string },
+	open: (ref: SessionReference) => Promise<H>,
+): Promise<ResolvedSessionTargetWithManager<H>> {
+	const valid = origin === "tui" ? isValidSessionId : isIrohRemoteSessionId;
+	if (!valid(ref.sessionId)) {
+		throw new IrohRemoteOutcomeError("session_unavailable", "session not found in workspace");
+	}
+	return openExistingSession(ref.sessionId, workspace, () => open(ref), "session");
+}
+
 /**
  * Resolve a conversation target to a concrete session, matching the historical
  * behavior of createIrohRemoteAgentRuntimeWithSessionSelection exactly:
@@ -125,23 +158,6 @@ export async function resolveIrohRemoteSessionTarget<H extends SessionTargetSess
 	workspace: { name: string; path: string },
 	sessions: SessionTargetSessionStore<H>,
 ): Promise<ResolvedSessionTargetWithManager<H>> {
-	const resolved = (
-		sessionManager: H,
-		selection: IrohRemoteSessionTargetSelection,
-		requestedSessionId?: string,
-	): ResolvedSessionTargetWithManager<H> => {
-		const sessionRef = sessionManager.getSessionRef();
-		return {
-			sessionId: sessionManager.getSessionId(),
-			...(sessionRef === undefined ? {} : { sessionRef }),
-			selection,
-			...(requestedSessionId === undefined ? {} : { requestedSessionId }),
-			workspaceName: workspace.name,
-			workspacePath: workspace.path,
-			sessionManager,
-		};
-	};
-
 	// Creating takes the new session's lock; its failures are mapped like an open's.
 	const create = async (sessionId?: string): Promise<H> => {
 		try {
@@ -153,14 +169,14 @@ export async function resolveIrohRemoteSessionTarget<H extends SessionTargetSess
 
 	const requestedSessionId = target.kind === "last" ? target.resumeSessionId : target.sessionId;
 	if (requestedSessionId === undefined) {
-		return resolved(await create(), "created");
+		return resolved(workspace, await create(), "created");
 	}
 
 	if (!isIrohRemoteSessionId(requestedSessionId)) {
 		if (target.kind === "session" || target.kind === "new") {
 			throw new IrohRemoteOutcomeError("session_unavailable", "session not found in workspace");
 		}
-		return resolved(await create(), "created_after_missing", requestedSessionId);
+		return resolved(workspace, await create(), "created_after_missing", requestedSessionId);
 	}
 
 	let existingSessionRef: SessionReference | undefined;
@@ -179,18 +195,27 @@ export async function resolveIrohRemoteSessionTarget<H extends SessionTargetSess
 			throw new IrohRemoteOutcomeError("session_unavailable", "session not found in workspace");
 		}
 		if (target.kind === "new") {
-			return resolved(await create(requestedSessionId), "created");
+			return resolved(workspace, await create(requestedSessionId), "created");
 		}
-		return resolved(await create(), "created_after_missing", requestedSessionId);
+		return resolved(workspace, await create(), "created_after_missing", requestedSessionId);
 	}
 
+	return openExistingSession(requestedSessionId, workspace, () => sessions.open(existingSessionRef), target.kind);
+}
+
+async function openExistingSession<H extends SessionTargetSessionHandle>(
+	requestedSessionId: string,
+	workspace: { name: string; path: string },
+	open: () => Promise<H>,
+	kind: IrohRemoteSessionTarget["kind"],
+): Promise<ResolvedSessionTargetWithManager<H>> {
 	let sessionManager: H | undefined;
 	try {
-		sessionManager = await sessions.open(existingSessionRef);
+		sessionManager = await open();
 		if (sessionManager.getSessionId() !== requestedSessionId) {
 			throw new Error("session identity changed while opening resume target");
 		}
-		return resolved(sessionManager, "resumed", target.kind === "new" ? undefined : requestedSessionId);
+		return resolved(workspace, sessionManager, "resumed", kind === "new" ? undefined : requestedSessionId);
 	} catch (error) {
 		// Lookup and open cannot be atomic across an arbitrary injected store. Fail
 		// closed if the target disappears, is replaced, or no longer claims the
