@@ -4,7 +4,11 @@ Adapted from Anthony Fu's Vitest skill; attribution and license are in the skill
 
 ## Choose a narrow seam
 
-Prefer an existing injected dependency or a spy on an owned object. Keep orchestration and state transitions real when those are the behavior under test. For coding-agent suite tests, use the faux provider and existing harness rather than mocking the session internals.
+Prefer an existing injected dependency or a spy on an owned object. Keep orchestration and state transitions real when those are the behavior under test. Mock only external boundaries (network, subprocesses, OS signals, clock) — never assert side effects hardcoded inside your own mock.
+
+For Volt tests, reuse `createHarness`, `createHostHarness`, `createTuiHarness`, `createDaemonHarness`, `createAssistantMessageEventStream()`, and `createTestExtensionsResult()` rather than mocking session/TUI internals, writing custom `MockAssistantStream` classes, or mutating `globalThis` via temp-file extension codegen.
+
+Never bypass constructors with `Object.create(*.prototype)` or reach into private methods/fields via `as any` casts; test through public APIs or extract a pure helper. Do not wrap assertions in `if (...) { expect(...) }` guards that silently pass when unmet — use `describe.skipIf(...)` or unconditional assertions.
 
 Give mocks concrete parameter and return types. `vi.mocked` is a TypeScript helper; it does not turn a real function into a runtime mock.
 
