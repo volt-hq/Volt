@@ -212,14 +212,13 @@ export class TuiSessions {
 
 	/** Continue in a new session from before the user message `entryId`. */
 	async fork(entryId: string): Promise<ForkOutcome> {
-		const accepted = await this.store.client.intent("fork", { entryId });
-		if (accepted.conversation === undefined || !(await this.store.showing(accepted.conversation))) {
-			return { moved: false };
-		}
-		const result = accepted.result;
+		const request = this.store.client.intent("fork", { entryId });
+		const conversation = await this.store.followMove(request);
+		if (conversation === undefined) return { moved: false };
+		const { result } = await request;
 		return {
 			moved: true,
-			conversation: accepted.conversation,
+			conversation,
 			text: result !== undefined && "text" in result ? result.text : "",
 		};
 	}
@@ -285,10 +284,7 @@ export class TuiSessions {
 		name: N,
 		input: IntentInput<N>,
 	): Promise<MoveOutcome> {
-		const accepted = await this.store.client.intent(name, input);
-		if (accepted.conversation === undefined || !(await this.store.showing(accepted.conversation))) {
-			return { moved: false };
-		}
-		return { moved: true, conversation: accepted.conversation };
+		const conversation = await this.store.followMove(this.store.client.intent(name, input));
+		return conversation === undefined ? { moved: false } : { moved: true, conversation };
 	}
 }

@@ -123,6 +123,8 @@ export class TuiStore {
 	private shownGeneration: string | undefined;
 	/** The conversation the client moves to, until its snapshot resets the store. */
 	private movingTo: string | undefined;
+	/** A session command's destination, from intent dispatch through the destination snapshot. */
+	private requested: Promise<string | undefined> | undefined;
 	private branchCache: { readonly state: ClientState; readonly branch: readonly ProjectedEntry[] } | undefined;
 	private transcriptCache:
 		| { readonly branch: readonly ProjectedEntry[]; readonly transcript: readonly ProjectedEntry[] }
@@ -161,6 +163,25 @@ export class TuiStore {
 	/** The conversation the client moves to, until its snapshot resets the store. */
 	get moving(): string | undefined {
 		return this.movingTo;
+	}
+
+	/** The move the user requested, even before the host ends the outgoing subscription. */
+	get requestedMove(): Promise<string | undefined> | undefined {
+		return this.requested;
+	}
+
+	/** Wait for a session command's destination. A cancelled move has no destination. */
+	async followMove(request: Promise<{ readonly conversation?: string }>): Promise<string | undefined> {
+		const move = request.then(async ({ conversation }) => {
+			if (conversation === undefined || !(await this.showing(conversation))) return undefined;
+			return conversation;
+		});
+		this.requested = move;
+		try {
+			return await move;
+		} finally {
+			if (this.requested === move) this.requested = undefined;
+		}
 	}
 
 	/** The live value under `key`, if any. */

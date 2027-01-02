@@ -15,28 +15,6 @@ vi.mock("../src/daemon/service-install.ts", async (importOriginal) => ({
 	isDaemonServiceInstalled: () => false,
 }));
 
-interface ConfiguredUpdateSourceForTest {
-	source: string;
-	scope: "user" | "project";
-	scripts: "never" | "allow";
-}
-
-interface PackageManagerInternals {
-	updateConfiguredSources(sources: ConfiguredUpdateSourceForTest[]): Promise<void>;
-}
-
-interface NpmSourceForTest {
-	type: "npm";
-	spec: string;
-	name: string;
-	version?: string;
-	pinned: boolean;
-}
-
-interface PackageManagerRemoveInternals {
-	uninstallNpm(source: NpmSourceForTest, scope: "user" | "project" | "temporary"): Promise<void>;
-}
-
 describe("package commands", () => {
 	let tempDir: string;
 	let agentDir: string;
@@ -326,10 +304,18 @@ describe("package commands", () => {
 
 	it("does not uninstall an inherited global package removed only by an active profile", async () => {
 		mkdirSync(join(projectDir, ".agents", "skills"), { recursive: true });
+		mkdirSync(join(agentDir, "npm"), { recursive: true });
+		const fakeNpmPath = join(tempDir, "fake-remove-npm.cjs");
+		const recordPath = join(tempDir, "remove-calls.json");
+		writeFileSync(
+			fakeNpmPath,
+			`const fs=require("node:fs");fs.writeFileSync(${JSON.stringify(recordPath)},JSON.stringify(process.argv.slice(2)));`,
+		);
 		writeFileSync(
 			join(agentDir, "settings.json"),
 			JSON.stringify(
 				{
+					npmCommand: [originalExecPath, fakeNpmPath],
 					packages: ["npm:@base/pkg"],
 					profiles: {
 						work: {},
@@ -339,9 +325,6 @@ describe("package commands", () => {
 				2,
 			),
 		);
-		const uninstallSpy = vi
-			.spyOn(DefaultPackageManager.prototype as unknown as PackageManagerRemoveInternals, "uninstallNpm")
-			.mockResolvedValue(undefined);
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -354,12 +337,11 @@ describe("package commands", () => {
 			};
 			expect(settings.packages).toEqual(["npm:@base/pkg"]);
 			expect(settings.profiles?.work?.packages).toEqual([]);
-			expect(uninstallSpy).not.toHaveBeenCalled();
+			expect(existsSync(recordPath)).toBe(false);
 			expect(logSpy.mock.calls.map(([message]) => String(message)).join("\n")).toContain("Removed npm:@base/pkg");
 			expect(errorSpy).not.toHaveBeenCalled();
 			expect(process.exitCode).toBeUndefined();
 		} finally {
-			uninstallSpy.mockRestore();
 			logSpy.mockRestore();
 			errorSpy.mockRestore();
 		}
@@ -394,10 +376,20 @@ describe("package commands", () => {
 		{ name: "trailing --profile", args: ["update", "--extensions", "--profile", "work"] },
 		{ name: "leading --profile", args: ["--profile", "work", "update", "--extensions"] },
 	])("applies $name to package command settings", async ({ args, envProfile }) => {
+		const fakeNpmPath = join(tempDir, "fake-profile-update-npm.cjs");
+		const recordPath = join(tempDir, "profile-update-calls.json");
+		writeFileSync(
+			fakeNpmPath,
+			`const fs=require("node:fs");
+const calls=fs.existsSync(${JSON.stringify(recordPath)})?JSON.parse(fs.readFileSync(${JSON.stringify(recordPath)},"utf-8")):[];
+calls.push(process.argv.slice(2));
+fs.writeFileSync(${JSON.stringify(recordPath)},JSON.stringify(calls));`,
+		);
 		writeFileSync(
 			join(agentDir, "settings.json"),
 			JSON.stringify(
 				{
+					npmCommand: [originalExecPath, fakeNpmPath],
 					packages: ["npm:@base/pkg"],
 					profiles: {
 						work: {
@@ -412,22 +404,23 @@ describe("package commands", () => {
 		if (envProfile !== undefined) {
 			process.env.VOLT_PROFILE = envProfile;
 		}
-		const updateConfiguredSourcesSpy = vi
-			.spyOn(DefaultPackageManager.prototype as unknown as PackageManagerInternals, "updateConfiguredSources")
-			.mockResolvedValue(undefined);
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
 		try {
 			await expect(main(args)).resolves.toBeUndefined();
 
-			expect(updateConfiguredSourcesSpy).toHaveBeenCalledWith([
-				{ source: "npm:@profile/pkg", scope: "user", scripts: "allow" },
-			]);
+			const recordedCalls = JSON.parse(readFileSync(recordPath, "utf-8")) as string[][];
+			expect(recordedCalls).toHaveLength(1);
+			expect(recordedCalls[0]).toContain("install");
+			expect(recordedCalls[0]).toContain("@profile/pkg@latest");
+			expect(recordedCalls[0]).not.toContain("@base/pkg");
+			expect(recordedCalls[0]).not.toContain("@base/pkg@latest");
+			expect(recordedCalls[0]).toContain(join(agentDir, "npm"));
+			expect(recordedCalls[0]).not.toContain("--ignore-scripts");
 			expect(errorSpy).not.toHaveBeenCalled();
 			expect(process.exitCode).toBeUndefined();
 		} finally {
-			updateConfiguredSourcesSpy.mockRestore();
 			logSpy.mockRestore();
 			errorSpy.mockRestore();
 		}
