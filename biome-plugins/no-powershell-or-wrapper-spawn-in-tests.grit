@@ -1,0 +1,39 @@
+language js
+
+// Spawning PowerShell or the volt-test shell wrapper scripts (`volt-test.ps1`,
+// `volt-test.sh`, `volt-test.bat`) inside Vitest shards cold-boots PowerShell
+// CLR / shell wrappers under CI worker contention and causes Windows ETIMEDOUT
+// flakes.
+//
+// Invoke `process.execPath` directly for process-boundary checks, or test the
+// wrapper scripts once in `scripts/source-launchers.test.mjs`.
+or {
+	`spawnSync($args)`,
+	`execFileSync($args)`,
+	`spawn($args)`,
+	`execFile($args)`
+} where {
+	or {
+		{
+			$args <: some `[$items]`,
+			$items <: some $item where {
+				$item <: or {
+					`"volt-test.ps1"`,
+					`"volt-test.sh"`,
+					`"volt-test.bat"`
+				}
+			},
+			register_diagnostic(
+				span=$item,
+				message="Avoid spawning volt-test wrapper scripts inside Vitest tests; invoke process.execPath directly or test wrapper scripts in scripts/source-launchers.test.mjs."
+			)
+		},
+		{
+			$args <: some or { `"powershell.exe"`, `"powershell"`, `"pwsh"` } as $cmd,
+			register_diagnostic(
+				span=$cmd,
+				message="Avoid spawning PowerShell inside Vitest tests (slow CLR cold start flakes on Windows CI); invoke process.execPath directly or put launcher checks in scripts/source-launchers.test.mjs."
+			)
+		}
+	}
+}
