@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	listBaseBranches,
 	MAX_PULL_REQUEST_NUMBER,
@@ -22,6 +22,9 @@ const IDENTITY = {
 /** The fixture and the reviews run many Git processes, which are slow to start on Windows. */
 const TIMEOUT = 120_000;
 
+let seedRoot: string;
+let seedRepo: string;
+let seedRemote: string;
 let harness: Harness;
 let remote: string;
 /** One commit for each branch, so that the base commit of a review shows which one it used. */
@@ -55,9 +58,9 @@ function repositoryGit(...args: string[]): string {
 	return git(harness.tempDir, args);
 }
 
-function setRefs(refs: Record<string, string>): void {
+function setRefs(cwd: string, refs: Record<string, string>): void {
 	const lines = Object.entries(refs).map(([ref, commit]) => `create ${ref} ${commit}\n`);
-	git(harness.tempDir, ["update-ref", "--stdin"], lines.join(""));
+	git(cwd, ["update-ref", "--stdin"], lines.join(""));
 }
 
 function resolve(target: ReviewTarget): ReturnType<typeof resolveReviewSnapshot> {
@@ -90,17 +93,21 @@ async function expectStopped(base: string, message: string): Promise<void> {
 	}
 }
 
-beforeEach(async () => {
-	harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	remote = mkdtempSync(join(tmpdir(), "volt-review-remote-"));
-	git(remote, ["init", "--bare", "--initial-branch=main"]);
+beforeAll(() => {
+	seedRoot = mkdtempSync(join(tmpdir(), "volt-review-1571-seed-"));
+	seedRemote = join(seedRoot, "remote.git");
+	seedRepo = join(seedRoot, "workspace");
+	mkdirSync(seedRemote);
+	mkdirSync(seedRepo);
+	const seedGit = (...args: string[]): string => git(seedRepo, args);
 
-	repositoryGit("init", "--initial-branch=main");
-	writeFileSync(join(harness.tempDir, "tracked.txt"), "before\n");
-	repositoryGit("add", "tracked.txt");
-	const tree = repositoryGit("write-tree");
-	const root = repositoryGit("commit-tree", tree, "-m", "root");
-	const commit = (name: string): string => repositoryGit("commit-tree", tree, "-p", root, "-m", name);
+	git(seedRemote, ["init", "--bare", "--initial-branch=main"]);
+	seedGit("init", "--initial-branch=main");
+	writeFileSync(join(seedRepo, "tracked.txt"), "before\n");
+	seedGit("add", "tracked.txt");
+	const tree = seedGit("write-tree");
+	const root = seedGit("commit-tree", tree, "-m", "root");
+	const commit = (name: string): string => seedGit("commit-tree", tree, "-p", root, "-m", name);
 	commits = {
 		main: commit("main"),
 		mainOnRemote: commit("main on the remote"),
@@ -116,22 +123,22 @@ beforeEach(async () => {
 		left: commit("left"),
 	};
 	// No offered name is HEAD: it is detached on a change of its own.
-	writeFileSync(join(harness.tempDir, "tracked.txt"), "after\n");
-	repositoryGit("add", "tracked.txt");
-	const head = repositoryGit("commit-tree", repositoryGit("write-tree"), "-p", root, "-m", "change");
-	repositoryGit("update-ref", "--no-deref", "HEAD", head);
+	writeFileSync(join(seedRepo, "tracked.txt"), "after\n");
+	seedGit("add", "tracked.txt");
+	const head = seedGit("commit-tree", seedGit("write-tree"), "-p", root, "-m", "change");
+	seedGit("update-ref", "--no-deref", "HEAD", head);
 
-	repositoryGit(
+	seedGit(
 		"push",
-		remote,
+		seedRemote,
 		`${commits.mainOnRemote}:refs/heads/main`,
 		`${commits.v2OnRemote}:refs/heads/v2.0`,
 		`${commits.kept}:refs/heads/kept`,
 		`${commits.pruned}:refs/heads/pruned`,
 		`${commits.gone}:refs/heads/gone`,
 	);
-	repositoryGit("remote", "add", "origin", remote);
-	setRefs({
+	seedGit("remote", "add", "origin", seedRemote);
+	setRefs(seedRepo, {
 		"refs/heads/main": commits.main,
 		"refs/remotes/origin/main": commits.main,
 		"refs/heads/v1.0": commits.v1,
@@ -147,10 +154,27 @@ beforeEach(async () => {
 		"refs/remotes/old/left": commits.left,
 	});
 	for (const branch of ["main", "v2.0", "kept", "pruned"]) {
-		repositoryGit("config", `branch.${branch}.remote`, "origin");
-		repositoryGit("config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+		seedGit("config", `branch.${branch}.remote`, "origin");
+		seedGit("config", `branch.${branch}.merge`, `refs/heads/${branch}`);
 	}
-	for (const branch of ["kept", "pruned", "gone"]) git(remote, ["update-ref", "-d", `refs/heads/${branch}`]);
+	for (const branch of ["kept", "pruned", "gone"]) git(seedRemote, ["update-ref", "-d", `refs/heads/${branch}`]);
+}, TIMEOUT);
+
+afterAll(() => {
+	if (seedRoot) rmSync(seedRoot, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+	harness = await createHarness({ settings: { lsp: { enabled: false } } });
+	remote = mkdtempSync(join(tmpdir(), "volt-review-remote-"));
+	cpSync(seedRemote, remote, { recursive: true, force: false, errorOnExist: true });
+	cpSync(join(seedRepo, ".git"), join(harness.tempDir, ".git"), {
+		recursive: true,
+		force: false,
+		errorOnExist: true,
+	});
+	copyFileSync(join(seedRepo, "tracked.txt"), join(harness.tempDir, "tracked.txt"));
+	repositoryGit("remote", "set-url", "origin", remote);
 }, TIMEOUT);
 
 afterEach(async () => {

@@ -10,7 +10,8 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -198,10 +199,10 @@ describe("review passes as observed children", () => {
 
 	/** A conversation over a Git repository with an uncommitted change, and a local client of it. */
 	async function setup() {
+		const repo = mkdtempSync(join(tmpdir(), "volt-review-passes-"));
+		cleanups.push(() => rm(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 		const harness = await createHostHarness({ whenUnattached: "keep" });
 		cleanups.push(() => harness.cleanup());
-		const repo = mkdtempSync(join(tmpdir(), "volt-review-passes-"));
-		cleanups.push(() => rmSync(repo, { recursive: true, force: true }));
 		git(repo, "init", "--initial-branch=main");
 		git(repo, "config", "user.email", "test@example.com");
 		git(repo, "config", "user.name", "Test");
