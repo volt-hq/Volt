@@ -426,9 +426,15 @@ describe("starting a review on the built-in pipeline", () => {
 				start: async (
 					_kind: string,
 					_input: unknown,
-					execute: (ctx: { signal: AbortSignal; progress: () => void }) => Promise<unknown>,
+					execute: (ctx: {
+						signal: AbortSignal;
+						progress: () => void;
+						checkpoint: () => void;
+					}) => Promise<unknown>,
 				) => {
-					ended.push(await execute({ signal: new AbortController().signal, progress: () => {} }));
+					ended.push(
+						await execute({ signal: new AbortController().signal, progress: () => {}, checkpoint: () => {} }),
+					);
 				},
 			},
 		};

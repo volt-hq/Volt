@@ -29,6 +29,7 @@ import {
 	type RenderFrame,
 	SelectList,
 	STATE_GLYPHS,
+	sanitizeText,
 	sliceRenderFrame,
 	truncateToWidth,
 	visibleWidth,
@@ -39,7 +40,6 @@ import {
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
 import { isCorrectableRejection } from "../../../core/tool-rejection.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
-import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
 import { assistantFailureText } from "./assistant-message.ts";
 import { keyBracketButton, keyDisplayText, pillHoverStyle, primaryKeyText } from "./keybinding-hints.ts";
@@ -122,11 +122,11 @@ export interface WorkInspectorOptions {
 	title?: string;
 }
 
-const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const BIDI_CHARACTERS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
-/** Work text stays literal: no terminal controls or bidi overrides; tabs become spaces. */
+/** Work text stays literal: no terminal controls, lone surrogates, or bidi overrides; tabs become spaces. */
 export function workDisplayText(text: string): string {
-	return stripAnsi(text).replace(/\r\n?/g, "\n").replace(CONTROL_CHARACTERS, "").replace(/\t/g, "   ");
+	return sanitizeText(text.toWellFormed().replace(/\r\n?|[\u2028\u2029]/g, "\n")).replace(BIDI_CHARACTERS, "");
 }
 
 /** Why the displayed tail lacks earlier output, if it does. */
@@ -299,7 +299,7 @@ export function workToCancel(items: readonly WorkItemView[], workId: string): Wo
 }
 
 /** The progress an item reports: its live value's while it runs here, else its latest checkpoint's. */
-function progressOf(view: WorkItemView): { progress?: ClientWorkItem["progress"]; detail?: UiNode } {
+export function workProgress(view: WorkItemView): { progress?: ClientWorkItem["progress"]; detail?: UiNode } {
 	if (view.live) {
 		return {
 			...(view.live.progress === undefined ? {} : { progress: view.live.progress }),
@@ -314,7 +314,7 @@ function progressOf(view: WorkItemView): { progress?: ClientWorkItem["progress"]
 
 /** An item's progress and kind detail as `UiNode` data. */
 export function workProgressNodes(view: WorkItemView): UiNode[] {
-	const { progress, detail } = progressOf(view);
+	const { progress, detail } = workProgress(view);
 	const nodes: UiNode[] = [];
 	if (progress?.text) nodes.push({ type: "text", key: "work:progress-text", text: progress.text, token: "muted" });
 	if (progress?.value !== undefined) {
@@ -969,7 +969,7 @@ export class WorkInspector implements Component {
 	private summaryLines(view: WorkItemView, width: number): string[] {
 		const { item } = view;
 		const lines: string[] = [];
-		const progress = progressOf(view).progress;
+		const progress = workProgress(view).progress;
 		if (item.outcome === undefined && progress?.text) {
 			for (const line of wrapTextWithAnsi(theme.fg("muted", workDisplayText(progress.text)), width))
 				lines.push(line);

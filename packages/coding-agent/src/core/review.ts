@@ -36,7 +36,12 @@ import type { PrReviewPlacement } from "./pr-review-placement.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { ReviewPasses } from "./review-passes.ts";
 import { reviewPathFromUtf8 } from "./review-path.ts";
-import { reviewUsageDetail, STATIC_REVIEW_LIMITATION } from "./review-presentation.ts";
+import {
+	type ReviewStage,
+	reviewProgressSteps,
+	reviewUsageDetail,
+	STATIC_REVIEW_LIMITATION,
+} from "./review-presentation.ts";
 import { createReviewPrivateDiagnostics, type ReviewPrivateDiagnostics } from "./review-private-diagnostics.ts";
 import { type ProbeAdmission, prepareProbeAdmission } from "./review-probe/admission.ts";
 import { ProbeRun } from "./review-probe/run.ts";
@@ -2428,17 +2433,26 @@ async function executePreparedReview(
 			throw new Error("Review accounting source changed");
 	};
 	let stage = `Reviewing ${reviewWorkTarget(prepared.resolution)}`;
+	// The stages beside it. The snapshot stays the active one, through the checkout's setup, until the first pass.
+	let at: ReviewStage = "snapshot";
+	let steps = reviewProgressSteps(at);
+	let presented = false;
 	// Accounting reaches clients as the work's detail: live as it changes, durable once per pass. A
 	// changed source stops further inference; the run's record could no longer be written.
 	const accounting = new ReviewUsageCollector(async (usage) => {
 		assertSource();
-		work?.progress({ text: stage }, reviewUsageDetail(usage));
+		work?.progress({ text: stage, steps }, reviewUsageDetail(usage));
 	});
 	const report = (text: string, durable: boolean): void => {
 		if (!work) return;
 		const detail = reviewUsageDetail(accounting.snapshot());
-		if (durable) work.checkpoint({ text }, detail);
-		else work.progress({ text }, detail);
+		if (durable) work.checkpoint({ text, steps }, detail);
+		else work.progress({ text, steps }, detail);
+	};
+	/** The review failed in the stage it is in. */
+	const reportFailure = (): void => {
+		steps = reviewProgressSteps(at, { failed: true });
+		report(stage, true);
 	};
 	report(stage, false);
 	const verifyCheckout = async (): Promise<void> => {
@@ -2460,6 +2474,7 @@ async function executePreparedReview(
 			// A revoked run takes runReview's aborted path for cleanup and terminal accounting.
 			if (!probe || probe.current()) {
 				await prepared.resolution.dispose();
+				if (!options.signal?.aborted) reportFailure();
 				throw error;
 			}
 		}
@@ -2490,6 +2505,9 @@ async function executePreparedReview(
 			onPass: (pass, round) => {
 				stage =
 					reviewPassStage(pass, round) + (options.streamlined && pass === "verification" ? " (streamlined)" : "");
+				presented ||= pass === "presentation";
+				at = pass === "presentation" ? "report" : pass;
+				steps = reviewProgressSteps(at);
 				report(stage, true);
 			},
 			onSessionEvent: (event) => {
@@ -2547,8 +2565,10 @@ async function executePreparedReview(
 			options.sanitizeRemoteErrors || prepared.resolution.codeHostContext ? publicErrorMessage : diagnostic;
 		const record = createReviewRunRecord({ ...terminal, status: "failed", errorMessage: publicErrorMessage });
 		if (!(await persist(record))) return cancel();
+		reportFailure();
 		return { status: "failed", errorMessage, record };
 	}
+	steps = reviewProgressSteps("finished", { presented });
 	report("Finalizing verified findings", false);
 	const record = createReviewRunRecord({
 		...terminal,

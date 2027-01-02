@@ -2548,6 +2548,23 @@ export class SettingsManager {
 		return { command, ...(bounded ? { timeoutMs } : {}) };
 	}
 
+	/**
+	 * Set the command of `reviewSetup`, keeping the time limit saved beside it; no command removes the setting.
+	 * Refuses a command `getReviewSetup` would not return.
+	 */
+	setReviewSetup(command: string | undefined): void {
+		const trimmed = command?.trim() ?? "";
+		if (trimmed.length > REVIEW_SETUP_COMMAND_MAX_CHARS) {
+			throw new Error(`The command is longer than ${REVIEW_SETUP_COMMAND_MAX_CHARS} characters`);
+		}
+		this.updateGlobalSettings("reviewSetup", (settings) => {
+			const saved = settings.reviewSetup;
+			const timeoutMs = typeof saved === "object" && saved !== null ? saved.timeoutMs : undefined;
+			settings.reviewSetup =
+				trimmed === "" ? undefined : { command: trimmed, ...(timeoutMs === undefined ? {} : { timeoutMs }) };
+		});
+	}
+
 	setReviewTools(toolNames: string[] | undefined): void {
 		this.updateGlobalSettings("reviewTools", (settings) => {
 			const normalized = toolNames?.map((tool) => tool.trim()).filter(Boolean) ?? [];

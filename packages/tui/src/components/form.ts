@@ -10,6 +10,12 @@ import { ActionBar, type ActionItem } from "./action-bar.ts";
 import { Input } from "./input.ts";
 import { selectionMarker } from "./view-utils.ts";
 
+const FORM_STRIP_CHARS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\r\n\u2028\u2029]/g;
+
+function sanitizeFormInput(value: string): string {
+	return sanitizeText(value.toWellFormed()).replace(FORM_STRIP_CHARS, "");
+}
+
 interface FormFieldBase {
 	id: string;
 	label: string;
@@ -100,7 +106,7 @@ function matchingOptions(field: EnumFormField, query: string): EnumFormOption[] 
 
 function createFieldState(field: FormField): FieldState {
 	const input = new Input();
-	if (field.kind === "string") input.setValue(field.value ?? "");
+	if (field.kind === "string") input.setValue(sanitizeFormInput(field.value ?? ""));
 	if (field.kind === "integer") input.setValue(field.value === undefined ? "" : String(field.value));
 	return {
 		field,
@@ -187,9 +193,20 @@ export class Form implements Component, Focusable, FocusScope {
 		const activeId = this.states[previousIndex]?.field.id;
 		const previous = new Map(this.states.map((state) => [state.field.id, state]));
 		this.props = props;
+		if (props.fields.length === 0) {
+			this.showValidation = false;
+			this.externalErrors = {};
+		}
 		this.states = props.fields.map((field) => {
 			const state = previous.get(field.id);
-			if (!state || state.field.kind !== field.kind || state.field.value !== field.value) {
+			if (
+				!state ||
+				state.field.kind !== field.kind ||
+				state.field.value !== field.value ||
+				(field.kind === "enum" &&
+					state.selected !== undefined &&
+					!field.options.some((option) => option.value === state.selected))
+			) {
 				return createFieldState(field);
 			}
 			state.field = field;
@@ -197,7 +214,8 @@ export class Form implements Component, Focusable, FocusScope {
 		});
 		this.actionBar.setProps({ actions: this.actions() });
 		const nextIndex = this.states.findIndex((state) => state.field.id === activeId);
-		if (activeId === undefined) this.activeIndex = this.states.length;
+		if (previous.size === 0 && this.states.length > 0) this.activeIndex = 0;
+		else if (activeId === undefined) this.activeIndex = this.states.length;
 		else this.activeIndex = nextIndex === -1 ? Math.min(previousIndex, this.states.length) : nextIndex;
 		this.syncFocus();
 	}
@@ -254,6 +272,18 @@ export class Form implements Component, Focusable, FocusScope {
 		return true;
 	}
 
+	/** The row of the focused field, or of the actions, in the frame `render` returns, for a host that scrolls the form. */
+	getFocusedRow(): number {
+		const errors = this.shownErrors();
+		let row = 0;
+		for (const [index, state] of this.states.entries()) {
+			if (index === this.activeIndex) return row;
+			// Only the focused field draws its description, so a field above it is one row, or two with an error.
+			row += errors[state.field.id] === undefined ? 1 : 2;
+		}
+		return row + 1;
+	}
+
 	moveFocus(direction: FocusDirection): boolean {
 		const next = this.activeIndex + direction;
 		if (next < 0 || next > this.states.length) return false;
@@ -298,7 +328,7 @@ export class Form implements Component, Focusable, FocusScope {
 	}
 
 	render(width: number): RenderFrame {
-		const errors = { ...this.externalErrors, ...(this.showValidation ? this.validate() : {}) };
+		const errors = this.shownErrors();
 		const labelWidth = Math.min(
 			this.states.reduce((max, state) => Math.max(max, visibleWidth(this.labelText(state.field))), 0) + 2,
 			Math.max(2, Math.floor(width * 0.4)),
@@ -320,7 +350,7 @@ export class Form implements Component, Focusable, FocusScope {
 			);
 			const error = errors[state.field.id];
 			if (error !== undefined) {
-				lines.push(truncateToWidth(indent + this.theme.error(sanitizeText(error)), width, "…"));
+				lines.push(truncateToWidth(indent + this.theme.error(sanitizeFormInput(error)), width, "…"));
 			}
 			if (active && state.field.description !== undefined) {
 				for (const line of wrapStyledText(state.field.description, valueWidth, this.theme, "muted")) {
@@ -329,6 +359,10 @@ export class Form implements Component, Focusable, FocusScope {
 			}
 		}
 		return concatRenderFrames([createRenderFrame(lines), createRenderFrame([""]), this.actionBar.render(width)]);
+	}
+
+	private shownErrors(): FormErrors {
+		return { ...this.externalErrors, ...(this.showValidation ? this.validate() : {}) };
 	}
 
 	private actions(): ActionItem[] {
@@ -340,7 +374,7 @@ export class Form implements Component, Focusable, FocusScope {
 
 	private labelText(field: FormField): string {
 		const required = field.kind !== "boolean" && field.required === true;
-		return sanitizeText(field.label).replace(/\n/g, " ") + (required ? "*" : "");
+		return sanitizeFormInput(field.label.replace(/\r\n?|[\u2028\u2029]/g, " ")) + (required ? "*" : "");
 	}
 
 	private renderValue(state: FieldState, active: boolean, width: number): string {
@@ -351,7 +385,7 @@ export class Form implements Component, Focusable, FocusScope {
 		}
 		if (field.kind === "enum") {
 			const option = field.options.find((candidate) => candidate.value === state.selected);
-			const text = option ? sanitizeText(option.label ?? option.value) : "—";
+			const text = option ? sanitizeFormInput(option.label ?? option.value) : "—";
 			const display = active ? `‹ ${text} ›` : text;
 			const truncated = truncateToWidth(display, width, "…");
 			const styled = option ? (active ? this.theme.accent(truncated) : truncated) : this.theme.muted(truncated);
@@ -365,9 +399,9 @@ export class Form implements Component, Focusable, FocusScope {
 			return sliceByColumn(line, 2, width, true);
 		}
 		const value = state.input.getValue();
-		if (value.length > 0) return truncateToWidth(sanitizeText(value), width, "…");
+		if (value.length > 0) return truncateToWidth(sanitizeFormInput(value), width, "…");
 		const placeholder = field.kind === "string" ? (field.placeholder ?? "") : "";
-		return this.theme.muted(truncateToWidth(sanitizeText(placeholder), width, "…"));
+		return this.theme.muted(truncateToWidth(sanitizeFormInput(placeholder), width, "…"));
 	}
 
 	private editField(state: FieldState, data: string): void {
@@ -376,6 +410,9 @@ export class Form implements Component, Focusable, FocusScope {
 		const before = this.valueKey(state);
 		if (field.kind === "string" || field.kind === "integer") {
 			state.input.handleInput(data);
+			const raw = state.input.getValue();
+			const clean = sanitizeFormInput(raw);
+			if (clean !== raw) state.input.setValue(clean);
 		} else if (field.kind === "boolean") {
 			if (
 				keybindings.matches(data, "tui.select.toggle") ||
@@ -393,7 +430,10 @@ export class Form implements Component, Focusable, FocusScope {
 				if (state.query !== "") this.search(state, field, [...state.query].slice(0, -1).join(""));
 			} else {
 				const typed = typedText(data);
-				if (typed !== undefined) this.search(state, field, state.query + typed);
+				if (typed !== undefined) {
+					const clean = sanitizeFormInput(typed);
+					if (clean !== "") this.search(state, field, state.query + clean);
+				}
 			}
 			// With a search, left/right step through its matches.
 			const pool = state.query === "" ? field.options : matchingOptions(field, state.query);
@@ -423,7 +463,7 @@ export class Form implements Component, Focusable, FocusScope {
 		if (query === "") return field.options.length > SEARCH_HINT_OPTIONS ? "  type to search" : "";
 		const count = matchingOptions(field, query).length;
 		const matches = count === 0 ? "no match" : `${count} ${count === 1 ? "match" : "matches"}`;
-		return `  ${sanitizeText(query)} · ${matches}`;
+		return `  ${sanitizeFormInput(query)} · ${matches}`;
 	}
 
 	private valueKey(state: FieldState): string {

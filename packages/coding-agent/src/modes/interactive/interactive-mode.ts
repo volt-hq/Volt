@@ -30,8 +30,6 @@ import {
 	type HostRequest,
 	type HostResponse,
 	type HostSettingsValues,
-	type IntentInput,
-	type IntentOption,
 	type LiveValue,
 	type ProjectedEntry,
 	type QueryResult,
@@ -41,7 +39,6 @@ import {
 	type RpcCatalogModel,
 	type RpcReviewEngine,
 	type ScopedModel,
-	type UiNodeFormField,
 	type UiNodeStyledText,
 	type WithdrawnInput,
 } from "@hansjm10/volt-protocol";
@@ -79,7 +76,6 @@ import {
 	probeImageBytes,
 	renderStyledText,
 	Spacer,
-	sanitizeText,
 	setKeybindings,
 	styledTextToPlain,
 	Text,
@@ -100,23 +96,14 @@ import {
 import { answerHostPrompt, type HostPromptDialogs, type HostPromptOutcome } from "../../client/host-prompt.ts";
 import {
 	completeIntentCommand,
-	formatIntentCommand,
 	type IntentCommand,
-	type IntentCommandInput,
-	type IntentCommandValue,
 	intentCommandFlagValue,
-	intentCommandForm,
-	intentCommandFormInput,
 	parseIntentCommand,
-	readCommandHints,
 } from "../../client/intent-command.ts";
 import {
 	findReviewEngine,
-	modelFieldOptions,
 	type ReviewEngineStart,
 	reviewEngineInput,
-	reviewEngineModelFields,
-	reviewEngineParameterNames,
 	reviewEngineWord,
 	reviewEngineWords,
 	STANDARD_ENGINE_WORD,
@@ -246,14 +233,20 @@ import {
 } from "./components/plan-status.ts";
 import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
-import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
+import { ReviewScreenComponent } from "./components/review-screen.ts";
+import { HostReviewBackend, omittedReviewToolsWarning } from "./components/review-screen-backend.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import {
 	OTHER_FOLDER_DELETE_REFUSAL,
 	SessionSelectorComponent,
 	type SessionSelectorItem,
 } from "./components/session-selector.ts";
-import { type SettingsConfig, type SettingsEdit, SettingsSelectorComponent } from "./components/settings-selector.ts";
+import {
+	type SettingsConfig,
+	type SettingsEdit,
+	SettingsSelectorComponent,
+	type SettingsStart,
+} from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { SubagentPicker, WorkEditorContainer } from "./components/subagent-picker.ts";
 import { ThinkingLevelPicker } from "./components/thinking-level-picker.ts";
@@ -446,19 +439,6 @@ const TUI_REQUEST_TIMEOUT_MS = 2_147_483_647;
 const PANEL_SIDEBAR_COLUMNS = 40;
 /** Narrowest terminal that shows the panel sidebar; narrower ones show sidebar panels above the editor. */
 const PANEL_SIDEBAR_MIN_TERMINAL_COLUMNS = 100;
-
-/** The review options the `/review` launcher remembers besides an engine's own: focus and scope follow the target. */
-const REMEMBERED_REVIEW_OPTIONS: readonly string[] = ["effort", "includeOptional", "scopeMode"];
-/** The launcher's review model option that leaves `reviewModel` unset: reviews use the conversation's model. */
-const SESSION_MODEL_OPTION = "session";
-/** The launcher's verifier model option that leaves `reviewVerifierModel` unset: reviews verify with the review model. */
-const REVIEW_MODEL_OPTION = "review";
-
-/** The review models the host's settings name; null where a review falls back. */
-interface ReviewModels {
-	readonly reviewModel: string | null;
-	readonly reviewVerifierModel: string | null;
-}
 
 /** Local wall-clock time, e.g. "3:42 PM". */
 function formatClockTime(ms: number): string {
@@ -1076,10 +1056,8 @@ export class InteractiveMode {
 	private lastEscapeTime = 0;
 	private changelogMarkdown: string | undefined = undefined;
 	private startupNoticesShown = false;
-	/** The review engines the host offered the last time they were read, by the client that read them. */
-	private reviewEnginesRead:
-		| { readonly client: object; readonly at: number; readonly engines: Promise<RpcReviewEngine[]> }
-		| undefined;
+	/** What `/review` reads from the host and does there, for the command line and the Review screen alike. */
+	private readonly reviewBackend: HostReviewBackend;
 
 	// Status line tracking (for mutating immediately-sequential status updates)
 	private lastStatusSpacer: Spacer | undefined = undefined;
@@ -1262,10 +1240,19 @@ export class InteractiveMode {
 	private settingsGeneration = 0;
 	private settingsModel: ClientState["model"] = null;
 	private settingsView:
-		| { selector: SettingsSelectorComponent; themes: string[]; dismiss(): void; retired: boolean }
+		| {
+				selector: SettingsSelectorComponent;
+				themes: string[];
+				dismiss(): void;
+				retired: boolean;
+				/** Settles once the selector closed. */
+				closed: Promise<void>;
+		  }
 		| undefined;
 	private settingsCheck: SettingsCheck | undefined;
 	private settingsUnverified = false;
+	/** The Review screen while it is open. Retired, its conversation is gone and it closes once no view covers it. */
+	private reviewScreen: { screen: ReviewScreenComponent; dismiss(): void; retired: boolean } | undefined;
 	private pendingWarningWrite: { inScope(): boolean; write: Promise<void> } | undefined;
 	/** Only a newer edit of the same setting supersedes a pending choice or its feedback, not reopening. */
 	private readonly latestSettingsEdits = new Map<string, symbol>();
@@ -1336,6 +1323,13 @@ export class InteractiveMode {
 		this.pendingMessagesContainer.addChild(this.queueContainer);
 		this.statusContainer = new Container();
 		this.work = new ConversationWork({ client: () => this.store.client, holder: this.store });
+		this.reviewBackend = new HostReviewBackend({
+			client: () => this.store.client,
+			intents: () => this.input.catalog.intents,
+			reloadIntents: () => this.input.load(),
+			work: this.work,
+			settings: () => this.settingsManager,
+		});
 		this.workStatus = new WorkStatus(() => this.work, { terminalRows: () => this.ui.terminal.rows });
 		this.planStatusContainer = new Container();
 		this.planDetailsContainer = new Container();
@@ -1601,19 +1595,19 @@ export class InteractiveMode {
 			reviewSlashCommand.getArgumentCompletions = async (prefix: string): Promise<AutocompleteItem[] | null> => {
 				let command: IntentCommand | undefined;
 				try {
-					command = this.readReviewCommand();
+					command = this.reviewBackend.readCommand();
 				} catch {
 					return null;
 				}
 				if (!command) return null;
 				const named = this.reviewEngineCommand(
 					command,
-					await this.loadReviewEngines(),
+					await this.reviewBackend.engines(),
 					prefix,
 					this.settingsManager.getReviewEngine(),
 				);
 				const completions = await completeIntentCommand(named.command, prefix, (field, text) =>
-					this.reviewCompletions(field, text),
+					this.reviewBackend.completions(field, text),
 				);
 				if (completions.length === 0) return null;
 				return completions.map((completion) => ({
@@ -1871,6 +1865,7 @@ export class InteractiveMode {
 					this.showHostWait({ reconnect: undefined });
 					// The resumed log need not include a snapshot or replay missed catalog notifications.
 					this.refreshSettings("reconnect");
+					this.reviewScreen?.screen.onReconnected();
 					void this.followReopenedFolder();
 				},
 				onMoveFailed: (error) => {
@@ -2687,6 +2682,18 @@ export class InteractiveMode {
 		if (this.activeView.regularComponents.includes(view.selector)) view.dismiss();
 	}
 
+	/**
+	 * Close the Review screen: the conversation whose reviews it shows is gone. A view that covers it, such as the
+	 * settings it opened, keeps the keyboard and dismisses the retired screen on return.
+	 */
+	private retireReviewScreen(): void {
+		const view = this.reviewScreen;
+		if (!view || view.retired) return;
+		view.retired = true;
+		view.screen.dispose();
+		if (this.activeView.regularComponents.includes(view.screen)) view.dismiss();
+	}
+
 	/** A newer check takes over the wait as well as the result; an old connection may never answer. */
 	private refreshSettings(reason: SettingsCheck["reason"]): void {
 		// Don't install a selector built from a catalog request made before a reload or lost connection.
@@ -2717,7 +2724,11 @@ export class InteractiveMode {
 		if (!scope && check.reason !== "settings") this.retireSettings();
 		const changed = scope !== undefined && (await this.followSettings(scope, check));
 		const { reason } = check;
-		if (this.settingsCheck !== check || reason === "settings") return;
+		if (this.settingsCheck !== check) return;
+		if (reason === "settings") {
+			this.reviewScreen?.screen.reloadSettings();
+			return;
+		}
 		if (changed) this.applyRuntimeSettings();
 		// A settings-only change (e.g. a remembered default profile) may have no subsequent reload.
 		const resources = await (readingResources ?? readResources());
@@ -2728,11 +2739,15 @@ export class InteractiveMode {
 			this.registerThemes();
 			this.applyConfiguredTheme();
 			if (resources !== undefined) this.showLoadReports("move");
+			this.reviewScreen?.screen.reloadSettings();
 			this.ui.requestRender();
 			return;
 		}
 		if (!changed && reason === "resources") await this.settingsManager.reload();
 		if (this.settingsCheck !== check) return;
+		if (changed || reason === "resources" || reason === "reconnect") {
+			this.reviewScreen?.screen.reloadSettings();
+		}
 		this.keybindings.reload();
 		this.registerThemes();
 		// The registry can announce the profile before the reload discovers its actual themes.
@@ -2771,6 +2786,7 @@ export class InteractiveMode {
 			) {
 				// Also reject a command still waiting for the display settings, before it has read the model.
 				this.settingsOpening++;
+				if (change.type === "reset" && !change.sameLog) this.retireReviewScreen();
 				this.retireSettings();
 			}
 		}
@@ -2826,6 +2842,7 @@ export class InteractiveMode {
 				}
 				return;
 			case "ended":
+				this.retireReviewScreen();
 				this.retireSettings();
 				this.settingsCheck?.done.resolve();
 				this.settingsCheck = undefined;
@@ -2904,6 +2921,7 @@ export class InteractiveMode {
 	 */
 	private leaveConversation(reason: "move" | "dispose"): void {
 		this.holdRendering();
+		this.retireReviewScreen();
 		// While moving, settings stay in front but have no conversation to edit. The next snapshot retires them.
 		if (reason === "dispose") this.retireSettings();
 		this.settingsCheck?.done.resolve();
@@ -6427,6 +6445,11 @@ export class InteractiveMode {
 			settings.dismiss();
 			return;
 		}
+		const review = this.reviewScreen;
+		if (review?.retired && view.regularComponents.includes(review.screen)) {
+			review.dismiss();
+			return;
+		}
 		// A dialog that opened over the loading screen returns to the conversation once the load ended, and one that opened
 		// before a move took long returns to the screen that covers the move.
 		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
@@ -6802,6 +6825,71 @@ export class InteractiveMode {
 		this.dismissImageLightbox = close;
 	}
 
+	/**
+	 * `/review`: the Review screen, on a new review or on review `reviewId`. It starts reviews, follows the
+	 * conversation's, and opens their findings; the footer's work line and `/work` follow a review while it is closed.
+	 */
+	private showReviewScreen(reviewId?: string): void {
+		// Not over a conversation the TUI is leaving or disconnected from, whose reviews it could not read.
+		if (
+			this.isShuttingDown ||
+			this.store.moving !== undefined ||
+			this.store.conversation === undefined ||
+			this.store.client.disconnected
+		) {
+			return;
+		}
+		const open = this.reviewScreen;
+		if (open) {
+			// It shows, or the view over it returns to it.
+			if (this.activeView !== this.conversationView) return;
+			// The conversation took its place without closing it: it is closed for the one that opens.
+			open.retired = true;
+			open.screen.dispose();
+			this.reviewScreen = undefined;
+		}
+		this.showSelector((done) => {
+			const canAct = () =>
+				!this.isShuttingDown &&
+				this.store.moving === undefined &&
+				this.store.conversation !== undefined &&
+				!this.store.client.disconnected &&
+				this.hostWait.reconnect === undefined;
+			const screen = new ReviewScreenComponent({
+				backend: this.reviewBackend,
+				getTerminalRows: () => this.ui.terminal.rows,
+				requestRender: () => this.ui.requestRender(),
+				showStatus: (message) => this.showStatus(message),
+				allowAction: canAct,
+				allowCancel: () => !this.isShuttingDown,
+				onOpenFindings: (runId, findingIds) => {
+					done();
+					void this.openReviewFindings(runId, findingIds);
+				},
+				onOpenSettings: () => this.showReviewSettings(),
+				onClose: done,
+				...(reviewId === undefined ? {} : { reviewId }),
+			});
+			const view = { screen, dismiss: done, retired: false };
+			this.reviewScreen = view;
+			void screen.start();
+			return {
+				component: screen,
+				focus: screen,
+				dispose: () => {
+					screen.dispose();
+					if (this.reviewScreen === view) this.reviewScreen = undefined;
+				},
+			};
+		});
+	}
+
+	/** The review settings, over the Review screen. Resolves once they closed, or did not open. */
+	private async showReviewSettings(): Promise<void> {
+		await this.showSettingsSelector({ category: "Review" });
+		await this.settingsView?.closed;
+	}
+
 	/** `/remote`: the daemon's control center, for the conversation the TUI shows. */
 	private async showRemoteControlCenter(): Promise<void> {
 		const daemon = this.connector.daemon;
@@ -6849,9 +6937,10 @@ export class InteractiveMode {
 	 * `/settings`: the settings the host reads change through its intents
 	 * (`set_settings` and the conversation's setting intents) and show as its
 	 * `settings` catalog holds them; the TUI's display settings change in its
-	 * own settings manager.
+	 * own settings manager. `start` opens them on a category, or on one
+	 * setting's editor.
 	 */
-	private async showSettingsSelector(): Promise<void> {
+	private async showSettingsSelector(start?: SettingsStart): Promise<void> {
 		const view = this.activeView;
 		const focus = this.ui.getFocusedComponent();
 		await this.clientConnected.promise;
@@ -6862,7 +6951,8 @@ export class InteractiveMode {
 			this.settingsOpening === opening &&
 			view === this.activeView &&
 			focus === this.ui.getFocusedComponent() &&
-			this.store.conversation === conversation;
+			this.store.conversation === conversation &&
+			!(this.reviewScreen && focus === this.reviewScreen.screen && this.reviewScreen.screen.hasOverlay());
 		if (this.settingsUnverified && !this.settingsCheck) this.refreshSettings("reconnect");
 		// An ordinary edit also announces settings. The opening's own read can verify the profile independently.
 		if (this.settingsCheck?.reason !== "settings") await this.waitForSettings();
@@ -6910,11 +7000,24 @@ export class InteractiveMode {
 		}
 		let initialSettings: QueryResult<"settings">;
 		let models: readonly RpcCatalogModel[];
+		let reviewEngines: readonly RpcReviewEngine[] | undefined;
+		let reviewableTools: QueryResult<"tools">["tools"] | undefined;
 		try {
-			[initialSettings, { models }, inProcess] = await Promise.all([
+			[initialSettings, { models }, inProcess, reviewEngines, reviewableTools] = await Promise.all([
 				client.query("settings"),
 				client.query("models"),
 				this.connector[readInProcessSettings]?.(conversation),
+				// What the Review settings choose among. Without an answer they offer what is configured.
+				client
+					.query("review.engines", {})
+					.then(
+						({ engines }) => engines,
+						() => undefined,
+					),
+				client.query("tools").then(
+					({ tools }) => tools.filter((tool) => tool.reviewable),
+					() => undefined,
+				),
 			]);
 		} catch (error) {
 			if (ownsOpening() && inScope()) this.showError(`Could not read settings: ${errorText(error)}`);
@@ -6933,6 +7036,19 @@ export class InteractiveMode {
 		const currentModel = ref === null ? undefined : `${ref.provider}/${ref.modelId}`;
 		const availableModels = models.map((candidate) => `${candidate.provider}/${candidate.id}`);
 		const availableThemes = getAvailableThemes();
+		const listedEngines = reviewEngines ?? [];
+		const reviewEngineChoices = reviewEngines?.map((engine) => ({
+			word: reviewEngineWord(engine, listedEngines),
+			description: engine.description,
+			cost: engine.cost,
+		}));
+		// The `reviewEngine` setting by the word its engine is listed under; as written when the host lists no such engine.
+		const configuredReviewEngine = (): string | undefined => {
+			const configured = settingsManager.getReviewEngine();
+			const engine = configured === undefined ? undefined : findReviewEngine(configured, listedEngines);
+			if (engine === STANDARD_ENGINE_WORD) return undefined;
+			return engine === undefined ? configured : reviewEngineWord(engine, listedEngines);
+		};
 		const project = (hostSettings: QueryResult<"settings">): SettingsConfig => {
 			const keepAlive = hostSettings.promptCacheKeepAlive ?? "off";
 			return {
@@ -6953,7 +7069,13 @@ export class InteractiveMode {
 				thinkingLevel: this.store.state.thinkingLevel,
 				availableThinkingLevels: model?.availableThinkingLevels ?? ["off"],
 				reviewModel: hostSettings.reviewModel?.trim() || undefined,
+				reviewVerifierModel: hostSettings.reviewVerifierModel?.trim() || undefined,
 				availableModels,
+				reviewEngine: configuredReviewEngine(),
+				reviewEngines: reviewEngineChoices,
+				reviewTools: settingsManager.getReviewTools() ?? [],
+				reviewableTools,
+				reviewSetupCommand: settingsManager.getReviewSetup()?.command,
 				// The one that shows, not the saved one: leaving the list with Escape restores it.
 				currentTheme: getCurrentThemeName() ?? "dark",
 				availableThemes,
@@ -7061,7 +7183,9 @@ export class InteractiveMode {
 					if (id === "block-images" && effective === "false") warning += "\nImages can still reach the model.";
 					feedback = theme.fg("warning", warning);
 					this.showWarning(warning);
-				} else if (["personality", "review-model", "http-idle-timeout", "tui-mode"].includes(id)) {
+				} else if (
+					["personality", "review-model", "review-verifier-model", "http-idle-timeout", "tui-mode"].includes(id)
+				) {
 					this.showStatus(`${label}: ${effective}`);
 				}
 				if (!closed && current()) {
@@ -7134,6 +7258,17 @@ export class InteractiveMode {
 						this.updateEditorBorderColor();
 					},
 					onReviewModelChange: (modelReference) => setHostSettings({ reviewModel: modelReference ?? null }),
+					onReviewVerifierModelChange: (modelReference) =>
+						setHostSettings({ reviewVerifierModel: modelReference ?? null }),
+					onReviewEngineChange: (engine) => {
+						settingsManager.setReviewEngine(engine);
+					},
+					onReviewToolsChange: (toolNames) => {
+						settingsManager.setReviewTools(toolNames);
+					},
+					onReviewSetupCommandChange: (command) => {
+						settingsManager.setReviewSetup(command);
+					},
 					onThemeChange: (themeName) => {
 						const result = setTheme(themeName, true);
 						settingsManager.setTheme(themeName);
@@ -7250,8 +7385,16 @@ export class InteractiveMode {
 					},
 				},
 				() => this.ui.terminal.rows,
+				start,
 			);
-			this.settingsView = { selector, themes: availableThemes, dismiss: done, retired: false };
+			const closing = Promise.withResolvers<void>();
+			this.settingsView = {
+				selector,
+				themes: availableThemes,
+				dismiss: done,
+				retired: false,
+				closed: closing.promise,
+			};
 			return {
 				component: selector,
 				focus: selector,
@@ -7259,6 +7402,7 @@ export class InteractiveMode {
 					selector.dispose();
 					this.settingsView = undefined;
 					closed = true;
+					closing.resolve();
 				},
 			};
 		});
@@ -9104,35 +9248,6 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The completions the conversation's review intent offers for `field` that start with `prefix`: the workspace's
-	 * base branches (`base`), recent commits (`ref`), and its current branch's pull request (`number`, `url`), as the
-	 * host reads them.
-	 */
-	private async reviewCompletions(field: string, prefix = ""): Promise<readonly IntentOption[]> {
-		try {
-			return (await this.store.client.query("intent_completions", { intent: "review", field, prefix })).completions;
-		} catch {
-			return [];
-		}
-	}
-
-	/**
-	 * The review engines the host offers. Completing as the user types asks often, so a read is kept a few seconds;
-	 * a host that cannot say offers none.
-	 */
-	private loadReviewEngines(fresh = false): Promise<RpcReviewEngine[]> {
-		const client = this.store.client;
-		const kept = this.reviewEnginesRead;
-		if (!fresh && kept !== undefined && kept.client === client && Date.now() - kept.at < 5_000) return kept.engines;
-		const engines = client
-			.query("review.engines", {})
-			.then((result) => result.engines)
-			.catch((): RpcReviewEngine[] => []);
-		this.reviewEnginesRead = { client, at: Date.now(), engines };
-		return engines;
-	}
-
-	/**
 	 * `command` for the line `text`: the engines offered after `--engine`, and, when the line names an engine (or
 	 * the `reviewEngine` setting does, for a line that does not), that engine's own flags. An engine named on the line
 	 * that the host does not offer is an error naming the ones it does; one the setting names is a warning, and the
@@ -9172,419 +9287,58 @@ export class InteractiveMode {
 		};
 	}
 
-	/**
-	 * `/review`'s command, read from the grammar the conversation's review intent declares in its input schema;
-	 * undefined when the host declares none. Throws when the declaration does not fit its schema.
-	 */
-	private readReviewCommand(): IntentCommand | undefined {
-		const descriptor = this.input.catalog.intents.find((intent) => intent.name === "review");
-		if (!descriptor) return undefined;
-		return readCommandHints(descriptor.input, {
-			name: "review",
-			localKeywords: [{ word: "tools", description: "Choose the auxiliary tools reviews may use" }],
-		});
-	}
-
-	/** {@link readReviewCommand}, showing why when `/review` cannot read its arguments here. */
-	private async loadReviewCommand(): Promise<IntentCommand | undefined> {
-		try {
-			let command = this.readReviewCommand();
-			// The catalog is empty for a moment after the client moved to another conversation.
-			if (command === undefined && (await this.input.load().catch(() => false))) command = this.readReviewCommand();
-			if (command === undefined) {
-				this.showError("This host does not describe how /review reads its arguments, so /review cannot run here.");
-			}
-			return command;
-		} catch (error) {
-			this.showError(`This host describes /review wrongly: ${errorText(error)}`);
-			return undefined;
-		}
-	}
-
-	/** Show `message` in the status area while `wait` runs, leaving the transcript's last status line in place. */
-	private async showingReviewWait<T>(message: string, wait: () => Promise<T>): Promise<T> {
-		const loader = new Loader(
-			this.ui,
-			(spinner) => theme.fg("accent", spinner),
-			(text) => theme.fg("muted", text),
-			message,
-		);
-		this.statusContainer.addChild(loader);
-		this.ui.requestRender();
-		try {
-			return await wait();
-		} finally {
-			loader.stop();
-			this.statusContainer.removeChild(loader);
-			this.ui.requestRender();
-		}
-	}
-
-	/** What to review, as the review intent's input: the pickers of the no-argument launcher. */
-	private async promptForReviewTarget(): Promise<IntentCommandInput | undefined> {
-		const branchLabel = "Against base branch";
-		const branchUncommittedLabel = "Against base branch, with uncommitted changes";
-		const uncommittedLabel = "Uncommitted changes";
-		const prLabel = "Pull request";
-		const commitLabel = "Specific commit";
-		// The current branch's pull request, pinned by its URL as the picker shows it.
-		const [currentPullRequest] = await this.showingReviewWait("Looking for this branch's pull request...", () =>
-			this.reviewCompletions("url"),
-		);
-		const currentPullRequestLabel = currentPullRequest
-			? `Current PR ${sanitizeText(currentPullRequest.label ?? currentPullRequest.value)}`
-			: undefined;
-		const choice = await this.showExtensionSelector("Review what?", [
-			...(currentPullRequestLabel ? [currentPullRequestLabel] : []),
-			branchLabel,
-			branchUncommittedLabel,
-			uncommittedLabel,
-			prLabel,
-			commitLabel,
-		]);
-		if (choice === undefined) {
-			return undefined;
-		}
-		if (choice === currentPullRequestLabel && currentPullRequest) {
-			return { target: "pr", url: currentPullRequest.value };
-		}
-		if (choice === branchLabel || choice === branchUncommittedLabel) {
-			const base = await this.promptForReviewBaseBranch();
-			if (!base) {
-				return undefined;
-			}
-			return { target: choice === branchLabel ? "branch" : "branch_uncommitted", base };
-		}
-		if (choice === uncommittedLabel) {
-			return { target: "uncommitted" };
-		}
-		if (choice === prLabel) {
-			const number = await this.showExtensionInput("PR number (empty for current branch's PR)", "123");
-			if (number === undefined) {
-				return undefined;
-			}
-			return number.trim() ? { target: "pr", number: number.trim() } : { target: "pr" };
-		}
-		// Commit: the SHA is picked from the recent-commit list in handleReviewCommand.
-		return { target: "commit" };
-	}
-
-	/**
-	 * The review's options in one form of `fields`: the review's input, read by the grammar's declaration, and every
-	 * value the form answered. Undefined when it is cancelled.
-	 */
-	private async promptForReviewOptions(
-		command: IntentCommand,
-		fields: UiNodeFormField[],
-	): Promise<{ input: IntentCommandInput; values: Readonly<Record<string, IntentCommandValue>> } | undefined> {
-		const response = await this.showHostRequestDialog(
-			{
-				kind: "form",
-				title: "Review options (Enter starts the review)",
-				fields,
-			},
-			{},
-		);
-		if (response === undefined || !("values" in response)) return undefined;
-		return { input: intentCommandFormInput(command, response.values), values: response.values };
-	}
-
-	/**
-	 * The built-in review's model fields for the launcher form: the review model and the verifier model, each
-	 * starting at its setting and offering every model the host has. Undefined when the host cannot say.
-	 */
-	private async reviewModelFields(): Promise<{ current: ReviewModels; fields: UiNodeFormField[] } | undefined> {
-		const client = this.store.client;
-		let settings: QueryResult<"settings">;
-		let models: readonly RpcCatalogModel[];
-		try {
-			[settings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
-		} catch {
-			return undefined;
-		}
-		const current: ReviewModels = {
-			reviewModel: settings.reviewModel ?? null,
-			reviewVerifierModel: settings.reviewVerifierModel ?? null,
-		};
-		const options = (fallback: { value: string; label: string }, selected: string | null) =>
-			modelFieldOptions(models, selected === null ? [] : [selected], (value) => `${value} (unavailable)`, fallback);
-		return {
-			current,
-			fields: [
-				{
-					kind: "enum",
-					id: "reviewModel",
-					label: "Review model",
-					description: "The model that looks for findings. Saved as the reviewModel setting.",
-					options: options({ value: SESSION_MODEL_OPTION, label: "Session model" }, current.reviewModel),
-					value: current.reviewModel ?? SESSION_MODEL_OPTION,
-				},
-				{
-					kind: "enum",
-					id: "reviewVerifierModel",
-					label: "Verifier model",
-					description: "The model that checks each finding. Saved as the reviewVerifierModel setting.",
-					options: options(
-						{ value: REVIEW_MODEL_OPTION, label: "Same as the review model" },
-						current.reviewVerifierModel,
-					),
-					value: current.reviewVerifierModel ?? REVIEW_MODEL_OPTION,
-				},
-			],
-		};
-	}
-
-	/**
-	 * `fields` with the options `engine` marks as models listing the host's models, which are read only for such an
-	 * engine. The options stay text when the host cannot say.
-	 */
-	private async withEngineModels(fields: UiNodeFormField[], engine: RpcReviewEngine): Promise<UiNodeFormField[]> {
-		const marked = Object.values(engine.parameters?.properties ?? {}).some(
-			(setting) => "format" in setting && setting.format === "model",
-		);
-		if (!marked) return fields;
-		try {
-			return reviewEngineModelFields(fields, engine, (await this.store.client.query("models")).models);
-		} catch {
-			return fields;
-		}
-	}
-
-	/**
-	 * Save the review models the launcher form changed from `current` through the host. Resolves what it saved, for the
-	 * status line (empty when nothing changed), or undefined when the host refused, which shows.
-	 */
-	private async saveReviewModels(
-		current: ReviewModels,
-		values: Readonly<Record<string, IntentCommandValue>>,
-	): Promise<string | undefined> {
-		const picked = (id: string, fallback: string): string | null | undefined => {
-			const value = values[id];
-			if (typeof value !== "string") return undefined;
-			return value === fallback ? null : value;
-		};
-		const reviewModel = picked("reviewModel", SESSION_MODEL_OPTION);
-		const reviewVerifierModel = picked("reviewVerifierModel", REVIEW_MODEL_OPTION);
-		const changes: HostSettingsValues = {
-			...(reviewModel !== undefined && reviewModel !== current.reviewModel ? { reviewModel } : {}),
-			...(reviewVerifierModel !== undefined && reviewVerifierModel !== current.reviewVerifierModel
-				? { reviewVerifierModel }
-				: {}),
-		};
-		if (Object.keys(changes).length === 0) return "";
-		try {
-			await this.store.client.intent("set_settings", changes);
-		} catch (error) {
-			this.showError(`The review models could not be saved: ${errorText(error)}`);
-			return undefined;
-		}
-		return [
-			...(changes.reviewModel === undefined ? [] : [`review model ${changes.reviewModel ?? "session model"}`]),
-			...(changes.reviewVerifierModel === undefined
-				? []
-				: [`verifier model ${changes.reviewVerifierModel ?? "same as the review model"}`]),
-		].join(", ");
-	}
-
-	/** Show logical local/upstream base branches and return the selected target. */
-	private async promptForReviewBaseBranch(): Promise<string | undefined> {
-		const branches = await this.reviewCompletions("base");
-		if (branches.length === 0) {
-			this.showError("No branches to review against.");
-			return undefined;
-		}
-		const labels = branches.map((branch) => sanitizeText(branch.value));
-		const choice = await this.showExtensionSelector("Select base branch", labels);
-		return choice === undefined ? undefined : branches[labels.indexOf(choice)]?.value;
-	}
-
-	/** Show a recent-commit picker and return the selected SHA. */
-	private async promptForReviewCommit(): Promise<string | undefined> {
-		const commits = await this.reviewCompletions("ref");
-		if (commits.length === 0) {
-			this.showError("No commits to review.");
-			return undefined;
-		}
-		const labels = commits.map((commit) =>
-			sanitizeText(
-				commit.label === undefined
-					? commit.value
-					: `${commit.value} ${commit.label}${commit.description === undefined ? "" : ` (${commit.description})`}`,
-			),
-		);
-		const choice = await this.showExtensionSelector("Review which commit?", labels);
-		if (choice === undefined) {
-			return undefined;
-		}
-		return commits[labels.indexOf(choice)]?.value;
-	}
-
-	/**
-	 * The auxiliary tools the TUI's reviews may use besides their snapshot
-	 * tools (the `reviewTools` setting), of those the host marks as reviewable;
-	 * a warning names the others.
-	 */
-	private async getReviewToolsForRun(): Promise<string[]> {
-		const configuredTools = this.settingsManager.getReviewTools() ?? [];
-		if (configuredTools.length === 0) return [];
-		const { tools } = await this.store.client.query("tools");
-		const reviewable = new Set(tools.filter((tool) => tool.reviewable).map((tool) => tool.name));
-		const omitted = configuredTools.filter((name) => !reviewable.has(name));
-		if (omitted.length > 0) {
-			this.showWarning(
-				`Not available to reviews, left out: ${omitted.map((name) => sanitizeText(name)).join(", ")}`,
-			);
-		}
-		return configuredTools.filter((name) => reviewable.has(name));
-	}
-
-	private async showReviewToolsSelector(options: ReviewToolSelectorOption[]): Promise<string[] | undefined> {
-		return new Promise((resolve) => {
-			const previousView = this.activeView;
-			const previousFocus = this.ui.getFocusedComponent();
-			const restoreView = () => this.activateView(previousView, previousFocus ?? this.editor);
-
-			const selector = new ReviewToolsSelectorComponent(
-				options,
-				(toolNames) => {
-					restoreView();
-					resolve(toolNames);
-				},
-				() => {
-					restoreView();
-					resolve(undefined);
-				},
-			);
-
-			this.activateView(this.createDedicatedView(selector), selector);
-		});
-	}
-
-	private async configureReviewTools(): Promise<void> {
-		let tools: QueryResult<"tools">["tools"];
-		try {
-			tools = (await this.store.client.query("tools")).tools.filter((tool) => tool.reviewable);
-		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			return;
-		}
-		if (tools.length === 0) {
-			this.showError("No auxiliary tools are available to configure for review. Snapshot tools remain enabled.");
-			return;
-		}
-
-		const selectedTools = new Set(this.settingsManager.getReviewTools() ?? []);
-		const options = tools.map((tool) => ({
-			name: tool.name,
-			description: tool.description,
-			source: tool.source,
-			active: tool.active,
-			selected: selectedTools.has(tool.name),
-		}));
-
-		const selected = await this.showReviewToolsSelector(options);
-		if (selected === undefined) {
-			this.showStatus("Review tool selection cancelled");
-			return;
-		}
-		this.settingsManager.setReviewTools(selected);
-		this.showStatus(
-			selected.length > 0
-				? `Auxiliary review tools saved: ${selected.join(", ")}`
-				: "Auxiliary review tools disabled; immutable snapshot tools remain active.",
-		);
-	}
-
 	private async handleReviewCommand(argsText: string): Promise<void> {
 		await this.clientConnected.promise;
+		// Without arguments the Review screen describes the review, and shows the conversation's reviews.
+		if (argsText.trim() === "") {
+			this.showReviewScreen();
+			return;
+		}
 		const operation = this.store.phase?.operation ?? null;
 		if (operation !== null) {
 			this.showWarning("Wait for the current response to finish before starting a review.");
 			return;
 		}
 
-		const baseCommand = await this.loadReviewCommand();
-		if (!baseCommand) return;
-		const engines = await this.loadReviewEngines(true);
+		let baseCommand: IntentCommand;
+		try {
+			baseCommand = await this.reviewBackend.loadCommand();
+		} catch (error) {
+			this.showError(errorText(error));
+			return;
+		}
+		const engines = await this.reviewBackend.engines(true);
 		const named = this.reviewEngineCommand(baseCommand, engines, argsText, this.settingsManager.getReviewEngine());
 		if (named.error !== undefined) {
 			this.showError(named.error);
 			return;
 		}
 		if (named.warning !== undefined) this.showWarning(named.warning);
-		let command = named.command;
-		let engine = named.engine;
+		const { command, engine } = named;
 		const parsedArgs = parseIntentCommand(command, argsText);
 		if (parsedArgs.error !== undefined) {
 			this.showError(parsedArgs.error);
 			return;
 		}
 		if (parsedArgs.local === "tools") {
-			await this.configureReviewTools();
+			await this.showSettingsSelector({ edit: "review-tools" });
 			return;
 		}
-
-		// With no arguments the pickers choose the target and one form sets the options.
-		const launched = parsedArgs.input === undefined;
-		let input = parsedArgs.input ?? (await this.promptForReviewTarget());
+		const input = parsedArgs.input;
 		if (input === undefined) {
-			this.showStatus("Review cancelled");
+			this.showReviewScreen();
 			return;
 		}
 		if (input.target === "commit" && input.ref === undefined) {
-			const ref = await this.promptForReviewCommit();
-			if (!ref) {
-				this.showStatus("Review cancelled");
-				return;
-			}
-			input = { ...input, ref };
+			this.showError("Name the commit to review, as in /review commit <ref>. /review alone lists the recent ones.");
+			return;
 		}
-		if (launched) {
-			// The engine, when the host offers one for this target; its own options join the form.
-			const chosen = await this.promptForReviewEngine(engines, String(input.target), engine);
-			if (chosen === undefined) {
-				this.showStatus("Review cancelled");
-				return;
-			}
-			engine = chosen;
-			const offered = withReviewEngines(baseCommand, engines);
-			command = engine === STANDARD_ENGINE_WORD ? offered : withReviewEngine(offered, engine, { inForm: true });
-			// The form opens with what the launcher last started this engine with; the built-in review adds its models.
-			const engineKey = chosen === STANDARD_ENGINE_WORD ? STANDARD_ENGINE_WORD : chosen.id;
-			const models = chosen === STANDARD_ENGINE_WORD ? await this.reviewModelFields() : undefined;
-			const fields = intentCommandForm(command, this.settingsManager.getReviewLastOptions(engineKey));
-			const answered = await this.promptForReviewOptions(
-				command,
-				chosen === STANDARD_ENGINE_WORD
-					? [...fields, ...(models?.fields ?? [])]
-					: await this.withEngineModels(fields, chosen),
-			);
-			if (answered === undefined) {
-				this.showStatus("Review cancelled");
-				return;
-			}
-			const saved = models === undefined ? "" : await this.saveReviewModels(models.current, answered.values);
-			if (saved === undefined) return;
-			const remembered = new Set([
-				...REMEMBERED_REVIEW_OPTIONS,
-				...(chosen === STANDARD_ENGINE_WORD ? [] : reviewEngineParameterNames(chosen)),
-			]);
-			this.settingsManager.setReviewLastOptions(
-				engineKey,
-				Object.fromEntries(Object.entries(answered.input).filter(([name]) => remembered.has(name))),
-			);
-			input = {
-				...input,
-				...answered.input,
-				...(chosen === STANDARD_ENGINE_WORD ? {} : { engine: reviewEngineWord(chosen, engines) }),
-			};
+		if (engine !== undefined && engine !== STANDARD_ENGINE_WORD) {
+			// What the engine costs, before it starts: the screen's form shows it, a command line does not.
+			const safeLabel = sanitizeTerminalText(engine.label);
+			const safeCost = engine.cost === undefined ? "" : ` ${sanitizeTerminalText(engine.cost)}`;
 			this.showStatus(
-				`Equivalent command: /review ${formatIntentCommand(command, input)}${saved === "" ? "" : ` (saved ${saved})`}`,
-			);
-		} else if (engine !== undefined && engine !== STANDARD_ENGINE_WORD) {
-			// What the engine costs, before it starts: the launcher's selector shows it, a command line does not.
-			this.showStatus(
-				`Reviewing with the ${engine.label} engine${named.viaSetting ? " (the reviewEngine setting)" : ""}.${engine.cost === undefined ? "" : ` ${engine.cost}`}`,
+				`Reviewing with the ${safeLabel} engine${named.viaSetting ? " (the reviewEngine setting)" : ""}.${safeCost}`,
 			);
 		}
 
@@ -9592,105 +9346,41 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Ask which engine reviews, when the host offers one for `target`: the standard review, and each such engine
-	 * with its description and what it costs. The default (the `reviewEngine` setting, when it applies, else the
-	 * standard engine) is first. Undefined when the selector is cancelled.
-	 */
-	private async promptForReviewEngine(
-		engines: readonly RpcReviewEngine[],
-		target: string,
-		preferred: RpcReviewEngine | typeof STANDARD_ENGINE_WORD | undefined,
-	): Promise<RpcReviewEngine | typeof STANDARD_ENGINE_WORD | undefined> {
-		const usable = engines.filter((engine) => engine.targets.some((kind) => kind === target));
-		if (usable.length === 0) return STANDARD_ENGINE_WORD;
-		const fallback =
-			typeof preferred === "object" && usable.some((engine) => engine.id === preferred.id)
-				? preferred
-				: STANDARD_ENGINE_WORD;
-		const entries = [
-			{
-				engine: STANDARD_ENGINE_WORD as RpcReviewEngine | typeof STANDARD_ENGINE_WORD,
-				text: "Standard: the built-in review",
-			},
-			...usable.map((engine) => ({
-				engine,
-				text: `${engine.label}: ${engine.description}${engine.cost === undefined ? "" : ` ${engine.cost}`}`,
-			})),
-		]
-			.map((entry) => ({
-				engine: entry.engine,
-				label: `${sanitizeText(entry.text)}${entry.engine === fallback ? " (default)" : ""}`,
-			}))
-			.sort((a, b) => Number(b.engine === fallback) - Number(a.engine === fallback));
-		const choice = await this.showExtensionSelector(
-			"Review with which engine?",
-			entries.map((entry) => entry.label),
-		);
-		return choice === undefined ? undefined : entries.find((entry) => entry.label === choice)?.engine;
-	}
-
-	/**
-	 * Start a review through the conversation's review intent, with the configured auxiliary tools and the setup of
-	 * the checkouts they run in; resolves its work id.
-	 */
-	private async startReview(start: ReviewEngineStart): Promise<string> {
-		// Every engine gets the configured auxiliary tools, as the built-in review does.
-		const tools = await this.getReviewToolsForRun();
-		// A setup prepares the checkout the tools run in: without tools, there is none.
-		const setup = tools.length === 0 ? undefined : this.settingsManager.getReviewSetup();
-		const accepted = await this.store.client.intent("review", {
-			...start.input,
-			...(start.engineParams === undefined ? {} : { engineParams: start.engineParams }),
-			...(tools.length === 0 ? {} : { tools }),
-			...(setup === undefined ? {} : { setup }),
-		} as IntentInput<"review">);
-		const workId = accepted.result?.workId;
-		if (workId === undefined) throw new Error("The review did not start");
-		return workId;
-	}
-
-	/**
 	 * Start a review as the conversation's detached `review` work (every engine runs the same way) and show the
-	 * job list on it: its progress, steps, and detail, and its cancel key. The command returns once the review has
+	 * Review screen on it: its stages, usage and files, and its cancel key. The command returns once the review has
 	 * started, before it captures what it reviews, so the conversation stays usable, and the footer's work line
-	 * follows the review while the list is closed. A review that completes while the list still shows it opens its
-	 * findings in a new conversation (`review_open_session`) and moves the client there; otherwise a status line says
-	 * how it ended, and Open in /work opens its findings.
+	 * follows the review while the screen is closed. A review that completes shows its summary there, or a status
+	 * line says how it ended; its findings open from the screen, or from its item in /work.
 	 */
 	private async runReview(start: ReviewEngineStart): Promise<void> {
 		let workId: string;
 		try {
-			workId = await this.startReview(start);
+			const started = await this.reviewBackend.start(start);
+			const warning = omittedReviewToolsWarning(started.omittedTools);
+			if (warning !== undefined) this.showWarning(warning);
+			workId = started.workId;
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		this.showWorkInspector(workId);
-		this.openFindingsWhenDone(workId);
+		this.showReviewScreen(workId);
 	}
 
-	/** Open the findings of review `workId` once it completes, if the job list still shows it then. */
-	private openFindingsWhenDone(workId: string): void {
-		const check = (): void => {
-			const item = this.work.item(workId);
-			if (item?.outcome === undefined) return;
-			unsubscribe();
-			// A review that did not complete is reported as any work's end is (showWorkEnd).
-			if (item.outcome !== "completed" || this.workInspector?.detailWorkId !== workId) return;
-			void this.openReviewFindings(workId);
-		};
-		const unsubscribe = this.work.subscribe(check);
-		check();
-	}
-
-	private async openReviewFindings(workId: string): Promise<void> {
+	/**
+	 * Open the conversation of review `runId`'s findings, limited to `findingIds` when they are given, and move the
+	 * client there.
+	 */
+	private async openReviewFindings(runId: string, findingIds?: readonly string[]): Promise<void> {
 		this.leaveWorkViews();
 		// The review completed: the terminal keeps showing it done in the conversation of its findings.
 		this.openingRunOutcome = workRunOutcome("completed");
 		try {
-			const opened = await this.store.client.intent("review_open_session", { runId: workId });
+			const opened = await this.store.client.intent("review_open_session", {
+				runId,
+				...(findingIds === undefined ? {} : { findingIds: [...findingIds] }),
+			});
 			if (opened.conversation === undefined || !(await this.store.showing(opened.conversation))) {
-				this.showStatus("Opening the review's findings was cancelled; open them from /work.");
+				this.showStatus("Opening the review's findings was cancelled; open them from /review.");
 			}
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
@@ -9727,6 +9417,7 @@ export class InteractiveMode {
 			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
 		}
+		this.retireReviewScreen();
 		if (this.settingsView) {
 			this.settingsGeneration++;
 			const check = this.settingsCheck;

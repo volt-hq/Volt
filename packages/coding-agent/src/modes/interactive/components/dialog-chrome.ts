@@ -4,21 +4,25 @@ import {
 	buildInlineRow,
 	concatRenderFrames,
 	createRenderFrame,
+	type Focusable,
 	getInlineButtons,
 	getKeybindings,
 	type ImagePlacement,
 	type InlineButton,
 	type InlineRowItem,
+	type Input,
 	ListWindow,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
 	type MouseWheelEvent,
+	type MultiSelectList,
+	type MultiSelectListProps,
 	mapRenderFrameLines,
 	padRenderFrameRows,
 	prefixRenderFrame,
 	type RenderFrame,
 	type SelectItem,
-	type SelectList,
+	SelectList,
 	sanitizeText,
 	sliceRenderFrame,
 	truncateToWidth,
@@ -54,6 +58,17 @@ export interface ConfirmDialogSpec {
 	bodyRows: DisplayRow[];
 	actions: ActionItem[];
 	onConfirm: () => void;
+	/**
+	 * What the footer says its cancel key does, "Cancel" when not given. A dialog that asks about cancelling
+	 * something names what the key keeps, so the footer cannot be read as the cancelling it asks about.
+	 */
+	cancelLabel?: string;
+	/** Write the footer's key with a capital, as the screens that capitalize their footer keys do. */
+	capitalizeKeys?: boolean;
+	/** Guard non-cancel confirmation actions during disconnects or moves. */
+	allowAction?: () => boolean;
+	/** Guard cancel/back actions when the dialog is already closed. */
+	allowCancel?: () => boolean;
 }
 
 /** Wall-clock spinner frame per `animation-clock.ts` (never counts ticks). */
@@ -82,7 +97,7 @@ function stripConcealSgr(sgr: string): string {
 		} else if ((code === "38" || code === "48" || code === "58") && parts[i + 1] === "2") {
 			for (let k = 0; k < 5 && i + k < parts.length; k++) out.push(parts[i + k]!);
 			i += 4;
-		} else if (code !== "8" && !code.startsWith("8:")) {
+		} else if (!/^0*8(?::|$)/.test(code)) {
 			out.push(code);
 		}
 	}
@@ -496,12 +511,13 @@ export function padFrameToHeight(frame: RenderFrame, targetHeight: number): Rend
 // Confirm Dialog Controller (backed by ActionBar)
 // ============================================================================
 
-export class ConfirmDialogController {
+export class ConfirmDialogController implements Focusable {
 	private readonly spec: ConfirmDialogSpec;
 	private readonly actionBar: ActionBar;
 	private readonly bodyWindow = new ListWindow();
 	private readonly onCancel: () => void;
 	private readonly requestRender: () => void;
+	private hasFocus = true;
 	private lastTotalRows = 0;
 	private lastPageSize = 1;
 
@@ -514,11 +530,28 @@ export class ConfirmDialogController {
 			selectedId: "cancel",
 		});
 		this.actionBar.focused = true;
-		this.actionBar.onCancel = onCancel;
-		this.actionBar.onAction = (id) => {
-			if (id === "cancel") onCancel();
-			else spec.onConfirm();
+		this.actionBar.onCancel = () => {
+			if (this.spec.allowCancel?.() === false) return;
+			onCancel();
 		};
+		this.actionBar.onAction = (id) => {
+			if (id === "cancel") {
+				if (this.spec.allowCancel?.() === false) return;
+				onCancel();
+			} else {
+				if (this.spec.allowAction?.() === false) return;
+				spec.onConfirm();
+			}
+		};
+	}
+
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		this.actionBar.focused = value;
 	}
 
 	invalidate(): void {
@@ -527,6 +560,8 @@ export class ConfirmDialogController {
 
 	handleInput(data: string): void {
 		const kb = getKeybindings();
+		const isCancel = kb.matches(data, "tui.select.cancel");
+		if (isCancel ? this.spec.allowCancel?.() === false : this.spec.allowAction?.() === false) return;
 		if (kb.matches(data, "tui.select.pageUp")) {
 			this.scrollBody(-this.lastPageSize);
 			this.requestRender();
@@ -552,6 +587,7 @@ export class ConfirmDialogController {
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
+		if (this.spec.allowAction?.() === false) return false;
 		this.scrollBody(event.direction * 3);
 		this.requestRender();
 		return true;
@@ -565,14 +601,30 @@ export class ConfirmDialogController {
 
 	render(width: number, height: number, tiny: boolean): RenderFrame {
 		const footerContentWidth = tiny || width < 12 || height < 5 ? width : Math.max(1, width - 4);
+		const cancelAllowed = this.spec.allowCancel?.() !== false;
+		const actionAllowed = this.spec.allowAction?.() !== false;
 		const footerFrame = buildInlineRow(
-			[makeFooterButton(primaryKeyText("tui.select.cancel"), "Cancel", () => this.onCancel())],
+			[
+				makeFooterButton(
+					primaryKeyText("tui.select.cancel", { capitalize: this.spec.capitalizeKeys === true }),
+					this.spec.cancelLabel ?? "Cancel",
+					cancelAllowed
+						? () => {
+								if (this.spec.allowCancel?.() === false) return;
+								this.onCancel();
+							}
+						: undefined,
+				),
+			],
 			footerContentWidth,
 		);
 		const isTiny = tiny || width < 12 || height < 4 + footerFrame.lines.length;
 		const contentWidth = isTiny ? width : Math.max(1, width - 4);
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
-		const actionFrame = this.actionBar.render(contentWidth);
+		const rawActionFrame = this.actionBar.render(contentWidth);
+		const actionFrame = actionAllowed
+			? rawActionFrame
+			: createRenderFrame(rawActionFrame.lines, rawActionFrame.images);
 
 		// On ultra-short viewports where wrapped ActionBar fills or exceeds bodyHeight,
 		// slice around the currently selected button row so the focused button is always visible.
@@ -584,7 +636,7 @@ export class ConfirmDialogController {
 				0,
 				enabledActions.findIndex((action) => action.id === this.actionBar.getSelectedId()),
 			);
-			const actionButtons = getInlineButtons(actionFrame);
+			const actionButtons = getInlineButtons(rawActionFrame);
 			const selectedButtonRow = actionButtons[selectedActionIndex]?.y ?? 0;
 			const maxStart = Math.max(0, actionFrame.lines.length - bodyHeight);
 			const startRow = Math.max(0, Math.min(maxStart, selectedButtonRow - bodyHeight + 1));
@@ -609,7 +661,7 @@ export class ConfirmDialogController {
 		const textFrame = renderRowListFrame({
 			rows: wrappedBody,
 			width: contentWidth,
-			height: textHeight,
+			height: Math.min(textHeight, Math.max(1, wrappedBody.length)),
 			window: this.bodyWindow,
 			selectedKey: "",
 			activePane: false,
@@ -635,7 +687,7 @@ export class ConfirmDialogController {
 }
 
 // ============================================================================
-// Picker Modal Controller (backed by SelectList with dynamic setMaxVisible)
+// Picker Modal Controller (a list with dynamic setMaxVisible, and an optional text field)
 // ============================================================================
 
 function sliceRowsWithEllipsis(rows: readonly DisplayRow[], maxRows: number, contentWidth: number): DisplayRow[] {
@@ -655,10 +707,36 @@ function sliceRowsWithEllipsis(rows: readonly DisplayRow[], maxRows: number, con
 	return sliced;
 }
 
-export interface PickerModalOptions {
-	readonly selectList: SelectList;
+/** What a picker hosts. `SelectList` satisfies it as is; `checklistPickerList` adapts a `MultiSelectList`. */
+export interface PickerList {
+	render(width: number): RenderFrame;
+	handleInput(data: string): void;
+	handleWheel(event: MouseWheelEvent): boolean;
+	invalidate(): void;
+	setMaxVisible(maxVisible: number): void;
+}
+
+/** The list a picker shows. `PickerModalController.setList` replaces it as a whole. */
+export interface PickerListState {
+	/** Absent when the picker only asks for text. */
+	readonly selectList?: PickerList;
+	/** A `SelectList`'s items, so PageUp and PageDown can step it by a page. */
 	readonly items?: readonly SelectItem[];
 	readonly itemCount: number;
+}
+
+/** A text field above the list, to narrow the list or to enter free text. */
+export interface PickerInputRow {
+	readonly input: Input;
+	/** Shown dimmed while the field is empty. */
+	readonly placeholder?: string;
+	/** The typed text, after each change. */
+	readonly onChange?: (text: string) => void;
+	/** Shown in place of a list that has no items. */
+	readonly emptyText?: string;
+}
+
+export interface PickerModalOptions extends PickerListState {
 	readonly title: string;
 	readonly rightLabel: string | (() => string);
 	readonly cancelLabel: string;
@@ -674,20 +752,79 @@ export interface PickerModalOptions {
 	readonly captionSlotRows?: number;
 	/** Hide `captionRows` when `contentWidth` already fits the full single-line `SelectList` descriptions. */
 	readonly showCaptionBelowWidth?: number;
+	/**
+	 * With a text field the picker takes typed keys itself. The list keeps the selection keys, and
+	 * confirm calls `onConfirm` while no item can be chosen, so the caller can accept the typed text.
+	 */
+	readonly inputRow?: PickerInputRow;
+	/** Footer hints before the confirm button, such as a checklist's toggle key. */
+	readonly footerItems?: readonly InlineRowItem[];
 	readonly onCancel: () => void;
 	readonly requestRender: () => void;
 }
 
-export class PickerModalController {
+/** Host a `MultiSelectList` in a picker, which sets how many rows the list may show. */
+export function checklistPickerList(list: MultiSelectList, props: MultiSelectListProps): PickerList {
+	let current = props;
+	return {
+		render: (width) => list.render(width),
+		handleInput: (data) => list.handleInput(data),
+		handleWheel: (event) => list.handleWheel(event),
+		invalidate: () => list.invalidate(),
+		setMaxVisible: (maxVisible) => {
+			if (current.maxVisible === maxVisible) return;
+			// The same `selected` array keeps the boxes ticked since the list opened.
+			current = { ...current, maxVisible };
+			list.setProps(current);
+		},
+	};
+}
+
+function renderPickerInputRow(inputRow: PickerInputRow, width: number): RenderFrame {
+	const { input, placeholder } = inputRow;
+	if (input.getValue().length === 0 && placeholder && width >= 20) {
+		const prompt = (input.render(3).lines[0] ?? "> ").trimEnd();
+		const hint = theme.fg("dim", sanitizeTerminalText(placeholder));
+		return createRenderFrame([truncateToWidth(`${prompt}${hint}`, width, "")]);
+	}
+	return createRenderFrame([truncateToWidth(input.render(width).lines[0] ?? "", width, "")]);
+}
+
+export class PickerModalController implements Focusable {
 	private readonly options: PickerModalOptions;
+	private list: PickerListState;
+	private hasFocus = true;
 	private lastMaxVisible = 1;
 
 	constructor(options: PickerModalOptions) {
 		this.options = options;
+		this.list = options;
+		if (options.inputRow) {
+			const { input } = options.inputRow;
+			const initial = input.getValue();
+			const clean = sanitizeTerminalText(initial);
+			if (clean !== initial) input.setValue(clean);
+			input.focused = true;
+		}
+	}
+
+	get focused(): boolean {
+		return this.hasFocus;
+	}
+
+	set focused(value: boolean) {
+		this.hasFocus = value;
+		if (this.options.inputRow) this.options.inputRow.input.focused = value;
+	}
+
+	/** Replace the list, for results that arrive after the picker opened. */
+	setList(list: PickerListState): void {
+		this.list = list;
 	}
 
 	invalidate(): void {
-		this.options.selectList.invalidate();
+		this.list.selectList?.invalidate();
+		this.options.inputRow?.input.invalidate();
 	}
 
 	handleInput(data: string): void {
@@ -695,90 +832,126 @@ export class PickerModalController {
 		const isCancel = kb.matches(data, "tui.select.cancel");
 		if (isCancel ? this.options.allowCancel?.() === false : this.options.allowAction?.() === false) return;
 
+		const { selectList, items } = this.list;
+		const inputRow = this.options.inputRow;
+		// A list reports cancel itself. A text field, or a picker without a list, cannot.
+		if (isCancel && (inputRow || !selectList)) {
+			this.options.onCancel();
+			return;
+		}
+
 		const isPageUp = kb.matches(data, "tui.select.pageUp");
 		const isPageDown = kb.matches(data, "tui.select.pageDown");
-		if ((isPageUp || isPageDown) && this.options.items && this.options.items.length > 0) {
-			const current = this.options.selectList.getSelectedItem();
-			const currentIndex = current ? this.options.items.indexOf(current) : -1;
+		if ((isPageUp || isPageDown) && items && items.length > 0 && selectList instanceof SelectList) {
+			const current = selectList.getSelectedItem();
+			const currentIndex = current ? items.indexOf(current) : -1;
 			if (currentIndex !== -1) {
 				const step = Math.max(2, this.lastMaxVisible - 1);
-				const nextIndex = Math.max(
-					0,
-					Math.min(this.options.items.length - 1, currentIndex + (isPageDown ? step : -step)),
-				);
+				const nextIndex = Math.max(0, Math.min(items.length - 1, currentIndex + (isPageDown ? step : -step)));
 				if (nextIndex !== currentIndex) {
-					this.options.selectList.setSelectedIndex(nextIndex);
-					const nextItem = this.options.selectList.getSelectedItem();
-					if (nextItem) this.options.selectList.onSelectionChange?.(nextItem);
+					selectList.setSelectedIndex(nextIndex);
+					const nextItem = selectList.getSelectedItem();
+					if (nextItem) selectList.onSelectionChange?.(nextItem);
 				}
 			}
 			this.options.requestRender();
 			return;
 		}
 
-		this.options.selectList.handleInput(data);
+		if (inputRow || !selectList) {
+			const canChoose = selectList !== undefined && this.list.itemCount > 0;
+			const isConfirm = kb.matches(data, "tui.select.confirm");
+			if (isConfirm && !canChoose) {
+				this.options.onConfirm?.();
+				this.options.requestRender();
+				return;
+			}
+			const movesSelection =
+				isConfirm ||
+				isPageUp ||
+				isPageDown ||
+				kb.matches(data, "tui.select.up") ||
+				kb.matches(data, "tui.select.down");
+			if (inputRow && !movesSelection) {
+				const { input } = inputRow;
+				const before = input.getValue();
+				input.handleInput(data);
+				const typed = sanitizeTerminalText(input.getValue());
+				if (typed !== input.getValue()) input.setValue(typed);
+				if (typed !== before) inputRow.onChange?.(typed);
+				this.options.requestRender();
+				return;
+			}
+			if (!canChoose) return;
+		}
+
+		selectList?.handleInput(data);
 		this.options.requestRender();
 	}
 
 	handleWheel(event: MouseWheelEvent): boolean {
 		if (this.options.allowAction?.() === false) return false;
-		this.options.selectList.handleWheel(event);
+		this.list.selectList?.handleWheel(event);
+		this.options.requestRender();
 		return true;
 	}
 
 	render(width: number, height: number, tiny: boolean): RenderFrame {
 		const prelimTiny = tiny || width < 12 || height < 5;
 		const prelimWidth = prelimTiny ? width : Math.max(1, width - 4);
-		const capitalizeKeys = Boolean(this.options.confirmLabel && this.options.onConfirm);
+		const { confirmLabel, onConfirm } = this.options;
+		const capitalizeKeys = Boolean(confirmLabel && onConfirm);
 		const cancelAllowed = this.options.allowCancel?.() !== false;
 		const cancelItem = makeFooterButton(
 			primaryKeyText("tui.select.cancel", { capitalize: capitalizeKeys }),
 			this.options.cancelLabel,
-			cancelAllowed ? () => this.options.onCancel() : undefined,
+			cancelAllowed
+				? () => {
+						if (this.options.allowCancel?.() === false) return;
+						this.options.onCancel();
+					}
+				: undefined,
 		);
 		const actionAllowed = this.options.allowAction?.() !== false;
-		const showConfirmButton = Boolean(actionAllowed && this.options.confirmLabel && this.options.onConfirm);
-		const prelimFooter = showConfirmButton
-			? renderFooterFrame(
-					[
-						makeFooterButton(
-							primaryKeyText("tui.select.confirm", { capitalize: true }),
-							this.options.confirmLabel!,
-							() => {
-								if (this.options.allowAction?.() === false) return;
-								this.options.onConfirm?.();
-							},
-						),
-					],
-					cancelItem,
-					prelimWidth,
-					prelimTiny,
+		const footerActions: InlineRowItem[] = actionAllowed
+			? (this.options.footerItems ?? []).map((item) =>
+					item.onPress
+						? {
+								...item,
+								onPress: () => {
+									if (this.options.allowAction?.() === false) return;
+									item.onPress?.();
+								},
+							}
+						: item,
 				)
-			: buildInlineRow([cancelItem], prelimWidth);
+			: [];
+		if (actionAllowed && confirmLabel && onConfirm) {
+			footerActions.push(
+				makeFooterButton(primaryKeyText("tui.select.confirm", { capitalize: true }), confirmLabel, () => {
+					if (this.options.allowAction?.() === false) return;
+					onConfirm();
+				}),
+			);
+		}
+		const footerFor = (footerWidth: number, footerTiny: boolean): RenderFrame =>
+			footerActions.length > 0
+				? renderFooterFrame(footerActions, cancelItem, footerWidth, footerTiny)
+				: buildInlineRow([cancelItem], footerWidth);
+		const prelimFooter = footerFor(prelimWidth, prelimTiny);
 
 		const isTiny = tiny || width < 12 || height < 4 + prelimFooter.lines.length;
 		const contentWidth = isTiny ? width : Math.max(1, width - 4);
 		const footerFrame =
-			contentWidth === prelimWidth && isTiny === prelimTiny
-				? prelimFooter
-				: showConfirmButton
-					? renderFooterFrame(
-							[
-								makeFooterButton(
-									primaryKeyText("tui.select.confirm", { capitalize: true }),
-									this.options.confirmLabel!,
-									() => {
-										if (this.options.allowAction?.() === false) return;
-										this.options.onConfirm?.();
-									},
-								),
-							],
-							cancelItem,
-							contentWidth,
-							isTiny,
-						)
-					: buildInlineRow([cancelItem], contentWidth);
+			contentWidth === prelimWidth && isTiny === prelimTiny ? prelimFooter : footerFor(contentWidth, isTiny);
 		const bodyHeight = Math.max(1, height - (isTiny ? 1 + footerFrame.lines.length : 3 + footerFrame.lines.length));
+
+		const inputRow = this.options.inputRow;
+		const { selectList, itemCount } = this.list;
+		// A text field keeps its row whatever the list holds; the rest is laid out in what remains.
+		const listAreaHeight = inputRow ? Math.max(0, bodyHeight - 1) : bodyHeight;
+		const emptyText = !selectList || (itemCount === 0 && inputRow) ? inputRow?.emptyText : undefined;
+		const hasListSlot = Boolean((selectList && (itemCount > 0 || !inputRow)) || emptyText);
 
 		const fullIntro = expandWrappedRows(this.options.introRows, contentWidth);
 		const hideCaption =
@@ -796,41 +969,75 @@ export class PickerModalController {
 			fixedSlot > 0
 				? Array.from({ length: fixedSlot }, (_, idx) => clippedFixedCaption[idx] ?? { text: "" })
 				: expandedCaption;
-		const minListBudget = this.options.itemCount > 1 && bodyHeight >= 2 ? 2 : 1;
+		const minListBudget = !hasListSlot ? 0 : itemCount > 1 && listAreaHeight >= 2 ? 2 : 1;
 
-		// Fit SelectList + intro + caption dynamically on every render so resizes and small
+		// Fit the list + intro + caption dynamically on every render so resizes and small
 		// viewports never clip the selected row or scroll indicator off-screen.
 		let intro = fullIntro;
-		let includeBlankAfterIntro = bodyHeight >= fullIntro.length + 1 + minListBudget + fullCaption.length;
+		let includeBlankAfterIntro = listAreaHeight >= fullIntro.length + 1 + minListBudget + fullCaption.length;
 		let caption = fullCaption;
 
-		let listBudget = bodyHeight - intro.length - (includeBlankAfterIntro ? 1 : 0) - caption.length;
+		let listBudget = listAreaHeight - intro.length - (includeBlankAfterIntro ? 1 : 0) - caption.length;
 		if (listBudget < minListBudget && caption.length > 0) {
 			const rawTrimmed = expandedCaption[0]?.text === "" ? expandedCaption.slice(1) : expandedCaption;
-			const maxCap = Math.max(0, bodyHeight - intro.length - minListBudget);
+			const maxCap = Math.max(0, listAreaHeight - intro.length - minListBudget);
 			caption = sliceRowsWithEllipsis(rawTrimmed, maxCap, contentWidth);
 			includeBlankAfterIntro = false;
-			listBudget = bodyHeight - intro.length - caption.length;
+			listBudget = listAreaHeight - intro.length - caption.length;
 		}
 		if (listBudget < minListBudget && intro.length > 0) {
-			const maxIntro = Math.max(0, bodyHeight - minListBudget);
+			const maxIntro = Math.max(0, listAreaHeight - minListBudget);
 			intro = sliceRowsWithEllipsis(intro, maxIntro, contentWidth);
 			caption = [];
 			includeBlankAfterIntro = false;
-			listBudget = Math.max(1, bodyHeight - intro.length);
+			listBudget = Math.max(minListBudget, listAreaHeight - intro.length);
 		}
-
-		// When SelectList overflows (`itemCount > maxVisible`), it appends 1 `(i/n)` scroll info line.
-		const maxVisible = listBudget >= this.options.itemCount ? this.options.itemCount : Math.max(1, listBudget - 1);
-		this.lastMaxVisible = maxVisible;
-		this.options.selectList.setMaxVisible(maxVisible);
-		const rawListFrame = this.options.selectList.render(contentWidth);
-		const listFrame = actionAllowed ? rawListFrame : createRenderFrame(rawListFrame.lines, rawListFrame.images);
 
 		const parts: RenderFrame[] = [];
 		if (intro.length > 0) parts.push(renderStaticRowsFrame(intro, contentWidth));
 		if (includeBlankAfterIntro) parts.push(createRenderFrame([""]));
-		parts.push(listFrame);
+		if (inputRow) parts.push(renderPickerInputRow(inputRow, contentWidth));
+		if (selectList && (itemCount > 0 || !inputRow)) {
+			// When the list overflows (`itemCount > maxVisible`), it appends 1 `(i/n)` scroll info line.
+			const maxVisible = listBudget >= itemCount ? itemCount : Math.max(1, listBudget - 1);
+			this.lastMaxVisible = maxVisible;
+			selectList.setMaxVisible(maxVisible);
+			const rawListFrame = selectList.render(contentWidth);
+			if (!actionAllowed) {
+				parts.push(createRenderFrame(rawListFrame.lines, rawListFrame.images));
+			} else {
+				const listButtons = getInlineButtons(rawListFrame);
+				parts.push(
+					listButtons.length === 0
+						? rawListFrame
+						: withInlineButtons(
+								rawListFrame,
+								listButtons.map((button) => ({
+									...button,
+									onPress: () => {
+										if (this.options.allowAction?.() === false) return;
+										button.onPress();
+									},
+									...(button.onHover
+										? {
+												onHover: () => {
+													if (this.options.allowAction?.() === false) return;
+													button.onHover?.();
+												},
+											}
+										: {}),
+								})),
+							),
+				);
+			}
+		} else if (emptyText) {
+			const wrappedEmpty = sliceRowsWithEllipsis(
+				expandWrappedRows([{ text: emptyText, tone: "muted", wrap: true }], contentWidth),
+				Math.max(1, listBudget),
+				contentWidth,
+			);
+			parts.push(renderStaticRowsFrame(wrappedEmpty, contentWidth));
+		}
 		if (caption.length > 0) parts.push(renderStaticRowsFrame(caption, contentWidth));
 
 		const resolvedRightLabel =

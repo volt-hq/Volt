@@ -49,7 +49,6 @@ describe("regression #804: the keybindings doc's action tables", () => {
 			"tui.select.toggle",
 			"tui.focus.next",
 			"tui.focus.previous",
-			"app.reviewTools.toggle",
 		];
 		expect(ids.map((id) => [id, documented.get(id)])).toEqual(ids.map((id) => [id, keybindings.getKeys(id)]));
 	});

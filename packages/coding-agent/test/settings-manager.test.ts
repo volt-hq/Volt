@@ -741,6 +741,41 @@ describe("SettingsManager", () => {
 			}
 		});
 
+		it("sets the review setup's command beside its saved time limit, and removes the setting with none", async () => {
+			const stored = () => JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).reviewSetup;
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setReviewSetup("  npm ci --ignore-scripts ");
+			await manager.flush();
+			expect(manager.getReviewSetup()).toEqual({ command: "npm ci --ignore-scripts" });
+			expect(stored()).toEqual({ command: "npm ci --ignore-scripts" });
+
+			// The time limit is edited in the file; a new command keeps it.
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ theme: "dark", reviewSetup: { command: "npm ci", timeoutMs: 900_000 } }),
+			);
+			const timed = SettingsManager.create(projectDir, agentDir);
+			timed.setReviewSetup("make deps");
+			await timed.flush();
+			expect(timed.getReviewSetup()).toEqual({ command: "make deps", timeoutMs: 900_000 });
+			expect(stored()).toEqual({ command: "make deps", timeoutMs: 900_000 });
+			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).theme).toBe("dark");
+
+			// A command the setting would not be read with is refused, and the saved one stays.
+			expect(() => timed.setReviewSetup("x".repeat(10_001))).toThrow("longer than 10000 characters");
+			await timed.flush();
+			expect(stored()).toEqual({ command: "make deps", timeoutMs: 900_000 });
+
+			for (const none of [undefined, "", "   "]) {
+				timed.setReviewSetup("make deps");
+				timed.setReviewSetup(none);
+				await timed.flush();
+				expect(timed.getReviewSetup()).toBeUndefined();
+				expect(stored()).toBeUndefined();
+			}
+			expect(SettingsManager.create(projectDir, agentDir).getReviewSetup()).toBeUndefined();
+		});
+
 		it("should let project profile clears override inherited global settings", () => {
 			writeFileSync(
 				join(agentDir, "settings.json"),

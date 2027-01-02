@@ -2,8 +2,8 @@
  * #409: a review that fails or is cancelled in the terminal shows its final
  * accounting once. The review runs as the conversation's detached `review`
  * work through the TUI's protocol client: `/review` starts it and opens the
- * job list on it, the list's cancel key cancels it with `cancel_work`, and
- * its end shows as its work's end does.
+ * Review screen on it, the screen's cancel key cancels it with `cancel_work`
+ * once that is confirmed, and its end shows as its work's end does.
  */
 
 import { spawnSync } from "node:child_process";
@@ -73,7 +73,7 @@ describe("#409 interactive terminal review accounting", () => {
 				chatContainer: Container;
 				editorContainer: Container;
 				editor: unknown;
-				dismissWorkInspector?: () => void;
+				reviewScreen?: { dismiss(): void };
 			};
 			const { chatContainer, editorContainer, editor } = access;
 			// A review that opens no session opens nothing on the TUI's host.
@@ -103,21 +103,22 @@ describe("#409 interactive terminal review accounting", () => {
 					});
 				},
 			]);
-			// The command returns once the review started, with the job list on it.
+			// The command returns once the review started, with the Review screen on it.
 			await tui.submit("/review uncommitted");
 			await verification.promise;
 			if (status === "cancelled") {
-				await waitForScreen(tui, "Review uncommitted changes");
-				// Ctrl+K asks, and Enter confirms.
+				await waitForScreen(tui, "THIS CONVERSATION (1)", "Cancel review");
+				// Ctrl+K asks with keeping the review selected: Right, then Enter, confirms.
 				tui.terminal.sendInput("\u000b");
-				await waitForScreen(tui, "Cancel this work?");
+				await waitForScreen(tui, "CANCEL REVIEW", "Keep reviewing");
+				tui.terminal.sendInput("\x1b[C");
 				tui.terminal.sendInput("\r");
 			}
 			const terminalStatus =
 				status === "failed" ? "Review uncommitted changes failed:" : "Review uncommitted changes cancelled";
 			await vi.waitFor(() => expect(listReviewRuns(manager).runs[0]?.status).toBe(status), { timeout: 5_000 });
-			// The list covers the chat: close it to read how the review ended and what it cost.
-			access.dismissWorkInspector?.();
+			// The screen covers the chat: close it to read how the review ended and what it cost.
+			access.reviewScreen?.dismiss();
 			await waitForScreen(tui, terminalStatus, "Model-priced estimate: $");
 
 			const record = listReviewRuns(manager).runs[0];

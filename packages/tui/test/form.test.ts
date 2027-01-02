@@ -261,4 +261,91 @@ describe("Form", () => {
 		type(form, "x");
 		assert.deepStrictEqual(form.getValues(), { name: "x", notify: true });
 	});
+
+	it("reports the rendered row of the focused field or of the actions", () => {
+		const form = new Form(tagTheme, { fields });
+		form.focused = true;
+		const focusedLine = () => showTags(form.render(40).lines[form.getFocusedRow()] ?? "");
+
+		assert.strictEqual(form.getFocusedRow(), 0);
+		for (const [id, label] of [
+			["notify", "Notify"],
+			["level", "Level"],
+			["retries", "Retries"],
+		] as const) {
+			form.focusField(id);
+			assert.ok(focusedLine().startsWith(`<accent>› </accent><b><accent>${label}`), `${id}: ${focusedLine()}`);
+		}
+
+		// The focused field's description takes rows below it, and the actions follow a blank row.
+		form.handleInput(KEYS.tab);
+		assert.strictEqual(form.getFocusedRow(), 5);
+		assert.ok(focusedLine().includes("Submit"), focusedLine());
+
+		// A failed submit shows Required under Name, which moves every later field down a row.
+		assert.strictEqual(form.submit(), false);
+		assert.strictEqual(form.getFocusedRow(), 0);
+		form.focusField("retries");
+		assert.strictEqual(form.getFocusedRow(), 4);
+		assert.ok(focusedLine().startsWith("<accent>› </accent><b><accent>Retries"), focusedLine());
+	});
+
+	it("sanitizes pasted terminal escapes and BiDi overrides, resets validation on empty fields, and focuses field 0 when populated from empty", () => {
+		const form = new Form(PLAIN_SEMANTIC_THEME, { fields: [] });
+		form.focused = true;
+		form.setProps({ fields });
+		assert.strictEqual(form.getFocusedRow(), 0);
+
+		form.handleInput("\x1b[200~safe\u202e\x1b]52;c;evil\x07\x1b[2Jtext\x1b[201~");
+		assert.deepStrictEqual(form.getValues(), { name: "safetext", notify: false, level: "low", retries: undefined });
+		const rendered = form.render(40).lines.join("\n");
+		assert.ok(!rendered.includes("\x1b]52"));
+		assert.ok(!rendered.includes("\x1b[2J"));
+		assert.ok(!rendered.includes("\u202e"));
+
+		// Failed submit sets validation; clearing fields resets it so next populated form does not show errors upfront.
+		const requiredName: FormField = { kind: "string", id: "name", label: "Name", required: true, value: "" };
+		form.setProps({ fields: [requiredName] });
+		assert.strictEqual(form.submit(), false);
+		assert.ok(form.render(40).lines.join("\n").includes("Required"));
+		form.setProps({ fields: [] });
+		form.setProps({ fields: [requiredName] });
+		assert.ok(!form.render(40).lines.join("\n").includes("Required"));
+	});
+
+	it("sanitizes initial string values, enum search input, and BiDi overrides in rendered display paths", () => {
+		const form = new Form(PLAIN_SEMANTIC_THEME, {
+			fields: [
+				{
+					kind: "string",
+					id: "name",
+					label: "Name\u202e",
+					value: "init\u202e\x1b]52;c;evil\x07\nline2",
+					placeholder: "hint\u202e",
+				},
+				{
+					kind: "enum",
+					id: "level",
+					label: "Level",
+					options: [
+						{ value: "low", label: "Low\u202e" },
+						{ value: "high", label: "High" },
+					],
+					value: "low",
+				},
+			],
+		});
+		form.focused = true;
+		assert.deepStrictEqual(form.getValues(), { name: "initline2", level: "low" });
+		const focusedOut = form.render(60).lines.join("\n");
+		assert.ok(!focusedOut.includes("\x1b]52"));
+		assert.ok(!focusedOut.includes("\u202e"));
+
+		// Move to enum field and feed BiDi override into search query
+		form.handleInput(KEYS.tab);
+		form.handleInput("\u202ehi");
+		const enumOut = form.render(60).lines.join("\n");
+		assert.ok(!enumOut.includes("\u202e"));
+		assert.deepStrictEqual(form.getValues(), { name: "initline2", level: "high" });
+	});
 });

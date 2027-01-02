@@ -11,12 +11,29 @@ import type {
 	TurnDoneAlert,
 	WarningSettings,
 } from "../../../core/settings-manager.ts";
+import type { DisplayRow } from "./dialog-chrome.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 
-export const SETTINGS_SECTIONS = ["Agent", "Messages", "Interface", "Images", "Terminal", "Privacy & trust"] as const;
+export const SETTINGS_SECTIONS = [
+	"Agent",
+	"Review",
+	"Messages",
+	"Interface",
+	"Images",
+	"Terminal",
+	"Privacy & trust",
+] as const;
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 export type SettingsCategoryFilter = "all" | SettingsSection;
+
+/** Where the settings open, for a command that leads to some of them. Without it they open on all of them. */
+export interface SettingsStart {
+	/** The category that shows. */
+	readonly category?: SettingsSection;
+	/** The id of a setting to open on, in its category, with its editor open when it has one. */
+	readonly edit?: string;
+}
 
 const THINKING_DESCRIPTIONS: Record<ThinkingLevel, string> = {
 	off: "No reasoning",
@@ -85,6 +102,12 @@ const TURN_DONE_ALERT_DESCRIPTIONS: Record<TurnDoneAlert, string> = {
 };
 
 const SESSION_MODEL_LABEL = "session model";
+const REVIEW_MODEL_LABEL = "same as the review model";
+const STANDARD_ENGINE_LABEL = "standard";
+/** What a review setting that lists or names nothing reads as. */
+const NONE_LABEL = "none";
+/** The tools every review has, whatever `reviewTools` names: they read the snapshot the review captured. */
+const REVIEW_SNAPSHOT_TOOLS = "review_changed_files · review_diff · review_file · review_search · review_tree";
 const CONTEXT_WARNING_TOKEN_PRESETS = [0, 250_000, 350_000, 500_000, 750_000] as const;
 const PROMPT_CACHE_KEEPALIVE_MINUTE_PRESETS = [0, 5, 15, 30, 60] as const;
 
@@ -224,6 +247,24 @@ function buildPromptCacheKeepAliveChoices(
 	return choices;
 }
 
+/** An engine an extension offers for reviews, by the word that chooses it (`--engine <word>`). */
+export interface ReviewEngineChoice {
+	word: string;
+	description: string;
+	/** What choosing it costs compared with the standard review. */
+	cost?: string;
+}
+
+/** A tool a review can be given, as the conversation lists it. */
+export interface ReviewToolChoice {
+	name: string;
+	description: string;
+	/** `builtin`, or where the extension that registered it comes from. */
+	source: string;
+	/** Whether the conversation's own turns have it now. */
+	active: boolean;
+}
+
 export interface SettingsConfig {
 	/** Active global settings profile name, when one is selected. */
 	activeProfile?: string;
@@ -244,8 +285,20 @@ export interface SettingsConfig {
 	thinkingLevel: ThinkingLevel;
 	availableThinkingLevels: ThinkingLevel[];
 	reviewModel?: string;
-	/** Model references (provider/id) available for the review model submenu. */
+	/** The model that verifies a review's findings; absent when the review model does. */
+	reviewVerifierModel?: string;
+	/** Model references (provider/id) available for the review model submenus. */
 	availableModels: string[];
+	/** The word of the engine `/review` runs on when none is named; absent for the standard review. */
+	reviewEngine?: string;
+	/** The engines extensions offer. Absent when the host could not say. */
+	reviewEngines?: readonly ReviewEngineChoice[];
+	/** The auxiliary tools reviews may use: the `reviewTools` setting. */
+	reviewTools: readonly string[];
+	/** The tools a review can be given. Absent when the host could not say. */
+	reviewableTools?: readonly ReviewToolChoice[];
+	/** The command of `reviewSetup`, which prepares each checkout those tools run in. */
+	reviewSetupCommand?: string;
 	currentTheme: string;
 	availableThemes: string[];
 	hideThinkingBlock: boolean;
@@ -310,6 +363,11 @@ export interface SettingsCallbacks {
 	onHttpIdleTimeoutMsChange: SettingChange<number>;
 	onThinkingLevelChange: SettingChange<ThinkingLevel>;
 	onReviewModelChange: SettingChange<string | undefined>;
+	onReviewVerifierModelChange: SettingChange<string | undefined>;
+	/** The word of an extension's engine; undefined for the standard review. */
+	onReviewEngineChange: (engine: string | undefined) => void;
+	onReviewToolsChange: (toolNames: string[]) => void;
+	onReviewSetupCommandChange: (command: string | undefined) => void;
 	onThemeChange: (theme: string) => void;
 	onThemePreview?: (theme: string) => void;
 	onHideThinkingBlockChange: (hidden: boolean) => void;
@@ -348,7 +406,42 @@ export type SettingControl =
 			getRightLabel?(record: SettingRecord): string;
 			onHighlight?(value: string): void;
 			onCancelPicker?(): void;
+	  }
+	| {
+			/** A checklist. Its value is one string, as `checklistValue` writes the checked options. */
+			readonly kind: "multi";
+			readonly pickerTitle: string;
+			readonly pickerDescription: string;
+			/** Shown under the description, such as what applies whatever is checked. */
+			readonly introRows?: readonly DisplayRow[];
+			/** The value of nothing checked, which is what the row then shows. */
+			readonly emptyValue: string;
+			/** Shown in place of a list that offers nothing. */
+			readonly emptyText: string;
+			getOptions(record: SettingRecord): SelectItem[];
+	  }
+	| {
+			/** Free text on one line. */
+			readonly kind: "text";
+			readonly pickerTitle: string;
+			readonly pickerDescription: string;
+			/** Shown dimmed while the field is empty. */
+			readonly placeholder?: string;
+			/** The value of no text, which is what the row then shows. Saving an empty field gives it. */
+			readonly emptyValue: string;
 	  };
+
+const CHECKLIST_SEPARATOR = ", ";
+
+/** A checklist's value: the checked options' values in the order given, or `emptyValue` for none. */
+export function checklistValue(checked: readonly string[], emptyValue: string): string {
+	return checked.length === 0 ? emptyValue : checked.join(CHECKLIST_SEPARATOR);
+}
+
+/** The options' values that a checklist's value names. */
+export function checklistChecked(value: string, emptyValue: string): string[] {
+	return value === emptyValue || value === "" ? [] : value.split(CHECKLIST_SEPARATOR);
+}
 
 export interface SettingDefinition {
 	readonly id: string;
@@ -381,6 +474,33 @@ export interface ThemePreviewHooks {
 	getPickerCurrentThemeLabel(record: SettingRecord): string;
 	previewTheme(value: string): void;
 	cancelThemePreview(): void;
+}
+
+/** The values a setting holds or held that `offered` lacks, so a list can still show and keep them. */
+function unlistedValues(offered: ReadonlySet<string>, held: readonly (string | undefined)[]): string[] {
+	const unlisted = new Set<string>();
+	for (const raw of held) {
+		const value = raw?.trim();
+		if (value && value !== "unverified" && !offered.has(value)) unlisted.add(value);
+	}
+	return [...unlisted];
+}
+
+/** A model setting's choices: what it falls back to, a configured model the catalog lacks, then the catalog. */
+function modelChoices(
+	fallback: SelectItem,
+	availableModels: readonly string[],
+	held: readonly (string | undefined)[],
+): SelectItem[] {
+	return [
+		fallback,
+		...unlistedValues(new Set([fallback.value, ...availableModels]), held).map((reference) => ({
+			value: reference,
+			label: reference,
+			description: "Currently configured (not in active catalog)",
+		})),
+		...availableModels.map((reference) => ({ value: reference, label: reference })),
+	];
 }
 
 export function buildSettingRecords(
@@ -504,54 +624,6 @@ export function buildSettingRecords(
 			write: (value) => callbacks.onThinkingLevelChange(value as ThinkingLevel),
 		},
 		{
-			id: "review-model",
-			label: "Review model",
-			description: "Model used by /review (falls back to the session model)",
-			section: "Agent",
-			keywords: ["review", "model"],
-			list: "main",
-			control: {
-				kind: "picker",
-				pickerTitle: "Review Model",
-				pickerDescription: "Select the model used by /review",
-				getOptions: (record) => {
-					const items: SelectItem[] = [
-						{
-							value: SESSION_MODEL_LABEL,
-							label: SESSION_MODEL_LABEL,
-							description: "Use whatever model the session is on",
-						},
-					];
-					const availableSet = new Set(config.availableModels);
-					const configuredCandidates = [config.reviewModel, record.accepted.value, record.effective];
-					const seenExtra = new Set<string>();
-					for (const rawCandidate of configuredCandidates) {
-						const candidate = rawCandidate?.trim();
-						if (
-							candidate &&
-							candidate !== SESSION_MODEL_LABEL &&
-							candidate !== "unverified" &&
-							!availableSet.has(candidate) &&
-							!seenExtra.has(candidate)
-						) {
-							seenExtra.add(candidate);
-							items.push({
-								value: candidate,
-								label: candidate,
-								description: "Currently configured (not in active catalog)",
-							});
-						}
-					}
-					for (const reference of config.availableModels) {
-						items.push({ value: reference, label: reference });
-					}
-					return items;
-				},
-			},
-			read: (settings) => settings.reviewModel?.trim() || SESSION_MODEL_LABEL,
-			write: (value) => callbacks.onReviewModelChange(value === SESSION_MODEL_LABEL ? undefined : value),
-		},
-		{
 			id: "hide-thinking",
 			label: "Hide thinking",
 			description: "Hide thinking blocks in assistant responses",
@@ -561,6 +633,179 @@ export function buildSettingRecords(
 			control: { kind: "toggle" },
 			read: (settings) => String(settings.hideThinkingBlock),
 			write: (value) => callbacks.onHideThinkingBlockChange(value === "true"),
+		},
+
+		// ── Review ─────────────────────────────────────────────────────────
+		{
+			id: "review-model",
+			label: "Review model",
+			description: "Model used by /review (falls back to the session model)",
+			section: "Review",
+			keywords: ["model", "discovery"],
+			list: "main",
+			control: {
+				kind: "picker",
+				pickerTitle: "Review Model",
+				pickerDescription: "Select the model used by /review",
+				getOptions: (record) =>
+					modelChoices(
+						{
+							value: SESSION_MODEL_LABEL,
+							label: SESSION_MODEL_LABEL,
+							description: "Use whatever model the session is on",
+						},
+						config.availableModels,
+						[config.reviewModel, record.accepted.value, record.effective],
+					),
+			},
+			read: (settings) => settings.reviewModel?.trim() || SESSION_MODEL_LABEL,
+			write: (value) => callbacks.onReviewModelChange(value === SESSION_MODEL_LABEL ? undefined : value),
+		},
+		{
+			id: "review-verifier-model",
+			label: "Verifier model",
+			description: "Model that independently verifies what /review found (falls back to the review model)",
+			section: "Review",
+			keywords: ["model", "verification", "verify"],
+			list: "main",
+			control: {
+				kind: "picker",
+				pickerTitle: "Verifier Model",
+				pickerDescription: "Select the model that verifies what /review found",
+				getOptions: (record) =>
+					modelChoices(
+						{
+							value: REVIEW_MODEL_LABEL,
+							label: REVIEW_MODEL_LABEL,
+							description: "Verify with the model that reviews",
+						},
+						config.availableModels,
+						[config.reviewVerifierModel, record.accepted.value, record.effective],
+					),
+			},
+			read: (settings) => settings.reviewVerifierModel?.trim() || REVIEW_MODEL_LABEL,
+			write: (value) => callbacks.onReviewVerifierModelChange(value === REVIEW_MODEL_LABEL ? undefined : value),
+		},
+		{
+			id: "review-engine",
+			label: "Default engine",
+			description:
+				"Engine /review runs on when none is named: the standard review, or an engine an extension adds. --engine chooses another for one review.",
+			section: "Review",
+			keywords: ["engine", "swarm", "extension"],
+			list: "main",
+			control: {
+				kind: "picker",
+				pickerTitle: "Default Review Engine",
+				pickerDescription: config.reviewEngines
+					? "Select the engine /review runs on when none is named"
+					: "The host's review engines could not be read: only the standard engine and the configured one are listed",
+				getOptions: (record) => {
+					const engines = config.reviewEngines ?? [];
+					const offered = new Set([STANDARD_ENGINE_LABEL, ...engines.map((engine) => engine.word)]);
+					return [
+						{
+							value: STANDARD_ENGINE_LABEL,
+							label: STANDARD_ENGINE_LABEL,
+							description: "The built-in review: discovery, then independent verification",
+						},
+						...unlistedValues(offered, [config.reviewEngine, record.accepted.value, record.effective]).map(
+							(word) => ({
+								value: word,
+								label: word,
+								description:
+									config.reviewEngines === undefined
+										? "Currently configured (available engines could not be read)"
+										: "Currently configured (not among the engines this host lists)",
+							}),
+						),
+						...engines.map((engine) => ({
+							value: engine.word,
+							label: engine.word,
+							description:
+								engine.cost === undefined ? engine.description : `${engine.description} ${engine.cost}`,
+						})),
+					];
+				},
+			},
+			read: (settings) => settings.reviewEngine?.trim() || STANDARD_ENGINE_LABEL,
+			write: (value) => callbacks.onReviewEngineChange(value === STANDARD_ENGINE_LABEL ? undefined : value),
+		},
+		{
+			id: "review-tools",
+			label: "Auxiliary tools",
+			description:
+				"Extra tools every review engine may use, such as bash. They run in a disposable checkout of the reviewed head; the review's own snapshot tools are always on.",
+			section: "Review",
+			keywords: ["tools", "bash", "checks", "tests"],
+			list: "main",
+			control: {
+				kind: "multi",
+				pickerTitle: "Auxiliary Review Tools",
+				pickerDescription:
+					"Extra tools every review engine may use. They run in a disposable checkout of the reviewed head, never in your working tree.",
+				introRows: [
+					{ text: "" },
+					{ text: "ALWAYS ON", tone: "accent" },
+					{ text: REVIEW_SNAPSHOT_TOOLS, tone: "muted", wrap: true },
+					...(config.reviewableTools
+						? []
+						: [
+								{ text: "" },
+								{
+									text: "The conversation's tools could not be read: only the configured ones are listed.",
+									tone: "warning" as const,
+									wrap: true,
+								},
+							]),
+				],
+				emptyValue: NONE_LABEL,
+				emptyText: config.reviewableTools
+					? "This conversation has no tool a review can be given."
+					: "No auxiliary tool is configured.",
+				getOptions: (record) => {
+					const tools = config.reviewableTools ?? [];
+					const configured = [config.reviewTools, record.accepted.value, record.effective].flatMap((held) =>
+						typeof held === "string" ? checklistChecked(held, NONE_LABEL) : held,
+					);
+					return [
+						...tools.map((tool) => ({
+							value: tool.name,
+							label: tool.name,
+							description: `${tool.source}${tool.active ? " · active" : ""} · ${tool.description}`,
+						})),
+						...unlistedValues(new Set(tools.map((tool) => tool.name)), configured).map((name) => ({
+							value: name,
+							label: name,
+							description:
+								config.reviewableTools === undefined
+									? "Configured (available tools could not be read)"
+									: "Configured (not among the tools this conversation gives a review)",
+						})),
+					];
+				},
+			},
+			read: (settings) => checklistValue(settings.reviewTools, NONE_LABEL),
+			write: (value) => callbacks.onReviewToolsChange(checklistChecked(value, NONE_LABEL)),
+		},
+		{
+			id: "review-setup",
+			label: "Checkout setup",
+			description:
+				"Shell command run first in each disposable checkout a review's auxiliary tools run in, such as installing dependencies. Its time limit is reviewSetup.timeoutMs in settings.json (ten minutes by default).",
+			section: "Review",
+			keywords: ["setup", "install", "dependencies", "command", "checkout"],
+			list: "main",
+			control: {
+				kind: "text",
+				pickerTitle: "Review Checkout Setup",
+				pickerDescription:
+					"Shell command Volt runs in each disposable checkout before a review's auxiliary tools use it. It applies only with auxiliary tools; leave it empty for none.",
+				placeholder: "npm ci --ignore-scripts",
+				emptyValue: NONE_LABEL,
+			},
+			read: (settings) => settings.reviewSetupCommand?.trim() || NONE_LABEL,
+			write: (value) => callbacks.onReviewSetupCommandChange(value === NONE_LABEL ? undefined : value),
 		},
 
 		// ── Messages ───────────────────────────────────────────────────────

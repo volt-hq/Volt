@@ -59,7 +59,7 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "logout", description: "Remove provider authentication" },
 	{
 		name: "review",
-		description: "Review code (tools, uncommitted, branch, PR, commit); findings start a fresh session",
+		description: "Review code (uncommitted, branch, PR, commit), follow reviews, and fix their findings",
 	},
 	{ name: "resume", description: "Resume a different session" },
 	{ name: "reload", description: "Reload keybindings, extensions, skills, prompts, and themes" },

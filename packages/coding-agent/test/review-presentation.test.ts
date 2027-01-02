@@ -1,11 +1,19 @@
 import type { JsonValue } from "@hansjm10/volt-ai";
+import type { ReviewUsageAccounting } from "@hansjm10/volt-protocol";
 import { getKeybindings, setKeybindings, visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { convertToLlm, createCustomMessage } from "../src/core/messages.ts";
-import { createReviewSeedMessage, STATIC_REVIEW_LIMITATION } from "../src/core/review-presentation.ts";
+import {
+	createReviewSeedMessage,
+	reviewProgressSteps,
+	reviewUsageBrief,
+	reviewUsageDetail,
+	STATIC_REVIEW_LIMITATION,
+} from "../src/core/review-presentation.ts";
 import type { ReviewFinding } from "../src/core/review-report.ts";
 import type { ReviewRunRecord } from "../src/core/review-state.ts";
+import { createEmptyReviewUsage } from "../src/core/review-usage.ts";
 import { initTheme } from "../src/core/theme/runtime.ts";
 import type { PresentedMessageComponent } from "../src/modes/interactive/components/presented-message.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -411,4 +419,95 @@ describe("review presentation", () => {
 			expect(() => createReviewSeedMessage(run)).toThrow("no validated result");
 		},
 	);
+});
+
+describe("review progress steps", () => {
+	const statuses = (...args: Parameters<typeof reviewProgressSteps>): string =>
+		reviewProgressSteps(...args)
+			.map((step) => step.status)
+			.join(" ");
+
+	it("names the four stages in the order a review goes through them", () => {
+		expect(reviewProgressSteps("snapshot")).toEqual([
+			{ key: "snapshot", label: "Snapshot", status: "active" },
+			{ key: "discovery", label: "Discovery", status: "pending" },
+			{ key: "verification", label: "Verification", status: "pending" },
+			{ key: "report", label: "Report", status: "pending" },
+		]);
+	});
+
+	it("has the stages before the current one done and those after it pending", () => {
+		expect(statuses("discovery")).toBe("done active pending pending");
+		expect(statuses("verification")).toBe("done done active pending");
+		expect(statuses("report")).toBe("done done done active");
+	});
+
+	it("marks the stage a review stopped in", () => {
+		expect(statuses("snapshot", { failed: true })).toBe("failed pending pending pending");
+		expect(statuses("verification", { failed: true })).toBe("done done failed pending");
+	});
+
+	it("ends with the report done when a pass wrote it, and skipped otherwise", () => {
+		expect(statuses("finished", { presented: true })).toBe("done done done done");
+		expect(statuses("finished")).toBe("done done done skipped");
+	});
+});
+
+describe("review usage in short", () => {
+	const summary = (overrides: Partial<ReviewUsageAccounting["summary"]> = {}): ReviewUsageAccounting["summary"] => ({
+		...createEmptyReviewUsage().summary,
+		...overrides,
+	});
+	const tokens = (input: number, output = 0, cacheRead = 0) => ({ input, output, cacheRead, cacheWrite: 7 });
+	const cost = (total: number) => ({ input: total, output: 0, cacheRead: 0, cacheWrite: 0, total });
+
+	it("counts requests, and names those still pending", () => {
+		expect(reviewUsageBrief(summary({ requests: 12 })).requests).toBe("12");
+		expect(reviewUsageBrief(summary({ requests: 12, pendingRequests: 1 })).requests).toBe("12 (1 pending)");
+	});
+
+	it("shortens token counts to thousands and millions", () => {
+		expect(reviewUsageBrief(summary({ tokens: tokens(184_000, 9_200, 1_100_000) })).tokens).toBe(
+			"184k in · 9.2k out · 1.1M cached",
+		);
+		expect(reviewUsageBrief(summary({ tokens: tokens(0, 999, 1_000) })).tokens).toBe("0 in · 999 out · 1.0k cached");
+		// A count never shows four digits before its unit.
+		expect(reviewUsageBrief(summary({ tokens: tokens(9_949, 9_950, 999_499) })).tokens).toBe(
+			"9.9k in · 10k out · 999k cached",
+		);
+		expect(reviewUsageBrief(summary({ tokens: tokens(999_500, 9_960_000, 12_400_000) })).tokens).toBe(
+			"1.0M in · 10M out · 12M cached",
+		);
+	});
+
+	it("rounds the estimate to cents, without calling a small cost free", () => {
+		expect(reviewUsageBrief(summary({ estimatedCost: cost(0.414) })).estimate).toBe("≈ $0.41");
+		expect(reviewUsageBrief(summary({ estimatedCost: cost(12.5) })).estimate).toBe("≈ $12.50");
+		expect(reviewUsageBrief(summary({ estimatedCost: cost(0.0004) })).estimate).toBe("≈ <$0.01");
+		expect(reviewUsageBrief(summary({ estimatedCost: cost(0) })).estimate).toBe("≈ $0.00");
+	});
+
+	it("says what the host could not account", () => {
+		const brief = reviewUsageBrief(summary({ requests: 3, tokens: undefined, estimatedCost: undefined }));
+		expect(brief).toEqual({ requests: "3", tokens: "unavailable", estimate: "unavailable" });
+	});
+
+	it("is what a running review's work detail shows", () => {
+		const usage = createEmptyReviewUsage();
+		usage.summary = summary({
+			requests: 4,
+			pendingRequests: 2,
+			tokens: tokens(52_300, 1_840, 410_000),
+			estimatedCost: cost(0.2),
+		});
+		expect(reviewUsageDetail(usage)).toEqual({
+			type: "keyValue",
+			key: "review-usage",
+			items: [
+				{ key: "requests", label: "Requests", value: "4 (2 pending)" },
+				{ key: "tokens", label: "Tokens", value: "52k in · 1.8k out · 410k cached" },
+				{ key: "estimate", label: "Model-priced estimate", value: "≈ $0.20" },
+			],
+		});
+	});
 });

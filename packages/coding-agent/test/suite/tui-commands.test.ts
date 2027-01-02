@@ -6,8 +6,8 @@
  * intents and the TUI's display settings in its own settings manager; a
  * provider sign-in shows its page and prompts in the TUI (a key masked, never
  * in the editor's history); a review runs as the conversation's detached
- * `review` work, which the loader shows with its passes until it opens the
- * findings, or Escape cancels it.
+ * `review` work, which the Review screen starts, follows, and cancels, and
+ * whose findings it opens.
  */
 
 import { execFileSync } from "node:child_process";
@@ -59,10 +59,19 @@ const SETTINGS = {
 
 const SECRET = "sk-test-not-a-real-key";
 const ESC = "\x1b";
+const ENTER = "\r";
+const TAB = "\t";
+const SHIFT_TAB = "\x1b[Z";
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const RIGHT = "\x1b[C";
+const LEFT = "\x1b[D";
+const CTRL_K = "\x0b";
 
 type ModeAccess = {
 	defaultEditor: CustomEditor;
-	dismissWorkInspector?: () => void;
+	/** The Review screen while it is open. */
+	reviewScreen?: { dismiss(): void };
 	keybindings: { getKeys(action: string): string[] };
 	input: { readonly catalog: { readonly intents: readonly IntentDescriptor[] }; load(): Promise<boolean> };
 };
@@ -118,8 +127,8 @@ function fastProvider() {
 }
 
 /**
- * Stop the reviews that run the way the job list does (cancel the work), and close the list a started review
- * opens, so the next command meets the conversation and not the list.
+ * Stop the reviews that run the way the Review screen does (cancel the work), and close the screen a started
+ * review opens, so the next command meets the conversation and not the screen.
  */
 async function stopReviews(tui: TuiModeFixture): Promise<void> {
 	const stopped: string[] = [];
@@ -129,7 +138,7 @@ async function stopReviews(tui: TuiModeFixture): Promise<void> {
 			stopped.push(item.workId);
 		}
 	}
-	(tui.mode as unknown as ModeAccess).dismissWorkInspector?.();
+	(tui.mode as unknown as ModeAccess).reviewScreen?.dismiss();
 	if (stopped.length === 0) return;
 	// A review ends after the cancel is sent, and the TUI says so in a line of its own a moment later. Wait for that
 	// line: it would otherwise arrive among the lines the test looks at next.
@@ -147,13 +156,27 @@ async function stopReviews(tui: TuiModeFixture): Promise<void> {
 }
 
 /**
- * Close the job list a started review opens, so the status lines behind it show. The review may be running before
- * the TUI has opened the list on it, so wait for the list first.
+ * Close the Review screen a started review opens, so the status lines behind it show. The review may be running
+ * before the TUI has opened the screen on it, so wait for the screen first.
  */
-async function closeJobList(tui: TuiModeFixture): Promise<void> {
+async function closeReviewScreen(tui: TuiModeFixture): Promise<void> {
 	const access = tui.mode as unknown as ModeAccess;
-	await vi.waitFor(() => expect(access.dismissWorkInspector).toBeDefined());
-	access.dismissWorkInspector?.();
+	await vi.waitFor(() => expect(access.reviewScreen).toBeDefined());
+	access.reviewScreen?.dismiss();
+}
+
+/** Move the Review screen's selection to the row of its rail that shows `label`. */
+async function selectReviewRow(tui: TuiModeFixture, label: string): Promise<void> {
+	await waitForScreen(tui, label);
+	for (let moves = 0; ; moves++) {
+		// The rail is the first pane of each row of the frame.
+		const rail = (await renderedScreen(tui)).split("\n").map((line) => line.split("│")[1] ?? "");
+		const wanted = rail.findIndex((row) => row.includes(label));
+		const selected = rail.findIndex((row) => row.startsWith(" › "));
+		if (wanted !== -1 && wanted === selected) return;
+		if (moves > 30) throw new Error(`The Review screen never selected ${label}`);
+		if (wanted !== -1 && selected !== -1) tui.terminal.sendInput(wanted > selected ? DOWN : UP);
+	}
 }
 
 /** Wait for `text` on the screen, wherever the terminal wrapped it. */
@@ -1160,8 +1183,16 @@ function quietReview() {
 }
 
 describe("TUI reviews", () => {
+	/** The inputs the TUI sent to the review intent. */
+	const reviewInputs = (intent: { mock: { calls: unknown[][] } }): unknown[] =>
+		intent.mock.calls.filter(([name]) => name === "review").map(([, input]) => input);
+
+	/** The conversation's one review, as the client folds its work. */
+	const reviewWork = (tui: TuiModeFixture) =>
+		[...tui.store.state.work.values()].find((item) => item.kind === "review");
+
 	it.each(["regular", "fullscreen"] as const)(
-		"shows the review in the job list, and opens its findings when it completes there (%s)",
+		"follows the review on the Review screen, and shows its summary there when it completes (%s)",
 		async (tuiMode) => {
 			const { harness, tui } = await start({ tuiMode });
 			reviewRepository(harness.tempDir);
@@ -1175,51 +1206,67 @@ describe("TUI reviews", () => {
 				verification!,
 			]);
 			const source = tui.store.conversation;
+			const intent = vi.spyOn(tui.store.client, "intent");
 
-			// The command returns once the review started; the job list is on it, with its progress.
+			// The command returns once the review started; the screen is on it, with its stages and its files.
 			await tui.submit("/review uncommitted");
-			await waitForScreen(tui, "Review uncommitted changes", "Discovery pass");
-			expect(tui.store.conversation).toBe(source);
+			await waitForScreen(
+				tui,
+				"THIS CONVERSATION (1)",
+				"Uncommitted changes",
+				"Discovery pass",
+				"Verification",
+				"M src/value.ts",
+				"Cancel review",
+			);
 			discovery.resolve();
-			await vi.waitFor(() => expect(tui.store.conversation).not.toBe(source), { timeout: 10_000 });
-			await waitForScreen(tui, "Uncommitted changes", "Static review only.");
+			// Its summary takes the place of its progress. The findings open when the user asks, and the client stays
+			// in its conversation until then.
+			const summary = await waitForScreen(tui, "RESULT", "No findings.", "COVERAGE", "Open findings");
+			expect(summary).not.toContain("PROGRESS");
+			expect(summary).not.toContain("Cancel review");
+			expect(tui.store.conversation).toBe(source);
+			expect(intent.mock.calls.filter(([name]) => name === "review_open_session")).toEqual([]);
 		},
 	);
 
-	it("shows the review in the job list while it captures what it reviews, and cancels it there", async () => {
+	it("shows the review while it captures what it reviews, and cancels it only once that is confirmed", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const capture = holdGit("add");
 
 		await tui.submit("/review uncommitted");
-		await waitForScreen(tui, "Review uncommitted changes", "Capturing uncommitted changes…");
+		await waitForScreen(tui, "Uncommitted changes", "Capturing uncommitted changes…", "Snapshot");
 		await capture.held();
-		expect(tui.screen()).not.toContain("Preparing review...");
-		// Ctrl+K asks, and Enter confirms.
-		tui.terminal.sendInput("\x0b");
-		await waitForScreen(tui, "Cancel this work?");
-		tui.terminal.sendInput("\r");
-		await vi.waitFor(() => {
-			const work = [...tui.store.state.work.values()].find((item) => item.kind === "review");
-			expect(work).toMatchObject({ outcome: "cancelled" });
-		});
-		await closeJobList(tui);
+		// Ctrl+K asks, with keeping the review selected: Enter by habit cancels nothing.
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "CANCEL REVIEW", "A cancelled review keeps no findings.", "Keep reviewing");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Capturing uncommitted changes…");
+		expect(reviewWork(tui)?.outcome).toBeUndefined();
+
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "CANCEL REVIEW");
+		tui.terminal.sendInput(RIGHT);
+		tui.terminal.sendInput(ENTER);
+		await vi.waitFor(() => expect(reviewWork(tui)).toMatchObject({ outcome: "cancelled" }));
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Review uncommitted changes cancelled");
 		expect(harness.faux.state.callCount).toBe(0);
 	});
 
-	it("shows why a review captured nothing, in the job list and in the status line", async () => {
+	it("shows why a review captured nothing, on the screen and in the status line", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		git(harness.tempDir, "commit", "-am", "Commit everything");
 
 		await tui.submit("/review uncommitted");
-		await waitForScreen(tui, "Review uncommitted changes", "No uncommitted changes to review.");
-		await closeJobList(tui);
+		await waitForScreen(tui, "ERROR", "No uncommitted changes to review.");
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Review uncommitted changes failed: No uncommitted changes to review.");
 	});
 
-	it("says what the launcher waits for, keeping the equivalent command on screen", async () => {
+	it("shows the screen before the host has looked for the branch's pull request", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const discovery = heldTurn("never");
@@ -1230,21 +1277,19 @@ describe("TUI reviews", () => {
 			(name, input) => name === "intent_completions" && (input as { field?: string }).field === "url",
 		);
 
-		const review = tui.submit("/review");
-		await waitForScreen(tui, "Looking for this branch's pull request...");
-		expect(tui.screen()).not.toContain("Review what?");
+		await tui.submit("/review");
+		await waitForScreen(tui, "NEW REVIEW", "Uncommitted changes", "Effort", "Start review");
 		lookup.release();
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(tui, "Review options");
-		expect(tui.screen()).not.toContain("Looking for this branch's pull request...");
-		tui.terminal.sendInput("\r");
-		await review;
-		await closeJobList(tui);
+		await selectReviewRow(tui, "Uncommitted changes");
+		tui.terminal.sendInput(ENTER);
+		await discovery.started;
+		// The command of the review it started stays in the conversation.
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Equivalent command: /review uncommitted");
 		await stopReviews(tui);
 	});
 
-	it("reports working to the terminal while /review runs, and done in the conversation of its findings", async () => {
+	it("reports working to the terminal while /review runs, and done once it completed", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const discovery = Promise.withResolvers<void>();
@@ -1267,12 +1312,12 @@ describe("TUI reviews", () => {
 		await waitForScreen(tui, "Discovery pass");
 		await programStatus({ state: "working", app: "volt" });
 		discovery.resolve();
-		await vi.waitFor(() => expect(tui.store.conversation).not.toBe(source), { timeout: 10_000 });
-		await waitForScreen(tui, "Uncommitted changes", "Static review only.");
+		await waitForScreen(tui, "RESULT", "No findings.");
 		await programStatus({ state: "done", app: "volt" });
+		expect(tui.store.conversation).toBe(source);
 	});
 
-	it("leaves a completed review's findings to /work when the job list was closed before it ended", async () => {
+	it("leaves a completed review to the status line and /work when the screen was closed before it ended", async () => {
 		const { harness, tui, access } = await start();
 		reviewRepository(harness.tempDir);
 		const discovery = Promise.withResolvers<void>();
@@ -1289,8 +1334,8 @@ describe("TUI reviews", () => {
 
 		await tui.submit("/review uncommitted");
 		await waitForScreen(tui, "Discovery pass");
-		// Close the list: the conversation is the user's again, and the footer's work line follows the review.
-		access.dismissWorkInspector?.();
+		// Close the screen: the conversation is the user's again, and the footer's work line follows the review.
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Work · ⠊⠱ running · review");
 		access.defaultEditor.setText("typing while it runs");
 		await waitForScreen(tui, "typing while it runs");
@@ -1300,14 +1345,14 @@ describe("TUI reviews", () => {
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		expect(intent.mock.calls.filter(([name]) => name === "review_open_session")).toEqual([]);
 		expect(tui.store.conversation).toBe(source);
-		const work = [...tui.store.state.work.values()].find((item) => item.kind === "review");
+		const work = reviewWork(tui);
 		expect(work).toMatchObject({ outcome: "completed" });
 		// The findings open from the item in /work.
 		const opened = await tui.store.client.intent("review_open_session", { runId: work!.workId });
 		expect(opened.conversation).toBeDefined();
 	});
 
-	it("cancels the review's work from the job list", async () => {
+	it("cancels the review's work from the screen, and stays in the conversation", async () => {
 		const { harness, tui, access } = await start();
 		reviewRepository(harness.tempDir);
 		const discovery = heldTurn("never");
@@ -1317,26 +1362,25 @@ describe("TUI reviews", () => {
 
 		await tui.submit("/review uncommitted");
 		await discovery.started;
-		await waitForScreen(tui, "Review uncommitted changes", "Discovery pass");
-		// Ctrl+K asks, and Enter confirms.
-		tui.terminal.sendInput("\x0b");
-		await waitForScreen(tui, "Cancel this work?");
-		tui.terminal.sendInput("\r");
-		await vi.waitFor(() => {
-			const work = [...tui.store.state.work.values()].find((item) => item.kind === "review");
-			expect(work).toMatchObject({ outcome: "cancelled" });
-		});
+		await waitForScreen(tui, "Uncommitted changes", "Discovery pass");
+		tui.terminal.sendInput(CTRL_K);
+		await waitForScreen(tui, "CANCEL REVIEW");
+		tui.terminal.sendInput(RIGHT);
+		tui.terminal.sendInput(ENTER);
+		await vi.waitFor(() => expect(reviewWork(tui)).toMatchObject({ outcome: "cancelled" }));
+		// The screen says how it ended, and offers nothing of a review without a result.
+		const shown = await waitForScreen(tui, "THIS CONVERSATION (1)", "cancelled");
+		expect(shown).not.toContain("Open findings");
 		expect(tui.store.conversation).toBe(source);
-		access.dismissWorkInspector?.();
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Review uncommitted changes cancelled");
-		// A cancelled review has no findings to open, and the list showing it does not try.
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		expect(intent.mock.calls.filter(([name]) => name === "review_open_session")).toEqual([]);
 		access.defaultEditor.setText("after the review");
 		await waitForScreen(tui, "after the review");
 	});
 
-	it("runs several reviews at once, each its own work", async () => {
+	it("runs several reviews at once, each its own work, and lists them", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const first = heldTurn("never");
@@ -1345,9 +1389,10 @@ describe("TUI reviews", () => {
 
 		await tui.submit("/review uncommitted");
 		await first.started;
-		(tui.mode as unknown as ModeAccess).dismissWorkInspector?.();
+		await closeReviewScreen(tui);
 		await tui.submit("/review uncommitted --focus second");
 		await second.started;
+		await waitForScreen(tui, "THIS CONVERSATION (2)");
 		const running = [...tui.store.state.work.values()].filter(
 			(item) => item.kind === "review" && item.outcome === undefined,
 		);
@@ -1367,40 +1412,52 @@ describe("TUI reviews", () => {
 		git(harness.tempDir, "commit", "-q", "-am", "Change the value");
 		const discovery = heldTurn("never");
 		harness.faux.setResponses([discovery.response]);
-		const review = tui.submit("/review");
-		await choose(tui, "Against base branch");
+		const intent = vi.spyOn(tui.store.client, "intent");
+
+		// The host finds the base unless one is chosen: its row opens the branches.
+		await tui.submit("/review");
+		await waitForScreen(tui, "Branch against base", "Base", "auto-detected", "/review branch");
+		tui.terminal.sendInput(TAB);
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Review › Base branch", "auto-detected", "topic");
 		await choose(tui, "main");
-		// The pickers are followed by one form for the options; Enter starts with their defaults.
-		await waitForScreen(tui, "Review options");
-		tui.terminal.sendInput("\r");
+		await waitForScreen(tui, "/review branch main");
+		// Back on the rail, Enter starts the review as the screen shows it.
+		tui.terminal.sendInput(SHIFT_TAB);
+		await waitForScreen(tui, "Enter Start review");
+		tui.terminal.sendInput(ENTER);
 		await discovery.started;
 		await waitForScreen(tui, "Discovery pass");
+		expect(reviewInputs(intent)).toEqual([{ target: "branch", base: "main" }]);
 		await stopReviews(tui);
-		await review;
 
-		const commit = tui.submit("/review commit");
-		await waitForScreen(tui, "Review which commit?", "Add the value");
+		// A commit is chosen from the recent ones before its review can start.
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Commit…");
+		await waitForScreen(tui, "choose a commit");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Review › Commit", "Add the value", "Change the value");
 		tui.terminal.sendInput(ESC);
-		await commit;
-		await waitForScreen(tui, "Review cancelled");
+		await waitForScreen(tui, "choose a commit");
+		tui.terminal.sendInput(ESC);
+		// The command line takes the commit as an argument, and does not ask.
+		await tui.submit("/review commit");
+		await waitForScreen(tui, "Name the commit to review, as in /review commit <ref>.");
+		expect(reviewInputs(intent)).toHaveLength(1);
 	});
 
-	/** The inputs the TUI sent to the review intent. */
-	const reviewInputs = (intent: { mock: { calls: unknown[][] } }): unknown[] =>
-		intent.mock.calls.filter(([name]) => name === "review").map(([, input]) => input);
-
-	it("asks for the options in one form after the target, and starts with the ones it changed", async () => {
+	it("shows the options the host declares in one form, and starts with the ones it changed", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const discovery = heldTurn("never");
 		harness.faux.setResponses([discovery.response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
 		await waitForScreen(
 			tui,
-			"Review options",
+			"OPTIONS",
 			"Focus",
 			"Scope",
 			"Effort",
@@ -1408,9 +1465,9 @@ describe("TUI reviews", () => {
 			"Include optional findings",
 			"Scope mode",
 			"incremental",
+			"/review uncommitted",
 		);
-		const DOWN = "\x1b[B";
-		const RIGHT = "\x1b[C";
+		tui.terminal.sendInput(TAB);
 		tui.terminal.sendInput("auth");
 		tui.terminal.sendInput(DOWN);
 		tui.terminal.sendInput("src/**");
@@ -1423,9 +1480,11 @@ describe("TUI reviews", () => {
 		tui.terminal.sendInput(DOWN);
 		// Scope mode: incremental to full.
 		tui.terminal.sendInput(RIGHT);
-		tui.terminal.sendInput("\r");
+		// The command that starts the same review follows the form.
+		await waitForScreen(tui, "/review uncommitted --focus auth", "--effort high", "--full");
+		tui.terminal.sendInput(ENTER);
 		await discovery.started;
-		await closeJobList(tui);
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Equivalent command: /review uncommitted --focus auth");
 		expect(reviewInputs(intent)).toEqual([
 			{
@@ -1438,132 +1497,133 @@ describe("TUI reviews", () => {
 			},
 		]);
 		await stopReviews(tui);
-		await review;
 	});
 
-	it("starts with no extra fields when the form is submitted as it opened", async () => {
+	it("starts with no options when the form is as it opened", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const discovery = heldTurn("never");
 		harness.faux.setResponses([discovery.response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(tui, "Review options");
-		tui.terminal.sendInput("\r");
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		await waitForScreen(tui, "Enter Start review");
+		tui.terminal.sendInput(ENTER);
 		await discovery.started;
-		await closeJobList(tui);
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Equivalent command: /review uncommitted");
 		expect(reviewInputs(intent)).toEqual([{ target: "uncommitted" }]);
 		await stopReviews(tui);
-		await review;
 	});
 
-	it("offers the review models in the form, and saves the ones it changed through the host before the review", async () => {
+	it("shows the review models its settings name, and asks for none when a review starts", async () => {
 		const { harness, tui } = await start({
 			models: [
 				{ id: "faux-1", reasoning: false },
 				{ id: "faux-2", reasoning: false },
 			],
+			globalSettings: { reviewModel: "faux/faux-2" },
 		});
 		reviewRepository(harness.tempDir);
-		const first = heldTurn("never");
-		const second = heldTurn("never");
-		harness.faux.setResponses([first.response, second.response]);
+		const discovery = heldTurn("never");
+		harness.faux.setResponses([discovery.response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		let review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		const shown = await waitForScreen(
 			tui,
-			"Review options",
-			"Review model",
-			"Session model",
-			"Verifier model",
-			"Same as the review model",
+			"Standard · faux-2",
+			"FROM REVIEW SETTINGS",
+			"Models: faux/faux-2, verified by the same model",
 		);
-		// Down past focus, scope, effort, optional findings, and scope mode to the review model; typing searches it.
-		for (let field = 0; field < 5; field++) tui.terminal.sendInput("\x1b[B");
-		tui.terminal.sendInput("faux-2");
-		await waitForScreen(tui, "faux/faux-2", "1 match");
-		tui.terminal.sendInput("\r");
-		await first.started;
-		await closeJobList(tui);
-		await waitForScreen(tui, "Equivalent command: /review uncommitted (saved review model faux/faux-2)");
-		const names = intent.mock.calls.map(([name]) => name);
-		expect(intent.mock.calls.filter(([name]) => name === "set_settings")).toEqual([
-			["set_settings", { reviewModel: "faux/faux-2" }],
-		]);
-		expect(names.indexOf("set_settings")).toBeLessThan(names.indexOf("review"));
-		expect(settingsFile(harness)).toMatchObject({ reviewModel: "faux/faux-2" });
+		// The models are settings, which the form does not edit.
+		expect(shown).not.toContain("Review model");
+		expect(shown).not.toContain("Verifier model");
+		tui.terminal.sendInput(ENTER);
+		await discovery.started;
+		expect(intent.mock.calls.filter(([name]) => name === "set_settings")).toEqual([]);
+		expect(reviewInputs(intent)).toEqual([{ target: "uncommitted" }]);
 		await stopReviews(tui);
-		await review;
-
-		// The next launch starts at the saved model, and starting with it unchanged saves nothing.
-		review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(tui, "Review options", "faux/faux-2");
-		tui.terminal.sendInput("\r");
-		await second.started;
-		expect(intent.mock.calls.filter(([name]) => name === "set_settings")).toHaveLength(1);
-		await stopReviews(tui);
-		await review;
 	});
 
-	it("opens the form with the options the launcher last started a review with, but not the focus", async () => {
+	it("opens the form with the options a review was last started with, but not the focus", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		const first = heldTurn("never");
 		const second = heldTurn("never");
 		harness.faux.setResponses([first.response, second.response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
-		const DOWN = "\x1b[B";
 
-		let review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(tui, "Review options");
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		await waitForScreen(tui, "Effort");
+		tui.terminal.sendInput(TAB);
 		tui.terminal.sendInput("auth");
 		tui.terminal.sendInput(DOWN);
 		tui.terminal.sendInput(DOWN);
 		// Effort: standard to high.
-		tui.terminal.sendInput("\x1b[C");
-		tui.terminal.sendInput("\r");
+		tui.terminal.sendInput(RIGHT);
+		tui.terminal.sendInput(ENTER);
 		await first.started;
 		await stopReviews(tui);
-		await review;
 		await vi.waitFor(() => expect(settingsFile(harness).reviewLastOptions).toEqual({ standard: { effort: "high" } }));
 
-		review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(tui, "Review options", "high");
-		tui.terminal.sendInput("\r");
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		const shown = await waitForScreen(tui, "/review uncommitted --effort high");
+		expect(shown).not.toContain("auth");
+		tui.terminal.sendInput(ENTER);
 		await second.started;
-		await closeJobList(tui);
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Equivalent command: /review uncommitted --effort high");
 		expect(reviewInputs(intent).at(-1)).toEqual({ target: "uncommitted", effort: "high" });
 		await stopReviews(tui);
-		await review;
 	});
 
-	it("cancels the review when the options form is cancelled", async () => {
+	it("starts nothing when the screen is closed", async () => {
 		const { harness, tui, access } = await start();
 		reviewRepository(harness.tempDir);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const review = tui.submit("/review");
-		await choose(tui, "Uncommitted changes");
-		await waitForScreen(tui, "Review options");
+		await tui.submit("/review");
+		await waitForScreen(tui, "NEW REVIEW", "Escape Close");
 		tui.terminal.sendInput(ESC);
-		await review;
-		await waitForScreen(tui, "Review cancelled");
+		await vi.waitFor(() => expect(access.reviewScreen).toBeUndefined());
 		expect(reviewInputs(intent)).toEqual([]);
 		// The editor is back.
-		access.defaultEditor.setText("after the form");
-		await waitForScreen(tui, "after the form");
+		access.defaultEditor.setText("after the screen");
+		await waitForScreen(tui, "after the screen");
 	});
 
-	it("skips the pickers and the form when the command line says everything", async () => {
+	it("closes the screen when the client moves to another conversation, whose reviews are not these", async () => {
+		const { harness, tui, access } = await start();
+		reviewRepository(harness.tempDir);
+		const discovery = heldTurn("never");
+		harness.faux.setResponses([discovery.response]);
+		const source = tui.store.conversation;
+
+		await tui.submit("/review uncommitted");
+		await discovery.started;
+		await waitForScreen(tui, "THIS CONVERSATION (1)", "Discovery pass");
+		await stopReviews(tui);
+		await tui.submit("/review");
+		await waitForScreen(tui, "THIS CONVERSATION (1)", "cancelled");
+
+		// Something other than the screen moves the client: an extension, or another of its own commands.
+		await tui.store.client.intent("new_session", {});
+		await vi.waitFor(() => expect(tui.store.conversation).not.toBe(source), { timeout: 10_000 });
+		await vi.waitFor(() => expect(access.reviewScreen).toBeUndefined());
+		// The conversation it moved to shows, with its editor, and has no reviews.
+		access.defaultEditor.setText("in the new conversation");
+		const shown = await waitForScreen(tui, "in the new conversation");
+		expect(shown).not.toContain("THIS CONVERSATION");
+		await tui.submit("/review");
+		await waitForScreen(tui, "THIS CONVERSATION (0)", "No reviews yet");
+	});
+
+	it("starts at once, on the screen, when the command line says everything", async () => {
 		const { harness, tui } = await start();
 		reviewRepository(harness.tempDir);
 		git(harness.tempDir, "checkout", "-q", "-b", "topic");
@@ -1572,28 +1632,115 @@ describe("TUI reviews", () => {
 		harness.faux.setResponses([discovery.response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const review = tui.submit('/review branch main --effort high --scope "src/**"');
+		await tui.submit('/review branch main --effort high --scope "src/**"');
 		await discovery.started;
-		expect(tui.screen()).not.toContain("Review options");
-		expect(tui.screen()).not.toContain("Equivalent command");
+		// The screen is on the review it started, not on a form for another.
+		const shown = await waitForScreen(tui, "THIS CONVERSATION (1)", "Discovery pass");
+		expect(shown).not.toContain("OPTIONS");
+		expect(shown).not.toContain("Equivalent command");
 		expect(reviewInputs(intent)).toEqual([{ target: "branch", base: "main", effort: "high", scope: "src/**" }]);
 		await stopReviews(tui);
-		await review;
 	});
 
-	it("keeps /review tools local, and refuses arguments after it", async () => {
-		const { tui } = await start();
+	/** Move a checklist's cursor to the box of `name`. */
+	async function selectBox(tui: TuiModeFixture, name: string): Promise<void> {
+		for (let moves = 0; ; moves++) {
+			const screen = await renderedScreen(tui);
+			if (new RegExp(`› \\[[ x]\\] ${name} `).test(screen)) return;
+			if (moves > 30) throw new Error(`The checklist never reached ${name}:\n${screen}`);
+			tui.terminal.sendInput(DOWN);
+		}
+	}
+
+	it("opens the auxiliary tools of /settings for /review tools, and refuses arguments after it", async () => {
+		const { harness, tui } = await start();
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const tools = tui.submit("/review tools");
-		await waitForScreen(tui, "Auxiliary review tools");
+		await tui.submit("/review tools");
+		await waitForScreen(tui, "Settings › Auxiliary Review Tools", "ALWAYS ON", "review_diff", "[ ] bash");
+		// Back leaves the tools as they were, on their row of the Review settings.
 		tui.terminal.sendInput(ESC);
-		await tools;
-		await waitForScreen(tui, "Review tool selection cancelled");
+		await waitForScreen(tui, "▸ ● Review", "› Auxiliary tools", "Checkout setup");
+		expect(settingsFile(harness).reviewTools).toBeUndefined();
+
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "0 of ", "[ Space Toggle ]");
+		await selectBox(tui, "bash");
+		tui.terminal.sendInput(" ");
+		await waitForScreen(tui, "1 of ", "› [x] bash");
+		tui.terminal.sendInput(ENTER);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Auxiliary tools +bash ▾/));
+		expect(settingsFile(harness).reviewTools).toEqual(["bash"]);
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain("Auxiliary tools"));
 
 		await tui.submit("/review tools now");
 		await waitForScreen(tui, 'Unexpected arguments after "tools"', "Usage: /review");
 		expect(reviewInputs(intent)).toEqual([]);
+	});
+
+	it("opens the review settings from the screen, and shows what they became when they close", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		await waitForScreen(tui, "FROM REVIEW SETTINGS", "Tools: none", "s Review settings");
+		tui.terminal.sendInput("s");
+		const settings = await waitForScreen(tui, "▸ ● Review", "› Review model", "Verifier model", "Default engine");
+		expect(settings).not.toContain("NEW REVIEW");
+		expect(settings).not.toContain("Auto-compact");
+
+		tui.terminal.sendInput(UP);
+		await waitForScreen(tui, "› Checkout setup");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Settings › Review Checkout Setup", "Current: none");
+		tui.terminal.sendInput("npm ci");
+		tui.terminal.sendInput(ENTER);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Checkout setup +npm ci ▾/));
+		expect(settingsFile(harness).reviewSetup).toEqual({ command: "npm ci" });
+
+		// Escape closes the settings, not the screen they opened over.
+		tui.terminal.sendInput(ESC);
+		const screen = await waitForScreen(tui, "NEW REVIEW", "FROM REVIEW SETTINGS", "Setup: npm ci");
+		expect(screen).not.toContain("CATEGORIES");
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).not.toContain("NEW REVIEW"));
+	});
+
+	it("opens /settings on what is configured when the host cannot list review engines or tools", async () => {
+		const { tui } = await start({ globalSettings: { reviewTools: ["bash"], reviewEngine: "swarm" } });
+		const { client } = tui.store;
+		const query = client.query.bind(client);
+		vi.spyOn(client, "query").mockImplementation(((...args: Parameters<typeof query>) =>
+			args[0] === "review.engines" || args[0] === "tools"
+				? Promise.reject(new Error("unavailable"))
+				: query(...args)) as typeof client.query);
+
+		await tui.submit("/settings");
+		await waitForScreen(tui, "CATEGORIES", "● All settings", "Review");
+		tui.terminal.sendInput("Defaultengine");
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Default engine +swarm ▾/));
+		tui.terminal.sendInput(ENTER);
+		const engines = await waitForScreen(
+			tui,
+			"Settings › Default Review Engine",
+			"The host's review engines could not be read",
+			"standard",
+		);
+		expect(engines).toMatch(/→ swarm +Currently configured/);
+		tui.terminal.sendInput(ESC);
+
+		tui.terminal.sendInput("\x15");
+		tui.terminal.sendInput("Auxiliarytools");
+		await vi.waitFor(async () => expect(await renderedScreen(tui)).toMatch(/› Auxiliary tools +bash ▾/));
+		tui.terminal.sendInput(ENTER);
+		const tools = await waitForScreen(
+			tui,
+			"Settings › Auxiliary Review Tools",
+			"The conversation's tools could not be read: only the configured ones are listed.",
+		);
+		expect([...tools.matchAll(/\[[ x]\] (\S+)/g)].map(([box]) => box)).toEqual(["[x] bash"]);
 	});
 
 	it("shows a bad flag with the usage line, and starts nothing", async () => {
@@ -1621,6 +1768,12 @@ describe("TUI reviews", () => {
 		withReview(() => undefined);
 		await tui.submit("/review uncommitted");
 		await waitForScreen(tui, "does not describe how /review reads its arguments");
+		// The screen says the same where its options would be, and starts nothing.
+		await tui.submit("/review");
+		await waitForScreen(tui, "NEW REVIEW", "does not describe how /review reads its arguments");
+		tui.terminal.sendInput(ENTER);
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(() => expect(access.reviewScreen).toBeUndefined());
 
 		withReview((descriptor) => {
 			const input = structuredClone(descriptor.input) as { "x-volt-command": { keyword: { field: string } } };
@@ -1669,66 +1822,79 @@ describe("TUI reviews", () => {
 			return { extension, runs, entered: entered.promise };
 		}
 
-		it("asks which engine after the target, with what each costs, and adds its options to the form", async () => {
+		/**
+		 * Open the Review screen on a review of the uncommitted changes, with the focus on the form's first field:
+		 * the engine, which the host offers for that target.
+		 */
+		async function openEngineField(tui: TuiModeFixture): Promise<void> {
+			await tui.submit("/review");
+			await selectReviewRow(tui, "Uncommitted changes");
+			await waitForScreen(tui, "Engine", "Start review");
+			tui.terminal.sendInput(TAB);
+		}
+
+		it("offers the engine in the form, with what it costs, and adds its options to it", async () => {
 			const swarm = swarmExtension();
 			const { harness, tui } = await start({ extension: swarm.extension });
 			reviewRepository(harness.tempDir);
 			const intent = vi.spyOn(tui.store.client, "intent");
 
-			const review = tui.submit("/review");
-			await choose(tui, "Uncommitted changes");
-			// The standard review is the default, so it is first; each engine says what it costs.
+			// The standard review is the default.
+			await openEngineField(tui);
+			const standard = await waitForScreen(tui, "‹ Standard ›", "The built-in review.");
+			expect(standard).not.toContain("workers");
+			tui.terminal.sendInput(RIGHT);
+			// The engine says what it costs; its own options follow the review's.
 			await waitForScreen(
 				tui,
-				"Review with which engine?",
-				"Standard: the built-in review (default)",
-				"Swarm: Many reviewers. Much slower than standard.",
+				"‹ Swarm ›",
+				"Many reviewers. Much slower than",
+				"Focus",
+				"Effort",
+				"workers",
+				"waveSize",
+				"thinking",
+				"/review uncommitted --engine swarm",
 			);
-			await choose(tui, "Swarm: Many reviewers.");
-			// The review's own options, then the engine's.
-			await waitForScreen(tui, "Review options", "Focus", "Effort", "workers", "waveSize", "thinking");
 			// Down through focus, scope, effort, optional findings, scope mode, workers, and wave size to thinking.
-			for (let field = 0; field < 7; field++) tui.terminal.sendInput("\x1b[B");
-			tui.terminal.sendInput("\x1b[D");
-			tui.terminal.sendInput("\r");
+			for (let field = 0; field < 8; field++) tui.terminal.sendInput(DOWN);
+			tui.terminal.sendInput(LEFT);
+			tui.terminal.sendInput(ENTER);
 			await swarm.entered;
-			await closeJobList(tui);
+			await closeReviewScreen(tui);
 			await waitForScreen(tui, "Equivalent command: /review uncommitted --engine swarm --thinking low");
 			expect(reviewInputs(intent)).toEqual([
 				{ target: "uncommitted", engine: ENGINE, engineParams: { thinking: "low" } },
 			]);
 			expect(swarm.runs[0]?.params).toEqual({ workers: 30, thinking: "low" });
 			await stopReviews(tui);
-			await review;
 		});
 
-		it("remembers the engine's options apart from the built-in review's, and offers no review models", async () => {
+		it("remembers the engine's options apart from the built-in review's", async () => {
 			const swarm = swarmExtension();
 			const { harness, tui } = await start({ extension: swarm.extension });
 			reviewRepository(harness.tempDir);
 			const intent = vi.spyOn(tui.store.client, "intent");
 
-			let review = tui.submit("/review");
-			await choose(tui, "Uncommitted changes");
-			await choose(tui, "Swarm: Many reviewers.");
-			await waitForScreen(tui, "Review options", "thinking");
-			expect(tui.screen()).not.toContain("Review model");
+			await openEngineField(tui);
+			tui.terminal.sendInput(RIGHT);
+			await waitForScreen(tui, "thinking");
 			// Down to thinking, then high to low.
-			for (let field = 0; field < 7; field++) tui.terminal.sendInput("\x1b[B");
-			tui.terminal.sendInput("\x1b[D");
-			tui.terminal.sendInput("\r");
+			for (let field = 0; field < 8; field++) tui.terminal.sendInput(DOWN);
+			tui.terminal.sendInput(LEFT);
+			tui.terminal.sendInput(ENTER);
 			await swarm.entered;
 			await stopReviews(tui);
-			await review;
 			await vi.waitFor(() =>
 				expect(settingsFile(harness).reviewLastOptions).toEqual({ [ENGINE]: { thinking: "low" } }),
 			);
 
-			review = tui.submit("/review");
-			await choose(tui, "Uncommitted changes");
-			await choose(tui, "Swarm: Many reviewers.");
-			await waitForScreen(tui, "Review options", "low");
-			tui.terminal.sendInput("\r");
+			// The built-in review's form knows nothing of them; the engine's opens with them.
+			await openEngineField(tui);
+			await waitForScreen(tui, "/review uncommitted");
+			tui.terminal.sendInput(RIGHT);
+			await waitForScreen(tui, "/review uncommitted --engine swarm --thinking low");
+			tui.terminal.sendInput(ENTER);
 			await vi.waitFor(() => expect(swarm.runs).toHaveLength(2), { timeout: 15_000 });
 			expect(reviewInputs(intent).at(-1)).toEqual({
 				target: "uncommitted",
@@ -1736,13 +1902,9 @@ describe("TUI reviews", () => {
 				engineParams: { thinking: "low" },
 			});
 			await stopReviews(tui);
-			await review;
 		});
 
 		describe("with options marked as models", () => {
-			const UP = "\x1b[A";
-			const DOWN = "\x1b[B";
-			const LEFT = "\x1b[D";
 			const models = [
 				{ id: "faux-1", reasoning: false },
 				{ id: "faux-2", reasoning: false },
@@ -1755,21 +1917,23 @@ describe("TUI reviews", () => {
 				},
 			};
 
-			/** Open the launcher's form for the engine, with the focus on its first option, workerModel. */
-			async function openForm(tui: TuiModeFixture): Promise<{ review: Promise<void> }> {
-				const review = tui.submit("/review");
-				await choose(tui, "Uncommitted changes");
-				await choose(tui, "Swarm: Many reviewers.");
-				await waitForScreen(tui, "Review options", "workerModel");
-				for (let field = 0; field < 5; field++) tui.terminal.sendInput(DOWN);
-				return { review };
+			/** Open the form on the engine, with the focus on its first option, workerModel. */
+			async function openForm(tui: TuiModeFixture): Promise<void> {
+				await openEngineField(tui);
+				tui.terminal.sendInput(RIGHT);
+				await waitForScreen(tui, "‹ Swarm ›", "workerModel");
+				// Down past focus, scope, effort, optional findings, and scope mode.
+				for (let field = 0; field < 6; field++) tui.terminal.sendInput(DOWN);
 			}
 
 			/** Wait until the form's row of option `name` shows exactly `value`. */
 			async function waitForRow(tui: TuiModeFixture, name: string, value: string): Promise<void> {
 				await vi.waitFor(
 					async () => {
-						const row = (await renderedScreen(tui)).split("\n").find((line) => line.includes(name));
+						const row = (await renderedScreen(tui))
+							.split("\n")
+							.flatMap((line) => line.split("│"))
+							.find((pane) => pane.includes(name));
 						expect(row?.slice(row.indexOf(name) + name.length).trim()).toBe(value);
 					},
 					{ timeout: 5_000 },
@@ -1782,24 +1946,23 @@ describe("TUI reviews", () => {
 				reviewRepository(harness.tempDir);
 				const intent = vi.spyOn(tui.store.client, "intent");
 
-				// Submitted as it opened: Default leaves the option out.
-				let { review } = await openForm(tui);
+				// Started as it opened: Default leaves the option out.
+				await openForm(tui);
 				await waitForRow(tui, "workerModel", "‹ Default ›");
 				await waitForRow(tui, "verifierModel", "Default");
-				tui.terminal.sendInput("\r");
+				tui.terminal.sendInput(ENTER);
 				await vi.waitFor(() => expect(swarm.runs).toHaveLength(1), { timeout: 15_000 });
 				expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE }]);
 				expect(settingsFile(harness).reviewLastOptions ?? {}).not.toHaveProperty([ENGINE]);
 				await stopReviews(tui);
-				await review;
 
 				// Typing searches the list.
-				({ review } = await openForm(tui));
+				await openForm(tui);
 				tui.terminal.sendInput("faux-2");
 				await waitForRow(tui, "workerModel", "‹ faux/faux-2 ›  faux-2 · 1 match");
-				tui.terminal.sendInput("\r");
+				tui.terminal.sendInput(ENTER);
 				await vi.waitFor(() => expect(swarm.runs).toHaveLength(2), { timeout: 15_000 });
-				await closeJobList(tui);
+				await closeReviewScreen(tui);
 				await waitForWrappedText(
 					tui,
 					"Equivalent command: /review uncommitted --engine swarm --worker-model faux/faux-2",
@@ -1813,21 +1976,19 @@ describe("TUI reviews", () => {
 					expect(settingsFile(harness).reviewLastOptions).toEqual({ [ENGINE]: { workerModel: "faux/faux-2" } }),
 				);
 				await stopReviews(tui);
-				await review;
 
-				// The next launch starts at it; stepping back to Default leaves it out and forgets it.
-				({ review } = await openForm(tui));
+				// The next form starts at it; stepping back to Default leaves it out and forgets it.
+				await openForm(tui);
 				await waitForRow(tui, "workerModel", "‹ faux/faux-2 ›");
 				tui.terminal.sendInput(LEFT);
 				await waitForRow(tui, "workerModel", "‹ faux/faux-1 ›");
 				tui.terminal.sendInput(LEFT);
 				await waitForRow(tui, "workerModel", "‹ Default ›");
-				tui.terminal.sendInput("\r");
+				tui.terminal.sendInput(ENTER);
 				await vi.waitFor(() => expect(swarm.runs).toHaveLength(3), { timeout: 15_000 });
 				expect(reviewInputs(intent).at(-1)).toEqual({ target: "uncommitted", engine: ENGINE });
 				await vi.waitFor(() => expect(settingsFile(harness).reviewLastOptions ?? {}).not.toHaveProperty([ENGINE]));
 				await stopReviews(tui);
-				await review;
 			});
 
 			it("keeps a remembered bare id, and one the host no longer has, as they are", async () => {
@@ -1841,14 +2002,13 @@ describe("TUI reviews", () => {
 				reviewRepository(harness.tempDir);
 				const intent = vi.spyOn(tui.store.client, "intent");
 
-				const { review } = await openForm(tui);
+				await openForm(tui);
 				await waitForRow(tui, "workerModel", "‹ faux-1 ›");
 				await waitForRow(tui, "verifierModel", "gone/model (unavailable)");
-				tui.terminal.sendInput("\r");
+				tui.terminal.sendInput(ENTER);
 				await swarm.entered;
 				expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE, engineParams: remembered }]);
 				await stopReviews(tui);
-				await review;
 			});
 
 			it("starts a required one empty, and shows the host's refusal when nothing is chosen", async () => {
@@ -1856,11 +2016,11 @@ describe("TUI reviews", () => {
 				const { harness, tui } = await start({ extension: swarm.extension, models });
 				reviewRepository(harness.tempDir);
 
-				const { review } = await openForm(tui);
+				await openForm(tui);
 				await waitForRow(tui, "workerModel", "‹ — ›");
-				tui.terminal.sendInput("\r");
-				await review;
-				await waitForScreen(tui, "workerModel is required");
+				tui.terminal.sendInput(ENTER);
+				// The refusal shows above the form, which is as it was to choose one.
+				await waitForScreen(tui, "workerModel is required", "‹ — ›", "Start review");
 				expect(swarm.runs).toEqual([]);
 			});
 
@@ -1877,34 +2037,32 @@ describe("TUI reviews", () => {
 				vi.spyOn(client, "query").mockImplementation(((name: string, params?: unknown) =>
 					name === "models" ? answer() : query(name as "models", params as undefined)) as typeof client.query);
 
-				const { review } = await openForm(tui);
+				await openForm(tui);
 				tui.terminal.sendInput("some-model");
 				tui.terminal.sendInput(UP);
 				await waitForRow(tui, "workerModel", "some-model");
-				tui.terminal.sendInput("\r");
+				tui.terminal.sendInput(ENTER);
 				await swarm.entered;
 				expect(reviewInputs(intent)).toEqual([
 					{ target: "uncommitted", engine: ENGINE, engineParams: { workerModel: "some-model" } },
 				]);
 				await stopReviews(tui);
-				await review;
 			});
 		});
 
-		it("offers only the engines that review the chosen target, and no row when none does", async () => {
+		it("offers the engine only for a target it reviews", async () => {
 			const swarm = swarmExtension();
 			const { harness, tui } = await start({ extension: swarm.extension });
 			reviewRepository(harness.tempDir);
 
-			// The engine reviews uncommitted changes and branches, not a commit: straight to the form.
-			const review = tui.submit("/review");
-			await choose(tui, "Specific commit");
-			await choose(tui, "Add the value");
-			await waitForScreen(tui, "Review options");
-			expect(tui.screen()).not.toContain("Review with which engine?");
-			tui.terminal.sendInput(ESC);
-			await review;
-			await waitForScreen(tui, "Review cancelled");
+			// The engine reviews uncommitted changes and branches, not a commit.
+			await tui.submit("/review");
+			await waitForScreen(tui, "Branch against base", "Engine", "Standard");
+			await selectReviewRow(tui, "Commit…");
+			const commit = await waitForScreen(tui, "One commit", "Effort");
+			expect(commit).not.toContain("Engine");
+			await selectReviewRow(tui, "Uncommitted changes");
+			await waitForScreen(tui, "Engine", "Standard");
 		});
 
 		it("runs the engine the reviewEngine setting names, with its flags, unless the line says standard", async () => {
@@ -1922,7 +2080,7 @@ describe("TUI reviews", () => {
 			// The engine's flags work without --engine, and the status line names where the engine came from.
 			await tui.submit("/review uncommitted --workers 4");
 			await swarm.entered;
-			await closeJobList(tui);
+			await closeReviewScreen(tui);
 			await waitForScreen(
 				tui,
 				"Reviewing with the Swarm engine (the reviewEngine setting). Much slower than standard.",
@@ -1941,26 +2099,22 @@ describe("TUI reviews", () => {
 			await stopReviews(tui);
 		});
 
-		it("puts the engine the setting names first in the launcher", async () => {
+		it("opens the form on the engine the setting names", async () => {
 			const swarm = swarmExtension();
 			const { harness, tui } = await start({
 				extension: swarm.extension,
 				globalSettings: { reviewEngine: "swarm" },
 			});
 			reviewRepository(harness.tempDir);
+			const intent = vi.spyOn(tui.store.client, "intent");
 
-			const review = tui.submit("/review");
-			await choose(tui, "Uncommitted changes");
-			await waitForScreen(tui, "Review with which engine?", "Much slower than standard. (default)");
-			const lines = tui.screen().split("\n");
-			const swarmRow = lines.findIndex((line) => line.includes("Swarm: Many reviewers."));
-			const standardRow = lines.findIndex((line) => line.includes("Standard: the built-in review"));
-			expect(swarmRow).toBeGreaterThan(-1);
-			expect(swarmRow).toBeLessThan(standardRow);
-			expect(lines[standardRow]).not.toContain("(default)");
-			tui.terminal.sendInput(ESC);
-			await review;
-			await waitForScreen(tui, "Review cancelled");
+			await tui.submit("/review");
+			await selectReviewRow(tui, "Uncommitted changes");
+			await waitForScreen(tui, "Engine", "Swarm", "workers", "/review uncommitted --engine swarm");
+			tui.terminal.sendInput(ENTER);
+			await swarm.entered;
+			expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE }]);
+			await stopReviews(tui);
 		});
 
 		it("warns and runs the standard engine when the setting names one the host does not offer", async () => {
@@ -1976,13 +2130,17 @@ describe("TUI reviews", () => {
 
 			await tui.submit("/review uncommitted");
 			await discovery.started;
-			await closeJobList(tui);
+			await closeReviewScreen(tui);
 			await waitForWrappedText(
 				tui,
 				'The reviewEngine setting names "nothing", which this host does not offer. Available: standard, swarm. Reviewing with the standard engine.',
 			);
 			expect(reviewInputs(intent)).toEqual([{ target: "uncommitted" }]);
 			await stopReviews(tui);
+
+			// The screen says the same above a new review, which it starts on the standard engine.
+			await tui.submit("/review");
+			await waitForScreen(tui, 'The reviewEngine setting names "nothing"', "Engine", "Standard");
 		});
 
 		it("starts the engine the line names, with its own flags and the configured auxiliary tools and setup", async () => {
@@ -1995,8 +2153,9 @@ describe("TUI reviews", () => {
 			reviewRepository(harness.tempDir);
 			const intent = vi.spyOn(tui.store.client, "intent");
 
-			const review = tui.submit("/review uncommitted --engine swarm --workers 4 --wave-size 2 --focus auth");
+			await tui.submit("/review uncommitted --engine swarm --workers 4 --wave-size 2 --focus auth");
 			await swarm.entered;
+			// The engine's own progress shows on the screen.
 			await waitForScreen(tui, "Wave 1 of 3");
 			expect(reviewInputs(intent)).toEqual([
 				{
@@ -2013,30 +2172,46 @@ describe("TUI reviews", () => {
 				tools: ["bash"],
 			});
 			await stopReviews(tui);
-			await review;
 			await vi.waitFor(() =>
 				expect(harness.startup.session.work.get(swarm.runs[0]!.workId)).toMatchObject({ outcome: "cancelled" }),
 			);
 		});
 
-		it("opens its findings in a new conversation, as any review's", async () => {
-			const entered = Promise.withResolvers<void>();
+		it("shows its findings as any review's, and opens the conversation that fixes the chosen ones", async () => {
 			const { harness, tui } = await start({
 				extension: (volt) => {
 					volt.registerReviewEngine("quick", {
 						label: "Quick",
-						description: "Finds nothing.",
+						description: "Finds one thing.",
 						targets: ["uncommitted"],
 						async run(ctx) {
-							entered.resolve();
 							const hunks = ctx.changedFiles().flatMap((file) => file.hunks.map((hunk) => hunk.id));
 							ctx.pass().diff(hunks, 64 * 1024);
+							const checked = { method: "Read it.", rationale: "It is there.", confidence: 0.9 };
 							await ctx.submit({
-								candidates: { summary: "Nothing found.", candidates: [], limitations: [] },
+								candidates: {
+									summary: "One thing found.",
+									limitations: [],
+									candidates: [
+										{
+											candidateId: "c1",
+											title: "Value changed",
+											body: "The constant changed from 1 to 2.",
+											trigger: "Read the constant.",
+											impact: "Callers see 2.",
+											category: "correctness",
+											rootCauseKey: "value-changed",
+											priority: 1,
+											confidence: 0.9,
+											changeLocation: { path: "src/value.ts", side: "head", startLine: 1, endLine: 1 },
+											evidenceLocations: [],
+										},
+									],
+								},
 								verification: {
-									summary: "Nothing to verify.",
+									summary: "Checked.",
 									assessment: "complete",
-									decisions: [],
+									decisions: [{ candidateId: "c1", outcome: "accept", ...checked }],
 									priorFindingDecisions: [],
 									limitations: [],
 								},
@@ -2047,11 +2222,31 @@ describe("TUI reviews", () => {
 			});
 			reviewRepository(harness.tempDir);
 			const source = tui.store.conversation;
+			const intent = vi.spyOn(tui.store.client, "intent");
 
-			void tui.submit("/review uncommitted --engine quick");
-			await entered.promise;
+			await tui.submit("/review uncommitted --engine quick");
+			// The review completed: its summary shows, and the client is where it was.
+			const summary = await waitForScreen(tui, "complete · 1 finding", "P1 Value changed", "Open findings");
+			// The host reviews a target again only on the built-in engine.
+			expect(summary).not.toContain("Rerun");
+			expect(tui.store.conversation).toBe(source);
+
+			tui.terminal.sendInput(ENTER);
+			const findings = await waitForScreen(
+				tui,
+				"FINDINGS (1)",
+				"1 blocking · 0 optional",
+				"The constant changed from 1 to 2.",
+				"Fix this finding",
+			);
+			expect(findings).not.toContain("Rerun");
+			tui.terminal.sendInput(ENTER);
 			await vi.waitFor(() => expect(tui.store.conversation).not.toBe(source), { timeout: 10_000 });
-			await waitForScreen(tui, "Uncommitted changes", "Static review only.");
+			const work = [...harness.startup.session.work.list()].find((item) => item.kind === "review");
+			const opened = intent.mock.calls.filter(([name]) => name === "review_open_session");
+			expect(opened).toEqual([["review_open_session", { runId: work?.workId, findingIds: [expect.any(String)] }]]);
+			// The conversation of the findings, seeded with the one that was chosen.
+			await waitForScreen(tui, "Uncommitted changes", "Value changed");
 		});
 
 		it("names the engines the host offers when the line names one it does not, and runs standard the built-in way", async () => {
@@ -2072,11 +2267,10 @@ describe("TUI reviews", () => {
 			expect(reviewInputs(intent)).toEqual([]);
 			expect(swarm.runs).toEqual([]);
 
-			const review = tui.submit("/review uncommitted --engine standard");
+			await tui.submit("/review uncommitted --engine standard");
 			await discovery.started;
 			expect(reviewInputs(intent)).toEqual([{ target: "uncommitted" }]);
 			await stopReviews(tui);
-			await review;
 		});
 
 		it("says what the engine refuses by name, before anything starts", async () => {
@@ -2100,33 +2294,39 @@ describe("TUI reviews", () => {
 		harness.faux.setResponses([discovery.response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const review = tui.submit("/review branch-uncommitted main");
+		await tui.submit("/review branch-uncommitted main");
 		await discovery.started;
-		await waitForScreen(tui, "Review branch and uncommitted changes");
+		await waitForScreen(tui, "THIS CONVERSATION (1)", "ranch and uncommitted changes");
 		expect(intent).toHaveBeenCalledWith(
 			"review",
 			expect.objectContaining({ target: "branch_uncommitted", base: "main" }),
 		);
 		await stopReviews(tui);
-		await review;
 	});
 
 	it("reviews with the configured auxiliary tools, and says which it omitted", async () => {
 		const { harness, tui } = await start({ globalSettings: { reviewTools: ["bash", "missing-tool"] } });
 		reviewRepository(harness.tempDir);
 		const discovery = heldTurn("never");
-		harness.faux.setResponses([discovery.response]);
+		harness.faux.setResponses([discovery.response, heldTurn("never").response]);
 		const intent = vi.spyOn(tui.store.client, "intent");
 
-		const review = tui.submit("/review uncommitted");
+		await tui.submit("/review uncommitted");
 		await discovery.started;
-		await closeJobList(tui);
+		await closeReviewScreen(tui);
 		await waitForScreen(tui, "Not available to reviews, left out: missing-tool");
 		expect(intent).toHaveBeenCalledWith(
 			"review",
 			expect.objectContaining({ target: "uncommitted", tools: ["bash"] }),
 		);
 		await stopReviews(tui);
-		await review;
+
+		// A review started on the screen says it there, where it is read.
+		await tui.submit("/review");
+		await selectReviewRow(tui, "Uncommitted changes");
+		await waitForScreen(tui, "Tools: bash", "Enter Start review");
+		tui.terminal.sendInput(ENTER);
+		await waitForScreen(tui, "Not available to reviews, left out: missing-tool", "running");
+		await stopReviews(tui);
 	});
 });

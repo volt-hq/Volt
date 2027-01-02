@@ -12,10 +12,11 @@ import {
 	getModel,
 	type ProviderErrorKind,
 } from "@hansjm10/volt-ai";
-import type { UiNode, WorkProgress } from "@hansjm10/volt-protocol";
+import type { HostFrame, UiNode, WorkProgress } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { streamOpenAICodexResponses } from "../../../ai/src/providers/openai-codex-responses.ts";
+import { createLoopbackClient } from "../../src/client/protocol-client.ts";
 import { AgentSession } from "../../src/core/agent-session.ts";
 import {
 	buildReviewPrompt,
@@ -43,6 +44,7 @@ import type {
 	ReviewVerificationReport,
 } from "../../src/core/review-report.ts";
 import { type ReviewSnapshot, type ReviewTarget, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
+import type { ReviewPipeline } from "../../src/core/review-start.ts";
 import {
 	createReviewRunRecord,
 	followUpReviewPlan,
@@ -56,6 +58,7 @@ import { createTestBodyOwner } from "../test-body-owner.ts";
 import { commitUnwrittenFiles, TOO_LONG_NAME } from "../utilities/byte-review-repository.ts";
 import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHarness, type Harness } from "./harness.ts";
+import { fixture, LOOK, submit, UNCOMMITTED } from "./review-start-fixture.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({ ...(await importOriginal()) }));
 
@@ -74,6 +77,11 @@ function recordingWork() {
 			into.push({ progress, ...(detail === undefined ? {} : { detail }) });
 		};
 	return { live, checkpoints, work: { progress: report(live), checkpoint: report(checkpoints) } };
+}
+
+/** The statuses of a reported progress's steps, in the order of the stages: snapshot, discovery, verification, report. */
+function stepStatuses(entry: ReportedWork | undefined): string | undefined {
+	return entry?.progress?.steps?.map((step) => step.status).join(" ");
 }
 
 function git(cwd: string, ...args: string[]): string {
@@ -576,6 +584,31 @@ describe("review pipeline", () => {
 				const exportPath = join(harness.tempDir, "retention-review.jsonl");
 				await SessionManager.exportJsonlSnapshot(ref, exportPath);
 				signal.throwIfAborted();
+				// The work lists the pipeline's stages beside every text it reports.
+				expect(reported.live[0]?.progress).toEqual({
+					text: expect.stringMatching(/^Reviewing /),
+					steps: [
+						{ key: "snapshot", label: "Snapshot", status: "active" },
+						{ key: "discovery", label: "Discovery", status: "pending" },
+						{ key: "verification", label: "Verification", status: "pending" },
+						{ key: "report", label: "Report", status: "pending" },
+					],
+				});
+				expect(reported.checkpoints.slice(0, 2).map(stepStatuses)).toEqual([
+					"done active pending pending",
+					"done done active pending",
+				]);
+				const everyStatus = [...reported.live, ...reported.checkpoints].map(stepStatuses);
+				expect(everyStatus).not.toContain(undefined);
+				if (status === "failed") {
+					// The stage it stopped in is the last thing the work keeps.
+					expect(reported.checkpoints.at(-1)?.progress?.text).toBe("Verification pass");
+					expect(stepStatuses(reported.checkpoints.at(-1))).toBe("done done failed pending");
+				} else {
+					expect(everyStatus.join(" ")).not.toContain("failed");
+					// No pass wrote public prose for these reviews, so the report stage was skipped.
+					if (status !== "cancelled") expect(stepStatuses(reported.live.at(-1))).toBe("done done done skipped");
+				}
 				const publicData = JSON.stringify({ result, reported, entries: reopened.getEntries() });
 				const exported = readFileSync(exportPath, "utf8");
 				for (const forbidden of [
@@ -963,6 +996,15 @@ describe("review pipeline", () => {
 		for (const checkpoint of reported.checkpoints) {
 			expect(checkpoint.detail).toMatchObject({ type: "keyValue", key: "review-usage" });
 		}
+		// The follow-up round returns to discovery, and verification is pending again.
+		expect(reported.checkpoints.map(stepStatuses)).toEqual([
+			"done active pending pending",
+			"done done active pending",
+			"done active pending pending",
+			"done done active pending",
+		]);
+		expect(reported.live.at(-1)?.progress?.text).toBe("Finalizing verified findings");
+		expect(stepStatuses(reported.live.at(-1))).toBe("done done done skipped");
 		expect(harness.session.messages).toHaveLength(0);
 		const { records: privateRecords } = readPrivateDiagnostics(getReviewPrivateDiagnosticsDirectory(harness.tempDir));
 		expect(privateRecords).toHaveLength(withLimitations ? 6 : 2);
@@ -2717,5 +2759,83 @@ describe("review presentation and repository helpers", () => {
 		} finally {
 			await harness.cleanup();
 		}
+	});
+});
+
+describe("review work stages", () => {
+	/** The steps of `workId` a client was shown live, in order, each with the text beside it. */
+	function shownSteps(frames: readonly HostFrame[], workId: string): string[] {
+		return frames.flatMap((frame) =>
+			frame.type !== "live"
+				? []
+				: frame.items.flatMap((item) =>
+						item.type === "set" && item.value.kind === "work" && item.value.workId === workId
+							? [
+									`${item.value.progress?.text ?? ""}: ${item.value.progress?.steps?.map((step) => step.status).join(" ") ?? "no steps"}`,
+								]
+							: [],
+					),
+		);
+	}
+
+	/** A pipeline whose capture reports one step, waits for `release`, and then fails. */
+	function failingCapture(release: Promise<void>): ReviewPipeline {
+		return {
+			prepare: async (options) => {
+				options.onProgress?.("Capturing uncommitted changes…");
+				await release;
+				throw new Error("Nothing could be captured.");
+			},
+			execute: executeReviewWorkflow,
+		};
+	}
+
+	it("lists the stages while the snapshot is captured, and marks it failed when the capture fails", async () => {
+		const f = await fixture();
+		const frames: HostFrame[] = [];
+		const client = await createLoopbackClient(f.harness.host, f.source, {
+			anchor: false,
+			onFrame: (frame) => frames.push(frame),
+		});
+		onTestFinished(() => client.stop());
+		const release = Promise.withResolvers<void>();
+		const { workId } = await f.start(UNCOMMITTED, {}, failingCapture(release.promise));
+		await vi.waitFor(() =>
+			expect(shownSteps(frames, workId)).toContain("Capturing uncommitted changes…: active pending pending pending"),
+		);
+		release.resolve();
+		const ended = await f.ended(workId);
+		expect(ended.work).toMatchObject({
+			outcome: "failed",
+			error: "Nothing could be captured.",
+			progress: {
+				text: "Capturing uncommitted changes…",
+				steps: [
+					{ key: "snapshot", label: "Snapshot", status: "failed" },
+					{ key: "discovery", label: "Discovery", status: "pending" },
+					{ key: "verification", label: "Verification", status: "pending" },
+					{ key: "report", label: "Report", status: "pending" },
+				],
+			},
+		});
+	});
+
+	it("leaves an engine's progress to the engine", async () => {
+		const f = await fixture();
+		f.register(async (ctx) => await submit(ctx));
+		const frames: HostFrame[] = [];
+		const client = await createLoopbackClient(f.harness.host, f.source, {
+			anchor: false,
+			onFrame: (frame) => frames.push(frame),
+		});
+		onTestFinished(() => client.stop());
+		const release = Promise.withResolvers<void>();
+		const { workId } = await f.start(UNCOMMITTED, { engine: LOOK }, failingCapture(release.promise));
+		await vi.waitFor(() => expect(shownSteps(frames, workId)).toContain("Capturing uncommitted changes…: no steps"));
+		release.resolve();
+		const ended = await f.ended(workId);
+		expect(ended.work).toMatchObject({ outcome: "failed", error: "Nothing could be captured." });
+		expect(ended.work?.progress?.steps).toBeUndefined();
+		expect(shownSteps(frames, workId).every((shown) => shown.endsWith(": no steps"))).toBe(true);
 	});
 });
