@@ -255,8 +255,9 @@ describe("run_code presenter", () => {
 				{ code: SCRIPT, description: "Count files" },
 			),
 		);
-		expect(succeeded.activity).toBeUndefined();
-		expect(succeeded.summary).toStrictEqual([{ type: "text", key: "status", text: "2 tool calls, 1.2s" }]);
+		expect(succeeded.activity).toBe("(1.2s)");
+		expect(succeeded.showsDuration).toBe(false);
+		expect(succeeded.summary).toStrictEqual([{ type: "text", key: "status", text: "2 tool calls" }]);
 		expect((node(succeeded.body, "calls", "progress") as Steps).steps).toStrictEqual([
 			{ key: "#1", label: 'read path="a.ts"', status: "done", detail: [{ text: "40ms", token: "muted" }] },
 			{ key: "#2", label: "bash", status: "done", detail: [{ text: "2.5s", token: "muted" }] },
@@ -292,11 +293,12 @@ describe("run_code presenter", () => {
 				resultLines.join("\n"),
 			),
 		);
+		expect(failed.activity).toBe("(6.4s)");
 		expect(failed.summary).toStrictEqual([
 			{
 				type: "text",
 				key: "status",
-				text: "Timed out · 3 tool calls, 1 failed, 1 cancelled, 1 still running at the end, 6.4s · earlier calls may have applied",
+				text: "Timed out · 3 tool calls, 1 failed, 1 cancelled, 1 still running at the end · earlier calls may have applied",
 				token: "error",
 			},
 		]);
@@ -328,10 +330,10 @@ describe("run_code presenter", () => {
 			);
 		};
 		const failed = { status: "failed", failureKind: "script_error" } as const;
-		expect(status(failed, true, false)).toBe("Script error · 2 tool calls, 1.2s · earlier calls may have applied");
-		expect(status(failed, true, true)).toBe("Script error · 2 tool calls, 1.2s");
-		expect(status(failed)).toBe("Script error · 0 tool calls, 1.2s");
-		expect(status({}, true, false)).toBe("2 tool calls, 1.2s");
+		expect(status(failed, true, false)).toBe("Script error · 2 tool calls · earlier calls may have applied");
+		expect(status(failed, true, true)).toBe("Script error · 2 tool calls");
+		expect(status(failed)).toBe("Script error · 0 tool calls");
+		expect(status({}, true, false)).toBe("2 tool calls");
 	});
 
 	it("lists at most the newest 50 calls and counts every call in its title", () => {

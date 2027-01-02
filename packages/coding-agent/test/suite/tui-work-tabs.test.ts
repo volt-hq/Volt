@@ -727,7 +727,9 @@ describe("live agent picker", () => {
 		await waitForScreenWithout(tui, "agent ▴", "[ Main ]");
 		await waitForScreen(tui, "The work runs in the background.", EDITOR);
 		tui.terminal.sendInput(ALT_O);
-		await waitForScreen(tui, "⠰⠆ scout · inspect one  done", "⡱⢎ scout · inspect two  failed");
+		const screen = await waitForScreen(tui, "⠰⠆ scout · inspect one", "⡱⢎ scout · inspect two");
+		expect(screen).toMatch(/⠰⠆ scout · inspect one {2}\d+\.\ds · done/);
+		expect(screen).toMatch(/⡱⢎ scout · inspect two {2}\d+\.\ds · failed/);
 	});
 
 	it("does not reappear after starting and ending behind a dialog", async () => {

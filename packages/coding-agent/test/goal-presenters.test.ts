@@ -351,7 +351,7 @@ describe("the update_goal card", () => {
 			{ verdict: "No gaps found · ended incomplete · closing report", blocked: true },
 			{ verdict: "No gaps found · complete · closing report" },
 		])(
-			"keeps $verdict readable when the time cuts the title short",
+			"keeps $verdict readable when the timer moves below the title",
 			async ({ verdict, checks, blocked, stopped, failure, gaps }) => {
 				const goal = goalOf({ checks: checks ?? 0, items: blocked ? ITEMS : ITEMS.slice(0, 2) });
 				const input = await called(
@@ -371,8 +371,9 @@ describe("the update_goal card", () => {
 					expanded: true,
 				});
 				try {
-					const [title, ...body] = tool.render(40).lines.map(stripAnsi).filter(Boolean);
-					expect(title).toContain("(1.4s)");
+					const [title, timer, ...body] = tool.render(40).lines.map(stripAnsi).filter(Boolean);
+					expect(title).not.toContain("(1.4s)");
+					expect(timer).toBe("   (1.4s)");
 					expect(title).not.toContain(verdict);
 					expect(body.join(" ").replace(/\s+/g, " ")).toContain(verdict);
 				} finally {
