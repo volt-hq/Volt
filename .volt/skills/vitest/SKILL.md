@@ -33,6 +33,7 @@ Reuse these harnesses and helpers before hand-rolling fakes:
 | Inline test extensions | `createTestExtensionsResult()` (`packages/coding-agent/test/utilities.ts`) | Temp-file codegen + `globalThis` mutation |
 | OpenAI completions mock | `createFakeOpenAIState()` / `createFakeOpenAICompletionsClient()` (`packages/ai/test/fake-openai.ts`) | Inline `FakeOpenAI` classes |
 | Codex WebSocket mock | `stubScriptedWebSockets()` (`packages/ai/test/scripted-websocket.ts`) | Inline `MockWebSocket` classes |
+| CLI process-boundary checks | `runCli` (`packages/coding-agent/test/cli-process.ts`, pre-built bundle) or `scripts/source-launchers.test.mjs` | Cold `spawnSync` of `--conditions=volt-source`, `volt-test.ps1`/`.sh`, or `powershell.exe` |
 
 ## Choose the mechanism
 
@@ -53,6 +54,7 @@ Reuse these harnesses and helpers before hand-rolling fakes:
 - **Circular mocks**: mock only external boundaries (network, subprocesses, OS signals, clock); never assert side effects hardcoded inside your own mock.
 - **Conditional assertion guards**: never write `if (...) { expect(...) }` guards that silently pass when unmet; use `describe.skipIf(...)` or unconditional assertions.
 - **Generated-constant echoes**: do not add static spot-check tests mirroring `models.generated.ts` constants.
+- **Cold CLI / shell subprocesses**: prefer in-process harnesses or `main()` over spawning `--conditions=volt-source`, `volt-test.ps1`/`.sh`, or `powershell.exe` inside Vitest (enforced by `biome-plugins/no-heavy-cli-spawn-in-tests.grit`). Reserve subprocess spawns for process-boundary contracts, budget for slower Windows CI runners, and include `stdout` and `stderr` alongside `error.message` on failure.
 
 Read [mocking and time](references/mocking-and-time.md) or [fixtures, concurrency, and types](references/fixtures-and-types.md) as needed.
 
